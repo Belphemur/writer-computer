@@ -13,7 +13,7 @@ With OpenCode missing or switched off, Writer looks and works as before.
 
 ## Start a chat
 
-With two agents usable, the pane's empty state lets you pick one for the new chat. Settings > Agent > **Default agent** sets the one a new chat starts on. A chat keeps its agent.
+With two agents usable, the pane's empty state lets you pick one for the new chat. In Settings > Agent, **Make default** on an agent's tab sets the one a new chat starts on; the default's tab is marked. A chat keeps its agent.
 
 ## Your OpenCode config
 

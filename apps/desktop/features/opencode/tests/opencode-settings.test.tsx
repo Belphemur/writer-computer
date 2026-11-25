@@ -648,30 +648,23 @@ describe("Settings > Agent > OpenCode", { timeout: 30_000 }, () => {
     });
   });
 
-  describe("the Default agent row", () => {
-    it("shows with two usable agents and writes agent.default-backend", async () => {
+  describe("the default agent", () => {
+    it("Make default on the OpenCode tab writes agent.default-backend (no dropdown)", async () => {
       await openTab();
-      const select = await vi.waitFor(
-        () => {
-          const s = q("select[aria-label='Default agent']") as HTMLSelectElement | null;
-          expect(s).not.toBeNull();
-          return s!;
-        },
-        { timeout: 20_000 },
-      );
-      expect([...select.options].map((o) => o.value)).toEqual(["claude", "opencode"]);
-      await act(async () => {
-        select.value = "opencode";
-        select.dispatchEvent(new Event("change", { bubbles: true }));
+      await vi.waitFor(() => expect(q("[data-agent-make-default]")).not.toBeNull(), {
+        timeout: 20_000,
       });
+      expect(q("select[aria-label='Default agent']")).toBeNull();
+      await act(async () => q("[data-agent-make-default]")!.click());
       expect(writes).toContainEqual(["agent.default-backend", "opencode"]);
     });
 
-    it("is absent while OpenCode is not found", async () => {
+    it("has no default controls while OpenCode is not found", async () => {
       status = { ...STATUS_READY, found: false, path: null, version: null };
       await openTab();
       await flush();
-      expect(q("select[aria-label='Default agent']")).toBeNull();
+      expect(q("[data-agent-make-default]")).toBeNull();
+      expect(q("[data-agent-default-mark]")).toBeNull();
     });
   });
 

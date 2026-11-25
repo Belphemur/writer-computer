@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { linkHandlers } from "@/lib/link-activation";
+import { useRovingTablist } from "@/hooks/use-roving-tablist";
 import { useAllSettings, useSetSetting } from "@/hooks/use-settings";
 import { EFFORT_LABEL, EFFORT_LEVELS } from "@/lib/features/agent-backends";
 import { FeaturePane } from "@/components/feature-pane";
 import {
-  DEFAULT_BACKEND_ID,
   deriveBackendStatus,
   detectBackend,
   useBackends,
@@ -23,6 +23,8 @@ import {
 import { PERMISSION_MODE_LABEL } from "@features/agent/web/lib/agent-settings";
 import {
   detectUsableBackends,
+  resolveDefaultBackend,
+  useBackendUsability,
   useUsableBackends,
 } from "@features/agent/web/stores/backend-usability";
 import { SETTINGS_SCHEMA } from "@/lib/settings-schema";
@@ -66,14 +68,30 @@ function Glyph({ glyph, size = 18 }: { glyph: BackendGlyph; size?: number }) {
 function BackendTabs({
   backends,
   activeId,
+  defaultId,
   onSelect,
 }: {
   backends: readonly AgentBackendDescriptor[];
   activeId: string;
+  /** The backend new chats start on; its tab carries the mark. Null: no marks (one agent usable). */
+  defaultId: string | null;
   onSelect: (id: string) => void;
 }) {
+  const listRef = useRef<HTMLDivElement>(null);
+  const available = backends.filter((b) => b.status === "available");
+  const onKeys = useRovingTablist(listRef, {
+    ids: available.map((b) => b.id),
+    selectedId: activeId,
+    onSelect,
+  });
   return (
-    <div role="tablist" aria-label="Agent backend" className="mb-4 flex flex-wrap gap-2">
+    <div
+      ref={listRef}
+      role="tablist"
+      aria-label="Agent backend"
+      onKeyDown={onKeys}
+      className="mb-4 flex flex-wrap gap-2"
+    >
       {backends.map((b) => {
         const active = b.id === activeId;
         const soon = b.status === "coming-soon";
@@ -85,6 +103,7 @@ function BackendTabs({
             aria-selected={active}
             aria-disabled={soon || undefined}
             disabled={soon}
+            tabIndex={active ? 0 : -1}
             data-agent-backend-tab={b.id}
             onClick={() => onSelect(b.id)}
             title={soon ? COMING_SOON_NOTE : undefined}
@@ -97,6 +116,11 @@ function BackendTabs({
             <Glyph glyph={b.glyph} size={14} />
             {b.label}
             {soon && <span className="text-[10px] uppercase tracking-wide">Soon</span>}
+            {b.id === defaultId && (
+              <span data-agent-default-mark className="text-[10px] uppercase tracking-wide">
+                Default
+              </span>
+            )}
           </button>
         );
       })}
@@ -209,16 +233,22 @@ const EFFORT_OPTIONS: { value: string; label: string }[] = [
 /** Settings > Agent: the same layout as Copilot's agent settings, on Writer's own components. */
 export function AgentSection() {
   const backends = useBackends();
-  const [activeId, setActiveId] = useState(DEFAULT_BACKEND_ID);
+  const settings = useAllSettings();
+  const setSetting = useSetSetting();
+  const usable = useUsableBackends();
+  const usableMap = useBackendUsability((s) => s.usable);
+  const defaultId = resolveDefaultBackend(settings["agent.default-backend"], backends, usableMap);
+  // null: follow the default (the page opens on it, and on it again once detection settles)
+  const [pickedId, setPickedId] = useState<string | null>(null);
+  const activeId = pickedId ?? defaultId;
   // a tab whose feature was turned off falls back to Claude's (the first entry)
   const backend =
     backends.find((b) => b.id === activeId && b.status === "available") ?? backends[0]!;
-  const settings = useAllSettings();
-  const setSetting = useSetSetting();
+  const choosable = usable.length >= 2;
+  const isDefault = backend.id === defaultId;
   const [configuring, setConfiguring] = useState(false);
   const override = text(settings[backend.keys.binaryPath], "");
   const { status, redetect } = useBackendStatus(backend, override);
-  const usable = useUsableBackends();
   useEffect(() => {
     void detectUsableBackends();
   }, [backends]);
@@ -246,29 +276,12 @@ export function AgentSection() {
 
   return (
     <section className="mb-10" data-agent-section>
-      {usable.length >= 2 && (
-        <div className={`${CARD} mb-4`}>
-          <SelectRow title="Default agent" description="New chats start on this agent.">
-            <select
-              aria-label="Default agent"
-              value={
-                usable.some((b) => b.id === settings["agent.default-backend"])
-                  ? text(settings["agent.default-backend"], "")
-                  : DEFAULT_BACKEND_ID
-              }
-              className={SELECT}
-              onChange={(e) => void setSetting("agent.default-backend", e.target.value)}
-            >
-              {usable.map((b) => (
-                <option key={b.id} value={b.id}>
-                  {b.label}
-                </option>
-              ))}
-            </select>
-          </SelectRow>
-        </div>
-      )}
-      <BackendTabs backends={backends} activeId={backend.id} onSelect={setActiveId} />
+      <BackendTabs
+        backends={backends}
+        activeId={backend.id}
+        defaultId={choosable ? defaultId : null}
+        onSelect={setPickedId}
+      />
       <div className={CARD}>
         <div className={ROW} data-agent-header>
           <div className="flex min-w-0 flex-1 items-start gap-3">
@@ -281,6 +294,16 @@ export function AgentSection() {
                   {backend.label}
                 </span>
                 <StatusBadge status={status} />
+                {choosable && !isDefault && usableMap[backend.id] === true && (
+                  <button
+                    type="button"
+                    data-agent-make-default
+                    className="rounded-md px-1.5 text-[12px] text-[var(--text-muted)] hover:bg-[var(--item-hover-bg)] hover:text-[var(--text-primary)]"
+                    onClick={() => void setSetting("agent.default-backend", backend.id)}
+                  >
+                    Make default
+                  </button>
+                )}
               </div>
               <div
                 data-agent-binary-status
