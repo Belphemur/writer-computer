@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Rebuild the Writer desktop app from the current checkout. The release path is the tag-triggered
+# workflow (docs/releasing.md); this is the everyday local build.
+#
+#   bash scripts/rebuild.sh              release build + macOS .app/.dmg (updater artifacts off)
+#   bash scripts/rebuild.sh --debug      debug build, binary only, no bundle (fast iteration)
+#   bash scripts/rebuild.sh --frontend   frontend only (tsc + vp build, no Rust)
+#   bash scripts/rebuild.sh --bundles app   pass an explicit --bundles list through to tauri
+#   bash scripts/rebuild.sh --updater    keep updater artifacts (needs TAURI_SIGNING_PRIVATE_KEY)
+#
+# Artifacts land under apps/desktop/src-tauri/target/{debug,release}/bundle/; the bare binary is
+# apps/desktop/src-tauri/target/{debug,release}/writer-desktop.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+DESKTOP_DIR="$ROOT_DIR/apps/desktop"
+
+MODE=release
+BUNDLES=""
+UPDATER=0
+
+usage() {
+  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --debug) MODE=debug; shift ;;
+    --frontend) MODE=frontend; shift ;;
+    --bundles) BUNDLES="${2:-}"; shift 2 ;;
+    --bundles=*) BUNDLES="${1#*=}"; shift ;;
+    --updater) UPDATER=1; shift ;;
+    -h | --help) usage; exit 0 ;;
+    *)
+      echo "error: unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+# The Rust toolchain lives in ~/.cargo/bin and the workspace CLIs in node_modules/.bin; neither is
+# guaranteed to be on a non-login shell's PATH.
+export PATH="$HOME/.cargo/bin:$ROOT_DIR/node_modules/.bin:$PATH"
+
+command -v vp >/dev/null || {
+  echo "error: vp not found — run 'pnpm install' at the repo root first" >&2
+  exit 1
+}
+
+cd "$DESKTOP_DIR"
+
+if [ "$MODE" = frontend ]; then
+  echo "==> vp run build (frontend only)"
+  vp run build
+  echo
+  echo "built: $DESKTOP_DIR/dist"
+  exit 0
+fi
+
+# A local build should not need the updater signing key, so turn updater artifacts off unless the
+# caller asked for them (the release workflow and scripts/distribute.sh sign them).
+CONFIG_ARGS=()
+if [ "$UPDATER" = 0 ]; then
+  CONFIG_ARGS+=(--config '{"bundle":{"createUpdaterArtifacts":false}}')
+fi
+
+if [ "$MODE" = debug ]; then
+  echo "==> tauri build --debug --no-bundle"
+  vp exec tauri build --debug --no-bundle "${CONFIG_ARGS[@]}"
+  echo
+  echo "built: $DESKTOP_DIR/src-tauri/target/debug/writer-desktop"
+  exit 0
+fi
+
+BUNDLE_ARGS=()
+if [ -n "$BUNDLES" ]; then
+  BUNDLE_ARGS+=(--bundles "$BUNDLES")
+  echo "==> tauri build --bundles $BUNDLES"
+else
+  echo "==> tauri build"
+fi
+vp exec tauri build "${BUNDLE_ARGS[@]}" "${CONFIG_ARGS[@]}"
+
+echo
+echo "built: $DESKTOP_DIR/src-tauri/target/release/bundle"
