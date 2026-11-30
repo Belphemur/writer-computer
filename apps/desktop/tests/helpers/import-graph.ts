@@ -70,13 +70,15 @@ export function staticGraph(entry: string): Set<string> {
 
 const TS_FILE = (name: string) => /\.tsx?$/.test(name) && !name.endsWith(".d.ts");
 
-/** Every `.ts`/`.tsx` file under `dir` (or every file `keep` accepts), skipping fixtures and
- *  `node_modules`. */
+/** Every `.ts`/`.tsx` file under `dir` (or every file `keep` accepts), skipping fixtures,
+ *  `node_modules` and generated build output (`dist`, `target`) — a mirror of the sources,
+ *  never one. */
 export function sourceFiles(dir: string, keep: (name: string) => boolean = TS_FILE): string[] {
   const out: string[] = [];
   for (const name of readdirSync(dir)) {
     const p = join(dir, name);
-    if (name === "node_modules" || name === "fixtures") continue;
+    if (name === "node_modules" || name === "fixtures" || name === "dist" || name === "target")
+      continue;
     if (statSync(p).isDirectory()) out.push(...sourceFiles(p, keep));
     else if (keep(name)) out.push(p);
   }
