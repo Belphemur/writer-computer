@@ -22,7 +22,7 @@ const OPEN_ALLOWED = new Set([
   "src/stores/editor-store.ts",
   "features/obsidian-host/web/stores/plugins-store.ts",
 ]);
-const DIRECT_OPEN = /\b(openFileInNewTab|navigateToFile)\(/;
+const DIRECT_OPEN = /\b(openFileInNewTab|openFileFromLink|navigateToFile)\(/;
 
 // The system browser opens through `openExternal` only; the allowed schemes are
 // `EXTERNAL_PROTOCOLS` (`src/lib/external-url.ts`) only. The Obsidian plugin host's own

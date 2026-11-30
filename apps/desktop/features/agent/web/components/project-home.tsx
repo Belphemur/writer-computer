@@ -88,7 +88,7 @@ export function ProjectHome({
   const absolute = (file: string) => (root ? `${root}/${projectPath}/${file}` : null);
   const openNote = (file: string) => {
     const path = absolute(file);
-    if (path) void openPath(path, "new-tab-active");
+    if (path) void openPath(path, "new-tab-active", { fresh: true });
   };
 
   async function createAgents() {

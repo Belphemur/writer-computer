@@ -11,7 +11,7 @@ vi.mock("@/hooks/workspace-api", async (orig) => ({
 vi.mock("@/hooks/editor-api", async (orig) => ({
   ...(await orig<object>()),
   navigateToFile: (p: string) => open(p.replace("/v/", "")),
-  openFileInNewTab: (p: string, o?: { activate?: boolean }) =>
+  openFileFromLink: (p: string, o?: { activate?: boolean }) =>
     open(p.replace("/v/", ""), o?.activate === false ? "bg" : "tab"),
 }));
 

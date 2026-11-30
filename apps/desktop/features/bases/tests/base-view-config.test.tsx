@@ -162,7 +162,7 @@ function resultFor(index: number, withCover = false): BaseQueryResult {
 let text: string;
 let host: HTMLDivElement;
 let root: Root;
-let openFileInNewTab: ReturnType<typeof vi.fn<(path: string) => Promise<void>>>;
+let openFileFromLink: ReturnType<typeof vi.fn<(path: string) => Promise<"opened">>>;
 let openFileAsTextInNewTab: ReturnType<typeof vi.fn<(path: string) => Promise<void>>>;
 
 function stubLayout(height = 400, width = 900) {
@@ -275,14 +275,14 @@ beforeEach(() => {
   text = BASE_TEXT;
   installBackend();
   useWorkspaceStore.setState({ root: "/vault", workspaceEpoch: 1 });
-  openFileInNewTab = vi.fn(async (_path: string) => {});
+  openFileFromLink = vi.fn(async (_path: string): Promise<"opened"> => "opened");
   openFileAsTextInNewTab = vi.fn(async (_path: string) => {});
   useEditorStore.setState({
     openFiles: new Map(),
     tabs: [{ id: "tab-1", location: { kind: "base", path: BASE_PATH }, back: [], forward: [] }],
     activeTabId: "tab-1",
     activeFilePath: null,
-    openFileInNewTab,
+    openFileFromLink,
     openFileAsTextInNewTab,
   });
   host = document.createElement("div");
@@ -395,7 +395,7 @@ describe("cards view", () => {
     expect($$("[data-group-header]")).toHaveLength(2);
     expect($$("[data-group-count]").map((c) => c.textContent)).toEqual(["2", "1"]);
     await click($("[data-card-path='Tasks/beta.md']"));
-    expect(openFileInNewTab).toHaveBeenCalledWith("/vault/Tasks/beta.md", { activate: true });
+    expect(openFileFromLink).toHaveBeenCalledWith("/vault/Tasks/beta.md", { activate: true });
     await click(byLabel("Collapse group open"));
     expect(host.querySelector("[data-card-path='Tasks/alpha.md']")).toBeNull();
     expect(host.querySelector("[data-card-path='Tasks/gamma.md']")).not.toBeNull();
@@ -453,7 +453,7 @@ describe("list view", () => {
   it("a link click opens the file like the table", async () => {
     await mountList({});
     await click($("[data-list-row='Tasks/alpha.md'] [data-cell-link]"));
-    expect(openFileInNewTab).toHaveBeenCalledWith("/vault/Tasks/alpha.md", { activate: true });
+    expect(openFileFromLink).toHaveBeenCalledWith("/vault/Tasks/alpha.md", { activate: true });
   });
 });
 

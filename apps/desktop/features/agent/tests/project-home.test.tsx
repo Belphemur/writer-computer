@@ -10,6 +10,7 @@ vi.mock("@tauri-apps/plugin-store", () => ({
 }));
 const opened = vi.hoisted(() => [] as string[]);
 vi.mock("@/hooks/editor-api", () => ({
+  openFileFromLink: vi.fn((p: string) => void opened.push(p)),
   openFileInNewTab: vi.fn((p: string) => void opened.push(p)),
 }));
 

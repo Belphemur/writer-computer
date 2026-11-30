@@ -794,7 +794,7 @@ describe("middle-click on a relationship link", () => {
     const openNew = vi.fn(async () => {});
     const navigate = vi.fn(async () => {});
     useWorkspaceStore.setState({ root: "/vault" });
-    useEditorStore.setState({ openFileInNewTab: openNew, navigateToFile: navigate } as never);
+    useEditorStore.setState({ openFileFromLink: openNew, navigateToFile: navigate } as never);
     recorded.set("manager", "relationships");
     await mountAndLoad('manager: "[[Alpha]]"');
     const link = q("[data-relationship] [data-wikilink]")!;

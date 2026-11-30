@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 const invokeMock = vi.hoisted(() => vi.fn());
 const openTab = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
-vi.mock("@/hooks/editor-api", () => ({ openFileInNewTab: openTab }));
+vi.mock("@/hooks/editor-api", () => ({ openFileFromLink: openTab }));
 vi.mock("@/lib/preferences", () => ({
   getPreference: vi.fn(async (_k: string, fallback: unknown) => fallback),
   setPreference: vi.fn(async () => {}),

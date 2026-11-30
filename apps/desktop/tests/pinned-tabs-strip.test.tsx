@@ -37,6 +37,7 @@ function seed(tabs: Tab[], activeTabId = tabs[0]!.id) {
     closedTabs: [],
     activeTabId,
     activeFilePath: null,
+    revealedTab: null,
   });
 }
 
@@ -134,6 +135,69 @@ describe("pinned rendering", () => {
   it("clicking a pinned tab selects it", () => {
     act(() => buttonOf("a").click());
     expect(state().activeTabId).toBe("a");
+  });
+});
+
+describe("reveal scroll (link opens: SPECs/link-activation-spec.md)", () => {
+  // jsdom has no layout: the scroll math reads only `left`/`right`.
+  const rect = (left: number, right: number) =>
+    ({ left, right, top: 0, bottom: 28, width: right - left, height: 28 }) as DOMRect;
+
+  function measure(
+    tabId: string,
+    tabLeft: number,
+    tabRight: number,
+    viewLeft: number,
+    viewRight: number,
+  ) {
+    tabEl(tabId).getBoundingClientRect = () => rect(tabLeft, tabRight);
+    host.querySelector<HTMLElement>("[data-tab-scroll]")!.getBoundingClientRect = () =>
+      rect(viewLeft, viewRight);
+  }
+
+  it("a background link open (the reveal) scrolls its tab into view", () => {
+    seed(
+      [fileTab("a", "/ws/alpha.md", true), fileTab("b", "/ws/beta.md"), fileTab("c", "/ws/c.md")],
+      "b",
+    );
+    act(() => root.render(createElement(EditorTabs)));
+    const scroller = host.querySelector<HTMLElement>("[data-tab-scroll]")!;
+    expect(scroller.scrollLeft).toBe(0);
+    // c lies past the visible part (0..600).
+    measure("c", 700, 820, 0, 600);
+    act(() => useEditorStore.setState({ revealedTab: { tabId: "c" } }));
+    expect(scroller.scrollLeft).toBe(220);
+  });
+
+  it("an already-visible tab does not scroll", () => {
+    seed([fileTab("a", "/ws/alpha.md", true), fileTab("b", "/ws/beta.md")], "b");
+    act(() => root.render(createElement(EditorTabs)));
+    const scroller = host.querySelector<HTMLElement>("[data-tab-scroll]")!;
+    measure("b", 100, 220, 0, 600);
+    act(() => useEditorStore.setState({ revealedTab: { tabId: "b" } }));
+    expect(scroller.scrollLeft).toBe(0);
+  });
+
+  it("a revealed pinned tab sits outside the scroll part and scrolls nothing", () => {
+    seed([fileTab("a", "/ws/alpha.md", true), fileTab("b", "/ws/beta.md")], "b");
+    act(() => root.render(createElement(EditorTabs)));
+    const scroller = host.querySelector<HTMLElement>("[data-tab-scroll]")!;
+    act(() => useEditorStore.setState({ revealedTab: { tabId: "a" } }));
+    expect(scroller.scrollLeft).toBe(0);
+  });
+
+  it("a repeat reveal of the same tab re-runs the scroll", () => {
+    seed(
+      [fileTab("a", "/ws/alpha.md", true), fileTab("b", "/ws/beta.md"), fileTab("c", "/ws/c.md")],
+      "b",
+    );
+    act(() => root.render(createElement(EditorTabs)));
+    const scroller = host.querySelector<HTMLElement>("[data-tab-scroll]")!;
+    measure("c", 700, 820, 0, 600);
+    act(() => useEditorStore.setState({ revealedTab: { tabId: "c" } }));
+    scroller.scrollLeft = 0; // scrolled away again
+    act(() => useEditorStore.setState({ revealedTab: { tabId: "c" } }));
+    expect(scroller.scrollLeft).toBe(220);
   });
 });
 

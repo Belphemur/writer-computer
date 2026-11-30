@@ -8,7 +8,13 @@ import type { EditorView } from "@codemirror/view";
 import { EditorView as CMEditorView } from "@codemirror/view";
 import type { Extension } from "@codemirror/state";
 import type { MouseEvent as ReactMouseEvent } from "react";
-import { getActiveFilePath, navigateToFile, openFileInNewTab } from "@/hooks/editor-api";
+import {
+  getActiveFilePath,
+  navigateToFile,
+  openFileInNewTab,
+  openFileFromLink,
+} from "@/hooks/editor-api";
+import type { LinkOpenOutcome } from "@/hooks/editor-api";
 import { getWorkspaceRoot } from "@/hooks/workspace-api";
 import {
   type AnchorOptions,
@@ -72,15 +78,29 @@ export function keyIntent(
   return e.key === "Enter" ? modifierIntent(e, platform) : null;
 }
 
-/** A note or file path through the editor store's one open path. */
-export async function openPath(path: string, intent: LinkIntent): Promise<void> {
-  if (intent === "current") await navigateToFile(path);
-  else await openFileInNewTab(path, { activate: intent === "new-tab-active" });
+/** A note or file path through the editor store's one open path: the current tab navigates in
+ *  place; a new-tab gesture goes through the store's link-open action (next-to-source insertion,
+ *  no duplicate for an open note, background reveal marked for the strip). `fresh` marks an
+ *  explicit "Open in new tab" affordance (a context menu item, a "New tab" button): not a link
+ *  gesture, it always creates a fresh tab appended at the end, whatever is open. Returns what the
+ *  store did (`undefined` for a current-tab navigation). */
+export async function openPath(
+  path: string,
+  intent: LinkIntent,
+  options: { fresh?: boolean } = {},
+): Promise<void | LinkOpenOutcome> {
+  if (intent === "current") return navigateToFile(path);
+  if (options.fresh) {
+    await openFileInNewTab(path, { activate: intent === "new-tab-active" });
+    return;
+  }
+  return openFileFromLink(path, { activate: intent === "new-tab-active" });
 }
 
 /** A note or file path with the anchor its link asked for (a heading slug, a base view name).
- *  The file showing in the current tab is revealed in place; otherwise the anchor is parked for
- *  the editor that loads the file, which takes it when the tab is shown (so a background tab
+ *  The file showing in the current tab is revealed in place; an already-open note (the open
+ *  focuses or reveals its tab) is revealed in place too; otherwise the anchor is parked for the
+ *  editor that loads the file, which takes it when the tab is shown (so a background tab
  *  scrolls when it is activated). */
 export async function openPathAtAnchor(
   path: string,
@@ -88,7 +108,10 @@ export async function openPathAtAnchor(
   intent: LinkIntent,
   opts: AnchorOptions = {},
 ): Promise<void> {
-  if (!anchor) return openPath(path, intent);
+  if (!anchor) {
+    await openPath(path, intent);
+    return;
+  }
   if (
     intent === "current" &&
     getActiveFilePath() === path &&
@@ -98,7 +121,13 @@ export async function openPathAtAnchor(
   }
   setPendingAnchor(path, anchor, opts);
   try {
-    await openPath(path, intent);
+    const opened = await openPath(path, intent);
+    if (opened === "existing") {
+      // The note was already open: no editor mounts to take the parked anchor, so reveal it in
+      // the live view now and never leave it parked for a later open.
+      consumePendingAnchor(path);
+      revealAnchorInPlace(path, anchor, opts);
+    }
   } catch (e) {
     consumePendingAnchor(path); // never leave a stale anchor for a later open
     throw e;
@@ -173,11 +202,17 @@ export function tagLinkTarget(tag: string): LinkTarget {
   };
 }
 
-export function activateLink(target: LinkTarget, intent: LinkIntent): void {
+/** `fresh` (an explicit "Open in new tab" affordance, see `openPath`) applies to note and file
+ *  targets only: a custom target opens itself for the intent. */
+export function activateLink(
+  target: LinkTarget,
+  intent: LinkIntent,
+  options: { fresh?: boolean } = {},
+): void {
   switch (target.kind) {
     case "note":
     case "file":
-      void openPath(target.path, intent);
+      void openPath(target.path, intent, options);
       return;
     case "url":
       void openExternal(target.href);

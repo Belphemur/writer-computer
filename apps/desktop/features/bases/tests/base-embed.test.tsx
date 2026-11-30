@@ -121,7 +121,7 @@ beforeEach(() => {
     tabs: [],
     activeTabId: null,
     activeFilePath: null,
-    openFileInNewTab: async (path: string) => void opened.push(path),
+    openFileFromLink: async (path: string) => void opened.push(path),
   });
 });
 

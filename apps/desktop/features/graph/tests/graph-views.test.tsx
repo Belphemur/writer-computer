@@ -11,6 +11,7 @@ vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn() }));
 const nav = vi.hoisted(() => ({
   navigateToFile: vi.fn(),
+  openFileFromLink: vi.fn(),
   openFileInNewTab: vi.fn(),
   setGraphTabState: vi.fn(),
   openGraphTab: vi.fn(),
@@ -393,13 +394,13 @@ describe("node info card", () => {
         new MouseEvent("click", { bubbles: true, button: 0, metaKey: true }),
       ),
     );
-    expect(nav.openFileInNewTab).toHaveBeenLastCalledWith("/vault/People/Ana.md", {
+    expect(nav.openFileFromLink).toHaveBeenLastCalledWith("/vault/People/Ana.md", {
       activate: false,
     });
     act(() =>
       button("Open").dispatchEvent(new MouseEvent("auxclick", { bubbles: true, button: 1 })),
     );
-    expect(nav.openFileInNewTab).toHaveBeenCalledTimes(2);
+    expect(nav.openFileFromLink).toHaveBeenCalledTimes(2);
   });
 
   it("New tab, Focus and Unpin do what they say; Unpin only while pinned", () => {

@@ -78,7 +78,7 @@ export function cleanupCandidates(
   return chats.filter((c) => !c.pinned && c.updatedAt > 0 && c.updatedAt < cutoff);
 }
 
-/** Absolute path of a chat note for `openFileInNewTab` ("Reveal chat note"). */
+/** Absolute path of a chat note for `openFileFromLink` ("Reveal chat note"). */
 export function chatNoteAbsPath(root: string, summary: Pick<ChatSummary, "path">): string {
   return `${root.replace(/\/+$/, "")}/${summary.path}`;
 }

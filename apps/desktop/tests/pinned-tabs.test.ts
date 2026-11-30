@@ -380,14 +380,16 @@ describe("opening a file a pinned tab shows", () => {
     expect(state().tabs.some((t) => t.id === launcherId)).toBe(true);
   });
 
-  it("opening another file from a pinned tab goes to a new tab after the strip", async () => {
+  it("opening another file from a pinned tab goes to a new tab right after it", async () => {
     seed("ab", 0);
     state().pinTab("a");
     await state().navigateToFile("/ws/z.md");
     expect(state().tabs).toHaveLength(3);
     expect(state().tabs[0]!.location).toEqual({ kind: "file", path: "/ws/a.md" });
     expect(state().tabs[0]!.back).toEqual([]);
-    expect(state().tabs[2]!.location).toEqual({ kind: "file", path: "/ws/z.md" });
+    // The link-open insertion: right after the tab the navigation comes from, never inside the
+    // pinned group (`SPECs/link-activation-spec.md`).
+    expect(state().tabs[1]!.location).toEqual({ kind: "file", path: "/ws/z.md" });
     expect(state().activeFilePath).toBe("/ws/z.md");
   });
 

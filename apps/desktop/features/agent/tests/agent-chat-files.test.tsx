@@ -38,7 +38,7 @@ vi.mock("@/hooks/workspace-api", async (orig) => ({
 vi.mock("@/hooks/editor-api", async (orig) => ({
   ...(await orig<object>()),
   navigateToFile: (p: string) => void hoisted.opened.push(p.replace("/v/", "")),
-  openFileInNewTab: (p: string, o?: { activate?: boolean }) =>
+  openFileFromLink: (p: string, o?: { activate?: boolean }) =>
     void hoisted.opened.push([p.replace("/v/", ""), o?.activate === false ? "bg" : "tab"]),
 }));
 vi.mock("@features/agent/web/lib/chat-history-client", async (orig) => {

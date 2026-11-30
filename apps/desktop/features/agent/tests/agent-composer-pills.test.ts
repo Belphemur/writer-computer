@@ -6,11 +6,11 @@ import { EditorView } from "@codemirror/view";
 import { undo } from "@codemirror/commands";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
-const { openFileInNewTab, navigateToFile } = vi.hoisted(() => ({
-  openFileInNewTab: vi.fn(),
+const { openFileFromLink, navigateToFile } = vi.hoisted(() => ({
+  openFileFromLink: vi.fn(),
   navigateToFile: vi.fn(),
 }));
-vi.mock("@/hooks/editor-api", () => ({ openFileInNewTab, navigateToFile }));
+vi.mock("@/hooks/editor-api", () => ({ openFileFromLink, navigateToFile }));
 vi.mock("@/hooks/workspace-api", () => ({ getWorkspaceRoot: () => "/v" }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 import {
@@ -224,16 +224,16 @@ describe("whole-pill editing", () => {
     expect(pillAt(view.state, 5)).toEqual({ from: 3, to: 3 + LONG.length });
     const fire = (type: string, init: MouseEventInit) => dispatchMouse(pill, type, init);
     fire("click", { ctrlKey: true }); // jsdom is not macOS: Ctrl is the modifier
-    expect(openFileInNewTab).toHaveBeenLastCalledWith(`/v/${PLAN.path}`, { activate: false });
+    expect(openFileFromLink).toHaveBeenLastCalledWith(`/v/${PLAN.path}`, { activate: false });
     fire("click", { ctrlKey: true, shiftKey: true });
-    expect(openFileInNewTab).toHaveBeenLastCalledWith(`/v/${PLAN.path}`, { activate: true });
+    expect(openFileFromLink).toHaveBeenLastCalledWith(`/v/${PLAN.path}`, { activate: true });
     expect(fire("mousedown", { button: 1 }).defaultPrevented).toBe(true);
     fire("auxclick", { button: 1 });
-    expect(openFileInNewTab).toHaveBeenLastCalledWith(`/v/${PLAN.path}`, { activate: false });
+    expect(openFileFromLink).toHaveBeenLastCalledWith(`/v/${PLAN.path}`, { activate: false });
     // a plain click only places the caret
-    openFileInNewTab.mockClear();
+    openFileFromLink.mockClear();
     fire("click", {});
-    expect(openFileInNewTab).not.toHaveBeenCalled();
+    expect(openFileFromLink).not.toHaveBeenCalled();
     expect(navigateToFile).not.toHaveBeenCalled();
   });
 });

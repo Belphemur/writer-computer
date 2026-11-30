@@ -32,7 +32,7 @@ vi.mock("@/hooks/editor-api", async (orig) => ({
   ...(await orig<object>()),
   getActiveFilePath: () => "/v/Notes/plan.md",
   navigateToFile: (p: string) => void host.opened.push(p),
-  openFileInNewTab: (p: string, o?: { activate?: boolean }) =>
+  openFileFromLink: (p: string, o?: { activate?: boolean }) =>
     void host.opened.push([p, o?.activate === false ? "bg" : "tab"]),
 }));
 vi.mock("@/hooks/workspace-api", async (orig) => ({

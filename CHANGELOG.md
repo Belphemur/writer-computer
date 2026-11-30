@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Links: a link opened in a new tab lands right next to the tab it was opened from instead of at the end; a note that is already open is focused or revealed instead of duplicated, and the tab strip scrolls the new or revealed tab into view.
 - Heading colors: editor headings take the app's accent — H1 pure, each deeper level fading toward the text color — with a per-level color picker under Settings > Heading colors; "Auto" returns a level to the accent ramp.
 - OpenCode: the provider tabs in Settings > Agent > OpenCode wrap onto more lines instead of scrolling sideways with a scrollbar. Fixes #2.
 

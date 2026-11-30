@@ -20,6 +20,8 @@ import { toggleSidebar } from "../src/hooks/use-sidebar";
 import { toggleTheme } from "../src/hooks/use-theme";
 import { createPendingOpenDrainer, handleOpenPayload } from "../src/hooks/use-open-drop";
 import { getEditorSessionSnapshot } from "../src/stores/editor-store";
+import { openPath, openPathAtAnchor } from "../src/lib/link-activation";
+import { registerAnchorReveal, takePendingAnchor } from "../src/lib/pending-anchor";
 // Side-effect: registers the subscription that re-points the standalone
 // single-file watcher whenever the active file changes in a compact window.
 import "../src/lib/standalone-watch";
@@ -245,8 +247,10 @@ describe("editor-store", () => {
     useEditorStore.setState({
       openFiles: new Map(),
       tabs: [],
+      closedTabs: [],
       activeTabId: null,
       activeFilePath: null,
+      revealedTab: null,
     });
     useWorkspaceStore.setState({ chromeMode: "workspace" });
   });
@@ -585,6 +589,291 @@ describe("editor-store", () => {
     const state = useEditorStore.getState();
     // The failed open should not have left any file tab behind.
     expect(state.tabs.some((tab) => tab.location.kind === "file")).toBe(false);
+  });
+
+  test("openFileInNewTab still appends a fresh tab at the end, after the later tabs", async () => {
+    mockedInvoke.mockResolvedValue({ path: "/x.md", content: "x", modified_at: 9 });
+
+    await useEditorStore.getState().openFile("/a.md");
+    await useEditorStore.getState().openFileInNewTab("/b.md");
+    await useEditorStore.getState().openFileInNewTab("/c.md", { activate: false });
+
+    // The sidebar action is not a link open: appended at the end, not after the active tab.
+    expect(tabPaths()).toEqual(["/a.md", "/b.md", "/c.md"]);
+    expect(useEditorStore.getState().activeTabId).toBe(
+      useEditorStore.getState().tabs[1]!.id, // b stays active
+    );
+    expect(useEditorStore.getState().revealedTab).toBeNull();
+  });
+
+  test("openPath's fresh option (the sidebar's Open in new tab) still appends a fresh tab at the end", async () => {
+    mockedInvoke
+      .mockResolvedValueOnce({ path: "/a.md", content: "a", modified_at: 1 })
+      .mockResolvedValueOnce({ path: "/b.md", content: "b", modified_at: 2 });
+
+    await useEditorStore.getState().openFile("/a.md");
+    await useEditorStore.getState().openFileInNewTab("/b.md", { activate: false });
+
+    // /b.md is already open, yet the explicit affordance is not a link open: a fresh tab.
+    const outcome = await openPath("/b.md", "new-tab-active", { fresh: true });
+
+    expect(outcome).toBeUndefined();
+    expect(tabPaths()).toEqual(["/a.md", "/b.md", "/b.md"]);
+    expect(useEditorStore.getState().activeTabId).toBe(useEditorStore.getState().tabs[2]!.id);
+  });
+
+  test("openFileFromLink rejects and removes the fresh tab when loading fails", async () => {
+    mockedInvoke.mockRejectedValueOnce(new Error("read failed"));
+
+    await expect(useEditorStore.getState().openFileFromLink("/missing.md")).rejects.toThrow();
+
+    const state = useEditorStore.getState();
+    expect(state.tabs.some((tab) => tab.location.kind === "file")).toBe(false);
+    // The strip falls back to its lone launcher tab, as any close of the last tab does.
+    expect(state.tabs).toEqual([
+      { id: expect.any(String), location: { kind: "launcher" }, back: [], forward: [] },
+    ]);
+    expect(state.activeTabId).toBe(state.tabs[0]!.id);
+    expect(state.activeFilePath).toBeNull();
+  });
+
+  test("openFileFromLink dedupes to the pinned tab when the note is open pinned and unpinned", async () => {
+    useEditorStore.setState({
+      tabs: [
+        { ...makeFileTab("p", "/a.md"), pinned: true },
+        makeFileTab("u", "/a.md"),
+        makeFileTab("b", "/b.md"),
+      ],
+      activeTabId: "b",
+      activeFilePath: "/b.md",
+    });
+
+    const background = await useEditorStore
+      .getState()
+      .openFileFromLink("/a.md", { activate: false });
+    expect(background).toBe("existing");
+    expect(useEditorStore.getState().revealedTab).toEqual({ tabId: "p" }); // pinned wins
+    expect(useEditorStore.getState().activeTabId).toBe("b");
+
+    const activated = await useEditorStore.getState().openFileFromLink("/a.md");
+    expect(activated).toBe("existing");
+    expect(useEditorStore.getState().activeTabId).toBe("p");
+  });
+
+  test("navigateToFile over a pinned tab showing the path reports existing, so a parked anchor is revealed", async () => {
+    const reveal = vi.fn(() => true);
+    const dispose = registerAnchorReveal(reveal);
+    useEditorStore.setState({
+      tabs: [{ ...makeFileTab("p", "/n.md"), pinned: true }, makeFileTab("a", "/a.md")],
+      activeTabId: "a",
+      activeFilePath: "/a.md",
+    });
+
+    await openPathAtAnchor("/n.md", "intro", "current", { quiet: true });
+
+    expect(useEditorStore.getState().activeTabId).toBe("p"); // the pinned tab got focused
+    expect(reveal).toHaveBeenCalledWith("/n.md", "intro", { quiet: true });
+    expect(takePendingAnchor("/n.md")).toBeUndefined(); // never left parked
+    dispose();
+  });
+
+  test("openFileFromLink inserts a background tab right after the active tab and marks the reveal", async () => {
+    mockedInvoke
+      .mockResolvedValueOnce({ path: "/a.md", content: "a", modified_at: 1 })
+      .mockResolvedValueOnce({ path: "/b.md", content: "b", modified_at: 2 })
+      .mockResolvedValueOnce({ path: "/c.md", content: "c", modified_at: 3 });
+
+    await useEditorStore.getState().openFile("/a.md");
+    await useEditorStore.getState().openFileInNewTab("/b.md");
+    const focusBefore = useEditorStore.getState().activeTabId;
+
+    const outcome = await useEditorStore.getState().openFileFromLink("/c.md", { activate: false });
+
+    expect(outcome).toBe("opened");
+    expect(tabPaths()).toEqual(["/a.md", "/b.md", "/c.md"]);
+    const state = useEditorStore.getState();
+    expect(state.activeTabId).toBe(focusBefore); // middle click: the focus stays where it is
+    expect(state.activeFilePath).toBe("/b.md");
+    expect(state.revealedTab).toEqual({ tabId: state.tabs[2]!.id });
+    expect(state.openFiles.get("/c.md")?.content).toBe("c");
+  });
+
+  test("openFileFromLink activated inserts after the active tab and focuses the new tab", async () => {
+    mockedInvoke
+      .mockResolvedValueOnce({ path: "/a.md", content: "a", modified_at: 1 })
+      .mockResolvedValueOnce({ path: "/b.md", content: "b", modified_at: 2 })
+      .mockResolvedValueOnce({ path: "/c.md", content: "c", modified_at: 3 });
+
+    await useEditorStore.getState().openFile("/a.md");
+    await useEditorStore.getState().openFileInNewTab("/b.md", { activate: false });
+
+    const outcome = await useEditorStore.getState().openFileFromLink("/c.md");
+
+    expect(outcome).toBe("opened");
+    expect(tabPaths()).toEqual(["/a.md", "/c.md", "/b.md"]);
+    const state = useEditorStore.getState();
+    expect(state.activeTabId).toBe(state.tabs[1]!.id);
+    expect(state.activeFilePath).toBe("/c.md");
+    expect(state.revealedTab).toBeNull(); // activated opens scroll through the active tab
+  });
+
+  test("openFileFromLink background reveals an already-open tab and keeps the focus", async () => {
+    mockedInvoke
+      .mockResolvedValueOnce({ path: "/a.md", content: "a", modified_at: 1 })
+      .mockResolvedValueOnce({ path: "/b.md", content: "b", modified_at: 2 })
+      .mockResolvedValueOnce({ path: "/c.md", content: "c", modified_at: 3 });
+
+    await useEditorStore.getState().openFile("/a.md");
+    await useEditorStore.getState().openFileInNewTab("/b.md");
+    await useEditorStore.getState().openFileInNewTab("/c.md", { activate: false });
+
+    const outcome = await useEditorStore.getState().openFileFromLink("/a.md", { activate: false });
+
+    expect(outcome).toBe("existing");
+    const state = useEditorStore.getState();
+    expect(tabPaths()).toEqual(["/a.md", "/b.md", "/c.md"]); // no second tab
+    expect(state.activeTabId).toBe(state.tabs[1]!.id); // the focus stays on b
+    expect(state.revealedTab).toEqual({ tabId: state.tabs[0]!.id }); // a is revealed
+    expect(mockedInvoke).toHaveBeenCalledTimes(3); // no reload of the open note
+  });
+
+  test("openFileFromLink activated focuses an already-open tab without duplicating it", async () => {
+    mockedInvoke
+      .mockResolvedValueOnce({ path: "/a.md", content: "a", modified_at: 1 })
+      .mockResolvedValueOnce({ path: "/b.md", content: "b", modified_at: 2 });
+
+    await useEditorStore.getState().openFile("/a.md");
+    await useEditorStore.getState().openFileInNewTab("/b.md", { activate: false });
+
+    const outcome = await useEditorStore.getState().openFileFromLink("/a.md");
+
+    expect(outcome).toBe("existing");
+    const state = useEditorStore.getState();
+    expect(tabPaths()).toEqual(["/a.md", "/b.md"]);
+    expect(state.activeTabId).toBe(state.tabs[0]!.id);
+    expect(state.activeFilePath).toBe("/a.md");
+    expect(state.revealedTab).toBeNull();
+  });
+
+  test("openFileFromLink dedupes against a pinned tab holding the note", async () => {
+    useEditorStore.setState({
+      tabs: [{ ...makeFileTab("p", "/a.md"), pinned: true }, makeFileTab("b", "/b.md")],
+      activeTabId: "b",
+      activeFilePath: "/b.md",
+    });
+
+    const background = await useEditorStore
+      .getState()
+      .openFileFromLink("/a.md", { activate: false });
+    expect(background).toBe("existing"); // a pinned tab counts as already open
+    expect(tabPaths()).toEqual(["/a.md", "/b.md"]);
+    expect(useEditorStore.getState().activeTabId).toBe("b");
+    expect(useEditorStore.getState().revealedTab).toEqual({ tabId: "p" });
+
+    const activated = await useEditorStore.getState().openFileFromLink("/a.md");
+    expect(activated).toBe("existing");
+    expect(useEditorStore.getState().activeTabId).toBe("p");
+    expect(tabPaths()).toEqual(["/a.md", "/b.md"]);
+  });
+
+  test("openFileFromLink appends at the end when there is no active tab", async () => {
+    mockedInvoke.mockResolvedValue({ path: "/a.md", content: "a", modified_at: 1 });
+    useEditorStore.setState({
+      tabs: [makeFileTab("z", "/z.md")],
+      activeTabId: null,
+      activeFilePath: null,
+    });
+
+    const outcome = await useEditorStore.getState().openFileFromLink("/a.md", { activate: false });
+
+    expect(outcome).toBe("opened");
+    const state = useEditorStore.getState();
+    expect(tabPaths()).toEqual(["/z.md", "/a.md"]);
+    expect(state.activeTabId).toBeNull();
+    expect(state.revealedTab).toEqual({ tabId: state.tabs[1]!.id });
+  });
+
+  test("openFileFromLink keeps a fresh tab out of the pinned group", async () => {
+    mockedInvoke.mockResolvedValue({ path: "/c.md", content: "c", modified_at: 3 });
+    useEditorStore.setState({
+      tabs: [{ ...makeFileTab("a", "/a.md"), pinned: true }, makeFileTab("b", "/b.md")],
+      activeTabId: "a",
+      activeFilePath: "/a.md",
+    });
+
+    await useEditorStore.getState().openFileFromLink("/c.md", { activate: false });
+
+    const state = useEditorStore.getState();
+    // The pinned tab the link comes from stays first; the new tab takes the first unpinned slot.
+    expect(state.tabs.map((tab) => tab.id)).toEqual(["a", expect.any(String), "b"]);
+    expect(state.tabs[1]!.location).toEqual({ kind: "file", path: "/c.md" });
+    expect(state.tabs[0]!.pinned).toBe(true);
+  });
+
+  test("navigateToFile over a plugin-view tab opens a link tab right after it", async () => {
+    mockedInvoke.mockResolvedValue({ path: "/b.md", content: "b", modified_at: 2 });
+    useEditorStore.setState({
+      tabs: [
+        makeFileTab("a", "/a.md"),
+        {
+          id: "chat",
+          location: { kind: "plugin-view", leafId: "leaf-1", title: "Chat" },
+          back: [],
+          forward: [],
+        },
+      ],
+      activeTabId: "chat",
+      activeFilePath: null,
+    });
+
+    const outcome = await useEditorStore.getState().navigateToFile("/b.md");
+
+    expect(outcome).toBe("opened");
+    const state = useEditorStore.getState();
+    expect(state.tabs.map((tab) => tab.id)).toEqual(["a", "chat", expect.any(String)]);
+    expect(state.activeTabId).toBe(state.tabs[2]!.id);
+    expect(state.tabs[2]!.location).toEqual({ kind: "file", path: "/b.md" });
+    expect(state.revealedTab).toBeNull();
+  });
+
+  test("navigateToFile over a plugin-view tab focuses an already-open note instead of duplicating it", async () => {
+    useEditorStore.setState({
+      tabs: [
+        makeFileTab("a", "/a.md"),
+        {
+          id: "chat",
+          location: { kind: "plugin-view", leafId: "leaf-1", title: "Chat" },
+          back: [],
+          forward: [],
+        },
+      ],
+      activeTabId: "chat",
+      activeFilePath: null,
+    });
+
+    const outcome = await useEditorStore.getState().navigateToFile("/a.md");
+
+    expect(outcome).toBe("existing");
+    const state = useEditorStore.getState();
+    expect(state.tabs.map((tab) => tab.id)).toEqual(["a", "chat"]);
+    expect(state.activeTabId).toBe("a");
+  });
+
+  test("navigateToFile over a pinned active tab opens a link tab after the pinned group", async () => {
+    mockedInvoke.mockResolvedValue({ path: "/c.md", content: "c", modified_at: 3 });
+    useEditorStore.setState({
+      tabs: [{ ...makeFileTab("a", "/a.md"), pinned: true }, makeFileTab("b", "/b.md")],
+      activeTabId: "a",
+      activeFilePath: "/a.md",
+    });
+
+    const outcome = await useEditorStore.getState().navigateToFile("/c.md");
+
+    expect(outcome).toBe("opened");
+    const state = useEditorStore.getState();
+    expect(state.tabs.map((tab) => tab.id)).toEqual(["a", expect.any(String), "b"]);
+    expect(state.tabs[1]!.location).toEqual({ kind: "file", path: "/c.md" });
+    expect(state.activeTabId).toBe(state.tabs[1]!.id);
   });
 
   test("openCompactFile replaces existing tabs with a single file tab", async () => {

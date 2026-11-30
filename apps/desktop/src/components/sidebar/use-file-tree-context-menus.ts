@@ -79,7 +79,7 @@ export function useFileTreeContextMenus({
             void openFile(entry.path);
           },
           onOpenInNewTab: () => {
-            void openPath(entry.path, "new-tab-active").catch((error: unknown) => {
+            void openPath(entry.path, "new-tab-active", { fresh: true }).catch((error: unknown) => {
               window.alert(
                 `Failed to open in new tab: ${error instanceof Error ? error.message : String(error)}`,
               );
@@ -90,7 +90,7 @@ export function useFileTreeContextMenus({
               try {
                 const newPath = await duplicateFile(entry.path);
                 await refreshDirectory(parent);
-                await openPath(newPath, "new-tab-active");
+                await openPath(newPath, "new-tab-active", { fresh: true });
               } catch (error) {
                 window.alert(
                   `Failed to duplicate: ${error instanceof Error ? error.message : String(error)}`,

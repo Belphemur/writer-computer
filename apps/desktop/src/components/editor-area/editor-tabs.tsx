@@ -25,7 +25,10 @@ import {
   type Tab,
 } from "@/hooks/use-tabs";
 import { ScrollFade } from "@/components/scroll-fade";
-import { useScrollActiveTabIntoView } from "@/hooks/use-scroll-active-tab-into-view";
+import {
+  useScrollActiveTabIntoView,
+  useScrollRevealedTabIntoView,
+} from "@/hooks/use-scroll-active-tab-into-view";
 import { getParentDir, getRelativePath } from "@/lib/paths";
 import { useHoverTooltip } from "@/components/hover-tooltip";
 import { pageKind } from "./page-kinds";
@@ -219,6 +222,8 @@ export function EditorTabs() {
   const workspaceRoot = useWorkspaceRoot();
   const [, startTransition] = useTransition();
   useScrollActiveTabIntoView();
+  // A link open that never becomes active (a background tab, a reveal) still shows itself here.
+  useScrollRevealedTabIntoView();
   // The store keeps the pinned group as the prefix, so a filter keeps the order.
   const pinnedTabs = tabs.filter(isTabPinned);
   const unpinnedTabs = tabs.filter((tab) => !isTabPinned(tab));
