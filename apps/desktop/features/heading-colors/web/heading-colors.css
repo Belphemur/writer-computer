@@ -1,0 +1,36 @@
+/*
+ * The heading ramp (ADR 2026-11-30 "color editor headings from the accent"): H1 is pure accent
+ * and every deeper level mixes toward the text color. Both inputs are mode- and preset-aware
+ * vars, so light/dark and accent changes recolor headings with no JS. These percentages are the
+ * one copy of the ramp; the vars are undefined unless `:root[data-heading-colors]` is set
+ * (`web/apply.ts`), so with the attribute gone `color` is invalid at computed-value time and
+ * falls back to the inherited foreground — headings as they were before the feature. The `#`
+ * marks keep their own muted color (`--pm-header-mark-color`); nothing here touches them.
+ */
+:root[data-heading-colors] {
+  --heading-color-1: var(--accent);
+  --heading-color-2: color-mix(in srgb, var(--accent) 85%, var(--fg-base));
+  --heading-color-3: color-mix(in srgb, var(--accent) 70%, var(--fg-base));
+  --heading-color-4: color-mix(in srgb, var(--accent) 55%, var(--fg-base));
+  --heading-color-5: color-mix(in srgb, var(--accent) 40%, var(--fg-base));
+  --heading-color-6: color-mix(in srgb, var(--accent) 25%, var(--fg-base));
+}
+
+.cm-editor .cm-heading-line-1 {
+  color: var(--heading-color-1);
+}
+.cm-editor .cm-heading-line-2 {
+  color: var(--heading-color-2);
+}
+.cm-editor .cm-heading-line-3 {
+  color: var(--heading-color-3);
+}
+.cm-editor .cm-heading-line-4 {
+  color: var(--heading-color-4);
+}
+.cm-editor .cm-heading-line-5 {
+  color: var(--heading-color-5);
+}
+.cm-editor .cm-heading-line-6 {
+  color: var(--heading-color-6);
+}

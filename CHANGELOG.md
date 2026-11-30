@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Heading colors: editor headings take the app's accent — H1 pure, each deeper level fading toward the text color — with a per-level color picker under Settings > Heading colors; "Auto" returns a level to the accent ramp.
 - OpenCode: the provider tabs in Settings > Agent > OpenCode wrap onto more lines instead of scrolling sideways with a scrollbar. Fixes #2.
 
 ## 0.10.0 - 2026-11-24

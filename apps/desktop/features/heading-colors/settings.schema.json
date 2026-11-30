@@ -1,0 +1,65 @@
+{
+  "$comment": "One color per heading level. \"auto\" (the default) derives the level's color from the accent through the CSS ramp in web/heading-colors.css; any other value is a hex override applied inline on :root.",
+  "settings": [
+    {
+      "key": "heading-colors.h1",
+      "label": "H1",
+      "description": "Auto: derived from the accent; a hex overrides.",
+      "category": "Heading colors",
+      "type": "color",
+      "default": "auto",
+      "scope": "global",
+      "$comment": "\"auto\" derives this level's color from the accent (the ramp in web/heading-colors.css); any other value is a hex override."
+    },
+    {
+      "key": "heading-colors.h2",
+      "label": "H2",
+      "description": "Auto: derived from the accent; a hex overrides.",
+      "category": "Heading colors",
+      "type": "color",
+      "default": "auto",
+      "scope": "global",
+      "$comment": "\"auto\" derives this level's color from the accent (the ramp in web/heading-colors.css); any other value is a hex override."
+    },
+    {
+      "key": "heading-colors.h3",
+      "label": "H3",
+      "description": "Auto: derived from the accent; a hex overrides.",
+      "category": "Heading colors",
+      "type": "color",
+      "default": "auto",
+      "scope": "global",
+      "$comment": "\"auto\" derives this level's color from the accent (the ramp in web/heading-colors.css); any other value is a hex override."
+    },
+    {
+      "key": "heading-colors.h4",
+      "label": "H4",
+      "description": "Auto: derived from the accent; a hex overrides.",
+      "category": "Heading colors",
+      "type": "color",
+      "default": "auto",
+      "scope": "global",
+      "$comment": "\"auto\" derives this level's color from the accent (the ramp in web/heading-colors.css); any other value is a hex override."
+    },
+    {
+      "key": "heading-colors.h5",
+      "label": "H5",
+      "description": "Auto: derived from the accent; a hex overrides.",
+      "category": "Heading colors",
+      "type": "color",
+      "default": "auto",
+      "scope": "global",
+      "$comment": "\"auto\" derives this level's color from the accent (the ramp in web/heading-colors.css); any other value is a hex override."
+    },
+    {
+      "key": "heading-colors.h6",
+      "label": "H6",
+      "description": "Auto: derived from the accent; a hex overrides.",
+      "category": "Heading colors",
+      "type": "color",
+      "default": "auto",
+      "scope": "global",
+      "$comment": "\"auto\" derives this level's color from the accent (the ramp in web/heading-colors.css); any other value is a hex override."
+    }
+  ]
+}

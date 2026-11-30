@@ -591,6 +591,15 @@
       "scope": "global"
     },
     {
+      "key": "features.heading-colors.enabled",
+      "label": "Heading colors",
+      "description": "Turns the Heading colors feature on or off.",
+      "category": "Features",
+      "type": "boolean",
+      "default": true,
+      "scope": "global"
+    },
+    {
       "key": "features.obsidian-host.enabled",
       "label": "Obsidian plugins",
       "description": "Turns the Obsidian plugins feature on or off.",

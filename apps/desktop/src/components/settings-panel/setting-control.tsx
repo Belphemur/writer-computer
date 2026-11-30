@@ -80,7 +80,13 @@ function EnumControl({
 
 const HEX_RE = /^#([0-9a-f]{6}|[0-9a-f]{3})$/i;
 
-function ColorControl({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+export function ColorControl({
+  value,
+  onChange,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+}) {
   // Local text state so the user can type intermediate invalid hex while editing.
   // Callers key this component on `value` so an external value change remounts it
   // and resets `text` to the new value.
@@ -254,6 +260,35 @@ function Control({
   }
 }
 
+/** The one reset pill (DRY): invisible and inert while the setting is at its default, so a row
+ *  never offers a no-op. `SettingControl` renders it as "Reset"; a feature's own settings page
+ *  (its `settingsSection`) renders the same mechanism with its own label and title. */
+export function ResetPill({
+  label,
+  title,
+  onReset,
+  visible,
+}: {
+  label: string;
+  title: string;
+  onReset: () => void;
+  visible: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onReset}
+      tabIndex={visible ? 0 : -1}
+      className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-subtle-strong)] hover:text-[var(--text-primary)] ${
+        visible ? "" : "invisible pointer-events-none"
+      }`}
+      title={title}
+    >
+      {label}
+    </button>
+  );
+}
+
 export function SettingControl({ def, value, onChange, onReset, isModified }: SettingControlProps) {
   return (
     <div className="flex items-start justify-between gap-4 px-4 py-3.5">
@@ -264,17 +299,7 @@ export function SettingControl({ def, value, onChange, onReset, isModified }: Se
         )}
       </div>
       <div className="flex shrink-0 items-center gap-2">
-        <button
-          type="button"
-          onClick={onReset}
-          tabIndex={isModified ? 0 : -1}
-          className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-subtle-strong)] hover:text-[var(--text-primary)] ${
-            isModified ? "" : "invisible pointer-events-none"
-          }`}
-          title="Reset to default"
-        >
-          Reset
-        </button>
+        <ResetPill label="Reset" title="Reset to default" onReset={onReset} visible={isModified} />
         <Control def={def} value={value} onChange={onChange} />
       </div>
     </div>

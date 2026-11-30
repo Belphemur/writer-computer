@@ -134,6 +134,8 @@ mod excalidraw;
 mod git;
 #[path = "../../../features/graph/rust/mod.rs"]
 mod graph;
+#[path = "../../../features/heading-colors/rust/mod.rs"]
+mod heading_colors;
 #[path = "../../../features/icons/rust/mod.rs"]
 pub(crate) mod icons;
 #[path = "../../../features/lint/rust/mod.rs"]
@@ -382,6 +384,7 @@ pub fn registry<R: Runtime>() -> Vec<&'static dyn Feature<R>> {
         &excalidraw::Excalidraw,
         &git::Git,
         &graph::Graph,
+        &heading_colors::HeadingColors,
         &icons::Icons,
         &lint::Lint,
         &obsidian_host::ObsidianHost,
@@ -1243,6 +1246,7 @@ mod tests {
                 "excalidraw",
                 "git",
                 "graph",
+                "heading-colors",
                 "icons",
                 "lint",
                 "obsidian-host",
@@ -1301,8 +1305,8 @@ mod tests {
         let reloaded = Settings::new(dir.path().to_path_buf()).unwrap();
         assert_eq!(
             plan(registry::<Wry>(), &reloaded).len(),
-            14,
-            "the agent, bases, code-files, dataview, excalidraw, git, graph, icons, lint, obsidian-host, opencode, pdf, spellcheck and tasks still start"
+            15,
+            "the agent, bases, code-files, dataview, excalidraw, git, graph, heading-colors, icons, lint, obsidian-host, opencode, pdf, spellcheck and tasks still start"
         );
         // an unrelated write keeps the line instead of tripping over it
         s.set_global(

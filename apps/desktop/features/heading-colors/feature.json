@@ -1,0 +1,16 @@
+{
+  "id": "heading-colors",
+  "name": "Heading colors",
+  "version": "1.0.0",
+  "description": "Colors note headings by level: the accent ramp by default, overridable per level with a color picker in Settings.",
+  "enabledByDefault": true,
+  "activation": ["onStartup"],
+  "memory": {
+    "level": "low",
+    "note": "One CSS file and a settings subscription; no background work. Off, headings fall back to the plain foreground."
+  },
+  "rust": {
+    "commands": [],
+    "events": []
+  }
+}
