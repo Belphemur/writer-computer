@@ -5,6 +5,7 @@ import { EditorScrollContainer } from "./editor-scroll-container";
 import { EditorSearchOverview } from "./editor-search-overview";
 import { SectionRail } from "./section-rail";
 import { useCloseEditorSearchWhenInactive } from "./use-close-editor-search-when-inactive";
+import { updateSelection } from "@/hooks/editor-api";
 import { useIsFileLoading } from "@/hooks/use-tabs";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 
@@ -29,6 +30,14 @@ export const EditorPane = memo(function EditorPane({ path, isActive }: EditorPan
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const [editorView, setEditorView] = useState<EditorView | null>(null);
   useCloseEditorSearchWhenInactive(isActive);
+  // A pane becoming active re-asserts its own view's selection into the store mirror: the mirror
+  // is per path, but the editors are per tab, so the twin tab of the same note must not ship
+  // what the other (now hidden) editor held.
+  useEffect(() => {
+    if (!isActive || !editorView) return;
+    const { from, to } = editorView.state.selection.main;
+    updateSelection(path, from === to ? null : { from, to });
+  }, [isActive, editorView, path]);
 
   const getScrollContainer = useCallback(() => scrollContainerRef.current, []);
 

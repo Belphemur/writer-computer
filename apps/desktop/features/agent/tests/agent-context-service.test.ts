@@ -17,6 +17,14 @@ import { AGENT_CONTEXT, type AgentContextService } from "../web/api";
 
 beforeEach(() => {
   useSettingsStore.setState({ settings: { "features.agent.enabled": true } });
+  useAgentStore.setState({
+    chats: {},
+    order: [],
+    activeChatId: null,
+    drafts: {},
+    queued: {},
+    written: {},
+  });
 });
 
 describe("agent.context", () => {
@@ -41,5 +49,28 @@ describe("agent.context", () => {
     ]);
     expect(draft.text).toBe("@Ana @Ben ");
     expect(usePaneStore.getState().open).toBe(true);
+  });
+
+  it("snapshots a selection into the draft as a pin, stacking and de-duplicating", async () => {
+    const service = getService<AgentContextService>(AGENT_CONTEXT)!;
+    const sel = {
+      kind: "selection",
+      path: "Notes/B.md",
+      text: "picked text",
+      fromLine: 3,
+      toLine: 4,
+    } as const;
+    await service.attachSelection(sel);
+    let s = useAgentStore.getState();
+    expect(s.drafts[s.activeChatId!]!.mentions).toEqual([sel]);
+    expect(usePaneStore.getState().open).toBe(true);
+    // the exact same snapshot again is one pin; a different snapshot stacks
+    await service.attachSelection(sel);
+    expect(s.drafts[s.activeChatId!]!.mentions).toHaveLength(1);
+    await service.attachSelection({ ...sel, toLine: 5 });
+    s = useAgentStore.getState();
+    expect(s.drafts[s.activeChatId!]!.mentions).toEqual([sel, { ...sel, toLine: 5 }]);
+    // no token went into the text: a pin has none
+    expect(s.drafts[s.activeChatId!]!.text).toBe("");
   });
 });

@@ -57,6 +57,7 @@ describe("agent.* settings contract", () => {
       "agent.disallowed-tools": [],
       "agent.claude.disabled-mcp-servers": [],
       "agent.attach-active-note": true,
+      "agent.attach-selection": true,
       "agent.share-open-tabs": true,
       "agent.show-turn-changes": true,
       "agent.inject-agents-md": "auto",
@@ -456,6 +457,7 @@ describe("Settings > Agent", { timeout: 30_000 }, () => {
     await mount();
     for (const label of [
       "Attach the open note",
+      "Attach the selected text",
       "Inject AGENTS.md",
       "Chats running at once",
       "Keep chat history for (days)",

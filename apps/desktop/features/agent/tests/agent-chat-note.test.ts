@@ -354,6 +354,45 @@ describe("helpers", () => {
   });
 });
 
+describe("selection quotes in the note", () => {
+  const withSelections = (): ChatNoteDoc => {
+    const d = base();
+    d.messages[0]!.context = "selection of [[Notes/A]] (lines 2-3)";
+    d.messages[0]!.selections = [{ path: "Notes/A.md", from: 2, to: 3, text: "quoted\nlines" }];
+    return d;
+  };
+
+  it("stores the quoted text in the message comment and parses it back", () => {
+    const note = serializeChatNote(withSelections());
+    // the quoted text rides in the `writer:msg` comment; the context line never holds contents
+    const line = note.split("\n").find((l) => l.startsWith("<!-- writer:msg"))!;
+    expect(line).toContain('"selections"');
+    expect(note).toContain("selection of [[Notes/A]] (lines 2-3)");
+    expect(note).not.toContain("quoted\nlines");
+    const parsed = parseChatNote(note);
+    expect(parsed.messages[0]!.selections).toEqual([
+      { path: "Notes/A.md", from: 2, to: 3, text: "quoted\nlines" },
+    ]);
+    expect(serializeChatNote(parsed)).toBe(note);
+  });
+
+  it("a message without selections parses unchanged", () => {
+    const parsed = parseChatNote(serializeChatNote(base()));
+    expect(parsed.messages[0]!.selections).toBeUndefined();
+  });
+
+  it("reads back only entries of the shape written", () => {
+    const doc = withSelections();
+    doc.messages[0]!.selections = [
+      { path: "A.md", from: 1, to: 2, text: "ok" },
+      { path: "" } as never,
+      { path: "B.md", from: Number.NaN, to: 2, text: "x" } as never,
+    ];
+    const parsed = parseChatNote(serializeChatNote(doc));
+    expect(parsed.messages[0]!.selections).toEqual([{ path: "A.md", from: 1, to: 2, text: "ok" }]);
+  });
+});
+
 describe("folding events", () => {
   const golden = import.meta.glob("@shared/agent-golden/*.events.json", {
     eager: true,

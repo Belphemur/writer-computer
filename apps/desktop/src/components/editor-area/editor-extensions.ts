@@ -72,21 +72,32 @@ const headingWeightHighlight = Prec.highest(
   ),
 );
 
-// Mirror document and caret changes into the editor store. Swaps and reloads
-// carry a "writer" userEvent and are skipped: the store already has that
-// content and the caret is being restored, not moved.
-function storeSyncExtension(getFilePath: () => string): Extension {
+// Mirror document, caret and selection changes into the editor store. Swaps and
+// reloads carry a "writer" userEvent and are skipped: the store already has that
+// content and the caret is being restored, not moved. A swap or reload also
+// clears the selection mirror of the file it leaves and the one it shows — both
+// were mirrored from a document this view no longer holds.
+export function storeSyncExtension(getFilePath: () => string): Extension {
+  let lastPath: string | null = getFilePath();
   return EditorView.updateListener.of((update) => {
     const isSwap = update.transactions.some((tr) => tr.isUserEvent("writer"));
+    const path = getFilePath();
+    if (isSwap) {
+      if (lastPath && lastPath !== path) editorApi.updateSelection(lastPath, null);
+      editorApi.updateSelection(path, null);
+    }
     if (update.docChanged && !isSwap) {
-      editorApi.updateContent(getFilePath(), update.state.doc.toString());
+      editorApi.updateContent(path, update.state.doc.toString());
     }
     if (update.selectionSet && !isSwap) {
-      editorApi.updateCursorPos(getFilePath(), update.state.selection.main.head);
+      editorApi.updateCursorPos(path, update.state.selection.main.head);
+      const { from, to } = update.state.selection.main;
+      editorApi.updateSelection(path, from === to ? null : { from, to });
     }
     if (update.docChanged || update.selectionSet) {
       useEditorSearchStore.getState().bumpDocVersion(update.view);
     }
+    lastPath = path;
   });
 }
 

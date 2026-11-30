@@ -406,6 +406,7 @@ export function AgentSection() {
       <SchemaRows
         keys={[
           "agent.attach-active-note",
+          "agent.attach-selection",
           "agent.share-open-tabs",
           "agent.show-turn-changes",
           "agent.inject-agents-md",

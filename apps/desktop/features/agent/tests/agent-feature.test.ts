@@ -3,14 +3,17 @@
 // removes everything.
 // @vitest-environment jsdom
 import { join, relative } from "node:path";
+import { EditorState } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: (p: string) => p }));
 
 import { dockContributions, openDock } from "@/lib/features/docks";
+import { editorNotePath } from "@/lib/editor-views";
 import { fileTreeDecorationContributions } from "@/lib/features/file-tree";
 import { sidebarActionContributions } from "@/lib/features/sidebar";
-import { menuContributions, menuKey } from "@/lib/features/menus";
+import { contributedMenuItems, menuContributions, menuKey } from "@/lib/features/menus";
 import { overlayContributions } from "@/lib/features/overlays";
 import { featurePaletteCommands } from "@/lib/features/palette";
 import { featureHost as host } from "@/lib/features/registry";
@@ -197,12 +200,16 @@ describe("core and the agent feature", () => {
       "agent.new-project-dialog",
       "agent.archive-project-dialog",
     ]);
-    expect(manifest.contributes.menus).toEqual({ "sidebar-folder": ["agent.make-project"] });
+    expect(manifest.contributes.menus).toEqual({
+      "sidebar-folder": ["agent.make-project"],
+      "editor-body": ["agent.add-selection"],
+    });
     expect(manifest.contributes.fileTreeDecorations).toEqual(["agent.project-badge"]);
     expect(overlayContributions.has("agent.new-project-dialog")).toBe(true);
     expect(overlayContributions.has("agent.archive-project-dialog")).toBe(true);
     expect(fileTreeDecorationContributions.has("agent.project-badge")).toBe(true);
     expect(menuContributions.has(menuKey("sidebar-folder", "agent.make-project"))).toBe(true);
+    expect(menuContributions.has(menuKey("editor-body", "agent.add-selection"))).toBe(true);
   });
 
   it("with the feature off there is no badge, no dialog and no folder item", async () => {
@@ -212,5 +219,56 @@ describe("core and the agent feature", () => {
     expect(overlayContributions.has("agent.archive-project-dialog")).toBe(false);
     expect(fileTreeDecorationContributions.has("agent.project-badge")).toBe(false);
     expect(menuContributions.has(menuKey("sidebar-folder", "agent.make-project"))).toBe(false);
+    expect(menuContributions.has(menuKey("editor-body", "agent.add-selection"))).toBe(false);
+  });
+
+  describe("the editor-body menu item", () => {
+    const views: EditorView[] = [];
+    afterEach(() => {
+      for (const v of views.splice(0)) v.destroy();
+    });
+    const editor = (doc: string) => {
+      const view = new EditorView({
+        state: EditorState.create({
+          doc,
+          extensions: [editorNotePath.of(() => "/ws/Notes/B.md")],
+        }),
+      });
+      views.push(view);
+      return view;
+    };
+    const items = (view: EditorView) =>
+      contributedMenuItems("editor-body", view, new MouseEvent("contextmenu"));
+
+    it("is offered only over a non-collapsed selection and pins what it saw", async () => {
+      const view = editor("alpha beta");
+      expect(await items(view)).toEqual([]); // collapsed: nothing to offer
+      view.dispatch({ selection: { anchor: 0, head: 5 } });
+      const list = await items(view);
+      expect(list).toHaveLength(1);
+      expect(list[0]).toMatchObject({
+        kind: "item",
+        id: "agent.add-selection",
+        text: "Add selection to chat",
+      });
+      // running it snapshots the selection into the active chat's draft and shows the pane; the
+      // attach rides a cold dynamic import, so wait for the store instead of one tick
+      const item = list[0] as { action: () => void };
+      item.action();
+      await vi.waitFor(() =>
+        expect(
+          useAgentStore.getState().drafts[useAgentStore.getState().activeChatId!]!.mentions,
+        ).toEqual([
+          {
+            kind: "selection",
+            path: "Notes/B.md",
+            text: "alpha",
+            fromLine: 1,
+            toLine: 1,
+          },
+        ]),
+      );
+      expect(usePaneStore.getState().open).toBe(true);
+    });
   });
 });
