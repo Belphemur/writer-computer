@@ -40,10 +40,13 @@ export function nodeClick(
 }
 
 /** Opens a node's note or file for `intent`. A missing note is created first (it opens as a new,
- *  empty note); tags have nothing to open. */
+ *  empty note); tags have nothing to open. `fresh` marks an explicit "Open in new tab" affordance
+ *  (the menu item, the "New tab" button): a fresh tab appended at the end, never the link
+ *  semantics (`openPath`'s fresh option). */
 export async function openNode(
   node: Pick<NodeAttrs, "kind" | "path" | "label">,
   intent: LinkIntent,
+  options: { fresh?: boolean } = {},
 ) {
   if (node.kind === "tag") return;
   if (node.kind === "missing") {
@@ -55,7 +58,8 @@ export async function openNode(
     return;
   }
   const abs = absolutePath(node.path);
-  if (abs) activateLink({ kind: node.kind === "note" ? "note" : "file", path: abs }, intent);
+  if (abs)
+    activateLink({ kind: node.kind === "note" ? "note" : "file", path: abs }, intent, options);
 }
 
 /** Attach notes to the active agent chat; resolves false when the agent feature is off. */
@@ -92,7 +96,7 @@ export function nodeMenu(node: NodeAttrs, handlers: MenuHandlers): MenuItemSpec[
       kind: "item",
       id: "graph-open-new-tab",
       text: "Open in new tab",
-      action: () => void openNode(node, "new-tab-active"),
+      action: () => void openNode(node, "new-tab-active", { fresh: true }),
     });
     items.push({
       kind: "item",

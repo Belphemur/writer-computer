@@ -21,6 +21,12 @@ export function useActiveTabId() {
   return useEditorStore((s) => s.activeTabId);
 }
 
+/** The tab a link open last revealed or added in the background (`openFileFromLink`); the strip
+ *  scrolls it into view. */
+export function useRevealedTab() {
+  return useEditorStore((s) => s.revealedTab);
+}
+
 export function useActiveTab() {
   return useEditorStore((s) => s.tabs.find((tab) => tab.id === s.activeTabId) ?? null);
 }

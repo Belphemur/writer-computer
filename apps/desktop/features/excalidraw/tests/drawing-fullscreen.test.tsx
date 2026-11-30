@@ -77,7 +77,7 @@ vi.mock("@/lib/logger", () => ({
 vi.mock("@/lib/drawing-files", () => ({ drawingsHandledNatively: () => env.natively }));
 vi.mock("@/hooks/editor-api", () => ({
   navigateToFile: vi.fn(async (path: string) => void env.opened.push({ path, intent: "current" })),
-  openFileInNewTab: vi.fn(
+  openFileFromLink: vi.fn(
     async (path: string) => void env.opened.push({ path, intent: "new-tab-background" }),
   ),
   getActiveFilePath: () => null,

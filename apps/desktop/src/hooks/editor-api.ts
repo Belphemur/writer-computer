@@ -10,7 +10,7 @@ import {
   type OpenFile,
 } from "@/stores/editor-store";
 import { pageKind, type GraphLocation, type Location } from "@/components/editor-area/page-kinds";
-export type { OpenFile, Tab, SessionTab } from "@/stores/editor-store";
+export type { OpenFile, Tab, SessionTab, LinkOpenOutcome } from "@/stores/editor-store";
 
 export function getOpenFile(path: string) {
   return useEditorStore.getState().openFiles.get(path) ?? null;
@@ -176,6 +176,14 @@ export function renameOpenFile(oldPath: string, newPath: string) {
 
 export function openFileInNewTab(path: string, options?: { activate?: boolean }) {
   return useEditorStore.getState().openFileInNewTab(path, options);
+}
+
+/** A link open (middle click, Cmd/Ctrl(+Shift)+click; `SPECs/link-activation-spec.md`): the tab
+ *  lands right after the tab the link comes from, an already-open note is focused (activated) or
+ *  revealed (background) instead of duplicated, and a background tab or reveal is marked for the
+ *  strip to scroll into view. Returns what the store did. */
+export function openFileFromLink(path: string, options?: { activate?: boolean }) {
+  return useEditorStore.getState().openFileFromLink(path, options);
 }
 
 /** Open a path as plain text in a new tab even when its kind has its own view (`.base` "Edit YAML"). */

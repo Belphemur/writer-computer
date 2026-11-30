@@ -43,7 +43,7 @@ export function NodeCard({
             <button
               type="button"
               className={TOOL_BUTTON}
-              onClick={() => void openNode(node, "new-tab-active")}
+              onClick={() => void openNode(node, "new-tab-active", { fresh: true })}
             >
               New tab
             </button>

@@ -9,13 +9,15 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 const h = vi.hoisted(() => ({
   navigate: vi.fn(),
   newTab: vi.fn(),
+  freshTab: vi.fn(),
   openUrl: vi.fn(),
   active: vi.fn<() => string | null>(() => null),
 }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: h.openUrl }));
 vi.mock("../src/hooks/editor-api", () => ({
   navigateToFile: h.navigate,
-  openFileInNewTab: h.newTab,
+  openFileInNewTab: h.freshTab,
+  openFileFromLink: h.newTab,
   getActiveFilePath: h.active,
 }));
 
@@ -26,6 +28,7 @@ import {
   linkActivationExtension,
   linkHandlers,
   linkIntent,
+  openPath,
   openPathAtAnchor,
   tagLinkTarget,
   tagSearchQuery,
@@ -101,6 +104,23 @@ describe("activateLink", () => {
     const open = vi.fn();
     activateLink({ kind: "custom", open }, BG);
     expect(open).toHaveBeenCalledWith(BG);
+  });
+  it("fresh (an explicit Open in new tab affordance) always opens a fresh tab, never the deduping link open", async () => {
+    await openPath("/v/a.md", ACTIVE, { fresh: true });
+    expect(h.freshTab).toHaveBeenLastCalledWith("/v/a.md", { activate: true });
+    expect(h.newTab).not.toHaveBeenCalled();
+    await openPath("/v/a.md", BG, { fresh: true });
+    expect(h.freshTab).toHaveBeenLastCalledWith("/v/a.md", { activate: false });
+    activateLink({ kind: "note", path: "/v/a.md" }, ACTIVE, { fresh: true });
+    expect(h.newTab).not.toHaveBeenCalled();
+  });
+  it("fresh leaves the current tab alone, and a link gesture still takes the link open", async () => {
+    await openPath("/v/a.md", "current", { fresh: true });
+    expect(h.navigate).toHaveBeenLastCalledWith("/v/a.md");
+    expect(h.freshTab).not.toHaveBeenCalled();
+    await openPath("/v/a.md", ACTIVE);
+    expect(h.newTab).toHaveBeenLastCalledWith("/v/a.md", { activate: true });
+    expect(h.freshTab).not.toHaveBeenCalled();
   });
 });
 
@@ -316,6 +336,14 @@ describe("openPathAtAnchor: a heading link reveals its heading", () => {
       expect(consumePendingAnchor("/v/a.md")).toBe("intro");
     },
   );
+
+  it("an already-open note (the store focused or revealed its tab) takes the anchor in place", async () => {
+    h.newTab.mockResolvedValueOnce("existing");
+    await openPathAtAnchor("/v/a.md", "intro", BG, { quiet: true });
+    expect(reveal).toHaveBeenCalledWith("/v/a.md", "intro", { quiet: true });
+    // Not parked for a later open: the revealed tab's live view took it.
+    expect(consumePendingAnchor("/v/a.md")).toBeUndefined();
+  });
 
   it("without an anchor it is a plain open", async () => {
     await openPathAtAnchor("/v/a.md", null, "current");

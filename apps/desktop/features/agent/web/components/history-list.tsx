@@ -528,7 +528,9 @@ export function HistoryPane({ onOpen }: { onOpen: (chat: ChatSummary) => void })
       onOpen={onOpen}
       regenerateTitle={regenerateAgentChatTitle}
       keepDays={keepDays}
-      onReveal={(c) => root && void openPath(chatNoteAbsPath(root, c), "new-tab-active")}
+      onReveal={(c) =>
+        root && void openPath(chatNoteAbsPath(root, c), "new-tab-active", { fresh: true })
+      }
     />
   );
 }

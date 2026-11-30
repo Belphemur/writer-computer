@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { useActiveTabId } from "./use-tabs";
+import { useActiveTabId, useRevealedTab } from "./use-tabs";
 
 /**
  * How far to scroll (`scrollLeft` delta) so a tab lies fully inside the visible part of the
@@ -20,11 +20,13 @@ export function scrollDeltaIntoView(
 
 /**
  * Scrolls the tab matching `selector` (null: none) into view inside its `data-tab-scroll`
- * ancestor whenever the selector changes. The one implementation behind every tab strip (editor
- * tabs, agent chat tabs). A tab outside a scroll part (a pinned one) is always visible, so
- * nothing happens for it. Instant, and skipped when the tab is already fully visible.
+ * ancestor whenever the selector or `trigger` changes. The one implementation behind every tab
+ * strip (editor tabs, agent chat tabs). A tab outside a scroll part (a pinned one) is always
+ * visible, so nothing happens for it. Instant, and skipped when the tab is already fully
+ * visible. `trigger` re-runs the scroll when it changes (a repeat reveal of the same tab, whose
+ * selector does not change).
  */
-export function useScrollTabIntoView(selector: string | null) {
+export function useScrollTabIntoView(selector: string | null, trigger?: unknown) {
   useEffect(() => {
     if (!selector) return;
     const tab = document.querySelector<HTMLElement>(selector);
@@ -35,11 +37,20 @@ export function useScrollTabIntoView(selector: string | null) {
       scroller.getBoundingClientRect(),
     );
     if (delta !== 0) scroller.scrollLeft += delta;
-  }, [selector]);
+  }, [selector, trigger]);
 }
 
 /** The editor strip's active tab (tagged `data-tab-id`). */
 export function useScrollActiveTabIntoView() {
   const activeTabId = useActiveTabId();
   useScrollTabIntoView(activeTabId ? `[data-tab-id="${CSS.escape(activeTabId)}"]` : null);
+}
+
+/** The editor store's link-open reveal (`revealedTab`, `openFileFromLink`): the tab a link open
+ *  revealed or added in the background, scrolled into view by the strip whenever the store marks
+ *  a new one. The other half of the link-open behaviour (the active tab has
+ *  `useScrollActiveTabIntoView`); the chat tabs strip has no reveal and does not call this. */
+export function useScrollRevealedTabIntoView() {
+  const revealed = useRevealedTab();
+  useScrollTabIntoView(revealed ? `[data-tab-id="${CSS.escape(revealed.tabId)}"]` : null, revealed);
 }

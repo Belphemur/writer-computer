@@ -19,7 +19,7 @@ vi.mock("@/hooks/workspace-api", async (orig) => ({
 vi.mock("@/hooks/editor-api", async (orig) => ({
   ...(await orig<object>()),
   navigateToFile: (p: string) => hoisted.open(p.replace("/v/", "")),
-  openFileInNewTab: (p: string, o?: { activate?: boolean }) =>
+  openFileFromLink: (p: string, o?: { activate?: boolean }) =>
     hoisted.open(p.replace("/v/", ""), o?.activate === false ? "bg" : "tab"),
   openSessionChangesTab: hoisted.sessionTab,
 }));

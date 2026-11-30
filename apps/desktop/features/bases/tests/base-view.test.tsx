@@ -906,8 +906,8 @@ describe("links", () => {
       display: "alpha",
     };
     m.baseQuery.mockResolvedValue(result);
-    const open = vi.fn().mockResolvedValue(undefined);
-    useEditorStore.setState({ openFileInNewTab: open });
+    const open = vi.fn(async () => "opened" as const);
+    useEditorStore.setState({ openFileFromLink: open });
     await mount();
     await click(cell("Tasks/alpha.md", 4).querySelector("[data-cell-link]")!);
     expect(open).toHaveBeenLastCalledWith("/vault/People/alpha.md", { activate: true });

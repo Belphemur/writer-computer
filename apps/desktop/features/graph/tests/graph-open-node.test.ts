@@ -5,7 +5,11 @@ import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
-const nav = vi.hoisted(() => ({ navigateToFile: vi.fn(), openFileInNewTab: vi.fn() }));
+const nav = vi.hoisted(() => ({
+  navigateToFile: vi.fn(),
+  openFileFromLink: vi.fn(),
+  openFileInNewTab: vi.fn(),
+}));
 vi.mock("@/hooks/editor-api", () => ({
   ...nav,
   openGraphTab: vi.fn(),
@@ -34,7 +38,7 @@ describe("node click gestures", () => {
     const abs = "/vault/People/Ana.md";
     if (expected === "current") expect(nav.navigateToFile).toHaveBeenCalledWith(abs);
     else
-      expect(nav.openFileInNewTab).toHaveBeenCalledWith(abs, {
+      expect(nav.openFileFromLink).toHaveBeenCalledWith(abs, {
         activate: expected === "new-tab-active",
       });
   });
@@ -56,6 +60,13 @@ describe("node click gestures", () => {
 
   it("a right click is not an open", () => {
     expect(intentOf(click({ button: 2 }))).toBeNull();
+  });
+
+  it("the explicit Open in new tab affordance always opens a fresh tab, not the link open", async () => {
+    await openNode(node, "new-tab-active", { fresh: true });
+    const abs = "/vault/People/Ana.md";
+    expect(nav.openFileInNewTab).toHaveBeenCalledWith(abs, { activate: true });
+    expect(nav.openFileFromLink).not.toHaveBeenCalled();
   });
 
   it("tags open nothing", async () => {

@@ -64,6 +64,10 @@ export function isTabPinnable(tab: Pick<Tab, "location">): boolean {
   return tab.location.kind !== "launcher";
 }
 
+/** What a link open did: a fresh tab, or the note was already open in a tab (focused or
+ *  revealed instead of duplicated). */
+export type LinkOpenOutcome = "opened" | "existing";
+
 /** A closed tab with the position it had, so reopening puts it back where it was. */
 export interface ClosedTab {
   tab: Tab;
@@ -92,10 +96,25 @@ interface EditorState {
   closedTabs: ClosedTab[];
   activeTabId: string | null;
   activeFilePath: string | null;
+  /** The tab a link open (`openFileFromLink`) last revealed or added in the background, so the
+   *  strip scrolls it into view. A new object per reveal: a repeat reveal re-scrolls even when it
+   *  is the same tab. Never restored with the session. */
+  revealedTab: { tabId: string } | null;
 
   openFile: (path: string) => Promise<void>;
   openCompactFile: (path: string, prefetched?: FileContent | null) => Promise<void>;
   openFileInNewTab: (path: string, options?: { activate?: boolean }) => Promise<void>;
+  /**
+   * A link open (middle click, Cmd/Ctrl(+Shift)+click; `SPECs/link-activation-spec.md`): a note
+   * already open is focused (activated) or revealed (background) instead of duplicated, a fresh
+   * tab lands right after the tab the link comes from (the pinned group never takes it), and a
+   * background tab or reveal is marked in `revealedTab` for the strip to scroll into view. The
+   * `navigateToFile` fallbacks (a plugin view or a pinned active tab) are link navigations and
+   * call this; `openFileInNewTab` stays the explicit fresh-tab action behind the "Open in new
+   * tab" affordances (`openPath`'s fresh option: the sidebar and graph menus, the "New tab"
+   * buttons).
+   */
+  openFileFromLink: (path: string, options?: { activate?: boolean }) => Promise<LinkOpenOutcome>;
   /** Open a path as plain text in a new tab even when its kind has its own view (`.base`). */
   openFileAsTextInNewTab: (path: string) => Promise<void>;
   openNewTab: () => void;
@@ -135,7 +154,9 @@ interface EditorState {
   reopenClosedTab: () => Promise<boolean>;
   setActiveFile: (path: string) => void;
   setActiveTab: (tabId: string) => void;
-  navigateToFile: (path: string) => Promise<void>;
+  /** Navigates the active tab in place; its fallbacks (a plugin view or a pinned active tab) take
+   *  the link semantics through `openFileFromLink` and return what it did. */
+  navigateToFile: (path: string) => Promise<void | LinkOpenOutcome>;
   navigateBack: () => Promise<void>;
   navigateForward: () => Promise<void>;
   renameOpenFile: (oldPath: string, newPath: string) => void;
@@ -343,13 +364,25 @@ function getActiveTab(state: Pick<EditorState, "tabs" | "activeTabId">) {
   return state.tabs.find((tab) => tab.id === state.activeTabId) ?? null;
 }
 
-/** The pinned tab that already shows `path` the way opening it would (same page kind), if any. */
-function findPinnedTabFor(tabs: readonly Tab[], path: string): Tab | undefined {
+/** The first tab showing `path` the way opening it would (same page kind), optionally restricted
+ *  to a group (pinned or not). */
+function findTabFor(
+  tabs: readonly Tab[],
+  path: string,
+  group?: (tab: Tab) => boolean,
+): Tab | undefined {
   const kind = locationForPath(path).kind;
   return tabs.find(
     (tab) =>
-      isTabPinned(tab) && tab.location.kind === kind && locationPrimaryPath(tab.location) === path,
+      (!group || group(tab)) &&
+      tab.location.kind === kind &&
+      locationPrimaryPath(tab.location) === path,
   );
+}
+
+/** The pinned tab that already shows `path` the way opening it would (same page kind), if any. */
+function findPinnedTabFor(tabs: readonly Tab[], path: string): Tab | undefined {
+  return findTabFor(tabs, path, isTabPinned);
 }
 
 /** Focuses the pinned tab that shows `path` (opening a file never duplicates it). */
@@ -512,12 +545,29 @@ async function ensureFileLoaded(
   await loadPromise;
 }
 
+/** Loads `path` for a tab that already holds it; a failed load closes the tab again and rethrows
+ *  (the one cleanup behind the new-tab opens). */
+async function loadForTab(
+  path: string,
+  tabId: string,
+  set: EditorStateSetter,
+  get: () => EditorState,
+) {
+  try {
+    await ensureFileLoaded(path, set, get);
+  } catch {
+    get().closeTab(tabId, { remember: false });
+    throw new Error(`Failed to open ${path}`);
+  }
+}
+
 export const useEditorStore = create<EditorState>((set, get) => ({
   openFiles: new Map(),
   tabs: [],
   closedTabs: [],
   activeTabId: null,
   activeFilePath: null,
+  revealedTab: null,
 
   openFile: async (path: string) => {
     const state = get();
@@ -625,8 +675,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   },
 
   // Always create a fresh tab for `path`, even if another tab already shows it.
-  // Used by the sidebar context menu's "Open in new tab" action so it never
-  // collapses into the existing tab the way `openFile` does.
+  // The explicit fresh-tab action behind the "Open in new tab" affordances (the sidebar and graph
+  // context menus, the "New tab" buttons), reached through `openPath`'s `fresh` option — link
+  // gestures go through `openFileFromLink` instead.
   // `activate: false` adds the tab in the background (middle-click on a link): the active tab,
   // and the focus with it, stay where they are.
   openFileInNewTab: async (path: string, options?: { activate?: boolean }) => {
@@ -642,12 +693,51 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       };
     });
 
-    try {
-      await ensureFileLoaded(path, set as EditorStateSetter, get);
-    } catch {
-      get().closeTab(nextTab.id, { remember: false });
-      throw new Error(`Failed to open ${path}`);
+    await loadForTab(path, nextTab.id, set as EditorStateSetter, get);
+  },
+
+  // The link-open path (middle click, Cmd/Ctrl(+Shift)+click). A note already open — a pinned
+  // tab included — is focused (activated) or revealed (background: the focus stays where it is,
+  // `SPECs/link-activation-spec.md`) instead of duplicated; a fresh tab lands right after the tab
+  // the link comes from, kept out of the pinned group, and a background tab or reveal is marked
+  // in `revealedTab` for the strip to scroll into view.
+  openFileFromLink: async (path: string, options?: { activate?: boolean }) => {
+    const activate = options?.activate ?? true;
+    const state = get();
+    const existing = findTabFor(state.tabs, path);
+    if (existing) {
+      if (activate) {
+        if (existing.id !== state.activeTabId) state.setActiveTab(existing.id);
+        return "existing";
+      }
+      if (existing.id !== state.activeTabId) {
+        // A new object per reveal, so a repeat reveal re-scrolls even for the same tab.
+        set({ revealedTab: { tabId: existing.id } });
+      }
+      return "existing";
     }
+
+    const nextTab = createFileTab(path);
+    set((current) => {
+      const activeTab = getActiveTab(current);
+      const openFiles = withLoadingEntry(current.openFiles, path);
+      // Right after the active tab (the note the link comes from), never inside the pinned
+      // group; no active tab: at the end, as before.
+      const index = activeTab
+        ? Math.max(getTabIndex(current.tabs, activeTab.id) + 1, pinnedTabCount(current.tabs))
+        : current.tabs.length;
+      const tabs = [...current.tabs];
+      tabs.splice(index, 0, nextTab);
+      return {
+        tabs,
+        ...(activate ? { activeTabId: nextTab.id, activeFilePath: path } : {}),
+        ...(activate ? {} : { revealedTab: { tabId: nextTab.id } }),
+        ...(openFiles ? { openFiles } : {}),
+      };
+    });
+
+    await loadForTab(path, nextTab.id, set as EditorStateSetter, get);
+    return "opened";
   },
 
   openFileAsTextInNewTab: async (path: string) => {
@@ -673,12 +763,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         ...(openFiles ? { openFiles } : {}),
       };
     });
-    try {
-      await ensureFileLoaded(path, set as EditorStateSetter, get);
-    } catch {
-      get().closeTab(nextTab.id, { remember: false });
-      throw new Error(`Failed to open ${path}`);
-    }
+    await loadForTab(path, nextTab.id, set as EditorStateSetter, get);
   },
 
   openNewTab: () => {
@@ -979,7 +1064,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
   navigateToFile: async (path: string) => {
     const state = get();
-    if (focusPinnedTabFor(state, path)) return;
+    // A pinned tab already shows the path: focused, and the open reports it as existing so a
+    // parked anchor (a heading link) is revealed in place instead of left behind.
+    if (focusPinnedTabFor(state, path)) return "existing";
     const activeTab = getActiveTab(state);
     if (!activeTab) {
       await state.openFile(path);
@@ -989,15 +1076,15 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       await state.replaceTabWithFile(activeTab.id, path);
       return;
     }
-    // A plugin view holds a live leaf (e.g. a chat); navigating over it would destroy it.
+    // A plugin view holds a live leaf (e.g. a chat); navigating over it would destroy it, so the
+    // link semantics open a tab next to it instead (dedupe included).
     if (activeTab.location.kind === "plugin-view") {
-      await state.openFileInNewTab(path);
-      return;
+      return state.openFileFromLink(path);
     }
-    // A pinned tab keeps its page: another file opens next to it, like a browser's pinned tab.
+    // A pinned tab keeps its page: the link semantics open a tab next to it, like a browser's
+    // pinned tab (dedupe included).
     if (activeTab.pinned) {
-      await state.openFileInNewTab(path);
-      return;
+      return state.openFileFromLink(path);
     }
     if (locationPrimaryPath(activeTab.location) === path) return;
 

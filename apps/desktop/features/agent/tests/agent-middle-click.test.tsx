@@ -12,7 +12,7 @@ const h = vi.hoisted(() => ({
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: h.openUrl }));
 vi.mock("@/hooks/editor-api", () => ({
   navigateToFile: h.navigate,
-  openFileInNewTab: h.newTab,
+  openFileFromLink: h.newTab,
   getActiveFilePath: () => "/v/Today.md",
 }));
 vi.mock("@/hooks/workspace-api", () => ({ getWorkspaceRoot: () => "/v" }));
