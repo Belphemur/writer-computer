@@ -22,6 +22,8 @@ export type {
   AgentBackend,
   QueuedMessage,
 } from "@features/agent/web/stores/agent-store";
+/** The selection ref the next message would carry (the live chip's one policy, shared with the send). */
+export { pendingSelectionRef } from "@features/agent/web/stores/agent-store";
 export type { Chat, Turn, Block, PermissionView } from "@features/agent/web/lib/transcript";
 
 export function useIsAgentPaneOpen() {

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Agent: text you select in the open note goes to the chat with its line range — a chip before send and a quote block above your message; right-click in any note picks "Add selection to chat" to pin a selection (several stack, from several notes). Off switch in Settings > Agent > Attach the selected text.
 - OpenCode: the provider tabs in Settings > Agent > OpenCode wrap onto more lines instead of scrolling sideways with a scrollbar. Fixes #2.
 
 ## 0.10.0 - 2026-11-24

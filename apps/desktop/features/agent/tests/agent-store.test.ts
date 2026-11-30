@@ -14,6 +14,7 @@ import {
   classifyStartError,
   configureAgentRuntimeForTests,
   configureRefIoForTests,
+  contextForSend,
   toVaultRelative,
   useAgentStore,
 } from "@features/agent/web/stores/agent-store";
@@ -810,6 +811,197 @@ describe("agent store: a turn against the recorded backend", () => {
       useSettingsStore.setState({ settings: {} } as never);
       tabsOf();
       expect(await turn(id, "two")).not.toContain("<open-tabs>");
+    });
+  });
+
+  describe("the editor's selection", () => {
+    const seedFile = (
+      rel: string,
+      content: string,
+      selection: { from: number; to: number } | null = null,
+    ) => {
+      const path = `/v/${rel}`;
+      useEditorStore.setState((s) => {
+        const openFiles = new Map(s.openFiles);
+        openFiles.set(path, {
+          path,
+          frontmatter: null,
+          content,
+          title: "",
+          titleSource: "none",
+          diskContent: "",
+          isDirty: false,
+          isLoading: false,
+          saveError: null,
+          reloadVersion: 0,
+          scrollPos: 0,
+          cursorPos: 0,
+          selection,
+          displayDate: null,
+          stats: { words: 0, characters: 0, paragraphs: 0 },
+        });
+        return { openFiles } as never;
+      });
+      return path;
+    };
+    const setActive = (rel: string | null) =>
+      useEditorStore.setState({ activeFilePath: rel ? `/v/${rel}` : null } as never);
+    beforeEach(() => {
+      useWorkspaceStore.setState({ root: "/v" } as never);
+      useEditorStore.setState({
+        openFiles: new Map(),
+        tabs: [],
+        activeTabId: null,
+        activeFilePath: null,
+      } as never);
+    });
+    afterEach(() => {
+      useEditorStore.setState({
+        openFiles: new Map(),
+        tabs: [],
+        activeTabId: null,
+        activeFilePath: null,
+      } as never);
+      useSettingsStore.setState({ settings: {} } as never);
+    });
+
+    it("auto-attaches the active note's selection with its lines and text", async () => {
+      seedFile("Notes/Today.md", "alpha\nbeta\ngamma", { from: 6, to: 10 });
+      setActive("Notes/Today.md");
+      get().openPane();
+      const id = get().activeChatId!;
+      const send = vi.spyOn(mock, "send");
+      await get().sendMessage("rewrite this");
+      expect(send.mock.calls[0]![0].context).toEqual([
+        { kind: "active-note", path: "Notes/Today.md", inline: false },
+        { kind: "selection", path: "Notes/Today.md", text: "beta", fromLine: 2, toLine: 2 },
+      ]);
+      expect(send.mock.calls[0]![0].text).toContain(
+        "- selection in @Notes/Today.md, lines 2-2:\n  beta",
+      );
+      // the card keeps the text as typed and carries the ref; the note stores the quote
+      expect(get().chats[id]!.turns[0]!.user!.text).toBe("rewrite this");
+      expect(get().chats[id]!.turns[0]!.user!.context).toContainEqual({
+        kind: "selection",
+        path: "Notes/Today.md",
+        text: "beta",
+        fromLine: 2,
+        toLine: 2,
+      });
+      expect(get().notes[id]!.messages[0]!.selections).toEqual([
+        { path: "Notes/Today.md", from: 2, to: 2, text: "beta" },
+      ]);
+      expect(get().notes[id]!.messages[0]!.context).toContain(
+        "selection of [[Notes/Today]] (lines 2-2)",
+      );
+      await mock.idle(id);
+    });
+
+    it("ships nothing without the active note, and nothing when the mirror is collapsed", async () => {
+      seedFile("Notes/Today.md", "alpha\nbeta", { from: 6, to: 10 });
+      setActive("Notes/Today.md");
+      get().openPane();
+      const id = get().activeChatId!;
+      const send = vi.spyOn(mock, "send");
+      get().setDraft(id, { text: "one", mentions: [], activeNote: false });
+      await get().sendMessage("one");
+      expect(send.mock.calls[0]![0].context).toEqual([]);
+      seedFile("Notes/Today.md", "alpha\nbeta", null);
+      get().setDraft(id, { text: "two", mentions: [], activeNote: true });
+      await get().sendMessage("two");
+      expect(send.mock.calls[1]![0].context).toEqual([
+        { kind: "active-note", path: "Notes/Today.md", inline: false },
+      ]);
+      await mock.idle(id);
+    });
+
+    it("is off with agent.attach-selection false, pins still ride the mentions", async () => {
+      useSettingsStore.setState({ settings: { "agent.attach-selection": false } } as never);
+      seedFile("Notes/Today.md", "alpha\nbeta", { from: 6, to: 10 });
+      setActive("Notes/Today.md");
+      get().openPane();
+      const id = get().activeChatId!;
+      const send = vi.spyOn(mock, "send");
+      const pin = {
+        kind: "selection",
+        path: "Other/Plan.md",
+        text: "pinned text",
+        fromLine: 4,
+        toLine: 5,
+      } as const;
+      get().setDraft(id, { text: "go", mentions: [pin as never], activeNote: true });
+      await get().sendMessage("go");
+      expect(send.mock.calls[0]![0].context).toEqual([
+        { kind: "active-note", path: "Notes/Today.md", inline: false },
+        pin,
+      ]);
+      await mock.idle(id);
+    });
+
+    it("removing the live chip skips the selection for that message only", async () => {
+      seedFile("Notes/Today.md", "alpha\nbeta", { from: 6, to: 10 });
+      setActive("Notes/Today.md");
+      get().openPane();
+      const id = get().activeChatId!;
+      const send = vi.spyOn(mock, "send");
+      get().setDraft(id, { selectionRemoved: true });
+      await get().sendMessage("first");
+      expect(send.mock.calls[0]![0].context).toEqual([
+        { kind: "active-note", path: "Notes/Today.md", inline: false },
+      ]);
+      // the flag was consumed on send: the next send re-attaches while a selection exists
+      await get().sendMessage("second");
+      expect(send.mock.calls[1]![0].context[1]).toEqual({
+        kind: "selection",
+        path: "Notes/Today.md",
+        text: "beta",
+        fromLine: 2,
+        toLine: 2,
+      });
+      await mock.idle(id);
+    });
+
+    it("a pin from another note is consumed on send", async () => {
+      seedFile("Other/Plan.md", "pinned body");
+      get().openPane();
+      const id = get().activeChatId!;
+      const send = vi.spyOn(mock, "send");
+      const pin = {
+        kind: "selection",
+        path: "Other/Plan.md",
+        text: "pinned body",
+        fromLine: 1,
+        toLine: 1,
+      } as const;
+      get().setDraft(id, { text: "go", mentions: [pin as never], activeNote: false });
+      await get().sendMessage("go");
+      expect(send.mock.calls[0]![0].context).toEqual([pin]);
+      expect(get().drafts[id]!.mentions).toEqual([]);
+      expect(get().notes[id]!.messages[0]!.selections).toEqual([
+        { path: "Other/Plan.md", from: 1, to: 1, text: "pinned body" },
+      ]);
+      await mock.idle(id);
+    });
+
+    it("a pin of the same lines as the live selection collapses to the one ref", () => {
+      seedFile("Notes/Today.md", "alpha\nbeta", { from: 6, to: 10 });
+      setActive("Notes/Today.md");
+      get().openPane();
+      const id = get().activeChatId!;
+      // the note was edited after the pin: the snapshot's text differs, the lines do not
+      const stalePin = {
+        kind: "selection",
+        path: "Notes/Today.md",
+        text: "beta (edited since the pin)",
+        fromLine: 2,
+        toLine: 2,
+      } as const;
+      get().setDraft(id, { text: "go", mentions: [stalePin as never], activeNote: true });
+      const context = contextForSend(get().drafts[id]!, "go");
+      // one ref, and it is the live one: the card and the footer agree by construction
+      expect(context.filter((r) => r.kind === "selection")).toEqual([
+        { kind: "selection", path: "Notes/Today.md", text: "beta", fromLine: 2, toLine: 2 },
+      ]);
     });
   });
 

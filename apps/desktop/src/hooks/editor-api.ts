@@ -7,6 +7,7 @@ import {
   createTab,
   createTasksTab,
   useEditorStore,
+  type OpenFile,
 } from "@/stores/editor-store";
 import { pageKind, type GraphLocation, type Location } from "@/components/editor-area/page-kinds";
 export type { OpenFile, Tab, SessionTab } from "@/stores/editor-store";
@@ -43,6 +44,60 @@ export function updateContent(path: string, content: string) {
 
 export function updateCursorPos(path: string, pos: number) {
   useEditorStore.getState().updateCursorPos(path, pos);
+}
+
+export function updateSelection(path: string, selection: { from: number; to: number } | null) {
+  useEditorStore.getState().updateSelection(path, selection);
+}
+
+/** The active file's live selection, as the agent's auto path reads it: 1-based lines and the
+ *  text from the in-memory document (unsaved edits count, the open-tabs decision). */
+export interface ActiveSelection {
+  path: string;
+  fromLine: number;
+  toLine: number;
+  text: string;
+}
+
+/** The 1-based start and end line of the offsets `from`/`to` in `content` (`\n` separated; a
+ *  `\r` before it is part of the line's text, so CRLF content numbers the same). The one
+ *  computation behind `openFileSelection` and the agent's pin builder
+ *  (`features/agent/web/lib/selection.ts`). */
+export function selectionLines(
+  content: string,
+  from: number,
+  to: number,
+): { fromLine: number; toLine: number } {
+  const fromLine = content.slice(0, from).split("\n").length;
+  return { fromLine, toLine: fromLine + content.slice(from, to).split("\n").length - 1 };
+}
+
+/** The selection a store entry mirrors: 1-based lines and text from the in-memory document; null
+ *  when collapsed or gone. The one computation `getActiveSelection` and `useActiveSelection`
+ *  share. Offsets are clamped so a selection mirrored before a shrinking edit cannot read past
+ *  the document. */
+export function openFileSelection(
+  file: Pick<OpenFile, "path" | "content" | "selection">,
+): ActiveSelection | null {
+  if (!file.selection || file.selection.from === file.selection.to) return null;
+  const from = Math.max(0, Math.min(file.selection.from, file.content.length));
+  const to = Math.max(0, Math.min(file.selection.to, file.content.length));
+  const { fromLine, toLine } = selectionLines(file.content, from, to);
+  return {
+    path: file.path,
+    fromLine,
+    toLine,
+    text: file.content.slice(from, to),
+  };
+}
+
+/** The live selection of the ACTIVE file: null unless the active tab's editor currently holds a
+ *  non-collapsed selection. The mirror clears on a swap, a reload and the view going away, so a
+ *  selection a tab switched away from cannot leak here (the agent ships no stale selection). */
+export function getActiveSelection(): ActiveSelection | null {
+  const { activeFilePath, openFiles } = useEditorStore.getState();
+  const file = activeFilePath ? openFiles.get(activeFilePath) : undefined;
+  return file ? openFileSelection(file) : null;
 }
 
 export function updateScrollPos(path: string, pos: number) {

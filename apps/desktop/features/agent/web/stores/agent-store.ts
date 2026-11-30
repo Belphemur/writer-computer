@@ -32,6 +32,7 @@ import type {
   DiskSkill,
   PermissionPersist,
   QuestionAnswer,
+  SelectionRef,
 } from "@features/agent/web/lib/events";
 import {
   appendSteer,
@@ -72,6 +73,8 @@ import { chatFromNote } from "@features/agent/web/lib/chat-from-note";
 import { parseChatNote } from "@features/agent/web/lib/chat-note";
 import { hideSessionChanges } from "@features/agent/web/lib/session-changes";
 import { createChatSaver, type ChatSaver } from "@features/agent/web/lib/chat-saver";
+import { flushSave } from "@/lib/save";
+import { getActiveSelection } from "@/hooks/editor-api";
 import {
   chatHistoryClient,
   type ChatHistoryClient,
@@ -104,10 +107,13 @@ export type AgentBackend = "tauri" | "mock";
 /** What the user typed and attached but has not sent; kept per chat so tab switches lose nothing. */
 export type Draft = {
   text: string;
-  /** Explicit `@` mentions shown as chips. */
+  /** Explicit `@` mentions shown as chips; a pinned selection rides here too. */
   mentions: ContextRef[];
   /** False once the user removed the active-note chip for this chat. */
   activeNote: boolean;
+  /** True once the user removed the live-selection chip for the next message. Not sticky: send
+   *  consumes it and the next send re-attaches while a selection exists. */
+  selectionRemoved?: boolean;
   /** Refs whose last token left the text (`draft-refs.ts`); undo or a paste brings them back. */
   parked?: ContextRef[];
 };
@@ -131,7 +137,8 @@ type PendingText = { text: string; context: ContextRef[] };
 /** A message written to the CLI that it has not echoed yet: what the receipt turns into a card. */
 export type WrittenLine = { chatId: ChatId; text: string; context: ContextRef[] };
 
-const EMPTY_DRAFT: Draft = { text: "", mentions: [], activeNote: true };
+/** The draft a chat starts with: also what the attach paths build from when none exists yet. */
+export const EMPTY_DRAFT: Draft = { text: "", mentions: [], activeNote: true };
 
 interface AgentState {
   chats: Record<ChatId, Chat>;
@@ -368,6 +375,29 @@ function attachActiveNoteDefault(): boolean {
   return useSettingsStore.getState().settings["agent.attach-active-note"] !== false;
 }
 
+function attachSelectionDefault(): boolean {
+  return useSettingsStore.getState().settings["agent.attach-selection"] !== false;
+}
+
+/** The live editor selection as a `selection` ref, null when there is none or it is outside the
+ *  vault. By construction it is the active note's selection: `getActiveSelection` reads the
+ *  active file, as `activeNoteRef` does. */
+function activeSelectionRef(): Extract<ContextRef, { kind: "selection" }> | null {
+  const sel = getActiveSelection();
+  const rel = sel ? toVaultRelative(sel.path, useWorkspaceStore.getState().root) : null;
+  return sel && rel
+    ? { kind: "selection", path: rel, text: sel.text, fromLine: sel.fromLine, toLine: sel.toLine }
+    : null;
+}
+
+/** The dedupe key of a ref in `contextForSend`: by path, except a selection, which is identified
+ *  by its file and line range (text excluded, so a pin and the live selection of the same lines
+ *  collapse here instead of disagreeing with the footer, which keys the same way). */
+function refKey(r: ContextRef): string {
+  if (r.kind === "selection") return `selection:${r.path}:${r.fromLine}-${r.toLine}`;
+  return `${r.kind}:${"path" in r ? r.path : JSON.stringify(r)}`;
+}
+
 function shareOpenTabsSetting(): boolean {
   return useSettingsStore.getState().settings["agent.share-open-tabs"] !== false;
 }
@@ -392,20 +422,47 @@ function currentOpenTabs(cwd: string | null): OpenTab[] {
 /** Signature of the `<open-tabs>` block last sent per chat; a turn repeats it only when it changed. */
 const lastOpenTabsSent = new Map<ChatId, string>();
 
-/** The refs sent with a message: the active note unless removed, then the explicit mentions. */
+/** The refs sent with a message: the active note unless removed, then the live selection of that
+ *  note (unless removed for this message or off), then the explicit mentions and pins. */
 export function contextForSend(draft: Draft, text = ""): ContextRef[] {
   const refs: ContextRef[] = [];
   // `@activenote` typed in the text attaches the note even when its chip was removed.
   const wanted = mentionsActiveNote(text) || (draft.activeNote && attachActiveNoteDefault());
   const note = wanted ? activeNoteRef() : null;
   if (note) refs.push(note);
-  const seen = new Set(refs.map((r) => `${r.kind}:${"path" in r ? r.path : ""}`));
+  // The selection rides with the active note (the user's "if the active note is present"): the
+  // note stays attached as a path and the selection adds its lines and text.
+  if (note && !draft.selectionRemoved && attachSelectionDefault()) {
+    const sel = activeSelectionRef();
+    if (sel) refs.push(sel);
+  }
+  const seen = new Set(refs.map(refKey));
   for (const m of draft.mentions) {
-    const key = `${m.kind}:${"path" in m ? m.path : JSON.stringify(m)}`;
+    const key = refKey(m);
     if (!seen.has(key)) refs.push(m);
     seen.add(key);
   }
   return refs;
+}
+
+/** The selection ref the next message from this draft would carry, null when none would (the
+ *  live chip shows it and its remove drives `draft.selectionRemoved`). One policy, shared with
+ *  the send: `contextForSend`. */
+export function pendingSelectionRef(draft: Draft, text: string): SelectionRef | null {
+  return contextForSend(draft, text).find((r): r is SelectionRef => r.kind === "selection") ?? null;
+}
+
+/** The open note is on disk before the send resolves its context, so the lines of a selection —
+ *  and the note the agent later reads by path — match disk (spec 5). A failed save never blocks
+ *  the send. */
+async function saveActiveNoteBeforeSend(): Promise<void> {
+  const path = useEditorStore.getState().activeFilePath;
+  if (!path) return;
+  try {
+    await flushSave(path);
+  } catch (e) {
+    logger.log("debug", "agent", `could not save the open note before the send: ${String(e)}`);
+  }
 }
 
 /** A refused model switch in a batch: the chat falls back to what the CLI says it uses. */
@@ -819,6 +876,10 @@ export const useAgentStore = create<AgentState>((set, get) => {
       });
     if (!opts.queue) scheduleSave(chatId);
     try {
+      // The open note is on disk before the message goes out: the lines of a selection ref (and
+      // the path the agent reads) then match what a later Read sees (spec 5). A failed save
+      // never blocks the send.
+      await saveActiveNoteBeforeSend();
       const { client } = await ensureRuntime();
       if (!live) {
         const settings = agentSettingsFrom(
@@ -1275,8 +1336,14 @@ export const useAgentStore = create<AgentState>((set, get) => {
         return;
       }
       const context = contextForSend(get().drafts[chatId] ?? EMPTY_DRAFT, text);
-      // Clear the draft now; the mentions are consumed, the active-note choice persists.
-      get().setDraft(chatId, { text: "", mentions: [], parked: [] });
+      // Clear the draft now; the mentions and the selection flag are consumed, the active-note
+      // choice persists.
+      get().setDraft(chatId, {
+        text: "",
+        mentions: [],
+        parked: [],
+        selectionRemoved: false,
+      });
       if (opts.steer && canSteer(chat)) {
         await deliver(chatId, text, context, { steer: true });
         return;

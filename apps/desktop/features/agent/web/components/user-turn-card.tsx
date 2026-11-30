@@ -1,5 +1,6 @@
 import { formatRelativeTime } from "@/lib/relative-time";
-import { contextRefLabel } from "@features/agent/web/lib/context-text";
+import { contextRefLabel, selectionLabel } from "@features/agent/web/lib/context-text";
+import type { SelectionRef } from "@features/agent/web/lib/events";
 import type { UserMessage } from "@features/agent/web/lib/transcript";
 import { sendAgentNow } from "@features/agent/web/hooks/agent-api";
 import { Pdf02Icon } from "@hugeicons/core-free-icons";
@@ -20,7 +21,10 @@ export function UserTurnCard({
   const when = formatRelativeTime(Math.floor(message.ts / 1000));
   const images = message.context.flatMap((r) => (r.kind === "image" ? [r.path] : []));
   const documents = message.context.flatMap((r) => (r.kind === "document" ? [r.path] : []));
-  const others = message.context.filter((r) => r.kind !== "image" && r.kind !== "document");
+  const selections = message.context.filter((r): r is SelectionRef => r.kind === "selection");
+  const others = message.context.filter(
+    (r) => r.kind !== "image" && r.kind !== "document" && r.kind !== "selection",
+  );
   return (
     <article
       data-agent-user-turn
@@ -73,6 +77,25 @@ export function UserTurnCard({
             Retry
           </button>
         </span>
+      )}
+      {selections.length > 0 && (
+        // Each selection the message carried, quoted as it was sent (one look, the transcript's
+        // quote style), the typed message under them. Derived from the refs, so a reopened chat
+        // renders the same.
+        <div data-agent-selections className="agent-markdown mb-2 space-y-1.5">
+          {selections.map((sel, i) => (
+            <blockquote key={`${sel.path}:${sel.fromLine}-${sel.toLine}:${i}`} data-agent-selection>
+              <button
+                type="button"
+                {...vaultLinkHandlers(sel.path)}
+                className="text-[11.5px] font-medium hover:underline"
+              >
+                {selectionLabel(sel.path, sel.fromLine, sel.toLine)}
+              </button>
+              <div className="whitespace-pre-wrap">{sel.text}</div>
+            </blockquote>
+          ))}
+        </div>
       )}
       <div className="break-words text-[14px] leading-relaxed text-text-primary">
         <MessageText text={message.text} context={message.context} />

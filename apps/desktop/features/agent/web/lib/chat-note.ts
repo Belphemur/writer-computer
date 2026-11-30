@@ -30,6 +30,36 @@ export const DEFAULT_REPLAY_TOKENS = 8000;
 
 export type ChatNoteUsage = { inputTokens: number; outputTokens: number; costUsd: number };
 
+/** One quoted selection of a user message: what was sent, so a reopened chat renders the same
+ *  blockquote. The Rust store ignores the key (its `writer:msg` reader takes the fields it
+ *  knows), so the format stays shared. */
+export type ChatNoteSelection = {
+  path: string;
+  from: number;
+  to: number;
+  text: string;
+};
+
+/** The selections of a message's refs, as the note stores them and the card renders them: the
+ *  one mapping ref → stored shape (the serializer and the reopened-chat builder share it, so
+ *  they cannot drift). */
+export function selectionQuotes(refs: readonly ContextRef[]): ChatNoteSelection[] {
+  return refs.flatMap((r) =>
+    r.kind === "selection" ? [{ path: r.path, from: r.fromLine, to: r.toLine, text: r.text }] : [],
+  );
+}
+
+/** Back from the stored shape: the refs a reopened chat renders the same blockquotes from. */
+export function selectionRefs(selections: readonly ChatNoteSelection[]): ContextRef[] {
+  return selections.map((s) => ({
+    kind: "selection",
+    path: s.path,
+    text: s.text,
+    fromLine: s.from,
+    toLine: s.to,
+  }));
+}
+
 /** Frontmatter, in the wire names of the golden `*.parsed.json` files. */
 export type ChatNoteMeta = {
   chatId: string;
@@ -169,6 +199,10 @@ export type ChatNoteMessage = {
   text: string;
   /** What the user attached (paths and tags, never contents). */
   context?: string;
+  /** The quoted text of each selection the message carried (Writer-owned, in its `writer:msg`
+   *  comment): the one place selection contents live in the note. The `> context:` line keeps
+   *  naming what was attached, never contents. */
+  selections?: ChatNoteSelection[];
   /** Vault-relative paths of the images attached to a user message; written as `![[...]]` lines
    *  after the message comment (and listed in it), so a reopened chat shows them. */
   images?: string[];
@@ -334,6 +368,9 @@ function serializeMessage(m: ChatNoteMessage): string {
   if (m.steer) msg.steer = true;
   const images = m.images ?? [];
   if (images.length > 0) msg.images = images;
+  // the quoted selections ride in the message comment (the one comment every parser consumes);
+  // a sibling comment would land in the Rust parser's message text
+  if (m.selections && m.selections.length > 0) msg.selections = m.selections;
   const blocks = [`## ${m.role} · ${headerTime(m.at)}\n<!-- writer:msg ${commentJson(msg)} -->`];
   if (images.length > 0) blocks.push(images.map((p) => embedLine(p, "")).join("\n"));
   const text = normalizeText(m.text);
@@ -442,6 +479,7 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
   let at = parseHeaderTime(when);
   let reason: TurnFinishReason | undefined;
   let images: string[] | undefined;
+  let selections: ChatNoteSelection[] | undefined;
   let steer = false;
   const msg = rest.length > 0 ? jsonOr<Record<string, unknown>>(payload(rest[0], "msg")) : null;
   if (rest.length > 0 && payload(rest[0], "msg") !== null) {
@@ -453,6 +491,12 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
       if (Array.isArray(msg.images)) {
         const paths = msg.images.filter((p): p is string => typeof p === "string");
         if (paths.length > 0) images = paths;
+      }
+      // the quoted selections the message carried (Writer-owned; only entries of the shape
+      // written are read — the note is a file a person can edit)
+      if (Array.isArray(msg.selections)) {
+        const quotes = msg.selections.filter(isSelectionQuote);
+        if (quotes.length > 0) selections = quotes;
       }
     }
     rest = trimEdges(rest.slice(1));
@@ -488,10 +532,24 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
   if (reason) message.reason = reason;
   if (context !== undefined) message.context = context;
   if (images) message.images = images;
+  if (selections) message.selections = selections;
   if (steer) message.steer = true;
   if (tools) message.tools = tools;
   if (changes && Array.isArray(changes.files)) message.changes = changes;
   return message;
+}
+
+/** Only entries of the shape `selectionQuotes` writes are read back. */
+function isSelectionQuote(v: unknown): v is ChatNoteSelection {
+  return (
+    typeof v === "object" &&
+    v !== null &&
+    typeof (v as ChatNoteSelection).path === "string" &&
+    (v as ChatNoteSelection).path !== "" &&
+    Number.isFinite((v as ChatNoteSelection).from) &&
+    Number.isFinite((v as ChatNoteSelection).to) &&
+    typeof (v as ChatNoteSelection).text === "string"
+  );
 }
 
 export function parseBody(body: string): {

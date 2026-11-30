@@ -22,6 +22,7 @@ import {
   emptyMeta,
   foldAssistantEvents,
   previewOf,
+  selectionQuotes,
   serializeChatNote,
   titleFromMessage,
   titleSourceOf,
@@ -78,6 +79,7 @@ function userNoteMessage(msg: SentMessage): ChatNoteMessage {
   const context = contextLine(msg.context);
   // the note's `images` list holds every attached file (images and PDFs); the extension tells them apart
   const images = msg.context.flatMap((r) => (isChatFileRef(r) ? [r.path] : []));
+  const selections = selectionQuotes(msg.context);
   return {
     role: "user",
     id: msg.messageId,
@@ -85,6 +87,7 @@ function userNoteMessage(msg: SentMessage): ChatNoteMessage {
     text: msg.text,
     ...(context ? { context } : {}),
     ...(images.length > 0 ? { images } : {}),
+    ...(selections.length > 0 ? { selections } : {}),
   };
 }
 

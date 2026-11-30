@@ -31,6 +31,17 @@ export function contextRefLabel(ref: ContextRef): string {
   }
 }
 
+/** The file-name label of a vault-relative path (`Notes/a.md` → `a`), also what a chip shows for
+ *  a note mention and the active note. The one label rule. */
+export function selectionName(path: string): string {
+  return path.slice(path.lastIndexOf("/") + 1).replace(/\.md$/i, "");
+}
+
+/** `Name L12-18`: the label a selection chip and a transcript blockquote carry. */
+export function selectionLabel(path: string, fromLine: number, toLine: number): string {
+  return `${selectionName(path)} L${fromLine}-${toLine}`;
+}
+
 /** Rough size estimate: ceil(chars / 4), shown with "~", never as exact. */
 export const estimateTokens = (chars: number): number => Math.ceil(chars / 4);
 

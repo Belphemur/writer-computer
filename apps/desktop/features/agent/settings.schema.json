@@ -99,6 +99,15 @@
       "default": true
     },
     {
+      "key": "agent.attach-selection",
+      "label": "Attach the selected text",
+      "description": "When the open note is attached too, attach the text you have selected in it to the same message (with its line range). You can remove the chip per message.",
+      "category": "Agent",
+      "type": "boolean",
+      "scope": "global",
+      "default": true
+    },
+    {
       "key": "agent.share-open-tabs",
       "label": "Share open tabs",
       "description": "Tell the agent which notes and files are open in your editor tabs (paths, tags and link properties only, never note text), once and again whenever they change. Turn off to share only the attached note.",

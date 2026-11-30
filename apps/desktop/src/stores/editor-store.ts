@@ -31,6 +31,10 @@ export interface OpenFile {
   reloadVersion: number;
   scrollPos: number;
   cursorPos: number;
+  /** The live editor's non-collapsed selection (document offsets), mirrored by
+   *  `storeSyncExtension`. Null once collapsed, swapped or reloaded away, or the view went
+   *  away: a stale one must never be read back (`getActiveSelection`). */
+  selection: { from: number; to: number } | null;
   displayDate: string | null;
   stats: DocumentStats;
 }
@@ -153,6 +157,8 @@ interface EditorState {
   reloadFromDisk: (path: string, rawContent: string) => void;
   updateScrollPos: (path: string, pos: number) => void;
   updateCursorPos: (path: string, pos: number) => void;
+  /** The store mirror of the live editor's selection; null clears it (collapse, swap, reload). */
+  updateSelection: (path: string, selection: { from: number; to: number } | null) => void;
 }
 
 type EditorStateSetter = (
@@ -260,6 +266,7 @@ function createLoadingFile(path: string): OpenFile {
     reloadVersion: 0,
     scrollPos: 0,
     cursorPos: 0,
+    selection: null,
     displayDate: null,
     stats: EMPTY_STATS,
   };
@@ -1649,6 +1656,24 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
       const files = new Map(state.openFiles);
       files.set(path, { ...file, cursorPos: pos });
+      return { openFiles: files };
+    });
+  },
+
+  updateSelection: (path, selection) => {
+    set((state) => {
+      const file = state.openFiles.get(path);
+      if (!file) return state;
+      const same =
+        file.selection === selection ||
+        (file.selection !== null &&
+          selection !== null &&
+          file.selection.from === selection.from &&
+          file.selection.to === selection.to);
+      if (same) return state;
+
+      const files = new Map(state.openFiles);
+      files.set(path, { ...file, selection });
       return { openFiles: files };
     });
   },

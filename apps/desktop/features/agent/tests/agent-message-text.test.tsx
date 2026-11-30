@@ -18,6 +18,7 @@ vi.mock("@/hooks/editor-api", async (orig) => ({
 import { renderUserMessage } from "@features/agent/web/components/message-text";
 import { UserTurnCard } from "@features/agent/web/components/user-turn-card";
 import type { ContextRef } from "@features/agent/web/lib/events";
+import type { ChatNoteDoc } from "@features/agent/web/lib/chat-note";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -130,6 +131,89 @@ describe("user message tokens", () => {
     expect(container.querySelector(".agent-markdown")!.innerHTML).toMatch(
       /^<p data-md="[^"]*">just a plain line with <span data-pill-slot="0"[^>]*>.*<\/span><\/p>\n?$/s,
     );
+  });
+});
+
+describe("selection blockquotes", () => {
+  let container: HTMLElement;
+  let root: Root;
+  beforeEach(() => {
+    open.mockClear();
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+  const render = (text: string, context: ContextRef[]) =>
+    act(() =>
+      root.render(<UserTurnCard message={{ messageId: "m", text, context, ts: 0 } as never} />),
+    );
+
+  it("renders each selection ref as a labeled quote above the typed text", () => {
+    render("rewrite these", [
+      { kind: "active-note", path: "Notes/A.md", inline: false },
+      { kind: "selection", path: "Notes/A.md", text: "first part", fromLine: 2, toLine: 2 },
+      { kind: "selection", path: "Other/B.md", text: "second\npart", fromLine: 10, toLine: 11 },
+    ]);
+    const quotes = [...container.querySelectorAll<HTMLElement>("[data-agent-selection]")];
+    expect(quotes).toHaveLength(2);
+    expect(quotes[0]!.querySelector("button")!.textContent).toBe("A L2-2");
+    expect(quotes[0]!.textContent).toContain("first part");
+    expect(quotes[1]!.textContent).toContain("B L10-11");
+    expect(quotes[1]!.textContent).toContain("second\npart");
+    // the typed message sits under them
+    expect([...container.children].at(-1)!.textContent).toContain("rewrite these");
+    // selections are not repeated as label pills
+    expect(container.textContent).not.toContain("Notes/A.md:2-2");
+  });
+
+  it("a message without selections renders as before", () => {
+    render("no selection", [{ kind: "note", path: "A.md" }]);
+    expect(container.querySelectorAll("[data-agent-selection]")).toHaveLength(0);
+    expect(container.querySelector("[data-agent-selections]")).toBeNull();
+  });
+
+  it("the quote's label opens the note", () => {
+    render("rewrite", [
+      { kind: "selection", path: "Notes/A.md", text: "part", fromLine: 1, toLine: 2 },
+    ]);
+    act(() => container.querySelector<HTMLElement>("[data-agent-selection] button")!.click());
+    expect(open).toHaveBeenLastCalledWith("Notes/A.md");
+  });
+
+  it("a reopened chat renders the same quotes from the stored block, a pre-change chat unchanged", async () => {
+    const { parseChatNote, serializeChatNote, emptyMeta } =
+      await import("@features/agent/web/lib/chat-note");
+    const { chatFromNote } = await import("@features/agent/web/lib/chat-from-note");
+    const doc: ChatNoteDoc = {
+      meta: emptyMeta("chat", 0),
+      trimmed: 0,
+      extraFrontmatter: "",
+      messages: [
+        {
+          role: "user",
+          id: "u1",
+          at: 0,
+          text: "rewrite these",
+          context: "selection of [[Notes/A]] (lines 2-3)",
+          selections: [{ path: "Notes/A.md", from: 2, to: 3, text: "first part" }],
+        },
+      ],
+    };
+    const chat = chatFromNote(parseChatNote(serializeChatNote(doc)), { projectPath: null });
+    render(chat.turns[0]!.user!.text, chat.turns[0]!.user!.context);
+    const quote = container.querySelector("[data-agent-selection]")!;
+    expect(quote.textContent).toContain("A L2-3");
+    expect(quote.textContent).toContain("first part");
+
+    // a chat saved before the change has no entries: it renders as today, without the quote
+    const old = { ...doc, messages: [{ ...doc.messages[0]!, selections: undefined }] };
+    const before = chatFromNote(parseChatNote(serializeChatNote(old)), { projectPath: null });
+    render(before.turns[0]!.user!.text, before.turns[0]!.user!.context);
+    expect(container.querySelector("[data-agent-selection]")).toBeNull();
   });
 });
 

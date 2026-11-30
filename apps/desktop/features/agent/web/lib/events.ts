@@ -151,6 +151,10 @@ export type ContextRef =
   | (Extract<WireContextRef, { kind: "note" }> & { label?: string })
   | (Extract<WireContextRef, { kind: "folder" }> & { label?: string });
 
+/** A selection ref: the snapshot the agent receives (path, lines and quoted text). The auto path
+ *  builds it from the editor's live selection, a pin from what the user saw when pinning. */
+export type SelectionRef = Extract<ContextRef, { kind: "selection" }>;
+
 /** One row of the context ledger. `tokens` is an estimate (chars / 4), never exact. */
 export type LedgerItem = {
   id: string;

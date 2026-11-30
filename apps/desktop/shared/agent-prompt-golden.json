@@ -94,6 +94,33 @@
     "prompt": "rewrite this\n\n<references>\nAttached by the user, paths relative to the working directory (read them with the Read tool when relevant):\n- selection in @\"Notes/a b.md\", lines 2-3:\n  line one\n  line two\n- #todo (notes with this tag)\n</references>"
   },
   {
+    "name": "two selections stack, each quoted under its own line range",
+    "text": "compare these",
+    "refs": [
+      {
+        "kind": "active-note",
+        "path": "Notes/a.md",
+        "inline": false
+      },
+      {
+        "kind": "selection",
+        "path": "Notes/a.md",
+        "text": "first part",
+        "fromLine": 2,
+        "toLine": 2
+      },
+      {
+        "kind": "selection",
+        "path": "Other/b.md",
+        "text": "second part\nwith two lines",
+        "fromLine": 10,
+        "toLine": 11
+      }
+    ],
+    "cwd": null,
+    "prompt": "compare these\n\n<references>\nAttached by the user, paths relative to the working directory (read them with the Read tool when relevant):\n- @Notes/a.md (active note: the note open in Writer)\n- selection in @Notes/a.md, lines 2-2:\n  first part\n- selection in @Other/b.md, lines 10-11:\n  second part\n  with two lines\n</references>"
+  },
+  {
     "name": "picked by readable name: the full quoted vault path is sent",
     "text": "prep for @\"Daniel Wierdsma Staff Timing and Growth Plan\" tomorrow",
     "refs": [

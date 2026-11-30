@@ -1,14 +1,23 @@
 import { Cancel01Icon, File02Icon, Folder01Icon, Pdf02Icon } from "@hugeicons/core-free-icons";
 import { useEffect, useState } from "react";
 import { setAgentDraft } from "@features/agent/web/hooks/agent-api";
-import { useActiveFilePath } from "@/hooks/use-tabs";
+import { useActiveFilePath, useActiveSelection } from "@/hooks/use-tabs";
 import { relativeInVault } from "@/lib/paths";
 import { useWorkspaceRoot } from "@/hooks/use-workspace";
-import { useAttachActiveNoteSetting, type Draft } from "@features/agent/web/hooks/use-agent";
-import { contextRefLabel } from "@features/agent/web/lib/context-text";
+import {
+  contextRefLabel,
+  estimateTokens,
+  selectionLabel,
+  selectionName,
+} from "@features/agent/web/lib/context-text";
+import {
+  pendingSelectionRef,
+  useAttachActiveNoteSetting,
+  type Draft,
+} from "@features/agent/web/hooks/use-agent";
 import { IMAGE_TOKEN_ESTIMATE } from "@features/agent/web/lib/chat-files";
 import { pageCountOf } from "@features/agent/web/lib/pdf-pages";
-import type { ChatId, ContextRef } from "@features/agent/web/lib/events";
+import type { ChatId, ContextRef, SelectionRef } from "@features/agent/web/lib/events";
 import { Ico } from "./agent-icon";
 import { vaultLinkHandlers } from "./agent-links";
 import { ChatImageThumb } from "./chat-image-thumb";
@@ -105,17 +114,33 @@ function PdfChip({
   );
 }
 
-const nameOf = (p: string) => p.slice(p.lastIndexOf("/") + 1).replace(/\.md$/i, "");
+/** A chip for a selection: its label is `Name L12-18`, the tooltip carries the path, the lines
+ *  and the ~token estimate. */
+function SelectionChip({ sel, onRemove }: { sel: SelectionRef; onRemove: () => void }) {
+  return (
+    <Chip
+      label={selectionLabel(sel.path, sel.fromLine, sel.toLine)}
+      title={`${sel.path} · lines ${sel.fromLine}-${sel.toLine} · ~${estimateTokens(sel.text.length).toLocaleString("en-US")} tokens`}
+      openPath={sel.path}
+      onRemove={onRemove}
+    />
+  );
+}
 
-/** What will be sent with the next message: the active note (removable per chat) and the
- *  `@` mentions. Nothing sticky is invisible (spec 5). Sizes come with the ledger (lane 3). */
+/** What will be sent with the next message: the active note (removable per chat), the live
+ *  selection of that note (removable per message), and the `@` mentions with the pins. Nothing
+ *  sticky is invisible (spec 5). Sizes come with the ledger (lane 3). */
 export function ContextChips({ chatId, draft }: { chatId: ChatId; draft: Draft }) {
   const root = useWorkspaceRoot();
   const allowed = useAttachActiveNoteSetting();
   const activePath = useActiveFilePath();
   const activeRel = activePath && root ? relativeInVault(activePath, root) : null;
   const showActive = allowed && draft.activeNote && activeRel !== null;
-  if (!showActive && draft.mentions.length === 0) return null;
+  // The live selection chip is what the next send would carry (one policy, `contextForSend`);
+  // the subscription re-renders the row while the selection changes.
+  const liveSelection = useActiveSelection();
+  const liveRef = liveSelection && root ? pendingSelectionRef(draft, draft.text) : null;
+  if (!showActive && !liveRef && draft.mentions.length === 0) return null;
   const remove = (ref: ContextRef) =>
     setAgentDraft(chatId, { mentions: draft.mentions.filter((m) => m !== ref) });
   return (
@@ -126,10 +151,16 @@ export function ContextChips({ chatId, draft }: { chatId: ChatId; draft: Draft }
     >
       {showActive && (
         <Chip
-          label={nameOf(activeRel)}
+          label={selectionName(activeRel)}
           title={`Active note: ${activeRel}`}
           openPath={activeRel}
           onRemove={() => setAgentDraft(chatId, { activeNote: false })}
+        />
+      )}
+      {liveRef && (
+        <SelectionChip
+          sel={liveRef}
+          onRemove={() => setAgentDraft(chatId, { selectionRemoved: true })}
         />
       )}
       {draft.mentions.map((ref, i) =>
@@ -140,10 +171,16 @@ export function ContextChips({ chatId, draft }: { chatId: ChatId; draft: Draft }
             path={ref.path}
             onRemove={() => remove(ref)}
           />
+        ) : ref.kind === "selection" ? (
+          <SelectionChip
+            key={`${contextRefLabel(ref)}:${i}`}
+            sel={ref}
+            onRemove={() => remove(ref)}
+          />
         ) : (
           <Chip
             key={`${ref.kind}:${contextRefLabel(ref)}:${i}`}
-            label={"label" in ref && ref.label ? ref.label : nameOf(contextRefLabel(ref))}
+            label={"label" in ref && ref.label ? ref.label : selectionName(contextRefLabel(ref))}
             title={
               ref.kind === "image"
                 ? `${ref.path} (image, about ${IMAGE_TOKEN_ESTIMATE.toLocaleString("en-US")} tokens)`

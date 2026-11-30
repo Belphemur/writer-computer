@@ -125,7 +125,8 @@ export default defineFeature({
           import("./components/archive-project-dialog").then((m) => m.ArchiveProjectDialog),
       },
     ],
-    // "Make project" in a folder's context menu in the sidebar.
+    // "Make project" in a folder's context menu in the sidebar, and "Add selection to chat" in
+    // the editor's right-click menu (only over a non-collapsed selection).
     menus: {
       "sidebar-folder": [
         {
@@ -139,6 +140,27 @@ export default defineFeature({
                 void projectActions().then((m) => m.openMakeProjectForFolder(entry.path)),
             },
           ],
+        },
+      ],
+      "editor-body": [
+        {
+          id: "agent.add-selection",
+          // Loaded here, not at startup (`contributedMenuItems` awaits); the snapshot is pure:
+          // what the user saw when pinning is what is sent.
+          items: async (view) => {
+            const { selectionRefOfView } = await import("./lib/selection");
+            const sel = selectionRefOfView(view, useWorkspaceStore.getState().root);
+            return sel
+              ? [
+                  {
+                    kind: "item",
+                    id: "agent.add-selection",
+                    text: "Add selection to chat",
+                    action: () => void agentContextService.attachSelection(sel),
+                  },
+                ]
+              : [];
+          },
         },
       ],
     },
