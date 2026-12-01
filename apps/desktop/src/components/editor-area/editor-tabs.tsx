@@ -29,6 +29,7 @@ import {
   useScrollActiveTabIntoView,
   useScrollRevealedTabIntoView,
 } from "@/hooks/use-scroll-active-tab-into-view";
+import { useWheelScrollX } from "@/hooks/use-wheel-scroll-x";
 import { getParentDir, getRelativePath } from "@/lib/paths";
 import { useHoverTooltip } from "@/components/hover-tooltip";
 import { pageKind } from "./page-kinds";
@@ -222,6 +223,8 @@ export function EditorTabs() {
   const workspaceRoot = useWorkspaceRoot();
   const [, startTransition] = useTransition();
   useScrollActiveTabIntoView();
+  const scrollRef = useRef<HTMLDivElement>(null);
+  useWheelScrollX(scrollRef);
   // A link open that never becomes active (a background tab, a reveal) still shows itself here.
   useScrollRevealedTabIntoView();
   // The store keeps the pinned group as the prefix, so a filter keeps the order.
@@ -365,6 +368,7 @@ export function EditorTabs() {
         ) : null}
         <ScrollFade
           axis="horizontal"
+          ref={scrollRef}
           data-tab-scroll
           data-tauri-drag-region
           className="flex min-w-0 items-center overflow-x-auto scrollbar-none"

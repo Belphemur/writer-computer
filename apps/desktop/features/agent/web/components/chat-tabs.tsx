@@ -16,6 +16,7 @@ import {
 import type { ChatId } from "@features/agent/web/lib/events";
 import { useHoverTooltip } from "@/components/hover-tooltip";
 import { getFileName } from "@/lib/paths";
+import { useWheelScrollX } from "@/hooks/use-wheel-scroll-x";
 import { useScrollTabIntoView } from "@/hooks/use-scroll-active-tab-into-view";
 import { Ico, Spinner } from "./agent-icon";
 import { ProjectPathIcon } from "./project-icon";
@@ -130,11 +131,14 @@ export function ChatTabs() {
   const active = useActiveChatId();
   // Any chat that becomes active (new, restored, opened, attached) scrolls into view.
   useScrollTabIntoView(active ? `#${CSS.escape(`agent-tab-${active}`)}` : null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  useWheelScrollX(scrollRef);
   return (
     <div className="flex shrink-0 items-center gap-1 border-b border-[var(--line-subtler)] px-2 py-1.5">
       <div
         role="tablist"
         aria-label="Chats"
+        ref={scrollRef}
         data-tab-scroll
         className="flex min-w-0 flex-1 gap-1 overflow-x-auto"
       >
