@@ -1142,7 +1142,7 @@ esac
             CHAT,
             None,
             TitleRequest::Auto { chat_model: None },
-            &|_| {},
+            &crate::agent::chat_store::Quiet,
         )
         .unwrap();
         assert!(!log(&f, "stdin.log").contains("guidance"));
