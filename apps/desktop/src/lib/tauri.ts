@@ -336,6 +336,53 @@ export function loadSession(workspaceRoot: string): Promise<SessionData | null> 
   return invoke("load_session", { workspaceRoot });
 }
 
+// Open tabs per device (SPECs/device-tabs-spec.md)
+export interface DeviceTab {
+  /** Vault-relative, forward slashes. */
+  path: string;
+  title: string;
+  pinned?: boolean;
+}
+
+export interface DeviceTabRow {
+  path: string;
+  title: string;
+  pinned: boolean;
+  /** The file is in this vault right now. */
+  exists: boolean;
+}
+
+export interface DeviceTabsOfDevice {
+  device_id: string;
+  device_name: string;
+  /** Unix seconds of the last change to the device's list. */
+  updated_at: number;
+  active: number | null;
+  tabs: DeviceTabRow[];
+}
+
+export interface DeviceTabsListing {
+  devices: DeviceTabsOfDevice[];
+  skipped: number;
+}
+
+export function deviceTabsPublish(
+  workspaceRoot: string,
+  tabs: DeviceTab[],
+  activeIndex: number | null,
+): Promise<boolean> {
+  return invoke("device_tabs_publish", { workspaceRoot, tabs, activeIndex });
+}
+
+/** Sharing was turned off: delete this device's own list from the vault. */
+export function deviceTabsRemoveOwn(workspaceRoot: string): Promise<boolean> {
+  return invoke("device_tabs_remove_own", { workspaceRoot });
+}
+
+export function deviceTabsList(): Promise<DeviceTabsListing> {
+  return invoke("device_tabs_list");
+}
+
 // Search commands
 export function fuzzySearch(
   query: string,

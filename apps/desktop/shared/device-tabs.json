@@ -1,0 +1,6 @@
+{
+  "$comment": "The timing of the open-tab lists of a vault's devices (SPECs/device-tabs-spec.md), read by src-tauri/src/device_tabs.rs and src/lib/device-tabs.ts: one value each.",
+  "heartbeatSecs": 900,
+  "staleSecs": 3600,
+  "pruneSecs": 86400
+}

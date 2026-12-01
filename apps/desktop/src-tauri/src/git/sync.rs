@@ -77,6 +77,15 @@ pub type Unlocked<'a> = &'a dyn Fn(&mut dyn FnMut());
 /// The callback that is told which files are about to be written.
 pub type Announce<'a> = &'a dyn Fn(&[String]);
 
+/// Records a file restored because one side deleted what the other edited. A device's open-tab
+/// list (core's rule) is restored all the time by design (an idle device's file is pruned by
+/// another and written again), so it is kept but never named in a notice.
+fn note_restored(restored: &mut Vec<String>, path: &str) {
+    if !crate::device_tabs::is_session_path(path) {
+        restored.push(path.to_string());
+    }
+}
+
 /// What a sync did, for the status and the panel.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Report {
@@ -321,7 +330,7 @@ fn follow_worktree(
             ) {
                 Merged::Clean { bytes, note } => {
                     if note == Some(Note::DeleteEdit) {
-                        report.restored.push(ch.path.clone());
+                        note_restored(&mut report.restored, &ch.path);
                     }
                     put(&bytes, report)?;
                 }
@@ -414,7 +423,7 @@ fn follow_lfs(
         if ch.after.is_some() {
             put(report)?;
         }
-        report.restored.push(ch.path.clone());
+        note_restored(&mut report.restored, &ch.path);
         Ok(())
     } else {
         let taken = |name: &str| {
@@ -546,7 +555,7 @@ impl Replay<'_> {
                     }
                 }
                 if note == Some(Note::DeleteEdit) {
-                    self.out.restored.push(s.out_path.to_string());
+                    note_restored(&mut self.out.restored, s.out_path);
                 }
                 let entry = match merged {
                     None => None,

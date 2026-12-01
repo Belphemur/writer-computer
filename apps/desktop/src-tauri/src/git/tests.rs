@@ -77,6 +77,18 @@ fn titles_drop_md_but_other_files_keep_their_extension() {
 }
 
 #[test]
+fn open_tab_lists_are_named_readably_and_once() {
+    let m = user(&[edit(".writer/sessions/3f1c9a-device.json")]);
+    assert!(m.starts_with("user(edit): Open tabs\n"), "{m}");
+    let m = user(&[
+        add("Plan.md"),
+        edit(".writer/sessions/aaa.json"),
+        edit(".writer/sessions/bbb.json"),
+    ]);
+    assert!(m.starts_with("user(edit): Plan, Open tabs\n"), "{m}");
+}
+
+#[test]
 fn the_template_shapes_only_the_subject() {
     let m = Message::user(
         &[edit("Plan.md"), add("B.md")],

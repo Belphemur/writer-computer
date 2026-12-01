@@ -34,7 +34,8 @@ pub struct RecentFile {
     pub opened_at: u64,
 }
 
-fn now_secs() -> u64 {
+/// Unix seconds now (0 if the clock is before the epoch).
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

@@ -540,6 +540,28 @@ fn delete_against_edit_keeps_the_edit() {
     assert_eq!(remote_file(&w, "Keep.md").as_deref(), Some("one edited\n"));
 }
 
+#[test]
+fn a_devices_open_tab_list_survives_a_remote_delete_without_a_notice() {
+    need_git!();
+    let w = World::new();
+    let tabs = ".writer/sessions/x.json";
+    let (a, b) = pair(&w, &[(tabs, "{\"v\":1}\n")]);
+    // the other device pruned the stale file; this one is open and wrote it again
+    std::fs::remove_file(a.root.join(tabs)).unwrap();
+    a.commit();
+    a.ok();
+    b.write(tabs, "{\"v\":2}\n");
+    b.commit();
+    let r = b.ok();
+    assert!(
+        r.restored.is_empty(),
+        "no notice names a device-id path: {:?}",
+        r.restored
+    );
+    assert_eq!(b.read(tabs), "{\"v\":2}\n", "the edit stays");
+    assert_eq!(remote_file(&w, tabs).as_deref(), Some("{\"v\":2}\n"));
+}
+
 // ---- an interrupted sync ------------------------------------------------------------------------
 
 #[test]

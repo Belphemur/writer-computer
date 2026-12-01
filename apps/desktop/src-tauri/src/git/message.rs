@@ -139,11 +139,20 @@ fn shown_path(path: &str) -> &str {
     path.strip_suffix(".md").unwrap_or(path)
 }
 
+/// How a subject names the devices' open-tab lists (a file named after a device id is no name).
+const OPEN_TABS: &str = "Open tabs";
+
 fn one(change: &Change) -> String {
     match change {
         Change::Move { from, to } => format!("{} → {}", shown_path(from), shown_path(to)),
+        other if is_open_tabs_change(other) => OPEN_TABS.to_string(),
         other => title(other.path()),
     }
+}
+
+/// Whether a change is to a device's open-tab list (core's rule, the one place that knows where).
+pub fn is_open_tabs_change(change: &Change) -> bool {
+    crate::device_tabs::is_session_path(change.path())
 }
 
 /// At most two names, then `(+n)`: how a subject names a set of notes or chats.
@@ -157,7 +166,19 @@ fn names(items: &[String]) -> String {
 
 /// The changed notes by title, at most two named, then `(+n)`; a move names `from → to`.
 pub fn notes(changes: &[Change]) -> String {
-    names(&changes.iter().map(one).collect::<Vec<_>>())
+    let mut items: Vec<String> = Vec::new();
+    let mut tabs_named = false;
+    for change in changes {
+        // several devices' lists are one "Open tabs"
+        if is_open_tabs_change(change) {
+            if tabs_named {
+                continue;
+            }
+            tabs_named = true;
+        }
+        items.push(one(change));
+    }
+    names(&items)
 }
 
 /// Whether a change is to one of the agent's chat notes: filed apart from the user's own changes

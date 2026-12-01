@@ -10,6 +10,8 @@ pub mod code_files;
 mod code_files_tests;
 mod commands;
 mod config;
+pub mod device;
+pub mod device_tabs;
 #[cfg(target_os = "macos")]
 mod dock_menu;
 pub mod dql;
@@ -613,6 +615,7 @@ pub fn run() {
             // layer exists; `WRITER_LOG` still wins.
             if let Some(settings) = main_state.settings.read().as_ref() {
                 logging::apply_level_setting(logging::level_setting(settings).as_deref());
+                device::apply_settings(settings);
             }
 
             // First-party features (SPECs/builtin-plugins-spec.md): add the Tauri plugin of every
@@ -636,6 +639,8 @@ pub fn run() {
             // The CLI-to-app socket (ADR 2026-11-18): after the features, whose IPC commands
             // it serves.
             commands::ipc::start(app.handle());
+            // Other devices' open-tabs files changing in a vault (kept for the life of the app).
+            app.manage(commands::device_tabs::watch(app.handle()));
 
             // Telemetry reads its enabled/email values out of the settings
             // layer above, so it must come after `init_window_settings` and
@@ -742,6 +747,9 @@ pub fn run() {
             commands::workspace::save_session,
             commands::workspace::save_agent_chats,
             commands::workspace::load_session,
+            commands::device_tabs::device_tabs_publish,
+            commands::device_tabs::device_tabs_list,
+            commands::device_tabs::device_tabs_remove_own,
             commands::workspace::open_file_in_standalone_window,
             commands::workspace::watch_standalone_file,
             commands::fonts::list_system_fonts,

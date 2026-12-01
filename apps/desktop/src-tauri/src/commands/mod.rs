@@ -1,3 +1,4 @@
+pub mod device_tabs;
 pub mod features;
 pub mod fonts;
 pub mod fs;

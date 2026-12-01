@@ -1,0 +1,241 @@
+//! This device's identity, the one place that knows it: the host name, the name the user gave the
+//! device (`workspace.device-name`, blank means the host name) and a stable random id kept in the
+//! app data dir. Used by the open tabs of the vault's devices (`device_tabs`) and by the
+//! `Writer-Device:` trailer of the Git history (`git::device`), so a device has one name.
+//!
+//! Tauri-free. The configured name is process-wide state fed from the settings
+//! ([`apply_settings`], at startup and after every global write, like the log level); the `writer`
+//! CLI has no settings layer and falls back to the host name.
+
+use crate::config::Settings;
+use parking_lot::RwLock;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// `workspace.device-name` (global, blank means the host name).
+pub const NAME_SETTING_KEY: &str = "workspace.device-name";
+/// `workspace.sync-open-tabs` (global, default on): the gate of `device_tabs`.
+pub const SHARE_TABS_KEY: &str = "workspace.sync-open-tabs";
+/// The device id's file in the app data dir.
+pub const ID_FILE: &str = "device-id";
+const MAX_NAME_CHARS: usize = 64;
+const MAX_ID_CHARS: usize = 64;
+
+static CONFIGURED: RwLock<String> = RwLock::new(String::new());
+static SHARING: AtomicBool = AtomicBool::new(true);
+
+/// Feeds the configured name and the open-tabs gate from the settings (both global).
+pub fn apply_settings(settings: &Settings) {
+    let name = settings
+        .get_global_or_default(NAME_SETTING_KEY)
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    set_configured(name);
+    let sharing = settings
+        .get_global_or_default(SHARE_TABS_KEY)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    set_sharing(sharing);
+}
+
+/// Is this device sharing its open tabs? Rust's own gate, read by `device_tabs` on every call: off
+/// means off in every window, whatever a window believes.
+pub fn sharing_open_tabs() -> bool {
+    SHARING.load(Ordering::Relaxed)
+}
+
+pub fn set_sharing(on: bool) {
+    SHARING.store(on, Ordering::Relaxed);
+}
+
+/// Tests that read or set the process-wide name or gate hold this, so they do not interleave.
+#[cfg(test)]
+pub(crate) fn lock_globals() -> parking_lot::MutexGuard<'static, ()> {
+    static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    LOCK.lock()
+}
+
+pub fn set_configured(name: &str) {
+    *CONFIGURED.write() = name.to_string();
+}
+
+/// The machine's host name, `None` when the system will not say.
+#[cfg(unix)]
+pub fn hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is valid for `buf.len() - 1` bytes; gethostname NUL-terminates within it.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    let host = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+    (!host.is_empty()).then_some(host)
+}
+
+#[cfg(not(unix))]
+pub fn hostname() -> Option<String> {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+}
+
+/// A name fit to show: control characters dropped, trimmed, at most [`MAX_NAME_CHARS`].
+pub fn clean_name(raw: &str) -> String {
+    let text: String = raw.chars().filter(|c| !c.is_control()).collect();
+    text.trim().chars().take(MAX_NAME_CHARS).collect()
+}
+
+/// The name for a configured value: it, else the host name, else "Unknown device".
+pub fn name_from(configured: &str) -> String {
+    let named = clean_name(configured);
+    if !named.is_empty() {
+        return named;
+    }
+    hostname()
+        .map(|h| clean_name(&h))
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "Unknown device".to_string())
+}
+
+/// This device's name: the setting, else the host name.
+pub fn name() -> String {
+    name_from(&CONFIGURED.read())
+}
+
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().count() <= MAX_ID_CHARS
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// The id file: the id, the host name it was made on, and the id it replaced (if any).
+fn read_id_file(app_dir: &Path) -> Option<(Identity, String)> {
+    let text = std::fs::read_to_string(app_dir.join(ID_FILE)).ok()?;
+    let mut lines = text.lines().map(str::trim);
+    let id = lines.next()?.to_string();
+    let host = lines.next().unwrap_or_default().to_string();
+    let previous = lines.next().filter(|p| valid_id(p)).map(str::to_string);
+    valid_id(&id).then_some((Identity { id, previous }, host))
+}
+
+/// This device's id, and the id it replaced when the host name changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub id: String,
+    /// The id this one replaced (the id file was made on another host name, or the app data dir
+    /// was copied to another machine): the files named after it are no other device's.
+    pub previous: Option<String>,
+}
+
+/// This device's identity if it has one made, without making it (a read that must not write).
+pub fn existing_identity(app_dir: &Path) -> Option<Identity> {
+    read_id_file(app_dir).map(|(identity, _)| identity)
+}
+
+/// This device's id if it has one made, without making it.
+pub fn existing_id(app_dir: &Path) -> Option<String> {
+    existing_identity(app_dir).map(|i| i.id)
+}
+
+/// This device's stable random id, made (and kept) the first time. Not in the vault: a vault
+/// synced to two machines must see two ids. The id file also holds the host name it was made on;
+/// when the host name is not that any more a new id is made so two machines never share one, and
+/// the old one is kept as `previous`.
+pub fn identity(app_dir: &Path) -> std::io::Result<Identity> {
+    identity_on(app_dir, &hostname().unwrap_or_default())
+}
+
+/// [`identity`] for a given host name (the seam the tests use).
+pub fn identity_on(app_dir: &Path, host: &str) -> std::io::Result<Identity> {
+    let old = read_id_file(app_dir);
+    if let Some((identity, made_on)) = &old {
+        if made_on == host {
+            return Ok(identity.clone());
+        }
+    }
+    std::fs::create_dir_all(app_dir)?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let previous = old.map(|(identity, _)| identity.id);
+    let text = format!(
+        "{id}\n{host}\n{}\n",
+        previous.as_deref().unwrap_or_default()
+    );
+    crate::plugins::write_atomic(app_dir, ID_FILE, text.as_bytes())
+        .map_err(std::io::Error::other)?;
+    Ok(Identity { id, previous })
+}
+
+/// [`identity`]'s id alone.
+pub fn id(app_dir: &Path) -> std::io::Result<String> {
+    identity(app_dir).map(|i| i.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn the_name_is_the_setting_else_the_host_name() {
+        assert_eq!(name_from("  Desk\u{7}top  "), "Desktop");
+        assert_eq!(name_from(&"x".repeat(200)).chars().count(), MAX_NAME_CHARS);
+        let fallback = name_from("   ");
+        assert!(!fallback.is_empty());
+        assert_eq!(Some(fallback), hostname().or(Some("Unknown device".into())));
+    }
+
+    #[test]
+    fn the_settings_feed_the_one_name_the_git_trailer_uses() {
+        let _g = lock_globals();
+        set_configured("Studio Mac");
+        assert_eq!(name(), "Studio Mac");
+        assert_eq!(crate::git::device::name(), "Studio Mac");
+        set_configured("");
+        assert_eq!(crate::git::device::name(), name_from(""));
+    }
+
+    #[test]
+    fn the_id_is_stable_and_repaired() {
+        let app = TempDir::new().unwrap();
+        assert_eq!(existing_id(app.path()), None, "reading makes nothing");
+        assert_eq!(std::fs::read_dir(app.path()).unwrap().count(), 0);
+        let first = id(app.path()).unwrap();
+        assert_eq!(id(app.path()).unwrap(), first);
+        assert_eq!(existing_id(app.path()), Some(first));
+        std::fs::write(app.path().join(ID_FILE), "../../bad id").unwrap();
+        let repaired = id(app.path()).unwrap();
+        assert!(valid_id(&repaired));
+    }
+
+    #[test]
+    fn an_id_made_on_another_host_is_replaced_and_the_old_one_kept_as_previous() {
+        let app = TempDir::new().unwrap();
+        std::fs::write(app.path().join(ID_FILE), "cloned-id\nsome-other-host\n").unwrap();
+        let made = identity_on(app.path(), "this-host").unwrap();
+        assert_ne!(made.id, "cloned-id");
+        assert_eq!(made.previous.as_deref(), Some("cloned-id"));
+        // then it is stable, and the previous id stays known
+        assert_eq!(identity_on(app.path(), "this-host").unwrap(), made);
+        assert_eq!(existing_identity(app.path()), Some(made));
+        // a first run replaced nothing
+        let fresh = TempDir::new().unwrap();
+        assert_eq!(identity_on(fresh.path(), "h").unwrap().previous, None);
+    }
+
+    #[test]
+    fn the_open_tabs_gate_follows_the_settings() {
+        let _g = lock_globals();
+        let dir = TempDir::new().unwrap();
+        let mut settings = Settings::new(dir.path().to_path_buf()).unwrap();
+        apply_settings(&settings);
+        assert!(sharing_open_tabs(), "on by default");
+        settings
+            .set_global(SHARE_TABS_KEY, crate::config::ConfigValue::Bool(false))
+            .unwrap();
+        apply_settings(&settings);
+        assert!(!sharing_open_tabs());
+        set_sharing(true);
+    }
+}

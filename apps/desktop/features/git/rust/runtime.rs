@@ -421,7 +421,12 @@ impl Vaults {
                 .or_else(|_| p.strip_prefix(&vault.root))
                 .ok()
                 .and_then(|r| r.to_str())
-                .is_some_and(|rel| !ignore::device_local(&rel.replace('\\', "/")))
+                .is_some_and(|rel| {
+                    let rel = rel.replace('\\', "/");
+                    // device-local state, and the devices' open-tab lists (core's rule), never start
+                    // a commit by themselves: they ride along in the next real one
+                    !ignore::device_local(&rel) && !crate::device_tabs::is_session_path(&rel)
+                })
         });
         if counts {
             vault.cadence.on_write(now);

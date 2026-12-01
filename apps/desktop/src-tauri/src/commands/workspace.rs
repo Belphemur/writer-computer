@@ -533,6 +533,9 @@ fn prepare_workspace_state(
     // own background thread, never blocks or fails the open.
     crate::commands::skills::spawn_workspace_sync(app, label, root.clone());
 
+    // Sharing off: a list this device left in the vault goes (own file only).
+    crate::commands::device_tabs::on_workspace_open(app, &root);
+
     // Feature hooks (`features::Feature::on_workspace_open`).
     crate::features::workspace_open(app, label, &root);
 

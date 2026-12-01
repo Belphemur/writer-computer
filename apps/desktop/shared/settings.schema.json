@@ -400,6 +400,26 @@
       "default": true
     },
     {
+      "key": "workspace.sync-open-tabs",
+      "label": "Share Open Tabs",
+      "description": "List this device's open tabs in .writer/sessions in the vault so your other devices can open them. The list syncs with the vault, so a Git remote sees it. Turning this off deletes this device's list.",
+      "category": "Workspace",
+      "type": "boolean",
+      "scope": "global",
+      "default": true
+    },
+    {
+      "key": "workspace.device-name",
+      "label": "Device Name",
+      "description": "Defaults to the computer name. Shown beside this device's tabs and in Git commits, so the vault's other devices and its remote see it.",
+      "category": "Workspace",
+      "type": "string",
+      "placeholder": "Computer name",
+      "normalize": "trim",
+      "scope": "global",
+      "default": ""
+    },
+    {
       "key": "workspace.default-terminal",
       "label": "Default Terminal",
       "description": "Pick an installed terminal, or Other for an app name (macOS) or an executable name or path.",

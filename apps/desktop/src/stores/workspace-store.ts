@@ -4,7 +4,8 @@ import type { RestoreWorkspaceResponse } from "@/lib/tauri";
 import * as tauri from "@/lib/tauri";
 import { getParentDir } from "@/lib/paths";
 import { getPreference, setPreference } from "@/lib/preferences";
-import { saveSession, loadSession } from "@/lib/session";
+import { persistTabs, loadSession } from "@/lib/session";
+import { installDeviceTabsSync } from "@/lib/device-tabs";
 import { getEditorSessionSnapshot, useEditorStore } from "@/stores/editor-store";
 
 export type WorkspaceChromeMode = "workspace" | "compact-file";
@@ -165,7 +166,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     const root = get().root;
     if (!root) return;
     const snapshot = getEditorSessionSnapshot(useEditorStore.getState());
-    void saveSession(root, snapshot.tabs, snapshot.activeIndex);
+    persistTabs(root, snapshot);
     await tauri.closeWorkspace(root);
     if (get().root !== root) return;
     useEditorStore.setState({
@@ -448,8 +449,13 @@ if (typeof window !== "undefined") {
       const root = useWorkspaceStore.getState().root;
       if (!root) return;
       const snapshot = getEditorSessionSnapshot(useEditorStore.getState());
-      void saveSession(root, snapshot.tabs, snapshot.activeIndex);
+      persistTabs(root, snapshot);
     }, 500);
+  });
+
+  installDeviceTabsSync({
+    root: () => useWorkspaceStore.getState().root,
+    snapshot: () => getEditorSessionSnapshot(useEditorStore.getState()),
   });
 
   window.addEventListener("beforeunload", () => {
@@ -457,6 +463,6 @@ if (typeof window !== "undefined") {
     const root = useWorkspaceStore.getState().root;
     if (!root) return;
     const snapshot = getEditorSessionSnapshot(useEditorStore.getState());
-    void saveSession(root, snapshot.tabs, snapshot.activeIndex);
+    persistTabs(root, snapshot);
   });
 }

@@ -54,6 +54,7 @@ fn with_global_settings_mut<T>(
     crate::telemetry::apply_settings(enabled, email);
     crate::logging::apply_level_setting(crate::logging::level_setting(settings).as_deref());
     crate::features::apply_settings(settings);
+    crate::device::apply_settings(settings);
     Ok(result)
 }
 

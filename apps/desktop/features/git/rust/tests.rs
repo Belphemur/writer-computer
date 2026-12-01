@@ -448,6 +448,41 @@ fn writes_to_device_local_state_never_reset_the_timer() {
 }
 
 #[test]
+fn a_devices_open_tab_list_never_starts_a_commit_but_rides_along_in_the_next() {
+    let app = app_with(vec![&Git], &[]);
+    let dir = vault();
+    let root = dir.path().canonicalize().unwrap();
+    crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "d").unwrap();
+    let before = subjects(&root).len();
+    let vaults = runtime::vaults(app.handle()).unwrap();
+    vaults.open("main", &root);
+    let tabs = ".writer/sessions/3f1c-device.json";
+    write(&root, tabs, "{}");
+    let t0 = Instant::now();
+    vaults.written("main", &root, &[root.join(tabs)], t0);
+    runtime::tick(app.handle(), t0 + Duration::from_secs(600));
+    assert_eq!(
+        subjects(&root).len(),
+        before,
+        "the tab list alone commits nothing"
+    );
+
+    // a real change commits, and the tab list goes along, named readably
+    write(&root, "a.md", "1");
+    vaults.written(
+        "main",
+        &root,
+        &[root.join("a.md")],
+        t0 + Duration::from_secs(700),
+    );
+    runtime::tick(app.handle(), t0 + Duration::from_secs(800));
+    let subjects = subjects(&root);
+    assert_eq!(subjects.len(), before + 1);
+    assert!(subjects[0].contains("Open tabs"), "{}", subjects[0]);
+    assert!(!subjects[0].contains("3f1c"), "{}", subjects[0]);
+}
+
+#[test]
 fn a_missing_identity_is_an_explicit_error_state_and_nothing_is_committed() {
     let app = app_with(vec![&Git], &[]);
     ISOLATED.with(|i| i.set(true));

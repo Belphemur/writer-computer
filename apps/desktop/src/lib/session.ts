@@ -1,3 +1,4 @@
+import { shareDeviceTabs } from "@/lib/device-tabs";
 import * as tauri from "@/lib/tauri";
 import { useSettingsStore } from "@/stores/settings-store";
 import type { SessionTabData } from "@/lib/tauri";
@@ -7,6 +8,18 @@ interface Session {
   activeIndex: number | null;
 }
 
+/** The editor tabs as the two places that keep them want them: the local restore
+ *  (`workspace.restore-open-files`) and the list the vault's other devices read
+ *  (`workspace.sync-open-tabs`). Siblings with a setting each, neither implies the other. */
+export function persistTabs(
+  workspaceRoot: string,
+  snapshot: { tabs: SessionTabData[]; activeIndex: number | null },
+): void {
+  void saveSession(workspaceRoot, snapshot.tabs, snapshot.activeIndex);
+  void shareDeviceTabs(workspaceRoot, snapshot.tabs, snapshot.activeIndex);
+}
+
+/** The local restore only (no sharing): gated by `workspace.restore-open-files`. */
 export async function saveSession(
   workspaceRoot: string,
   tabs: SessionTabData[],
