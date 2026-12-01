@@ -1,6 +1,15 @@
 /** Splits a turn's blocks into render segments: runs of tool/thinking rows become one
  *  collapsible group, text blocks stand alone (spec 3.2 `timeline-group`). Pure. */
-import type { Block, SteerBlock, TextBlock, ThinkingBlock, ToolBlock, Turn } from "./transcript";
+import type { RetryCause } from "./events";
+import type {
+  Block,
+  RetryStatus,
+  SteerBlock,
+  TextBlock,
+  ThinkingBlock,
+  ToolBlock,
+  Turn,
+} from "./transcript";
 import { splitRuns, type SubagentSegmentData } from "./subagents";
 import { groupTitle } from "./tool-kinds";
 
@@ -59,6 +68,27 @@ export function formatDuration(ms: number): string {
   if (s < 60) return `${s}s`;
   const m = Math.floor(s / 60);
   return `${m}m ${s % 60}s`;
+}
+
+const RETRY_CAUSES: Record<RetryCause, string> = {
+  "rate-limit": "rate limit",
+  overloaded: "overloaded",
+  network: "network",
+  provider: "provider error",
+};
+
+/** "Retrying in 12s (attempt 2 of 5) · rate limit": the one retry line of every backend. The
+ *  countdown follows `now`; past the due time it reads "Retrying now", with no time given just
+ *  "Retrying". Only the class of the failure is shown, never the provider's text. */
+export function retryText(retry: RetryStatus, now: number): string {
+  const attempt = `attempt ${retry.attempt}${retry.maxAttempts ? ` of ${retry.maxAttempts}` : ""}`;
+  const when =
+    retry.at === null
+      ? "Retrying"
+      : retry.at > now
+        ? `Retrying in ${Math.ceil((retry.at - now) / 1000)}s`
+        : "Retrying now";
+  return `${when} (${attempt}) · ${RETRY_CAUSES[retry.cause]}`;
 }
 
 export function formatTokens(n: number): string {

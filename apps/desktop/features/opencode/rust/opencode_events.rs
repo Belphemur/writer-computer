@@ -457,12 +457,20 @@ impl MapState {
                 });
                 self.finish_turn(created, TurnFinishReason::Error, vec![f.error.message], out);
             }
+            // the server retries by itself: a small status with the countdown, never an error card
+            // (its own `execution.failed` is the one card when the retries run out). The delay is
+            // the time the server scheduled the try for, else the provider's `retryAfterMs`
             Event::RetryScheduled(r) => {
-                let (kind, _) = error_kind(&r.error);
-                out.events.push(AgentEvent::Error {
-                    kind,
-                    message: r.error.message,
-                    retryable: true,
+                let scheduled =
+                    r.at.map(|at| at as f64)
+                        .filter(|at| *at > created)
+                        .map(|at| (at - created) as u64);
+                let delay_ms = scheduled.or(r.error.retry_after_ms);
+                out.events.push(AgentEvent::Retrying {
+                    attempt: r.attempt,
+                    max_attempts: None,
+                    delay_ms,
+                    cause: RetryCause::classify(r.error.status, &r.error.kind),
                 });
             }
             Event::InboxEnqueued(i) => {

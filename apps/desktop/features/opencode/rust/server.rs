@@ -26,7 +26,9 @@
 //!   [`ensure_started`](OpencodeServer::ensure_started) starts a new one (new port, new password).
 //! - **Stop**: SIGTERM to the group, SIGKILL after 15 s; never by pattern.
 //!
-//! Never logged: the password, the port, paths, any event content.
+//! Logged (target `opencode`, redacted): each step of a start with its elapsed time, the program
+//! name and the fixed arguments, the loopback port, an early exit with its code and the tail of what
+//! the process printed. Never logged: the password, the environment, paths, any event content.
 
 use super::client::{Client, Endpoint, Io, LONG, SHORT};
 use super::config::{self, Overrides};
@@ -36,12 +38,12 @@ use crate::agent::mcp_menu::Switches;
 use crate::features::scope::Spawner;
 use parking_lot::Mutex;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Whether the user's own OpenCode config (its MCP servers, agents, providers) is loaded in a
 /// server. One neutral line for the UI, never the config.
@@ -53,6 +55,16 @@ pub enum GlobalConfig {
     /// Not loaded: the user's config sets an `mcp.use` policy, which Writer cannot hold off before
     /// a server may start once, so this server runs on Writer's configuration alone.
     SkippedMcpPolicy,
+    /// Not loaded: reading it took longer than [`CONFIG_READ_WAIT`] (a server of the user's that
+    /// does not start), so this server runs on Writer's configuration alone.
+    SkippedSlow,
+}
+
+impl GlobalConfig {
+    /// The user's config is not the server's own (Writer's empty config home stands in).
+    pub fn is_skipped(self) -> bool {
+        self != GlobalConfig::Loaded
+    }
 }
 
 /// What a chat is told.
@@ -65,6 +77,17 @@ pub enum ChatInput {
     Resync,
     /// The server process is gone (a crash, or it was stopped).
     Down(ExitInfo),
+    /// Where a start that is running has got to, for the chats that wait on it.
+    Start(StartStatus),
+}
+
+/// What a start tells the chats waiting on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartStatus {
+    /// The first location call is loading the user's global config (it can take a while).
+    LoadingConfig,
+    /// That took longer than [`CONFIG_READ_WAIT`]: the server starts without it.
+    ConfigSkipped,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -224,7 +247,7 @@ pub fn isolated_env(
     settings: &ServerSettings,
     global: GlobalConfig,
 ) -> Vec<(String, String)> {
-    let skipped = global == GlobalConfig::SkippedMcpPolicy;
+    let skipped = global.is_skipped();
     let mut user_shell = None;
     let mut user_xdg = None;
     let mut env: Vec<(String, String)> = inherited
@@ -401,6 +424,8 @@ struct Inner {
     routes: Mutex<Routes>,
     epoch: AtomicU64,
     dropped: AtomicU64,
+    /// The epoch the dropped events were last logged for (once per server start).
+    dropped_logged: AtomicU64,
     starts: AtomicU64,
     closed: AtomicBool,
     /// The text of the config file as last written and (for a live server) loaded.
@@ -419,7 +444,8 @@ struct Inner {
     expect: Mutex<Expectation>,
     /// A user config with an `mcp.use` policy was found: every start from now runs on Writer's
     /// configuration alone.
-    skip_global: AtomicBool,
+    /// Why the user's config is skipped for this server's starts (`None`: it is loaded).
+    skip_global: Mutex<Option<GlobalConfig>>,
     /// How the server that is up was started.
     global: Mutex<Option<GlobalConfig>>,
     /// The sessions that are executing a turn, and a reload that waits for the last of them.
@@ -500,6 +526,7 @@ impl OpencodeServer {
                 routes: Mutex::new(Routes::default()),
                 epoch: AtomicU64::new(0),
                 dropped: AtomicU64::new(0),
+                dropped_logged: AtomicU64::new(0),
                 starts: AtomicU64::new(0),
                 closed: AtomicBool::new(false),
                 written: Mutex::new(None),
@@ -508,7 +535,7 @@ impl OpencodeServer {
                 learned: Mutex::new(Learned::default()),
                 loaded: Mutex::new(None),
                 expect: Mutex::new(Expectation::default()),
-                skip_global: AtomicBool::new(false),
+                skip_global: Mutex::new(None),
                 global: Mutex::new(None),
                 gate: Mutex::new(Gate::default()),
                 reload_deadline_ms: AtomicU64::new(RELOAD_DEADLINE.as_millis() as u64),
@@ -550,7 +577,13 @@ impl OpencodeServer {
     /// Starts the server unless it is up. Blocks (it runs the process and waits for it); only one
     /// start runs at a time, a second caller gets the first one's server.
     pub fn ensure_started(&self) -> Result<Connection, ServerError> {
-        let _one = self.inner.start_lock.lock();
+        let _one = match self.inner.start_lock.try_lock() {
+            Some(one) => one,
+            None => {
+                log::info!(target: "opencode", "opencode: a start is already running, waiting for it");
+                self.inner.start_lock.lock()
+            }
+        };
         if self.inner.closed.load(Ordering::SeqCst) {
             return Err(ServerError::Closed);
         }
@@ -559,17 +592,30 @@ impl OpencodeServer {
         }
         // a dead one is forgotten (its chats were told when it died)
         if let Some(old) = self.inner.live.lock().take() {
+            log::info!(target: "opencode", "opencode: the earlier server process is gone, starting a new one");
             old.process.stop();
         }
-        self.start()
+        let began = Instant::now();
+        log::info!(target: "opencode", "opencode: starting the server");
+        let started = self.start();
+        match &started {
+            Ok(c) => log::info!(
+                target: "opencode",
+                "opencode: server up in {} ms (version {})",
+                began.elapsed().as_millis(),
+                c.version
+            ),
+            Err(e) => log::warn!(
+                target: "opencode",
+                "opencode: the server did not start after {} ms: {e}",
+                began.elapsed().as_millis()
+            ),
+        }
+        started
     }
 
     fn start(&self) -> Result<Connection, ServerError> {
-        let mode = if self.inner.skip_global.load(Ordering::SeqCst) {
-            GlobalConfig::SkippedMcpPolicy
-        } else {
-            GlobalConfig::Loaded
-        };
+        let mode = (*self.inner.skip_global.lock()).unwrap_or(GlobalConfig::Loaded);
         self.start_in(mode)
     }
 
@@ -590,7 +636,7 @@ impl OpencodeServer {
             ));
         }
         let _ = std::fs::remove_dir_all(&inner.settings.config_home);
-        if mode == GlobalConfig::SkippedMcpPolicy {
+        if mode.is_skipped() {
             std::fs::create_dir_all(&inner.settings.config_home).map_err(|_| {
                 ServerError::Failed("OpenCode's config folder could not be made".into())
             })?;
@@ -611,6 +657,7 @@ impl OpencodeServer {
             LaunchError::Failed(m) => ServerError::Failed(m),
         })?;
         inner.starts.fetch_add(1, Ordering::SeqCst);
+        log::info!(target: "opencode", "opencode: asking the server for its version");
         let client = inner.io.client(process.endpoint().clone());
         let refuse = |why: ServerError, process: &Arc<dyn Process>| {
             process.stop();
@@ -640,16 +687,52 @@ impl OpencodeServer {
         if !version_ok(&info.version) {
             return Err(refuse(ServerError::Unsupported(info.version), &process));
         }
+        log::info!(
+            target: "opencode",
+            "opencode: version {} is supported (user config {})",
+            info.version,
+            if mode == GlobalConfig::Loaded { "loaded" } else { "skipped" }
+        );
         if mode == GlobalConfig::Loaded {
-            match self.names_step(&client) {
-                Ok(false) => {}
+            // the first location-scoped call: it boots the user's config, so a stall here is the
+            // user's servers starting (up to LONG)
+            log::info!(target: "opencode", "opencode: reading the server's configuration (waits up to {} s)", LONG.as_secs());
+            // said only when the read is slow: a fast one flashes nothing
+            let read = Arc::new(AtomicBool::new(false));
+            {
+                let (read, weak) = (Arc::clone(&read), Arc::downgrade(inner));
+                inner.io.spawn(async move {
+                    tokio::time::sleep(LOADING_NOTICE_AFTER).await;
+                    if let Some(inner) = weak.upgrade().filter(|_| !read.load(Ordering::SeqCst)) {
+                        inner.broadcast(&ChatInput::Start(StartStatus::LoadingConfig));
+                    }
+                });
+            }
+            let step = self.names_step(&client);
+            read.store(true, Ordering::SeqCst);
+            match step {
+                Ok(NamesStep::Done) => {}
                 // the user's own `mcp.use` policy is applied after Writer's and can have started a
                 // server already: that process goes, and the start runs without the user's config
-                Ok(true) => {
+                Ok(NamesStep::ForeignPolicy) => {
                     process.stop();
                     log::info!(target: "opencode", "opencode: the user's config sets an MCP policy, so it is not loaded");
-                    inner.skip_global.store(true, Ordering::SeqCst);
+                    *inner.skip_global.lock() = Some(GlobalConfig::SkippedMcpPolicy);
                     return self.start_in(GlobalConfig::SkippedMcpPolicy);
+                }
+                // decided in auto mode (spec "A slow user config"): the wait ends, the server
+                // goes, and the start runs without the user's config, for this server's later
+                // starts too
+                Ok(NamesStep::TimedOut) => {
+                    log::warn!(
+                        target: "opencode",
+                        "opencode: loading the user's config took more than {} s, starting without it",
+                        CONFIG_READ_WAIT.as_secs()
+                    );
+                    inner.broadcast(&ChatInput::Start(StartStatus::ConfigSkipped));
+                    process.stop();
+                    *inner.skip_global.lock() = Some(GlobalConfig::SkippedSlow);
+                    return self.start_in(GlobalConfig::SkippedSlow);
                 }
                 Err(e) => return Err(refuse(e, &process)),
             }
@@ -664,7 +747,8 @@ impl OpencodeServer {
             tx,
         );
         inner.io.spawn(task);
-        match rx.recv_timeout(Duration::from_secs(15)) {
+        log::info!(target: "opencode", "opencode: opening the event stream (waits up to {} s)", STREAM_WAIT.as_secs());
+        match rx.recv_timeout(STREAM_WAIT) {
             Ok(()) => {}
             Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {
                 return Err(refuse(
@@ -723,25 +807,29 @@ impl OpencodeServer {
     /// keys only. New names change the document (a placeholder for each that is off, an allow for
     /// each that is on), which is written and read again before the stream opens. `true`: a
     /// document of the user's sets an `mcp.use` policy.
-    fn names_step(&self, client: &Client) -> Result<bool, ServerError> {
+    fn names_step(&self, client: &Client) -> Result<NamesStep, ServerError> {
         let c = client.clone();
         let reply = self.inner.io.call(
-            async move { c.request(&api::CONFIG, &[], &[], None, LONG).await },
-            LONG,
+            async move {
+                c.request(&api::CONFIG, &[], &[], None, CONFIG_READ_WAIT)
+                    .await
+            },
+            CONFIG_READ_WAIT,
         );
         let reply = match reply {
             Some(Ok(v)) => v,
+            Some(Err(super::client::ApiError::Timeout)) => return Ok(NamesStep::TimedOut),
             Some(Err(e)) => return Err(ServerError::Failed(e.to_string())),
-            None => return Err(ServerError::Failed("OpenCode did not answer".into())),
+            None => return Ok(NamesStep::TimedOut),
         };
         let names = config::config_names(&reply, &self.inner.settings.config_file);
         if names.foreign_mcp_policy {
-            return Ok(true);
+            return Ok(NamesStep::ForeignPolicy);
         }
         self.learn_mcp(names.mcp);
         self.write_config(Reload::None)?;
         self.sync_loaded(client)?;
-        Ok(false)
+        Ok(NamesStep::Done)
     }
 
     /// What to do each time the server came up (set once by its owner, before the first start).
@@ -1081,7 +1169,14 @@ impl Inner {
         match self.sink_of(session) {
             Some(sink) => sink(ChatInput::Event(ev)),
             None => {
-                self.dropped.fetch_add(1, Ordering::SeqCst);
+                let n = self.dropped.fetch_add(1, Ordering::SeqCst) + 1;
+                let epoch = self.epoch.load(Ordering::SeqCst);
+                if self.dropped_logged.swap(epoch, Ordering::SeqCst) != epoch {
+                    log::info!(
+                        target: "opencode",
+                        "opencode: dropped an event of a session no chat owns (first since this server start; {n} in all)"
+                    );
+                }
             }
         }
     }
@@ -1331,25 +1426,155 @@ impl Process for ChildProcess {
     }
 }
 
+/// How long the first location call (which loads the user's global config and starts the servers
+/// in it) may take before the server is started without that config.
+const CONFIG_READ_WAIT: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    LONG
+};
+
+/// How long the config read may run before the chats are told it is loading.
+const LOADING_NOTICE_AFTER: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 2000 });
+
+/// What the names step found.
+enum NamesStep {
+    Done,
+    /// A document of the user's sets an `mcp.use` policy.
+    ForeignPolicy,
+    /// The server did not answer in [`CONFIG_READ_WAIT`].
+    TimedOut,
+}
+
+/// How long the event stream may take to say `server.connected`.
+const STREAM_WAIT: Duration = Duration::from_secs(15);
+/// The arguments of the process: fixed, no secret in them (the password goes by the environment).
+const SERVE_ARGS: [&str; 5] = ["serve", "--hostname", "127.0.0.1", "--port", "0"];
+/// How long a server may take to print its ready line.
+const READY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+/// How long an exit that is being looked for may take to be seen (the waiter polls every 100 ms).
+const EXIT_WAIT: Duration = Duration::from_millis(1500);
+
+/// The last lines a server printed, on either stream (bounded), so a start that fails can say why.
+/// Kept in memory only; what reaches a message or the log is [`OutputTail::text`], redacted.
+struct OutputTail {
+    lines: Mutex<VecDeque<String>>,
+    /// The server's password, replaced wherever it appears (the pipeline's patterns do not know it).
+    secret: String,
+}
+
+impl OutputTail {
+    const LINES: usize = 12;
+    const LINE_BYTES: usize = 240;
+    const TEXT_BYTES: usize = 600;
+
+    fn new(secret: &str) -> Self {
+        Self {
+            lines: Mutex::default(),
+            secret: secret.to_string(),
+        }
+    }
+
+    /// The line with the password replaced and the pipeline's redaction run over all of it: only
+    /// then is it cut, so a secret across the cut is never half kept.
+    fn clean(&self, line: &str) -> String {
+        let mut line = line.trim().to_string();
+        if self.secret.len() >= 8 {
+            line = line.replace(&self.secret, "[redacted]");
+        }
+        crate::logging::redact(&line)
+    }
+
+    fn push(&self, line: &str) {
+        let line = self.clean(line);
+        if line.is_empty() {
+            return;
+        }
+        let mut lines = self.lines.lock();
+        if lines.len() == Self::LINES {
+            lines.pop_front();
+        }
+        lines.push_back(crate::logging::truncated(&line, Self::LINE_BYTES));
+    }
+
+    /// The tail as one line, redacted (the password, home and vault paths, secret shapes) and then
+    /// cut to its newest bytes, so a secret is never half shown; empty when nothing was printed.
+    fn text(&self) -> String {
+        let mut joined = self
+            .lines
+            .lock()
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        if self.secret.len() >= 8 {
+            joined = joined.replace(&self.secret, "[redacted]");
+        }
+        crate::logging::tail_truncated(&crate::logging::redact(&joined), Self::TEXT_BYTES)
+    }
+}
+
+/// Why a start that did not reach its ready line failed: the reason, the exit when it is known and
+/// the tail of the output. One text for the log and for the message the chat shows.
+fn failure(reason: &str, exit: Option<ExitInfo>, tail: &OutputTail) -> String {
+    let mut text = reason.to_string();
+    match exit {
+        Some(ExitInfo {
+            code: Some(c),
+            signal: _,
+        }) => text.push_str(&format!(" (exit code {c})")),
+        Some(ExitInfo {
+            signal: Some(sig), ..
+        }) => text.push_str(&format!(" ({sig})")),
+        _ => {}
+    }
+    let tail = tail.text();
+    if !tail.is_empty() {
+        text.push_str(&format!(". Last output: {tail}"));
+    }
+    text
+}
+
+impl ChildProcess {
+    /// The exit of the process, waiting a moment for the waiter to see it.
+    fn exit_soon(&self) -> Option<ExitInfo> {
+        let until = Instant::now() + EXIT_WAIT;
+        loop {
+            if let Some(e) = self.exited() {
+                return Some(e);
+            }
+            if Instant::now() >= until {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+
 impl Launcher for ProcessLauncher {
     fn launch(&self, spec: &LaunchSpec) -> Result<Arc<dyn Process>, LaunchError> {
+        let program_name = spec
+            .program
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        log::info!(
+            target: "opencode",
+            "opencode: launching {program_name} {} ({} environment variables, own process group, working in the vault)",
+            SERVE_ARGS.join(" "),
+            spec.env.len()
+        );
+        let began = Instant::now();
         let mut cmd = std::process::Command::new(&spec.program);
-        cmd.args([
-            "serve",
-            "--hostname",
-            "127.0.0.1",
-            // the system picks the port and the ready line says which (opencode 2.4.0 accepts 0):
-            // no probe-then-bind race
-            "--port",
-            "0",
-        ])
-        .current_dir(&spec.root)
-        .env_clear()
-        .envs(spec.env.iter().map(|(k, v)| (k, v)))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        cmd.args(SERVE_ARGS)
+            .current_dir(&spec.root)
+            .env_clear()
+            .envs(spec.env.iter().map(|(k, v)| (k, v)))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
         let mut child = self.spawner.process(&mut cmd).map_err(|e| {
+            log::warn!(target: "opencode", "opencode: the process could not be spawned ({:?})", e.kind());
             if e.kind() == std::io::ErrorKind::NotFound {
                 LaunchError::NotFound
             } else {
@@ -1357,13 +1582,17 @@ impl Launcher for ProcessLauncher {
             }
         })?;
         let pid = child.id();
+        log::info!(target: "opencode", "opencode: process started (pid {pid}), waiting for its ready line");
         let stdout = child.take_stdout();
         let stderr = child.take_stderr();
         let child = Arc::new(Mutex::new(child));
         let exit = Arc::new(Mutex::new(None));
-        // the ready line, then drained: what the server prints is never kept or logged
+        let tail = Arc::new(OutputTail::new(&spec.password));
+        // the ready line, then drained into the tail: what the server prints is kept in memory
+        // only, and reaches the log only when a start fails (redacted, `failure`)
         let (ready_tx, ready_rx) = channel::<Listening>();
         if let Some(out) = stdout {
+            let tail = Arc::clone(&tail);
             self.spawner
                 .spawn("opencode-stdout", move |_| {
                     use std::io::BufRead;
@@ -1373,17 +1602,28 @@ impl Launcher for ProcessLauncher {
                             if let Some(tx) = ready.take() {
                                 let _ = tx.send(said);
                             }
+                        } else {
+                            tail.push(&line);
                         }
                     }
                 })
                 .map_err(|_| LaunchError::Failed("OpenCode is stopping".into()))?;
         }
+        // dropped when the stderr reader ends: the failure text waits for the last line
+        let (err_done, err_ended) = channel::<()>();
         if let Some(err) = stderr {
+            let tail = Arc::clone(&tail);
             self.spawner
                 .spawn("opencode-stderr", move |_| {
-                    let _ = std::io::copy(&mut { err }, &mut std::io::sink());
+                    use std::io::BufRead;
+                    let _done = err_done;
+                    for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                        tail.push(&line);
+                    }
                 })
                 .map_err(|_| LaunchError::Failed("OpenCode is stopping".into()))?;
+        } else {
+            drop(err_done);
         }
         {
             let (child, exit) = (Arc::clone(&child), Arc::clone(&exit));
@@ -1410,30 +1650,47 @@ impl Launcher for ProcessLauncher {
             pid,
             exit,
         };
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        // what a start that failed says, to the log and to the chat (stderr tail redacted)
+        let fail = |reason: &str, exit: Option<ExitInfo>| {
+            // the reader sees the end of the pipe once the process is gone: its last lines count
+            let _ = err_ended.recv_timeout(EXIT_WAIT);
+            // logged once, by `ensure_started`, with the elapsed time
+            LaunchError::Failed(failure(reason, exit, &tail))
+        };
+        let deadline = began + READY_WAIT;
         loop {
             match ready_rx.recv_timeout(Duration::from_millis(100)) {
                 // the process says where it listens; only loopback is ever talked to
                 Ok(Listening::Loopback(url)) => {
+                    log::info!(
+                        target: "opencode",
+                        "opencode: ready on {} after {} ms",
+                        url.strip_prefix("http://").unwrap_or(&url),
+                        began.elapsed().as_millis()
+                    );
                     let _ = process.endpoint.set(Endpoint::new(&url, &spec.password));
                     return Ok(Arc::new(process));
                 }
                 Ok(Listening::Elsewhere) => {
                     process.stop();
-                    return Err(LaunchError::Failed("OpenCode listens elsewhere".into()));
+                    return Err(fail("OpenCode listens elsewhere", None));
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 // stdout closed before the ready line: it exited
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Err(LaunchError::Failed("OpenCode exited while starting".into()))
+                    return Err(fail("OpenCode exited while starting", process.exit_soon()));
                 }
             }
             if process.exited().is_some() {
-                return Err(LaunchError::Failed("OpenCode exited while starting".into()));
+                return Err(fail("OpenCode exited while starting", process.exited()));
             }
-            if std::time::Instant::now() > deadline {
+            if Instant::now() > deadline {
+                let reason = format!(
+                    "OpenCode did not print its ready line within {} s",
+                    READY_WAIT.as_secs()
+                );
                 process.stop();
-                return Err(LaunchError::Failed("OpenCode did not start in time".into()));
+                return Err(fail(&reason, None));
             }
         }
     }
@@ -1453,5 +1710,49 @@ fn exit_info(s: &std::process::ExitStatus) -> ExitInfo {
     ExitInfo {
         code: s.code(),
         signal: None,
+    }
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::OutputTail;
+
+    #[test]
+    fn the_tail_keeps_the_newest_lines_cuts_long_ones_and_redacts_before_cutting() {
+        let t = OutputTail::new("hunter2-hunter2");
+        for i in 0..30 {
+            t.push(&format!("line {i}"));
+        }
+        t.push("   ");
+        t.push(&"x".repeat(1000));
+        let lines = t.lines.lock().clone();
+        assert_eq!(lines.len(), OutputTail::LINES);
+        assert!(lines.iter().all(|l| l.len() <= OutputTail::LINE_BYTES + 16));
+        assert!(!lines.iter().any(|l| l == "line 0"));
+        assert!(t.text().len() <= OutputTail::TEXT_BYTES + 4);
+        assert!(t.text().ends_with("[truncated]"), "the newest part is kept");
+    }
+
+    #[test]
+    fn a_secret_across_the_line_cut_is_never_half_kept() {
+        let secret = "hunter2-hunter2-hunter2";
+        let t = OutputTail::new(secret);
+        t.push(&format!("{} {secret} token=abcdefghijkl", "x".repeat(230)));
+        let text = t.text();
+        for n in 5..=secret.len() {
+            assert!(!text.contains(&secret[..n]), "{n}: {text}");
+        }
+        assert!(!text.contains("token=abc"), "{text}");
+    }
+
+    #[test]
+    fn the_servers_password_and_a_home_path_never_reach_the_text() {
+        let t = OutputTail::new("hunter2-hunter2");
+        t.push("auth hunter2-hunter2 at /home/someone/vault token=abc123def");
+        let text = t.text();
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains("/home/someone"), "{text}");
+        assert!(!text.contains("abc123def"), "{text}");
+        assert_eq!(OutputTail::new("pw").text(), "");
     }
 }

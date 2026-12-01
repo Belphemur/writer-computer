@@ -60,6 +60,8 @@ describe("agent event contract", () => {
       "steer-undelivered", // the runner's watchdog
       "message-received", // the runner turns the CLI's echo of a queued line into this
       "subagent-started", // the runner resolves the role and the model
+      "notice", // the transport's word on a start (no golden: no capture shows one)
+      "retrying", // a retry is not in the goldens (synthetic mapper tests cover it)
     ]);
     for (const t of AGENT_EVENT_TYPES) {
       if (!runnerOnly.has(t)) expect(seen.has(t), t).toBe(true);
@@ -111,6 +113,10 @@ describe("agent event contract", () => {
           return e.reason;
         case "session-reloaded":
           return e.reason ?? "";
+        case "notice":
+          return e.text;
+        case "retrying":
+          return e.cause;
         case "steer-undelivered":
         case "message-received":
           return e.messageId;

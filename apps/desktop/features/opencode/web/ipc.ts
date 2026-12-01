@@ -10,7 +10,8 @@ export type OpencodeStatus = wire.OpencodeStatus;
  *  the server, so the row comes from the setting). */
 export type ProviderRow = wire.ProviderRow;
 /** Whether the user's own OpenCode config is loaded: `loaded`, or `skipped-mcp-policy` (their
- *  config sets an `mcp.use` policy, so this window's server runs on Writer's config alone). */
+ *  config sets an `mcp.use` policy), or `skipped-slow` (it took too long to load); either way this
+ *  window's server runs on Writer's config alone. */
 export type GlobalConfig = wire.GlobalConfig;
 /** The saved rules and whether they are this vault's project's (false: the project is not known
  *  yet and the list is every project's, read-only). */

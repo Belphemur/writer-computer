@@ -1382,3 +1382,80 @@ fn a_child_nobody_saw_created_is_registered_by_the_launch_block_of_the_list() {
     // and its own list is shown under the launch
     assert!(!state.resync_child(&child, &rest["child"]).events.is_empty());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Retries (issue #9). SYNTHETIC frames in the shape of the 2.4.0 contract
+// (`contract/openapi-2.4.0.json`, `session.retry.scheduled`); no retry was captured.
+
+fn retry_frame(created: f64, data: Value) -> WireEvent {
+    WireEvent::parse(
+        &json!({"id": "e", "created": created, "type": "session.retry.scheduled", "data": data})
+            .to_string(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_scheduled_retry_is_a_status_with_its_delay_and_cause_and_never_an_error() {
+    let mut state = MapState::new("ses_a");
+    // the time the server scheduled the try for wins over the provider's `retryAfterMs`
+    let out = state.map(&retry_frame(
+        1000.0,
+        json!({"sessionID": "ses_a", "assistantMessageID": "msg_a", "attempt": 2, "at": 13000,
+               "error": {"type": "provider.rate_limit", "message": "secret text", "status": 429, "retryAfterMs": 99999}}),
+    ));
+    assert_eq!(
+        out.events,
+        vec![AgentEvent::Retrying {
+            attempt: 2,
+            max_attempts: None,
+            delay_ms: Some(12_000),
+            cause: RetryCause::RateLimit,
+        }]
+    );
+    // `at` not after the event: the provider's `retryAfterMs`
+    let out = state.map(&retry_frame(
+        1000.0,
+        json!({"sessionID": "ses_a", "assistantMessageID": "msg_a", "attempt": 1, "at": 500,
+               "error": {"type": "provider.api", "message": "boom", "status": 500, "retryAfterMs": 7000}}),
+    ));
+    assert!(matches!(
+        out.events[..],
+        [AgentEvent::Retrying {
+            delay_ms: Some(7_000),
+            ..
+        }]
+    ));
+    // the time the server scheduled the try for, minus the event's own time
+    let out = state.map(&retry_frame(
+        1000.0,
+        json!({"sessionID": "ses_a", "assistantMessageID": "msg_a", "attempt": 1, "at": 6000,
+               "error": {"type": "provider.api", "message": "boom", "status": 529}}),
+    ));
+    assert_eq!(
+        out.events,
+        vec![AgentEvent::Retrying {
+            attempt: 1,
+            max_attempts: None,
+            delay_ms: Some(5_000),
+            cause: RetryCause::Overloaded,
+        }]
+    );
+    // no status and no time: a network failure with no countdown
+    let out = state.map(&retry_frame(
+        1000.0,
+        json!({"sessionID": "ses_a", "assistantMessageID": "msg_a", "attempt": 3,
+               "error": {"type": "network", "message": "ECONNRESET"}}),
+    ));
+    assert!(matches!(
+        out.events[..],
+        [AgentEvent::Retrying {
+            attempt: 3,
+            delay_ms: None,
+            cause: RetryCause::Network,
+            ..
+        }]
+    ));
+    // the provider's text never travels
+    assert!(!format!("{:?}", out.events).contains("ECONNRESET"));
+}

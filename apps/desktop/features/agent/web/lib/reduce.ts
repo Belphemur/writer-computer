@@ -50,6 +50,7 @@ export function createChat(
     error: null,
     banner: null,
     localNotice: null,
+    retry: null,
     rateLimit: null,
     contextWindow: null,
     reportedModel: null,
@@ -318,6 +319,12 @@ export function reduceEvent(
   now: number = Date.now(),
   lines?: LineLookup,
 ): Chat {
+  // the retry line lives until the next event of the turn (a retry or a notice keeps it)
+  const live = chat.retry && event.type !== "retrying" && event.type !== "notice";
+  return foldEvent(live ? { ...chat, retry: null } : chat, event, now, lines);
+}
+
+function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLookup): Chat {
   switch (event.type) {
     case "session-started": {
       const hasTurn = isRunning(chat.turns[chat.turns.length - 1]);
@@ -697,6 +704,9 @@ export function reduceEvent(
       if (event.kind === "process-exited" && event.retryable)
         return { ...chat, error, state: "reconnecting", banner: "Connection lost, resuming" };
       if (!event.retryable) return { ...chat, error, state: "error" };
+      // the start failed (retryable: the next send starts again): "Starting..." must not outlive it
+      if (event.kind === "spawn-failed" && chat.state === "starting")
+        return failStart(chat, event, now);
       return { ...chat, error, state: chat.state === "cancelling" ? "idle" : chat.state };
     }
 
@@ -739,6 +749,23 @@ export function reduceEvent(
       const line = lines?.(event.messageId);
       return line ? placeReceived(chat, { messageId: event.messageId, ...line }, now) : chat;
     }
+
+    // the backend retries by itself: a countdown line, never an error card; the chat stays busy
+    case "retrying":
+      return {
+        ...chat,
+        retry: {
+          attempt: event.attempt,
+          maxAttempts: event.maxAttempts,
+          at: event.delayMs === null ? null : now + event.delayMs,
+          cause: event.cause,
+        },
+      };
+
+    case "notice":
+      return event.lasting
+        ? { ...chat, banner: null, localNotice: event.text }
+        : { ...chat, banner: event.text };
 
     case "session-reloaded":
       return {
@@ -855,15 +882,30 @@ export function markCancelling(chat: Chat): Chat {
     : chat;
 }
 
-/** A send failed before any event arrived (spawn denied, binary missing, IPC error). */
-export function failSend(chat: Chat, message: string, kind: ChatErrorKind, now: number): Chat {
+/** A start failed (a send before any event arrived, or the backend could not start): the turn is
+ * closed and the chat is in `error`; `retryable` says whether sending again can work. */
+function failStart(
+  chat: Chat,
+  error: { kind: ChatErrorKind; message: string; retryable: boolean },
+  now: number,
+): Chat {
   const closed = finishTurns(chat, now, "error");
   return {
     ...closed,
     pendingPermissions: [],
+    banner: null,
     state: "error",
-    error: { kind, message, retryable: kind !== "binary-not-found" && kind !== "auth", at: now },
+    error: { kind: error.kind, message: error.message, retryable: error.retryable, at: now },
   };
+}
+
+/** A send failed before any event arrived (spawn denied, binary missing, IPC error). */
+export function failSend(chat: Chat, message: string, kind: ChatErrorKind, now: number): Chat {
+  return failStart(
+    chat,
+    { kind, message, retryable: kind !== "binary-not-found" && kind !== "auth" },
+    now,
+  );
 }
 type ChatErrorKind = NonNullable<Chat["error"]>["kind"];
 

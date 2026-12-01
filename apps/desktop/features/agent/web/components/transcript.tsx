@@ -58,7 +58,7 @@ export function Transcript({ chat }: { chat: Chat }) {
               {turn.user && <UserTurnCard message={turn.user} />}
               <SegmentList segments={segmentTurn(turn)} running={turn.status === "running"} />
               <TurnChangesCard chatId={chat.chatId} turn={turn} />
-              <TurnFooter turn={turn} />
+              <TurnFooter turn={turn} retry={i === chat.turns.length - 1 ? chat.retry : null} />
             </div>
           ))}
           {chat.banner && (

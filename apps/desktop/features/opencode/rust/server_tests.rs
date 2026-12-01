@@ -64,6 +64,7 @@ fn kinds(seen: &Seen) -> Vec<String> {
             ChatInput::Resync => "resync".into(),
             ChatInput::Reloaded => "reloaded".into(),
             ChatInput::Down(_) => "down".into(),
+            ChatInput::Start(s) => format!("start:{s:?}"),
         })
         .collect()
 }
@@ -401,6 +402,35 @@ fn a_version_older_than_the_pinned_one_is_refused_and_its_process_stopped() {
     h.server.shutdown();
 }
 
+/// A user config that takes too long to load (the first location call does not answer) ends the
+/// wait: the chats are told, the process goes and the start runs without the user's config
+/// (decided in auto mode, spec "A slow user config"), for later starts too.
+#[test]
+fn a_user_config_that_takes_too_long_to_load_is_skipped_with_a_notice() {
+    let h = harness("2.4.0");
+    let (_key, seen) = collect(&h.server);
+    *h.launcher.delays.lock() = vec![("/api/config".into(), Duration::from_secs(4))];
+    let t = Instant::now();
+    h.server.ensure_started().unwrap();
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+    assert_eq!(h.launcher.launches(), 2, "the first process is replaced");
+    assert!(
+        h.launcher.processes.lock()[0].exited().is_some(),
+        "and stopped"
+    );
+    assert_eq!(h.server.global_config(), Some(GlobalConfig::SkippedSlow));
+    let k = kinds(&seen);
+    assert!(k.contains(&"start:LoadingConfig".to_string()), "{k:?}");
+    assert!(k.contains(&"start:ConfigSkipped".to_string()), "{k:?}");
+    // the second process runs on Writer's empty config home
+    let spec = h.launcher.specs.lock()[1].clone();
+    assert!(spec
+        .env
+        .iter()
+        .any(|(k, _)| k == "WRITER_USER_SHELL" || k == "XDG_CONFIG_HOME"));
+    h.server.shutdown();
+}
+
 #[test]
 fn a_missing_program_is_not_found() {
     let h = harness("2.4.0");
@@ -608,6 +638,110 @@ fn a_program_that_exits_before_it_listens_is_a_failed_start() {
         ..spec
     };
     assert_eq!(launcher.launch(&missing).err(), Some(LaunchError::NotFound));
+}
+
+/// A program that prints on stderr and exits is an early exit, reported with its code and the tail
+/// of what it printed: the message the chat shows (issue #9, a server that dies at launch must not
+/// be a silent wait). The tail is redacted: a home path and a secret never reach it.
+#[cfg(unix)]
+#[test]
+fn a_program_that_dies_at_launch_is_reported_with_its_exit_code_and_redacted_stderr_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = ProcessLauncher {
+        spawner: Spawner::detached(),
+    };
+    let spec = LaunchSpec {
+        program: script(
+            dir.path(),
+            "echo 'error while loading shared libraries: libfoo.so' >&2\necho 'opened /home/someone/notes password=hunter2' >&2\nexit 3",
+        ),
+        root: dir.path().to_path_buf(),
+        env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+        password: "pw".into(),
+    };
+    let t = Instant::now();
+    let Some(LaunchError::Failed(message)) = launcher.launch(&spec).err() else {
+        panic!("a program that exits is a failed start");
+    };
+    assert!(t.elapsed() < Duration::from_secs(10));
+    assert!(
+        message.starts_with("OpenCode exited while starting"),
+        "{message}"
+    );
+    assert!(message.contains("exit code 3"), "{message}");
+    assert!(message.contains("libfoo.so"), "{message}");
+    assert!(!message.contains("hunter2"), "{message}");
+    assert!(!message.contains("/home/someone"), "{message}");
+    // the same text is what the server owner hands up as the start's error
+    assert_eq!(
+        ServerError::Failed(message.clone()).to_string(),
+        message,
+        "shown as it is"
+    );
+}
+
+/// stderr that is printed after stdout closed and the process exited (a child still holding the
+/// pipe) is in the failure text: the reader's end is waited for, not only the exit.
+#[cfg(unix)]
+#[test]
+fn a_late_stderr_line_is_in_the_failure_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = ProcessLauncher {
+        spawner: Spawner::detached(),
+    };
+    let spec = LaunchSpec {
+        program: script(
+            dir.path(),
+            "exec >&-\n(sleep 0.6; echo 'late words' >&2) &\nexit 4",
+        ),
+        root: dir.path().to_path_buf(),
+        env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+        password: "pw".into(),
+    };
+    let Some(LaunchError::Failed(message)) = launcher.launch(&spec).err() else {
+        panic!("a program that exits is a failed start");
+    };
+    assert!(message.contains("exit code 4"), "{message}");
+    assert!(message.contains("late words"), "{message}");
+}
+
+/// A program that stays up and never says it listens is a failed start after the wait, not a hang.
+#[cfg(unix)]
+#[test]
+fn a_program_that_never_listens_is_a_failed_start_after_the_wait_with_what_it_printed() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = ProcessLauncher {
+        spawner: Spawner::detached(),
+    };
+    let spec = LaunchSpec {
+        program: script(dir.path(), "echo 'still booting' >&2\nexec sleep 60"),
+        root: dir.path().to_path_buf(),
+        env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+        password: "pw".into(),
+    };
+    let t = Instant::now();
+    let Some(LaunchError::Failed(message)) = launcher.launch(&spec).err() else {
+        panic!("no ready line is a failed start");
+    };
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+    assert!(message.contains("ready line"), "{message}");
+    assert!(message.contains("still booting"), "{message}");
+}
+
+/// An early exit of the launcher reaches `ensure_started` as the start's error, tail included.
+#[test]
+fn a_launch_failure_with_a_tail_is_the_error_of_the_start() {
+    let h = harness("2.4.0");
+    *h.launcher.fail.lock() = Some(LaunchError::Failed(
+        "OpenCode exited while starting (exit code 1). Last output: boom".into(),
+    ));
+    let err = h.server.ensure_started().err().unwrap();
+    assert_eq!(
+        err.to_string(),
+        "OpenCode exited while starting (exit code 1). Last output: boom"
+    );
+    assert!(h.server.connection().is_none());
+    h.server.shutdown();
 }
 
 #[cfg(unix)]

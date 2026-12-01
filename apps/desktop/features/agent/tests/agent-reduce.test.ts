@@ -233,6 +233,69 @@ describe("thinking, errors and session end", () => {
     expect(err("process-exited" as never, true).banner).toBe("Connection lost, resuming");
   });
 
+  it("a retryable spawn-failed while starting fails the turn and leaves the composer on (issue #9)", () => {
+    let chat = createChat("c1");
+    chat = appendUserTurn(chat, { messageId: "u1", text: "hi", context: [] }, 0, false);
+    expect(chat.state).toBe("starting");
+    const failed = reduceEvent(chat, {
+      type: "error",
+      kind: "spawn-failed" as never,
+      message: "OpenCode exited while starting (exit code 1). Last output: boom",
+      retryable: true,
+    });
+    expect(failed.state).toBe("error");
+    expect(failed.turns[failed.turns.length - 1]!.status).toBe("error");
+    expect(failed.error).toMatchObject({
+      retryable: true,
+      message: expect.stringContaining("boom"),
+    });
+    expect(isComposerDisabled(failed)).toBe(false);
+  });
+
+  it("a start notice is a banner the session start clears; a lasting one is the chat's notice", () => {
+    let chat = createChat("c1");
+    chat = appendUserTurn(chat, { messageId: "u1", text: "hi", context: [] }, 0, false);
+    const loading = reduceEvent(chat, {
+      type: "notice",
+      text: "Loading your OpenCode config…",
+      lasting: false,
+    });
+    expect(loading.banner).toBe("Loading your OpenCode config…");
+    expect(loading.state).toBe("starting");
+    const lasting = reduceEvent(loading, {
+      type: "notice",
+      text: "Started without your OpenCode config (it took too long)",
+      lasting: true,
+    });
+    expect(lasting.banner).toBeNull();
+    expect(lasting.localNotice).toBe("Started without your OpenCode config (it took too long)");
+    const started = reduceEvent(loading, {
+      type: "session-started",
+      sessionId: "s",
+      model: null,
+      cwd: "/v",
+      permissionMode: null,
+      tools: [],
+      slashCommands: [],
+      skills: [],
+      mcpServers: [],
+      cliVersion: null,
+    } as never);
+    expect(started.banner).toBeNull();
+  });
+
+  it("a retryable rate-limit while starting leaves the chat busy", () => {
+    let chat = createChat("c1");
+    chat = appendUserTurn(chat, { messageId: "u1", text: "hi", context: [] }, 0, false);
+    const limited = reduceEvent(chat, {
+      type: "error",
+      kind: "rate-limit" as never,
+      message: "slow down",
+      retryable: true,
+    });
+    expect(limited.state).toBe("starting");
+  });
+
   it("session-ended mid-turn after an exit reconnects; a closed session ends", () => {
     const exit = reduceEvent(base(), {
       type: "session-ended",

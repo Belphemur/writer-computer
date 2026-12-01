@@ -23,7 +23,7 @@ use super::config;
 use super::in_force;
 use super::opencode_api::{self as api, *};
 use super::opencode_events::MapState;
-use super::server::{ChatInput, Connection, OpencodeServer, ServerError};
+use super::server::{ChatInput, Connection, OpencodeServer, ServerError, StartStatus};
 use crate::agent::events::*;
 use crate::agent::files::{FileKind, FilePart};
 use crate::agent::permission_update::{allow_rules, updated_permissions, AllowRule};
@@ -131,6 +131,12 @@ enum Problem {
 /// spike), in all: the agent list is looked at, a quarter of a second apart, until then.
 const AGENT_DEADLINE: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 20_000 });
 const AGENT_POLL: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 250 });
+/// How long a posted message may wait for its session's `session.execution.started` (or the inbox
+/// `delivered` of its id) before the turn is ended with an error that says what to look at (a
+/// server that took the prompt and never ran it, or a start blocked behind the user's own servers).
+const START_STALL: Duration = Duration::from_secs(90);
+/// What a chat is told when the server took the message and never started it.
+const NOT_STARTED: &str = "OpenCode took the message but did not start it. Check that a provider is connected, then send again.";
 /// The name of Writer's own instruction entry of a session.
 pub const INSTRUCTION_KEY: &str = "writer";
 /// What a skipped question tells the model.
@@ -226,6 +232,12 @@ struct TState {
     held: Option<HashSet<String>>,
     /// Inbox ids the server delivered (a cancel of one of them is a no-op).
     delivered: HashSet<String>,
+    /// The start watchdog armed for the message posted last: disarmed by the session's
+    /// `execution.started` or the inbox `delivered`, an interrupt, the turn's end or the chat's.
+    watch: Option<u64>,
+    watch_seq: u64,
+    /// The generation whose `start` is waiting on the server (set around `ensure_started`).
+    starting: Option<u64>,
 }
 
 /// A caller of `unqueue` waiting for the server's word on one inbox item.
@@ -243,6 +255,8 @@ struct TInner {
     cmd: UnboundedSender<Cmd>,
     st: Mutex<TState>,
     waiters: Mutex<HashMap<String, Waiter>>,
+    /// The start watchdog's wait ([`START_STALL`]; a rig brings a short one).
+    stall: Duration,
 }
 
 pub struct OpencodeTransport {
@@ -251,6 +265,16 @@ pub struct OpencodeTransport {
 
 impl OpencodeTransport {
     pub fn new(init: TransportInit, server: Arc<OpencodeServer>, policy: Arc<dyn Policy>) -> Self {
+        Self::with_stall(init, server, policy, START_STALL)
+    }
+
+    /// `new` with the start watchdog's wait given.
+    pub fn with_stall(
+        init: TransportInit,
+        server: Arc<OpencodeServer>,
+        policy: Arc<dyn Policy>,
+        stall: Duration,
+    ) -> Self {
         let (cmd, cmd_rx) = unbounded_channel();
         let (ev, ev_rx) = unbounded_channel();
         let sink: super::server::Sink = {
@@ -272,6 +296,7 @@ impl OpencodeTransport {
                 ..TState::default()
             }),
             waiters: Mutex::default(),
+            stall,
         });
         let io = Arc::clone(server.io());
         // both tasks own the chat until their channel closes: the commands queued before a drop
@@ -285,6 +310,12 @@ impl OpencodeTransport {
         let _ = self.inner.cmd.send(cmd);
     }
 
+    /// Whether the start watchdog is armed.
+    #[cfg(test)]
+    pub(super) fn watching(&self) -> bool {
+        self.inner.st.lock().watch.is_some()
+    }
+
     fn gen(&self) -> u64 {
         self.inner.st.lock().gen
     }
@@ -292,7 +323,11 @@ impl OpencodeTransport {
 
 impl Drop for OpencodeTransport {
     fn drop(&mut self) {
-        let key = self.inner.st.lock().key;
+        let key = {
+            let mut st = self.inner.st.lock();
+            st.watch = None;
+            st.key
+        };
         self.inner.server.release(key);
         let _ = self.inner.cmd.send(Cmd::Stop);
     }
@@ -371,7 +406,10 @@ impl Transport for OpencodeTransport {
         {
             return Err(SpawnError::Invalid(why));
         }
-        let _conn: Connection = self.inner.server.ensure_started().map_err(failed)?;
+        self.inner.st.lock().starting = Some(req.gen);
+        let started = self.inner.server.ensure_started();
+        self.inner.st.lock().starting = None;
+        let _conn: Connection = started.map_err(failed)?;
         {
             let mut st = self.inner.st.lock();
             st.gen = req.gen;
@@ -616,6 +654,12 @@ impl TInner {
     }
 
     fn push_mapped(&self, gen: u64, mut m: Mapped) {
+        if m.events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TurnFinished { .. }))
+        {
+            self.st.lock().watch = None;
+        }
         m.taken = self.original(m.taken.take());
         m.accepted = self.original(m.accepted.take());
         if m.events.is_empty() && m.tasks.is_empty() && m.taken.is_none() && m.accepted.is_none() {
@@ -667,9 +711,16 @@ impl TInner {
             ApiError::Status { status: 429, .. } => AgentErrorKind::RateLimit,
             _ => AgentErrorKind::Api,
         };
+        log::warn!(target: "opencode", "opencode: a call failed ({e}), the turn ends");
+        self.fail_with(gen, kind, e.to_string(), finishes_turn);
+    }
+
+    /// An error card, ending the turn when it was a start; the server is stopped afterwards when
+    /// the gate asked for it.
+    fn fail_with(&self, gen: u64, kind: AgentErrorKind, message: String, finishes_turn: bool) {
         let mut events = vec![AgentEvent::Error {
             kind,
-            message: e.to_string(),
+            message: message.clone(),
             retryable: false,
         }];
         if finishes_turn {
@@ -681,7 +732,7 @@ impl TInner {
                 is_error: true,
                 result: None,
                 session_id: self.st.lock().session.clone(),
-                errors: vec![e.to_string()],
+                errors: vec![message],
             });
         }
         self.events(gen, events);
@@ -705,7 +756,7 @@ impl TInner {
         st.gen == gen && st.ended != Some(gen)
     }
 
-    async fn run(&self, cmd: Cmd) {
+    async fn run(self: &Arc<Self>, cmd: Cmd) {
         let gated = match &cmd {
             Cmd::Open { gen }
             | Cmd::Interrupt { gen }
@@ -722,6 +773,7 @@ impl TInner {
             Cmd::Open { gen } => self.open(gen).await,
             Cmd::Send(s) => self.send(s).await,
             Cmd::Interrupt { gen } => {
+                self.st.lock().watch = None;
                 if let Some((client, session)) = self.live() {
                     if let Err(e) = interrupt(&client, &session, false).await {
                         self.failed(gen, e, false);
@@ -871,7 +923,16 @@ impl TInner {
         if self.server.in_force(conn.epoch) {
             return Ok(());
         }
-        self.check_in_force(client).await?;
+        let began = Instant::now();
+        log::info!(target: "opencode", "opencode: checking that the server runs Writer's configuration (waits up to {} s)", AGENT_DEADLINE.as_secs());
+        let checked = self.check_in_force(client).await;
+        log::info!(
+            target: "opencode",
+            "opencode: the configuration check {} after {} ms",
+            if checked.is_ok() { "passed" } else { "failed" },
+            began.elapsed().as_millis()
+        );
+        checked?;
         self.server.mark_in_force(conn.epoch);
         Ok(())
     }
@@ -1034,6 +1095,8 @@ impl TInner {
             st.announced = Some(gen);
             st.system_prompt.clone()
         };
+        let began = Instant::now();
+        log::info!(target: "opencode", "opencode: announcing the session (instructions, models, skills, commands, MCP servers)");
         if let Some(prompt) = prompt {
             if !self.put_instructions(gen, client, session, prompt).await {
                 return;
@@ -1069,6 +1132,7 @@ impl TInner {
                 self.server.connection().map(|c| c.version),
             )
         };
+        log::info!(target: "opencode", "opencode: the session is announced after {} ms", began.elapsed().as_millis());
         self.events(
             gen,
             vec![AgentEvent::SessionStarted {
@@ -1186,11 +1250,14 @@ impl TInner {
             permissions: Some(self.policy.session_rules(mode)).filter(|r| !r.is_empty()),
             parentID: None,
         };
+        log::info!(target: "opencode", "opencode: creating the session");
+        let began = Instant::now();
         let v = client.send(&api::SESSION_CREATE, &[], &body, SHORT).await?;
         let created: Data<SessionInfo> = serde_json::from_value(v)
             .map_err(|_| ApiError::Transport("unreadable reply".into()))?;
         let id = created.data.id;
         self.ready(gen, client, &id).await?;
+        log::info!(target: "opencode", "opencode: the session is ready after {} ms", began.elapsed().as_millis());
         Ok(id)
     }
 
@@ -1217,7 +1284,7 @@ impl TInner {
         }
     }
 
-    async fn send(&self, s: SendCmd) {
+    async fn send(self: &Arc<Self>, s: SendCmd) {
         let gen = s.gen;
         let Some(client) = self.client() else {
             return self.gone(gen);
@@ -1256,6 +1323,10 @@ impl TInner {
             files: s.files.clone(),
             delivery: s.delivery.map(String::from),
         };
+        // armed before the post: the server can say it started before the reply is read
+        if s.start {
+            self.arm_watch(gen, session.clone());
+        }
         let mut sent = client
             .send(&api::PROMPT, &[("sessionID", &session)], &body, LONG)
             .await;
@@ -1280,7 +1351,11 @@ impl TInner {
                 .await;
         }
         if let Err(e) = sent {
+            self.st.lock().watch = None;
             return self.refuse(&s, e);
+        }
+        if s.start {
+            log::info!(target: "opencode", "opencode: the server took the message, waiting for its turn to start");
         }
         if s.steer {
             // the steering input waits for the running step to be cut
@@ -1288,6 +1363,44 @@ impl TInner {
                 self.failed(gen, e, false);
             }
         }
+    }
+
+    /// Arms the start watchdog for the message about to be posted: when the session has not said
+    /// `execution.started` (or the inbox `delivered`) after the chat's stall wait, the turn ends
+    /// with an error that says what to look at, and the session is cut off so a late start does
+    /// not run on its own. Disarmed by those events, an interrupt, the turn's end and the chat's.
+    /// The task holds the chat weakly: a chat that is gone gets no card.
+    fn arm_watch(self: &Arc<Self>, gen: u64, session: String) {
+        let token = {
+            let mut st = self.st.lock();
+            st.watch_seq += 1;
+            st.watch = Some(st.watch_seq);
+            st.watch_seq
+        };
+        let (weak, stall) = (Arc::downgrade(self), self.stall);
+        self.server.io().spawn(async move {
+            tokio::time::sleep(stall).await;
+            let Some(me) = weak.upgrade() else { return };
+            {
+                let mut st = me.st.lock();
+                if st.watch != Some(token) {
+                    return;
+                }
+                st.watch = None;
+            }
+            if !me.current(gen) {
+                return;
+            }
+            log::warn!(
+                target: "opencode",
+                "opencode: no execution started {} ms after the message was posted, the turn is ended",
+                stall.as_millis()
+            );
+            me.fail_with(gen, AgentErrorKind::Api, NOT_STARTED.into(), true);
+            if let Some(client) = me.client() {
+                let _ = interrupt(&client, &session, false).await;
+            }
+        });
     }
 
     async fn permission(
@@ -1603,6 +1716,16 @@ impl TInner {
 
     /// One thing the server said, for this chat.
     async fn event(&self, ev: WireEvent) {
+        // the session says its turn started: the start watchdog's one signal
+        if matches!(
+            ev.kind.as_str(),
+            "session.execution.started" | "session.inbox.delivered"
+        ) {
+            let mut st = self.st.lock();
+            if st.session.as_deref() == ev.data["sessionID"].as_str() {
+                st.watch = None;
+            }
+        }
         if ev.kind == "model.updated" {
             if let Some(client) = self.client() {
                 let limits = self.limits(&client).await;
@@ -1748,6 +1871,26 @@ async fn events(inner: Arc<TInner>, mut rx: UnboundedReceiver<ChatInput>) {
                 {
                     inner.put_instructions(gen, &client, &session, prompt).await;
                 }
+            }
+            // what a start that is running is doing, for the chat whose start it is
+            ChatInput::Start(status) => {
+                let Some(gen) = inner.st.lock().starting else {
+                    continue;
+                };
+                let (text, lasting) = match status {
+                    StartStatus::LoadingConfig => ("Loading your OpenCode config…", false),
+                    StartStatus::ConfigSkipped => (
+                        "Started without your OpenCode config (it took too long)",
+                        true,
+                    ),
+                };
+                inner.events(
+                    gen,
+                    vec![AgentEvent::Notice {
+                        text: text.into(),
+                        lasting,
+                    }],
+                );
             }
             ChatInput::Down(exit) => {
                 let gen = inner.st.lock().gen;

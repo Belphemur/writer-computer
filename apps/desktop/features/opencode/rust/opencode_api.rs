@@ -286,6 +286,12 @@ pub struct StructuredError {
     pub kind: String,
     #[serde(default)]
     pub message: String,
+    /// The HTTP status of the provider's answer, when it had one.
+    #[serde(default)]
+    pub status: Option<u16>,
+    /// How long the provider asked to wait before another try.
+    #[serde(default, rename = "retryAfterMs")]
+    pub retry_after_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -477,7 +483,7 @@ events! {
     InboxDelivered = "session.inbox.delivered" { sessionID: String, inboxID: String }
     InboxCancelled = "session.inbox.cancelled" { sessionID: String, inboxID: String }
     JobUpdated = "experimental.job.updated" { info: JobInfo }
-    RetryScheduled = "session.retry.scheduled" { sessionID: String, assistantMessageID: String, attempt: u32, error: StructuredError }
+    RetryScheduled = "session.retry.scheduled" { sessionID: String, assistantMessageID: String, attempt: u32, at: Option<u64>, error: StructuredError }
 }
 
 // ---------------------------------------------------------------------------------------------

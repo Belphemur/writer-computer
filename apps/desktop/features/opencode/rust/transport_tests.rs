@@ -70,10 +70,24 @@ impl Rig {
         Rig::build(version, setup, policy)
     }
 
+    /// A rig whose start watchdog waits `stall` (the others wait a minute: it never fires).
+    fn stalled(stall: Duration) -> Rig {
+        Rig::build_stalled("2.4.0", |_| {}, policy, stall)
+    }
+
     fn build(
         version: &str,
         setup: impl FnOnce(&FakeLauncher),
         policy: impl FnOnce(&std::path::Path) -> Arc<ModePolicy>,
+    ) -> Rig {
+        Rig::build_stalled(version, setup, policy, Duration::from_secs(60))
+    }
+
+    fn build_stalled(
+        version: &str,
+        setup: impl FnOnce(&FakeLauncher),
+        policy: impl FnOnce(&std::path::Path) -> Arc<ModePolicy>,
+        stall: Duration,
     ) -> Rig {
         let h = harness(version);
         setup(&h.launcher);
@@ -81,7 +95,7 @@ impl Rig {
         let (tx, rx) = channel();
         let root = h.dir.path().canonicalize().unwrap();
         let cwd = root.join("project");
-        let t = OpencodeTransport::new(
+        let t = OpencodeTransport::with_stall(
             TransportInit {
                 procs: Arc::default(),
                 label: "t".into(),
@@ -93,6 +107,7 @@ impl Rig {
             },
             Arc::clone(&h.server),
             policy,
+            stall,
         );
         Rig {
             h,
@@ -1264,6 +1279,137 @@ fn a_command_of_an_ended_generation_is_dropped_and_the_next_start_makes_the_sess
             .any(|i| i.gen == 1 && matches!(&i.message, Message::Mapped(_))),
         "nothing of the dropped generation reaches the chat"
     );
+}
+
+/// The no-credentials model list (the free built-in models, as the real server answers it) does
+/// not refuse a turn: a missing sign-in arrives as `provider.auth` from the server, not as a
+/// pre-send guess from the list (issue #9).
+#[test]
+fn the_no_credentials_model_list_does_not_refuse_the_message() {
+    let r = Rig::new("2.4.0");
+    r.first_message();
+    assert!(!r
+        .events()
+        .iter()
+        .any(|e| matches!(e, AgentEvent::Error { .. })));
+    wait_for("the prompt", 10, || {
+        !r.fake().find("POST", "/prompt").is_empty()
+    });
+}
+
+/// A prompt the server took and never started (no `execution.started`) ends the turn with an
+/// error that says what to look at, and cuts the session off.
+#[test]
+fn a_message_the_server_took_and_never_started_ends_with_an_error_after_the_wait() {
+    let r = Rig::stalled(Duration::from_millis(300));
+    r.first_message();
+    r.until("the stall error", |l| {
+        l.iter().any(|i| matches!(&i.message, Message::Mapped(m) if m.events.iter().any(|e| matches!(e, AgentEvent::TurnFinished { is_error: true, .. }))))
+    });
+    let events = r.events();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::Error { kind: AgentErrorKind::Api, message, .. } if message.contains("did not start")
+    )));
+    wait_for("the interrupt", 10, || {
+        !r.fake().find("POST", "/interrupt").is_empty()
+    });
+}
+
+fn no_stall_error(r: &Rig) -> bool {
+    !r.events().iter().any(|e| {
+        matches!(
+            e,
+            AgentEvent::Error { message, .. } if message.contains("did not start")
+        )
+    })
+}
+
+/// The session's own `execution.started` disarms the watchdog, then silence: no false error.
+#[test]
+fn a_turn_whose_execution_started_is_never_called_stalled() {
+    let r = Rig::stalled(Duration::from_millis(200));
+    r.first_message();
+    let fake = r.fake();
+    wait_for("the stream", 5, || fake.streams() == 1);
+    assert!(r.t.watching());
+    emit_of(&fake, "text", "session.execution.started");
+    wait_for("the watchdog is disarmed", 5, || !r.t.watching());
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(no_stall_error(&r));
+}
+
+/// An interrupt inside the window disarms it: no "did not start" card afterwards.
+#[test]
+fn an_interrupt_inside_the_wait_leaves_no_stall_card() {
+    let r = Rig::stalled(Duration::from_millis(400));
+    r.first_message();
+    assert!(r.t.watching());
+    r.t.interrupt();
+    wait_for("the watchdog is disarmed", 5, || !r.t.watching());
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(no_stall_error(&r));
+}
+
+/// A user config that is slow to load: the chat whose start waits hears "loading" (a banner)
+/// once the read has taken a moment, then, when the wait ends, the lasting "started without it"
+/// notice, both on the start's generation and before the session starts.
+#[test]
+fn a_slow_config_read_tells_the_starting_chat_loading_then_started_without_it() {
+    let r = Rig::with("2.4.0", |l| {
+        *l.delays.lock() = vec![("/api/config".into(), Duration::from_secs(4))];
+    });
+    r.start(7, false, "chat").unwrap();
+    r.until("both notices", |l| {
+        let notices: Vec<bool> = l
+            .iter()
+            .filter(|i| i.gen == 7)
+            .filter_map(|i| match &i.message {
+                Message::Mapped(m) => Some(m.events.clone()),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|e| match e {
+                AgentEvent::Notice { lasting, .. } => Some(lasting),
+                _ => None,
+            })
+            .collect();
+        notices == [false, true]
+    });
+    let texts: Vec<String> = r
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            AgentEvent::Notice { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "Loading your OpenCode config…",
+            "Started without your OpenCode config (it took too long)"
+        ]
+    );
+}
+
+/// A server that exits at launch is a failed start whose error carries the stderr tail: the chat
+/// gets `SpawnError::Failed` with it, not a silent wait.
+#[test]
+fn a_server_that_exits_at_launch_fails_the_start_with_the_tail_in_the_message() {
+    let r = Rig::with("2.4.0", |l| {
+        *l.fail.lock() = Some(super::server::LaunchError::Failed(
+            "OpenCode exited while starting (exit code 1). Last output: boom".into(),
+        ));
+    });
+    let err = r.start(1, false, "chat").err().unwrap();
+    match err {
+        SpawnError::Failed { kind, message, .. } => {
+            assert_eq!(kind, AgentErrorKind::SpawnFailed);
+            assert!(message.contains("Last output: boom"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]

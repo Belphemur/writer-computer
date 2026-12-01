@@ -241,6 +241,18 @@ pub fn truncate_in_place(s: &mut String, max: usize) {
     s.push_str("…[truncated]");
 }
 
+/// The last `max` bytes of `s`, cut on a char boundary, with the cut marked at the front.
+pub fn tail_truncated(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_owned();
+    }
+    let mut from = s.len() - max;
+    while !s.is_char_boundary(from) {
+        from += 1;
+    }
+    format!("…{}", &s[from..])
+}
+
 pub fn truncated(s: &str, max: usize) -> String {
     let mut out = s.to_owned();
     truncate_in_place(&mut out, max);

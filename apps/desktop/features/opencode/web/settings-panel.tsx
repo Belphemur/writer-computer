@@ -29,6 +29,13 @@ import { SavedRules } from "./saved-rules";
 const BUTTON =
   "shrink-0 rounded-lg border border-[var(--line-subtle)] px-3 py-1.5 text-[13px] text-[var(--text-primary)] transition-colors hover:bg-[var(--surface-subtle-strong)] disabled:opacity-50";
 
+/** The one line shown when Writer runs OpenCode without the user's own config, by why. */
+const CONFIG_SKIPPED: Record<Exclude<GlobalConfig, "loaded">, string> = {
+  "skipped-mcp-policy":
+    "Your OpenCode config sets an MCP policy, so Writer uses its own config only.",
+  "skipped-slow": "Your OpenCode config took too long to load, so Writer uses its own config only.",
+};
+
 const describe = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 const text = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
@@ -152,9 +159,9 @@ export function OpencodeSettingsPanel() {
         Your global OpenCode config, plugins and instructions apply. Its MCP servers stay off until
         you switch them on below. Global permission allows do not apply here.
       </p>
-      {globalConfig === "skipped-mcp-policy" && (
+      {globalConfig && globalConfig !== "loaded" && (
         <p data-opencode-config-skipped className="px-4 pb-3 text-[13px] text-[var(--text-muted)]">
-          Your OpenCode config sets an MCP policy, so Writer uses its own config only.
+          {CONFIG_SKIPPED[globalConfig]}
         </p>
       )}
       {state.status === "loading" && (

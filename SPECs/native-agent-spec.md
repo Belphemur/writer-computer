@@ -296,6 +296,10 @@ Decision: [ADR 2026-11-18](../docs/decisions/2026-11-18-show-a-chats-changed-not
 
 Tests: `changes_tests.rs` (first-touch baseline across turns, sub-agent author, kinds, detail diff, limits and exclusions, per chat and vault), `runner_tests::a_sub_agent_edit_sends_the_session_changes_live_and_the_detail_diffs_it`, `chat_store_tests::bound_note_keeps_the_session_changes_list_it_trims_around`, `tests/agent-session-changes.test.tsx` and `agent-session-changes-tab-store.test.ts`.
 
+### 3.15a Retrying: one status line, never a card (issue #9)
+
+A backend that retries a request by itself sends `AgentEvent::Retrying {attempt, maxAttempts, delayMs, cause}` (`cause`: `rate-limit`, `overloaded`, `network`, `provider`, a class only, never the provider's text). The reducer keeps it in the transient `chat.retry` (never in a turn, never saved to the chat note) and the chat stays busy (`running` or `starting`, never `idle`). The turn footer shows it where "Working" is, with the same spinner: "Retrying in 12s (attempt 2 of 5) · rate limit", counting down each second, "Retrying now (...)" past the due time, without a time or a maximum when the backend gives none (`retryText` in `lib/timeline.ts`). The next event of the turn clears it. If the retries run out, the turn's own `error` is the one card. Both backends feed it: OpenCode's `session.retry.scheduled` (`SPECs/opencode-backend-spec.md` section 6) and Claude's `system` / `api_retry` (`attempt`, `max_retries`, `retry_delay_ms`, `error_status`, `error`; the documented shape, not captured with a real run, so its mapper test is SYNTHETIC). A start can also say what it is doing: `AgentEvent::Notice {text, lasting}` (a banner the session start clears, or a lasting chat notice).
+
 ## 4. Projects
 
 (ADR: projects as folders.) A project is a vault folder containing `project.md` and an `AGENTS.md`.

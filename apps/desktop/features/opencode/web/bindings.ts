@@ -53,7 +53,12 @@ export type GlobalConfig =
  *  Not loaded: the user's config sets an `mcp.use` policy, which Writer cannot hold off before
  *  a server may start once, so this server runs on Writer's configuration alone.
  */
-"skipped-mcp-policy";
+"skipped-mcp-policy" | 
+/**
+ *  Not loaded: reading it took longer than [`CONFIG_READ_WAIT`] (a server of the user's that
+ *  does not start), so this server runs on Writer's configuration alone.
+ */
+"skipped-slow";
 
 /**
  *  One row of the table. Prices are USD per million tokens, the first price tier (the one a short

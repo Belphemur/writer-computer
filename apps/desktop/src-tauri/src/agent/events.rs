@@ -114,6 +114,33 @@ pub enum AgentErrorKind {
     Unknown,
 }
 
+/// Why the backend is retrying a request, as a class (never the provider's own text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "kebab-case")]
+pub enum RetryCause {
+    RateLimit,
+    Overloaded,
+    Network,
+    Provider,
+}
+
+impl RetryCause {
+    /// The class of a failure from its HTTP status (when it had one) and the backend's own error
+    /// name (`rate_limit`, `overloaded_error`, `ECONNRESET`...), matched loosely and never kept.
+    pub fn classify(status: Option<u16>, name: &str) -> Self {
+        let name = name.to_ascii_lowercase();
+        match status {
+            Some(429) => Self::RateLimit,
+            Some(503 | 529) => Self::Overloaded,
+            Some(_) => Self::Provider,
+            None if name.contains("rate") => Self::RateLimit,
+            None if name.contains("overload") => Self::Overloaded,
+            None if name.contains("provider") || name.contains("api") => Self::Provider,
+            None => Self::Network,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "kebab-case")]
 pub enum SessionEndReason {
@@ -333,6 +360,22 @@ pub enum AgentEvent {
         /// github connected"); `None` for the user's own "Reload session".
         reason: Option<String>,
     },
+    /// The backend is retrying a request after a failure it expects to get past. Transient: shown
+    /// as a small status line with a countdown, never as an error card, and never stored in the
+    /// chat note; the next event of the turn clears it, and if the retries run out the turn's
+    /// own `error` is the one card.
+    Retrying {
+        attempt: u32,
+        /// The most tries, when the backend says.
+        max_attempts: Option<u32>,
+        /// Milliseconds until the next try, when the backend says.
+        delay_ms: Option<u64>,
+        cause: RetryCause,
+    },
+    /// A backend's word on what a start is doing ("Loading your OpenCode config…"). Never stored
+    /// in the chat note. `lasting: false` is a banner the next activity clears; `true` stays as the
+    /// chat's notice (a start that went another way than the user set up).
+    Notice { text: String, lasting: bool },
     /// Runner-originated: the CLI never acknowledged a steer within `Timing::steer_ack` (its
     /// `message_id` is the one `agent_steer` was given), or a message written with `agent_queue`
     /// is gone from the CLI's queue (never echoed, its turn failed, the user stopped). The
@@ -1152,6 +1195,16 @@ mod tests {
             },
             AgentEvent::MessageReceived {
                 message_id: "m".into(),
+            },
+            AgentEvent::Notice {
+                text: "Loading".into(),
+                lasting: false,
+            },
+            AgentEvent::Retrying {
+                attempt: 2,
+                max_attempts: Some(5),
+                delay_ms: Some(12_000),
+                cause: RetryCause::RateLimit,
             },
             AgentEvent::SessionReloaded { reason: None },
             AgentEvent::SessionReloaded {

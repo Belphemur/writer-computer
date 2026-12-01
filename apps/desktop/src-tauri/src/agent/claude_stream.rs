@@ -345,6 +345,25 @@ impl ClaudeStreamMapper {
                     });
                 }
             }
+            // The CLI retrying a request by itself (documented `system` / `api_retry`; not captured
+            // with a real run, so the fixture is synthetic): a status, never an error. Only the
+            // class of the failure is kept, not its text.
+            Some("api_retry") => {
+                out.events.push(AgentEvent::Retrying {
+                    attempt: v.get("attempt").and_then(Value::as_u64).unwrap_or(1) as u32,
+                    max_attempts: v
+                        .get("max_retries")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as u32),
+                    delay_ms: v.get("retry_delay_ms").and_then(Value::as_u64),
+                    cause: RetryCause::classify(
+                        v.get("error_status")
+                            .and_then(Value::as_u64)
+                            .and_then(|n| u16::try_from(n).ok()),
+                        str_of(v, "error").unwrap_or(""),
+                    ),
+                });
+            }
             _ => {}
         }
     }
@@ -2318,6 +2337,35 @@ mod tests {
                 "{input}"
             );
         }
+    }
+
+    /// SYNTHETIC (the documented `system` / `api_retry` shape, not recorded): a retry is a status
+    /// with its class, never an error event, and the provider's text is not kept.
+    #[test]
+    fn an_api_retry_is_a_retrying_status_with_a_cause_class_and_no_error() {
+        let mut m = ClaudeStreamMapper::new();
+        let out = m.map_line(
+            r#"{"type":"system","subtype":"api_retry","attempt":2,"max_retries":10,"retry_delay_ms":12000,"error_status":429,"error":"rate_limit","session_id":"s"}"#,
+        );
+        assert_eq!(
+            out.events,
+            vec![AgentEvent::Retrying {
+                attempt: 2,
+                max_attempts: Some(10),
+                delay_ms: Some(12_000),
+                cause: RetryCause::RateLimit,
+            }]
+        );
+        let out = m.map_line(
+            r#"{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":500,"error_status":null,"error":"unknown"}"#,
+        );
+        assert!(matches!(
+            out.events[0],
+            AgentEvent::Retrying {
+                cause: RetryCause::Network,
+                ..
+            }
+        ));
     }
 
     #[test]

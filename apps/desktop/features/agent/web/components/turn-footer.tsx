@@ -1,7 +1,12 @@
-import { useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useHoverTooltip } from "@/components/hover-tooltip";
-import type { Turn } from "@features/agent/web/lib/transcript";
-import { formatCost, formatDuration, formatTokens } from "@features/agent/web/lib/timeline";
+import type { RetryStatus, Turn } from "@features/agent/web/lib/transcript";
+import {
+  formatCost,
+  formatDuration,
+  formatTokens,
+  retryText,
+} from "@features/agent/web/lib/timeline";
 import { Spinner } from "./agent-icon";
 import { TokenBreakdown } from "./token-breakdown";
 
@@ -35,7 +40,22 @@ export function turnTokensText(turn: Turn): string | null {
 /** "Worked for 1m 32s" with request count and output tokens; `role="status"` announces "Working"
  *  once and the outcome once (never per delta). Hovering the tokens shows the turn's summed
  *  breakdown. */
-export function TurnFooter({ turn }: { turn: Turn }) {
+/** The clock of a countdown: `Date.now()`, ticking each second while `active`. */
+function useNow(active: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    setNow(Date.now());
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [active]);
+  return now;
+}
+
+export function TurnFooter({ turn, retry = null }: { turn: Turn; retry?: RetryStatus | null }) {
+  // a running turn that is retrying says so where it says "Working": a small line, no card
+  const retrying = turn.status === "running" ? retry : null;
+  const now = useNow(retrying !== null);
   const u = turn.usage;
   const tokens = turnTokensText(turn);
   // `always` shows the tooltip without truncation, so the label ref is never measured
@@ -55,7 +75,9 @@ export function TurnFooter({ turn }: { turn: Turn }) {
       className="flex items-center gap-2 px-1 text-[11.5px] text-text-muted"
     >
       {turn.status === "running" && <Spinner size={12} />}
-      <span>{statusText(turn)}</span>
+      <span {...(retrying ? { "data-agent-retry": "" } : {})}>
+        {retrying ? retryText(retrying, now) : statusText(turn)}
+      </span>
       {tokens && (
         <span {...(u ? triggerProps : {})} aria-label="Token usage">
           · {tokens}
