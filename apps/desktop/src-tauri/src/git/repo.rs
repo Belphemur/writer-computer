@@ -1137,9 +1137,11 @@ impl Repo {
         if super::sync::interrupted(&self.root) {
             return Err(Error::Operation(super::sync::INTERRUPTED.into()));
         }
-        let ids = self.identities()?;
-        // asked before anything is written: signing on and git unable to sign makes no commit
+        // asked before anything is written: signing on and git unable to sign makes no commit.
+        // Before the identity too: an untrusted folder's own config (its user.name) is ignored, so
+        // asking the identity first would report a missing identity instead of the real cause.
         let signer = self.signer()?;
+        let ids = self.identities()?;
         let repo = &self.repo;
         let now = gix::date::Time::now_local_or_utc();
         let sig_of = |who: &Identity| Sig {
