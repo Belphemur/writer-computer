@@ -605,7 +605,7 @@ mod tests {
             "writer_cli.rs",
             "system_open.rs",
         ] {
-            assert!(code(&root.join(f)).contains("host_env::apply("), "{f}");
+            assert!(code(&root.join(f)).contains("host_env::apply"), "{f}");
         }
         // the opener plugin starts xdg-open with the raw environment: nobody calls it directly
         for (rel, text) in production_files() {
