@@ -9,7 +9,12 @@ describe("chat image target", () => {
   it("takes vault files and folders from the sidebar drag and Finder paths from the OS drop", () => {
     const attach = vi.fn();
     const setOver = vi.fn();
-    const off = registerChatImageTarget({ contains: (x) => x < 100, attach, setOver });
+    const off = registerChatImageTarget({
+      contains: (x) => x < 100,
+      attach,
+      setOver,
+      dropEditorText: vi.fn(),
+    });
     expect(dropVaultFilesOnTarget(50, 0, [{ path: "Img/a.png", isDir: false }])).toBe(true);
     expect(attach).toHaveBeenLastCalledWith([{ kind: "vault", path: "Img/a.png", isDir: false }]);
     expect(dropVaultFilesOnTarget(50, 0, [{ path: "Img", isDir: true }])).toBe(true);

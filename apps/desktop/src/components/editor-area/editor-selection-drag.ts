@@ -4,6 +4,8 @@ import { MAX_SELECTION_RANGES, nonEmptyRanges, selectionsOf } from "@/hooks/edit
 import { getWorkspaceRoot } from "@/hooks/workspace-api";
 import {
   EDITOR_DRAG_MIME,
+  beginEditorDrag,
+  endEditorDrag,
   EDITOR_DRAG_TOO_MANY_MIME,
   encodeEditorDragSource,
 } from "@/lib/editor-drag-source";
@@ -20,6 +22,7 @@ export function editorSelectionDragExtension(): Extension {
   return EditorView.domEventHandlers({
     dragstart(event, view) {
       const { dataTransfer, target } = event;
+      beginEditorDrag(null);
       if (!dataTransfer || (target instanceof HTMLElement && target.draggable)) return false;
       const ranges = nonEmptyRanges(view.state.selection);
       const path = view.state.facet(editorNotePath)();
@@ -27,13 +30,17 @@ export function editorSelectionDragExtension(): Extension {
       if (ranges.length === 0 || !root || !relativeInVault(path, root)) return false;
       if (ranges.length > MAX_SELECTION_RANGES) {
         dataTransfer.setData(EDITOR_DRAG_TOO_MANY_MIME, String(ranges.length));
+        beginEditorDrag({ source: [], tooMany: true });
         return false;
       }
       const content = view.state.doc.toString();
-      dataTransfer.setData(
-        EDITOR_DRAG_MIME,
-        encodeEditorDragSource(selectionsOf(path, content, ranges)),
-      );
+      const source = selectionsOf(path, content, ranges);
+      dataTransfer.setData(EDITOR_DRAG_MIME, encodeEditorDragSource(source));
+      beginEditorDrag({ source, tooMany: false });
+      return false;
+    },
+    dragend(event) {
+      endEditorDrag(event.dataTransfer?.dropEffect ?? "none");
       return false;
     },
   });

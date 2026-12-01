@@ -72,6 +72,8 @@ Done in code and tested (Rust and jsdom). Not yet seen in a running app. One lin
 
 Open code tasks.
 
+- Internal drags are swallowed on macOS: `tauri-runtime-wry`'s drag-drop handler always returns true, so wry never calls super and the page gets no HTML5 drag events for a drag that starts in the window (moving text inside a note, the stuck selection that may follow, dragging text into the composer's text area). Dragging note text onto the composer is routed by position meanwhile (ADR addendum 2026-12-01). The real fix is a patched `tauri-runtime-wry` that returns false for a pathless internal drag; needs an ADR and the maintainer's approval for the patch.
+
 - Review: OpenCode auto mode answers codemode calls and read-only shell commands itself; every unquoted glob, brace, `=word`, expansion and `cd` asks (`ls *.md` asks), `jq` is off the read-only list (decided in auto mode).
 - Review: in auto, codemode answers every inner MCP action, writes by any enabled global MCP server included (the user said "fully"). Decided 2026-12-01 with the user: auto lets everything through; the other modes auto-approve only Writer's own read and edit tools (direct or in codemode), never delete, move, restore, sync, archive or `run_python_online`.
 - Review: Python sandbox: online runs are refused on Linux (the shared network namespace exposes localhost and abstract sockets) and deny unix sockets and localhost on macOS but not the Mac's own LAN address; the Landlock fallback fails closed with a libc seccomp filter (socket, x32, io_uring); the environment cache is LRU-bound (8 envs, 2 GiB); `run_python` stays allowed in plan mode, with package names as a known low-bandwidth channel (decided in auto mode).

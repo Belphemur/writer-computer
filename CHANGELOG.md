@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Agent: dragging selected note text onto the chat composer pins it as a quote with its lines on macOS, where the drop never arrived before.
 - OpenCode: outside auto mode, Writer's own read and edit tools run without a card, called directly or through codemode; deleting, moving, git restore and sync, archiving a project, online Python and overwriting a note still ask. In auto, everything runs.
 - OpenCode: a "⋯" menu beside the models search in Settings > Agent > OpenCode enables or disables every model matching the tab, chips and search at once.
 - Linux: the window's close button closes it at once, after saving unsaved notes, drawings and agent chats; closing one of several windows closes only that one, and switching or closing a vault no longer freezes the window. Refs #10.

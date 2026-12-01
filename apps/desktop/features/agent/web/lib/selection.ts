@@ -13,7 +13,11 @@ import {
   type ActiveSelection,
 } from "@/hooks/editor-api";
 import { showEditorNotice } from "@/components/editor-area/editor-notice-store";
-import { editorDragSourceOf, isTooManyEditorDrag } from "@/lib/editor-drag-source";
+import {
+  editorDragSourceOf,
+  isTooManyEditorDrag,
+  type ActiveEditorDrag,
+} from "@/lib/editor-drag-source";
 import { relativeInVault } from "@/lib/paths";
 import type { SelectionRef } from "./events";
 
@@ -40,15 +44,23 @@ export function selectionRefsOfView(view: EditorView, root: string | null): Sele
   return refsOf(selectionsOf(path, content, nonEmptyRanges(view.state.selection)), root);
 }
 
+/** What a drop of note text carries: the refs of the dragged ranges, or the "too many" marker. */
+export type SelectionDrop = { refs: SelectionRef[]; tooMany: boolean };
+
 /** What a drop of editor text carries here: the refs of the dragged ranges (empty for any other
  *  drag, a foreign text drop, files, and a source outside the vault), or `tooMany` for the marker
  *  a drag of more than `MAX_SELECTION_RANGES` ranges sets. A drop with refs or `tooMany` is the
  *  composer's to claim; anything else stays plain text or a file. */
-export function selectionDropOf(
-  data: DataTransfer | null,
-  root: string | null,
-): { refs: SelectionRef[]; tooMany: boolean } {
-  return { refs: refsOf(editorDragSourceOf(data), root), tooMany: isTooManyEditorDrag(data) };
+export function selectionDropOf(data: DataTransfer | null, root: string | null): SelectionDrop {
+  return selectionDropOfDrag(
+    { source: editorDragSourceOf(data), tooMany: isTooManyEditorDrag(data) },
+    root,
+  );
+}
+
+/** The same, for the drag the OS dispatcher reports by position only (`activeEditorDrag`). */
+export function selectionDropOfDrag(drag: ActiveEditorDrag, root: string | null): SelectionDrop {
+  return { refs: refsOf(drag.source, root), tooMany: drag.tooMany };
 }
 
 const refsOf = (sels: readonly ActiveSelection[], root: string | null): SelectionRef[] =>

@@ -36,8 +36,11 @@ import { editorSelectionDragExtension } from "@/components/editor-area/editor-se
 import {
   EDITOR_DRAG_MIME,
   EDITOR_DRAG_TOO_MANY_MIME,
+  activeEditorDrag,
+  END_BACKSTOP_MS,
   editorDragSourceOf,
 } from "@/lib/editor-drag-source";
+import { createOsDropHandler } from "@/lib/os-drop";
 import { useEditorStore } from "@/stores/editor-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 
@@ -228,6 +231,115 @@ describe("drag editor text onto the composer", () => {
     act(() => cardRoot.unmount());
     card.remove();
     await mock.idle(id());
+  });
+
+  // The real window gives the webview no HTML5 drag events (wry answers the OS drag itself): the
+  // drop arrives as Tauri's drag-drop event, a position and no paths. jsdom's rects are all zero,
+  // so (0, 0) is "over the composer".
+  describe("through the OS drop dispatcher (what a real window delivers)", () => {
+    const osDrop = (type: "enter" | "over" | "drop") =>
+      createOsDropHandler("macos")({ type, paths: [], position: { x: 0, y: 0 } } as never);
+
+    it("a drop with no paths pins the dragged note text, with its exact lines", () => {
+      dragFromEditor("one\ntwo words\nthree\nfour", [[8, 19]]);
+      act(() => osDrop("enter"));
+      expect(box().hasAttribute("data-drop-active")).toBe(true);
+      act(() => osDrop("drop"));
+      expect(box().hasAttribute("data-drop-active")).toBe(false);
+      expect(mentions()).toEqual([
+        {
+          kind: "selection",
+          path: "Notes/Plan.md",
+          text: "words\nthree",
+          fromLine: 2,
+          toLine: 3,
+        },
+      ]);
+    });
+
+    // dragstart, then dragend with the drag's drop effect, as WebKit orders them
+    function dragAndEnd(effect: string) {
+      const view = new EditorView({
+        state: EditorState.create({
+          doc: "abc",
+          selection: EditorSelection.single(0, 3),
+          extensions: [editorNotePath.of(() => "/v/Notes/Plan.md"), editorSelectionDragExtension()],
+        }),
+        parent: document.body,
+      });
+      view.contentDOM.dispatchEvent(dragEvent("dragstart", transfer()));
+      const dt = transfer();
+      Object.assign(dt, { dropEffect: effect });
+      view.contentDOM.dispatchEvent(dragEvent("dragend", dt));
+      view.destroy();
+    }
+
+    it("dragend before the OS drop (a copy) still pins: the order is not guaranteed", () => {
+      dragAndEnd("copy");
+      expect(activeEditorDrag()).not.toBeNull();
+      act(() => osDrop("drop"));
+      expect(mentions()).toHaveLength(1);
+    });
+
+    it("dragend with no drop effect (Escape, a refused drop) clears it: nothing pins", () => {
+      dragAndEnd("none");
+      expect(activeEditorDrag()).toBeNull();
+      act(() => osDrop("drop"));
+      expect(mentions()).toEqual([]);
+    });
+
+    it("one drag is one drop: a second OS drop pins nothing more", () => {
+      dragAndEnd("copy");
+      act(() => osDrop("drop"));
+      act(() => osDrop("drop"));
+      expect(mentions()).toHaveLength(1);
+      expect(activeEditorDrag()).toBeNull();
+    });
+
+    it("a press clears a drag whose source was detached mid-drag (no dragend ever came)", () => {
+      const view = new EditorView({
+        state: EditorState.create({
+          doc: "abc",
+          selection: EditorSelection.single(0, 3),
+          extensions: [editorNotePath.of(() => "/v/Notes/Plan.md"), editorSelectionDragExtension()],
+        }),
+        parent: document.body,
+      });
+      view.contentDOM.dispatchEvent(dragEvent("dragstart", transfer()));
+      view.destroy();
+      expect(activeEditorDrag()).not.toBeNull();
+      document.body.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+      expect(activeEditorDrag()).toBeNull();
+      act(() => osDrop("drop"));
+      expect(mentions()).toEqual([]);
+    });
+
+    it("after the backstop a pathless drop pins nothing (the drop went outside the window)", () => {
+      vi.useFakeTimers();
+      try {
+        dragAndEnd("copy");
+        vi.advanceTimersByTime(END_BACKSTOP_MS + 1);
+        expect(activeEditorDrag()).toBeNull();
+        act(() => osDrop("drop"));
+        expect(mentions()).toEqual([]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("a drag of more ranges than the cap pins nothing and says why", () => {
+      const doc = Array.from({ length: MAX_SELECTION_RANGES + 1 }, (_, i) => `l${i}`).join("\n");
+      dragFromEditor(
+        doc,
+        Array.from(
+          { length: MAX_SELECTION_RANGES + 1 },
+          (_, i) => [i * 3, i * 3 + 2] as [number, number],
+        ),
+      );
+      act(() => osDrop("drop"));
+      expect(mentions()).toEqual([]);
+      expect(useEditorNoticeStore.getState().message).toMatch(/At most/);
+    });
   });
 
   it("the highlight survives dragenter/dragleave over children and clears on the last leave", () => {

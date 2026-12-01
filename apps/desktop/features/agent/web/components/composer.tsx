@@ -1,8 +1,8 @@
 import { isolateHistory } from "@codemirror/commands";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type DragEvent } from "react";
 import { showEditorNotice } from "@/components/editor-area/editor-notice-store";
-import { attachSelectionsToDraft, mentionInDraft } from "@features/agent/web/lib/attach-notes";
-import { selectionDropOf, showSelectionLimitNotice } from "@features/agent/web/lib/selection";
+import { mentionInDraft, pinDroppedSelections } from "@features/agent/web/lib/attach-notes";
+import { selectionDropOf, selectionDropOfDrag } from "@features/agent/web/lib/selection";
 import { hasEditorDragSource } from "@/lib/editor-drag-source";
 import {
   decideAgentPermission,
@@ -191,11 +191,8 @@ export function Composer({
       dragDepth.current = 0;
       if (!hasEditorDragSource(e.dataTransfer)) return;
       setDropOver(false);
-      const { refs, tooMany } = selectionDropOf(e.dataTransfer, getWorkspaceRoot());
-      if (refs.length === 0 && !tooMany) return;
+      if (!pinDroppedSelections(selectionDropOf(e.dataTransfer, getWorkspaceRoot()))) return;
       e.preventDefault();
-      if (tooMany) showSelectionLimitNotice();
-      else attachSelectionsToDraft(refs);
     },
   };
   const latestAttach = useRef(attachFiles);
@@ -209,6 +206,8 @@ export function Composer({
         },
         attach: (sources) => void latestAttach.current(sources),
         setOver: setDropOver,
+        dropEditorText: (drag) =>
+          void pinDroppedSelections(selectionDropOfDrag(drag, getWorkspaceRoot())),
       }),
     [],
   );

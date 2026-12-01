@@ -8,6 +8,7 @@
  * another editor behave as before.
  */
 import type { ActiveSelection } from "@/hooks/editor-api";
+import { logger } from "@/lib/logger";
 
 export const EDITOR_DRAG_MIME = "application/x-writer-editor-selection";
 
@@ -67,4 +68,65 @@ export function hasEditorDragSource(data: DataTransfer | null): boolean {
 /** Is the drag the "too many ranges" marker (no list)? */
 export function isTooManyEditorDrag(data: DataTransfer | null): boolean {
   return !!data && Array.from(data.types).includes(EDITOR_DRAG_TOO_MANY_MIME);
+}
+
+/**
+ * The drag in flight, kept beside the one on `dataTransfer`. While the window's drag-drop is on,
+ * the webview delivers no HTML5 `dragenter`/`dragover`/`drop` for any drag (wry answers the OS
+ * itself, so a drag of note text never reaches the page), and Tauri reports only a position. The
+ * OS drop dispatcher (`lib/os-drop`) takes the drag from here on a drop with no paths.
+ *
+ * Order is not guaranteed: WebKit's `dragend` may fire before Tauri's drop event reaches JS. So
+ * `dragend` keeps the drag unless nothing took it (`dropEffect` "none": Escape, a refused drop);
+ * the first OS drop consumes it (`takeEditorDrag`); a timer clears it when the drop went outside
+ * the window and no OS drop ever came. Set at dragstart (`editor-selection-drag.ts`).
+ */
+export type ActiveEditorDrag = { source: EditorDragSource; tooMany: boolean };
+
+/** How long a drag outlives its `dragend`, for an OS drop that comes after it. */
+export const END_BACKSTOP_MS = 1500;
+
+let activeDrag: ActiveEditorDrag | null = null;
+let backstop: ReturnType<typeof setTimeout> | null = null;
+
+function clearActive(): void {
+  activeDrag = null;
+  if (backstop !== null) clearTimeout(backstop);
+  backstop = null;
+}
+
+// A press anywhere means no drag is in flight (the OS sends no pointer events during one): the
+// backstop for a drag whose source node was detached mid-drag, so no `dragend` ever came. Once.
+if (typeof window !== "undefined") window.addEventListener("pointerdown", clearActive, true);
+
+/** Dragstart: this drag replaces any older one. */
+export function beginEditorDrag(drag: ActiveEditorDrag | null): void {
+  clearActive();
+  activeDrag = drag;
+  if (drag) logger.log("debug", "app", "editor drag: dragstart");
+}
+
+/** Dragend with the drag's `dropEffect`. */
+export function endEditorDrag(dropEffect: string): void {
+  if (!activeDrag) return;
+  logger.log("debug", "app", `editor drag: dragend(${dropEffect})`);
+  if (dropEffect === "none") {
+    clearActive();
+    return;
+  }
+  if (backstop !== null) clearTimeout(backstop);
+  backstop = setTimeout(clearActive, END_BACKSTOP_MS);
+}
+
+/** The drag in flight, left in place (the hover highlight). */
+export function activeEditorDrag(): ActiveEditorDrag | null {
+  return activeDrag;
+}
+
+/** An OS drop arrived (`paths` of them): the drag in flight, consumed so one drag is one drop. */
+export function takeEditorDrag(paths: number): ActiveEditorDrag | null {
+  const drag = activeDrag;
+  logger.log("debug", "app", `editor drag: os drop(paths:${paths})${drag ? "" : " no drag"}`);
+  clearActive();
+  return drag;
 }

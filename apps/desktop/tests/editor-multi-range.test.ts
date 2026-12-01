@@ -4,8 +4,8 @@
 import { markdown } from "@codemirror/lang-markdown";
 import { EditorSelection, EditorState } from "@codemirror/state";
 import { GFM } from "@lezer/markdown";
-import { EditorView } from "@codemirror/view";
-import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { EditorView, drawSelection } from "@codemirror/view";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const h = vi.hoisted(() => ({ newTab: vi.fn(), navigate: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: (p: string) => p }));
@@ -16,6 +16,7 @@ vi.mock("@/hooks/editor-api", async (orig) => ({
   navigateToFile: h.navigate,
 }));
 
+import { dragFreezeExtensions } from "@/components/editor-area/drag-selection-gate";
 import { multiRangeSelection } from "@/components/editor-area/editor-extensions";
 import { linkActivationExtension } from "@/lib/link-activation";
 import { listExtension } from "@/lib/prosemark-core/list";
@@ -120,5 +121,55 @@ describe("a click on a list marker", () => {
     const plain = listView();
     dispatchMouse(prefix(plain), "mousedown", { button: 0 });
     expect(plain.state.selection.ranges).toHaveLength(1);
+  });
+});
+
+describe("a press inside a selection starts the native drag (dragging selected text out)", () => {
+  // CodeMirror leaves a press inside the selection to the browser, which starts the drag after a
+  // few pixels (`dragstart`); it only claims (preventDefault) and moves the selection for a press
+  // outside it. A handler of ours that claimed or moved the selection would leave the writer
+  // "stuck selecting" with no drag, so the note editor's pointer stack is pinned here.
+  function selected(anchor?: number) {
+    const parent = document.createElement("div");
+    document.body.appendChild(parent);
+    const view = new EditorView({
+      parent,
+      state: EditorState.create({
+        doc: "alpha beta gamma",
+        selection:
+          anchor === undefined ? EditorSelection.range(0, 10) : EditorSelection.cursor(anchor),
+        extensions: [
+          multiRangeSelection,
+          dragFreezeExtensions,
+          drawSelection(),
+          linkActivationExtension(() => null),
+        ],
+      }),
+    });
+    views.push(view);
+    return view;
+  }
+  // jsdom has no layout: every client rect is empty, so no point is ever "inside" the selection.
+  // The selection covers the whole page here.
+  beforeEach(() => {
+    const everywhere = { left: -1e6, right: 1e6, top: -1e6, bottom: 1e6 };
+    Range.prototype.getClientRects = (() => [everywhere]) as never;
+  });
+  const press = (view: EditorView, init: MouseEventInit = {}) => {
+    const pointer = new MouseEvent("pointerdown", { bubbles: true, button: 0, ...init });
+    Object.defineProperty(pointer, "isPrimary", { value: true });
+    view.contentDOM.dispatchEvent(pointer);
+    return dispatchMouse(view.contentDOM, "mousedown", { button: 0, detail: 1, ...init });
+  };
+
+  it("is left to the browser, and the selection stays", () => {
+    const view = selected();
+    expect(press(view).defaultPrevented).toBe(false);
+    expect(view.state.selection.main.from).toBe(0);
+    expect(view.state.selection.main.to).toBe(10);
+  });
+
+  it("a press with no selection is claimed (control: the check can fail)", () => {
+    expect(press(selected(3)).defaultPrevented).toBe(true);
   });
 });

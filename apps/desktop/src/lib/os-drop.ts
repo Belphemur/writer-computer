@@ -1,6 +1,7 @@
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import type { DragDropEvent } from "@tauri-apps/api/webview";
 import { useEffect } from "react";
+import { takeEditorDrag, type ActiveEditorDrag } from "@/lib/editor-drag-source";
 import { detectPlatform, type Platform } from "@/lib/platform";
 
 /**
@@ -27,6 +28,9 @@ export type OsDropTarget = {
   hover(point: DropPoint | null, paths: readonly string[]): void;
   /** Absolute paths released over the target. */
   drop(point: DropPoint, paths: readonly string[]): void;
+  /** Text dragged out of a note (no paths: the drag is the editor's, `activeEditorDrag`) was
+   *  released over the target. Only a target that takes note text implements it. */
+  dropEditorText?(point: DropPoint, drag: ActiveEditorDrag): void;
 };
 
 const targets = new Set<OsDropTarget>();
@@ -87,7 +91,14 @@ export function createOsDropHandler(platform?: Platform, pixelRatio?: () => numb
     clear();
     const dropped = event.paths.length > 0 ? event.paths : paths;
     paths = [];
-    if (dropped.length > 0) target?.drop(point, dropped);
+    // every drop consumes the drag in flight, with or without paths
+    const drag = takeEditorDrag(dropped.length);
+    if (dropped.length > 0) {
+      target?.drop(point, dropped);
+      return;
+    }
+    // no paths: the drag started in this window (the OS reports a position only)
+    if (drag) target?.dropEditorText?.(point, drag);
   };
 }
 

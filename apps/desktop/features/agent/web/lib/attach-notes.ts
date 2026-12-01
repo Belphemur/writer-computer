@@ -4,7 +4,7 @@ import { openAgentPane } from "@features/agent/web/hooks/agent-api";
 import { EMPTY_DRAFT, useAgentStore } from "@features/agent/web/stores/agent-store";
 import { MAX_SELECTION_RANGES } from "@/hooks/editor-api";
 import { contextRefKey } from "./context-text";
-import { showSelectionLimitNotice } from "./selection";
+import { showSelectionLimitNotice, type SelectionDrop } from "./selection";
 import type { ChatId, SelectionRef } from "./events";
 import { mentionPatch, type MentionTarget } from "./mentions";
 
@@ -32,6 +32,16 @@ export function attachNotesToDraft(paths: readonly string[]): void {
       chatId,
       paths.map((path) => ({ path, isDir: false })),
     );
+}
+
+/** Takes a drop of note text (`selectionDropOf`): pins its refs, or says why not when it holds more
+ *  ranges than a message carries. False when there is nothing to claim (the drop stays the
+ *  editor's, plain text). */
+export function pinDroppedSelections(drop: SelectionDrop): boolean {
+  if (drop.refs.length === 0 && !drop.tooMany) return false;
+  if (drop.tooMany) showSelectionLimitNotice();
+  else attachSelectionsToDraft(drop.refs);
+  return true;
 }
 
 /** Snapshots selections (one per range, in order) into the active chat's draft as pins (a new

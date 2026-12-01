@@ -2,8 +2,11 @@
  * The one place the agent composer takes a drop that is not a text drop. The composer registers
  * itself while mounted, and it is reached two ways: Finder files through the OS drop dispatcher
  * (`lib/os-drop`, which owns the coordinates and the hit test), and the sidebar's pointer drag
- * (vault files and folders) through core's `lib/vault-drop-target.ts`. Both end in `attach`.
+ * (vault files and folders) through core's `lib/vault-drop-target.ts`. Both end in `attach`. Note
+ * text dragged out of the editor arrives the same way as a Finder drop (the OS gives the webview
+ * no HTML5 drop), by position and with no paths: `dropEditorText`.
  */
+import { activeEditorDrag, type ActiveEditorDrag } from "@/lib/editor-drag-source";
 import { registerOsDropTarget } from "@/lib/os-drop";
 import { registerVaultDropTarget } from "@/lib/vault-drop-target";
 import type { ChatFileSource } from "./chat-files";
@@ -14,6 +17,8 @@ export type ChatImageTarget = {
   attach(sources: readonly ChatFileSource[]): void;
   /** A Finder drag with files is over the composer (the drop highlight). */
   setOver(over: boolean): void;
+  /** Note text dragged over the composer was released on it. */
+  dropEditorText(drag: ActiveEditorDrag): void;
 };
 
 /** Registers the mounted composer as an OS drop target and a vault drop target; returns the
@@ -26,10 +31,15 @@ export function registerChatImageTarget(t: ChatImageTarget): () => void {
   });
   const offOs = registerOsDropTarget({
     contains: ({ x, y }) => t.contains(x, y),
-    hover: (point, paths) => t.setOver(point !== null && paths.length > 0),
+    hover: (point, paths) =>
+      t.setOver(point !== null && (paths.length > 0 || !!activeEditorDrag())),
     drop: (_point, paths) => {
       t.setOver(false);
       t.attach(paths.map((path) => ({ kind: "path" as const, path })));
+    },
+    dropEditorText: (_point, drag) => {
+      t.setOver(false);
+      t.dropEditorText(drag);
     },
   });
   return () => {
