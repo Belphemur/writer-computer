@@ -27,7 +27,8 @@ export function ModelChip({ chatId }: { chatId: ChatId }) {
   const current = models.find((m) => m.id === requestedId);
   const matches = reportedMatches(choice.model, reported);
   // Pending: the selection, at once. Applied: what the CLI says it runs (it wins over the request).
-  const label = nameOf(pending ? requestedId : (reported ?? requestedId));
+  const off = current?.off === true;
+  const label = nameOf(pending ? requestedId : (reported ?? requestedId)) + (off ? ", off" : "");
 
   return (
     <ChipMenu
@@ -36,13 +37,16 @@ export function ModelChip({ chatId }: { chatId: ChatId }) {
       maxHeight={480}
       buttonProps={{
         "aria-label": `Model: ${label}`,
-        title: pending
-          ? `Switching to ${nameOf(requestedId)}`
-          : reported && !matches
-            ? `Requested ${nameOf(requestedId)}, running ${nameOf(reported)}`
-            : undefined,
+        title: off
+          ? "Switched off in Settings"
+          : pending
+            ? `Switching to ${nameOf(requestedId)}`
+            : reported && !matches
+              ? `Requested ${nameOf(requestedId)}, running ${nameOf(reported)}`
+              : undefined,
         "data-agent-model-chip": true,
         "data-pending": pending || undefined,
+        "data-off": off || undefined,
         className: "data-[pending]:italic data-[pending]:opacity-70",
         children: `${label}${pending ? "…" : ""} ▾`,
       }}

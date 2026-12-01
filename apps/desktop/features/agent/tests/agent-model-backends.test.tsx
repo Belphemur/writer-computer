@@ -23,7 +23,7 @@ vi.mock("@/lib/tauri", () => ({
 }));
 
 import { ModelChip } from "@features/agent/web/components/model-chip";
-import { resetBackendModelsForTests } from "@/lib/features/agent-backends";
+import { invalidateBackendModels, resetBackendModelsForTests } from "@/lib/features/agent-backends";
 import { createMockAgentClient, type Goldens } from "@features/agent/web/lib/mock-client";
 import {
   configureAgentRuntimeForTests,
@@ -31,7 +31,12 @@ import {
 } from "@features/agent/web/stores/agent-store";
 import { goldens } from "@features/agent/tests/helpers/agent-goldens";
 import { useSettingsStore } from "@/stores/settings-store";
-import { FIXTURE_ID, FIXTURE_KEYS, registerFixtureBackend } from "./helpers/fixture-backend";
+import {
+  FIXTURE_ID,
+  FIXTURE_KEYS,
+  FIXTURE_MODELS,
+  registerFixtureBackend,
+} from "./helpers/fixture-backend";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -93,6 +98,68 @@ describe("the model chip on a backend with a live list", () => {
     await mount();
     act(() => chip().click());
     expect(items()).toEqual(["Default", "Big (Acme)", "Plain (Acme)"]);
+  });
+
+  const setSettings = (patch: Record<string, unknown>) =>
+    act(() =>
+      useSettingsStore.setState({
+        settings: { ...useSettingsStore.getState().settings, ...patch },
+      } as never),
+    );
+
+  it("switching a model off or on updates an open chat's menu at once", async () => {
+    await mount();
+    act(() => chip().click());
+    expect(items()).toEqual(["Default", "Big (Acme)", "Plain (Acme)"]);
+    setSettings({ [FIXTURE_KEYS.disabledModels]: ["acme/off", "acme/plain"] });
+    expect(items()).toEqual(["Default", "Big (Acme)"]);
+    setSettings({ [FIXTURE_KEYS.disabledModels]: [] });
+    expect(items()).toEqual(["Default", "Big (Acme)", "Plain (Acme)", "Switched off (Acme)"]);
+  });
+
+  it("switching a provider off removes its models from an open chat's menu, on restores them", async () => {
+    await mount();
+    act(() => chip().click());
+    setSettings({ [FIXTURE_KEYS.disabledProviders]: ["acme"] });
+    expect(items()).toEqual(["Default"]);
+    setSettings({ [FIXTURE_KEYS.disabledProviders]: [] });
+    expect(items()).toEqual(["Default", "Big (Acme)", "Plain (Acme)"]);
+  });
+
+  it("the chat's current model, switched off, stays listed and the chip says it is off", async () => {
+    await mount({ [FIXTURE_KEYS.model]: "acme/plain" });
+    expect(chip().textContent).not.toContain(", off");
+    setSettings({ [FIXTURE_KEYS.disabledModels]: ["acme/plain"] });
+    expect(chip().textContent).toContain("Plain (Acme), off");
+    expect(chip().hasAttribute("data-off")).toBe(true);
+    setSettings({ [FIXTURE_KEYS.disabledModels]: [], [FIXTURE_KEYS.disabledProviders]: ["acme"] });
+    expect(chip().textContent).toContain(", off");
+    setSettings({ [FIXTURE_KEYS.disabledProviders]: [] });
+    expect(chip().textContent).not.toContain(", off");
+  });
+
+  it("keeps the current model's name and off mark when the refetched list no longer has its provider", async () => {
+    let list = FIXTURE_MODELS;
+    unregister();
+    unregister = registerFixtureBackend({ models: async () => list });
+    await mount({ [FIXTURE_KEYS.model]: "acme/plain" });
+    setSettings({ [FIXTURE_KEYS.disabledProviders]: ["acme"] });
+    // the server stops listing the provider's models; Settings reloads the shared list
+    list = [
+      {
+        id: "zed/one",
+        label: "One",
+        provider: "Zed",
+        providerId: "zed",
+        variants: [],
+        available: true,
+      },
+    ];
+    act(() => invalidateBackendModels(FIXTURE_ID));
+    await flush();
+    expect(chip().textContent).toContain("Plain (Acme), off");
+    act(() => chip().click());
+    expect(items()).toEqual(["Default", "Plain", "One"]); // grouped by provider
   });
 
   it("offers the model's variants that are in the Effort enum, never `none`", async () => {

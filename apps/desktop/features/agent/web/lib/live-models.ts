@@ -7,11 +7,12 @@
  * select (`EFFORT_LEVELS`); `none` and `minimal` are not offered.
  */
 import {
-  isModelEnabled,
+  isModelOn,
+  isProviderOff,
   loadBackendModels,
   resolveModel,
   selectableEfforts,
-  stringList,
+  settingList,
   type BackendModel,
 } from "@/lib/features/agent-backends";
 import { useSettingsStore } from "@/stores/settings-store";
@@ -21,30 +22,43 @@ import { DEFAULT_MODEL_ID, type ModelChoice } from "./model-catalog";
 export function liveModelChoices(
   models: readonly BackendModel[],
   disabled: readonly string[],
-  opts: { currentModel?: string | null; sessionModel?: string | null } = {},
+  opts: {
+    currentModel?: string | null;
+    sessionModel?: string | null;
+    /** Models seen earlier: a current model the list no longer offers (a switched-off provider's)
+     *  keeps its name and its off mark. */
+    known?: ReadonlyMap<string, BackendModel>;
+  } = {},
+  offProviders: readonly string[] = [],
 ): ModelChoice[] {
+  const on = (m: BackendModel) => isModelOn(m, disabled, offProviders);
+  const choice = (m: BackendModel): ModelChoice => {
+    const efforts = selectableEfforts(m.variants);
+    return {
+      ...(on(m) ? {} : { off: true }),
+      id: m.id,
+      label: m.provider ? `${m.label} (${m.provider})` : m.label,
+      value: m.id,
+      provider: m.provider,
+      name: m.label,
+      supportsEffort: efforts.length > 0,
+      efforts,
+    };
+  };
   const rows = models
-    .filter((m) => isModelEnabled(m, disabled) || (m.available && m.id === opts.currentModel))
-    .map<ModelChoice>((m) => {
-      const efforts = selectableEfforts(m.variants);
-      return {
-        id: m.id,
-        label: m.provider ? `${m.label} (${m.provider})` : m.label,
-        value: m.id,
-        provider: m.provider,
-        name: m.label,
-        supportsEffort: efforts.length > 0,
-        efforts,
-      };
-    });
-  // a model the list does not (or not yet) know: shown by its id, with no effort levels
+    .filter((m) => on(m) || (m.available && m.id === opts.currentModel))
+    .map(choice);
+  // a model the list does not (or not yet) know: as last seen, else shown by its id
   for (const id of [opts.currentModel, opts.sessionModel]) {
     if (id && !rows.some((r) => r.id === id) && !models.some((m) => m.id === id)) {
-      rows.push({ id, label: id, value: id, supportsEffort: false, efforts: [] });
+      const seen = opts.known?.get(id);
+      rows.push(
+        seen ? choice(seen) : { id, label: id, value: id, supportsEffort: false, efforts: [] },
+      );
     }
   }
   // blank means the backend's own first pick: its levels are that model's
-  const first = resolveModel(models, disabled, null);
+  const first = resolveModel(models, disabled, null, offProviders);
   const efforts = first ? selectableEfforts(first.variants) : [];
   return [
     {
@@ -67,19 +81,28 @@ export async function resolveStartModel(
   choice: { model: string | null; effort: string | null },
 ): Promise<{ model: string | null; effort: string | null }> {
   if (backend.modelsSource !== "live") return choice;
-  const disabledKey = backend.keys.disabledModels;
-  const disabled = disabledKey ? stringList(useSettingsStore.getState().settings[disabledKey]) : [];
+  const { settings } = useSettingsStore.getState();
+  const disabled = settingList(settings, backend.keys.disabledModels);
+  const offProviders = settingList(settings, backend.keys.disabledProviders);
+  const where = `Settings > Agent > ${backend.label}`;
   if (choice.model) {
-    // the user chose it (the chip, the chat note or Settings): a model they switched off is
-    // refused and said so, never swapped for another one (Rust refuses the same way)
+    // the user chose it (the chip, the chat note or Settings): a model they switched off, or one
+    // of a provider they switched off, is refused and said so, never swapped for another one
+    // (Rust refuses the same way)
     const slug = choice.model.split("#")[0]!;
-    if (disabled.includes(slug)) {
-      throw new Error(`The model ${slug} is switched off in Settings > Agent > ${backend.label}`);
+    if (disabled.includes(slug)) throw new Error(`The model ${slug} is switched off in ${where}`);
+    if (offProviders.length > 0) {
+      const known = (
+        await loadBackendModels({ backendId: backend.id, models: backend.models })
+      ).find((m) => m.id === slug);
+      if (known && isProviderOff(known, offProviders)) {
+        throw new Error(`The provider of ${slug} is switched off in ${where}`);
+      }
     }
     return choice;
   }
   const models = await loadBackendModels({ backendId: backend.id, models: backend.models });
-  const model = resolveModel(models, disabled, null);
+  const model = resolveModel(models, disabled, null, offProviders);
   if (!model) {
     throw new Error(`No ${backend.label} model is available. Turn one on in Settings > Agent.`);
   }

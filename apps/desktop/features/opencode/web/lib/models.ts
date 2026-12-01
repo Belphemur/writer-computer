@@ -1,12 +1,12 @@
 /**
  * The pure side of the models table: provider tabs, the Enabled and Free chips, search and the number
- * formats. The enabled rule is the shared `isModelEnabled`: a model is enabled unless its slug is in
- * `agent.opencode.disabled-models` (`switchedAfter` writes it), the server's own switch
- * (`available`) first.
+ * formats. The on rule is the shared `isModelOn`: a model is on unless its slug is in
+ * `agent.opencode.disabled-models` (`switchedAfter` writes it) or its provider id is in
+ * `agent.opencode.disabled-providers`, the server's own switch (`available`) first.
  */
 import {
   groupByProvider,
-  isModelEnabled,
+  isModelOn,
   matchesQuery,
   type BackendModel,
 } from "@/lib/features/agent-backends";
@@ -27,11 +27,16 @@ export const providerTabs = (
  *  `agent.opencode.disabled-providers` stores, its name is the tab. */
 export type ProviderEntry = Pick<ProviderRow, "id" | "name">;
 
-/** The ids switched off, as the models see them: by provider name (a model carries the name). */
-export const offProviderNames = (
+/** Whether the tab of the provider named `name` is off: every server provider of that name is
+ *  switched off (by id; two providers may share a name and so a tab). */
+export const isProviderTabOff = (
   providers: readonly ProviderEntry[],
   disabled: readonly string[],
-): string[] => providers.filter((p) => disabled.includes(p.id)).map((p) => p.name);
+  name: string,
+): boolean => {
+  const same = providers.filter((p) => p.name === name);
+  return same.length > 0 && same.every((p) => disabled.includes(p.id));
+};
 
 /** The selected provider when the list still has it, else `null` (All): a refreshed list that lost
  *  the provider falls back to All. */
@@ -45,6 +50,7 @@ export const toBackendModel = (m: OpencodeModel): BackendModel => ({
   id: m.id,
   label: m.name,
   provider: m.provider,
+  providerId: m.providerId,
   variants: m.variants,
   available: m.available,
   free: m.free,
@@ -57,13 +63,6 @@ export const toBackendModel = (m: OpencodeModel): BackendModel => ({
   reasoning: m.reasoning,
 });
 
-/** Whether a model is on in the table: enabled by the shared rule and its provider not switched off. */
-export const isModelOn = (
-  model: BackendModel,
-  disabled: readonly string[],
-  offProviders: readonly string[],
-): boolean => isModelEnabled(model, disabled) && !offProviders.includes(model.provider ?? "");
-
 /** The rows of the table: the provider tab (`null` is All), the Enabled and Free chips and the
  *  search all narrow together. */
 export function filterModels(
@@ -74,7 +73,7 @@ export function filterModels(
     free: boolean;
     query: string;
     disabled: readonly string[];
-    /** Provider names switched off: their models are off whatever the model list says. */
+    /** Provider ids switched off: their models are off whatever the model list says. */
     offProviders?: readonly string[];
   },
 ): BackendModel[] {

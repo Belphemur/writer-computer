@@ -8,6 +8,7 @@
 - OpenCode: the provider tabs in Settings > Agent > OpenCode wrap onto more lines instead of scrolling sideways with a scrollbar. Fixes #2.
 - Agent: in Settings > Agent the harness tabs are the only agent picker. The page opens on the default agent's tab, which carries a Default mark; another ready agent's tab has "Make default", and the separate "Default agent" dropdown is gone. Fixes #5.
 - Linux: the ☰ menu opens at the button, with its submenus beside it, not in the middle of the window on Wayland. Fixes #1.
+- Agent: switching a model or provider off in Settings > Agent updates the model menu of an open chat at once, with no reload; a chat running a model you switched off shows it marked "off". Fixes #6.
 
 ## 0.10.0 - 2026-11-24
 

@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useRef } from "react";
 import { enabledModelChoices, type ModelChoice } from "@features/agent/web/lib/model-catalog";
 import { useSetting } from "@/hooks/use-settings";
 import { useSettingsStore } from "@/stores/settings-store";
@@ -26,6 +26,12 @@ export function useEnabledAgentModels(
 
 const EMPTY: BackendModel[] = [];
 
+/** A list setting (`stringList`) by its key, re-read when it changes; no key: empty. */
+function useSettingList(key: string | undefined): string[] {
+  const stored = useSettingsStore((s) => (key ? s.settings[key] : undefined));
+  return useMemo(() => stringList(stored), [stored]);
+}
+
 /** The models the chip lists for a chat of backend `backendId`: Claude's catalog, or the live list
  *  of a backend that has one (minus the models its settings switched off). */
 export function useChatModelChoices(
@@ -37,13 +43,20 @@ export function useChatModelChoices(
   const live = backend.modelsSource === "live";
   const { state } = useBackendModels(live ? backend : null);
   const models = state.status === "ready" ? state.models : EMPTY;
-  const disabledKey = backend.keys.disabledModels;
-  const stored = useSettingsStore((s) => (disabledKey ? s.settings[disabledKey] : undefined));
-  const disabled = useMemo(() => stringList(stored), [stored]);
+  const disabled = useSettingList(backend.keys.disabledModels);
+  const offProviders = useSettingList(backend.keys.disabledProviders);
+  // every model seen, by id: the current model of a provider just switched off is no longer listed
+  const known = useRef(new Map<string, BackendModel>());
   const { currentModel, sessionModel } = opts;
-  const choices = useMemo(
-    () => (live ? liveModelChoices(models, disabled, { currentModel, sessionModel }) : []),
-    [live, models, disabled, currentModel, sessionModel],
-  );
+  const choices = useMemo(() => {
+    if (!live) return [];
+    for (const m of models) known.current.set(m.id, m);
+    return liveModelChoices(
+      models,
+      disabled,
+      { currentModel, sessionModel, known: known.current },
+      offProviders,
+    );
+  }, [live, models, disabled, offProviders, currentModel, sessionModel]);
   return live ? choices : catalog;
 }

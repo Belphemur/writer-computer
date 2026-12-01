@@ -3,7 +3,7 @@ import { FilterChip } from "@/components/filter-chip";
 import { useRovingTablist } from "@/hooks/use-roving-tablist";
 import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/react";
 import { Brain01Icon, Image01Icon, Pdf01Icon, ToolsIcon } from "@hugeicons/core-free-icons";
-import type { BackendModel } from "@/lib/features/agent-backends";
+import { isModelOn, isProviderOff, type BackendModel } from "@/lib/features/agent-backends";
 import { switchedAfter } from "@/lib/switches";
 import { BooleanControl } from "@/components/settings-panel/setting-control";
 import { SearchField } from "@/components/settings-panel/search-field";
@@ -11,8 +11,7 @@ import {
   filterModels,
   formatContext,
   formatCost,
-  isModelOn,
-  offProviderNames,
+  isProviderTabOff,
   providerTabs,
   resolveProvider,
   type ProviderEntry,
@@ -44,7 +43,7 @@ function Row({
   onChange: (next: string[]) => void;
 }) {
   const on = isModelOn(model, disabled, offProviders);
-  const providerOff = offProviders.includes(model.provider ?? "");
+  const providerOff = isProviderOff(model, offProviders);
   return (
     <li
       data-opencode-model={model.id}
@@ -114,7 +113,6 @@ export function ModelsTable({
   const [query, setQuery] = useState("");
   const [shown, setShown] = useState(PAGE);
   const names = providerTabs(models, providers);
-  const offProviders = offProviderNames(providers, disabledProviders);
   const provider = resolveProvider(selected, names);
   const entry = providers.find((p) => p.name === provider);
   const rows = filterModels(models, {
@@ -123,7 +121,7 @@ export function ModelsTable({
     free: freeOnly,
     query,
     disabled,
-    offProviders,
+    offProviders: disabledProviders,
   });
   const narrow = (apply: () => void) => {
     apply();
@@ -160,7 +158,10 @@ export function ModelsTable({
             aria-selected={provider === t.provider}
             tabIndex={provider === t.provider ? 0 : -1}
             data-opencode-tab={t.id}
-            data-off={(t.provider !== null && offProviders.includes(t.provider)) || undefined}
+            data-off={
+              (t.provider !== null && isProviderTabOff(providers, disabledProviders, t.provider)) ||
+              undefined
+            }
             onClick={() => narrow(() => setSelected(t.provider))}
             className="shrink-0 rounded-full px-3 py-1 text-[12.5px] text-[var(--text-secondary)] aria-selected:bg-[var(--accent)] aria-selected:text-white data-[off]:opacity-50"
           >
@@ -210,7 +211,7 @@ export function ModelsTable({
             key={m.id}
             model={m}
             disabled={disabled}
-            offProviders={offProviders}
+            offProviders={disabledProviders}
             onChange={onChange}
           />
         ))}

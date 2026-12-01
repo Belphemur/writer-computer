@@ -71,6 +71,32 @@ describe("resolving the model of a live backend", () => {
     expect(out).toEqual({ model: "acme/plain", effort: null });
   });
 
+  it("a switched-off provider is skipped for a blank model and refuses an explicit one", async () => {
+    const zed = {
+      id: "zed/one",
+      label: "One",
+      provider: "Zed",
+      providerId: "zed",
+      variants: [],
+      available: true,
+    };
+    unregister();
+    unregister = registerFixtureBackend({ models: async () => [...FIXTURE_MODELS, zed] });
+    useSettingsStore.setState({ settings: { [FIXTURE_KEYS.disabledProviders]: ["acme"] } });
+    const b = backendById(FIXTURE_ID)!;
+    expect(await resolveStartModel(b, { model: null, effort: "high" })).toEqual({
+      model: "zed/one",
+      effort: null,
+    });
+    await expect(resolveStartModel(b, { model: "acme/plain", effort: null })).rejects.toThrow(
+      /provider of acme\/plain is switched off/,
+    );
+    expect(await resolveStartModel(b, { model: "zed/one", effort: null })).toEqual({
+      model: "zed/one",
+      effort: null,
+    });
+  });
+
   it("an explicit model is passed as it is, without asking the list", async () => {
     const models = vi.fn(async () => FIXTURE_MODELS);
     unregister();

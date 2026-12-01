@@ -186,6 +186,8 @@ export type ModelChoice = {
   supportsEffort: boolean;
   /** The effort levels the model offers; absent: all of them (Claude's catalog only says yes or no). */
   efforts?: readonly string[];
+  /** Switched off in Settings but kept because the chat runs it: the chip says so. */
+  off?: boolean;
 };
 
 /** The models the composer's chip offers: the enabled ones, plus the model the chat currently
@@ -202,5 +204,6 @@ export function enabledModelChoices(
       label: r.label,
       value: r.id === DEFAULT_MODEL_ID ? null : r.id,
       supportsEffort: r.effort,
+      ...(r.enabled ? {} : { off: true }),
     }));
 }

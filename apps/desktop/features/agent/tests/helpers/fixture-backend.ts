@@ -14,12 +14,34 @@ export const FIXTURE_MODELS: BackendModel[] = [
     id: "acme/big",
     label: "Big",
     provider: "Acme",
+    providerId: "acme",
     variants: ["none", "low", "high"],
     available: true,
   },
-  { id: "acme/plain", label: "Plain", provider: "Acme", variants: [], available: true },
-  { id: "acme/off", label: "Switched off", provider: "Acme", variants: ["low"], available: true },
-  { id: "acme/gone", label: "Gone", provider: "Acme", variants: [], available: false },
+  {
+    id: "acme/plain",
+    label: "Plain",
+    provider: "Acme",
+    providerId: "acme",
+    variants: [],
+    available: true,
+  },
+  {
+    id: "acme/off",
+    label: "Switched off",
+    provider: "Acme",
+    providerId: "acme",
+    variants: ["low"],
+    available: true,
+  },
+  {
+    id: "acme/gone",
+    label: "Gone",
+    provider: "Acme",
+    providerId: "acme",
+    variants: [],
+    available: false,
+  },
 ];
 
 export const FIXTURE_KEYS = {
@@ -27,6 +49,7 @@ export const FIXTURE_KEYS = {
   model: "fixture.model",
   effort: "fixture.effort",
   disabledModels: "fixture.disabled-models",
+  disabledProviders: "fixture.disabled-providers",
   tiers: {
     cheap: "fixture.model-cheap",
     standard: "fixture.model-standard",

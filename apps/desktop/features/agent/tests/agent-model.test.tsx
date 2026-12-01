@@ -133,6 +133,18 @@ describe("the model chip", () => {
     expect($("[role=menuitemradio][aria-checked=true]")!.textContent).toContain("Default");
   });
 
+  it("switching a model off in settings updates the open menu at once", () => {
+    act(() => chip().click());
+    const labels = () => $$("[role=menuitemradio]").map((b) => b.textContent ?? "");
+    const set = (list: string[]) =>
+      act(() => useSettingsStore.setState({ settings: { "agent.enabled-models": list } } as never));
+    expect(labels().some((l) => l.includes("Opus"))).toBe(true);
+    set(["default"]);
+    expect(labels().some((l) => l.includes("Opus"))).toBe(false);
+    set(["default", "opus"]);
+    expect(labels().some((l) => l.includes("Opus"))).toBe(true);
+  });
+
   it("switching while idle before the first message sets the next start, no live call", async () => {
     await choose(/^Opus$/);
     expect(setModel).not.toHaveBeenCalled();

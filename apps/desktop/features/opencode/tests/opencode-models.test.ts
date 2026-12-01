@@ -1,14 +1,13 @@
 // The pure side of the models table and the model chip's list for a live backend.
 import { describe, expect, it } from "vite-plus/test";
 import { liveModelChoices } from "@features/agent/web/lib/live-models";
-import { isModelEnabled, matchesQuery } from "@/lib/features/agent-backends";
+import { isModelEnabled, isModelOn, matchesQuery } from "@/lib/features/agent-backends";
 import { switchedAfter } from "@/lib/switches";
 import {
   filterModels,
   formatContext,
   formatCost,
-  isModelOn,
-  offProviderNames,
+  isProviderTabOff,
   providerTabs,
   resolveProvider,
 } from "../web/lib/models";
@@ -31,16 +30,28 @@ describe("models table rules", () => {
     const zed = { id: "zed", name: "Zed Labs" };
     const gone = { id: "old", name: "Old Co" };
     expect(providerTabs(MODELS, [zed, gone])).toEqual(["Acme AI", "Old Co", "Zed Labs"]);
-    expect(offProviderNames([zed, gone], ["old"])).toEqual(["Old Co"]);
-    expect(offProviderNames([zed, gone], [])).toEqual([]);
+    expect(isProviderTabOff([zed, gone], ["old"], "Old Co")).toBe(true);
+    expect(isProviderTabOff([zed, gone], ["old"], "Zed Labs")).toBe(false);
+    expect(isProviderTabOff([zed, gone], [], "Old Co")).toBe(false);
+  });
+
+  it("providers that share a name are told apart by id", () => {
+    const a = { id: "acme-eu", name: "Acme" };
+    const b = { id: "acme-us", name: "Acme" };
+    expect(isProviderTabOff([a, b], ["acme-eu"], "Acme")).toBe(false);
+    expect(isProviderTabOff([a, b], ["acme-eu", "acme-us"], "Acme")).toBe(true);
+    const eu = { ...MODELS[0]!, id: "acme-eu/x", providerId: "acme-eu", provider: "Acme" };
+    const us = { ...MODELS[0]!, id: "acme-us/x", providerId: "acme-us", provider: "Acme" };
+    expect(isModelOn(eu, [], ["acme-eu"])).toBe(false);
+    expect(isModelOn(us, [], ["acme-eu"])).toBe(true);
   });
 
   it("a model of a provider switched off is off, and the Enabled chip leaves it out", () => {
     expect(isModelOn(MODELS[0]!, [], [])).toBe(true);
-    expect(isModelOn(MODELS[0]!, [], ["Acme AI"])).toBe(false);
+    expect(isModelOn(MODELS[0]!, [], ["acme"])).toBe(false);
     expect(isModelOn(MODELS[0]!, ["acme/big-1"], [])).toBe(false);
     const opts = { provider: null, enabled: true, free: false, query: "", disabled: [] };
-    expect(filterModels(MODELS, { ...opts, offProviders: ["Acme AI"] }).map((m) => m.id)).toEqual([
+    expect(filterModels(MODELS, { ...opts, offProviders: ["acme"] }).map((m) => m.id)).toEqual([
       "zed/free-1",
     ]);
   });

@@ -41,6 +41,8 @@ export interface BackendModel {
   id: string;
   label: string;
   provider?: string;
+  /** The provider's id (what a backend's list of switched-off providers holds). */
+  providerId?: string;
   /** The effort levels the model takes, in the backend's order; empty: none. */
   variants: readonly string[];
   /** False: the backend turned it off or retired it (never offered). */
@@ -100,17 +102,40 @@ export const isModelEnabled = (
   disabled: readonly string[],
 ): boolean => m.available && isSwitchOn(disabled, m.id, true);
 
+/** Whether the model's provider is in the stored list of switched-off providers. A provider that
+ *  is off offers no model, whatever the server still lists (the list is refetched after the
+ *  switch, but the chip must not wait for it). */
+export const isProviderOff = (
+  m: { providerId?: string },
+  offProviders: readonly string[],
+): boolean => !!m.providerId && !isSwitchOn(offProviders, m.providerId, true);
+
+/** The one "model is on" rule (Settings, the models table, the chip and the start): enabled, and
+ *  its provider not switched off (matched by provider id, never by name). */
+export const isModelOn = (
+  m: { id: string; available: boolean; providerId?: string },
+  disabled: readonly string[],
+  offProviders: readonly string[],
+): boolean => isModelEnabled(m, disabled) && !isProviderOff(m, offProviders);
+
+/** A list setting of the store by its key (a backend's optional key may be absent: empty). The
+ *  one reader for the `disabledModels` and `disabledProviders` lists outside React. */
+export const settingList = (settings: Record<string, unknown>, key: string | undefined): string[] =>
+  key ? stringList(settings[key]) : [];
+
 /** The one model resolver (Settings, the chip and the start): an explicit `model` is itself (null
- *  when the list does not know it); blank is the first model of the list that is enabled. */
-export function resolveModel<M extends { id: string; available: boolean }>(
+ *  when the list does not know it); blank is the first model of the list that is on
+ *  (`isModelOn`, so `offProviders` count). */
+export function resolveModel<M extends { id: string; available: boolean; providerId?: string }>(
   models: readonly M[],
   disabled: readonly string[],
   model: string | null,
+  offProviders: readonly string[] = [],
 ): M | null {
   return (
     (model
       ? models.find((m) => m.id === model)
-      : models.find((m) => isModelEnabled(m, disabled))) ?? null
+      : models.find((m) => isModelOn(m, disabled, offProviders))) ?? null
   );
 }
 
@@ -121,6 +146,8 @@ export interface BackendSettingKeys {
   effort: string;
   /** A list of model ids switched off (live-list backends). */
   disabledModels?: string;
+  /** A list of provider ids switched off (live-list backends with providers). */
+  disabledProviders?: string;
   /** Tier name (`shared/agent-roles.json`) to the setting holding its model. */
   tiers: Record<string, string>;
 }
