@@ -341,6 +341,25 @@ fn a_remote_on_another_host_is_never_overwritten() {
     );
 }
 
+/// A remote whose URL gix cannot read is not "no remote": the step fails, the forge CLI is never
+/// asked to create anything, and the user's remote is left as it is.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_remote_url_fails_the_step_and_is_never_overwritten() {
+    let Some(r) = rig("fj", FJ_OK, Some("https://codeberg.org/me/notes.git")) else {
+        return;
+    };
+    r.git(&["config", "remote.origin.url", "ssh://"]);
+    let (out, pushes) = r.run(&fj_req(CODEBERG), Ok(()));
+    assert_eq!(states(&out)[0], ("remote", "failed"));
+    assert_eq!(pushes, 0);
+    assert_eq!(r.argv(), "", "no repository was created");
+    assert_eq!(
+        r.git(&["config", "--get-all", "remote.origin.url"]),
+        "ssh://"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn github_goes_through_the_same_steps() {

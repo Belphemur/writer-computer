@@ -10,7 +10,8 @@
 //! - `message.rs`: the commit message builder (`type(scope): subject` plus trailers) and its reader;
 //! - `ignore.rs`: the managed block of the vault's `.gitignore`;
 //! - `scheduler.rs`: the cadence state machine (pure, time is an argument);
-//! - `system.rs`: `git var`, the commit identity from the installed git (the one child process);
+//! - `config_write.rs`: the repository's own config and remote bookkeeping (add, set-url, remove, tracking
+//!   branch) through gix, never the user's config;
 //! - `history.rs`: file versions, deleted files, diffs and Restore (shared text diff);
 //! - `baseline.rs`: what the history can vouch for about a file as it was when an agent turn began
 //!   (the agent's `agent.turn-baseline`, ADR 2026-11-23);
@@ -19,6 +20,9 @@
 //! [`setup`] and [`commit_user`] are the two operations the app and the CLI share.
 
 pub mod baseline;
+pub mod config_write;
+#[cfg(test)]
+mod config_write_tests;
 pub mod conflicts;
 pub mod credential;
 pub mod device;
@@ -45,7 +49,8 @@ pub mod signing;
 mod signing_tests;
 pub mod state;
 pub mod sync;
-pub(crate) mod system;
+#[cfg(test)]
+mod test_child;
 #[cfg(test)]
 mod tests;
 pub mod transport;
@@ -247,11 +252,7 @@ pub fn setup(root: &Path, mode: SetupMode, device: &str) -> Result<()> {
 /// The "Sign commits" switch: `commit.gpgsign` in the vault's own `.git/config`, never the global
 /// one. Turning it on needs a signing key that resolves (Writer reads none, and never runs a
 /// signer to find out); turning it off writes `false` locally, which also overrides a global `true`.
-pub fn set_signing(
-    exec: &transport::Exec,
-    root: &Path,
-    on: bool,
-) -> std::result::Result<(), String> {
+pub fn set_signing(root: &Path, on: bool) -> std::result::Result<(), String> {
     if on
         && !Repo::open(root)
             .ok()
@@ -260,7 +261,7 @@ pub fn set_signing(
     {
         return Err("Set up a signing key in git first".into());
     }
-    signing::set_local(exec, root, on).map_err(|_| "Could not change the setting".to_string())
+    signing::set_local(root, on).map_err(|_| "Could not change the setting".to_string())
 }
 
 /// Whether a remote is linked (`remote.origin.url`).
@@ -572,7 +573,7 @@ pub struct Status {
 }
 
 /// Whether git has an identity for a vault, and what it says about signing, remembered per vault so
-/// the status poll does not run `git var` and `git config` every few seconds. Refreshed when the settings page opens and when a commit fails
+/// the status poll does not resolve the identity and read the config every few seconds. Refreshed when the settings page opens and when a commit fails
 /// (`status(.., refresh = true)`, [`IdentityCache::forget`]). Owned by the caller (the feature's
 /// `Vaults`, or a CLI command's own), never a static.
 #[derive(Default)]

@@ -44,11 +44,14 @@ fn sign_error(e: signing::SignError) -> Error {
     Error::Signing { details: e.details }
 }
 
-fn git<E: std::fmt::Display>(e: E) -> Error {
+pub(super) fn git<E: std::fmt::Display>(e: E) -> Error {
     Error::Git(e.to_string())
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Why a folder git does not trust gets no commit.
+const UNTRUSTED: &str = "This folder is not trusted by git (safe.directory)";
 
 /// A resolved author or committer, as `git var GIT_AUTHOR_IDENT` names it (without the date).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,20 +251,135 @@ thread_local! {
     pub(crate) static TEST_EXEC: std::cell::RefCell<Option<Exec>> = const { std::cell::RefCell::new(None) };
 }
 
-fn open_gix(root: &Path) -> Result<gix::Repository> {
+/// A git installation's config file and which source of git's config it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum InstallConfig {
+    /// A Homebrew `<prefix>/etc/gitconfig`: that installation's *system* config (git built with
+    /// `--sysconfdir=<prefix>/etc` never reads `/etc/gitconfig`), so it replaces the system path.
+    System(PathBuf),
+    /// Apple's `<developer>/usr/share/git-core/gitconfig`: the installation's own config, read
+    /// beside (before) the system one.
+    Installation(PathBuf),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests never look for the machine's git installation config (it would leak into them): only
+    /// the one a test names.
+    pub(crate) static INSTALL_CONFIG: std::cell::RefCell<Option<InstallConfig>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Where the config of a git installation lives (Homebrew's `etc/gitconfig`, Apple's
+/// `share/git-core/gitconfig`), worked out from the path of the program alone: gix runs no
+/// `git` to find it (a Dock-launched app has `/usr/bin` first on its `PATH`, and Apple's shim
+/// there opens an install dialog when the developer tools are missing).
+///
+/// `found` is the program as looked up, `resolved` the same with its symlinks followed,
+/// `selected` the developer directory `xcode-select` points at (`None`: the Command Line Tools). A
+/// Homebrew `bin/git` resolves into `<prefix>/Cellar/git/<version>/bin/git`, whose config is
+/// `<prefix>/etc/gitconfig`, its system config ([`InstallConfig::System`]); an Apple one is
+/// `<developer>/usr/bin/git` with `<developer>/usr/share/git-core/gitconfig`
+/// ([`InstallConfig::Installation`]); the macOS `/usr/bin/git` shim runs whatever developer
+/// directory is selected, so it stands for that one. Linux's `/usr/bin/git` has none of its own
+/// (`/etc/gitconfig` is the system config, read as such). The caller checks that the file exists.
+pub(super) fn installation_config_of(
+    found: &Path,
+    resolved: &Path,
+    macos: bool,
+    selected: Option<&Path>,
+) -> Option<InstallConfig> {
+    const APPLE: &str = "usr/share/git-core/gitconfig";
+    if macos && found == Path::new("/usr/bin/git") {
+        let developer = selected.unwrap_or(Path::new("/Library/Developer/CommandLineTools"));
+        return Some(InstallConfig::Installation(developer.join(APPLE)));
+    }
+    let parts: Vec<_> = resolved.components().collect();
+    if let Some(at) = parts.iter().position(|c| c.as_os_str() == "Cellar") {
+        let prefix: PathBuf = parts[..at].iter().collect();
+        return Some(InstallConfig::System(prefix.join("etc/gitconfig")));
+    }
+    // `.../<Developer or CommandLineTools>/usr/bin/git`
+    let n = parts.len();
+    if n >= 4
+        && parts[n - 2].as_os_str() == "bin"
+        && parts[n - 3].as_os_str() == "usr"
+        && matches!(
+            parts[n - 4].as_os_str().to_str(),
+            Some("Developer" | "CommandLineTools")
+        )
+    {
+        let developer: PathBuf = parts[..n - 3].iter().collect();
+        return Some(InstallConfig::Installation(developer.join(APPLE)));
+    }
+    None
+}
+
+/// The installation config of the `git` Writer finds (`plugin_env::which`, the login shell's
+/// `PATH` and the standard dirs), `None` when there is none to read. Asked once. The selected
+/// developer directory is read from the `xcode-select` link, never by starting a process.
+fn installation_config() -> Option<InstallConfig> {
+    #[cfg(test)]
+    return INSTALL_CONFIG.with(|c| c.borrow().clone());
+    #[cfg(not(test))]
+    {
+        static FOUND: std::sync::OnceLock<Option<InstallConfig>> = std::sync::OnceLock::new();
+        FOUND
+            .get_or_init(|| {
+                let found = crate::plugin_env::which("git").ok().flatten()?;
+                let resolved = found.canonicalize().unwrap_or_else(|_| found.clone());
+                let selected = std::fs::read_link("/var/db/xcode_select_link").ok();
+                let config = installation_config_of(
+                    &found,
+                    &resolved,
+                    cfg!(target_os = "macos"),
+                    selected.as_deref(),
+                )?;
+                let (InstallConfig::System(p) | InstallConfig::Installation(p)) = &config;
+                p.is_file().then_some(config)
+            })
+            .clone()
+    }
+}
+
+/// How every repository of the engine is opened: gix's defaults plus the installation config when
+/// there is one, as an explicit path (so gix never runs `git` to look for it); one option set for
+/// the identity, the config writes and the status reads.
+fn open_options() -> gix::open::Options {
     #[cfg(test)]
     if ISOLATED.with(|i| i.get()) {
-        return gix::open_opts(root, gix::open::Options::isolated())
-            .map(with_test_global)
-            .map_err(git);
+        return gix::open::Options::isolated();
     }
-    gix::open(root).map_err(git)
+    let mut options = gix::open::Options::default();
+    match installation_config() {
+        Some(InstallConfig::System(path)) => options = options.system_config_path(path),
+        Some(InstallConfig::Installation(path)) => {
+            let mut permissions = gix::open::Permissions::default();
+            // the source is only read when this is set; with a path given it never runs git
+            permissions.config.git_binary = true;
+            options = options
+                .permissions(permissions)
+                .git_installation_config_path(path);
+        }
+        None => {}
+    }
+    options
+}
+
+pub(super) fn open_gix(root: &Path) -> Result<gix::Repository> {
+    let repo = gix::open_opts(root, open_options()).map_err(git)?;
+    #[cfg(test)]
+    let repo = if ISOLATED.with(|i| i.get()) {
+        with_test_global(repo)
+    } else {
+        repo
+    };
+    Ok(repo)
 }
 
 /// Test-only: a test's global git config (`GIT_CONFIG_GLOBAL` of its runner), which an isolated
 /// open does not read, appended to the repository's configuration. Not a faithful copy of gix's
-/// loading: no includes, and the last value of a key only. Production opens with `gix::open`,
-/// which reads the system and global files.
+/// loading: no includes, and the last value of a key only. Production opens through
+/// [`open_options`], which reads the system and global files.
 #[cfg(test)]
 fn with_test_global(mut repo: gix::Repository) -> gix::Repository {
     let global = TEST_EXEC.with(|e| e.borrow().as_ref().and_then(|x| x.var("GIT_CONFIG_GLOBAL")));
@@ -373,29 +491,26 @@ impl Repo {
         Some(Exec::new(crate::features::scope::Spawner::detached()))
     }
 
-    /// The repository's configuration for signing: refused (fail closed) when the repository is
-    /// not fully trusted (not owned by the current user, no `safe.directory`), because gix then
-    /// leaves the repository's own configuration out and `commit.gpgSign` set there would read as
-    /// unset: an unsigned commit the user did not ask for.
-    fn signing_config(&self) -> std::result::Result<&gix::Repository, signing::SignError> {
-        if self.repo.git_dir_trust() != gix::sec::Trust::Full {
-            return Err(signing::SignError::new(
-                "this folder is not trusted by git (safe.directory)",
-            ));
-        }
-        Ok(&self.repo)
-    }
-
     /// Whether the configuration says commits are signed (`commit.gpgSign`), failing closed:
-    /// unset is off; a value that is not a boolean, or an untrusted repository, is an error and
+    /// unset is off; a value that is not a boolean, or a repository git does not fully trust (not
+    /// owned by the current user, no `safe.directory`: gix then leaves the repository's own
+    /// configuration out, and `commit.gpgSign` set there would read as unset), is an error and
     /// the caller makes no commit (never an unsigned one because the question could not be
     /// answered).
     fn signing_on(&self) -> std::result::Result<bool, signing::SignError> {
-        match self
-            .signing_config()?
-            .config_snapshot()
-            .try_boolean("commit.gpgSign")
-        {
+        if !self.trusted() {
+            return Err(signing::SignError::new(UNTRUSTED));
+        }
+        self.commit_gpgsign()
+    }
+
+    fn trusted(&self) -> bool {
+        self.repo.git_dir_trust() == gix::sec::Trust::Full
+    }
+
+    /// `commit.gpgSign`, trust already checked by the caller.
+    fn commit_gpgsign(&self) -> std::result::Result<bool, signing::SignError> {
+        match self.repo.config_snapshot().try_boolean("commit.gpgSign") {
             Ok(on) => Ok(on.unwrap_or(false)),
             Err(_) => Err(signing::SignError::new("unreadable commit.gpgsign")),
         }
@@ -421,9 +536,13 @@ impl Repo {
     /// `Commit::sign`). gix never runs a `gpg.ssh.defaultKeyCommand` here: when an ssh signer has
     /// no key and the command is set, Writer runs it through `exec` (bounded, cancelable) and gix
     /// is given its first line as `user.signingkey`, in memory.
-    fn signer_spec(&self, exec: &Exec) -> std::result::Result<signing::Signer, signing::SignError> {
+    pub(crate) fn signer_spec(
+        &self,
+        exec: &Exec,
+    ) -> std::result::Result<signing::Signer, signing::SignError> {
         use gix::objs::signature::Format;
-        let mut repo = self.signing_config()?.clone();
+        // trust was checked once, by `signer()`, whose runner this is
+        let mut repo = self.repo.clone();
         let settings = self.key_settings();
         let ssh = settings.format.as_deref() == Some("ssh");
         let no_key = settings.key.as_deref().is_none_or(str::is_empty);
@@ -435,8 +554,9 @@ impl Repo {
                 ));
             }
             let mut snapshot = repo.config_snapshot_mut();
+            // the typed key, not config text: a `#`, `;` or `"` in the key's comment is not syntax
             snapshot
-                .append_config([format!("user.signingkey={key}")], gix::config::Source::Api)
+                .set_value(&gix::config::tree::User::SIGNING_KEY, key.as_str())
                 .map_err(|e| signing::SignError::from_text(&e.to_string(), &self.root))?;
             snapshot
                 .commit()
@@ -472,12 +592,10 @@ impl Repo {
     /// off" could not be believed), and an unreadable `commit.gpgSign` or signing on with no
     /// runner is [`Error::Signing`]. Asked once per commit, and once per replay.
     pub(crate) fn signer(&self) -> Result<Option<Exec>> {
-        if self.repo.git_dir_trust() != gix::sec::Trust::Full {
-            return Err(Error::Operation(
-                "This folder is not trusted by git (safe.directory)".into(),
-            ));
+        if !self.trusted() {
+            return Err(Error::Operation(UNTRUSTED.into()));
         }
-        if !self.signing_on().map_err(sign_error)? {
+        if !self.commit_gpgsign().map_err(sign_error)? {
             return Ok(None);
         }
         match self.git_exec() {
@@ -573,45 +691,17 @@ impl Repo {
         &self.root
     }
 
-    /// Author and committer exactly as the installed `git` resolves them (`git var`, see
-    /// `system.rs`): the environment, the repository's config with `include` and `includeIf`, the
-    /// global, XDG and system config. Without a `git` binary, gix's own resolution of the same
-    /// sources ([`Repo::identities_via_gix`]). `None` for either is [`Error::NoIdentity`]: nothing
-    /// is invented (git is run with `user.useConfigOnly`, and gix never guesses).
+    /// Author and committer as `git commit` resolves them, through gix (no `git` binary): the
+    /// environment, the repository's config with `include` and `includeIf`, the global, XDG and
+    /// system config. `None` for either is [`Error::NoIdentity`]: nothing is invented (gix never
+    /// guesses a name from the system user and the host).
     pub fn identities(&self) -> Result<Identities> {
-        #[cfg(test)]
-        if let Some(exec) = TEST_EXEC.with(|e| e.borrow().clone()) {
-            // a test that gives git a temporary `HOME` asks it, as the app does
-            return self.identities_from(super::system::identities_with(&exec, &self.root));
-        }
-        #[cfg(test)]
-        if ISOLATED.with(|i| i.get()) {
-            // tests read only the repository's own config, never the user's: no system git
-            return self.identities_via_gix();
-        }
-        self.identities_from(super::system::identities(&self.root))
+        self.identities_via_gix()
     }
 
-    /// [`Repo::identities`] asking through `exec` (tests put a fake `git` first on its path).
-    #[cfg(test)]
-    pub(crate) fn identities_using(&self, exec: &super::transport::Exec) -> Result<Identities> {
-        self.identities_from(super::system::identities_with(exec, &self.root))
-    }
-
-    fn identities_from(
-        &self,
-        asked: std::result::Result<Option<(Identity, Identity)>, String>,
-    ) -> Result<Identities> {
-        match asked {
-            Ok(Some((author, committer))) => Ok(Identities { author, committer }),
-            Ok(None) => self.identities_via_gix(),
-            Err(_) => Err(Error::NoIdentity),
-        }
-    }
-
-    /// gix's resolution, for when `git` is absent. git matches `includeIf "gitdir:"` against the
-    /// resolved path of the repository, gix against the path as given: so the resolved path is
-    /// tried first and the given one second, which agrees with git through a symlink.
+    /// git matches `includeIf "gitdir:"` against the resolved path of the repository, gix against
+    /// the path as given: so the resolved path is tried first and the given one second, which
+    /// agrees with git through a symlink.
     pub(crate) fn identities_via_gix(&self) -> Result<Identities> {
         let of = |repo: &gix::Repository| -> Result<Identities> {
             Ok(Identities {

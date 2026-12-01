@@ -6,6 +6,7 @@ use super::repo::VersionKind;
 use super::repo::ISOLATED;
 use super::scheduler::AgentTurn;
 use super::scheduler::*;
+use super::test_child::{self, in_child};
 use super::*;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -622,22 +623,28 @@ fn pause_is_device_local_state() {
 
 // ---- the commit identity is git's --------------------------------------------------------------
 
-const CHILD: &str = "WRITER_GIT_IDENTITY_CHILD";
-
 /// Run by [`identity_matches_git_var`] in a child process with its own `HOME`: prints what the
 /// engine resolves. A plain test run does nothing here.
 #[test]
 fn identity_child() {
-    let Ok(root) = std::env::var(CHILD) else {
+    let Some(root) = test_child::arg() else {
         return;
     };
+    // a test that wants an installation config names the file
+    repo::INSTALL_CONFIG.with(|c| {
+        *c.borrow_mut() = std::env::var("WRITER_TEST_INSTALL_CONFIG")
+            .ok()
+            .and_then(|v| {
+                let (kind, path) = v.split_once(':')?;
+                let path = std::path::PathBuf::from(path);
+                Some(match kind {
+                    "system" => repo::InstallConfig::System(path),
+                    _ => repo::InstallConfig::Installation(path),
+                })
+            })
+    });
     let repo = Repo::open(Path::new(&root)).unwrap().unwrap();
-    // `gix` selects the fallback used when git is not installed
-    let resolved = if std::env::var("WRITER_GIT_IDENTITY_VIA").is_ok_and(|v| v == "gix") {
-        repo.identities_via_gix()
-    } else {
-        repo.identities()
-    };
+    let resolved = repo.identities();
     match resolved {
         Ok(ids) => println!(
             "IDENT|{}|{}|{}|{}|",
@@ -648,35 +655,26 @@ fn identity_child() {
 }
 
 fn git_var(root: &Path, which: &str, envs: &[(&str, String)]) -> Option<(String, String)> {
-    let mut cmd = std::process::Command::new("git");
-    cmd.args(["var", which]).current_dir(root).env_clear();
-    cmd.env("PATH", std::env::var("PATH").unwrap_or_default());
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
+    let env: Vec<(String, String)> = envs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect();
     // `Name <email> 1700000000 +0000`
-    let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let line = test_child::git(&env, root, &["var", which])
+        .trim()
+        .to_string();
     let (name, rest) = line.split_once(" <")?;
     let (email, _date) = rest.split_once("> ")?;
     Some((name.to_string(), email.to_string()))
 }
 
-fn engine_identity(root: &Path, envs: &[(&str, String)]) -> String {
-    let exe = std::env::current_exe().unwrap();
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(["--exact", "git::tests::identity_child", "--nocapture"])
-        .env_clear()
-        .env("PATH", std::env::var("PATH").unwrap_or_default())
-        .env(CHILD, root);
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    let out = cmd.output().unwrap();
-    String::from_utf8_lossy(&out.stdout)
+fn engine_identity(_root: &Path, envs: &[(&str, String)]) -> String {
+    let root = _root.display().to_string();
+    // an empty `GIT_CONFIG_GLOBAL` leaves git's own `~/.gitconfig` and XDG lookup in the child's
+    // temporary HOME: that lookup is what is compared
+    let mut over = envs.to_vec();
+    over.push(("GIT_CONFIG_GLOBAL", String::new()));
+    in_child("git::tests::identity_child", &over, &root)
         .lines()
         .find(|l| l.starts_with("IDENT"))
         .unwrap_or("")
@@ -685,11 +683,7 @@ fn engine_identity(root: &Path, envs: &[(&str, String)]) -> String {
 
 #[test]
 fn identity_matches_git_var() {
-    if std::process::Command::new("git")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if !test_child::have_git() {
         eprintln!("git is not installed: skipped");
         return;
     }
@@ -772,6 +766,254 @@ fn identity_matches_git_var() {
     );
 }
 
+/// `EMAIL` is an explicit setting of the user, not a guess: with a configured name it supplies
+/// the email (and `user.email` beats it), exactly as for `git commit`. Pinned against `git var`.
+#[test]
+fn the_email_variable_supplies_the_email_and_user_email_beats_it() {
+    if !test_child::have_git() {
+        eprintln!("git is not installed: skipped");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let vault = home.join("vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    ISOLATED.with(|i| i.set(true));
+    Repo::init(&vault).unwrap();
+    let cfg = vault.join(".git/config");
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text.push_str("[user]\n\tname = Repo Ada\n");
+    std::fs::write(&cfg, &text).unwrap();
+    let envs = vec![
+        ("HOME", home.display().to_string()),
+        ("XDG_CONFIG_HOME", home.join("xdg").display().to_string()),
+        ("GIT_CONFIG_NOSYSTEM", "1".to_string()),
+        ("EMAIL", "env@example.test".to_string()),
+    ];
+    let want = |root: &Path| {
+        let a = git_var(root, "GIT_AUTHOR_IDENT", &envs).expect("git author ident");
+        let c = git_var(root, "GIT_COMMITTER_IDENT", &envs).expect("git committer ident");
+        format!("IDENT|{}|{}|{}|{}|", a.0, a.1, c.0, c.1)
+    };
+    assert_eq!(engine_identity(&vault, &envs), want(&vault));
+    assert_eq!(
+        engine_identity(&vault, &envs),
+        "IDENT|Repo Ada|env@example.test|Repo Ada|env@example.test|"
+    );
+    text.push_str("\temail = config@example.test\n");
+    std::fs::write(&cfg, text).unwrap();
+    assert_eq!(engine_identity(&vault, &envs), want(&vault));
+    assert!(engine_identity(&vault, &envs).contains("config@example.test"));
+}
+
+/// The installation config of git (Homebrew's `etc/gitconfig`) is read as git reads it, from the
+/// path the engine was given, and a `git` on the process `PATH` is never run to find it.
+#[cfg(unix)]
+#[test]
+fn the_installation_config_of_git_gives_the_identity_and_no_git_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().canonicalize().unwrap();
+    let vault = work.join("vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    ISOLATED.with(|i| i.set(true));
+    Repo::init(&vault).unwrap();
+    let config = work.join("gitconfig");
+    std::fs::write(
+        &config,
+        "[user]\n\tname = Install Ada\n\temail = ada@install.test\n",
+    )
+    .unwrap();
+    // a `git` first on PATH that leaves a mark when run (gix must not run it)
+    let bin = work.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let mark = work.join("git-was-run");
+    let fake = bin.join("git");
+    std::fs::write(&fake, format!("#!/bin/sh\ntouch '{}'\n", mark.display())).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let over = |on: bool| {
+        let mut o = vec![
+            ("PATH", path.clone()),
+            ("GIT_CONFIG_NOSYSTEM", String::new()),
+            ("GIT_CONFIG_SYSTEM", "/dev/null".to_string()),
+        ];
+        if on {
+            o.push((
+                "WRITER_TEST_INSTALL_CONFIG",
+                format!("install:{}", config.display()),
+            ));
+        }
+        o
+    };
+    let ident = |on: bool| {
+        in_child(
+            "git::tests::identity_child",
+            &over(on),
+            &vault.display().to_string(),
+        )
+        .lines()
+        .find(|l| l.starts_with("IDENT"))
+        .unwrap_or("")
+        .to_string()
+    };
+    assert_eq!(
+        ident(true),
+        "IDENT|Install Ada|ada@install.test|Install Ada|ada@install.test|"
+    );
+    assert!(
+        ident(false).starts_with("IDENT-ERR|"),
+        "no path, no installation config"
+    );
+    assert!(!mark.exists(), "git was run to look for its config");
+}
+
+/// The config of an installation is found from the program's path alone.
+#[test]
+fn the_installation_config_follows_from_the_layout_of_the_program() {
+    use repo::InstallConfig::{Installation, System};
+    let of = |found: &str, resolved: &str, macos, selected: Option<&str>| {
+        repo::installation_config_of(
+            Path::new(found),
+            Path::new(resolved),
+            macos,
+            selected.map(Path::new),
+        )
+    };
+    let p = std::path::PathBuf::from;
+    // Homebrew, Apple silicon and Intel and Linuxbrew: the symlink resolves into the Cellar, and
+    // `<prefix>/etc/gitconfig` is that installation's system config
+    assert_eq!(
+        of(
+            "/opt/homebrew/bin/git",
+            "/opt/homebrew/Cellar/git/2.50.0/bin/git",
+            true,
+            None
+        ),
+        Some(System(p("/opt/homebrew/etc/gitconfig")))
+    );
+    assert_eq!(
+        of(
+            "/usr/local/bin/git",
+            "/usr/local/Cellar/git/2.50.0/bin/git",
+            true,
+            None
+        ),
+        Some(System(p("/usr/local/etc/gitconfig")))
+    );
+    assert_eq!(
+        of(
+            "/home/linuxbrew/.linuxbrew/bin/git",
+            "/home/linuxbrew/.linuxbrew/Cellar/git/2.50.0/bin/git",
+            false,
+            None
+        ),
+        Some(System(p("/home/linuxbrew/.linuxbrew/etc/gitconfig")))
+    );
+    // Apple: the developer directory's own config is the installation source
+    assert_eq!(
+        of(
+            "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
+            "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
+            true,
+            None
+        ),
+        Some(Installation(p(
+            "/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig"
+        )))
+    );
+    let clt = "/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig";
+    assert_eq!(
+        of(
+            "/Library/Developer/CommandLineTools/usr/bin/git",
+            "/Library/Developer/CommandLineTools/usr/bin/git",
+            true,
+            None
+        ),
+        Some(Installation(p(clt)))
+    );
+    // the macOS shim runs the selected developer directory: Xcode when it is selected, else the
+    // Command Line Tools
+    assert_eq!(
+        of("/usr/bin/git", "/usr/bin/git", true, None),
+        Some(Installation(p(clt)))
+    );
+    assert_eq!(
+        of(
+            "/usr/bin/git",
+            "/usr/bin/git",
+            true,
+            Some("/Applications/Xcode.app/Contents/Developer")
+        ),
+        Some(Installation(p(
+            "/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig"
+        )))
+    );
+    // Linux distribution git: /etc/gitconfig is the system source already, nothing of its own
+    assert_eq!(of("/usr/bin/git", "/usr/bin/git", false, None), None);
+    assert_eq!(of("/bin/git", "/usr/bin/git", false, None), None);
+    assert_eq!(
+        of("/opt/tools/bin/git", "/opt/tools/bin/git", true, None),
+        None
+    );
+}
+
+/// A Homebrew config is the installation's *system* config: given as such it replaces whatever the
+/// system source would have been (`/etc/gitconfig`, here `GIT_CONFIG_SYSTEM`), which that git never
+/// reads.
+#[cfg(unix)]
+#[test]
+fn a_homebrew_config_replaces_the_system_config_instead_of_joining_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().canonicalize().unwrap();
+    let vault = work.join("vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    ISOLATED.with(|i| i.set(true));
+    Repo::init(&vault).unwrap();
+    let write = |name: &str, who: &str| {
+        let file = work.join(name);
+        std::fs::write(
+            &file,
+            format!("[user]\n\tname = {who}\n\temail = {who}@example.test\n"),
+        )
+        .unwrap();
+        file
+    };
+    let etc = write("etc-gitconfig", "etc");
+    let brew = write("brew-gitconfig", "brew");
+    let ident = |installation: Option<String>| {
+        let mut over = vec![
+            ("GIT_CONFIG_NOSYSTEM", String::new()),
+            ("GIT_CONFIG_SYSTEM", etc.display().to_string()),
+        ];
+        if let Some(v) = installation {
+            over.push(("WRITER_TEST_INSTALL_CONFIG", v));
+        }
+        in_child(
+            "git::tests::identity_child",
+            &over,
+            &vault.display().to_string(),
+        )
+        .lines()
+        .find(|l| l.starts_with("IDENT"))
+        .unwrap_or("")
+        .to_string()
+    };
+    assert_eq!(
+        ident(None),
+        "IDENT|etc|etc@example.test|etc|etc@example.test|"
+    );
+    assert_eq!(
+        ident(Some(format!("system:{}", brew.display()))),
+        "IDENT|brew|brew@example.test|brew|brew@example.test|",
+        "the /etc-style system file is ignored"
+    );
+}
+
 /// A repository reached through a symlink (macOS temp dirs are links too). `pattern_via_link`
 /// puts the `includeIf` on the link spelling instead of the real path.
 #[cfg(unix)]
@@ -821,16 +1063,12 @@ fn symlink_world(
     (vec![home_dir, work_dir], link.join("vault"), envs)
 }
 
-/// git matches `gitdir:` against the resolved path; the engine asks git, so a repository reached
-/// through a symlink gets git's identity, and the gix fallback (no `git` installed) agrees.
+/// git matches `gitdir:` against the resolved path; a repository reached through a symlink gets
+/// git's identity from the engine (gix) all the same.
 #[cfg(unix)]
 #[test]
 fn identity_through_a_symlinked_repo_path_is_gits() {
-    if std::process::Command::new("git")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if !test_child::have_git() {
         eprintln!("git is not installed: skipped");
         return;
     }
@@ -846,24 +1084,13 @@ fn identity_through_a_symlinked_repo_path_is_gits() {
             want,
             "engine, pattern via link: {via_link}"
         );
-        let mut gix_envs = envs.clone();
-        gix_envs.push(("WRITER_GIT_IDENTITY_VIA", "gix".into()));
-        assert_eq!(
-            engine_identity(&vault, &gix_envs),
-            want,
-            "gix fallback, pattern via link: {via_link}"
-        );
     }
 }
 
 #[test]
 fn git_var_runs_with_config_only_so_it_never_guesses() {
     // no identity configured anywhere: git (useConfigOnly) refuses, the engine says NoIdentity
-    if std::process::Command::new("git")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if !test_child::have_git() {
         eprintln!("git is not installed: skipped");
         return;
     }
@@ -1820,36 +2047,6 @@ fn homebrew_comes_before_the_usr_bin_stub() {
     let at = |d: &str| dirs.iter().position(|p| p == Path::new(d)).unwrap();
     assert!(at("/opt/homebrew/bin") < at("/usr/bin"));
     assert!(at("/usr/local/bin") < at("/usr/bin"));
-}
-
-#[cfg(unix)]
-fn fake_git(script: &str) -> (tempfile::TempDir, transport::Exec) {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("git");
-    std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let exec = transport::Exec::new(crate::features::scope::Spawner::detached())
-        .with_path_prefix(vec![dir.path().to_path_buf()]);
-    (dir, exec)
-}
-
-#[cfg(unix)]
-#[test]
-fn a_git_that_fails_for_another_reason_leaves_the_identity_to_gix_and_only_its_own_words_mean_none()
-{
-    let vault = vault();
-    let repo = Repo::open(vault.path()).unwrap().unwrap();
-    let (_d, broken) =
-        fake_git("echo 'xcode-select: note: no developer tools were found' >&2; exit 1");
-    let ids = repo.identities_using(&broken).unwrap();
-    assert_eq!(ids.author.name, "Ada Writer", "gix answered");
-    let (_d, says_none) =
-        fake_git("echo 'fatal: no name was given and auto-detection is disabled' >&2; exit 128");
-    assert!(matches!(
-        repo.identities_using(&says_none),
-        Err(Error::NoIdentity)
-    ));
 }
 
 // ---- chat notes ---------------------------------------------------------------------------------

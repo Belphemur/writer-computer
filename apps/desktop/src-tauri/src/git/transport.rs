@@ -1,5 +1,5 @@
-//! The network half of the engine: system `git` for `fetch`, `push`, `ls-remote` and the local
-//! `remote` bookkeeping (ADR 2026-11-18 point 2), and, through [`Exec::tool`], the one place the forge CLIs (`gh`, `fj`) run too. Every child is
+//! The network half of the engine: system `git` for `fetch`, `push` and LFS (ADR 2026-11-18 point 2); the local
+//! `remote` bookkeeping is gix's, in `config_write.rs` (ADR 2026-11-24), and, through [`Exec::tool`], the one place the forge CLIs (`gh`, `fj`) run too. Every child is
 //! started through the feature scope's [`Spawner`] (`process`), so turning the feature off kills
 //! it and the escape-hatch scan stays green; nothing here names `std::process::Child`.
 //!
@@ -17,6 +17,7 @@
 //! Errors are classified once ([`classify`]) into a short line and sanitized details: URLs lose
 //! their credentials, the vault path is hidden, known secrets are masked.
 
+use super::config_write;
 use super::forge::{self, Forge};
 use crate::features::scope::Spawner;
 use crate::process_run::{run as run_bounded, RunOptions};
@@ -296,13 +297,6 @@ impl Exec {
         let result = run_bounded(&self.spawner, cmd, &opts);
         log_call(what, started.elapsed(), &result);
         result
-    }
-
-    /// `git config --local <key> <value>` in `root`: the repository's own config, never the user's
-    /// global one (the tracking branch, `commit.gpgsign`).
-    pub fn config_local(&self, root: &Path, key: &str, value: &str) -> Result<Output, RunError> {
-        let cmd = self.git(root, None, &["config", "--local", key, value]);
-        self.run(cmd, QUICK_TIMEOUT)
     }
 
     /// `timeout`, cut to what the [`Exec::with_deadline`] has left (`Timeout` when nothing is).
@@ -711,6 +705,15 @@ pub fn classify(out: &Output, root: &Path, secrets: &[&str]) -> TransportError {
     TransportError::new(kind, line, sanitize(&text, root, secrets))
 }
 
+/// A failed edit of the repository's config or refs: not a network failure, a local one.
+fn config_error(root: &Path, e: &super::repo::Error) -> TransportError {
+    TransportError::new(
+        Kind::Other,
+        "Could not update the repository's settings",
+        sanitize(&e.to_string(), root, &[]),
+    )
+}
+
 fn run_error(e: RunError) -> TransportError {
     match e {
         RunError::Absent => TransportError::new(Kind::NoGit, "Git is not installed", String::new()),
@@ -754,71 +757,43 @@ impl Transport<'_> {
         classify(out, self.root, &self.secrets())
     }
 
-    /// The URL of the remote, credentials removed, `None` when there is none.
-    pub fn remote_url(&self) -> Option<String> {
-        let out = self
-            .run(&["remote", "get-url", REMOTE], QUICK_TIMEOUT)
-            .ok()?;
-        out.ok()
-            .then(|| sanitize(out.stdout.trim(), self.root, &[]))
-            .filter(|u| !u.is_empty())
+    /// The URL of the remote (`insteadOf` applied), credentials removed, `None` when there is none.
+    /// An unreadable config or URL is an error, never "no remote": a caller that replaces or
+    /// removes the remote must not take a failed read for an empty one.
+    pub fn try_remote_url(&self) -> Result<Option<String>, TransportError> {
+        let url =
+            config_write::remote_url(self.root, REMOTE).map_err(|e| config_error(self.root, &e))?;
+        Ok(url
+            .map(|u| sanitize(u.trim(), self.root, &[]))
+            .filter(|u| !u.is_empty()))
     }
 
-    /// Links `url` as the remote (adds it, or changes the one there). The URL is checked first
-    /// ([`check_url`]).
+    /// [`Transport::try_remote_url`] for a caller that only looks (the LFS endpoint): a failure is
+    /// logged and reads as no URL.
+    pub fn remote_url(&self) -> Option<String> {
+        self.try_remote_url().unwrap_or_else(|e| {
+            log::warn!(target: "git", "reading the remote failed: {}", e.details);
+            None
+        })
+    }
+
+    /// Links `url` as the remote (adds it, or changes the one there), in the repository's own
+    /// config through gix. The URL is checked first ([`check_url`]).
     pub fn set_remote(&self, url: &str) -> Result<(), TransportError> {
         let url = check_url(url).map_err(|m| TransportError::new(Kind::Other, m, String::new()))?;
-        let verb = if self.remote_url().is_some() {
-            "set-url"
-        } else {
-            "add"
-        };
-        let out = self.run(&["remote", verb, "--", REMOTE, &url], QUICK_TIMEOUT)?;
-        if out.ok() {
-            Ok(())
-        } else {
-            Err(self.fail(&out))
-        }
+        config_write::set_remote(self.root, REMOTE, &url).map_err(|e| config_error(self.root, &e))
     }
 
-    /// The branch tracks `origin/<branch>`: `branch.<b>.remote` and `branch.<b>.merge`, written to
-    /// this repository's own config by git (never the user's global one).
+    /// The branch tracks `origin/<branch>` (`config_write::set_tracking`).
     pub fn set_tracking(&self, branch: &str) -> Result<(), TransportError> {
-        let merge = format!("refs/heads/{branch}");
-        for (key, value) in [("remote", REMOTE), ("merge", merge.as_str())] {
-            let key = format!("branch.{branch}.{key}");
-            let out = self
-                .exec
-                .config_local(self.root, &key, value)
-                .map_err(run_error)?;
-            if !out.ok() {
-                return Err(self.fail(&out));
-            }
-        }
-        Ok(())
+        config_write::set_tracking(self.root, branch, REMOTE)
+            .map_err(|e| config_error(self.root, &e))
     }
 
-    /// Unlinks the remote and forgets its tracking refs.
+    /// Unlinks the remote and forgets its tracking refs and branches. Nothing to remove is not an
+    /// error; a config that cannot be read is.
     pub fn remove_remote(&self) -> Result<(), TransportError> {
-        if self.remote_url().is_none() {
-            return Ok(());
-        }
-        let out = self.run(&["remote", "remove", REMOTE], QUICK_TIMEOUT)?;
-        if out.ok() {
-            Ok(())
-        } else {
-            Err(self.fail(&out))
-        }
-    }
-
-    /// Can the remote be reached with our credentials? (`ls-remote` of its HEAD.)
-    pub fn check_reachable(&self) -> Result<(), TransportError> {
-        let out = self.run(&["ls-remote", "--quiet", REMOTE, "HEAD"], FETCH_TIMEOUT)?;
-        if out.ok() {
-            Ok(())
-        } else {
-            Err(self.fail(&out))
-        }
+        config_write::remove_remote(self.root, REMOTE).map_err(|e| config_error(self.root, &e))
     }
 
     /// `git fetch` of one branch into `refs/remotes/origin/<branch>`.

@@ -11,6 +11,7 @@
 //! Never unsigned: when signing is on and the signer fails, the caller gets [`SignError`] and
 //! makes no commit.
 
+use super::config_write;
 use super::transport::{sanitize, Exec, RunError};
 use std::ffi::OsString;
 use std::io::Write;
@@ -109,13 +110,19 @@ pub struct Signer {
     pub env: Vec<(OsString, OsString)>,
 }
 
-/// Writes `git config --local commit.gpgsign`: the repository's own config, never the global one.
-pub fn set_local(exec: &Exec, root: &Path, on: bool) -> Result<(), SignError> {
-    match exec.config_local(root, "commit.gpgsign", if on { "true" } else { "false" }) {
-        Ok(out) if out.ok() => Ok(()),
-        Ok(out) => Err(SignError::from_text(&out.stderr, root)),
-        Err(e) => Err(run_failed(e)),
-    }
+/// Writes `commit.gpgSign` in the repository's own config, never the global one (through gix,
+/// `config_write`).
+pub fn set_local(root: &Path, on: bool) -> Result<(), SignError> {
+    config_write::set_local(
+        root,
+        &[config_write::Entry {
+            section: "commit",
+            subsection: None,
+            key: "gpgSign",
+            value: if on { "true" } else { "false" },
+        }],
+    )
+    .map_err(|e| SignError::from_text(&e.to_string(), root))
 }
 
 fn run_failed(e: RunError) -> SignError {

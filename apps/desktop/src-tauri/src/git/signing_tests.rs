@@ -265,7 +265,7 @@ fn signed_history_with_the_config_off_suggests_signing_and_the_switch_is_local()
     let on = repo().signing();
     assert!(on.on && on.key && !on.suggested());
     // the config goes off: the history still says it signs
-    set_signing(&d.exec, &d.root, false).unwrap();
+    set_signing(&d.root, false).unwrap();
     assert_eq!(
         d.git(&["config", "--local", "commit.gpgsign"]).trim(),
         "false"
@@ -274,7 +274,7 @@ fn signed_history_with_the_config_off_suggests_signing_and_the_switch_is_local()
     assert!(!off.on && off.signed_history && off.suggested(), "{off:?}");
     // the switch writes the vault's config only
     let before = std::fs::read_to_string(&global).unwrap();
-    set_signing(&d.exec, &d.root, true).unwrap();
+    set_signing(&d.root, true).unwrap();
     assert_eq!(
         d.git(&["config", "--local", "commit.gpgsign"]).trim(),
         "true"
@@ -292,12 +292,12 @@ fn the_switch_is_refused_without_a_signing_key() {
     d.setup();
     // an ssh signature needs a key; OpenPGP may have a default one (the first signature decides)
     d.git(&["config", "gpg.format", "ssh"]);
-    let err = set_signing(&d.exec, &d.root, true).unwrap_err();
+    let err = set_signing(&d.root, true).unwrap_err();
     assert_eq!(err, "Set up a signing key in git first");
     let config = std::fs::read_to_string(d.root.join(".git/config")).unwrap();
     assert!(!config.contains("gpgsign"), "{config}");
     // turning it off is always possible
-    set_signing(&d.exec, &d.root, false).unwrap();
+    set_signing(&d.root, false).unwrap();
 }
 
 #[test]
@@ -1103,4 +1103,30 @@ fn an_untrusted_folder_makes_no_commit_and_says_so_with_signing_off_too() {
         other => panic!("{other:?}"),
     }
     assert_eq!(d.head(), before);
+}
+
+/// The default key goes into gix as a value, not as config text: a `#`, `;` or `"` in the key's
+/// comment reaches the signer whole.
+#[test]
+fn a_default_key_with_config_syntax_in_its_comment_reaches_the_signer_whole() {
+    need_git!();
+    let w = World::new();
+    let d = w.device("A");
+    d.write("Plan.md", "1\n");
+    d.setup();
+    for (k, v) in [
+        ("gpg.format", "ssh"),
+        (
+            "gpg.ssh.defaultKeyCommand",
+            r#"echo 'ssh-ed25519 AAAAfake user#1;x"y'"#,
+        ),
+    ] {
+        d.git(&["config", k, v]);
+    }
+    let repo = Repo::open(&d.root).unwrap().unwrap();
+    let signer = repo.signer_spec(&d.exec).unwrap();
+    assert_eq!(
+        signer.key,
+        super::signing::Key::Literal(br#"ssh-ed25519 AAAAfake user#1;x"y"#.to_vec())
+    );
 }

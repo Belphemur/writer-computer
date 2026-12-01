@@ -913,7 +913,7 @@ fn remote_urls_are_checked_and_credentials_are_refused() {
 }
 
 #[test]
-fn remotes_are_added_changed_and_removed_through_git() {
+fn remotes_are_added_changed_and_removed() {
     need_git!();
     let w = World::new();
     let a = w.device("A");
@@ -929,7 +929,6 @@ fn remotes_are_added_changed_and_removed_through_git() {
     assert_eq!(remote_info(&a.root).url, None);
     assert!(matches!(a.sync().error, Some(Error::NoRemote)));
     t.set_remote(&w.url()).unwrap();
-    t.check_reachable().unwrap();
     assert_eq!(remote_info(&a.root).url, Some(w.url()));
     let r = a.ok();
     assert_eq!(r.pushed, 1, "adding a remote pushes the existing history");

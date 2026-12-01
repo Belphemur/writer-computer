@@ -188,7 +188,8 @@ fn remote_step(
         helper: None,
         secrets: Vec::new(),
     };
-    if let Some(existing) = t.remote_url() {
+    // an unreadable remote fails the step: it is never taken for "none" and overwritten
+    if let Some(existing) = t.try_remote_url()? {
         // used as it is when it is on the chosen host, never replaced by another
         return match transport::https_host(&existing) {
             Some(h) if (f.accepts)(&h, req.host) => Ok(existing),

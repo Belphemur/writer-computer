@@ -390,8 +390,8 @@ pub async fn git_set_signing<R: Runtime>(
     let label = webview.label().to_string();
     blocking(move || {
         let root = window_root(&app, &label)?;
-        let (exec, _) = transport_of(&app, &root)?;
-        git::set_signing(&exec, &root, on).map_err(AppError::Refused)?;
+        live_exec(&app)?;
+        git::set_signing(&root, on).map_err(AppError::Refused)?;
         if let Some(v) = runtime::vaults(&app) {
             v.identity.forget(&root);
             // a failed signature no longer describes the setting just changed
@@ -727,14 +727,18 @@ pub async fn git_set_sync_paused<R: Runtime>(
     .await
 }
 
+/// The feature's runner, or why there is none (the feature is off).
+fn live_exec<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<transport::Exec, AppError> {
+    super::sync::exec_of(app)
+        .ok_or_else(|| AppError::Refused("Version history is turned off".into()))
+}
+
 /// The transport for the window's vault, or why there is none.
 fn transport_of<R: Runtime>(
     app: &tauri::AppHandle<R>,
     root: &std::path::Path,
 ) -> Result<(transport::Exec, Option<transport::Helper>), AppError> {
-    let exec = super::sync::exec_of(app)
-        .ok_or_else(|| AppError::Refused("Version history is turned off".into()))?;
-    Ok((exec, super::sync::helper_for(app, root)))
+    Ok((live_exec(app)?, super::sync::helper_for(app, root)))
 }
 
 fn transport_error(e: transport::TransportError) -> AppError {
