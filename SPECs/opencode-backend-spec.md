@@ -443,6 +443,7 @@ Decided with the user and recorded in the [ADR 2026-11-24](../docs/decisions/202
 - **The fallback is sticky.** Once a server fell back to Writer's config alone, it stays so for the server's lifetime: until the window or vault closes or the app restarts.
 - **An off provider's name.** A provider that is off and no longer listed keeps its last known name only in memory; after an app restart its tab shows its id until the server lists it again.
 - **Plugins are not sandboxed and not proven gated.** A plugin runs in the server process with the user's rights and its `ctx` reaches the permission, MCP and agent services. Capture C10 was inconclusive: a `permission.hook` it registered was never invoked for an asked edit, so whether a plugin's approval hook can auto-answer an ask is unproven either way. The gate cannot vouch for plugins; Settings says plugins apply.
+- **A global server's secrets (#7).** The server inherits Writer's child environment (`agent::env`, [`plugin_env::secret_looking`](../apps/desktop/src-tauri/src/plugin_env.rs) names dropped, no shell exports under a GUI launch), so `-e BRAVE_API_KEY` starts without the key. Workaround: set it in the definition's `environment`. A Writer-side per-server secret is open.
 - **Cost.** A switch restarts every server and interrupts a running MCP call; a large global config makes the first location slower even with its servers off (risk 10.1 is now opt-in per server).
 
 ## 9. Parity with the Claude backend

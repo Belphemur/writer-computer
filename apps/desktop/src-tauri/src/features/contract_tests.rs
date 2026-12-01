@@ -288,9 +288,76 @@ fn shared_schema() -> Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
-fn read_json(path: &Path) -> Value {
+/// A JSON text that refuses a key written twice in one object, at any depth. `Value` and a
+/// typed struct that skips a field keep the last duplicate silently (a doubled `menus` shipped
+/// that way), so every file the contract reads goes through this first.
+struct Strict;
+
+impl<'de> serde::Deserialize<'de> for Strict {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{self, MapAccess, SeqAccess, Visitor};
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Strict;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Strict, E> {
+                Ok(Strict)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Strict, E> {
+                Ok(Strict)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Strict, E> {
+                Ok(Strict)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Strict, E> {
+                Ok(Strict)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Strict, E> {
+                Ok(Strict)
+            }
+            fn visit_unit<E>(self) -> Result<Strict, E> {
+                Ok(Strict)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Strict, A::Error> {
+                while a.next_element::<Strict>()?.is_some() {}
+                Ok(Strict)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Strict, A::Error> {
+                let mut seen = BTreeSet::new();
+                while let Some(key) = a.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(de::Error::custom(format!("duplicate key `{key}`")));
+                    }
+                    a.next_value::<Strict>()?;
+                }
+                Ok(Strict)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// Parses JSON text, refusing a duplicate key anywhere first, then into `T`.
+fn parse<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, serde_json::Error> {
+    serde_json::from_str::<Strict>(raw)?;
+    serde_json::from_str(raw)
+}
+
+/// The one reader of the JSON files the contract checks: `Value` for the loose checks,
+/// `Manifest` for the typed ones (the runtime parse, `secrets::all_manifests`).
+fn read<T: serde::de::DeserializeOwned>(path: &Path) -> T {
     let raw = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    parse(&raw).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn read_json(path: &Path) -> Value {
+    read(path)
+}
+
+fn read_manifest(path: &Path) -> Manifest {
+    read(path)
 }
 
 fn fixture_dir() -> PathBuf {
@@ -414,8 +481,7 @@ fn every_registered_feature_matches_its_folder_capability_and_settings() {
                 .as_str()
                 .unwrap()
                 .to_string();
-            let m: Manifest = serde_json::from_value(read_json(&entry.path().join("feature.json")))
-                .expect("feature.json parses");
+            let m = read_manifest(&entry.path().join("feature.json"));
             if !m.has_rust() && !ids.contains(&id) {
                 assert!(
                     !entry.path().join("settings.schema.json").exists(),
@@ -618,17 +684,15 @@ fn every_shipped_manifest_declares_well_formed_secrets() {
         .unwrap()
         .flatten()
         .filter(|e| e.path().join("feature.json").is_file())
-        .map(|e| serde_json::from_value(read_json(&e.path().join("feature.json"))).unwrap())
+        .map(|e| read_manifest(&e.path().join("feature.json")))
         .collect();
     assert!(!shipped.is_empty());
     for m in shipped {
         check_secret_declarations(&m).unwrap();
         check_contribution_ids(&m).unwrap();
     }
-    let fixture: Manifest = serde_json::from_value(read_json(
-        &crate_dir().join("tests/fixtures/features/fixture-secrets/feature.json"),
-    ))
-    .unwrap();
+    let fixture =
+        read_manifest(&crate_dir().join("tests/fixtures/features/fixture-secrets/feature.json"));
     assert_eq!(fixture.contributes.secrets.len(), 1);
     check_secret_declarations(&fixture).unwrap();
 }
@@ -668,10 +732,8 @@ fn contribution_manifest(contributes: Value) -> Manifest {
 
 #[test]
 fn the_sidebar_fixture_declares_every_new_contribution_point() {
-    let fixture: Manifest = serde_json::from_value(read_json(
-        &crate_dir().join("../tests/fixtures/features/fixture-sidebar/feature.json"),
-    ))
-    .unwrap();
+    let fixture =
+        read_manifest(&crate_dir().join("../tests/fixtures/features/fixture-sidebar/feature.json"));
     check_contribution_ids(&fixture).unwrap();
     let c = &fixture.contributes;
     assert_eq!(c.sidebar_panels.len(), 2);
@@ -813,4 +875,19 @@ fn settings_namespaces_never_overlap_and_no_key_sits_in_another_features_namespa
         feature("opencode", "agent.opencode", &[]),
     ]);
     assert!(inside.unwrap_err().contains("falls in the namespace"));
+}
+
+#[test]
+fn a_key_written_twice_in_a_manifest_fails_at_any_depth() {
+    let ok = r#"{"id":"a","contributes":{"commands":[],"menus":{"x":["a"]}}}"#;
+    assert!(parse::<Value>(ok).is_ok());
+    for bad in [
+        r#"{"id":"a","contributes":{"commands":[],"commands":[]}}"#,
+        r#"{"id":"a","contributes":{"menus":{"x":["a"],"x":["b"]}}}"#,
+        r#"{"id":"a","contributes":{"menus":{"x":["a"]},"menus":{}}}"#,
+        r#"{"id":"a","contributes":{"keybindings":[{"k":1,"k":2}]}}"#,
+    ] {
+        let e = parse::<Value>(bad).unwrap_err().to_string();
+        assert!(e.contains("duplicate key"), "{bad}: {e}");
+    }
 }

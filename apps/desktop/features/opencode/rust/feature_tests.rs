@@ -141,13 +141,24 @@ struct Rig {
 }
 
 fn rig() -> Rig {
+    rig_with_env(&[])
+}
+
+/// A rig whose app environment also holds `extra` (what Writer inherits before `agent::env`).
+fn rig_with_env(extra: &[(&str, &str)]) -> Rig {
+    let extra: Vec<(String, String)> = extra
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
     let app = mock_app();
     app.manage(AppState::new());
     let data = tempfile::tempdir().unwrap();
     let launcher = FakeLauncher::new("2.4.0");
-    let env: Env = Arc::new(|dir| {
+    let env: Env = Arc::new(move |dir| {
         crate::agent::env::child_env(
-            [("HOME".to_string(), "/home/fake".to_string())].into_iter(),
+            [("HOME".to_string(), "/home/fake".to_string())]
+                .into_iter()
+                .chain(extra.clone()),
             "/login/bin:/usr/bin",
             dir,
         )
@@ -274,6 +285,18 @@ fn a_server_for_settings_gets_writers_config_before_it_starts_and_the_launcher_f
     // asking again for the running server writes nothing and starts nothing
     r.servers.ensure_up("main", &root).unwrap();
     assert_eq!(r.launcher.launches(), 1);
+}
+
+#[test]
+fn a_global_servers_secret_looking_variable_never_reaches_the_server() {
+    // issue #7: `-e BRAVE_API_KEY` in the user's own config starts without the key; the
+    // definition's `environment` map is the route (SPECs/opencode-backend-spec.md, Global config)
+    let r = rig_with_env(&[("BRAVE_API_KEY", "x"), ("LANG", "C")]);
+    let (_a, root) = vault();
+    r.servers.ensure_up("main", &root).unwrap();
+    let spec = r.launcher.specs.lock()[0].clone();
+    assert!(!spec.env.iter().any(|(k, _)| k == "BRAVE_API_KEY"));
+    assert!(spec.env.iter().any(|(k, _)| k == "LANG"), "the rig injects");
 }
 
 #[test]
