@@ -22,7 +22,15 @@ fn run(ctx: &Ctx, args: &Args, archived: bool) -> Result<String, CliError> {
         });
     let folder = project::archive_folder(root, setting.as_deref()).map_err(fail)?;
     let from = ctx.confine(path)?.rel;
-    let moved = project::archive(root, path, archived, &folder, project::now_ms()).map_err(fail)?;
+    let moved = project::archive(
+        root,
+        Some(&**ctx.index()?),
+        path,
+        archived,
+        &folder,
+        project::now_ms(),
+    )
+    .map_err(fail)?;
     let verb = if archived { "Archived" } else { "Unarchived" };
     Ok(if moved.info.path == from {
         format!("{verb} {from}\n")

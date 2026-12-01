@@ -147,6 +147,8 @@ export interface AgentCommands {
     }
   >;
   agent_load_chat: Command<"agent_load_chat", { chatId: string }>;
+  agent_peek_chat: Command<"agent_peek_chat", { chatId: string }>;
+  agent_adopt_chat: Command<"agent_adopt_chat", { chatId: string; markdown: string }>;
   agent_save_chat: Command<
     "agent_save_chat",
     { chatId: string; markdown: string; titleHint?: Opt<string> }

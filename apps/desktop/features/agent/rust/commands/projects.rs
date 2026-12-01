@@ -142,7 +142,18 @@ pub async fn agent_archive_project<R: Runtime>(
                 .stop_idle_in(&cwd)
                 .map_err(|busy| AppError::Refused(busy.to_string()))?;
         }
-        project::archive(&root, &path, archived, &folder, project::now_ms()).map_err(map_err)
+        let index = crate::commands::index::window_index(&app, &webview)
+            .ok()
+            .map(|(_, index)| index);
+        project::archive(
+            &root,
+            index.as_deref(),
+            &path,
+            archived,
+            &folder,
+            project::now_ms(),
+        )
+        .map_err(map_err)
     })
     .await
 }

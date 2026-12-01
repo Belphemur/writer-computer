@@ -743,7 +743,7 @@ fn title_a_saved_chat(
                 chat_model: Some("fake/chat"),
             },
         },
-        &|_| {},
+        &crate::agent::chat_store::Quiet,
     );
     let (summary, _) = chat_store::load(&root, TITLE_CHAT).unwrap();
     (result, summary.title, launcher, keep)

@@ -265,6 +265,9 @@ fn relocate(
         }
     };
     let dry = args.flag("dry-run");
+    // the same first checks as every move (a symbolic link is refused), then plan, show, apply
+    // (on the path as typed: confining it resolves a link inside the vault to its target)
+    crate::relocate::prepare(&root, args.get("path").unwrap_or(&from.rel))?;
     let plan = crate::relocate::plan(&root, ctx.index()?, &from.rel, new_rel, update)?;
     for u in &plan.unreadable {
         ctx.warn(format!("{u} is not UTF-8 text; its links were not checked"));

@@ -15,6 +15,7 @@ import { useProjectBadge } from "@features/agent/web/project-badge";
 import { usePaneStore } from "@features/agent/web/stores/pane-store";
 import manifest from "../feature.json";
 import { AGENT_CHATS, AGENT_CONTEXT } from "./api";
+import { chatDiskSyncListener } from "./chat-disk-sync";
 import { agentChatsService, agentContextService } from "./service";
 
 type Availability = {
@@ -86,6 +87,7 @@ export default defineFeature({
   contributes: {
     commands,
     keybindings,
+    workspaceListeners: [chatDiskSyncListener],
     // the toolbar button next to Graph and Tasks: the same toggle as Cmd+Shift+A
     sidebarActions: [
       {

@@ -1,5 +1,26 @@
-import { describe, expect, it } from "vite-plus/test";
-import { statFromProbe } from "../web/host/api/vault-io-tauri";
+import { describe, expect, it, vi } from "vite-plus/test";
+
+const invoke = vi.hoisted(() => vi.fn(async () => undefined));
+vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+
+import { createTauriVaultIo, statFromProbe } from "../web/host/api/vault-io-tauri";
+
+describe("the vault's rename", () => {
+  it("is the app's one rename, also for a plugin's own file in .obsidian", async () => {
+    const io = createTauriVaultIo("/vault", "v");
+    await io.rename(".obsidian/plugins/x/data.tmp", ".obsidian/plugins/x/data.json");
+    await io.rename("Notes/a.md", "Notes/b.md");
+    expect(invoke).toHaveBeenCalledWith("relocate_entry", {
+      oldPath: "/vault/.obsidian/plugins/x/data.tmp",
+      newPath: "/vault/.obsidian/plugins/x/data.json",
+    });
+    expect(invoke).toHaveBeenCalledWith("relocate_entry", {
+      oldPath: "/vault/Notes/a.md",
+      newPath: "/vault/Notes/b.md",
+    });
+    expect(invoke).not.toHaveBeenCalledWith("rename_entry", expect.anything());
+  });
+});
 
 describe("statFromProbe", () => {
   it("reports folders the directory listing hides as folders", () => {

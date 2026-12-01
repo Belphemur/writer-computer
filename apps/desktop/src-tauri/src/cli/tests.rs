@@ -1916,3 +1916,31 @@ fn icon_commands_follow_the_icons_feature_switch() {
     }
     assert!(!t.exists(".writer/icons.json"), "nothing was written");
 }
+
+#[cfg(unix)]
+#[test]
+fn move_refuses_a_symlinked_note_and_changes_nothing() {
+    let t = T::new();
+    std::os::unix::fs::symlink(
+        t.vault.path().join("Projects/Beta.md"),
+        t.vault.path().join("Link.md"),
+    )
+    .unwrap();
+    let before = t.read("Home.md");
+    let o = t.run(&["move", "path=Link.md", "to=Moved.md"]);
+    assert_ne!(o.code, EXIT_OK, "{}", o.stdout);
+    assert!(
+        o.stderr.to_lowercase().contains("symbolic link"),
+        "{}",
+        o.stderr
+    );
+    assert!(std::fs::symlink_metadata(t.vault.path().join("Link.md")).is_ok());
+    assert!(t.exists("Projects/Beta.md") && !t.exists("Moved.md"));
+    assert_eq!(t.read("Home.md"), before);
+    // dry-run is refused the same way
+    assert_ne!(
+        t.run(&["move", "path=Link.md", "to=Moved.md", "dry-run"])
+            .code,
+        EXIT_OK
+    );
+}

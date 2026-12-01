@@ -27,6 +27,8 @@ export type ChatSaver = {
   /** Writes now (closing a tab, tests) and resolves when nothing is pending. */
   flush(chatId: ChatId): Promise<void>;
   cancel(chatId: ChatId): void;
+  /** Is a write scheduled, running or queued? Then the pane's text is newer than the note's. */
+  pending(chatId: ChatId): boolean;
 };
 
 export function createChatSaver(opts: SaverOptions): ChatSaver {
@@ -79,6 +81,10 @@ export function createChatSaver(opts: SaverOptions): ChatSaver {
       const slot = slots.get(chatId);
       if (slot?.timer) clearTimeout(slot.timer);
       slots.delete(chatId);
+    },
+    pending(chatId) {
+      const slot = slots.get(chatId);
+      return !!slot && (slot.timer !== null || slot.inFlight !== null || slot.dirty);
     },
   };
 }

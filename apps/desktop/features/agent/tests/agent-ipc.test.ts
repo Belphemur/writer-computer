@@ -66,6 +66,8 @@ const FULL: { [K in keyof AgentCommands]: AgentArgs<K> } = {
   agent_memory_import_claude: {},
   agent_list_chats: { projectPath: null, includeArchived: null, all: null, query: null },
   agent_load_chat: { chatId: "c" },
+  agent_peek_chat: { chatId: "c" },
+  agent_adopt_chat: { chatId: "c", markdown: "m" },
   agent_save_chat: { chatId: "c", markdown: "m", titleHint: null },
   agent_chat_action: { chatId: "c", action: "pin", title: null },
   agent_auto_title: { chatId: "c", titleModel: null, chatModel: null },

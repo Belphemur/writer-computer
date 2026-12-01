@@ -90,10 +90,11 @@ describe("filesystem IPC wrappers", () => {
     });
   });
 
-  test("renameEntry calls correct command", async () => {
+  test("relocateEntry (the one rename) calls correct command; no bare rename exists", async () => {
     mockedInvoke.mockResolvedValue(undefined);
-    await ipc.renameEntry("/old.md", "/new.md");
-    expect(mockedInvoke).toHaveBeenCalledWith("rename_entry", {
+    expect("renameEntry" in ipc).toBe(false);
+    await ipc.relocateEntry("/old.md", "/new.md");
+    expect(mockedInvoke).toHaveBeenCalledWith("relocate_entry", {
       oldPath: "/old.md",
       newPath: "/new.md",
     });

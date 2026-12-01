@@ -1100,6 +1100,7 @@ fn split_folder(rel: &str) -> (String, String) {
 /// and put `project.md` back as it was if the move fails. Returns the new vault-relative path.
 fn move_project(
     root: &Path,
+    index: Option<&crate::index::Index>,
     from: &vault_ops::Confined,
     original: &str,
     next: &str,
@@ -1118,10 +1119,22 @@ fn move_project(
     }
     let project_md = from.abs.join(PROJECT_FILE);
     vault_ops::write_text(&project_md, next)?;
-    let moved = std::fs::create_dir_all(&parent_abs).and_then(|()| {
-        let name = free_name(&parent_abs, name);
-        std::fs::rename(&from.abs, parent_abs.join(&name)).map(|()| name)
-    });
+    // the one move of a vault folder (`relocate`): links to the notes in it follow
+    let moved = std::fs::create_dir_all(&parent_abs)
+        .map_err(ProjectError::from)
+        .and_then(|()| {
+            let name = free_name(&parent_abs, name);
+            let to = parent_abs.join(&name);
+            crate::relocate::move_path(
+                root,
+                index,
+                crate::relocate::MoveScope::Strict,
+                &from.abs.to_string_lossy(),
+                &to.to_string_lossy(),
+            )
+            .map(|_| name)
+            .map_err(ProjectError::from)
+        });
     match moved {
         Ok(name) if dest_parent.is_empty() => Ok(name),
         Ok(name) => Ok(format!("{dest_parent}/{name}")),
@@ -1129,7 +1142,7 @@ fn move_project(
             if let Err(restore) = vault_ops::write_text(&project_md, original) {
                 log::error!("archive: could not restore project.md after a failed move: {restore}");
             }
-            Err(e.into())
+            Err(e)
         }
     }
 }
@@ -1147,6 +1160,7 @@ fn move_project(
 /// project is running (`AgentSessions::stop_idle_in`). Returns the project at its new path.
 pub fn archive(
     root: &Path,
+    index: Option<&crate::index::Index>,
     rel: &str,
     archived: bool,
     archive_folder: &str,
@@ -1192,7 +1206,7 @@ pub fn archive(
         (next, dest)
     };
     let new_rel = match dest {
-        Some((parent, name)) => move_project(&root, &c, &text, &next, &parent, &name)?,
+        Some((parent, name)) => move_project(&root, index, &c, &text, &next, &parent, &name)?,
         None => {
             if next != text {
                 vault_ops::write_text(&c.abs.join(PROJECT_FILE), &next)?;
@@ -1726,7 +1740,7 @@ custom: value\n---\nfree notes\n";
     const ARCH: &str = DEFAULT_ARCHIVE_FOLDER;
 
     fn archive_to_default(root: &Path, rel: &str, archived: bool, now: i64) -> Res<ProjectDetail> {
-        archive(root, rel, archived, ARCH, now)
+        archive(root, None, rel, archived, ARCH, now)
     }
 
     fn read_md(root: &Path, rel: &str) -> String {
@@ -1913,7 +1927,7 @@ custom: value\n---\nfree notes\n";
     fn an_archive_folder_inside_the_project_is_refused() {
         let (_d, root) = vault();
         create(&root, &req("Arc"), NOW).unwrap();
-        let err = archive(&root, "Projects/Arc", true, "Projects/Arc/old", NOW).unwrap_err();
+        let err = archive(&root, None, "Projects/Arc", true, "Projects/Arc/old", NOW).unwrap_err();
         assert!(matches!(err, ProjectError::Invalid(_)));
         assert!(root.join("Projects/Arc").is_dir());
         assert!(!read_md(&root, "Projects/Arc").contains(KEY_ARCHIVED));

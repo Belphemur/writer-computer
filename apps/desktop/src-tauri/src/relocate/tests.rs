@@ -148,30 +148,278 @@ fn update_links_false_only_moves() {
 }
 
 #[test]
-fn a_chat_note_that_links_to_a_moved_note_is_not_a_referrer_and_stays_byte_identical() {
+fn a_chat_note_that_links_to_a_moved_note_is_a_referrer_and_its_links_follow() {
     let chat = "---\nwriter-chat-id: aaaaaaaa-0000-4000-8000-000000000001\n---\n\n## user\n\nsee [[Old]] and [[a/Old|x]]\n";
+    let chat_rel = "Projects/.chats/2026-12-01-0912-plan-aaaaaaaa.md";
     let (_v, _d, root, index) = vault(&[
         ("a/Old.md", "# Old\n"),
         ("Home.md", "[[Old]]\n"),
-        ("Projects/.chats/2026-12-01-0912-plan-aaaaaaaa.md", chat),
+        (chat_rel, chat),
     ]);
-    // the chat is indexed (it is a backlink of the note) yet no referrer of the rewrite
-    assert!(index
-        .backlinks("a/Old.md")
-        .unwrap()
-        .iter()
-        .any(|b| b.source.contains(".chats")));
     let p = plan(&root, &index, "a/Old.md", "a/New.md", true).unwrap();
-    assert_eq!(
-        p.edits.iter().map(|e| e.rel.as_str()).collect::<Vec<_>>(),
-        ["Home.md"]
-    );
+    let mut edited: Vec<_> = p.edits.iter().map(|e| e.rel.as_str()).collect();
+    edited.sort();
+    assert_eq!(edited, ["Home.md", chat_rel]);
     apply(&p).unwrap();
     assert_eq!(
-        fs::read_to_string(root.join("Projects/.chats/2026-12-01-0912-plan-aaaaaaaa.md")).unwrap(),
-        chat
+        fs::read_to_string(root.join(chat_rel)).unwrap(),
+        chat.replace("[[Old]]", "[[New]]")
+            .replace("[[a/Old|x]]", "[[a/New|x]]")
     );
-    // a retitle leaves it alone too
-    let r = super::retitle::plan(&root, &index, "a/New.md", Some("Brand new"), true).unwrap();
-    assert!(r.plan.edits.iter().all(|e| !e.rel.contains(".chats")));
+}
+
+#[test]
+fn a_chat_note_that_links_to_itself_follows_its_own_move() {
+    let body = "---\nwriter-chat-id: x\n---\nSee [[2026-01-01-0000-old-abcd1234]] and [[Home]].\n";
+    let (_v, _d, root, index) = vault(&[
+        (".writer/chats/2026-01-01-0000-old-abcd1234.md", body),
+        ("Home.md", "[[2026-01-01-0000-old-abcd1234]]\n"),
+    ]);
+    let p = plan(
+        &root,
+        &index,
+        ".writer/chats/2026-01-01-0000-old-abcd1234.md",
+        ".writer/chats/2026-01-01-0000-new-abcd1234.md",
+        true,
+    )
+    .unwrap();
+    apply(&p).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join(".writer/chats/2026-01-01-0000-new-abcd1234.md")).unwrap(),
+        body.replace("old-abcd1234", "new-abcd1234")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("Home.md")).unwrap(),
+        "[[2026-01-01-0000-new-abcd1234]]\n"
+    );
+}
+
+#[test]
+fn a_folder_move_rewrites_path_links_and_follows_relative_links_of_what_moves() {
+    let (_v, _d, root, index) = vault(&[
+        ("Proj/a.md", "[[b]] [x](../Other.md) [[Proj/b]]\n"),
+        ("Proj/b.md", "# b\n"),
+        ("Proj/sub/c.md", "# c\n"),
+        ("Other.md", "[[Proj/sub/c]] [[a]] [rel](Proj/b.md)\n"),
+    ]);
+    let p = plan(&root, &index, "Proj", "Archive/Proj", true).unwrap();
+    assert!(p.is_dir);
+    assert_eq!(p.moved.len(), 3);
+    apply(&p).unwrap();
+    assert!(!root.join("Proj").exists() && root.join("Archive/Proj/sub/c.md").is_file());
+    // a path link follows the folder; a bare name still resolves and stays bare
+    assert_eq!(
+        fs::read_to_string(root.join("Other.md")).unwrap(),
+        "[[Archive/Proj/sub/c]] [[a]] [rel](Archive/Proj/b.md)\n"
+    );
+    // a moved note's link to a file that stays follows it, one to a file that moved with it does
+    assert_eq!(
+        fs::read_to_string(root.join("Archive/Proj/a.md")).unwrap(),
+        "[[b]] [x](../../Other.md) [[Archive/Proj/b]]\n"
+    );
+}
+
+#[test]
+fn a_folder_cannot_move_into_itself() {
+    let (_v, _d, root, index) = vault(&[("Proj/a.md", "x\n")]);
+    assert!(plan(&root, &index, "Proj", "Proj/inner", true).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_move_that_cannot_stage_its_notes_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    // both notes link to a note that moves with the folder through a path link: both need a
+    // rewrite of their own, the second cannot be staged
+    let (_v, _d, root, index) = vault(&[
+        ("Proj/a.md", "[[Proj/c]] [[../Other]]\n"),
+        ("Proj/locked/b.md", "[[Proj/c]] [[../../Other]]\n"),
+        ("Proj/c.md", "c\n"),
+        ("Other.md", "o\n"),
+    ]);
+    let p = plan(&root, &index, "Proj", "Archive/Proj", true).unwrap();
+    assert!(
+        p.edits.len() >= 2,
+        "{:?}",
+        p.edits.iter().map(|e| &e.rel).collect::<Vec<_>>()
+    );
+    fs::set_permissions(root.join("Proj/locked"), fs::Permissions::from_mode(0o555)).unwrap();
+    let effective = fs::write(root.join("Proj/locked/.probe"), "x").is_err();
+    let r = apply(&p);
+    fs::set_permissions(root.join("Proj/locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    if effective {
+        let e = r.unwrap_err();
+        assert!(e.changed.is_empty() && !e.moved, "{e}");
+        assert!(root.join("Proj").is_dir() && !root.join("Archive").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("Proj/a.md")).unwrap(),
+            "[[Proj/c]] [[../Other]]\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("Proj/locked/b.md")).unwrap(),
+            "[[Proj/c]] [[../../Other]]\n"
+        );
+        let strays: Vec<_> = fs::read_dir(root.join("Proj"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(strays.len(), 3, "no temp files left: {strays:?}");
+    }
+}
+
+#[test]
+fn an_authorized_move_of_a_protected_or_hidden_file_has_no_link_pass_and_no_name_rule() {
+    let (_v, _d, root, index) = vault(&[
+        (".obsidian/plugins/x/data.tmp", "{}"),
+        ("img/a.png", "png"),
+        ("Home.md", "![[a.png]] [[other]]\n"),
+        ("other.md", "o\n"),
+    ]);
+    // a plugin's own data file: moved, nothing scanned
+    let m = move_path(
+        &root,
+        Some(&index),
+        MoveScope::Authorized,
+        ".obsidian/plugins/x/data.tmp",
+        ".obsidian/plugins/x/data.json",
+    )
+    .unwrap();
+    assert!(!m.links_updated && m.files == 0);
+    assert!(root.join(".obsidian/plugins/x/data.json").is_file());
+    // the vault's rules still refuse it for the CLI and the archive
+    assert!(move_path(
+        &root,
+        Some(&index),
+        MoveScope::Strict,
+        ".obsidian/plugins/x/data.json",
+        ".obsidian/plugins/x/data.tmp"
+    )
+    .is_err());
+    // a name with `#` is fine for an image (no note rule); links to it follow
+    let m = move_path(
+        &root,
+        Some(&index),
+        MoveScope::Authorized,
+        "img/a.png",
+        "img/a#b.png",
+    )
+    .unwrap();
+    assert!(m.links_updated);
+    // a note with `#` is refused while its links are rewritten
+    assert!(move_path(
+        &root,
+        Some(&index),
+        MoveScope::Authorized,
+        "other.md",
+        "o#x.md"
+    )
+    .is_err());
+    // without a ready index the same note moves alone, with no rule to apply
+    let m = move_path(&root, None, MoveScope::Authorized, "other.md", "o-x.md").unwrap();
+    assert!(!m.links_updated);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symbolic_link_itself_is_never_moved() {
+    let (_v, _d, root, index) = vault(&[("real.md", "r\n"), ("Home.md", "[[real]]\n")]);
+    std::os::unix::fs::symlink(root.join("real.md"), root.join("link.md")).unwrap();
+    let r = move_path(
+        &root,
+        Some(&index),
+        MoveScope::Strict,
+        "link.md",
+        "moved.md",
+    );
+    assert!(r.is_err());
+    assert!(fs::symlink_metadata(root.join("link.md")).is_ok());
+    assert_eq!(fs::read_to_string(root.join("real.md")).unwrap(), "r\n");
+    assert_eq!(
+        fs::read_to_string(root.join("Home.md")).unwrap(),
+        "[[real]]\n"
+    );
+}
+
+#[test]
+fn a_base_naming_a_file_in_another_case_or_normalization_is_still_rewritten() {
+    // the link is typed lowercase, the other base spells the name precomposed (NFC) while the
+    // file name on disk is decomposed (NFD): both resolve to the file, so both are rewritten
+    let nfd = "Cafe\u{301}.md";
+    let (_v, _d, root, index) = vault(&[
+        ("Old.md", "o\n"),
+        (nfd, "c\n"),
+        ("lower.base", "x: link(\"old\")\n"),
+        ("nfc.base", "x: link(\"caf\u{e9}\")\n"),
+        ("unrelated.base", "x: link(\"zzz\")\n"),
+    ]);
+    let p = plan(&root, &index, "Old.md", "Newer.md", true).unwrap();
+    apply(&p).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("lower.base")).unwrap(),
+        "x: link(\"Newer\")\n"
+    );
+    let p = plan(&root, &index, nfd, "Tea.md", true).unwrap();
+    apply(&p).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("nfc.base")).unwrap(),
+        "x: link(\"Tea\")\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("unrelated.base")).unwrap(),
+        "x: link(\"zzz\")\n"
+    );
+}
+
+#[test]
+fn a_folder_move_whose_second_commit_fails_restores_every_note_at_the_old_path() {
+    use std::cell::Cell;
+    let (_v, _d, root, index) = vault(&[
+        ("Proj/a.md", "[[Proj/c]] [[../Other]]\n"),
+        ("Proj/b.md", "[[Proj/c]] [[../Other]]\n"),
+        ("Proj/c.md", "c\n"),
+        ("Other.md", "[[Proj/c]]\n"),
+    ]);
+    let p = plan(&root, &index, "Proj", "Archive/Proj", true).unwrap();
+    assert!(p.edits.len() >= 3);
+    let calls = Cell::new(0);
+    let r = apply_with(&p, &|temp, target| {
+        calls.set(calls.get() + 1);
+        if calls.get() == 2 {
+            Err(std::io::Error::other("injected"))
+        } else {
+            fs::rename(temp, target)
+        }
+    });
+    let e = r.unwrap_err();
+    assert!(e.changed.is_empty() && !e.moved, "{e}");
+    assert!(root.join("Proj").is_dir() && !root.join("Archive/Proj").exists());
+    for (rel, text) in [
+        ("Proj/a.md", "[[Proj/c]] [[../Other]]\n"),
+        ("Proj/b.md", "[[Proj/c]] [[../Other]]\n"),
+        ("Other.md", "[[Proj/c]]\n"),
+    ] {
+        assert_eq!(fs::read_to_string(root.join(rel)).unwrap(), text, "{rel}");
+    }
+    let names: Vec<_> = fs::read_dir(root.join("Proj"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 3, "no temp files left: {names:?}");
+}
+
+#[test]
+fn an_authorized_move_still_refuses_git_and_paths_outside_the_vault() {
+    let (_v, _d, root, index) = vault(&[(".git/config", "c"), ("a.md", "a\n")]);
+    let outside = tempfile::TempDir::new().unwrap();
+    fs::write(outside.path().join("o.md"), "o").unwrap();
+    let go = |from: &str, to: &str| move_path(&root, Some(&index), MoveScope::Authorized, from, to);
+    assert!(go(".git/config", ".git/config2").is_err());
+    assert!(go("a.md", ".git/a.md").is_err());
+    assert!(go("../escape.md", "x.md").is_err());
+    assert!(go("a.md", "../escape.md").is_err());
+    assert!(go(&outside.path().join("o.md").to_string_lossy(), "o.md").is_err());
+    assert!(root.join(".git/config").is_file() && root.join("a.md").is_file());
+    assert!(outside.path().join("o.md").is_file());
 }

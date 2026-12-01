@@ -6,6 +6,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 import { useEditorStore } from "../src/stores/editor-store";
+import { useWorkspaceStore } from "../src/stores/workspace-store";
 import * as editorApi from "../src/hooks/editor-api";
 
 function makeFileTab(id: string, currentPath: string) {
@@ -128,5 +129,22 @@ describe("editorApi", () => {
     const file = useEditorStore.getState().openFiles.get("/a.md");
     expect(file?.isDirty).toBe(false);
     expect(file?.diskContent).toBe("modified");
+  });
+
+  test("followFileMove re-points the tab and the pinned file to the new path", () => {
+    useEditorStore.setState({
+      tabs: [makeFileTab("t1", "/old.md")],
+      activeTabId: "t1",
+      activeFilePath: "/old.md",
+    });
+    useWorkspaceStore.setState({ root: "/", pinnedFiles: ["/old.md", "/other.md"] });
+    editorApi.followFileMove("/old.md", "/new.md");
+    const state = useEditorStore.getState();
+    expect(state.tabs[0]!.location).toEqual({ kind: "file", path: "/new.md" });
+    expect(state.activeFilePath).toBe("/new.md");
+    expect(useWorkspaceStore.getState().pinnedFiles).toEqual(["/new.md", "/other.md"]);
+    // a path nothing holds changes nothing
+    editorApi.followFileMove("/nothing.md", "/else.md");
+    expect(useWorkspaceStore.getState().pinnedFiles).toEqual(["/new.md", "/other.md"]);
   });
 });

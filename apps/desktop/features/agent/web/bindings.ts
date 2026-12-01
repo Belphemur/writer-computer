@@ -99,6 +99,16 @@ export const commands = {
 	agentMemoryImportClaude: (options?: InvokeOptions) => __TAURI_INVOKE<ImportReport>("plugin:agent|agent_memory_import_claude", undefined, options),
 	agentListChats: (projectPath: string | null, includeArchived: boolean | null, all: boolean | null, query: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ChatSummary[]>("plugin:agent|agent_list_chats", { projectPath, includeArchived, all, query }, options),
 	agentLoadChat: (chatId: string, options?: InvokeOptions) => __TAURI_INVOKE<LoadedChat>("plugin:agent|agent_load_chat", { chatId }, options),
+	/**
+	 *  A read that records nothing: the pane may decline the text (`agent_adopt_chat` is what it
+	 *  calls once it took it).
+	 */
+	agentPeekChat: (chatId: string, options?: InvokeOptions) => __TAURI_INVOKE<LoadedChat>("plugin:agent|agent_peek_chat", { chatId }, options),
+	/**
+	 *  The pane took the note's text `markdown` (after a peek): that is what this window holds now,
+	 *  the baseline a later save carries outside link changes against.
+	 */
+	agentAdoptChat: (chatId: string, markdown: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:agent|agent_adopt_chat", { chatId, markdown }, options),
 	agentSaveChat: (chatId: string, markdown: string, titleHint: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ChatSummary>("plugin:agent|agent_save_chat", { chatId, markdown, titleHint }, options),
 	/**  Rename, pin, archive and delete (to the system Trash). `None` after a delete. */
 	agentChatAction: (chatId: string, action: ChatActionName, title: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ChatSummary | null>("plugin:agent|agent_chat_action", { chatId, action, title }, options),

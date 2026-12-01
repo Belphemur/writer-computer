@@ -4,7 +4,7 @@ import {
   useRewriteExpandedDir,
   useRewritePinnedPath,
 } from "@/hooks/use-file-tree";
-import { renameOpenFile, rewritePathPrefix } from "@/hooks/editor-api";
+import { followFileMove, rewritePathPrefix } from "@/hooks/editor-api";
 import * as tauri from "@/lib/tauri";
 import { logger } from "@/lib/logger";
 import { getParentDir } from "@/lib/paths";
@@ -32,26 +32,21 @@ export function useMoveEntry() {
   // its name (rename) or its parent (move) — the handling is identical.
   const applyPathChange = useCallback(
     async (entry: DirEntry, newPath: string): Promise<void> => {
-      if (entry.is_dir) {
-        await tauri.renameEntry(entry.path, newPath);
-      } else {
-        // Files go through the Rust relocate (the code behind `writer move`): every link to the
-        // file in the vault is rewritten, like Obsidian's "Automatically update internal links".
-        const result = await tauri.relocateEntry(entry.path, newPath);
-        if (!result.linksUpdated) {
-          logger.warn(
-            "sidebar",
-            "file moved while the vault index was still building: links to it were not updated",
-          );
-        }
+      // Files and folders go through the Rust relocate (the code behind `writer move`): every
+      // link to what moves is rewritten, like Obsidian's "Automatically update internal links".
+      const result = await tauri.relocateEntry(entry.path, newPath);
+      if (!result.linksUpdated) {
+        logger.warn(
+          "sidebar",
+          "moved while the vault index was still building: links to it were not updated",
+        );
       }
       if (entry.is_dir) {
         rewritePathPrefix(entry.path, newPath);
         rewriteExpandedDir(entry.path, newPath);
         rewritePinnedPath(entry.path, newPath);
       } else {
-        renameOpenFile(entry.path, newPath);
-        rewritePinnedPath(entry.path, newPath);
+        followFileMove(entry.path, newPath);
       }
       const fromParent = getParentDir(entry.path);
       const toParent = getParentDir(newPath);

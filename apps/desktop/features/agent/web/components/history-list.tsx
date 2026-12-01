@@ -14,6 +14,7 @@ import {
   refusalText,
   type RegenerateOutcome,
 } from "@features/agent/web/lib/auto-title";
+import { followChatNoteRename } from "@features/agent/web/lib/chat-editor-sync";
 import { parseChatNote, transcriptMarkdown } from "@features/agent/web/lib/chat-note";
 import {
   chatNoteAbsPath,
@@ -354,7 +355,9 @@ export function HistoryList({
 
   async function run(chat: ChatSummary, action: ChatAction, title?: string) {
     try {
-      await client.action(chat.chatId, action, title);
+      const done = await client.action(chat.chatId, action, title);
+      // a rename moves the note's file (its name follows its title): the open tab follows
+      if (done) followChatNoteRename(chat.path, done.path);
       setRenaming(null);
       setDeleting(null);
       await reload();
@@ -377,6 +380,7 @@ export function HistoryList({
     try {
       const outcome = await regenerateTitle(id);
       if (outcome.status === "done") {
+        followChatNoteRename(chat.path, outcome.summary.path);
         setRegenFor(id, undefined);
         await reload();
       } else {

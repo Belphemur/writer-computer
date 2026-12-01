@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Agent: renaming a chat (by hand or by its automatic title) now rewrites every link to its note, and an open tab, a pin and the saved tabs follow the new name, so a restart no longer goes back to the old chat.
 - Agent: `/regenerate-title` takes an optional focus (`/regenerate-title the release checklist`) and also reads the chat's latest exchange, so a long chat that changed topic gets a title that fits it.
 - Agent: a branch summary ends with links to the notes the chat changed, read and had attached (and the parent chat), and the new chat opens at once with it as an unsent first message: a progress bar while it is written, Edit, Cancel and Retry, and "Write a message to start the chat" in the composer.
 - Editor: the spelling, grammar and lint card stays on Writer's own surface in dark mode even when an Obsidian plugin styles CodeMirror tooltips.

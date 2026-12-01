@@ -7,6 +7,18 @@ vi.mock("@tauri-apps/plugin-store", () => ({
   load: vi.fn(async () => ({ get: async () => undefined, set: async () => {} })),
 }));
 
+const editor = vi.hoisted(() => ({ renamed: [] as [string, string][] }));
+vi.mock("@/hooks/editor-api", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/hooks/editor-api")>();
+  return {
+    ...real,
+    followFileMove: (from: string, to: string) => {
+      editor.renamed.push([from, to]);
+      real.followFileMove(from, to);
+    },
+  };
+});
+
 import {
   AUTO_TITLE_LONG_FIRST_MESSAGE_CHARS,
   NOTHING_TO_TITLE_TEXT,
@@ -30,6 +42,7 @@ import {
 } from "@features/agent/web/stores/agent-store";
 import { AGENT_PANE_DEFAULT_WIDTH, usePaneStore } from "@features/agent/web/stores/pane-store";
 import { useSettingsStore } from "@/stores/settings-store";
+import { useWorkspaceStore } from "@/stores/workspace-store";
 import { goldens } from "@features/agent/tests/helpers/agent-goldens";
 
 const user = (text: string, id = "u"): ChatNoteMessage => ({ role: "user", id, at: 1, text });
@@ -134,6 +147,8 @@ function history(over: Partial<ChatHistoryClient> = {}) {
   const client: ChatHistoryClient = {
     list: vi.fn(async () => []),
     load: vi.fn(),
+    peek: vi.fn(),
+    adopt: vi.fn(async () => {}),
     save: vi.fn(async (a) => ({ ...SUMMARY, chatId: a.chatId })),
     action: vi.fn(async () => null),
     autoTitle: vi.fn(async (a) => ({
@@ -222,6 +237,34 @@ describe("auto title in the store", () => {
     const lastSave = vi.mocked(client.save).mock.calls.at(-1)![0].markdown;
     expect(lastSave).toContain("writer-chat-title: Planning the review");
     expect(lastSave).toContain("writer-chat-title-auto: true");
+  });
+
+  it("an automatic title that renames the note's file moves the editor tab to the new path", async () => {
+    // Rust renames the file to the title's slug; nothing watches the hidden folder, so the tab
+    // that shows the note must follow or it restores (and saves back to) the old name
+    useWorkspaceStore.setState({ root: "/vault" });
+    editor.renamed.length = 0;
+    const client = history({
+      autoTitle: vi.fn(async (a) => ({
+        ...SUMMARY,
+        chatId: a.chatId,
+        path: ".writer/chats/2026-12-01-planning-the-review-abc12345.md",
+        title: "Planning the review",
+        titleSource: "auto" as const,
+      })),
+    });
+    const { id, mock } = await chatWithExchanges(client, 1);
+    await exchange(mock, id, "question number 2");
+    await vi.waitFor(() => expect(client.autoTitle).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() =>
+      expect(editor.renamed).toEqual([
+        [
+          "/vault/.writer/chats/c.md",
+          "/vault/.writer/chats/2026-12-01-planning-the-review-abc12345.md",
+        ],
+      ]),
+    );
+    useWorkspaceStore.setState({ root: null });
   });
 
   it("regenerates an open chat's title: flush first, then the tab and flags change live", async () => {

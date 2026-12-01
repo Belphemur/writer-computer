@@ -40,3 +40,15 @@ export function registerAgentStore(h: AgentStoreHooks): void {
   hooks = h;
   if (attached) h.wire(attached);
 }
+
+// A chat note changed on disk behind the pane's back: the loaded store (if there is one) takes
+// the note's messages when it is quiet (`syncOpenChatFromDisk`). Nothing is loaded for this.
+let noteSync: ((absPath: string) => Promise<boolean>) | null = null;
+
+export function registerChatNoteSync(fn: (absPath: string) => Promise<boolean>): void {
+  noteSync = fn;
+}
+
+export function syncChatNoteFromDisk(absPath: string): Promise<boolean> {
+  return noteSync ? noteSync(absPath) : Promise.resolve(false);
+}

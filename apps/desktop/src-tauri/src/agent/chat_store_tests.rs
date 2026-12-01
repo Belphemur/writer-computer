@@ -719,8 +719,29 @@ fn the_parent_property_round_trips_through_the_note_and_the_summary() {
     );
 }
 
+/// The app's rename of a chat file: `relocate::move_path` over the vault's index.
+struct Relocating<'a> {
+    root: &'a Path,
+    index: &'a crate::index::Index,
+}
+
+impl Writes for Relocating<'_> {
+    fn wrote(&self, _: &Path) {}
+    fn rename(&self, _: &Path, from: &Path, to: &Path) -> std::io::Result<bool> {
+        crate::relocate::move_path(
+            self.root,
+            Some(self.index),
+            crate::relocate::MoveScope::Authorized,
+            &from.to_string_lossy(),
+            &to.to_string_lossy(),
+        )
+        .map(|m| m.links_updated)
+        .map_err(std::io::Error::other)
+    }
+}
+
 #[test]
-fn renaming_a_chat_rewrites_the_link_of_its_children_and_nothing_else() {
+fn renaming_a_chat_through_relocate_rewrites_the_link_of_its_children_and_nothing_else() {
     let (_d, root) = vault();
     let parent = save(
         &root,
@@ -758,13 +779,21 @@ fn renaming_a_chat_rewrites_the_link_of_its_children_and_nothing_else() {
     )
     .unwrap();
     let before_other = load(&root, other).unwrap().1;
+    // the rename is the app's one: `relocate`, which rewrites each child's `branched-from`
+    let data = TempDir::new().unwrap();
+    let index = crate::index::Index::open_for_cli(&root, Some(data.path())).unwrap();
+    let writes = Relocating {
+        root: &root,
+        index: &index,
+    };
 
-    let renamed = action(
+    let renamed = action_with(
         &root,
         PARENT_ID,
         ChatAction::Rename,
         Some("A better name"),
         true,
+        &writes,
     )
     .unwrap()
     .unwrap();
@@ -787,7 +816,16 @@ fn renaming_a_chat_rewrites_the_link_of_its_children_and_nothing_else() {
     assert_eq!(link_of(ID2), format!("[[{}]]", kid_stem(ID)));
     assert_eq!(load(&root, other).unwrap().1, before_other);
     // renaming the child rewrites the grandchild, not the child's own link
-    action(&root, ID, ChatAction::Rename, Some("Renamed child"), true).unwrap();
+    index.refresh_blocking().unwrap();
+    action_with(
+        &root,
+        ID,
+        ChatAction::Rename,
+        Some("Renamed child"),
+        true,
+        &writes,
+    )
+    .unwrap();
     assert_eq!(link_of(ID2), format!("[[{}]]", kid_stem(ID)));
     assert_eq!(link_of(ID), format!("[[{new_stem}]]"));
     // the identity (the id) never moved
@@ -916,4 +954,293 @@ fn the_replay_seed_keeps_the_branch_summary_even_when_the_older_turns_are_omitte
     assert!(!replay_seed(&md.replace("summaries", "nothing"), 2_000)
         .text
         .contains("branched from"));
+}
+
+/// A mover whose rename went through and then reported a failure (a rollback that failed).
+struct MovedThenFailed;
+
+impl Writes for MovedThenFailed {
+    fn wrote(&self, _: &Path) {}
+    fn rename(&self, _: &Path, from: &Path, to: &Path) -> std::io::Result<bool> {
+        std::fs::rename(from, to)?;
+        Err(std::io::Error::other("rollback failed"))
+    }
+}
+
+#[test]
+fn a_move_that_went_through_before_it_failed_is_remembered_at_its_new_name() {
+    let (_d, root) = vault();
+    save(&root, ID, &note(ID, Some("Projects/Demo"), "T", 1), None).unwrap();
+    let done = action_with(
+        &root,
+        ID,
+        ChatAction::Rename,
+        Some("New name"),
+        true,
+        &MovedThenFailed,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(root.join(&done.path).is_file());
+    assert!(done.path.contains("new-name"), "{}", done.path);
+    forget(&root, ID);
+    assert_eq!(find(&root, ID).unwrap().unwrap(), root.join(&done.path));
+}
+
+/// A vault with a chat whose body links `[[Alpha]]` (and the notes the tests move), an index over
+/// it, and the pane's text of the chat.
+fn chat_with_links(
+    links: &str,
+    notes: &[&str],
+) -> (TempDir, PathBuf, crate::index::Index, TempDir, String) {
+    let (d, root) = vault();
+    let pane = note(ID, Some("Projects/Demo"), "T", 1).replace(
+        "Summarise the notes tagged #client.",
+        &format!("Summarise {links} please."),
+    );
+    save(&root, ID, &pane, None).unwrap();
+    for n in notes {
+        std::fs::write(root.join(format!("{n}.md")), format!("# {n}\n")).unwrap();
+    }
+    let data = TempDir::new().unwrap();
+    let index = crate::index::Index::open_for_cli(&root, Some(data.path())).unwrap();
+    (d, root, index, data, pane)
+}
+
+/// Move through `plan` and `apply`, as `writer move` does (no `move_path`).
+fn cli_move(root: &Path, index: &crate::index::Index, from: &str, to: &str) {
+    index.refresh_blocking().unwrap();
+    let p = crate::relocate::plan(root, index, from, to, true).unwrap();
+    crate::relocate::apply(&p).unwrap();
+}
+
+fn body_text(root: &Path) -> String {
+    let t = load(root, ID).unwrap().1;
+    t[frontmatter::split(&t).body_start..].to_string()
+}
+
+#[test]
+fn a_save_keeps_the_links_a_cli_move_rewrote_in_a_busy_chat() {
+    let (_d, root, index, _data, pane) = chat_with_links("[[Alpha]]", &["Alpha"]);
+    cli_move(&root, &index, "Alpha.md", "Beta.md");
+    assert!(body_text(&root).contains("[[Beta]]"));
+    // the pane ran a turn meanwhile and saves its older text, with a new message after it
+    let busier = format!("{}\n## user\n\nand [[Alpha]] again\n", pane.trim_end());
+    save(&root, ID, &busier, None).unwrap();
+    let after = body_text(&root);
+    assert!(after.contains("Summarise [[Beta]] please."), "{after}");
+    // a link the pane added keeps its own target: it names whatever Alpha is now
+    assert!(after.contains("and [[Alpha]] again"), "{after}");
+}
+
+#[test]
+fn every_save_while_the_pane_has_not_adopted_keeps_the_rewrite() {
+    let (_d, root, index, _data, pane) = chat_with_links("[[Alpha]]", &["Alpha"]);
+    cli_move(&root, &index, "Alpha.md", "Beta.md");
+    // a turn streams: the pane saves again and again, each time its own text, grown
+    let mut text = pane.trim_end().to_string();
+    for n in 0..3 {
+        text = format!("{text}\n\n## user\n\nmore {n}\n");
+        save(&root, ID, &text, None).unwrap();
+        let after = body_text(&root);
+        assert!(
+            after.contains("Summarise [[Beta]] please."),
+            "save {n}: {after}"
+        );
+        assert!(after.contains(&format!("more {n}")), "save {n}: {after}");
+    }
+}
+
+#[test]
+fn a_hand_edit_that_shifts_the_links_leaves_the_panes_text_alone() {
+    let (_d, root, _index, _data, pane) = chat_with_links("[[Alpha]]", &["Alpha"]);
+    // someone typed a line above the link in the note: not a retargeted link, positions shift
+    let at = find(&root, ID).unwrap().unwrap();
+    let disk = std::fs::read_to_string(&at).unwrap();
+    std::fs::write(
+        &at,
+        disk.replace("Summarise [[Alpha]]", "Please summarise [[Alpha]]"),
+    )
+    .unwrap();
+    let busier = format!("{}\n\n## user\n\nnext\n", pane.trim_end());
+    save(&root, ID, &busier, None).unwrap();
+    let after = body_text(&root);
+    assert!(after.contains("Summarise [[Alpha]] please."), "{after}");
+    assert!(after.contains("next"), "{after}");
+}
+
+#[test]
+fn a_retry_that_rewrote_the_linked_message_is_not_retargeted() {
+    let (_d, root, index, _data, pane) = chat_with_links("[[Alpha]]", &["Alpha"]);
+    cli_move(&root, &index, "Alpha.md", "Beta.md");
+    // the pane edited the message before the link: its positions no longer match the baseline
+    let retried = pane.replace("Summarise [[Alpha]]", "Re-read [[Alpha]]");
+    save(&root, ID, &retried, None).unwrap();
+    let after = body_text(&root);
+    assert!(after.contains("Re-read [[Alpha]] please."), "{after}");
+}
+
+#[test]
+fn a_carried_link_keeps_the_disks_preview() {
+    let (_d, root, index, _data, pane) = chat_with_links("[[Alpha]]", &["Alpha"]);
+    cli_move(&root, &index, "Alpha.md", "Beta.md");
+    let disk_preview = load(&root, ID).unwrap().0.preview;
+    save(&root, ID, &pane, None).unwrap();
+    let (summary, _) = load(&root, ID).unwrap();
+    assert_eq!(summary.preview, disk_preview);
+    assert!(!summary.preview.unwrap_or_default().contains("[[Alpha]]"));
+}
+
+#[test]
+fn each_window_holds_its_own_baseline() {
+    let (_d, root, index, _data, pane) = chat_with_links("[[Alpha]]", &["Alpha"]);
+    cli_move(&root, &index, "Alpha.md", "Beta.md");
+    // another window adopted the moved text: its save carries nothing and must not disturb ours
+    let moved = load_for_pane(&root, ID, "other").unwrap().1;
+    assert!(moved.contains("[[Beta]]"));
+    assert!(baseline(&root, ID, "").is_some());
+    assert_ne!(
+        baseline(&root, ID, "").unwrap(),
+        baseline(&root, ID, "other").unwrap()
+    );
+    forget_location(&root, ID);
+    save(&root, ID, &pane, None).unwrap();
+    assert!(body_text(&root).contains("[[Beta]]"));
+}
+
+#[test]
+fn a_pane_text_without_the_trailing_newline_still_carries() {
+    let (_d, root, index, _data, pane) = chat_with_links("[[Alpha]]", &["Alpha"]);
+    let first = format!("{}\n\n\n", pane.trim_end());
+    save(&root, ID, &first, None).unwrap();
+    cli_move(&root, &index, "Alpha.md", "Beta.md");
+    let next = format!("{}\n## user\n\nmore", first.trim_end());
+    save(&root, ID, &next, None).unwrap();
+    let after = body_text(&root);
+    assert!(after.contains("Summarise [[Beta]] please."), "{after}");
+}
+
+#[test]
+fn a_reused_path_is_not_retargeted_twice() {
+    let (_d, root, index, _data, pane) = chat_with_links("[[Alpha]]", &["Alpha", "Gamma"]);
+    cli_move(&root, &index, "Alpha.md", "Beta.md");
+    cli_move(&root, &index, "Gamma.md", "Alpha.md");
+    // the chat links the old Alpha, which is Beta now; Alpha is a different note
+    save(&root, ID, &pane, None).unwrap();
+    assert!(body_text(&root).contains("Summarise [[Beta]] please."));
+}
+
+#[test]
+fn a_swap_of_two_notes_swaps_the_chats_links_once() {
+    let (_d, root, index, _data, pane) = chat_with_links("[[A]] then [[B]]", &["A", "B"]);
+    cli_move(&root, &index, "A.md", "T.md");
+    cli_move(&root, &index, "B.md", "A.md");
+    cli_move(&root, &index, "T.md", "B.md");
+    assert!(body_text(&root).contains("[[B]] then [[A]]"));
+    save(&root, ID, &pane, None).unwrap();
+    assert!(body_text(&root).contains("Summarise [[B]] then [[A]] please."));
+}
+
+#[test]
+fn a_save_with_no_outside_change_leaves_the_note_byte_identical() {
+    let (_d, root, _index, _data, pane) = chat_with_links("[[Alpha]]", &["Alpha"]);
+    let first = load_for_pane(&root, ID, "").unwrap().1;
+    save(&root, ID, &first, None).unwrap();
+    let again = load(&root, ID).unwrap().1;
+    save(&root, ID, &again, None).unwrap();
+    assert_eq!(load(&root, ID).unwrap().1, again);
+    // and the pane's older text over an unchanged disk is just a save
+    save(&root, ID, &pane, None).unwrap();
+    assert!(body_text(&root).contains("[[Alpha]]"));
+}
+
+#[test]
+fn renaming_a_parent_without_an_index_relinks_its_children_itself() {
+    let (_d, root) = vault();
+    let parent = save(
+        &root,
+        PARENT_ID,
+        &note(PARENT_ID, Some("Projects/Demo"), "Parent", 1),
+        None,
+    )
+    .unwrap();
+    let old_stem = parent
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .trim_end_matches(".md")
+        .to_string();
+    save(&root, ID, &child(ID, PARENT_ID, &old_stem), None).unwrap();
+    // `Quiet` renames through the default `Writes::rename`: `move_path` with no index
+    let renamed = action(
+        &root,
+        PARENT_ID,
+        ChatAction::Rename,
+        Some("New parent name"),
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let new_stem = renamed
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .trim_end_matches(".md")
+        .to_string();
+    assert_ne!(new_stem, old_stem);
+    assert_eq!(
+        link_of(&load(&root, ID).unwrap().1),
+        format!("[[{new_stem}]]")
+    );
+}
+
+#[test]
+fn a_rename_relinks_a_child_the_index_has_not_seen_yet() {
+    let (_d, root) = vault();
+    let parent = save(
+        &root,
+        PARENT_ID,
+        &note(PARENT_ID, Some("Projects/Demo"), "Parent", 1),
+        None,
+    )
+    .unwrap();
+    let data = TempDir::new().unwrap();
+    // the index is built before the child exists, and not refreshed after
+    let index = crate::index::Index::open_for_cli(&root, Some(data.path())).unwrap();
+    let old_stem = parent
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .trim_end_matches(".md")
+        .to_string();
+    save(&root, ID, &child(ID, PARENT_ID, &old_stem), None).unwrap();
+    let writes = Relocating {
+        root: &root,
+        index: &index,
+    };
+    let renamed = action_with(
+        &root,
+        PARENT_ID,
+        ChatAction::Rename,
+        Some("Fresh name"),
+        true,
+        &writes,
+    )
+    .unwrap()
+    .unwrap();
+    let new_stem = renamed
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .trim_end_matches(".md")
+        .to_string();
+    assert_ne!(new_stem, old_stem);
+    assert_eq!(
+        link_of(&load(&root, ID).unwrap().1),
+        format!("[[{new_stem}]]")
+    );
 }

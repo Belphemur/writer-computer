@@ -224,6 +224,21 @@ pub fn confine(root: &Path, input: &str) -> Result<Confined, VaultOpError> {
     )
 }
 
+/// [`confine`] without the protected folders (`.obsidian`): for a caller that has already
+/// authorized the path (`authorize_path`) and moves a file there on purpose, such as a plugin's
+/// own data file. Still refuses `..`, a path outside the vault, a link out of it and `.git`.
+pub fn confine_unprotected(root: &Path, input: &str) -> Result<Confined, VaultOpError> {
+    confine_by(
+        root,
+        input,
+        &Rules {
+            anywhere: &[],
+            prefixes: &[],
+            no_links: false,
+        },
+    )
+}
+
 /// The confinement of a write that comes from outside the app (a synced tree, a merge result):
 /// `root` must be canonical and `input` vault-relative. `.git` is refused in any spelling and at
 /// any depth, `protected` adds vault-relative prefixes (any case), and nothing is written through a

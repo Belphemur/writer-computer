@@ -9,6 +9,16 @@ vi.mock("@/lib/preferences", () => ({
   setPreference: vi.fn(async () => {}),
 }));
 
+const editor = vi.hoisted(() => ({ renamed: [] as [string, string][] }));
+vi.mock("@/hooks/editor-api", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/hooks/editor-api")>();
+  return {
+    ...real,
+    followFileMove: (from: string, to: string) => editor.renamed.push([from, to]),
+  };
+});
+
+import { useWorkspaceStore } from "@/stores/workspace-store";
 import { pickDropdownValue } from "@tests/helpers/dropdown";
 import { HistoryList } from "@features/agent/web/components/history-list";
 import type { ChatHistoryClient } from "@features/agent/web/lib/chat-history-client";
@@ -171,6 +181,32 @@ describe("HistoryList", () => {
     await flush();
     expect(calls).toEqual(["rename:alpha:Renamed chat"]);
     expect(container.textContent).toContain("Renamed chat");
+  });
+
+  it("a rename that moves the note's file moves its open editor tab to the new path", async () => {
+    useWorkspaceStore.setState({ root: "/vault" });
+    editor.renamed.length = 0;
+    vi.mocked(client.action).mockImplementationOnce(async (chatId, _a, title) => {
+      const moved = {
+        ...chats.find((c) => c.chatId === chatId)!,
+        title: title!,
+        path: "P/.chats/renamed-chat-alpha.md",
+      };
+      chats = chats.map((c) => (c.chatId === chatId ? moved : c));
+      return moved;
+    });
+    await mount();
+    await pick(rows()[0], "Rename");
+    const input = container.querySelector<HTMLInputElement>('input[aria-label="Chat title"]')!;
+    await type(input, "Renamed chat");
+    await act(async () => {
+      input.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(editor.renamed).toEqual([
+      ["/vault/P/.chats/alpha.md", "/vault/P/.chats/renamed-chat-alpha.md"],
+    ]);
+    useWorkspaceStore.setState({ root: null });
   });
 
   it("pins, archives and asks before deleting", async () => {

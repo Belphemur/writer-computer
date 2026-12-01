@@ -25,7 +25,13 @@ export type AutoTitleArgs = {
 
 export interface ChatHistoryClient {
   list(args: Args<"agent_list_chats">): Promise<ChatSummary[]>;
+  /** Open or restore: the text returned is what the pane holds from now. */
   load(chatId: ChatId): Promise<Result<"agent_load_chat">>;
+  /** A read that records nothing: the pane may decline the text. */
+  peek(chatId: ChatId): Promise<Result<"agent_peek_chat">>;
+  /** The pane took `markdown` (from a peek): the baseline a later save carries outside link
+   *  changes against. */
+  adopt(chatId: ChatId, markdown: string): Promise<void>;
   save(args: Args<"agent_save_chat">): Promise<ChatSummary>;
   action(chatId: ChatId, action: ChatAction, title?: string): Promise<ChatSummary | null>;
   /** One small model call for a title, applied only while the user has not renamed the chat.
@@ -63,6 +69,10 @@ export interface ChatHistoryClient {
 export const chatHistoryClient: ChatHistoryClient = {
   list: (a) => call("agent_list_chats", a),
   load: (chatId) => call("agent_load_chat", { chatId }),
+  peek: (chatId) => call("agent_peek_chat", { chatId }),
+  adopt: async (chatId, markdown) => {
+    await call("agent_adopt_chat", { chatId, markdown });
+  },
   save: (a) => call("agent_save_chat", a),
   action: (chatId, action, title) => call("agent_chat_action", { chatId, action, title }),
   autoTitle: (a) => call("agent_auto_title", a),

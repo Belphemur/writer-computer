@@ -105,7 +105,7 @@ pub const K_BRANCH_MESSAGE: &str = "writer-chat-branch-message";
 pub const K_BRANCHED_AT: &str = "writer-chat-branched-at";
 /// The wiki-link property that shows the relationship to the graph and backlinks: the parent's
 /// file name, `"[[<name>]]"`. Not a `writer-chat-*` key, so the pane never writes it: `save`
-/// ([`with_parent_link`]) sets it from `writer-chat-parent` and the rename ([`relink_children`])
+/// ([`with_parent_link`]) sets it from `writer-chat-parent` and the rename (`relocate`, through `Writes::rename`)
 /// keeps it in step. Rust is its only writer.
 pub const PROP_BRANCHED_FROM: &str = "branched-from";
 
@@ -750,6 +750,12 @@ fn remember(root: &Path, id: &str, abs: &Path) {
         .insert((root.to_path_buf(), id.to_string()), abs.to_path_buf());
 }
 
+/// A restart: the in-memory locations are gone, the notes on disk are all there is.
+#[cfg(test)]
+pub(crate) fn forget_location(root: &Path, id: &str) {
+    forget(root, id);
+}
+
 fn forget(root: &Path, id: &str) {
     cache().lock().remove(&(root.to_path_buf(), id.to_string()));
 }
@@ -1071,13 +1077,54 @@ pub fn save(
     markdown: &str,
     title_hint: Option<&str>,
 ) -> Result<ChatSummary> {
-    save_with(root, chat_id, markdown, title_hint, &|_| {})
+    save_with(root, chat_id, markdown, title_hint, &Quiet)
 }
 
 /// What a store function tells its caller about each file it is about to change or has changed
 /// (written, renamed from or to, removed), as it does it: the glue marks them as Writer's own
 /// writes so the watcher does not echo them back (this core has no watcher).
-pub type OnWrite<'a> = &'a dyn Fn(&Path);
+pub type OnWrite<'a> = &'a dyn Writes;
+
+/// What the glue says about a store's files ([`OnWrite`]): it is told of each file about to be
+/// written ([`Writes::wrote`]), and it MAY take over the one rename of a chat's file
+/// ([`Writes::rename`]), so a chat's rename goes through the app's one rename machinery (links to
+/// the note rewritten, `relocate`) while this core stays free of the index. A plain `Fn(&Path)`
+/// is a `Writes` that renames the file as it is (tests, tools).
+pub trait Writes {
+    fn wrote(&self, path: &Path);
+    /// The window this store call is for: what each window's pane last held of a chat is its own
+    /// (a baseline per window, [`set_baseline`]). Tools and tests have none.
+    fn window(&self) -> &str {
+        ""
+    }
+    /// Rename a chat's file. Returns whether the links to it were rewritten (the mover had a
+    /// ready index); when not, the store re-links the chat's children itself. The default is the
+    /// app's one move (`relocate::move_path`) with no index.
+    fn rename(&self, root: &Path, from: &Path, to: &Path) -> std::io::Result<bool> {
+        crate::relocate::move_path(
+            root,
+            None,
+            crate::relocate::MoveScope::Authorized,
+            &from.to_string_lossy(),
+            &to.to_string_lossy(),
+        )
+        .map(|m| m.links_updated)
+        .map_err(std::io::Error::other)
+    }
+}
+
+impl<F: Fn(&Path)> Writes for F {
+    fn wrote(&self, path: &Path) {
+        self(path)
+    }
+}
+
+/// A [`Writes`] that watches nothing and renames the file as it is.
+pub struct Quiet;
+
+impl Writes for Quiet {
+    fn wrote(&self, _: &Path) {}
+}
 
 /// [`save`] telling `on_write` of the file it wrote.
 pub fn save_with(
@@ -1091,7 +1138,8 @@ pub fn save_with(
     if markdown.len() > MAX_READ_BYTES as usize {
         return Err(ChatStoreError::Invalid("chat note is too large".into()));
     }
-    let markdown = markdown.replace("\r\n", "\n");
+    // one text for the carry, the baseline and the disk's note: the note ends in one `\n`
+    let markdown = finish_newline(&markdown.replace("\r\n", "\n"));
     if fm_span(&markdown).is_none() {
         return Err(ChatStoreError::Invalid(
             "a chat note needs frontmatter".into(),
@@ -1109,9 +1157,19 @@ pub fn save_with(
     let now = now_ms();
     let _guard = write_lock().lock();
     let existing = find(root, chat_id)?;
-
+    let window = on_write.window();
     let text = match &existing {
-        Some(abs) => merge_into_existing(&read_whole(abs)?, &markdown, &incoming)?,
+        Some(abs) => {
+            let disk = read_whole(abs)?;
+            // links someone else rewrote in the note since the pane last sent it (a `writer
+            // move`, a rename in the sidebar or in Obsidian, git) are kept: the pane's text is
+            // older. The pane's preview and automatic title quote its old text: the disk's stay.
+            let carried = carry_outside_link_changes(root, chat_id, window, &disk, &markdown);
+            match carried {
+                Some(text) => merge_into_existing(&disk, &text, &incoming, &[K_PREVIEW, K_TITLE])?,
+                None => merge_into_existing(&disk, &markdown, &incoming, &[])?,
+            }
+        }
         None => {
             let mut t = markdown.clone();
             let title = prop_str(&incoming, K_TITLE)
@@ -1129,7 +1187,7 @@ pub fn save_with(
             t
         }
     };
-    // a first save only: a rename of the parent re-links its children (`relink_children`), and an
+    // a first save only: a rename of the parent re-links its children (`relocate` rewrites the link), and an
     // existing child of a deleted parent would otherwise walk the vault on every save
     let text = if existing.is_none() {
         with_parent_link(root, &text)?
@@ -1150,16 +1208,109 @@ pub fn save_with(
             abs
         }
     };
-    on_write(&abs);
+    on_write.wrote(&abs);
     vault_ops::write_text(&abs, &text)?;
     remember(root, chat_id, &abs);
+    // what the pane holds is what it sent, not what the store wrote (the carry is not its text)
+    set_baseline(root, chat_id, window, body_of(&markdown));
     Ok(summary_of(root, &abs, &meta))
+}
+
+fn body_of(text: &str) -> &str {
+    &text[frontmatter::split(text).body_start..]
+}
+
+/// What each window's pane last held of a chat's body: the body it last SENT (the store's save
+/// is not its text: a carried link is the disk's), or last adopted ([`load_for_pane`],
+/// [`adopt_for_pane`]). In memory, bounded by count and by bytes (the oldest is dropped), never
+/// on disk. Keyed by vault, window and chat: two windows on one chat hold their own.
+const BASELINES: usize = 256;
+const BASELINE_BYTES: usize = 16 * 1024 * 1024;
+
+type BaselineKey = (PathBuf, String, String);
+type Baselines = std::collections::VecDeque<(BaselineKey, String)>;
+
+fn baselines() -> &'static Mutex<Baselines> {
+    static B: OnceLock<Mutex<Baselines>> = OnceLock::new();
+    B.get_or_init(Default::default)
+}
+
+fn baseline_key(root: &Path, window: &str, id: &str) -> BaselineKey {
+    (root.to_path_buf(), window.to_string(), id.to_string())
+}
+
+fn set_baseline(root: &Path, id: &str, window: &str, body: &str) {
+    let key = baseline_key(root, window, id);
+    let mut b = baselines().lock();
+    b.retain(|(k, _)| *k != key);
+    b.push_back((key, body.to_string()));
+    let mut bytes: usize = b.iter().map(|(_, v)| v.len()).sum();
+    while b.len() > BASELINES || bytes > BASELINE_BYTES {
+        let Some((_, v)) = b.pop_front() else { break };
+        bytes -= v.len();
+    }
+}
+
+fn baseline(root: &Path, id: &str, window: &str) -> Option<String> {
+    let key = baseline_key(root, window, id);
+    baselines()
+        .lock()
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v.clone())
+}
+
+/// `pane` (the whole note the pane sends) with the links someone else rewrote in the note on
+/// disk since the pane last sent it: the body on disk differs from the baseline, and
+/// `linkfix::retarget_links` proves the difference is only retargeted links and carries the new
+/// targets to the same links of the pane's text (by position, byte-minimal; only links, the pane
+/// owns the messages). Whoever rewrote them, `relocate` or not. The baseline stays the pane's
+/// own text, so every later save carries again until the pane adopts the disk's text. `None`: no
+/// change to carry, no baseline (a fresh process that has not loaded or saved this chat), or the
+/// proof failed: the pane's text as it is.
+fn carry_outside_link_changes(
+    root: &Path,
+    id: &str,
+    window: &str,
+    disk: &str,
+    pane: &str,
+) -> Option<String> {
+    let base = baseline(root, id, window)?;
+    let disk_body = body_of(disk);
+    if disk_body == base {
+        return None;
+    }
+    let start = frontmatter::split(pane).body_start;
+    let body = crate::relocate::linkfix::retarget_links(&pane[start..], &base, disk_body)?;
+    Some(format!("{}{body}", &pane[..start]))
+}
+
+/// [`load`] for the pane of `window`: the body handed to it is what it holds from now, so a later
+/// save can tell what changed on disk behind its back.
+pub fn load_for_pane(root: &Path, chat_id: &str, window: &str) -> Result<(ChatSummary, String)> {
+    let loaded = load(root, chat_id)?;
+    set_baseline(root, chat_id, window, body_of(&loaded.1));
+    Ok(loaded)
+}
+
+/// The pane of `window` adopted the note's text `markdown` (a reload it accepted): that is what
+/// it holds now. A reload the pane declines does not call this. The call comes after the pane
+/// took the text, so a turn may have started and saved meanwhile: the baseline is then older than
+/// the pane. That can only make the next carry's proof fail (the pane's text stands), never
+/// retarget a wrong link.
+pub fn adopt_for_pane(root: &Path, chat_id: &str, window: &str, markdown: &str) {
+    set_baseline(
+        root,
+        chat_id,
+        window,
+        body_of(&finish_newline(&markdown.replace("\r\n", "\n"))),
+    );
 }
 
 /// The note with its `branched-from` link set to the parent's CURRENT file name: Rust is the only
 /// writer of the link (the pane sends only the parent's id, `writer-chat-parent`), so a rename
 /// of the parent before the child's first save, or a stale link in it, never survives that first
-/// save (later renames are `relink_children`'s). A note with no parent, or whose parent is not
+/// save (later renames are `relocate`'s). A note with no parent, or whose parent is not
 /// found, is returned as it is.
 fn with_parent_link(root: &Path, text: &str) -> Result<String> {
     let Some(parent_id) = meta_from_text(text)?.and_then(|m| m.parent_id) else {
@@ -1195,6 +1346,7 @@ fn merge_into_existing(
     existing: &str,
     incoming_text: &str,
     incoming: &[NoteProperty],
+    keep_disk: &[&str],
 ) -> Result<String> {
     let current = patch::read_properties(existing)?;
     // a title chosen by the user or by the automatic titler is never overwritten by a save
@@ -1210,6 +1362,10 @@ fn merge_into_existing(
         }
         let owned = ACTION_OWNED.contains(&p.name.as_str());
         if owned && (p.name != K_TITLE || title_locked) {
+            continue;
+        }
+        // the pane's preview and title quote text a carried link has since changed
+        if keep_disk.contains(&p.name.as_str()) {
             continue;
         }
         if p.name == K_TITLE {
@@ -1254,7 +1410,7 @@ pub fn action(
     title: Option<&str>,
     permanent: bool,
 ) -> Result<Option<ChatSummary>> {
-    action_with(root, chat_id, action, title, permanent, &|_| {})
+    action_with(root, chat_id, action, title, permanent, &Quiet)
 }
 
 /// [`action`] telling `on_write` of every file it touches: the chat's note (and, for a rename, its
@@ -1268,20 +1424,11 @@ pub fn action_with(
     on_write: OnWrite,
 ) -> Result<Option<ChatSummary>> {
     check_id(chat_id)?;
-    let (summary, renamed) = {
-        let _guard = write_lock().lock();
-        apply_action(root, chat_id, action, title, permanent, on_write)?
-    };
-    // the children's links follow the rename after the lock is released (a walk of the chats
-    // folders is not done under it); each child is written under the lock on its own
-    if let Some(abs) = renamed {
-        relink_children(root, chat_id, &abs, on_write);
-    }
-    Ok(summary)
+    let _guard = write_lock().lock();
+    apply_action(root, chat_id, action, title, permanent, on_write)
 }
 
-/// `action` under the write lock: the new summary and, when the chat's file was renamed, its new
-/// path (for the children's links).
+/// `action` under the write lock.
 fn apply_action(
     root: &Path,
     chat_id: &str,
@@ -1289,12 +1436,12 @@ fn apply_action(
     title: Option<&str>,
     permanent: bool,
     on_write: OnWrite,
-) -> Result<(Option<ChatSummary>, Option<PathBuf>)> {
+) -> Result<Option<ChatSummary>> {
     let abs = require(root, chat_id)?;
-    let done = |s: ChatSummary| (Some(s), None);
+    let done = |s: ChatSummary| Some(s);
     match action {
         ChatAction::Delete => {
-            on_write(&abs);
+            on_write.wrote(&abs);
             crate::commands::fs::delete_entry_with(
                 abs.to_str()
                     .ok_or_else(|| ChatStoreError::Invalid("path is not valid UTF-8".into()))?,
@@ -1302,7 +1449,7 @@ fn apply_action(
             )
             .map_err(|e| ChatStoreError::Io(e.to_string()))?;
             forget(root, chat_id);
-            Ok((None, None))
+            Ok(None)
         }
         ChatAction::Rename => set_title(root, &abs, chat_id, title, TitleSource::User, on_write),
         ChatAction::AutoTitle => {
@@ -1319,7 +1466,7 @@ fn apply_action(
         }
         ChatAction::Pin | ChatAction::Unpin => {
             let pinned = action == ChatAction::Pin;
-            on_write(&abs);
+            on_write.wrote(&abs);
             vault_ops::edit_note(&abs, |t| {
                 patch::set_property(t, K_PINNED, &json!(pinned), None)
             })?;
@@ -1331,7 +1478,7 @@ fn apply_action(
             } else {
                 Value::Null
             };
-            on_write(&abs);
+            on_write.wrote(&abs);
             vault_ops::edit_note(&abs, |t| {
                 patch::set_property(t, K_ARCHIVED_AT, &value, None)
             })?;
@@ -1350,14 +1497,14 @@ fn set_title(
     title: Option<&str>,
     source: TitleSource,
     on_write: OnWrite,
-) -> Result<(Option<ChatSummary>, Option<PathBuf>)> {
+) -> Result<Option<ChatSummary>> {
     let title = clean_title(title.unwrap_or(""));
     if title.is_empty() {
         return Err(ChatStoreError::Invalid(
             "a chat title cannot be empty".into(),
         ));
     }
-    on_write(abs);
+    on_write.wrote(abs);
     vault_ops::edit_note(abs, |t| {
         let t = patch::set_property(t, K_TITLE, &json!(title), None)?;
         if source == TitleSource::User {
@@ -1369,9 +1516,8 @@ fn set_title(
             other => other,
         }
     })?;
-    let (abs, renamed) = rename_file_to_title(root, abs, chat_id, &title, on_write);
-    let summary = finish(root, &abs)?;
-    Ok((Some(summary), renamed.then_some(abs)))
+    let abs = rename_file_to_title(root, abs, chat_id, &title, on_write);
+    finish(root, &abs).map(Some)
 }
 
 fn finish(root: &Path, abs: &Path) -> Result<ChatSummary> {
@@ -1383,16 +1529,16 @@ fn finish(root: &Path, abs: &Path) -> Result<ChatSummary> {
 
 /// Best effort: give the file the slug of the new title, keeping the date and the id8. A name
 /// collision or a failed rename leaves the file where it is (identity is the frontmatter id).
-/// Returns the file's path and whether it was renamed (the caller then relinks the children
-/// ([`relink_children`]) once it has released the write lock).
+/// Returns the file's path now. The rename is `Writes::rename`: the glue's is `relocate`, which
+/// also rewrites every link to the chat (a child's `branched-from` included).
 fn rename_file_to_title(
     root: &Path,
     abs: &Path,
     chat_id: &str,
     title: &str,
     on_write: OnWrite,
-) -> (PathBuf, bool) {
-    let same = (abs.to_path_buf(), false);
+) -> PathBuf {
+    let same = abs.to_path_buf();
     let Ok(Some(meta)) = read_meta(abs) else {
         return same;
     };
@@ -1403,13 +1549,28 @@ fn rename_file_to_title(
     if target == abs || target.exists() {
         return same;
     }
-    on_write(&target);
-    match std::fs::rename(abs, &target) {
-        Ok(()) => {
+    on_write.wrote(&target);
+    match on_write.rename(root, abs, &target) {
+        Ok(_) => {
             remember(root, chat_id, &target);
-            (target, true)
+            // `relocate` rewrote the links it saw; the index can lag a fresh branch (or be absent):
+            // the children's `branched-from` is checked either way, and left alone when right
+            relink_children(root, chat_id, &target, on_write);
+            target
         }
-        Err(_) => same,
+        Err(e) => {
+            log::warn!(
+                "agent chats: a chat file was not renamed to its title ({})",
+                e.kind()
+            );
+            // a move whose rollback failed leaves the file at its new name (`ApplyError.moved`):
+            // the disk is the truth, so the target is where the chat is now
+            if !abs.exists() && target.is_file() {
+                remember(root, chat_id, &target);
+                return target;
+            }
+            same
+        }
     }
 }
 
@@ -1418,11 +1579,11 @@ pub fn link_to(abs: &Path) -> Option<String> {
     Some(format!("[[{}]]", abs.file_stem()?.to_str()?))
 }
 
-/// A chat's file name follows its title, so a rename would leave the `branched-from` link of its
-/// children (the notes that name it in `writer-chat-parent`) pointing at a name that no longer
-/// exists. The one place a chat file is renamed calls this: every child's link is rewritten to
-/// the new name, found by a bounded scan of the chats folders (no index: this core has none),
-/// run without the write lock: each child is written under it, one at a time.
+/// After a rename, every child's `branched-from` is made the chat's new file name, found by a
+/// bounded scan of the chats folders (no index: this core has none), and a child that is right
+/// already (`relocate` rewrote it) is not written. It covers a rename with no ready index, and an
+/// index that lags a branch made a moment ago. It runs under the write lock (a rename runs inside
+/// it), so a child is written without taking it again.
 /// Best effort and quiet: a child that cannot be read or written keeps its old link, and the
 /// count is all that is logged.
 fn relink_children(root: &Path, parent_id: &str, parent_abs: &Path, on_write: OnWrite) {
@@ -1450,14 +1611,19 @@ fn relink_children(root: &Path, parent_id: &str, parent_abs: &Path, on_write: On
             if !is_child {
                 continue;
             }
-            // each child is written under the write lock on its own (never the walk)
-            let written = {
-                let _guard = write_lock().lock();
-                on_write(&path);
-                vault_ops::edit_note(&path, |t| {
-                    patch::set_property(t, PROP_BRANCHED_FROM, &value, None)
-                })
-            };
+            let right = read_whole(&path)
+                .ok()
+                .and_then(|t| patch::read_properties(&t).ok())
+                .is_some_and(|props| {
+                    prop_str(&props, PROP_BRANCHED_FROM).as_deref() == Some(link.as_str())
+                });
+            if right {
+                continue;
+            }
+            on_write.wrote(&path);
+            let written = vault_ops::edit_note(&path, |t| {
+                patch::set_property(t, PROP_BRANCHED_FROM, &value, None)
+            });
             if written.is_err() {
                 failed += 1;
             }

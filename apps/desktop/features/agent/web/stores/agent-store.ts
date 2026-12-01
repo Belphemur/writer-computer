@@ -93,7 +93,10 @@ import {
   chatHistoryClient,
   type ChatHistoryClient,
 } from "@features/agent/web/lib/chat-history-client";
-import { reloadChatNoteIfOpen } from "@features/agent/web/lib/chat-editor-sync";
+import {
+  followChatNoteRename,
+  reloadChatNoteIfOpen,
+} from "@features/agent/web/lib/chat-editor-sync";
 import { logger } from "@/lib/logger";
 import { relativeInVault } from "@/lib/paths";
 import { loadAgentChats, saveAgentChats, type AgentChatsSession } from "@/lib/session";
@@ -106,6 +109,7 @@ import type { FeatureContext } from "@/lib/features/types";
 import {
   attachAgentStoreForTests,
   registerAgentStore,
+  registerChatNoteSync,
 } from "@features/agent/web/lib/store-lifecycle";
 
 /** Skills on disk per project (`""` = the vault root): what the `/` menu lists before and next to the CLI's own list. */
@@ -626,7 +630,7 @@ const persistence = {
         );
         // what the save answers is the chat's summary: known by its id, no listing of the vault
         // (the relatives are listed on open, restore and branch only)
-        useChatFamilyStore.getState().adopt(summary);
+        followRenamedSummary(summary);
         // Hidden folders are not watched: reload the note if an editor tab shows it.
         this.reload(summary.path).catch((e: unknown) =>
           logger.warn("agent", `could not reload the open chat note: ${String(e)}`),
@@ -840,9 +844,58 @@ export async function reloadChatSession(chatId: ChatId): Promise<string | null> 
   }
 }
 
+/** A summary Rust answered with: the chat's note may have been renamed to its new title, so what
+ *  holds the old path (the editor tab) follows, and the family store knows the new one. The old
+ *  path is what the family store last adopted (every save's answer). */
+function followRenamedSummary(summary: ChatSummary) {
+  const family = useChatFamilyStore.getState();
+  const from = family.byId[summary.chatId]?.path;
+  if (from) followChatNoteRename(from, summary.path);
+  family.adopt(summary);
+}
+
+/** A chat note changed on disk without the pane writing it (a rename of a note it links to
+ *  rewrote a link in a message): an open chat that is quiet takes the note's messages, because its
+ *  next save writes its own text over the body and would put the old link back. A chat that is
+ *  running, or has a save pending, keeps its own text (its save wins). `absPath` is the changed
+ *  file as the watcher names it. Returns whether the chat took the note. */
+export async function syncOpenChatFromDisk(absPath: string): Promise<boolean> {
+  const root = useWorkspaceStore.getState().root;
+  const prefix = root ? `${root.replace(/\/+$/, "")}/` : null;
+  if (!prefix || !absPath.startsWith(prefix)) return false;
+  const rel = absPath.slice(prefix.length);
+  const byId = useChatFamilyStore.getState().byId;
+  const quiet = (id: ChatId) => {
+    const chat = useAgentStore.getState().chats[id];
+    return !!chat && !isBusy(chat) && !persistence.saver().pending(id);
+  };
+  const chatId = Object.keys(useAgentStore.getState().chats).find((id) => byId[id]?.path === rel);
+  if (!chatId || !quiet(chatId)) return false;
+  // a peek: nothing is recorded as adopted until the pane has taken the text
+  const { markdown } = await persistence.history.peek(chatId);
+  // the chat may have started a turn or a save while the note was read: then it wins
+  if (!quiet(chatId)) return false;
+  const disk = noteStateFromDoc(parseChatNote(markdown));
+  const note = useAgentStore.getState().notes[chatId];
+  if (!note || JSON.stringify(disk.messages) === JSON.stringify(note.messages)) return false;
+  useAgentStore.setState((s) =>
+    s.notes[chatId]
+      ? { notes: { ...s.notes, [chatId]: { ...s.notes[chatId]!, messages: disk.messages } } }
+      : s,
+  );
+  // the pane holds that text now (no await since the check): tell Rust, the baseline of its next
+  // carry. It arrives late if a turn started meanwhile, which can only make that carry's proof
+  // fail (the pane's text stands), never retarget a wrong link.
+  void persistence.history
+    .adopt(chatId, markdown)
+    .catch((e) => logger.warn("agent", `could not record the adopted chat note: ${String(e)}`));
+  return true;
+}
+
 /** Show a title Rust applied to the note: the tab title and the note's flags, with no focus
  *  change. A chat that is not open in the pane changes nothing here (its note is the truth). */
 function adoptTitleSummary(chatId: ChatId, summary: ChatSummary) {
+  followRenamedSummary(summary);
   useAgentStore.setState((s) => {
     const current = s.chats[chatId];
     const applied = current && applyTitleSummary(current, s.notes[chatId], summary);
@@ -2212,3 +2265,4 @@ function resetAgentStore() {
 }
 
 registerAgentStore({ wire: wireAgentStore, reset: resetAgentStore });
+registerChatNoteSync(syncOpenChatFromDisk);

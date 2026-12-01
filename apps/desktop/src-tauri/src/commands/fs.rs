@@ -850,56 +850,6 @@ pub async fn create_sidebar_entry(
     .await
 }
 
-/// A symlink itself is never renamed or moved (its relative target would break, and a rewrite of
-/// links would act on the target). Entries *inside* a linked folder are real and fine.
-fn refuse_symlink_root(path: &str) -> Result<(), AppError> {
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(AppError::InvalidPath(format!(
-            "{path} is a symbolic link: rename or move the real file or folder instead"
-        )));
-    }
-    Ok(())
-}
-
-pub fn rename_entry_impl(old_path: &str, new_path: &str) -> Result<(), AppError> {
-    let old = PathBuf::from(old_path);
-    if !old.exists() {
-        return Err(AppError::NotFound(old_path.to_string()));
-    }
-    refuse_symlink_root(old_path)?;
-    let new = PathBuf::from(new_path);
-    if new.exists() {
-        return Err(AppError::AlreadyExists(new_path.to_string()));
-    }
-    fs::rename(old, new)?;
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn rename_entry(
-    old_path: String,
-    new_path: String,
-    webview: tauri::Webview,
-    app: tauri::AppHandle,
-) -> Result<(), AppError> {
-    let state = authorized_state(&app, &webview, &[&old_path, &new_path])?;
-    blocking(move || {
-        rename_entry_impl(&old_path, &new_path)?;
-        stores_followed(&state, &old_path, &new_path);
-        Ok(())
-    })
-    .await
-}
-
-/// The per-path stores (icons, ignored words) of a renamed or moved file or folder follow it
-/// (`vault_events::moved_abs`). The files are already moved, so this never fails.
-fn stores_followed(state: &WorkspaceState, old_path: &str, new_path: &str) {
-    let root = state.workspace_root.read().clone();
-    if let Some(root) = root {
-        crate::vault_events::moved_abs(&root, Path::new(old_path), Path::new(new_path));
-    }
-}
-
 /// What [`relocate_entry`] did to the links of the vault.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -925,9 +875,29 @@ fn vault_err(e: crate::vault_ops::VaultOpError) -> AppError {
     }
 }
 
-/// Rename or move one file and rewrite every link to it, using the same
-/// `relocate` plan/apply as `writer move`. Folders and
-/// files outside an indexed vault go through plain [`rename_entry_impl`].
+/// The one rename or move of a vault file or folder, for a caller that holds the vault (and its
+/// index, when it has one): `relocate::move_path`, the code behind `writer move`, with the links
+/// to what moves rewritten whenever the index is ready. A symbolic link itself is refused, and
+/// what the window authorized in a protected or hidden folder moves with no link pass.
+pub(crate) fn relocate_in(
+    root: &Path,
+    index: Option<&crate::index::Index>,
+    old_path: &str,
+    new_path: &str,
+) -> Result<RelocateResult, AppError> {
+    let scope = crate::relocate::MoveScope::Authorized;
+    let moved =
+        crate::relocate::move_path(root, index, scope, old_path, new_path).map_err(vault_err)?;
+    Ok(RelocateResult {
+        links: moved.links,
+        files: moved.files,
+        skipped: moved.skipped,
+        links_updated: moved.links_updated,
+    })
+}
+
+/// Rename or move one file or folder and rewrite every link to it, using the same `relocate`
+/// plan/apply as `writer move` ([`relocate_in`]).
 #[tauri::command]
 pub async fn relocate_entry(
     old_path: String,
@@ -935,37 +905,33 @@ pub async fn relocate_entry(
     webview: tauri::Webview,
     app: tauri::AppHandle,
 ) -> Result<RelocateResult, AppError> {
-    authorized_state(&app, &webview, &[&old_path, &new_path])?;
+    let state = authorized_state(&app, &webview, &[&old_path, &new_path])?;
     blocking(move || {
-        refuse_symlink_root(&old_path)?;
-        let (_, index) = crate::commands::index::window_index(&app, &webview)?;
-        let plain = RelocateResult {
-            links: 0,
-            files: 0,
-            skipped: 0,
-            links_updated: false,
-        };
-        if Path::new(&old_path).is_dir() || !index.is_ready() {
-            rename_entry_impl(&old_path, &new_path)?;
-            crate::vault_events::moved_abs(
-                index.root(),
-                Path::new(&old_path),
-                Path::new(&new_path),
-            );
-            return Ok(plain);
-        }
-        let root = index.root().canonicalize()?;
-        let plan =
-            crate::relocate::plan(&root, &index, &old_path, &new_path, true).map_err(vault_err)?;
-        crate::relocate::apply(&plan).map_err(|e| AppError::Io(e.to_string()))?;
-        Ok(RelocateResult {
-            links: plan.links(),
-            files: plan.edits.len(),
-            skipped: plan.skipped,
-            links_updated: true,
-        })
+        let index = crate::commands::index::window_index(&app, &webview).map(|(_, i)| i);
+        relocate_window(&state, index, &old_path, &new_path)
     })
     .await
+}
+
+/// [`relocate_in`] for a window: with its index when it has one, and without it (the move is done
+/// alone, no link is rewritten) when the index cannot be had, so a caller such as the Obsidian
+/// host's `adapter.rename` never fails for want of one.
+pub(crate) fn relocate_window(
+    state: &WorkspaceState,
+    index: Result<Arc<crate::index::Index>, AppError>,
+    old_path: &str,
+    new_path: &str,
+) -> Result<RelocateResult, AppError> {
+    let index = index.ok();
+    let root = match &index {
+        Some(i) => i.root().to_path_buf(),
+        None => state
+            .workspace_root
+            .read()
+            .clone()
+            .ok_or(AppError::NoWorkspace)?,
+    };
+    relocate_in(&root, index.as_deref(), old_path, new_path)
 }
 
 /// What [`retitle_note`] did (or, for a dry run, would do).
@@ -1881,7 +1847,13 @@ mod tests {
         let new_path = dir.path().join("new.md");
         fs::write(&old_path, "content").unwrap();
 
-        rename_entry_impl(&old_path.to_string_lossy(), &new_path.to_string_lossy()).unwrap();
+        relocate_in(
+            dir.path(),
+            None,
+            &old_path.to_string_lossy(),
+            &new_path.to_string_lossy(),
+        )
+        .unwrap();
 
         assert!(!old_path.exists());
         assert!(new_path.exists());
@@ -1889,8 +1861,61 @@ mod tests {
     }
 
     #[test]
+    fn relocate_in_moves_what_the_window_authorized_in_a_protected_folder_or_with_an_odd_name() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join(".obsidian/plugins/x")).unwrap();
+        fs::write(root.join(".obsidian/plugins/x/data.tmp"), "{}").unwrap();
+        fs::write(root.join("a#b.png"), "png").unwrap();
+        let p = |rel: &str| root.join(rel).to_string_lossy().into_owned();
+        // a plugin's own data file, as the Obsidian host's `adapter.rename` does it
+        relocate_in(
+            &root,
+            None,
+            &p(".obsidian/plugins/x/data.tmp"),
+            &p(".obsidian/plugins/x/data.json"),
+        )
+        .unwrap();
+        assert!(root.join(".obsidian/plugins/x/data.json").is_file());
+        relocate_in(&root, None, &p("a#b.png"), &p("c#d.png")).unwrap();
+        assert!(root.join("c#d.png").is_file() && !root.join("a#b.png").exists());
+    }
+
+    #[test]
+    fn a_window_without_an_index_still_moves_the_file() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join("a.md"), "x").unwrap();
+        let state = WorkspaceState::default();
+        // no workspace and no index: nothing to move in
+        let none = relocate_window(
+            &state,
+            Err(AppError::NoWorkspace),
+            &root.join("a.md").to_string_lossy(),
+            &root.join("b.md").to_string_lossy(),
+        );
+        assert!(matches!(none, Err(AppError::NoWorkspace)));
+        *state.workspace_root.write() = Some(root.clone());
+        let r = relocate_window(
+            &state,
+            Err(AppError::Io("the index failed".into())),
+            &root.join("a.md").to_string_lossy(),
+            &root.join("b.md").to_string_lossy(),
+        )
+        .unwrap();
+        assert!(!r.links_updated);
+        assert!(root.join("b.md").is_file() && !root.join("a.md").exists());
+    }
+
+    #[test]
     fn test_rename_entry_not_found() {
-        let result = rename_entry_impl("/nonexistent/old.md", "/nonexistent/new.md");
+        let dir = TempDir::new().unwrap();
+        let result = relocate_in(
+            dir.path(),
+            None,
+            &dir.path().join("old.md").to_string_lossy(),
+            &dir.path().join("new.md").to_string_lossy(),
+        );
         assert!(matches!(result.unwrap_err(), AppError::NotFound(_)));
     }
 
@@ -1902,7 +1927,12 @@ mod tests {
         fs::write(&old_path, "old").unwrap();
         fs::write(&new_path, "new").unwrap();
 
-        let result = rename_entry_impl(&old_path.to_string_lossy(), &new_path.to_string_lossy());
+        let result = relocate_in(
+            dir.path(),
+            None,
+            &old_path.to_string_lossy(),
+            &new_path.to_string_lossy(),
+        );
         assert!(matches!(result.unwrap_err(), AppError::AlreadyExists(_)));
     }
 

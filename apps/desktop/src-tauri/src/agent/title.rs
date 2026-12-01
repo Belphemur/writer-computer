@@ -1087,7 +1087,7 @@ esac
             CHAT,
             None,
             TitleRequest::Regenerate { hint },
-            &|_| {},
+            &crate::agent::chat_store::Quiet,
         )
     }
 
@@ -1164,7 +1164,7 @@ esac
             "aaaaaaaa-0000-4000-8000-000000000009",
             None,
             TitleRequest::Regenerate { hint: None },
-            &|_| {},
+            &crate::agent::chat_store::Quiet,
         );
         assert!(matches!(r, Err(TitleError::Store(_))));
         assert_eq!(log(&f, "argv.log"), "");

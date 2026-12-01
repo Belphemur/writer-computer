@@ -16,6 +16,10 @@ pub struct Move<'a> {
     pub new: &'a str,
 }
 
+/// Where each moved file goes: the one file of a file move, every file of a folder move. A link
+/// that resolves (before the move) to a key is retargeted to its value.
+pub type Moves = std::collections::HashMap<String, String>;
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Rewrite {
     pub text: String,
@@ -269,7 +273,7 @@ fn apply_found(
     found: Vec<Found>,
     src_before: &str,
     src_after: &str,
-    mv: &Move,
+    moves: &Moves,
     before: &PathIndex,
     after: &PathIndex,
 ) -> Rewrite {
@@ -283,17 +287,14 @@ fn apply_found(
         let Some(resolved) = before.resolve(src_before, &link.raw, link.kind) else {
             continue;
         };
-        let retargeted = resolved == mv.old;
+        let moved_to = moves.get(&resolved);
+        let retargeted = moved_to.is_some();
         let relative = matches!(link.kind, LinkKind::Markdown | LinkKind::MarkdownEmbed)
             || style_of(&link.raw) == Style::Relative;
         if !retargeted && !(src_moved && relative) {
             continue;
         }
-        let target_after = if retargeted {
-            mv.new
-        } else {
-            resolved.as_str()
-        };
+        let target_after = moved_to.map_or(resolved.as_str(), String::as_str);
         let Some(replacement) = new_raw(&link, retargeted, src_after, target_after, after) else {
             continue;
         };
@@ -340,7 +341,115 @@ pub fn rewrite_text(
             Found { link, range }
         })
         .collect();
-    apply_found(text, found, src_before, src_after, mv, before, after)
+    apply_found(text, found, src_before, src_after, &one(mv), before, after)
+}
+
+/// [`rewrite_text`] for a move of several files at once (a folder).
+pub fn rewrite_text_many(
+    text: &str,
+    src_before: &str,
+    src_after: &str,
+    moves: &Moves,
+    before: &PathIndex,
+    after: &PathIndex,
+) -> Rewrite {
+    let found = collect_links(text)
+        .into_iter()
+        .map(|link| {
+            let range = target_range(text, &link);
+            Found { link, range }
+        })
+        .collect();
+    apply_found(text, found, src_before, src_after, moves, before, after)
+}
+
+fn one(mv: &Move) -> Moves {
+    Moves::from([(mv.old.to_string(), mv.new.to_string())])
+}
+
+/// The links someone else rewrote in a note, carried to the text of a writer that holds the note
+/// in memory. `baseline` is the note's text as the writer last sent it, `disk` as it is now,
+/// `pane` the writer's own newer text. The links of `baseline` and `disk` are paired by position;
+/// the pairing is trusted only when it is proven that the disk change was nothing but retargeted
+/// links (the baseline with those edits applied is exactly `disk`, and one raw target maps to one
+/// new target), and that the writer left what it had sent alone up to its last link (`pane` and
+/// `baseline` agree up to the end of the baseline's last link, so the positions line up). Then
+/// each changed target retargets the same-position link of `pane`: a link the writer added after
+/// keeps its own target. Byte-minimal. `None`: nothing to carry, or any check failed (a hand edit
+/// that shifted links, a retry that rewrote its last message): the writer's text stands.
+pub fn retarget_links(pane: &str, baseline: &str, disk: &str) -> Option<String> {
+    let links = |text: &str| -> Vec<Found> {
+        collect_links(text)
+            .into_iter()
+            .map(|link| {
+                let range = target_range(text, &link);
+                Found { link, range }
+            })
+            .collect()
+    };
+    let (b, d, p) = (links(baseline), links(disk), links(pane));
+    if b.len() != d.len() || p.len() < b.len() {
+        return None;
+    }
+    let same = |x: &ParsedLink, y: &ParsedLink| x.raw == y.raw && x.kind == y.kind;
+    if b.iter().zip(&p).any(|(x, y)| !same(&x.link, &y.link)) {
+        return None;
+    }
+    // (b) the writer's text agrees with what it sent up to the end of the last link it had
+    if let (Some(last_b), Some(last_p)) = (b.last(), p.get(b.len().wrapping_sub(1))) {
+        let (eb, ep) = (last_b.link.span.1, last_p.link.span.1);
+        if baseline.get(..eb)? != pane.get(..ep)? {
+            return None;
+        }
+    }
+    // the pairs that changed, with one new target per old one
+    let mut map: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    let mut edits_at: Vec<(usize, usize, usize)> = Vec::new(); // (index, start, end) in baseline
+    for (i, (old, new)) in b.iter().zip(&d).enumerate() {
+        if old.link.kind != new.link.kind {
+            return None;
+        }
+        if old.link.raw == new.link.raw {
+            continue;
+        }
+        if map
+            .insert(&old.link.raw, &new.link.raw)
+            .is_some_and(|prev| prev != new.link.raw)
+        {
+            return None;
+        }
+        let (s, e) = old.range?;
+        edits_at.push((i, s, e));
+    }
+    if edits_at.is_empty() {
+        return None;
+    }
+    // (a) the baseline with the pair edits applied is the disk text, byte for byte
+    let encode = |f: &Found| {
+        if matches!(f.link.kind, LinkKind::Markdown | LinkKind::MarkdownEmbed) {
+            encode_md_path(&f.link.raw)
+        } else {
+            f.link.raw.clone()
+        }
+    };
+    let mut rebuilt = baseline.to_string();
+    for &(i, s, e) in edits_at.iter().rev() {
+        rebuilt.replace_range(s..e, &encode(&d[i]));
+    }
+    if rebuilt != disk {
+        return None;
+    }
+    let mut out = pane.to_string();
+    let mut pane_edits: Vec<(usize, usize, String)> = Vec::new();
+    for &(i, _, _) in &edits_at {
+        let (s, e) = p[i].range?;
+        pane_edits.push((s, e, encode(&d[i])));
+    }
+    pane_edits.sort_by_key(|e| e.0);
+    for (s, e, r) in pane_edits.into_iter().rev() {
+        out.replace_range(s..e, &r);
+    }
+    Some(out)
 }
 
 /// Retitle: in a note's wikilinks and embeds that resolve to `target`, replace the alias text
@@ -409,7 +518,7 @@ pub fn rewrite_alias_text(
 pub fn rewrite_base_text(
     text: &str,
     src: &str,
-    mv: &Move,
+    moves: &Moves,
     before: &PathIndex,
     after: &PathIndex,
 ) -> Rewrite {
@@ -422,7 +531,7 @@ pub fn rewrite_base_text(
         })
         .collect();
     found.extend(base_call_literals(text));
-    apply_found(text, found, src, src, mv, before, after)
+    apply_found(text, found, src, src, moves, before, after)
 }
 
 #[cfg(test)]
@@ -622,5 +731,39 @@ mod tests {
             "img/photo.png",
         );
         assert_eq!(r.text, "| [[Old\\|al]] | ![[photo.png]] |\n");
+    }
+
+    #[test]
+    fn retarget_links_carries_new_targets_by_position() {
+        let base = "see [[A]] and [[B]].\n";
+        let disk = "see [[X]] and [[B]].\n";
+        let pane = "see [[A]] and [[B]].\nmore [[A]]\n";
+        // only the paired link moves: the link the pane added keeps its target
+        assert_eq!(
+            retarget_links(pane, base, disk).as_deref(),
+            Some("see [[X]] and [[B]].\nmore [[A]]\n")
+        );
+    }
+
+    #[test]
+    fn retarget_links_refuses_what_it_cannot_prove() {
+        let base = "see [[A]] and [[B]].\n";
+        // a hand edit beside the link: the disk is not the baseline with retargeted links
+        assert_eq!(
+            retarget_links(base, base, "see [[X]] and [[B]], ok.\n"),
+            None
+        );
+        // the pane changed what precedes a baseline link: positions do not line up
+        assert_eq!(
+            retarget_links("look [[A]] and [[B]].\n", base, "see [[X]] and [[B]].\n"),
+            None
+        );
+        // one raw target mapped to two new ones
+        assert_eq!(
+            retarget_links("[[A]] [[A]]\n", "[[A]] [[A]]\n", "[[X]] [[Y]]\n"),
+            None
+        );
+        // nothing changed
+        assert_eq!(retarget_links(base, base, base), None);
     }
 }

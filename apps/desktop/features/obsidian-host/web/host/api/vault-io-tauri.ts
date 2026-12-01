@@ -75,7 +75,7 @@ export function createTauriVaultIo(root: string, name: string): VaultIo {
       await call("create_directory", { path: abs(path) });
     },
     async rename(from, to) {
-      await call("rename_entry", { oldPath: abs(from), newPath: abs(to) });
+      await call("relocate_entry", { oldPath: abs(from), newPath: abs(to) });
     },
     async remove(path, opts) {
       await call("delete_entry", { path: abs(path), permanent: opts?.permanent === true });

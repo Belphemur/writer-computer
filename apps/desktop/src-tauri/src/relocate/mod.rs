@@ -16,7 +16,7 @@ pub mod retitle;
 use crate::index::resolve::PathIndex;
 use crate::index::Index;
 use crate::vault_ops::{self, VaultOpError};
-use linkfix::{rewrite_base_text, rewrite_text, Move};
+use linkfix::{rewrite_base_text, rewrite_text_many, Moves};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -36,6 +36,13 @@ pub struct Plan {
     pub to: String,
     pub from_abs: PathBuf,
     pub to_abs: PathBuf,
+    /// A folder move: every indexed file under `from` goes to the same place under `to`.
+    pub is_dir: bool,
+    /// The link pass ran (an index was ready and the move is of something a link can point at).
+    pub linked: bool,
+    /// Where each file that moves goes, vault-relative (the one file, or every file of a folder).
+    /// A referrer in it is rewritten at its new place, after the move.
+    pub moved: Moves,
     /// Only the letter case changes (two names for one file on a
     /// case-insensitive filesystem): done through a temporary name.
     pub case_only: bool,
@@ -113,22 +120,27 @@ fn name_of(path: &str) -> &str {
     path.rfind('/').map_or(path, |i| &path[i + 1..])
 }
 
-/// Confine `to` and keep the spelling the caller asked for when it only
-/// differs in case from what `canonicalize` reports (case-insensitive fs).
-fn confine_dest(root: &Path, to: &str) -> Result<(String, PathBuf), VaultOpError> {
-    let c = vault_ops::confine(root, to)?;
-    let wanted = to.trim().trim_start_matches('/');
-    if c.rel != wanted && c.rel.eq_ignore_ascii_case(wanted) {
-        let mut abs = c.abs.clone();
-        abs.pop();
-        abs.push(name_of(wanted));
-        return Ok((wanted.to_string(), abs));
-    }
-    Ok((c.rel, c.abs))
+/// What a move checks, by who asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveScope {
+    /// The CLI, a project's archive: the vault's rules (`.obsidian` and `.git` are refused, a
+    /// file name is validated) for every path.
+    Strict,
+    /// The app, for a path the window has authorized (`authorize_path`: the sidebar, the Obsidian
+    /// host's vault, a chat). What the caller authorized in a protected or hidden folder
+    /// (`.obsidian/plugins/x/data.json`) is moved with no link pass (nothing links to it), and a
+    /// file name is validated only for a note whose links are rewritten.
+    Authorized,
+}
+
+/// Is `rel` somewhere a link can point: not in a hidden or protected folder (a chat note is the
+/// one hidden file that is a link target)?
+fn linkable_place(rel: &str) -> bool {
+    crate::code_files::is_chat_note_shape(rel) || !rel.split('/').any(|part| part.starts_with('.'))
 }
 
 /// Compute (without writing) what moving `from` to `to` (vault-relative or
-/// absolute paths) changes. `update_links: false` plans the move alone.
+/// absolute paths; a file or a folder) changes. `update_links: false` plans the move alone.
 pub fn plan(
     root: &Path,
     index: &Index,
@@ -136,15 +148,57 @@ pub fn plan(
     to: &str,
     update_links: bool,
 ) -> Result<Plan, VaultOpError> {
-    let src = vault_ops::confine(root, from)?;
-    if !src.abs.is_file() {
+    plan_with(root, Some(index), from, to, update_links, MoveScope::Strict)
+}
+
+fn plan_with(
+    root: &Path,
+    index: Option<&Index>,
+    from: &str,
+    to: &str,
+    update_links: bool,
+    scope: MoveScope,
+) -> Result<Plan, VaultOpError> {
+    let confine_any = |p: &str| match scope {
+        MoveScope::Strict => vault_ops::confine(root, p),
+        MoveScope::Authorized => vault_ops::confine_unprotected(root, p),
+    };
+    let src = confine_any(from)?;
+    let is_dir = src.abs.is_dir();
+    if !is_dir && !src.abs.is_file() {
         return Err(VaultOpError::NotFound(format!(
             "file not found: {}",
             src.rel
         )));
     }
-    let (to_rel, to_abs) = confine_dest(root, to)?;
-    validate_file_name(name_of(&to_rel))?;
+    let (to_rel, to_abs) = {
+        let c = confine_any(to)?;
+        let wanted = to.trim().trim_start_matches('/');
+        if c.rel != wanted && c.rel.eq_ignore_ascii_case(wanted) {
+            // keep the spelling asked for on a case-insensitive file system
+            let mut abs = c.abs.clone();
+            abs.pop();
+            abs.push(name_of(wanted));
+            (wanted.to_string(), abs)
+        } else {
+            (c.rel, c.abs)
+        }
+    };
+    // The link pass: only for what a link can point at, in a place a link can point
+    let linked =
+        index.is_some() && update_links && linkable_place(&src.rel) && linkable_place(&to_rel);
+    let must_validate = match scope {
+        MoveScope::Strict => !is_dir,
+        MoveScope::Authorized => linked && !is_dir && vault_ops::is_markdown_rel(&src.rel),
+    };
+    if must_validate {
+        validate_file_name(name_of(&to_rel))?;
+    }
+    if is_dir && to_rel.starts_with(&format!("{}/", src.rel)) {
+        return Err(VaultOpError::Invalid(
+            "a folder cannot be moved into itself".into(),
+        ));
+    }
     if to_rel == src.rel {
         return Err(VaultOpError::Invalid(
             "source and destination are the same".into(),
@@ -160,42 +214,83 @@ pub fn plan(
         to: to_rel.clone(),
         from_abs: src.abs.clone(),
         to_abs,
+        is_dir,
+        linked: false,
+        moved: Moves::new(),
         case_only,
         edits: Vec::new(),
         skipped: 0,
         unreadable: Vec::new(),
     };
     // Code files are not link targets: renaming `run.py` rewrites no note.
-    if !update_links || crate::code_files::is_code_path(std::path::Path::new(&src.rel)) {
+    let Some(index) = index.filter(|_| {
+        linked && (is_dir || !crate::code_files::is_code_path(std::path::Path::new(&src.rel)))
+    }) else {
+        if !is_dir {
+            plan.moved.insert(src.rel.clone(), to_rel);
+        }
         return Ok(plan);
-    }
+    };
 
     let before = index
         .cached_paths()
         .map_err(|e| VaultOpError::Io(e.to_string()))?;
-    let mut after: PathIndex = (*before).clone();
-    after.remove(&src.rel);
-    after.insert(to_rel.clone());
-    let mv = Move {
-        old: &src.rel,
-        new: &to_rel,
+    plan.linked = true;
+    plan.moved = if is_dir {
+        let prefix = format!("{}/", src.rel);
+        before
+            .paths()
+            .filter_map(|p| {
+                p.strip_prefix(&prefix)
+                    .map(|rest| (p.clone(), format!("{to_rel}/{rest}")))
+            })
+            .collect()
+    } else {
+        Moves::from([(src.rel.clone(), to_rel.clone())])
     };
-    // Candidates: notes the index says link here, the moved note itself (its
-    // relative links follow it) and every `.base` (bases are not link-indexed).
-    // Each is re-parsed and every link re-resolved, so a stale index row can
-    // only cause a missed file, never a wrong edit.
-    let mut sources: BTreeSet<String> = index
-        .backlinks(&src.rel)
-        .map_err(|e| VaultOpError::Io(e.to_string()))?
-        .into_iter()
-        .map(|b| b.source)
-        // a chat note is the agent's record: a rename never rewrites what it said
-        .filter(|s| !crate::index::kinds::is_scoped_path(s))
-        .collect();
-    if vault_ops::is_markdown_rel(&src.rel) {
-        sources.insert(src.rel.clone());
+    let mut after: PathIndex = (*before).clone();
+    for old in plan.moved.keys() {
+        after.remove(old);
     }
-    sources.extend(before.paths().filter(|p| is_base(p)).cloned());
+    for new in plan.moved.values() {
+        after.insert(new.clone());
+    }
+    // Candidates: notes the index says link to a moved file, the moved notes themselves (their
+    // relative links follow them) and every `.base` (bases are not link-indexed). Each is
+    // re-parsed and every link re-resolved, so a stale index row can only cause a missed file,
+    // never a wrong edit. Chat notes are notes like any other: every link is rewritten.
+    let mut sources: BTreeSet<String> = BTreeSet::new();
+    for old in plan.moved.keys() {
+        sources.extend(
+            index
+                .backlinks(old)
+                .map_err(|e| VaultOpError::Io(e.to_string()))?
+                .into_iter()
+                .map(|b| b.source),
+        );
+        if vault_ops::is_markdown_rel(old) {
+            sources.insert(old.clone());
+        }
+    }
+    // a base names files in its YAML: look at one only when its text holds the name of something
+    // that moves (the cheap test before the parse), compared the way links resolve
+    // (`bucket_key`: NFC, lowercase, the note extension dropped)
+    let names: Vec<String> = plan
+        .moved
+        .keys()
+        .map(|p| crate::index::resolve::bucket_key(p))
+        .collect();
+    for base in before.paths().filter(|p| is_base(p)) {
+        let named = vault_ops::confine(root, base)
+            .ok()
+            .and_then(|c| vault_ops::read_text(&c.abs).ok())
+            .map(|t| crate::index::resolve::lower(&t))
+            .is_some_and(|t| names.iter().any(|n| t.contains(n.as_str())));
+        if named {
+            sources.insert(base.clone());
+        }
+    }
+    let moves = plan.moved.clone();
     for s in sources {
         let is_note = vault_ops::is_markdown_rel(&s);
         if !is_note && !is_base(&s) {
@@ -209,15 +304,11 @@ pub fn plan(
                 continue;
             }
         };
-        let s_after = if s == src.rel {
-            to_rel.as_str()
-        } else {
-            s.as_str()
-        };
+        let s_after = moves.get(&s).map_or(s.as_str(), String::as_str);
         let rw = if is_note {
-            rewrite_text(&text, &s, s_after, &mv, &before, &after)
+            rewrite_text_many(&text, &s, s_after, &moves, &before, &after)
         } else {
-            rewrite_base_text(&text, &s, &mv, &before, &after)
+            rewrite_base_text(&text, &s, &moves, &before, &after)
         };
         plan.skipped += rw.skipped;
         if rw.changed > 0 {
@@ -262,10 +353,17 @@ impl std::fmt::Display for ApplyError {
     }
 }
 
+/// One rewritten file, staged in a hidden temp file before anything moves. A referrer that does
+/// not move is committed over itself; a note that moves (the moved file, or a note inside the
+/// moved folder) has its temp next to it BEFORE the move, so it travels with a folder, and is
+/// committed over the note at its new place.
 struct Staged {
     rel: String,
-    target: PathBuf,
+    /// Where the temp is before the move, and where it is after.
     temp: PathBuf,
+    temp_after: PathBuf,
+    /// The file the temp replaces: after the move.
+    target: PathBuf,
     before: String,
 }
 
@@ -290,11 +388,19 @@ fn rename_atomic(from: &Path, to: &Path, case_only: bool) -> std::io::Result<()>
     }
 }
 
-/// Apply a plan: verify nothing changed since planning, stage the new text
-/// of every referrer, move the file, commit the staged files. On an I/O error
-/// everything already done is undone; whatever could not be undone is listed
-/// in the error.
+/// Apply a plan: verify nothing changed since planning, stage the new text of every rewritten
+/// file (referrers and moved notes alike), move the file or folder, commit the staged files. On
+/// an I/O error everything already done is undone (a committed rewrite gets its old text back);
+/// whatever could not be undone is listed in the error.
 pub fn apply(plan: &Plan) -> Result<(), ApplyError> {
+    apply_with(plan, &|temp, target| std::fs::rename(temp, target))
+}
+
+/// [`apply`] with the commit of one staged file injectable (a test makes it fail).
+fn apply_with(
+    plan: &Plan,
+    commit: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), ApplyError> {
     let fail = |message: String, changed: Vec<String>, moved: bool| ApplyError {
         message,
         changed,
@@ -315,21 +421,31 @@ pub fn apply(plan: &Plan) -> Result<(), ApplyError> {
             Err(err) => return Err(fail(format!("cannot read {}: {err}", e.rel), vec![], false)),
         }
     }
-    // 2. Stage the referrers (not the moved note: it is written after the move).
+    // 2. Stage every rewritten file, the moved notes included (their temp travels with them).
+    let moves = plan.from != plan.to;
     let mut staged: Vec<Staged> = Vec::new();
     let cleanup = |staged: &[Staged]| {
         for s in staged {
             let _ = std::fs::remove_file(&s.temp);
+            let _ = std::fs::remove_file(&s.temp_after);
         }
     };
-    let mut self_edit: Option<&FileEdit> = None;
     for e in &plan.edits {
-        if e.rel == plan.from {
-            self_edit = Some(e);
-            continue;
-        }
-        let target = actual_abs(plan, &e.rel);
-        let temp = temp_beside(&target);
+        let here = actual_abs(plan, &e.rel);
+        let (target, temp_after) = match plan.moved.get(&e.rel) {
+            Some(new_rel) => (plan.root.join(new_rel), None),
+            None => (here.clone(), None::<PathBuf>),
+        };
+        let temp = temp_beside(&here);
+        // after the move a temp inside a moved folder is at the same place under the new folder
+        let temp_after = temp_after.unwrap_or_else(|| {
+            if plan.is_dir && moves {
+                temp.strip_prefix(&plan.from_abs)
+                    .map_or_else(|_| temp.clone(), |rest| plan.to_abs.join(rest))
+            } else {
+                temp.clone()
+            }
+        });
         if let Err(err) = std::fs::write(&temp, &e.after) {
             cleanup(&staged);
             let _ = std::fs::remove_file(&temp);
@@ -339,18 +455,18 @@ pub fn apply(plan: &Plan) -> Result<(), ApplyError> {
                 false,
             ));
         }
-        if let Ok(meta) = std::fs::metadata(&target) {
+        if let Ok(meta) = std::fs::metadata(&here) {
             let _ = std::fs::set_permissions(&temp, meta.permissions());
         }
         staged.push(Staged {
             rel: e.rel.clone(),
-            target,
             temp,
+            temp_after,
+            target,
             before: e.before.clone(),
         });
     }
     // 3. Move the file (a retitle plan, `from == to`, only rewrites text).
-    let moves = plan.from != plan.to;
     let mut created_dir: Option<PathBuf> = None;
     if let Some(parent) = plan.to_abs.parent().filter(|_| moves) {
         if !parent.exists() {
@@ -381,22 +497,15 @@ pub fn apply(plan: &Plan) -> Result<(), ApplyError> {
             false,
         ));
     }
-    // 4. Commit the staged files, then the moved note's own rewrite.
+    // 4. Commit the staged files over their targets.
     let mut done: Vec<&Staged> = Vec::new();
     let mut error: Option<String> = None;
     for s in &staged {
-        match std::fs::rename(&s.temp, &s.target) {
+        match commit(&s.temp_after, &s.target) {
             Ok(()) => done.push(s),
             Err(err) => {
                 error = Some(format!("cannot update links in {}: {err}", s.rel));
                 break;
-            }
-        }
-    }
-    if error.is_none() {
-        if let Some(e) = self_edit {
-            if let Err(err) = vault_ops::write_text(&plan.to_abs, &e.after) {
-                error = Some(format!("cannot update links in {}: {err}", plan.to));
             }
         }
     }
@@ -408,8 +517,9 @@ pub fn apply(plan: &Plan) -> Result<(), ApplyError> {
         }
         return Ok(());
     };
-    // Roll back: restore committed referrers, drop the rest, move the file back.
-    cleanup(&staged);
+    // Roll back: restore committed files (moved notes while they are still at their new place),
+    // drop the temps that were not committed, move the file back.
+    cleanup(&staged[done.len()..]);
     let mut still_changed: Vec<String> = Vec::new();
     for s in done {
         if std::fs::write(&s.target, &s.before).is_err() {
@@ -425,6 +535,62 @@ pub fn apply(plan: &Plan) -> Result<(), ApplyError> {
     Err(fail(message, still_changed, !moved_back))
 }
 
+/// What [`move_path`] did.
+#[derive(Debug, Clone)]
+pub struct Moved {
+    /// Links rewritten across the vault, the files holding them, and links that could not be.
+    pub links: usize,
+    pub files: usize,
+    pub skipped: usize,
+    /// False when the move was done alone (no index, or it was still building): a partial link
+    /// graph would miss referrers, so no link was touched.
+    pub links_updated: bool,
+}
+
+/// The checks every move starts with, for `move_path` and for a caller that shows its plan first
+/// (`writer move` with `dry-run`): the vault's canonical root, and a symbolic link itself is never
+/// moved (the file or folder it points at is). A caller that passes an index must have one that is
+/// ready (the CLI's is built before it returns; `move_path` checks it itself).
+pub fn prepare(root: &Path, from: &str) -> Result<PathBuf, VaultOpError> {
+    let root = root.canonicalize()?;
+    let raw = if Path::new(from).is_absolute() {
+        PathBuf::from(from)
+    } else {
+        root.join(from)
+    };
+    if std::fs::symlink_metadata(&raw).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(VaultOpError::Invalid(format!(
+            "{from} is a symbolic link: rename or move the real file or folder instead"
+        )));
+    }
+    Ok(root)
+}
+
+/// The move of a vault file or folder for every caller that does not show a plan first (the
+/// sidebar, the Obsidian host's vault, a chat's rename, a project's archive): the links to what
+/// moves are rewritten when `index` is ready, the move is done alone when there is none or it is
+/// not. `writer move` plans first (dry run, counts) with [`prepare`], [`plan`] and [`apply`], the
+/// same code. `from` and `to` are vault-relative or absolute; `root` is the vault. Nothing else
+/// renames a vault file (`rename_inventory_tests` says so).
+pub fn move_path(
+    root: &Path,
+    index: Option<&Index>,
+    scope: MoveScope,
+    from: &str,
+    to: &str,
+) -> Result<Moved, VaultOpError> {
+    let root = prepare(root, from)?;
+    let ready = index.filter(|i| i.is_ready());
+    let plan = plan_with(&root, ready, from, to, true, scope)?;
+    apply(&plan).map_err(|e| VaultOpError::Io(e.to_string()))?;
+    Ok(Moved {
+        links: plan.links(),
+        files: plan.edits.len(),
+        skipped: plan.skipped,
+        links_updated: plan.linked,
+    })
+}
+
 /// Absolute path of a planned referrer (the moved note: before the move).
 fn actual_abs(plan: &Plan, rel: &str) -> PathBuf {
     if rel == plan.from {
@@ -434,5 +600,7 @@ fn actual_abs(plan: &Plan, rel: &str) -> PathBuf {
     }
 }
 
+#[cfg(test)]
+mod rename_inventory_tests;
 #[cfg(test)]
 mod tests;

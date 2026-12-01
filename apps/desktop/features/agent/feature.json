@@ -31,6 +31,8 @@
       "agent_memory_import_claude",
       "agent_memory_list",
       "agent_load_chat",
+      "agent_peek_chat",
+      "agent_adopt_chat",
       "agent_mcp_apply",
       "agent_mcp_servers",
       "agent_make_project",
@@ -63,6 +65,7 @@
     "cliCommands": ["project:archive", "project:unarchive"]
   },
   "contributes": {
+    "workspaceListeners": ["agent.chat-disk-sync"],
     "commands": [
       {
         "id": "agent.toggle-pane",

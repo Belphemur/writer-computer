@@ -37,12 +37,79 @@ fn store_err(e: ChatStoreError) -> AppError {
 /// removes is Writer's, so the watcher does not echo it back as an outside change (the pane
 /// reloads its own saves itself, `chat-editor-sync.ts`). The store reports a path as it acts, so
 /// the mark is there before the file system event.
+#[cfg(test)]
 fn own_writes(state: Arc<WorkspaceState>) -> impl Fn(&Path) {
     move |path| crate::watcher::record_write(&state, path)
 }
 
-fn window_own_writes<R: Runtime>(app: &AppHandle<R>, label: &str) -> impl Fn(&Path) {
-    own_writes(app.state::<AppState>().get_or_create(label))
+/// A [`chat_store::Writes`] whose rename of a chat's file goes through `relocate`
+/// (`commands::fs::relocate_in`), the one rename of a vault file: every note that links to the
+/// chat is rewritten, like a rename in the sidebar. `mark` is told of each file written. The
+/// chat's identity is its id, not its name: a move that fails (the index is not ready, a name
+/// taken) leaves the links as they are (logged, no text) and the store keeps the file where it is.
+struct ThroughIndex<'a> {
+    index: Option<&'a crate::index::Index>,
+    mark: &'a dyn Fn(&Path),
+}
+
+impl chat_store::Writes for ThroughIndex<'_> {
+    fn wrote(&self, path: &Path) {
+        (self.mark)(path);
+    }
+
+    fn rename(&self, root: &Path, from: &Path, to: &Path) -> std::io::Result<bool> {
+        let (Some(from), Some(to)) = (from.to_str(), to.to_str()) else {
+            return Err(std::io::Error::other("path is not valid UTF-8"));
+        };
+        let result = crate::commands::fs::relocate_in(root, self.index, from, to)
+            .map_err(std::io::Error::other)?;
+        if !result.links_updated {
+            log::debug!(target: "agent", "agent: a chat was renamed before the index was ready, its links stay");
+        } else if result.skipped > 0 {
+            log::warn!(target: "agent", "agent: {} link(s) to a renamed chat could not be rewritten", result.skipped);
+        }
+        Ok(result.links_updated)
+    }
+}
+
+/// The store's own-write marks for a store call that may rename a chat's file (a title, a rename): the window's
+/// watcher marks and, once the window's index answers, the [`ThroughIndex`] rename.
+struct WindowWrites<R: Runtime> {
+    app: AppHandle<R>,
+    webview: tauri::Webview<R>,
+    state: Arc<WorkspaceState>,
+}
+
+impl<R: Runtime> WindowWrites<R> {
+    fn new(app: &AppHandle<R>, webview: &tauri::Webview<R>) -> Self {
+        Self {
+            app: app.clone(),
+            webview: webview.clone(),
+            state: app.state::<AppState>().get_or_create(webview.label()),
+        }
+    }
+}
+
+impl<R: Runtime> chat_store::Writes for WindowWrites<R> {
+    fn wrote(&self, path: &Path) {
+        crate::watcher::record_write(&self.state, path);
+    }
+
+    fn window(&self) -> &str {
+        self.webview.label()
+    }
+
+    fn rename(&self, root: &Path, from: &Path, to: &Path) -> std::io::Result<bool> {
+        let index = crate::commands::index::window_index(&self.app, &self.webview)
+            .ok()
+            .map(|(_, index)| index);
+        let mark = |p: &Path| self.wrote(p);
+        ThroughIndex {
+            index: index.as_deref(),
+            mark: &mark,
+        }
+        .rename(root, from, to)
+    }
 }
 
 fn vault_err(e: VaultOpError) -> AppError {
@@ -94,10 +161,48 @@ pub async fn agent_load_chat<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<LoadedChat, AppError> {
     let root = root_of(&app, &webview)?;
+    let window = webview.label().to_string();
+    blocking(move || {
+        chat_store::load_for_pane(&root, &chat_id, &window)
+            .map(|(summary, markdown)| LoadedChat { summary, markdown })
+            .map_err(store_err)
+    })
+    .await
+}
+
+/// A read that records nothing: the pane may decline the text (`agent_adopt_chat` is what it
+/// calls once it took it).
+#[tauri::command]
+#[specta::specta]
+pub async fn agent_peek_chat<R: Runtime>(
+    chat_id: String,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+) -> Result<LoadedChat, AppError> {
+    let root = root_of(&app, &webview)?;
     blocking(move || {
         chat_store::load(&root, &chat_id)
             .map(|(summary, markdown)| LoadedChat { summary, markdown })
             .map_err(store_err)
+    })
+    .await
+}
+
+/// The pane took the note's text `markdown` (after a peek): that is what this window holds now,
+/// the baseline a later save carries outside link changes against.
+#[tauri::command]
+#[specta::specta]
+pub async fn agent_adopt_chat<R: Runtime>(
+    chat_id: String,
+    markdown: String,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+) -> Result<(), AppError> {
+    let root = root_of(&app, &webview)?;
+    let window = webview.label().to_string();
+    blocking(move || {
+        chat_store::adopt_for_pane(&root, &chat_id, &window, &markdown);
+        Ok(())
     })
     .await
 }
@@ -112,7 +217,7 @@ pub async fn agent_save_chat<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<ChatSummary, AppError> {
     let root = root_of(&app, &webview)?;
-    let own = window_own_writes(&app, webview.label());
+    let own = WindowWrites::new(&app, &webview);
     blocking(move || {
         chat_store::save_with(&root, &chat_id, &markdown, title_hint.as_deref(), &own)
             .map_err(store_err)
@@ -158,7 +263,7 @@ pub async fn agent_chat_action<R: Runtime>(
 ) -> Result<Option<ChatSummary>, AppError> {
     let root = root_of(&app, &webview)?;
     let label = webview.label().to_string();
-    let own = window_own_writes(&app, &label);
+    let own = WindowWrites::new(&app, &webview);
     blocking(move || {
         let sessions = super::super::sessions(&app).ok();
         let app_data = app.path().app_data_dir().ok();
@@ -248,7 +353,7 @@ pub async fn agent_auto_title<R: Runtime>(
 ) -> Result<Option<ChatSummary>, AppError> {
     let root = root_of(&app, &webview)?;
     let label = webview.label().to_string();
-    let own = window_own_writes(&app, &label);
+    let own = WindowWrites::new(&app, &webview);
     blocking(move || {
         let sessions = super::super::sessions(&app)?;
         let Some(session) = sessions.get(&label, &chat_id).ok() else {
@@ -328,7 +433,7 @@ pub async fn agent_regenerate_title<R: Runtime>(
 ) -> Result<RegenerateOutcome, AppError> {
     let root = root_of(&app, &webview)?;
     let label = webview.label().to_string();
-    let own = window_own_writes(&app, &label);
+    let own = WindowWrites::new(&app, &webview);
     blocking(move || {
         let sessions = super::super::sessions(&app)?;
         let (summary, markdown) = chat_store::load(&root, &chat_id).map_err(store_err)?;
@@ -738,7 +843,7 @@ mod tests {
                 ID,
                 action,
                 None,
-                &|_| {},
+                &chat_store::Quiet,
             )
             .unwrap();
         }
@@ -750,7 +855,7 @@ mod tests {
             ID,
             ChatActionName::Rename,
             Some("Renamed"),
-            &|_| {},
+            &chat_store::Quiet,
         )
         .unwrap();
         assert!(forgotten.lock().is_empty(), "nothing is forgotten yet");
@@ -763,7 +868,7 @@ mod tests {
             ID,
             ChatActionName::Delete,
             None,
-            &|_| {},
+            &chat_store::Quiet,
         )
         .unwrap();
         assert!(done.is_none());
@@ -785,7 +890,7 @@ mod tests {
             ID,
             ChatActionName::Delete,
             None,
-            &|_| {},
+            &chat_store::Quiet,
         )
         .unwrap();
         assert!(chat_store::load(&root, ID).is_err());
@@ -815,7 +920,7 @@ mod tests {
                 ID,
                 ChatActionName::Delete,
                 None,
-                &|_| {},
+                &chat_store::Quiet,
             )
             .unwrap();
             assert!(
@@ -860,7 +965,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rename_marks_the_old_and_new_name_and_every_relinked_child() {
+    fn a_rename_with_no_index_marks_the_old_and_new_name_and_the_children_the_store_relinks() {
         let (_dir, root) = vault_with_chat();
         let note = chat_store::load(&root, ID).unwrap().1;
         // a child of the chat: it names its parent by id
@@ -887,6 +992,8 @@ mod tests {
         assert_ne!(done.path, old, "the file followed the title");
         assert!(mine(&state, &root, &old), "the old name");
         assert!(mine(&state, &root, &done.path), "the new name");
+        // with no index the store relinks the child itself: its own write (with an index,
+        // `relocate` rewrites it and the watcher reports it, see the test above)
         assert!(mine(&state, &root, &kid.path), "the relinked child");
         // a pin writes the note too; a chat that was not touched is not marked
         let pinned = fresh_state();
@@ -903,5 +1010,215 @@ mod tests {
         .unwrap();
         assert!(mine(&pinned, &root, &done.path));
         assert!(!mine(&pinned, &root, &kid.path));
+    }
+
+    /// A vault with the golden chat (of `backend`), an index over it and a note that links to the
+    /// chat by its file name.
+    fn vault_with_linked_chat(
+        backend: &str,
+        in_project: bool,
+        ready: bool,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        PathBuf,
+        crate::index::Index,
+        String,
+    ) {
+        let (dir, root) = vault_with_chat_of(backend);
+        if !in_project {
+            // a chat without a project lives in `.writer/chats`
+            let (_, text) = chat_store::load(&root, ID).unwrap();
+            let loose = text.replace("writer-chat-project-path: Projects/Demo\n", "");
+            let at = chat_store::find(&root, ID).unwrap().unwrap();
+            std::fs::remove_file(at).unwrap();
+            chat_store::forget_location(&root, ID);
+            chat_store::save(&root, ID, &loose, None).unwrap();
+        }
+        let old = chat_store::load(&root, ID).unwrap().0.path;
+        assert_eq!(old.starts_with(".writer/chats/"), !in_project, "{old}");
+        let stem = Path::new(&old)
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        std::fs::write(
+            root.join("Home.md"),
+            format!("See [[{stem}]] and [[{stem}|that chat]].\n"),
+        )
+        .unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let index = if ready {
+            crate::index::Index::open_for_cli(&root, Some(data.path())).unwrap()
+        } else {
+            // opened, never scanned: the cold build has not finished
+            crate::index::Index::open(crate::index::OpenParams {
+                root: root.clone(),
+                app_data_dir: data.path().to_path_buf(),
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                on_change: None,
+            })
+            .unwrap()
+        };
+        (dir, data, root, index, stem)
+    }
+
+    fn through(marked: &Mutex<Vec<PathBuf>>) -> impl Fn(&Path) + '_ {
+        move |p| marked.lock().push(p.to_path_buf())
+    }
+
+    #[test]
+    fn renaming_a_chat_rewrites_the_notes_that_link_to_it_and_a_restart_finds_it_by_id() {
+        // a note of a backend whose session id is not a uuid (`ses_...`, the fake backend's) and Claude's
+        for (backend, in_project) in [("claude", true), ("fake", true), ("claude", false)] {
+            let (_dir, _data, root, index, stem) =
+                vault_with_linked_chat(backend, in_project, true);
+            let old = chat_store::load(&root, ID).unwrap().0.path;
+            let marked = Mutex::new(Vec::new());
+            let mark = through(&marked);
+            let writes = ThroughIndex {
+                index: Some(&index),
+                mark: &mark,
+            };
+            let done = chat_store::action_with(
+                &root,
+                ID,
+                ChatAction::Rename,
+                Some("A brand new name"),
+                true,
+                &writes,
+            )
+            .unwrap()
+            .unwrap();
+            assert_ne!(done.path, old, "{backend}: the file followed the title");
+            assert!(!root.join(&old).exists(), "{backend}: the old name is gone");
+            let new_stem = Path::new(&done.path)
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            // every link to the chat follows the file name
+            assert_eq!(
+                std::fs::read_to_string(root.join("Home.md")).unwrap(),
+                format!("See [[{new_stem}]] and [[{new_stem}|that chat]].\n"),
+                "{backend}: links were {stem}"
+            );
+            // the rewritten note is NOT Writer's own write: the watcher must report it, so an open
+            // tab of it reloads and never saves the old link back
+            assert!(
+                !marked.lock().contains(&root.join("Home.md")),
+                "{backend}: a referrer is not marked"
+            );
+            assert!(
+                marked.lock().contains(&root.join(&done.path)),
+                "{backend}: the chat's own new name is"
+            );
+            // a restart: the locations in memory are gone; the id, the list and the load agree
+            chat_store::forget_location(&root, ID);
+            assert_eq!(
+                chat_store::find(&root, ID).unwrap().unwrap(),
+                root.join(&done.path)
+            );
+            let (summary, markdown) = chat_store::load(&root, ID).unwrap();
+            assert_eq!(summary.path, done.path);
+            assert_eq!(summary.title, "A brand new name");
+            let meta = chat_store::meta_from_text(&markdown).unwrap().unwrap();
+            assert_eq!(meta.backend.as_deref(), Some(backend));
+            let listed = chat_store::list(
+                &root,
+                &chat_store::ListOptions {
+                    scope: chat_store::ListScope::All,
+                    include_archived: true,
+                    query: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].path, done.path);
+            assert_eq!(
+                chat_store::summary_of_path(&root, &listed[0].path)
+                    .unwrap()
+                    .chat_id,
+                ID,
+                "{backend}: the history list opens the renamed note"
+            );
+        }
+    }
+
+    #[test]
+    fn an_automatic_title_rewrites_links_like_a_rename_and_a_stale_save_leaves_it() {
+        let (_dir, _data, root, index, _stem) = vault_with_linked_chat("fake", true, true);
+        let marked = Mutex::new(Vec::new());
+        let mark = through(&marked);
+        let writes = ThroughIndex {
+            index: Some(&index),
+            mark: &mark,
+        };
+        let stale_note = chat_store::load(&root, ID).unwrap().1;
+        let done = chat_store::action_with(
+            &root,
+            ID,
+            ChatAction::AutoTitle,
+            Some("Quarterly review"),
+            true,
+            &writes,
+        )
+        .unwrap()
+        .unwrap();
+        let home = std::fs::read_to_string(root.join("Home.md")).unwrap();
+        let stem = Path::new(&done.path).file_stem().unwrap().to_str().unwrap();
+        assert!(home.contains(&format!("[[{stem}]]")), "{home}");
+        // the pane's debounced save still carries the placeholder title and the old file name's
+        // era: it neither renames the file back nor makes a second copy of the chat
+        chat_store::save_with(&root, ID, &stale_note, None, &writes).unwrap();
+        chat_store::forget_location(&root, ID);
+        let files: Vec<_> = std::fs::read_dir(root.join("Projects/Demo/.chats"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(files.len(), 1, "one note for the chat");
+        assert_eq!(
+            chat_store::find(&root, ID).unwrap().unwrap(),
+            root.join(&done.path)
+        );
+        assert_eq!(
+            chat_store::load(&root, ID).unwrap().0.title,
+            "Quarterly review"
+        );
+    }
+
+    #[test]
+    fn a_rename_before_the_index_is_ready_still_renames_and_leaves_the_links() {
+        let (_dir, _data, root, index, stem) = vault_with_linked_chat("claude", true, false);
+        assert!(!index.is_ready());
+        let old = chat_store::load(&root, ID).unwrap().0.path;
+        let marked = Mutex::new(Vec::new());
+        let mark = through(&marked);
+        let writes = ThroughIndex {
+            index: Some(&index),
+            mark: &mark,
+        };
+        let done =
+            chat_store::action_with(&root, ID, ChatAction::Rename, Some("Plain"), true, &writes)
+                .unwrap()
+                .unwrap();
+        assert_ne!(done.path, old);
+        assert!(root.join(&done.path).is_file() && !root.join(&old).exists());
+        // the links stay (the link graph is partial while the index builds)
+        let home = std::fs::read_to_string(root.join("Home.md")).unwrap();
+        assert!(home.contains(&format!("[[{stem}]]")), "{home}");
+        // and `relocate_in` says so
+        let again = root.join(&done.path);
+        let to = again.with_file_name("moved-again.md");
+        let r = crate::commands::fs::relocate_in(
+            &root,
+            Some(&index),
+            again.to_str().unwrap(),
+            to.to_str().unwrap(),
+        )
+        .unwrap();
+        assert!(!r.links_updated);
     }
 }

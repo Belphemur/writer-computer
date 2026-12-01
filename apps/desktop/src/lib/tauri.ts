@@ -67,10 +67,6 @@ export function createSidebarEntry(parentPath: string, kind: SidebarEntryKind): 
   return invoke("create_sidebar_entry", { parentPath, kind });
 }
 
-export function renameEntry(oldPath: string, newPath: string): Promise<void> {
-  return invoke("rename_entry", { oldPath, newPath });
-}
-
 export interface RelocateResult {
   links: number;
   files: number;
@@ -79,8 +75,8 @@ export interface RelocateResult {
   linksUpdated: boolean;
 }
 
-/** Rename/move one file or folder and rewrite every link to a file (`relocate::plan`/`apply`,
- *  the code behind `writer move`). */
+/** THE rename/move of a file or folder, for every caller: every link to what moves is rewritten
+ *  (`relocate::move_path`, the code behind `writer move`). */
 export function relocateEntry(oldPath: string, newPath: string): Promise<RelocateResult> {
   return invoke("relocate_entry", { oldPath, newPath });
 }

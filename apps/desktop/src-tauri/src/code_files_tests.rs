@@ -657,11 +657,11 @@ mod symlinks {
 
     #[test]
     fn a_symlink_itself_is_not_renamed_but_its_content_is() {
-        use crate::commands::fs::rename_entry_impl;
+        use crate::commands::fs::relocate_in;
         let (_d, root) = linked_vault();
         let from = root.join(".agents/skills").to_string_lossy().into_owned();
         let to = root.join(".agents/renamed").to_string_lossy().into_owned();
-        assert!(rename_entry_impl(&from, &to).is_err());
+        assert!(relocate_in(&root, None, &from, &to).is_err());
         assert!(fs::symlink_metadata(root.join(".agents/skills")).is_ok());
         // an entry inside the linked folder is real
         let from = root
@@ -672,7 +672,7 @@ mod symlinks {
             .join(".agents/skills/x/go.py")
             .to_string_lossy()
             .into_owned();
-        rename_entry_impl(&from, &to).unwrap();
+        relocate_in(&root, None, &from, &to).unwrap();
         assert!(root.join("LLM-Agents/skills/x/go.py").exists());
     }
 

@@ -83,7 +83,7 @@ const fake = vi.hoisted(() => {
         };
       }),
     create_directory: () => ({}),
-    rename_entry: () => undefined,
+    relocate_entry: () => undefined,
     delete_entry: () => undefined,
   };
   return {

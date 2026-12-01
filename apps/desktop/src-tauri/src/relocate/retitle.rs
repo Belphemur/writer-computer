@@ -84,6 +84,10 @@ pub fn plan(
         to: src.rel.clone(),
         from_abs: src.abs.clone(),
         to_abs: src.abs.clone(),
+        is_dir: false,
+        linked: true,
+        // the note's own edit is written like a moved note's, after nothing moved
+        moved: super::linkfix::Moves::from([(src.rel.clone(), src.rel.clone())]),
         case_only: false,
         edits: Vec::new(),
         skipped: 0,
@@ -106,9 +110,8 @@ pub fn plan(
                 .backlinks(&src.rel)
                 .map_err(|e| VaultOpError::Io(e.to_string()))?
                 .into_iter()
-                .map(|b| b.source)
-                // a chat note is the agent's record: a retitle never rewrites what it said
-                .filter(|s| !crate::index::kinds::is_scoped_path(s)),
+                // every note, chat notes included, like a move
+                .map(|b| b.source),
         );
     }
     sources.insert(src.rel.clone());

@@ -48,6 +48,8 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             memory::agent_memory_import_claude::<Wry>,
             chats::agent_list_chats::<Wry>,
             chats::agent_load_chat::<Wry>,
+            chats::agent_peek_chat::<Wry>,
+            chats::agent_adopt_chat::<Wry>,
             chats::agent_save_chat::<Wry>,
             chats::agent_chat_action::<Wry>,
             chats::agent_auto_title::<Wry>,

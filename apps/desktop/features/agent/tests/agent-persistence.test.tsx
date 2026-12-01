@@ -417,6 +417,8 @@ function fakeHistory(over: Partial<ChatHistoryClient> = {}) {
   const client: ChatHistoryClient = {
     list: vi.fn(async () => [SUMMARY]),
     load: vi.fn(async () => ({ summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()) })),
+    peek: vi.fn(async () => ({ summary: SUMMARY, markdown: serializeChatNote(NOTE_DOC()) })),
+    adopt: vi.fn(async () => {}),
     save: vi.fn(async (a) => {
       saves.push(a);
       return { ...SUMMARY, chatId: a.chatId };

@@ -762,7 +762,6 @@ pub fn run() {
             commands::fs::create_file,
             commands::fs::create_directory,
             commands::fs::create_sidebar_entry,
-            commands::fs::rename_entry,
             commands::fs::relocate_entry,
             commands::fs::retitle_note,
             commands::fs::delete_entry,

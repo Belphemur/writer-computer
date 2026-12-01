@@ -1,4 +1,5 @@
 import { useUIStore } from "@/stores/ui-store";
+import { useWorkspaceStore } from "@/stores/workspace-store";
 import {
   createGraphTab,
   createPluginFileTab,
@@ -203,6 +204,14 @@ export function setGraphTabState(tabId: string, state: Partial<Omit<GraphLocatio
 
 export function renameOpenFile(oldPath: string, newPath: string) {
   useEditorStore.getState().renameOpenFile(oldPath, newPath);
+}
+
+/** A file moved or was renamed on disk: the editor state that holds it by path (tab, saved
+ *  session, closed tabs, active path) and a pinned file follow it. The one call after a file move,
+ *  for the sidebar and for a chat note whose name follows its title. */
+export function followFileMove(oldPath: string, newPath: string) {
+  renameOpenFile(oldPath, newPath);
+  useWorkspaceStore.getState().rewritePinnedPath(oldPath, newPath);
 }
 
 export function openFileInNewTab(path: string, options?: { activate?: boolean }) {
