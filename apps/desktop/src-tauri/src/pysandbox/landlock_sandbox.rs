@@ -170,7 +170,8 @@ mod enforce {
 
     /// Can this kernel create a ruleset with every file system right of ABI 3 (Linux 6.2), and
     /// does it really enforce it? A kernel can accept the ruleset and still not enforce it (the
-    /// LSM off in `lsm=`, a container), so a `/bin/true` child is confined for real once.
+    /// LSM off in `lsm=`, a container), so a `/bin/true` child is confined for real once, with
+    /// the rules an offline run has.
     pub fn check() -> Result<(), String> {
         Ruleset::default()
             .set_compatibility(CompatLevel::HardRequirement)
@@ -178,11 +179,14 @@ mod enforce {
             .and_then(|r| r.create())
             .map(drop)
             .map_err(|e| format!("Landlock is not available with every right Writer needs ({e}); Linux 6.2 or newer is required"))?;
-        let probe = Plan {
-            read: vec!["/".into()],
-            read_write: vec![],
-            deny_network: true,
-        };
+        // The shape of a real offline run (system folders, single files, `/dev/null`), so the check
+        // cannot pass where a run would be refused.
+        let probe = Plan::from_policy(&super::Policy {
+            reads: super::Reads::Only(vec![]),
+            writes: vec![],
+            network: false,
+            cwd: "/".into(),
+        });
         let mut cmd = Command::new("/bin/true");
         crate::host_env::apply(&mut cmd);
         confine(&mut cmd, &probe)?;
@@ -205,6 +209,14 @@ mod enforce {
         let reads = plan.read.iter().map(|p| (p, AccessFs::from_read(ABI::V3)));
         let writes = plan.read_write.iter().map(|p| (p, fs_rights()));
         for (path, access) in reads.chain(writes) {
+            // A file (`/etc/ld.so.cache`, `/dev/null`) takes only the file rights: with a
+            // directory's rights the crate drops them and reports the ruleset as only partly
+            // enforced, which `confine` refuses.
+            let access = if path.is_dir() {
+                access
+            } else {
+                access & AccessFs::from_file(ABI::V3)
+            };
             // a path this machine lacks (`/lib32`) has nothing to allow
             if let Ok(fd) = PathFd::new(path) {
                 created = created
