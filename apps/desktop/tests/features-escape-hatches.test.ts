@@ -30,6 +30,16 @@ const DOCK =
 const MIGRATE =
   "not yet moved onto ctx: the next step of ADR 2026-11-20 migrates the remaining features one by one";
 const ALLOWED: [string, string, string][] = [
+  [
+    "graph/web/canvas-health.ts",
+    "setTimeout",
+    "a mounted canvas's size and first-draw watchdogs, cleared in the effect's cleanup",
+  ],
+  [
+    "graph/web/layout-worker-client.ts",
+    "setTimeout",
+    "one layout run's silence and inline-run timers, cleared when the run stops or is killed",
+  ],
   // agent: the lingering ones (the `agent:event` listener, the store subscriptions) are on ctx now
   [
     "agent/web/components/composer-extensions.ts",
