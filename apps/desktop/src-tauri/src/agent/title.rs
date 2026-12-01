@@ -279,6 +279,50 @@ pub fn model_candidates(setting: Option<&str>, chat_model: Option<&str>) -> Vec<
     out
 }
 
+/// A mention token as the composer writes it: `@"quoted path"` or `@path` (no space, no `@` inside,
+/// no trailing punctuation the tokenizer would cut). Twin of `pathOfToken` in
+/// `features/agent/web/lib/inline-quote.ts`, pinned by `shared/inline-quote-vectors.json`.
+fn is_mention_token(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix('@') else {
+        return false;
+    };
+    if let Some(inner) = rest.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+        return !inner.is_empty() && !inner.contains('"') && !inner.contains('\n');
+    }
+    !rest.is_empty()
+        && !rest.contains(char::is_whitespace)
+        && !rest.contains('@')
+        && !rest.ends_with(|c| ".,;:!?)]}'\"`>*~".contains(c))
+}
+
+/// Is `line` the header of an inline quote: `> [from <mention token>, lines A-B]`?
+fn is_quote_header(line: &str) -> bool {
+    static HEADER: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"^>[ ]?\[from (.+), lines (\d+)-(\d+)\]$").expect("header regex")
+    });
+    HEADER
+        .captures(line)
+        .is_some_and(|c| is_mention_token(&c[1]))
+}
+
+/// A user message without its inline quotes (a header line and the `>` lines under it, the note
+/// selection the composer put in the text): the title is about what the user asked, not what they
+/// quoted. A `>` line outside a block is the user's own quote and stays.
+fn without_quotes(text: &str) -> String {
+    let mut in_block = false;
+    text.lines()
+        .filter(|l| {
+            if is_quote_header(l) {
+                in_block = true;
+            } else if !(in_block && l.starts_with('>')) {
+                in_block = false;
+            }
+            !in_block
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn snippet(text: &str) -> String {
     let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if one.chars().count() <= MAX_SNIPPET_CHARS {
@@ -297,7 +341,10 @@ pub fn build_prompt(messages: &[TitleMessage]) -> Option<String> {
             TitleRole::User => (&mut users, MAX_USER_MESSAGES, "User"),
             TitleRole::Assistant => (&mut assistants, MAX_ASSISTANT_MESSAGES, "Assistant"),
         };
-        let text = snippet(&m.text);
+        let text = match m.role {
+            TitleRole::User => snippet(&without_quotes(&m.text)),
+            TitleRole::Assistant => snippet(&m.text),
+        };
         if *count >= max || text.is_empty() {
             continue;
         }
@@ -466,6 +513,41 @@ mod tests {
             role,
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn the_quote_vectors_strip_the_same_as_the_web_side() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../shared/inline-quote-vectors.json");
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        for c in v["cases"].as_array().unwrap() {
+            assert_eq!(
+                norm(&without_quotes(c["text"].as_str().unwrap())),
+                c["stripped"].as_str().unwrap(),
+                "{}",
+                c["name"]
+            );
+        }
+    }
+
+    #[test]
+    fn a_users_inline_quotes_are_not_in_the_title_prompt() {
+        let user = "> [from @a.md, lines 1-2]\n> quoted words\n>\n> more\n\ntighten this";
+        let prompt = build_prompt(&[
+            msg(TitleRole::User, user),
+            msg(TitleRole::Assistant, "> kept\nreply"),
+        ])
+        .unwrap();
+        assert!(prompt.contains("User: tighten this\n"));
+        assert!(!prompt.contains("quoted words"));
+        assert!(prompt.contains("Assistant: > kept reply"));
+        // a message that is only quotes has nothing to title
+        assert_eq!(
+            build_prompt(&[msg(TitleRole::User, "> [from @a.md, lines 1-1]\n> x")]),
+            None
+        );
     }
 
     #[test]

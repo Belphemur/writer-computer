@@ -6,6 +6,7 @@
  * its result as `agent_send.text` and a "Preview exact text" view would show the same string.
  */
 import type { ContextRef } from "./events";
+import { formatQuote, isQuoteRef, mapQuotes, type Quote } from "./inline-quote";
 import { isActiveNoteToken, mentionToken } from "./mentions";
 import { openTabsBlock, type OpenTab } from "./open-tabs";
 import { tokenizeMessage } from "./trigger";
@@ -88,6 +89,21 @@ export type PromptInput = {
   openTabs?: readonly OpenTab[];
 };
 
+// Private-use characters: no meaning to the tokenizer, never in a message.
+const QUOTE_OPEN = "\uE100";
+const QUOTE_CLOSE = "\uE101";
+
+/** The block as the agent gets it: the header path relative to the cwd. A path that cannot be
+ *  written again as a header (it could be read, so this is rare) keeps the block as typed: sending
+ *  never throws. */
+function quoteForPrompt(original: string, q: Quote, cwd: string | null): string {
+  try {
+    return formatQuote({ ...q, path: relativeToCwd(q.path, cwd) });
+  } catch {
+    return original;
+  }
+}
+
 const REFERENCES_HEADER =
   "Attached by the user, paths relative to the working directory (read them with the Read tool when relevant):";
 
@@ -100,8 +116,10 @@ const REFERENCES_HEADER =
  *   path, resolved now from `refs` (no active-note ref: it stays literal and has no entry).
  * - Then, unless the text starts with a `/command` (Claude Code expands it only at the very
  *   start, and a block after it would become its arguments), a `<references>` block lists every
- *   attached ref once by the same token, with its kind. Nothing is inlined except a selection's
- *   quoted text. A mid-message `/skill` that is a known skill gets a line (the CLI does not
+ *   attached ref once by the same token, with its kind. Nothing is inlined in the footer except a
+ *   selection's quoted text; an inline quote (`inline-quote.ts`) stays in the body where it was typed
+ *   with a cwd-relative header and a blank line before the comment under it, and its footer entry
+ *   (empty `text`) names the file and lines only. A mid-message `/skill` that is a known skill gets a line (the CLI does not
  *   expand it there).
  * - Then, with `openTabs`, an `<open-tabs>` block (see `open-tabs.ts`) under the same
  *   leading-command rule.
@@ -135,6 +153,14 @@ export function buildPrompt({ text, refs, cwd, skills = [], openTabs = [] }: Pro
       }
       case "selection": {
         const token = sentToken(r.path);
+        if (isQuoteRef(r, text)) {
+          // an inline quote: its text is in the body, the footer names the file and lines only
+          add(
+            contextRefKey(r),
+            `- selection in ${token}, lines ${r.fromLine}-${r.toLine} (quoted in the message)`,
+          );
+          break;
+        }
         const quoted = r.text.split("\n").map((l) => `  ${l}`);
         add(
           contextRefKey(r),
@@ -181,8 +207,15 @@ export function buildPrompt({ text, refs, cwd, skills = [], openTabs = [] }: Pro
     }
   }
 
+  // Inline quotes are set aside behind a placeholder so the tokenizer never reads their text (a
+  // `@` or `/` in a quoted line is not a reference), and come back with cwd-relative headers.
+  const quotes: string[] = [];
+  const masked = mapQuotes(text, (q) => {
+    quotes.push(quoteForPrompt(text.slice(q.from, q.to), q, cwd));
+    return `${QUOTE_OPEN}${quotes.length - 1}${QUOTE_CLOSE}`;
+  });
   const known = new Set(skills.map((s) => s.toLowerCase()));
-  const segments = tokenizeMessage(text);
+  const segments = tokenizeMessage(masked);
   let leadingCommand = false;
   const sent = segments
     .map((seg) => {
@@ -199,7 +232,12 @@ export function buildPrompt({ text, refs, cwd, skills = [], openTabs = [] }: Pro
       if (isActiveNoteToken(seg)) return activeToken ?? seg.raw;
       return tokenFor.get(seg.path) ?? tokenFor.get(seg.path.replace(/\/$/, "")) ?? seg.raw;
     })
-    .join("");
+    .join("")
+    // a blank line separates a quote from the comment under it
+    .replace(
+      new RegExp(`${QUOTE_OPEN}(\\d+)${QUOTE_CLOSE}(\\n*)`, "g"),
+      (_, i: string, nl: string) => `${quotes[Number(i)]}${nl ? "\n\n" : ""}`,
+    );
 
   if (leadingCommand) return sent;
   const blocks: string[] = [];

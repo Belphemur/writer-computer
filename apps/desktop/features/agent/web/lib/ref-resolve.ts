@@ -13,6 +13,7 @@
  */
 import { fileExists, findFilesByExactName } from "@/lib/tauri";
 import type { ContextRef } from "./events";
+import { stripQuotes } from "./inline-quote";
 import { isActiveNoteToken } from "./mentions";
 import { tokenizeMessage } from "./trigger";
 
@@ -46,7 +47,8 @@ export async function prepareRefs(
     ),
   );
   const tried = new Set<string>();
-  for (const seg of tokenizeMessage(text)) {
+  // an inline quote is quoted text, its header path is no typed reference
+  for (const seg of tokenizeMessage(stripQuotes(text))) {
     if (seg.kind !== "mention" || isActiveNoteToken(seg) || known.has(seg.path)) continue;
     const p = seg.path.replace(/\/$/, "");
     if (!p || p.startsWith("/") || p.split("/").includes("..") || tried.has(p)) continue;

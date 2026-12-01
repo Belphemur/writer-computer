@@ -6,6 +6,8 @@ decision-makers: Writer maintainers
 
 # Drag editor text into the agent chat as a pinned selection
 
+> Note 2026-12-01: the pin-as-chip part (a dropped or added selection becomes a chip in `draft.mentions`) is superseded in part by [Quote editor text inline in the chat composer, with a comment under each quote](2026-12-01-quote-editor-text-inline-in-the-chat-composer-with-a-comment-under-each-quote.md); the rest of this ADR stands.
+
 ## Context and Problem Statement
 
 The maintainer asked (2026-11-30): "being able to drag and drop text from the file, and have them appear as blockquote with the chip that give the model the exact line number." This extends [2026-11-30-send-the-editors-selection-to-the-agent-as-message-context.md](2026-11-30-send-the-editors-selection-to-the-agent-as-message-context.md), which made "Add selection to chat" pin a selection (a chip before send, a labeled blockquote after, `selection in @path, lines X-Y:` plus the text in the message). Dragging selected text from a note onto the composer should do exactly that, with the same exact lines.

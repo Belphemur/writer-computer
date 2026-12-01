@@ -6,6 +6,8 @@ decision-makers: Writer maintainers
 
 # Send the editor's selection to the agent as message context: auto for the active note, pinned from any note
 
+> Note 2026-12-01: the pin-as-chip part (a dropped or added selection becomes a chip in `draft.mentions`) is superseded in part by [Quote editor text inline in the chat composer, with a comment under each quote](2026-12-01-quote-editor-text-inline-in-the-chat-composer-with-a-comment-under-each-quote.md); the rest of this ADR stands.
+
 ## Context and Problem Statement
 
 The user asked (2026-11-30) to "select text inside a note, and that line number being given in the chat automatically if the active note is present, so the agent is aware that we have this part of the note selected", then added: "the UX needs to be clear and we should be able to select from multiple notes and the line number and text should be sent as part of the message for any agent", and settled the shape: "The chip then a blockquote basically" — the chip before send, and in the transcript the selection itself as a blockquote with the message under it.

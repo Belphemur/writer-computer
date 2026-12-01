@@ -240,7 +240,7 @@ describe("core and the agent feature", () => {
     const items = (view: EditorView) =>
       contributedMenuItems("editor-body", view, new MouseEvent("contextmenu"));
 
-    it("is offered only over a non-collapsed selection and pins what it saw", async () => {
+    it("is offered only over a non-collapsed selection and quotes what it saw", async () => {
       const view = editor("alpha beta");
       expect(await items(view)).toEqual([]); // collapsed: nothing to offer
       view.dispatch({ selection: { anchor: 0, head: 5 } });
@@ -256,17 +256,9 @@ describe("core and the agent feature", () => {
       const item = list[0] as { action: () => void };
       item.action();
       await vi.waitFor(() =>
-        expect(
-          useAgentStore.getState().drafts[useAgentStore.getState().activeChatId!]!.mentions,
-        ).toEqual([
-          {
-            kind: "selection",
-            path: "Notes/B.md",
-            text: "alpha",
-            fromLine: 1,
-            toLine: 1,
-          },
-        ]),
+        expect(useAgentStore.getState().drafts[useAgentStore.getState().activeChatId!]!.text).toBe(
+          "> [from @Notes/B.md, lines 1-1]\n> alpha\n",
+        ),
       );
       expect(usePaneStore.getState().open).toBe(true);
     });

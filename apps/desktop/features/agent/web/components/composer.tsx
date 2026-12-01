@@ -1,7 +1,7 @@
 import { isolateHistory } from "@codemirror/commands";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type DragEvent } from "react";
 import { showEditorNotice } from "@/components/editor-area/editor-notice-store";
-import { mentionInDraft, pinDroppedSelections } from "@features/agent/web/lib/attach-notes";
+import { mentionInDraft, quoteDroppedSelections } from "@features/agent/web/lib/attach-notes";
 import { selectionDropOf, selectionDropOfDrag } from "@features/agent/web/lib/selection";
 import { hasEditorDragSource } from "@/lib/editor-drag-source";
 import {
@@ -44,6 +44,8 @@ import {
 } from "@features/agent/web/lib/chat-files";
 import { pdfPagesIo } from "@features/agent/web/lib/pdf-pages";
 import { registerChatImageTarget } from "@features/agent/web/lib/chat-image-target";
+import { registerComposerHandle } from "@features/agent/web/lib/composer-handle";
+import { stripQuotes } from "@features/agent/web/lib/inline-quote";
 import { chatHistoryClient } from "@features/agent/web/lib/chat-history-client";
 import { isBusy, isComposerDisabled } from "@features/agent/web/lib/reduce";
 import {
@@ -61,6 +63,7 @@ import { usePopoverDismiss } from "@/hooks/use-popover-dismiss";
 import { usePopoverPlacement } from "@/hooks/use-popover-placement";
 import { fuzzySearch } from "@/lib/tauri";
 import { ComposerActions } from "./composer-actions";
+import { insertQuotesInView } from "./composer-quotes";
 import { ContextChips } from "./context-chips";
 import { SuggestionMenu, type Suggestion } from "./suggestion-menu";
 import { pillRanges, type PillContext } from "@features/agent/web/lib/pill";
@@ -168,8 +171,9 @@ export function Composer({
     },
     [chatId, projectPath],
   );
-  // Text dragged out of a note (HTML5 drag, its source on the drag) pins as "Add selection to
-  // chat" does: the same pin entry, never a second path, one pin per dragged range. Any other drop
+  // Text dragged out of a note (HTML5 drag, its source on the drag) is quoted into the text at the
+  // drop point as "Add selection to chat" does: the same entry, never a second path, one block
+  // per dragged range. Any other drop
   // (and a source that cannot be pinned: another vault) is left to the editor. `enter` counts
   // dragenter/dragleave pairs so the highlight does not flicker over children (WebKit).
   const dragDepth = useRef(0);
@@ -191,7 +195,8 @@ export function Composer({
       dragDepth.current = 0;
       if (!hasEditorDragSource(e.dataTransfer)) return;
       setDropOver(false);
-      if (!pinDroppedSelections(selectionDropOf(e.dataTransfer, getWorkspaceRoot()))) return;
+      const drop = selectionDropOf(e.dataTransfer, getWorkspaceRoot());
+      if (!quoteDroppedSelections(drop, { x: e.clientX, y: e.clientY })) return;
       e.preventDefault();
     },
   };
@@ -206,8 +211,8 @@ export function Composer({
         },
         attach: (sources) => void latestAttach.current(sources),
         setOver: setDropOver,
-        dropEditorText: (drag) =>
-          void pinDroppedSelections(selectionDropOfDrag(drag, getWorkspaceRoot())),
+        dropEditorText: (point, drag) =>
+          void quoteDroppedSelections(selectionDropOfDrag(drag, getWorkspaceRoot()), point),
       }),
     [],
   );
@@ -352,7 +357,7 @@ export function Composer({
   const unattached =
     menu?.kind === "mention"
       ? []
-      : unattachedMentions(text, draft.mentions).filter((t) => !hintClosed.has(t));
+      : unattachedMentions(stripQuotes(text), draft.mentions).filter((t) => !hintClosed.has(t));
 
   function send() {
     if (!text.trim() || disabled) return;
@@ -494,6 +499,17 @@ export function Composer({
       },
     },
   });
+  useEffect(
+    () =>
+      registerComposerHandle(chatId, {
+        insertQuotes: (sels, point) => {
+          const v = view.current;
+          if (v) insertQuotesInView(v, sels, point);
+          return v !== null;
+        },
+      }),
+    [chatId, view],
+  );
   useFocusOnTick(contentRef, focusTick);
   usePopoverDismiss(menuRef, contentRef, closeMenu, menu !== null);
   const placement = usePopoverPlacement(wrapRef, menu !== null, {

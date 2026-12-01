@@ -80,7 +80,7 @@ function userNoteMessage(msg: SentMessage): ChatNoteMessage {
   const context = contextLine(msg.context);
   // the note's `images` list holds every attached file (images and PDFs); the extension tells them apart
   const images = msg.context.flatMap((r) => (isChatFileRef(r) ? [r.path] : []));
-  const selections = selectionQuotes(msg.context);
+  const selections = selectionQuotes(msg.context, msg.text);
   const summaries = summaryQuotes(msg.context);
   return {
     role: "user",

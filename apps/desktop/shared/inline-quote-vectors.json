@@ -1,0 +1,125 @@
+{
+  "note": "text -> stripped: what is left of a user message once its inline quote blocks are removed, compared after collapsing whitespace and trimming (titles and previews). Read by agent-inline-quote.test.ts and the title.rs test.",
+  "cases": [
+    {
+      "name": "a block and its comment",
+      "text": "> [from @Notes/a.md, lines 1-2]\n> quoted\n>\n> more\ntighten this",
+      "stripped": "tighten this"
+    },
+    {
+      "name": "the user's own quote has no header and stays",
+      "text": "> my own quote\nreply",
+      "stripped": "> my own quote reply"
+    },
+    {
+      "name": "a header-like verbatim line is quoted text, one block ends at the first non-quote line",
+      "text": "> [from @a.md, lines 1-1]\n> [from not a token, lines 1-2]\ncomment",
+      "stripped": "comment"
+    },
+    {
+      "name": "a header with a path that is not one mention token starts nothing",
+      "text": "> [from @a b.md, lines 1-2]\n> x\nkept",
+      "stripped": "> [from @a b.md, lines 1-2] > x kept"
+    },
+    {
+      "name": "a path with spaces is quoted",
+      "text": "> [from @\"My Notes/a b.md\", lines 3-4]\n> x\ncomment",
+      "stripped": "comment"
+    },
+    {
+      "name": "two blocks and the comments between",
+      "text": "one\n> [from @a.md, lines 1-1]\n> x\ntwo\n\n> [from @b.md, lines 2-3]\n> y\nthree",
+      "stripped": "one two three"
+    },
+    {
+      "name": "a second header starts a new block",
+      "text": "> [from @a.md, lines 1-1]\n> x\n> [from @b.md, lines 2-2]\n> y\ncomment",
+      "stripped": "comment"
+    },
+    {
+      "name": "CRLF line breaks",
+      "text": "> [from @a.md, lines 1-1]\r\n> x\r\ncomment\r\n",
+      "stripped": "comment"
+    },
+    {
+      "name": "only a quote",
+      "text": "> [from @a.md, lines 1-1]\n> x",
+      "stripped": ""
+    },
+    {
+      "name": "a path ending in a dot",
+      "text": "> [from @a.md., lines 1-1]\n> x\nok",
+      "stripped": "> [from @a.md., lines 1-1] > x ok"
+    },
+    {
+      "name": "the same path quoted",
+      "text": "> [from @\"a.md.\", lines 1-1]\n> x\nok",
+      "stripped": "ok"
+    },
+    {
+      "name": "a path ending in a comma",
+      "text": "> [from @a,, lines 1-1]\n> x\nok",
+      "stripped": "> [from @a,, lines 1-1] > x ok"
+    },
+    {
+      "name": "the same quoted",
+      "text": "> [from @\"a,\", lines 1-1]\n> x\nok",
+      "stripped": "ok"
+    },
+    {
+      "name": "an @ inside an unquoted path",
+      "text": "> [from @a@b.md, lines 1-1]\n> x\nok",
+      "stripped": "> [from @a@b.md, lines 1-1] > x ok"
+    },
+    {
+      "name": "an @ inside a quoted path",
+      "text": "> [from @\"a@b.md\", lines 1-1]\n> x\nok",
+      "stripped": "ok"
+    },
+    {
+      "name": "a path ending in *",
+      "text": "> [from @a*, lines 1-1]\n> x\nok",
+      "stripped": "> [from @a*, lines 1-1] > x ok"
+    },
+    {
+      "name": "the same quoted",
+      "text": "> [from @\"a*\", lines 1-1]\n> x\nok",
+      "stripped": "ok"
+    },
+    {
+      "name": "a path ending in ~",
+      "text": "> [from @x~, lines 1-1]\n> x\nok",
+      "stripped": "> [from @x~, lines 1-1] > x ok"
+    },
+    {
+      "name": "the same quoted",
+      "text": "> [from @\"x~\", lines 1-1]\n> x\nok",
+      "stripped": "ok"
+    },
+    {
+      "name": "a path ending in a bracket",
+      "text": "> [from @(x), lines 1-1]\n> x\nok",
+      "stripped": "> [from @(x), lines 1-1] > x ok"
+    },
+    {
+      "name": "the same quoted",
+      "text": "> [from @\"(x)\", lines 1-1]\n> x\nok",
+      "stripped": "ok"
+    },
+    {
+      "name": "a path ending in ]",
+      "text": "> [from @a], lines 1-1]\n> x\nok",
+      "stripped": "> [from @a], lines 1-1] > x ok"
+    },
+    {
+      "name": "brackets inside an unquoted path",
+      "text": "> [from @Plan(draft).md, lines 1-1]\n> x\nok",
+      "stripped": "ok"
+    },
+    {
+      "name": "a path with a space, unquoted",
+      "text": "> [from @a b.md, lines 1-1]\n> x\nok",
+      "stripped": "> [from @a b.md, lines 1-1] > x ok"
+    }
+  ]
+}

@@ -842,6 +842,53 @@ button.agent-pill:hover {
   border-style: dashed;
 }
 
+/* An inline quote in the composer (`composer-quotes.ts`): the selection's label and a remove button
+   over the verbatim text, which is clamped and scrolls. Tokens only. */
+.agent-quote-block {
+  margin: 0.25rem 0;
+  border-left: 3px solid var(--line-subtle);
+  border-radius: 0.25rem;
+  background: var(--surface-subtle);
+  padding: 0.25rem 0.5rem;
+  font-size: 0.92em;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+.agent-quote-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.agent-quote-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: inherit;
+  font-size: 0.85em;
+  font-weight: 500;
+}
+.agent-quote-label:hover {
+  text-decoration: underline;
+}
+.agent-quote-remove {
+  flex: none;
+  border-radius: 0.25rem;
+  padding: 0 0.3rem;
+  color: var(--text-muted);
+}
+.agent-quote-remove:hover {
+  background: var(--item-hover-bg);
+  color: var(--text-primary);
+}
+.agent-quote-text {
+  max-height: 7.5rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* The composer's CodeMirror: undo the note editor's prose layout (page inset, hidden overflow,
    clip-path) the way `.writer-code-editor` does, and grow with the text up to 40vh. */
 .agent-composer-editor .cm-editor {

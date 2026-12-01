@@ -9,10 +9,52 @@ import type { UserMessage } from "@features/agent/web/lib/transcript";
 import { sendAgentNow } from "@features/agent/web/hooks/agent-api";
 import { Pdf02Icon } from "@hugeicons/core-free-icons";
 import { Ico } from "./agent-icon";
-import { vaultLinkHandlers } from "./agent-links";
+import { isQuoteRef, splitQuotes } from "@features/agent/web/lib/inline-quote";
+import { vaultLineHandlers, vaultLinkHandlers } from "./agent-links";
 import { BranchHereMenu, chatLinkHandlers } from "./branch-links";
 import { ChatImageThumb } from "./chat-image-thumb";
 import { MessageText } from "./message-text";
+
+/** One quoted selection: its `Name L12-18` label (a link to the note at the line) and the text. */
+function QuoteBlock({ sel }: { sel: Pick<SelectionRef, "path" | "fromLine" | "toLine" | "text"> }) {
+  return (
+    <blockquote data-agent-selection>
+      <button
+        type="button"
+        {...vaultLineHandlers(sel.path, sel.fromLine)}
+        className="text-[11.5px] font-medium hover:underline"
+      >
+        {selectionLabel(sel.path, sel.fromLine, sel.toLine)}
+      </button>
+      <div className="whitespace-pre-wrap">{sel.text}</div>
+    </blockquote>
+  );
+}
+
+/** The typed message with its inline quotes (`lib/inline-quote.ts`) where they were typed, each
+ *  comment under the part it is about. */
+function MessageBody({ message }: { message: UserMessage }) {
+  const parts = splitQuotes(message.text);
+  if (!parts.some((p) => p.kind === "quote"))
+    return <MessageText text={message.text} context={message.context} />;
+  return (
+    <>
+      {parts.map((part, i) =>
+        part.kind === "quote" ? (
+          <div key={i} className="agent-markdown my-1.5">
+            <QuoteBlock sel={part.quote} />
+          </div>
+        ) : part.text.trim() === "" ? null : (
+          <MessageText
+            key={i}
+            text={part.text.replace(/^\n+|\n+$/g, "")}
+            context={message.context}
+          />
+        ),
+      )}
+    </>
+  );
+}
 
 export function UserTurnCard({
   message,
@@ -32,7 +74,10 @@ export function UserTurnCard({
   const when = formatRelativeTime(Math.floor(message.ts / 1000));
   const images = message.context.flatMap((r) => (r.kind === "image" ? [r.path] : []));
   const documents = message.context.flatMap((r) => (r.kind === "document" ? [r.path] : []));
-  const selections = message.context.filter((r): r is SelectionRef => r.kind === "selection");
+  // a ref without text is an inline quote's footer entry: its text is in the message, in place
+  const selections = message.context.filter(
+    (r): r is SelectionRef => r.kind === "selection" && !isQuoteRef(r, message.text),
+  );
   const summaries = message.context.filter(
     (r): r is Extract<ContextRef, { kind: "branch-summary" }> => r.kind === "branch-summary",
   );
@@ -102,16 +147,7 @@ export function UserTurnCard({
         // renders the same.
         <div data-agent-selections className="agent-markdown mb-2 space-y-1.5">
           {selections.map((sel, i) => (
-            <blockquote key={`${sel.path}:${sel.fromLine}-${sel.toLine}:${i}`} data-agent-selection>
-              <button
-                type="button"
-                {...vaultLinkHandlers(sel.path)}
-                className="text-[11.5px] font-medium hover:underline"
-              >
-                {selectionLabel(sel.path, sel.fromLine, sel.toLine)}
-              </button>
-              <div className="whitespace-pre-wrap">{sel.text}</div>
-            </blockquote>
+            <QuoteBlock key={`${sel.path}:${sel.fromLine}-${sel.toLine}:${i}`} sel={sel} />
           ))}
         </div>
       )}
@@ -134,7 +170,7 @@ export function UserTurnCard({
         </div>
       )}
       <div className="break-words text-[14px] leading-relaxed text-text-primary">
-        <MessageText text={message.text} context={message.context} />
+        <MessageBody message={message} />
       </div>
       <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-text-muted">
         {others.map((ref, i) => (

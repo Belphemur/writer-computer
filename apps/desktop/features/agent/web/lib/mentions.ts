@@ -148,7 +148,7 @@ export function mentionsActiveNote(text: string): boolean {
 /** The composer text for a picked name or path: `@name`, or `@"name with spaces"`, the quoted form
  *  Claude Code's own `@` mentions understand (verified with 2.1.325). */
 export function mentionToken(path: string): string {
-  return /[\s@]|[.,;:!?)\]}'"`>]$/.test(path) ? `@"${path}"` : `@${path}`;
+  return /[\s@]|[.,;:!?)\]}'"`>*~]$/.test(path) ? `@"${path}"` : `@${path}`;
 }
 
 export function isActiveNoteToken(seg: { kind: string; path?: string }): boolean {

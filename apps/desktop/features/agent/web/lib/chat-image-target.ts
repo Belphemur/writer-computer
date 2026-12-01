@@ -7,7 +7,7 @@
  * no HTML5 drop), by position and with no paths: `dropEditorText`.
  */
 import { activeEditorDrag, type ActiveEditorDrag } from "@/lib/editor-drag-source";
-import { registerOsDropTarget } from "@/lib/os-drop";
+import { registerOsDropTarget, type DropPoint } from "@/lib/os-drop";
 import { registerVaultDropTarget } from "@/lib/vault-drop-target";
 import type { ChatFileSource } from "./chat-files";
 
@@ -17,8 +17,8 @@ export type ChatImageTarget = {
   attach(sources: readonly ChatFileSource[]): void;
   /** A Finder drag with files is over the composer (the drop highlight). */
   setOver(over: boolean): void;
-  /** Note text dragged over the composer was released on it. */
-  dropEditorText(drag: ActiveEditorDrag): void;
+  /** Note text dragged over the composer was released on it, at this screen point (CSS px). */
+  dropEditorText(point: DropPoint, drag: ActiveEditorDrag): void;
 };
 
 /** Registers the mounted composer as an OS drop target and a vault drop target; returns the
@@ -37,9 +37,9 @@ export function registerChatImageTarget(t: ChatImageTarget): () => void {
       t.setOver(false);
       t.attach(paths.map((path) => ({ kind: "path" as const, path })));
     },
-    dropEditorText: (_point, drag) => {
+    dropEditorText: (point, drag) => {
       t.setOver(false);
-      t.dropEditorText(drag);
+      t.dropEditorText(point, drag);
     },
   });
   return () => {

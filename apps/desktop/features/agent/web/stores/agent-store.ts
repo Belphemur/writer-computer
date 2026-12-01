@@ -64,6 +64,7 @@ import {
   type RegenerateOutcome,
 } from "@features/agent/web/lib/auto-title";
 import { buildPrompt, contextRefKey, relativeToCwd } from "@features/agent/web/lib/context-text";
+import { quoteRefs, stripQuotes } from "@features/agent/web/lib/inline-quote";
 import { mentionsActiveNote } from "@features/agent/web/lib/mentions";
 import { openTabsBlock, openTabsFrom, type OpenTab } from "@features/agent/web/lib/open-tabs";
 import { propertyTypeInfo } from "@/stores/property-types-store";
@@ -428,38 +429,57 @@ function currentOpenTabs(cwd: string | null): OpenTab[] {
 /** Signature of the `<open-tabs>` block last sent per chat; a turn repeats it only when it changed. */
 const lastOpenTabsSent = new Map<ChatId, string>();
 
+/** The selections a message carries besides the live ones: the inline quotes in its text and the
+ *  pinned mentions (older drafts, and "Add selection" before the composer took quotes). The one
+ *  list the cap and the live dedupe count. */
+function carriedSelections(draft: Draft, text: string): SelectionRef[] {
+  return [...quoteRefs(text), ...draft.mentions.filter((m) => m.kind === "selection")];
+}
+
+/** The same range as `ref` is already carried: path and lines equal (the text is not compared, an
+ *  inline quote's footer ref has none). */
+const sameRange = (a: SelectionRef, b: SelectionRef) =>
+  a.path === b.path && a.fromLine === b.fromLine && a.toLine === b.toLine;
+
 /** The live selections the message would carry with the active note: one ref per selected range
  *  (a single range is a list of one; identical ranges collapse), minus the chips removed for this
- *  message; none when `agent.attach-selection` is off. `tooMany` is the range count when the live
- *  ranges plus the pinned selections exceed `MAX_SELECTION_RANGES`: then none ride, and the chip
+ *  message and the ranges already carried as an inline quote or a pin (one line shown once, not
+ *  twice); none when `agent.attach-selection` is off. `tooMany` is the range count when the live
+ *  ranges plus the carried selections exceed `MAX_SELECTION_RANGES`: then none ride, and the chip
  *  row and the send say so. The cap is enforced here and in `attachSelectionsToDraft`, nowhere
  *  else; a huge selection is refused by its count before any line is computed. */
-function liveSelections(draft: Draft): { refs: SelectionRef[]; tooMany: number } {
+function liveSelections(draft: Draft, text: string): { refs: SelectionRef[]; tooMany: number } {
   const none = { refs: [], tooMany: 0 };
   if (!attachSelectionDefault()) return none;
   const count = getActiveSelectionCount();
   if (count === 0) return none;
-  const pinned = new Set(draft.mentions.filter((m) => m.kind === "selection").map(contextRefKey));
-  if (count + pinned.size > MAX_SELECTION_RANGES) return { refs: [], tooMany: count };
+  // a huge selection is refused by its count before any line is computed
+  if (count > MAX_SELECTION_RANGES) return { refs: [], tooMany: count };
+  const carried = carriedSelections(draft, text);
   const skip = new Set(draft.removedSelections);
   // The same range twice is one ref (first wins), as a pin of that range is: the card and the
   // footer never show more than the agent was told.
   const refs = activeSelectionRefs().filter((r) => {
     const key = contextRefKey(r);
-    if (skip.has(key)) return false;
+    if (skip.has(key) || carried.some((c) => sameRange(c, r))) return false;
     skip.add(key);
     return true;
   });
+  // only the live refs that add something count against the cap: a live range that is already a
+  // quote or a pin is not a twenty-first selection
+  if (new Set(carried.map(contextRefKey)).size + refs.length > MAX_SELECTION_RANGES)
+    return { refs: [], tooMany: count };
   return { refs, tooMany: 0 };
 }
 
 /** Is the active note attached to the next message (the selections ride with it)? */
 function activeNoteWanted(draft: Draft, text: string): boolean {
-  return mentionsActiveNote(text) || (draft.activeNote && attachActiveNoteDefault());
+  return mentionsActiveNote(stripQuotes(text)) || (draft.activeNote && attachActiveNoteDefault());
 }
 
 /** The refs sent with a message: the active note unless removed, then the live selections of that
- *  note, then the explicit mentions and pins. */
+ *  note, then the inline quotes of the text (path and lines, the text is in the body), then the
+ *  explicit mentions and pins. */
 export function contextForSend(draft: Draft, text = ""): ContextRef[] {
   const refs: ContextRef[] = [];
   // `@activenote` typed in the text attaches the note even when its chip was removed.
@@ -467,14 +487,15 @@ export function contextForSend(draft: Draft, text = ""): ContextRef[] {
   if (note) refs.push(note);
   // The selection rides with the active note (the user's "if the active note is present"): the
   // note stays attached as a path and the selection adds its lines and text.
-  if (note) refs.push(...liveSelections(draft).refs);
+  if (note) refs.push(...liveSelections(draft, text).refs);
+  refs.push(...quoteRefs(text));
   const seen = new Set(refs.map(contextRefKey));
   for (const m of draft.mentions) {
     const key = contextRefKey(m);
     if (!seen.has(key)) refs.push(m);
     seen.add(key);
   }
-  // The one cap over every selection ref, live and pinned: never more than a message carries.
+  // The one cap over every selection ref, live, quoted and pinned: never more than a message carries.
   let selections = 0;
   return refs.filter((r) => r.kind !== "selection" || ++selections <= MAX_SELECTION_RANGES);
 }
@@ -487,7 +508,7 @@ export function pendingSelections(
   text: string,
 ): { refs: SelectionRef[]; tooMany: number } {
   return activeNoteWanted(draft, text) && activeNoteRef()
-    ? liveSelections(draft)
+    ? liveSelections(draft, text)
     : { refs: [], tooMany: 0 };
 }
 
@@ -496,7 +517,7 @@ export function pendingSelections(
 function selectionsOverCap(draft: Draft, text: string): boolean {
   return (
     pendingSelections(draft, text).tooMany > 0 ||
-    draft.mentions.filter((m) => m.kind === "selection").length > MAX_SELECTION_RANGES
+    carriedSelections(draft, text).length > MAX_SELECTION_RANGES
   );
 }
 

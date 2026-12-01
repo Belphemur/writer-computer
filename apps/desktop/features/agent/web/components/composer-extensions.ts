@@ -27,6 +27,8 @@ import {
 import { chatFilesOfTransfer } from "@features/agent/web/lib/chat-files";
 import { linkActivationExtension, linkIntent } from "@/lib/link-activation";
 import { vaultTarget } from "./agent-links";
+import { quoteField, quoteInputFilter } from "./composer-quotes";
+import { parseQuotes } from "@features/agent/web/lib/inline-quote";
 import { composerMarkdown } from "./composer-markdown";
 import {
   createPillElement,
@@ -66,7 +68,11 @@ function buildPills(state: EditorState): DecorationSet {
   const ctx = state.field(pillContextField);
   const sel = state.selection.main;
   const ranges = [];
-  for (const { from, to, model } of pillRanges(state.doc.toString(), ctx)) {
+  const doc = state.doc.toString();
+  const quotes = parseQuotes(doc);
+  for (const { from, to, model } of pillRanges(doc, ctx)) {
+    // a token inside an inline quote is quoted text (the header's path included), drawn by the block
+    if (quotes.some((q) => from >= q.from && to <= q.to)) continue;
     // A token the caret touches that no attached ref or known skill backs is still being typed: it stays text.
     if (!model.attached && sel.empty && sel.from >= from && sel.from <= to) continue;
     ranges.push(Decoration.replace({ widget: new PillWidget(model) }).range(from, to));
@@ -127,8 +133,8 @@ const claimsEditorDrop = (data: DataTransfer | null) => {
 };
 
 /** A paste or drop that carries images attaches them instead of inserting anything; text-only
- *  transfers fall through to the editor. Text dragged from a note is claimed too when it can be pinned
- *  (never inserted: the composer box pins it); one that cannot (another vault) is plain text. */
+ *  transfers fall through to the editor. Text dragged from a note is claimed too when it can be quoted
+ *  (never inserted as text: the composer box quotes it); one that cannot (another vault) is plain text. */
 function imageTransfer(onImageFiles: (files: File[]) => void): Extension {
   const take = (e: ClipboardEvent | DragEvent) => {
     const data = "clipboardData" in e ? e.clipboardData : e.dataTransfer;
@@ -173,6 +179,8 @@ export function composerExtensions(extras: ComposerExtras): Extension[] {
   return [
     pillContextField,
     pillField,
+    quoteField,
+    quoteInputFilter,
     history(),
     composerKeys(extras.onKey),
     composerMarkdown(),

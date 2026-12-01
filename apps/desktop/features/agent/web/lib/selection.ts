@@ -1,6 +1,6 @@
 /**
  * The editor selection as `selection` refs (one per selected range): what "Add selection to chat"
- * pins, and what a drag of editor text onto the composer pins. The snapshot is taken from the live document (unsaved edits
+ * quotes, and what a drag of editor text onto the composer quotes. The snapshot is taken from the live document (unsaved edits
  * count, the open-tabs decision); the lines are the 1-based ones the prompt footer names (the one
  * computation, `selectionsOf`, also run at dragstart). Pure; the vault root comes from the caller.
  */

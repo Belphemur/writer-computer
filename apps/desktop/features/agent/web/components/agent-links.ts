@@ -1,4 +1,5 @@
 import { useEffect, type RefObject } from "react";
+import { openFileAtLine } from "@/components/editor-area/reveal-line";
 import { getActiveFilePath } from "@/hooks/editor-api";
 import { getWorkspaceRoot } from "@/hooks/workspace-api";
 import { wikilinkTarget } from "@features/agent/web/lib/markdown";
@@ -24,6 +25,21 @@ export function vaultTarget(relative: string): LinkTarget | null {
 /** Event props that open a vault-relative path like a browser link; nothing for an unusable path. */
 export function vaultLinkHandlers(relative: string) {
   const target = vaultTarget(relative);
+  return target ? linkHandlers(target) : {};
+}
+
+/** The link target of a vault-relative note at a 1-based line (an inline quote's label): opens
+ *  the note and reveals the line, for every gesture. */
+export function vaultLineTarget(relative: string, line: number): LinkTarget | null {
+  const target = vaultTarget(relative);
+  if (!target || target.kind !== "note") return target;
+  const { path } = target;
+  return { kind: "custom", open: (intent) => void openFileAtLine(path, line, { intent }) };
+}
+
+/** Event props that open a vault-relative note at a line like a browser link. */
+export function vaultLineHandlers(relative: string, line: number) {
+  const target = vaultLineTarget(relative, line);
   return target ? linkHandlers(target) : {};
 }
 

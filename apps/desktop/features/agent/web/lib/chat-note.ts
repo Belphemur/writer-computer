@@ -8,6 +8,7 @@
  * attached paths per message and a capped tool trail; never tool output or note contents.
  */
 import { backendOrDefault } from "./backends";
+import { isQuoteRef, stripQuotes } from "./inline-quote";
 import { parse as parseYaml } from "yaml";
 import { embedLine } from "@/lib/attachments";
 import type {
@@ -43,9 +44,12 @@ export type ChatNoteSelection = {
 /** The selections of a message's refs, as the note stores them and the card renders them: the
  *  one mapping ref → stored shape (the serializer and the reopened-chat builder share it, so
  *  they cannot drift). */
-export function selectionQuotes(refs: readonly ContextRef[]): ChatNoteSelection[] {
+export function selectionQuotes(refs: readonly ContextRef[], text: string): ChatNoteSelection[] {
+  // an inline quote's footer entry has no text of its own: it is in the message text
   return refs.flatMap((r) =>
-    r.kind === "selection" ? [{ path: r.path, from: r.fromLine, to: r.toLine, text: r.text }] : [],
+    r.kind === "selection" && !isQuoteRef(r, text)
+      ? [{ path: r.path, from: r.fromLine, to: r.toLine, text: r.text }]
+      : [],
   );
 }
 
@@ -716,7 +720,7 @@ export function contextLine(refs: readonly ContextRef[]): string {
 }
 
 export function previewOf(text: string): string {
-  const one = text.replace(/\s+/g, " ").trim();
+  const one = stripQuotes(text).replace(/\s+/g, " ").trim();
   return one.length > 160 ? `${one.slice(0, 159)}…` : one;
 }
 

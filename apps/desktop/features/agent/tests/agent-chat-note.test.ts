@@ -12,13 +12,16 @@ import {
   foldAssistantEvents,
   normalizeText,
   parseChatNote,
+  previewOf,
   replaySeed,
+  selectionQuotes,
   serializeChatNote,
   titleFromMessage,
   unescapeLine,
   type ChatNoteDoc,
 } from "@features/agent/web/lib/chat-note";
 import type { AgentEvent } from "@features/agent/web/lib/events";
+import { quoteRefs, splitQuotes } from "@features/agent/web/lib/inline-quote";
 
 // The golden notes are shared with the Rust store (`cargo test chat_store`). Regenerate with
 // `WRITER_UPDATE_GOLDEN=1 vp test features/agent/tests/agent-chat-note.test.ts` and review the diff.
@@ -433,6 +436,44 @@ describe("selection quotes in the note", () => {
     ];
     const parsed = parseChatNote(serializeChatNote(doc));
     expect(parsed.messages[0]!.selections).toEqual([{ path: "A.md", from: 1, to: 2, text: "ok" }]);
+  });
+});
+
+describe("inline quotes in the note", () => {
+  const typed =
+    '> [from @Notes/A.md, lines 2-3]\n> quoted\n>\n> lines\ntighten this\n\n> [from @"My Notes/B.md", lines 1-1]\n> more\nand this';
+
+  it("the text is stored as typed, so a reopened chat renders the same quotes", () => {
+    const d = base();
+    d.messages[0]!.text = typed;
+    const note = serializeChatNote(d);
+    const parsed = parseChatNote(note);
+    expect(parsed.messages[0]!.text).toBe(typed);
+    expect(splitQuotes(parsed.messages[0]!.text).map((p) => p.kind)).toEqual([
+      "quote",
+      "text",
+      "quote",
+      "text",
+    ]);
+    expect(serializeChatNote(parsed)).toBe(note);
+  });
+
+  it("a footer ref without text stores no selection copy (the text is in the message)", () => {
+    expect(selectionQuotes(quoteRefs(typed), typed)).toEqual([]);
+    expect(
+      selectionQuotes(
+        [{ kind: "selection", path: "A.md", text: "t", fromLine: 1, toLine: 1 }],
+        typed,
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("the preview and the default title skip the quotes", () => {
+    expect(previewOf(typed)).toBe("tighten this and this");
+    expect(titleFromMessage(typed)).toBe("tighten this and this");
+    expect(titleFromMessage("> [from @A.md, lines 1-1]\n> only a quote")).toBe("New chat");
+    // a quote the user typed themselves (no header) is theirs and stays
+    expect(previewOf("> my own quote\nreply")).toBe("> my own quote reply");
   });
 });
 

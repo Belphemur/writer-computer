@@ -51,7 +51,7 @@ describe("agent.context", () => {
     expect(usePaneStore.getState().open).toBe(true);
   });
 
-  it("snapshots a selection into the draft as a pin, stacking and de-duplicating", async () => {
+  it("quotes a selection into the draft text, stacking and de-duplicating", async () => {
     const service = getService<AgentContextService>(AGENT_CONTEXT)!;
     const sel = {
       kind: "selection",
@@ -60,17 +60,22 @@ describe("agent.context", () => {
       fromLine: 3,
       toLine: 4,
     } as const;
+    const text = () => {
+      const s = useAgentStore.getState();
+      return s.drafts[s.activeChatId!]!.text;
+    };
     await service.attachSelections([sel]);
-    let s = useAgentStore.getState();
-    expect(s.drafts[s.activeChatId!]!.mentions).toEqual([sel]);
+    const first = "> [from @Notes/B.md, lines 3-4]\n> picked text\n";
+    expect(text()).toBe(first);
     expect(usePaneStore.getState().open).toBe(true);
-    // the exact same snapshot again is one pin; a different snapshot stacks
+    // the exact same snapshot again is one quote; a different snapshot stacks, with a comment
+    // line left under the first
     await service.attachSelections([sel]);
-    expect(s.drafts[s.activeChatId!]!.mentions).toHaveLength(1);
+    expect(text()).toBe(first);
     await service.attachSelections([{ ...sel, toLine: 5 }]);
-    s = useAgentStore.getState();
-    expect(s.drafts[s.activeChatId!]!.mentions).toEqual([sel, { ...sel, toLine: 5 }]);
-    // no token went into the text: a pin has none
-    expect(s.drafts[s.activeChatId!]!.text).toBe("");
+    expect(text()).toBe(`${first}\n> [from @Notes/B.md, lines 3-5]\n> picked text\n`);
+    // nothing is pinned as a chip
+    const s = useAgentStore.getState();
+    expect(s.drafts[s.activeChatId!]!.mentions).toEqual([]);
   });
 });

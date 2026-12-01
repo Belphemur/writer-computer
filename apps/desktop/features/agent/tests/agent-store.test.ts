@@ -1128,26 +1128,50 @@ describe("agent store: a turn against the recorded backend", () => {
       );
     });
 
-    it("a pin of the same lines but other text is its own snapshot, beside the live one", () => {
+    it("a live range already carried as a quote is not a twenty-first selection", async () => {
       seedFile("Notes/Today.md", "alpha\nbeta", { from: 6, to: 10 });
       setActive("Notes/Today.md");
       get().openPane();
       const id = get().activeChatId!;
+      const quote = (a: number, t: string) => `> [from @Notes/Other.md, lines ${a}-${a}]\n> ${t}\n`;
+      const quotes = Array.from({ length: MAX_SELECTION_RANGES - 1 }, (_, i) => quote(i + 1, "x"));
+      // the twentieth quote is the live range itself
+      const text = `${quotes.join("\n")}\n> [from @Notes/Today.md, lines 2-2]\n> beta\ngo`;
+      get().setDraft(id, { text, mentions: [], activeNote: true });
+      const draft = get().drafts[id]!;
+      expect(pendingSelections(draft, text).tooMany).toBe(0);
+      expect(contextForSend(draft, text).filter((r) => r.kind === "selection")).toHaveLength(
+        MAX_SELECTION_RANGES,
+      );
+      useEditorNoticeStore.getState().dismissNotice();
+      await get().sendMessage(text);
+      expect(useEditorNoticeStore.getState().message ?? "").not.toMatch(/At most/);
+    });
+
+    it("the live selection of lines a pin or an inline quote already carries is not sent twice", () => {
+      seedFile("Notes/Today.md", "alpha\nbeta", { from: 6, to: 10 });
+      setActive("Notes/Today.md");
+      get().openPane();
+      const id = get().activeChatId!;
+      const live = pendingSelections({ text: "", mentions: [], activeNote: true }, "").refs[0]!;
       // the note was edited after the pin: the snapshot's text differs, the lines do not
-      const stalePin = {
-        kind: "selection",
-        path: "Notes/Today.md",
-        text: "beta (edited since the pin)",
-        fromLine: 2,
-        toLine: 2,
-      } as const;
+      const stalePin = { ...live, text: "beta (edited since the pin)" } as const;
       get().setDraft(id, { text: "go", mentions: [stalePin as never], activeNote: true });
-      const context = contextForSend(get().drafts[id]!, "go");
-      // a different text is a different snapshot (a paragraph is one line): both ride, the card
-      // and the footer agree by construction (the same key)
-      expect(context.filter((r) => r.kind === "selection")).toEqual([
-        { kind: "selection", path: "Notes/Today.md", text: "beta", fromLine: 2, toLine: 2 },
-        stalePin,
+      const sels = (draft: ReturnType<typeof get>["drafts"][string], text: string) =>
+        contextForSend(draft!, text).filter((r) => r.kind === "selection");
+      // one line shown once: the pin wins over the live range (the chip row reads the same list)
+      expect(sels(get().drafts[id]!, "go")).toEqual([stalePin]);
+      expect(pendingSelections(get().drafts[id]!, "go").refs).toEqual([]);
+      // an inline quote of the same lines: its footer entry (no text) is the only one
+      const quoted = "> [from @Notes/Today.md, lines 2-2]\n> beta\ngo";
+      get().setDraft(id, { text: quoted, mentions: [], activeNote: true });
+      expect(sels(get().drafts[id]!, quoted)).toEqual([{ ...live, text: "" }]);
+      expect(pendingSelections(get().drafts[id]!, quoted).refs).toEqual([]);
+      // other lines stay live
+      const other = "> [from @Notes/Today.md, lines 1-1]\n> alpha\ngo";
+      expect(sels(get().drafts[id]!, other).map((r) => r.kind === "selection" && r.text)).toEqual([
+        live.text,
+        "",
       ]);
     });
   });
