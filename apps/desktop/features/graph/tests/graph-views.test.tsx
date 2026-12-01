@@ -37,6 +37,11 @@ const ipc = vi.hoisted(() => ({
 vi.mock("../web/ipc", () => ipc);
 // The mocked canvas reports its first frame only when a test says so (`probe.frame()`).
 const probe = vi.hoisted(() => ({
+  webgl: true,
+  lose: () => {},
+  neverDrew: () => {},
+  /** The mocked canvas throws while it renders (sigma failing to get a context). */
+  throwOnRender: null as Error | null,
   frame: () => {},
   openNode: (_node: unknown) => {},
 }));
@@ -45,8 +50,13 @@ vi.mock("../web/graph-canvas", () => ({
     spec: { nodes: { key: string }[] };
     onFrame?: (spec: unknown) => void;
     onOpenNode: (node: unknown, intent: string) => void;
+    onContextLost?: () => void;
+    onNeverDrew?: () => void;
   }) => {
+    if (probe.throwOnRender) throw probe.throwOnRender;
     probe.frame = () => p.onFrame?.(p.spec);
+    probe.lose = () => p.onContextLost?.();
+    probe.neverDrew = () => p.onNeverDrew?.();
     probe.openNode = (node) => p.onOpenNode(node, "current");
     return (
       <div
@@ -56,7 +66,7 @@ vi.mock("../web/graph-canvas", () => ({
       />
     );
   },
-  webglAvailable: () => true,
+  webglAvailable: () => probe.webgl,
 }));
 
 // Community detection answers at once unless a test holds it (`detect.release()`).
@@ -75,6 +85,12 @@ vi.mock("../web/layout-worker-client", () => ({
       : Promise.resolve(Int32Array.from({ length: order }, (_, i) => detect.assign(i))),
     cancel: () => {},
   }),
+}));
+
+const log = vi.hoisted(() => ({ warn: vi.fn(), error: vi.fn(), info: vi.fn(), log: vi.fn() }));
+vi.mock("@/lib/logger", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/logger")>()),
+  logger: log,
 }));
 
 import { useEditorStore } from "@/stores/editor-store";
@@ -104,6 +120,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   detect.hold = false;
   detect.assign = () => 0;
+  probe.webgl = true;
+  probe.throwOnRender = null;
   ipc.graphSlice.mockResolvedValue(smallSlice());
   ipc.graphStats.mockResolvedValue({ notes: 25000, edges: 1, unresolved: 0, components: 1 });
   ipc.onIndexChanged.mockResolvedValue(() => {});
@@ -524,5 +542,85 @@ describe("graph progress", () => {
       await vi.advanceTimersByTimeAsync(REFETCH_DEBOUNCE_MS + 10);
     });
     expect(status()).toBeNull();
+  });
+});
+
+describe("graph failures are loud, never blank", () => {
+  const render = () =>
+    act(() => root.render(<GraphView location={{ kind: "graph" }} isActive tabId="t1" />));
+  const alerts = () => [...el.querySelectorAll("[role=alert]")].map((a) => a.textContent ?? "");
+
+  it("logs what the webview offers once per mount", async () => {
+    render();
+    await flush();
+    expect(log.log).toHaveBeenCalledWith(
+      "info",
+      "app",
+      expect.stringContaining("graph mount: webgl probe passed"),
+    );
+  });
+
+  it("without WebGL it logs the cause and says it, showing the list", async () => {
+    probe.webgl = false;
+    render();
+    await flush();
+    await flush();
+    expect(el.textContent).toContain("WebGL 2 is unavailable. Showing a list.");
+    expect(el.querySelector("[data-testid=canvas]")).toBeNull();
+    expect(log.error).toHaveBeenCalledWith("app", expect.stringContaining("needs WebGL 2"));
+  });
+
+  it("a canvas that throws while mounting is caught, logged and replaced by the list", async () => {
+    probe.throwOnRender = new Error("could not create a WebGL context");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    render();
+    await flush();
+    await flush();
+    expect(alerts()).toContain("The graph could not draw.Reload graph");
+    expect(log.error).toHaveBeenCalledWith(
+      "react",
+      expect.stringMatching(/^graph canvas failed: Error/),
+      expect.objectContaining({ stack: expect.stringContaining("component stack") }),
+    );
+    expect(JSON.stringify(log.error.mock.calls)).not.toContain("could not create");
+    probe.throwOnRender = null;
+    const reload = [...el.querySelectorAll("button")].find(
+      (b) => b.textContent === "Reload graph",
+    )!;
+    act(() => reload.click());
+    await flush();
+    expect(el.querySelector("[data-testid=canvas]")).not.toBeNull();
+  });
+
+  it("a lost context is logged and offers Reload graph", async () => {
+    render();
+    await flush();
+    await flush();
+    act(() => probe.lose());
+    expect(log.error).toHaveBeenCalledWith("app", "graph WebGL context lost");
+    expect(alerts().join()).toContain("The graphics context was lost.");
+  });
+
+  it("a canvas that never draws shows the same message", async () => {
+    render();
+    await flush();
+    await flush();
+    act(() => probe.neverDrew());
+    expect(alerts().join()).toContain("The graph could not draw.");
+  });
+
+  it("a slice that fails to load logs the error class only (the text can carry a path)", async () => {
+    ipc.graphSlice.mockRejectedValueOnce(new Error("no such file: Private/Diary 2026.md"));
+    render();
+    await flush();
+    await flush();
+    expect(alerts().join()).toContain("Could not load the graph");
+    expect(log.error).toHaveBeenCalledWith("app", "graph slice failed (Error)");
+    const logged = JSON.stringify([
+      ...log.error.mock.calls,
+      ...log.warn.mock.calls,
+      ...log.log.mock.calls,
+    ]);
+    expect(logged).not.toContain("Diary");
   });
 });

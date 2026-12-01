@@ -30,6 +30,7 @@ import {
   ratioForSpacing,
   spacingPx,
 } from "./lod";
+import { guardRender, useCanvasHealth } from "./canvas-health";
 import { attachOverview } from "./overview";
 import { DIRECTION_KEYS, pickNeighbor } from "./keyboard";
 import { createLayout, type Forces, type Layout } from "./layout";
@@ -84,6 +85,10 @@ export interface GraphCanvasProps {
   onSelection?: (paths: string[]) => void;
   onFocusNode?: (key: string | null) => void;
   onContextLost?: () => void;
+  /** The canvas area has had no width or height for a second while active (true), or has size again. */
+  onSizeProblem?: (empty: boolean) => void;
+  /** Active, visible, with notes, and still no frame after `DRAW_WATCHDOG_MS`. */
+  onNeverDrew?: () => void;
   apiRef?: React.MutableRefObject<CanvasApi | null>;
   /** Bumped to center the camera on `centerRequest.key`. */
   centerRequest?: { key: string; n: number } | null;
@@ -299,6 +304,23 @@ function Controller(
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sigma]);
+
+  // Sigma renders in requestAnimationFrame: this canvas catches its own render errors there.
+  useEffect(
+    () => guardRender(sigma as unknown as { render(): void }, () => latest.current.onNeverDrew?.()),
+    [sigma], // eslint-disable-line react-hooks/exhaustive-deps
+  );
+  useCanvasHealth(sigma, {
+    isActive: p.isActive,
+    hasNotes: p.spec.nodes.length > 0,
+    nodes: p.spec.nodes.length,
+    inView: () => {
+      const { width, height } = sigma.getDimensions();
+      return anyInView(notePoints("viewport"), width, height);
+    },
+    onSizeProblem: (empty) => latest.current.onSizeProblem?.(empty),
+    onNeverDrew: () => latest.current.onNeverDrew?.(),
+  });
 
   // Sigma resizes on window resize only: a pane, tab or side panel that changes the container
   // would leave the canvas the wrong size, so the container is observed.

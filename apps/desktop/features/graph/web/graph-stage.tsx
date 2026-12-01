@@ -1,10 +1,21 @@
 // The drawing area of the graph tab: the WebGL canvas, the list fallback (WebGL unavailable, a
 // lost context with "Reload graph", or the Nodes toggle for screen readers), the truncated banner,
 // the info card of the selected node and the edge tooltip.
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Component,
+  type ErrorInfo,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import type { GraphCamera } from "@/components/editor-area/page-kinds";
 import type { LinkIntent } from "@/lib/link-activation";
+import { logger } from "@/lib/logger";
 import { openNode } from "./actions";
+import { describeWebgl } from "./canvas-diagnostics";
+import { errorSource } from "./canvas-health";
 import { GraphCanvas, webglAvailable, type CanvasApi, type GraphCanvasProps } from "./graph-canvas";
 import { graphStats, type GraphStats } from "./ipc";
 import { NodeCard } from "./node-card";
@@ -48,10 +59,48 @@ function useTruncatedStats(truncated: boolean): GraphStats | null {
   return stats;
 }
 
+/** Sigma throws while it mounts when the webview cannot make a WebGL context after all (the probe
+ *  passed, the real attributes did not): caught here so the tab shows the list and says why, never
+ *  a blank. */
+class CanvasBoundary extends Component<
+  { onError: (error: Error) => void; children: ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    // Class and top frame only: a message can carry a note key (a path).
+    logger.error("react", `graph canvas failed: ${errorSource(error)}`, {
+      stack: `component stack:${info.componentStack ?? ""}`,
+    });
+    this.props.onError(error);
+  }
+  render() {
+    return this.state.failed ? null : this.props.children;
+  }
+}
+
 export function GraphStage(p: GraphStageProps) {
   const { surface, settings } = p;
   const [unavailable] = useState(() => !webglAvailable());
-  const [lost, setLost] = useState(false);
+  /** Why the canvas is not drawing (context lost, a render error, a zero-size area), or null. */
+  const [failure, setFailure] = useState<string | null>(null);
+  const lost = failure !== null;
+  // Once per mount: what the webview offers (tells apart the Linux failure modes in the log).
+  useEffect(() => {
+    logger.log(
+      "info",
+      "app",
+      `graph mount: webgl probe ${unavailable ? "failed" : "passed"}, ${describeWebgl()}`,
+    );
+    if (unavailable)
+      logger.error("app", "graph needs WebGL 2: the webview returned no webgl2 context");
+  }, [unavailable]);
+  // The boundary logged the cause (source `react`, with the stack); the view says only that.
+  const canvasFailed = () => setFailure("The graph could not draw.");
+  const [size0, setSize0] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const [edgeHover, setEdgeHover] = useState<{ title: string; x: number; y: number } | null>(null);
   const [selection, setSelection] = useState<string[]>([]);
@@ -100,7 +149,12 @@ export function GraphStage(p: GraphStageProps) {
     menuHandlers,
     onEdgeHover: setEdgeHover,
     onSelection: setSelection,
-    onContextLost: () => setLost(true),
+    onContextLost: () => {
+      logger.error("app", "graph WebGL context lost");
+      setFailure("The graphics context was lost.");
+    },
+    onNeverDrew: () => setFailure("The graph could not draw."),
+    onSizeProblem: setSize0,
     apiRef,
     centerRequest: p.centerRequest,
     onFrame: surface.onFrame,
@@ -113,7 +167,11 @@ export function GraphStage(p: GraphStageProps) {
           className={showList ? "invisible absolute inset-0" : "absolute inset-0"}
           aria-hidden={showList}
         >
-          {!lost && <GraphCanvas key={reloadKey} {...canvasProps} />}
+          {!lost && (
+            <CanvasBoundary key={reloadKey} onError={canvasFailed}>
+              <GraphCanvas {...canvasProps} />
+            </CanvasBoundary>
+          )}
         </div>
       )}
       {showList && (
@@ -123,12 +181,12 @@ export function GraphStage(p: GraphStageProps) {
               className="flex items-center gap-2 px-3 pt-2 text-[12px] text-[var(--text-muted)]"
               role="alert"
             >
-              The graphics context was lost.
+              {failure}
               <button
                 type="button"
                 className="rounded-md border border-[var(--line-subtle)] px-2 py-0.5 text-[var(--text-primary)]"
                 onClick={() => {
-                  setLost(false);
+                  setFailure(null);
                   setReloadKey((k) => k + 1);
                 }}
               >
@@ -138,11 +196,19 @@ export function GraphStage(p: GraphStageProps) {
           )}
           {unavailable && (
             <p className="px-3 pt-2 text-[12px] text-[var(--text-muted)]">
-              WebGL is not available here, so the graph is shown as a list.
+              WebGL 2 is unavailable. Showing a list.
             </p>
           )}
           <NodeList nodes={surface.spec.nodes} onOpen={(n, i) => void openNode(n, i)} />
         </div>
+      )}
+      {size0 && !showList && (
+        <p
+          role="alert"
+          className="absolute left-1/2 top-2 z-10 -translate-x-1/2 text-[12px] text-[var(--danger)]"
+        >
+          The graph area has no size.
+        </p>
       )}
       {truncated && (
         <div

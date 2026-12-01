@@ -1,7 +1,13 @@
 // The layout worker's message handler, run directly (a worker is not needed): it moves unpinned
 // nodes, keeps pinned ones fixed, posts a transferable Float32Array; and the supervisor over a fake
 // worker applies the batches, ignores a stale run and shuts down cleanly.
-import { describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+
+const log = vi.hoisted(() => ({ warn: vi.fn(), error: vi.fn(), info: vi.fn(), log: vi.fn() }));
+vi.mock("@/lib/logger", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/logger")>()),
+  logger: log,
+}));
 import { DEFAULT_FORCES, forcesToSettings } from "../web/layout";
 import {
   PPN,
@@ -11,7 +17,15 @@ import {
   type WorkerResponse,
 } from "../web/layout-protocol";
 import { createLayoutHandler } from "../web/layout-worker-core";
-import { createWorkerSupervisor, type WorkerLike } from "../web/layout-worker-client";
+import {
+  INLINE_RUN_MS,
+  INLINE_TICK_MS,
+  WORKER_SILENT_MS,
+  createInlineWorker,
+  createWorkerSupervisor,
+  resetWorkerBroken,
+  type WorkerLike,
+} from "../web/layout-worker-client";
 import { applySpec, buildSpec, createModel } from "../web/model";
 import { smallSlice, WITH_PROPERTIES } from "./fixtures";
 
@@ -77,17 +91,19 @@ describe("worker handler", () => {
 function fakeWorker() {
   const sent: WorkerRequest[] = [];
   let listener: (e: MessageEvent<WorkerResponse>) => void = () => {};
+  let onError: (e: unknown) => void = () => {};
   const terminate = vi.fn();
   const worker: WorkerLike = {
     postMessage: (m) => void sent.push(m),
-    addEventListener: (_t, l) => {
-      listener = l;
+    addEventListener: (t, l) => {
+      if (t === "message") listener = l;
+      else onError = l;
     },
     terminate,
   };
   const reply = (nodes: Float32Array) =>
     listener({ data: { nodes } } as MessageEvent<WorkerResponse>);
-  return { worker, sent, reply, terminate };
+  return { worker, sent, reply, terminate, fail: (e: unknown) => onError(e) };
 }
 
 describe("worker supervisor", () => {
@@ -122,5 +138,164 @@ describe("worker supervisor", () => {
     expect(s.isRunning()).toBe(false);
     expect(f.sent).toHaveLength(1);
     s.kill();
+  });
+});
+
+describe("worker supervisor fallback", () => {
+  beforeEach(() => {
+    resetWorkerBroken();
+    log.warn.mockClear();
+    log.log.mockClear();
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it("runs the layout on the main thread, and logs it, when the worker cannot be created", async () => {
+    vi.useFakeTimers();
+    const m = model();
+    const before = m.getNodeAttribute("People/Ben.md", "x");
+    const s = createWorkerSupervisor(m, settings, () => {
+      throw new Error("Worker is not defined");
+    });
+    s.start();
+    expect(s.isRunning()).toBe(true);
+    expect(log.warn).toHaveBeenCalledWith("app", expect.stringContaining("Worker is not defined"));
+    await vi.advanceTimersByTimeAsync(50);
+    expect(m.getNodeAttribute("People/Ben.md", "x")).not.toBe(before);
+    s.kill();
+  });
+
+  it("switches to the main thread when the worker errors after it started", async () => {
+    vi.useFakeTimers();
+    const m = model();
+    const before = m.getNodeAttribute("People/Ben.md", "x");
+    const f = fakeWorker();
+    const s = createWorkerSupervisor(m, settings, () => f.worker);
+    s.start();
+    f.fail({ message: "Script load denied by the content security policy" });
+    expect(f.terminate).toHaveBeenCalled();
+    expect(log.warn).toHaveBeenCalledWith("app", expect.stringContaining("Script load denied"));
+    expect(s.isRunning()).toBe(true);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(m.getNodeAttribute("People/Ben.md", "x")).not.toBe(before);
+    s.kill();
+  });
+
+  it("remembers a broken worker: the second supervisor does not spawn and nothing is logged twice", () => {
+    vi.useFakeTimers();
+    const spawn = vi.fn((): WorkerLike => {
+      throw new Error("nope");
+    });
+    const a = createWorkerSupervisor(model(), settings, spawn);
+    a.start();
+    const b = createWorkerSupervisor(model(), settings, spawn);
+    b.start();
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    expect(b.isRunning()).toBe(true);
+    a.kill();
+    b.kill();
+  });
+
+  it("a worker that never answers is logged after 3 s and replaced by the main thread", async () => {
+    vi.useFakeTimers();
+    const m = model();
+    const f = fakeWorker();
+    const s = createWorkerSupervisor(m, settings, () => f.worker);
+    s.start();
+    expect(log.log).toHaveBeenCalledWith("info", "app", "graph layout worker started");
+    await vi.advanceTimersByTimeAsync(WORKER_SILENT_MS - 1);
+    expect(log.warn).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2);
+    expect(log.warn).toHaveBeenCalledWith("app", expect.stringContaining("no message within"));
+    expect(log.warn).toHaveBeenCalledWith("app", expect.stringContaining("this run"));
+    expect(f.terminate).toHaveBeenCalled();
+    expect(s.isRunning()).toBe(true);
+    s.kill();
+  });
+
+  it("silence is not remembered: the next supervisor still spawns a worker", async () => {
+    vi.useFakeTimers();
+    const f = fakeWorker();
+    const spawn = vi.fn(() => f.worker);
+    const a = createWorkerSupervisor(model(), settings, spawn);
+    a.start();
+    await vi.advanceTimersByTimeAsync(WORKER_SILENT_MS + 1);
+    const b = createWorkerSupervisor(model(), settings, spawn);
+    b.start();
+    expect(spawn).toHaveBeenCalledTimes(2);
+    a.kill();
+    b.kill();
+  });
+
+  it("a reply landing on the tick of the timeout wins and nothing is marked broken", async () => {
+    vi.useFakeTimers();
+    const m = model();
+    const f = fakeWorker();
+    const spawn = vi.fn(() => f.worker);
+    const s = createWorkerSupervisor(m, settings, spawn);
+    s.start();
+    setTimeout(() => f.reply(new Float32Array(m.order * PPN)), WORKER_SILENT_MS);
+    await vi.advanceTimersByTimeAsync(WORKER_SILENT_MS + 5);
+    expect(log.warn).not.toHaveBeenCalled();
+    expect(f.terminate).not.toHaveBeenCalled();
+    const next = createWorkerSupervisor(model(), settings, spawn);
+    next.start();
+    expect(spawn).toHaveBeenCalledTimes(2);
+    s.kill();
+    next.kill();
+  });
+
+  it("logs the first message with its delay, once, and a heard worker is not replaced", async () => {
+    vi.useFakeTimers();
+    const m = model();
+    const f = fakeWorker();
+    const s = createWorkerSupervisor(m, settings, () => f.worker);
+    s.start();
+    f.reply(new Float32Array(m.order * PPN));
+    f.reply(new Float32Array(m.order * PPN));
+    const lines = log.log.mock.calls.filter((c) => String(c[2]).includes("first message"));
+    expect(lines).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(WORKER_SILENT_MS + 10);
+    expect(log.warn).not.toHaveBeenCalled();
+    s.kill();
+  });
+
+  it("an inline tick runs a bounded burst of iterations, not a whole batch of work", async () => {
+    vi.useFakeTimers();
+    const m = model();
+    const { nodes, edges } = buildMatrices(m);
+    // Every clock read costs 3 ms: a tick of INLINE_TICK_MS reads it 1 + 3 times, so 3 iterations.
+    const clock = vi.fn(() => clock.mock.calls.length * 3);
+    const w = createInlineWorker(clock);
+    const replies: unknown[] = [];
+    w.addEventListener("message", (e) => replies.push(e.data));
+    w.postMessage({ type: "init", nodes, edges, settings }, []);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(replies).toHaveLength(1);
+    expect(clock.mock.calls.length).toBeLessThanOrEqual(Math.ceil(INLINE_TICK_MS / 3) + 2);
+    w.terminate();
+  });
+
+  it("an inline run stops by itself after its short budget, and kill stops further batches", async () => {
+    vi.useFakeTimers();
+    const m = model();
+    const s = createWorkerSupervisor(m, settings, () => {
+      throw new Error("nope");
+    });
+    s.start();
+    await vi.advanceTimersByTimeAsync(INLINE_RUN_MS - 1);
+    expect(s.isRunning()).toBe(true);
+    await vi.advanceTimersByTimeAsync(2);
+    expect(s.isRunning()).toBe(false);
+
+    const k = createWorkerSupervisor(m, settings, () => {
+      throw new Error("nope");
+    });
+    k.start();
+    await vi.advanceTimersByTimeAsync(20);
+    k.kill();
+    const snapshot = m.getNodeAttribute("People/Ben.md", "x");
+    await vi.advanceTimersByTimeAsync(200);
+    expect(m.getNodeAttribute("People/Ben.md", "x")).toBe(snapshot);
   });
 });

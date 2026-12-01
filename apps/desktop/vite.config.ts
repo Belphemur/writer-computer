@@ -17,6 +17,10 @@ export default defineConfig(async () => ({
     staticAssets(excalidrawAssets()),
     staticAssets(pdfjsAssets()),
   ],
+  // Workers are ES modules, matching `new Worker(url, { type: "module" })` and pdf.js's worker (the
+  // default is a classic IIFE wrapper). A tidy-up, not a fix: the two formats differ only by the
+  // wrapper. The safety net for a webview that refuses the worker is the inline layout fallback.
+  worker: { format: "es" as const },
   resolve: {
     alias: {
       "@": new URL("./src", import.meta.url).pathname,

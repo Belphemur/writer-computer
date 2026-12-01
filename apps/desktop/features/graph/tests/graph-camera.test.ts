@@ -109,8 +109,8 @@ describe("divergent step", () => {
     const worker: WorkerLike = {
       postMessage: (m) => posted.push(m),
       terminate: () => {},
-      addEventListener: (_t, l) => {
-        listener = l;
+      addEventListener: (t, l) => {
+        if (t === "message") listener = l;
       },
     };
     const sup = createWorkerSupervisor(model, {} as never, () => worker);

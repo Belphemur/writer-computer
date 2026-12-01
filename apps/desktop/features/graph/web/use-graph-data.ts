@@ -2,6 +2,7 @@
 // refetch first") when an `index://changed` batch touches a note of the slice, is a full batch, or
 // names a note the slice may now gain; debounced, and only for the workspace that is open.
 import { useCallback, useEffect, useRef, useState } from "react";
+import { logger } from "@/lib/logger";
 import { getWorkspaceEventIdentity } from "@/hooks/workspace-api";
 import { graphSlice, onIndexChanged, type GraphSlice, type GraphSliceArgs } from "./ipc";
 
@@ -53,9 +54,12 @@ export function useGraphData(args: GraphSliceArgs | null): GraphData {
       },
       (e: unknown) => {
         if (mine !== seq.current) return;
+        const error = e instanceof Error ? e.message : String(e);
+        // The text can carry a note path: the log gets the class only.
+        logger.error("app", `graph slice failed (${e instanceof Error ? e.name : typeof e})`);
         setState((s) => ({
           ...s,
-          error: e instanceof Error ? e.message : String(e),
+          error,
           loading: false,
         }));
       },

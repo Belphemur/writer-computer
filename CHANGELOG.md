@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Graph: on Linux, a layout worker that fails or stays silent falls back to a main-thread layout, a graph that cannot draw shows one short line instead of a blank tab, and the log records the WebGL renderer, the worker and the first frame, so the cause shows. Refs #8.
 - Agent: drag selected text from a note onto the chat composer, or hold Cmd (macOS) / Ctrl and select several snippets, to pin each as its own quote with its exact line range (up to 20 per message).
 - Git: linking, changing and removing the remote, and reading your commit name and email, no longer need git installed (gix does them in the app).
 - Tables: a doubled `menus` key in its manifest logged "feature manifest is unreadable" at startup; a test now refuses a key written twice anywhere in a feature manifest. OpenCode: a global MCP server that reads a key from your shell (`-e BRAVE_API_KEY`) gets no key, since Writer passes no secret-looking variables on; set the key in the server's `environment` in your OpenCode config. Fixes #7.

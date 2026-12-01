@@ -1,12 +1,23 @@
 // Clusters: Louvain is deterministic (same graph, same clusters, with a fixed seed), the naming
 // rules (most-linked note, most common tag, "Other" under three notes), folder mode and the
 // precedence of an explicit Group by, the worker message and the 10,000-node budget.
-import { describe, expect, it } from "vite-plus/test";
+import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+
+const log = vi.hoisted(() => ({ warn: vi.fn(), error: vi.fn(), info: vi.fn(), log: vi.fn() }));
+vi.mock("@/lib/logger", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/logger")>()),
+  logger: log,
+}));
 import { OTHER_GROUP } from "../web/aggregate";
 import { clusterEdges, nameClusters, surfaceGroups, MIN_CLUSTER } from "../web/clusters";
 import { COMMUNITY_SEED, detectCommunities, seededRng } from "../web/communities";
 import { DEFAULT_DISPLAY, DEFAULT_FILTERS, DEFAULT_SURFACE } from "../web/config";
-import { detectInWorker, type WorkerLike } from "../web/layout-worker-client";
+import {
+  WORKER_SILENT_MS,
+  detectInWorker,
+  resetWorkerBroken,
+  type WorkerLike,
+} from "../web/layout-worker-client";
 import { createLayoutHandler } from "../web/layout-worker-core";
 import type { WorkerResponse } from "../web/layout-protocol";
 import { buildSpec, type GraphSpec } from "../web/model";
@@ -143,11 +154,65 @@ describe("in the worker", () => {
       postMessage: () =>
         listener({ data: { communities: Int32Array.of(0, 1) } } as MessageEvent<WorkerResponse>),
       terminate: () => terminated++,
-      addEventListener: (_t, l) => (listener = l),
+      addEventListener: (t, l) => void (t === "message" && (listener = l)),
     };
     const { result } = detectInWorker(2, new Float32Array(0), () => fake);
     expect([...(await result)]).toEqual([0, 1]);
     expect(terminated).toBe(1);
+  });
+
+  beforeEach(() => {
+    resetWorkerBroken();
+    log.warn.mockClear();
+  });
+
+  it("cancel during the inline timer rejects", async () => {
+    const job = detectInWorker(2, new Float32Array(0), () => {
+      throw new Error("nope");
+    });
+    job.cancel();
+    await expect(job.result).rejects.toThrow("cancelled");
+  });
+
+  it("a worker that never answers falls back after 3 s", async () => {
+    vi.useFakeTimers();
+    try {
+      const fake: WorkerLike = {
+        postMessage: () => {},
+        terminate: () => {},
+        addEventListener: () => {},
+      };
+      const job = detectInWorker(2, new Float32Array(0), () => fake);
+      await vi.advanceTimersByTimeAsync(WORKER_SILENT_MS + 5);
+      expect([...(await job.result)]).toHaveLength(2);
+      expect(log.warn).toHaveBeenCalledWith("app", expect.stringContaining("no message within"));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("detects on the main thread, and logs it, when the worker cannot start or errors", async () => {
+    const spec = twoCliques(4);
+    const { order, edges } = clusterEdges(spec);
+    const expected = [...detectCommunities(order, edges.slice())];
+
+    const thrown = detectInWorker(order, edges.slice(), () => {
+      throw new Error("Worker is not defined");
+    });
+    expect([...(await thrown.result)]).toEqual(expected);
+    expect(log.warn).toHaveBeenCalledWith("app", expect.stringContaining("Worker is not defined"));
+
+    log.warn.mockClear();
+    resetWorkerBroken();
+    let fail: (e: unknown) => void = () => {};
+    const fake: WorkerLike = {
+      postMessage: () => fail({ message: "blocked" }),
+      terminate: () => {},
+      addEventListener: (t, l) => void (t === "error" && (fail = l)),
+    };
+    const errored = detectInWorker(order, edges.slice(), () => fake);
+    expect([...(await errored.result)]).toEqual(expected);
+    expect(log.warn).toHaveBeenCalledWith("app", expect.stringContaining("blocked"));
   });
 });
 

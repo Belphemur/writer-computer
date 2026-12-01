@@ -68,6 +68,8 @@ Done in code and tested (Rust and jsdom). Not yet seen in a running app. One lin
 
 Open code tasks.
 
+- [ ] Review: the IPC wrapper logs raw error text, which can contain vault-relative paths
+
 **Git: gix for everything but push and LFS, and Clone from Git** ([ADR gix](docs/decisions/2026-11-24-use-gix-for-everything-but-push-and-lfs.md), [ADR clone](docs/decisions/2026-11-24-start-a-workspace-from-a-git-repository.md), [`SPECs/git-sync-spec.md`](SPECs/git-sync-spec.md)); in order, 1 and 2 in parallel
 
 - [ ] Lane 1, local calls: `git/config_write.rs`, remote methods, identities through gix, delete `system.rs` and `check_reachable`, `test_child.rs`.

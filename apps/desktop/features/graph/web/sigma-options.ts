@@ -36,6 +36,9 @@ export const primitives = {
 } as const;
 
 export const SIGMA_SETTINGS: Partial<Settings> = {
+  // A container with no size is reported by the canvas's size watcher (one path, logged and shown),
+  // never thrown by sigma.
+  allowInvalidContainer: true,
   renderLabels: true,
   renderEdgeLabels: false,
   enableEdgeEvents: true,
