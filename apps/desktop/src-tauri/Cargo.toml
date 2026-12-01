@@ -92,6 +92,11 @@ pdf_oxide = { version = "=0.3.78", default-features = false }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Linux fallback sandbox when bubblewrap is missing (ADR 2026-11-30, approved by the maintainer
+# 2026-11-30). Exact pin; only src/pysandbox/landlock_sandbox.rs names it.
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "=0.4.8"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.4"
 

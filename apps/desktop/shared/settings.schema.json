@@ -519,6 +519,15 @@
       "scope": "global"
     },
     {
+      "key": "features.python.enabled",
+      "label": "Python sandbox",
+      "description": "Turns the Python sandbox feature on or off.",
+      "category": "Features",
+      "type": "boolean",
+      "default": true,
+      "scope": "global"
+    },
+    {
       "key": "features.bases.enabled",
       "label": "Bases",
       "description": "Turns the Bases feature on or off.",

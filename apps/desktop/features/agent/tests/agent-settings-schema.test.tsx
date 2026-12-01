@@ -38,9 +38,12 @@ const DEFAULT_ALLOWED = [
   "Bash(writer version)",
 ];
 
-// the OpenCode feature's keys (`agent.opencode.*`) are its own fragment and test
+// the OpenCode and Python sandbox features' keys (`agent.opencode.*`, `agent.python.*`) are their own fragments and tests
 const agent = SETTINGS_SCHEMA.filter(
-  (d) => d.key.startsWith("agent.") && !d.key.startsWith("agent.opencode."),
+  (d) =>
+    d.key.startsWith("agent.") &&
+    !d.key.startsWith("agent.opencode.") &&
+    !d.key.startsWith("agent.python."),
 );
 const byKey = (k: string) => agent.find((d) => d.key === k)!;
 

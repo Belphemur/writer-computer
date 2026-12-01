@@ -1,0 +1,51 @@
+//! The Rust half of the built-in feature `python` (ADR 2026-11-30 "Run the agent's Python in a
+//! sandbox through Writer's MCP server", spec `SPECs/agent-python-sandbox-spec.md`).
+//!
+//! The engine is Tauri-free and lives in `crate::pysandbox` (toolchain, sandbox, staging, the run).
+//! This folder is the glue and the contributions:
+//!
+//! - `cli.rs`: the `writer run_python` command. The MCP server turns every registry command into
+//!   a tool, so the tool reaches Claude, OpenCode and any later backend with no wiring of its own;
+//! - the `writer-python` agent skill (`../skills/`), contributed to the managed skills.
+//!
+//! There is no state, no Tauri command and no hook. Switch off (`features.python.enabled`):
+//! `writer run_python` answers that the feature is off (so the tool is not listed), and the skill is
+//! not installed.
+
+mod cli;
+
+use crate::cli::registry::CommandSpec;
+use crate::features::Feature;
+use crate::managed_skills::{BundledFile, BundledSkill};
+use tauri::Runtime;
+
+pub struct Python;
+
+static SKILLS: &[BundledSkill] = &[BundledSkill {
+    name: "writer-python",
+    files: &[BundledFile {
+        rel: "SKILL.md",
+        content: include_str!("../skills/writer-python/SKILL.md"),
+    }],
+}];
+
+impl<R: Runtime> Feature<R> for Python {
+    fn manifest_source(&self) -> &'static str {
+        include_str!("../feature.json")
+    }
+
+    fn settings_source(&self) -> Option<&'static str> {
+        Some(include_str!("../settings.schema.json"))
+    }
+
+    fn cli_commands(&self) -> &'static [CommandSpec] {
+        cli::COMMANDS
+    }
+
+    fn skills(&self) -> &'static [BundledSkill] {
+        SKILLS
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -43,6 +43,7 @@ mod plugin_store;
 mod plugins;
 mod process_run;
 pub mod property_types;
+pub mod pysandbox;
 pub mod relocate;
 pub mod spellcheck;
 mod state;

@@ -351,6 +351,12 @@ mod tests {
 
     const ELSEWHERE: &[Exempt] = &[
         Exempt {
+            file: "pysandbox/run.rs",
+            call: "Command::new(&wrapped.program)",
+            cfg: None,
+            why: "env_clear + the run's few names, taken from `agent::env::child_env` over `host_env::vars_utf8`",
+        },
+        Exempt {
             file: "agent/binary.rs",
             call: "Command::new(program)",
             cfg: None,

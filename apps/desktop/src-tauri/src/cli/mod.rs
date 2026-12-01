@@ -321,18 +321,21 @@ pub fn is_parity_invocation(args: &[String]) -> bool {
 
 /// Why a command of a built-in feature cannot run: the feature's switch (`features.<id>.enabled`
 /// in the app's global settings) is off. `None` for core commands and for a feature that is on.
-/// The one gate for every feature's CLI commands (`CommandSpec::feature`).
+/// The one gate for every feature's CLI commands (`CommandSpec::feature`), then the command's own
+/// extra condition (`CommandSpec::gate`).
 pub(crate) fn feature_off(spec: &registry::CommandSpec, env: &Env) -> Option<String> {
-    let id = spec.feature?;
-    let on = env
-        .data_dir()
-        .map_or(true, |dir| crate::features::cli_enabled(&dir, id));
-    (!on).then(|| {
-        format!(
-            "{}: the {id} feature is turned off (features.{id}.enabled); turn it on in Writer's Settings > Features",
-            spec.name
-        )
-    })
+    if let Some(id) = spec.feature {
+        let on = env
+            .data_dir()
+            .map_or(true, |dir| crate::features::cli_enabled(&dir, id));
+        if !on {
+            return Some(format!(
+                "{}: the {id} feature is turned off (features.{id}.enabled); turn it on in Writer's Settings > Features",
+                spec.name
+            ));
+        }
+    }
+    spec.gate.and_then(|gate| gate(env))
 }
 
 /// Run one invocation. `argv` excludes the program name.

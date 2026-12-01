@@ -33,6 +33,13 @@ pub struct CommandSpec {
     /// The built-in feature that contributes this command (`features::Feature::cli_commands`):
     /// while its switch is off the command reports that instead of running. `None` for core.
     pub feature: Option<&'static str>,
+    /// The command reaches outside the machine (the network): the MCP tool says so
+    /// (`openWorldHint`), and a client may treat it more carefully than a local one.
+    pub open_world: bool,
+    /// An extra condition on the command being available, checked where the feature switch is: a
+    /// reason it is not (a setting is off, the OS cannot), `None` when it is. While it gives one the
+    /// command reports it instead of running and is not served as a tool.
+    pub gate: Option<fn(&super::Env) -> Option<String>>,
 }
 
 pub(crate) const fn p(name: &'static str, desc: &'static str) -> ParamSpec {
@@ -116,6 +123,8 @@ macro_rules! cmd {
             run: $run,
             writes: $crate::cli::registry::access!($access),
             feature: None,
+            open_world: false,
+            gate: None,
         }
     };
 }

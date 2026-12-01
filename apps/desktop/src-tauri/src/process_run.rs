@@ -45,6 +45,10 @@ pub struct RunOptions {
     pub stdin: Option<Vec<u8>>,
     /// At most this many bytes are kept of each of stdout and stderr.
     pub max_out: u64,
+    /// Kill the child's whole process group when the child exits by itself, so a background
+    /// process it left behind (`sleep 60 &`) cannot outlive the run or hold its pipes open.
+    /// Off for `git` and the like, whose helpers may be meant to stay.
+    pub kill_group_on_exit: bool,
 }
 
 impl RunOptions {
@@ -53,6 +57,7 @@ impl RunOptions {
             timeout,
             stdin: None,
             max_out: DEFAULT_MAX_OUT,
+            kill_group_on_exit: false,
         }
     }
 
@@ -71,11 +76,95 @@ impl RunOptions {
         self.max_out = bytes;
         self
     }
+
+    pub fn kill_group_on_exit(mut self) -> Self {
+        self.kill_group_on_exit = true;
+        self
+    }
 }
 
-/// Runs `cmd` to its end, to `opts.timeout`, or until the scope stops (the whole process group is
-/// killed then). Pipes the caller left as `Stdio::piped()` are drained; the others are ignored.
-pub fn run(spawner: &Spawner, mut cmd: Command, opts: &RunOptions) -> Result<Output, RunError> {
+/// How much of a stream [`run_to_end`] keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keep {
+    /// The first `RunOptions::max_out` bytes; the reader then stops, so a child that goes on
+    /// writing meets a closed pipe (what [`run`] does).
+    Head,
+    /// The first and the last `RunOptions::max_out / 2` bytes, with a note where the middle was
+    /// cut; the pipe is drained to its end, so the child is never blocked by it. For output a
+    /// person or a model reads, where the end (a traceback) matters as much as the start.
+    Ends,
+}
+
+/// What [`run_to_end`] reports: the output, whether the timeout ended the run, and how many bytes
+/// [`Keep::Ends`] cut from the middle of the streams.
+#[derive(Debug)]
+pub struct Finished {
+    pub output: Output,
+    pub timed_out: bool,
+    pub cut: u64,
+}
+
+/// Has the child exited, without reaping it? Its process group id stays reserved until it is
+/// reaped, so the group can be signalled with no risk of hitting a reused id.
+#[cfg(unix)]
+fn exited_unreaped(pid: u32) -> bool {
+    // SAFETY: `waitid` with WNOWAIT only reads the state of a child of this process into `info`.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let r = libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        );
+        #[cfg(target_os = "linux")]
+        let waited = info.si_pid();
+        #[cfg(not(target_os = "linux"))]
+        let waited = info.si_pid;
+        r == 0 && waited != 0
+    }
+}
+
+#[cfg(not(unix))]
+fn exited_unreaped(_: u32) -> bool {
+    false
+}
+
+/// One stream's reader: the kept text and the number of bytes left out.
+fn read_kept(pipe: &mut dyn Read, keep: Keep, cap: u64) -> (Vec<u8>, u64) {
+    if keep == Keep::Head {
+        let mut buf = Vec::new();
+        let _ = pipe.take(cap).read_to_end(&mut buf);
+        return (buf, 0);
+    }
+    let half = (cap / 2) as usize;
+    let (mut head, mut tail) = (Vec::new(), std::collections::VecDeque::<u8>::new());
+    let (mut cut, mut chunk) = (0u64, [0u8; 8192]);
+    loop {
+        let n = match pipe.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let room = half.saturating_sub(head.len()).min(n);
+        head.extend_from_slice(&chunk[..room]);
+        tail.extend(&chunk[room..n]);
+        let excess = tail.len().saturating_sub(half);
+        tail.drain(..excess);
+        cut += excess as u64;
+    }
+    head.extend(tail);
+    (head, cut)
+}
+
+/// [`run`] to its end, with the choice of what to keep ([`Keep`]) and the output of a run the
+/// timeout ended (the whole group is killed first). `Ends` keeps the cut's position out of the
+/// text: the caller says that it cut, from [`Finished::cut`].
+pub fn run_to_end(
+    spawner: &Spawner,
+    mut cmd: Command,
+    opts: &RunOptions,
+    keep: Keep,
+) -> Result<Finished, RunError> {
     if opts.stdin.is_some() {
         cmd.stdin(Stdio::piped());
     }
@@ -96,14 +185,13 @@ pub fn run(spawner: &Spawner, mut cmd: Command, opts: &RunOptions) -> Result<Out
             return Err(RunError::Cancelled);
         }
     }
-    let (tx, rx) = mpsc::channel::<(bool, String)>();
+    let (tx, rx) = mpsc::channel::<(bool, Vec<u8>, u64)>();
     let cap = opts.max_out;
     let drain = |is_err: bool, mut pipe: Box<dyn Read + Send>| {
         let tx = tx.clone();
         spawner.spawn("run-io", move |_| {
-            let mut buf = Vec::new();
-            let _ = pipe.by_ref().take(cap).read_to_end(&mut buf);
-            let _ = tx.send((is_err, String::from_utf8_lossy(&buf).into_owned()));
+            let (buf, cut) = read_kept(&mut pipe, keep, cap);
+            let _ = tx.send((is_err, buf, cut));
         })
     };
     let mut pending = 0;
@@ -123,9 +211,14 @@ pub fn run(spawner: &Spawner, mut cmd: Command, opts: &RunOptions) -> Result<Out
     }
     drop(tx);
     let start = Instant::now();
+    let mut timed_out = false;
     let status = loop {
+        if opts.kill_group_on_exit && exited_unreaped(child.id()) {
+            // kills the group's leftovers, then reaps (the exit status is kept)
+            child.kill();
+        }
         match child.try_wait() {
-            Ok(Some(s)) => break s,
+            Ok(Some(s)) => break Some(s),
             Ok(None) => {}
             Err(e) => return Err(RunError::Io(e.kind().to_string())),
         }
@@ -135,27 +228,56 @@ pub fn run(spawner: &Spawner, mut cmd: Command, opts: &RunOptions) -> Result<Out
         }
         if start.elapsed() > opts.timeout {
             child.kill();
-            return Err(RunError::Timeout);
+            timed_out = true;
+            break None;
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    if spawner.token().is_cancelled() {
+    if !timed_out && spawner.token().is_cancelled() {
         // the scope stopped and killed the child's group under us
         return Err(RunError::Cancelled);
     }
-    let (mut stdout, mut stderr) = (String::new(), String::new());
+    if timed_out && keep == Keep::Head {
+        // `run`'s callers get no output from a timeout: do not wait for pipes a grandchild may
+        // hold open
+        return Ok(Finished {
+            output: Output {
+                code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            timed_out,
+            cut: 0,
+        });
+    }
+    let wait = Duration::from_secs(if timed_out { 2 } else { 5 });
+    let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+    let (mut stdout, mut stderr, mut cut) = (String::new(), String::new(), 0);
     for _ in 0..pending {
-        match rx.recv_timeout(Duration::from_secs(5)) {
-            Ok((false, t)) => stdout = t,
-            Ok((true, t)) => stderr = t,
+        match rx.recv_timeout(wait) {
+            Ok((false, b, c)) => (stdout, cut) = (text(b), cut + c),
+            Ok((true, b, c)) => (stderr, cut) = (text(b), cut + c),
             Err(_) => break,
         }
     }
-    Ok(Output {
-        code: status.code(),
-        stdout,
-        stderr,
+    Ok(Finished {
+        output: Output {
+            code: status.and_then(|s| s.code()),
+            stdout,
+            stderr,
+        },
+        timed_out,
+        cut,
     })
+}
+
+/// Runs `cmd` to its end, to `opts.timeout`, or until the scope stops (the whole process group is
+/// killed then). Pipes the caller left as `Stdio::piped()` are drained; the others are ignored.
+pub fn run(spawner: &Spawner, cmd: Command, opts: &RunOptions) -> Result<Output, RunError> {
+    match run_to_end(spawner, cmd, opts, Keep::Head)? {
+        f if f.timed_out => Err(RunError::Timeout),
+        f => Ok(f.output),
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -214,6 +336,70 @@ mod tests {
         let big = "x".repeat(1 << 20);
         let r = run(&Spawner::detached(), sh("sleep 30"), &opts(200).stdin(big));
         assert_eq!(r.unwrap_err(), RunError::Timeout);
+    }
+
+    fn finished(script: &str, ms: u64, keep: Keep, max_out: u64, kill: bool) -> Finished {
+        let mut o = opts(ms).max_out(max_out);
+        o.kill_group_on_exit = kill;
+        run_to_end(&Spawner::detached(), sh(script), &o, keep).unwrap()
+    }
+
+    #[test]
+    fn ends_keeps_the_first_and_last_halves_and_counts_the_cut() {
+        let f = finished(
+            "printf 0123456789; printf abcdefghij",
+            5000,
+            Keep::Ends,
+            8,
+            false,
+        );
+        assert_eq!(f.output.stdout, "0123ghij");
+        assert_eq!(f.cut, 12);
+        // under the cap nothing is cut
+        let f = finished("printf hello", 5000, Keep::Ends, 64, false);
+        assert_eq!((f.output.stdout.as_str(), f.cut), ("hello", 0));
+    }
+
+    #[test]
+    fn a_timed_out_run_with_ends_returns_what_it_printed() {
+        let t = Instant::now();
+        let f = finished("echo begun; sleep 30", 1500, Keep::Ends, 64, false);
+        assert!(f.timed_out && f.output.code.is_none());
+        assert_eq!(f.output.stdout, "begun\n");
+        assert!(t.elapsed() < Duration::from_secs(8));
+        // `run` keeps its old answer, at once
+        let t = Instant::now();
+        let r = run(
+            &Spawner::detached(),
+            sh("sleep 30 & echo x; sleep 30"),
+            &opts(300),
+        );
+        assert_eq!(r.unwrap_err(), RunError::Timeout);
+        assert!(t.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_background_child_does_not_outlive_a_run_that_asked_for_its_group_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let script = format!("sleep 60 &\necho $! > {}\necho hi", pid_file.display());
+        let t = Instant::now();
+        let f = finished(&script, 20_000, Keep::Ends, 64, true);
+        assert_eq!((f.output.code, f.output.stdout.as_str()), (Some(0), "hi\n"));
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        // SAFETY: signal 0 only asks whether the process exists
+        assert_ne!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "the background child is alive"
+        );
     }
 
     #[test]

@@ -126,7 +126,7 @@ fn tool_json(spec: &CommandSpec) -> Value {
     if !required.is_empty() {
         schema["required"] = json!(required);
     }
-    let mut annotations = json!({ "readOnlyHint": !spec.writes, "openWorldHint": false });
+    let mut annotations = json!({ "readOnlyHint": !spec.writes, "openWorldHint": spec.open_world });
     if spec.writes {
         annotations["destructiveHint"] = json!(true);
     }
@@ -529,10 +529,12 @@ mod tests {
         let tools = r["result"]["tools"].as_array().unwrap();
         let listed: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         let expected: Vec<String> = registry::commands()
-            .filter(|c| !EXCLUDED.contains(&c.name))
+            .filter(|c| !EXCLUDED.contains(&c.name) && feature_off(c, &f.env()).is_none())
             .map(tool_name)
             .collect();
         assert_eq!(listed, expected);
+        // a command with an unmet gate (`run_python_online` while its setting is off) is not a tool
+        assert!(!listed.contains(&"run_python_online"));
         for name in EXCLUDED {
             assert!(registry::find(name).is_some(), "{name} is not a command");
             assert!(!listed.contains(&name.replace(':', "_").as_str()));

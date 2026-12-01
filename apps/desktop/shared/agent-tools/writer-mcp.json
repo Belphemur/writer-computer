@@ -22,6 +22,16 @@
       "args": {
         "primary": ["file", "path"]
       }
+    },
+    {
+      "match": "^run_python(_online)?$",
+      "kind": "execute",
+      "past": "Ran Python",
+      "present": "Running Python",
+      "noun": ["script", "scripts"],
+      "args": {
+        "primary": ["files", "dependencies"]
+      }
     }
   ]
 }

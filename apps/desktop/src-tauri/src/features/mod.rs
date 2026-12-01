@@ -146,6 +146,8 @@ pub(crate) mod obsidian_host;
 pub(crate) mod opencode;
 #[path = "../../../features/pdf/rust/mod.rs"]
 pub(crate) mod pdf;
+#[path = "../../../features/python/rust/mod.rs"]
+mod python;
 #[path = "../../../features/spellcheck/rust/mod.rs"]
 mod spellcheck;
 #[path = "../../../features/tasks/rust/mod.rs"]
@@ -390,6 +392,7 @@ pub fn registry<R: Runtime>() -> Vec<&'static dyn Feature<R>> {
         &obsidian_host::ObsidianHost,
         &opencode::Opencode,
         &pdf::Pdf,
+        &python::Python,
         &spellcheck::Spellcheck,
         &tasks::Tasks,
     ]
@@ -1252,6 +1255,7 @@ mod tests {
                 "obsidian-host",
                 "opencode",
                 "pdf",
+                "python",
                 "spellcheck",
                 "tasks"
             ]
@@ -1305,8 +1309,8 @@ mod tests {
         let reloaded = Settings::new(dir.path().to_path_buf()).unwrap();
         assert_eq!(
             plan(registry::<Wry>(), &reloaded).len(),
-            15,
-            "the agent, bases, code-files, dataview, excalidraw, git, graph, heading-colors, icons, lint, obsidian-host, opencode, pdf, spellcheck and tasks still start"
+            16,
+            "the agent, bases, code-files, dataview, excalidraw, git, graph, heading-colors, icons, lint, obsidian-host, opencode, pdf, python, spellcheck and tasks still start"
         );
         // an unrelated write keeps the line instead of tripping over it
         s.set_global(
@@ -1515,6 +1519,8 @@ mod tests {
                 "icon:remove",
                 "lint",
                 "lint:fix",
+                "run_python",
+                "run_python_online",
                 "check",
                 "task:add",
                 "task:done",
@@ -1536,6 +1542,8 @@ mod tests {
                 "dataview"
             } else if c.name == "lint" || c.name == "lint:fix" {
                 "lint"
+            } else if c.name.starts_with("run_python") {
+                "python"
             } else if c.name == "check" {
                 "spellcheck"
             } else {
@@ -1549,7 +1557,8 @@ mod tests {
                 "writer-excalidraw",
                 "writer-diagram",
                 "writer-git",
-                "writer-lint"
+                "writer-lint",
+                "writer-python"
             ]
         );
         assert!(index_ddl().is_empty());
@@ -1559,11 +1568,11 @@ mod tests {
             .all(|c| c.is_ascii_digit()));
         assert_eq!(
             crate::cli::registry::commands().count(),
-            crate::cli::registry::COMMANDS.len() + 31
+            crate::cli::registry::COMMANDS.len() + 33
         );
         assert_eq!(
             crate::managed_skills::all_skills().count(),
-            crate::managed_skills::SKILLS.len() + 5
+            crate::managed_skills::SKILLS.len() + 6
         );
     }
 

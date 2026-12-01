@@ -1,0 +1,134 @@
+//! Sandboxed Python for every agent (ADR 2026-11-30 "Run the agent's Python in a sandbox through
+//! Writer's MCP server", spec `SPECs/agent-python-sandbox-spec.md`). Tauri-free: the `run_python`
+//! tool is the `writer run_python` command of the built-in feature `python`
+//! (`features/python/`), served to every backend by `writer mcp`; this module is the engine.
+//!
+//! A run, in order:
+//!
+//! 1. the requirements (`deps`) and the toolchain (`toolchain`: `uv`, else `python3`) are decided,
+//!    and a sandbox is found (`policy::host`). With none, nothing runs.
+//! 2. a fresh private folder is made (`stage`), the script written to it and the listed vault
+//!    files copied in, read-only.
+//! 3. with uv, a virtual environment holding the requirements is made once per requirement set
+//!    and kept (`run::ensure_env`): the only phase with network, run by `uv` alone, wheels only
+//!    (`--no-build`: no package code runs while installing), writing only to uv's cache and the
+//!    environment.
+//! 4. the script runs with `python -I` in the sandbox (`policy`): reads only the system, the
+//!    interpreter and the environment, writes only its folder, no network unless the setting
+//!    says so; a wall-clock timeout kills the process group; output is capped to its first and
+//!    last bytes; memory and file size are limited where the OS can.
+//!
+//! Nothing here installs a tool, writes outside Writer's own folder or logs a script, its output
+//! or a path.
+
+mod deps;
+mod envs;
+mod landlock_sandbox;
+mod policy;
+mod run;
+mod stage;
+mod toolchain;
+
+pub use deps::parse_list as file_list;
+pub use policy::{
+    host, install_hint, pick, Bubblewrap, Landlock, Policy, Reads, Sandbox, SandboxExec, Wrapped,
+};
+pub use run::{run, Context, Report};
+pub use toolchain::Toolchain;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// How to install uv, for a message (the agent relays it; nothing here runs it).
+pub const UV_HINT: &str = "brew install uv, or curl -LsSf https://astral.sh/uv/install.sh | sh";
+
+/// What a run may use up.
+#[derive(Debug, Clone)]
+pub struct Limits {
+    /// The most the install phase may take.
+    pub install_timeout: Duration,
+    /// Bytes kept of each of stdout and stderr (their first and last halves).
+    pub max_out: u64,
+    /// Address space of the script (Linux; macOS does not enforce it).
+    pub memory: u64,
+    /// The largest file the script can write.
+    pub file: u64,
+    /// The most bytes and files of the vault staged for a run.
+    pub stage_bytes: u64,
+    pub stage_files: usize,
+    /// The most kept environments and the most bytes they take (least recently used go first).
+    pub max_envs: usize,
+    pub max_env_bytes: u64,
+    /// An environment used within this long is not trimmed (see `envs::trim`).
+    pub env_grace: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            install_timeout: Duration::from_secs(180),
+            max_out: 64 * 1024,
+            memory: 4 << 30,
+            file: 256 << 20,
+            stage_bytes: 32 << 20,
+            stage_files: 500,
+            max_envs: 8,
+            max_env_bytes: 2 << 30,
+            env_grace: Duration::from_secs(60),
+        }
+    }
+}
+
+/// The person's settings (`agent.python.*`).
+#[derive(Debug, Clone, Default)]
+pub struct Settings {
+    /// `agent.python.binary`: a `uv` or `python` to use instead of searching.
+    pub binary: Option<PathBuf>,
+    /// `agent.python.network`: scripts may use the network (off by default).
+    pub network: bool,
+}
+
+/// The default and the most a script may run, in seconds (the tool's `timeout=`).
+pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
+pub const MAX_TIMEOUT_SECS: u64 = 300;
+
+/// One call of the tool.
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub code: String,
+    /// The `dependencies` parameter as given: one requirement per line.
+    pub dependencies: String,
+    /// Vault-relative files or folders the script may read.
+    pub files: Vec<String>,
+    pub timeout: Duration,
+}
+
+/// Why a run did not happen. The text is what the agent reads, so it says what to do.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("no Python found. Install uv ({UV_HINT}) or Python 3, or point agent.python.binary in Writer's settings at one; Writer installs nothing by itself")]
+    NoRuntime,
+    #[error("the script needs dependencies, which only uv installs, and uv was not found. Install it ({UV_HINT}), or use the standard library only")]
+    NeedsUv,
+    #[error("agent.python.binary: {0}")]
+    BadBinary(String),
+    #[error("{0}")]
+    BadDependency(String),
+    #[error("{0}")]
+    BadFile(String),
+    #[error("no sandbox on this machine ({0}); Writer does not run code without one")]
+    NoSandbox(String),
+    #[error("installing the dependencies failed: {0}")]
+    Install(String),
+    #[error("could not run the script: {0}")]
+    Io(String),
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::Io(e.kind().to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests;

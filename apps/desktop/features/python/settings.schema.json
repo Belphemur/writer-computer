@@ -1,0 +1,24 @@
+{
+  "settings": [
+    {
+      "key": "agent.python.binary",
+      "label": "Python tool",
+      "description": "Absolute path of the uv or python program that runs scripts. Leave blank to find uv, then python3.",
+      "category": "Agent",
+      "type": "string",
+      "scope": "global",
+      "default": "",
+      "normalize": "trim",
+      "placeholder": "Auto-detect"
+    },
+    {
+      "key": "agent.python.network",
+      "label": "Python online runs",
+      "description": "Let agents use run_python_online, scripts with network access. It asks every time; macOS only for now. Off: scripts run offline; dependencies are still installed first.",
+      "category": "Agent",
+      "type": "boolean",
+      "scope": "global",
+      "default": false
+    }
+  ]
+}

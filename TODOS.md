@@ -66,6 +66,8 @@ Done in code and tested (Rust and jsdom). Not yet seen in a running app. One lin
 
 ## Up Next
 
+- Python sandbox for agents (feature `python`, `run_python` and `run_python_online`): [`SPECs/agent-python-sandbox-spec.md`](SPECs/agent-python-sandbox-spec.md), ADR 2026-11-30. Review: real session check on Linux (`bwrap`), and the Landlock fallback; follow-ups: an `outputs` list, `host_env` routing (issue #4).
+
 Open code tasks.
 
 - [ ] Review: the IPC wrapper logs raw error text, which can contain vault-relative paths
