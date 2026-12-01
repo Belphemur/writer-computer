@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Editor: the spelling, grammar and lint card stays on Writer's own surface in dark mode even when an Obsidian plugin styles CodeMirror tooltips.
 - OpenCode: a message queued while the agent works joins the turn after the running tool call, as with Claude, instead of waiting for the whole turn to end.
 - Agent: Claude and OpenCode are told to use `run_python` for Python and data work, and shell `python`, `pip`, `uv run` and `uvx` (plus `curl` and `wget` while online runs are on) are blocked whenever the sandbox can run; Settings "Shell Python" allows them again for code projects.
 - Git: setting up version history in a new folder follows the git installation's own config (`init.defaultBranch`) like every other repository Writer opens.
