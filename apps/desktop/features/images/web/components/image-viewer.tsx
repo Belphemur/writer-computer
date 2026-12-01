@@ -7,7 +7,7 @@ import { useZoomGestures } from "@/hooks/use-zoom-gestures";
 import type { PageViewProps } from "@/lib/features/slots";
 import { logger } from "@/lib/logger";
 import { getFileName } from "@/lib/paths";
-import { openAttachmentInDefaultApp, readFile } from "@/lib/tauri";
+import { openFileInDefaultApp, readFile } from "@/lib/tauri";
 import { ZOOM_STEP, type Point, type Size } from "@/lib/viewer-zoom";
 import { useDiskStore, withVersion } from "../disk-sync";
 import { svgIntrinsicSize } from "../lib/svg-size";
@@ -191,7 +191,7 @@ export function ImageViewer({ location, isActive }: PageViewProps<ImageLocation>
               className="rounded-md border border-[var(--line-subtle)] px-2.5 py-1 text-[var(--text-primary)] hover:bg-[var(--item-hover-bg)]"
               onClick={() => {
                 setOpenError(false);
-                openAttachmentInDefaultApp(path).catch((error: unknown) => {
+                openFileInDefaultApp(path).catch((error: unknown) => {
                   logger.warn("images", `open in default app failed: ${String(error)}`);
                   setOpenError(true);
                 });

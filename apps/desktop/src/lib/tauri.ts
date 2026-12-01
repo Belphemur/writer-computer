@@ -167,9 +167,16 @@ export async function readDocument(path: string): Promise<Uint8Array> {
   return new Uint8Array(await invoke<ArrayBuffer>("read_document", { path }));
 }
 
-/** An image or PDF file in the OS default app (Rust refuses any other type). */
-export function openAttachmentInDefaultApp(path: string): Promise<void> {
-  return invoke("open_attachment_in_default_app", { path });
+/** A link's URL in the system browser: Rust checks the scheme (http, https, mailto) and starts the
+ *  browser with the user's environment. Only `link-activation.ts` calls it. */
+export function openExternalUrl(url: string): Promise<void> {
+  return invoke("open_external_url", { url });
+}
+
+/** A file in the OS default app (a link's file, the viewers' fallback): a path this window may
+ *  reach, never something the system would run (a script, an app bundle, an executable). */
+export function openFileInDefaultApp(path: string): Promise<void> {
+  return invoke("open_file_in_default_app", { path });
 }
 
 // Workspace commands

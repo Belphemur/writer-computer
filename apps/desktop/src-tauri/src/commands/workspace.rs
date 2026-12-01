@@ -14,7 +14,6 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
-use tauri_plugin_opener::OpenerExt;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WorkspaceInfo {
@@ -287,6 +286,7 @@ fn launch_terminal(
 
     for launch in specs {
         let mut command = Command::new(&launch.program);
+        crate::host_env::apply(&mut command);
         command.args(&launch.args).current_dir(&launch.current_dir);
 
         #[cfg(target_os = "windows")]
@@ -350,9 +350,7 @@ pub async fn open_workspace_in_file_manager(
     let (root, epoch) = state.workspace_snapshot().ok_or(AppError::NoWorkspace)?;
     tauri::async_runtime::spawn_blocking(move || {
         open_workspace_in_file_manager_for_snapshot(&state, &root, epoch, |live_root| {
-            app.opener()
-                .open_path(live_root.to_string_lossy().into_owned(), None::<String>)
-                .map_err(|error| AppError::Io(error.to_string()))
+            crate::system_open::open_path(live_root).map_err(AppError::Io)
         })
     })
     .await

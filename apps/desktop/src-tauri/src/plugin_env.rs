@@ -25,6 +25,7 @@ pub const PROBE_MAX_PATHS: usize = 256;
 /// whatever banner or rc-file noise surrounds it. SIGKILLs the group on timeout.
 pub fn run_login_shell(shell: &str, args: &[&str], timeout: Duration) -> Option<String> {
     let mut cmd = Command::new(shell);
+    crate::host_env::apply(&mut cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -109,8 +110,10 @@ impl Default for LoginPathCache {
 
 static LOGIN_PATH: LoginPathCache = LoginPathCache::new();
 
-fn app_path() -> String {
-    std::env::var("PATH").unwrap_or_default()
+pub(crate) fn app_path() -> String {
+    crate::host_env::var("PATH")
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// The user's login-shell PATH (cached). Blocks up to 10 s the first time.
@@ -372,7 +375,7 @@ pub fn os_info_from(vars: impl Iterator<Item = (String, String)>, login_path: &s
 }
 
 pub fn os_info() -> OsInfo {
-    os_info_from(std::env::vars(), &login_path())
+    os_info_from(crate::host_env::vars_utf8().into_iter(), &login_path())
 }
 
 /* ----------------------------------------------------------------- probe */
@@ -722,6 +725,7 @@ const LAUNCHABLE_EXTENSIONS: &[&str] = &[
     "pl",
     "js",
     "mjs",
+    "cjs",
 ];
 
 /// Resolve the path a plugin asked the system to open or reveal (`shell.openPath`,
@@ -748,28 +752,138 @@ pub fn openable_target(
     if !inside {
         return Err("EACCES: only the vault and agent config folders can be opened".into());
     }
-    let ext = canon
+    refuse_launchable(&canon)?;
+    Ok(canon)
+}
+
+/// Refuse what the system would run rather than show: a launchable extension, an `.app` bundle,
+/// or a file with an executable bit. Fail closed: exFAT, FAT, NTFS and SMB mounts and macOS
+/// report `0777` for every file, and `open` hands an extension-less executable to Terminal, so
+/// the bit counts everywhere (`0777` included) unless the extension is a known document type
+/// (`is_known_type`: the render and document types of `shared/attachments.json`, notes, the code
+/// extensions of the setting), which the system shows (so a `0755` `.png` opens too), or the file
+/// is on a Linux mount that cannot execute anything (`noexec`) and has some other extension.
+/// An extension-less file with the bit is always refused. The one check for a plugin's
+/// `shell.openPath` and for a link's file (`open_file_in_default_app`).
+pub fn refuse_launchable(path: &Path) -> Result<(), String> {
+    let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     if LAUNCHABLE_EXTENSIONS.contains(&ext.as_str()) {
-        return Err(format!("EPERM: .{ext} items are never opened by a plugin"));
+        return Err(format!("EPERM: .{ext} items are never opened"));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(m) = canon.metadata() {
-            if m.is_file() && m.permissions().mode() & 0o111 != 0 {
-                return Err("EPERM: executable files are never opened by a plugin".into());
+        if let Ok(m) = path.metadata() {
+            if m.is_file()
+                && exec_bit_refuses(
+                    m.permissions().mode(),
+                    &ext,
+                    || is_known_type(&path.file_name().unwrap_or_default().to_string_lossy()),
+                    || on_noexec_mount(path),
+                )
+            {
+                return Err("EPERM: executable files are never opened".into());
             }
         }
     }
-    Ok(canon)
+    Ok(())
+}
+
+/// Whether the file called `name` is a type the system shows rather than runs: an image or a
+/// document (`attachments`), or any kind of the file-kind registry except code (notes, bases,
+/// drawings...). A code file with an executable bit is refused: there the bit is exactly where
+/// "show" and "run" get confused.
+fn is_known_type(name: &str) -> bool {
+    crate::attachments::is_render_name(name)
+        || crate::attachments::is_document_name(name)
+        || !matches!(crate::code_files::kind_id_of_name(name), "" | "code")
+}
+
+/// The pure rule of [`refuse_launchable`] for a file's `mode`; `noexec` is asked only when it
+/// can decide (an extension that is neither empty nor a known type).
+fn exec_bit_refuses(
+    mode: u32,
+    ext: &str,
+    known: impl FnOnce() -> bool,
+    noexec: impl FnOnce() -> bool,
+) -> bool {
+    if mode & 0o111 == 0 || ext.is_empty() {
+        return mode & 0o111 != 0;
+    }
+    !known() && !noexec()
+}
+
+/// Linux: the file's mount ignores executable bits (`ST_NOEXEC`). Anywhere else, or when the
+/// mount cannot be read, `false`: the bit counts.
+#[cfg(target_os = "linux")]
+fn on_noexec_mount(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a NUL-terminated path and `st` a zeroed statvfs the call fills in.
+    let rc = unsafe { libc::statvfs(c.as_ptr(), &mut st) };
+    rc == 0 && (st.f_flag & libc::ST_NOEXEC) != 0
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn on_noexec_mount(_path: &Path) -> bool {
+    false
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_exec_bit_fails_closed_unless_the_type_is_known_or_the_mount_is_noexec() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, mode: u32| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, "x").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            p
+        };
+        // an extension-less file with the bit is refused, 0777 (an exFAT/SMB/macOS mount) included
+        assert!(refuse_launchable(&file("tool", 0o777)).is_err());
+        assert!(refuse_launchable(&file("tool2", 0o755)).is_err());
+        // a known document or attachment type opens whatever the bit says
+        assert!(refuse_launchable(&file("a.png", 0o777)).is_ok());
+        assert!(refuse_launchable(&file("b.png", 0o755)).is_ok());
+        assert!(refuse_launchable(&file("n.md", 0o755)).is_ok());
+        assert!(refuse_launchable(&file("d.pdf", 0o777)).is_ok());
+        // notes, bases and drawings are shown; a code file with the bit is refused, without it opens
+        assert!(refuse_launchable(&file("x.base", 0o755)).is_ok());
+        assert!(refuse_launchable(&file("x.excalidraw.md", 0o755)).is_ok());
+        assert!(refuse_launchable(&file("x.rs", 0o755)).is_err());
+        assert!(refuse_launchable(&file("x.lua", 0o755)).is_err());
+        assert!(refuse_launchable(&file("y.lua", 0o644)).is_ok());
+        for ext in ["js", "mjs", "cjs"] {
+            assert!(
+                refuse_launchable(&file(&format!("s.{ext}"), 0o644)).is_err(),
+                "{ext}"
+            );
+        }
+        // an unknown type with the bit is refused on a normal mount, never without the bit
+        assert!(refuse_launchable(&file("x.bin", 0o755)).is_err());
+        assert!(refuse_launchable(&file("y.bin", 0o644)).is_ok());
+        // a launchable extension is refused without any bit
+        assert!(refuse_launchable(&file("z.desktop", 0o644)).is_err());
+    }
+
+    #[test]
+    fn a_noexec_mount_relaxes_only_unknown_extensions() {
+        assert!(!exec_bit_refuses(0o777, "bin", || false, || true));
+        assert!(exec_bit_refuses(0o777, "bin", || false, || false));
+        // extension-less stays refused even there
+        assert!(exec_bit_refuses(0o777, "", || true, || true));
+        assert!(!exec_bit_refuses(0o644, "", || false, || false));
+    }
 
     #[test]
     fn extra_path_is_prepended_and_relative_entries_dropped() {

@@ -319,7 +319,7 @@ fn locate_here(
     program: &Program,
     override_path: Option<&str>,
 ) -> (Option<(PathBuf, BinarySource)>, Vec<String>) {
-    let app = std::env::var("PATH").unwrap_or_default();
+    let app = crate::plugin_env::app_path();
     // the login shell is only needed without an override
     let login = if override_path.is_some_and(|o| !o.trim().is_empty()) {
         String::new()

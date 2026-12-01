@@ -10,7 +10,9 @@ pub trait Clipboard {
 pub struct SystemClipboard;
 
 fn pipe_to(program: &str, args: &[&str], text: &str) -> Result<(), std::io::Error> {
-    let mut child = Command::new(program)
+    let mut cmd = Command::new(program);
+    crate::host_env::apply(&mut cmd);
+    let mut child = cmd
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

@@ -4,7 +4,6 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
-vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 const nav = vi.hoisted(() => ({
   navigateToFile: vi.fn(),
   openFileFromLink: vi.fn(),

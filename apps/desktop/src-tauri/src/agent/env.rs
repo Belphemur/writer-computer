@@ -138,8 +138,7 @@ pub fn with_memory_mode(
 /// first time: call from a blocking thread).
 pub fn current(launcher_dir: Option<&Path>) -> Vec<(String, String)> {
     child_env(
-        std::env::vars_os()
-            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+        crate::host_env::vars_utf8().into_iter(),
         &crate::plugin_env::login_path(),
         launcher_dir,
     )

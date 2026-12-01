@@ -6,7 +6,7 @@ import { ManagedSkillBanner } from "../managed-skill-banner";
 import { FeatureOffPage } from "@/components/feature-off-page";
 import { FeatureSlot } from "@/components/feature-slot";
 import { openFileAsTextInNewTab } from "@/hooks/editor-api";
-import { openAttachmentInDefaultApp } from "@/lib/tauri";
+import { openFileInDefaultApp } from "@/lib/tauri";
 import { useFeatureActive } from "@/lib/features/active";
 import { SettingsPanel } from "@/components/settings-panel";
 import type { PageViewProps } from "@/lib/features/slots";
@@ -89,7 +89,7 @@ function OpenInDefaultAppButton({ path }: { path: string }) {
   return (
     <button
       type="button"
-      onClick={() => void openAttachmentInDefaultApp(path)}
+      onClick={() => void openFileInDefaultApp(path)}
       className="rounded-md border border-[var(--line-subtle)] px-2.5 py-1 text-[var(--text-primary)] hover:bg-[var(--item-hover-bg)]"
     >
       Open in default app

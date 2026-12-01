@@ -12,7 +12,6 @@ vi.mock("@tauri-apps/plugin-store", () => ({
   load: vi.fn(async () => ({ get: async () => undefined, set: async () => {} })),
 }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: openMock, ask: vi.fn() }));
-vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn() }));
 
 import { chooseBinary } from "@features/agent/web/components/error-card";

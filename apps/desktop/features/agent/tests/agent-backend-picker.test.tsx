@@ -13,7 +13,6 @@ vi.mock("@tauri-apps/plugin-store", () => ({
   load: vi.fn(async () => ({ get: async () => undefined, set: async () => {} })),
 }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ ask: vi.fn(async () => true), open: vi.fn() }));
-vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn() }));
 
 import { BackendChip } from "@features/agent/web/components/backend-chip";

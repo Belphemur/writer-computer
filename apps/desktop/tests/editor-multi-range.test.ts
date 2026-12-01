@@ -10,7 +10,6 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 const h = vi.hoisted(() => ({ newTab: vi.fn(), navigate: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: (p: string) => p }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
-vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 vi.mock("@/hooks/editor-api", async (orig) => ({
   ...(await orig<typeof import("@/hooks/editor-api")>()),
   openFileFromLink: h.newTab,

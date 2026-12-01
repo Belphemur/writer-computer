@@ -7,9 +7,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
-vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn(), openPath: vi.fn() }));
 
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { invoke } from "@tauri-apps/api/core";
 import { usePropertyTypesStore } from "@/stores/property-types-store";
 import { CellView } from "../web/view/cell-view";
 import type { Cell } from "../web/lib/types";
@@ -47,7 +46,7 @@ beforeEach(() => {
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
-  vi.mocked(openUrl).mockReset().mockResolvedValue(undefined);
+  vi.mocked(invoke).mockReset().mockResolvedValue(undefined);
   usePropertyTypesStore.setState({
     byKey: {
       site: { key: "site", type: "url", source: "writer" } as never,
@@ -66,13 +65,13 @@ describe("url cells", () => {
     expect(chips().map((c) => c.textContent)).toEqual(["example.com/a", "other.example"]);
     const link = chips()[1]!.querySelector("button")!;
     await act(async () => link.click());
-    expect(openUrl).toHaveBeenCalledWith("https://other.example");
+    expect(invoke).toHaveBeenCalledWith("open_external_url", { url: "https://other.example" });
     await act(async () => {
       link.dispatchEvent(
         new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true }),
       );
     });
-    expect(openUrl).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenCalledTimes(2);
   });
 
   it("a single text is one chip; a value that is no URL is marked, not a link", async () => {

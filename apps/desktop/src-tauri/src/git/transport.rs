@@ -104,7 +104,7 @@ impl Exec {
         }
         crate::plugin_env::search_dirs(
             &crate::plugin_env::login_path(),
-            &std::env::var("PATH").unwrap_or_default(),
+            &crate::plugin_env::app_path(),
             crate::plugin_env::home_dir().as_deref(),
         )
     }
@@ -143,6 +143,7 @@ impl Exec {
 
     fn command(&self, program: &std::ffi::OsStr, cwd: Option<&Path>) -> Command {
         let mut cmd = Command::new(program);
+        crate::host_env::apply(&mut cmd);
         cmd.env("PATH", self.path())
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GCM_INTERACTIVE", "never")
@@ -154,7 +155,7 @@ impl Exec {
             .stderr(Stdio::piped());
         // git's own tracing would put request headers (credentials included) on stderr, which is
         // logged on a failure
-        for (key, _) in std::env::vars_os() {
+        for (key, _) in crate::host_env::vars() {
             let name = key.to_string_lossy();
             if name.starts_with("GIT_TRACE") || name == "GIT_CURL_VERBOSE" {
                 cmd.env_remove(&key);

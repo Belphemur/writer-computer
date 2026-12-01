@@ -2,9 +2,14 @@ import { EditorView } from "@codemirror/view";
 import type { Extension } from "@codemirror/state";
 import { writeText, readText } from "@tauri-apps/plugin-clipboard-manager";
 import { contributedMenuItems } from "@/lib/features/menus";
+import { logger } from "@/lib/logger";
 import { buildEditorBodyMenuItemsSpec, showNativeContextMenu } from "./editor-context-menu";
 import { followLink, linkHrefAtPos } from "./link-navigation";
 import { runEditorCommand } from "./markdown-formatting";
+
+function reportLinkFailure() {
+  logger.warn("app", "link could not be opened");
+}
 
 /** Right-click menu over the editor body: clipboard, the command submenus,
  *  and link actions when the click landed on a link. */
@@ -50,12 +55,12 @@ export function editorBodyContextMenuExtension(
               },
               onOpenLink: hasLink
                 ? () => {
-                    void followLink(linkHref, view, filePath);
+                    followLink(linkHref, view, filePath).catch(reportLinkFailure);
                   }
                 : undefined,
               onOpenLinkInNewTab: hasLink
                 ? () => {
-                    void followLink(linkHref, view, filePath, "new-tab-active");
+                    followLink(linkHref, view, filePath, "new-tab-active").catch(reportLinkFailure);
                   }
                 : undefined,
               onCopyLink: hasLink

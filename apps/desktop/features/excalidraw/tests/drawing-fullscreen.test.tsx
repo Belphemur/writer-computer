@@ -59,9 +59,6 @@ const env = vi.hoisted(() => ({
   opened: [] as { path: string; intent: string }[],
   urls: [] as string[],
 }));
-vi.mock("@tauri-apps/plugin-opener", () => ({
-  openUrl: vi.fn(async (u: string) => void env.urls.push(u)),
-}));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: (p: string) => p }));
 vi.mock("@/lib/tauri", () => ({
@@ -69,6 +66,7 @@ vi.mock("@/lib/tauri", () => ({
   writeFile: vi.fn(),
   fileExists: vi.fn(),
   resolveWikiLinkTarget: vi.fn(),
+  openExternalUrl: vi.fn(async (u: string) => void env.urls.push(u)),
 }));
 vi.mock("@/lib/logger", () => ({
   logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() },

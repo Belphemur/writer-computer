@@ -18,6 +18,7 @@ const host = vi.hoisted(() => ({
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (cmd: string, args: unknown) => {
     host.calls.push([cmd, args]);
+    if (cmd === "open_external_url") host.openedUrls.push((args as { url: string }).url);
     if (cmd === "read_document") {
       await host.gate;
       return new ArrayBuffer(8);
@@ -27,10 +28,6 @@ vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: (p: string) => `asset://${p}`,
 }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
-vi.mock("@tauri-apps/plugin-opener", () => ({
-  openUrl: vi.fn(async (u: string) => void host.openedUrls.push(u)),
-  openPath: vi.fn(),
-}));
 vi.mock("../web/lib/pdf-lib", () => ({
   openDocument: vi.fn(async () => {
     if (host.failOpen) throw host.failOpen;
@@ -208,7 +205,7 @@ describe("failures", () => {
     const box = el.querySelector("[data-testid=pdf-viewer-error]")!;
     expect(box.textContent).toContain("Can't display this PDF here");
     await act(async () => (box.querySelector("button") as HTMLElement).click());
-    expect(host.calls).toContainEqual(["open_attachment_in_default_app", { path: "/v/paper.pdf" }]);
+    expect(host.calls).toContainEqual(["open_file_in_default_app", { path: "/v/paper.pdf" }]);
   });
 
   it("a password-protected PDF says it needs one", async () => {

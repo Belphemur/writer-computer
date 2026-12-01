@@ -24,12 +24,20 @@ const OPEN_ALLOWED = new Set([
 ]);
 const DIRECT_OPEN = /\b(openFileInNewTab|openFileFromLink|navigateToFile)\(/;
 
-// The system browser opens through `openExternal` only; the allowed schemes are
+// The system browser opens through `openExternal` only, which is the one caller of the Rust
+// command `open_external_url` (`openExternalUrl`); no file imports the opener plugin's `openUrl` or
+// `openPath` (they would start `xdg-open` with the AppImage's environment, issue #4; only
+// `revealItemInDir` is used). The allowed schemes are
 // `EXTERNAL_PROTOCOLS` (`src/lib/external-url.ts`) only. The Obsidian plugin host's own
 // sanitiser allowlists (they also admit `tel:` and data images, a different rule: what may be
 // rendered, not what may be opened) are the exceptions.
-const OPEN_URL = /import\s*\{[^}]*\bopenUrl\b[^}]*\}\s*from\s*["']@tauri-apps\/plugin-opener["']/;
-const URL_OPENER_ALLOWED = new Set(["src/lib/link-activation.ts"]);
+const OPEN_URL =
+  /import\s*\{[^}]*\bopen(Url|Path)\b[^}]*\}\s*from\s*["']@tauri-apps\/plugin-opener["']/;
+// the core wrapper (`lib/tauri.ts`), reached as `tauri.openExternalUrl` or a named import of it
+// (the Obsidian host has an unrelated function of the same name)
+const OPEN_EXTERNAL_URL =
+  /\btauri\.openExternalUrl\b|import\s*\{[^}]*\bopenExternalUrl\b[^}]*\}\s*from\s*["'](@\/lib\/tauri|\.\.?\/[^"']*\/tauri)["']/;
+const EXTERNAL_URL_CALLERS = new Set(["src/lib/link-activation.ts", "src/lib/tauri.ts"]);
 // A scheme list in code: a quoted `mailto:` or `mailto` in a regex alternation.
 const SCHEME_LIST = /["']mailto:?["']|\|mailto\b|\bmailto\|/i;
 const SCHEME_ALLOWED = new Set([
@@ -81,7 +89,8 @@ describe("link activation inventory", () => {
       .filter((f) => re.test(readFileSync(join(DESKTOP, f), "utf8")));
 
   it("no file opens a URL itself: use openExternal", () => {
-    expect(offending(OPEN_URL, URL_OPENER_ALLOWED)).toEqual([]);
+    expect(offending(OPEN_URL, new Set())).toEqual([]);
+    expect(offending(OPEN_EXTERNAL_URL, EXTERNAL_URL_CALLERS)).toEqual([]);
   });
 
   it("no file spells the external scheme list: use EXTERNAL_PROTOCOLS", () => {

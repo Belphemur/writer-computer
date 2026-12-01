@@ -5,7 +5,7 @@
   "windows": ["main", "w-*"],
   "permissions": [
     "core:default",
-    "opener:default",
+    "opener:allow-reveal-item-in-dir",
     "dialog:default",
     "clipboard-manager:allow-write-text",
     "clipboard-manager:allow-read-text",

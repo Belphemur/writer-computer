@@ -9,7 +9,6 @@ import { markdown } from "@codemirror/lang-markdown";
 import { GFM } from "@lezer/markdown";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: (p: string) => p }));
-vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn(), openPath: vi.fn() }));
 
 import { tagDecorations } from "../src/components/editor-area/tag-decorations";
 import { useUIStore } from "../src/stores/ui-store";

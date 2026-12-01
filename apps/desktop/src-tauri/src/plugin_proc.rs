@@ -334,7 +334,7 @@ fn resolve_program(command: &str, cwd: &Path, path_env: Option<&str>) -> Result<
             Some(p) => std::env::split_paths(p).collect(),
             None => crate::plugin_env::search_dirs(
                 "",
-                &std::env::var("PATH").unwrap_or_default(),
+                &crate::plugin_env::app_path(),
                 crate::plugin_env::home_dir().as_deref(),
             ),
         };
@@ -479,7 +479,9 @@ impl ProcManager {
             return Err(format!("EBUSY: {MAX_PROCS} processes are already running"));
         }
         let mut cmd = Command::new(&p.program);
-        if !p.inherit_env {
+        if p.inherit_env {
+            crate::host_env::apply(&mut cmd);
+        } else {
             cmd.env_clear();
         }
         cmd.args(&p.args)

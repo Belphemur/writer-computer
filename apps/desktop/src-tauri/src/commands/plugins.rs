@@ -795,17 +795,11 @@ pub async fn plugin_open_url(
     webview: tauri::Webview,
     app: tauri::AppHandle,
 ) -> Result<(), AppError> {
-    use tauri_plugin_opener::OpenerExt;
     trusted_ctx(&webview, &app)?;
     let url = plugin_env::openable_url(&url)
         .map_err(AppError::InvalidPath)?
         .to_string();
-    if plugin_env::e2e_open_log(&format!("url\t{url}")) {
-        return Ok(());
-    }
-    app.opener()
-        .open_url(url, None::<&str>)
-        .map_err(|e| io(e.to_string()))
+    crate::system_open::open_url(&url).map_err(io)
 }
 
 /// `electron.shell.openPath` (`reveal: false`) / `showItemInFolder` (`reveal: true`): hand an
@@ -825,22 +819,15 @@ pub async fn plugin_open_path(
             .map_err(AppError::InvalidPath)
     })
     .await?;
-    if plugin_env::e2e_open_log(&format!(
-        "path\t{}\t{}",
-        if reveal { "reveal" } else { "open" },
-        target.display()
-    )) {
-        return Ok(());
-    }
-    let opener = app.opener();
     if reveal {
-        opener
+        if plugin_env::e2e_open_log(&format!("path\treveal\t{}", target.display())) {
+            return Ok(());
+        }
+        app.opener()
             .reveal_item_in_dir(&target)
             .map_err(|e| io(e.to_string()))
     } else {
-        opener
-            .open_path(target.to_string_lossy(), None::<&str>)
-            .map_err(|e| io(e.to_string()))
+        crate::system_open::open_path(&target).map_err(io)
     }
 }
 

@@ -56,7 +56,7 @@ fn package_target() -> Option<&'static Path> {
 /// This process's PATH plus the login shell's: a GUI launch often misses `~/.local/bin`, which
 /// the user's terminal has.
 fn path_var() -> String {
-    let process = std::env::var("PATH").unwrap_or_default();
+    let process = crate::plugin_env::app_path();
     format!("{process}:{}", crate::plugin_env::login_path())
 }
 

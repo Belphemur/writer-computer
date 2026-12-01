@@ -12,7 +12,6 @@ const { openFileFromLink, navigateToFile } = vi.hoisted(() => ({
 }));
 vi.mock("@/hooks/editor-api", () => ({ openFileFromLink, navigateToFile }));
 vi.mock("@/hooks/workspace-api", () => ({ getWorkspaceRoot: () => "/v" }));
-vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 import {
   composerExtensions,
   pillAt,

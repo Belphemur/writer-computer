@@ -9,14 +9,13 @@ const h = vi.hoisted(() => ({
   openUrl: vi.fn(),
   resolve: vi.fn(async (): Promise<string | null> => "/v/Notes/Plan.md"),
 }));
-vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: h.openUrl }));
 vi.mock("@/hooks/editor-api", () => ({
   navigateToFile: h.navigate,
   openFileFromLink: h.newTab,
   getActiveFilePath: () => "/v/Today.md",
 }));
 vi.mock("@/hooks/workspace-api", () => ({ getWorkspaceRoot: () => "/v" }));
-vi.mock("@/lib/tauri", () => ({ resolveWikiLinkTarget: h.resolve }));
+vi.mock("@/lib/tauri", () => ({ resolveWikiLinkTarget: h.resolve, openExternalUrl: h.openUrl }));
 
 import { AssistantText } from "@features/agent/web/components/assistant-text";
 import { vaultLinkHandlers } from "@features/agent/web/components/agent-links";

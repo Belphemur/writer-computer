@@ -2382,6 +2382,7 @@ dependencies = [
  "log",
  "notify",
  "objc2",
+ "open",
  "parking_lot 0.13.0",
  "pdf_oxide",
  "petgraph 0.8.3",

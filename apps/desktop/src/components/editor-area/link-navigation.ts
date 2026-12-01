@@ -1,6 +1,5 @@
 import { EditorView } from "@codemirror/view";
 import { type Extension, Prec } from "@codemirror/state";
-import { openPath as openWithOs } from "@tauri-apps/plugin-opener";
 import * as editorApi from "@/hooks/editor-api";
 import { getWorkspaceRoot } from "@/hooks/workspace-api";
 import { buildSlugIndex, parseDocumentHeadings } from "@/hooks/use-document-headings";
@@ -82,7 +81,7 @@ export async function followLink(
     return;
   }
 
-  await openWithOs(target.path);
+  await tauri.openFileInDefaultApp(target.path);
 }
 
 /** Link href under a document position, whether rendered or a bare URL. */

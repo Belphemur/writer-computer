@@ -309,13 +309,12 @@ fn prompt_update(
 
 /// A package install cannot be updated in place: say so and offer the release page.
 fn prompt_download(app: AppHandle, version: String) {
-    use tauri_plugin_opener::OpenerExt;
     let url = release_page(&version);
     let body = format!(
         "Writer {version} is available.\n\nDownload the new package and install it with your package manager."
     );
     prompt_update(app, version, body, "Download", move |app| {
-        if let Err(err) = app.opener().open_url(&url, None::<&str>) {
+        if let Err(err) = crate::system_open::open_url(&url) {
             log::warn!("could not open the release page: {err}");
         }
         manager(app).reset();

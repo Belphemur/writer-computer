@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Linux: in the AppImage, git, the agent, links and every other program Writer starts get your own environment, not the AppImage's libraries and Python, so git no longer warns about libpcre2 and Python credential helpers work. A file with an exec bit opens only when it is a note, image, PDF, base or drawing, and tel: links no longer open. Fixes #4.
 - OpenCode: chat titles and "Regenerate title" work again. They run on a dedicated title agent and try the cheap model, the chat's model, then OpenCode's default; a verbose reply is cleaned into a title, and a failed title says why.
 - OpenCode: a start that fails now says why (exit code and the last of its output); a slow user config no longer blocks the start; retries show a small countdown instead of an error card; a message OpenCode never starts ends with an error. Fixes #9.
 - OpenCode: in auto mode, codemode calls and shell commands that only read inside the vault (`ls`, `cat`, `rg`, `git status`, …) run without a card; only changes ask. Commands with globs, braces, expansion or paths outside the vault still ask, and plan mode stays strict.

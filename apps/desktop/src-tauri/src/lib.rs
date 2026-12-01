@@ -19,6 +19,7 @@ mod features;
 pub mod fs_entry;
 pub mod git;
 mod hash;
+pub mod host_env;
 mod hotkeys;
 pub mod icons;
 mod ignore;
@@ -45,6 +46,7 @@ pub mod property_types;
 pub mod relocate;
 pub mod spellcheck;
 mod state;
+mod system_open;
 pub mod tasks;
 mod telemetry;
 pub mod terminals;
@@ -559,7 +561,13 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             handle_single_instance(app, argv);
         }))
-        .plugin(tauri_plugin_opener::init())
+        // the plugin's own click handler for web links would start the browser with the raw
+        // environment (and needs `opener:allow-open-url`): links go through `open_external_url`
+        .plugin(
+            tauri_plugin_opener::Builder::new()
+                .open_js_links_on_click(false)
+                .build(),
+        )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_store::Builder::default().build());
@@ -718,7 +726,8 @@ pub fn run() {
             commands::fs::delete_entry,
             commands::fs::file_exists,
             commands::fs::reveal_in_file_manager,
-            commands::fs::open_attachment_in_default_app,
+            commands::fs::open_external_url,
+            commands::fs::open_file_in_default_app,
             commands::fs::read_document,
             commands::workspace::open_workspace,
             commands::workspace::open_workspace_in_file_manager,

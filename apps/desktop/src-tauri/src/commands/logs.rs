@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
-use tauri_plugin_opener::OpenerExt;
 
 use super::blocking;
 use crate::error::AppError;
@@ -156,13 +155,11 @@ pub async fn log_info() -> Result<LogInfo, AppError> {
 /// Opens the log folder in the OS file manager. Done here (Rust side of the opener plugin) so
 /// the webview needs no `opener:allow-open-path` grant for a path outside the workspace.
 #[tauri::command]
-pub async fn open_log_folder(app: tauri::AppHandle) -> Result<(), AppError> {
+pub async fn open_log_folder() -> Result<(), AppError> {
     let dir = logging::log_dir().ok_or_else(|| AppError::NotFound("log folder".into()))?;
     blocking(move || {
         std::fs::create_dir_all(&dir)?;
-        app.opener()
-            .open_path(dir.to_string_lossy().into_owned(), None::<String>)
-            .map_err(|e| AppError::Io(e.to_string()))
+        crate::system_open::open_path(&dir).map_err(AppError::Io)
     })
     .await
 }

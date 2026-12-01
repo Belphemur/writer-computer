@@ -183,12 +183,24 @@ fn default_program(appimage: Option<OsString>, exe: Option<PathBuf>) -> OsString
         .unwrap_or_else(|| APP_BINARY_NAME.into())
 }
 
-/// The command that starts the app: `program`, then the target, marked as a launch and without
-/// the `ARGV0` this CLI process was itself started with.
+/// The command that starts the app: `program`, then the target, marked as a launch, with the
+/// user's environment (`host_env::apply` also drops the `ARGV0` this CLI process was itself
+/// started with).
 #[cfg(not(target_os = "macos"))]
 fn app_command(program: &std::ffi::OsStr, target: Option<&Path>) -> std::process::Command {
+    app_command_with(program, target, |c| crate::host_env::apply(c))
+}
+
+/// [`app_command`] with the environment cleaning as a parameter (the test seam).
+#[cfg(not(target_os = "macos"))]
+fn app_command_with(
+    program: &std::ffi::OsStr,
+    target: Option<&Path>,
+    clean: impl FnOnce(&mut std::process::Command),
+) -> std::process::Command {
     let mut cmd = std::process::Command::new(program);
-    cmd.env(LAUNCH_MARKER, "1").env_remove("ARGV0");
+    clean(&mut cmd);
+    cmd.env(LAUNCH_MARKER, "1");
     if let Some(path) = target {
         cmd.arg(path);
     }
@@ -308,14 +320,37 @@ mod tests {
 
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn the_launched_app_is_marked_and_loses_argv0() {
+    fn the_launched_app_loses_the_cli_argv0_inside_an_appimage() {
+        use std::ffi::OsString;
+        let before: Vec<(OsString, OsString)> = [
+            ("APPIMAGE", "/home/u/writer"),
+            ("APPDIR", "/tmp/.mount_x"),
+            ("ARGV0", "writer"),
+        ]
+        .iter()
+        .map(|(k, v)| ((*k).into(), (*v).into()))
+        .collect();
+        let after = crate::host_env::sanitize(before.clone());
+        let cmd = super::app_command_with(&OsString::from("/x/writer"), None, |c| {
+            crate::host_env::apply_from(c, &before, &after)
+        });
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(envs.get(std::ffi::OsStr::new("ARGV0")), Some(&None));
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new(super::LAUNCH_MARKER)),
+            Some(&Some(std::ffi::OsStr::new("1")))
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_launched_app_is_marked() {
         let cmd = super::app_command(&OsString::from("/x/writer"), Some(Path::new("/notes")));
         let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
         assert_eq!(
             envs.get(std::ffi::OsStr::new(super::LAUNCH_MARKER)),
             Some(&Some(std::ffi::OsStr::new("1")))
         );
-        assert_eq!(envs.get(std::ffi::OsStr::new("ARGV0")), Some(&None));
         assert_eq!(
             cmd.get_args().collect::<Vec<_>>(),
             [std::ffi::OsStr::new("/notes")]

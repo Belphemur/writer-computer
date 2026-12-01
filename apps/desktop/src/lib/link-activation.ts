@@ -3,7 +3,6 @@
 // actions (`activateLink`) and the three bindings (React, plain DOM, CodeMirror). No component
 // hand-writes `button === 1` or `auxclick` for a link; tabs (middle-click closes) are the one
 // exception, and `tests/link-activation-inventory.test.ts` enforces both.
-import { openUrl } from "@tauri-apps/plugin-opener";
 import type { EditorView } from "@codemirror/view";
 import { EditorView as CMEditorView } from "@codemirror/view";
 import type { Extension } from "@codemirror/state";
@@ -140,13 +139,11 @@ export async function openPathAtAnchor(
   }
 }
 
-/** A URL in the system browser, whatever the gesture: the one caller of the opener plugin's
- *  `openUrl`. Core links are not filtered to `EXTERNAL_PROTOCOLS` here (a document may link to
- *  `obsidian://` or `tel:`); the opener's capability scope is the gate. The Obsidian plugin host
- *  deliberately does not use this: its commands are trust-gated and Rust-validated
- *  (`plugin_open_url`, `lib/external-url.ts`). */
+/** A URL in the system browser, whatever the gesture: the one caller of `open_external_url`,
+ *  which Rust checks (http, https, mailto) and starts with the user's environment, never the
+ *  AppImage's. The Obsidian plugin host has its own trust-gated command (`plugin_open_url`). */
 export function openExternal(href: string): Promise<void> {
-  return openUrl(href);
+  return tauri.openExternalUrl(href);
 }
 
 /** Why a wiki link did not open: reported to the caller's UI (a notice, a log), never swallowed. */

@@ -7,7 +7,6 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
-vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn(), openPath: vi.fn() }));
 vi.mock("../src/lib/save", () => ({
   scheduleSave: vi.fn(),
   cancelSave: vi.fn(),
@@ -44,6 +43,7 @@ const VAULT_TYPES = [
 ];
 vi.mock("../src/lib/tauri", async (orig) => ({
   ...(await orig<object>()),
+  openExternalUrl: vi.fn(async () => undefined),
   resolveWikiLinkTarget: vi.fn(async (t: string) => (t === "Missing" ? null : `/vault/${t}.md`)),
   fuzzySearch: vi.fn(async () => [
     { path: "/vault/Alpha.md", filename: "Alpha.md", relative_path: "Alpha.md", title: null },
@@ -60,7 +60,6 @@ vi.mock("@/lib/icon-picker/icon-shards", () => {
   };
 });
 
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { scheduleSave } from "../src/lib/save";
 import * as tauri from "../src/lib/tauri";
 import { PropertiesPanel } from "../src/components/editor-area/properties-panel";
@@ -1225,7 +1224,7 @@ describe("url properties", () => {
     act(async () => {
       el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, ...init }));
     });
-  const opened = () => vi.mocked(openUrl);
+  const opened = () => vi.mocked(tauri.openExternalUrl);
 
   beforeEach(() => {
     opened().mockReset().mockResolvedValue(undefined);

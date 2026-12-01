@@ -1130,10 +1130,7 @@ pub fn reveal_in_file_manager_impl(path: &str) -> Result<(), AppError> {
         reveal_or_open_parent(
             &target,
             |path| tauri_plugin_opener::reveal_item_in_dir(path).map_err(|e| e.to_string()),
-            |dir| {
-                tauri_plugin_opener::open_path(dir, None::<&str>)
-                    .map_err(|e| AppError::Io(e.to_string()))
-            },
+            |dir| crate::system_open::open_path(dir).map_err(AppError::Io),
         )?;
     }
 
@@ -1150,32 +1147,42 @@ pub async fn reveal_in_file_manager(
     blocking(move || reveal_in_file_manager_impl(&path)).await
 }
 
-/// Open an image or document (PDF) file in the OS default app (the viewers' fallback and the off
-/// page's button). Only the types of `shared/attachments.json` (`renderExtensions`,
-/// `documentExtensions`): this never launches an arbitrary file, and the path must be one this
-/// window may reach.
+/// A file in the OS default app (a link's file, the image and PDF viewers' fallback, the off
+/// page's button). The path must be one this window may reach (`authorize_path`: the workspace,
+/// or a single-file window's own file) and never something the system would run
+/// (`plugin_env::refuse_launchable`).
+pub fn openable_in_window(state: &WorkspaceState, path: &str) -> Result<PathBuf, AppError> {
+    let resolved = state.authorize_path(Path::new(path))?;
+    if !resolved.exists() {
+        return Err(AppError::NotFound(path.to_string()));
+    }
+    crate::plugin_env::refuse_launchable(&resolved).map_err(AppError::InvalidPath)?;
+    Ok(resolved)
+}
+
 #[tauri::command]
-pub async fn open_attachment_in_default_app(
+pub async fn open_file_in_default_app(
     path: String,
     webview: tauri::Webview,
     app: tauri::AppHandle,
 ) -> Result<(), AppError> {
-    use tauri_plugin_opener::OpenerExt;
-    authorized_state(&app, &webview, &[&path])?;
-    if !crate::attachments::is_render_name(&path) && !crate::attachments::is_document_name(&path) {
-        return Err(AppError::Io(
-            "Only image and PDF files open this way".into(),
-        ));
-    }
+    let state = app.state::<AppState>().get_or_create(webview.label());
     blocking(move || {
-        if !Path::new(&path).is_file() {
-            return Err(AppError::NotFound(path));
-        }
-        app.opener()
-            .open_path(path, None::<String>)
-            .map_err(|e| AppError::Io(e.to_string()))
+        let target = openable_in_window(&state, &path)?;
+        crate::system_open::open_path(&target).map_err(AppError::Io)
     })
     .await
+}
+
+/// A link's URL in the system browser: http, https and mailto only (the shared
+/// `external-protocols.json`, `plugin_env::openable_url`). The webview never calls the opener
+/// plugin's `openUrl` itself, so the AppImage's environment cannot reach the browser (issue #4).
+#[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), AppError> {
+    let url = crate::plugin_env::openable_url(&url)
+        .map_err(AppError::InvalidPath)?
+        .to_string();
+    blocking(move || crate::system_open::open_url(&url).map_err(AppError::Io)).await
 }
 
 /// The bytes of a document file (a PDF) for the reader: read-only, a document type of
@@ -1211,6 +1218,44 @@ pub async fn read_document(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_opens_in_the_default_app_only_when_the_window_may_reach_it_and_it_is_not_launchable()
+    {
+        let dir = TempDir::new().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let vault = base.join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let image = base.join("photo.png");
+        let desktop = vault.join("run.desktop");
+        let note = vault.join("a.md");
+        let outside = base.join("outside.md");
+        for f in [&image, &desktop, &note, &outside] {
+            std::fs::write(f, "x").unwrap();
+        }
+        let app_state = AppState::new();
+
+        // a standalone (single-file) window reaches its own file only
+        let single = app_state.get_or_create("single");
+        *single.standalone_file.write() = Some(image.clone());
+        assert_eq!(
+            openable_in_window(&single, &image.to_string_lossy()).unwrap(),
+            image
+        );
+        assert!(openable_in_window(&single, &outside.to_string_lossy()).is_err());
+
+        // a workspace window: a note opens, a launcher and a path outside do not
+        let window = app_state.get_or_create("w");
+        *window.workspace_root.write() = Some(vault.clone());
+        assert!(openable_in_window(&window, &note.to_string_lossy()).is_ok());
+        assert!(openable_in_window(&window, &desktop.to_string_lossy()).is_err());
+        assert!(openable_in_window(&window, &outside.to_string_lossy()).is_err());
+        assert!(matches!(
+            openable_in_window(&window, &vault.join("missing.md").to_string_lossy()),
+            Err(AppError::NotFound(_))
+        ));
+    }
 
     #[test]
     fn trash_failure_names_the_cause_and_the_way_out() {

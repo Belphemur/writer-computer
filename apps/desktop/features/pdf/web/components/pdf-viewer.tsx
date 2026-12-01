@@ -6,7 +6,7 @@ import { logger } from "@/lib/logger";
 import { getFileName } from "@/lib/paths";
 import { parsePdfAnchor } from "@/lib/pdf-anchor";
 import { registerAnchorReveal, takePendingAnchor } from "@/lib/pending-anchor";
-import { openAttachmentInDefaultApp } from "@/lib/tauri";
+import { openFileInDefaultApp } from "@/lib/tauri";
 import { usePdfDocument } from "../lib/use-pdf-document";
 import { registerViewer } from "../lib/viewer-controller";
 import { FindBar } from "./find-bar";
@@ -160,7 +160,7 @@ function Unreadable({ path, password }: { path: string; password: boolean }) {
         className="rounded-md border border-[var(--line-subtle)] px-2.5 py-1 text-[var(--text-primary)] hover:bg-[var(--item-hover-bg)]"
         onClick={() => {
           setOpenError(false);
-          openAttachmentInDefaultApp(path).catch((error: unknown) => {
+          openFileInDefaultApp(path).catch((error: unknown) => {
             logger.warn("pdf", `open in default app failed: ${String(error)}`);
             setOpenError(true);
           });

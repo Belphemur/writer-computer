@@ -27,7 +27,6 @@ vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: (p: string) => `asset://${p}`,
 }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
-vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn(), openPath: vi.fn() }));
 vi.mock("@/hooks/editor-api", async (orig) => ({
   ...(await orig<object>()),
   getActiveFilePath: () => "/v/Notes/plan.md",

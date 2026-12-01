@@ -13,7 +13,10 @@ const h = vi.hoisted(() => ({
   openUrl: vi.fn(),
   active: vi.fn<() => string | null>(() => null),
 }));
-vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: h.openUrl }));
+vi.mock("../src/lib/tauri", async (orig) => ({
+  ...(await orig<object>()),
+  openExternalUrl: h.openUrl,
+}));
 vi.mock("../src/hooks/editor-api", () => ({
   navigateToFile: h.navigate,
   openFileInNewTab: h.freshTab,
