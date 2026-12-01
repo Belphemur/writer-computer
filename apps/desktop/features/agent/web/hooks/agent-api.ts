@@ -56,7 +56,10 @@ export const branchAgentChat = (
   id: ChatId,
   opts?: { upTo?: string | null; backendId?: string; parentBackend?: string | null },
 ) => useAgentStore.getState().branchChat(id, opts);
-export const dismissAgentBranchError = () => useAgentStore.getState().dismissBranchError();
+/** The branch card's Cancel (the replay stands in) and Retry (after a failure). */
+export const cancelAgentBranch = (id: ChatId) => useAgentStore.getState().cancelBranch(id);
+export const dropAgentBranch = (id: ChatId) => useAgentStore.getState().dropBranch(id);
+export const retryAgentBranch = (id: ChatId) => useAgentStore.getState().retryBranch(id);
 export const closeAgentChat = (id: ChatId) => useAgentStore.getState().closeChat(id);
 export const selectAgentChat = (id: ChatId) => useAgentStore.getState().selectChat(id);
 export const cycleAgentChat = (d: 1 | -1) => useAgentStore.getState().cycleChat(d);

@@ -9,13 +9,8 @@ import {
   type MarkerSlots,
 } from "@features/agent/web/lib/chat-family";
 import type { ChatId, ChatSummary } from "@features/agent/web/lib/events";
+import { branchAgentChat, openSavedAgentChat } from "@features/agent/web/hooks/agent-api";
 import {
-  branchAgentChat,
-  dismissAgentBranchError,
-  openSavedAgentChat,
-} from "@features/agent/web/hooks/agent-api";
-import {
-  useBranchError,
   useBranchOrigin,
   useBranching,
   useChatNoteMessages,
@@ -151,37 +146,12 @@ export function BranchHereMenu({
               label: "Branch from here",
               icon: GitBranchIcon,
               disabled: running || branching !== null || upTo === null,
+              busy: branching?.chatId === chatId,
               onSelect: () => void branchAgentChat(chatId, { upTo }),
             },
           ]}
         />
       )}
     </>
-  );
-}
-
-/** One line above the composer while a summary is being written, and the reason a branch failed. */
-export function BranchStatus() {
-  const branching = useBranching();
-  const error = useBranchError();
-  if (branching) {
-    return (
-      <p role="status" data-agent-branching className="px-3 pb-1 text-[12px] text-text-muted">
-        Writing a summary to branch from…
-      </p>
-    );
-  }
-  if (!error) return null;
-  return (
-    <p role="alert" data-agent-branch-error className="px-3 pb-1 text-[12px] text-text-muted">
-      {error}{" "}
-      <button
-        type="button"
-        onClick={dismissAgentBranchError}
-        className="font-medium hover:underline"
-      >
-        Dismiss
-      </button>
-    </p>
   );
 }

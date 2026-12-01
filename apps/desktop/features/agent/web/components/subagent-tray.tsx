@@ -33,7 +33,8 @@ import {
   type TrayRun,
 } from "@features/agent/web/lib/subagents";
 import type { Chat } from "@features/agent/web/lib/transcript";
-import { Ico, Spinner } from "./agent-icon";
+import { Ico } from "./agent-icon";
+import { Spinner } from "@/components/spinner";
 import { vaultLinkHandlers } from "./agent-links";
 import { useNow } from "@features/agent/web/hooks/use-now";
 import { Counts, OriginMarker } from "./change-parts";

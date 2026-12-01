@@ -28,10 +28,6 @@ fn folder_of(path: &str) -> &str {
     path.rfind('/').map_or("", |i| &path[..i])
 }
 
-fn name_of(path: &str) -> &str {
-    path.rfind('/').map_or(path, |i| &path[i + 1..])
-}
-
 fn is_md(path: &str) -> bool {
     path.to_ascii_lowercase().ends_with(".md")
 }
@@ -167,12 +163,7 @@ fn new_raw(
         _ if !retargeted => None,
         Style::Path => Some(trim(target_after)),
         Style::Bare => {
-            let bare = trim(name_of(target_after));
-            if after.resolve(src_after, &bare, link.kind).as_deref() == Some(target_after) {
-                Some(bare)
-            } else {
-                Some(trim(target_after))
-            }
+            Some(after.shortest_text(src_after, target_after, link.kind, keep_ext, false))
         }
     }
 }

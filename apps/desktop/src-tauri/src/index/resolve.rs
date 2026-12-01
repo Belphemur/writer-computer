@@ -197,6 +197,37 @@ impl PathIndex {
         self.resolve_detailed(src_path, raw, kind).map(|r| r.path)
     }
 
+    /// The link text for `target` written in `src_path`: the file name (without `.md` unless
+    /// `keep_ext`; other types keep theirs) when that resolves to `target`, else the whole path,
+    /// so the folder shows only when the name is ambiguous. The one place that rule lives
+    /// (`relocate::linkfix` and the chat branch's notes list both ask it). `unique`: a name that
+    /// several files share counts as ambiguous even when the nearest-folder rule would pick
+    /// `target` (a list read far from the source wants the folder; a rewritten link keeps its
+    /// bare name while it still resolves).
+    pub fn shortest_text(
+        &self,
+        src_path: &str,
+        target: &str,
+        kind: LinkKind,
+        keep_ext: bool,
+        unique: bool,
+    ) -> String {
+        let trim = |s: &str| {
+            if keep_ext || !is_md(target) {
+                s.to_string()
+            } else {
+                strip_md(s).to_string()
+            }
+        };
+        let bare = trim(split_name(target).1);
+        let found = self.resolve_detailed(src_path, &bare, kind);
+        if found.is_some_and(|r| r.path == target && !(unique && r.ambiguous)) {
+            bare
+        } else {
+            trim(target)
+        }
+    }
+
     /// [`Self::resolve`] plus whether the link text matched several files.
     pub fn resolve_detailed(
         &self,

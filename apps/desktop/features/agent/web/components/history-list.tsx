@@ -45,7 +45,7 @@ import {
   PlayIcon,
 } from "@hugeicons/core-free-icons";
 import { RowMenu, type RowMenuItem } from "@/components/row-menu";
-import { Spinner } from "./agent-icon";
+import { Spinner } from "@/components/spinner";
 import { ProjectPathIcon } from "./project-icon";
 
 function describe(error: unknown): string {
@@ -75,6 +75,8 @@ type RowProps = {
   onBranch: () => void;
   /** A summary is being written for a branch: no second one starts. */
   branching: boolean;
+  /** This chat is the one being summarized: the entry shows a spinner. */
+  summarizing: boolean;
   onAction: (action: ChatAction, title?: string) => void;
   onStartRename: () => void;
   onCancelRename: () => void;
@@ -101,6 +103,7 @@ function rowActions(p: RowProps): RowMenuItem[] {
       icon: GitBranchIcon,
       onSelect: p.onBranch,
       disabled: p.branching,
+      busy: p.summarizing,
     },
     {
       id: "pin",
@@ -299,7 +302,8 @@ export function HistoryList({
   const [project, setProject] = useState<string>(
     initialProject === undefined ? ALL : (initialProject ?? ""),
   );
-  const branching = useBranching() !== null;
+  const branchingNow = useBranching();
+  const branching = branchingNow !== null;
   const [showArchived, setShowArchived] = useState(false);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
@@ -497,6 +501,7 @@ export function HistoryList({
                   onDismissRegen={() => setRegenFor(c.chatId, undefined)}
                   onOpen={() => onOpen(c)}
                   branching={branching}
+                  summarizing={branchingNow?.chatId === c.chatId}
                   onBranch={() => void branchAgentChat(c.chatId, { parentBackend: c.backend })}
                   onAction={(a, t) => void run(c, a, t)}
                   onStartRename={() => setRenaming(c.chatId)}

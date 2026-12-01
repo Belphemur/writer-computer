@@ -7,7 +7,7 @@ import {
   formatTokens,
   retryText,
 } from "@features/agent/web/lib/timeline";
-import { Spinner } from "./agent-icon";
+import { Spinner } from "@/components/spinner";
 import { BranchHereMenu } from "./branch-links";
 import { TokenBreakdown } from "./token-breakdown";
 

@@ -2,7 +2,8 @@ import { useId, useState } from "react";
 import { ArrowDown01Icon, ArrowRight01Icon } from "@hugeicons/core-free-icons";
 import type { ThinkingBlock, ToolBlock } from "@features/agent/web/lib/transcript";
 import { groupHeader } from "@features/agent/web/lib/timeline";
-import { Ico, Spinner } from "./agent-icon";
+import { Ico } from "./agent-icon";
+import { Spinner } from "@/components/spinner";
 import { ThinkingRow } from "./thinking-row";
 import { ToolRow } from "./tool-row";
 

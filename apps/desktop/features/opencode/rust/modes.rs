@@ -241,12 +241,9 @@ impl ModePolicy {
         let Some(shell) = self.shell_action.as_deref().filter(|s| *s == ask.action) else {
             return false;
         };
-        let command = ask.input.and_then(|input| {
-            self.table
-                .primary_keys(shell)
-                .iter()
-                .find_map(|k| input.get(k.as_str()).and_then(Value::as_str))
-        });
+        let command = ask
+            .input
+            .and_then(|input| self.table.primary_arg(shell, input));
         let reads = |c: &str| shell_readonly::is_read_only(c, Some(ask.root));
         ask.mode != AgentPermissionMode::Plan
             && !ask.resources.is_empty()

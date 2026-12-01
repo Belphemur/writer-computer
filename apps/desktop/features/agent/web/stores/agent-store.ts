@@ -73,6 +73,10 @@ import { createRefIo, prepareRefs, type RefIo } from "@features/agent/web/lib/re
 import { chatFromNote } from "@features/agent/web/lib/chat-from-note";
 import { useChatFamilyStore } from "@features/agent/web/stores/chat-family-store";
 import type { BranchSummary } from "@features/agent/web/lib/events";
+import {
+  useBranchLoadStore,
+  type BranchRequest,
+} from "@features/agent/web/stores/branch-load-store";
 import { parseChatNote } from "@features/agent/web/lib/chat-note";
 import { hideSessionChanges } from "@features/agent/web/lib/session-changes";
 import { createChatSaver, type ChatSaver } from "@features/agent/web/lib/chat-saver";
@@ -179,10 +183,9 @@ interface AgentState {
   cliCatalog: { slashCommands: string[]; skills: string[] } | null;
   /** Why the last attempt to open a saved chat failed. */
   historyError: string | null;
-  /** The chat being summarized for a branch (one at a time: the summary takes seconds) and why the
-   *  last branch did not happen. */
+  /** The PARENT being summarized for a branch (one at a time: the summary takes seconds); the new
+   *  chat's own wait is in `branch-load-store.ts`. */
   branching: { chatId: ChatId } | null;
-  branchError: string | null;
   view: AgentView;
   backend: AgentBackend;
   /** What program detection said, per backend id (the not-found card reads it). */
@@ -204,16 +207,22 @@ interface AgentState {
   restoreChats: (root: string) => Promise<void>;
   /** Opens a saved chat in a tab: transcript from its note, resumes its CLI session on send. */
   openSavedChat: (chatId: ChatId, opts?: { background?: boolean }) => Promise<void>;
-  /** Branches a chat (ADR 2026-12-01): its own agent writes a summary of it (up to `upTo`, a
-   *  message id; the whole chat without one), and a new chat opens with that summary in its
-   *  composer as an editable chip, linked to the parent in its note. `backendId`: the agent the
-   *  new chat runs on (a locked chip's "branch and switch"); the parent's by default. Resolves to
-   *  the new chat, `null` when none was made (`branchError` says why). */
+  /** Branches a chat (ADR 2026-12-01): opens the new chat AT ONCE and asks the parent's own agent
+   *  for a summary of it (up to `upTo`, a message id; the whole chat by default); the summary
+   *  lands in the new chat's draft, drawn as its first card. `backendId` is the agent the new
+   *  chat runs on (a locked chip's "branch and switch"); the parent's by default. Resolves to the
+   *  new chat when the summary landed or failed (the card says which and offers Retry). */
   branchChat: (
     chatId: ChatId,
     opts?: { upTo?: string | null; backendId?: string; parentBackend?: string | null },
   ) => Promise<ChatId | null>;
-  dismissBranchError: () => void;
+  /** The card's Cancel: the agent's call cannot be stopped, so its late result is discarded and
+   *  the replay of the parent stands in. */
+  cancelBranch: (childId: ChatId) => Promise<void>;
+  /** The card's Retry after a failure: the same request again. */
+  retryBranch: (childId: ChatId) => Promise<void>;
+  /** The failed card's x: forgets the wait; the chat stays branched, with no summary. */
+  dropBranch: (childId: ChatId) => void;
   /** Reads the skills on disk for a project (cached entry stays visible while it refreshes). */
   loadSkills: (projectPath: string | null) => Promise<void>;
   /** Switches the active chat's model (and effort): live when a session runs (`set_model`), else
@@ -584,8 +593,18 @@ export function hasChatStarted(chat: Chat): boolean {
 
 /** A chat nothing happened in: no turns, no CLI session, nothing typed or attached. */
 function isUntouchedChat(chat: Chat, draft: Draft | undefined): boolean {
-  return !hasChatStarted(chat) && !draft?.text.trim() && !(draft?.mentions.length ?? 0);
+  return (
+    !hasChatStarted(chat) &&
+    !draft?.text.trim() &&
+    !(draft?.mentions.length ?? 0) &&
+    // a branch waiting for its summary is not an empty tab
+    !useBranchLoadStore.getState().loads[chat.chatId]
+  );
 }
+
+/** Branch calls made in this window, and the one the parent's "summarizing" state belongs to. */
+let branchSeq = 0;
+let activeBranchSeq = 0;
 
 const persistence = {
   history: chatHistoryClient as ChatHistoryClient,
@@ -1251,7 +1270,6 @@ export const useAgentStore = create<AgentState>((set, get) => {
     resuming: {},
     historyError: null,
     branching: null,
-    branchError: null,
     skills: {},
     cliCatalog: null,
     view: "chat",
@@ -1350,6 +1368,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
     closeChat: (chatId) => {
       const chat = get().chats[chatId];
       if (!chat) return;
+      releaseBranchLoad(chatId);
       if (chat.session)
         void ensureRuntime()
           .then((r) => r.client.close({ chatId }))
@@ -1435,6 +1454,11 @@ export const useAgentStore = create<AgentState>((set, get) => {
       const chat = chatId ? get().chats[chatId] : null;
       const text = rawText.trim();
       if (!chatId || !chat || !text || isComposerDisabled(chat)) return;
+      // a branched chat sends once its summary exists (the composer says so; this is the rule)
+      const wait = useBranchLoadStore.getState().loads[chatId];
+      if (wait?.status === "loading") return;
+      // a failed wait does not linger once the user goes on without the summary
+      if (wait) releaseBranchLoad(chatId);
       const writer = parseWriterCommand(text);
       if (writer) {
         // Writer's own command: runs here, never reaches Claude, adds no user turn or note entry.
@@ -1933,42 +1957,104 @@ export const useAgentStore = create<AgentState>((set, get) => {
 
     branchChat: async (chatId, opts = {}) => {
       if (get().branching) return null;
-      set({ branching: { chatId }, branchError: null });
-      try {
-        // the note on disk is what the agent reads: a pending save goes first
-        await persistence.saver().flush(chatId);
-        const parentBackend =
-          get().chats[chatId]?.backendId ?? opts.parentBackend ?? backendOrDefault(null).id;
-        const summary = await persistence.history.branchSummary(
-          chatId,
-          opts.upTo ?? null,
-          titleModelSetting(parentBackend),
-        );
-        // the parent's title is what the new chat's header names
-        await refreshChatFamily();
-        return openBranch(summary, opts.backendId);
-      } catch (e) {
-        set({ branchError: `Could not branch this chat: ${classifyStartError(e).message}` });
-        return null;
-      } finally {
-        set({ branching: null });
-      }
+      const parent = get().chats[chatId];
+      const parentBackend = parent?.backendId ?? opts.parentBackend ?? backendOrDefault(null).id;
+      // the tab opens at once, with the card waiting for the summary
+      const childId = openBranch({
+        parentId: chatId,
+        upTo: opts.upTo ?? null,
+        // a parent not open here (History) is unknown: the summary's own answer fixes it
+        projectPath: parent?.projectPath,
+        backendId: opts.backendId ?? parentBackend,
+      });
+      await runBranch(childId, { parentId: chatId, upTo: opts.upTo ?? null, parentBackend });
+      return childId;
     },
-    dismissBranchError: () => set({ branchError: null }),
+    cancelBranch: async (childId) => {
+      const load = useBranchLoadStore.getState().loads[childId];
+      if (load?.status !== "loading") return;
+      // The agent's call cannot be stopped (it answers at its own pace): its result is dropped
+      // when it lands (`seq`), and the replay of the parent, which asks nobody, stands in.
+      releaseBranchLoad(childId);
+      await runBranch(childId, load.request, true);
+    },
+    dropBranch: (childId) => releaseBranchLoad(childId),
+    retryBranch: async (childId) => {
+      const load = useBranchLoadStore.getState().loads[childId];
+      if (load?.status !== "failed" || get().branching) return;
+      await runBranch(childId, load.request);
+    },
   };
 
-  /** The new chat of a branch: its backend, its project (the parent's, vault chats included), the
-   *  parent in its note (the link property is Rust's, set at its first save) and the summary in
-   *  its draft. */
-  function openBranch(summary: BranchSummary, backendId?: string): ChatId {
-    // the parent's project (a vault chat has none), so the note starts where its parent lives
-    const childId = get().newChat(
-      summary.projectPath,
-      backendId ?? backendOrDefault(summary.backend ?? null).id,
-    );
+  /** Forgets the wait of `childId` (a tab closed, a Cancel, the failed card's x). The parent's
+   *  "summarizing" state ends only when it is THIS call's: another branch's stays. */
+  function releaseBranchLoad(childId: ChatId) {
+    const load = useBranchLoadStore.getState().loads[childId];
+    if (!load) return;
+    useBranchLoadStore.getState().clear(childId, load.seq);
+    if (activeBranchSeq === load.seq) {
+      activeBranchSeq = 0;
+      set({ branching: null });
+    }
+  }
+
+  /** One summary call for the new chat `childId`: the card shows it loading, then the summary
+   *  lands in the draft (or the card shows the error). A result that is no longer wanted (the
+   *  call was cancelled or retried, the tab closed) is dropped. `replayOnly`: Cancel's fast path,
+   *  which never asks the agent. */
+  async function runBranch(childId: ChatId, request: BranchRequest, replayOnly = false) {
+    const loads = useBranchLoadStore.getState();
+    const seq = ++branchSeq;
+    loads.set(childId, {
+      seq,
+      status: "loading",
+      startedAt: Date.now(),
+      request,
+      ...(replayOnly ? { replaying: true } : {}),
+    });
+    if (!replayOnly) {
+      activeBranchSeq = seq;
+      set({ branching: { chatId: request.parentId } });
+    }
+    const wanted = () =>
+      !!get().chats[childId] && useBranchLoadStore.getState().loads[childId]?.seq === seq;
+    try {
+      // the note on disk is what the agent reads: a pending save goes first
+      await persistence.saver().flush(request.parentId);
+      // the parent's title is what the new chat's header names
+      void refreshChatFamily();
+      const title = titleModelSetting(request.parentBackend);
+      const summary = replayOnly
+        ? await persistence.history.branchSummary(request.parentId, request.upTo, title, true)
+        : await persistence.history.branchSummary(request.parentId, request.upTo, title);
+      if (wanted()) landSummary(childId, summary);
+      else useBranchLoadStore.getState().clear(childId, seq);
+      void refreshChatFamily();
+    } catch (e) {
+      if (wanted()) {
+        useBranchLoadStore.getState().set(childId, {
+          seq,
+          status: "failed",
+          startedAt: Date.now(),
+          request,
+          error: classifyStartError(e).message,
+        });
+      }
+    } finally {
+      if (activeBranchSeq === seq) {
+        activeBranchSeq = 0;
+        set({ branching: null });
+      }
+    }
+  }
+
+  /** The summary arrives: it becomes the draft's `branch-summary` ref (the card shows it, the
+   *  send carries it), and the branch point and the parent's project are recorded. */
+  function landSummary(childId: ChatId, summary: BranchSummary) {
     set((s) => {
-      const chat = s.chats[childId]!;
-      const note = s.notes[childId]!;
+      const chat = s.chats[childId];
+      const note = s.notes[childId];
+      if (!chat || !note) return s;
       const ref: ContextRef = {
         kind: "branch-summary",
         chatId: summary.chatId,
@@ -1976,10 +2062,54 @@ export const useAgentStore = create<AgentState>((set, get) => {
         text: summary.text,
         replay: summary.source === "replay",
       };
+      const draft = s.drafts[childId] ?? EMPTY_DRAFT;
       return {
         // a vault chat has no project, and `newChat(null)` would take the default one
         chats:
-          summary.projectPath === null
+          chat.projectPath === summary.projectPath || hasChatStarted(chat)
+            ? s.chats
+            : { ...s.chats, [childId]: { ...chat, projectPath: summary.projectPath } },
+        notes: {
+          ...s.notes,
+          [childId]: {
+            ...note,
+            meta: {
+              ...note.meta,
+              ...(note.meta.projectPath !== summary.projectPath && !hasChatStarted(chat)
+                ? { projectPath: summary.projectPath }
+                : {}),
+              ...(summary.lastMessage ? { branchMessage: summary.lastMessage } : {}),
+            },
+          },
+        },
+        drafts: {
+          ...s.drafts,
+          [childId]: {
+            ...draft,
+            mentions: [ref, ...draft.mentions.filter((m) => m.kind !== "branch-summary")],
+          },
+        },
+      };
+    });
+    useBranchLoadStore.getState().clear(childId, useBranchLoadStore.getState().loads[childId]!.seq);
+  }
+
+  /** The new chat of a branch, opened before its summary exists: its backend, its project (the
+   *  parent's, vault chats included) and the parent in its note (the link property is Rust's, set
+   *  at its first save). */
+  function openBranch(o: {
+    parentId: ChatId;
+    upTo: string | null;
+    projectPath: string | null | undefined;
+    backendId: string;
+  }): ChatId {
+    const childId = get().newChat(o.projectPath, o.backendId);
+    set((s) => {
+      const chat = s.chats[childId]!;
+      const note = s.notes[childId]!;
+      return {
+        chats:
+          o.projectPath === null
             ? { ...s.chats, [childId]: { ...chat, projectPath: null } }
             : s.chats,
         notes: {
@@ -1988,14 +2118,13 @@ export const useAgentStore = create<AgentState>((set, get) => {
             ...note,
             meta: {
               ...note.meta,
-              ...(summary.projectPath === null ? { projectPath: null } : {}),
-              parentId: summary.chatId,
-              ...(summary.lastMessage ? { branchMessage: summary.lastMessage } : {}),
+              ...(o.projectPath === null ? { projectPath: null } : {}),
+              parentId: o.parentId,
+              ...(o.upTo ? { branchMessage: o.upTo } : {}),
               branchedAt: Date.now(),
             },
           },
         },
-        drafts: { ...s.drafts, [childId]: { ...EMPTY_DRAFT, mentions: [ref] } },
         view: "chat",
       };
     });

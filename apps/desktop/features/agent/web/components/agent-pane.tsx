@@ -22,7 +22,8 @@ import { AGENT_PANE_MAX_WIDTH, AGENT_PANE_MIN_WIDTH } from "@features/agent/web/
 import { AgentHeader } from "./agent-header";
 import { ChatTabs, requestCloseChat } from "./chat-tabs";
 import { Composer } from "./composer";
-import { BranchedFromHeader, BranchStatus } from "./branch-links";
+import { BranchedFromHeader } from "./branch-links";
+import { BranchDraftCard, useShowsBranchCard } from "./branch-summary-card";
 import { EmptyState } from "./empty-state";
 import { PinnedStack } from "./pinned-stack";
 import { SubagentTray } from "./subagent-tray";
@@ -48,6 +49,7 @@ export function AgentPane() {
   const chat = useAgentChat(chatId);
   const draft = useAgentDraft(chatId);
   const queued = useQueuedMessage(chatId);
+  const showsBranchCard = useShowsBranchCard(chatId);
   const backendId = chat?.backendId ?? DEFAULT_BACKEND_ID;
   const binary = useAgentBinary(backendId);
   const [dragging, setDragging] = useState(false);
@@ -162,16 +164,26 @@ export function AgentPane() {
         ) : chat ? (
           <>
             {chat.turns.length === 0 && !chat.error && !chat.localNotice ? (
-              <>
-                <BranchedFromHeader chatId={chat.chatId} className="px-4 pt-3" />
-                <EmptyState chatId={chat.chatId} />
-              </>
+              showsBranchCard ? (
+                // a branched chat starts with its summary as the first item, under the header
+                <div
+                  data-agent-branch-start
+                  className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-3"
+                >
+                  <BranchedFromHeader chatId={chat.chatId} />
+                  <BranchDraftCard chatId={chat.chatId} />
+                </div>
+              ) : (
+                <>
+                  <BranchedFromHeader chatId={chat.chatId} className="px-4 pt-3" />
+                  <EmptyState chatId={chat.chatId} />
+                </>
+              )
             ) : (
               <Transcript chat={chat} />
             )}
             <PinnedStack chat={chat} queued={queued} />
             <SubagentTray chat={chat} />
-            <BranchStatus />
             <Composer chat={chat} draft={draft} hasQueued={queued !== undefined} />
             <UsageLine chat={chat} />
           </>

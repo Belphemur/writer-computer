@@ -25,6 +25,12 @@ const ENGLISH: [(&str, &str); 3] = [
     ("project_context.rs", "Read notes on demand;"),
 ];
 
+/// Whole literals that are English, by file (the string must equal it, nothing around it).
+const EXACT: [(&str, &str); 1] = [
+    // the heading of the group of files a branch summary's notes list says the chat read
+    ("branch_notes.rs", "Read"),
+];
+
 /// Claude's table, the one list of the names to look for: every row's name, the `protocolOnly`
 /// names (known to the protocol, no row) and the MCP prefix.
 struct Names {
@@ -276,7 +282,8 @@ fn no_claude_tool_name_in_shared_agent_code() {
         for (line, text) in production_strings(&src) {
             let english = ENGLISH
                 .iter()
-                .any(|(f, frag)| *f == name && text.contains(frag));
+                .any(|(f, frag)| *f == name && text.contains(frag))
+                || EXACT.iter().any(|(f, lit)| *f == name && text == *lit);
             if let (Some(tool), false) = (names_a_tool(&names, &text), english) {
                 let shown: String = text.chars().take(70).collect();
                 offenders.push(format!("{name}:{line} {tool}: {shown}"));

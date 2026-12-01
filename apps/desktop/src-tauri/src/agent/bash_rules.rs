@@ -438,9 +438,7 @@ pub fn with_proposals(
         return suggestions;
     }
     let Some(command) = tools
-        .primary_keys(tool)
-        .iter()
-        .find_map(|k| input.get(k.as_str()).and_then(Value::as_str))
+        .primary_arg(tool, input)
         .filter(|c| !c.trim().is_empty())
     else {
         return suggestions;

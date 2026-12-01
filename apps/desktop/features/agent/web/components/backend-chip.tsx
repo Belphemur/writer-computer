@@ -1,4 +1,5 @@
 import { branchAgentChat, setAgentChatBackend } from "@features/agent/web/hooks/agent-api";
+import { Spinner } from "@/components/spinner";
 import { useBranching, useChatBackendLock } from "@features/agent/web/hooks/use-agent";
 import { backendOrDefault } from "@features/agent/web/lib/backends";
 import type { ChatId } from "@features/agent/web/lib/events";
@@ -15,7 +16,8 @@ import { ChipMenu, ChipMenuItem, ChipMenuRadio } from "./chip-menu";
 export function BackendChip({ chatId }: { chatId: ChatId }) {
   const { exists, backendId, locked } = useChatBackendLock(chatId);
   const usable = useUsableBackends();
-  const branching = useBranching() !== null;
+  const branching = useBranching();
+  const summarizing = branching?.chatId === chatId;
   if (!exists || usable.length < 2) return null;
   const current = backendOrDefault(backendId);
   return (
@@ -26,7 +28,12 @@ export function BackendChip({ chatId }: { chatId: ChatId }) {
         "aria-label": `Harness: ${current.label}${locked ? " (locked)" : ""}`,
         "data-agent-backend-chip": true,
         "data-locked": locked || undefined,
-        children: `${current.label} ▾`,
+        children: (
+          <>
+            {summarizing && <Spinner size={11} />}
+            {`${current.label} ▾`}
+          </>
+        ),
       }}
     >
       {(close) =>
@@ -53,7 +60,7 @@ export function BackendChip({ chatId }: { chatId: ChatId }) {
             <ChipMenuItem
               key={b.id}
               data-agent-backend-branch={b.id}
-              disabled={branching}
+              disabled={branching !== null}
               onSelect={() => {
                 close();
                 void branchAgentChat(chatId, { backendId: b.id });

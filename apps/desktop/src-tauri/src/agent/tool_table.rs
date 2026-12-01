@@ -12,6 +12,7 @@
 //! Claude mapper and the Claude adapter.
 
 use serde::Deserialize;
+use serde_json::Value;
 
 /// The web's kinds, the one vocabulary of every backend (`tool-kinds.ts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -194,6 +195,14 @@ impl ToolTable {
         self.role(tool) == Some(Role::Handback)
     }
 
+    /// The value of the tool's primary argument in `input`: the first of its `primary` keys that
+    /// holds a string (the command of a shell, the path of a read).
+    pub fn primary_arg<'a>(&self, tool: &str, input: &'a Value) -> Option<&'a str> {
+        self.primary_keys(tool)
+            .iter()
+            .find_map(|k| input.get(k.as_str()).and_then(Value::as_str))
+    }
+
     /// The argument names of `tool`.
     pub fn args(&self, tool: &str) -> Option<&Args> {
         self.row(tool).and_then(|r| r.args.as_ref())
@@ -305,6 +314,24 @@ mod tests {
             serde_json::from_str(include_str!("../../../shared/agent-tools/writer-mcp.json"))
                 .unwrap();
         assert_eq!(v["server"], crate::cli::mcp::SERVER_NAME);
+    }
+
+    #[test]
+    fn the_primary_argument_is_the_first_primary_key_holding_a_string() {
+        let t = ToolTable::parse(
+            r#"{"tools":[{"name":"rd","kind":"read","args":{"primary":["file","path"]}},
+                         {"name":"bare","kind":"read"}]}"#,
+        )
+        .unwrap();
+        let input = serde_json::json!({"file": 3, "path": "a.md", "other": "x"});
+        assert_eq!(t.primary_arg("rd", &input), Some("a.md"));
+        assert_eq!(
+            t.primary_arg("rd", &serde_json::json!({"file": "f.md", "path": "a.md"})),
+            Some("f.md")
+        );
+        assert_eq!(t.primary_arg("rd", &serde_json::json!({})), None);
+        assert_eq!(t.primary_arg("bare", &input), None);
+        assert_eq!(t.primary_arg("unknown", &input), None);
     }
 
     #[test]

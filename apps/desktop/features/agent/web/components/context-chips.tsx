@@ -6,7 +6,6 @@ import { useActiveFilePath, useActiveSelectionRanges } from "@/hooks/use-tabs";
 import { relativeInVault } from "@/lib/paths";
 import { useWorkspaceRoot } from "@/hooks/use-workspace";
 import {
-  branchSummaryLabel,
   contextRefLabel,
   estimateTokens,
   selectionLabel,
@@ -23,10 +22,7 @@ import { pageCountOf } from "@features/agent/web/lib/pdf-pages";
 import type { ChatId, ContextRef, SelectionRef } from "@features/agent/web/lib/events";
 import { Ico } from "./agent-icon";
 import { vaultLinkHandlers } from "./agent-links";
-import { BranchSummaryEditor } from "./branch-summary-editor";
 import { ChatImageThumb } from "./chat-image-thumb";
-
-type BranchSummaryRef = Extract<ContextRef, { kind: "branch-summary" }>;
 
 function Chip({
   label,
@@ -35,7 +31,6 @@ function Chip({
   pdf,
   imagePath,
   openPath,
-  onOpen,
   onRemove,
 }: {
   label: string;
@@ -47,8 +42,6 @@ function Chip({
   imagePath?: string;
   /** Vault-relative path a click opens (a link: left, middle and modifier clicks). */
   openPath?: string;
-  /** What a click does when the chip is not a link (a summary opens its editor). */
-  onOpen?: () => void;
   onRemove: () => void;
 }) {
   return (
@@ -71,8 +64,7 @@ function Chip({
         type="button"
         title={title}
         {...(openPath ? vaultLinkHandlers(openPath) : {})}
-        {...(onOpen ? { onClick: onOpen } : {})}
-        disabled={!openPath && !onOpen}
+        disabled={!openPath}
         className="min-w-0 truncate hover:underline disabled:no-underline"
       >
         {label}
@@ -141,7 +133,6 @@ function SelectionChip({ sel, onRemove }: { sel: SelectionRef; onRemove: () => v
  *  selection of that note (removable per message), and the `@` mentions with the pins. Nothing
  *  sticky is invisible (spec 5). Sizes come with the ledger (lane 3). */
 export function ContextChips({ chatId, draft }: { chatId: ChatId; draft: Draft }) {
-  const [editingSummary, setEditingSummary] = useState<string | null>(null);
   const root = useWorkspaceRoot();
   const allowed = useAttachActiveNoteSetting();
   const activePath = useActiveFilePath();
@@ -154,13 +145,11 @@ export function ContextChips({ chatId, draft }: { chatId: ChatId; draft: Draft }
   // respects `agent.attach-selection` and the active note being attached.
   const { refs: liveRefs, tooMany } =
     ranges.length > 0 && root ? pendingSelections(draft, draft.text) : { refs: [], tooMany: 0 };
-  if (!showActive && liveRefs.length === 0 && tooMany === 0 && draft.mentions.length === 0)
-    return null;
+  // the branch summary is the card at the top of the transcript, never a chip
+  const mentions = draft.mentions.filter((m) => m.kind !== "branch-summary");
+  if (!showActive && liveRefs.length === 0 && tooMany === 0 && mentions.length === 0) return null;
   const remove = (ref: ContextRef) =>
     setAgentDraft(chatId, { mentions: draft.mentions.filter((m) => m !== ref) });
-  const editing = draft.mentions.find(
-    (m): m is BranchSummaryRef => m.kind === "branch-summary" && m.chatId === editingSummary,
-  );
   return (
     <>
       <div
@@ -192,16 +181,8 @@ export function ContextChips({ chatId, draft }: { chatId: ChatId; draft: Draft }
             }
           />
         ))}
-        {draft.mentions.map((ref, i) =>
-          ref.kind === "branch-summary" ? (
-            <Chip
-              key={`branch-summary:${ref.chatId}`}
-              label={branchSummaryLabel(ref)}
-              title={`${branchSummaryLabel(ref)}: click to read and edit`}
-              onOpen={() => setEditingSummary(editingSummary === ref.chatId ? null : ref.chatId)}
-              onRemove={() => remove(ref)}
-            />
-          ) : ref.kind === "document" ? (
+        {mentions.map((ref, i) =>
+          ref.kind === "document" ? (
             <PdfChip
               key={`document:${ref.path}:${i}`}
               root={root}
@@ -231,18 +212,6 @@ export function ContextChips({ chatId, draft }: { chatId: ChatId; draft: Draft }
           ),
         )}
       </div>
-      {editing && (
-        <BranchSummaryEditor
-          text={editing.text}
-          onCancel={() => setEditingSummary(null)}
-          onSave={(text) => {
-            setAgentDraft(chatId, {
-              mentions: draft.mentions.map((m) => (m === editing ? { ...editing, text } : m)),
-            });
-            setEditingSummary(null);
-          }}
-        />
-      )}
     </>
   );
 }

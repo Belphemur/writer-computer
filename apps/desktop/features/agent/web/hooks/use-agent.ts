@@ -6,6 +6,7 @@ import { useMemo } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { usePaneStore } from "@features/agent/web/stores/pane-store";
 import { hasChatStarted, skillsKey, useAgentStore } from "@features/agent/web/stores/agent-store";
+import { useBranchLoadStore } from "@features/agent/web/stores/branch-load-store";
 import { useSettingsStore } from "@/stores/settings-store";
 import { agentSettingsFrom, type ChatModelChoice } from "@features/agent/web/lib/agent-settings";
 import type { AgentPermissionMode } from "@features/agent/web/lib/events";
@@ -70,12 +71,21 @@ export function useChatBackendLock(chatId: ChatId | null) {
     }),
   );
 }
-/** The chat being summarized for a branch, if any. */
+/** The chat being summarized for a branch, if any (the parent: its menu items wait). */
 export function useBranching() {
   return useAgentStore((s) => s.branching);
 }
-export function useBranchError() {
-  return useAgentStore((s) => s.branchError);
+/** What a new branched chat waits for: its summary is being written or could not be made. */
+export function useBranchLoad(chatId: ChatId) {
+  return useBranchLoadStore((s) => s.loads[chatId]);
+}
+/** The summary a branched chat carries in its draft (shown as its first card, sent with its first
+ *  message), `undefined` when it has none (or the user dropped it). */
+export function useBranchSummaryRef(chatId: ChatId) {
+  return useAgentStore((s) => {
+    const m = s.drafts[chatId]?.mentions.find((r) => r.kind === "branch-summary");
+    return m?.kind === "branch-summary" ? m : undefined;
+  });
 }
 /** Where a chat branched from (its note's link), `null` for a chat that did not. */
 export function useBranchOrigin(chatId: ChatId) {

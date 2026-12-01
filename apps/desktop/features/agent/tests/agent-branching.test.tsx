@@ -39,6 +39,7 @@ import {
   configureChatPersistenceForTests,
   useAgentStore,
 } from "@features/agent/web/stores/agent-store";
+import { useBranchLoadStore } from "@features/agent/web/stores/branch-load-store";
 import { useChatFamilyStore } from "@features/agent/web/stores/chat-family-store";
 import { AGENT_PANE_DEFAULT_WIDTH, usePaneStore } from "@features/agent/web/stores/pane-store";
 import { goldens } from "@features/agent/tests/helpers/agent-goldens";
@@ -133,6 +134,7 @@ function resetStore() {
   usePaneStore.setState({ open: false, width: AGENT_PANE_DEFAULT_WIDTH });
   useAgentStore.setState(useAgentStore.getInitialState(), true);
   useChatFamilyStore.setState({ byId: {} });
+  useBranchLoadStore.setState({ loads: {} });
   useSettingsStore.setState({ settings: {} });
   useWorkspaceStore.setState({ root: "/ws" });
 }
@@ -213,7 +215,7 @@ describe("branching from the store", () => {
     await get().openSavedChat("parent");
   }
 
-  it("Branch summarizes the whole chat and opens a new chat with the summary as a chip, linked in its note", async () => {
+  it("Branch summarizes the whole chat and opens a new chat with the summary in its draft, linked in its note", async () => {
     const history = fakeHistory({ parent: doc("parent") }, [mk("parent")]);
     await openParent(history);
     const child = await get().branchChat("parent");
@@ -270,19 +272,20 @@ describe("branching from the store", () => {
     expect(branchSummaryLabel(ref)).toBe("Replay of Title of parent (no summary)");
   });
 
-  it("a failed branch makes no chat and says why", async () => {
+  it("a summary that cannot be made leaves the new chat with a failed card, not an error banner", async () => {
     const history = fakeHistory({ parent: doc("parent") }, [mk("parent")], {
       branchSummary: vi.fn(async () => {
         throw new Error("nothing to summarize");
       }),
     });
     await openParent(history);
-    const before = get().order;
-    expect(await get().branchChat("parent")).toBeNull();
-    expect(get().order).toEqual(before);
-    expect(get().branchError).toMatch(/Could not branch this chat/);
-    get().dismissBranchError();
-    expect(get().branchError).toBeNull();
+    const child = await get().branchChat("parent");
+    expect(child).toBe(get().activeChatId);
+    const load = useBranchLoadStore.getState().loads[child!]!;
+    expect(load.status).toBe("failed");
+    expect(load.error).toMatch(/nothing to summarize/);
+    expect(get().drafts[child!]?.mentions ?? []).toEqual([]);
+    expect(get().branching).toBeNull();
   });
 
   it("the summary reaches the new agent in the prompt footer, labelled as the earlier chat", () => {
@@ -404,7 +407,7 @@ describe("the family on screen", () => {
     expect(get().activeChatId).toBe("parent");
   });
 
-  it("the summary chip is read and edited in place, and a replay says it is one", async () => {
+  it("the summary is no chip: the composer's chips leave it to the card", async () => {
     const id = get().newChat();
     const ref: Extract<ContextRef, { kind: "branch-summary" }> = {
       kind: "branch-summary",
@@ -414,32 +417,9 @@ describe("the family on screen", () => {
       replay: false,
     };
     get().setDraft(id, { mentions: [ref] });
-    const render = () =>
-      act(async () => root.render(<ContextChips chatId={id} draft={get().drafts[id]!} />));
-    await render();
-    const chip = q("[data-agent-chip]")!;
-    expect(chip.textContent).toContain("Summary of Title of parent");
-    await act(async () => chip.querySelector<HTMLButtonElement>("button")!.click());
-    const area = q("[data-agent-branch-editor] textarea") as HTMLTextAreaElement;
-    expect(area.value).toBe("old text");
-    await act(async () => {
-      const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
-      set.call(area, "edited text");
-      area.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await act(async () =>
-      [...container.querySelectorAll("button")].find((b) => b.textContent === "Save")!.click(),
-    );
-    expect(get().drafts[id]!.mentions[0]).toMatchObject({
-      kind: "branch-summary",
-      text: "edited text",
-    });
-    await render();
-    expect(q("[data-agent-branch-editor]")).toBeNull();
-    // the replay chip is honest about it
-    get().setDraft(id, { mentions: [{ ...ref, replay: true }] });
-    await render();
-    expect(q("[data-agent-chip]")!.textContent).toContain("Replay of Title of parent (no summary)");
+    await act(async () => root.render(<ContextChips chatId={id} draft={get().drafts[id]!} />));
+    expect(q("[data-agent-chip]")).toBeNull();
+    expect(container.textContent).not.toContain("Summary of");
   });
 
   it("the sent summary is quoted on the user's card under its label, once", async () => {
@@ -459,8 +439,13 @@ describe("the family on screen", () => {
       ),
     );
     const quote = q("[data-agent-branch-summary]")!;
+    expect(quote.dataset.agentBranchState).toBe("sent");
     expect(quote.textContent).toContain("Summary of Title of parent");
+    expect(quote.querySelector("h2")!.textContent).toBe("Goal");
     expect(quote.textContent).toContain("ship");
+    // the sent block has no draft controls
+    expect(quote.querySelector("[data-agent-branch-edit], [data-agent-branch-drop]")).toBeNull();
+    expect(quote.textContent).not.toContain("Not sent");
     expect(container.textContent?.match(/Summary of Title of parent/g)).toHaveLength(1);
     expect(q("[data-agent-message-menu]")).not.toBeNull();
   });

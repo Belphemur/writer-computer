@@ -94,3 +94,44 @@ Chosen: **A, C, G**, with the user's UX decisions (2026-12-01):
 
 - The graph shows chat nodes and edges by default (the maintainer asked for them); a graph filter for the `chat` kind is a follow-up if it gets crowded.
 - A project's chats are indexed while the project folder is visible; a chat in a hidden folder never is.
+
+### Addendum (2026-12-01, decided with the user): the summary links what the chat worked on, and the new chat shows it as its first message
+
+The maintainer: "the summary [should contain] proper links to notes that were worked or used, so new chat can easily get back the context"; "when the new chat tab get opened, we should see that summary as the first message, even if not sent yet with a clear prompt to say write a message to start the chat".
+
+**Links (amends point 2, "The summary").**
+
+- **Writer builds the list, not the agent.** `agent/branch.rs` derives the chat's notes from the note's own record, up to the branch point. It lists them as wiki links in a fixed `## Notes` section appended after the agent's text. The replay fallback gets the same section, so the links are right whichever way the summary was made. The groups, in this order:
+  - `Changed`: the paths in each turn's `writer:changes`. Deleted files stay plain text, marked "(deleted)".
+  - `Read`: the path arguments of tool calls whose role is `read` (reads one file's content, not a listing) in the backend's tool table (`shared/agent-tools/<backend>.json` through `tool_table.rs`). Shared code names no tool.
+  - `Attached`: the notes in the user messages' context, i.e. @ mentions, context lines and the sources of pinned or inline quotes.
+  - `Chat`: the parent chat note.
+- **Dedup and caps.** A note appears once, in its first group. Each group is capped (`Changed` keeps `MAX_FILES`; `Read` and `Attached` have their own constants) and says "and N more" past the cap.
+- **Link text.** It follows the vault's link rule: the file name, plus the folder only when the name is ambiguous. That is the same resolver as every other link (`index/resolve.rs`), never a hand-built path.
+  - A file outside the vault or in a hidden folder is written as `code` text, not a link.
+  - A file that is gone is dropped from `Read` and `Attached`.
+- **The agent gets the same list.** It is given in its request, replacing today's "Files changed" list, with an instruction to cite those exact `[[links]]` in its prose. It must not invent other links.
+- **Privacy.** Only paths leave the app, as the changed paths already did. No tool output and no contents.
+
+**The first message (amends the "composer" part of point 2: the chip goes).**
+
+- **A draft card, not a composer chip.** The new chat opens with the summary as the first item of its transcript, below the "Branched from <parent> · <date>" header. The card shows:
+  - the tag "Not sent";
+  - the summary as rendered Markdown, whose links open through `link-activation.ts`;
+  - **Edit**, which opens the existing inline editor;
+  - **×**, which drops the summary, though the chat stays branched;
+  - for a replay, the amber line "Replay of <title> (no summary)".
+
+  The composer is empty, with the placeholder "Write a message to start the chat". There is no chip, so the summary is never shown twice.
+- **Opens at once.** Branch opens the tab right away. The card reads "Writing summary with <agent>…" until the summary arrives. The user can type meanwhile; Send waits for the summary.
+- **If the summary call fails,** the card shows the replay as above. If even that cannot be made, it shows the error and a **Retry**.
+- **On send,** the card becomes the first message's summary block, which is what the transcript shows today. The note and the `<references>` footer are unchanged: same `summaries` key, same text. The draft lives in the pane's state only, so closing an unsent tab writes nothing.
+- **Shared rendering.** The card and the sent block are one component in two states.
+- **Progress is visible (the maintainer: "more visible with some kind of progress bar happening or a spinner").** While the summary is written:
+  - The card shows an indeterminate progress bar across its top edge.
+  - It shows the line "Writing summary with <agent> · <n>s", the seconds since the branch started, so a slow provider is visibly alive.
+  - It has a **Cancel**, which drops the call and leaves the chat with the replay card.
+  - The new chat's tab shows the same spinner as a running turn.
+  - The menu item that started it ("Branch", the harness chip, "Branch from here") shows a spinner on the parent until the summary arrives.
+
+  The call reports no real progress, so there is no fake percentage. The bar respects `prefers-reduced-motion`, which pulses it instead of sliding it.

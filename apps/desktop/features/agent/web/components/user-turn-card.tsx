@@ -1,9 +1,5 @@
 import { formatRelativeTime } from "@/lib/relative-time";
-import {
-  branchSummaryLabel,
-  contextRefLabel,
-  selectionLabel,
-} from "@features/agent/web/lib/context-text";
+import { contextRefLabel, selectionLabel } from "@features/agent/web/lib/context-text";
 import type { ChatId, ContextRef, SelectionRef } from "@features/agent/web/lib/events";
 import type { UserMessage } from "@features/agent/web/lib/transcript";
 import { sendAgentNow } from "@features/agent/web/hooks/agent-api";
@@ -11,7 +7,8 @@ import { Pdf02Icon } from "@hugeicons/core-free-icons";
 import { Ico } from "./agent-icon";
 import { isQuoteRef, splitQuotes } from "@features/agent/web/lib/inline-quote";
 import { vaultLineHandlers, vaultLinkHandlers } from "./agent-links";
-import { BranchHereMenu, chatLinkHandlers } from "./branch-links";
+import { BranchHereMenu } from "./branch-links";
+import { BranchSummaryCard } from "./branch-summary-card";
 import { ChatImageThumb } from "./chat-image-thumb";
 import { MessageText } from "./message-text";
 
@@ -152,20 +149,17 @@ export function UserTurnCard({
         </div>
       )}
       {summaries.length > 0 && (
-        // The summary the chat started from, quoted as it was sent and labelled with its parent
-        // (a link to it).
-        <div data-agent-summaries className="agent-markdown mb-2 space-y-1.5">
+        // The summary the chat started from, as it was sent: the one card of the draft, in its
+        // sent state, labelled with its parent (a link to it).
+        <div data-agent-summaries className="mb-2 space-y-1.5">
           {summaries.map((sum) => (
-            <blockquote key={sum.chatId} data-agent-branch-summary>
-              <button
-                type="button"
-                {...chatLinkHandlers(sum.chatId)}
-                className="text-[11.5px] font-medium hover:underline"
-              >
-                {branchSummaryLabel(sum)}
-              </button>
-              <div className="whitespace-pre-wrap">{sum.text}</div>
-            </blockquote>
+            <BranchSummaryCard
+              key={sum.chatId}
+              parentId={sum.chatId}
+              title={sum.title}
+              summary={sum}
+              state={{ kind: "sent" }}
+            />
           ))}
         </div>
       )}

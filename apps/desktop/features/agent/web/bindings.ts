@@ -130,9 +130,9 @@ export const commands = {
 	 *  whole chat), as one side request like the title; when it cannot answer the result is the capped
 	 *  replay of the note and says so. Needs no live session and never touches the chat's transcript
 	 *  (the pane flushes its pending save first: the note is the input). `title_model` is the user's
-	 *  cheap-tier model, as for the title.
+	 *  cheap-tier model, as for the title. `replay_only` skips the agent (the pane's Cancel).
 	 */
-	agentBranchSummary: (chatId: string, upTo: string | null, titleModel: string | null, options?: InvokeOptions) => __TAURI_INVOKE<BranchSummary>("plugin:agent|agent_branch_summary", { chatId, upTo, titleModel }, options),
+	agentBranchSummary: (chatId: string, upTo: string | null, titleModel: string | null, replayOnly: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<BranchSummary>("plugin:agent|agent_branch_summary", { chatId, upTo, titleModel, replayOnly }, options),
 	/**
 	 *  The chat a chat note is, from its vault-relative path (a search hit): opened in the pane by the
 	 *  caller.
@@ -549,7 +549,9 @@ export type Fallback =
 /**  The provider failed or refused (a usage or rate limit, a 5xx). */
 "provider" | 
 /**  The call failed, timed out or answered nothing usable. */
-"failed";
+"failed" | 
+/**  The user gave up waiting: the replay stands in without asking. */
+"cancelled";
 
 export type FileChange = {
 	rows: DiffRow[],

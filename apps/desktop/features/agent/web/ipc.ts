@@ -166,10 +166,10 @@ export interface AgentCommands {
   agent_chat_replay: Command<"agent_chat_replay", { chatId: string; maxTokens?: Opt<number> }>;
   /** The summary a branched chat starts from: the chat's own agent writes it from the saved note
    *  up to `upTo` (a message id; null: the whole chat), or the replay of the note says it could
-   *  not. */
+   *  not (`replayOnly`: the replay alone, a cancelled summary's). */
   agent_branch_summary: Command<
     "agent_branch_summary",
-    { chatId: string; upTo?: Opt<string>; titleModel?: Opt<string> }
+    { chatId: string; upTo?: Opt<string>; titleModel?: Opt<string>; replayOnly?: Opt<boolean> }
   >;
   /** The chat a chat note is, from its vault-relative path (a Chats search hit). */
   agent_chat_by_path: Command<"agent_chat_by_path", { path: string }>;

@@ -9,14 +9,15 @@
 //! ([`SummarySource::Replay`] and why), for the pane to show.
 //!
 //! What leaves the app is decided here, once: the note's messages up to the branch point (capped)
-//! and the paths of the files its turns changed, never tool output or attached contents. Nothing
+//! and the paths of the notes the chat worked on (`branch_notes`: changed, read, attached, the
+//! parent), never tool output or attached contents. Writer appends that list to the summary as a
+//! fixed `## Notes` section, the agent's text and the replay alike. Nothing
 //! here logs a title, a path or any text: only a class of failure.
 
+use super::branch_notes::{self, Links, Notes};
 use super::chat_store::{self, ChatStoreError, Turn};
 use super::title::{TitleAsker, TitleFailure, TEXT_TIMEOUT};
 use serde::Serialize;
-use serde_json::Value;
-use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -30,10 +31,8 @@ pub const FALLBACK_TOKENS: usize = chat_store::DEFAULT_REPLAY_TOKENS;
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 180 });
 /// A reply shorter than this is not a summary (an agent that answered like a title).
 const MIN_SUMMARY_CHARS: usize = 120;
-/// A reply is cut here: a summary is a page, and the chip is edited by hand.
+/// A reply is cut here: a summary is a page, and the card is edited by hand.
 const MAX_SUMMARY_CHARS: usize = 16_000;
-/// Changed files named to the agent, and the longest path kept.
-const MAX_FILES: usize = 40;
 
 /// The system prompt of the call, for every backend (a backend that cannot replace its system
 /// prompt puts it in front of the request).
@@ -62,6 +61,8 @@ pub enum Fallback {
     Provider,
     /// The call failed, timed out or answered nothing usable.
     Failed,
+    /// The user gave up waiting: the replay stands in without asking.
+    Cancelled,
 }
 
 impl From<TitleFailure> for Fallback {
@@ -118,37 +119,9 @@ pub fn reason(e: &BranchError) -> &'static str {
     }
 }
 
-/// The paths the turns changed (first seen first, once each, at most [`MAX_FILES`]) with their
-/// status, from the assistant messages' `writer:changes` summaries (paths and counts, never
-/// contents).
-pub fn changed_files(turns: &[Turn]) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for t in turns {
-        let Some(Value::Object(c)) = &t.changes else {
-            continue;
-        };
-        let Some(Value::Array(files)) = c.get("files") else {
-            continue;
-        };
-        for f in files {
-            let (Some(path), status) = (
-                f.get("path").and_then(Value::as_str),
-                f.get("status").and_then(Value::as_str).unwrap_or("changed"),
-            ) else {
-                continue;
-            };
-            if seen.insert(path.to_string()) && out.len() < MAX_FILES {
-                out.push(format!("{path} ({status})"));
-            }
-        }
-    }
-    out
-}
-
-/// The request: the capped transcript up to the branch point, the changed files, the
-/// instruction. `None` when no message has text.
-pub fn build_prompt(title: &str, turns: &[Turn]) -> Option<String> {
+/// The request: the capped transcript up to the branch point, Writer's list of the chat's notes,
+/// the instruction. `None` when no message has text.
+pub fn build_prompt(title: &str, turns: &[Turn], notes: &Notes) -> Option<String> {
     if !turns.iter().any(|t| !t.text.trim().is_empty()) {
         return None;
     }
@@ -159,12 +132,9 @@ pub fn build_prompt(title: &str, turns: &[Turn]) -> Option<String> {
         turns.len(),
         transcript.trim_end()
     );
-    let files = changed_files(turns);
-    if !files.is_empty() {
-        p.push_str("\nFiles changed during the conversation:\n");
-        for f in &files {
-            p.push_str(&format!("- {f}\n"));
-        }
+    if !notes.is_empty() {
+        p.push_str("\nNotes of the conversation (Writer's own list; it is appended to your summary under \"## Notes\", so do not write that section. Where you name a note, cite it with exactly these [[links]] and invent no other links):\n");
+        p.push_str(&notes.groups_markdown());
     }
     p.push('\n');
     p.push_str(INSTRUCTION);
@@ -210,7 +180,8 @@ fn fallback_text(title: &str, turns: &[Turn]) -> (String, usize) {
 /// Summarize chat `chat_id` up to and including the message `upto` (`None`: the whole chat).
 /// `asker` is the parent's own backend's one-shot call, or why there is none (the program was not
 /// found, the backend is off): the result is then the replay. Blocking up to each call's own
-/// timeout: blocking thread only.
+/// timeout: blocking thread only. `links` is what the notes list may use (the vault's path index,
+/// the backend's tool table): both optional.
 pub fn summarize(
     asker: Result<&dyn TitleAsker, Fallback>,
     root: &Path,
@@ -218,10 +189,12 @@ pub fn summarize(
     upto: Option<&str>,
     setting: Option<&str>,
     chat_model: Option<&str>,
+    links: Links<'_>,
 ) -> Result<BranchSummary, BranchError> {
     let (summary, markdown) = chat_store::load(root, chat_id).map_err(BranchError::Store)?;
     let turns = chat_store::turns_through(&markdown, upto).ok_or(BranchError::NoSuchMessage)?;
-    let prompt = build_prompt(&summary.title, &turns).ok_or(BranchError::Empty)?;
+    let notes = branch_notes::derive(root, &summary.path, &turns, links);
+    let prompt = build_prompt(&summary.title, &turns, &notes).ok_or(BranchError::Empty)?;
     let note_model = chat_store::meta_from_text(&markdown)
         .ok()
         .flatten()
@@ -234,6 +207,7 @@ pub fn summarize(
         Err(f) => f,
         Ok(asker) => match ask(asker, setting, chat_model.as_deref(), &prompt) {
             Ok(text) => {
+                let text = notes.append_to(&branch_notes::strip_own_notes(&text));
                 return Ok(BranchSummary {
                     estimated_tokens: text.chars().count().div_ceil(4),
                     text,
@@ -246,13 +220,15 @@ pub fn summarize(
                     backend: summary.backend,
                     messages,
                     last_message,
-                })
+                });
             }
             Err(f) => f.into(),
         },
     };
     log::warn!(target: "agent", "agent: no branch summary from the agent, using the replay ({why:?})");
-    let (text, estimated_tokens) = fallback_text(&summary.title, &turns);
+    let (text, replay_tokens) = fallback_text(&summary.title, &turns);
+    let estimated_tokens = replay_tokens + notes.section().chars().count().div_ceil(4);
+    let text = notes.append_to(&text);
     Ok(BranchSummary {
         text,
         source: SummarySource::Replay,

@@ -16,6 +16,7 @@ pub mod binary;
 #[cfg(test)]
 mod boundary_tests;
 pub mod branch;
+pub mod branch_notes;
 pub mod changes;
 pub mod chat_store;
 pub mod claude_adapter;

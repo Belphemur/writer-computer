@@ -1,6 +1,7 @@
 import { useRef, type RefObject } from "react";
 import { useMenuKeyboard } from "@/hooks/use-menu-keyboard";
 import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/react";
+import { Spinner } from "@/components/spinner";
 import { AnchoredPopover } from "@/components/editor-area/anchored-popover";
 
 export type RowMenuItem = {
@@ -10,6 +11,8 @@ export type RowMenuItem = {
   icon: IconSvgElement;
   onSelect: () => void;
   disabled?: boolean;
+  /** The action is running (a spinner takes the icon's place); pair it with `disabled`. */
+  busy?: boolean;
   /** Tooltip; explains a disabled entry. */
   hint?: string;
   /** Destructive entry (archive, delete): drawn in the danger colour. */
@@ -71,7 +74,11 @@ export function RowMenu({
               item.destructive ? "text-[var(--danger)]" : "text-[var(--text-secondary)]"
             } hover:bg-[var(--item-hover-bg)] focus:bg-[var(--item-hover-bg)] focus:outline-none disabled:opacity-50 disabled:hover:bg-transparent`}
           >
-            <HugeiconsIcon icon={item.icon} size={14} strokeWidth={1.8} className="shrink-0" />
+            {item.busy ? (
+              <Spinner size={14} />
+            ) : (
+              <HugeiconsIcon icon={item.icon} size={14} strokeWidth={1.8} className="shrink-0" />
+            )}
             {item.label}
           </button>
         ))}

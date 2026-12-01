@@ -14,7 +14,8 @@ import {
 } from "@hugeicons/core-free-icons";
 import type { ToolBlock, ToolStatus } from "@features/agent/web/lib/transcript";
 import { inputJson, toolKind, toolLabel, type ToolKind } from "@features/agent/web/lib/tool-kinds";
-import { Ico, Spinner } from "./agent-icon";
+import { Ico } from "./agent-icon";
+import { Spinner } from "@/components/spinner";
 
 const KIND_ICON: Record<ToolKind, typeof File02Icon> = {
   execute: CommandLineIcon,

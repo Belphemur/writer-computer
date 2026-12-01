@@ -6,6 +6,7 @@
 use super::root_of;
 use crate::agent::backend::{ForgetCtx, HelperCtx};
 use crate::agent::branch::{self, BranchError, BranchSummary, Fallback};
+use crate::agent::branch_notes::Links;
 use crate::agent::chat_store::{
     self, ChatAction, ChatStoreError, ListOptions, ListScope, ReplaySeed,
 };
@@ -399,13 +400,14 @@ pub async fn agent_regenerate_title<R: Runtime>(
 /// whole chat), as one side request like the title; when it cannot answer the result is the capped
 /// replay of the note and says so. Needs no live session and never touches the chat's transcript
 /// (the pane flushes its pending save first: the note is the input). `title_model` is the user's
-/// cheap-tier model, as for the title.
+/// cheap-tier model, as for the title. `replay_only` skips the agent (the pane's Cancel).
 #[tauri::command]
 #[specta::specta]
 pub async fn agent_branch_summary<R: Runtime>(
     chat_id: String,
     up_to: Option<String>,
     title_model: Option<String>,
+    replay_only: Option<bool>,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
 ) -> Result<BranchSummary, AppError> {
@@ -432,6 +434,9 @@ pub async fn agent_branch_summary<R: Runtime>(
             b.ops().find(override_path.as_deref())
         });
         let asker = match (&backend, &program) {
+            // the pane cancelled the agent's call (it cannot be stopped: its late result is
+            // dropped there) and asks for the replay alone, which asks nobody
+            _ if replay_only == Some(true) => Err(Fallback::Cancelled),
             (None, _) => Err(Fallback::Unavailable),
             (Some(_), None) => Err(Fallback::NoProgram),
             (Some(b), Some(program)) => b
@@ -446,6 +451,12 @@ pub async fn agent_branch_summary<R: Runtime>(
                 .ok_or(Fallback::NoProgram),
         };
         let asker = asker.as_ref().map(|b| &**b).map_err(|f| *f);
+        // the vault's link rule needs the index; without a ready one the notes list names files
+        let paths = crate::commands::index::window_index(&app, &webview)
+            .ok()
+            .map(|(_, index)| index)
+            .filter(|index| index.is_ready())
+            .and_then(|index| index.cached_paths().ok());
         branch::summarize(
             asker,
             &root,
@@ -453,6 +464,10 @@ pub async fn agent_branch_summary<R: Runtime>(
             up_to.as_deref(),
             title_model.as_deref(),
             None,
+            Links {
+                paths: paths.as_deref(),
+                tools: backend.as_ref().map(|b| b.tools()),
+            },
         )
         .map_err(|e| {
             log::warn!(target: "agent", "agent: no branch summary ({})", branch::reason(&e));

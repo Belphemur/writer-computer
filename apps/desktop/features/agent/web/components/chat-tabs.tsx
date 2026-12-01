@@ -13,6 +13,7 @@ import {
   useChatProjectPath,
   useChatState,
   useBranching,
+  useBranchLoad,
   useChatTitle,
 } from "@features/agent/web/hooks/use-agent";
 import type { ChatId } from "@features/agent/web/lib/events";
@@ -20,7 +21,8 @@ import { useHoverTooltip } from "@/components/hover-tooltip";
 import { getFileName } from "@/lib/paths";
 import { useWheelScrollX } from "@/hooks/use-wheel-scroll-x";
 import { useScrollTabIntoView } from "@/hooks/use-scroll-active-tab-into-view";
-import { Ico, Spinner } from "./agent-icon";
+import { Ico } from "./agent-icon";
+import { Spinner } from "@/components/spinner";
 import { RowMenu } from "@/components/row-menu";
 import { ProjectPathIcon } from "./project-icon";
 
@@ -49,6 +51,8 @@ function Tab({
   const title = useChatTitle(id);
   const projectPath = useChatProjectPath(id);
   const state = useChatState(id);
+  // a branched chat waiting for its summary shows the spinner of a running turn
+  const waiting = useBranchLoad(id)?.status === "loading";
   const busy =
     state === "running" ||
     state === "starting" ||
@@ -59,12 +63,12 @@ function Tab({
       ? "needs permission"
       : state === "error"
         ? "error"
-        : busy
+        : busy || waiting
           ? "working"
           : "";
   const labelRef = useRef<HTMLSpanElement>(null);
   const [menu, setMenu] = useState(false);
-  const branching = useBranching() !== null;
+  const branching = useBranching();
   const { triggerProps, tooltip } = useHoverTooltip({
     labelRef,
     content: { title, detail: projectPath ? getFileName(projectPath) : undefined },
@@ -103,7 +107,7 @@ function Tab({
       }}
       className="group flex max-w-[11rem] shrink-0 cursor-default items-center gap-1.5 rounded-md px-2 py-1 text-[12.5px] text-text-muted aria-selected:bg-[var(--surface-card)] aria-selected:text-text-primary"
     >
-      {busy && <Spinner size={12} />}
+      {(busy || waiting) && <Spinner size={12} />}
       {state === "awaiting-permission" && (
         <span
           aria-hidden="true"
@@ -141,7 +145,8 @@ function Tab({
               id: "branch",
               label: "Branch",
               icon: GitBranchIcon,
-              disabled: branching,
+              disabled: branching !== null,
+              busy: branching?.chatId === id,
               onSelect: () => void branchAgentChat(id),
             },
           ]}

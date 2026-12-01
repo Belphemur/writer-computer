@@ -77,6 +77,7 @@ export function ComposerActions({
   busy,
   stopping,
   canSend,
+  sendHint,
   onSend,
 }: {
   chat: Chat;
@@ -84,6 +85,8 @@ export function ComposerActions({
   busy: boolean;
   stopping: boolean;
   canSend: boolean;
+  /** Why Send is off when the text is ready (tooltip). */
+  sendHint?: string;
   onSend: () => void;
 }) {
   return (
@@ -111,9 +114,10 @@ export function ComposerActions({
           type="button"
           aria-label={busy ? "Queue message" : "Send"}
           title={
-            busy && chat.pendingPermissions.length === 0
+            sendHint ??
+            (busy && chat.pendingPermissions.length === 0
               ? "Enter sends at the next step, Cmd+Enter sends now (stops the current step)"
-              : "Send"
+              : "Send")
           }
           disabled={!canSend}
           onClick={onSend}

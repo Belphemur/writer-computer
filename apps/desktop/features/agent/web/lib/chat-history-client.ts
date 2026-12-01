@@ -41,11 +41,13 @@ export interface ChatHistoryClient {
   /** Capped replay text for a new CLI session when the old one is gone. */
   replay(chatId: ChatId, maxTokens?: number): Promise<ReplaySeed>;
   /** The summary a branch starts from, from the chat's own agent (or the replay that stands in
-   *  for it): `upTo` is the message id the branch point follows, `null` the end of the chat. */
+   *  for it): `upTo` is the message id the branch point follows, `null` the end of the chat.
+   *  `replayOnly` skips the agent (a cancelled summary's replay). */
   branchSummary(
     chatId: ChatId,
     upTo: string | null,
     titleModel: string | null,
+    replayOnly?: boolean,
   ): Promise<BranchSummary>;
   /** The chat a chat note is (a search hit's path). */
   byPath(path: string): Promise<ChatSummary>;
@@ -67,8 +69,8 @@ export const chatHistoryClient: ChatHistoryClient = {
   regenerateTitle: (chatId, titleModel, hint) =>
     call("agent_regenerate_title", { chatId, titleModel, hint }),
   replay: (chatId, maxTokens) => call("agent_chat_replay", { chatId, maxTokens }),
-  branchSummary: (chatId, upTo, titleModel) =>
-    call("agent_branch_summary", { chatId, upTo, titleModel }),
+  branchSummary: (chatId, upTo, titleModel, replayOnly) =>
+    call("agent_branch_summary", { chatId, upTo, titleModel, replayOnly: replayOnly ?? null }),
   byPath: (path) => call("agent_chat_by_path", { path }),
   saveImage: (projectPath, name, dataBase64) =>
     call("agent_save_chat_file", { projectPath, name, dataBase64 }),

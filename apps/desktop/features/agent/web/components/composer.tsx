@@ -18,6 +18,7 @@ import {
 import {
   useActiveNoteRelative,
   useAttachActiveNoteSetting,
+  useBranchLoad,
   useCliCatalog,
   useDiskSkills,
   useFocusComposerTick,
@@ -67,6 +68,7 @@ import { insertQuotesInView } from "./composer-quotes";
 import { ContextChips } from "./context-chips";
 import { SuggestionMenu, type Suggestion } from "./suggestion-menu";
 import { pillRanges, type PillContext } from "@features/agent/web/lib/pill";
+import { useShowsBranchCard } from "./branch-summary-card";
 import { useComposerView } from "./use-composer-view";
 import { useFocusOnTick } from "./use-focus-on-tick";
 import { useLoadSkillsOnMount } from "./use-load-skills";
@@ -80,7 +82,11 @@ type Menu =
 /** Identifies a token, so a dismissed menu stays closed until the caret moves to another one. */
 const tokenKey = (t: Trigger) => `${t.char}${t.start}:${t.query}`;
 
-function placeholder(chat: Chat): string {
+function placeholder(chat: Chat, startsBranch: boolean): string {
+  // a branched chat's first message: the summary above is the context, the user writes the ask
+  if (startsBranch && chat.state === "idle" && chat.turns.length === 0) {
+    return "Write a message to start the chat";
+  }
   switch (chat.state) {
     case "cancelling":
       return "Stopping…";
@@ -219,6 +225,9 @@ export function Composer({
   );
 
   const disabled = isComposerDisabled(chat);
+  // a branched chat cannot send until its summary exists: typing is free, Send waits
+  const showsBranchCard = useShowsBranchCard(chatId);
+  const waitingForSummary = useBranchLoad(chatId)?.status === "loading";
   const busy = isBusy(chat);
   const text = draft.text;
 
@@ -361,7 +370,7 @@ export function Composer({
       : unattachedMentions(stripQuotes(text), draft.mentions).filter((t) => !hintClosed.has(t));
 
   function send() {
-    if (!text.trim() || disabled) return;
+    if (!text.trim() || disabled || waitingForSummary) return;
     setMenu(null);
     void sendAgentMessage(text);
   }
@@ -437,7 +446,7 @@ export function Composer({
     // card took the chord above.
     if (e.key === "Enter" && mod && !e.shiftKey) {
       e.preventDefault();
-      if (disabled) return true;
+      if (disabled || waitingForSummary) return true;
       setMenu(null);
       void sendAgentNow(text);
       return true;
@@ -471,7 +480,7 @@ export function Composer({
     text,
     pills,
     disabled,
-    placeholder: placeholder(chat),
+    placeholder: placeholder(chat, showsBranchCard),
     aria: {
       "aria-autocomplete": "list",
       "aria-haspopup": "listbox",
@@ -571,7 +580,8 @@ export function Composer({
           chatId={chatId}
           busy={busy}
           stopping={chat.state === "cancelling"}
-          canSend={text.trim() !== "" && !disabled}
+          canSend={text.trim() !== "" && !disabled && !waitingForSummary}
+          sendHint={waitingForSummary ? "Waiting for the summary" : undefined}
           onSend={send}
         />
       </div>

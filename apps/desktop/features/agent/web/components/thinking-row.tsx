@@ -3,7 +3,8 @@ import { BrainIcon } from "@hugeicons/core-free-icons";
 import type { ThinkingBlock } from "@features/agent/web/lib/transcript";
 import { formatDuration } from "@features/agent/web/lib/timeline";
 import { useSettingsStore } from "@/stores/settings-store";
-import { Ico, Spinner } from "./agent-icon";
+import { Ico } from "./agent-icon";
+import { Spinner } from "@/components/spinner";
 import { renderBlockHtml } from "./assistant-text";
 import { useStickToBottom } from "./use-stick-to-bottom";
 

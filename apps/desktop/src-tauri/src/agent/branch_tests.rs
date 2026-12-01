@@ -1,4 +1,5 @@
 use super::*;
+use crate::index::resolve::PathIndex;
 use std::cell::RefCell;
 use tempfile::TempDir;
 
@@ -67,7 +68,15 @@ fn run(
     root: &std::path::Path,
     upto: Option<&str>,
 ) -> Result<BranchSummary, BranchError> {
-    summarize(Ok(fake as &dyn TitleAsker), root, ID, upto, None, None)
+    summarize(
+        Ok(fake as &dyn TitleAsker),
+        root,
+        ID,
+        upto,
+        None,
+        None,
+        Links::default(),
+    )
 }
 
 #[test]
@@ -77,7 +86,8 @@ fn the_agent_writes_the_summary_from_the_whole_note() {
     let s = run(&fake, &root, None).unwrap();
     assert_eq!(s.source, SummarySource::Agent);
     assert_eq!(s.reason, None);
-    assert_eq!(s.text, LONG);
+    assert!(s.text.starts_with(LONG), "{}", s.text);
+    assert!(s.text.contains("\n\n## Notes\n\n**Changed**\n- [[Plan]]\n"));
     assert_eq!((s.title.as_str(), s.messages), ("Plan the review", 4));
     assert_eq!(s.chat_id, ID);
     assert_eq!(s.last_message.as_deref(), Some("m2-a"));
@@ -92,7 +102,9 @@ fn the_agent_writes_the_summary_from_the_whole_note() {
     for want in [
         "User: First question.",
         "Assistant: Second answer.",
-        "Files changed during the conversation:\n- Plan.md (modified)",
+        "Notes of the conversation (Writer's own list",
+        "**Changed**\n- [[Plan]]\n",
+        "cite it with exactly these [[links]] and invent no other links",
         "Goal, Decisions, Work done, Files changed, Open items",
     ] {
         assert!(prompt.contains(want), "{want} in {prompt}");
@@ -106,7 +118,7 @@ fn a_branch_at_message_n_summarizes_up_to_n_and_no_further() {
     let s = run(&fake, &root, Some("m1-a")).unwrap();
     assert_eq!((s.messages, s.last_message.as_deref()), (2, Some("m1-a")));
     let prompt = fake.asked.borrow()[0].2.clone();
-    assert!(prompt.contains("First answer.") && prompt.contains("Plan.md"));
+    assert!(prompt.contains("First answer.") && prompt.contains("- [[Plan]]"));
     assert!(!prompt.contains("Second question.") && !prompt.contains("Second answer."));
     // a message that is not in the chat is refused, nothing is asked
     let fake = Fake::new(vec![]);
@@ -149,7 +161,7 @@ fn when_the_agent_fails_the_summary_is_the_capped_replay_and_says_so() {
 fn a_backend_with_no_program_or_off_falls_back_without_asking() {
     let (_d, root) = vault();
     for why in [Fallback::NoProgram, Fallback::Unavailable] {
-        let s = summarize(Err(why), &root, ID, None, None, None).unwrap();
+        let s = summarize(Err(why), &root, ID, None, None, None, Links::default()).unwrap();
         assert_eq!((s.source, s.reason), (SummarySource::Replay, Some(why)));
         assert!(s.text.contains("Assistant: Second answer."));
     }
@@ -173,7 +185,16 @@ fn a_backend_that_cannot_ask_for_text_gets_the_replay() {
         }
     }
     let (_d, root) = vault();
-    let s = summarize(Ok(&Titles as &dyn TitleAsker), &root, ID, None, None, None).unwrap();
+    let s = summarize(
+        Ok(&Titles as &dyn TitleAsker),
+        &root,
+        ID,
+        None,
+        None,
+        None,
+        Links::default(),
+    )
+    .unwrap();
     assert_eq!(
         (s.source, s.reason),
         (SummarySource::Replay, Some(Fallback::Failed))
@@ -202,7 +223,15 @@ fn nothing_to_summarize_and_unknown_chats_are_errors() {
     .unwrap();
     let fake = Fake::new(vec![]);
     assert!(matches!(
-        summarize(Ok(&fake as &dyn TitleAsker), &root, empty, None, None, None),
+        summarize(
+            Ok(&fake as &dyn TitleAsker),
+            &root,
+            empty,
+            None,
+            None,
+            None,
+            Links::default()
+        ),
         Err(BranchError::Empty)
     ));
     assert!(matches!(
@@ -212,7 +241,8 @@ fn nothing_to_summarize_and_unknown_chats_are_errors() {
             "00000000-0000-4000-8000-000000000009",
             None,
             None,
-            None
+            None,
+            Links::default()
         ),
         Err(BranchError::Store(_))
     ));
@@ -220,17 +250,63 @@ fn nothing_to_summarize_and_unknown_chats_are_errors() {
 }
 
 #[test]
-fn the_changed_files_are_listed_once_with_their_status() {
+fn the_agents_text_and_the_replay_both_end_with_the_notes_section() {
     let (_d, root) = vault();
-    let (_, md) = chat_store::load(&root, ID).unwrap();
-    let turns = chat_store::turns_of(&md);
-    assert_eq!(
-        changed_files(&turns),
-        vec!["Plan.md (modified)".to_string()]
+    std::fs::write(root.join("Plan.md"), "x").unwrap();
+    let i = PathIndex::from_paths(["Plan.md".to_string()]);
+    let links = Links {
+        paths: Some(&i),
+        tools: None,
+    };
+    let want_tail = |text: &str| {
+        let tail = text
+            .split("\n\n## Notes\n\n")
+            .nth(1)
+            .expect("a Notes section");
+        assert!(
+            tail.starts_with("**Changed**\n- [[Plan]]\n\n**Chat**\n- [["),
+            "{tail}"
+        );
+        assert!(!text.contains("\n\n## Notes\n\n**Changed**\n- [[Plan]]\n\n**Chat**\n- [[Plan"));
+    };
+    let fake = Fake::new(vec![Ok(LONG.into())]);
+    let s = summarize(
+        Ok(&fake as &dyn TitleAsker),
+        &root,
+        ID,
+        None,
+        None,
+        None,
+        links,
+    )
+    .unwrap();
+    assert!(s.text.starts_with(LONG));
+    want_tail(&s.text);
+    // the same list the agent was given, no more
+    let prompt = fake.asked.borrow()[0].2.clone();
+    assert!(
+        prompt.contains("**Changed**\n- [[Plan]]\n\n**Chat**\n"),
+        "{prompt}"
     );
-    let mut twice = turns.clone();
-    twice.extend(turns);
-    assert_eq!(changed_files(&twice).len(), 1);
+    // the replay carries it too
+    let r = summarize(Err(Fallback::NoProgram), &root, ID, None, None, None, links).unwrap();
+    assert_eq!(r.source, SummarySource::Replay);
+    want_tail(&r.text);
+    // a vault with no notes of its own still links the parent chat
+    let bare = summarize(
+        Err(Fallback::NoProgram),
+        &root,
+        ID,
+        None,
+        None,
+        None,
+        Links::default(),
+    )
+    .unwrap();
+    assert!(
+        bare.text.contains("## Notes\n\n**Changed**\n- [[Plan]]"),
+        "no index: the plain name"
+    );
 }
 
 #[test]
@@ -248,4 +324,39 @@ fn the_candidates_share_one_deadline_and_none_is_asked_after_it() {
     assert!(fake.timeouts.borrow()[0] <= TOTAL_TIMEOUT);
     assert_eq!(s.source, SummarySource::Replay);
     assert_eq!(s.reason, Some(Fallback::Failed));
+}
+
+#[test]
+fn the_replay_of_a_branched_chat_keeps_every_turn_even_around_a_notes_heading() {
+    let d = TempDir::new().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    let id = "00000000-0000-4000-8000-0000000000aa";
+    let summary = "Goal\\nship\\n\\n## Notes\\n\\n**Chat**\\n- [[Parent]]";
+    let md = format!(
+        "---\nwriter-chat-id: {id}\nwriter-chat-title: Child\n---\n\n\
+         ## user · 2026-11-17 09:12\n<!-- writer:msg {{\"id\":\"m1\",\"at\":1,\"summaries\":[{{\"title\":\"Parent\",\"text\":\"{summary}\"}}]}} -->\n\nFirst question.\n\n\
+         ## assistant · 2026-11-17 09:13\n<!-- writer:msg {{\"id\":\"m1-a\",\"at\":2,\"reason\":\"completed\"}} -->\n\nAnswer with\n\n## Notes\n\nA prose note in the middle.\n\n## After\n\nMiddle tail.\n\n\
+         ## user · 2026-11-17 09:14\n<!-- writer:msg {{\"id\":\"m2\",\"at\":3}} -->\n\nSecond question.\n\n\
+         ## assistant · 2026-11-17 09:15\n<!-- writer:msg {{\"id\":\"m2-a\",\"at\":4,\"reason\":\"completed\"}} -->\n\nSecond answer.\n"
+    );
+    chat_store::save(&root, id, &md, None).unwrap();
+    let s = summarize(
+        Err(Fallback::NoProgram),
+        &root,
+        id,
+        None,
+        None,
+        None,
+        Links::default(),
+    )
+    .unwrap();
+    for want in [
+        "First question.",
+        "A prose note in the middle.",
+        "Middle tail.",
+        "Second question.",
+        "Second answer.",
+    ] {
+        assert!(s.text.contains(want), "{want} lost from {}", s.text);
+    }
 }

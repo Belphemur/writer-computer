@@ -652,6 +652,46 @@ body.tree-dragging [data-tree-path] {
   --danger: #cf222e;
 }
 
+/* The branch card's progress bar (no real progress is reported, so no percentage): a bar slides
+   along the card's top edge; for reduced motion it pulses in place. */
+.agent-progress {
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 2px;
+  overflow: clip;
+  background: var(--line-subtle);
+}
+.agent-progress > span {
+  display: block;
+  width: 30%;
+  height: 100%;
+  background: var(--accent);
+  animation: agent-progress-slide 1.4s ease-in-out infinite;
+}
+@keyframes agent-progress-slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(340%);
+  }
+}
+@keyframes agent-progress-pulse {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-progress > span {
+    width: 100%;
+    animation: agent-progress-pulse 1.6s ease-in-out infinite;
+  }
+}
+
 .agent-markdown {
   font-family: var(--editor-font);
   overflow-wrap: anywhere;
