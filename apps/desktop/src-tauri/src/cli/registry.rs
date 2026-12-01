@@ -12,9 +12,10 @@ pub struct ParamSpec {
     pub name: &'static str,
     pub required: bool,
     pub desc: &'static str,
-    /// A JSON document: taken as written (no `\n` unescaping, no quote stripping), and `@<vault
-    /// file>` or `-` (stdin) stand for its text (`cli/mod.rs`, `resolve_json_inputs`).
-    pub json: bool,
+    /// Taken as written (no `\n` unescaping, no quote stripping), and `@<vault file>` or `-`
+    /// (stdin) stand for its text (`cli/mod.rs`, `resolve_verbatim_inputs`). A JSON document is
+    /// this plus a parser in the command; a script (`run_python`'s `code`) is this alone.
+    pub verbatim: bool,
 }
 
 pub struct CommandSpec {
@@ -56,14 +57,14 @@ pub(crate) const fn p(name: &'static str, desc: &'static str) -> ParamSpec {
         name,
         required: false,
         desc,
-        json: false,
+        verbatim: false,
     }
 }
 
-/// An optional JSON-valued parameter (see [`ParamSpec::json`]).
+/// An optional JSON-valued parameter: verbatim (see [`ParamSpec::verbatim`]), parsed by the command.
 pub(crate) const fn pj(name: &'static str, desc: &'static str) -> ParamSpec {
     ParamSpec {
-        json: true,
+        verbatim: true,
         ..p(name, desc)
     }
 }
@@ -71,7 +72,15 @@ pub(crate) const fn pj(name: &'static str, desc: &'static str) -> ParamSpec {
 /// A required JSON-valued parameter.
 pub(crate) const fn reqj(name: &'static str, desc: &'static str) -> ParamSpec {
     ParamSpec {
-        json: true,
+        verbatim: true,
+        ..req(name, desc)
+    }
+}
+
+/// A required parameter taken verbatim, not JSON: program text such as a script.
+pub(crate) const fn reqv(name: &'static str, desc: &'static str) -> ParamSpec {
+    ParamSpec {
+        verbatim: true,
         ..req(name, desc)
     }
 }
@@ -81,7 +90,7 @@ pub(crate) const fn req(name: &'static str, desc: &'static str) -> ParamSpec {
         name,
         required: true,
         desc,
-        json: false,
+        verbatim: false,
     }
 }
 

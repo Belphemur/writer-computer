@@ -11,7 +11,7 @@
 //! This is the glue (parameters, settings, environment); the run is `crate::pysandbox`.
 
 use crate::cli::args::Args;
-use crate::cli::registry::{cmd, p, req, CommandSpec, NO_FLAGS, NO_FORMATS};
+use crate::cli::registry::{cmd, p, reqv, CommandSpec, NO_FLAGS, NO_FORMATS};
 use crate::cli::{CliError, Ctx, Env};
 use crate::features::scope::Spawner;
 use crate::pysandbox::{self, Context, Limits, Request, Settings};
@@ -23,7 +23,7 @@ const FEATURE: Option<&str> = Some("python");
 const ONLINE: &str = "run_python_online";
 
 const PARAMS: &[crate::cli::registry::ParamSpec] = &[
-    req("code", "the script: a whole program, print what you need to see"),
+    reqv("code", "the script: a whole program, print what you need to see"),
     p("dependencies", "packages, one per line, installed with uv before the run (numpy>=1.26); needs uv"),
     p("files", "vault-relative files or folders the script may read, one per line; they appear read-only under vault/ in its working directory"),
     p("timeout", "seconds the script may run, default 30, at most 300"),

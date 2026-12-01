@@ -115,7 +115,8 @@ pub fn parse(tokens: &[String]) -> Result<Invocation, CliError> {
     inv.command = cmd.clone();
     inv.stdin_allowed = true;
     let spec = super::registry::find(cmd);
-    let is_json = |n: &str| spec.is_some_and(|s| s.params.iter().any(|p| p.name == n && p.json));
+    let is_verbatim =
+        |n: &str| spec.is_some_and(|s| s.params.iter().any(|p| p.name == n && p.verbatim));
     for tok in it {
         if tok == "--copy" {
             inv.copy = true;
@@ -130,7 +131,7 @@ pub fn parse(tokens: &[String]) -> Result<Invocation, CliError> {
             if inv.params.iter().any(|(k, _)| k == n) {
                 return Err(CliError::Usage(format!("parameter {n}= given twice")));
             }
-            let value = if is_json(n) {
+            let value = if is_verbatim(n) {
                 v.to_string()
             } else {
                 strip_quotes(&unescape(v)).to_string()
@@ -312,6 +313,17 @@ mod tests {
         let plain = parse(&["create".into(), r"content=a\nb".into()]).unwrap();
         assert_eq!(plain.params[0].1, "a\nb");
         assert!(i.stdin_allowed);
+    }
+
+    #[test]
+    fn a_verbatim_script_keeps_its_backslashes_and_quotes() {
+        let code = r#"print("a\nb"); print('\t')"#;
+        let i = parse(&["run_python".into(), format!("code={code}")]).unwrap();
+        assert_eq!(i.params[0].1, code);
+        // quoted as a whole it is still the script's own text: no pair of quotes is stripped
+        let quoted = r#""x"#.to_string() + r#"\n""#;
+        let i = parse(&["run_python".into(), format!("code={quoted}")]).unwrap();
+        assert_eq!(i.params[0].1, quoted);
     }
 
     #[test]

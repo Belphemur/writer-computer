@@ -54,10 +54,14 @@ fn the_tool_is_a_read_with_one_required_parameter() {
     assert_eq!(required, ["code"]);
     let all: Vec<_> = spec.params.iter().map(|p| p.name).collect();
     assert_eq!(all, ["code", "dependencies", "files", "timeout"]);
-    assert!(
-        spec.params.iter().all(|p| !p.json),
-        "plain strings: the MCP schema has no arrays"
-    );
+    // plain strings (the MCP schema has no arrays); only the script is taken as written
+    let verbatim: Vec<_> = spec
+        .params
+        .iter()
+        .filter(|p| p.verbatim)
+        .map(|p| p.name)
+        .collect();
+    assert_eq!(verbatim, ["code"]);
 }
 
 #[test]
@@ -182,6 +186,24 @@ mod guidance_tests {
             let g = guidance(&facts(true, online, true)).unwrap();
             assert!(g.shell_denied.is_empty() && g.shell_patterns().is_empty());
             assert!(g.text().unwrap().contains("`run_python`"));
+        }
+    }
+
+    /// The CLI route (`writer run_python ...`) is what the agent falls back to when Writer's MCP
+    /// server is blocked (ADR 2026-12-01, addendum). Every denied command is one of the feature's
+    /// own shell commands and none starts with the launcher's name, so no rule can match it.
+    #[test]
+    fn no_denied_command_is_the_writer_cli_route() {
+        let launcher = crate::agent::cli_launcher::LAUNCHER_NAME;
+        for online in [false, true] {
+            let g = guidance(&facts(true, online, false)).unwrap();
+            for c in &g.shell_denied {
+                assert!(
+                    SHELL_PYTHON.contains(&c.as_str()) || SHELL_ONLINE.contains(&c.as_str()),
+                    "{c}"
+                );
+                assert_ne!(c.split_whitespace().next(), Some(launcher), "{c}");
+            }
         }
     }
 

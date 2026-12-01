@@ -282,6 +282,8 @@ fn a_server_for_settings_gets_writers_config_before_it_starts_and_the_launcher_f
     assert_eq!(env("OPENCODE_CONFIG").unwrap(), file.to_string_lossy());
     assert_eq!(env("OPENCODE_DISABLE_PROJECT_CONFIG").as_deref(), Some("1"));
     assert!(env("SHELL").unwrap().ends_with("writer-shell"));
+    // `writer` is on the PATH, so the server's shell reaches this vault from any folder
+    assert_eq!(env("WRITER_VAULT").unwrap(), root.to_string_lossy());
     // asking again for the running server writes nothing and starts nothing
     r.servers.ensure_up("main", &root).unwrap();
     assert_eq!(r.launcher.launches(), 1);

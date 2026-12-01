@@ -44,6 +44,68 @@ use std::time::Duration;
 const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 const STDERR_KEEP: usize = 2048;
 
+/// What a managed policy did to an MCP server, from Claude's stderr.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolicyBlock {
+    /// Writer's own server (`cli::mcp::SERVER_NAME`): its tools are missing, the CLI is the route.
+    WriterServer,
+    /// Another server: Writer's tools are unaffected.
+    OtherServer,
+}
+
+impl PolicyBlock {
+    /// The class that is logged: never the server's name or the policy's text.
+    fn class(self) -> &'static str {
+        match self {
+            PolicyBlock::WriterServer => "writer-server-blocked",
+            PolicyBlock::OtherServer => "other-server-blocked",
+        }
+    }
+}
+
+/// Logs each class of the policy warning once per process: asked after each stderr chunk, it
+/// looks only when bytes were appended. A policy that blocks other servers before Writer's logs
+/// both classes. A respawn starts a new one.
+#[derive(Debug, Default)]
+struct PolicyWatch {
+    logged: Vec<PolicyBlock>,
+}
+
+impl PolicyWatch {
+    /// The classes seen in `stderr` that were not reported before.
+    fn read(&mut self, stderr: &[u8], grew: bool) -> Vec<PolicyBlock> {
+        if !grew {
+            return Vec::new();
+        }
+        let mut fresh = server_blocked_by_policy(&String::from_utf8_lossy(stderr));
+        fresh.retain(|b| !self.logged.contains(b));
+        self.logged.extend(&fresh);
+        fresh
+    }
+}
+
+/// The classes of the "Warning: MCP server blocked by enterprise policy: <name>" lines of
+/// `stderr` (the CLI's own text, printed at spawn), each once, by comparing `<name>` with
+/// Writer's server name.
+fn server_blocked_by_policy(stderr: &str) -> Vec<PolicyBlock> {
+    const MARK: &str = "mcp server blocked by enterprise policy:";
+    let mut out = Vec::new();
+    // complete lines only: a name cut by a chunk is read when the rest arrives
+    for line in stderr.split_inclusive('\n').filter(|l| l.ends_with('\n')) {
+        let lower = line.to_ascii_lowercase();
+        let Some(at) = lower.find(MARK) else { continue };
+        let block = if line[at + MARK.len()..].trim() == crate::cli::mcp::SERVER_NAME {
+            PolicyBlock::WriterServer
+        } else {
+            PolicyBlock::OtherServer
+        };
+        if !out.contains(&block) {
+            out.push(block);
+        }
+    }
+    out
+}
+
 /// What the CLI's failures read like to the user.
 static PHRASES: Phrases = Phrases {
     not_found: "The claude program was not found",
@@ -66,6 +128,8 @@ struct State {
     failed_gen: Option<u64>,
     mapper: ClaudeStreamMapper,
     stderr: Vec<u8>,
+    /// Reads the process's stderr for the policy warning, once per process.
+    policy: PolicyWatch,
     /// Numbers the control requests (`req_<kind>_<n>`).
     counter: u64,
     /// `cancel_async_message` requests waiting for their answer, by request id.
@@ -130,6 +194,7 @@ pub fn connect(init: TransportInit) -> Result<Arc<dyn Transport>, String> {
             failed_gen: None,
             mapper: ClaudeStreamMapper::new(),
             stderr: Vec::new(),
+            policy: PolicyWatch::default(),
             counter: 0,
             cancel_waits: HashMap::new(),
             model_request: None,
@@ -284,9 +349,20 @@ impl StdioTransport {
 
     fn on_stderr(&self, gen: u64, bytes: &[u8]) {
         let mut st = self.state.lock();
+        let before = st.stderr.len();
         if st.gen == gen && st.stderr.len() < STDERR_KEEP {
             let room = STDERR_KEEP - st.stderr.len();
             st.stderr.extend_from_slice(&bytes[..bytes.len().min(room)]);
+        }
+        let grew = st.gen == gen && st.stderr.len() > before;
+        let st = &mut *st;
+        for block in st.policy.read(&st.stderr, grew) {
+            // the class only: the server's name and the policy's text stay out of the log
+            log::warn!(
+                target: "agent",
+                "agent: an MCP server is blocked by the organization's policy (class: {})",
+                block.class()
+            );
         }
     }
 
@@ -496,10 +572,14 @@ impl Transport for StdioTransport {
         })
         .map_err(SpawnError::Invalid)?;
         // may run the login shell: no lock is held
-        let env = env::with_memory_mode(
+        let mut env = env::with_memory_mode(
             env::current(launch.cli_dir.as_deref()),
             launch.settings.memory,
         );
+        if launch.cli_dir.is_some() {
+            // `writer` is on the PATH: it reaches this chat's vault from any folder
+            env = env::with_vault(env, &self.root);
+        }
         let display = redact_prompt(&args);
         {
             let mut st = self.state.lock();
@@ -509,6 +589,7 @@ impl Transport for StdioTransport {
             st.sync_failure = None;
             st.mapper = ClaudeStreamMapper::new();
             st.stderr.clear();
+            st.policy = PolicyWatch::default();
             st.cancel_waits.clear();
             st.model_request = None;
             st.mode_request = None;
@@ -674,6 +755,57 @@ impl Transport for StdioTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_policy_warning_is_classed_by_the_server_it_names() {
+        use PolicyBlock::*;
+        let warn =
+            |name: &str| format!("Warning: MCP server blocked by enterprise policy: {name}\n");
+        assert_eq!(server_blocked_by_policy(&warn("writer")), [WriterServer]);
+        assert_eq!(
+            server_blocked_by_policy(&warn("claude.ai Atlassian")),
+            [OtherServer]
+        );
+        assert_eq!(
+            server_blocked_by_policy(&format!("{}{}", warn("x"), warn("writer"))),
+            [OtherServer, WriterServer]
+        );
+        assert!(server_blocked_by_policy("Warning: MCP server failed: writer\n").is_empty());
+        // an unfinished line is not read yet (the name may be cut)
+        assert!(server_blocked_by_policy(warn("writer").trim_end()).is_empty());
+        assert_ne!(WriterServer.class(), OtherServer.class());
+    }
+
+    #[test]
+    fn a_warning_split_across_chunks_is_read_once_and_a_respawn_reads_again() {
+        use PolicyBlock::*;
+        let line = "Warning: MCP server blocked by enterprise policy: writer\n";
+        let (a, b) = line.split_at(40);
+        let feed = |watch: &mut PolicyWatch, chunks: &[&str]| {
+            let (mut buf, mut seen) = (String::new(), Vec::new());
+            for chunk in chunks {
+                buf.push_str(chunk);
+                seen.extend(watch.read(buf.as_bytes(), true));
+            }
+            seen
+        };
+        assert_eq!(
+            feed(&mut PolicyWatch::default(), &[a, b, "later noise\n"]),
+            [WriterServer]
+        );
+        // another server first, ours in the next chunk: both classes, once each
+        let other = "Warning: MCP server blocked by enterprise policy: claude.ai X\n";
+        assert_eq!(
+            feed(&mut PolicyWatch::default(), &[other, line, other, line]),
+            [OtherServer, WriterServer]
+        );
+        // no new bytes (the buffer was full): not looked at
+        assert!(PolicyWatch::default()
+            .read(line.as_bytes(), false)
+            .is_empty());
+        // a respawn is a new watch
+        assert_eq!(feed(&mut PolicyWatch::default(), &[line]), [WriterServer]);
+    }
 
     #[test]
     fn line_buffer_splits_across_chunks_and_caps() {

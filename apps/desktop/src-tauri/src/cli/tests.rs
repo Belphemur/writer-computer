@@ -1960,3 +1960,36 @@ fn move_refuses_a_symlinked_note_and_changes_nothing() {
         EXIT_OK
     );
 }
+
+/// A script given as `code=-` reaches the command byte for byte: the CLI route of `run_python`
+/// when Writer's MCP server is blocked (ADR 2026-12-01 addendum). Backslashes, quotes and the
+/// final newline are the script's own.
+#[test]
+fn a_verbatim_script_on_stdin_arrives_byte_for_byte() {
+    const SCRIPT: &str = "print(\"\\n\".join(['a', 'b']))\nx = '\\t'\n";
+    let data = TempDir::new().unwrap();
+    let env = Env {
+        app_data_dir: Some(data.path().to_path_buf()),
+        clipboard: Box::new(FakeClipboard(Rc::new(RefCell::new(None)), false)),
+        utc_offset_minutes: 0,
+        launcher: Box::new(NoLauncher),
+        launch_wait: std::time::Duration::ZERO,
+        read_stdin: || Ok(SCRIPT.to_string()),
+    };
+    let argv = ["run_python", "code=-"].map(String::from);
+    let inv = args::parse(&argv).unwrap();
+    let spec = registry::find("run_python").unwrap();
+    let parsed = args::validate(&inv, spec).unwrap();
+    let ctx = Ctx::new(&env, data.path(), None);
+    let resolved = resolve_verbatim_inputs(&ctx, inv.stdin_allowed, spec, parsed).unwrap();
+    assert_eq!(resolved.get("code"), Some(SCRIPT));
+    // a script's `@decorator` first line (more lines follow) is not a file name
+    let argv = [
+        "run_python".to_string(),
+        "code=@d\ndef f(): pass".to_string(),
+    ];
+    let inv = args::parse(&argv).unwrap();
+    let parsed = args::validate(&inv, spec).unwrap();
+    let resolved = resolve_verbatim_inputs(&ctx, true, spec, parsed).unwrap();
+    assert_eq!(resolved.get("code"), Some("@d\ndef f(): pass"));
+}

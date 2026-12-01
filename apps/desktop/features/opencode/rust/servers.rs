@@ -220,11 +220,19 @@ impl<R: Runtime> Servers<R> {
         // shell finds the `writer` command the managed skills name
         let launcher = cli_launcher::shared_dir(&app_data);
         let inherit = Arc::clone(&self.env);
+        let vault_root = root.to_path_buf();
         let server = OpencodeServer::new(
             io,
             Arc::clone(&self.launcher),
             settings,
-            Box::new(move || inherit(launcher.as_deref())),
+            Box::new(move || {
+                let env = inherit(launcher.as_deref());
+                // `writer` is on the PATH: it reaches this vault from any folder
+                match launcher {
+                    Some(_) => env::with_vault(env, &vault_root),
+                    None => env,
+                }
+            }),
         );
         // the user's switches, read at every write of the config (a switch applies at the next one)
         let (app, label) = (self.app.clone(), label.to_string());

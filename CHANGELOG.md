@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Agent skills: Writer installs its skills through an `.agents/skills` or `.claude/skills` folder that is a link inside the vault (it used to skip it, so new skills such as `writer-python` never arrived); nothing is ever removed or written through a link inside a skill, and a link out of the vault is refused. A copy you placed there yourself is now kept up to date: remove its `writer-managed` marker to keep your edits.
+- Agent: when an organization's Claude policy blocks Writer's MCP server, the agent is told to run the same `writer` command in the shell (a Python script goes on stdin with `code=-`, passed as written), and that command is never caught by the shell Python block; the CLI uses the chat's vault, and the block is logged.
 - Agent: renaming a chat (by hand or by its automatic title) now rewrites every link to its note, and an open tab, a pin and the saved tabs follow the new name, so a restart no longer goes back to the old chat.
 - Agent: `/regenerate-title` takes an optional focus (`/regenerate-title the release checklist`) and also reads the chat's latest exchange, so a long chat that changed topic gets a title that fits it.
 - Agent: a branch summary ends with links to the notes the chat changed, read and had attached (and the parent chat), and the new chat opens at once with it as an unsent first message: a progress bar while it is written, Edit, Cancel and Retry, and "Write a message to start the chat" in the composer.

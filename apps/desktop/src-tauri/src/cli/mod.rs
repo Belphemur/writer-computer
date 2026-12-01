@@ -118,7 +118,7 @@ pub struct Env {
     pub launcher: Box<dyn Launcher>,
     /// How long `open --launch` waits for the app it started to open its socket.
     pub launch_wait: std::time::Duration,
-    /// Standard input as text, for a JSON parameter written `-`.
+    /// Standard input as text, for a verbatim parameter written `-`.
     pub read_stdin: fn() -> std::io::Result<String>,
 }
 
@@ -211,8 +211,11 @@ impl<'a> Ctx<'a> {
             None if self.vault_spec.is_some() => crate::index::cli_app_data_dir().ok(),
             None => None,
         };
-        let r = vault::resolve_vault(self.vault_spec.as_deref(), &self.cwd, dir.as_deref())
-            .map_err(CliError::Fail)?;
+        let r = match self.vault_spec.as_deref() {
+            Some(spec) => vault::resolve_vault(Some(spec), &self.cwd, dir.as_deref()),
+            None => vault::default_vault(std::env::var_os(vault::VAULT_ENV).as_deref(), &self.cwd),
+        }
+        .map_err(CliError::Fail)?;
         Ok(self.root.get_or_init(|| r))
     }
 
@@ -391,7 +394,7 @@ pub fn execute_invocation(inv: &args::Invocation, cwd: &Path, env: &Env) -> Outc
         };
     }
     let ctx = Ctx::new(env, cwd, inv.vault.clone());
-    let result = resolve_json_inputs(&ctx, inv.stdin_allowed, spec, parsed)
+    let result = resolve_verbatim_inputs(&ctx, inv.stdin_allowed, spec, parsed)
         .and_then(|parsed| (spec.run)(&ctx, &parsed, spec));
     let mut stderr: String = ctx
         .take_warnings()
@@ -436,29 +439,32 @@ pub fn execute_invocation(inv: &args::Invocation, cwd: &Path, env: &Env) -> Outc
     }
 }
 
-/// The JSON parameters of `spec` given as `@<vault file>` (read through the vault confinement:
+/// The verbatim parameters (JSON, scripts) of `spec` given as `@<vault file>` (read through the vault confinement:
 /// never outside the vault, never `.obsidian`) or `-` (standard input, command line only) become
-/// the text they name. A JSON document never starts with `@` or is a lone `-`, so neither is
-/// ambiguous.
-fn resolve_json_inputs(
+/// the text they name. A JSON document never starts with `@` or is a lone `-`, and neither does a
+/// script a model writes (a decorator on a first line has more lines after it, so it is never read as a file name).
+fn resolve_verbatim_inputs(
     ctx: &Ctx,
     stdin_allowed: bool,
     spec: &registry::CommandSpec,
     mut args: args::Args,
 ) -> Result<args::Args, CliError> {
-    for param in spec.params.iter().filter(|p| p.json) {
+    for param in spec.params.iter().filter(|p| p.verbatim) {
         let Some(value) = args.get(param.name) else {
             continue;
         };
         let text = if value == "-" {
             if !stdin_allowed {
                 return Err(CliError::Usage(format!(
-                    "{}=- (standard input) is not available here; give the JSON itself or {}=@<file>",
+                    "{}=- (standard input) is not available here; give the text itself or {}=@<file>",
                     param.name, param.name
                 )));
             }
             (ctx.env.read_stdin)()?
-        } else if let Some(path) = value.strip_prefix('@') {
+        } else if let Some(path) = value
+            .strip_prefix('@')
+            .filter(|p| !p.trim_end().contains('\n'))
+        {
             let c = ctx.confine(path.trim())?;
             if !c.abs.is_file() {
                 return Err(CliError::fail(format!("{}: no such file", c.rel)));

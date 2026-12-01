@@ -70,6 +70,21 @@ pub fn vault_from_cwd(cwd: &Path) -> Result<PathBuf, String> {
     Ok(start)
 }
 
+/// The variable an agent's child process carries: the vault root Writer started it for
+/// (`agent::env::with_vault`), so `writer` without `vault=` reaches that vault even where the
+/// working directory is a project folder with no `.obsidian` in it.
+pub const VAULT_ENV: &str = "WRITER_VAULT";
+
+/// The vault when no `vault=` was given: the root `var` ([`VAULT_ENV`]) names (an absolute path
+/// to a folder, else an error), before the working directory's own search ([`vault_from_cwd`]).
+pub fn default_vault(var: Option<&std::ffi::OsStr>, cwd: &Path) -> Result<PathBuf, String> {
+    match var.filter(|v| !v.is_empty()) {
+        Some(v) if Path::new(v).is_absolute() => canonical_dir(Path::new(v)),
+        Some(_) => Err(format!("{VAULT_ENV} must be an absolute path")),
+        None => vault_from_cwd(cwd),
+    }
+}
+
 /// Resolve the vault root (canonical).
 pub fn resolve_vault(
     spec: Option<&str>,
@@ -145,6 +160,20 @@ mod tests {
         std::fs::create_dir_all(p.join("x")).unwrap();
         assert_eq!(vault_from_cwd(&p.join("x")).unwrap(), p.join("x"));
         assert!(vault_from_cwd(&p.join("missing")).is_err());
+    }
+
+    #[test]
+    fn the_vault_variable_wins_over_the_working_directory() {
+        let (v, _) = dirs();
+        let root = v.path().canonicalize().unwrap();
+        // a project folder in a vault without `.obsidian`: the cwd search ends at the cwd
+        std::fs::create_dir_all(root.join("projects/p")).unwrap();
+        let cwd = root.join("projects/p");
+        assert_eq!(default_vault(None, &cwd).unwrap(), cwd);
+        assert_eq!(default_vault(Some(root.as_os_str()), &cwd).unwrap(), root);
+        assert_eq!(default_vault(Some("".as_ref()), &cwd).unwrap(), cwd);
+        assert!(default_vault(Some("relative".as_ref()), &cwd).is_err());
+        assert!(default_vault(Some(root.join("missing").as_os_str()), &cwd).is_err());
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! The child is started with `env_clear()` plus exactly this list.
 
 use super::events::AgentMemory;
+use crate::cli::vault::VAULT_ENV;
 use crate::platform::Os;
 use crate::plugin_env::secret_looking;
 use std::collections::HashSet;
@@ -109,6 +110,20 @@ fn child_env_on(
     out.push(("TERM".into(), "dumb".into()));
     out.sort();
     out
+}
+
+/// `env` with the vault root the child is started for, as [`VAULT_ENV`]: the one variable of
+/// Writer's own the child gets, so `writer` in the agent's shell targets this vault from any
+/// working directory (the CLI route when Writer's MCP server is blocked). Set here, never read
+/// from the app's environment (`allowed` drops every `WRITER_*` name, a stale one included); both
+/// backends call it where they build the child's environment.
+pub fn with_vault(mut env: Vec<(String, String)>, root: &Path) -> Vec<(String, String)> {
+    env.retain(|(k, _)| k != VAULT_ENV);
+    if let Some(root) = root.to_str().filter(|r| !r.contains('\0')) {
+        env.push((VAULT_ENV.into(), root.into()));
+        env.sort();
+    }
+    env
 }
 
 /// The CLI's own off-switch for auto memory: set for `agent.memory` = `off`, removed for `vault`.
@@ -249,6 +264,42 @@ mod tests {
         let e = env(&[("PATH", "/usr/local/bin:/usr/bin")]);
         let path = &e.iter().find(|(k, _)| k == "PATH").unwrap().1;
         assert_eq!(path, "/login/bin:/usr/bin:/usr/local/bin");
+    }
+
+    /// The launcher is a file named `writer` (the CLI route's command), in the directory that
+    /// leads the child's PATH (`the_launcher_dir_is_first_and_not_repeated`).
+    #[cfg(unix)]
+    #[test]
+    fn the_launcher_writes_a_file_named_writer() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = d.path().join("Writer");
+        std::fs::write(&exe, "").unwrap();
+        let dir = super::super::cli_launcher::ensure(&d.path().join("bin"), &exe).unwrap();
+        assert!(dir.join("writer").exists());
+    }
+
+    /// The vault the child is started for is its one `WRITER_*` variable; the app's own are
+    /// dropped, a stale `WRITER_VAULT` included.
+    #[test]
+    fn the_child_gets_the_vault_it_was_started_for_and_no_other_writer_variable() {
+        let e = child_env(
+            [
+                ("WRITER_VAULT".to_string(), "/stale".to_string()),
+                ("WRITER_E2E_EXTRA_PATH".to_string(), "/e".to_string()),
+                ("PATH".to_string(), "/usr/bin".to_string()),
+            ]
+            .into_iter(),
+            "/login/bin",
+            None,
+        );
+        assert!(!e.iter().any(|(k, _)| k.starts_with("WRITER_")));
+        let e = with_vault(e, Path::new("/v/notes"));
+        let writer: Vec<_> = e.iter().filter(|(k, _)| k.starts_with("WRITER_")).collect();
+        assert_eq!(
+            writer,
+            [&("WRITER_VAULT".to_string(), "/v/notes".to_string())]
+        );
+        assert!(e.windows(2).all(|w| w[0].0 <= w[1].0), "stays sorted");
     }
 
     #[test]

@@ -16,14 +16,15 @@ use crate::cli::mcp;
 
 /// The block's size budget in characters (about 875 tokens at 4 characters per token; it was 2000
 /// before the soul and the context line, which add about 900 and make the worst case 3026, and 3100
-/// before the [`GUIDANCE_MAX_CHARS`] reserve of the features' guidance). A test fails above it:
-/// grow the block only by replacing text.
+/// before the [`GUIDANCE_MAX_CHARS`] reserve of the features' guidance; the reserve went from 400 to
+/// 250 (python's worst case is about 190) to make room for the one `writer` shell-fallback line).
+/// A test fails above it: grow the block only by replacing text.
 pub const MAX_CHARS: usize = 3500;
 
 /// The share of [`MAX_CHARS`] the features' joined guidance may take (`PromptInput::guidance`,
 /// about 100 tokens); the budget tests render the worst case with a text of this length, and each
 /// feature that contributes one holds its own text to it.
-pub const GUIDANCE_MAX_CHARS: usize = 400;
+pub const GUIDANCE_MAX_CHARS: usize = 250;
 
 const HEADER: &str = "## Writer environment";
 
@@ -46,6 +47,11 @@ const BASH_PLAIN: &str = "Use {shell} only when no dedicated tool fits.";
 const MOVE_PLAIN: &str = "Never mv or rename notes via {shell} (links would break); ask the user to rename them in Writer.";
 
 /// With the CLI.
+/// Written once for every `writer` tool: when the backend or a managed policy withholds Writer's
+/// server (Claude: "MCP server blocked by enterprise policy"), the same command works in the
+/// shell. The prompt is fixed at spawn, before any such warning, so the line is always true
+/// while the server is wired (ADR 2026-12-01 addendum "blocked MCP server").
+const CLI_FALLBACK: &str = "If a `writer` tool is missing, run the same command in the shell: `writer <command> key=value`; pass a script on stdin with `code=-` (a heredoc).";
 const BASH_CLI: &str = "Use {shell} only when no dedicated tool or `writer` command fits.";
 const MOVE_CLI: &str =
     "Rename or move notes only with `writer move` (it rewrites links); never mv.";
@@ -242,6 +248,7 @@ pub fn render(input: &PromptInput<'_>) -> String {
             search_line(tools),
             names.fill(BASH_AFTER_SEARCH)
         ));
+        lines.push(CLI_FALLBACK.to_string());
     }
     lines.push(names.fill(if writer_cli { BASH_CLI } else { BASH_PLAIN }));
     lines.extend(guidance.map(str::to_string));
@@ -342,6 +349,7 @@ Vault: Notes. Working at the vault root.
 - Rename or move notes only with `writer move` (it rewrites links); never mv.
 - Never touch .obsidian/, .git/, other .writer/ files or secrets. If a path is outside the vault, say so, never work around it.
 - Search the vault with the `writer` tools, not Bash grep or find: `mcp__writer__search` first, also `files`, `graph_backlinks`, `graph_neighbors`, `tasks`, `base_query`, `dql`, and `outline` for a note's headings. Bash only for what the index does not hold.
+- If a `writer` tool is missing, run the same command in the shell: `writer <command> key=value`; pass a script on stdin with `code=-` (a heredoc).
 - Use Bash only when no dedicated tool or `writer` command fits.
 "
     );
@@ -387,6 +395,51 @@ Vault: Notes. Working at the vault root.
 
     /// The features' guidance is one rule of the block, after the shell rule and before
     /// orchestration and memory; without any the block is the golden text.
+    /// The shell route for a missing `writer` tool is one line, there while Writer's server is
+    /// wired (`writer_cli`) and absent without it, whatever the guidance says.
+    #[test]
+    fn the_cli_fallback_is_one_line_present_only_when_wired() {
+        let wired = r(true, None, None);
+        assert_eq!(wired.matches(CLI_FALLBACK).count(), 1, "{wired}");
+        assert!(!r(false, None, None).contains("If a `writer` tool is missing"));
+        // not repeated by the features' guidance
+        let with = render(&PromptInput {
+            writer_cli: true,
+            orchestration: None,
+            memory: None,
+            place: PLACE,
+            tools: &ClaudeAdapter,
+            guidance: Some("Use the `run_python` tool."),
+        });
+        assert_eq!(with.matches("code=-").count(), 1, "{with}");
+    }
+
+    /// Only a verbatim parameter reads standard input (`cli/mod.rs`): every `<name>=-` the line
+    /// offers is one, so no command is told to take a lone `-` as its text.
+    #[test]
+    fn every_stdin_parameter_the_fallback_names_is_verbatim() {
+        let named: Vec<&str> = CLI_FALLBACK
+            .split('`')
+            .filter_map(|code| code.strip_suffix("=-"))
+            .collect();
+        assert!(!named.is_empty());
+        for name in named {
+            assert!(
+                registry::commands()
+                    .flat_map(|c| c.params)
+                    .any(|p| p.name == name && p.verbatim),
+                "{name}=- is not a verbatim parameter"
+            );
+            assert!(
+                registry::commands()
+                    .flat_map(|c| c.params)
+                    .filter(|p| p.name == name)
+                    .all(|p| p.verbatim),
+                "{name} is verbatim in one command and not in another"
+            );
+        }
+    }
+
     #[test]
     fn the_guidance_is_one_line_after_the_shell_rule() {
         let text = "Use the tool.";
@@ -680,7 +733,8 @@ Vault: Notes. Working at the vault root.
         let documented = |name: &str| {
             skills.contains(&format!("writer {name}")) || skills.contains(&format!("`{name}`"))
         };
-        let text = r(true, Some(&roles(true, true)), None);
+        // the fallback line shows the shape `writer <command>`, not a command
+        let text = r(true, Some(&roles(true, true)), None).replace(CLI_FALLBACK, "");
         let mut seen = 0;
         for chunk in text.split("`writer ").skip(1) {
             let name = chunk.split('`').next().unwrap();

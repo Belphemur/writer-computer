@@ -40,6 +40,7 @@ for a in "$@"; do case "$prev" in --session-id|--resume) SID="$a";; esac; prev="
 echo "$@" >> "$D/argv.log"
 echo "$$" >> "$D/pids.log"
 echo "$PATH" >> "$D/path.log"
+echo "${WRITER_VAULT-unset}" >> "$D/vaultenv.log"
 echo "${CLAUDE_CODE_DISABLE_AUTO_MEMORY-unset}" >> "$D/memenv.log"
 pwd >> "$D/cwd.log"
 if [ "$MODE" = resume-missing ]; then
@@ -3109,6 +3110,25 @@ fn the_launcher_dir_is_first_on_the_spawned_path() {
     assert!(
         path.starts_with("/writer/launcher/bin:"),
         "launcher dir first: {path}"
+    );
+}
+
+/// The spawned shell reaches this chat's vault with `writer` and no `vault=`: `WRITER_VAULT` is the
+/// root, set with the launcher on the PATH and absent without it (ADR 2026-12-01 addendum).
+#[test]
+fn the_vault_variable_is_in_the_spawned_env_only_with_the_launcher() {
+    let h = Harness::new(&["ok-turn", "ok-turn"], "normal");
+    h.sessions.start(h.params(CHAT, "w", None)).unwrap();
+    h.wait_until("first process", || !h.lines("vaultenv.log").is_empty());
+    assert_eq!(h.lines("vaultenv.log")[0], "unset");
+    let mut p = h.params("6a2f41a2-9b7c-4d52-8c36-2f1c4ee0a111", "w", None);
+    p.cli_dir = Some(PathBuf::from("/writer/launcher/bin"));
+    h.sessions.start(p).unwrap();
+    h.wait_until("second process", || h.lines("vaultenv.log").len() == 2);
+    assert_eq!(
+        h.lines("vaultenv.log")[1],
+        h.root.to_string_lossy(),
+        "the vault root"
     );
 }
 
