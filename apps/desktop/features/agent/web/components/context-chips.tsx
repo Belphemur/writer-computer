@@ -6,6 +6,7 @@ import { useActiveFilePath, useActiveSelectionRanges } from "@/hooks/use-tabs";
 import { relativeInVault } from "@/lib/paths";
 import { useWorkspaceRoot } from "@/hooks/use-workspace";
 import {
+  branchSummaryLabel,
   contextRefLabel,
   estimateTokens,
   selectionLabel,
@@ -22,7 +23,10 @@ import { pageCountOf } from "@features/agent/web/lib/pdf-pages";
 import type { ChatId, ContextRef, SelectionRef } from "@features/agent/web/lib/events";
 import { Ico } from "./agent-icon";
 import { vaultLinkHandlers } from "./agent-links";
+import { BranchSummaryEditor } from "./branch-summary-editor";
 import { ChatImageThumb } from "./chat-image-thumb";
+
+type BranchSummaryRef = Extract<ContextRef, { kind: "branch-summary" }>;
 
 function Chip({
   label,
@@ -31,6 +35,7 @@ function Chip({
   pdf,
   imagePath,
   openPath,
+  onOpen,
   onRemove,
 }: {
   label: string;
@@ -42,6 +47,8 @@ function Chip({
   imagePath?: string;
   /** Vault-relative path a click opens (a link: left, middle and modifier clicks). */
   openPath?: string;
+  /** What a click does when the chip is not a link (a summary opens its editor). */
+  onOpen?: () => void;
   onRemove: () => void;
 }) {
   return (
@@ -64,7 +71,8 @@ function Chip({
         type="button"
         title={title}
         {...(openPath ? vaultLinkHandlers(openPath) : {})}
-        disabled={!openPath}
+        {...(onOpen ? { onClick: onOpen } : {})}
+        disabled={!openPath && !onOpen}
         className="min-w-0 truncate hover:underline disabled:no-underline"
       >
         {label}
@@ -133,6 +141,7 @@ function SelectionChip({ sel, onRemove }: { sel: SelectionRef; onRemove: () => v
  *  selection of that note (removable per message), and the `@` mentions with the pins. Nothing
  *  sticky is invisible (spec 5). Sizes come with the ledger (lane 3). */
 export function ContextChips({ chatId, draft }: { chatId: ChatId; draft: Draft }) {
+  const [editingSummary, setEditingSummary] = useState<string | null>(null);
   const root = useWorkspaceRoot();
   const allowed = useAttachActiveNoteSetting();
   const activePath = useActiveFilePath();
@@ -149,66 +158,91 @@ export function ContextChips({ chatId, draft }: { chatId: ChatId; draft: Draft }
     return null;
   const remove = (ref: ContextRef) =>
     setAgentDraft(chatId, { mentions: draft.mentions.filter((m) => m !== ref) });
+  const editing = draft.mentions.find(
+    (m): m is BranchSummaryRef => m.kind === "branch-summary" && m.chatId === editingSummary,
+  );
   return (
-    <div
-      data-agent-chips
-      aria-label="Attached context"
-      className="flex flex-wrap gap-1.5 px-3 pt-2"
-    >
-      {showActive && (
-        <Chip
-          label={selectionName(activeRel)}
-          title={`Active note: ${activeRel}`}
-          openPath={activeRel}
-          onRemove={() => setAgentDraft(chatId, { activeNote: false })}
-        />
-      )}
-      {tooMany > 0 && (
-        <span data-agent-selection-limit className="self-center text-[11.5px] text-text-muted">
-          {`${tooMany} ranges: none sent (max ${MAX_SELECTION_RANGES})`}
-        </span>
-      )}
-      {liveRefs.map((ref) => (
-        <SelectionChip
-          key={`live:${contextRefKey(ref)}`}
-          sel={ref}
-          onRemove={() =>
-            setAgentDraft(chatId, {
-              removedSelections: [...(draft.removedSelections ?? []), contextRefKey(ref)],
-            })
-          }
-        />
-      ))}
-      {draft.mentions.map((ref, i) =>
-        ref.kind === "document" ? (
-          <PdfChip
-            key={`document:${ref.path}:${i}`}
-            root={root}
-            path={ref.path}
-            onRemove={() => remove(ref)}
-          />
-        ) : ref.kind === "selection" ? (
-          <SelectionChip
-            key={`${contextRefLabel(ref)}:${i}`}
-            sel={ref}
-            onRemove={() => remove(ref)}
-          />
-        ) : (
+    <>
+      <div
+        data-agent-chips
+        aria-label="Attached context"
+        className="flex flex-wrap gap-1.5 px-3 pt-2"
+      >
+        {showActive && (
           <Chip
-            key={`${ref.kind}:${contextRefLabel(ref)}:${i}`}
-            label={"label" in ref && ref.label ? ref.label : selectionName(contextRefLabel(ref))}
-            title={
-              ref.kind === "image"
-                ? `${ref.path} (image, about ${IMAGE_TOKEN_ESTIMATE.toLocaleString("en-US")} tokens)`
-                : contextRefLabel(ref)
-            }
-            folder={ref.kind === "folder"}
-            imagePath={ref.kind === "image" ? ref.path : undefined}
-            openPath={ref.kind === "note" || ref.kind === "image" ? ref.path : undefined}
-            onRemove={() => remove(ref)}
+            label={selectionName(activeRel)}
+            title={`Active note: ${activeRel}`}
+            openPath={activeRel}
+            onRemove={() => setAgentDraft(chatId, { activeNote: false })}
           />
-        ),
+        )}
+        {tooMany > 0 && (
+          <span data-agent-selection-limit className="self-center text-[11.5px] text-text-muted">
+            {`${tooMany} ranges: none sent (max ${MAX_SELECTION_RANGES})`}
+          </span>
+        )}
+        {liveRefs.map((ref) => (
+          <SelectionChip
+            key={`live:${contextRefKey(ref)}`}
+            sel={ref}
+            onRemove={() =>
+              setAgentDraft(chatId, {
+                removedSelections: [...(draft.removedSelections ?? []), contextRefKey(ref)],
+              })
+            }
+          />
+        ))}
+        {draft.mentions.map((ref, i) =>
+          ref.kind === "branch-summary" ? (
+            <Chip
+              key={`branch-summary:${ref.chatId}`}
+              label={branchSummaryLabel(ref)}
+              title={`${branchSummaryLabel(ref)}: click to read and edit`}
+              onOpen={() => setEditingSummary(editingSummary === ref.chatId ? null : ref.chatId)}
+              onRemove={() => remove(ref)}
+            />
+          ) : ref.kind === "document" ? (
+            <PdfChip
+              key={`document:${ref.path}:${i}`}
+              root={root}
+              path={ref.path}
+              onRemove={() => remove(ref)}
+            />
+          ) : ref.kind === "selection" ? (
+            <SelectionChip
+              key={`${contextRefLabel(ref)}:${i}`}
+              sel={ref}
+              onRemove={() => remove(ref)}
+            />
+          ) : (
+            <Chip
+              key={`${ref.kind}:${contextRefLabel(ref)}:${i}`}
+              label={"label" in ref && ref.label ? ref.label : selectionName(contextRefLabel(ref))}
+              title={
+                ref.kind === "image"
+                  ? `${ref.path} (image, about ${IMAGE_TOKEN_ESTIMATE.toLocaleString("en-US")} tokens)`
+                  : contextRefLabel(ref)
+              }
+              folder={ref.kind === "folder"}
+              imagePath={ref.kind === "image" ? ref.path : undefined}
+              openPath={ref.kind === "note" || ref.kind === "image" ? ref.path : undefined}
+              onRemove={() => remove(ref)}
+            />
+          ),
+        )}
+      </div>
+      {editing && (
+        <BranchSummaryEditor
+          text={editing.text}
+          onCancel={() => setEditingSummary(null)}
+          onSave={(text) => {
+            setAgentDraft(chatId, {
+              mentions: draft.mentions.map((m) => (m === editing ? { ...editing, text } : m)),
+            });
+            setEditingSummary(null);
+          }}
+        />
       )}
-    </div>
+    </>
   );
 }

@@ -17,9 +17,11 @@ import {
   type ContentSearchHit,
 } from "@/lib/content-search";
 import { keyIntent, linkHandlers, openPathAtAnchor, type LinkIntent } from "@/lib/link-activation";
+import { findSearchHitOpener } from "@/lib/features/search-hit-openers";
+import { logger } from "@/lib/logger";
 import { getFileName } from "@/lib/paths";
 import { KindChips } from "./kind-chips";
-import { cycleKindOnTab, kindChoices } from "./kind-choices";
+import { cycleKindOnTab, effectiveKind, kindChoices } from "./kind-choices";
 import { NoteResultTitle } from "./note-result-title";
 import { ResultIcon } from "./result-icon";
 import { CONTENT_SEARCH_MIN_CHARS, useContentSearch } from "./use-content-search";
@@ -61,10 +63,11 @@ export function ContentSearchPalette() {
   const search = useCommandPaletteSearch();
   const setSearch = useSetCommandPaletteSearch();
   const { root } = useWorkspace();
-  const kind = useCommandPaletteKind();
+  const sharedKind = useCommandPaletteKind();
   const setKind = useSetCommandPaletteKind();
   const kinds = useSearchKinds(isOpen);
   const choices = kindChoices(kinds);
+  const kind = effectiveKind(choices, sharedKind);
   const result = useContentSearch(search, isOpen, kind);
   const hits = result.status === "ready" || result.status === "loading" ? result.hits : [];
 
@@ -76,6 +79,17 @@ export function ContentSearchPalette() {
   function open(hit: ContentSearchHit, intent: LinkIntent) {
     if (!root) return;
     const path = `${root}/${hit.path}`;
+    // a kind with its own place (a chat opens in the agent pane) is opened by the feature that
+    // owns it; a scoped kind whose feature is off has none, and is not openable
+    const opener = findSearchHitOpener(hit.kind);
+    if (opener) {
+      close();
+      void Promise.resolve(opener.open(hit.path, intent)).catch((e: unknown) => {
+        logger.warn("search", `could not open a ${hit.kind} hit: ${String(e)}`);
+      });
+      return;
+    }
+    if (kinds.some((k) => k.id === hit.kind && k.scoped)) return;
     // a PDF opens at the page of its first match, a note or code file at its line, the rest as is
     const where = hitLocation(hit.snippets[0]);
     close();

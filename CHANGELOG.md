@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Agent: branch a chat from its menu, the agent chip or any message: the current agent writes a summary that opens as an editable first message of a new chat, the child links its parent in a `branched-from` property (graph and backlinks see it), History nests branches under their parent, and search has a Chats section (chats stay out of the default results).
 - Editor: on macOS, selected text drags with a mouse at once; before, WebKit only started the drag after the button was held still, so a quick drag reselected instead.
 - Pickers: every dropdown (models and tiers, settings, Bases, tasks, graph, chat history, plugin browser) is one searchable picker: type to filter, arrows and Enter to pick, OpenCode models grouped by provider, and a typed custom Claude model offered as `Use "<name>"`.
 - Agent: dragging selected note text onto the chat composer pins it as a quote with its lines on macOS, where the drop never arrived before.

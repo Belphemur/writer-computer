@@ -348,11 +348,15 @@ impl Policy for ModePolicy {
     }
 
     fn known_agents(&self) -> Vec<String> {
-        [config::AGENT, config::TITLE_WRITER_AGENT]
-            .map(String::from)
-            .into_iter()
-            .chain(registry().roles.iter().map(|r| backend_name(&r.id)))
-            .collect()
+        [
+            config::AGENT,
+            config::TITLE_WRITER_AGENT,
+            config::HANDOFF_WRITER_AGENT,
+        ]
+        .map(String::from)
+        .into_iter()
+        .chain(registry().roles.iter().map(|r| backend_name(&r.id)))
+        .collect()
     }
 
     /// The one place the rule lives. Writer answers, in this order:

@@ -9,7 +9,7 @@ import {
   type AgentResult as Result,
 } from "@features/agent/web/ipc";
 import type { RegenerateOutcome } from "./auto-title";
-import type { ChatId, ChatSummary, ReplaySeed } from "./events";
+import type { BranchSummary, ChatId, ChatSummary, ReplaySeed } from "./events";
 
 export type ChatFile = Result<"agent_save_chat_file">;
 
@@ -36,6 +36,15 @@ export interface ChatHistoryClient {
   regenerateTitle(chatId: ChatId, titleModel: string | null): Promise<RegenerateOutcome>;
   /** Capped replay text for a new CLI session when the old one is gone. */
   replay(chatId: ChatId, maxTokens?: number): Promise<ReplaySeed>;
+  /** The summary a branch starts from, from the chat's own agent (or the replay that stands in
+   *  for it): `upTo` is the message id the branch point follows, `null` the end of the chat. */
+  branchSummary(
+    chatId: ChatId,
+    upTo: string | null,
+    titleModel: string | null,
+  ): Promise<BranchSummary>;
+  /** The chat a chat note is (a search hit's path). */
+  byPath(path: string): Promise<ChatSummary>;
   /** A pasted or browser-dropped image (base64) into the chat folder's hidden `assets/`. */
   saveImage(projectPath: string | null, name: string, dataBase64: string): Promise<ChatFile>;
   /** A Finder-dropped file or folder (absolute path): copied into the same folder, or, already in
@@ -53,6 +62,9 @@ export const chatHistoryClient: ChatHistoryClient = {
   autoTitle: (a) => call("agent_auto_title", a),
   regenerateTitle: (chatId, titleModel) => call("agent_regenerate_title", { chatId, titleModel }),
   replay: (chatId, maxTokens) => call("agent_chat_replay", { chatId, maxTokens }),
+  branchSummary: (chatId, upTo, titleModel) =>
+    call("agent_branch_summary", { chatId, upTo, titleModel }),
+  byPath: (path) => call("agent_chat_by_path", { path }),
   saveImage: (projectPath, name, dataBase64) =>
     call("agent_save_chat_file", { projectPath, name, dataBase64 }),
   importFile: (projectPath, sourcePath) =>

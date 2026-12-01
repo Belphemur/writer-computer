@@ -240,6 +240,16 @@ fn conditions(q: &ParsedQuery, o: &SearchOptions) -> Res<(String, Vec<SqlValue>)
         }
         chip_kinds.push(id);
     }
+    // a scoped kind (the agent's chats) is found only when a filter or chip names it
+    let named: Vec<&str> = kinds
+        .iter()
+        .chain(chip_kinds.iter())
+        .map(String::as_str)
+        .collect();
+    sql.push_str(&format!(
+        " AND {}",
+        kinds::unscoped_sql_except("f.kind", &named)
+    ));
     for (col, op, values) in [
         ("f.kind", "IN", kinds),
         ("f.kind", "IN", chip_kinds),

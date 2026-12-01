@@ -95,7 +95,8 @@ fn like_escape(s: &str) -> String {
 }
 
 fn where_clause(filter: &FileFilter) -> Res<(String, Vec<SqlValue>)> {
-    let mut conds: Vec<String> = Vec::new();
+    // a scoped kind (the agent's chats) is not a file of the vault's listings
+    let mut conds: Vec<String> = vec![super::kinds::unscoped_sql("f.kind")];
     let mut args: Vec<SqlValue> = Vec::new();
     if let Some(folder) = &filter.folder {
         let folder = trim_folder(folder);
@@ -376,7 +377,7 @@ impl Index {
             let mut files: Vec<(i64, String, Option<String>, Option<String>)> = Vec::new();
             match selector {
                 MetaSelector::All => {
-                    let mut st = c.prepare("SELECT id, path, fm_json, fm_error FROM files WHERE ext = 'md' ORDER BY path")?;
+                    let mut st = c.prepare(&format!("SELECT id, path, fm_json, fm_error FROM files WHERE ext = 'md' AND {} ORDER BY path", super::kinds::unscoped_sql("kind")))?;
                     for r in st.query_map([], |r| {
                         Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                     })? {
@@ -497,10 +498,11 @@ impl Index {
     /// Link targets that match no file, grouped case-insensitively.
     pub fn unresolved(&self) -> Res<Vec<UnresolvedLink>> {
         self.read(|c| {
-            let mut st = c.prepare(
+            let mut st = c.prepare(&format!(
                 "SELECT e.target, f.path FROM edges e JOIN files f ON f.id = e.src_id \
-                 WHERE e.dst_id IS NULL ORDER BY e.target COLLATE NOCASE, f.path",
-            )?;
+                     WHERE e.dst_id IS NULL AND {} ORDER BY e.target COLLATE NOCASE, f.path",
+                super::kinds::unscoped_sql("f.kind")
+            ))?;
             let mut out: Vec<UnresolvedLink> = Vec::new();
             let mut rows = st.query([])?;
             while let Some(r) = rows.next()? {
@@ -542,7 +544,8 @@ impl Index {
     fn paths_where(&self, cond: &str) -> Res<Vec<String>> {
         self.read(|c| {
             let mut st = c.prepare(&format!(
-                "SELECT f.path FROM files f WHERE {cond} ORDER BY f.path"
+                "SELECT f.path FROM files f WHERE {cond} AND {} ORDER BY f.path",
+                super::kinds::unscoped_sql("f.kind")
             ))?;
             let rows = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
             Ok(rows)
@@ -772,9 +775,10 @@ impl Index {
     pub fn list_folders(&self, prefix: Option<&str>) -> Res<Vec<FolderEntry>> {
         let prefix = prefix.map(trim_folder).filter(|p| !p.is_empty());
         self.read(|c| {
-            let mut st = c.prepare(
-                "SELECT folder, COUNT(*), COALESCE(SUM(size),0) FROM files GROUP BY folder",
-            )?;
+            let mut st = c.prepare(&format!(
+                "SELECT folder, COUNT(*), COALESCE(SUM(size),0) FROM files WHERE {} GROUP BY folder",
+                super::kinds::unscoped_sql("kind")
+            ))?;
             let mut map: BTreeMap<String, FolderEntry> = BTreeMap::new();
             let mut rows = st.query([])?;
             while let Some(r) = rows.next()? {
@@ -817,7 +821,7 @@ impl Index {
         let root = self.root();
         self.read(|c| {
             let (files, md, size): (i64, i64, i64) = c.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(ext='md'),0), COALESCE(SUM(size),0) FROM files",
+                &format!("SELECT COUNT(*), COALESCE(SUM(ext='md'),0), COALESCE(SUM(size),0) FROM files WHERE {}", super::kinds::unscoped_sql("kind")),
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;

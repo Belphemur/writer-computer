@@ -10,6 +10,7 @@ import type { MenuItemSpec } from "@/components/editor-area/editor-context-menu"
 import type { DirEntry } from "@/types/fs";
 import type { Keybinding } from "@/lib/keybindings/registry";
 import type { FeatureSecrets } from "@/stores/feature-secrets-store";
+import type { LinkIntent } from "@/lib/link-activation";
 import type { PaletteCommandSource } from "./palette";
 import type { AgentBackendContribution } from "./agent-backends";
 import type { ServiceContribution } from "./services";
@@ -253,6 +254,17 @@ export interface FileTreeDecorationContribution {
   useBadge: (entry: DirEntry) => FileTreeBadge | null;
 }
 
+/** How a search hit of a file kind opens when the editor is not its place (a chat note opens in
+ *  the agent pane): `lib/features/search-hit-openers.ts`. */
+export interface SearchHitOpenerContribution {
+  /** `<feature id>.<name>`. */
+  id: string;
+  /** The file kind id (`search_kinds`) whose hits this opens. */
+  kind: string;
+  /** `path` is vault-relative; `intent` is how the user asked (a tab behind for a middle click). */
+  open: (path: string, intent: LinkIntent) => void | Promise<void>;
+}
+
 /** Work done to a note just before the save engine reads it (`lib/features/before-save.ts`). */
 export interface BeforeSaveContribution {
   /** `<feature id>.<name>`. */
@@ -300,6 +312,8 @@ export interface Contributions {
   /** Components mounted in named places of core UI (`lib/features/slots.ts`). */
   slots?: readonly SlotContribution[];
   commandSources?: readonly CommandSourceContribution[];
+  /** How the search palette opens a hit of a file kind that is not the editor's (the agent's chats). */
+  searchHitOpeners?: readonly SearchHitOpenerContribution[];
   /** Listeners for what core tells features about the workspace (`workspace-events.ts`). */
   workspaceListeners?: readonly WorkspaceListenerContribution[];
   /** What this window answers to the feature's `ipc_commands` over the CLI socket

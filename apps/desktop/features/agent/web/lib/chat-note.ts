@@ -60,6 +60,23 @@ export function selectionRefs(selections: readonly ChatNoteSelection[]): Context
   }));
 }
 
+/** The branch summary a message carried (the first message of a branched chat): the text the
+ *  agent was sent, kept in the message's `writer:msg` comment like the selections, so a reopened
+ *  chat shows the same quote. Rust ignores the key. */
+export type ChatNoteSummary = { chatId: string; title: string; text: string; replay: boolean };
+
+export function summaryQuotes(refs: readonly ContextRef[]): ChatNoteSummary[] {
+  return refs.flatMap((r) =>
+    r.kind === "branch-summary"
+      ? [{ chatId: r.chatId, title: r.title, text: r.text, replay: r.replay }]
+      : [],
+  );
+}
+
+export function summaryRefs(summaries: readonly ChatNoteSummary[]): ContextRef[] {
+  return summaries.map((s) => ({ kind: "branch-summary", ...s }));
+}
+
 /** Frontmatter, in the wire names of the golden `*.parsed.json` files. */
 export type ChatNoteMeta = {
   chatId: string;
@@ -84,6 +101,13 @@ export type ChatNoteMeta = {
   usage: ChatNoteUsage | null;
   /** First user message on one line, for history search. */
   preview: string | null;
+  /** A branched chat (ADR 2026-12-01): its parent's chat id, the message it branched after
+   *  (absent: the end of the parent) and when. Absent in a chat that was not branched. The
+   *  `branched-from` wiki link that shows it to the graph is an ordinary frontmatter property the
+   *  note keeps in `extraFrontmatter`. */
+  parentId?: string;
+  branchMessage?: string;
+  branchedAt?: number;
 };
 
 export type ChatNoteTool = {
@@ -203,6 +227,8 @@ export type ChatNoteMessage = {
    *  comment): the one place selection contents live in the note. The `> context:` line keeps
    *  naming what was attached, never contents. */
   selections?: ChatNoteSelection[];
+  /** The branch summary the message carried (Writer-owned, in its `writer:msg` comment). */
+  summaries?: ChatNoteSummary[];
   /** Vault-relative paths of the images attached to a user message; written as `![[...]]` lines
    *  after the message comment (and listed in it), so a reopened chat shows them. */
   images?: string[];
@@ -316,6 +342,9 @@ function fmLines(meta: ChatNoteMeta): string[] {
     out.push(`  costUsd: ${meta.usage.costUsd}`);
   }
   str("writer-chat-preview", meta.preview);
+  str("writer-chat-parent", meta.parentId ?? null);
+  str("writer-chat-branch-message", meta.branchMessage ?? null);
+  if (meta.branchedAt !== undefined) out.push(`writer-chat-branched-at: ${meta.branchedAt}`);
   return out;
 }
 
@@ -371,6 +400,7 @@ function serializeMessage(m: ChatNoteMessage): string {
   // the quoted selections ride in the message comment (the one comment every parser consumes);
   // a sibling comment would land in the Rust parser's message text
   if (m.selections && m.selections.length > 0) msg.selections = m.selections;
+  if (m.summaries && m.summaries.length > 0) msg.summaries = m.summaries;
   const blocks = [`## ${m.role} · ${headerTime(m.at)}\n<!-- writer:msg ${commentJson(msg)} -->`];
   if (images.length > 0) blocks.push(images.map((p) => embedLine(p, "")).join("\n"));
   const text = normalizeText(m.text);
@@ -446,6 +476,19 @@ function parseMeta(fm: Record<string, unknown>): ChatNoteMeta {
     archivedAt: num(fm["writer-chat-archived-at"]),
     usage,
     preview: str(fm["writer-chat-preview"]),
+    ...optional({
+      parentId: str(fm["writer-chat-parent"]),
+      branchMessage: str(fm["writer-chat-branch-message"]),
+      branchedAt: num(fm["writer-chat-branched-at"]),
+    }),
+  };
+}
+
+/** The entries that have a value: a chat that was not branched has no such keys (the golden
+ *  JSON of the Rust store omits them too). */
+function optional<T extends Record<string, string | number | null>>(entries: T) {
+  return Object.fromEntries(Object.entries(entries).filter(([, v]) => v !== null)) as {
+    [K in keyof T]?: Exclude<T[K], null>;
   };
 }
 
@@ -480,6 +523,7 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
   let reason: TurnFinishReason | undefined;
   let images: string[] | undefined;
   let selections: ChatNoteSelection[] | undefined;
+  let summaries: ChatNoteSummary[] | undefined;
   let steer = false;
   const msg = rest.length > 0 ? jsonOr<Record<string, unknown>>(payload(rest[0], "msg")) : null;
   if (rest.length > 0 && payload(rest[0], "msg") !== null) {
@@ -497,6 +541,10 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
       if (Array.isArray(msg.selections)) {
         const quotes = msg.selections.filter(isSelectionQuote);
         if (quotes.length > 0) selections = quotes;
+      }
+      if (Array.isArray(msg.summaries)) {
+        const found = msg.summaries.filter(isSummaryQuote);
+        if (found.length > 0) summaries = found;
       }
     }
     rest = trimEdges(rest.slice(1));
@@ -533,6 +581,7 @@ function parseSection(index: number, role: "user" | "assistant", when: string, r
   if (context !== undefined) message.context = context;
   if (images) message.images = images;
   if (selections) message.selections = selections;
+  if (summaries) message.summaries = summaries;
   if (steer) message.steer = true;
   if (tools) message.tools = tools;
   if (changes && Array.isArray(changes.files)) message.changes = changes;
@@ -549,6 +598,19 @@ function isSelectionQuote(v: unknown): v is ChatNoteSelection {
     Number.isFinite((v as ChatNoteSelection).from) &&
     Number.isFinite((v as ChatNoteSelection).to) &&
     typeof (v as ChatNoteSelection).text === "string"
+  );
+}
+
+/** Only entries of the shape `summaryQuotes` writes are read back. */
+function isSummaryQuote(v: unknown): v is ChatNoteSummary {
+  const s = v as ChatNoteSummary;
+  return (
+    typeof v === "object" &&
+    v !== null &&
+    typeof s.chatId === "string" &&
+    typeof s.title === "string" &&
+    typeof s.text === "string" &&
+    typeof s.replay === "boolean"
   );
 }
 
@@ -628,6 +690,11 @@ export function contextLine(refs: readonly ContextRef[]): string {
         break;
       case "folder":
         items.push(`${r.path}/`);
+        break;
+      case "branch-summary": // named, never quoted here (the quote is the message's `summaries`)
+        items.push(
+          `${r.replay ? "replay" : "summary"} of ${r.title.replace(/[,\[\]\n]+/g, " ").trim()}`,
+        );
         break;
       case "tag":
         items.push(r.tag.startsWith("#") ? r.tag : `#${r.tag}`);

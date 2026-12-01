@@ -1,11 +1,16 @@
 import { formatRelativeTime } from "@/lib/relative-time";
-import { contextRefLabel, selectionLabel } from "@features/agent/web/lib/context-text";
-import type { SelectionRef } from "@features/agent/web/lib/events";
+import {
+  branchSummaryLabel,
+  contextRefLabel,
+  selectionLabel,
+} from "@features/agent/web/lib/context-text";
+import type { ChatId, ContextRef, SelectionRef } from "@features/agent/web/lib/events";
 import type { UserMessage } from "@features/agent/web/lib/transcript";
 import { sendAgentNow } from "@features/agent/web/hooks/agent-api";
 import { Pdf02Icon } from "@hugeicons/core-free-icons";
 import { Ico } from "./agent-icon";
 import { vaultLinkHandlers } from "./agent-links";
+import { BranchHereMenu, chatLinkHandlers } from "./branch-links";
 import { ChatImageThumb } from "./chat-image-thumb";
 import { MessageText } from "./message-text";
 
@@ -13,7 +18,13 @@ export function UserTurnCard({
   message,
   steer,
   undelivered,
+  chatId,
+  running = false,
 }: {
+  /** The chat the message is in: with it the card offers "Branch from here". */
+  chatId?: ChatId;
+  /** Its turn is still running: the branch waits for the answer. */
+  running?: boolean;
   message: UserMessage;
   steer?: boolean;
   undelivered?: boolean;
@@ -22,8 +33,15 @@ export function UserTurnCard({
   const images = message.context.flatMap((r) => (r.kind === "image" ? [r.path] : []));
   const documents = message.context.flatMap((r) => (r.kind === "document" ? [r.path] : []));
   const selections = message.context.filter((r): r is SelectionRef => r.kind === "selection");
+  const summaries = message.context.filter(
+    (r): r is Extract<ContextRef, { kind: "branch-summary" }> => r.kind === "branch-summary",
+  );
   const others = message.context.filter(
-    (r) => r.kind !== "image" && r.kind !== "document" && r.kind !== "selection",
+    (r) =>
+      r.kind !== "image" &&
+      r.kind !== "document" &&
+      r.kind !== "selection" &&
+      r.kind !== "branch-summary",
   );
   return (
     <article
@@ -97,6 +115,24 @@ export function UserTurnCard({
           ))}
         </div>
       )}
+      {summaries.length > 0 && (
+        // The summary the chat started from, quoted as it was sent and labelled with its parent
+        // (a link to it).
+        <div data-agent-summaries className="agent-markdown mb-2 space-y-1.5">
+          {summaries.map((sum) => (
+            <blockquote key={sum.chatId} data-agent-branch-summary>
+              <button
+                type="button"
+                {...chatLinkHandlers(sum.chatId)}
+                className="text-[11.5px] font-medium hover:underline"
+              >
+                {branchSummaryLabel(sum)}
+              </button>
+              <div className="whitespace-pre-wrap">{sum.text}</div>
+            </blockquote>
+          ))}
+        </div>
+      )}
       <div className="break-words text-[14px] leading-relaxed text-text-primary">
         <MessageText text={message.text} context={message.context} />
       </div>
@@ -114,6 +150,14 @@ export function UserTurnCard({
           <span className="max-w-full truncate rounded-md bg-[var(--surface-subtle)] px-1.5 py-0.5">
             {message.contextLabel}
           </span>
+        )}
+        {chatId && !steer && !undelivered && (
+          <BranchHereMenu
+            chatId={chatId}
+            userMessageId={message.messageId}
+            side="user"
+            running={running}
+          />
         )}
         {when && <span className="ml-auto">{when}</span>}
       </div>

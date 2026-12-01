@@ -106,7 +106,9 @@ pub fn plan(
                 .backlinks(&src.rel)
                 .map_err(|e| VaultOpError::Io(e.to_string()))?
                 .into_iter()
-                .map(|b| b.source),
+                .map(|b| b.source)
+                // a chat note is the agent's record: a retitle never rewrites what it said
+                .filter(|s| !crate::index::kinds::is_scoped_path(s)),
         );
     }
     sources.insert(src.rel.clone());

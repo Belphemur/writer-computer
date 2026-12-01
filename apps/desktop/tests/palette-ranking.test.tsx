@@ -152,6 +152,32 @@ describe("file palette ranking", () => {
     });
     expect(rows().filter((v) => v.startsWith("/ws/"))).toEqual(["/ws/Papers/Report.pdf"]);
   });
+  it("a kind picked in the search palette (Chats) neither filters Quick Open nor lights a chip", async () => {
+    useUIStore.setState({ commandPaletteSearch: "report", commandPaletteKind: "chat" });
+    mockedInvoke.mockImplementation(((cmd: string) => {
+      if (cmd === "search_kinds") {
+        return Promise.resolve([
+          { id: "note", label: "Notes", icon: "File02Icon" },
+          { id: "pdf", label: "PDFs", icon: "Pdf02Icon" },
+          { id: "chat", label: "Chats", icon: "BubbleChatIcon", scoped: true },
+        ]);
+      }
+      if (cmd === "fuzzy_search") return Promise.resolve([result("Notes/Report.md", [], "note")]);
+      return Promise.resolve([]);
+    }) as never);
+    await act(async () => {
+      root.render(<CommandPalette />);
+    });
+    await settle();
+    expect(mockedInvoke).toHaveBeenCalledWith("fuzzy_search", { query: "report", limit: 20 });
+    expect(rows().filter((v) => v.startsWith("/ws/"))).toEqual(["/ws/Notes/Report.md"]);
+    const chips = [...document.querySelectorAll<HTMLElement>("[data-testid^='kind-chip-']")];
+    expect(chips.map((c) => c.textContent)).toEqual(["All", "Notes", "PDFs", "Commands"]);
+    expect(chips.filter((c) => c.getAttribute("aria-pressed") === "true")).toEqual([
+      document.querySelector("[data-testid='kind-chip-all']"),
+    ]);
+  });
+
   describe("Commands chip and Tab", () => {
     const KINDS = [
       { id: "note", label: "Notes", icon: "File02Icon" },

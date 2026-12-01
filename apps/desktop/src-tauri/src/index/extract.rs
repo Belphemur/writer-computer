@@ -88,7 +88,7 @@ pub(crate) fn cap_body(mut text: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::kinds::{Gate, TextSource};
+    use crate::index::kinds::{Gate, IndexAs, TextSource};
     use tempfile::TempDir;
 
     fn boom(_: &Path, _: &[u8]) -> Result<Extracted, ExtractError> {
@@ -110,6 +110,9 @@ mod tests {
             names: None,
             listed_by: Gate::Always,
             content_by: Gate::Always,
+            scoped: false,
+            path_rule: None,
+            index_as: IndexAs::Full,
             text: TextSource::Stored,
             extract: None,
         }

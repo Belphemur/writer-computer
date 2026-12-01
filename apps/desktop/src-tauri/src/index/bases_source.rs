@@ -558,7 +558,10 @@ impl IndexSource {
         conds: &[String],
         args: &[SqlValue],
     ) -> Result<Vec<Rc<dyn RowContext>>, String> {
-        let wh = where_clause(conds);
+        // a scoped kind (the agent's chats) is never a row of a base
+        let mut conds = conds.to_vec();
+        conds.push(super::kinds::unscoped_sql("f.kind"));
+        let wh = where_clause(&conds);
         let sql = format!(
             "SELECT f.id, f.path, f.size, f.ctime, f.mtime FROM files f{wh} ORDER BY f.path"
         );

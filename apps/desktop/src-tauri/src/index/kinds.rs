@@ -109,6 +109,30 @@ pub trait NameRule: Sync {
     fn names(&self, policy: &Policy) -> Vec<String>;
 }
 
+/// How the index reads a file of a kind.
+#[derive(Debug, Clone, Copy)]
+pub enum IndexAs {
+    /// A note: properties, tags, tasks, headings, links and text.
+    Full,
+    /// Links and text only (an agent chat note): the file row, its edges and its text, plus the
+    /// values of `text_keys` (front matter) as searchable text. No properties, tags or tasks.
+    LinksAndText {
+        text_keys: &'static [&'static str],
+        /// Link targets (as written) whose edge is dropped: files the kind hides and the index
+        /// never reads, so the edge would only dangle.
+        drops_link: fn(&str) -> bool,
+    },
+}
+
+/// A kind owned by where a file is rather than what it is called (the chat notes in a hidden
+/// folder). Both rules are policy-aware and Tauri-free, and live behind the visibility seam.
+pub struct PathRule {
+    /// Is the vault-relative file `rel` (forward slashes) one of the kind's?
+    pub owns: fn(&Policy, &str) -> bool,
+    /// Is the vault-relative folder `rel` one the walker must enter to reach such files?
+    pub leads_to: fn(&Policy, &str) -> bool,
+}
+
 pub struct FileKind {
     /// The stable key of `kind:` and of the UI.
     pub id: &'static str,
@@ -124,12 +148,31 @@ pub struct FileKind {
     /// and found by name, and their text is neither extracted nor kept. Usually `listed_by`; the
     /// PDFs are listed by `files.show-pdfs` and read while the `pdf` feature is on.
     pub content_by: Gate,
+    /// Found only when asked for by kind (`kind:chat`, the search palette's chip): never in Quick
+    /// Open, the default (All) search, the file listing, folders, orphans or Bases. See
+    /// [`unscoped_sql`].
+    pub scoped: bool,
+    /// Owned by a path, not a name (`None`: by `matches` / `names`). Asked by [`kind_of_path`] and
+    /// by the visibility seam (`code_files::rel_is_indexed_with`), so a hidden folder of a kind is
+    /// walked and watched without the seam naming the kind.
+    pub path_rule: Option<PathRule>,
+    pub index_as: IndexAs,
     pub text: TextSource,
     pub extract: Option<Extract>,
 }
 
+/// The id of the agent chat note kind.
+pub const CHAT: &str = "chat";
+
+/// The front matter keys of a chat note whose values stay searchable: its title and the first
+/// message, the keys `chat_store` writes.
+const CHAT_TEXT_KEYS: [&str; 2] = [
+    crate::agent::chat_store::K_TITLE,
+    crate::agent::chat_store::K_PREVIEW,
+];
+
 /// The kinds core owns. Notes are parsed by the note parser, not an extractor.
-static CORE_KINDS: [FileKind; 2] = [
+static CORE_KINDS: [FileKind; 3] = [
     FileKind {
         id: "note",
         label: "Notes",
@@ -138,6 +181,9 @@ static CORE_KINDS: [FileKind; 2] = [
         names: None,
         listed_by: Gate::Always,
         content_by: Gate::Always,
+        scoped: false,
+        path_rule: None,
+        index_as: IndexAs::Full,
         text: TextSource::Disk,
         extract: None,
     },
@@ -151,7 +197,33 @@ static CORE_KINDS: [FileKind; 2] = [
         names: Some(&IMAGE_RULE),
         listed_by: Gate::Setting(crate::code_files::SETTING_IMAGES),
         content_by: Gate::Always,
+        scoped: false,
+        path_rule: None,
+        index_as: IndexAs::Full,
         text: TextSource::None,
+        extract: None,
+    },
+    // An agent chat note (ADR 2026-12-01): owned by a path rule (`code_files::rel_is_chat_note`),
+    // never by a suffix, so `matches` is empty and only [`kind_of_path`] returns it. It is indexed
+    // for its links and its text, and found only by kind.
+    FileKind {
+        id: CHAT,
+        label: "Chats",
+        icon: "BubbleChatIcon",
+        matches: &[],
+        names: None,
+        listed_by: Gate::Feature("agent"),
+        content_by: Gate::Feature("agent"),
+        scoped: true,
+        path_rule: Some(PathRule {
+            owns: |p, rel| crate::code_files::rel_is_chat_note_with(p, Path::new(rel)),
+            leads_to: |p, rel| crate::code_files::rel_leads_to_chat_note_with(p, Path::new(rel)),
+        }),
+        index_as: IndexAs::LinksAndText {
+            text_keys: &CHAT_TEXT_KEYS,
+            drops_link: crate::code_files::is_chat_asset_target,
+        },
+        text: TextSource::Disk,
         extract: None,
     },
 ];
@@ -241,12 +313,64 @@ pub fn kind_id_of(policy: &Policy, name: &str) -> &'static str {
     kind_of(policy, name).map_or("", |k| k.id)
 }
 
+/// The kind of the file at vault-relative `rel` (forward slashes): the kind whose path rule owns
+/// it (the chat notes) when its gate is open, `None` when that gate is closed (an agent switched
+/// off: the notes stay unlisted, never plain notes), else [`kind_of`] by file name.
+pub fn kind_of_path(policy: &Policy, rel: &str) -> Option<&'static FileKind> {
+    if let Some(owner) = registry()
+        .iter()
+        .copied()
+        .find(|k| k.path_rule.as_ref().is_some_and(|r| (r.owns)(policy, rel)))
+    {
+        return Some(owner).filter(|k| gate_open(policy, &k.listed_by));
+    }
+    kind_of(policy, rel.rsplit('/').next().unwrap_or(rel))
+}
+
+/// Is the file at vault-relative `rel` of a scoped kind (a chat note)? Whatever edits or lists
+/// files for people (the link rewrite of a rename or a move) leaves those alone.
+pub fn is_scoped_path(rel: &str) -> bool {
+    crate::code_files::with_policy(|p| kind_of_path(p, rel).is_some_and(|k| k.scoped))
+}
+
+/// The ids of the kinds found only when named (`scoped`).
+pub fn scoped_ids() -> Vec<&'static str> {
+    registry()
+        .iter()
+        .filter(|k| k.scoped)
+        .map(|k| k.id)
+        .collect()
+}
+
+/// `col NOT IN ('chat')` over the scoped kinds: what every surface that lists files for people
+/// (Quick Open, the default search, listings, folders, Bases) adds so a scoped kind stays out of
+/// it. `col` is a `files` column reference (`kind`, `f.kind`).
+pub fn unscoped_sql(col: &str) -> String {
+    unscoped_sql_except(col, &[])
+}
+
+/// [`unscoped_sql`] without the scoped kinds in `named` (a `kind:` filter or a chip asked for
+/// them): `1 = 1` when nothing is left to hide.
+pub fn unscoped_sql_except(col: &str, named: &[&str]) -> String {
+    let list: Vec<String> = scoped_ids()
+        .into_iter()
+        .filter(|id| !named.contains(id))
+        .map(|id| format!("'{id}'"))
+        .collect();
+    if list.is_empty() {
+        return "1 = 1".into();
+    }
+    format!("{col} NOT IN ({})", list.join(","))
+}
+
 /// What `search_kinds` tells the UI about a listed kind.
 #[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
 pub struct KindInfo {
     pub id: &'static str,
     pub label: &'static str,
     pub icon: &'static str,
+    /// Found only when named: the search palette offers it as a chip, Quick Open does not.
+    pub scoped: bool,
 }
 
 /// The kinds listed under `policy`, in registry order: the chips of the palettes.
@@ -258,6 +382,7 @@ pub fn listed(policy: &Policy) -> Vec<KindInfo> {
             id: k.id,
             label: k.label,
             icon: k.icon,
+            scoped: k.scoped,
         })
         .collect()
 }

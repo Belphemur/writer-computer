@@ -70,6 +70,8 @@ import { propertyTypeInfo } from "@/stores/property-types-store";
 import { reconcileRefs } from "@features/agent/web/lib/draft-refs";
 import { createRefIo, prepareRefs, type RefIo } from "@features/agent/web/lib/ref-resolve";
 import { chatFromNote } from "@features/agent/web/lib/chat-from-note";
+import { useChatFamilyStore } from "@features/agent/web/stores/chat-family-store";
+import type { BranchSummary } from "@features/agent/web/lib/events";
 import { parseChatNote } from "@features/agent/web/lib/chat-note";
 import { hideSessionChanges } from "@features/agent/web/lib/session-changes";
 import { createChatSaver, type ChatSaver } from "@features/agent/web/lib/chat-saver";
@@ -176,6 +178,10 @@ interface AgentState {
   cliCatalog: { slashCommands: string[]; skills: string[] } | null;
   /** Why the last attempt to open a saved chat failed. */
   historyError: string | null;
+  /** The chat being summarized for a branch (one at a time: the summary takes seconds) and why the
+   *  last branch did not happen. */
+  branching: { chatId: ChatId } | null;
+  branchError: string | null;
   view: AgentView;
   backend: AgentBackend;
   /** What program detection said, per backend id (the not-found card reads it). */
@@ -196,7 +202,17 @@ interface AgentState {
    *  their notes, no CLI process; the session resumes on the next send. Once per vault. */
   restoreChats: (root: string) => Promise<void>;
   /** Opens a saved chat in a tab: transcript from its note, resumes its CLI session on send. */
-  openSavedChat: (chatId: ChatId) => Promise<void>;
+  openSavedChat: (chatId: ChatId, opts?: { background?: boolean }) => Promise<void>;
+  /** Branches a chat (ADR 2026-12-01): its own agent writes a summary of it (up to `upTo`, a
+   *  message id; the whole chat without one), and a new chat opens with that summary in its
+   *  composer as an editable chip, linked to the parent in its note. `backendId`: the agent the
+   *  new chat runs on (a locked chip's "branch and switch"); the parent's by default. Resolves to
+   *  the new chat, `null` when none was made (`branchError` says why). */
+  branchChat: (
+    chatId: ChatId,
+    opts?: { upTo?: string | null; backendId?: string; parentBackend?: string | null },
+  ) => Promise<ChatId | null>;
+  dismissBranchError: () => void;
   /** Reads the skills on disk for a project (cached entry stays visible while it refreshes). */
   loadSkills: (projectPath: string | null) => Promise<void>;
   /** Switches the active chat's model (and effort): live when a session runs (`set_model`), else
@@ -568,6 +584,9 @@ const persistence = {
             ? { chats: { ...s.chats, [chatId]: { ...s.chats[chatId]!, saveError: null } } }
             : s,
         );
+        // what the save answers is the chat's summary: known by its id, no listing of the vault
+        // (the relatives are listed on open, restore and branch only)
+        useChatFamilyStore.getState().adopt(summary);
         // Hidden folders are not watched: reload the note if an editor tab shows it.
         this.reload(summary.path).catch((e: unknown) =>
           logger.warn("agent", `could not reload the open chat note: ${String(e)}`),
@@ -815,6 +834,35 @@ export async function regenerateChatTitle(chatId: ChatId): Promise<RegenerateOut
 /** Chats whose backend the user picked (the new-chat picker): a later re-resolution leaves them. */
 const pickedBackend = new Set<ChatId>();
 
+/** A branched chat keeps what makes it a branch (its parent, the branch point)
+ *  when its note starts over for another backend. */
+function keepBranch(fresh: NoteState, old: NoteState): NoteState {
+  const { parentId, branchMessage, branchedAt } = old.meta;
+  if (!parentId) return fresh;
+  return {
+    ...fresh,
+    meta: {
+      ...fresh.meta,
+      parentId,
+      ...(branchMessage ? { branchMessage } : {}),
+      ...(branchedAt !== undefined ? { branchedAt } : {}),
+    },
+    extraFrontmatter: old.extraFrontmatter,
+  };
+}
+
+/** The parent chats' summaries for the surfaces that draw relatives: what the pane lists now. */
+export function refreshChatFamily(): Promise<void> {
+  return useChatFamilyStore.getState().refresh(() =>
+    persistence.history.list({
+      projectPath: null,
+      includeArchived: true,
+      all: true,
+      query: null,
+    }),
+  );
+}
+
 /** Gives an untouched chat another backend: its note and model choice start over. */
 function applyChatBackend(chatId: ChatId, backendId: string) {
   const chat = useAgentStore.getState().chats[chatId];
@@ -828,7 +876,10 @@ function applyChatBackend(chatId: ChatId, backendId: string) {
       notes: note
         ? {
             ...s.notes,
-            [chatId]: newNoteState(chatId, chat.projectPath, note.meta.createdAt, backendId),
+            [chatId]: keepBranch(
+              newNoteState(chatId, chat.projectPath, note.meta.createdAt, backendId),
+              note,
+            ),
           }
         : s.notes,
       chatModels: omitKey(s.chatModels, chatId),
@@ -1173,6 +1224,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
     notes: {},
     resuming: {},
     historyError: null,
+    branching: null,
+    branchError: null,
     skills: {},
     cliCatalog: null,
     view: "chat",
@@ -1789,14 +1842,17 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (restored.length === 0 && first && isUntouchedChat(first, get().drafts[first.chatId]))
         get().newChat(defaultProjectPath());
       chatRestore.ready = true;
+      if (restored.length > 0) void refreshChatFamily();
       // what is saved may have lost chats whose notes are gone
       const now = openChatsSnapshot(get());
       if (saved && JSON.stringify(now) !== JSON.stringify(saved)) scheduleOpenChatsSave();
       else chatRestore.lastKey = JSON.stringify(now);
     },
 
-    openSavedChat: async (chatId) => {
+    openSavedChat: async (chatId, opts = {}) => {
+      const background = opts.background === true;
       if (get().chats[chatId]) {
+        if (background) return;
         usePaneStore.getState().setOpen(true);
         get().selectChat(chatId);
         return;
@@ -1811,7 +1867,10 @@ export const useAgentStore = create<AgentState>((set, get) => {
           // An untouched empty tab makes room instead of piling up.
           const active = s.activeChatId ? s.chats[s.activeChatId] : null;
           const drop =
-            active && active.turns.length === 0 && !(s.drafts[active.chatId]?.text ?? "")
+            !background &&
+            active &&
+            active.turns.length === 0 &&
+            !(s.drafts[active.chatId]?.text ?? "")
               ? active.chatId
               : null;
           const chats = { ...s.chats, [chatId]: chat };
@@ -1820,13 +1879,18 @@ export const useAgentStore = create<AgentState>((set, get) => {
             delete chats[drop];
             delete notes[drop];
           }
-          return {
+          const opened = {
             chats,
             notes,
             chatModels: savedModel
               ? { ...s.chatModels, [chatId]: { model: savedModel, effort: settingsEffort } }
               : s.chatModels,
             order: [...s.order.filter((id) => id !== drop), chatId],
+          };
+          // a middle click opens the tab behind the one being read
+          if (background) return opened;
+          return {
+            ...opened,
             activeChatId: chatId,
             view: "chat",
             historyError: null,
@@ -1834,11 +1898,84 @@ export const useAgentStore = create<AgentState>((set, get) => {
           };
         });
         usePaneStore.getState().setOpen(true);
+        // its relatives (the "Branched" lines) come from the chats the vault lists
+        void refreshChatFamily();
       } catch (e) {
         set({ historyError: `Could not open this chat: ${classifyStartError(e).message}` });
       }
     },
+
+    branchChat: async (chatId, opts = {}) => {
+      if (get().branching) return null;
+      set({ branching: { chatId }, branchError: null });
+      try {
+        // the note on disk is what the agent reads: a pending save goes first
+        await persistence.saver().flush(chatId);
+        const parentBackend =
+          get().chats[chatId]?.backendId ?? opts.parentBackend ?? backendOrDefault(null).id;
+        const summary = await persistence.history.branchSummary(
+          chatId,
+          opts.upTo ?? null,
+          titleModelSetting(parentBackend),
+        );
+        // the parent's title is what the new chat's header names
+        await refreshChatFamily();
+        return openBranch(summary, opts.backendId);
+      } catch (e) {
+        set({ branchError: `Could not branch this chat: ${classifyStartError(e).message}` });
+        return null;
+      } finally {
+        set({ branching: null });
+      }
+    },
+    dismissBranchError: () => set({ branchError: null }),
   };
+
+  /** The new chat of a branch: its backend, its project (the parent's, vault chats included), the
+   *  parent in its note (the link property is Rust's, set at its first save) and the summary in
+   *  its draft. */
+  function openBranch(summary: BranchSummary, backendId?: string): ChatId {
+    // the parent's project (a vault chat has none), so the note starts where its parent lives
+    const childId = get().newChat(
+      summary.projectPath,
+      backendId ?? backendOrDefault(summary.backend ?? null).id,
+    );
+    set((s) => {
+      const chat = s.chats[childId]!;
+      const note = s.notes[childId]!;
+      const ref: ContextRef = {
+        kind: "branch-summary",
+        chatId: summary.chatId,
+        title: summary.title,
+        text: summary.text,
+        replay: summary.source === "replay",
+      };
+      return {
+        // a vault chat has no project, and `newChat(null)` would take the default one
+        chats:
+          summary.projectPath === null
+            ? { ...s.chats, [childId]: { ...chat, projectPath: null } }
+            : s.chats,
+        notes: {
+          ...s.notes,
+          [childId]: {
+            ...note,
+            meta: {
+              ...note.meta,
+              ...(summary.projectPath === null ? { projectPath: null } : {}),
+              parentId: summary.chatId,
+              ...(summary.lastMessage ? { branchMessage: summary.lastMessage } : {}),
+              branchedAt: Date.now(),
+            },
+          },
+        },
+        drafts: { ...s.drafts, [childId]: { ...EMPTY_DRAFT, mentions: [ref] } },
+        view: "chat",
+      };
+    });
+    usePaneStore.getState().setOpen(true);
+    return childId;
+  }
 });
 
 // An open pane always has a chat tab, however it opened (a command, the saved state, or the

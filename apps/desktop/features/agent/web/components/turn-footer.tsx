@@ -8,6 +8,7 @@ import {
   retryText,
 } from "@features/agent/web/lib/timeline";
 import { Spinner } from "./agent-icon";
+import { BranchHereMenu } from "./branch-links";
 import { TokenBreakdown } from "./token-breakdown";
 
 function statusText(turn: Turn): string {
@@ -52,7 +53,16 @@ function useNow(active: boolean): number {
   return now;
 }
 
-export function TurnFooter({ turn, retry = null }: { turn: Turn; retry?: RetryStatus | null }) {
+export function TurnFooter({
+  turn,
+  retry = null,
+  chatId,
+}: {
+  turn: Turn;
+  retry?: RetryStatus | null;
+  /** Set: the footer carries the answer's menu (Branch from here). */
+  chatId?: string;
+}) {
   // a running turn that is retrying says so where it says "Working": a small line, no card
   const retrying = turn.status === "running" ? retry : null;
   const now = useNow(retrying !== null);
@@ -85,6 +95,16 @@ export function TurnFooter({ turn, retry = null }: { turn: Turn; retry?: RetrySt
       )}
       {u && tooltip}
       {u?.costUsd != null && <span>· {formatCost(u.costUsd)}</span>}
+      {chatId && turn.user && (
+        <span className="ml-auto">
+          <BranchHereMenu
+            chatId={chatId}
+            userMessageId={turn.user.messageId}
+            side="answer"
+            running={turn.status === "running"}
+          />
+        </span>
+      )}
     </div>
   );
 }

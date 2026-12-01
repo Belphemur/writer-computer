@@ -6,7 +6,7 @@
 
 use super::excalidraw_md::{self, Format};
 use crate::code_files as cf;
-use crate::index::kinds::{Extract, ExtractError, Extracted, FileKind, Gate, TextSource};
+use crate::index::kinds::{Extract, ExtractError, Extracted, FileKind, Gate, IndexAs, TextSource};
 use std::path::Path;
 
 /// Drawings above this are named only (the same read guard as code files).
@@ -53,6 +53,9 @@ pub static KINDS: [FileKind; 1] = [FileKind {
     names: None,
     listed_by: Gate::Feature("excalidraw"),
     content_by: Gate::Feature("excalidraw"),
+    scoped: false,
+    path_rule: None,
+    index_as: IndexAs::Full,
     text: TextSource::Stored,
     extract: Some(Extract {
         run: extract,

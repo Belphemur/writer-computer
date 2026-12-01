@@ -253,7 +253,7 @@ describe("the card of a resumed run", () => {
     expect($("[data-agent-subagent-model]")!.textContent).toBe("Opus 5.5");
     expect($("[data-agent-subagent-summary]")!.textContent).toBe("report two");
     expect($("[data-agent-subagent-resumed]")).toBeNull();
-    act(() => $("button[aria-expanded]")!.click());
+    act(() => $("[data-agent-subagent] button[aria-expanded]")!.click());
     const divider = $("[data-agent-subagent-resumed]")!;
     expect(divider.textContent).toContain("Resumed");
     expect($("[data-agent-subagent-earlier-report]")).toBeNull();
@@ -277,7 +277,7 @@ describe("the card of a resumed run", () => {
         vi.advanceTimersByTime(2000);
       });
       expect($("[data-agent-subagent-elapsed]")!.textContent).toBe("· 9s");
-      act(() => $("button[aria-expanded]")!.click());
+      act(() => $("[data-agent-subagent] button[aria-expanded]")!.click());
       expect($("[data-agent-subagent-resumed]")).not.toBeNull();
       expect(
         container.querySelectorAll("[data-agent-group], [data-agent-tool]").length,
@@ -299,7 +299,7 @@ describe("the card of a resumed run", () => {
       (b) => !("parentToolCallId" in b && b.parentToolCallId === "a1"),
     );
     await mount(chat);
-    act(() => $("button[aria-expanded]")!.click());
+    act(() => $("[data-agent-subagent] button[aria-expanded]")!.click());
     expect(container.textContent).toContain("No activity recorded.");
   });
 });

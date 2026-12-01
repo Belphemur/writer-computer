@@ -55,6 +55,7 @@ fn golden_notes_parse_to_the_shared_json() {
         "subagents",
         "steer",
         "queued",
+        "branched",
     ] {
         let (meta, body) = parse_note(&fixture(&format!("{name}.md"))).unwrap();
         let golden: Value = serde_json::from_str(&fixture(&format!("{name}.parsed.json"))).unwrap();
@@ -156,13 +157,21 @@ fn chats_without_a_project_live_under_dot_writer() {
 }
 
 #[test]
-fn chat_notes_are_invisible_to_the_index() {
+fn chat_notes_are_the_one_hidden_exception_of_the_index_and_never_visible() {
+    // the index reads them (the scoped `chat` kind: links and the Chats search)...
+    for rel in ["Projects/Demo/.chats/x.md", ".writer/chats/x.md"] {
+        assert!(
+            crate::index::paths::is_indexable_rel(Path::new(rel)),
+            "{rel}"
+        );
+        assert!(is_chat_note_path(rel));
+        // ...but they are not visible: the tree, Quick Open and the watcher's feed to the window
+        assert!(!crate::code_files::rel_is_visible(Path::new(rel)), "{rel}");
+    }
     assert!(!crate::index::paths::is_indexable_rel(Path::new(
-        "Projects/Demo/.chats/x.md"
+        "Projects/Demo/.chats/assets/x.md"
     )));
-    assert!(!crate::index::paths::is_indexable_rel(Path::new(
-        ".writer/chats/x.md"
-    )));
+    assert!(!is_chat_note_path("Projects/Demo/.chats/assets/x.md"));
 }
 
 #[test]
@@ -642,4 +651,269 @@ fn bound_note_keeps_the_session_changes_list_it_trims_around() {
     assert!(b.contains("writer:trimmed"));
     assert!(b.contains(list), "the list survives a trim");
     assert!(parse_note(&b).is_ok());
+}
+
+const PARENT_ID: &str = "7c1e5b2a-0d3f-4c55-9a77-2f6f0c1b9e10";
+
+/// The `branched-from` property of a note, as written.
+fn link_of(text: &str) -> String {
+    let props = patch::read_properties(text).unwrap();
+    prop_str(&props, PROP_BRANCHED_FROM).expect("a branched-from property")
+}
+
+/// A branched chat's note as the pane writes it (`chat-note.ts`).
+fn child(id: &str, parent: &str, parent_stem: &str) -> String {
+    note(id, Some("Projects/Demo"), "Child", 5).replacen(
+        "---\n\n",
+        &format!(
+            "branched-from: \"[[{parent_stem}]]\"\nwriter-chat-parent: {parent}\nwriter-chat-branch-message: m-user-1\nwriter-chat-branched-at: 1794907000000\n---\n\n"
+        ),
+        1,
+    )
+}
+
+#[test]
+fn the_parent_property_round_trips_through_the_note_and_the_summary() {
+    let (_d, root) = vault();
+    let parent = save(
+        &root,
+        PARENT_ID,
+        &note(PARENT_ID, Some("Projects/Demo"), "Parent", 1),
+        None,
+    )
+    .unwrap();
+    let stem = parent
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .trim_end_matches(".md")
+        .to_string();
+    let md = child(ID, PARENT_ID, &stem);
+    let s = save(&root, ID, &md, None).unwrap();
+    assert_eq!(s.parent_id.as_deref(), Some(PARENT_ID));
+    assert_eq!(s.branch_message.as_deref(), Some("m-user-1"));
+    assert_eq!(s.branched_at, Some(1794907000000));
+    // the front matter holds the wiki-link property, quoted, once
+    let (_, text) = load(&root, ID).unwrap();
+    assert_eq!(text.matches("branched-from: \"[[").count(), 1, "{text}");
+    assert_eq!(link_of(&text), format!("[[{stem}]]"));
+    // a chat that was not branched has none of it
+    assert_eq!(parent.parent_id, None);
+    assert!(!load(&root, PARENT_ID).unwrap().1.contains("branched-from"));
+    // the children of a chat are the summaries that name it
+    let kids: Vec<String> = all(&root)
+        .into_iter()
+        .filter(|c| c.parent_id.as_deref() == Some(PARENT_ID))
+        .map(|c| c.chat_id)
+        .collect();
+    assert_eq!(kids, vec![ID.to_string()]);
+    // a later pane save (it carries the property again) neither duplicates nor drops it
+    let again = save(&root, ID, &child(ID, PARENT_ID, "stale-name"), None).unwrap();
+    assert_eq!(again.parent_id.as_deref(), Some(PARENT_ID));
+    let (_, text) = load(&root, ID).unwrap();
+    assert_eq!(text.matches("branched-from:").count(), 1);
+    assert!(
+        text.contains(&format!("[[{stem}]]")),
+        "an existing link is the rename's, not the pane's"
+    );
+}
+
+#[test]
+fn renaming_a_chat_rewrites_the_link_of_its_children_and_nothing_else() {
+    let (_d, root) = vault();
+    let parent = save(
+        &root,
+        PARENT_ID,
+        &note(PARENT_ID, Some("Projects/Demo"), "Parent", 1),
+        None,
+    )
+    .unwrap();
+    let old_stem = parent
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .trim_end_matches(".md")
+        .to_string();
+    save(&root, ID, &child(ID, PARENT_ID, &old_stem), None).unwrap();
+    // a grandchild and an unrelated chat
+    let kid_stem = |id: &str| {
+        find(&root, id)
+            .unwrap()
+            .unwrap()
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
+    };
+    save(&root, ID2, &child(ID2, ID, &kid_stem(ID)), None).unwrap();
+    let other = "bbbbbbbb-0000-4000-8000-000000000009";
+    save(
+        &root,
+        other,
+        &note(other, Some("Projects/Demo"), "Other", 1),
+        None,
+    )
+    .unwrap();
+    let before_other = load(&root, other).unwrap().1;
+
+    let renamed = action(
+        &root,
+        PARENT_ID,
+        ChatAction::Rename,
+        Some("A better name"),
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let new_stem = renamed
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .trim_end_matches(".md")
+        .to_string();
+    assert_ne!(new_stem, old_stem, "the file follows the title");
+    let link_of = |id: &str| link_of(&load(&root, id).unwrap().1);
+    assert_eq!(link_of(ID), format!("[[{new_stem}]]"));
+    // the link still resolves: it names a file that exists
+    assert!(root
+        .join("Projects/Demo/.chats")
+        .join(format!("{new_stem}.md"))
+        .is_file());
+    // the grandchild points at the child, whose name did not change
+    assert_eq!(link_of(ID2), format!("[[{}]]", kid_stem(ID)));
+    assert_eq!(load(&root, other).unwrap().1, before_other);
+    // renaming the child rewrites the grandchild, not the child's own link
+    action(&root, ID, ChatAction::Rename, Some("Renamed child"), true).unwrap();
+    assert_eq!(link_of(ID2), format!("[[{}]]", kid_stem(ID)));
+    assert_eq!(link_of(ID), format!("[[{new_stem}]]"));
+    // the identity (the id) never moved
+    assert_eq!(
+        load(&root, ID).unwrap().0.parent_id.as_deref(),
+        Some(PARENT_ID)
+    );
+}
+
+#[test]
+fn a_search_hit_s_path_names_its_chat() {
+    let (_d, root) = vault();
+    let s = save(&root, ID, &note(ID, Some("Projects/Demo"), "T", 1), None).unwrap();
+    assert_eq!(summary_of_path(&root, &s.path).unwrap().chat_id, ID);
+    assert!(summary_of_path(&root, "Projects/Demo/readme.md").is_err());
+    assert!(summary_of_path(&root, "Projects/Demo/.chats/gone.md").is_err());
+}
+
+#[test]
+fn a_replay_of_turns_up_to_a_message_is_capped_like_the_resume_replay() {
+    let md = fixture("basic.md");
+    let all = turns_of(&md);
+    let up = turns_through(&md, Some("m-user-1")).unwrap();
+    assert_eq!((all.len(), up.len()), (2, 1));
+    assert!(turns_through(&md, Some("nope")).is_none());
+    let seed = replay_of(&up, 8_000, "intro");
+    assert!(seed.text.starts_with("intro") && seed.text.contains("User: Summarise"));
+    assert!(!seed.text.contains("Assistant:"));
+    // the one cap: the resume replay is the same function over every turn
+    assert_eq!(
+        replay_seed(&md, 8_000),
+        replay_of(&all, 8_000, REPLAY_INTRO)
+    );
+}
+
+#[test]
+fn the_link_is_set_from_the_parents_current_name_even_when_it_was_renamed_before_the_first_save() {
+    let (_d, root) = vault();
+    save(
+        &root,
+        PARENT_ID,
+        &note(PARENT_ID, Some("Projects/Demo"), "Parent", 1),
+        None,
+    )
+    .unwrap();
+    // the pane branched while the parent was "Parent"; the parent is renamed before the child saves
+    let first = load(&root, PARENT_ID).unwrap().0.path;
+    action(&root, PARENT_ID, ChatAction::Rename, Some("Renamed"), true).unwrap();
+    let now = load(&root, PARENT_ID).unwrap().0.path;
+    assert_ne!(first, now);
+    let stem = now
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .trim_end_matches(".md")
+        .to_string();
+    // the pane sends only the parent's id: no link at all
+    let pane = note(ID, Some("Projects/Demo"), "Child", 5).replacen(
+        "---\n\n",
+        &format!("writer-chat-parent: {PARENT_ID}\nwriter-chat-branch-message: m-user-1\nwriter-chat-branched-at: 1794907000000\n---\n\n"),
+        1,
+    );
+    save(&root, ID, &pane, None).unwrap();
+    assert_eq!(link_of(&load(&root, ID).unwrap().1), format!("[[{stem}]]"));
+    // a stale link in a first save is replaced as well
+    let other = "bbbbbbbb-0000-4000-8000-000000000008";
+    save(&root, other, &child(other, PARENT_ID, "stale-name"), None).unwrap();
+    assert_eq!(
+        link_of(&load(&root, other).unwrap().1),
+        format!("[[{stem}]]")
+    );
+}
+
+#[test]
+fn saving_an_existing_child_never_looks_for_its_parent_again() {
+    let (_d, root) = vault();
+    save(
+        &root,
+        PARENT_ID,
+        &note(PARENT_ID, Some("Projects/Demo"), "Parent", 1),
+        None,
+    )
+    .unwrap();
+    save(&root, ID, &child(ID, PARENT_ID, "x"), None).unwrap();
+    let before = link_of(&load(&root, ID).unwrap().1);
+    // the link is edited under it while the parent is present: a first save would put it right,
+    // a later one (no search for the parent) leaves it alone
+    let path = root.join(load(&root, ID).unwrap().0.path);
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace(&before, "[[hand edited]]")).unwrap();
+    save(&root, ID, &child(ID, PARENT_ID, "x"), None).unwrap();
+    assert_eq!(link_of(&load(&root, ID).unwrap().1), "[[hand edited]]");
+    // and the child of a deleted parent keeps its link and its parent id
+    action(&root, PARENT_ID, ChatAction::Delete, None, true).unwrap();
+    let s = save(&root, ID, &child(ID, PARENT_ID, "x"), None).unwrap();
+    assert_eq!(s.parent_id.as_deref(), Some(PARENT_ID));
+    assert_eq!(link_of(&load(&root, ID).unwrap().1), "[[hand edited]]");
+}
+
+#[test]
+fn the_replay_seed_keeps_the_branch_summary_even_when_the_older_turns_are_omitted() {
+    let long = "word ".repeat(600);
+    let mut md = String::from("---\nwriter-chat-id: x\n---\n\n");
+    md.push_str(
+        "## user · 2026-12-01 09:12\n<!-- writer:msg {\"id\":\"u1\",\"at\":1,\"summaries\":[{\"chatId\":\"p\",\"title\":\"Plan the review\",\"text\":\"## Goal\\nship the review by Friday\",\"replay\":false}]} -->\n\ncarry on\n\n",
+    );
+    for i in 0..12 {
+        md.push_str(&format!(
+            "## assistant · 2026-12-01 09:12\n<!-- writer:msg {{\"id\":\"a{i}\",\"at\":{i}}} -->\n\n{long}{i}\n\n## user · 2026-12-01 09:12\n<!-- writer:msg {{\"id\":\"u{i}\",\"at\":{i}}} -->\n\n{long}{i}\n\n"
+        ));
+    }
+    let seed = replay_seed(&md, 2_000);
+    assert!(
+        seed.turns_included < seed.turns_total,
+        "older turns are omitted"
+    );
+    assert!(
+        seed.text.contains("branched from \"Plan the review\""),
+        "{}",
+        seed.text
+    );
+    assert!(seed.text.contains("ship the review by Friday"));
+    // it is a share of the budget, not all of it
+    assert!(seed.estimated_tokens <= 2_100, "{}", seed.estimated_tokens);
+    // a chat that was not branched has no preamble
+    assert!(!replay_seed(&md.replace("summaries", "nothing"), 2_000)
+        .text
+        .contains("branched from"));
 }

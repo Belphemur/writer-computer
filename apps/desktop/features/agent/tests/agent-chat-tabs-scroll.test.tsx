@@ -17,6 +17,7 @@ vi.mock("@features/agent/web/hooks/use-agent", () => ({
   useChatState: () => "idle",
   useChatTitle: (id: string) => id,
   useChatProjectPath: () => null,
+  useBranching: () => null,
 }));
 
 import { ChatTabs } from "@features/agent/web/components/chat-tabs";

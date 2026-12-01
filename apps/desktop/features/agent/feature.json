@@ -13,8 +13,10 @@
     "commands": [
       "agent_archive_project",
       "agent_auto_title",
+      "agent_branch_summary",
       "agent_cancel",
       "agent_chat_action",
+      "agent_chat_by_path",
       "agent_chat_replay",
       "agent_close",
       "agent_create_project",

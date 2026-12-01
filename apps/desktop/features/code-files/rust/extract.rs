@@ -3,7 +3,9 @@
 //! `code_files`), and the extractor that makes a code file searchable by its text.
 
 use crate::code_files as cf;
-use crate::index::kinds::{Extract, ExtractError, Extracted, FileKind, Gate, NameRule, TextSource};
+use crate::index::kinds::{
+    Extract, ExtractError, Extracted, FileKind, Gate, IndexAs, NameRule, TextSource,
+};
 use std::path::Path;
 
 struct CodeRule;
@@ -49,6 +51,9 @@ pub static KINDS: [FileKind; 1] = [FileKind {
     listed_by: Gate::Code,
     content_by: Gate::Code,
     // the lines under a hit are the file's own, so the index keeps no second copy
+    scoped: false,
+    path_rule: None,
+    index_as: IndexAs::Full,
     text: TextSource::Disk,
     extract: Some(Extract {
         run: extract,

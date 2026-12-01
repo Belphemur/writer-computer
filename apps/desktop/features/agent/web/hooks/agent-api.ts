@@ -28,7 +28,8 @@ export const closeAgentPane = () => useAgentStore.getState().closePane();
 export const setAgentPaneWidth = (w: number, persist = true) =>
   usePaneStore.getState().setWidth(w, persist);
 export const persistAgentPaneWidth = () => usePaneStore.getState().persistWidth();
-export const openSavedAgentChat = (id: ChatId) => useAgentStore.getState().openSavedChat(id);
+export const openSavedAgentChat = (id: ChatId, opts?: { background?: boolean }) =>
+  useAgentStore.getState().openSavedChat(id, opts);
 export const setAgentView = (v: AgentView) => useAgentStore.getState().setView(v);
 export const setAgentBackend = (b: AgentBackend) => useAgentStore.getState().setBackend(b);
 
@@ -49,6 +50,13 @@ export function openAgentHistory() {
 export const regenerateAgentChatTitle = regenerateChatTitle;
 /** "Reload session" on the active chat (header button, palette, `/reload` runs the same store path). */
 export const reloadAgentSession = () => useAgentStore.getState().reloadSession();
+/** Branches a chat (Branch, Branch from here, a locked harness chip's other agent): a summary
+ *  from the chat's own agent, then a new chat that starts from it. */
+export const branchAgentChat = (
+  id: ChatId,
+  opts?: { upTo?: string | null; backendId?: string; parentBackend?: string | null },
+) => useAgentStore.getState().branchChat(id, opts);
+export const dismissAgentBranchError = () => useAgentStore.getState().dismissBranchError();
 export const closeAgentChat = (id: ChatId) => useAgentStore.getState().closeChat(id);
 export const selectAgentChat = (id: ChatId) => useAgentStore.getState().selectChat(id);
 export const cycleAgentChat = (d: 1 | -1) => useAgentStore.getState().cycleChat(d);

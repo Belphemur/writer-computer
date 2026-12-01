@@ -22,6 +22,7 @@ import { fileTreeDecorationContributions } from "./file-tree";
 import { menuContributions, menuKey } from "./menus";
 import { overlayContributions } from "./overlays";
 import { featurePaletteCommands, featurePaletteSources } from "./palette";
+import { searchHitOpenerContributions } from "./search-hit-openers";
 import { slotContributions } from "./slots";
 import { ipcRequestHandlers } from "./ipc-requests";
 import { workspaceListeners } from "./workspace-events";
@@ -61,6 +62,7 @@ export function defineFeature<T extends FeatureDefinition>(def: T): T {
     ...(c.fileTreeDecorations ?? []),
     ...(c.slots ?? []),
     ...(c.commandSources ?? []),
+    ...(c.searchHitOpeners ?? []),
     ...(c.workspaceListeners ?? []),
     ...(c.ipcRequests ?? []),
     ...(c.services ?? []),
@@ -189,6 +191,7 @@ export function createFeatureHost({
     overlayContributions.removeOwner(ownerOf(id));
     fileTreeDecorationContributions.removeOwner(ownerOf(id));
     slotContributions.removeOwner(ownerOf(id));
+    searchHitOpenerContributions.removeOwner(ownerOf(id));
     featurePaletteSources.removeOwner(ownerOf(id));
     workspaceListeners.removeOwner(ownerOf(id));
     ipcRequestHandlers.removeOwner(ownerOf(id));
@@ -277,6 +280,9 @@ export function createFeatureHost({
         }
         for (const x of def.contributes?.commandSources ?? []) {
           featurePaletteSources.add(x.id, { ...x, owner: o });
+        }
+        for (const x of def.contributes?.searchHitOpeners ?? []) {
+          searchHitOpenerContributions.add(x.id, { ...x, owner: o });
         }
         for (const x of def.contributes?.workspaceListeners ?? []) {
           workspaceListeners.add(x.id, { ...x, owner: o });

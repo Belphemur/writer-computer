@@ -16,6 +16,7 @@ import { tokenizeMessage } from "./trigger";
  *  and the live selection of the same range are equal and collapse. */
 export function contextRefKey(r: ContextRef): string {
   if (r.kind === "selection") return `selection:${r.path}:${r.fromLine}-${r.toLine}:${r.text}`;
+  if (r.kind === "branch-summary") return `branch-summary:${r.chatId}`;
   return `${r.kind}:${"path" in r ? r.path : JSON.stringify(r)}`;
 }
 
@@ -27,6 +28,8 @@ export function contextRefLabel(ref: ContextRef): string {
       return ref.path;
     case "selection":
       return `${ref.path}:${ref.fromLine}-${ref.toLine}`;
+    case "branch-summary":
+      return branchSummaryLabel(ref);
     case "tag":
       return `#${ref.tag.replace(/^#/, "")}`;
     case "property":
@@ -38,6 +41,12 @@ export function contextRefLabel(ref: ContextRef): string {
     case "project-source":
       return ref.source.raw;
   }
+}
+
+/** The label of a branch summary chip and of its transcript quote: what it is, and whose. A
+ *  replay says it is one (the agent could not write a summary). */
+export function branchSummaryLabel(r: { title: string; replay: boolean }): string {
+  return r.replay ? `Replay of ${r.title} (no summary)` : `Summary of ${r.title}`;
 }
 
 /** The file-name label of a vault-relative path (`Notes/a.md` → `a`), also what a chip shows for
@@ -130,6 +139,19 @@ export function buildPrompt({ text, refs, cwd, skills = [], openTabs = [] }: Pro
         add(
           contextRefKey(r),
           [`- selection in ${token}, lines ${r.fromLine}-${r.toLine}:`, ...quoted].join("\n"),
+        );
+        break;
+      }
+      case "branch-summary": {
+        // the parent's summary (or the replay that stands in for it): the one thing besides a
+        // selection that is quoted in the footer, so the new agent starts with it
+        const quoted = r.text.split("\n").map((l) => `  ${l}`);
+        add(
+          contextRefKey(r),
+          [
+            `- ${r.replay ? "replay" : "summary"} of the earlier chat "${r.title.replace(/"/g, "'")}" (this chat branched from it):`,
+            ...quoted,
+          ].join("\n"),
         );
         break;
       }

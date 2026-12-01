@@ -62,10 +62,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Hidden folder under a project.
-pub const PROJECT_CHATS_DIR: &str = ".chats";
-/// Hidden folder under the vault root for chats without a project.
-pub const VAULT_CHATS_DIR: &str = ".writer/chats";
+// The hidden folders (a project's `.chats`, the vault's `.writer/chats`) are `code_files`'s, the
+// visibility seam that also lets the index read them.
+pub use crate::code_files::{PROJECT_CHATS_DIR, VAULT_CHATS_DIR};
 /// A chat note never grows past this; older messages are dropped first.
 pub const MAX_NOTE_BYTES: usize = 1024 * 1024;
 /// Reading a note for `load` is refused above this (a hand-edited or foreign file).
@@ -99,6 +98,16 @@ pub const K_PINNED: &str = "writer-chat-pinned";
 pub const K_ARCHIVED_AT: &str = "writer-chat-archived-at";
 pub const K_USAGE: &str = "writer-chat-usage";
 pub const K_PREVIEW: &str = "writer-chat-preview";
+/// The parent's chat id of a branched chat (its identity; the link below is its mirror).
+pub const K_PARENT: &str = "writer-chat-parent";
+/// The message a chat branched after; absent: the end of the parent.
+pub const K_BRANCH_MESSAGE: &str = "writer-chat-branch-message";
+pub const K_BRANCHED_AT: &str = "writer-chat-branched-at";
+/// The wiki-link property that shows the relationship to the graph and backlinks: the parent's
+/// file name, `"[[<name>]]"`. Not a `writer-chat-*` key, so the pane never writes it: `save`
+/// ([`with_parent_link`]) sets it from `writer-chat-parent` and the rename ([`relink_children`])
+/// keeps it in step. Rust is its only writer.
+pub const PROP_BRANCHED_FROM: &str = "branched-from";
 
 /// Properties only the chat actions (rename, pin, archive) own once the note exists: a save never
 /// overwrites them, so a stale pane cannot undo a rename or a pin made from the history list.
@@ -170,6 +179,14 @@ pub struct ChatMeta {
     #[specta(type = Option<specta_typescript::Unknown>)]
     pub usage: Option<Value>,
     pub preview: Option<String>,
+    /// A branched chat: its parent's chat id, the message it branched after (`None`: the end of
+    /// the parent) and when. Absent in the wire JSON of a chat that was not branched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branched_at: Option<i64>,
 }
 
 impl ChatMeta {
@@ -204,6 +221,17 @@ impl Role {
 }
 
 /// One message of the transcript.
+/// A branch summary a user message carried (its `writer:msg` comment's `summaries`): the summary of
+/// the parent chat the new chat started from. Kept for the replay, so a resumed branched chat
+/// still knows where it came from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SummaryQuote {
+    pub title: String,
+    pub text: String,
+    /// The text is a replay of the parent, not a summary the agent wrote.
+    pub replay: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct Turn {
@@ -230,6 +258,10 @@ pub struct Turn {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[specta(type = Option<specta_typescript::Unknown>)]
     pub changes: Option<Value>,
+    /// The branch summaries of a user message (the pane reads them from the note itself).
+    #[serde(skip)]
+    #[specta(skip)]
+    pub summaries: Vec<SummaryQuote>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, specta::Type)]
@@ -336,6 +368,7 @@ fn parse_section(index: usize, role: Role, when: &str, lines: &[&str]) -> Turn {
     let mut reason = None;
     let mut images: Option<Vec<String>> = None;
     let mut steer = false;
+    let mut summaries: Vec<SummaryQuote> = Vec::new();
     if let Some(first) = rest.first() {
         if let Some(p) = comment_payload(first, "msg") {
             if let Ok(v) = serde_json::from_str::<Value>(p) {
@@ -346,6 +379,11 @@ fn parse_section(index: usize, role: Role, when: &str, lines: &[&str]) -> Turn {
                     at = n;
                 }
                 reason = v.get("reason").and_then(Value::as_str).map(String::from);
+                summaries = v
+                    .get("summaries")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(summary_quote).collect())
+                    .unwrap_or_default();
                 steer = v.get("steer").and_then(Value::as_bool) == Some(true);
                 images = v
                     .get("images")
@@ -408,7 +446,16 @@ fn parse_section(index: usize, role: Role, when: &str, lines: &[&str]) -> Turn {
         steer,
         tools,
         changes,
+        summaries,
     }
+}
+
+fn summary_quote(v: &Value) -> Option<SummaryQuote> {
+    Some(SummaryQuote {
+        title: v.get("title")?.as_str()?.to_string(),
+        text: v.get("text")?.as_str()?.to_string(),
+        replay: v.get("replay").and_then(Value::as_bool) == Some(true),
+    })
 }
 
 /// `2026-11-17 09:12` (UTC) to epoch milliseconds.
@@ -525,6 +572,9 @@ pub fn meta_from_text(text: &str) -> Result<Option<ChatMeta>> {
         archived_at: prop_i64(&props, K_ARCHIVED_AT),
         usage,
         preview: prop_str(&props, K_PREVIEW),
+        parent_id: prop_str(&props, K_PARENT).filter(|p| is_valid_chat_id(p)),
+        branch_message: prop_str(&props, K_BRANCH_MESSAGE),
+        branched_at: prop_i64(&props, K_BRANCHED_AT),
         chat_id,
     }))
 }
@@ -639,17 +689,11 @@ fn project_of_dir(root: &Path, dir: &Path) -> Option<String> {
     rel_string(root, dir.parent()?)
 }
 
-/// Whether the vault-relative path (forward slashes) is a chat note: a `.md` directly in a chats
-/// folder, the vault's own (`.writer/chats`) or a project's (`<folder>/.chats`): the one rule for
-/// both. A file deeper down (the pasted images' `assets/` folder, a sub-folder) is not one. The
-/// rule other features ask through [`super::api::is_chat_note`] (the Git history commits chat
-/// notes apart from the user's).
+/// Whether the vault-relative path (forward slashes) is a chat note: the one rule is
+/// `code_files::is_chat_note_shape`. The rule other features ask through
+/// [`super::api::is_chat_note`] (the Git history commits chat notes apart from the user's).
 pub fn is_chat_note_path(rel: &str) -> bool {
-    let Some((dir, name)) = rel.rsplit_once('/') else {
-        return false;
-    };
-    name.ends_with(".md")
-        && (dir == VAULT_CHATS_DIR || dir.rsplit('/').next() == Some(PROJECT_CHATS_DIR))
+    crate::code_files::is_chat_note_shape(rel)
 }
 
 /// Every chats folder in the vault: the vault's own plus each `<folder>/.chats`. Hidden folders
@@ -771,6 +815,9 @@ fn summary_of(root: &Path, abs: &Path, meta: &ChatMeta) -> ChatSummary {
         preview: meta.preview.clone(),
         title_source: meta.title_source(),
         backend: meta.backend.clone(),
+        parent_id: meta.parent_id.clone(),
+        branch_message: meta.branch_message.clone(),
+        branched_at: meta.branched_at,
     }
 }
 
@@ -858,6 +905,20 @@ pub fn list(root: &Path, opts: &ListOptions) -> Result<Vec<ChatSummary>> {
             .then(a.chat_id.cmp(&b.chat_id))
     });
     Ok(out)
+}
+
+/// The summary of the chat note at the vault-relative `rel` (a search hit's path): `NotFound`
+/// when it is not a chat note or has no `writer-chat-id`.
+pub fn summary_of_path(root: &Path, rel: &str) -> Result<ChatSummary> {
+    if !is_chat_note_path(rel) {
+        return Err(ChatStoreError::NotFound("not a chat note".into()));
+    }
+    let abs = vault_ops::confine(root, rel)?.abs;
+    let meta = read_meta(&abs)?
+        .filter(|m| is_valid_chat_id(&m.chat_id))
+        .ok_or_else(|| ChatStoreError::NotFound("not a chat note".into()))?;
+    remember(root, &meta.chat_id, &abs);
+    Ok(summary_of(root, &abs, &meta))
 }
 
 /// The note of `chat_id`, or `None`. Uses the location cache, then the vault's own chats folder,
@@ -1003,11 +1064,28 @@ fn target_path(
 /// `chat-note.ts`; its `writer-chat-id` must equal `chat_id`. A new chat is created in its
 /// project's (or the vault's) chats folder; an existing note keeps its place, its name, its
 /// user-added properties, and the title, pin and archive state its actions set.
+#[cfg(test)]
 pub fn save(
     root: &Path,
     chat_id: &str,
     markdown: &str,
     title_hint: Option<&str>,
+) -> Result<ChatSummary> {
+    save_with(root, chat_id, markdown, title_hint, &|_| {})
+}
+
+/// What a store function tells its caller about each file it is about to change or has changed
+/// (written, renamed from or to, removed), as it does it: the glue marks them as Writer's own
+/// writes so the watcher does not echo them back (this core has no watcher).
+pub type OnWrite<'a> = &'a dyn Fn(&Path);
+
+/// [`save`] telling `on_write` of the file it wrote.
+pub fn save_with(
+    root: &Path,
+    chat_id: &str,
+    markdown: &str,
+    title_hint: Option<&str>,
+    on_write: OnWrite,
 ) -> Result<ChatSummary> {
     check_id(chat_id)?;
     if markdown.len() > MAX_READ_BYTES as usize {
@@ -1051,6 +1129,13 @@ pub fn save(
             t
         }
     };
+    // a first save only: a rename of the parent re-links its children (`relink_children`), and an
+    // existing child of a deleted parent would otherwise walk the vault on every save
+    let text = if existing.is_none() {
+        with_parent_link(root, &text)?
+    } else {
+        text
+    };
     let text = bound_note(&finish_newline(&text), MAX_NOTE_BYTES);
     let meta =
         meta_from_text(&text)?.ok_or_else(|| ChatStoreError::Invalid("not a chat note".into()))?;
@@ -1065,9 +1150,37 @@ pub fn save(
             abs
         }
     };
+    on_write(&abs);
     vault_ops::write_text(&abs, &text)?;
     remember(root, chat_id, &abs);
     Ok(summary_of(root, &abs, &meta))
+}
+
+/// The note with its `branched-from` link set to the parent's CURRENT file name: Rust is the only
+/// writer of the link (the pane sends only the parent's id, `writer-chat-parent`), so a rename
+/// of the parent before the child's first save, or a stale link in it, never survives that first
+/// save (later renames are `relink_children`'s). A note with no parent, or whose parent is not
+/// found, is returned as it is.
+fn with_parent_link(root: &Path, text: &str) -> Result<String> {
+    let Some(parent_id) = meta_from_text(text)?.and_then(|m| m.parent_id) else {
+        return Ok(text.to_string());
+    };
+    if !is_valid_chat_id(&parent_id) {
+        return Ok(text.to_string());
+    }
+    let Some(link) = find(root, &parent_id)?.and_then(|p| link_to(&p)) else {
+        return Ok(text.to_string());
+    };
+    let current = patch::read_properties(text)?;
+    if prop_str(&current, PROP_BRANCHED_FROM).as_deref() == Some(link.as_str()) {
+        return Ok(text.to_string());
+    }
+    Ok(patch::set_property(
+        text,
+        PROP_BRANCHED_FROM,
+        &json!(link),
+        None,
+    )?)
 }
 
 fn finish_newline(text: &str) -> String {
@@ -1133,6 +1246,7 @@ pub enum ChatAction {
 
 /// Apply an action. Returns the updated summary, `None` after a delete. `permanent` skips the
 /// system Trash (tests, and callers that must not play the Finder trash sound).
+#[cfg(test)]
 pub fn action(
     root: &Path,
     chat_id: &str,
@@ -1140,11 +1254,47 @@ pub fn action(
     title: Option<&str>,
     permanent: bool,
 ) -> Result<Option<ChatSummary>> {
+    action_with(root, chat_id, action, title, permanent, &|_| {})
+}
+
+/// [`action`] telling `on_write` of every file it touches: the chat's note (and, for a rename, its
+/// new name) and each child note whose link it rewrites.
+pub fn action_with(
+    root: &Path,
+    chat_id: &str,
+    action: ChatAction,
+    title: Option<&str>,
+    permanent: bool,
+    on_write: OnWrite,
+) -> Result<Option<ChatSummary>> {
     check_id(chat_id)?;
-    let _guard = write_lock().lock();
+    let (summary, renamed) = {
+        let _guard = write_lock().lock();
+        apply_action(root, chat_id, action, title, permanent, on_write)?
+    };
+    // the children's links follow the rename after the lock is released (a walk of the chats
+    // folders is not done under it); each child is written under the lock on its own
+    if let Some(abs) = renamed {
+        relink_children(root, chat_id, &abs, on_write);
+    }
+    Ok(summary)
+}
+
+/// `action` under the write lock: the new summary and, when the chat's file was renamed, its new
+/// path (for the children's links).
+fn apply_action(
+    root: &Path,
+    chat_id: &str,
+    action: ChatAction,
+    title: Option<&str>,
+    permanent: bool,
+    on_write: OnWrite,
+) -> Result<(Option<ChatSummary>, Option<PathBuf>)> {
     let abs = require(root, chat_id)?;
+    let done = |s: ChatSummary| (Some(s), None);
     match action {
         ChatAction::Delete => {
+            on_write(&abs);
             crate::commands::fs::delete_entry_with(
                 abs.to_str()
                     .ok_or_else(|| ChatStoreError::Invalid("path is not valid UTF-8".into()))?,
@@ -1152,25 +1302,28 @@ pub fn action(
             )
             .map_err(|e| ChatStoreError::Io(e.to_string()))?;
             forget(root, chat_id);
-            Ok(None)
+            Ok((None, None))
         }
-        ChatAction::Rename => set_title(root, &abs, chat_id, title, TitleSource::User),
+        ChatAction::Rename => set_title(root, &abs, chat_id, title, TitleSource::User, on_write),
         ChatAction::AutoTitle => {
             let meta = read_meta(&abs)?.ok_or_else(|| {
                 ChatStoreError::Invalid("not a chat note (no writer-chat-id)".into())
             })?;
             if meta.title_source() != TitleSource::None {
-                return finish(root, &abs).map(Some);
+                return finish(root, &abs).map(done);
             }
-            set_title(root, &abs, chat_id, title, TitleSource::Auto)
+            set_title(root, &abs, chat_id, title, TitleSource::Auto, on_write)
         }
-        ChatAction::RegenerateTitle => set_title(root, &abs, chat_id, title, TitleSource::Auto),
+        ChatAction::RegenerateTitle => {
+            set_title(root, &abs, chat_id, title, TitleSource::Auto, on_write)
+        }
         ChatAction::Pin | ChatAction::Unpin => {
             let pinned = action == ChatAction::Pin;
+            on_write(&abs);
             vault_ops::edit_note(&abs, |t| {
                 patch::set_property(t, K_PINNED, &json!(pinned), None)
             })?;
-            finish(root, &abs).map(Some)
+            finish(root, &abs).map(done)
         }
         ChatAction::Archive | ChatAction::Unarchive => {
             let value = if action == ChatAction::Archive {
@@ -1178,10 +1331,11 @@ pub fn action(
             } else {
                 Value::Null
             };
+            on_write(&abs);
             vault_ops::edit_note(&abs, |t| {
                 patch::set_property(t, K_ARCHIVED_AT, &value, None)
             })?;
-            finish(root, &abs).map(Some)
+            finish(root, &abs).map(done)
         }
     }
 }
@@ -1195,13 +1349,15 @@ fn set_title(
     chat_id: &str,
     title: Option<&str>,
     source: TitleSource,
-) -> Result<Option<ChatSummary>> {
+    on_write: OnWrite,
+) -> Result<(Option<ChatSummary>, Option<PathBuf>)> {
     let title = clean_title(title.unwrap_or(""));
     if title.is_empty() {
         return Err(ChatStoreError::Invalid(
             "a chat title cannot be empty".into(),
         ));
     }
+    on_write(abs);
     vault_ops::edit_note(abs, |t| {
         let t = patch::set_property(t, K_TITLE, &json!(title), None)?;
         if source == TitleSource::User {
@@ -1213,8 +1369,9 @@ fn set_title(
             other => other,
         }
     })?;
-    let abs = rename_file_to_title(root, abs, chat_id, &title);
-    finish(root, &abs).map(Some)
+    let (abs, renamed) = rename_file_to_title(root, abs, chat_id, &title, on_write);
+    let summary = finish(root, &abs)?;
+    Ok((Some(summary), renamed.then_some(abs)))
 }
 
 fn finish(root: &Path, abs: &Path) -> Result<ChatSummary> {
@@ -1226,23 +1383,88 @@ fn finish(root: &Path, abs: &Path) -> Result<ChatSummary> {
 
 /// Best effort: give the file the slug of the new title, keeping the date and the id8. A name
 /// collision or a failed rename leaves the file where it is (identity is the frontmatter id).
-fn rename_file_to_title(root: &Path, abs: &Path, chat_id: &str, title: &str) -> PathBuf {
+/// Returns the file's path and whether it was renamed (the caller then relinks the children
+/// ([`relink_children`]) once it has released the write lock).
+fn rename_file_to_title(
+    root: &Path,
+    abs: &Path,
+    chat_id: &str,
+    title: &str,
+    on_write: OnWrite,
+) -> (PathBuf, bool) {
+    let same = (abs.to_path_buf(), false);
     let Ok(Some(meta)) = read_meta(abs) else {
-        return abs.to_path_buf();
+        return same;
     };
     let Some(dir) = abs.parent() else {
-        return abs.to_path_buf();
+        return same;
     };
     let target = dir.join(file_name(meta.created_at, title, chat_id));
     if target == abs || target.exists() {
-        return abs.to_path_buf();
+        return same;
     }
+    on_write(&target);
     match std::fs::rename(abs, &target) {
         Ok(()) => {
             remember(root, chat_id, &target);
-            target
+            (target, true)
         }
-        Err(_) => abs.to_path_buf(),
+        Err(_) => same,
+    }
+}
+
+/// The text of the wiki link to the chat note at `abs`: `[[<file name without .md>]]`.
+pub fn link_to(abs: &Path) -> Option<String> {
+    Some(format!("[[{}]]", abs.file_stem()?.to_str()?))
+}
+
+/// A chat's file name follows its title, so a rename would leave the `branched-from` link of its
+/// children (the notes that name it in `writer-chat-parent`) pointing at a name that no longer
+/// exists. The one place a chat file is renamed calls this: every child's link is rewritten to
+/// the new name, found by a bounded scan of the chats folders (no index: this core has none),
+/// run without the write lock: each child is written under it, one at a time.
+/// Best effort and quiet: a child that cannot be read or written keeps its old link, and the
+/// count is all that is logged.
+fn relink_children(root: &Path, parent_id: &str, parent_abs: &Path, on_write: OnWrite) {
+    let Some(link) = link_to(parent_abs) else {
+        return;
+    };
+    let value = json!(link);
+    let mut failed = 0usize;
+    for dir in all_chat_dirs(root) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "md")
+                || !entry.file_type().is_ok_and(|t| t.is_file())
+            {
+                continue;
+            }
+            let is_child = read_meta(&path).ok().flatten().is_some_and(|m| {
+                m.parent_id
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(parent_id))
+            });
+            if !is_child {
+                continue;
+            }
+            // each child is written under the write lock on its own (never the walk)
+            let written = {
+                let _guard = write_lock().lock();
+                on_write(&path);
+                vault_ops::edit_note(&path, |t| {
+                    patch::set_property(t, PROP_BRANCHED_FROM, &value, None)
+                })
+            };
+            if written.is_err() {
+                failed += 1;
+            }
+        }
+    }
+    if failed > 0 {
+        log::warn!("agent chats: {failed} branched chat(s) kept an old parent link after a rename");
     }
 }
 
@@ -1285,10 +1507,16 @@ pub fn turns_of(markdown: &str) -> Vec<Turn> {
 /// `max_tokens` (estimated at 4 characters per token), oldest first, each message cut to half the
 /// budget. The newest message is always included. Tool trails and context lines are left out.
 pub fn replay_seed(markdown: &str, max_tokens: usize) -> ReplaySeed {
-    let turns = turns_of(markdown);
+    replay_of(&turns_of(markdown), max_tokens, REPLAY_INTRO)
+}
+
+/// [`replay_seed`] over any turns and under any `intro` (the branch summary's fallback is the
+/// replay of the turns up to the branch point under its own introduction): the one cap.
+pub fn replay_of(turns: &[Turn], max_tokens: usize, intro: &str) -> ReplaySeed {
     let total = turns.len();
     let per_message_chars = (max_tokens * 4 / 2).max(200);
-    let budget = max_tokens.saturating_sub(est_tokens(REPLAY_INTRO) + 20);
+    let origin = summary_preamble(turns, max_tokens * 4 * 2 / 5);
+    let budget = max_tokens.saturating_sub(est_tokens(intro) + est_tokens(&origin) + 20);
     let mut picked: Vec<String> = Vec::new();
     let mut used = 0usize;
     for t in turns.iter().rev() {
@@ -1316,13 +1544,14 @@ pub fn replay_seed(markdown: &str, max_tokens: usize) -> ReplaySeed {
     }
     picked.reverse();
     let included = picked.len();
-    let mut text = String::from(REPLAY_INTRO);
+    let mut text = String::from(intro);
     if included < total {
         text.push_str(&format!(
             " ({} earlier messages omitted.)",
             total - included
         ));
     }
+    text.push_str(&origin);
     for e in &picked {
         text.push_str("\n\n");
         text.push_str(e);
@@ -1333,6 +1562,44 @@ pub fn replay_seed(markdown: &str, max_tokens: usize) -> ReplaySeed {
         turns_included: included,
         turns_total: total,
     }
+}
+
+/// What a branched chat started from: the summaries the first message carried, as a fixed
+/// preamble of the replay (kept even when that message is among the omitted ones), cut to
+/// `max_chars` in all. Empty for a chat that was not branched.
+fn summary_preamble(turns: &[Turn], max_chars: usize) -> String {
+    let Some(first) = turns.first().filter(|t| !t.summaries.is_empty()) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for q in &first.summaries {
+        out.push_str(&format!(
+            "\n\n[This chat branched from \"{}\"; {} follows.]\n{}",
+            q.title.replace('"', "'"),
+            if q.replay {
+                "a replay of it"
+            } else {
+                "its summary"
+            },
+            q.text
+        ));
+    }
+    if out.chars().count() > max_chars {
+        out = out.chars().take(max_chars).collect();
+        out.push_str(" [cut]");
+    }
+    out
+}
+
+/// The turns of a note up to and including the message `upto` (its id), or all of them when
+/// `upto` is `None`. `None` as an answer: no message has that id (a branch point that is gone).
+pub fn turns_through(markdown: &str, upto: Option<&str>) -> Option<Vec<Turn>> {
+    let turns = turns_of(markdown);
+    let Some(id) = upto else {
+        return Some(turns);
+    };
+    let at = turns.iter().position(|t| t.id == id)?;
+    Some(turns[..=at].to_vec())
 }
 
 /// "Copy chat as markdown": the transcript without frontmatter, context lines or tool trails.

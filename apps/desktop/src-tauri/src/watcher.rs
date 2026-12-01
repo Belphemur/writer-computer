@@ -68,6 +68,39 @@ fn should_ignore(path: &Path, workspace_root: &Path) -> bool {
     crate::code_files::rel_in_ignored_folder(relative)
 }
 
+/// A change the index covers although the tree does not show it: a file of a kind owned by a path
+/// (a project's hidden chat notes, see [`crate::code_files::rel_is_indexed_with`]).
+fn is_hidden_indexed_event(path: &Path, workspace_root: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(workspace_root) else {
+        return false;
+    };
+    crate::index::paths::is_indexable_rel(relative) && !crate::code_files::rel_is_visible(relative)
+}
+
+/// The `fs:file-changed` kind for a hidden indexed file's event, `None` when nothing should be
+/// emitted: a folder (the tree never lists it) or Writer's own save.
+fn hidden_file_event_kind(
+    kind: &EventKind,
+    is_dir: bool,
+    is_self_write: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    if is_dir || is_self_write() {
+        return None;
+    }
+    event_kind_str(kind)
+}
+
+fn file_change_payload(path: &Path, kind: &str, root: &Path, epoch: u64) -> FileChangeEvent {
+    FileChangeEvent {
+        path: path.to_string_lossy().to_string(),
+        kind: kind.to_string(),
+        workspace: Some(WorkspaceIdentity {
+            root: root.to_string_lossy().into_owned(),
+            epoch,
+        }),
+    }
+}
+
 /// Check the workspace ignore matcher, if any. Returns `false` when no
 /// matcher is loaded yet so events are never silently dropped.
 fn is_workspace_ignored(state: &WorkspaceState, path: &Path, is_dir: bool) -> bool {
@@ -98,7 +131,7 @@ fn is_config_file(path: &Path) -> bool {
 /// frontend doesn't reload the file from disk and clobber in-progress edits
 /// keystrokes. The entry is *not* consumed on match — `record_write` cleans up
 /// expired entries on its next call.
-fn is_self_write(state: &WorkspaceState, path: &Path) -> bool {
+pub(crate) fn is_self_write(state: &WorkspaceState, path: &Path) -> bool {
     let writes = state.recent_writes.read();
     let hit = writes
         .get(path)
@@ -348,6 +381,35 @@ pub fn start_watcher(
 
             for event in pending.drain(..) {
                 for path in &event.paths {
+                    // Files the index reads though the tree hides them (the chat notes: links and
+                    // the Chats search): nothing else wants the event (the tree never lists them,
+                    // the editor never opens them).
+                    if is_hidden_indexed_event(path, &watched_root) {
+                        let is_dir = matches!(
+                            event.kind,
+                            EventKind::Remove(notify::event::RemoveKind::Folder)
+                                | EventKind::Create(notify::event::CreateKind::Folder)
+                        ) || path.is_dir();
+                        if index_feed_wanted(&event.kind, is_dir) {
+                            index_paths.insert(path.clone());
+                        }
+                        // An open tab of the note (revealed from the chat) reloads on an outside
+                        // change; no directory event, the tree never lists the folder.
+                        if let Some(kind_str) = hidden_file_event_kind(&event.kind, is_dir, || {
+                            is_self_write(&state, path)
+                        }) {
+                            wlog!(
+                                "emit fs:file-changed (hidden) kind={kind_str} {}",
+                                path.display()
+                            );
+                            let _ = handle.emit_to(
+                                label.clone(),
+                                "fs:file-changed",
+                                &file_change_payload(path, kind_str, &watched_root, captured_epoch),
+                            );
+                        }
+                        continue;
+                    }
                     if should_ignore(path, &watched_root) {
                         wlog!("filter[should_ignore]: {}", path.display());
                         continue;
@@ -397,14 +459,8 @@ pub fn start_watcher(
                         }
                     };
 
-                    let payload = FileChangeEvent {
-                        path: path.to_string_lossy().to_string(),
-                        kind: kind_str.to_string(),
-                        workspace: Some(WorkspaceIdentity {
-                            root: watched_root.to_string_lossy().into_owned(),
-                            epoch: captured_epoch,
-                        }),
-                    };
+                    let payload =
+                        file_change_payload(path, kind_str, &watched_root, captured_epoch);
 
                     if is_dir {
                         wlog!(
@@ -744,6 +800,28 @@ mod tests {
     }
 
     const ROOT: &str = "/workspace";
+
+    #[test]
+    fn a_hidden_indexed_file_change_reaches_an_open_tab() {
+        let modify = EventKind::Modify(notify::event::ModifyKind::Data(
+            notify::event::DataChange::Any,
+        ));
+        assert_eq!(
+            hidden_file_event_kind(&modify, false, || false),
+            event_kind_str(&modify)
+        );
+        assert!(event_kind_str(&modify).is_some());
+        // a folder, Writer's own save: nothing
+        assert_eq!(hidden_file_event_kind(&modify, true, || false), None);
+        assert_eq!(hidden_file_event_kind(&modify, false, || true), None);
+        // and the path is one the index reads though the tree hides it
+        let root = Path::new(ROOT);
+        assert!(is_hidden_indexed_event(
+            &root.join(".writer/chats/a.md"),
+            root
+        ));
+        assert!(!is_hidden_indexed_event(&root.join("notes/a.md"), root));
+    }
 
     #[test]
     fn an_observer_is_registered_until_its_handle_drops() {

@@ -1,5 +1,5 @@
-import { setAgentChatBackend, startNewAgentChat } from "@features/agent/web/hooks/agent-api";
-import { useChatBackendLock } from "@features/agent/web/hooks/use-agent";
+import { branchAgentChat, setAgentChatBackend } from "@features/agent/web/hooks/agent-api";
+import { useBranching, useChatBackendLock } from "@features/agent/web/hooks/use-agent";
 import { backendOrDefault } from "@features/agent/web/lib/backends";
 import type { ChatId } from "@features/agent/web/lib/events";
 import { useUsableBackends } from "@features/agent/web/stores/backend-usability";
@@ -9,11 +9,13 @@ import { ChipMenu, ChipMenuItem, ChipMenuRadio } from "./chip-menu";
  * The harness chip next to the model chip: which agent the chat talks to. Drawn only while two or
  * more backends are usable (feature on, program found), so a Claude-only window has none. Before
  * the first message the menu switches the chat's backend; after it the chat keeps its backend (the
- * chip names it, locked) and the menu offers a new chat on another one. Names are the descriptor's.
+ * chip names it, locked) and the menu branches it onto another one (its agent writes a summary, the
+ * new chat starts from it). Names are the descriptor's.
  */
 export function BackendChip({ chatId }: { chatId: ChatId }) {
-  const { exists, backendId, projectPath, locked } = useChatBackendLock(chatId);
+  const { exists, backendId, locked } = useChatBackendLock(chatId);
   const usable = useUsableBackends();
+  const branching = useBranching() !== null;
   if (!exists || usable.length < 2) return null;
   const current = backendOrDefault(backendId);
   return (
@@ -50,13 +52,14 @@ export function BackendChip({ chatId }: { chatId: ChatId }) {
           return (
             <ChipMenuItem
               key={b.id}
-              data-agent-backend-new={b.id}
+              data-agent-backend-branch={b.id}
+              disabled={branching}
               onSelect={() => {
                 close();
-                startNewAgentChat(projectPath, b.id);
+                void branchAgentChat(chatId, { backendId: b.id });
               }}
             >
-              New chat with {b.product}
+              Branch to {b.product}
             </ChipMenuItem>
           );
         })

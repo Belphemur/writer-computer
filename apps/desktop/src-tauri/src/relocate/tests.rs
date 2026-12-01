@@ -146,3 +146,32 @@ fn update_links_false_only_moves() {
     apply(&p).unwrap();
     assert_eq!(fs::read_to_string(root.join("H.md")).unwrap(), "[[Old]]\n");
 }
+
+#[test]
+fn a_chat_note_that_links_to_a_moved_note_is_not_a_referrer_and_stays_byte_identical() {
+    let chat = "---\nwriter-chat-id: aaaaaaaa-0000-4000-8000-000000000001\n---\n\n## user\n\nsee [[Old]] and [[a/Old|x]]\n";
+    let (_v, _d, root, index) = vault(&[
+        ("a/Old.md", "# Old\n"),
+        ("Home.md", "[[Old]]\n"),
+        ("Projects/.chats/2026-12-01-0912-plan-aaaaaaaa.md", chat),
+    ]);
+    // the chat is indexed (it is a backlink of the note) yet no referrer of the rewrite
+    assert!(index
+        .backlinks("a/Old.md")
+        .unwrap()
+        .iter()
+        .any(|b| b.source.contains(".chats")));
+    let p = plan(&root, &index, "a/Old.md", "a/New.md", true).unwrap();
+    assert_eq!(
+        p.edits.iter().map(|e| e.rel.as_str()).collect::<Vec<_>>(),
+        ["Home.md"]
+    );
+    apply(&p).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("Projects/.chats/2026-12-01-0912-plan-aaaaaaaa.md")).unwrap(),
+        chat
+    );
+    // a retitle leaves it alone too
+    let r = super::retitle::plan(&root, &index, "a/New.md", Some("Brand new"), true).unwrap();
+    assert!(r.plan.edits.iter().all(|e| !e.rel.contains(".chats")));
+}

@@ -22,6 +22,7 @@ import { AGENT_PANE_MAX_WIDTH, AGENT_PANE_MIN_WIDTH } from "@features/agent/web/
 import { AgentHeader } from "./agent-header";
 import { ChatTabs, requestCloseChat } from "./chat-tabs";
 import { Composer } from "./composer";
+import { BranchedFromHeader, BranchStatus } from "./branch-links";
 import { EmptyState } from "./empty-state";
 import { PinnedStack } from "./pinned-stack";
 import { SubagentTray } from "./subagent-tray";
@@ -161,12 +162,16 @@ export function AgentPane() {
         ) : chat ? (
           <>
             {chat.turns.length === 0 && !chat.error && !chat.localNotice ? (
-              <EmptyState chatId={chat.chatId} />
+              <>
+                <BranchedFromHeader chatId={chat.chatId} className="px-4 pt-3" />
+                <EmptyState chatId={chat.chatId} />
+              </>
             ) : (
               <Transcript chat={chat} />
             )}
             <PinnedStack chat={chat} queued={queued} />
             <SubagentTray chat={chat} />
+            <BranchStatus />
             <Composer chat={chat} draft={draft} hasQueued={queued !== undefined} />
             <UsageLine chat={chat} />
           </>

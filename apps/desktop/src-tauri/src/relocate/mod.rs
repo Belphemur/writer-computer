@@ -189,6 +189,8 @@ pub fn plan(
         .map_err(|e| VaultOpError::Io(e.to_string()))?
         .into_iter()
         .map(|b| b.source)
+        // a chat note is the agent's record: a rename never rewrites what it said
+        .filter(|s| !crate::index::kinds::is_scoped_path(s))
         .collect();
     if vault_ops::is_markdown_rel(&src.rel) {
         sources.insert(src.rel.clone());

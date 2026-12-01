@@ -1,5 +1,9 @@
-//! Automatic chat titles (spec "Automatic chat titles"): ONE small separate `claude -p` call that
+//! Automatic chat titles (spec "Automatic chat titles"): ONE small separate one-shot call that
 //! turns the first messages of a chat into a 3 to 6 word title. Tauri-free.
+//!
+//! The call itself, [`TitleAsker`], also serves the branch summary (`agent/branch.rs`, spec "Chat
+//! branching") through [`TitleAsker::ask_text`]: the same backends, a longer answer, its own
+//! system prompt (and, for OpenCode, its own hidden agent).
 //!
 //! - The title call uses the cheap tier (`subagents::tier_model`, the user's
 //!   `agent.claude.model-cheap`, the same model as the `explorer` role); [`model_candidates`] adds
@@ -42,6 +46,11 @@ const MAX_USER_MESSAGES: usize = 2;
 const MAX_ASSISTANT_MESSAGES: usize = 1;
 const TITLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OUTPUT_BYTES: u64 = 64 * 1024;
+/// One call for a text answer (a branch summary) takes longer than a title: the one per-call wait
+/// of every backend (the caller, `branch.rs`, passes what is left of its own overall deadline
+/// when that is less).
+pub const TEXT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 120 });
+const MAX_TEXT_OUTPUT_BYTES: u64 = 512 * 1024;
 
 /// The system prompt of the title call, for every backend (the OpenCode title agent carries it).
 pub const SYSTEM_PROMPT: &str =
@@ -109,7 +118,7 @@ impl TitleFailure {
 
     /// The most telling class of several failures: a provider error beats an unusable reply
     /// beats the rest.
-    fn worst(self, other: TitleFailure) -> TitleFailure {
+    pub fn worst(self, other: TitleFailure) -> TitleFailure {
         let rank = |f: TitleFailure| match f {
             TitleFailure::Provider => 3,
             TitleFailure::Rejected => 2,
@@ -156,6 +165,19 @@ pub trait TitleAsker {
     /// One call: the title it answered, already cleaned, or why there is none. Blocking up to
     /// the call's own timeout: blocking thread only. Nothing about the text is ever logged.
     fn ask(&self, model: Option<&str>, system: &str, prompt: &str) -> Result<String, TitleFailure>;
+
+    /// The same call for a longer answer (the branch summary): the model's reply as text, not
+    /// cleaned as a title, within `timeout` (at most [`TEXT_TIMEOUT`]). A backend that cannot make
+    /// one answers `Other` and the caller falls back (the default).
+    fn ask_text(
+        &self,
+        _model: Option<&str>,
+        _system: &str,
+        _prompt: &str,
+        _timeout: Duration,
+    ) -> Result<String, TitleFailure> {
+        Err(TitleFailure::Other)
+    }
 }
 
 /// Where the one-shot `claude` call runs: the agent scope's starter, the program and the chat's
@@ -166,8 +188,16 @@ pub struct ClaudeAsker<'a> {
     pub cwd: &'a Path,
 }
 
-impl TitleAsker for ClaudeAsker<'_> {
-    fn ask(&self, model: Option<&str>, system: &str, prompt: &str) -> Result<String, TitleFailure> {
+impl ClaudeAsker<'_> {
+    /// One `claude -p` call with no tools: the raw stdout of a clean exit.
+    fn run(
+        &self,
+        model: Option<&str>,
+        system: &str,
+        prompt: &str,
+        timeout: Duration,
+        max_bytes: u64,
+    ) -> Result<String, TitleFailure> {
         let args = build_title_args(model, system).map_err(|_| TitleFailure::Other)?;
         match run_capture(
             self.spawner,
@@ -175,12 +205,30 @@ impl TitleAsker for ClaudeAsker<'_> {
             &args,
             self.cwd,
             Some(prompt),
-            TITLE_TIMEOUT,
-            MAX_OUTPUT_BYTES,
+            timeout,
+            max_bytes,
         ) {
-            Some((true, out)) => parse_output(&out).ok_or(TitleFailure::Rejected),
+            Some((true, out)) => Ok(out),
             _ => Err(TitleFailure::Other),
         }
+    }
+}
+
+impl TitleAsker for ClaudeAsker<'_> {
+    fn ask(&self, model: Option<&str>, system: &str, prompt: &str) -> Result<String, TitleFailure> {
+        let out = self.run(model, system, prompt, TITLE_TIMEOUT, MAX_OUTPUT_BYTES)?;
+        parse_output(&out).ok_or(TitleFailure::Rejected)
+    }
+
+    fn ask_text(
+        &self,
+        model: Option<&str>,
+        system: &str,
+        prompt: &str,
+        timeout: Duration,
+    ) -> Result<String, TitleFailure> {
+        let out = self.run(model, system, prompt, timeout, MAX_TEXT_OUTPUT_BYTES)?;
+        parse_result_text(&out).ok_or(TitleFailure::Rejected)
     }
 }
 
@@ -194,6 +242,7 @@ pub fn title_chat(
     setting: Option<&str>,
     chat_model: Option<&str>,
     action: ChatAction,
+    on_write: chat_store::OnWrite,
 ) -> Result<ChatSummary, TitleError> {
     let (_, markdown) = chat_store::load(root, chat_id).map_err(TitleError::Store)?;
     let messages = messages_from_note(&markdown);
@@ -207,7 +256,7 @@ pub fn title_chat(
     let chat_model = chat_model.map(str::to_string).or(note_model);
     let text = suggest_checked(asker, setting, chat_model.as_deref(), &messages)
         .map_err(TitleError::Failed)?;
-    match chat_store::action(root, chat_id, action, Some(&text), false) {
+    match chat_store::action_with(root, chat_id, action, Some(&text), false, on_write) {
         Ok(Some(summary)) => Ok(summary),
         Ok(None) => Err(TitleError::Failed(TitleFailure::Other)),
         Err(e) => Err(TitleError::Store(e)),
@@ -336,13 +385,20 @@ pub fn sanitize_title(raw: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-/// The title in the CLI's `--output-format json` reply; `None` for an error result.
-pub fn parse_output(stdout: &str) -> Option<String> {
+/// The model's reply of a `--output-format json` call as text, untouched but for the trim: `None`
+/// for an error result or an empty reply.
+pub fn parse_result_text(stdout: &str) -> Option<String> {
     let v: Value = serde_json::from_str(stdout.trim()).ok()?;
     if v.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
         return None;
     }
-    sanitize_title(v.get("result")?.as_str()?)
+    let text = v.get("result")?.as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// The title in the CLI's `--output-format json` reply; `None` for an error result.
+pub fn parse_output(stdout: &str) -> Option<String> {
+    parse_result_text(stdout).and_then(|t| sanitize_title(&t))
 }
 
 /// Ask for a title through `asker`, the candidates in order, the first success wins. Blocking up
@@ -754,6 +810,7 @@ esac
             None,
             None,
             ChatAction::RegenerateTitle,
+            &|_| {},
         )
     }
 
@@ -811,6 +868,7 @@ esac
             None,
             None,
             ChatAction::RegenerateTitle,
+            &|_| {},
         );
         assert!(matches!(r, Err(TitleError::Store(_))));
         assert_eq!(log(&f, "argv.log"), "");

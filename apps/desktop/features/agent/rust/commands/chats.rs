@@ -5,6 +5,7 @@
 
 use super::root_of;
 use crate::agent::backend::{ForgetCtx, HelperCtx};
+use crate::agent::branch::{self, BranchError, BranchSummary, Fallback};
 use crate::agent::chat_store::{
     self, ChatAction, ChatStoreError, ListOptions, ListScope, ReplaySeed,
 };
@@ -16,8 +17,11 @@ use crate::agent::title;
 use crate::commands::blocking;
 use crate::error::AppError;
 use crate::features;
+use crate::state::{AppState, WorkspaceState};
 use crate::vault_ops::VaultOpError;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime};
 
 fn store_err(e: ChatStoreError) -> AppError {
@@ -26,6 +30,18 @@ fn store_err(e: ChatStoreError) -> AppError {
         ChatStoreError::NotFound(m) => AppError::NotFound(m),
         ChatStoreError::Io(m) => AppError::Io(m),
     }
+}
+
+/// What the store tells the watcher about its own writes: each file it changes, renames or
+/// removes is Writer's, so the watcher does not echo it back as an outside change (the pane
+/// reloads its own saves itself, `chat-editor-sync.ts`). The store reports a path as it acts, so
+/// the mark is there before the file system event.
+fn own_writes(state: Arc<WorkspaceState>) -> impl Fn(&Path) {
+    move |path| crate::watcher::record_write(&state, path)
+}
+
+fn window_own_writes<R: Runtime>(app: &AppHandle<R>, label: &str) -> impl Fn(&Path) {
+    own_writes(app.state::<AppState>().get_or_create(label))
 }
 
 fn vault_err(e: VaultOpError) -> AppError {
@@ -95,8 +111,10 @@ pub async fn agent_save_chat<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<ChatSummary, AppError> {
     let root = root_of(&app, &webview)?;
+    let own = window_own_writes(&app, webview.label());
     blocking(move || {
-        chat_store::save(&root, &chat_id, &markdown, title_hint.as_deref()).map_err(store_err)
+        chat_store::save_with(&root, &chat_id, &markdown, title_hint.as_deref(), &own)
+            .map_err(store_err)
     })
     .await
 }
@@ -139,6 +157,7 @@ pub async fn agent_chat_action<R: Runtime>(
 ) -> Result<Option<ChatSummary>, AppError> {
     let root = root_of(&app, &webview)?;
     let label = webview.label().to_string();
+    let own = window_own_writes(&app, &label);
     blocking(move || {
         let sessions = super::super::sessions(&app).ok();
         let app_data = app.path().app_data_dir().ok();
@@ -158,6 +177,7 @@ pub async fn agent_chat_action<R: Runtime>(
             &chat_id,
             action,
             title.as_deref(),
+            &own,
         )
     })
     .await
@@ -165,6 +185,8 @@ pub async fn agent_chat_action<R: Runtime>(
 
 /// [`agent_chat_action`] without the window: a deleted chat takes its backend's own copy of the
 /// session with it (`BackendOps::forget`); archiving, renaming and pinning keep it.
+// the window's pieces (sessions, label, write marker) are all separate inputs of one call
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn chat_action_in(
     sessions: Option<&crate::agent::session::AgentSessions>,
     // where a session that cannot be deleted now is kept, and the backends that may keep one
@@ -174,12 +196,14 @@ pub(crate) fn chat_action_in(
     chat_id: &str,
     action: ChatActionName,
     title: Option<&str>,
+    on_write: chat_store::OnWrite,
 ) -> Result<Option<ChatSummary>, AppError> {
     // read before the note goes
     let doomed = matches!(action, ChatActionName::Delete)
         .then(|| session_of(root, chat_id))
         .flatten();
-    let done = chat_store::action(root, chat_id, action.into(), title, false).map_err(store_err)?;
+    let done = chat_store::action_with(root, chat_id, action.into(), title, false, on_write)
+        .map_err(store_err)?;
     if let Some((backend_id, session_id)) = doomed {
         match sessions.map(|s| s.backend_for(Some(&backend_id))) {
             Some(Ok(backend)) => backend.ops().forget(&ForgetCtx {
@@ -223,6 +247,7 @@ pub async fn agent_auto_title<R: Runtime>(
 ) -> Result<Option<ChatSummary>, AppError> {
     let root = root_of(&app, &webview)?;
     let label = webview.label().to_string();
+    let own = window_own_writes(&app, &label);
     blocking(move || {
         let sessions = super::super::sessions(&app)?;
         let Some(session) = sessions.get(&label, &chat_id).ok() else {
@@ -251,6 +276,7 @@ pub async fn agent_auto_title<R: Runtime>(
             title_model.as_deref(),
             chat_model.as_deref(),
             ChatAction::AutoTitle,
+            &own,
         )
         .inspect_err(|e| log::warn!(target: "agent", "agent: no automatic title applied ({})", title::reason(e)))
         .ok())
@@ -279,7 +305,7 @@ pub enum RegenerateRefusal {
 #[derive(Debug, Serialize, specta::Type)]
 #[serde(tag = "status", rename_all = "kebab-case")]
 pub enum RegenerateOutcome {
-    Done { summary: ChatSummary },
+    Done { summary: Box<ChatSummary> },
     Refused { reason: RegenerateRefusal },
 }
 
@@ -298,6 +324,7 @@ pub async fn agent_regenerate_title<R: Runtime>(
 ) -> Result<RegenerateOutcome, AppError> {
     let root = root_of(&app, &webview)?;
     let label = webview.label().to_string();
+    let own = window_own_writes(&app, &label);
     blocking(move || {
         let sessions = super::super::sessions(&app)?;
         let (summary, markdown) = chat_store::load(&root, &chat_id).map_err(store_err)?;
@@ -337,12 +364,15 @@ pub async fn agent_regenerate_title<R: Runtime>(
             title_model.as_deref(),
             None,
             ChatAction::RegenerateTitle,
+            &own,
         );
         if let Err(e) = &result {
             log::warn!(target: "agent", "agent: regenerate title refused ({})", title::reason(e));
         }
         Ok(match result {
-            Ok(summary) => RegenerateOutcome::Done { summary },
+            Ok(summary) => RegenerateOutcome::Done {
+                summary: Box::new(summary),
+            },
             Err(title::TitleError::NoReply) => RegenerateOutcome::Refused {
                 reason: RegenerateRefusal::NoReply,
             },
@@ -358,6 +388,93 @@ pub async fn agent_regenerate_title<R: Runtime>(
         })
     })
     .await
+}
+
+/// The summary a branched chat starts from (ADR 2026-12-01, spec "Chat branching"): the chat's own
+/// agent writes it from the saved note, up to and including `up_to` (a message id; `None`: the
+/// whole chat), as one side request like the title; when it cannot answer the result is the capped
+/// replay of the note and says so. Needs no live session and never touches the chat's transcript
+/// (the pane flushes its pending save first: the note is the input). `title_model` is the user's
+/// cheap-tier model, as for the title.
+#[tauri::command]
+#[specta::specta]
+pub async fn agent_branch_summary<R: Runtime>(
+    chat_id: String,
+    up_to: Option<String>,
+    title_model: Option<String>,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+) -> Result<BranchSummary, AppError> {
+    let root = root_of(&app, &webview)?;
+    let label = webview.label().to_string();
+    blocking(move || {
+        let sessions = super::super::sessions(&app)?;
+        let (summary, markdown) = chat_store::load(&root, &chat_id).map_err(store_err)?;
+        let cwd = sessions
+            .ports()
+            .project()
+            .resolve_cwd(&root, summary.project_path.as_deref())
+            .map_err(AppError::InvalidPath)?;
+        // the chat's own backend writes it (a backend that is off or has no program: the replay)
+        let note_backend = chat_store::meta_from_text(&markdown)
+            .ok()
+            .flatten()
+            .and_then(|m| m.backend);
+        let spawner = sessions.spawner();
+        let backend = sessions.backend_for(note_backend.as_deref()).ok();
+        let program = backend.as_ref().and_then(|b| {
+            let override_path =
+                crate::config::global_string(&app, &label, b.ops().binary_setting());
+            b.ops().find(override_path.as_deref())
+        });
+        let asker = match (&backend, &program) {
+            (None, _) => Err(Fallback::Unavailable),
+            (Some(_), None) => Err(Fallback::NoProgram),
+            (Some(b), Some(program)) => b
+                .ops()
+                .titler(&HelperCtx {
+                    spawner: &spawner,
+                    program,
+                    cwd: &cwd,
+                    label: &label,
+                    root: &root,
+                })
+                .ok_or(Fallback::NoProgram),
+        };
+        let asker = asker.as_ref().map(|b| &**b).map_err(|f| *f);
+        branch::summarize(
+            asker,
+            &root,
+            &chat_id,
+            up_to.as_deref(),
+            title_model.as_deref(),
+            None,
+        )
+        .map_err(|e| {
+            log::warn!(target: "agent", "agent: no branch summary ({})", branch::reason(&e));
+            match e {
+                BranchError::Store(e) => store_err(e),
+                BranchError::NoSuchMessage => AppError::NotFound("that message".into()),
+                BranchError::Empty => {
+                    AppError::Refused("The chat has nothing to summarize yet".into())
+                }
+            }
+        })
+    })
+    .await
+}
+
+/// The chat a chat note is, from its vault-relative path (a search hit): opened in the pane by the
+/// caller.
+#[tauri::command]
+#[specta::specta]
+pub async fn agent_chat_by_path<R: Runtime>(
+    path: String,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+) -> Result<ChatSummary, AppError> {
+    let root = root_of(&app, &webview)?;
+    blocking(move || chat_store::summary_of_path(&root, &path).map_err(store_err)).await
 }
 
 /// The capped replay text for a new CLI session when the old one is gone (spec section 9).
@@ -602,6 +719,7 @@ mod tests {
                 ID,
                 action,
                 None,
+                &|_| {},
             )
             .unwrap();
         }
@@ -613,6 +731,7 @@ mod tests {
             ID,
             ChatActionName::Rename,
             Some("Renamed"),
+            &|_| {},
         )
         .unwrap();
         assert!(forgotten.lock().is_empty(), "nothing is forgotten yet");
@@ -625,6 +744,7 @@ mod tests {
             ID,
             ChatActionName::Delete,
             None,
+            &|_| {},
         )
         .unwrap();
         assert!(done.is_none());
@@ -646,6 +766,7 @@ mod tests {
             ID,
             ChatActionName::Delete,
             None,
+            &|_| {},
         )
         .unwrap();
         assert!(chat_store::load(&root, ID).is_err());
@@ -675,6 +796,7 @@ mod tests {
                 ID,
                 ChatActionName::Delete,
                 None,
+                &|_| {},
             )
             .unwrap();
             assert!(
@@ -690,5 +812,77 @@ mod tests {
                 "{backend}: nothing outside the data folder"
             );
         }
+    }
+    const CHILD: &str = "aaaaaaaa-0000-4000-8000-00000000000c";
+
+    fn fresh_state() -> Arc<WorkspaceState> {
+        Arc::new(WorkspaceState::default())
+    }
+
+    fn mine(state: &WorkspaceState, root: &Path, rel: &str) -> bool {
+        crate::watcher::is_self_write(state, &root.join(rel))
+    }
+
+    #[test]
+    fn a_saved_chat_note_is_marked_as_the_windows_own_write() {
+        let (_dir, root) = vault_with_chat();
+        let state = fresh_state();
+        let note = chat_store::load(&root, ID).unwrap().1;
+        // a first save of another chat, and a save of the existing one
+        let other = note.replace(ID, CHILD);
+        let s =
+            chat_store::save_with(&root, CHILD, &other, None, &own_writes(state.clone())).unwrap();
+        assert!(mine(&state, &root, &s.path));
+        let again = fresh_state();
+        let s = chat_store::save_with(&root, ID, &note, None, &own_writes(again.clone())).unwrap();
+        assert!(mine(&again, &root, &s.path));
+        // nothing was marked that was not written
+        assert!(!mine(&again, &root, "Projects/Demo/other.md"));
+    }
+
+    #[test]
+    fn a_rename_marks_the_old_and_new_name_and_every_relinked_child() {
+        let (_dir, root) = vault_with_chat();
+        let note = chat_store::load(&root, ID).unwrap().1;
+        // a child of the chat: it names its parent by id
+        let child = note.replace(ID, CHILD).replacen(
+            "---\n",
+            &format!("---\nwriter-chat-parent: {ID}\n"),
+            1,
+        );
+        let kid = chat_store::save(&root, CHILD, &child, None).unwrap();
+        let old = chat_store::load(&root, ID).unwrap().0.path;
+        let state = fresh_state();
+        let done = chat_action_in(
+            None,
+            (None, &[]),
+            "main",
+            &root,
+            ID,
+            ChatActionName::Rename,
+            Some("A brand new name"),
+            &own_writes(state.clone()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_ne!(done.path, old, "the file followed the title");
+        assert!(mine(&state, &root, &old), "the old name");
+        assert!(mine(&state, &root, &done.path), "the new name");
+        assert!(mine(&state, &root, &kid.path), "the relinked child");
+        // a pin writes the note too; a chat that was not touched is not marked
+        let pinned = fresh_state();
+        chat_action_in(
+            None,
+            (None, &[]),
+            "main",
+            &root,
+            ID,
+            ChatActionName::Pin,
+            None,
+            &own_writes(pinned.clone()),
+        )
+        .unwrap();
+        assert!(mine(&pinned, &root, &done.path));
+        assert!(!mine(&pinned, &root, &kid.path));
     }
 }

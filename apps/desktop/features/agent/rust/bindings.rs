@@ -53,6 +53,8 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             chats::agent_auto_title::<Wry>,
             chats::agent_regenerate_title::<Wry>,
             chats::agent_chat_replay::<Wry>,
+            chats::agent_branch_summary::<Wry>,
+            chats::agent_chat_by_path::<Wry>,
             chats::agent_save_chat_file::<Wry>,
             chats::agent_import_chat_file::<Wry>,
             chats::agent_permission_rules::<Wry>,

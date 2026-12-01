@@ -30,6 +30,7 @@ export type {
   AgentPermissionMode,
   AgentSessionState,
   AgentSettings,
+  BranchSummary,
   ChangeOrigin,
   ChangeStatus,
   ChatSummary,

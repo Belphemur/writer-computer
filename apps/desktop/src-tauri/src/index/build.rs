@@ -9,6 +9,7 @@ use super::note::{content_hash, parse_note, LinkRow, ParsedNote};
 use super::paths::{is_indexable_rel, rel_to_string};
 use super::resolve::PathIndex;
 use super::{IndexError, Shared};
+use crate::code_files::rel_is_indexed_with;
 use ignore::{WalkBuilder, WalkState};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -194,7 +195,7 @@ fn process_file(
     // meaningful stand-in there.
     let ctime = ms(meta.created()).unwrap_or(mtime);
     let (folder, name, basename, ext) = split_rel(rel);
-    let kind = kinds::kind_of(policy, &name);
+    let kind = kinds::kind_of_path(policy, rel);
     let kind_id = kind.map_or("", |k| k.id);
     let has_text = kind.is_some_and(|k| kinds::indexes_text(policy, k));
     let extract = kind
@@ -250,6 +251,13 @@ fn process_file(
     // Invalid UTF-8 is decoded lossily; Obsidian assumes UTF-8 as well.
     let text = String::from_utf8_lossy(&bytes);
     let mut note = parse_note(&text);
+    if let Some(kinds::IndexAs::LinksAndText {
+        text_keys,
+        drops_link,
+    }) = kind.map(|k| k.index_as)
+    {
+        note.keep_links_and_text(text_keys, drops_link);
+    }
     // A markdown file of another kind with an extractor (a drawing note) is parsed as a note for
     // its properties and links; its searchable text is what the extractor reads.
     if let Some((k, e)) = extract.filter(|(k, _)| k.id != "note") {
@@ -280,8 +288,8 @@ fn process_file(
 pub(crate) fn walk_builder_with(root: &Path, policy: crate::code_files::Policy) -> WalkBuilder {
     let mut b = WalkBuilder::new(root);
     let walk_root = root.to_path_buf();
-    // Hidden entries are filtered by `code_files::rel_is_visible` (not the walker's own
-    // dot-file rule) so `.agents/skills` and `.claude/skills` can be walked.
+    // Hidden entries are filtered by `code_files` (not the walker's own dot-file rule) so
+    // `.agents/skills`, `.claude/skills` and the agent's chat notes can be walked.
     b.hidden(false)
         .git_ignore(true)
         .git_global(false)
@@ -293,7 +301,11 @@ pub(crate) fn walk_builder_with(root: &Path, policy: crate::code_files::Policy) 
                 .strip_prefix(&walk_root)
                 .map(|rel| {
                     rel.as_os_str().is_empty()
-                        || crate::code_files::rel_is_visible_with(&policy, rel)
+                        || crate::code_files::rel_is_indexed_with(
+                            &policy,
+                            rel,
+                            e.file_type().map(|t| t.is_dir()),
+                        )
                 })
                 .unwrap_or(true)
         });
@@ -717,7 +729,7 @@ pub(crate) fn scan(
                     let Ok(rel) = entry.path().strip_prefix(&root) else {
                         return WalkState::Continue;
                     };
-                    if !crate::code_files::rel_is_visible_with(&policy, rel) {
+                    if !rel_is_indexed_with(&policy, rel, Some(false)) {
                         return WalkState::Continue;
                     }
                     let Some(rel_str) = rel_to_string(rel) else {
@@ -946,7 +958,7 @@ pub(crate) fn index_paths(
                 }
             }
             Err(e) => return Err(e.into()),
-            Ok(meta) if meta.is_file() => {
+            Ok(meta) if meta.is_file() && rel_is_indexed_with(&policy, rel, Some(false)) => {
                 let existing =
                     load_existing(conn, Some((rel_str.clone(), format!("{rel_str}\0"))))?;
                 if let Outcome::Record(r) =
@@ -969,7 +981,10 @@ pub(crate) fn index_paths(
                     let Ok(r) = entry.path().strip_prefix(&shared.root) else {
                         continue;
                     };
-                    let (true, Some(p)) = (is_indexable_rel(r), rel_to_string(r)) else {
+                    let (true, Some(p)) = (
+                        rel_is_indexed_with(&policy, r, Some(false)),
+                        rel_to_string(r),
+                    ) else {
                         continue;
                     };
                     let m = entry

@@ -46,6 +46,55 @@ pub struct ParsedNote {
     pub fts: FtsDoc,
 }
 
+impl ParsedNote {
+    /// What an agent chat note contributes to the index (ADR 2026-12-01): its links (the graph and
+    /// backlinks), its text (the Chats search) and its size. Its properties, tags, tasks, list
+    /// items, headings and inline fields are dropped: a chat's `writer-chat-*` properties, the
+    /// `#tags` of its context lines and the `## user` headers must not show up in the property, tag
+    /// or task listings, Bases or the columns that rank a search. Only the values of
+    /// `text_keys` (the chat's title and preview) stay searchable.
+    pub fn keep_links_and_text(&mut self, text_keys: &[&str], drops_link: fn(&str) -> bool) {
+        let searchable: Vec<&str> = self
+            .props
+            .iter()
+            .filter(|p| text_keys.contains(&p.key.as_str()))
+            .filter_map(|p| p.v_text.as_deref())
+            .collect();
+        self.fts.props = space_cjk(&searchable.join("\n"));
+        // the `<!-- writer:msg|tools|changes ... -->` lines carry JSON (ids, tool inputs, paths):
+        // bookkeeping, not what was said
+        self.fts.body = strip_html_comments(&self.fts.body);
+        // links to files the kind hides (a chat's pasted images) are dropped: no dangling edge
+        self.links.retain(|l| !drops_link(&l.link.raw));
+        self.fm_json = None;
+        self.props.clear();
+        self.items.clear();
+        self.tags.clear();
+        self.list_items.clear();
+        self.tasks.clear();
+        self.headings.clear();
+        self.inline_fields.clear();
+        self.fts.headings.clear();
+        self.fts.tags.clear();
+    }
+}
+
+/// `text` without its `<!-- ... -->` comments (a comment never spans a line in a chat note, but
+/// an unclosed one runs to the end of the text, as in Markdown).
+fn strip_html_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        match rest[start..].find("-->") {
+            Some(end) => rest = &rest[start + end + 3..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Stable 63-bit content hash (first 8 bytes of SHA-256).
 pub fn content_hash(bytes: &[u8]) -> i64 {
     let digest = Sha256::digest(bytes);

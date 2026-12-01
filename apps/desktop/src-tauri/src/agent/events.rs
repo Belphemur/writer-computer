@@ -782,6 +782,15 @@ pub enum ContextRef {
     Document {
         path: String,
     },
+    /// The summary a branched chat starts from (ADR 2026-12-01): the parent's agent's summary,
+    /// or the capped replay of its note (`replay`) when the agent could not write one. Sent in
+    /// the references footer as quoted text; `chat_id` and `title` name the parent.
+    BranchSummary {
+        chat_id: ChatId,
+        title: String,
+        text: String,
+        replay: bool,
+    },
 }
 
 // -------------------------------------------------------------------------------------------
@@ -942,6 +951,15 @@ pub struct ChatSummary {
     /// The agent the chat runs on (`writer-chat-backend`); `None`: Claude, the core's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
+    /// The chat this one branched from (`writer-chat-parent`), the message it branched after
+    /// (`writer-chat-branch-message`, `None`: the end) and when (`writer-chat-branched-at`). The
+    /// child stores the link; a parent's children are the summaries that name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<ChatId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branched_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
@@ -1468,6 +1486,9 @@ mod tests {
             preview: Some("hi".into()),
             title_source: TitleSource::Auto,
             backend: Some("other".into()),
+            parent_id: Some("p".into()),
+            branch_message: Some("m1".into()),
+            branched_at: Some(5),
         });
         round_trip(&ProjectInfo {
             path: "Projects/Demo".into(),

@@ -4,7 +4,7 @@
  * output is never stored, so it is absent.
  */
 import type { ChatNoteDoc, ChatNoteMessage, ChatNoteResume } from "./chat-note";
-import { selectionRefs } from "./chat-note";
+import { selectionRefs, summaryRefs } from "./chat-note";
 import { chatFileRef } from "./chat-files";
 import type { ChatSummary } from "./events";
 import { chatIdIsSession, DEFAULT_BACKEND_ID } from "./backends";
@@ -83,7 +83,11 @@ function userMessage(m: ChatNoteMessage): UserMessage {
     // the attached files come back as refs (thumbnails, PDF chips) and the selections as the
     // refs their quotes were stored from (the card renders the same blockquotes); the other
     // attachments only as the label
-    context: [...(m.images ?? []).map(chatFileRef), ...selectionRefs(m.selections ?? [])],
+    context: [
+      ...(m.images ?? []).map(chatFileRef),
+      ...selectionRefs(m.selections ?? []),
+      ...summaryRefs(m.summaries ?? []),
+    ],
     ...(m.context ? { contextLabel: m.context } : {}),
     ts: m.at,
   };

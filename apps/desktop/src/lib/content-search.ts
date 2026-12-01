@@ -86,6 +86,9 @@ export interface SearchKind {
   label: string;
   /** A Hugeicons name (`lib/kind-icons.ts`). */
   icon: string;
+  /** Found only when named: the search palette offers it as a chip, Quick Open does not, and
+   *  its hits open in their own surface (a chat in the agent pane), not the editor. */
+  scoped?: boolean;
 }
 
 export function searchKinds(): Promise<SearchKind[]> {

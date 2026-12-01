@@ -48,7 +48,7 @@ import { openStandaloneFile } from "@/hooks/use-open-drop";
 import { rankCandidates } from "@/lib/search-rank";
 import { noteLabel } from "@/lib/note-title";
 import { KindChips } from "./kind-chips";
-import { COMMANDS_KIND, cycleKindOnTab, kindChoices } from "./kind-choices";
+import { COMMANDS_KIND, cycleKindOnTab, effectiveKind, kindChoices } from "./kind-choices";
 import { NoteResultTitle } from "./note-result-title";
 import { ResultIcon } from "./result-icon";
 import { useSearchKinds } from "./use-search-kinds";
@@ -110,7 +110,7 @@ function FilePalette() {
   const intent = useCommandPaletteIntent();
   const search = useCommandPaletteSearch();
   const setSearch = useSetCommandPaletteSearch();
-  const kind = useCommandPaletteKind();
+  const sharedKind = useCommandPaletteKind();
   const setKind = useSetCommandPaletteKind();
   const { toggleSidebar } = useSidebar();
   const { root, isIndexing, openWorkspace } = useWorkspace();
@@ -137,6 +137,15 @@ function FilePalette() {
   // Standalone compact windows have no workspace index — search filters the
   // global recents list client-side instead of hitting fuzzy_search.
   const fileSearch = isOpen && !isCompactFileMode && !isCreateIntent;
+  const kinds = useSearchKinds(fileSearch);
+  // a scoped kind (chats) is not offered here: Quick Open is for files
+  const choices = fileSearch
+    ? kindChoices(
+        kinds.filter((k) => !k.scoped),
+        true,
+      )
+    : [];
+  const kind = effectiveKind(choices, sharedKind);
   // The Commands chip lists commands only: no file search runs, and a file kind hides commands.
   const commandsOnly = kind === COMMANDS_KIND;
   const { results, error: searchError } = useFuzzySearch(
@@ -145,8 +154,6 @@ function FilePalette() {
     fileSearch && !commandsOnly,
     commandsOnly ? null : kind,
   );
-  const kinds = useSearchKinds(fileSearch);
-  const choices = fileSearch ? kindChoices(kinds, true) : [];
   const { files: globalRecents } = useGlobalRecentFiles(30, isOpen && isCompactFileMode);
   // In standalone mode new files are created next to the active file.
   const createBaseDir = root ?? (activeFilePath ? getParentDir(activeFilePath) : null);

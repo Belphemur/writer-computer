@@ -15,8 +15,16 @@ export const agentContextService: AgentContextService = {
 };
 
 export const agentChatsService: AgentChatsService = {
-  async openChat(chatId) {
+  async openChat(chatId, opts) {
     const { useAgentStore } = await import("@features/agent/web/stores/agent-store");
-    await useAgentStore.getState().openSavedChat(chatId);
+    await useAgentStore.getState().openSavedChat(chatId, opts);
+  },
+  async openChatNote(path, opts) {
+    const [{ useAgentStore }, { chatHistoryClient }] = await Promise.all([
+      import("@features/agent/web/stores/agent-store"),
+      import("./lib/chat-history-client"),
+    ]);
+    const chat = await chatHistoryClient.byPath(path);
+    await useAgentStore.getState().openSavedChat(chat.chatId, opts);
   },
 };

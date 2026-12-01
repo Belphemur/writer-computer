@@ -1,0 +1,41 @@
+{
+  "meta": {
+    "chatId": "7c1e5b2a-0d3f-4c55-9a77-2f6f0c1b9e10",
+    "title": "Continue the Q4 review",
+    "titleRenamed": false,
+    "titleAuto": false,
+    "backend": "opencode",
+    "sessionId": null,
+    "project": "Demo",
+    "projectPath": "Projects/Demo",
+    "cliVersion": null,
+    "model": null,
+    "createdAt": 1794906845123,
+    "updatedAt": 1794906855123,
+    "turns": 1,
+    "pinned": false,
+    "archivedAt": null,
+    "usage": null,
+    "preview": "Carry on from the summary.",
+    "parentId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+    "branchMessage": "m-asst-1",
+    "branchedAt": 1794906845123
+  },
+  "trimmed": 0,
+  "turns": [
+    {
+      "role": "user",
+      "id": "m-user-1",
+      "at": 1794906850123,
+      "text": "Carry on from the summary.",
+      "context": "summary of Plan the Q4 review"
+    },
+    {
+      "role": "assistant",
+      "id": "m-asst-1",
+      "at": 1794906855123,
+      "text": "Continuing.",
+      "reason": "completed"
+    }
+  ]
+}

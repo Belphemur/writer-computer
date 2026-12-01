@@ -70,6 +70,23 @@ export function useChatBackendLock(chatId: ChatId | null) {
     }),
   );
 }
+/** The chat being summarized for a branch, if any. */
+export function useBranching() {
+  return useAgentStore((s) => s.branching);
+}
+export function useBranchError() {
+  return useAgentStore((s) => s.branchError);
+}
+/** Where a chat branched from (its note's link), `null` for a chat that did not. */
+export function useBranchOrigin(chatId: ChatId) {
+  const parentId = useAgentStore((s) => s.notes[chatId]?.meta.parentId);
+  const branchedAt = useAgentStore((s) => s.notes[chatId]?.meta.branchedAt);
+  return parentId ? { parentId, branchedAt } : null;
+}
+/** The messages of a chat's note (their ids are the branch points). */
+export function useChatNoteMessages(chatId: ChatId) {
+  return useAgentStore((s) => s.notes[chatId]?.messages);
+}
 export function useChatTitle(chatId: ChatId) {
   return useAgentStore((s) => s.chats[chatId]?.title ?? "");
 }

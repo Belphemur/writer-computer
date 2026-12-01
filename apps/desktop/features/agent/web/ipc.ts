@@ -164,6 +164,15 @@ export interface AgentCommands {
     { chatId: string; titleModel?: Opt<string> }
   >;
   agent_chat_replay: Command<"agent_chat_replay", { chatId: string; maxTokens?: Opt<number> }>;
+  /** The summary a branched chat starts from: the chat's own agent writes it from the saved note
+   *  up to `upTo` (a message id; null: the whole chat), or the replay of the note says it could
+   *  not. */
+  agent_branch_summary: Command<
+    "agent_branch_summary",
+    { chatId: string; upTo?: Opt<string>; titleModel?: Opt<string> }
+  >;
+  /** The chat a chat note is, from its vault-relative path (a Chats search hit). */
+  agent_chat_by_path: Command<"agent_chat_by_path", { path: string }>;
   /** A pasted or browser-dropped image (base64) into the chat's hidden `assets/` folder. */
   agent_save_chat_file: Command<
     "agent_save_chat_file",

@@ -252,6 +252,7 @@ describe("HistoryList", () => {
         [
           "Resume",
           "Rename",
+          "Branch",
           "Pin",
           "Archive",
           "Regenerate title",

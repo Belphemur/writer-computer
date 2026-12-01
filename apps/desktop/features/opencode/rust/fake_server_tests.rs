@@ -405,6 +405,7 @@ fn default_route(req: &Req, s: &Arc<Shared>) -> (u16, Value) {
                 {"id": "writer-explorer", "mode": "subagent", "hidden": false},
                 {"id": "writer-worker", "mode": "subagent", "hidden": false},
                 {"id": "writer-title", "mode": "primary", "hidden": true},
+                {"id": "writer-handoff", "mode": "primary", "hidden": true},
                 {"id": "compaction", "mode": "primary", "hidden": true},
                 {"id": "summary", "mode": "primary", "hidden": true},
             ]}),

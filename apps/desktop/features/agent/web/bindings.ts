@@ -124,6 +124,20 @@ export const commands = {
 	 */
 	agentChatReplay: (chatId: string, maxTokens: number | null, options?: InvokeOptions) => __TAURI_INVOKE<ReplaySeed>("plugin:agent|agent_chat_replay", { chatId, maxTokens }, options),
 	/**
+	 *  The summary a branched chat starts from (ADR 2026-12-01, spec "Chat branching"): the chat's own
+	 *  agent writes it from the saved note, up to and including `up_to` (a message id; `None`: the
+	 *  whole chat), as one side request like the title; when it cannot answer the result is the capped
+	 *  replay of the note and says so. Needs no live session and never touches the chat's transcript
+	 *  (the pane flushes its pending save first: the note is the input). `title_model` is the user's
+	 *  cheap-tier model, as for the title.
+	 */
+	agentBranchSummary: (chatId: string, upTo: string | null, titleModel: string | null, options?: InvokeOptions) => __TAURI_INVOKE<BranchSummary>("plugin:agent|agent_branch_summary", { chatId, upTo, titleModel }, options),
+	/**
+	 *  The chat a chat note is, from its vault-relative path (a search hit): opened in the pane by the
+	 *  caller.
+	 */
+	agentChatByPath: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<ChatSummary>("plugin:agent|agent_chat_by_path", { path }, options),
+	/**
 	 *  Saves a pasted or browser-dropped image (bytes as base64) into the chat's hidden `assets/`
 	 *  folder; the composer then attaches the returned path (spec "Images in the composer").
 	 */
@@ -364,6 +378,31 @@ export type Applies =
 
 export type BinarySource = "override" | "path" | "login-path" | "known-dir";
 
+export type BranchSummary = {
+	/**  The summary, or the replay of the chat. */
+	text: string,
+	source: SummarySource,
+	/**  Set with `source: replay`: why there is no summary. */
+	reason?: Fallback | null,
+	/**
+	 *  The parent: its chat id, title (the chip's label), note path (the child's `branched-from`
+	 *  link names its file), project folder and agent (the new chat's defaults).
+	 */
+	chatId: string,
+	title: string,
+	parentPath: string,
+	projectPath: string | null,
+	backend: string | null,
+	/**
+	 *  The messages of the parent the summary covers (up to the branch point), and the id of the
+	 *  last of them: the branch point a whole-chat branch records, so a parent that goes on does
+	 *  not drag the "Branched" marker with it.
+	 */
+	messages: number,
+	lastMessage?: string | null,
+	estimatedTokens: number,
+};
+
 /**  How a changed file got on the card, i.e. how far its "before" can be trusted. */
 export type ChangeOrigin = 
 /**  An `Edit`/`MultiEdit`/`Write`/`NotebookEdit` call: a trusted pre-image, a diff, Undo. */
@@ -412,6 +451,14 @@ export type ChatSummary = {
 	titleSource?: TitleSource,
 	/**  The agent the chat runs on (`writer-chat-backend`); `None`: Claude, the core's own. */
 	backend?: string | null,
+	/**
+	 *  The chat this one branched from (`writer-chat-parent`), the message it branched after
+	 *  (`writer-chat-branch-message`, `None`: the end) and when (`writer-chat-branched-at`). The
+	 *  child stores the link; a parent's children are the summaries that name it.
+	 */
+	parentId?: string | null,
+	branchMessage?: string | null,
+	branchedAt?: number | null,
 };
 
 /**
@@ -429,7 +476,13 @@ export type ContextRef = { kind: "active-note"; path: string; inline: boolean } 
  *  A PDF attached to the message (vault-relative path): sent to the model as a native
  *  `document` block and listed in the references footer, stored like an image.
  */
-{ kind: "document"; path: string };
+{ kind: "document"; path: string } | 
+/**
+ *  The summary a branched chat starts from (ADR 2026-12-01): the parent's agent's summary,
+ *  or the capped replay of its note (`replay`) when the agent could not write one. Sent in
+ *  the references footer as quoted text; `chat_id` and `title` name the parent.
+ */
+{ kind: "branch-summary"; chatId: string; title: string; text: string; replay: boolean };
 
 export type DiffBlock = {
 	style: DiffBlockStyle,
@@ -483,6 +536,19 @@ export type DiskSkill = {
 };
 
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
+
+/**  Why the agent did not write the summary (a replay's reason): the class only. */
+export type Fallback = 
+/**  The chat's program was not found. */
+"no-program" | 
+/**  The chat's agent is switched off. */
+"unavailable" | 
+/**  No usable model to ask. */
+"no-model" | 
+/**  The provider failed or refused (a usage or rate limit, a 5xx). */
+"provider" | 
+/**  The call failed, timed out or answered nothing usable. */
+"failed";
 
 export type FileChange = {
 	rows: DiffRow[],
@@ -844,6 +910,9 @@ export type SubagentRunStatus = "running" | "completed" | "failed" |
  *  restored from its note): neither done nor failed.
  */
 "interrupted";
+
+/**  Whether the summary is the agent's or the replay that stands in for it. */
+export type SummarySource = "agent" | "replay";
 
 export type ThinkingPhase = "start" | "delta" | "end";
 

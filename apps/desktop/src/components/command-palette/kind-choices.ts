@@ -26,6 +26,16 @@ export function kindChoices(kinds: SearchKind[], withCommands = false): KindChoi
   return narrowing.length < 2 ? [] : [{ id: null, label: "All" }, ...narrowing];
 }
 
+/**
+ * The shared kind (`commandPaletteKind`) as one palette uses it: only when it is one of its own
+ * `choices`, else All. The two palettes offer different kinds (Quick Open has Commands and no
+ * chats, the search has chats), and a kind picked in one must not filter or highlight in the
+ * other.
+ */
+export function effectiveKind(choices: KindChoice[], kind: string | null): string | null {
+  return choices.some((c) => c.id === kind) ? kind : null;
+}
+
 /** The choice after (`step` 1) or before (`step` -1) `selected`, wrapping. A stale id counts as All. */
 export function stepKind(
   choices: KindChoice[],

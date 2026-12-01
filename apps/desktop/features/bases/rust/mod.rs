@@ -28,7 +28,7 @@ mod commands;
 
 use crate::cli::registry::CommandSpec;
 use crate::features::{Feature, InvokeHandler};
-use crate::index::kinds::{FileKind, Gate, TextSource};
+use crate::index::kinds::{FileKind, Gate, IndexAs, TextSource};
 use crate::managed_skills::{BundledFile, BundledSkill};
 use tauri::Runtime;
 
@@ -62,6 +62,9 @@ static KINDS: [FileKind; 1] = [FileKind {
     names: None,
     listed_by: Gate::Feature("bases"),
     content_by: Gate::Feature("bases"),
+    scoped: false,
+    path_rule: None,
+    index_as: IndexAs::Full,
     text: TextSource::None,
     extract: None,
 }];

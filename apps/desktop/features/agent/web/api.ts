@@ -25,5 +25,8 @@ export const AGENT_CHATS = "agent.chats";
 export interface AgentChatsService {
   /** Shows a chat in the pane by id (a saved chat is opened from its note); the Git history's
    *  "Open chat" on an agent version. */
-  openChat(chatId: string): Promise<void>;
+  openChat(chatId: string, opts?: { background?: boolean }): Promise<void>;
+  /** The same for a chat note's vault-relative path (a search hit); a path that is not a chat
+   *  note rejects. `background`: a tab behind the one being read (a middle click). */
+  openChatNote(path: string, opts?: { background?: boolean }): Promise<void>;
 }

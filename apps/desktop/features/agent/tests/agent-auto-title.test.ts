@@ -144,6 +144,8 @@ function history(over: Partial<ChatHistoryClient> = {}) {
     })),
     regenerateTitle: vi.fn(),
     replay: vi.fn(),
+    branchSummary: vi.fn(),
+    byPath: vi.fn(),
     saveImage: vi.fn(),
     importFile: vi.fn(),
     permissionRules: vi.fn(async () => ({ allow: [], deny: [] })),

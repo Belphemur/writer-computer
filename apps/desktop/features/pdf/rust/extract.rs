@@ -10,7 +10,7 @@
 use crate::attachments;
 use crate::code_files as cf;
 use crate::index::kinds::{
-    Extract, ExtractError, Extracted, FileKind, Gate, NameRule, TextSource, PAGE_BREAK,
+    Extract, ExtractError, Extracted, FileKind, Gate, IndexAs, NameRule, TextSource, PAGE_BREAK,
 };
 use pdf_oxide::document::PdfDocument;
 use pdf_oxide::object::Object;
@@ -110,6 +110,9 @@ pub static KINDS: [FileKind; 1] = [FileKind {
     // listed by name and its text is dropped at the next sync
     content_by: Gate::Feature("pdf"),
     // the extracted text is the only text there is: the index keeps it for the lines under a hit
+    scoped: false,
+    path_rule: None,
+    index_as: IndexAs::Full,
     text: TextSource::Stored,
     extract: Some(Extract {
         run: extract,

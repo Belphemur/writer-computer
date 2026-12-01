@@ -563,7 +563,12 @@ fn rank<'a>(
 /// `WHERE` predicate for the listed rows: what the file-kind registry lists under the current
 /// policy (`code_files::listed_sql_predicate`).
 fn listed_sql() -> String {
-    crate::code_files::listed_sql_predicate()
+    // a scoped kind (the agent's chats) is never in Quick Open, recents or the folder checks
+    format!(
+        "{} AND {}",
+        crate::code_files::listed_sql_predicate(),
+        super::kinds::unscoped_sql("kind")
+    )
 }
 
 /// The `title` frontmatter property (text) of a `files` row; headings never count.
@@ -657,7 +662,10 @@ impl Index {
     ) -> Result<Vec<String>, IndexError> {
         let under = under.map(|u| u.trim_matches('/')).filter(|u| !u.is_empty());
         let mut rows: Vec<String> = self.read(|c| {
-            let mut st = c.prepare("SELECT path FROM files WHERE name = ?1 COLLATE NOCASE")?;
+            let mut st = c.prepare(&format!(
+                "SELECT path FROM files WHERE name = ?1 COLLATE NOCASE AND {}",
+                super::kinds::unscoped_sql("kind")
+            ))?;
             let rows = st
                 .query_map([name], |r| r.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -691,7 +699,10 @@ impl Index {
         } else {
             let key = crate::index::resolve::lower(name);
             self.read(|c| {
-                let mut st = c.prepare("SELECT path, name FROM files")?;
+                let mut st = c.prepare(&format!(
+                    "SELECT path, name FROM files WHERE {}",
+                    super::kinds::unscoped_sql("kind")
+                ))?;
                 let rows = st
                     .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
                     .collect::<Result<Vec<_>, _>>()?;

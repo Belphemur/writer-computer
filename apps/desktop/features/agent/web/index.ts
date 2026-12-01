@@ -178,6 +178,15 @@ export default defineFeature({
       { id: AGENT_CONTEXT, service: agentContextService },
       { id: AGENT_CHATS, service: agentChatsService },
     ],
+    // A chat hit of the search palette opens in the pane, not in the editor.
+    searchHitOpeners: [
+      {
+        id: "agent.chat-hit",
+        kind: "chat",
+        open: (path, intent) =>
+          agentChatsService.openChatNote(path, { background: intent === "new-tab-background" }),
+      },
+    ],
     // The badge on a folder that holds a project.
     fileTreeDecorations: [{ id: "agent.project-badge", useBadge: useProjectBadge }],
     // The Agent page of Settings: backend tabs, Claude status, models and the generic rows.

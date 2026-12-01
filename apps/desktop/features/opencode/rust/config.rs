@@ -51,6 +51,10 @@ const TITLE_AGENT: &str = "title";
 /// Writer's own title agent: the one-shot title call runs as it, not as the chat's `writer`. No
 /// persona, no tools (every action denied), only the shared title prompt. Hidden and primary.
 pub const TITLE_WRITER_AGENT: &str = "writer-title";
+/// Writer's own handoff agent: the one-shot branch summary call runs as it. Like the title agent
+/// (hidden, primary, every action denied) but with the neutral handoff system prompt, so the call
+/// is not told it is writing a title.
+pub const HANDOFF_WRITER_AGENT: &str = "writer-handoff";
 
 /// The vault files that carry instructions for the agent, relative to the vault root.
 const INSTRUCTION_FILES: [&str; 2] = [AGENTS_FILE, CLAUDE_FILE];
@@ -468,6 +472,16 @@ pub fn build(input: &ConfigInput<'_>) -> Value {
             "permissions": [rule("*", "deny")],
         }),
     );
+    agents.insert(
+        HANDOFF_WRITER_AGENT.to_string(),
+        json!({
+            "mode": "primary",
+            "hidden": true,
+            "description": "Writes the summary a branched chat starts from",
+            "system": crate::agent::branch::SYSTEM_PROMPT,
+            "permissions": [rule("*", "deny")],
+        }),
+    );
     if let Some(Value::Object(roles)) = input.roles.and_then(|r| serde_json::from_str(r).ok()) {
         agents.extend(roles);
     }
@@ -697,6 +711,17 @@ mod tests {
         let listed = [json!({"id": TITLE_WRITER_AGENT, "mode": "primary", "hidden": true})];
         let ours = vec![AGENT.to_string(), TITLE_WRITER_AGENT.to_string()];
         assert!(foreign_agents(&listed, &ours).is_empty());
+    }
+
+    #[test]
+    fn writers_handoff_agent_is_primary_hidden_allows_nothing_and_has_its_own_prompt() {
+        let doc = fixture_doc();
+        let a = &doc["agents"][HANDOFF_WRITER_AGENT];
+        assert_eq!(a["mode"], "primary");
+        assert_eq!(a["hidden"], true);
+        assert_eq!(a["system"], crate::agent::branch::SYSTEM_PROMPT);
+        assert_ne!(a["system"], doc["agents"][TITLE_WRITER_AGENT]["system"]);
+        assert_eq!(a["permissions"], json!([rule("*", "deny")]));
     }
 
     #[test]

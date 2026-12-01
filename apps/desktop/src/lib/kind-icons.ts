@@ -3,6 +3,7 @@
 // a row can draw what the registry named. A name not listed here draws a plain file.
 import type { IconSvgElement } from "@hugeicons/react";
 import {
+  BubbleChatIcon,
   CodeIcon,
   Database02Icon,
   DrawingModeIcon,
@@ -12,6 +13,7 @@ import {
 } from "@hugeicons/core-free-icons";
 
 export const KIND_ICONS: Record<string, IconSvgElement> = {
+  BubbleChatIcon,
   CodeIcon,
   Database02Icon,
   DrawingModeIcon,

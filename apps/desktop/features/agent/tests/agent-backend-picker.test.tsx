@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // The harness chip in the composer: hidden while one backend is usable, shown with two, selecting
-// sets the chat's backend (and its note's) until the first send, then it is locked and offers a
-// new chat on the other backend, `agent.default-backend` decides a new chat's backend, and an
+// sets the chat's backend (and its note's) until the first send, then it is locked and offers to
+// branch the chat onto the other backend (a summary from its own agent, a new chat linked to it), `agent.default-backend` decides a new chat's backend, and an
 // unusable default falls back to Claude.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -23,8 +23,10 @@ import {
   resolveDefaultBackend,
   useBackendUsability,
 } from "@features/agent/web/stores/backend-usability";
+import type { ChatHistoryClient } from "@features/agent/web/lib/chat-history-client";
 import {
   configureAgentRuntimeForTests,
+  configureChatPersistenceForTests,
   hasChatStarted,
   reresolveUntouchedChats,
   useAgentStore,
@@ -134,7 +136,7 @@ describe("the harness chip", () => {
     expect(get().chats[id]!.backendId).toBe(FIXTURE_ID);
   });
 
-  it("after the first send the chip is locked and offers a new chat on the other backend", async () => {
+  it("after the first send the chip is locked and offers to branch the chat onto the other backend", async () => {
     setUsable({ claude: true, [FIXTURE_ID]: true });
     const id = get().activeChatId!;
     useAgentStore.setState((s) => ({
@@ -145,7 +147,7 @@ describe("the harness chip", () => {
     await openMenu();
     expect(q("[data-agent-backend-option=claude]")?.hasAttribute("disabled")).toBe(true);
     expect(q("[data-agent-backend-option]:not([disabled])")).toBeNull();
-    const fresh = q(`[data-agent-backend-new=${FIXTURE_ID}]`)!;
+    const fresh = q(`[data-agent-backend-branch=${FIXTURE_ID}]`)!;
     // focus lands on the one enabled row, arrows stay on it, Esc gives focus back to the chip
     expect(document.activeElement).toBe(fresh);
     await act(async () => {
@@ -158,12 +160,40 @@ describe("the harness chip", () => {
     expect(q("[role=menu]")).toBeNull();
     expect(document.activeElement).toBe(q("[data-agent-backend-chip]"));
     await openMenu();
-    const again = q(`[data-agent-backend-new=${FIXTURE_ID}]`)!;
-    expect(again.textContent).toMatch(/^New chat with /);
+    const again = q(`[data-agent-backend-branch=${FIXTURE_ID}]`)!;
+    expect(again.textContent).toMatch(/^Branch to /);
+    const branchSummary = vi.fn(async () => ({
+      text: "## Goal\nship it",
+      source: "agent" as const,
+      chatId: id,
+      title: "Plan the review",
+      parentPath: "Projects/.chats/2026-11-17-0912-plan-abcd1234.md",
+      projectPath: null,
+      backend: "claude",
+      messages: 2,
+      lastMessage: "m1-a",
+      estimatedTokens: 5,
+    }));
+    configureChatPersistenceForTests({
+      history: {
+        branchSummary,
+        list: vi.fn(async () => []),
+        save: vi.fn(async () => {
+          throw new Error("not saved here");
+        }),
+      } as unknown as ChatHistoryClient,
+      delayMs: 1000,
+      reload: async () => false,
+    });
     await act(async () => again.click());
     const now = get().activeChatId!;
+    expect(branchSummary).toHaveBeenCalledWith(id, null, null);
     expect(now).not.toBe(id);
+    // the new chat runs on the picked agent, with the summary as a chip in its composer
     expect(get().chats[now]!.backendId).toBe(FIXTURE_ID);
+    expect(get().drafts[now]!.mentions[0]).toMatchObject({ kind: "branch-summary", chatId: id });
+    expect(get().notes[now]!.meta.parentId).toBe(id);
+    expect(get().notes[now]!.meta.branchMessage).toBe("m1-a");
     expect(get().chats[id]!.backendId).toBe("claude");
   });
 

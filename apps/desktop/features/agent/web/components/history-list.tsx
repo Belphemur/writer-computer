@@ -5,7 +5,9 @@ import { useHoverTooltip } from "@/components/hover-tooltip";
 import { openPath } from "@/lib/link-activation";
 import { useSetting } from "@/hooks/use-settings";
 import { useWorkspaceRoot } from "@/hooks/use-workspace";
-import { regenerateAgentChatTitle } from "@features/agent/web/hooks/agent-api";
+import { branchAgentChat, regenerateAgentChatTitle } from "@features/agent/web/hooks/agent-api";
+import { useBranching } from "@features/agent/web/hooks/use-agent";
+import { nestChats } from "@features/agent/web/lib/chat-family";
 import {
   canRegenerateTitle,
   NOTHING_TO_TITLE_TEXT,
@@ -36,6 +38,7 @@ import {
   Copy01Icon,
   Delete02Icon,
   FolderOpenIcon,
+  GitBranchIcon,
   PencilEdit01Icon,
   PinIcon,
   PinOffIcon,
@@ -61,12 +64,17 @@ type RegenState = { phase: "confirm" } | { phase: "running" } | { phase: "error"
 
 type RowProps = {
   chat: ChatSummary;
+  /** 0, or how deep a branch sits under its parent. */
+  depth: number;
   now: number;
   renaming: boolean;
   confirmingDelete: boolean;
   regen: RegenState | undefined;
   menuOpen: boolean;
   onOpen: () => void;
+  onBranch: () => void;
+  /** A summary is being written for a branch: no second one starts. */
+  branching: boolean;
   onAction: (action: ChatAction, title?: string) => void;
   onStartRename: () => void;
   onCancelRename: () => void;
@@ -87,6 +95,13 @@ function rowActions(p: RowProps): RowMenuItem[] {
   return [
     { id: "resume", label: "Resume", icon: PlayIcon, onSelect: p.onOpen },
     { id: "rename", label: "Rename", icon: PencilEdit01Icon, onSelect: p.onStartRename },
+    {
+      id: "branch",
+      label: "Branch",
+      icon: GitBranchIcon,
+      onSelect: p.onBranch,
+      disabled: p.branching,
+    },
     {
       id: "pin",
       label: chat.pinned ? "Unpin" : "Pin",
@@ -127,6 +142,8 @@ function ChatRow(p: RowProps) {
   return (
     <li
       data-agent-history-row={chat.chatId}
+      data-agent-branch-depth={p.depth || undefined}
+      style={p.depth > 0 ? { marginLeft: `${Math.min(p.depth, 4) * 14}px` } : undefined}
       data-pinned={chat.pinned || undefined}
       data-archived={chat.archived || undefined}
       onContextMenu={(e) => {
@@ -282,6 +299,7 @@ export function HistoryList({
   const [project, setProject] = useState<string>(
     initialProject === undefined ? ALL : (initialProject ?? ""),
   );
+  const branching = useBranching() !== null;
   const [showArchived, setShowArchived] = useState(false);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
@@ -463,10 +481,11 @@ export function HistoryList({
               {g.label}
             </h2>
             <ul>
-              {g.chats.map((c) => (
+              {nestChats(g.chats).map(({ chat: c, depth }) => (
                 <ChatRow
                   key={c.chatId}
                   chat={c}
+                  depth={depth}
                   now={now()}
                   renaming={renaming === c.chatId}
                   confirmingDelete={deleting === c.chatId}
@@ -477,6 +496,8 @@ export function HistoryList({
                   onConfirmRegenerate={() => void regenerate(c)}
                   onDismissRegen={() => setRegenFor(c.chatId, undefined)}
                   onOpen={() => onOpen(c)}
+                  branching={branching}
+                  onBranch={() => void branchAgentChat(c.chatId, { parentBackend: c.backend })}
                   onAction={(a, t) => void run(c, a, t)}
                   onStartRename={() => setRenaming(c.chatId)}
                   onCancelRename={() => setRenaming(null)}

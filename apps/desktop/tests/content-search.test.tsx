@@ -33,6 +33,7 @@ import {
   type ContentSearchHit,
   type ContentSearchPage,
 } from "../src/lib/content-search";
+import { searchHitOpenerContributions } from "../src/lib/features/search-hit-openers";
 import { useUIStore } from "../src/stores/ui-store";
 import { useWorkspaceStore } from "../src/stores/workspace-store";
 
@@ -417,6 +418,61 @@ describe("ContentSearchPalette", () => {
     });
     await settle();
     expect(searchRequests().at(-1)).not.toHaveProperty("kinds");
+  });
+
+  it("offers the scoped Chats chip, searches only chats with it, and opens a chat hit in the agent pane", async () => {
+    listedKinds.current = [
+      ...KINDS,
+      { id: "chat", label: "Chats", icon: "BubbleChatIcon", scoped: true } as never,
+    ];
+    const chat = {
+      ...hit("Projects/.chats/2026-12-01-0912-plan-ab12cd34.md", 3, "the harbour plan", [[4, 11]]),
+      kind: "chat",
+    };
+    mockedInvoke.mockResolvedValue(page(chat));
+    const open = vi.fn(async () => {});
+    const remove = searchHitOpenerContributions.add("agent.chat-hit", {
+      id: "agent.chat-hit",
+      owner: "agent",
+      kind: "chat",
+      open,
+    });
+    try {
+      await mount();
+      const chips = [...document.querySelectorAll<HTMLElement>("[data-testid^='kind-chip-']")];
+      expect(chips.map((c) => c.textContent)).toEqual(["All", "Notes", "PDFs", "Code", "Chats"]);
+      await act(async () => {
+        document.querySelector<HTMLElement>("[data-testid='kind-chip-chat']")!.click();
+      });
+      await type("harbour");
+      await settle();
+      expect(searchRequests().at(-1)).toMatchObject({ query: "harbour", kinds: ["chat"] });
+      await key("Enter");
+      expect(open).toHaveBeenCalledWith(
+        "Projects/.chats/2026-12-01-0912-plan-ab12cd34.md",
+        "current",
+      );
+      expect(mockedOpen).not.toHaveBeenCalled();
+      expect(useUIStore.getState().isCommandPaletteOpen).toBe(false);
+    } finally {
+      remove();
+    }
+  });
+
+  it("a scoped hit with no opener (its feature is off) is not openable and opens nothing", async () => {
+    listedKinds.current = [
+      ...KINDS,
+      { id: "chat", label: "Chats", icon: "BubbleChatIcon", scoped: true } as never,
+    ];
+    mockedInvoke.mockResolvedValue(
+      page({ ...hit("P/.chats/x.md", 3, "the harbour plan", [[4, 11]]), kind: "chat" }),
+    );
+    await mount();
+    await type("harbour");
+    await settle();
+    await key("Enter");
+    expect(mockedOpen).not.toHaveBeenCalled();
+    expect(mockedOpenAnchor).not.toHaveBeenCalled();
   });
 
   it("cycles the chips with Tab and Shift+Tab, wrapping, and never sends a pseudo-kind", async () => {

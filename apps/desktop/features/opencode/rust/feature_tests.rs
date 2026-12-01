@@ -738,6 +738,7 @@ fn title_a_saved_chat(
         None,
         Some("fake/chat"),
         action,
+        &|_| {},
     );
     let (summary, _) = chat_store::load(&root, TITLE_CHAT).unwrap();
     (result, summary.title, launcher, keep)
@@ -1111,6 +1112,54 @@ fn a_generate_that_hangs_past_its_deadline_is_cut_and_its_session_deleted_not_le
 }
 
 #[test]
+fn the_text_call_uses_a_throwaway_session_on_the_handoff_agent_denies_everything_and_removes_it() {
+    use crate::agent::backend::HelperCtx;
+    use crate::agent::title::TEXT_TIMEOUT;
+    let (_v, root) = vault();
+    let (backend, launcher, _keep) = backend_on(rig());
+    let spawner = Spawner::detached();
+    let asker = backend
+        .ops()
+        .titler(&HelperCtx {
+            spawner: &spawner,
+            program: Path::new("opencode"),
+            cwd: &root,
+            label: "main",
+            root: &root,
+        })
+        .expect("a server is up for the call");
+    let text = asker
+        .ask_text(
+            Some("fake/chat"),
+            "SYSTEM TEXT",
+            "summarize this",
+            TEXT_TIMEOUT,
+        )
+        .expect("the recorded reply is text");
+    assert!(!text.is_empty());
+    let seen = requests(&launcher);
+    let create = seen
+        .iter()
+        .find(|(m, p, _)| m == "POST" && p == "/api/session")
+        .expect("a session was made");
+    // on the handoff agent (not the title agent), every tool denied, on the model asked for
+    assert_eq!(create.2["agent"], "writer-handoff");
+    assert_eq!(create.2["permissions"][0]["effect"], "deny");
+    assert_eq!(create.2["model"]["id"], "chat");
+    // the agent carries the system prompt (config), so only the prompt is sent
+    let generate = seen
+        .iter()
+        .position(|(_, p, _)| p.ends_with("/generate"))
+        .unwrap();
+    assert_eq!(seen[generate].2["prompt"], "summarize this");
+    let delete = seen
+        .iter()
+        .position(|(m, p, _)| m == "DELETE" && p.starts_with("/api/session/ses_"))
+        .expect("the throwaway session was deleted");
+    assert!(delete > generate);
+}
+
+#[test]
 fn the_title_agent_was_captured_primary_and_hidden_on_a_real_server() {
     let all: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(
@@ -1131,12 +1180,12 @@ fn the_title_agent_was_captured_primary_and_hidden_on_a_real_server() {
 }
 
 #[test]
-fn no_role_of_the_registry_is_the_title_agent() {
+fn no_role_of_the_registry_is_the_title_or_the_handoff_agent() {
     use crate::agent::roles::{backend_name, registry};
-    assert!(registry()
-        .roles
-        .iter()
-        .all(|r| backend_name(&r.id) != super::config::TITLE_WRITER_AGENT));
+    assert!(registry().roles.iter().all(|r| {
+        let name = backend_name(&r.id);
+        name != super::config::TITLE_WRITER_AGENT && name != super::config::HANDOFF_WRITER_AGENT
+    }));
 }
 
 // ---------------------------------------------------------------------------------------------

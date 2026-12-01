@@ -35,6 +35,8 @@ pub mod snapshot;
 pub(crate) mod yaml;
 
 #[cfg(test)]
+mod chat_tests;
+#[cfg(test)]
 mod graph_tests;
 #[cfg(test)]
 mod kinds_tests;

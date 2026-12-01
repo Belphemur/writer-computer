@@ -1,6 +1,7 @@
 import { backendOrDefault } from "@features/agent/web/lib/backends";
 import type { Chat } from "@features/agent/web/lib/transcript";
 import { segmentTurn } from "@features/agent/web/lib/timeline";
+import { BranchedFromHeader, BranchMarkers, useMarkerSlots } from "./branch-links";
 import { ErrorCard } from "./error-card";
 import { SegmentList } from "./subagent-card";
 import { TurnChangesCard } from "./turn-changes-card";
@@ -29,6 +30,7 @@ export function Transcript({ chat }: { chat: Chat }) {
   const { scrollRef, contentRef } = useStickToBottom();
   useCopySelection(scrollRef);
   const windowed = chat.turns.length > WINDOW_AFTER_TURNS;
+  const slots = useMarkerSlots(chat.chatId);
   return (
     <>
       {/* Announced once per finished assistant text, never per delta (spec 3.7). */}
@@ -44,6 +46,7 @@ export function Transcript({ chat }: { chat: Chat }) {
         className="min-h-0 flex-1 overflow-y-auto px-3 py-3"
       >
         <div ref={contentRef} className="space-y-4">
+          <BranchedFromHeader chatId={chat.chatId} />
           {chat.turns.map((turn, i) => (
             <div
               key={turn.id}
@@ -55,12 +58,29 @@ export function Transcript({ chat }: { chat: Chat }) {
                   : undefined
               }
             >
-              {turn.user && <UserTurnCard message={turn.user} />}
+              {turn.user && (
+                <UserTurnCard
+                  message={turn.user}
+                  chatId={chat.chatId}
+                  running={turn.status === "running"}
+                />
+              )}
+              {turn.user && (
+                <BranchMarkers chats={slots.afterUser.get(turn.user.messageId) ?? []} />
+              )}
               <SegmentList segments={segmentTurn(turn)} running={turn.status === "running"} />
               <TurnChangesCard chatId={chat.chatId} turn={turn} />
-              <TurnFooter turn={turn} retry={i === chat.turns.length - 1 ? chat.retry : null} />
+              <TurnFooter
+                turn={turn}
+                retry={i === chat.turns.length - 1 ? chat.retry : null}
+                chatId={chat.chatId}
+              />
+              {turn.user && (
+                <BranchMarkers chats={slots.afterTurn.get(turn.user.messageId) ?? []} />
+              )}
             </div>
           ))}
+          <BranchMarkers chats={slots.end} />
           {chat.banner && (
             <p role="status" data-agent-banner className="px-1 text-[12.5px] text-text-muted">
               {chat.banner}

@@ -317,18 +317,57 @@ impl TitleAsker for Asker {
         _system: &str,
         prompt: &str,
     ) -> Result<String, TitleFailure> {
+        let Some(budget) = budget_left(self.started, Instant::now()) else {
+            log::debug!(target: "opencode", "opencode: title call skipped (the time for titles is spent)");
+            return Err(TitleFailure::Other);
+        };
+        let reply = self.ask_raw(config::TITLE_WRITER_AGENT, model, prompt, budget)?;
+        sanitize_title(&reply).ok_or_else(|| {
+            // never the text itself: only that nothing usable was left of the reply
+            log::debug!(target: "opencode", "opencode: title reply held nothing usable");
+            TitleFailure::Rejected
+        })
+    }
+
+    /// The same throwaway session for a longer answer (the branch summary), on Writer's handoff
+    /// agent: its system prompt is the handoff one (config), so only the prompt goes, and `timeout`
+    /// (the shared text wait, or what is left of the caller's deadline) is the call's budget. The
+    /// reply is checked by the caller, which falls back to the replay of the note when it is not a
+    /// summary.
+    fn ask_text(
+        &self,
+        model: Option<&str>,
+        _system: &str,
+        prompt: &str,
+        timeout: Duration,
+    ) -> Result<String, TitleFailure> {
+        let text = self.ask_raw(config::HANDOFF_WRITER_AGENT, model, prompt, timeout)?;
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(TitleFailure::Rejected);
+        }
+        Ok(text.to_string())
+    }
+}
+
+impl Asker {
+    /// One call on Writer's `agent` (the title or the handoff agent), within `budget`: the model's
+    /// reply, untouched.
+    fn ask_raw(
+        &self,
+        agent: &'static str,
+        model: Option<&str>,
+        prompt: &str,
+        budget: Duration,
+    ) -> Result<String, TitleFailure> {
         let model =
             ModelRef::parse(model.ok_or(TitleFailure::NoModel)?).ok_or(TitleFailure::NoModel)?;
         let Some(conn) = self.server.connection() else {
             log::debug!(target: "opencode", "opencode: title call skipped (the server is not running)");
             return Err(TitleFailure::Other);
         };
-        let Some(budget) = budget_left(self.started, Instant::now()) else {
-            log::debug!(target: "opencode", "opencode: title call skipped (the time for titles is spent)");
-            return Err(TitleFailure::Other);
-        };
         let client = conn.client.clone();
-        // the system prompt is the title agent's own (Writer's config), so only the prompt goes
+        // the system prompt is the agent's own (Writer's config), so only the prompt goes
         let (directory, text) = (self.cwd.to_string_lossy().into_owned(), prompt.to_string());
         let open = Arc::new(Mutex::new(None));
         let title = self
@@ -338,9 +377,12 @@ impl TitleAsker for Asker {
                 generate(
                     client,
                     Arc::clone(&self.server),
-                    directory,
-                    model,
-                    text,
+                    OneShot {
+                        directory,
+                        agent,
+                        model,
+                        prompt: text,
+                    },
                     Arc::clone(&open),
                     tokio::time::Instant::now() + budget,
                 ),
@@ -354,30 +396,39 @@ impl TitleAsker for Asker {
         if let Some(id) = open.lock().take() {
             (self.leaked)(&id);
         }
-        sanitize_title(&title?).ok_or_else(|| {
-            // never the text itself: only that nothing usable was left of the reply
-            log::debug!(target: "opencode", "opencode: title reply held nothing usable");
-            TitleFailure::Rejected
-        })
+        title
     }
 }
 
-/// Waits for the title agent to be in force, makes the session on it, asks, deletes it (whatever
+/// What one throwaway call asks: the folder, Writer's agent to run as (title or handoff), the
+/// model and the prompt.
+struct OneShot {
+    directory: String,
+    agent: &'static str,
+    model: ModelRef,
+    prompt: String,
+}
+
+/// Waits for the call's agent to be in force, makes the session on it, asks, deletes it (whatever
 /// the answer was), all before `deadline`.
 async fn generate(
     client: Client,
     server: Arc<OpencodeServer>,
-    directory: String,
-    model: ModelRef,
-    prompt: String,
+    call: OneShot,
     open: Arc<Mutex<Option<String>>>,
     deadline: tokio::time::Instant,
 ) -> Result<String, TitleFailure> {
+    let OneShot {
+        directory,
+        agent,
+        model,
+        prompt,
+    } = call;
     // a server that has just started lists only its own agents for a moment
-    match agents_when_loaded(&client, Some(config::TITLE_WRITER_AGENT), deadline).await {
+    match agents_when_loaded(&client, Some(agent), deadline).await {
         Ok(Some(_)) => {}
         Ok(None) => {
-            log::debug!(target: "opencode", "opencode: the title agent never came in force");
+            log::debug!(target: "opencode", "opencode: the one-shot agent never came in force");
             return Err(TitleFailure::Other);
         }
         Err(e) => {
@@ -388,9 +439,9 @@ async fn generate(
     let body = CreateSessionBody {
         location: Location { directory },
         model: Some(model),
-        // not the chat's `writer` agent: no persona, no tools, just the title prompt
-        agent: Some(config::TITLE_WRITER_AGENT.to_string()),
-        // nothing to run in a title call: every tool is denied, whatever the agent's own rules
+        // not the chat's `writer` agent: no persona, no tools, just the agent's own prompt
+        agent: Some(agent.to_string()),
+        // nothing to run in a one-shot call: every tool is denied, whatever the agent's own rules
         permissions: Some(vec![config::rule("*", "deny")]),
         ..Default::default()
     };

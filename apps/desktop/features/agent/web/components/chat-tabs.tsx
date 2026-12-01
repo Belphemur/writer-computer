@@ -1,7 +1,8 @@
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { ask } from "@tauri-apps/plugin-dialog";
-import { Add01Icon, Alert02Icon, Cancel01Icon } from "@hugeicons/core-free-icons";
+import { Add01Icon, Alert02Icon, Cancel01Icon, GitBranchIcon } from "@hugeicons/core-free-icons";
 import {
+  branchAgentChat,
   closeAgentChat,
   selectAgentChat,
   startNewAgentChat,
@@ -11,6 +12,7 @@ import {
   useAgentChatIds,
   useChatProjectPath,
   useChatState,
+  useBranching,
   useChatTitle,
 } from "@features/agent/web/hooks/use-agent";
 import type { ChatId } from "@features/agent/web/lib/events";
@@ -19,6 +21,7 @@ import { getFileName } from "@/lib/paths";
 import { useWheelScrollX } from "@/hooks/use-wheel-scroll-x";
 import { useScrollTabIntoView } from "@/hooks/use-scroll-active-tab-into-view";
 import { Ico, Spinner } from "./agent-icon";
+import { RowMenu } from "@/components/row-menu";
 import { ProjectPathIcon } from "./project-icon";
 
 export async function requestCloseChat(chatId: ChatId, busy: boolean) {
@@ -60,6 +63,8 @@ function Tab({
           ? "working"
           : "";
   const labelRef = useRef<HTMLSpanElement>(null);
+  const [menu, setMenu] = useState(false);
+  const branching = useBranching() !== null;
   const { triggerProps, tooltip } = useHoverTooltip({
     labelRef,
     content: { title, detail: projectPath ? getFileName(projectPath) : undefined },
@@ -68,6 +73,10 @@ function Tab({
     <div
       role="tab"
       {...triggerProps}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        setMenu(true);
+      }}
       id={`agent-tab-${id}`}
       aria-selected={active}
       aria-controls="agent-chat-panel"
@@ -122,6 +131,22 @@ function Tab({
         <Ico icon={Cancel01Icon} size={11} />
       </button>
       {tooltip}
+      {menu && (
+        <RowMenu
+          label={`${title} actions`}
+          anchorRef={labelRef}
+          onClose={() => setMenu(false)}
+          items={[
+            {
+              id: "branch",
+              label: "Branch",
+              icon: GitBranchIcon,
+              disabled: branching,
+              onSelect: () => void branchAgentChat(id),
+            },
+          ]}
+        />
+      )}
     </div>
   );
 }

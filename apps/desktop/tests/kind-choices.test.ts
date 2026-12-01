@@ -3,11 +3,27 @@ import { join } from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import {
   COMMANDS_KIND,
+  effectiveKind,
   kindChoices,
   stepKind,
 } from "../src/components/command-palette/kind-choices";
 
 const kind = (id: string) => ({ id, label: id.toUpperCase(), icon: "X" });
+
+describe("effectiveKind", () => {
+  it("keeps the shared kind only when the palette offers it, else All", () => {
+    const quickOpen = kindChoices([kind("note"), kind("pdf")], true);
+    const search = kindChoices([kind("note"), kind("chat")]);
+    expect(effectiveKind(quickOpen, "pdf")).toBe("pdf");
+    expect(effectiveKind(quickOpen, COMMANDS_KIND)).toBe(COMMANDS_KIND);
+    expect(effectiveKind(quickOpen, "chat")).toBeNull();
+    expect(effectiveKind(search, COMMANDS_KIND)).toBeNull();
+    expect(effectiveKind(search, "chat")).toBe("chat");
+    expect(effectiveKind(search, null)).toBeNull();
+    // no chips drawn: nothing to filter by
+    expect(effectiveKind([], "pdf")).toBeNull();
+  });
+});
 
 describe("kindChoices", () => {
   it("is All, the kinds in order, then Commands", () => {

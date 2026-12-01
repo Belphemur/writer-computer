@@ -71,6 +71,8 @@ const FULL: { [K in keyof AgentCommands]: AgentArgs<K> } = {
   agent_auto_title: { chatId: "c", titleModel: null, chatModel: null },
   agent_regenerate_title: { chatId: "c", titleModel: null },
   agent_chat_replay: { chatId: "c", maxTokens: null },
+  agent_branch_summary: { chatId: "c", upTo: null, titleModel: null },
+  agent_chat_by_path: { path: "p" },
   agent_save_chat_file: { projectPath: null, name: "n", dataBase64: "" },
   agent_import_chat_file: { projectPath: null, sourcePath: "/x" },
   agent_permission_rules: { projectPath: null },

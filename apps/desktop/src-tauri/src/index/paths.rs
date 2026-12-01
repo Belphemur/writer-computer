@@ -61,11 +61,13 @@ pub fn cli_app_data_dir() -> Result<PathBuf, String> {
 }
 
 /// Is this vault-relative path covered by the index? Everything except hidden
-/// segments (which covers `.obsidian`, `.git`, `.chats`, `.writer`, `.DS_Store`),
-/// `node_modules` and the ignored-folder list, with the one exception of the
-/// `skills` subtree of `.agents` / `.claude` (`code_files::rel_is_visible`).
+/// segments (which covers `.obsidian`, `.git`, `.DS_Store`), `node_modules` and the
+/// ignored-folder list, with the two exceptions of the `skills` subtree of `.agents` / `.claude`
+/// and the agent's chat notes (`.chats`, `.writer/chats`), both `code_files`'s. The entry may be
+/// gone (an event for a deleted path), so a path that could be a folder on the way to chat notes
+/// passes too.
 pub fn is_indexable_rel(rel: &Path) -> bool {
-    crate::code_files::rel_is_visible(rel)
+    crate::code_files::with_policy(|p| crate::code_files::rel_is_indexed_with(p, rel, None))
 }
 
 /// Forward-slash relative path; `None` when the path is not valid UTF-8.
@@ -96,6 +98,21 @@ mod tests {
         assert!(!is_indexable_rel(Path::new(".obsidian/app.json")));
         assert!(!is_indexable_rel(Path::new("a/.git/x")));
         assert!(!is_indexable_rel(Path::new("a/node_modules/x.md")));
+        // the chat notes of a project and of the vault are the one hidden exception
+        assert!(is_indexable_rel(Path::new("Projects/Demo/.chats/x.md")));
+        assert!(is_indexable_rel(Path::new(".chats/x.md")));
+        assert!(is_indexable_rel(Path::new(".writer/chats/x.md")));
+        assert!(!is_indexable_rel(Path::new("Projects/Demo/.chats/x.png")));
+        assert!(!is_indexable_rel(Path::new(
+            "Projects/Demo/.chats/assets/x.md"
+        )));
+        assert!(!is_indexable_rel(Path::new(".writer/config")));
+        assert!(!is_indexable_rel(Path::new(".writer/other/x.md")));
+        // never another dot folder: a chats folder inside one is not read
+        assert!(!is_indexable_rel(Path::new(".git/.chats/x.md")));
+        assert!(!is_indexable_rel(Path::new(".obsidian/.chats/x.md")));
+        assert!(!is_indexable_rel(Path::new("a/.hidden/.chats/x.md")));
+        assert!(!is_indexable_rel(Path::new("a/.hidden/x.md")));
     }
 
     #[test]

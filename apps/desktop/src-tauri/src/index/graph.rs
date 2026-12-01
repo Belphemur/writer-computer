@@ -5,7 +5,7 @@
 
 pub use super::edges::EdgeKind;
 use super::snapshot::{GraphSnapshot, NodeRow};
-use super::{Index, IndexError};
+use super::{kinds, Index, IndexError};
 use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -872,12 +872,13 @@ impl Index {
     /// Markdown notes with no link in or out (other than to themselves).
     pub fn isolated_notes(&self) -> Res<Vec<String>> {
         self.read(|c| {
-            let mut st = c.prepare(
-                "SELECT f.path FROM files f WHERE f.ext = 'md' \
+            let mut st = c.prepare(&format!(
+                "SELECT f.path FROM files f WHERE f.ext = 'md' AND {} \
                  AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.dst_id = f.id AND e.src_id <> f.id) \
                  AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.src_id = f.id AND (e.dst_id IS NULL OR e.dst_id <> f.id)) \
                  ORDER BY f.path",
-            )?;
+                kinds::unscoped_sql("f.kind")
+            ))?;
             let rows = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
             Ok(rows)
         })
@@ -915,7 +916,11 @@ impl Index {
         let snap = self.graph_snapshot()?;
         let unresolved: i64 = self.read(|c| {
             Ok(c.query_row(
-                "SELECT COUNT(DISTINCT dst_key) FROM edges WHERE dst_id IS NULL AND dst_key <> ''",
+                &format!(
+                    "SELECT COUNT(DISTINCT e.dst_key) FROM edges e JOIN files f ON f.id = e.src_id \
+                     WHERE e.dst_id IS NULL AND e.dst_key <> '' AND {}",
+                    kinds::unscoped_sql("f.kind")
+                ),
                 [],
                 |r| r.get(0),
             )?)

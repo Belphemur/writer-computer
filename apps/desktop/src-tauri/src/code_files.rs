@@ -181,6 +181,12 @@ fn with_current<T>(f: impl FnOnce(&Policy) -> T) -> T {
     f(&POLICY.read())
 }
 
+/// [`with_current`] for the index seam (`index::paths`), which asks about a path under the policy
+/// in force.
+pub fn with_policy<T>(f: impl FnOnce(&Policy) -> T) -> T {
+    with_current(f)
+}
+
 pub fn policy() -> Policy {
     with_current(Policy::clone)
 }
@@ -443,6 +449,99 @@ pub fn rel_is_visible_with(p: &Policy, rel: &Path) -> bool {
         }
     }
     true
+}
+
+/// A project's chats folder, `<project>/.chats` (spec `SPECs/native-agent-spec.md` section 9).
+pub const PROJECT_CHATS_DIR: &str = ".chats";
+/// The vault's own chats folder, for chats without a project.
+pub const VAULT_CHATS_DIR: &str = ".writer/chats";
+
+/// Whether the vault-relative path (forward slashes) has the shape of a chat note: a `.md`
+/// directly in a chats folder, the vault's own (`.writer/chats`) or a project's
+/// (`<folder>/.chats`). A file deeper down (the pasted images' `assets/` folder) is not one. The
+/// one rule: [`rel_is_chat_note_with`] adds the visibility of the folder, and
+/// `agent::chat_store::is_chat_note_path` (the Git history's) is this.
+pub fn is_chat_note_shape(rel: &str) -> bool {
+    let Some((dir, name)) = rel.rsplit_once('/') else {
+        return false;
+    };
+    name.len() > ".md".len()
+        && name.ends_with(".md")
+        && (dir == VAULT_CHATS_DIR || dir.rsplit('/').next() == Some(PROJECT_CHATS_DIR))
+}
+
+/// Is `target` (a link target as written, vault-relative) a file of a chats folder's `assets/`
+/// (the pasted images and imported files a chat embeds)? Those are hidden and never indexed, so a
+/// chat's edge to one would only be a dangling link in every listing.
+pub fn is_chat_asset_target(target: &str) -> bool {
+    let parts: Vec<&str> = target.split('/').collect();
+    parts.windows(2).any(|w| w == [PROJECT_CHATS_DIR, "assets"])
+        || parts
+            .windows(3)
+            .any(|w| w == [".writer", "chats", "assets"])
+}
+
+/// The folder part of `rel` when it is a project's chats folder (`<folder>/.chats`) whose own
+/// folder is visible (the vault root counts); `None` otherwise. Never another dot folder: a chats
+/// folder below `.git` or `.obsidian` is not one.
+fn project_chats_parent<'a>(p: &Policy, rel: &'a Path) -> Option<&'a Path> {
+    if rel.file_name()?.to_str()? != PROJECT_CHATS_DIR {
+        return None;
+    }
+    let parent = rel.parent()?;
+    (parent.as_os_str().is_empty() || rel_is_visible_with(p, parent)).then_some(parent)
+}
+
+/// Is `rel` a chat note the index reads under `policy`: the shape of a chat note in a visible
+/// project folder or the vault's own chats folder. The one hidden-folder exception besides
+/// `.agents/skills`; whether the kind is listed (the `agent` feature on) is
+/// `index::kinds::kind_of_path`'s.
+pub fn rel_is_chat_note_with(p: &Policy, rel: &Path) -> bool {
+    let Some(rel_str) = rel.to_str() else {
+        return false;
+    };
+    is_chat_note_shape(rel_str)
+        && (rel.parent().and_then(|d| d.to_str()) == Some(VAULT_CHATS_DIR)
+            || rel
+                .parent()
+                .is_some_and(|d| project_chats_parent(p, d).is_some()))
+}
+
+/// [`rel_is_chat_note_with`] under the current policy.
+pub fn rel_is_chat_note(rel: &Path) -> bool {
+    with_current(|p| rel_is_chat_note_with(p, rel))
+}
+
+/// Is `rel` a folder the walker must enter to reach chat notes: a project's `.chats`, the vault's
+/// `.writer` and `.writer/chats`. (Every other entry of `.writer` is refused by
+/// [`rel_is_indexed_with`], file or folder.)
+pub fn rel_leads_to_chat_note_with(p: &Policy, rel: &Path) -> bool {
+    rel == Path::new(".writer")
+        || rel == Path::new(VAULT_CHATS_DIR)
+        || project_chats_parent(p, rel).is_some()
+}
+
+/// Is `rel` covered by the index under `policy`: visible, or owned by a kind with a path rule whose
+/// gate is open (the chat notes, `agent` feature on: a closed gate leaves them unread, never plain
+/// notes), or a folder on the way to such files. The kinds say which; this names none. `is_dir` is what the caller knows of the entry: `None` (a path from an event that
+/// may be gone) allows both.
+pub fn rel_is_indexed_with(p: &Policy, rel: &Path, is_dir: Option<bool>) -> bool {
+    if rel_is_visible_with(p, rel) {
+        return true;
+    }
+    let Some(r) = rel.to_str() else {
+        return false;
+    };
+    let dir_ok = is_dir != Some(false)
+        && crate::index::kinds::registry().iter().any(|k| {
+            k.path_rule
+                .as_ref()
+                .is_some_and(|rule| (rule.leads_to)(p, r))
+                && crate::index::kinds::gate_open(p, &k.listed_by)
+        });
+    let file_ok = is_dir != Some(true)
+        && crate::index::kinds::kind_of_path(p, r).is_some_and(|k| k.path_rule.is_some());
+    dir_ok || file_ok
 }
 
 /// Does any segment of `rel` name an ignored folder (the `code-files.ignored-folders` list)?

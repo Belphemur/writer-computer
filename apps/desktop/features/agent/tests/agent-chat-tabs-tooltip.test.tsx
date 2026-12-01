@@ -17,6 +17,7 @@ vi.mock("@features/agent/web/hooks/use-agent", () => ({
   useChatState: () => "idle",
   useChatTitle: () => "A very long chat title about the quarterly plan",
   useChatProjectPath: () => "/ws/Projects/Atlas",
+  useBranching: () => null,
 }));
 vi.mock("@features/agent/web/components/project-icon", () => ({ ProjectPathIcon: () => null }));
 

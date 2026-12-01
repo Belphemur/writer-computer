@@ -217,8 +217,51 @@ function withSubagents(): ChatNoteDoc {
   return d;
 }
 
+/** A branched chat (ADR 2026-12-01): the parent's id, the message it branched after and when in
+ *  the keys Rust reads, the `branched-from` wiki link as the user-property the note keeps. The
+ *  summary the first message carried lives in its comment (Rust ignores it), so the message is
+ *  left without one here: the golden turns are what Rust parses. */
+function branched(): ChatNoteDoc {
+  const d = base();
+  d.meta = {
+    ...d.meta,
+    chatId: "7c1e5b2a-0d3f-4c55-9a77-2f6f0c1b9e10",
+    title: "Continue the Q4 review",
+    backend: "opencode",
+    sessionId: null,
+    cliVersion: null,
+    model: null,
+    usage: null,
+    createdAt: T0 + 120_000,
+    updatedAt: T0 + 130_000,
+    preview: "Carry on from the summary.",
+    parentId: ID,
+    branchMessage: "m-asst-1",
+    branchedAt: T0 + 120_000,
+  };
+  d.extraFrontmatter = 'branched-from: "[[2026-11-17-0912-plan-the-q4-review-5328964b]]"';
+  d.messages = [
+    {
+      role: "user",
+      id: "m-user-1",
+      at: T0 + 125_000,
+      text: "Carry on from the summary.",
+      context: "summary of Plan the Q4 review",
+    },
+    {
+      role: "assistant",
+      id: "m-asst-1",
+      at: T0 + 130_000,
+      reason: "completed",
+      text: "Continuing.",
+    },
+  ];
+  return d;
+}
+
 const CASES: Record<string, () => ChatNoteDoc> = {
   basic: base,
+  branched,
   escape: escapes,
   props,
   changes: withChanges,

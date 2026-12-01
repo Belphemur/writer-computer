@@ -430,6 +430,8 @@ function fakeHistory(over: Partial<ChatHistoryClient> = {}) {
       turnsTotal: 2,
       estimatedTokens: 9,
     })),
+    branchSummary: vi.fn(),
+    byPath: vi.fn(),
     saveImage: vi.fn(),
     importFile: vi.fn(),
     permissionRules: vi.fn(async () => ({ allow: [], deny: [] })),
