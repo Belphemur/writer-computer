@@ -157,8 +157,34 @@ mod enforce {
     use std::process::Command;
     use std::sync::Mutex;
 
+    /// The one Landlock ABI Writer handles: every right below comes from it.
+    const LANDLOCK_ABI: ABI = ABI::V3;
+
     fn fs_rights() -> landlock::BitFlags<AccessFs> {
-        AccessFs::from_all(ABI::V3)
+        AccessFs::from_all(LANDLOCK_ABI)
+    }
+
+    /// What a spawn's error number says when `confine`'s child refused to run (one number per
+    /// ruleset status, set in `confine`).
+    fn refusal(e: &std::io::Error) -> String {
+        match e.raw_os_error() {
+            Some(libc::EOPNOTSUPP) => {
+                format!("Writer's Landlock rules were only partly enforced ({e})")
+            }
+            Some(libc::ENOSYS) => format!("Landlock is not enforced on this kernel ({e})"),
+            _ => format!("Landlock confinement failed ({e})"),
+        }
+    }
+
+    /// Can this kernel create a ruleset with every file system right Writer handles (ABI 3,
+    /// Linux 6.2)? Says nothing about enforcement; [`check`] confines a child for that.
+    pub fn kernel_has_abi() -> Result<(), String> {
+        Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(fs_rights())
+            .and_then(|r| r.create())
+            .map(drop)
+            .map_err(|e| format!("Landlock is not available with every right Writer needs ({e}); Linux 6.2 or newer is required"))
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -173,12 +199,7 @@ mod enforce {
     /// LSM off in `lsm=`, a container), so a `/bin/true` child is confined for real once, with
     /// the rules an offline run has.
     pub fn check() -> Result<(), String> {
-        Ruleset::default()
-            .set_compatibility(CompatLevel::HardRequirement)
-            .handle_access(fs_rights())
-            .and_then(|r| r.create())
-            .map(drop)
-            .map_err(|e| format!("Landlock is not available with every right Writer needs ({e}); Linux 6.2 or newer is required"))?;
+        kernel_has_abi()?;
         // The shape of a real offline run (system folders, single files, `/dev/null`), so the check
         // cannot pass where a run would be refused.
         let probe = Plan::from_policy(&super::Policy {
@@ -193,7 +214,7 @@ mod enforce {
         match cmd.status() {
             Ok(s) if s.success() => Ok(()),
             Ok(s) => Err(format!("Landlock confinement failed on this kernel ({s})")),
-            Err(e) => Err(format!("Landlock is not enforced on this kernel ({e})")),
+            Err(e) => Err(refusal(&e)),
         }
     }
 
@@ -206,7 +227,10 @@ mod enforce {
             .map_err(err)?
             .create()
             .map_err(err)?;
-        let reads = plan.read.iter().map(|p| (p, AccessFs::from_read(ABI::V3)));
+        let reads = plan
+            .read
+            .iter()
+            .map(|p| (p, AccessFs::from_read(LANDLOCK_ABI)));
         let writes = plan.read_write.iter().map(|p| (p, fs_rights()));
         for (path, access) in reads.chain(writes) {
             // A file (`/etc/ld.so.cache`, `/dev/null`) takes only the file rights: with a
@@ -215,7 +239,7 @@ mod enforce {
             let access = if path.is_dir() {
                 access
             } else {
-                access & AccessFs::from_file(ABI::V3)
+                access & AccessFs::from_file(LANDLOCK_ABI)
             };
             // a path this machine lacks (`/lib32`) has nothing to allow
             if let Ok(fd) = PathFd::new(path) {
@@ -425,10 +449,13 @@ mod tests {
     fn a_confined_child_cannot_write_outside_its_folder_or_use_tcp() {
         use std::net::TcpListener;
         use std::process::Command;
-        if check().is_err() {
+        // Skip only where the kernel lacks Landlock; once it has it, Writer's own rules must be
+        // enforced in full, so a rule that is only partly enforced fails here instead of skipping.
+        if enforce::kernel_has_abi().is_err() {
             eprintln!("skipped: Landlock is not available on this kernel");
             return;
         }
+        check().unwrap();
         let work = tempfile::tempdir().unwrap().keep();
         let outside = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
