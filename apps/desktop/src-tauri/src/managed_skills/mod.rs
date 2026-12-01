@@ -20,6 +20,11 @@
 //! | no marker (the user's own skill)            | never touch, report                |
 //! | marked, name no longer bundled              | remove what Writer wrote           |
 //!
+//! A skills folder (or a folder above it) that is a symlink to a target inside the vault is
+//! followed: skills are installed and updated through it, but nothing is removed through it. A
+//! dangling link or a cycle is skipped and reported (`skipped-symlink`); one leaving the vault is
+//! an error.
+//!
 //! Nothing is written outside the vault (every path goes through
 //! `vault_ops::confine`, which resolves symlinks), nothing into `.obsidian` or
 //! `.git`, and only files Writer wrote are ever deleted.
@@ -82,8 +87,8 @@ pub enum Action {
     SkippedNewer,
     /// A skill of the same name the user wrote (no marker); left untouched.
     SkippedUserOwned,
-    /// The skill folder, or a folder above it, is a symlink inside the vault (a skills folder the
-    /// user linked elsewhere); Writer never installs or removes anything through it.
+    /// The skill folder, or a folder above it, is a dangling or cyclic symlink; nothing is
+    /// installed through it. (A link that stays inside the vault is followed.)
     SkippedSymlink,
     /// The skill belongs to a built-in feature that is switched off: nothing is installed or
     /// updated, and what is already there stays untouched.
@@ -111,7 +116,10 @@ impl Action {
     pub fn is_problem(self) -> bool {
         matches!(
             self,
-            Action::SkippedNewer | Action::SkippedUserOwned | Action::Error
+            Action::SkippedNewer
+                | Action::SkippedUserOwned
+                | Action::SkippedSymlink
+                | Action::Error
         )
     }
 
@@ -273,41 +281,102 @@ pub fn parse_marker(text: &str) -> Option<Marker> {
     None // no closing fence: not a frontmatter block
 }
 
-/// Vault-relative skill directories (`.agents/skills/writer-cli`) whose `SKILL.md` carries the
-/// managed marker: what the sidebar badges and the editor warns about. Skill folders that are symlinks are skipped.
-pub fn managed_dirs(root: &Path) -> Vec<String> {
+/// The canonical path of the directory entry `path`, a link followed by `fs_entry::follow_link`
+/// (inside the vault only, no visibility rule), or `None` for a file or a link that is not usable.
+fn followed_dir(
+    path: &Path,
+    file_type: std::fs::FileType,
+    parent_real: &Path,
+    root_real: &Path,
+) -> Option<PathBuf> {
+    if file_type.is_symlink() {
+        match crate::fs_entry::follow_link(path, parent_real, Some(root_real)) {
+            Some((real, crate::fs_entry::EntryKind::Dir)) => Some(real),
+            _ => None,
+        }
+    } else {
+        path.file_name()
+            .filter(|_| file_type.is_dir())
+            .map(|n| parent_real.join(n))
+    }
+}
+
+/// One managed skill folder: where it is listed (`.agents/skills/writer-cli`, possibly through a
+/// link) and where it really is (vault-relative, canonical), the same for a plain folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedDir {
+    pub listed: String,
+    pub real: String,
+}
+
+/// The folders under the skills roots whose `SKILL.md` carries the managed marker, each entry
+/// classified by `fs_entry::follow_link` (a link to an in-vault folder counts, one that leaves the
+/// vault, dangles or loops does not), and only through a skills root that stays inside the vault.
+pub fn managed_folders(root: &Path) -> Vec<ManagedDir> {
+    let Some(root_real) = crate::fs_entry::canonical_root(Some(root)) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     for skill_root in SKILL_ROOTS {
-        let Ok(entries) = std::fs::read_dir(root.join(skill_root)) else {
+        let Ok(parent_real) = root.join(skill_root).canonicalize() else {
+            continue;
+        };
+        if !parent_real.starts_with(&root_real) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&parent_real) else {
             continue;
         };
         for entry in entries.flatten() {
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
-            if !file_type.is_dir() {
+            let Some(real) = followed_dir(&entry.path(), file_type, &parent_real, &root_real)
+            else {
                 continue;
-            }
-            let skill_file = entry.path().join(SKILL_FILE);
+            };
+            let Ok(real_rel) = real.strip_prefix(&root_real) else {
+                continue;
+            };
             // a bounded read: the marker sits in the frontmatter at the top
-            let Ok(text) = std::fs::read_to_string(&skill_file) else {
+            let Ok(text) = std::fs::read_to_string(real.join(SKILL_FILE)) else {
                 continue;
             };
             if parse_marker(&text).is_some() {
-                out.push(format!(
-                    "{skill_root}/{}",
-                    entry.file_name().to_string_lossy()
-                ));
+                out.push(ManagedDir {
+                    listed: format!("{skill_root}/{}", entry.file_name().to_string_lossy()),
+                    real: real_rel.to_string_lossy().replace('\\', "/"),
+                });
             }
         }
     }
-    out.sort();
+    out.sort_by(|a, b| a.listed.cmp(&b.listed));
     out
 }
 
+/// Vault-relative skill directories (`.agents/skills/writer-cli`) whose `SKILL.md` carries the
+/// managed marker, as listed (through a link when there is one).
+pub fn managed_dirs(root: &Path) -> Vec<String> {
+    managed_folders(root)
+        .into_iter()
+        .map(|d| d.listed)
+        .collect()
+}
+
+/// [`managed_dirs`] plus each folder's real path, deduplicated: what the sidebar badge and the
+/// "overwritten on update" editor warning match a file against, however the user reached it.
+pub fn managed_dirs_with_real(root: &Path) -> Vec<String> {
+    let mut all = BTreeSet::new();
+    for d in managed_folders(root) {
+        all.insert(d.listed);
+        all.insert(d.real);
+    }
+    all.into_iter().collect()
+}
+
 /// Are all bundled skills installed under `.claude/skills`, i.e. will the spawned `claude` see
-/// the `writer` skills? Built on [`managed_dirs`], so a skills folder Writer skipped as a symlink
-/// (`skipped-symlink`), a user-owned skill of the same name, or the setting turned off all count
+/// the `writer` skills? Built on [`managed_dirs`], so a skills folder or skill folder that is a link into the vault counts, and one Writer skipped
+/// as a broken link (`skipped-symlink`), a user-owned skill of the same name, or the setting turned off all count
 /// as "not installed".
 pub fn claude_skills_installed(root: &Path) -> bool {
     let dirs = managed_dirs(root);
@@ -416,6 +485,67 @@ fn outcome(dir: &str, action: Action, detail: impl Into<String>) -> SkillOutcome
     }
 }
 
+/// What the path `rel` (a skills folder or a skill folder) is, link-wise.
+enum LinkState {
+    /// No component is a link.
+    Plain,
+    /// Every link on it targets a visible folder inside the vault: install and update through
+    /// it, never remove.
+    Followed,
+    /// A link that cannot be used (dangling, looping, hidden or leaving the vault), with the reason.
+    Broken(String),
+}
+
+/// Classifies every link component of `rel` with `fs_entry::follow_link`, the one classifier
+/// (without the sidebar's visibility rule: installing never depends on what the tree shows). A link
+/// leaving the vault never gets here with a good verdict: `Vault::confine` refuses it first.
+fn link_state(v: &Vault, rel: &str) -> LinkState {
+    use crate::fs_entry::{follow_link, link_target, EntryKind, LinkTarget};
+    let mut abs = v.root.clone();
+    let mut state = LinkState::Plain;
+    for c in Path::new(rel).components() {
+        let Some(parent_real) = abs.canonicalize().ok() else {
+            return LinkState::Broken(format!("{} cannot be resolved", abs.display()));
+        };
+        abs.push(c);
+        let Ok(meta) = std::fs::symlink_metadata(&abs) else {
+            break; // not there yet: an install creates it
+        };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = abs
+            .strip_prefix(&v.root)
+            .unwrap_or(&abs)
+            .display()
+            .to_string();
+        match follow_link(&abs, &parent_real, Some(&v.root)) {
+            Some((_, EntryKind::Dir)) => state = LinkState::Followed,
+            _ => {
+                return LinkState::Broken(match link_target(&abs, &parent_real, Some(&v.root)) {
+                    LinkTarget::Dangling => format!("{name} is a dangling or looping link"),
+                    LinkTarget::Cycle => format!("{name} is a link cycle"),
+                    _ => format!("{name} is a link that is not a followable folder"),
+                })
+            }
+        }
+    }
+    state
+}
+
+/// Refuse to write or remove a managed file whose path has a link in it: `below` is where the
+/// check starts (the vault root for a removal, the skill folder for a write: a linked skills
+/// folder is installed through, a link inside a skill folder is never written through).
+fn refuse_link(below: &Path, rel: &str) -> Result<(), String> {
+    match crate::fs_entry::symlink_in_path(below, Path::new(rel)) {
+        Some(link) => Err(format!(
+            "{rel} goes through the link {}; Writer does not write or remove through it",
+            link.display()
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Install, update or restore one bundled skill under `base` (a `SKILL_ROOTS` entry).
 fn sync_skill(v: &Vault, base: &str, skill: &BundledSkill) -> SkillOutcome {
     let dir_rel = format!("{base}/{}", skill.name);
@@ -424,16 +554,9 @@ fn sync_skill(v: &Vault, base: &str, skill: &BundledSkill) -> SkillOutcome {
         Ok(p) => p,
         Err(e) => return fail(format!("refused: {e}")),
     };
-    if let Some(link) = crate::fs_entry::symlink_in_path(&v.root, Path::new(&dir_rel)) {
-        log::info!("managed skills: {} is a symlink, skipped", link.display());
-        return outcome(
-            &dir_rel,
-            Action::SkippedSymlink,
-            format!(
-                "{} is a symbolic link; Writer does not install through it",
-                link.display()
-            ),
-        );
+    // `log_report` warns once for a skipped link
+    if let LinkState::Broken(detail) = link_state(v, &dir_rel) {
+        return outcome(&dir_rel, Action::SkippedSymlink, detail);
     }
     let skill_md = dir_abs.join(SKILL_FILE);
     let installed = match v.read(&skill_md) {
@@ -450,12 +573,12 @@ fn sync_skill(v: &Vault, base: &str, skill: &BundledSkill) -> SkillOutcome {
 
     // What Writer would install, as (absolute path, text); SKILL.md last so an
     // interrupted run never leaves a marker over missing references.
-    let mut wanted: Vec<(PathBuf, String)> = Vec::new();
+    let mut wanted: Vec<(PathBuf, String, &'static str)> = Vec::new();
     let mut order: Vec<&BundledFile> = skill.files.iter().filter(|f| f.rel != SKILL_FILE).collect();
     order.extend(skill.files.iter().filter(|f| f.rel == SKILL_FILE));
     for f in order {
         match v.confine(&format!("{dir_rel}/{}", f.rel)) {
-            Ok(abs) => wanted.push((abs, render(skill, f))),
+            Ok(abs) => wanted.push((abs, render(skill, f), f.rel)),
             Err(e) => return fail(format!("refused: {e}")),
         }
     }
@@ -511,7 +634,7 @@ Rename it, or delete it to let Writer install its own",
         }
     }
 
-    let mut differing: Vec<&(PathBuf, String)> = Vec::new();
+    let mut differing: Vec<&(PathBuf, String, &'static str)> = Vec::new();
     for w in &wanted {
         match v.read(&w.0) {
             Ok(Some(t)) if t == w.1 => {}
@@ -530,7 +653,15 @@ Rename it, or delete it to let Writer install its own",
         return outcome(&dir_rel, Action::UpToDate, "");
     }
 
-    for (abs, text) in differing {
+    // `abs` is already resolved, so the link check runs on the unresolved skill folder and the
+    // bundled path, over every file before the first write: a refusal leaves the skill untouched
+    let unresolved = v.root.join(&dir_rel);
+    for (_, _, rel) in &differing {
+        if let Err(e) = refuse_link(&unresolved, rel) {
+            return fail(e);
+        }
+    }
+    for (abs, text, _) in differing {
         if let Err(e) = v.write(abs, text) {
             return fail(format!("cannot write {}: {e}", abs.display()));
         }
@@ -572,7 +703,13 @@ fn remove_stale(
         if rel == SKILL_FILE || keep.contains(rel.as_str()) {
             continue;
         }
-        let abs = v.confine(&format!("{dir_rel}/{rel}"))?;
+        let rel_path = format!("{dir_rel}/{rel}");
+        let abs = v.confine(&rel_path)?;
+        if let Err(e) = refuse_link(&v.root, &rel_path) {
+            // under a linked folder: dropped files stay (logged here, the skill is still current)
+            log::info!("managed skills: {e}");
+            continue;
+        }
         v.remove_file(&abs)?;
         if let Some(parent) = abs.parent() {
             if parent != dir_abs {
@@ -588,15 +725,21 @@ fn remove_obsolete(v: &Vault, base: &str, out: &mut Vec<SkillOutcome>) {
     let Ok(base_abs) = v.confine(base) else {
         return; // refused paths are reported by `sync_skill`
     };
-    if crate::fs_entry::symlink_in_path(&v.root, Path::new(base)).is_some() {
-        return; // a linked skills folder is the user's: nothing is removed through it
-    }
     let Ok(rd) = std::fs::read_dir(&base_abs) else {
+        return;
+    };
+    let root_real = crate::fs_entry::canonical_root(Some(&v.root));
+    let Ok(parent_real) = base_abs.canonicalize() else {
         return;
     };
     let mut names: Vec<String> = rd
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false)) // symlinks are not followed
+        .filter(|e| {
+            let (Ok(ft), Some(root_real)) = (e.file_type(), root_real.as_deref()) else {
+                return false;
+            };
+            followed_dir(&e.path(), ft, &parent_real, root_real).is_some()
+        })
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| !all_skills().any(|s| s.name == n))
         .collect();
@@ -606,6 +749,10 @@ fn remove_obsolete(v: &Vault, base: &str, out: &mut Vec<SkillOutcome>) {
         let Ok(dir_abs) = v.confine(&dir_rel) else {
             continue;
         };
+        if let Err(e) = refuse_link(&v.root, &dir_rel) {
+            log::info!("managed skills: obsolete skill kept: {e}");
+            continue;
+        }
         let Ok(Some(text)) = v.read(&dir_abs.join(SKILL_FILE)) else {
             continue;
         };
@@ -617,7 +764,9 @@ fn remove_obsolete(v: &Vault, base: &str, out: &mut Vec<SkillOutcome>) {
         }
         let mut result = Ok(());
         for rel in marker.files.iter().map(String::as_str).chain([SKILL_FILE]) {
-            let step = v.confine(&format!("{dir_rel}/{rel}")).and_then(|abs| {
+            let rel_path = format!("{dir_rel}/{rel}");
+            let step = v.confine(&rel_path).and_then(|abs| {
+                refuse_link(&v.root, &rel_path)?;
                 v.remove_file(&abs)?;
                 if let Some(p) = abs.parent() {
                     if p != dir_abs {

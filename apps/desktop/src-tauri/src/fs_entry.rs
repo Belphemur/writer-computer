@@ -87,21 +87,13 @@ pub fn resolve_entry(
         );
         None
     };
-    let (real, rel) = match link_target(path, parent_real, root_real) {
-        LinkTarget::Inside { real, rel } => (real, rel),
-        LinkTarget::NoRoot => return skip("no vault to confine it to"),
-        LinkTarget::Dangling => return skip("dangling"),
-        LinkTarget::Outside => return skip("target is outside the vault"),
-        LinkTarget::Cycle => return skip("target is the vault root or an ancestor (cycle)"),
+    let (real, kind, rel) = match follow_link_with_rel(path, parent_real, root_real) {
+        Ok(t) => t,
+        Err(why) => return skip(why),
     };
     if !crate::code_files::rel_is_visible(&rel) {
         return skip("target is hidden by the visibility policy");
     }
-    let kind = match std::fs::metadata(&real) {
-        Ok(m) if m.is_dir() => EntryKind::Dir,
-        Ok(m) if m.is_file() => EntryKind::File,
-        _ => return skip("target is neither a file nor a folder"),
-    };
     Some(ResolvedEntry {
         kind,
         real,
@@ -141,6 +133,40 @@ pub fn link_target(path: &Path, parent_real: &Path, root_real: Option<&Path>) ->
         return LinkTarget::Cycle;
     }
     LinkTarget::Inside { real, rel }
+}
+
+/// The policy-free half of [`resolve_entry`]: where the symlink `path` really leads and whether
+/// that is a file or a folder, or `None` when it is dangling, loops, leaves the vault, is the root
+/// or an ancestor of its folder, or is neither. No visibility rule applies: a writer that must
+/// install through a link (the managed skills) never depends on what the sidebar shows.
+pub fn follow_link(
+    path: &Path,
+    parent_real: &Path,
+    root_real: Option<&Path>,
+) -> Option<(PathBuf, EntryKind)> {
+    follow_link_with_rel(path, parent_real, root_real)
+        .ok()
+        .map(|(real, kind, _)| (real, kind))
+}
+
+fn follow_link_with_rel(
+    path: &Path,
+    parent_real: &Path,
+    root_real: Option<&Path>,
+) -> Result<(PathBuf, EntryKind, PathBuf), &'static str> {
+    let (real, rel) = match link_target(path, parent_real, root_real) {
+        LinkTarget::Inside { real, rel } => (real, rel),
+        LinkTarget::NoRoot => return Err("no vault to confine it to"),
+        LinkTarget::Dangling => return Err("dangling"),
+        LinkTarget::Outside => return Err("target is outside the vault"),
+        LinkTarget::Cycle => return Err("target is the vault root or an ancestor (cycle)"),
+    };
+    let kind = match std::fs::metadata(&real) {
+        Ok(m) if m.is_dir() => EntryKind::Dir,
+        Ok(m) if m.is_file() => EntryKind::File,
+        _ => return Err("target is neither a file nor a folder"),
+    };
+    Ok((real, kind, rel))
 }
 
 /// [`resolve_entry`] for one path (no `read_dir` entry at hand): a fixed child such as `skills`.

@@ -374,57 +374,296 @@ fn symlinked_skill_folder_out_of_the_vault_is_refused() {
 }
 
 #[cfg(unix)]
+fn link(target: &str, at: &Path) {
+    fs::create_dir_all(at.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(target, at).unwrap();
+}
+
+#[cfg(unix)]
 #[test]
-fn symlinked_skills_folder_inside_the_vault_is_not_clobbered() {
+fn linked_skills_folder_inside_the_vault_gets_installs_and_updates() {
     let (_t, root) = vault();
-    // the user's linked skills folder: `.agents/skills` and `.claude/skills` -> `LLM-Agents/skills`
+    // the user's linked skills folder: both roots -> `LLM-Agents/skills`
     touch(&root, "LLM-Agents/skills/mine/SKILL.md", "# mine\n");
-    for base in [".agents", ".claude"] {
-        fs::create_dir_all(root.join(base)).unwrap();
-        std::os::unix::fs::symlink("../LLM-Agents/skills", root.join(base).join("skills")).unwrap();
-    }
-    let before = snapshot(&root.join("LLM-Agents"));
+    link("../LLM-Agents/skills", &root.join(".agents/skills"));
+    link("../LLM-Agents/skills", &root.join(".claude/skills"));
     let r = sync(&root, Mode::Apply).unwrap();
-    assert_eq!(
-        snapshot(&root.join("LLM-Agents")),
-        before,
-        "wrote through the link"
+    assert!(r.problems().next().is_none(), "{r:?}");
+    assert_eq!(read(&root, "LLM-Agents/skills/mine/SKILL.md"), "# mine\n");
+    assert!(root.join("LLM-Agents/skills/writer-cli/SKILL.md").exists());
+    assert!(claude_skills_installed(&root));
+    // the second root is the same folder: a no-op
+    for o in r.outcomes.iter().filter(|o| o.dir.starts_with(".claude/")) {
+        assert_eq!(o.action, Action::UpToDate, "{o:?}");
+    }
+    for base in [".agents", ".claude"] {
+        let m = fs::symlink_metadata(root.join(base).join("skills")).unwrap();
+        assert!(m.file_type().is_symlink(), "{base}/skills was replaced");
+    }
+    // an older install under the link is updated
+    let old = read(&root, "LLM-Agents/skills/writer-cli/SKILL.md").replace(
+        &format!("{KEY_VERSION}: {BUNDLE_VERSION}"),
+        &format!("{KEY_VERSION}: 1"),
     );
+    touch(&root, "LLM-Agents/skills/writer-cli/SKILL.md", &old);
+    let r = sync(&root, Mode::Apply).unwrap();
+    assert!(
+        r.outcomes
+            .iter()
+            .any(|o| o.dir == ".agents/skills/writer-cli" && o.action == Action::Updated),
+        "{r:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn nothing_is_removed_through_a_linked_skills_folder() {
+    let (_t, root) = vault();
+    link("../LLM-Agents/skills", &root.join(".agents/skills"));
+    fs::create_dir_all(root.join("LLM-Agents/skills")).unwrap();
+    touch(
+        &root,
+        "LLM-Agents/skills/writer-gone/SKILL.md",
+        &format!("---\nname: writer-gone\n{KEY_MANAGED}: true\n{KEY_VERSION}: 1\n---\n# old\n"),
+    );
+    // a dropped file of a bundled skill
+    sync(&root, Mode::Apply).unwrap();
+    let md = read(&root, "LLM-Agents/skills/writer-cli/SKILL.md");
+    let with_extra = md.replacen(
+        &format!("{KEY_VERSION}: {BUNDLE_VERSION}"),
+        &format!("{KEY_VERSION}: 1\n{KEY_FILES}: \"old.md\""),
+        1,
+    );
+    touch(&root, "LLM-Agents/skills/writer-cli/SKILL.md", &with_extra);
+    touch(&root, "LLM-Agents/skills/writer-cli/old.md", "old");
+    let r = sync(&root, Mode::Apply).unwrap();
+    assert!(root.join("LLM-Agents/skills/writer-gone/SKILL.md").exists());
+    assert!(root.join("LLM-Agents/skills/writer-cli/old.md").exists());
+    assert!(
+        r.outcomes.iter().all(|o| o.action != Action::Removed),
+        "{r:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn skills_folder_link_out_of_the_vault_is_refused() {
+    let (_t, root) = vault();
+    let (_o, outside) = vault();
+    link(outside.to_str().unwrap(), &root.join(".agents/skills"));
+    let r = sync(&root, Mode::Apply).unwrap();
+    assert!(snapshot(&outside).is_empty(), "wrote through the link");
+    for o in r.outcomes.iter().filter(|o| o.dir.starts_with(".agents/")) {
+        assert_eq!(o.action, Action::Error, "{o:?}");
+        assert!(o.detail.contains("outside the vault"), "{o:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_skills_link_to_agents_skills_coincides() {
+    let (_t, root) = vault();
+    fs::create_dir_all(root.join(".agents/skills")).unwrap();
+    link("../.agents/skills", &root.join(".claude/skills"));
+    let r = sync(&root, Mode::Apply).unwrap();
+    assert!(r.problems().next().is_none(), "{r:?}");
+    for o in &r.outcomes {
+        let want = if o.dir.starts_with(".claude/") {
+            Action::UpToDate
+        } else {
+            Action::Installed
+        };
+        assert_eq!(o.action, want, "{o:?}");
+    }
+    assert!(claude_skills_installed(&root));
+}
+
+#[cfg(unix)]
+#[test]
+fn whole_claude_folder_link_to_agents_coincides() {
+    let (_t, root) = vault();
+    fs::create_dir_all(root.join(".agents/skills")).unwrap();
+    link(".agents", &root.join(".claude"));
+    let r = sync(&root, Mode::Apply).unwrap();
+    assert!(r.problems().next().is_none(), "{r:?}");
+    assert!(root.join(".claude/skills/writer-cli/SKILL.md").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_and_cyclic_skills_links_are_skipped_and_reported() {
+    let (_t, root) = vault();
+    // dangling: the target does not exist and is not created
+    link("../nowhere/skills", &root.join(".agents/skills"));
+    // cycle: the link points at its own folder
+    link("../.claude", &root.join(".claude/skills"));
+    let r = sync(&root, Mode::Apply).unwrap();
+    assert!(!root.join("nowhere").exists(), "created a dangling target");
+    assert!(!r.changed(), "{r:?}");
     assert!(
         r.outcomes
             .iter()
             .all(|o| o.action == Action::SkippedSymlink),
         "{r:?}"
     );
-    assert!(!r.changed());
-    assert!(
-        !claude_skills_installed(&root),
-        "skipped-symlink must not count as installed"
-    );
-    for base in [".agents", ".claude"] {
-        let m = fs::symlink_metadata(root.join(base).join("skills")).unwrap();
-        assert!(m.file_type().is_symlink(), "{base}/skills was replaced");
-    }
+    assert!(r.problems().next().is_some());
+    assert!(!claude_skills_installed(&root));
 }
 
 #[cfg(unix)]
 #[test]
-fn symlink_to_a_real_skills_folder_skips_the_link_and_installs_the_real_one() {
+fn a_link_inside_a_followed_folder_that_dangles_is_skipped() {
+    let (_t, root) = vault();
+    touch(&root, "LLM-Agents/skills/mine/SKILL.md", "# mine\n");
+    link("../LLM-Agents/skills", &root.join(".agents/skills"));
+    std::os::unix::fs::symlink("../../nowhere", root.join("LLM-Agents/skills/writer-cli")).unwrap();
+    let r = sync(&root, Mode::Apply).unwrap();
+    let cli = r
+        .outcomes
+        .iter()
+        .find(|o| o.dir == ".agents/skills/writer-cli")
+        .unwrap();
+    assert_eq!(cli.action, Action::SkippedSymlink, "{cli:?}");
+    assert!(!root.join("nowhere").exists());
+    assert!(root
+        .join("LLM-Agents/skills/writer-bases/SKILL.md")
+        .exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_mutual_link_loop_is_skipped_and_reported() {
+    let (_t, root) = vault();
+    link("../.claude/skills", &root.join(".agents/skills"));
+    link("../.agents/skills", &root.join(".claude/skills"));
+    let r = sync(&root, Mode::Apply).unwrap();
+    assert!(!r.changed(), "{r:?}");
+    assert!(
+        r.outcomes
+            .iter()
+            .all(|o| o.action == Action::SkippedSymlink && o.detail.contains("looping")),
+        "{r:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unmarked_skill_of_the_same_name_in_a_linked_target_is_never_touched() {
+    let (_t, root) = vault();
+    touch(&root, "LLM-Agents/skills/writer-cli/SKILL.md", "mine\n");
+    link("../LLM-Agents/skills", &root.join(".agents/skills"));
+    let r = sync(&root, Mode::Apply).unwrap();
+    assert_eq!(
+        read(&root, "LLM-Agents/skills/writer-cli/SKILL.md"),
+        "mine\n"
+    );
+    assert!(r
+        .outcomes
+        .iter()
+        .any(|o| o.dir == ".agents/skills/writer-cli" && o.action == Action::SkippedUserOwned));
+}
+
+#[cfg(unix)]
+#[test]
+fn check_mode_through_a_link_writes_nothing() {
+    let (_t, root) = vault();
+    fs::create_dir_all(root.join("LLM-Agents/skills")).unwrap();
+    link("../LLM-Agents/skills", &root.join(".agents/skills"));
+    let r = sync(&root, Mode::Check).unwrap();
+    assert!(!r.applied);
+    assert!(r
+        .outcomes
+        .iter()
+        .any(|o| o.dir == ".agents/skills/writer-cli" && o.action == Action::Installed));
+    assert!(snapshot(&root.join("LLM-Agents")).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dropped_file_below_a_linked_folder_inside_a_skill_is_kept() {
+    let (_t, root) = vault();
+    sync(&root, Mode::Apply).unwrap();
+    let md = read(&root, ".agents/skills/writer-cli/SKILL.md");
+    let old = md.replacen(
+        &format!("{KEY_VERSION}: {BUNDLE_VERSION}"),
+        &format!("{KEY_VERSION}: 1\n{KEY_FILES}: \"refs/old.md\""),
+        1,
+    );
+    touch(&root, ".agents/skills/writer-cli/SKILL.md", &old);
+    touch(&root, "elsewhere/old.md", "keep");
+    link(
+        "../../../elsewhere",
+        &root.join(".agents/skills/writer-cli/refs"),
+    );
+    sync(&root, Mode::Apply).unwrap();
+    assert_eq!(read(&root, "elsewhere/old.md"), "keep");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_per_skill_link_counts_as_installed_and_lists_its_real_path() {
+    let (_t, root) = vault();
+    sync(&root, Mode::Apply).unwrap();
+    // `.claude/skills/<name>` become links to the `.agents` copies
+    for s in all_skills() {
+        let at = root.join(".claude/skills").join(s.name);
+        fs::remove_dir_all(&at).unwrap();
+        link(&format!("../../.agents/skills/{}", s.name), &at);
+    }
+    assert!(claude_skills_installed(&root));
+    let listed = managed_dirs_with_real(&root);
+    assert!(listed.contains(&".claude/skills/writer-cli".to_string()));
+    assert!(listed.contains(&".agents/skills/writer-cli".to_string()));
+    let mut dedup = listed.clone();
+    dedup.dedup();
+    assert_eq!(listed, dedup);
+
+    // a linked skills folder: the real folder is listed too
+    let (_t2, root2) = vault();
+    fs::create_dir_all(root2.join("LLM-Agents/skills")).unwrap();
+    link("../LLM-Agents/skills", &root2.join(".agents/skills"));
+    sync(&root2, Mode::Apply).unwrap();
+    assert!(managed_dirs_with_real(&root2).contains(&"LLM-Agents/skills/writer-cli".to_string()));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bundled_file_that_is_a_link_to_a_note_is_never_written_through() {
+    let (_t, root) = vault();
+    sync(&root, Mode::Apply).unwrap();
+    touch(&root, "Notes/x.md", "my note\n");
+    let at = root.join(".agents/skills/writer-cli/references/commands.md");
+    fs::remove_file(&at).unwrap();
+    std::os::unix::fs::symlink("../../../../Notes/x.md", &at).unwrap();
+    touch(&root, "Notes/x.md", "edited note\n");
+    let before = read(&root, ".agents/skills/writer-cli/SKILL.md");
+    let r = sync(&root, Mode::Apply).unwrap();
+    assert_eq!(read(&root, "Notes/x.md"), "edited note\n");
+    assert!(fs::symlink_metadata(&at).unwrap().file_type().is_symlink());
+    let o = r
+        .outcomes
+        .iter()
+        .find(|o| o.dir == ".agents/skills/writer-cli")
+        .unwrap();
+    assert_eq!(o.action, Action::Error, "{o:?}");
+    assert!(o.detail.contains("commands.md"), "{o:?}");
+    assert_eq!(read(&root, ".agents/skills/writer-cli/SKILL.md"), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn linking_claude_skills_to_agents_skills_does_not_need_the_sidebar_policy() {
     let (_t, root) = vault();
     fs::create_dir_all(root.join(".agents/skills")).unwrap();
-    std::os::unix::fs::symlink(".agents", root.join(".claude")).unwrap();
-    let r = sync(&root, Mode::Apply).unwrap();
-    assert!(r.problems().next().is_none(), "{r:?}");
-    for o in &r.outcomes {
-        let want = if o.dir.starts_with(".claude/") {
-            Action::SkippedSymlink
-        } else {
-            Action::Installed
-        };
-        assert_eq!(o.action, want, "{o:?}");
-    }
-    // `.claude/skills` still reads the same content through the link
-    assert!(root.join(".claude/skills/writer-cli/SKILL.md").exists());
+    link("../.agents/skills", &root.join(".claude/skills"));
+    crate::code_files::with_policy_for_test(crate::code_files::Policy::notes_only(), || {
+        let r = sync(&root, Mode::Apply).unwrap();
+        assert!(r.problems().next().is_none(), "{r:?}");
+        for o in r.outcomes.iter().filter(|o| o.dir.starts_with(".claude/")) {
+            assert_eq!(o.action, Action::UpToDate, "{o:?}");
+        }
+        assert!(claude_skills_installed(&root));
+    });
 }
 
 #[test]

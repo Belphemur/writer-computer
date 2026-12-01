@@ -10,7 +10,7 @@ use tauri::{Emitter, Manager};
 
 /// Emitted to the window after a sync that changed something or found
 /// something the user should know (a user-owned skill in the way, a skill from a
-/// newer Writer, an error). The UI may show a notice; nothing listens yet.
+/// newer Writer, a dangling or looping skills link, an error). `log_report` warns once for each. The UI may show a notice; nothing listens yet.
 const REPORT_EVENT: &str = "skills:sync-report";
 
 #[derive(Serialize, Clone)]
@@ -125,7 +125,7 @@ pub async fn sync_managed_skills(
 }
 
 /// Absolute paths of the Writer-managed skill folders of this window's workspace (marker in
-/// `SKILL.md`), for the sidebar badge and the "overwritten on update" editor warning.
+/// `SKILL.md`), as listed and by real path when they are reached through a link, for the sidebar badge and the "overwritten on update" editor warning.
 #[tauri::command]
 pub async fn list_managed_skill_dirs(
     webview: tauri::Webview,
@@ -138,7 +138,7 @@ pub async fn list_managed_skill_dirs(
         .clone()
         .ok_or(AppError::NoWorkspace)?;
     super::blocking(move || {
-        Ok(managed_skills::managed_dirs(&root)
+        Ok(managed_skills::managed_dirs_with_real(&root)
             .into_iter()
             .map(|rel| root.join(rel).to_string_lossy().into_owned())
             .collect())

@@ -48,3 +48,13 @@ Chosen option: the third. `fs_entry::resolve_entry` follows a link only when its
 ## More Information
 
 Spec: [`SPECs/code-files-spec.md`](../../SPECs/code-files-spec.md), "Symlinks". Refines the "symlinks are never followed" line of [the code files ADR](2026-11-17-show-code-files-and-agent-skill-folders-through-one-visibility-policy-in-rust.md).
+
+## Amendment 2026-12-01
+
+The managed skills installer now follows links (decided with the maintainer 2026-12-01), which replaces its last sentence in "Decision Outcome":
+
+- A skills folder, a skill folder, or any folder above them that is a link to an in-vault folder is followed (by `fs_entry::follow_link`, without the sidebar's visibility rule: installing does not depend on the tree): Writer's skills are installed and updated through it, never removed through it (obsolete skills and dropped files stay; no managed file is written or removed through a link below a skill folder either).
+- A dangling link or a cycle is `skipped-symlink` and counts as a problem (warned once, reported).
+- A link out of the vault is an error (`vault_ops::confine`).
+
+The consequence "Bad, because Writer's own skills are not installed into a linked skills folder" and the driver "the installer must never clobber a linked skills folder" (line 21, as far as it asks for skipping) no longer hold: the link itself is never replaced, but it is installed through. Spec: [`SPECs/managed-vault-skills-spec.md`](../../SPECs/managed-vault-skills-spec.md).

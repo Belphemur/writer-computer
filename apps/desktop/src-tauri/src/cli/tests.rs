@@ -1482,6 +1482,22 @@ fn skills_sync_installs_checks_and_reports_conflicts() {
     assert_eq!(t.read(".obsidian/app.json"), "{}");
 }
 
+#[cfg(unix)]
+#[test]
+fn skills_sync_warns_about_a_dangling_skills_link() {
+    let t = T::new();
+    fs::create_dir_all(t.vault.path().join(".agents")).unwrap();
+    std::os::unix::fs::symlink("../nowhere", t.vault.path().join(".agents/skills")).unwrap();
+    let o = t.run(&["skills:sync"]);
+    assert_eq!(o.code, EXIT_OK);
+    assert!(o.stdout.contains("skipped-symlink"), "{}", o.stdout);
+    assert!(
+        o.stderr.contains(".agents/skills/writer-cli"),
+        "{}",
+        o.stderr
+    );
+}
+
 const LINKY: &str = "---\nrelated: \"[[Old Name]]\"\n---\n# Home\n[[Old Name]] [[Old Name|alias]] [[Old Name#H]] [[Old Name#^b]] [[docs/Old Name]] [[docs/Old Name.md#H|x]]\n[m](docs/Old%20Name.md) [n](<docs/Old Name.md#H>) [web](https://x.y/Old%20Name.md) [[Other]]\n`[[Old Name]]` code\n```\n[[Old Name]]\n```\n";
 
 fn linky_vault() -> T {

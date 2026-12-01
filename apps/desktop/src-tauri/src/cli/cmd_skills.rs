@@ -28,9 +28,7 @@ pub fn skills_sync(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, Cl
         out.push('\n');
         match o.action {
             Action::Error => errors.push(format!("{}: {}", o.dir, o.detail)),
-            Action::SkippedUserOwned | Action::SkippedNewer => {
-                ctx.warn(format!("{}: {}", o.dir, o.detail))
-            }
+            a if a.is_problem() => ctx.warn(format!("{}: {}", o.dir, o.detail)),
             _ => {}
         }
     }
