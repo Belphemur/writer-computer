@@ -49,6 +49,17 @@ describe("AppMenuButton", () => {
     expect(openAppMenu).toHaveBeenCalledTimes(1);
   });
 
+  it("anchors the menu at the button's bottom-left corner, on click and on Alt", async () => {
+    await render("linux");
+    const b = container.querySelector<HTMLButtonElement>("button")!;
+    vi.spyOn(b, "getBoundingClientRect").mockReturnValue(new DOMRect(12, 8, 32, 28));
+    await act(async () => b.click());
+    await key("keydown", "Alt");
+    await key("keyup", "Alt");
+    // Never the window's centre, never the pointer (Wayland cannot report it).
+    expect(openAppMenu.mock.calls).toEqual([[{ x: 12, y: 36 }], [{ x: 12, y: 36 }]]);
+  });
+
   it("takes exactly the width chromeInset reserves at the left", async () => {
     await render("linux");
     const b = container.querySelector<HTMLButtonElement>("button")!;

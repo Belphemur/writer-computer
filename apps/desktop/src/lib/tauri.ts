@@ -479,9 +479,10 @@ export function quitApp(): Promise<void> {
   return invoke("quit_app");
 }
 
-/** Open the app menu at the pointer (Linux; `app_menu::app_menu_popup`). */
-export function openAppMenu(): Promise<void> {
-  return invoke("app_menu_popup");
+/** Open the app menu (Linux; `app_menu::app_menu_popup`) with its corner at `at`, in window
+ *  coordinates. Without `at` the pointer decides, which Wayland cannot report. */
+export function openAppMenu(at?: { x: number; y: number }): Promise<void> {
+  return invoke("app_menu_popup", { x: at?.x, y: at?.y });
 }
 
 // Image commands (spec: SPECs/image-insertion-spec.md)

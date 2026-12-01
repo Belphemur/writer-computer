@@ -7,6 +7,7 @@
 - Agent: text you select in the open note goes to the chat with its line range — a chip before send and a quote block above your message; right-click in any note picks "Add selection to chat" to pin a selection (several stack, from several notes). Off switch in Settings > Agent > Attach the selected text.
 - OpenCode: the provider tabs in Settings > Agent > OpenCode wrap onto more lines instead of scrolling sideways with a scrollbar. Fixes #2.
 - Agent: in Settings > Agent the harness tabs are the only agent picker. The page opens on the default agent's tab, which carries a Default mark; another ready agent's tab has "Make default", and the separate "Default agent" dropdown is gone. Fixes #5.
+- Linux: the ☰ menu opens at the button, with its submenus beside it, not in the middle of the window on Wayland. Fixes #1.
 
 ## 0.10.0 - 2026-11-24
 

@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Menu01Icon } from "@hugeicons/core-free-icons";
 import { detectPlatform, MENU_BUTTON } from "@/lib/platform";
@@ -6,8 +6,11 @@ import { isKeyRecording } from "@/lib/keybindings/recording";
 import { logger } from "@/lib/logger";
 import { openAppMenu } from "@/lib/tauri";
 
-function open() {
-  openAppMenu().catch((e: unknown) =>
+function open(anchor: HTMLElement | null) {
+  // The menu hangs off the button's bottom-left corner. Asking GTK for the pointer instead puts
+  // the popup mid-window on Wayland (issue #1).
+  const r = anchor?.getBoundingClientRect();
+  openAppMenu(r ? { x: r.left, y: r.bottom } : undefined).catch((e: unknown) =>
     logger.warn("app-menu", `opening the app menu failed: ${String(e)}`),
   );
 }
@@ -55,12 +58,15 @@ export function useAltOpensMenu(onOpen: () => void, enabled: boolean) {
  *  defines (macOS has the native menu bar, so nothing renders there). */
 export function AppMenuButton() {
   const isLinux = detectPlatform() === "linux";
-  useAltOpensMenu(open, isLinux);
+  const ref = useRef<HTMLButtonElement>(null);
+  const openFromButton = useCallback(() => open(ref.current), []);
+  useAltOpensMenu(openFromButton, isLinux);
   if (!isLinux) return null;
   return (
     <button
+      ref={ref}
       type="button"
-      onClick={open}
+      onClick={openFromButton}
       aria-label="Menu"
       title="Menu"
       style={{ left: MENU_BUTTON.edge, width: MENU_BUTTON.width }}

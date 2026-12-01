@@ -292,11 +292,19 @@ impl PopupMenu {
     }
 }
 
-/// Open the app menu at the pointer: the chrome bar's menu button and the Alt key call this.
+/// Open the app menu: the chrome bar's menu button and the Alt key call this with the button's
+/// bottom-left corner (`x`, `y`, logical px from the window's top-left). Without a point the menu
+/// opens at the pointer, which only works on X11: on Wayland (KDE) the pointer's root-window
+/// position is not known, and GTK centres the popup on the window.
 /// Linux only: the state is managed there alone, and on macOS (the native menu bar) this is a
 /// no-op.
 #[tauri::command]
-pub async fn app_menu_popup(app: tauri::AppHandle, window: tauri::Window) -> Result<(), AppError> {
+pub async fn app_menu_popup(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    x: Option<f64>,
+    y: Option<f64>,
+) -> Result<(), AppError> {
     use tauri::menu::ContextMenu;
     use tauri::Manager;
     let Some(popup) = app.try_state::<PopupMenu>() else {
@@ -311,10 +319,14 @@ pub async fn app_menu_popup(app: tauri::AppHandle, window: tauri::Window) -> Res
     if let Ok(mut w) = popup.window.lock() {
         *w = Some(window.label().to_string());
     }
-    popup
-        .menu
-        .popup(window)
-        .map_err(|e| AppError::Io(e.to_string()))
+    log::debug!("app menu popup at {x:?}, {y:?}");
+    match (x, y) {
+        (Some(x), Some(y)) => popup
+            .menu
+            .popup_at(window, tauri::LogicalPosition::new(x, y)),
+        _ => popup.menu.popup(window),
+    }
+    .map_err(|e| AppError::Io(e.to_string()))
 }
 
 /// Quit the app through the same exit path as the macOS quit item (Linux's Ctrl+Q).
