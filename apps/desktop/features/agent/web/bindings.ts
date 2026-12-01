@@ -770,8 +770,12 @@ export type RegenerateRefusal =
 "unavailable" | 
 /**  The chat has no assistant reply yet. */
 "no-reply" | 
-/**  The call failed or answered junk; the old title stays. */
-"failed";
+/**  The call failed or answered nothing usable; the old title stays. */
+"failed" | 
+/**  The model's provider failed or refused (a usage or rate limit, a 5xx); the old title stays. */
+"provider-failed" | 
+/**  No usable model to ask (none set, none of the chat's, all switched off). */
+"no-model";
 
 /**
  *  What `agent_reload` did: `Started` (the process is being replaced, or there was none to

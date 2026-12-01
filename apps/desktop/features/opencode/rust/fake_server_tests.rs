@@ -404,9 +404,14 @@ fn default_route(req: &Req, s: &Arc<Shared>) -> (u16, Value) {
                 {"id": "writer", "mode": "primary", "hidden": false},
                 {"id": "writer-explorer", "mode": "subagent", "hidden": false},
                 {"id": "writer-worker", "mode": "subagent", "hidden": false},
+                {"id": "writer-title", "mode": "primary", "hidden": true},
                 {"id": "compaction", "mode": "primary", "hidden": true},
                 {"id": "summary", "mode": "primary", "hidden": true},
             ]}),
+        ),
+        ("GET", ["api", "model", "default"]) => (
+            200,
+            json!({"data": {"id": "default", "modelID": "default", "providerID": "fake"}}),
         ),
         ("GET", ["api", "model"]) => (200, recorded("models")),
         ("GET", ["api", "skill"]) => (200, recorded("skills")),
@@ -467,7 +472,7 @@ fn agents_of(doc: &Value) -> Vec<Value> {
             json!({
                 "id": id,
                 "mode": d["mode"].as_str().unwrap_or("subagent"),
-                "hidden": false,
+                "hidden": d["hidden"] == true,
                 "permissions": resolved,
             })
         })

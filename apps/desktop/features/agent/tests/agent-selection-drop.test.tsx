@@ -207,7 +207,7 @@ describe("drag editor text onto the composer", () => {
 
     const send = vi.spyOn(mock, "send");
     useAgentStore.getState().setDraft(id(), { text: "tighten", activeNote: false });
-    await act(async () => void (await useAgentStore.getState().sendMessage("tighten")));
+    await act(async () => await useAgentStore.getState().sendMessage("tighten"));
     expect(send.mock.calls[0]![0].context).toEqual([pin]);
     const prompt = buildPrompt({ text: "tighten", refs: [pin as never], cwd: "/v" });
     expect(prompt).toContain("lines 2-3:\n  words\n  three");

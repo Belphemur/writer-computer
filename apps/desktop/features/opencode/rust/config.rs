@@ -47,6 +47,9 @@ pub const AGENT: &str = "writer";
 const BUILT_IN_AGENTS: [&str; 4] = ["build", "plan", "general", "explore"];
 /// OpenCode's own title agent: switched off (spec A5).
 const TITLE_AGENT: &str = "title";
+/// Writer's own title agent: the one-shot title call runs as it, not as the chat's `writer`. No
+/// persona, no tools (every action denied), only the shared title prompt. Hidden and primary.
+pub const TITLE_WRITER_AGENT: &str = "writer-title";
 
 /// The vault files that carry instructions for the agent, relative to the vault root.
 const INSTRUCTION_FILES: [&str; 2] = [AGENTS_FILE, CLAUDE_FILE];
@@ -429,6 +432,18 @@ pub fn build(input: &ConfigInput<'_>) -> Value {
             "permissions": writer_rules(input.table, mcp_reads),
         }),
     );
+    agents.insert(
+        TITLE_WRITER_AGENT.to_string(),
+        json!({
+            // hidden and primary: the server's own shape for its `title` and `summary` agents,
+            // so nothing offers it and no model launches it (captured, `fixtures/title-agent.json`)
+            "mode": "primary",
+            "hidden": true,
+            "description": "Writes the title of a chat",
+            "system": crate::agent::title::SYSTEM_PROMPT,
+            "permissions": [rule("*", "deny")],
+        }),
+    );
     if let Some(Value::Object(roles)) = input.roles.and_then(|r| serde_json::from_str(r).ok()) {
         agents.extend(roles);
     }
@@ -644,6 +659,20 @@ mod tests {
         let worker = &doc["agents"]["writer-worker"]["permissions"];
         assert_eq!(with_effect(worker, "ask"), ["edit", "apply_patch", "write"]);
         assert!(!with_effect(worker, "ask").contains(&"shell".to_string()));
+    }
+
+    #[test]
+    fn writers_title_agent_is_primary_hidden_and_allows_nothing() {
+        let doc = fixture_doc();
+        let a = &doc["agents"][TITLE_WRITER_AGENT];
+        assert_eq!(a["mode"], "primary");
+        assert_eq!(a["hidden"], true);
+        assert_eq!(a["system"], crate::agent::title::SYSTEM_PROMPT);
+        assert_eq!(a["permissions"], json!([rule("*", "deny")]));
+        // known to the gate: the server lists it and it is not foreign
+        let listed = [json!({"id": TITLE_WRITER_AGENT, "mode": "primary", "hidden": true})];
+        let ours = vec![AGENT.to_string(), TITLE_WRITER_AGENT.to_string()];
+        assert!(foreign_agents(&listed, &ours).is_empty());
     }
 
     #[test]

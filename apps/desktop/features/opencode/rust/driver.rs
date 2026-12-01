@@ -4,26 +4,25 @@
 //! the policy, the transport) are the siblings; this is the glue to the app's servers.
 
 use super::adapter::{self, OpencodeAdapter};
-use super::client::{Client, SHORT};
+use super::client::{ApiError, Client, SHORT};
 use super::config;
 use super::modes::{Disabled, ModePolicy};
 use super::opencode_api::{self as api, CreateSessionBody, GenerateBody, Location, ModelRef};
 use super::server::{version_ok, OpencodeServer};
 use super::servers::{delete_session, Servers, PROGRAM};
-use super::transport::OpencodeTransport;
+use super::transport::{agents_when_loaded, OpencodeTransport, Policy};
 use crate::agent::backend::{Backend, BackendOps, ForgetCtx, HelperCtx};
 use crate::agent::binary::{self, AgentBinaryInfo};
 use crate::agent::config_sync::McpProbe;
 use crate::agent::events::{McpServerStatus, McpState};
 use crate::agent::mcp_menu::SwitchSpec;
-use crate::agent::title::{sanitize_title, TitleAsker};
+use crate::agent::title::{sanitize_title, TitleAsker, TitleFailure};
 use crate::agent::transport::{Transport, TransportInit};
 use crate::features::scope::Spawner;
 use parking_lot::Mutex;
-use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::Runtime;
 
 /// The id of the backend: the chat note's `writer-chat-backend`, the settings' namespace.
@@ -33,10 +32,29 @@ const DISABLED_MODELS_SETTING: &str = "agent.opencode.disabled-models";
 /// How long the list of MCP servers may take.
 const MCP_LIST_WAIT: Duration = Duration::from_secs(20);
 /// How long a title call may take, in all (a session made, asked and deleted).
-const TITLE_WAIT: Duration = Duration::from_secs(45);
+const TITLE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 45 });
+/// The most time the candidates of one title may take together.
+const TITLE_TOTAL: Duration = Duration::from_secs(75);
 
 pub struct Driver<R: Runtime> {
     servers: Arc<Servers<R>>,
+}
+
+impl<R: Runtime> Driver<R> {
+    /// The policy with the user's switches (models and providers off, read at each use) for the
+    /// window `label`: the one rule of a chat's start and of a title call.
+    fn switch_policy(&self, label: &str) -> ModePolicy {
+        let (app, window) = (self.servers.app().clone(), label.to_string());
+        let disabled: Disabled =
+            Arc::new(move || crate::config::global_list(&app, &window, DISABLED_MODELS_SETTING));
+        let (app, window) = (self.servers.app().clone(), label.to_string());
+        let providers_off: Disabled = Arc::new(move || {
+            crate::config::global_list(&app, &window, config::PROVIDERS_OFF_SETTING)
+        });
+        ModePolicy::new(adapter::table())
+            .with_disabled(disabled)
+            .with_providers_off(providers_off)
+    }
 }
 
 /// The backend value the feature answers `agent.backends` with.
@@ -126,18 +144,7 @@ impl<R: Runtime> BackendOps for Driver<R> {
 
     fn connect(&self, init: TransportInit) -> Result<Arc<dyn Transport>, String> {
         let server = self.servers.server(&init.label, &init.root)?;
-        // the models the user switched off, read at each start of the chat
-        let (app, label) = (self.servers.app().clone(), init.label.clone());
-        let disabled: Disabled =
-            Arc::new(move || crate::config::global_list(&app, &label, DISABLED_MODELS_SETTING));
-        let (app, label) = (self.servers.app().clone(), init.label.clone());
-        let providers_off: Disabled = Arc::new(move || {
-            crate::config::global_list(&app, &label, config::PROVIDERS_OFF_SETTING)
-        });
-        let policy = ModePolicy::new(adapter::table())
-            .with_disabled(disabled)
-            .with_providers_off(providers_off)
-            .for_vault(init.root.clone());
+        let policy = self.switch_policy(&init.label).for_vault(init.root.clone());
         Ok(Arc::new(OpencodeTransport::new(
             init,
             server,
@@ -150,12 +157,18 @@ impl<R: Runtime> BackendOps for Driver<R> {
         let server = self
             .servers
             .ensure_up(ctx.label, ctx.root)
-            .inspect_err(|_| log::debug!(target: "opencode", "opencode: no title call (no server)"))
+            .inspect_err(
+                |e| log::warn!(target: "opencode", "opencode: no title call (no server): {e}"),
+            )
             .ok()?;
         // a title session that could not be deleted is kept to be deleted at the next start
         let (servers, root) = (Arc::clone(&self.servers), ctx.root.to_path_buf());
         let leaked: Leaked = Arc::new(move |id| servers.record(&root, id));
-        Some(titler_for(server, ctx.cwd.to_path_buf(), leaked))
+        // the models and providers the user switched off are never asked, by the rule a chat's
+        // own start uses
+        let policy = self.switch_policy(ctx.label);
+        let off: Off = Arc::new(move |m| policy.refuse_model(m).is_some());
+        Some(titler_for(server, ctx.cwd.to_path_buf(), leaked, off))
     }
 
     /// Deleted now when the server is up, else kept and deleted when one starts: nothing is started
@@ -172,30 +185,38 @@ pub(super) fn titler_for<'a>(
     server: Arc<OpencodeServer>,
     cwd: PathBuf,
     leaked: Leaked,
+    off: Off,
 ) -> Box<dyn TitleAsker + 'a> {
     Box::new(Asker {
         server,
         cwd,
         leaked,
+        off,
+        started: Instant::now(),
     })
 }
+
+/// Whether a model is switched off (itself or its provider): never asked for a title.
+pub(super) type Off = Arc<dyn Fn(&ModelRef) -> bool + Send + Sync>;
 
 /// Told the id of a title session that is still there after the call (it could not be deleted, or
 /// the call was cut short by the server stopping).
 pub(super) type Leaked = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// The title call: a throwaway session on the model asked for (the cheap tier, so the cost of a
-/// title is the cheap model's, never the chat's), one `generate`, then the session is deleted.
-/// OpenCode's own title agent stays switched off in Writer's config (decision A5).
+/// The title call: a throwaway session on Writer's title agent and the model asked for (the cheap
+/// tier, so the cost of a title is the cheap model's, never the chat's), one `generate`, then the
+/// session is deleted. OpenCode's own title agent stays switched off in Writer's config (A5).
 struct Asker {
     server: Arc<OpencodeServer>,
     cwd: PathBuf,
     leaked: Leaked,
+    off: Off,
+    /// When the title was first asked: the overall cap [`TITLE_TOTAL`] counts from here.
+    started: Instant,
 }
 
 /// The models a title call tries: the cheap tier's when it is a `provider/model`, then the
-/// chat's own when it differs. A backend whose models are named `provider/model` has no default
-/// to fall back to: with neither, no title.
+/// chat's own when it differs. [`Asker::candidates`] adds the server's default model after them.
 pub fn title_candidates(setting: Option<&str>, chat_model: Option<&str>) -> Vec<Option<String>> {
     let usable = |m: Option<&str>| {
         m.map(str::trim)
@@ -208,19 +229,107 @@ pub fn title_candidates(setting: Option<&str>, chat_model: Option<&str>) -> Vec<
     [cheap, chat].into_iter().flatten().map(Some).collect()
 }
 
-impl TitleAsker for Asker {
-    fn candidates(&self, setting: Option<&str>, chat_model: Option<&str>) -> Vec<Option<String>> {
-        title_candidates(setting, chat_model)
+/// How a failed request counts for the title. Only the provider's own failure is `Provider`: a
+/// `ServiceUnavailableError` (the contract's answer of `generate` when the model cannot run) or a
+/// 5xx with no tag; anything else (a session or location not found, a bad request, a refusal) is
+/// `Other`. NOT captured: the server's answer to a usage limit on `generate` (the capture is a
+/// 503 `ServiceUnavailableError`, `fixtures/title-agent.json`; a 429 or another tag is not seen).
+fn failure_of(e: &ApiError) -> TitleFailure {
+    match e {
+        ApiError::Status { status, tag }
+            if tag == "ServiceUnavailableError" || (tag.is_empty() && *status >= 500) =>
+        {
+            TitleFailure::Provider
+        }
+        _ => TitleFailure::Other,
     }
+}
 
-    fn ask(&self, model: Option<&str>, system: &str, prompt: &str) -> Option<String> {
-        let model = ModelRef::parse(model?)?;
+/// What is left of the title's budget for one call, `None` when the cap is spent.
+fn budget_left(started: Instant, now: Instant) -> Option<Duration> {
+    TITLE_TOTAL
+        .checked_sub(now.saturating_duration_since(started))
+        .filter(|d| !d.is_zero())
+        .map(|d| d.min(TITLE_WAIT))
+}
+
+impl Asker {
+    /// The server's own default model for this folder, as `provider/model`; `None` when it has
+    /// none or cannot say.
+    fn default_model(&self) -> Option<String> {
         let conn = self.server.connection()?;
         let client = conn.client.clone();
-        let (directory, text) = (
-            self.cwd.to_string_lossy().into_owned(),
-            format!("{system}\n\n{prompt}"),
-        );
+        let dir = self.cwd.to_string_lossy().into_owned();
+        let reply = self
+            .server
+            .io()
+            .call(
+                async move {
+                    client
+                        .request(
+                            &api::MODEL_DEFAULT,
+                            &[],
+                            &[("location[directory]", dir.as_str())],
+                            None,
+                            SHORT,
+                        )
+                        .await
+                },
+                SHORT,
+            )?
+            .inspect_err(|e| {
+                log::debug!(target: "opencode", "opencode: no default model for the title: {e}");
+            })
+            .ok()?;
+        let data = &reply["data"];
+        let (id, provider) = (data["id"].as_str()?, data["providerID"].as_str()?);
+        Some(ModelRef::parse(&format!("{provider}/{id}"))?.slug())
+    }
+}
+
+impl TitleAsker for Asker {
+    fn candidates(&self, setting: Option<&str>, chat_model: Option<&str>) -> Vec<Option<String>> {
+        let mut named = title_candidates(setting, chat_model);
+        // the server's default, last: asked by its name so it goes through the same off check
+        if let Some(default) = self.default_model() {
+            if !named.contains(&Some(default.clone())) {
+                named.push(Some(default));
+            }
+        }
+        named
+            .into_iter()
+            .filter(|m| {
+                let off = m
+                    .as_deref()
+                    .and_then(ModelRef::parse)
+                    .is_some_and(|r| (self.off)(&r));
+                if off {
+                    log::debug!(target: "opencode", "opencode: a title model is switched off, skipped");
+                }
+                !off
+            })
+            .collect()
+    }
+
+    fn ask(
+        &self,
+        model: Option<&str>,
+        _system: &str,
+        prompt: &str,
+    ) -> Result<String, TitleFailure> {
+        let model =
+            ModelRef::parse(model.ok_or(TitleFailure::NoModel)?).ok_or(TitleFailure::NoModel)?;
+        let Some(conn) = self.server.connection() else {
+            log::debug!(target: "opencode", "opencode: title call skipped (the server is not running)");
+            return Err(TitleFailure::Other);
+        };
+        let Some(budget) = budget_left(self.started, Instant::now()) else {
+            log::debug!(target: "opencode", "opencode: title call skipped (the time for titles is spent)");
+            return Err(TitleFailure::Other);
+        };
+        let client = conn.client.clone();
+        // the system prompt is the title agent's own (Writer's config), so only the prompt goes
+        let (directory, text) = (self.cwd.to_string_lossy().into_owned(), prompt.to_string());
         let open = Arc::new(Mutex::new(None));
         let title = self
             .server
@@ -233,20 +342,28 @@ impl TitleAsker for Asker {
                     model,
                     text,
                     Arc::clone(&open),
+                    tokio::time::Instant::now() + budget,
                 ),
-                TITLE_WAIT,
+                // the call ends itself at its deadline, then deletes its session: this is only
+                // the backstop, so two candidates never overlap
+                budget + SHORT * 2,
             )
-            .flatten();
+            .unwrap_or(Err(TitleFailure::Other));
         // the runtime may have stopped under the call (the window closed): the session is still
         // there, so it is kept to be deleted at the next start
         if let Some(id) = open.lock().take() {
             (self.leaked)(&id);
         }
-        title.and_then(|t| sanitize_title(&t))
+        sanitize_title(&title?).ok_or_else(|| {
+            // never the text itself: only that nothing usable was left of the reply
+            log::debug!(target: "opencode", "opencode: title reply held nothing usable");
+            TitleFailure::Rejected
+        })
     }
 }
 
-/// Makes the session, asks, deletes it (whatever the answer was). `None` on any failure.
+/// Waits for the title agent to be in force, makes the session on it, asks, deletes it (whatever
+/// the answer was), all before `deadline`.
 async fn generate(
     client: Client,
     server: Arc<OpencodeServer>,
@@ -254,37 +371,73 @@ async fn generate(
     model: ModelRef,
     prompt: String,
     open: Arc<Mutex<Option<String>>>,
-) -> Option<String> {
+    deadline: tokio::time::Instant,
+) -> Result<String, TitleFailure> {
+    // a server that has just started lists only its own agents for a moment
+    match agents_when_loaded(&client, Some(config::TITLE_WRITER_AGENT), deadline).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            log::debug!(target: "opencode", "opencode: the title agent never came in force");
+            return Err(TitleFailure::Other);
+        }
+        Err(e) => {
+            log::debug!(target: "opencode", "opencode: agent list for the title failed: {e}");
+            return Err(failure_of(&e));
+        }
+    }
     let body = CreateSessionBody {
         location: Location { directory },
         model: Some(model),
+        // not the chat's `writer` agent: no persona, no tools, just the title prompt
+        agent: Some(config::TITLE_WRITER_AGENT.to_string()),
         // nothing to run in a title call: every tool is denied, whatever the agent's own rules
-        permissions: Some(vec![
-            json!({"action": "*", "resource": "*", "effect": "deny"}),
-        ]),
+        permissions: Some(vec![config::rule("*", "deny")]),
         ..Default::default()
     };
+    // the create is bound by the deadline too: nothing is made when nothing is left
+    let left = |at: tokio::time::Instant| {
+        Some(at.saturating_duration_since(tokio::time::Instant::now())).filter(|d| !d.is_zero())
+    };
+    let Some(create_wait) = left(deadline).map(|d| d.min(SHORT)) else {
+        log::debug!(target: "opencode", "opencode: no time left to make the title session");
+        return Err(TitleFailure::Other);
+    };
     let made = client
-        .send(&api::SESSION_CREATE, &[], &body, SHORT)
+        .send(&api::SESSION_CREATE, &[], &body, create_wait)
         .await
-        .ok()?;
-    let id = made["data"]["id"].as_str()?.to_string();
+        .inspect_err(|e| log::debug!(target: "opencode", "opencode: title session not made: {e}"))
+        .map_err(|e| failure_of(&e))?;
+    let Some(id) = made["data"]["id"].as_str().map(str::to_string) else {
+        log::debug!(target: "opencode", "opencode: title session answer had no id");
+        return Err(TitleFailure::Other);
+    };
     // not a chat's turn: it must not hold a reload, nor count as a running turn
     server.untrack(&id);
     *open.lock() = Some(id.clone());
+    // the request is cut at the deadline (the future is dropped), so the delete below always runs
+    let generate_wait = left(deadline).unwrap_or(Duration::from_millis(1));
     let reply = client
         .send(
             &api::GENERATE,
             &[("sessionID", &id)],
             &GenerateBody { prompt },
-            Duration::from_secs(30),
+            generate_wait,
         )
         .await;
     // whatever the answer was, the session goes; one that is not deleted is the caller's to keep
     if delete_session(&client, &id).await {
         *open.lock() = None;
     }
-    reply.ok()?["data"]["text"].as_str().map(str::to_string)
+    let reply = reply
+        .inspect_err(|e| log::debug!(target: "opencode", "opencode: title generate failed: {e}"))
+        .map_err(|e| failure_of(&e))?;
+    reply["data"]["text"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| {
+            log::debug!(target: "opencode", "opencode: title generate answered without text");
+            TitleFailure::Rejected
+        })
 }
 
 /// The program as found and probed, with the version rule filled in: the one detection, for a
@@ -294,4 +447,47 @@ pub fn detect(spawner: &Spawner, override_path: Option<&str>) -> AgentBinaryInfo
     info.supported = info.version.as_deref().map(version_ok);
     info.min_version = Some(api::MIN_VERSION.to_string());
     info
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(status: u16, tag: &str) -> ApiError {
+        ApiError::Status {
+            status,
+            tag: tag.into(),
+        }
+    }
+
+    #[test]
+    fn only_the_providers_own_failure_is_a_provider_failure() {
+        for (e, want) in [
+            (
+                status(503, "ServiceUnavailableError"),
+                TitleFailure::Provider,
+            ),
+            (status(500, ""), TitleFailure::Provider),
+            (status(404, "SessionNotFoundError"), TitleFailure::Other),
+            (status(404, "LocationNotFoundError"), TitleFailure::Other),
+            (status(400, "InvalidRequestError"), TitleFailure::Other),
+            (status(401, "UnauthorizedError"), TitleFailure::Other),
+            (status(502, "ProviderRequestError"), TitleFailure::Other),
+            (ApiError::Timeout, TitleFailure::Other),
+            (ApiError::Transport("x".into()), TitleFailure::Other),
+        ] {
+            assert_eq!(failure_of(&e), want, "{e}");
+        }
+    }
+
+    #[test]
+    fn the_budget_of_a_call_is_what_is_left_and_ends_at_the_cap() {
+        let t0 = Instant::now();
+        assert_eq!(budget_left(t0, t0), Some(TITLE_WAIT));
+        assert_eq!(
+            budget_left(t0, t0 + TITLE_TOTAL - TITLE_WAIT / 2),
+            Some(TITLE_WAIT / 2)
+        );
+        assert_eq!(budget_left(t0, t0 + TITLE_TOTAL), None);
+    }
 }

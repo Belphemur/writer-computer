@@ -43,7 +43,8 @@ const MAX_ASSISTANT_MESSAGES: usize = 1;
 const TITLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OUTPUT_BYTES: u64 = 64 * 1024;
 
-const SYSTEM_PROMPT: &str =
+/// The system prompt of the title call, for every backend (the OpenCode title agent carries it).
+pub const SYSTEM_PROMPT: &str =
     "You write short titles for chat conversations. Reply with the title only.";
 const INSTRUCTION: &str = "Reply with a 3 to 6 word title for the conversation above, no quotes, no punctuation, same language as the conversation. Output only the title.";
 
@@ -83,14 +84,63 @@ pub fn messages_from_note(markdown: &str) -> Vec<TitleMessage> {
         .collect()
 }
 
+/// Why one title call (or all of them) gave no title: the class only, never a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleFailure {
+    /// No model to ask: none set, none of the chat's, all switched off.
+    NoModel,
+    /// The provider refused or failed (a 5xx, a rate or usage limit, a model not available).
+    Provider,
+    /// The reply held nothing usable as a title.
+    Rejected,
+    /// Anything else: no server, no program, a timeout.
+    Other,
+}
+
+impl TitleFailure {
+    fn describe(self) -> &'static str {
+        match self {
+            TitleFailure::NoModel => "no usable model",
+            TitleFailure::Provider => "the provider failed or refused",
+            TitleFailure::Rejected => "the reply was not a title",
+            TitleFailure::Other => "the call failed",
+        }
+    }
+
+    /// The most telling class of several failures: a provider error beats an unusable reply
+    /// beats the rest.
+    fn worst(self, other: TitleFailure) -> TitleFailure {
+        let rank = |f: TitleFailure| match f {
+            TitleFailure::Provider => 3,
+            TitleFailure::Rejected => 2,
+            TitleFailure::Other => 1,
+            TitleFailure::NoModel => 0,
+        };
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
 /// Why a title could not be written for a chat note.
 #[derive(Debug)]
 pub enum TitleError {
     /// The chat has no assistant reply (or no user text) yet: nothing to title.
     NoReply,
-    /// The call failed or answered junk.
-    Failed,
+    /// The call failed or answered nothing usable.
+    Failed(TitleFailure),
     Store(ChatStoreError),
+}
+
+/// A short, text-free word for a [`TitleError`], for the log.
+pub fn reason(e: &TitleError) -> &'static str {
+    match e {
+        TitleError::NoReply => "no reply yet",
+        TitleError::Failed(f) => f.describe(),
+        TitleError::Store(_) => "the chat note could not be updated",
+    }
 }
 
 /// The one-shot model call behind a title: each backend asks in its own way (`claude -p`, a
@@ -103,9 +153,9 @@ pub trait TitleAsker {
         model_candidates(setting, chat_model)
     }
 
-    /// One call: the title it answered, already cleaned, `None` on any failure. Blocking up to
+    /// One call: the title it answered, already cleaned, or why there is none. Blocking up to
     /// the call's own timeout: blocking thread only. Nothing about the text is ever logged.
-    fn ask(&self, model: Option<&str>, system: &str, prompt: &str) -> Option<String>;
+    fn ask(&self, model: Option<&str>, system: &str, prompt: &str) -> Result<String, TitleFailure>;
 }
 
 /// Where the one-shot `claude` call runs: the agent scope's starter, the program and the chat's
@@ -117,8 +167,8 @@ pub struct ClaudeAsker<'a> {
 }
 
 impl TitleAsker for ClaudeAsker<'_> {
-    fn ask(&self, model: Option<&str>, system: &str, prompt: &str) -> Option<String> {
-        let args = build_title_args(model, system).ok()?;
+    fn ask(&self, model: Option<&str>, system: &str, prompt: &str) -> Result<String, TitleFailure> {
+        let args = build_title_args(model, system).map_err(|_| TitleFailure::Other)?;
         match run_capture(
             self.spawner,
             self.program,
@@ -128,8 +178,8 @@ impl TitleAsker for ClaudeAsker<'_> {
             TITLE_TIMEOUT,
             MAX_OUTPUT_BYTES,
         ) {
-            Some((true, out)) => parse_output(&out),
-            _ => None,
+            Some((true, out)) => parse_output(&out).ok_or(TitleFailure::Rejected),
+            _ => Err(TitleFailure::Other),
         }
     }
 }
@@ -155,11 +205,11 @@ pub fn title_chat(
         .flatten()
         .and_then(|m| m.model);
     let chat_model = chat_model.map(str::to_string).or(note_model);
-    let text =
-        suggest(asker, setting, chat_model.as_deref(), &messages).ok_or(TitleError::Failed)?;
+    let text = suggest_checked(asker, setting, chat_model.as_deref(), &messages)
+        .map_err(TitleError::Failed)?;
     match chat_store::action(root, chat_id, action, Some(&text), false) {
         Ok(Some(summary)) => Ok(summary),
-        Ok(None) => Err(TitleError::Failed),
+        Ok(None) => Err(TitleError::Failed(TitleFailure::Other)),
         Err(e) => Err(TitleError::Store(e)),
     }
 }
@@ -214,16 +264,42 @@ pub fn build_prompt(messages: &[TitleMessage]) -> Option<String> {
     ))
 }
 
+/// Openers of a model that declines instead of titling; matched on the lower-cased first line.
+const REFUSAL_OPENERS: [&str; 8] = [
+    "i can't",
+    "i can\u{2019}t",
+    "i cannot",
+    "i'm sorry",
+    "i\u{2019}m sorry",
+    "sorry",
+    "i apologize",
+    "as an ai",
+];
+
+/// Whether a reply line reads like a refusal ("I can't help with that"), however short.
+fn reads_as_refusal(line: &str) -> bool {
+    let l = line
+        .trim_start_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    REFUSAL_OPENERS.iter().any(|p| l.starts_with(p))
+}
+
 const QUOTES: &[char] = &['"', '\'', '`', '“', '”', '‘', '’', '«', '»'];
 const TRAILING: &[char] = &['.', ',', ';', ':', '!', '?', '…', '。'];
 
 /// Strip markdown, quotes, a "Title:" label and trailing punctuation; collapse whitespace; cap at
-/// [`MAX_TITLE_CHARS`] on a word boundary. `None` for an empty reply, several lines (the model
-/// explained itself) or a sentence-length reply.
+/// [`MAX_TITLE_CHARS`] on a word boundary. Lenient about layout: lead-in lines that end in `:`
+/// ("Here's a title:") are skipped and only the first line after them counts (a model that
+/// explains itself afterwards is cut there). Strict about content: a line of more than
+/// [`MAX_TITLE_WORDS`] words is a sentence, not a title, and is refused; `None` too when nothing
+/// usable is left.
 pub fn sanitize_title(raw: &str) -> Option<String> {
-    let mut lines = raw.lines().map(str::trim).filter(|l| !l.is_empty());
+    let mut lines = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.ends_with(':'));
     let line = lines.next()?;
-    if lines.next().is_some() {
+    if reads_as_refusal(line) {
         return None;
     }
     let mut t: String = line
@@ -269,30 +345,60 @@ pub fn parse_output(stdout: &str) -> Option<String> {
     sanitize_title(v.get("result")?.as_str()?)
 }
 
-/// Ask for a title through `asker`. Blocking up to its timeout: blocking thread only. `None` on
-/// any failure; nothing about the text is logged.
+/// Ask for a title through `asker`, the candidates in order, the first success wins. Blocking up
+/// to each call's timeout: blocking thread only. Nothing about the text is logged: one warning
+/// per failed candidate (its class) and one when all fail.
+pub fn suggest_checked(
+    asker: &dyn TitleAsker,
+    setting: Option<&str>,
+    chat_model: Option<&str>,
+    messages: &[TitleMessage],
+) -> Result<String, TitleFailure> {
+    let prompt = build_prompt(messages).ok_or(TitleFailure::Other)?;
+    let candidates = asker.candidates(setting, chat_model);
+    let mut worst: Option<TitleFailure> = None;
+    for model in &candidates {
+        let started = std::time::Instant::now();
+        match asker.ask(model.as_deref(), SYSTEM_PROMPT, &prompt) {
+            Ok(title) => {
+                log::debug!(
+                    target: "agent",
+                    "agent: title call finished (model: {}, {} ms)",
+                    if model.is_some() { "named" } else { "default" },
+                    started.elapsed().as_millis()
+                );
+                return Ok(title);
+            }
+            Err(f) => {
+                log::warn!(
+                    target: "agent",
+                    "agent: title call failed (model: {}, {}, {} ms)",
+                    if model.is_some() { "named" } else { "default" },
+                    f.describe(),
+                    started.elapsed().as_millis()
+                );
+                worst = Some(worst.map_or(f, |w| w.worst(f)));
+            }
+        }
+    }
+    let worst = worst.unwrap_or(TitleFailure::NoModel);
+    log::warn!(
+        target: "agent",
+        "agent: no title ({} candidate(s) tried, {})",
+        candidates.len(),
+        worst.describe()
+    );
+    Err(worst)
+}
+
+/// [`suggest_checked`] without the reason.
 pub fn suggest(
     asker: &dyn TitleAsker,
     setting: Option<&str>,
     chat_model: Option<&str>,
     messages: &[TitleMessage],
 ) -> Option<String> {
-    let prompt = build_prompt(messages)?;
-    for model in asker.candidates(setting, chat_model) {
-        let started = std::time::Instant::now();
-        let title = asker.ask(model.as_deref(), SYSTEM_PROMPT, &prompt);
-        log::debug!(
-            target: "agent",
-            "agent: title call finished (model: {}, ok: {}, {} ms)",
-            if model.is_some() { "named" } else { "default" },
-            title.is_some(),
-            started.elapsed().as_millis()
-        );
-        if title.is_some() {
-            return title;
-        }
-    }
-    None
+    suggest_checked(asker, setting, chat_model, messages).ok()
 }
 
 #[cfg(test)]
@@ -364,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitizer_strips_decoration_and_rejects_junk() {
+    fn sanitizer_strips_decoration_skips_lead_ins_and_refuses_sentences() {
         assert_eq!(
             sanitize_title("  \"Planning the Q4 review.\"  ").as_deref(),
             Some("Planning the Q4 review")
@@ -380,7 +486,31 @@ mod tests {
         assert_eq!(sanitize_title(""), None);
         assert_eq!(sanitize_title("  \n "), None);
         assert_eq!(sanitize_title("\"\""), None);
-        assert_eq!(sanitize_title("Budget plan\nHere is why I chose it"), None);
+        // lenient: the first line is the title, the rest is the model explaining itself
+        assert_eq!(
+            sanitize_title("\n\n**Title:** \"Budget plan.\"\nHere is why I chose it").as_deref(),
+            Some("Budget plan")
+        );
+        // a lead-in line that ends in a colon is skipped
+        assert_eq!(
+            sanitize_title("Here's a title:\nBudget plan").as_deref(),
+            Some("Budget plan")
+        );
+        assert_eq!(
+            sanitize_title("Title:\n\"Budget plan\"").as_deref(),
+            Some("Budget plan")
+        );
+        // a refusal is no title, however short, and the rest of its reply does not become one
+        for refusal in [
+            "I can't help with that.",
+            "I cannot title this\nBut here is why:\nBudget plan",
+            "I'm sorry, but I can't do that.\n\nBudget plan",
+            "Sorry",
+            "As an AI model I do not title chats",
+        ] {
+            assert_eq!(sanitize_title(refusal), None, "{refusal}");
+        }
+        // a sentence is no title
         assert_eq!(
             sanitize_title("I am sorry but I cannot help with that request at all today ok"),
             None
@@ -455,7 +585,7 @@ case "$MODE" in
   ok) printf '{"is_error":false,"result":"\\"Planning the Q4 review.\\"","total_cost_usd":0.0002}\n';;
   haiku-refused) if [ "$MODEL" = haiku ]; then echo "model unavailable" >&2; exit 1; fi
     printf '{"is_error":false,"result":"Fallback title","total_cost_usd":0.001}\n';;
-  junk) printf '{"is_error":false,"result":"Here you go\\nPlanning"}\n';;
+  junk) printf '{"is_error":false,"result":"Here you go:\\nPlanning"}\n';;
   error-result) printf '{"is_error":true,"result":"API Error: 500"}\n'; exit 1;;
   hang) sleep 300;;
   *) exit 2;;
@@ -555,8 +685,10 @@ esac
     }
 
     #[test]
-    fn failures_are_quiet_and_junk_is_refused() {
-        for mode in ["junk", "error-result", "crash"] {
+    fn failures_are_quiet() {
+        // a verbose reply is cleaned into a title (its first line), not refused
+        assert_eq!(run(&fake("junk"), None).as_deref(), Some("Planning"));
+        for mode in ["error-result", "crash"] {
             let f = fake(mode);
             assert_eq!(run(&f, None), None, "{mode}");
         }
@@ -652,10 +784,13 @@ esac
 
     #[test]
     fn a_failed_call_keeps_the_title() {
-        let f = fake("junk");
+        let f = fake("error-result");
         let (_d, root) = vault_with(&basic_note());
         chat_store::action(&root, CHAT, ChatAction::Rename, Some("Mine"), true).unwrap();
-        assert!(matches!(regenerate(&f, &root), Err(TitleError::Failed)));
+        assert!(matches!(
+            regenerate(&f, &root),
+            Err(TitleError::Failed(TitleFailure::Other))
+        ));
         assert_eq!(title_of(&root), ("Mine".into(), TitleSource::User));
     }
 

@@ -294,7 +294,9 @@ impl Policy for ModePolicy {
     }
 
     fn known_agents(&self) -> Vec<String> {
-        std::iter::once(config::AGENT.to_string())
+        [config::AGENT, config::TITLE_WRITER_AGENT]
+            .map(String::from)
+            .into_iter()
             .chain(registry().roles.iter().map(|r| backend_name(&r.id)))
             .collect()
     }

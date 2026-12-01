@@ -620,6 +620,7 @@ fn the_title_call_uses_a_throwaway_session_on_the_cheap_model_and_removes_it() {
     assert_eq!(create.2["model"]["providerID"], "fake");
     assert_eq!(create.2["model"]["id"], "cheap");
     assert_eq!(create.2["permissions"][0]["effect"], "deny");
+    assert_eq!(create.2["agent"], "writer-title");
     let generate = seen
         .iter()
         .position(|(_, p, _)| p.ends_with("/generate"))
@@ -677,6 +678,117 @@ fn title_with(
     (title, launcher, owed, keep)
 }
 
+const TITLE_CHAT: &str = "5328964b-5fe4-4e06-8843-5cf92bdc9e7c";
+
+type TitleHandler =
+    Box<dyn Fn(&super::fake_server_tests::Req) -> Option<(u16, serde_json::Value)> + Send + Sync>;
+
+/// A saved chat note of one finished exchange, titled through the OpenCode asker with the
+/// chat's own model only (no cheap tier set): what an OpenCode chat on a default setup does.
+fn title_a_saved_chat(
+    action: crate::agent::chat_store::ChatAction,
+    user_title: Option<&str>,
+    handler: Option<TitleHandler>,
+) -> (
+    Result<crate::agent::events::ChatSummary, crate::agent::title::TitleError>,
+    String,
+    Arc<FakeLauncher>,
+    Rig2,
+) {
+    use crate::agent::backend::HelperCtx;
+    use crate::agent::chat_store;
+    let (_v, root) = vault();
+    let note = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/agent-chat-notes/basic.md"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("Projects/Demo")).unwrap();
+    chat_store::save(&root, TITLE_CHAT, &note, None).unwrap();
+    if let Some(t) = user_title {
+        chat_store::action(
+            &root,
+            TITLE_CHAT,
+            chat_store::ChatAction::Rename,
+            Some(t),
+            true,
+        )
+        .unwrap();
+    }
+    let r = rig();
+    r.servers.ensure_up("main", &root).unwrap();
+    if let Some(h) = handler {
+        *r.launcher.current().server.shared.handler.lock() = Some(h);
+    }
+    let (backend, launcher, _servers, keep) = backend_and_servers(r);
+    let spawner = Spawner::detached();
+    let asker = backend
+        .ops()
+        .titler(&HelperCtx {
+            spawner: &spawner,
+            program: Path::new("opencode"),
+            cwd: &root,
+            label: "main",
+            root: &root,
+        })
+        .unwrap();
+    let result = crate::agent::title::title_chat(
+        &*asker,
+        &root,
+        TITLE_CHAT,
+        None,
+        Some("fake/chat"),
+        action,
+    );
+    let (summary, _) = chat_store::load(&root, TITLE_CHAT).unwrap();
+    (result, summary.title, launcher, keep)
+}
+
+#[test]
+fn the_automatic_title_of_a_finished_chat_is_applied_on_the_chats_model() {
+    use crate::agent::chat_store::ChatAction;
+    let (result, stored, launcher, _keep) = title_a_saved_chat(ChatAction::AutoTitle, None, None);
+    let summary = result.expect("the title came");
+    assert_eq!(summary.title, "OpenCode Spike Session");
+    assert_eq!(stored, "OpenCode Spike Session");
+    let seen = requests(&launcher);
+    let create = seen
+        .iter()
+        .find(|(m, p, _)| m == "POST" && p == "/api/session")
+        .unwrap();
+    assert_eq!(create.2["model"]["id"], "chat");
+}
+
+#[test]
+fn regenerate_replaces_a_title_the_user_chose() {
+    use crate::agent::chat_store::ChatAction;
+    let (result, stored, _l, _keep) =
+        title_a_saved_chat(ChatAction::RegenerateTitle, Some("Mine"), None);
+    assert!(result.is_ok());
+    assert_eq!(stored, "OpenCode Spike Session");
+}
+
+#[test]
+fn a_generate_error_is_a_failure_the_caller_can_show_and_keeps_the_title() {
+    use crate::agent::chat_store::ChatAction;
+    use crate::agent::title::TitleError;
+    let (result, stored, _l, _keep) = title_a_saved_chat(
+        ChatAction::RegenerateTitle,
+        Some("Mine"),
+        Some(Box::new(|req| {
+            req.path
+                .ends_with("/generate")
+                .then(|| (503, serde_json::json!({"_tag": "ServiceUnavailableError"})))
+        })),
+    );
+    assert!(matches!(
+        result,
+        Err(TitleError::Failed(
+            crate::agent::title::TitleFailure::Provider
+        ))
+    ));
+    assert_eq!(stored, "Mine");
+}
+
 #[test]
 fn a_failed_generate_still_deletes_the_title_session() {
     let (title, launcher, owed, _keep) = title_with(|req| {
@@ -723,21 +835,308 @@ fn a_title_session_does_not_count_as_a_running_turn_nor_hold_a_reload() {
 }
 
 #[test]
-fn without_a_usable_model_there_is_no_title_call_at_all() {
+fn without_a_usable_model_name_the_title_call_uses_the_servers_default_model() {
     use crate::agent::title::{suggest, TitleMessage, TitleRole};
     let (_v, root) = vault();
     let r = rig();
     let server = r.servers.ensure_up("main", &root).unwrap();
     let launcher = Arc::clone(&r.launcher);
-    let asker = super::driver::titler_for(server, root.clone(), std::sync::Arc::new(|_| {}));
+    let asker = super::driver::titler_for(
+        server,
+        root.clone(),
+        std::sync::Arc::new(|_| {}),
+        std::sync::Arc::new(|_| false),
+    );
     let messages = [TitleMessage {
         role: TitleRole::User,
         text: "hello there".into(),
     }];
-    assert_eq!(suggest(&*asker, Some("haiku"), None, &messages), None);
+    // "haiku" is no provider/model: the only candidate is the server's own default
+    assert_eq!(
+        suggest(&*asker, Some("haiku"), None, &messages).as_deref(),
+        Some("OpenCode Spike Session")
+    );
+    let seen = requests(&launcher);
+    let create = seen
+        .iter()
+        .find(|(m, p, _)| m == "POST" && p == "/api/session")
+        .expect("a session was made");
+    assert_eq!(
+        create.2["model"]["id"], "default",
+        "the server's default, named"
+    );
+}
+
+#[test]
+fn a_provider_failure_on_the_first_model_falls_through_to_the_next() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_calls = Arc::clone(&calls);
+    let (title, launcher, owed, _keep) = title_with(move |req| {
+        if !req.path.ends_with("/generate") {
+            return None;
+        }
+        // the first generate hits the free usage limit, the next one answers
+        (seen_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0).then(|| {
+            (
+                503,
+                serde_json::json!({"_tag": "ServiceUnavailableError", "message": "Free usage limit reached"}),
+            )
+        })
+    });
+    assert_eq!(title.as_deref(), Some("OpenCode Spike Session"));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // each candidate had its own session, and both are gone
+    let seen = requests(&launcher);
+    let made: Vec<_> = seen
+        .iter()
+        .filter(|(m, p, _)| m == "POST" && p == "/api/session")
+        .collect();
+    assert_eq!(made.len(), 2);
+    assert_eq!(made[0].2["model"]["id"], "cheap");
+    assert_eq!(
+        made[1].2["model"]["id"], "default",
+        "the server's default came next"
+    );
+    assert_eq!(
+        seen.iter().filter(|(m, _, _)| m == "DELETE").count(),
+        2,
+        "both throwaway sessions were deleted"
+    );
+    assert!(owed.is_empty());
+}
+
+#[test]
+fn a_verbose_multi_line_reply_is_cleaned_into_a_title() {
+    let (title, _l, _o, _keep) = title_with(|req| {
+        req.path.ends_with("/generate").then(|| {
+            (
+                200,
+                serde_json::json!({"data": {
+                    "text": "\n**Title:** \"Plan My Week.\"\n\nI chose this because the chat is about planning.",
+                    "tokens": {}, "cost": 0
+                }}),
+            )
+        })
+    });
+    assert_eq!(title.as_deref(), Some("Plan My Week"));
+}
+
+#[test]
+fn the_title_runs_on_the_title_agent_never_the_chats_persona() {
+    let (_title, launcher, _o, _keep) = title_with(|_| None);
+    let seen = requests(&launcher);
+    let create = seen
+        .iter()
+        .find(|(m, p, _)| m == "POST" && p == "/api/session")
+        .expect("a session was made");
+    assert_eq!(create.2["agent"], "writer-title");
+    assert_ne!(create.2["agent"], "writer");
+    // the prompt alone goes: the agent holds the system prompt
+    let generate = seen
+        .iter()
+        .find(|(_, p, _)| p.ends_with("/generate"))
+        .unwrap();
+    assert!(!generate.2["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("You write short titles"));
+}
+
+#[test]
+fn a_switched_off_title_model_is_never_asked() {
+    let (_v, root) = vault();
+    let r = rig();
+    let server = r.servers.ensure_up("main", &root).unwrap();
+    let asker = super::driver::titler_for(
+        server,
+        root.clone(),
+        std::sync::Arc::new(|_| {}),
+        std::sync::Arc::new(|m| m.providerID == "off"),
+    );
+    assert_eq!(
+        asker.candidates(Some("off/cheap"), Some("fake/chat")),
+        vec![
+            Some("fake/chat".to_string()),
+            Some("fake/default".to_string())
+        ],
+        "the switched-off cheap model is skipped; the chat's, then the default, remain"
+    );
+}
+
+#[test]
+fn a_switched_off_default_leaves_no_third_candidate_and_no_third_session() {
+    let (_v, root) = vault();
+    let r = rig();
+    let server = r.servers.ensure_up("main", &root).unwrap();
+    let asker = super::driver::titler_for(
+        Arc::clone(&server),
+        root.clone(),
+        std::sync::Arc::new(|_| {}),
+        std::sync::Arc::new(|m| m.id == "default"),
+    );
+    assert_eq!(
+        asker.candidates(Some("fake/cheap"), Some("fake/chat")),
+        vec![
+            Some("fake/cheap".to_string()),
+            Some("fake/chat".to_string())
+        ]
+    );
+    // nothing usable at all: no model to ask
+    let none = super::driver::titler_for(
+        server,
+        root.clone(),
+        std::sync::Arc::new(|_| {}),
+        std::sync::Arc::new(|_| true),
+    );
+    assert!(none.candidates(Some("fake/cheap"), None).is_empty());
+    // and no candidate is no call: the reason is `NoModel`
+    let messages = [crate::agent::title::TitleMessage {
+        role: crate::agent::title::TitleRole::User,
+        text: "hello there".into(),
+    }];
+    assert_eq!(
+        crate::agent::title::suggest_checked(&*none, Some("fake/cheap"), None, &messages),
+        Err(crate::agent::title::TitleFailure::NoModel)
+    );
+    assert!(!requests(&r.launcher)
+        .iter()
+        .any(|(m, p, _)| m == "POST" && p == "/api/session"));
+}
+
+#[test]
+fn a_cold_server_lists_the_title_agent_late_and_the_title_still_comes() {
+    let lists = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&lists);
+    let (title, launcher, _o, _keep) = title_with(move |req| {
+        if req.method == "GET" && req.path == "/api/agent" {
+            // the first two lists are the server's built-in agents: Writer's file is not in force yet
+            if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                return Some((
+                    200,
+                    serde_json::json!({"data": [
+                        {"id": "build", "mode": "primary", "hidden": false},
+                        {"id": "summary", "mode": "primary", "hidden": true}
+                    ]}),
+                ));
+            }
+        }
+        None
+    });
+    assert_eq!(title.as_deref(), Some("OpenCode Spike Session"));
+    assert!(lists.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+    // no session was made before the agent was there
+    let seen = requests(&launcher);
+    let first_list = seen.iter().position(|(_, p, _)| p == "/api/agent").unwrap();
+    let create = seen
+        .iter()
+        .position(|(m, p, _)| m == "POST" && p == "/api/session")
+        .unwrap();
+    assert!(create > first_list);
+}
+
+#[test]
+fn a_slow_generate_ends_with_its_session_gone_before_the_next_candidate_starts() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    let (title, launcher, _o, _keep) = title_with(move |req| {
+        if !req.path.ends_with("/generate") {
+            return None;
+        }
+        if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            return Some((503, serde_json::json!({"_tag": "ServiceUnavailableError"})));
+        }
+        None
+    });
+    assert_eq!(title.as_deref(), Some("OpenCode Spike Session"));
+    let seen = requests(&launcher);
+    let first_delete = seen
+        .iter()
+        .position(|(m, p, _)| m == "DELETE" && p.starts_with("/api/session/ses_"))
+        .unwrap();
+    let creates: Vec<usize> = seen
+        .iter()
+        .enumerate()
+        .filter(|(_, (m, p, _))| m == "POST" && p == "/api/session")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(creates.len(), 2);
+    assert!(
+        creates[1] > first_delete,
+        "the second session is made only after the first has ended"
+    );
+}
+
+#[test]
+fn a_session_create_that_outlasts_the_budget_sends_no_generate_and_fails_within_it() {
+    let started = std::time::Instant::now();
+    let (title, launcher, _owed, _keep) = title_with(|req| {
+        if req.method == "POST" && req.path == "/api/session" {
+            std::thread::sleep(std::time::Duration::from_millis(2500));
+        }
+        None
+    });
+    assert_eq!(title, None);
     assert!(!requests(&launcher)
         .iter()
-        .any(|(_, p, _)| p == "/api/session" || p.ends_with("/generate")));
+        .any(|(_, p, _)| p.ends_with("/generate")));
+    // the budget of a call is one second here: two candidates, each cut at its deadline
+    assert!(started.elapsed() < std::time::Duration::from_secs(6));
+}
+
+#[test]
+fn a_generate_that_hangs_past_its_deadline_is_cut_and_its_session_deleted_not_leaked() {
+    let (title, launcher, owed, _keep) = title_with(|req| {
+        if req.path.ends_with("/generate") {
+            std::thread::sleep(std::time::Duration::from_millis(2500));
+        }
+        None
+    });
+    assert_eq!(title, None);
+    let seen = requests(&launcher);
+    let made = seen
+        .iter()
+        .filter(|(m, p, _)| m == "POST" && p == "/api/session")
+        .count();
+    let deleted = seen
+        .iter()
+        .filter(|(m, p, _)| m == "DELETE" && p.starts_with("/api/session/ses_"))
+        .count();
+    assert!(made >= 1);
+    assert_eq!(deleted, made, "every throwaway session was deleted");
+    assert!(
+        owed.is_empty(),
+        "none was left owed (`leaked` never called)"
+    );
+}
+
+#[test]
+fn the_title_agent_was_captured_primary_and_hidden_on_a_real_server() {
+    let all: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            super::events_tests::feature_dir().join("fixtures/title-agent.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let agents = all["agents"]["body"]["data"].as_array().unwrap();
+    let ours = agents.iter().find(|a| a["id"] == "writer-title").unwrap();
+    assert_eq!(ours["mode"], "primary");
+    assert_eq!(ours["hidden"], true);
+    // the session took the agent, and the usage limit on generate is a 503 with a tag
+    assert_eq!(all["create"]["body"]["data"]["agent"], "writer-title");
+    assert_eq!(all["generate"]["status"], 503);
+    assert_eq!(all["generate"]["body"]["_tag"], "ServiceUnavailableError");
+    assert!(all["default_model"]["body"]["data"]["providerID"].is_string());
+}
+
+#[test]
+fn no_role_of_the_registry_is_the_title_agent() {
+    use crate::agent::roles::{backend_name, registry};
+    assert!(registry()
+        .roles
+        .iter()
+        .all(|r| backend_name(&r.id) != super::config::TITLE_WRITER_AGENT));
 }
 
 // ---------------------------------------------------------------------------------------------

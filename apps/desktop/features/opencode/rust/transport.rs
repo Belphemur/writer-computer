@@ -137,6 +137,28 @@ const AGENT_POLL: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 2
 const START_STALL: Duration = Duration::from_secs(90);
 /// What a chat is told when the server took the message and never started it.
 const NOT_STARTED: &str = "OpenCode took the message but did not start it. Check that a provider is connected, then send again.";
+
+/// The server's agent list once it holds `agent` (any list when `None`): a server that has just
+/// started answers with its built-in agents for a moment before Writer's file is in force, so
+/// the list is polled. `Ok(None)` at `until`; an error of the request itself is the error. The
+/// one wait, for a chat's start and for a title call.
+pub(super) async fn agents_when_loaded(
+    client: &Client,
+    agent: Option<&str>,
+    until: tokio::time::Instant,
+) -> Result<Option<Vec<serde_json::Value>>, ApiError> {
+    while tokio::time::Instant::now() < until {
+        let Ok(list) = tokio::time::timeout_at(until, client.get(&api::AGENTS, &[])).await else {
+            break;
+        };
+        let agents = list?["data"].as_array().cloned().unwrap_or_default();
+        if agent.is_none_or(|s| agents.iter().any(|a| a["id"] == s)) {
+            return Ok(Some(agents));
+        }
+        tokio::time::sleep(AGENT_POLL).await;
+    }
+    Ok(None)
+}
 /// The name of Writer's own instruction entry of a session.
 pub const INSTRUCTION_KEY: &str = "writer";
 /// What a skipped question tells the model.
@@ -968,19 +990,9 @@ impl TInner {
         while tokio::time::Instant::now() < until {
             // the gate's own deadline is a refusal with the reason, never `ApiError::Timeout`: that
             // reads as "the server is down" and ends the chat with no card
-            let Ok(list) = tokio::time::timeout_at(until, client.get(&api::AGENTS, &[])).await
-            else {
+            let Some(agents) = agents_when_loaded(client, sentinel.as_deref(), until).await? else {
                 break;
             };
-            let list = list?;
-            let agents = list["data"].as_array().cloned().unwrap_or_default();
-            let loaded = sentinel
-                .as_deref()
-                .is_none_or(|s| agents.iter().any(|a| a["id"] == s));
-            if !loaded {
-                tokio::time::sleep(AGENT_POLL).await;
-                continue;
-            }
             // (a) needs Writer's agent names; (b) and (c) never wait on them
             let foreign = if ours.is_empty() {
                 Vec::new()

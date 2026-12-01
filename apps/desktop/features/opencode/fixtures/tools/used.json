@@ -4,6 +4,7 @@
     "GET /api/info",
     "GET /api/event",
     "GET /api/model",
+    "GET /api/model/default",
     "GET /api/provider",
     "GET /api/mcp",
     "GET /api/config",

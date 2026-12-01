@@ -81,6 +81,8 @@ export const REGENERATE_REFUSAL_TEXT: Record<RegenerateRefusal, string> = {
   unavailable: `${DEFAULT_PRODUCT} is turned off. Turn it on in Settings > Features.`,
   "no-reply": "This chat has no reply to title yet.",
   failed: "Could not generate a title. The old one is kept.",
+  "provider-failed": "Could not generate a title: provider limit or error. The old one is kept.",
+  "no-model": "Could not generate a title: no model. Pick a model or set the cheap tier.",
 };
 
 /** The sentence for a refusal, naming the chat's agent (`product` of its backend descriptor) when

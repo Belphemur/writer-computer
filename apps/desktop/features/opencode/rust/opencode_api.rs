@@ -174,6 +174,8 @@ routes! {
     /// The one server-wide SSE stream.
     EVENT = Get "/api/event";
     MODELS = Get "/api/model";
+    /// `?location[directory]=` (deepObject): the model the server runs a session on when none is named.
+    MODEL_DEFAULT = Get "/api/model/default";
     PROVIDERS = Get "/api/provider";
     MCP = Get "/api/mcp";
     /// The config documents (the user's, Writer's), each with its parsed `info`: the names step.

@@ -57,4 +57,11 @@ describe("refusal wording", () => {
     expect(refusalText("unavailable", "OpenCode")).toContain("OpenCode is turned off");
     expect(refusalText("no-binary")).toContain("Claude Code");
   });
+
+  it("names the cause class of a failed title, never a title or a prompt", () => {
+    expect(refusalText("provider-failed", "OpenCode")).toContain(
+      "Could not generate a title: provider",
+    );
+    expect(refusalText("no-model", "OpenCode")).toContain("Could not generate a title: no model");
+  });
 });

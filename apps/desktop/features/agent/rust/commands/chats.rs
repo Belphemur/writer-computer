@@ -252,7 +252,7 @@ pub async fn agent_auto_title<R: Runtime>(
             chat_model.as_deref(),
             ChatAction::AutoTitle,
         )
-        .inspect_err(|_| log::debug!(target: "agent", "agent: no automatic title applied"))
+        .inspect_err(|e| log::warn!(target: "agent", "agent: no automatic title applied ({})", title::reason(e)))
         .ok())
     })
     .await
@@ -268,8 +268,12 @@ pub enum RegenerateRefusal {
     Unavailable,
     /// The chat has no assistant reply yet.
     NoReply,
-    /// The call failed or answered junk; the old title stays.
+    /// The call failed or answered nothing usable; the old title stays.
     Failed,
+    /// The model's provider failed or refused (a usage or rate limit, a 5xx); the old title stays.
+    ProviderFailed,
+    /// No usable model to ask (none set, none of the chat's, all switched off).
+    NoModel,
 }
 
 #[derive(Debug, Serialize, specta::Type)]
@@ -326,25 +330,32 @@ pub async fn agent_regenerate_title<R: Runtime>(
         }) else {
             return refused(RegenerateRefusal::NoBinary);
         };
-        Ok(
-            match title::title_chat(
-                &*asker,
-                &root,
-                &chat_id,
-                title_model.as_deref(),
-                None,
-                ChatAction::RegenerateTitle,
-            ) {
-                Ok(summary) => RegenerateOutcome::Done { summary },
-                Err(title::TitleError::NoReply) => RegenerateOutcome::Refused {
-                    reason: RegenerateRefusal::NoReply,
-                },
-                Err(title::TitleError::Failed) => RegenerateOutcome::Refused {
-                    reason: RegenerateRefusal::Failed,
-                },
-                Err(title::TitleError::Store(e)) => return Err(store_err(e)),
+        let result = title::title_chat(
+            &*asker,
+            &root,
+            &chat_id,
+            title_model.as_deref(),
+            None,
+            ChatAction::RegenerateTitle,
+        );
+        if let Err(e) = &result {
+            log::warn!(target: "agent", "agent: regenerate title refused ({})", title::reason(e));
+        }
+        Ok(match result {
+            Ok(summary) => RegenerateOutcome::Done { summary },
+            Err(title::TitleError::NoReply) => RegenerateOutcome::Refused {
+                reason: RegenerateRefusal::NoReply,
             },
-        )
+            Err(title::TitleError::Failed(why)) => RegenerateOutcome::Refused {
+                reason: match why {
+                    title::TitleFailure::NoModel => RegenerateRefusal::NoModel,
+                    title::TitleFailure::Provider => RegenerateRefusal::ProviderFailed,
+                    title::TitleFailure::Rejected => RegenerateRefusal::Failed,
+                    title::TitleFailure::Other => RegenerateRefusal::Failed,
+                },
+            },
+            Err(title::TitleError::Store(e)) => return Err(store_err(e)),
+        })
     })
     .await
 }

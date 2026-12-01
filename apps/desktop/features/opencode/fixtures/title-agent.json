@@ -1,0 +1,78 @@
+{
+ "agents": {
+  "status": 200,
+  "body": {
+   "data": [
+    {
+     "id": "compaction",
+     "mode": "primary",
+     "hidden": true
+    },
+    {
+     "id": "summary",
+     "mode": "primary",
+     "hidden": true
+    },
+    {
+     "id": "writer-title",
+     "mode": "primary",
+     "hidden": true
+    }
+   ]
+  }
+ },
+ "default_model": {
+  "status": 200,
+  "body": {
+   "data": {
+    "id": "step-5",
+    "modelID": "step-5",
+    "providerID": "opencode-go"
+   }
+  }
+ },
+ "create": {
+  "status": 200,
+  "body": {
+   "data": {
+    "id": "ses_FIXTURE",
+    "agent": "writer-title",
+    "model": {
+     "id": "beam-free",
+     "providerID": "opencode",
+     "variant": "default"
+    },
+    "cost": 0,
+    "tokens": {
+     "input": 0,
+     "output": 0,
+     "reasoning": 0,
+     "cache": {
+      "read": 0,
+      "write": 0
+     }
+    },
+    "permissions": [
+     {
+      "action": "*",
+      "resource": "*",
+      "effect": "deny"
+     }
+    ]
+   }
+  }
+ },
+ "generate": {
+  "status": 503,
+  "body": {
+   "_tag": "ServiceUnavailableError",
+   "message": "Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go",
+   "service": "session generation"
+  }
+ },
+ "delete": {
+  "status": 204,
+  "body": null
+ },
+ "note": "Captured 2026-11-30 against opencode 2.4.3 `serve` (127.0.0.1, random port and password, temp cwd, Writer-style config file with `writer-title` primary+hidden, free model opencode/beam-free). `agents` is the list once the config loaded (the first list, right after the start, holds only OpenCode's own built-ins). `generate` answered 503 ServiceUnavailableError (free usage limit): the answer to a usage limit on generate is exactly this one, the success body is NOT captured."
+}
