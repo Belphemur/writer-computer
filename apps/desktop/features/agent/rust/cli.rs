@@ -19,7 +19,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             NO_FLAGS,
             NO_FORMATS,
             None,
-            writes,
+            destroys,
             cmd_project::project_archive
         )
     },
@@ -33,7 +33,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             NO_FLAGS,
             NO_FORMATS,
             None,
-            writes,
+            destroys,
             cmd_project::project_unarchive
         )
     },

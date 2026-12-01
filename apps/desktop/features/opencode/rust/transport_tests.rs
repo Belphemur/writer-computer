@@ -654,6 +654,7 @@ fn under_accept_edits_writer_answers_the_chats_own_edits_and_nothing_else() {
 fn asked_via(id: &str, action: &str, resource: &str, call: &str) -> String {
     json!({"id": "e", "created": 1, "type": "permission.asked", "data": {
         "id": id, "sessionID": SESSION, "action": action, "resources": [resource], "save": [],
+        "metadata": {"input": {}},
         "source": {"type": "tool", "messageID": "msg_fake0002", "id": call}}})
     .to_string()
 }
@@ -675,7 +676,7 @@ fn codemode_asks(mode: AgentPermissionMode) -> Vec<&'static str> {
     tool_started(&fake, "call_fetch", "webfetch");
     let asks = [
         // an inner call of the script: a Writer tool that writes, and a core action
-        ("per_inner_write", "writer_note_create", "*", "call_exec"),
+        ("per_inner_write", "writer_create", "*", "call_exec"),
         (
             "per_inner_other",
             "opencode_list_mcp_resources",
@@ -684,7 +685,7 @@ fn codemode_asks(mode: AgentPermissionMode) -> Vec<&'static str> {
         ),
         ("per_inner_slack", "slack_send_message", "*", "call_exec"),
         // the same action asked by a direct call, and a call nobody announced
-        ("per_direct", "writer_note_create", "*", "call_direct"),
+        ("per_direct", "writer_create", "*", "call_direct"),
         ("per_web", "webfetch", "https://example.com", "call_fetch"),
     ];
     for (id, action, resource, call) in asks {
@@ -698,15 +699,11 @@ fn codemode_asks(mode: AgentPermissionMode) -> Vec<&'static str> {
 }
 
 #[test]
-fn in_auto_every_inner_call_of_a_codemode_script_is_answered_once_and_nothing_direct() {
+fn in_auto_every_inner_call_of_a_codemode_script_is_answered_once_and_a_direct_call_only_if_writers(
+) {
     let (r, fake) = chat_in(AgentPermissionMode::Auto);
     tool_started(&fake, "call_exec", "execute");
-    fake.emit(&asked_via(
-        "per_inner",
-        "writer_note_create",
-        "*",
-        "call_exec",
-    ));
+    fake.emit(&asked_via("per_inner", "writer_create", "*", "call_exec"));
     wait_for("the inner call answered", 10, || {
         replied(&fake, "per_inner")
     });
@@ -722,19 +719,69 @@ fn in_auto_every_inner_call_of_a_codemode_script_is_answered_once_and_nothing_di
         .all(|q| q.body["permissions"] == json!([])));
     assert_eq!(
         codemode_asks(AgentPermissionMode::Auto),
-        vec!["per_inner_write", "per_inner_other", "per_inner_slack"]
+        vec![
+            "per_inner_write",
+            "per_inner_other",
+            "per_inner_slack",
+            "per_direct"
+        ]
     );
 }
 
+/// ADR 2026-11-30, amended 2026-12-01: outside `auto`, Writer answers its own MCP tools (inside a
+/// script or direct) and nothing of another server; no mode writes a session rule for it.
 #[test]
-fn outside_auto_the_inner_calls_of_a_codemode_script_still_ask() {
+fn outside_auto_only_writers_own_tools_are_answered_inside_a_codemode_script_or_direct() {
     for mode in [
         AgentPermissionMode::Manual,
         AgentPermissionMode::AcceptEdits,
         AgentPermissionMode::DontAsk,
     ] {
-        assert!(codemode_asks(mode).is_empty(), "{mode:?}");
+        assert_eq!(
+            codemode_asks(mode),
+            vec!["per_inner_write", "per_direct"],
+            "{mode:?}"
+        );
+        let (_r, fake) = chat_in(mode);
+        tool_started(&fake, "call_exec", "execute");
+        fake.emit(&asked_via("per_w", "writer_create", "*", "call_exec"));
+        wait_for("the answer", 10, || replied(&fake, "per_w"));
+        assert_eq!(
+            fake.find("POST", "/permission/per_w/reply")[0].body["decision"],
+            "once"
+        );
+        assert!(fake
+            .find("PATCH", "")
+            .iter()
+            .all(|q| q.body["permissions"] == json!([])));
     }
+}
+
+/// An inner `create` is answered unless its own arguments (the permission's `metadata.input`, not
+/// the script) set `overwrite`.
+#[test]
+fn an_inner_create_with_overwrite_is_a_card_in_manual() {
+    let (r, fake) = chat_in(AgentPermissionMode::Manual);
+    tool_started(&fake, "call_exec", "execute");
+    let asked = |id: &str, input: Value| {
+        json!({"id": "e", "created": 1, "type": "permission.asked", "data": {
+            "id": id, "sessionID": SESSION, "action": "writer_create", "resources": ["*"],
+            "save": [], "metadata": {"input": input},
+            "source": {"type": "tool", "messageID": "msg_fake0002", "id": "call_exec"}}})
+        .to_string()
+    };
+    fake.emit(&asked("per_plain", json!({"name": "A"})));
+    fake.emit(&asked("per_over", json!({"name": "A", "overwrite": true})));
+    settle(&r, &fake);
+    assert!(replied(&fake, "per_plain"));
+    assert!(!replied(&fake, "per_over"));
+    assert!(has_card(&r, "per_over"));
+}
+
+/// Plan: Writer answers nothing (the server denies `execute` and Plan's own rules decide).
+#[test]
+fn in_plan_writer_answers_no_codemode_or_writer_tool_call() {
+    assert!(codemode_asks(AgentPermissionMode::Plan).is_empty());
 }
 
 /// The server showed the call `call` with its input (`session.tool.called`).

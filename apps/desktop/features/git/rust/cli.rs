@@ -96,7 +96,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             NO_FLAGS,
             &["text"],
             Some("text"),
-            writes,
+            destroys,
             restore_cmd
         )
     },
@@ -110,7 +110,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             NO_FLAGS,
             &["text"],
             Some("text"),
-            writes,
+            destroys,
             sync_cmd
         )
     },
@@ -124,7 +124,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             NO_FLAGS,
             &["text"],
             Some("text"),
-            writes,
+            destroys,
             resolve_cmd
         )
     },

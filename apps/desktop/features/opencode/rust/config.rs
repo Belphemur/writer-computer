@@ -25,8 +25,9 @@
 //! The permission modes are not in this file: only Plan has rules of the session (`modes.rs`), and
 //! Writer's own `once` replies are not rules at all. Pure except [`discover`].
 
+use super::adapter::OpencodeAdapter;
 use crate::agent::mcp_menu::{Applies, SwitchSpec};
-use crate::agent::mcp_wiring::{server_key, Launch, McpWiring};
+use crate::agent::mcp_wiring::{server_key, Launch, McpWiring, ToolsAdapter};
 use crate::agent::permission_update::rule_json;
 use crate::agent::project::{AGENTS_FILE, CLAUDE_FILE};
 use crate::agent::skills::SKILL_DIRS;
@@ -263,6 +264,14 @@ fn policy(action: &str, resource: &str, effect: &str) -> Value {
     json!({"action": action, "resource": resource, "effect": effect})
 }
 
+/// A server whose key starts with Writer's own prefix (`writer_`): its tools would be named like
+/// Writer's (`writer_<tool>`) and, in OpenCode, an action is only `<server>_<tool>`, so the policy
+/// that answers Writer's tools by name could not tell them apart. The namespace is reserved:
+/// such a server never starts.
+fn in_writer_namespace(name: &str) -> bool {
+    server_key(name).starts_with(&OpencodeAdapter.server_prefix(SERVER_NAME))
+}
+
 /// The policies: deny every MCP server, then allow Writer's own and each one switched on (order
 /// matters: the last match wins, so the deny comes first), then one deny per provider switched
 /// off.
@@ -271,7 +280,11 @@ pub fn policies(o: &Overrides) -> Vec<Value> {
         policy("mcp.use", "*", "deny"),
         policy("mcp.use", SERVER_NAME, "allow"),
     ];
-    let mut on: Vec<&String> = o.mcp_on.iter().filter(|n| *n != SERVER_NAME).collect();
+    let mut on: Vec<&String> = o
+        .mcp_on
+        .iter()
+        .filter(|n| *n != SERVER_NAME && !in_writer_namespace(n))
+        .collect();
     on.sort();
     on.dedup();
     out.extend(on.into_iter().map(|n| policy("mcp.use", n, "allow")));
@@ -319,6 +332,17 @@ pub fn overrides(mut doc: Value, o: &Overrides) -> Value {
                 servers.entry(name.clone()).or_insert_with(placeholder);
             }
         }
+        // the reserved namespace is off even when switched on, and our own entry (Writer's
+        // wiring) wins; without it the name is a disabled placeholder, so a global server named
+        // `writer` cannot stand in for Writer's tools
+        for name in o.mcp_known.iter().chain(&o.mcp_on) {
+            if in_writer_namespace(name) {
+                servers.insert(name.clone(), placeholder());
+            }
+        }
+        servers
+            .entry(SERVER_NAME.to_string())
+            .or_insert_with(placeholder);
     }
     doc
 }
@@ -794,6 +818,55 @@ mod tests {
         assert_eq!(servers["writer"]["command"][0], "/app/bin/writer");
     }
 
+    /// `writer` is reserved: ours wins when Writer wired it, and without the wiring a global
+    /// server of that name is a disabled placeholder, never a stand-in for Writer's tools.
+    #[test]
+    fn the_writer_name_is_ours_or_a_disabled_placeholder() {
+        let known = Overrides {
+            mcp_known: vec!["writer".into()],
+            ..Overrides::default()
+        };
+        let bare = build(&ConfigInput {
+            table: table(),
+            roles: None,
+            mcp: None,
+            found: &Discovered::default(),
+        });
+        let doc = overrides(bare, &known);
+        assert_eq!(doc["mcp"]["servers"]["writer"], placeholder());
+        let ours = fixture_doc()["mcp"]["servers"]["writer"].clone();
+        assert_eq!(
+            overrides(fixture_doc(), &known)["mcp"]["servers"]["writer"],
+            ours
+        );
+    }
+
+    /// The `writer_` namespace is reserved: such a server is off even when switched on (no allow
+    /// policy, a placeholder over whatever the document holds).
+    #[test]
+    fn a_server_in_the_writer_namespace_never_starts() {
+        let o = Overrides {
+            mcp_on: vec!["writer_git".into(), "g-a".into()],
+            mcp_known: vec!["writer_git".into(), "g-a".into()],
+            ..Overrides::default()
+        };
+        let doc = overrides(fixture_doc(), &o);
+        assert_eq!(doc["mcp"]["servers"]["writer_git"], placeholder());
+        assert!(doc["mcp"]["servers"].get("g-a").is_none());
+        let pols = policies(&o);
+        assert!(pols.iter().all(|p| p["resource"] != "writer_git"));
+        assert!(pols.iter().any(|p| p["resource"] == "g-a"));
+        // not known yet, only switched on
+        let o = Overrides {
+            mcp_on: vec!["writer_git".into()],
+            ..Overrides::default()
+        };
+        assert_eq!(
+            overrides(fixture_doc(), &o)["mcp"]["servers"]["writer_git"],
+            placeholder()
+        );
+    }
+
     #[test]
     fn the_users_agents_are_disabled_by_name_and_writers_own_never_are() {
         let doc = overridden_doc();
@@ -835,7 +908,8 @@ mod tests {
         // with nothing known the document still denies every server but Writer's
         let bare = overrides(json!({}), &Overrides::default());
         assert_eq!(bare["policies"].as_array().unwrap().len(), 2);
-        assert!(bare["mcp"]["servers"].as_object().unwrap().is_empty());
+        // only the reserved name, a placeholder while Writer's own wiring is not in the document
+        assert_eq!(bare["mcp"]["servers"], json!({"writer": placeholder()}));
     }
 
     /// A minimal check of a document against the pinned `Config.InfoEncoded`: unknown keys of an

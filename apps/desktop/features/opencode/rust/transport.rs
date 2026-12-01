@@ -117,6 +117,9 @@ pub struct Ask<'a> {
     /// That call's own input, when the server has shown it: for a shell call, the whole command,
     /// which the request's `resources` may not say all of.
     pub input: Option<&'a Value>,
+    /// The arguments the permission itself carries (`metadata.input`): for an inner call of a
+    /// codemode script, the inner call's own (`input` is then the script's `code`).
+    pub args: Option<&'a Value>,
 }
 
 /// What the gate found wrong.
@@ -1722,6 +1725,7 @@ impl TInner {
             input: d["source"]["id"]
                 .as_str()
                 .and_then(|call| st.map.as_ref()?.call_input(call)),
+            args: d["metadata"].get("input"),
         };
         (kept || self.policy.auto_allow(&ask)).then(|| id.to_string())
     }

@@ -52,6 +52,11 @@ pub struct ToolSpec {
     pub name: String,
     /// The tool changes the vault, so a call asks first.
     pub writes: bool,
+    /// The tool is destructive or reaches the network (`CommandSpec::destructive`, `open_world`):
+    /// a backend that answers Writer's own writes itself still asks first.
+    pub needs_card: bool,
+    /// The flag that makes one call destructive (`CommandSpec::destroys_when`).
+    pub destroys_when: Option<&'static str>,
 }
 
 impl From<&CommandSpec> for ToolSpec {
@@ -59,16 +64,22 @@ impl From<&CommandSpec> for ToolSpec {
         ToolSpec {
             name: tool_name(spec),
             writes: spec.writes,
+            needs_card: spec.destructive || spec.open_world,
+            destroys_when: spec.destroys_when,
         }
     }
 }
 
 /// The tool a command is served as, for text that names tools (the agent's prompts).
 pub fn tool_of(command: &str) -> ToolSpec {
-    ToolSpec {
-        name: tool_name_of(command),
-        writes: registry::find(command).is_some_and(|c| c.writes),
-    }
+    registry::find(command)
+        .map(ToolSpec::from)
+        .unwrap_or_else(|| ToolSpec {
+            name: tool_name_of(command),
+            writes: false,
+            needs_card: false,
+            destroys_when: None,
+        })
 }
 
 /// Is this command served as a tool at all (feature switches aside)?
@@ -717,6 +728,10 @@ mod tests {
         };
         assert_eq!(by("create")["annotations"]["readOnlyHint"], false);
         assert_eq!(by("create")["annotations"]["destructiveHint"], true);
+        assert_eq!(
+            by("property_remove")["annotations"]["destructiveHint"],
+            true
+        );
         assert_eq!(by("search")["annotations"]["readOnlyHint"], true);
         assert!(by("search")["annotations"].get("destructiveHint").is_none());
     }

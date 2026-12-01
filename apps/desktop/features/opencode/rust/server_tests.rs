@@ -1128,7 +1128,9 @@ fn a_start_has_the_deny_all_file_on_disk_names_the_servers_then_reloads_before_t
         policy_resources(&at_launch, "mcp.use"),
         ["deny *", "allow writer", "allow g-a"]
     );
-    assert!(at_launch["mcp"]["servers"].as_object().unwrap().is_empty());
+    // only the reserved `writer` name, a placeholder here (this launch has no wiring of Writer's)
+    let servers = at_launch["mcp"]["servers"].as_object().unwrap();
+    assert!(servers.keys().all(|k| k == "writer"));
     let fake = h.launcher.current().server.clone();
     wait_for("the stream", 5, || fake.streams() == 1);
     let calls: Vec<String> = fake

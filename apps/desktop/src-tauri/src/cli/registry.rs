@@ -36,6 +36,15 @@ pub struct CommandSpec {
     /// The command reaches outside the machine (the network): the MCP tool says so
     /// (`openWorldHint`), and a client may treat it more carefully than a local one.
     pub open_world: bool,
+    /// A write that is hard to take back or reaches beyond the note being edited (delete, move,
+    /// restore a version, sync, archive a project). It drives the card only: a backend that
+    /// answers Writer's own tools itself still asks for it (like for `open_world`). The MCP
+    /// `destructiveHint` stays `true` for every write. Set by `destroys` in the `cmd!` macro.
+    pub destructive: bool,
+    /// The flag that makes one call destructive though the command is not (`overwrite` on
+    /// `create`): a backend that answers Writer's tools itself asks for a call that sets it, or
+    /// whose arguments it cannot see.
+    pub destroys_when: Option<&'static str>,
     /// An extra condition on the command being available, checked where the feature switch is: a
     /// reason it is not (a setting is off, the OS cannot), `None` when it is. While it gives one the
     /// command reports it instead of running and is not served as a tool.
@@ -98,7 +107,8 @@ pub(crate) const NO_PARAMS: &[ParamSpec] = &[];
 pub(crate) const NO_FORMATS: &[&str] = &[];
 const GRAPH_FORMATS: &[&str] = &["text", "json", "tsv"];
 
-/// `reads` or `writes` -> `CommandSpec::writes`; anything else does not compile.
+/// `reads`, `writes` or `destroys` (a write that is also `destructive`) -> `CommandSpec::writes`;
+/// anything else does not compile.
 macro_rules! access {
     (reads) => {
         false
@@ -106,9 +116,26 @@ macro_rules! access {
     (writes) => {
         true
     };
+    (destroys) => {
+        true
+    };
+}
+
+/// The same word -> `CommandSpec::destructive`.
+macro_rules! destructive {
+    (reads) => {
+        false
+    };
+    (writes) => {
+        false
+    };
+    (destroys) => {
+        true
+    };
 }
 
 pub(crate) use access;
+pub(crate) use destructive;
 
 macro_rules! cmd {
     ($name:expr, $group:expr, $summary:expr, $params:expr, $flags:expr, $formats:expr, $default:expr, $access:tt, $run:expr) => {
@@ -124,6 +151,8 @@ macro_rules! cmd {
             writes: $crate::cli::registry::access!($access),
             feature: None,
             open_world: false,
+            destructive: $crate::cli::registry::destructive!($access),
+            destroys_when: None,
             gate: None,
         }
     };
@@ -220,7 +249,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         reads,
         cmd_notes::read
     ),
-    cmd!(
+    CommandSpec {
+        destroys_when: Some("overwrite"),
+        ..cmd!(
         "create",
         "Content",
         "Create a note",
@@ -239,7 +270,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         None,
         writes,
         cmd_notes::create
-    ),
+    )
+    },
     cmd!(
         "append",
         "Content",
@@ -292,7 +324,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         RELOCATE_FLAGS,
         &["text", "json"],
         Some("text"),
-        writes,
+        destroys,
         cmd_notes::mv
     ),
     cmd!(
@@ -335,7 +367,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         &[("permanent", "delete for good instead of using the trash")],
         NO_FORMATS,
         None,
-        writes,
+        destroys,
         cmd_notes::delete
     ),
     // Search

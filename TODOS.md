@@ -73,7 +73,7 @@ Done in code and tested (Rust and jsdom). Not yet seen in a running app. One lin
 Open code tasks.
 
 - Review: OpenCode auto mode answers codemode calls and read-only shell commands itself; every unquoted glob, brace, `=word`, expansion and `cd` asks (`ls *.md` asks), `jq` is off the read-only list (decided in auto mode).
-- Review: in auto, codemode answers every inner MCP action, writes by any enabled global MCP server included (the user said "fully"). Decide whether to limit it to Writer's own tools.
+- Review: in auto, codemode answers every inner MCP action, writes by any enabled global MCP server included (the user said "fully"). Decided 2026-12-01 with the user: auto lets everything through; the other modes auto-approve only Writer's own read and edit tools (direct or in codemode), never delete, move, restore, sync, archive or `run_python_online`.
 - Review: Python sandbox: online runs are refused on Linux (the shared network namespace exposes localhost and abstract sockets) and deny unix sockets and localhost on macOS but not the Mac's own LAN address; the Landlock fallback fails closed with a libc seccomp filter (socket, x32, io_uring); the environment cache is LRU-bound (8 envs, 2 GiB); `run_python` stays allowed in plan mode, with package names as a known low-bandwidth channel (decided in auto mode).
 - Review: OpenCode (#9): a user config that loads too slowly is skipped for the rest of that server's life, not retried on the next start (decided in auto mode).
 - Review: opening a file (#4): any exec bit refuses the open unless the file is a note, image, PDF, base or drawing (code files with the bit are refused); a Linux noexec mount ignores the bit (decided in auto mode).

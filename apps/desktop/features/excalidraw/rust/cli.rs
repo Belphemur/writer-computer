@@ -30,6 +30,7 @@ const SCALE_HELP: &str = "PNG scale, 0.5 to 4 (default 1)";
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         feature: FEATURE,
+        destroys_when: Some("overwrite"),
         ..cmd!(
             "excalidraw:create",
             GROUP,
