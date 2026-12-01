@@ -465,7 +465,10 @@ impl Transport for OpencodeTransport {
         let (receipt, delivery, steer, start) = match msg.delivery {
             Delivery::Start { receipt } => (receipt.to_string(), None, false, true),
             Delivery::Steer { receipt } => (receipt.to_string(), Some("steer"), true, false),
-            Delivery::Queued { receipt } => (receipt.to_string(), Some("queue"), false, false),
+            // "joins the running turn at the next boundary" (`Delivery::Queued`): OpenCode's
+            // `steer` lands after the running tool, as Claude takes a queued line; its `queue`
+            // would wait for the whole turn to end. Only steer-now also cuts the step.
+            Delivery::Queued { receipt } => (receipt.to_string(), Some("steer"), false, false),
         };
         let id = self.inner.wire_id(&receipt);
         self.queue(Cmd::Send(SendCmd {

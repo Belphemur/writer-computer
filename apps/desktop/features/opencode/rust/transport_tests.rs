@@ -387,7 +387,7 @@ fn a_steer_is_a_steering_prompt_then_an_interrupt_that_resumes_it() {
 }
 
 #[test]
-fn a_queued_message_waits_and_a_resend_is_the_same_item() {
+fn a_queued_message_joins_at_the_next_step_and_a_resend_is_the_same_item() {
     let r = Rig::new("2.4.0");
     r.first_message();
     let receipt = uuid::Uuid::new_v4().to_string();
@@ -402,7 +402,9 @@ fn a_queued_message_waits_and_a_resend_is_the_same_item() {
         r.fake().find("POST", "/prompt").len() == 3
     });
     let prompts = r.fake().find("POST", "/prompt");
-    assert_eq!(prompts[1].body["delivery"], "queue");
+    // the next step boundary (after the running tool), never the end of the turn, and no cut
+    assert_eq!(prompts[1].body["delivery"], "steer");
+    assert!(r.fake().find("POST", "/interrupt").is_empty());
     assert_eq!(prompts[1].body["id"], message_id_for(&receipt).as_str());
     assert_eq!(prompts[1].body["id"], prompts[2].body["id"]);
     // the server counts the repeated id once
