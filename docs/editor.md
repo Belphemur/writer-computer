@@ -263,3 +263,15 @@ Anything that inserts after an await (saving a pasted image) must not trust the 
 - `editor-scroll.ts` — `findOuterScroller` / `scrollPosToSafeTop`, the one place that scrolls the ancestor container to a document position.
 - `editor-extensions.ts` — `createEditorExtensions`, the one place the extension list is assembled. Pieces: `editor-search-extensions.ts` (hidden search panel, `EditorView.scrollHandler` for the ancestor-scroller case, Mod-f / Mod-g / Escape), `link-navigation.ts` (click-to-follow, `followLink`), `editor-clipboard.ts` (image paste + frontmatter paste), `editor-image-insert.ts` (every way an image enters a note: `insertImages`, drop caret, tracked insertion point), `editor-body-menu.ts` (right-click menu), `viewport-parse.ts`. `use-prosemark-editor.ts` only mounts, swaps, and disposes the view.
 - `node_modules/@prosemark/core/dist/main.js:30` — `selectionTouchesRange` semantics.
+
+## Dragging selected text on macOS
+
+macOS WebKit starts a drag of selected text only after the button has been held still for a moment
+(its text-drag delay); a mouse that moves at once starts a new selection, so only a slow trackpad
+press could drag. `editor-selection-drag.ts` therefore arms the press: after CodeMirror's own
+`mousedown` ran, a press it left unclaimed (it prevents the default exactly when the press is not a
+drag of the primary selection) with no modifier and not on a draggable widget
+(`pressArmsSelectionDrag`) makes `contentDOM` draggable, so WebKit takes its element-drag path (no
+delay) while CodeMirror still drags the selection, and the drag image is the selected text
+(`.cm-selection-drag-image`, on the body). Every press re-decides; release, a buttonless move, blur
+and `dragend` clear it. Only on macOS (`editorSelectionDragExtension(platform)`); never leave `contentDOM.draggable` set outside a press.
