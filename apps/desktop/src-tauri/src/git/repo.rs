@@ -243,9 +243,13 @@ const SIGNED_LOOKBACK: usize = 20;
 
 #[cfg(test)]
 thread_local! {
-    /// Tests read only the repository's own config, never the user's (`HOME`, `XDG_CONFIG_HOME`,
-    /// the system config, `GIT_*`): a thread-local, so the other tests are unaffected.
-    pub(crate) static ISOLATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The one seam of where the engine reads git's global and system config in a test build:
+    /// on by default, so a test reads only the repository's own config, never the user's (`HOME`,
+    /// `XDG_CONFIG_HOME`, the system config, `GIT_*`) and never signs through their agent. Off
+    /// only in a hermetic child process ([`super::test_child`]), whose own environment is a
+    /// temporary `HOME`. A thread-local, so a test that sets it affects no other.
+    pub(crate) static ISOLATED: std::cell::Cell<bool> =
+        std::cell::Cell::new(super::test_child::arg().is_none());
     /// The runner a repository without its own signs through in a test (a temporary `HOME`, a fake
     /// signer on `PATH`): isolated repositories otherwise never ask the installed git.
     pub(crate) static TEST_EXEC: std::cell::RefCell<Option<Exec>> = const { std::cell::RefCell::new(None) };
@@ -449,7 +453,14 @@ impl Repo {
         if let Some(repo) = Repo::open(root)? {
             return Ok(repo);
         }
-        gix::init(root).map_err(git)?;
+        // through the one option set, so init reads the same global and system config as every open
+        gix::ThreadSafeRepository::init_opts(
+            root,
+            gix::create::Kind::WithWorktree,
+            Default::default(),
+            open_options(),
+        )
+        .map_err(git)?;
         Ok(Repo {
             root: root.to_path_buf(),
             repo: open_gix(root)?,
@@ -476,7 +487,7 @@ impl Repo {
 
     /// Where a git child runs: the runner given, else one with no scope; none in a test that
     /// isolated the repository from the user's configuration (as for [`Repo::identities`]).
-    fn git_exec(&self) -> Option<Exec> {
+    pub(super) fn git_exec(&self) -> Option<Exec> {
         if let Some(exec) = &self.exec {
             return Some(exec.clone());
         }

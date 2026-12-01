@@ -315,7 +315,6 @@ fn a_remote_defined_in_an_included_file_is_refused_not_shadowed() {
 fn an_unreadable_url_is_an_error_and_a_remote_with_one_can_still_be_removed() {
     use super::transport::{Exec, Transport};
     let tmp = tempfile::tempdir().unwrap();
-    super::repo::ISOLATED.with(|i| i.set(true));
     super::repo::Repo::init(tmp.path()).unwrap();
     let cfg = tmp.path().join(".git/config");
     let mut text = std::fs::read_to_string(&cfg).unwrap();
@@ -346,7 +345,6 @@ fn an_unreadable_url_is_an_error_and_a_remote_with_one_can_still_be_removed() {
 #[test]
 fn removing_from_something_that_is_not_a_repository_or_a_readable_config_fails() {
     use super::transport::{Exec, Transport};
-    super::repo::ISOLATED.with(|i| i.set(true));
     let exec = Exec::new(crate::features::scope::Spawner::detached());
     let plain = tempfile::tempdir().unwrap();
     let t = Transport {
@@ -383,7 +381,6 @@ fn a_symlinked_config_is_followed_not_replaced() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
-    super::repo::ISOLATED.with(|i| i.set(true));
     let root = tmp.path().join("r");
     std::fs::create_dir_all(&root).unwrap();
     super::repo::Repo::init(&root).unwrap();

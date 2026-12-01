@@ -219,7 +219,6 @@ fn device_local_paths() {
 
 /// A vault in a temp dir with a repo-local identity; reads only that repository's config.
 fn vault() -> tempfile::TempDir {
-    ISOLATED.with(|i| i.set(true));
     let dir = tempfile::tempdir().unwrap();
     let repo = Repo::init(dir.path()).unwrap();
     drop(repo);
@@ -581,7 +580,6 @@ fn an_agent_commit_takes_only_the_turns_files() {
 
 #[test]
 fn no_identity_means_no_commit_and_an_explicit_error() {
-    ISOLATED.with(|i| i.set(true));
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "a.md", "x");
     let err = setup(dir.path(), SetupMode::LocalOnly, "d").unwrap_err();
@@ -605,7 +603,6 @@ fn no_identity_means_no_commit_and_an_explicit_error() {
 
 #[test]
 fn a_vault_below_a_repository_is_not_that_repository() {
-    ISOLATED.with(|i| i.set(true));
     let outer = tempfile::tempdir().unwrap();
     Repo::init(outer.path()).unwrap();
     let inner = outer.path().join("vault");
@@ -631,6 +628,78 @@ fn pause_is_device_local_state() {
     assert!(state::paused(dir.path()));
     state::set_paused(dir.path(), false).unwrap();
     assert!(!state::paused(dir.path()));
+}
+
+/// Run by [`a_test_repository_reads_no_config_but_its_own`] in a hermetic child whose global
+/// config has a `[marker]` section and `init.defaultBranch = trunk`: prints what an init and an
+/// open of a repository read in the mode `arg` names (`isolated` or `real`).
+#[test]
+fn isolation_child() {
+    let Some(mode) = test_child::arg().filter(|a| a == "isolated" || a == "real") else {
+        return;
+    };
+    ISOLATED.with(|i| i.set(mode == "isolated"));
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repo::init(dir.path()).unwrap();
+    let head = std::fs::read_to_string(dir.path().join(".git/HEAD")).unwrap();
+    println!("HEAD|{}", head.trim());
+    println!("EXEC|{}", repo.git_exec().is_some());
+    let gix = repo::open_gix(dir.path()).unwrap();
+    let snapshot = gix.config_snapshot();
+    for section in snapshot.plumbing().sections() {
+        println!(
+            "SECTION|{:?}|{}",
+            section.meta().source,
+            section.header().name()
+        );
+    }
+}
+
+/// A test build never reads the maintainer's git config: in a hermetic child with a marker in its
+/// global config, an isolated init and open see only the repository's own sources (and the init
+/// names the branch `main`, not the global `trunk`) and the engine asks no installed `git` (so
+/// no signing agent); the same child not isolated reads the global file, which proves the check
+/// can see it.
+#[test]
+fn a_test_repository_reads_no_config_but_its_own() {
+    if test_child::arg().is_some() {
+        return;
+    }
+    assert!(ISOLATED.with(|i| i.get()), "tests are isolated by default");
+    let dir = tempfile::tempdir().unwrap();
+    let global = dir.path().join("marker.gitconfig");
+    std::fs::write(
+        &global,
+        "[marker]\n\tseen = yes\n[init]\n\tdefaultBranch = trunk\n",
+    )
+    .unwrap();
+    let run = |mode: &str| {
+        in_child(
+            "git::tests::isolation_child",
+            &[("GIT_CONFIG_GLOBAL", global.display().to_string())],
+            mode,
+        )
+    };
+    let isolated = run("isolated");
+    assert!(isolated.contains("HEAD|ref: refs/heads/main"), "{isolated}");
+    assert!(isolated.contains("EXEC|false"), "{isolated}");
+    let sections: Vec<&str> = isolated
+        .lines()
+        .filter(|l| l.starts_with("SECTION|"))
+        .collect();
+    assert!(!sections.is_empty(), "{isolated}");
+    for line in sections {
+        assert!(
+            line.starts_with("SECTION|Local|")
+                || line.starts_with("SECTION|Worktree|")
+                || line.starts_with("SECTION|Api|"),
+            "an isolated test repository read config from {line}"
+        );
+        assert!(!line.ends_with("|marker"), "{line}");
+    }
+    let real = run("real");
+    assert!(real.contains("HEAD|ref: refs/heads/trunk"), "{real}");
+    assert!(real.contains("|marker"), "{real}");
 }
 
 // ---- the commit identity is git's --------------------------------------------------------------
@@ -706,11 +775,7 @@ fn identity_matches_git_var() {
     let work = work_dir.path().canonicalize().unwrap();
     let vault = work.join("vault");
     std::fs::create_dir_all(&vault).unwrap();
-    {
-        ISOLATED.with(|i| i.set(true));
-        Repo::init(&vault).unwrap();
-        ISOLATED.with(|i| i.set(false));
-    }
+    Repo::init(&vault).unwrap();
     let xdg = home.join("xdg");
     std::fs::create_dir_all(xdg.join("git")).unwrap();
     // global config: an `includeIf` on the vault's location pulls in a work identity
@@ -790,7 +855,6 @@ fn the_email_variable_supplies_the_email_and_user_email_beats_it() {
     let home = tmp.path().canonicalize().unwrap();
     let vault = home.join("vault");
     std::fs::create_dir_all(&vault).unwrap();
-    ISOLATED.with(|i| i.set(true));
     Repo::init(&vault).unwrap();
     let cfg = vault.join(".git/config");
     let mut text = std::fs::read_to_string(&cfg).unwrap();
@@ -828,7 +892,6 @@ fn the_installation_config_of_git_gives_the_identity_and_no_git_runs() {
     let work = tmp.path().canonicalize().unwrap();
     let vault = work.join("vault");
     std::fs::create_dir_all(&vault).unwrap();
-    ISOLATED.with(|i| i.set(true));
     Repo::init(&vault).unwrap();
     let config = work.join("gitconfig");
     std::fs::write(
@@ -984,7 +1047,6 @@ fn a_homebrew_config_replaces_the_system_config_instead_of_joining_it() {
     let work = tmp.path().canonicalize().unwrap();
     let vault = work.join("vault");
     std::fs::create_dir_all(&vault).unwrap();
-    ISOLATED.with(|i| i.set(true));
     Repo::init(&vault).unwrap();
     let write = |name: &str, who: &str| {
         let file = work.join(name);
@@ -1044,9 +1106,7 @@ fn symlink_world(
     std::fs::create_dir_all(&vault_real).unwrap();
     let link = work_dir.path().canonicalize().unwrap().join("link");
     std::os::unix::fs::symlink(&real_parent, &link).unwrap();
-    ISOLATED.with(|i| i.set(true));
     Repo::init(&vault_real).unwrap();
-    ISOLATED.with(|i| i.set(false));
     let include = home.join("work.gitconfig");
     std::fs::write(
         &include,
@@ -1108,9 +1168,7 @@ fn git_var_runs_with_config_only_so_it_never_guesses() {
     }
     let home = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
-    ISOLATED.with(|i| i.set(true));
     Repo::init(work.path()).unwrap();
-    ISOLATED.with(|i| i.set(false));
     let envs = vec![
         ("HOME", home.path().display().to_string()),
         (
@@ -1217,7 +1275,6 @@ fn a_turn_without_changes_just_unblocks() {
 // ---- setup by default ---------------------------------------------------------------------------
 
 fn plain_dir() -> tempfile::TempDir {
-    ISOLATED.with(|i| i.set(true));
     tempfile::tempdir().unwrap()
 }
 
@@ -1295,7 +1352,6 @@ fn a_vault_that_is_a_repository_is_used_as_it_is_with_no_extra_commit() {
 
 #[test]
 fn a_vault_inside_another_repository_is_never_set_up_silently() {
-    ISOLATED.with(|i| i.set(true));
     let outer = tempfile::tempdir().unwrap();
     Repo::init(outer.path()).unwrap();
     let inner = outer.path().join("docs");

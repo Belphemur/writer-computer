@@ -50,7 +50,7 @@ mod signing_tests;
 pub mod state;
 pub mod sync;
 #[cfg(test)]
-mod test_child;
+pub(crate) mod test_child;
 #[cfg(test)]
 mod tests;
 pub mod transport;

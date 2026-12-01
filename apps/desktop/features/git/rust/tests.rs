@@ -10,7 +10,6 @@ use crate::cli::registry;
 use crate::config::ConfigValue;
 use crate::features::ipc_tests::{request, test_context, with_main_window};
 use crate::features::{install_features, Manifest};
-use crate::git::repo::ISOLATED;
 use crate::state::AppState;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -64,9 +63,8 @@ fn write(root: &Path, rel: &str, text: &str) {
     std::fs::write(p, text).unwrap();
 }
 
-/// A vault with a repository-local identity, read in isolation on this thread.
+/// A vault with a repository-local identity (tests are isolated from the user's config).
 fn vault() -> tempfile::TempDir {
-    ISOLATED.with(|i| i.set(true));
     let dir = tempfile::tempdir().unwrap();
     crate::git::Repo::init(dir.path()).unwrap();
     let cfg = dir.path().join(".git/config");
@@ -485,7 +483,6 @@ fn a_devices_open_tab_list_never_starts_a_commit_but_rides_along_in_the_next() {
 #[test]
 fn a_missing_identity_is_an_explicit_error_state_and_nothing_is_committed() {
     let app = app_with(vec![&Git], &[]);
-    ISOLATED.with(|i| i.set(true));
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     write(&root, "a.md", "1");
@@ -978,7 +975,6 @@ fn shutdown_releases_everything_the_feature_owns() {
 mod cli_tests {
     //! `writer git:*` through the real argument parser on a temp vault and data dir.
     use crate::cli::{execute, Env, SystemClipboard, EXIT_FAIL, EXIT_OK, EXIT_USAGE};
-    use crate::git::repo::ISOLATED;
     use serde_json::Value;
     use tempfile::TempDir;
 
@@ -989,7 +985,6 @@ mod cli_tests {
 
     impl World {
         fn new() -> Self {
-            ISOLATED.with(|i| i.set(true));
             let w = World {
                 vault: TempDir::new().unwrap(),
                 data: TempDir::new().unwrap(),
@@ -1298,7 +1293,6 @@ fn a_ticker_commit_and_a_turn_start_on_a_dirty_vault_make_one_commit_and_no_erro
         let before = subjects(&root).len();
         let (handle, r2) = (app.handle().clone(), root.clone());
         let ticker = std::thread::spawn(move || {
-            ISOLATED.with(|i| i.set(true));
             runtime::tick(&handle, later(600 + round));
         });
         emit_point(&app, &TURN_STARTED_POINT, &started(&r2));
@@ -1357,7 +1351,6 @@ fn a_running_sync_makes_the_feature_busy_and_stopping_the_scope_ends_it() {
     assert_eq!(scope.busy_reason(), None);
     let handle = app.handle().clone();
     let worker = std::thread::spawn(move || {
-        ISOLATED.with(|i| i.set(true));
         sync::run(&handle, "main", sync::Mode::Manual);
     });
     let start = Instant::now();
@@ -1442,7 +1435,6 @@ fn the_first_push_fails_when_no_sync_ran_and_succeeds_when_one_did() {
     );
     write(&root, "a.md", "1");
     crate::git::setup(&root, crate::git::SetupMode::Existing, "d").unwrap();
-    ISOLATED.with(|i| i.set(true));
     let vaults = runtime::vaults(app.handle()).unwrap();
     vaults.open("main", &root);
 

@@ -36,7 +36,6 @@ fn rig(binary: &str, script: &str, remote: Option<&str>) -> Option<Rig> {
     if !crate::git::sync::tests::have_git() {
         return None;
     }
-    crate::git::repo::ISOLATED.with(|i| i.set(true));
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("My Vault");
     let bin = tmp.path().join("bin");

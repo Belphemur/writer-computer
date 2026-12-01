@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Git: setting up version history in a new folder follows the git installation's own config (`init.defaultBranch`) like every other repository Writer opens.
 - Linux: offline Python runs confined by Landlock (no bubblewrap) no longer fail with "Operation not supported": single files such as `/dev/null` now get file rights only, and the startup check confines a child with the same rules a run uses.
 - Agent: branch a chat from its menu, the agent chip or any message: the current agent writes a summary that opens as an editable first message of a new chat, the child links its parent in a `branched-from` property (graph and backlinks see it), History nests branches under their parent, and search has a Chats section (chats stay out of the default results).
 - Editor: on macOS, selected text drags with a mouse at once; before, WebKit only started the drag after the button was held still, so a quick drag reselected instead.

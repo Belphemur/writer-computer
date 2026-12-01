@@ -81,16 +81,14 @@ pub fn exec_of<R: Runtime>(app: &AppHandle<R>) -> Option<Exec> {
     Some(exec)
 }
 
-/// The environment git children get in this module's tests: isolated from the user's
-/// configuration (a global `commit.gpgsign` would call the user's signer).
+/// The environment git children get in this module's tests: the hermetic one of
+/// `git::test_child` (a temporary `HOME`, no system config, an empty global file), shared by the
+/// whole test run.
 #[cfg(test)]
 fn tests_env() -> Vec<(String, String)> {
-    vec![
-        ("HOME".into(), "/nonexistent".into()),
-        ("XDG_CONFIG_HOME".into(), "/nonexistent".into()),
-        ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
-        ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
-    ]
+    static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    let home = HOME.get_or_init(|| tempfile::tempdir().unwrap());
+    crate::git::test_child::env(home.path(), &[])
 }
 
 /// One short line for a failure (never a path or a credential).

@@ -357,7 +357,6 @@ fn a_planted_token_is_absent_from_argv_details_and_logs() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("vault");
     std::fs::create_dir_all(&root).unwrap();
-    crate::git::repo::ISOLATED.with(|i| i.set(true));
     let env = vec![
         (
             "HOME".to_string(),

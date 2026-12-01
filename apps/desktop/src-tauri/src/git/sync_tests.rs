@@ -7,7 +7,6 @@
 use super::*;
 use crate::features::scope::{FeatureScope, Spawner};
 use crate::git::message::TemplateCtx;
-use crate::git::repo::ISOLATED;
 use crate::git::{self, setup, SetupMode};
 use std::path::PathBuf;
 use std::process::Command;
@@ -96,7 +95,6 @@ pub(crate) fn run_git(world_env: &[(String, String)], dir: &Path, args: &[&str])
 
 impl World {
     pub(crate) fn new() -> World {
-        ISOLATED.with(|i| i.set(true));
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
