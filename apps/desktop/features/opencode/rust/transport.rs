@@ -75,9 +75,10 @@ pub trait Policy: Send + Sync {
         None
     }
     /// Writer answers this request `once` itself, no card (the mode accepts it: edits under
-    /// accept-edits; the chat's own memory folder). A sub-agent's request only when the policy says
-    /// so for that agent (a worker's confined edit under accept-edits), never as an OpenCode
-    /// session rule: a session-level allow beats a role's own deny (spec 10.9).
+    /// accept-edits; the chat's own memory folder; a shell command that only reads; the calls of
+    /// a codemode script in `auto`). A sub-agent's request only when the policy says so for that
+    /// agent (a worker's confined edit under accept-edits), never as an OpenCode session rule: a
+    /// session-level allow beats a role's own deny (spec 10.9).
     fn auto_allow(&self, ask: &Ask<'_>) -> bool;
     /// The text of Writer's OpenCode config file for this launch (spec section 8), `Ok(None)`
     /// when the policy does not own the file (the transport then leaves it as it is). Written
@@ -110,6 +111,12 @@ pub struct Ask<'a> {
     pub cwd: &'a Path,
     /// The chat's memory folder (setting `agent.memory` = `vault`), absolute.
     pub memory: Option<&'a Path>,
+    /// The tool call that raised the request, by the name the server gave it (`execute` for an
+    /// inner call of a codemode script), `None` when the call is not known.
+    pub via: Option<&'a str>,
+    /// That call's own input, when the server has shown it: for a shell call, the whole command,
+    /// which the request's `resources` may not say all of.
+    pub input: Option<&'a Value>,
 }
 
 /// What the gate found wrong.
@@ -1584,6 +1591,12 @@ impl TInner {
             root: &self.root,
             cwd: &self.cwd,
             memory: st.memory.as_deref(),
+            via: d["source"]["id"]
+                .as_str()
+                .and_then(|call| st.map.as_ref()?.call_name(call)),
+            input: d["source"]["id"]
+                .as_str()
+                .and_then(|call| st.map.as_ref()?.call_input(call)),
         };
         (kept || self.policy.auto_allow(&ask)).then(|| id.to_string())
     }

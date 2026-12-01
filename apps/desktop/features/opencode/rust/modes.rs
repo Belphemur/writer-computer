@@ -1,22 +1,31 @@
 //! What Writer's permission modes mean to OpenCode, built from the evidence of spec section 10.9
-//! (decided in auto mode, review):
+//! (decided in auto mode, review) and ADR 2026-11-30 (read-only shell, code mode in `auto`):
 //!
 //! - the session's rules are **empty** in every mode but Plan, so a role's own (agent-level) rules
 //!   hold and nothing is loosened for a sub-agent; Writer never writes a session-level allow;
 //! - **Plan** is an allow-list at session level: deny everything, then allow the read tools of the
-//!   tool table. A sub-agent inherits it (and is given it again on creation, and on a mode change);
-//! - accepting edits, and the chat's own writes to its memory folder, are Writer's own `once`
-//!   reply, never a rule (A12): the memory folder is the chat's own only, and in Plan the server
-//!   denies the edit before anyone is asked. Under accept-edits a **worker** sub-agent of the chat
-//!   is answered too, for an edit confined to the vault (decided with the user, 2026-11-24);
-//! - Claude's `auto` is accept-edits here (the same answers, the worker rule included; shell and
-//!   web still ask), and `dontAsk` is manual (decided with the user, 2026-11-24).
+//!   tool table. A sub-agent inherits it (and is given it again on creation, and on a mode change).
+//!   Shell stays denied there: the server enforces the deny, and Writer answers nothing in Plan;
+//! - accepting edits, the chat's own writes to its memory folder, a shell command that only reads
+//!   and, in `auto`, the calls of a codemode script are Writer's own `once` reply, never a rule
+//!   (A12): the memory folder is the chat's own only, and in Plan the server denies the edit before
+//!   anyone is asked. Under accept-edits a **worker** sub-agent of the chat is answered too, for an
+//!   edit confined to the vault (decided with the user, 2026-11-24);
+//! - a **read-only shell command** (`shell_readonly`: every segment a listed program with no
+//!   writing argument, nothing it cannot read) is answered in every mode but Plan, for the chat and
+//!   its sub-agents; anything else asks, so only a command that changes something is a card and an
+//!   "Always allow" (ADR 2026-11-30);
+//! - `auto` is accept-edits plus the **codemode** `execute` tool: the inner calls of a script
+//!   (action `writer_<tool>`, `source` = the `execute` call) are answered `once`, whatever they are;
+//!   direct shell, web and other tools still ask. `dontAsk` is manual (decided with the user,
+//!   2026-11-24; `auto` and codemode: 2026-11-30).
 
 use super::config::{self, ConfigInput};
 use super::opencode_api::ModelRef;
 use super::transport::{Ask, Asker, Policy};
 use crate::agent::events::AgentPermissionMode;
 use crate::agent::roles::{backend_name, registry};
+use crate::agent::shell_readonly;
 use crate::agent::tool_table::{is_writer_read_tool, Kind, Role, ToolTable};
 use crate::agent::transport::LaunchConfig;
 use crate::cli::mcp::{self, ToolSpec};
@@ -123,8 +132,9 @@ fn may_write(agent: Option<&str>) -> bool {
     })
 }
 
-/// The mode OpenCode runs a Writer mode as: Claude's `auto` is accept-edits and `dontAsk` is
-/// manual (decided with the user, 2026-11-24). The only place the mapping lives.
+/// The mode OpenCode runs a Writer mode as, for what edits: Claude's `auto` is accept-edits and
+/// `dontAsk` is manual (decided with the user, 2026-11-24). `auto` adds the codemode answer
+/// (`ModePolicy::codemode_call`), the one thing that differs from accept-edits.
 fn effective(mode: AgentPermissionMode) -> AgentPermissionMode {
     match mode {
         AgentPermissionMode::Auto => AgentPermissionMode::AcceptEdits,
@@ -154,6 +164,11 @@ pub struct ModePolicy {
     table: &'static ToolTable,
     /// The permission action of an edit (the table's replace tool: `write` asks for it as well).
     edit_action: Option<String>,
+    /// The permission action of the shell tool (the table's `Role::Shell` row).
+    shell_action: Option<String>,
+    /// The name of the codemode tool (the table's `Role::Codemode` row): the calls it makes ask
+    /// with that call as their source.
+    codemode: Option<String>,
     /// The vault root (canonical): without it the policy does not own the config file.
     root: Option<PathBuf>,
 }
@@ -166,6 +181,8 @@ impl ModePolicy {
             providers_off: Arc::new(Vec::new),
             table,
             edit_action: table.name_of(Role::Replace).map(String::from),
+            shell_action: table.name_of(Role::Shell).map(String::from),
+            codemode: table.name_of(Role::Codemode).map(String::from),
             root: None,
         }
     }
@@ -187,6 +204,57 @@ impl ModePolicy {
     pub fn for_vault(mut self, root: PathBuf) -> Self {
         self.root = Some(root);
         self
+    }
+}
+
+impl ModePolicy {
+    /// A shell command that only reads (`shell_readonly`, over the vault root), whoever asks: it
+    /// has no side effect, so it needs no mode. Plan never gets here (the server denies shell
+    /// there), and is refused anyway. Both must read: every resource of the request **and** the
+    /// whole command of the call that raised it (a resource can leave out a part of it); a call
+    /// whose input is not known is a card.
+    fn reads_only(&self, ask: &Ask<'_>) -> bool {
+        let Some(shell) = self.shell_action.as_deref().filter(|s| *s == ask.action) else {
+            return false;
+        };
+        let command = ask.input.and_then(|input| {
+            self.table
+                .primary_keys(shell)
+                .iter()
+                .find_map(|k| input.get(k.as_str()).and_then(Value::as_str))
+        });
+        let reads = |c: &str| shell_readonly::is_read_only(c, Some(ask.root));
+        ask.mode != AgentPermissionMode::Plan
+            && !ask.resources.is_empty()
+            && ask.resources.iter().all(|c| reads(c))
+            && command.is_some_and(reads)
+    }
+
+    /// In `auto`, a call a codemode script makes (the permission's source is the `execute` call;
+    /// its action is the inner tool, `writer_<tool>`): answered `once`, never a session rule, so a
+    /// read-only role below stays denied. The chat's own, or a role that may write.
+    fn codemode_call(&self, ask: &Ask<'_>) -> bool {
+        ask.mode == AgentPermissionMode::Auto
+            && ask.via.is_some()
+            && ask.via == self.codemode.as_deref()
+            && match ask.from {
+                Asker::Own => true,
+                Asker::SubAgent(agent) => may_write(agent),
+            }
+    }
+
+    fn edit_allowed(&self, ask: &Ask<'_>) -> bool {
+        let Some(edit) = self.edit_action.as_deref() else {
+            return false;
+        };
+        match (effective(ask.mode), ask.from) {
+            (AgentPermissionMode::AcceptEdits, Asker::Own) => confined_edit(edit, ask),
+            (AgentPermissionMode::AcceptEdits, Asker::SubAgent(agent)) => {
+                may_write(agent) && confined_edit(edit, ask)
+            }
+            (AgentPermissionMode::Manual, Asker::Own) => writes_only_memory(edit, ask),
+            _ => false,
+        }
     }
 }
 
@@ -231,23 +299,17 @@ impl Policy for ModePolicy {
             .collect()
     }
 
-    /// The one place the rule lives, over `effective(mode)`. Accept-edits: the chat's own edit and
-    /// a writing sub-agent's edit are answered when `confined_edit` (so `.obsidian`, `.git` and
-    /// anything outside the vault always get a card); shell and web never. Manual: only the chat's
-    /// own memory folder. Plan: nothing is written, so nothing is answered. A sub-agent is only
-    /// answered under accept-edits, and never writes the chat's memory unasked.
+    /// The one place the rule lives. Writer answers, in this order:
+    ///
+    /// 1. a **read-only shell command** (every mode but Plan, the chat and its sub-agents);
+    /// 2. in `auto`, an **inner call of a codemode script** (the chat's, or a writing role's);
+    /// 3. over `effective(mode)`. Accept-edits (and `auto`): the chat's own edit and a writing
+    ///    sub-agent's edit are answered when `confined_edit` (so `.obsidian`, `.git` and anything
+    ///    outside the vault always get a card); direct shell and web never. Manual: only the chat's
+    ///    own memory folder. Plan: nothing is written, so nothing is answered. A sub-agent is only
+    ///    answered under accept-edits, and never writes the chat's memory unasked.
     fn auto_allow(&self, ask: &Ask<'_>) -> bool {
-        let Some(edit) = self.edit_action.as_deref() else {
-            return false;
-        };
-        match (effective(ask.mode), ask.from) {
-            (AgentPermissionMode::AcceptEdits, Asker::Own) => confined_edit(edit, ask),
-            (AgentPermissionMode::AcceptEdits, Asker::SubAgent(agent)) => {
-                may_write(agent) && confined_edit(edit, ask)
-            }
-            (AgentPermissionMode::Manual, Asker::Own) => writes_only_memory(edit, ask),
-            _ => false,
-        }
+        self.reads_only(ask) || self.codemode_call(ask) || self.edit_allowed(ask)
     }
 
     fn config(&self, launch: &LaunchConfig) -> Result<Option<String>, String> {
@@ -404,12 +466,16 @@ mod tests {
             root,
             cwd,
             memory,
+            via: None,
+            input: None,
         }
     }
 
     fn allows(p: &ModePolicy, mode: AgentPermissionMode, action: &str, resource: &str) -> bool {
         let r = [resource.to_string()];
-        p.auto_allow(&ask(
+        // a shell call's input is its command, as the resource says it
+        let input = json!({"command": resource});
+        let mut a = ask(
             Path::new("/vault"),
             Asker::Own,
             mode,
@@ -417,7 +483,9 @@ mod tests {
             &r,
             Path::new("/vault"),
             Some(Path::new("/vault/.writer/memory")),
-        ))
+        );
+        a.input = Some(&input);
+        p.auto_allow(&a)
     }
 
     fn capture(name: &str) -> Value {
@@ -509,6 +577,9 @@ mod tests {
             ("edit", ".writer/memory/MEMORY.md"),
             ("edit", ".writer/memory/../../notes.md"),
             ("shell", "ls"),
+            ("shell", "git log --oneline | head -5"),
+            ("shell", "ls; rm x"),
+            ("shell", "rm x"),
             ("webfetch", "https://example.com"),
             ("read", "notes.md"),
         ];
@@ -764,7 +835,9 @@ mod tests {
             );
         }
         assert!(allows(&p, auto, "edit", "notes.md"));
-        assert!(!allows(&p, auto, "shell", "ls"));
+        // a shell command that writes asks in `auto` as in accept-edits
+        assert!(!allows(&p, auto, "shell", "rm x"));
+        assert!(!allows(&p, auto, "webfetch", "https://example.com"));
         // `dontAsk` is manual: the same answers over the same requests, memory writes included
         for (action, resource) in [
             ("edit", "notes.md"),
@@ -918,6 +991,213 @@ mod tests {
             &root,
             Some(&root.join(".writer/memory")),
         )));
+    }
+
+    /// A request of a shell tool, as the policy sees it from `from` in `mode`: `cmds` are its
+    /// resources, the call's own command is the first of them.
+    fn shell_asks(
+        p: &ModePolicy,
+        mode: AgentPermissionMode,
+        from: Asker<'_>,
+        cmds: &[&str],
+    ) -> bool {
+        shell_ask_of(
+            p,
+            mode,
+            from,
+            cmds,
+            cmds.first().map(|c| json!({"command": c})),
+        )
+    }
+
+    fn shell_ask_of(
+        p: &ModePolicy,
+        mode: AgentPermissionMode,
+        from: Asker<'_>,
+        cmds: &[&str],
+        input: Option<Value>,
+    ) -> bool {
+        let r: Vec<String> = cmds.iter().map(|c| c.to_string()).collect();
+        let mut a = ask(
+            Path::new("/vault"),
+            from,
+            mode,
+            "shell",
+            &r,
+            Path::new("/vault"),
+            None,
+        );
+        a.input = input.as_ref();
+        p.auto_allow(&a)
+    }
+
+    /// The command of the call is read whole: resources that leave a part out, or a call whose
+    /// input is not known, are a card.
+    #[test]
+    fn the_whole_command_of_the_call_must_read_not_only_the_resources() {
+        let p = ModePolicy::new(table());
+        let m = AgentPermissionMode::Manual;
+        let call = |c: &str| Some(json!({"command": c}));
+        assert!(shell_ask_of(&p, m, Asker::Own, &["ls"], call("ls")));
+        for hidden in ["cd ~; cat .ssh/id_rsa", "ls; rm x", "ls > out"] {
+            assert!(
+                !shell_ask_of(&p, m, Asker::Own, &["ls"], call(hidden)),
+                "{hidden}"
+            );
+        }
+        assert!(!shell_ask_of(&p, m, Asker::Own, &["ls"], None));
+        assert!(!shell_ask_of(&p, m, Asker::Own, &["ls"], Some(json!({}))));
+        assert!(!shell_ask_of(
+            &p,
+            m,
+            Asker::Own,
+            &["ls"],
+            Some(json!({"command": 5}))
+        ));
+    }
+
+    /// ADR 2026-11-30: a command that only reads is answered in every mode but Plan, for the chat
+    /// and its sub-agents; any other asks; every resource must read.
+    #[test]
+    fn a_read_only_shell_command_is_answered_in_every_mode_but_plan_and_a_writing_one_never() {
+        let p = ModePolicy::new(table());
+        let worker = Asker::SubAgent(Some("writer-worker"));
+        let explorer = Asker::SubAgent(Some("writer-explorer"));
+        for mode in MODES {
+            let plan = mode == AgentPermissionMode::Plan;
+            for from in [Asker::Own, worker, explorer] {
+                for c in [
+                    "ls -la",
+                    "git status",
+                    "cat a.md | head -3",
+                    "rg -n x . | wc -l",
+                ] {
+                    assert_eq!(
+                        shell_asks(&p, mode, from, &[c]),
+                        !plan,
+                        "{mode:?} {from:?} {c}"
+                    );
+                }
+                for c in [
+                    "rm x",
+                    "ls; rm x",
+                    "ls\nrm x",
+                    "cat a > b",
+                    "echo $(rm x)",
+                    "echo `rm x`",
+                    "find . -delete",
+                    "git branch -D x",
+                    "git push",
+                    "sed -i s/a/b/ a.md",
+                    "cat a | tee b",
+                    "ls | xargs rm",
+                    "PATH=/tmp ls",
+                    "cat /etc/passwd",
+                    "cat ~/.ssh/id_rsa",
+                    "",
+                ] {
+                    assert!(!shell_asks(&p, mode, from, &[c]), "{mode:?} {from:?} {c:?}");
+                }
+                // one resource that writes spoils the request; none is not a read
+                assert!(!shell_asks(&p, mode, from, &["ls", "rm x"]), "{mode:?}");
+                assert!(!shell_asks(&p, mode, from, &[]), "{mode:?}");
+            }
+        }
+        // only the shell action: a read of the same text under another action is not this rule
+        let r = ["ls".to_string()];
+        assert!(!p.auto_allow(&ask(
+            Path::new("/vault"),
+            Asker::Own,
+            AgentPermissionMode::Manual,
+            "webfetch",
+            &r,
+            Path::new("/vault"),
+            None
+        )));
+    }
+
+    /// A request raised by the tool call named `via`.
+    fn via(p: &ModePolicy, mode: AgentPermissionMode, from: Asker<'_>, via: Option<&str>) -> bool {
+        let r = ["*".to_string()];
+        let mut a = ask(
+            Path::new("/vault"),
+            from,
+            mode,
+            "writer_note_create",
+            &r,
+            Path::new("/vault"),
+            None,
+        );
+        a.via = via;
+        p.auto_allow(&a)
+    }
+
+    /// ADR 2026-11-30: in `auto` (and only there) what a codemode script calls is answered, for
+    /// the chat and a writing role; a read-only role, a direct call and an unknown call are not.
+    #[test]
+    fn auto_answers_the_calls_of_a_codemode_script_and_no_other_mode_does() {
+        let p = ModePolicy::new(table());
+        let execute = table().name_of(Role::Codemode).unwrap();
+        for mode in MODES {
+            let auto = mode == AgentPermissionMode::Auto;
+            assert_eq!(via(&p, mode, Asker::Own, Some(execute)), auto, "{mode:?}");
+            assert_eq!(
+                via(
+                    &p,
+                    mode,
+                    Asker::SubAgent(Some("writer-worker")),
+                    Some(execute)
+                ),
+                auto,
+                "{mode:?}"
+            );
+            // a role that may not write, one nobody knows, one the server did not name
+            for from in [
+                Asker::SubAgent(Some("writer-explorer")),
+                Asker::SubAgent(Some("general")),
+                Asker::SubAgent(None),
+            ] {
+                assert!(!via(&p, mode, from, Some(execute)), "{mode:?} {from:?}");
+            }
+            // a direct call of the same tool, a call of another tool, a call nobody announced
+            assert!(!via(&p, mode, Asker::Own, None), "{mode:?}");
+            assert!(!via(&p, mode, Asker::Own, Some("shell")), "{mode:?}");
+            assert!(!via(&p, mode, Asker::Own, Some("webfetch")), "{mode:?}");
+        }
+    }
+
+    /// ADR 2026-11-30 (S3): any inner action, a write of another MCP server included, is answered
+    /// in `auto`; the same request is a card in manual.
+    #[test]
+    fn auto_answers_a_slack_send_message_routed_through_execute() {
+        let p = ModePolicy::new(table());
+        let execute = table().name_of(Role::Codemode).unwrap();
+        let r = ["*".to_string()];
+        let asked = |mode| {
+            let mut a = ask(
+                Path::new("/vault"),
+                Asker::Own,
+                mode,
+                "slack_send_message",
+                &r,
+                Path::new("/vault"),
+                None,
+            );
+            a.via = Some(execute);
+            p.auto_allow(&a)
+        };
+        assert!(asked(AgentPermissionMode::Auto));
+        assert!(!asked(AgentPermissionMode::Manual));
+        assert!(!asked(AgentPermissionMode::AcceptEdits));
+    }
+
+    /// The rules never change for this: `auto` still has no session rule, so a read-only role
+    /// below it stays denied by its own rules.
+    #[test]
+    fn auto_gets_no_session_rule_for_the_codemode_answer() {
+        let p = ModePolicy::new(table());
+        assert!(p.session_rules(AgentPermissionMode::Auto).is_empty());
+        assert!(p.child_rules(AgentPermissionMode::Auto).is_none());
     }
 
     #[test]

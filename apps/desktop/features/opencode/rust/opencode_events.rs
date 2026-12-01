@@ -157,6 +157,16 @@ impl MapState {
         self.permissions.get(request_id).map(String::as_str)
     }
 
+    /// The name of a tool call of this chat (or of one of its sub-agents), by its call id.
+    pub fn call_name(&self, call_id: &str) -> Option<&str> {
+        self.calls.get(call_id).map(|(name, _)| name.as_str())
+    }
+
+    /// The last input of a tool call that has not ended (`session.tool.called`), by call id.
+    pub fn call_input(&self, call_id: &str) -> Option<&Value> {
+        self.inputs.get(call_id)
+    }
+
     /// The session a pending form was asked in.
     pub fn form_session(&self, form_id: &str) -> Option<&str> {
         self.forms.get(form_id).map(|f| f.session.as_str())

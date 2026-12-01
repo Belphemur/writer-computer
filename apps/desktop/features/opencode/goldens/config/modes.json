@@ -22,6 +22,21 @@
       {
         "action": "shell",
         "resource": "ls",
+        "writerAnswersOnce": true
+      },
+      {
+        "action": "shell",
+        "resource": "git log --oneline | head -5",
+        "writerAnswersOnce": true
+      },
+      {
+        "action": "shell",
+        "resource": "ls; rm x",
+        "writerAnswersOnce": false
+      },
+      {
+        "action": "shell",
+        "resource": "rm x",
         "writerAnswersOnce": false
       },
       {
@@ -59,6 +74,21 @@
       {
         "action": "shell",
         "resource": "ls",
+        "writerAnswersOnce": true
+      },
+      {
+        "action": "shell",
+        "resource": "git log --oneline | head -5",
+        "writerAnswersOnce": true
+      },
+      {
+        "action": "shell",
+        "resource": "ls; rm x",
+        "writerAnswersOnce": false
+      },
+      {
+        "action": "shell",
+        "resource": "rm x",
         "writerAnswersOnce": false
       },
       {
@@ -501,6 +531,21 @@
         "writerAnswersOnce": false
       },
       {
+        "action": "shell",
+        "resource": "git log --oneline | head -5",
+        "writerAnswersOnce": false
+      },
+      {
+        "action": "shell",
+        "resource": "ls; rm x",
+        "writerAnswersOnce": false
+      },
+      {
+        "action": "shell",
+        "resource": "rm x",
+        "writerAnswersOnce": false
+      },
+      {
         "action": "webfetch",
         "resource": "https://example.com",
         "writerAnswersOnce": false
@@ -535,6 +580,21 @@
       {
         "action": "shell",
         "resource": "ls",
+        "writerAnswersOnce": true
+      },
+      {
+        "action": "shell",
+        "resource": "git log --oneline | head -5",
+        "writerAnswersOnce": true
+      },
+      {
+        "action": "shell",
+        "resource": "ls; rm x",
+        "writerAnswersOnce": false
+      },
+      {
+        "action": "shell",
+        "resource": "rm x",
         "writerAnswersOnce": false
       },
       {
@@ -572,6 +632,21 @@
       {
         "action": "shell",
         "resource": "ls",
+        "writerAnswersOnce": true
+      },
+      {
+        "action": "shell",
+        "resource": "git log --oneline | head -5",
+        "writerAnswersOnce": true
+      },
+      {
+        "action": "shell",
+        "resource": "ls; rm x",
+        "writerAnswersOnce": false
+      },
+      {
+        "action": "shell",
+        "resource": "rm x",
         "writerAnswersOnce": false
       },
       {

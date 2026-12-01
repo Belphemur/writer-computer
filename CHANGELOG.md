@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- OpenCode: in auto mode, codemode calls and shell commands that only read inside the vault (`ls`, `cat`, `rg`, `git status`, …) run without a card; only changes ask. Commands with globs, braces, expansion or paths outside the vault still ask, and plan mode stays strict.
 - Graph: on Linux, a layout worker that fails or stays silent falls back to a main-thread layout, a graph that cannot draw shows one short line instead of a blank tab, and the log records the WebGL renderer, the worker and the first frame, so the cause shows. Refs #8.
 - Agent: drag selected text from a note onto the chat composer, or hold Cmd (macOS) / Ctrl and select several snippets, to pin each as its own quote with its exact line range (up to 20 per message).
 - Git: linking, changing and removing the remote, and reading your commit name and email, no longer need git installed (gix does them in the app).

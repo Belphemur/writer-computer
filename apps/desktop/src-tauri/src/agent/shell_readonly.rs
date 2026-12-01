@@ -1,0 +1,629 @@
+//! Whether a shell command only reads (ADR 2026-11-30 "Answer read-only shell commands
+//! ourselves"). Pure and Tauri-free; the data is `shared/shell-readonly.json`, the one list of
+//! programs and of the arguments of each that write or run something. A backend that wants to
+//! skip the card for such a command asks [`is_read_only`] and answers itself; nothing here is a
+//! permission rule, so no argument can widen it.
+//!
+//! The command is split by `bash_rules::split` (`;`, `&&`, `||`, `|`, `&`, newlines, outside
+//! quotes; it refuses `$(...)`, backticks, groups, heredocs and any redirection to a file but
+//! `/dev/null` and a descriptor). It counts as read-only only when **every** segment passes, and
+//! the answer fails closed, so what is not understood asks:
+//!
+//! - the program is a bare name of the list (never `./ls` or `/tmp/cat`), with no leading
+//!   `VAR=value` (a changed `PATH` or `LD_PRELOAD` would change which program runs) and none of
+//!   the arguments the list denies (`find -delete`, `sort -o`, `git diff --output`);
+//! - nothing live in any segment: the scanner of `bash_rules` records what it saw unquoted, and a
+//!   `$` (also inside double quotes, `$VAR`, `${X:=-delete}`, `$'..'`), `<`, `#`, `{`, `}` (brace
+//!   expansion: `sort a {-o,b}`), `*`, `?` and `[` (a glob can name a path no word does: `cat
+//!   .*/.*/x`) all ask; the same characters in single quotes are text (`'{a,b}'`, `'*.md'`);
+//! - no word reaches out of the vault: an absolute path (but the vault's own, and `/dev/null`),
+//!   `~` and a `..` component ask, also after `=` of an option and after a short option's letter;
+//! - `git` takes only the listed subcommands, no global option but the listed ones, and
+//!   `branch`/`tag`/`remote` only in their listing forms.
+//!
+//! `cd` is not listed (a bare `cd` leaves the vault for the rest of the line). A link inside the
+//! vault that leads out is not seen here (text only); the card of the read tool
+//! has the same limit.
+
+use super::bash_rules::{is_assignment, scan, Segment};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::OnceLock;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Rule {
+    #[serde(default)]
+    deny_exact: Vec<String>,
+    #[serde(default)]
+    deny_long: Vec<String>,
+    #[serde(default)]
+    deny_short: String,
+    max_operands: Option<usize>,
+    operand_prefix: Option<String>,
+    allow_flags: Option<Vec<String>>,
+    #[serde(default)]
+    allow_short: String,
+    #[serde(default)]
+    operands_only_with: Vec<String>,
+    #[serde(default)]
+    global_flags: Vec<String>,
+    #[serde(default)]
+    subcommands: HashMap<String, Rule>,
+}
+
+#[derive(Deserialize)]
+struct Table {
+    programs: HashMap<String, Rule>,
+}
+
+fn table() -> &'static Table {
+    static TABLE: OnceLock<Table> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../shared/shell-readonly.json"))
+            .expect("shared/shell-readonly.json is valid")
+    })
+}
+
+/// Whether `command` reads and changes nothing (see the module). `root` is the vault: an absolute
+/// path below it (no `..`) counts as inside.
+pub fn is_read_only(command: &str, root: Option<&Path>) -> bool {
+    let Some(segments) = scan(command) else {
+        return false;
+    };
+    !segments.is_empty() && segments.iter().all(|g| segment_reads(g, root))
+}
+
+fn segment_reads(segment: &Segment, root: Option<&Path>) -> bool {
+    let words = &segment.words;
+    if !segment.live.is_empty() {
+        return false;
+    }
+    let Some(program) = words.first() else {
+        return false;
+    };
+    if is_assignment(program) || program.contains('/') {
+        return false;
+    }
+    let Some(rule) = table().programs.get(program.as_str()) else {
+        return false;
+    };
+    let args = &words[1..];
+    args.iter().all(|w| stays_inside(w, root)) && rule_allows(rule, args)
+}
+
+fn rule_allows(rule: &Rule, args: &[String]) -> bool {
+    if rule.subcommands.is_empty() {
+        return flags_allowed(rule, args);
+    }
+    // `git [--no-pager] <subcommand> ...`: any other global option (-c, -C, --git-dir, ...) runs
+    // or points somewhere Writer did not read
+    let first = args
+        .iter()
+        .position(|a| !a.starts_with('-'))
+        .unwrap_or(args.len());
+    if !args[..first].iter().all(|f| rule.global_flags.contains(f)) {
+        return false;
+    }
+    let Some(sub) = args.get(first) else {
+        return false;
+    };
+    rule.subcommands
+        .get(sub.as_str())
+        .is_some_and(|r| flags_allowed(r, &args[first + 1..]))
+}
+
+fn is_long(a: &str) -> bool {
+    a.starts_with("--") && a.len() > 2
+}
+
+/// A short-option cluster (`-la`, `-n`), not a bare `-`, a long option or a number (`-5`).
+fn short_letters(a: &str) -> Option<&str> {
+    let rest = a.strip_prefix('-')?;
+    (!rest.is_empty() && !rest.starts_with('-') && !rest.starts_with(|c: char| c.is_ascii_digit()))
+        .then_some(rest)
+}
+
+fn long_name(a: &str) -> &str {
+    a.split_once('=').map_or(a, |(n, _)| n)
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| {
+        if is_long(flag) {
+            long_name(a) == flag
+        } else {
+            short_letters(a).is_some_and(|l| l.contains(flag.trim_start_matches('-')))
+        }
+    })
+}
+
+/// The arguments of one program (or git subcommand) against its rule.
+fn flags_allowed(rule: &Rule, args: &[String]) -> bool {
+    let mut operands = 0usize;
+    for a in args {
+        if rule.deny_exact.iter().any(|d| {
+            a == d
+                || a.strip_prefix(d.as_str())
+                    .is_some_and(|r| r.starts_with('='))
+        }) {
+            return false;
+        }
+        if is_long(a) {
+            let name = long_name(a);
+            // abbreviations count: `--out` is `--output`
+            if rule.deny_long.iter().any(|d| d.starts_with(name)) {
+                return false;
+            }
+            if let Some(allowed) = &rule.allow_flags {
+                if !allowed.iter().any(|f| f == name) {
+                    return false;
+                }
+            }
+        } else if let Some(letters) = short_letters(a) {
+            if letters.chars().any(|c| rule.deny_short.contains(c)) {
+                return false;
+            }
+            if rule.allow_flags.is_some()
+                && (rule.allow_short.is_empty()
+                    || !letters.chars().all(|c| rule.allow_short.contains(c)))
+            {
+                return false;
+            }
+        } else if a.starts_with('-') && a.len() > 1 {
+            // `-5`, `-1`: a count, not a letter option
+        } else {
+            if rule
+                .operand_prefix
+                .as_ref()
+                .is_some_and(|p| !a.starts_with(p.as_str()))
+            {
+                return false;
+            }
+            operands += 1;
+        }
+    }
+    if rule.max_operands.is_some_and(|m| operands > m) {
+        return false;
+    }
+    // a listing form takes no operand unless a flag says what the operand is (a pattern, a commit)
+    operands == 0
+        || rule.allow_flags.is_none()
+        || rule.operands_only_with.iter().any(|f| has_flag(args, f))
+}
+
+/// Whether a word stays where the agent works: it names no path outside the vault. Looked at
+/// whole, after the `=` of an option and after the letter of a short option (`-f/etc/hosts`).
+fn stays_inside(word: &str, root: Option<&Path>) -> bool {
+    let mut parts = vec![word];
+    if let Some((_, value)) = word.split_once('=') {
+        parts.push(value);
+    }
+    if word.starts_with('-') && !word.starts_with("--") && word.len() > 2 {
+        parts.push(&word[word.char_indices().nth(2).map_or(word.len(), |(i, _)| i)..]);
+    }
+    parts.into_iter().all(|p| path_inside(p, root))
+}
+
+fn path_inside(p: &str, root: Option<&Path>) -> bool {
+    if p.split('/').any(|c| c == "..") || p.starts_with('~') {
+        return false;
+    }
+    if p.starts_with('/') {
+        return p == "/dev/null" || root.is_some_and(|r| Path::new(p).starts_with(r));
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn yes(c: &str) {
+        assert!(
+            is_read_only(c, Some(Path::new("/vault"))),
+            "{c:?} should be read-only"
+        );
+    }
+
+    fn no(c: &str) {
+        assert!(
+            !is_read_only(c, Some(Path::new("/vault"))),
+            "{c:?} must ask"
+        );
+    }
+
+    #[test]
+    fn the_usual_reads_are_read_only() {
+        for c in [
+            "ls",
+            "ls -la",
+            "ls -la notes/",
+            "cat a.md",
+            "head -n 20 a.md",
+            "tail -20 a.md",
+            "wc -l a.md",
+            "grep -rn TODO .",
+            "grep -E 'foo$' a.md",
+            "rg --files",
+            "rg -n 'a|b' notes",
+            "find . -name '*.md'",
+            "find . -type f -mtime -1",
+            "pwd",
+            "which git",
+            "file a.md",
+            "stat a.md",
+            "tree -L 2",
+            "du -sh .",
+            "df -h",
+            "git status",
+            "git status --short",
+            "git log --oneline -5",
+            "git diff HEAD~1",
+            "git show HEAD",
+            "git branch",
+            "git branch -a",
+            "git branch -vv",
+            "git branch --list 'feat*'",
+            "git --no-pager log -3",
+            "git tag -l",
+            "git remote -v",
+            "ls | head -5",
+            "cat a.md | sort | uniq -c | sort -rn | head",
+            "ls 2>&1",
+            "ls > /dev/null",
+            "ls; pwd",
+            "grep x a.md && echo found",
+            "echo hello",
+            "ls /vault/notes",
+            "printf '%s\\n' a",
+            "date +%F",
+            "echo \"cost: 5$\"",
+        ] {
+            yes(c);
+        }
+    }
+
+    #[test]
+    fn a_writer_in_any_segment_asks() {
+        for c in [
+            "ls; rm x",
+            "ls && rm x",
+            "ls || rm x",
+            "ls | xargs rm",
+            "cat a | tee b",
+            "ls\nrm x",
+            "ls &\nrm x",
+            "ls & rm x",
+            "cat a | sh",
+            "cat a | python",
+            "mkdir x",
+            "touch x",
+            "mv a b",
+            "cp a b",
+            "rm x",
+            "curl https://example.com",
+            "sed -i s/a/b/ a.md",
+            "sed -n 1p a.md",
+            "awk '{print}' a",
+            "ps aux",
+            "env",
+            "printenv",
+            "hostname newname",
+            "chmod +x a",
+            "npm install",
+            "git commit -m x",
+            "git push",
+            "git checkout x",
+            "git reset --hard",
+            "git stash",
+            "git config user.name x",
+            "git clean -fd",
+            "git rm a",
+        ] {
+            no(c);
+        }
+    }
+
+    #[test]
+    fn a_redirection_to_a_file_or_a_group_asks() {
+        for c in [
+            "cat a > b",
+            "cat a >> b",
+            "cat a >| b",
+            "echo x &> b",
+            "echo x 2> err",
+            "echo x 3> out",
+            "ls > ",
+            "cat <<EOF\nx\nEOF",
+            "cat <(ls)",
+            "ls >(tee b)",
+            "(ls)",
+            "{ ls; }",
+            "if ls; then ls; fi",
+            "for f in *; do cat $f; done",
+            "cat < a.md",
+            "cat < /etc/passwd",
+        ] {
+            no(c);
+        }
+    }
+
+    #[test]
+    fn a_substitution_or_expansion_asks_even_inside_a_quote() {
+        for c in [
+            "$(rm x)",
+            "ls $(rm x)",
+            "ls `rm x`",
+            "echo \"$(rm x)\"",
+            "echo \"`rm x`\"",
+            "cat $(ls)",
+            "ls $HOME",
+            "cat ${F}",
+            "find . ${X:=-delete}",
+            "echo $'\\x72m'",
+            "$P x",
+            "ls \"$P\"",
+            "cat a$(b)",
+            "echo $((1+1))",
+        ] {
+            no(c);
+        }
+        // single quotes keep text literal, and so does an escape
+        yes("echo '$(rm x)'");
+        yes("echo '`rm x`'");
+        yes("echo \\$HOME");
+        yes("grep '^\\$' a.md");
+        // zsh expands a word that starts with `=` to a program's path
+        no("cat =ls");
+        no("ls =ls");
+        yes("grep 'a=b' a.md");
+        yes("grep a=b a.md");
+        yes("ls '=x'");
+    }
+
+    #[test]
+    fn env_assignments_and_paths_to_a_program_ask() {
+        for c in [
+            "PATH=/tmp ls",
+            "LD_PRELOAD=/tmp/x.so ls",
+            "FOO=1 ls",
+            "P=x; ls",
+            "./ls",
+            "/bin/ls",
+            "/tmp/cat a",
+            "../bin/ls",
+            "r''m x",
+            "\\rm x",
+        ] {
+            no(c);
+        }
+    }
+
+    #[test]
+    fn find_and_friends_with_a_writing_or_running_flag_ask() {
+        for c in [
+            "find . -delete",
+            "find . -name '*.tmp' -delete",
+            "find . -exec rm {} ;",
+            "find . -exec rm {} +",
+            "find . -execdir rm {} ;",
+            "find . -ok rm {} ;",
+            "find . -fprint out",
+            "find . -fls out",
+            "sort -o out a",
+            "sort a -o out",
+            "sort -uo out a",
+            "sort --output=out a",
+            "sort --out=out a",
+            "sort --compress-program=sh a",
+            "uniq a out",
+            "tree -o out",
+            "tail -f log",
+            "tail -F log",
+            "tail --follow log",
+            "rg --pre cat x",
+            "rg --pre=cat x",
+            "rg -z x",
+            "rg -nz x",
+            "date -s 2020-01-01",
+            "date --set=2020-01-01",
+            "file -C",
+            "xxd a out",
+        ] {
+            no(c);
+        }
+    }
+
+    #[test]
+    fn git_reads_and_only_reads() {
+        for c in [
+            "git branch -D x",
+            "git branch -d x",
+            "git branch -m a b",
+            "git branch -c a b",
+            "git branch newbranch",
+            "git branch -u origin/x",
+            "git branch --delete x",
+            "git branch --set-upstream-to=origin/x",
+            "git branch -f x",
+            "git branch --edit-description",
+            "git tag v1",
+            "git tag -d v1",
+            "git tag -a v1 -m x",
+            "git remote add x y",
+            "git remote remove x",
+            "git remote show origin",
+            "git -c core.pager=sh log",
+            "git -C other status",
+            "git --git-dir=x status",
+            "git --exec-path",
+            "git",
+            "git --no-pager",
+            "git log --output=out",
+            "git log --out=out",
+            "git diff --output out",
+            "git diff --ext-diff",
+            "git show --textconv HEAD:a",
+            "git grep -O x",
+            "git grep --open-files-in-pager=sh x",
+            "git fetch",
+            "git pull",
+            "git apply x.patch",
+            "git worktree add x",
+            "git submodule update",
+            "git add .",
+        ] {
+            no(c);
+        }
+        yes("git branch --show-current");
+        yes("git branch --merged main");
+        yes("git branch -r --contains abc123");
+        yes("git tag --list 'v*'");
+    }
+
+    #[test]
+    fn a_path_outside_the_vault_asks() {
+        for c in [
+            "cat /etc/passwd",
+            "cat ~/.ssh/id_rsa",
+            "cat ~",
+            "cat ../secret",
+            "cat a/../../secret",
+            "cat notes/..",
+            "ls /",
+            "ls /Users",
+            "ls /vault2",
+            "ls /vault/../etc",
+            "find / -name x",
+            "grep -f /etc/hosts a",
+            "grep --file=/etc/hosts a",
+            "grep -f/etc/hosts a",
+            "grep --file=../x a",
+            "git -C /vault status",
+            "git diff --no-index /etc/a /etc/b",
+        ] {
+            no(c);
+        }
+        yes("cat /vault/a.md");
+        yes("ls /dev/null");
+        // without a vault root no absolute path but /dev/null is inside
+        assert!(!is_read_only("cat /vault/a.md", None));
+        assert!(is_read_only("cat a.md", None));
+    }
+
+    #[test]
+    fn what_cannot_be_read_asks() {
+        for c in [
+            "",
+            "   ",
+            "\n",
+            ";",
+            "# ls",
+            "ls 'unterminated",
+            "ls \"unterminated",
+            "nosuchprogram",
+            "!ls",
+            "time ls",
+            "nohup ls",
+            "command ls",
+            "exec ls",
+            "eval ls",
+            "xargs ls",
+            "sudo ls",
+        ] {
+            no(c);
+        }
+    }
+
+    /// A comment is never trusted: one reader's comment is another's quote (`it's`), and a `$`
+    /// or a program after it would go unseen.
+    /// Brace expansion builds words no reader sees: `{-o,b.md}` is two arguments.
+    #[test]
+    fn an_unquoted_brace_asks() {
+        for c in [
+            "sort a.md {-o,b.md}",
+            "find . -name a.md {-exec,touch} pwned \\;",
+            "find . {-delete,-true}",
+            "rg {--pre,sh} x",
+            "git log {--output,out}",
+            "tail {-f,a}",
+            "ls {a,b}",
+            "ls }",
+        ] {
+            no(c);
+        }
+        yes("echo '{a,b}'");
+        yes("echo \"{a,b}\"");
+        yes("echo \\{a,b\\}");
+    }
+
+    /// A glob names paths no word does, and `cd` moves the rest of the line out of the vault.
+    #[test]
+    fn a_glob_or_a_cd_asks() {
+        for c in [
+            "cd; cat .ssh/id_rsa",
+            "cd -",
+            "cd",
+            "cd notes && ls",
+            "cat .*/.*/x",
+            "ls .?",
+            "sort *",
+            "ls *.md",
+            "ls [a-z]*",
+            "cat a?",
+            "ls \"$X\"",
+        ] {
+            no(c);
+        }
+        yes("find . -name '*.md'");
+        yes("grep -rn 'a?' .");
+        yes("ls \\*");
+    }
+
+    #[test]
+    fn jq_tree_and_date_are_held_back() {
+        for c in [
+            "jq -n env",
+            "jq . a.json",
+            "tree -R",
+            "tree -oR x",
+            "date foo",
+            "date 010112002020",
+        ] {
+            no(c);
+        }
+        yes("tree -L 2");
+        yes("date +%s");
+    }
+
+    #[test]
+    fn a_comment_asks() {
+        no("ls # fine\nrm x");
+        no("ls # it's\nfind . ${X:=-delete}");
+        no("ls # fine");
+        yes("echo 'a # b'");
+        yes("echo \\#a");
+    }
+
+    #[test]
+    fn the_table_is_well_formed_and_names_no_writer() {
+        let t = table();
+        // programs that write or run a file or another program are never listed
+        for p in [
+            "rm", "mv", "cp", "tee", "sed", "awk", "sh", "bash", "zsh", "xargs", "env", "python",
+            "node", "curl", "wget", "touch", "mkdir", "ln", "chmod", "chown", "dd", "install",
+            "ps", "printenv", "jq", "cd", "ssh", "scp", "less", "more", "man", "vi", "vim", "nano",
+            "make", "npm", "cargo", "eval", "exec", "sudo", "open",
+        ] {
+            assert!(!t.programs.contains_key(p), "{p} is listed");
+        }
+        // every git subcommand with a whitelist of flags says which short letters it takes
+        for (name, r) in &t.programs["git"].subcommands {
+            if r.allow_flags.is_some() {
+                assert!(!r.allow_short.is_empty(), "{name}");
+            }
+        }
+    }
+}

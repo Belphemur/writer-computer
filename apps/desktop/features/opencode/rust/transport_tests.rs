@@ -196,6 +196,22 @@ fn emit_of(fake: &FakeServer, fixture: &str, kind: &str) -> Value {
     e.data.clone()
 }
 
+/// The captured shell request of `shell-reject`, with a command that writes: the captured
+/// `echo hello` only reads, and Writer answers that itself (ADR 2026-11-30), so no card would
+/// come.
+fn emit_shell_ask(fake: &FakeServer) -> Value {
+    let (events, _) = super::events_tests::fixture("shell-reject");
+    let e = events
+        .iter()
+        .find(|e| e.kind == "permission.asked")
+        .unwrap();
+    let mut data = e.data.clone();
+    data["resources"] = json!(["touch hello.txt"]);
+    let v = json!({"id": e.id, "created": e.created, "type": e.kind, "data": data});
+    fake.emit(&v.to_string());
+    data
+}
+
 fn allow<'a>(
     input: &'a Value,
     persist: Option<PermissionPersist>,
@@ -490,7 +506,7 @@ fn permission_answers_carry_what_opencode_needs() {
     r.first_message();
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
-    let data = emit_of(&fake, "shell-reject", "permission.asked");
+    let data = emit_shell_ask(&fake);
     let id = data["id"].as_str().unwrap().to_string();
     r.until("the request", |l| {
         l.iter().any(|i| matches!(&i.message, Message::Mapped(m) if m.events.iter().any(|e| matches!(e, AgentEvent::PermissionRequest { .. }))))
@@ -547,10 +563,7 @@ fn an_allow_for_this_chat_is_writers_own_never_an_opencode_session_rule() {
     r.first_message();
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
-    let id = emit_of(&fake, "shell-reject", "permission.asked")["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let id = emit_shell_ask(&fake)["id"].as_str().unwrap().to_string();
     let input = json!({});
     let session = vec![
         json!({"type": "addRules", "behavior": "allow", "destination": "localSettings",
@@ -611,7 +624,7 @@ fn under_accept_edits_writer_answers_the_chats_own_edits_and_nothing_else() {
         fake.find("PATCH", "/api/session/ses_fake0001").len() == 2
     });
     fake.emit(&asked_event("per_fake_e", SESSION, "edit", "a.txt"));
-    fake.emit(&asked_event("per_fake_s", SESSION, "shell", "ls"));
+    fake.emit(&asked_event("per_fake_s", SESSION, "shell", "touch x"));
     wait_for("the edit answered", 10, || {
         fake.find("POST", "/permission/per_fake_e/reply").len() == 1
     });
@@ -620,6 +633,168 @@ fn under_accept_edits_writer_answers_the_chats_own_edits_and_nothing_else() {
         l.iter().any(|i| matches!(&i.message, Message::Mapped(m) if m.events.iter().any(|e| matches!(e, AgentEvent::PermissionRequest { request_id, .. } if request_id == "per_fake_s"))))
     });
     assert!(fake.find("POST", "/permission/per_fake_s/reply").is_empty());
+}
+
+/// A request raised by the tool call `call`.
+fn asked_via(id: &str, action: &str, resource: &str, call: &str) -> String {
+    json!({"id": "e", "created": 1, "type": "permission.asked", "data": {
+        "id": id, "sessionID": SESSION, "action": action, "resources": [resource], "save": [],
+        "source": {"type": "tool", "messageID": "msg_fake0002", "id": call}}})
+    .to_string()
+}
+
+/// The server started the tool call `call`, named `name`.
+fn tool_started(fake: &FakeServer, call: &str, name: &str) {
+    fake.emit(
+        &json!({"id": "e", "created": 1, "type": "session.tool.input.started",
+            "data": {"sessionID": SESSION, "assistantMessageID": "msg_fake0002",
+                     "id": call, "name": name}})
+        .to_string(),
+    );
+}
+
+/// What the chat answered of a codemode script's inner calls and of the direct ones, in `mode`.
+fn codemode_asks(mode: AgentPermissionMode) -> Vec<&'static str> {
+    let (r, fake) = chat_in(mode);
+    tool_started(&fake, "call_exec", "execute");
+    tool_started(&fake, "call_fetch", "webfetch");
+    let asks = [
+        // an inner call of the script: a Writer tool that writes, and a core action
+        ("per_inner_write", "writer_note_create", "*", "call_exec"),
+        (
+            "per_inner_other",
+            "opencode_list_mcp_resources",
+            "*",
+            "call_exec",
+        ),
+        ("per_inner_slack", "slack_send_message", "*", "call_exec"),
+        // the same action asked by a direct call, and a call nobody announced
+        ("per_direct", "writer_note_create", "*", "call_direct"),
+        ("per_web", "webfetch", "https://example.com", "call_fetch"),
+    ];
+    for (id, action, resource, call) in asks {
+        fake.emit(&asked_via(id, action, resource, call));
+    }
+    settle(&r, &fake);
+    asks.iter()
+        .map(|a| a.0)
+        .filter(|id| replied(&fake, id))
+        .collect()
+}
+
+#[test]
+fn in_auto_every_inner_call_of_a_codemode_script_is_answered_once_and_nothing_direct() {
+    let (r, fake) = chat_in(AgentPermissionMode::Auto);
+    tool_started(&fake, "call_exec", "execute");
+    fake.emit(&asked_via(
+        "per_inner",
+        "writer_note_create",
+        "*",
+        "call_exec",
+    ));
+    wait_for("the inner call answered", 10, || {
+        replied(&fake, "per_inner")
+    });
+    assert_eq!(
+        fake.find("POST", "/permission/per_inner/reply")[0].body["decision"],
+        "once"
+    );
+    // no card, and no session rule was ever written for it
+    assert!(!has_card(&r, "per_inner"));
+    assert!(fake
+        .find("PATCH", "")
+        .iter()
+        .all(|q| q.body["permissions"] == json!([])));
+    assert_eq!(
+        codemode_asks(AgentPermissionMode::Auto),
+        vec!["per_inner_write", "per_inner_other", "per_inner_slack"]
+    );
+}
+
+#[test]
+fn outside_auto_the_inner_calls_of_a_codemode_script_still_ask() {
+    for mode in [
+        AgentPermissionMode::Manual,
+        AgentPermissionMode::AcceptEdits,
+        AgentPermissionMode::DontAsk,
+    ] {
+        assert!(codemode_asks(mode).is_empty(), "{mode:?}");
+    }
+}
+
+/// The server showed the call `call` with its input (`session.tool.called`).
+fn tool_called(fake: &FakeServer, call: &str, name: &str, input: Value) {
+    fake.emit(
+        &json!({"id": "e", "created": 1, "type": "session.tool.called",
+            "data": {"sessionID": SESSION, "assistantMessageID": "msg_fake0002",
+                     "id": call, "input": input, "executed": false}})
+        .to_string(),
+    );
+    let _ = name;
+}
+
+#[test]
+fn a_shell_command_that_only_reads_is_answered_once_in_every_mode_and_one_that_writes_is_a_card() {
+    for mode in [
+        AgentPermissionMode::Manual,
+        AgentPermissionMode::AcceptEdits,
+        AgentPermissionMode::Auto,
+        AgentPermissionMode::DontAsk,
+    ] {
+        let (r, fake) = chat_in(mode);
+        // (request id, the request's resource, the command of the call)
+        let asks = [
+            ("per_ls", "ls -la", "ls -la"),
+            (
+                "per_git",
+                "git log --oneline | head -5",
+                "git log --oneline | head -5",
+            ),
+            ("per_rm", "rm -rf x", "rm -rf x"),
+            ("per_chain", "ls; rm x", "ls; rm x"),
+            ("per_redirect", "cat a.md > b.md", "cat a.md > b.md"),
+            ("per_subst", "echo $(rm x)", "echo $(rm x)"),
+            ("per_find", "find . -delete", "find . -delete"),
+            ("per_brace", "sort a.md {-o,b.md}", "sort a.md {-o,b.md}"),
+            ("per_glob", "ls *.md", "ls *.md"),
+            // the resource leaves out a part of the call's command
+            ("per_hidden", "ls", "cd ~; ls"),
+        ];
+        for (n, (id, resource, command)) in asks.iter().enumerate() {
+            let call = format!("call_{n}");
+            tool_called(&fake, &call, "shell", json!({ "command": command }));
+            fake.emit(&asked_via(id, "shell", resource, &call));
+        }
+        // a call whose input was never shown
+        fake.emit(&asked_via("per_unknown", "shell", "ls", "call_unknown"));
+        settle(&r, &fake);
+        let answered: Vec<&str> = asks
+            .iter()
+            .map(|a| a.0)
+            .chain(["per_unknown"])
+            .filter(|id| replied(&fake, id))
+            .collect();
+        assert_eq!(answered, vec!["per_ls", "per_git"], "{mode:?}");
+        for id in [
+            "per_rm",
+            "per_chain",
+            "per_redirect",
+            "per_subst",
+            "per_find",
+            "per_brace",
+            "per_glob",
+            "per_hidden",
+            "per_unknown",
+        ] {
+            assert!(has_card(&r, id), "{mode:?} {id}");
+        }
+        for id in ["per_ls", "per_git"] {
+            assert_eq!(
+                fake.find("POST", &format!("/permission/{id}/reply"))[0].body["decision"],
+                "once"
+            );
+        }
+    }
 }
 
 /// A chat in `mode`, its stream open and the mode on the session.
@@ -665,10 +840,10 @@ fn has_card(r: &Rig, id: &str) -> bool {
     carded(&r.log.lock(), id)
 }
 
-/// Everything emitted so far went through the chat's task: the chat's own shell request (a card
-/// in every mode) comes back mapped, and the replies posted for what came before are in.
+/// Everything emitted so far went through the chat's task: the chat's own shell request that
+/// writes (a card in every mode) comes back mapped, and the replies posted for what came before are in.
 fn settle(r: &Rig, fake: &FakeServer) {
-    fake.emit(&asked_event("per_marker", SESSION, "shell", "ls"));
+    fake.emit(&asked_event("per_marker", SESSION, "shell", "touch marker"));
     r.until("the marker", |l| carded(l, "per_marker"));
     r.t.interrupt();
     wait_for("the marker's round trip", 10, || {
@@ -788,10 +963,7 @@ fn replying_to_a_request_a_reject_already_settled_is_not_an_error() {
     r.first_message();
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
-    let id = emit_of(&fake, "shell-reject", "permission.asked")["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let id = emit_shell_ask(&fake)["id"].as_str().unwrap().to_string();
     fake.shared.gone.lock().insert(id.clone());
     r.t.answer_permission(&id, PermissionReply::Deny { message: "no" });
     wait_for("the reply", 10, || !fake.find("POST", "/reply").is_empty());
@@ -1390,10 +1562,7 @@ fn accepting_edits_for_good_switches_the_mode_and_the_other_choices_do_what_they
     r.first_message();
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
-    let id = emit_of(&fake, "shell-reject", "permission.asked")["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let id = emit_shell_ask(&fake)["id"].as_str().unwrap().to_string();
     let input = json!({});
     let edits = vec![json!({"type": "setMode", "mode": "acceptEdits", "destination": "session"})];
     r.t.answer_permission(

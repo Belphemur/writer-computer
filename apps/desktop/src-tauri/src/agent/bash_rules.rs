@@ -172,7 +172,7 @@ fn is_subcommand(word: &str) -> bool {
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '@' | '+'))
 }
 
-fn is_assignment(word: &str) -> bool {
+pub(super) fn is_assignment(word: &str) -> bool {
     let Some((name, _)) = word.split_once('=') else {
         return false;
     };
@@ -192,8 +192,24 @@ enum Redirect {
     In,
 }
 
+/// One command of a split line: its words, and the characters the scanner saw **unquoted** in it
+/// (`$` also inside double quotes), of `LIVE`: the ones a shell expands, reads a file for or
+/// treats as a comment. Prefix rules ignore them; the read-only classifier refuses on them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Segment {
+    pub words: Vec<String>,
+    pub live: String,
+}
+
+/// The characters recorded in [`Segment::live`]: expansion (`$`), input redirection and comment
+/// (`<`, `#`), brace expansion (`{`, `}`) and globs (`*`, `?`, `[`); a word-initial `=` is
+/// recorded too (zsh's `=cmd` expansion).
+const LIVE: &str = "$<#{}*?[";
+
 struct Scanner {
-    segments: Vec<Vec<String>>,
+    segments: Vec<Segment>,
+    /// Live characters seen since the last segment ended (carried over an empty segment).
+    live: String,
     words: Vec<String>,
     cur: String,
     in_word: bool,
@@ -231,7 +247,10 @@ impl Scanner {
             self.refused = true; // `echo >` with no target
         }
         if !self.words.is_empty() {
-            self.segments.push(std::mem::take(&mut self.words));
+            self.segments.push(Segment {
+                words: std::mem::take(&mut self.words),
+                live: std::mem::take(&mut self.live),
+            });
         }
     }
 
@@ -277,8 +296,14 @@ impl Scanner {
 /// Quote-aware split into segments of unquoted words. `None` when the command cannot be read
 /// safely (expansion, grouping, a file redirection, an unterminated quote).
 fn split(command: &str) -> Option<Vec<Vec<String>>> {
+    scan(command).map(|s| s.into_iter().map(|g| g.words).collect())
+}
+
+/// [`split`] with what each segment holds unquoted ([`Segment::live`]): the one scanner.
+pub(super) fn scan(command: &str) -> Option<Vec<Segment>> {
     let mut s = Scanner {
         segments: Vec::new(),
+        live: String::new(),
         words: Vec::new(),
         cur: String::new(),
         in_word: false,
@@ -287,6 +312,11 @@ fn split(command: &str) -> Option<Vec<Vec<String>>> {
     };
     let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
+        // every character here is unquoted (a quote or an escape takes its text inside)
+        // zsh expands a word that starts with `=` to a program's full path (`=ls` is `/bin/ls`)
+        if LIVE.contains(c) || (c == '=' && !s.in_word) {
+            s.live.push(c);
+        }
         match c {
             '\n' | ';' => s.end_segment(),
             c if c.is_whitespace() => s.end_word(),
@@ -336,6 +366,13 @@ fn split(command: &str) -> Option<Vec<Vec<String>>> {
                         '"' => break,
                         '`' => return None,
                         '$' if chars.peek() == Some(&'(') => return None,
+                        // `$VAR` expands inside double quotes; `$"` closing the quote does not
+                        '$' => {
+                            if chars.peek() != Some(&'"') {
+                                s.live.push('$');
+                            }
+                            s.cur.push('$');
+                        }
                         '\\' => match chars.next()? {
                             n @ ('"' | '\\' | '$' | '`') => s.cur.push(n),
                             n => {
@@ -356,6 +393,16 @@ fn split(command: &str) -> Option<Vec<Vec<String>>> {
     s.end_segment();
     if s.refused {
         return None;
+    }
+    // live characters of a command with no words (`< file` alone) taint the last segment
+    if !s.live.is_empty() {
+        match s.segments.last_mut() {
+            Some(last) => last.live.push_str(&s.live),
+            None => s.segments.push(Segment {
+                words: Vec::new(),
+                live: s.live,
+            }),
+        }
     }
     Some(s.segments)
 }

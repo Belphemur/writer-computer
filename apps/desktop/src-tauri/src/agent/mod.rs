@@ -42,6 +42,7 @@ pub mod runner;
 #[cfg(all(test, unix))]
 mod runner_tests;
 pub mod session;
+pub mod shell_readonly;
 pub mod skills;
 pub mod stdio_transport;
 pub mod sub_tracker;
