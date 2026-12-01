@@ -1,7 +1,7 @@
 import { Archive01Icon, InformationCircleIcon, SmileIcon } from "@hugeicons/core-free-icons";
 import type { RefObject } from "react";
 import { openArchiveProject, openProjectDetail } from "@features/agent/web/lib/project-actions";
-import { RowMenu, type RowMenuItem } from "./row-menu";
+import { RowMenu, type RowMenuItem } from "@/components/row-menu";
 
 /** Where a project's "…" menu sits: the title dropdown's rows or the Projects list's rows (which
  *  also offer "Open details"). The project detail has no menu: its icon opens the icon picker. */

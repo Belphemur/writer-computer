@@ -14,7 +14,7 @@ import { ProjectActionsMenu } from "./project-actions-menu";
 import { ProjectIconPopover } from "./project-icon-picker";
 import { ProjectPathIcon } from "./project-icon";
 import { ProjectRowLabel } from "./project-row";
-import { RowMenu } from "./row-menu";
+import { RowMenu } from "@/components/row-menu";
 
 const DOTS =
   "shrink-0 self-center rounded px-1.5 text-[13px] text-[var(--text-muted)] hover:bg-[var(--item-hover-bg)]";

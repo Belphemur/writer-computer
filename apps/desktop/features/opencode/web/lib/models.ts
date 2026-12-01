@@ -7,9 +7,11 @@
 import {
   groupByProvider,
   isModelOn,
+  isProviderOff,
   matchesQuery,
   type BackendModel,
 } from "@/lib/features/agent-backends";
+import { isSwitchOn, switchedAfter } from "@/lib/switches";
 import type { OpencodeModel, ProviderRow } from "../ipc";
 
 /** The providers present in the list or known to the server (an off one keeps its tab), by the name the server reports, in alphabetical order
@@ -83,6 +85,28 @@ export function filterModels(
     if (opts.free && !m.free) return false;
     return matchesQuery(opts.query, m.provider, m.label);
   });
+}
+
+/** Whether the model's switch can be used: the server has it and its provider is not off. */
+export const canSwitch = (m: BackendModel, offProviders: readonly string[]): boolean =>
+  m.available && !isProviderOff(m, offProviders);
+
+/** What switching every row of the table `on` or off does: the models that would change (one the
+ *  server turned off or whose provider is off cannot be switched, so it is not counted) and the
+ *  one list `agent.opencode.disabled-models` after it (`switchedAfter` per model, written once). */
+export function bulkSwitch(
+  rows: readonly BackendModel[],
+  disabled: readonly string[],
+  offProviders: readonly string[],
+  on: boolean,
+): { count: number; next: string[] } {
+  const changing = rows.filter(
+    (m) => canSwitch(m, offProviders) && isSwitchOn(disabled, m.id, true) !== on,
+  );
+  return {
+    count: changing.length,
+    next: changing.reduce((list, m) => switchedAfter(list, m.id, on, true), [...disabled]),
+  };
 }
 
 /** `$0.30` per million tokens, `Free`, or `-` when the server gave no price. */

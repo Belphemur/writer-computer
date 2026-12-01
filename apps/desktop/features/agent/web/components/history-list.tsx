@@ -40,7 +40,7 @@ import {
   PinOffIcon,
   PlayIcon,
 } from "@hugeicons/core-free-icons";
-import { RowMenu, type RowMenuItem } from "./row-menu";
+import { RowMenu, type RowMenuItem } from "@/components/row-menu";
 import { Spinner } from "./agent-icon";
 import { ProjectPathIcon } from "./project-icon";
 

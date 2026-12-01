@@ -396,6 +396,96 @@ describe("Settings > Agent > OpenCode", { timeout: 30_000 }, () => {
     });
   });
 
+  describe("matching models menu", () => {
+    const tab = (name: string) => q(`[data-opencode-tab='${name}']`) as HTMLButtonElement;
+    const chip = (id: string) => q(`[data-opencode-chip=${id}]`) as HTMLButtonElement;
+    const type = async (value: string) => {
+      const search = q("input[aria-label='Search models']") as HTMLInputElement;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+          search,
+          value,
+        );
+        search.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+    const openMenu = async () => {
+      await act(async () => q("[data-opencode-bulk]")!.click());
+    };
+    const item = (name: string) =>
+      [...document.querySelectorAll<HTMLButtonElement>("[role=menuitem]")].find((b) =>
+        b.textContent?.startsWith(name),
+      )!;
+    const pick = async (name: string) => {
+      await act(async () => item(name).click());
+      await flush();
+    };
+    const listWrites = () => writes.filter(([k]) => k === DISABLED_KEY);
+
+    it("Disable all switches off exactly the rows shown, in one write", async () => {
+      await openTab();
+      await act(async () => tab("provider:Acme AI").click());
+      await type("one");
+      expect(rows()).toEqual(["acme/big-1", "acme/small-1"]);
+      await openMenu();
+      expect(document.querySelector("[role=menu]")?.textContent).toContain("Matching models");
+      await pick("Disable all");
+      expect(listWrites()).toEqual([[DISABLED_KEY, ["acme/big-1", "acme/small-1"]]]);
+      // the rest of the list is untouched
+      await type("");
+      await act(async () => tab("all").click());
+      const on = (id: string) =>
+        q(`[data-opencode-model='${id}'] button[role=switch]`)!.getAttribute("aria-checked");
+      expect(on("acme/big-1")).toBe("false");
+      expect(on("zed/free-1")).toBe("true");
+    });
+
+    it("Enable all leaves the models of a switched-off provider alone", async () => {
+      useSettingsStore.setState((s) => ({
+        settings: {
+          ...s.settings,
+          [DISABLED_KEY]: ["acme/big-1", "zed/free-1"],
+          [PROVIDERS_KEY]: ["zed"],
+        },
+      }));
+      await openTab();
+      await openMenu();
+      expect(item("Enable all").textContent).toBe("Enable all (1)");
+      await pick("Enable all");
+      expect(listWrites()).toEqual([[DISABLED_KEY, ["zed/free-1"]]]);
+    });
+
+    it("counts what would change and disables an item that would change nothing", async () => {
+      await openTab();
+      await openMenu();
+      // retired-1 is the server's own off: never counted
+      expect(item("Enable all").textContent).toBe("Enable all (0)");
+      expect(item("Enable all").disabled).toBe(true);
+      expect(item("Disable all").textContent).toBe("Disable all (3)");
+      expect(item("Disable all").disabled).toBe(false);
+      await act(async () => item("Enable all").click());
+      expect(listWrites()).toEqual([]);
+    });
+
+    it("applies to the whole tab with an empty filter and follows the Enabled chip", async () => {
+      await openTab();
+      await act(async () => tab("provider:Zed Labs").click());
+      await openMenu();
+      expect(item("Disable all").textContent).toBe("Disable all (1)");
+      await pick("Disable all");
+      expect(listWrites().at(-1)).toEqual([DISABLED_KEY, ["zed/free-1"]]);
+      // the Enabled chip now hides the model that was switched off
+      await act(async () => chip("enabled").click());
+      expect(rows()).toEqual([]);
+      await act(async () => tab("all").click());
+      expect(rows()).toEqual(["acme/big-1", "acme/small-1"]);
+      // with the chip on, the menu acts on the two rows left
+      await openMenu();
+      expect(item("Disable all").textContent).toBe("Disable all (2)");
+      expect(item("Enable all").textContent).toBe("Enable all (0)");
+    });
+  });
+
   describe("provider switches", () => {
     const tab = (name: string) => q(`[data-opencode-tab='${name}']`) as HTMLButtonElement;
     const sw = (id: string) =>

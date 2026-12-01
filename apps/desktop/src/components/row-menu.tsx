@@ -16,20 +16,22 @@ export type RowMenuItem = {
   destructive?: boolean;
 };
 
-/** The shared row actions menu (the history list's per-chat menu and the per-project menu of the
- *  project home and switcher), opened by a "..." button or a right click: arrow keys move, Enter picks, Esc and a click outside close it (the shared
- *  popover dismiss hook), and it is placed inside the window (`AnchoredPopover`). Focus goes to
- *  the first enabled entry on open and back to the anchor on close
- *  (unless the user moved it elsewhere). */
+/** The shared actions menu of a "..." button or a right click (chat rows, project rows, the models
+ *  table): arrow keys move, Enter picks, Esc and a click outside close it (the shared popover
+ *  dismiss hook), and it is placed inside the window (`AnchoredPopover`). Focus goes to the first
+ *  enabled entry on open and back to the anchor on close (unless the user moved it elsewhere). */
 export function RowMenu({
   items,
   anchorRef,
   label,
+  header,
   onClose,
 }: {
   items: RowMenuItem[];
   anchorRef: RefObject<HTMLElement | null>;
   label: string;
+  /** A muted line above the entries (what they act on). */
+  header?: string;
   onClose: () => void;
 }) {
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -46,6 +48,14 @@ export function RowMenu({
       onKeyDown={onKeyDown}
     >
       <div ref={bodyRef}>
+        {header && (
+          <div
+            aria-hidden="true"
+            className="px-2 pb-1 pt-1.5 text-[11.5px] text-[var(--text-muted)]"
+          >
+            {header}
+          </div>
+        )}
         {items.map((item) => (
           <button
             key={item.id}

@@ -4,6 +4,7 @@ import { liveModelChoices } from "@features/agent/web/lib/live-models";
 import { isModelEnabled, isModelOn, matchesQuery } from "@/lib/features/agent-backends";
 import { switchedAfter } from "@/lib/switches";
 import {
+  bulkSwitch,
   filterModels,
   formatContext,
   formatCost,
@@ -141,5 +142,25 @@ describe("the chip's list for a live backend", () => {
     expect(off.map((r) => r.id)).toContain("acme/big-1");
     const unknown = liveModelChoices(all, [], { currentModel: "x/y" });
     expect(unknown.find((r) => r.id === "x/y")).toMatchObject({ label: "x/y", efforts: [] });
+  });
+});
+
+describe("bulkSwitch", () => {
+  it("lists what changes and the one list after it, keeping the others", () => {
+    const rows = MODELS.slice(0, 2);
+    expect(bulkSwitch(rows, ["x"], [], false)).toEqual({
+      count: 2,
+      next: ["x", "acme/big-1", "acme/small-1"],
+    });
+    expect(bulkSwitch(rows, ["x", "acme/big-1"], [], true)).toEqual({
+      count: 1,
+      next: ["x"],
+    });
+  });
+
+  it("never counts a model the server turned off or one whose provider is off", () => {
+    expect(bulkSwitch(MODELS, ["zed/free-1"], ["zed"], true).count).toBe(0);
+    expect(bulkSwitch(MODELS, [], ["zed"], false).count).toBe(2);
+    expect(bulkSwitch([MODELS[3]!], [], [], false).count).toBe(0);
   });
 });

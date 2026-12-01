@@ -1,13 +1,23 @@
 import { useRef, useState } from "react";
+import { RowMenu } from "@/components/row-menu";
 import { FilterChip } from "@/components/filter-chip";
 import { useRovingTablist } from "@/hooks/use-roving-tablist";
 import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/react";
-import { Brain01Icon, Image01Icon, Pdf01Icon, ToolsIcon } from "@hugeicons/core-free-icons";
-import { isModelOn, isProviderOff, type BackendModel } from "@/lib/features/agent-backends";
+import {
+  Brain01Icon,
+  Image01Icon,
+  Pdf01Icon,
+  ToggleOffIcon,
+  ToggleOnIcon,
+  ToolsIcon,
+} from "@hugeicons/core-free-icons";
+import { isModelOn, type BackendModel } from "@/lib/features/agent-backends";
 import { switchedAfter } from "@/lib/switches";
 import { BooleanControl } from "@/components/settings-panel/setting-control";
 import { SearchField } from "@/components/settings-panel/search-field";
 import {
+  bulkSwitch,
+  canSwitch,
   filterModels,
   formatContext,
   formatCost,
@@ -43,7 +53,6 @@ function Row({
   onChange: (next: string[]) => void;
 }) {
   const on = isModelOn(model, disabled, offProviders);
-  const providerOff = isProviderOff(model, offProviders);
   return (
     <li
       data-opencode-model={model.id}
@@ -78,7 +87,7 @@ function Row({
       <BooleanControl
         label={`Enable ${model.label} (${model.provider})`}
         value={on}
-        disabled={!model.available || providerOff}
+        disabled={!canSwitch(model, offProviders)}
         onChange={(next) => onChange(switchedAfter(disabled, model.id, next, true))}
       />
     </li>
@@ -112,6 +121,8 @@ export function ModelsTable({
   const [freeOnly, setFreeOnly] = useState(false);
   const [query, setQuery] = useState("");
   const [shown, setShown] = useState(PAGE);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const moreRef = useRef<HTMLButtonElement>(null);
   const names = providerTabs(models, providers);
   const provider = resolveProvider(selected, names);
   const entry = providers.find((p) => p.name === provider);
@@ -122,6 +133,21 @@ export function ModelsTable({
     query,
     disabled,
     offProviders: disabledProviders,
+  });
+  // the menu acts on the rows that match (the same list, no second filter), as one write of the list
+  const bulk = (on: boolean) => {
+    const { count, next } = bulkSwitch(rows, disabled, disabledProviders, on);
+    return { count, apply: () => onChange(next) };
+  };
+  const menuItems = [true, false].map((on) => {
+    const { count, apply } = bulk(on);
+    return {
+      id: on ? "enable-all" : "disable-all",
+      label: `${on ? "Enable" : "Disable"} all (${count})`,
+      icon: on ? ToggleOnIcon : ToggleOffIcon,
+      disabled: count === 0,
+      onSelect: apply,
+    };
   });
   const narrow = (apply: () => void) => {
     apply();
@@ -187,6 +213,27 @@ export function ModelsTable({
           value={query}
           onChange={(q) => narrow(() => setQuery(q))}
         />
+        <button
+          ref={moreRef}
+          type="button"
+          data-opencode-bulk
+          aria-label="Matching models"
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
+          onClick={() => setMenuOpen((o) => !o)}
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--line-subtle)] text-[14px] leading-none text-[var(--text-secondary)] hover:bg-[var(--surface-subtle-strong)]"
+        >
+          …
+        </button>
+        {menuOpen && (
+          <RowMenu
+            items={menuItems}
+            anchorRef={moreRef}
+            label="Matching models"
+            header="Matching models"
+            onClose={() => setMenuOpen(false)}
+          />
+        )}
       </div>
       {entry && (
         <div data-opencode-provider={entry.id} className="mb-1 flex items-center gap-3 py-2">
