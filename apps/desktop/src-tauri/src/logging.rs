@@ -899,6 +899,8 @@ mod tests {
             )
             .unwrap();
             std::fs::write(tmp.path().join(format!("cli.2026-01-0{day}.log")), "{}\n").unwrap();
+            // the appender prunes by creation time: files written in one instant tie (Linux)
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let built = build(tmp.path(), "writer", LevelFilter::WARN).unwrap();
         let built_cli = build(tmp.path(), "cli", LevelFilter::WARN).unwrap();

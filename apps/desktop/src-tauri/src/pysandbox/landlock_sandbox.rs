@@ -168,14 +168,29 @@ mod enforce {
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     const ARCH: Option<u32> = None;
 
-    /// Can this kernel create a ruleset with every file system right of ABI 3 (Linux 6.2)?
+    /// Can this kernel create a ruleset with every file system right of ABI 3 (Linux 6.2), and
+    /// does it really enforce it? A kernel can accept the ruleset and still not enforce it (the
+    /// LSM off in `lsm=`, a container), so a `/bin/true` child is confined for real once.
     pub fn check() -> Result<(), String> {
         Ruleset::default()
             .set_compatibility(CompatLevel::HardRequirement)
             .handle_access(fs_rights())
             .and_then(|r| r.create())
             .map(drop)
-            .map_err(|e| format!("Landlock is not available with every right Writer needs ({e}); Linux 6.2 or newer is required"))
+            .map_err(|e| format!("Landlock is not available with every right Writer needs ({e}); Linux 6.2 or newer is required"))?;
+        let probe = Plan {
+            read: vec!["/".into()],
+            read_write: vec![],
+            deny_network: true,
+        };
+        let mut cmd = Command::new("/bin/true");
+        crate::host_env::apply(&mut cmd);
+        confine(&mut cmd, &probe)?;
+        match cmd.status() {
+            Ok(s) if s.success() => Ok(()),
+            Ok(s) => Err(format!("Landlock confinement failed on this kernel ({s})")),
+            Err(e) => Err(format!("Landlock is not enforced on this kernel ({e})")),
+        }
     }
 
     /// The ruleset of `plan`, made in the parent (it opens files and allocates), so the child
@@ -238,8 +253,15 @@ mod enforce {
                 let status = ruleset
                     .restrict_self()
                     .map_err(|_| std::io::Error::from_raw_os_error(libc::EPERM))?;
-                if status.ruleset != RulesetStatus::FullyEnforced {
-                    return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+                // a distinct error number per status, so a failure says which one it was
+                match status.ruleset {
+                    RulesetStatus::FullyEnforced => {}
+                    RulesetStatus::PartiallyEnforced => {
+                        return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+                    }
+                    RulesetStatus::NotEnforced => {
+                        return Err(std::io::Error::from_raw_os_error(libc::ENOSYS))
+                    }
                 }
                 if let Some(insns) = filter.as_mut() {
                     let prog = libc::sock_fprog {
