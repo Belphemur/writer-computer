@@ -123,6 +123,7 @@ The maintainer: "the summary [should contain] proper links to notes that were wo
   - for a replay, the amber line "Replay of <title> (no summary)".
 
   The composer is empty, with the placeholder "Write a message to start the chat". There is no chip, so the summary is never shown twice.
+
 - **Opens at once.** Branch opens the tab right away. The card reads "Writing summary with <agent>…" until the summary arrives. The user can type meanwhile; Send waits for the summary.
 - **If the summary call fails,** the card shows the replay as above. If even that cannot be made, it shows the error and a **Retry**.
 - **On send,** the card becomes the first message's summary block, which is what the transcript shows today. The note and the `<references>` footer are unchanged: same `summaries` key, same text. The draft lives in the pane's state only, so closing an unsent tab writes nothing.
