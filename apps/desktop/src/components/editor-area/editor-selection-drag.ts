@@ -38,8 +38,12 @@ export function pressArmsSelectionDrag(view: EditorView, event: MouseEvent): boo
  *  release, a pointer moving with no button, blur and the drag's end clear it. */
 const armSelectionDrag = ViewPlugin.fromClass(
   class {
+    /** The last press CodeMirror itself took (its handlers skip a press inside a widget that
+     *  ignores events); only such a press can be a drag of the selection. */
+    seen: MouseEvent | null = null;
     private readonly onPress = (e: MouseEvent) => {
-      this.view.contentDOM.draggable = pressArmsSelectionDrag(this.view, e);
+      this.view.contentDOM.draggable = e === this.seen && pressArmsSelectionDrag(this.view, e);
+      this.seen = null;
     };
     private readonly onReset = () => this.disarm();
     private readonly onMove = (e: PointerEvent) => {
@@ -68,6 +72,14 @@ const armSelectionDrag = ViewPlugin.fromClass(
       this.view.contentDOM.removeEventListener("blur", this.onReset);
       this.disarm();
     }
+  },
+  {
+    eventHandlers: {
+      mousedown(event) {
+        this.seen = event;
+        return false;
+      },
+    },
   },
 );
 

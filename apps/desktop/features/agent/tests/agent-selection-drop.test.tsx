@@ -61,6 +61,7 @@ function transfer(data: Record<string, string> = {}, files: File[] = []) {
   return {
     setData: (k: string, v: string) => void store.set(k, v),
     getData: (k: string) => store.get(k) ?? "",
+    setDragImage: () => {},
     get types() {
       return [...store.keys(), ...(files.length ? ["Files"] : [])];
     },
@@ -159,6 +160,16 @@ describe("drag editor text onto the composer", () => {
       return img;
     });
     expect(dt.getData(EDITOR_DRAG_MIME)).toBe("");
+  });
+
+  it("an armed press (macOS: the content element made draggable) still carries the source", () => {
+    const dt = dragFromEditor("alpha beta", [[0, 5]], "/v/Notes/Plan.md", (view) => {
+      view.contentDOM.draggable = true;
+      return view.contentDOM;
+    });
+    expect(editorDragSourceOf(dt)).toEqual([
+      { path: "/v/Notes/Plan.md", fromLine: 1, toLine: 1, text: "alpha" },
+    ]);
   });
 
   it("a note outside the vault adds no source, so its drop is plain text", () => {

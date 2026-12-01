@@ -3,7 +3,7 @@
 // re-decides, and release, a buttonless move, blur and the drag's end clear it.
 // @vitest-environment jsdom
 import { EditorSelection, EditorState } from "@codemirror/state";
-import { EditorView } from "@codemirror/view";
+import { Decoration, EditorView, WidgetType } from "@codemirror/view";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: (p: string) => p }));
@@ -162,6 +162,37 @@ describe("the armed press on macOS", () => {
     expect(image.parentElement).toBe(document.body);
     vi.runAllTimers();
     expect(image.isConnected).toBe(false);
+  });
+
+  it("never arms a press inside a widget CodeMirror ignores (a table cell, a React block)", () => {
+    class Ignoring extends WidgetType {
+      toDOM() {
+        const el = document.createElement("div");
+        el.className = "ignoring";
+        el.textContent = "cell";
+        return el;
+      }
+    }
+    const parent = document.createElement("div");
+    document.body.appendChild(parent);
+    const view = new EditorView({
+      parent,
+      state: EditorState.create({
+        doc: "hello world\nwidget line",
+        selection: EditorSelection.single(0, 5),
+        extensions: [
+          editorSelectionDragExtension("macos"),
+          EditorView.decorations.of(
+            Decoration.set(
+              Decoration.replace({ widget: new Ignoring(), block: true }).range(12, 23),
+            ),
+          ),
+        ],
+      }),
+    });
+    views.push(view);
+    press(view, {}, false, view.contentDOM.querySelector(".ignoring")!);
+    expect(view.contentDOM.draggable).toBe(false);
   });
 
   it("is not installed elsewhere", () => {
