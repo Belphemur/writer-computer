@@ -27,13 +27,21 @@ Result: `exit N (X s[, dependencies installed in Y s])`, `--- stdout ---`, `--- 
 
 Sandbox: macOS `sandbox-exec`; Linux `bwrap`, else Landlock (`pysandbox/landlock_sandbox.rs`: reads the system, the interpreter and the environment, writes the run folder and `/dev/null`; the ruleset must be `FullyEnforced`, so Linux 6.2 or newer; an offline run adds a seccomp filter that fails `socket()`, x86_64 and aarch64). None working: the tool refuses with each reason. No unsandboxed setting.
 
+## Agent guidance (ADR 2026-12-01)
+
+Telling the agent is not left to the tool's summary: the feature answers `Feature::agent_guidance` (`features/python/rust/guidance.rs`), delivered by the core to the Writer system block, the MCP `initialize` `instructions` and each backend's shell deny (`SPECs/native-agent-spec.md` 4.5.1 "Agent guidance"; OpenCode: `SPECs/opencode-backend-spec.md` section 8). Only while `run_python` can run (a sandbox, `pysandbox::host`, probed once and cached when found, and a runtime, `pysandbox::runtime_found`: uv or python3, looked up by the caller's finder: the app's login-shell lookup, the `writer mcp` process's own PATH, so `initialize` starts no login shell), the feature on and Writer's MCP server handed over; otherwise no instruction and no deny.
+
+- Instruction: "Use the `run_python` tool (Writer's sandbox) for Python, calculations and data work, not python, pip, uv or uvx in the shell." and, only while `run_python_online` is served (setting on, not Linux): "For HTTP requests use `run_python_online`, not curl or wget."
+- Denied shell commands (`python`, `python3`, `pip`, `pip3`, `uv run`, `uvx`; `curl` and `wget` with the online tool), each alone and with arguments. Claude: `--disallowedTools` `Bash(python)`, `Bash(python *)`, ... ; OpenCode: `shell` deny rules `python`, `python *`, ... A steer, not a sandbox: `env python`, `bash -c`, version suffixes (`python3.12`) and absolute paths (`/usr/bin/python3`) are not matched.
+- `agent.python.shell` ("Shell Python"): `blocked` (default) or `allowed`. Allowed drops the deny and keeps the instruction. Read when a chat's session starts. Scope per backend: Claude, per chat (an open chat keeps the rules it started with); OpenCode, per vault server, the latest chat start wins.
+
 ## Settings
 
-`agent.python.binary` (string, blank: automatic), `agent.python.network` (boolean, default off; allows `run_python_online`), kill switch `features.python.enabled`.
+`agent.python.binary` (string, blank: automatic), `agent.python.network` (boolean, default off; allows `run_python_online`), `agent.python.shell` (blocked or allowed, default blocked), kill switch `features.python.enabled`.
 
 ## Tests
 
-`pysandbox/` unit tests (profile, `bwrap` argv, Landlock rules and the choice order, toolchain selection, requirement checks, staging, a fake interpreter and sandbox: policy, secrets absent, timeout kills the tree, output caps, uv phases and reuse, missing tools) and real-sandbox tests that skip without a sandbox and `python3` (and a Linux-only Landlock test that skips without kernel support) (write and read outside denied, network blocked with a local listener, runaway killed). Feature tests: `features/python/rust/tests.rs`.
+`pysandbox/` unit tests (profile, `bwrap` argv, Landlock rules and the choice order, toolchain selection, requirement checks, staging, a fake interpreter and sandbox: policy, secrets absent, timeout kills the tree, output caps, uv phases and reuse, missing tools) and real-sandbox tests that skip without a sandbox and `python3` (and a Linux-only Landlock test that skips without kernel support) (write and read outside denied, network blocked with a local listener, runaway killed). Feature tests: `features/python/rust/tests.rs` (guidance: unavailable promises nothing, the default deny list, curl and wget only with the online tool, allowed drops the deny, the text names every denied program, the reserve, the setting's default).
 
 ## Not done
 

@@ -242,7 +242,7 @@ fn handle(message: &Value, cwd: &Path, env: &Env, vault: &str) -> Option<Value> 
     };
     let params = message.get("params");
     let result = match method {
-        "initialize" => Ok(initialize_result(params)),
+        "initialize" => Ok(initialize_result(params, guidance_text(env))),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({
             "tools": tool_specs(env).into_iter().map(tool_json).collect::<Vec<_>>()
@@ -258,7 +258,38 @@ fn handle(message: &Value, cwd: &Path, env: &Env, vault: &str) -> Option<Value> 
     })
 }
 
-fn initialize_result(params: Option<&Value>) -> Value {
+/// What the features that are on tell every agent about their tools, joined; `None` when none has
+/// anything to say (ADR 2026-12-01). Programs are looked up on this process's own PATH (already the
+/// agent's child environment): answering `initialize` must not start the user's login shell.
+fn guidance_text(env: &Env) -> Option<String> {
+    guidance_text_of(&crate::features::registry::<tauri::Wry>(), env)
+}
+
+fn guidance_text_of(
+    features: &[&'static dyn crate::features::Feature<tauri::Wry>],
+    env: &Env,
+) -> Option<String> {
+    let dir = env.data_dir().ok()?;
+    crate::features::guidance::collect(features, &dir, &mcp_finder()).text()
+}
+
+/// Looks a program up over this process's own PATH (and the well-known install folders), never
+/// the user's login shell: nothing here can start one, whatever the process-wide caches hold.
+fn mcp_finder() -> impl Fn(&str) -> Option<std::path::PathBuf> {
+    mcp_finder_over(
+        &crate::plugin_env::app_path(),
+        crate::plugin_env::home_dir().as_deref(),
+    )
+}
+
+fn mcp_finder_over(path: &str, home: Option<&Path>) -> impl Fn(&str) -> Option<std::path::PathBuf> {
+    let dirs = crate::plugin_env::search_dirs("", path, home);
+    move |name| crate::plugin_env::which_in(name, &dirs).ok().flatten()
+}
+
+/// The `initialize` answer; `instructions` is the server's usage guidance, which any MCP client
+/// may show its model.
+fn initialize_result(params: Option<&Value>, instructions: Option<String>) -> Value {
     let asked = params
         .and_then(|p| p.get("protocolVersion"))
         .and_then(Value::as_str);
@@ -266,11 +297,15 @@ fn initialize_result(params: Option<&Value>) -> Value {
         .iter()
         .find(|v| Some(**v) == asked)
         .unwrap_or(&PROTOCOLS[0]);
-    json!({
+    let mut result = json!({
         "protocolVersion": version,
         "capabilities": { "tools": { "listChanged": false } },
         "serverInfo": { "name": SERVER_NAME, "version": crate::writer_cli::VERSION },
-    })
+    });
+    if let Some(text) = instructions {
+        result["instructions"] = json!(text);
+    }
+    result
 }
 
 fn tools_call(
@@ -517,6 +552,65 @@ mod tests {
         let r = f.request("initialize", Value::Null);
         assert_eq!(r["result"]["protocolVersion"], PROTOCOLS[0]);
         assert_eq!(r["jsonrpc"], "2.0");
+    }
+
+    /// A feature with a known guidance text.
+    struct Voice;
+
+    impl crate::features::Feature<tauri::Wry> for Voice {
+        fn manifest_source(&self) -> &'static str {
+            r#"{"id":"mcp-voice","name":"x","version":"1.0.0","description":"x","enabledByDefault":true,
+                "memory":{"level":"low","note":"x"},"activation":["onStartup"]}"#
+        }
+        fn agent_guidance(
+            &self,
+            _: &Path,
+            find: &crate::features::guidance::Finder<'_>,
+        ) -> Option<crate::features::guidance::Guidance> {
+            // the lookup it is handed is the process's own PATH: `sh` is on every machine
+            assert!(find("sh").is_some());
+            Some(crate::features::guidance::Guidance {
+                instructions: vec!["Use the tool.".into()],
+                shell_denied: vec![],
+            })
+        }
+    }
+
+    /// The features' guidance, joined, is the server's `instructions` (a known text from a fake
+    /// contribution, not this machine's); no text, no key.
+    #[test]
+    fn initialize_carries_the_features_guidance_as_instructions() {
+        let f = Fixture::new();
+        let text = guidance_text_of(&[&Voice], &f.env());
+        assert_eq!(text.as_deref(), Some("Use the tool."));
+        let with = initialize_result(None, text);
+        assert_eq!(with["instructions"], "Use the tool.");
+        assert!(initialize_result(None, None).get("instructions").is_none());
+        assert_eq!(guidance_text_of(&[], &f.env()), None);
+    }
+
+    /// The server's lookup sees only the PATH it is given (plus the fixed install folders): a
+    /// program in a folder of it is found, one outside is not, and no login PATH is consulted, so
+    /// answering `initialize` never starts the user's login shell.
+    #[cfg(unix)]
+    #[test]
+    fn the_servers_finder_looks_only_over_the_given_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let on_path = TempDir::new().unwrap();
+        let elsewhere = TempDir::new().unwrap();
+        for dir in [&on_path, &elsewhere] {
+            let tool = dir.path().join("writer-fake-tool");
+            std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let find = mcp_finder_over(&on_path.path().to_string_lossy(), None);
+        assert_eq!(
+            find("writer-fake-tool"),
+            Some(on_path.path().join("writer-fake-tool"))
+        );
+        assert_eq!(find("writer-no-such-tool"), None);
+        let none = mcp_finder_over("", None);
+        assert_eq!(none("writer-fake-tool"), None);
     }
 
     #[test]

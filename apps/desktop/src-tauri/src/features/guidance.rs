@@ -1,0 +1,183 @@
+//! Agent guidance: what a feature tells every agent about its own tool (ADR 2026-12-01 "Give
+//! agents Writer's own instructions and deny the shell commands a Writer tool replaces").
+//!
+//! A feature whose tool replaces something an agent would do in its shell (the Python sandbox
+//! instead of `python3`) answers [`crate::features::Feature::agent_guidance`] with a short
+//! instruction and the shell commands the tool replaces. The answers are pure data, like a
+//! feature's CLI commands and skills, so the `writer` process that serves the MCP tools reads
+//! them exactly as the app does; [`collect`] joins them once. Three consumers, no feature named in
+//! any of them: the Writer system block (`agent::writer_prompt`, through the agent's
+//! `GuidancePort`), the MCP `initialize` `instructions` (`cli::mcp`), and each backend's shell
+//! deny (`agent::mcp_wiring::McpWiring::shell_denied`, wrapped in its own rule format).
+
+use super::{cli_enabled, Feature};
+use std::path::{Path, PathBuf};
+use tauri::Runtime;
+
+/// How a program is found on this machine: the app's is `plugin_env::which` (the login shell's
+/// PATH, cached), the `writer mcp` process's is a lookup over its own PATH, so answering
+/// `initialize` never starts the user's login shell.
+pub type Finder<'a> = dyn Fn(&str) -> Option<PathBuf> + 'a;
+
+/// One feature's guidance, or the join of every feature's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Guidance {
+    /// Short sentences telling the agent to use a Writer tool.
+    pub instructions: Vec<String>,
+    /// Shell commands the tools replace, as the program and any leading subcommand words
+    /// (`python`, `uv run`). Empty when the person lets the shell keep them.
+    pub shell_denied: Vec<String>,
+}
+
+impl Guidance {
+    pub fn is_empty(&self) -> bool {
+        self.instructions.is_empty() && self.shell_denied.is_empty()
+    }
+
+    /// The instructions as one text, `None` without any.
+    pub fn text(&self) -> Option<String> {
+        (!self.instructions.is_empty()).then(|| self.instructions.join(" "))
+    }
+
+    /// The shell rules as backend-neutral glob patterns: the command alone and the command with
+    /// any arguments (`python`, `python *`). Each backend wraps them in its own rule syntax.
+    pub fn shell_patterns(&self) -> Vec<String> {
+        self.shell_denied
+            .iter()
+            .flat_map(|c| [c.clone(), format!("{c} *")])
+            .collect()
+    }
+}
+
+/// The guidance of every feature that is switched on, in feature order, joined: instructions in
+/// order, denied commands without repeats. The switch is the one the CLI gate uses
+/// ([`cli_enabled`]), so a feature's guidance is served exactly while its tools are.
+pub fn collect<R: Runtime>(
+    features: &[&'static dyn Feature<R>],
+    data_dir: &Path,
+    find: &Finder<'_>,
+) -> Guidance {
+    let mut all = Guidance::default();
+    for feature in features {
+        let on = feature
+            .manifest()
+            .is_ok_and(|m| cli_enabled(data_dir, &m.id));
+        let Some(g) = on.then(|| feature.agent_guidance(data_dir, find)).flatten() else {
+            continue;
+        };
+        all.instructions.extend(g.instructions);
+        for c in g.shell_denied {
+            if !all.shell_denied.contains(&c) {
+                all.shell_denied.push(c);
+            }
+        }
+    }
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tauri::test::MockRuntime;
+
+    /// A feature with guidance; its manifest id decides which switch gates it (`python` is a real
+    /// one, so its switch is read from the settings; an id nobody registered counts as on).
+    struct Voice {
+        manifest: &'static str,
+        says: Guidance,
+    }
+
+    impl<R: Runtime> Feature<R> for Voice {
+        fn manifest_source(&self) -> &'static str {
+            self.manifest
+        }
+        fn agent_guidance(&self, _: &Path, _: &Finder<'_>) -> Option<Guidance> {
+            Some(self.says.clone())
+        }
+    }
+
+    fn none(_: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn leak(v: Voice) -> &'static Voice {
+        Box::leak(Box::new(v))
+    }
+
+    macro_rules! manifest {
+        ($id:literal) => {
+            concat!(
+                r#"{"id":""#,
+                $id,
+                r#"","name":"x","version":"1.0.0","description":"x","enabledByDefault":true,"#,
+                r#""memory":{"level":"low","note":"x"},"activation":["onStartup"]}"#
+            )
+        };
+    }
+
+    fn g(text: &str, denied: &[&str]) -> Guidance {
+        Guidance {
+            instructions: vec![text.into()],
+            shell_denied: denied.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn the_text_joins_the_instructions_and_is_none_without_any() {
+        assert_eq!(Guidance::default().text(), None);
+        let mut a = g("One.", &[]);
+        a.instructions.push("Two.".into());
+        assert_eq!(a.text().as_deref(), Some("One. Two."));
+        assert!(Guidance::default().is_empty() && !a.is_empty());
+    }
+
+    #[test]
+    fn a_command_is_denied_alone_and_with_arguments() {
+        assert_eq!(
+            g("x", &["python", "uv run"]).shell_patterns(),
+            ["python", "python *", "uv run", "uv run *"]
+        );
+    }
+
+    #[test]
+    fn the_contributions_are_joined_once_in_feature_order_without_repeated_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let a: &'static Voice = leak(Voice {
+            manifest: manifest!("guide-a"),
+            says: g("First.", &["python", "pip"]),
+        });
+        let b: &'static Voice = leak(Voice {
+            manifest: manifest!("guide-b"),
+            says: g("Second.", &["pip", "curl"]),
+        });
+        let all = collect::<MockRuntime>(&[a, b], dir.path(), &none);
+        assert_eq!(all.instructions, ["First.", "Second."]);
+        assert_eq!(all.shell_denied, ["python", "pip", "curl"]);
+        assert_eq!(all.text().as_deref(), Some("First. Second."));
+    }
+
+    #[test]
+    fn a_feature_that_is_off_says_nothing_and_a_feature_without_guidance_adds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let on: &'static Voice = leak(Voice {
+            manifest: manifest!("guide-a"),
+            says: g("On.", &["x"]),
+        });
+        // `python` is a real feature: its switch is read from the global settings
+        let off: &'static Voice = leak(Voice {
+            manifest: manifest!("python"),
+            says: g("Off.", &["y"]),
+        });
+        std::fs::write(
+            dir.path().join("config"),
+            "features.python.enabled = false\n",
+        )
+        .unwrap();
+        let all = collect::<MockRuntime>(&[on, off], dir.path(), &none);
+        assert_eq!(all.instructions, ["On."]);
+        assert_eq!(all.shell_denied, ["x"]);
+        // no feature on at all: empty, so no line, no deny, no `instructions`
+        assert!(collect::<MockRuntime>(&[off], dir.path(), &none).is_empty());
+        assert!(collect::<MockRuntime>(&[], dir.path(), &none).is_empty());
+    }
+}

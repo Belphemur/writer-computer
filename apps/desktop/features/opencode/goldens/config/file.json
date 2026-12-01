@@ -226,6 +226,36 @@
           "action": "writer_dql",
           "resource": "*",
           "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "python",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "python *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "uv run",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "uv run *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "curl",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "curl *",
+          "effect": "deny"
         }
       ]
     },

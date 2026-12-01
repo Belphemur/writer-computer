@@ -26,7 +26,7 @@ mod bindings;
 mod cli;
 mod commands;
 
-use crate::agent::ports::SettingsPort;
+use crate::agent::ports::{GuidancePort, SettingsPort};
 use crate::agent::project_context::ProjectLibrary;
 use crate::agent::session::{AgentSessions, Timing};
 use crate::cli::registry::CommandSpec;
@@ -45,6 +45,23 @@ struct WindowSettings<R: Runtime>(AppHandle<R>);
 impl<R: Runtime> SettingsPort for WindowSettings<R> {
     fn list(&self, label: &str, key: &str) -> Vec<String> {
         crate::config::global_list(&self.0, label, key)
+    }
+}
+
+/// [`GuidancePort`] over the features that are on (`features::agent_guidance`), read from the
+/// global settings in the app data folder, the way the `writer` MCP process reads them.
+struct FeatureGuidance<R: Runtime>(AppHandle<R>);
+
+impl<R: Runtime> GuidancePort for FeatureGuidance<R> {
+    fn guidance(&self) -> features::guidance::Guidance {
+        self.0
+            .path()
+            .app_data_dir()
+            .map(|dir| {
+                // the app's lookup: the login shell's PATH, cached after the first call
+                features::agent_guidance(&dir, &|n| crate::plugin_env::which(n).ok().flatten())
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -87,6 +104,10 @@ impl<R: Runtime> Feature<R> for Agent {
         state
             .ports()
             .set_settings(Arc::new(WindowSettings(app.clone())));
+        // what the features on tell every agent about their tools, read at each session start
+        state
+            .ports()
+            .set_guidance(Arc::new(FeatureGuidance(app.clone())));
         let sessions = scope.manage(state);
         // What the scope counts, stops and reports, without keeping the state alive past its stop.
         let weak = Arc::downgrade(&sessions);

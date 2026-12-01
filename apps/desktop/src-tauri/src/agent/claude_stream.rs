@@ -23,6 +23,7 @@ use super::events::*;
 use super::files::{FileKind, FilePart};
 use super::mcp_wiring::{Launch, McpWiring, ToolsAdapter};
 use super::sub_tracker::subagent_step;
+use super::tool_table::Role;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -1188,10 +1189,24 @@ pub fn build_args(spawn: &ClaudeSpawn) -> Result<Vec<String>, String> {
         .chain(spawn.mcp.map_or(&[][..], |m| m.allowed.as_slice()))
         .cloned()
         .collect();
-    for (flag, rules) in [
-        ("--allowedTools", &allowed),
-        ("--disallowedTools", &spawn.settings.disallowed_tools),
-    ] {
+    // The user's own deny rules, then the shell commands a Writer tool replaces
+    // (`McpWiring::shell_denied`, ADR 2026-12-01): `Bash(<pattern>)`, the CLI's rule syntax, which
+    // checks each part of a compound command.
+    let shell = ClaudeAdapter.tool_table().name_of(Role::Shell);
+    let denied: Vec<String> = spawn
+        .settings
+        .disallowed_tools
+        .iter()
+        .cloned()
+        .chain(
+            spawn
+                .mcp
+                .map_or(&[][..], |m| m.shell_denied.as_slice())
+                .iter()
+                .filter_map(|p| shell.map(|s| format!("{s}({p})"))),
+        )
+        .collect();
+    for (flag, rules) in [("--allowedTools", &allowed), ("--disallowedTools", &denied)] {
         if rules.is_empty() {
             continue;
         }
@@ -3072,6 +3087,7 @@ mod tests {
         let bad = McpWiring {
             launch: Launch::Argv(vec!["--mcp-config".into(), "{\0}".into()]),
             allowed: vec![],
+            shell_denied: vec![],
         };
         assert!(build_args(&ClaudeSpawn {
             session: SessionRef::New(UUID.into()),
@@ -3083,6 +3099,64 @@ mod tests {
             mcp: Some(&bad),
         })
         .is_err());
+    }
+
+    /// The shell commands a Writer tool replaces (`McpWiring::shell_denied`) are `--disallowedTools`
+    /// rules in the CLI's `Bash(<pattern>)` syntax, after the user's own deny rules and in the same
+    /// flag; without any, or without a wiring, the argv is what it was.
+    #[test]
+    fn the_shell_commands_a_writer_tool_replaces_are_denied_after_the_users_rules() {
+        let mut s = settings();
+        s.disallowed_tools = vec!["WebFetch".into()];
+        let wiring = crate::agent::mcp_wiring::wiring(
+            &crate::agent::claude_adapter::ClaudeAdapter,
+            Path::new("/data/bin/writer"),
+            Path::new("/Users/me/Notes"),
+        )
+        .unwrap();
+        let argv = |s: &AgentSettings, mcp: Option<&McpWiring>| {
+            build_args(&ClaudeSpawn {
+                session: SessionRef::New(UUID.into()),
+                settings: s,
+                append_system_prompt: None,
+                add_dirs: &[],
+                agents: None,
+                memory_dir: None,
+                mcp,
+            })
+            .unwrap()
+        };
+        let deny_of = |v: &[String]| -> Vec<String> {
+            let at = v.iter().position(|a| a == "--disallowedTools").unwrap();
+            v[at + 1..]
+                .iter()
+                .take_while(|a| !a.starts_with("--"))
+                .cloned()
+                .collect()
+        };
+        // no patterns: only the user's rule
+        assert_eq!(deny_of(&argv(&s, Some(&wiring))), ["WebFetch"]);
+        let denied = wiring.clone().with_shell_denied(vec![
+            "python".into(),
+            "python *".into(),
+            "uv run *".into(),
+        ]);
+        let on = argv(&s, Some(&denied));
+        assert_eq!(
+            deny_of(&on),
+            [
+                "WebFetch",
+                "Bash(python)",
+                "Bash(python *)",
+                "Bash(uv run *)"
+            ]
+        );
+        assert_eq!(on.iter().filter(|a| *a == "--disallowedTools").count(), 1);
+        // no user rules: the flag is only ours; no wiring: no flag when the user has none
+        s.disallowed_tools = vec![];
+        assert_eq!(deny_of(&argv(&s, Some(&denied)))[0], "Bash(python)");
+        assert!(!argv(&s, None).contains(&"--disallowedTools".to_string()));
+        assert!(!argv(&s, Some(&wiring)).contains(&"--disallowedTools".to_string()));
     }
 
     /// The memory flag: `--settings` carries `autoMemoryDirectory` only when a memory folder is

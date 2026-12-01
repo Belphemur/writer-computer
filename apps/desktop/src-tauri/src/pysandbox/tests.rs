@@ -687,3 +687,19 @@ attempt("internet", lambda: socket.create_connection(("1.1.1.1", 443), 5))
         assert!(n > 0, "no CA certificates were readable: {}", r.render());
     }
 }
+
+#[test]
+fn a_runtime_is_found_only_when_uv_python3_or_the_setting_names_one() {
+    let none = |_: &str| None::<PathBuf>;
+    assert!(!runtime_found(&Settings::default(), &none));
+    let python = |n: &str| (n == "python3").then(|| PathBuf::from("/bin/python3"));
+    assert!(runtime_found(&Settings::default(), &python));
+    let bad = Settings {
+        binary: Some(PathBuf::from("/no/such/uv")),
+        ..Settings::default()
+    };
+    assert!(
+        !runtime_found(&bad, &python),
+        "a bad override is not replaced by a search"
+    );
+}

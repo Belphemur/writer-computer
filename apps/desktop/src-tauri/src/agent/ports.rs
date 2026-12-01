@@ -14,6 +14,7 @@ use super::events::AgentPermissionMode;
 use super::mcp_wiring::ToolsAdapter;
 use super::roles::Rendered;
 use super::writer_prompt::MemoryNote;
+use crate::features::guidance::Guidance;
 use parking_lot::RwLock;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -62,6 +63,9 @@ pub struct SpawnContext<'a> {
     pub memory: Option<MemoryNote<'a>>,
     /// The chat's backend: how the Writer block names Writer's tools.
     pub tools: &'a dyn ToolsAdapter,
+    /// What the features on tell every agent about their tools, joined
+    /// ([`GuidancePort`]); the Writer block's guidance line. `None`: no line.
+    pub guidance: Option<&'a str>,
 }
 
 /// Facts about a chat's CLI session, reported to the chat store.
@@ -140,6 +144,23 @@ impl SettingsPort for NoSettings {
     }
 }
 
+/// What the features that are on tell every agent about their tools and the shell commands those
+/// tools replace (ADR 2026-12-01), read when a chat's session starts. The Tauri half answers
+/// from `features::agent_guidance`; the core's default has none and never names a feature.
+pub trait GuidancePort: Send + Sync {
+    fn guidance(&self) -> Guidance;
+}
+
+/// Default [`GuidancePort`]: nothing to tell.
+#[derive(Debug, Default)]
+pub struct NoGuidance;
+
+impl GuidancePort for NoGuidance {
+    fn guidance(&self) -> Guidance {
+        Guidance::default()
+    }
+}
+
 /// Default [`ProjectPort`]: confine the project folder inside the vault, append only what the UI
 /// sent. Lane 3 replaces it.
 #[derive(Debug, Default)]
@@ -187,6 +208,7 @@ pub struct AgentPorts {
     project: RwLock<Arc<dyn ProjectPort>>,
     chats: RwLock<Arc<dyn ChatPort>>,
     settings: RwLock<Arc<dyn SettingsPort>>,
+    guidance: RwLock<Arc<dyn GuidancePort>>,
 }
 
 impl Default for AgentPorts {
@@ -195,6 +217,7 @@ impl Default for AgentPorts {
             project: RwLock::new(Arc::new(DefaultProject)),
             chats: RwLock::new(Arc::new(NoChats)),
             settings: RwLock::new(Arc::new(NoSettings)),
+            guidance: RwLock::new(Arc::new(NoGuidance)),
         }
     }
 }
@@ -210,6 +233,14 @@ impl AgentPorts {
 
     pub fn settings(&self) -> Arc<dyn SettingsPort> {
         Arc::clone(&self.settings.read())
+    }
+
+    pub fn guidance(&self) -> Arc<dyn GuidancePort> {
+        Arc::clone(&self.guidance.read())
+    }
+
+    pub fn set_guidance(&self, port: Arc<dyn GuidancePort>) {
+        *self.guidance.write() = port;
     }
 
     pub fn set_settings(&self, port: Arc<dyn SettingsPort>) {

@@ -77,6 +77,7 @@ use std::sync::Arc;
 use tauri::ipc::Invoke;
 use tauri::{AppHandle, Emitter, Manager, Runtime, Wry};
 
+pub mod guidance;
 mod lifecycle;
 pub mod points;
 pub mod recovery;
@@ -371,6 +372,16 @@ pub trait Feature<R: Runtime>: Send + Sync {
     /// kind's gate decides whether it is listed. Each id is named in `rust.fileKinds`.
     fn file_kinds(&self) -> &'static [FileKind] {
         &[]
+    }
+    /// What the feature tells every agent about its tool and the shell commands the tool
+    /// replaces ([`guidance`]). Pure data read in the app and in the `writer` MCP process, only
+    /// while the feature is on; `None` when the tool cannot run (nothing to promise).
+    fn agent_guidance(
+        &self,
+        _data_dir: &Path,
+        _find: &guidance::Finder<'_>,
+    ) -> Option<guidance::Guidance> {
+        None
     }
 
     fn manifest(&self) -> Result<Manifest, serde_json::Error> {
@@ -1037,6 +1048,12 @@ pub fn apply_settings(settings: &Settings) {
 
 // Contributions: pure data. The registry is read for `Wry` only because a runtime must be
 // named; none of these methods touch it.
+
+/// The joined guidance of the features that are on, for the agent's system block, the MCP
+/// `initialize` answer and the shell deny (ADR 2026-12-01).
+pub fn agent_guidance(data_dir: &Path, find: &guidance::Finder<'_>) -> guidance::Guidance {
+    guidance::collect(&registry::<Wry>(), data_dir, find)
+}
 
 /// Feature CLI commands, for `cli::registry`.
 pub fn cli_commands() -> Vec<&'static CommandSpec> {

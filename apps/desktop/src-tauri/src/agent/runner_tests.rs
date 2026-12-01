@@ -3127,6 +3127,96 @@ fn the_system_block_claims_writer_only_when_the_launcher_is_on_the_path() {
     assert_eq!(*seen.0.lock(), vec![false, true]);
 }
 
+/// A fixed [`GuidancePort`](super::ports::GuidancePort): what the features say, whatever machine
+/// the test runs on.
+struct Says(crate::features::guidance::Guidance);
+
+impl super::ports::GuidancePort for Says {
+    fn guidance(&self) -> crate::features::guidance::Guidance {
+        self.0.clone()
+    }
+}
+
+fn python_says(denied: &[&str]) -> Arc<Says> {
+    Arc::new(Says(crate::features::guidance::Guidance {
+        instructions: vec!["Use the `run_python` tool.".into()],
+        shell_denied: denied.iter().map(|s| s.to_string()).collect(),
+    }))
+}
+
+/// The features' guidance reaches Claude's argv twice from one text: in `--append-system-prompt`
+/// and as `--disallowedTools` rules, only when Writer's MCP server is handed over; with the shell
+/// allowed (no denied commands) the instruction stays and no rule is added.
+#[test]
+fn the_guidance_is_in_the_system_prompt_and_the_shell_deny_only_with_the_server() {
+    let h = Harness::new(&["ok-turn", "ok-turn", "ok-turn"], "normal");
+    // the system block spans lines, so a spawn's argv is what follows the previous one's start
+    let spawns = |n: usize, what: &str| -> Vec<String> {
+        h.wait_until(what, || {
+            h.log("argv.log").matches("--session-id").count() == n
+        });
+        h.log("argv.log")
+            .split("-p --input-format")
+            .skip(1)
+            .map(String::from)
+            .collect()
+    };
+    let launcher = |chat: &str| {
+        let mut p = h.params(chat, "w", None);
+        p.cli_dir = Some(PathBuf::from("/writer/launcher/bin"));
+        p
+    };
+    // the real project library builds the Writer block the guidance goes into
+    h.sessions
+        .ports()
+        .set_project(Arc::new(super::project_context::ProjectLibrary));
+    h.sessions
+        .ports()
+        .set_guidance(python_says(&["python", "uv run"]));
+    // no launcher: Writer's server is not handed over, so nothing is promised
+    h.sessions.start(h.params(CHAT, "w", None)).unwrap();
+    let bare = &spawns(1, "first process")[0];
+    assert!(
+        !bare.contains("run_python") && !bare.contains("Bash(python"),
+        "{bare}"
+    );
+    // with the launcher: the text and the rules
+    h.sessions
+        .start(launcher("6a2f41a2-9b7c-4d52-8c36-2f1c4ee0a111"))
+        .unwrap();
+    let argv = &spawns(2, "second process")[1];
+    assert!(argv.contains("- Use the `run_python` tool.\n"), "{argv}");
+    assert!(
+        argv.contains("--disallowedTools Bash(python) Bash(python *) Bash(uv run) Bash(uv run *)"),
+        "{argv}"
+    );
+    // a launcher path the backend cannot be given (not UTF-8): no server, so no line and no rule
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let mut p = h.params("8c4f63c4-bd9e-4f74-8e58-4b3e6aa2c333", "w", None);
+        p.cli_dir = Some(PathBuf::from(std::ffi::OsString::from_vec(
+            b"/writer/\xff".to_vec(),
+        )));
+        h.sessions.start(p).unwrap();
+        let argv = &spawns(3, "no-server process")[2];
+        assert!(
+            !argv.contains("run_python") && !argv.contains("--disallowedTools"),
+            "{argv}"
+        );
+        assert!(!argv.contains("--mcp-config"), "{argv}");
+    }
+    // shell allowed: the instruction, no rule
+    h.sessions.ports().set_guidance(python_says(&[]));
+    h.sessions
+        .start(launcher("7b3f52b3-ac8d-4e63-9d47-3a2d5ff1b222"))
+        .unwrap();
+    let n = h.log("argv.log").matches("--session-id").count() + 1;
+    let argv = &spawns(n, "last process")[n - 1];
+    assert!(argv.contains("- Use the `run_python` tool.\n"), "{argv}");
+    assert!(!argv.contains("--disallowedTools"), "{argv}");
+}
+
 /// The MCP servers switched off: a `SettingsPort` whose one list a test changes between spawns.
 struct SwitchedOff(Mutex<Vec<String>>);
 

@@ -113,6 +113,18 @@ pub trait ToolsAdapter: std::fmt::Debug {
 pub struct McpWiring {
     pub launch: Launch,
     pub allowed: Vec<String>,
+    /// Shell commands a Writer tool replaces, as backend-neutral glob patterns (`python`,
+    /// `python *`; `features::guidance::Guidance::shell_patterns`). Each backend denies them in
+    /// its own rule syntax, with the shell tool its table names; empty when the person lets the
+    /// shell keep them or no feature asks (ADR 2026-12-01).
+    pub shell_denied: Vec<String>,
+}
+
+impl McpWiring {
+    pub fn with_shell_denied(mut self, patterns: Vec<String>) -> Self {
+        self.shell_denied = patterns;
+        self
+    }
 }
 
 /// The wiring of the `writer` launcher on the vault root for `adapter`'s backend. `None` when
@@ -122,6 +134,7 @@ pub fn wiring(adapter: &dyn ToolsAdapter, launcher: &Path, root: &Path) -> Optio
     Some(McpWiring {
         launch: adapter.launch(&server),
         allowed: adapter.read_rules(&mcp::tools()),
+        shell_denied: Vec::new(),
     })
 }
 

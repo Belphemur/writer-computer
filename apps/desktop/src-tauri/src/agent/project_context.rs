@@ -594,6 +594,8 @@ pub struct BundleInput<'a> {
     pub memory: Option<MemoryNote<'a>>,
     /// The chat's backend: how its Writer block names Writer's tools.
     pub tools: &'a dyn ToolsAdapter,
+    /// The features' joined guidance for the Writer block's last rule (`None`: no line).
+    pub guidance: Option<&'a str>,
 }
 
 /// The Writer system block for a chat: the vault's folder name and, for a project chat, its name
@@ -609,6 +611,7 @@ fn writer_block(input: &BundleInput) -> String {
         orchestration: input.orchestration,
         memory: input.memory,
         tools: input.tools,
+        guidance: input.guidance,
         place: writer_prompt::Place {
             vault,
             project: input
@@ -756,6 +759,7 @@ impl ProjectPort for ProjectLibrary {
             orchestration: ctx.orchestration,
             memory: ctx.memory,
             tools: ctx.tools,
+            guidance: ctx.guidance,
         })
         .map_err(|e| e.to_string())?;
         Ok(
@@ -833,6 +837,7 @@ mod tests {
             orchestration: None,
             memory: None,
             tools: &ClaudeAdapter,
+            guidance: None,
         })
     }
 
@@ -965,6 +970,7 @@ mod tests {
             orchestration: None,
             memory: None,
             tools: &ClaudeAdapter,
+            guidance: None,
         };
         let s = lib.append_system_prompt(&ctx).unwrap().unwrap();
         assert!(s.starts_with("from ui\n\n"));
@@ -1124,6 +1130,7 @@ mod tests {
             orchestration: None,
             memory: None,
             tools: &ClaudeAdapter,
+            guidance: None,
         })
         .unwrap();
         let s = b.append_system_prompt.unwrap();
@@ -1149,6 +1156,7 @@ mod tests {
             orchestration: None,
             memory: None,
             tools: &ClaudeAdapter,
+            guidance: None,
         };
         for cli in [false, true] {
             let b = build(&input(cli)).unwrap();
@@ -1169,6 +1177,7 @@ mod tests {
             orchestration: None,
             memory: None,
             tools: &ClaudeAdapter,
+            guidance: None,
         })
         .unwrap();
         let s = b.append_system_prompt.unwrap();
@@ -1193,6 +1202,7 @@ mod tests {
             orchestration: None,
             memory: None,
             tools: &ClaudeAdapter,
+            guidance: None,
         })
         .unwrap();
         let expected = format!(

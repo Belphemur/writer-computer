@@ -19,6 +19,16 @@
       "type": "boolean",
       "scope": "global",
       "default": false
+    },
+    {
+      "key": "agent.python.shell",
+      "label": "Shell Python",
+      "description": "blocked: agents are told to use run_python, and the shell's Python, pip and uv commands are denied. allowed: the shell keeps them; the instruction stays. Read when a chat starts.",
+      "category": "Agent",
+      "type": "enum",
+      "options": ["blocked", "allowed"],
+      "scope": "global",
+      "default": "blocked"
     }
   ]
 }

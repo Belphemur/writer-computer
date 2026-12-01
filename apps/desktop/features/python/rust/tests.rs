@@ -135,3 +135,114 @@ fn the_online_tool_is_open_world_and_hidden_while_its_setting_is_off() {
     )
     .is_none());
 }
+
+mod guidance_tests {
+    use super::super::guidance::{
+        facts as settings_facts, guidance, Facts, ONLINE, RUN, SHELL_ONLINE, SHELL_PYTHON,
+    };
+
+    fn facts(available: bool, online: bool, shell_allowed: bool) -> Facts {
+        Facts {
+            available,
+            online,
+            shell_allowed,
+        }
+    }
+
+    #[test]
+    fn nothing_is_promised_while_the_tool_cannot_run() {
+        for online in [false, true] {
+            for allowed in [false, true] {
+                assert_eq!(guidance(&facts(false, online, allowed)), None);
+            }
+        }
+    }
+
+    #[test]
+    fn the_tool_is_named_and_the_python_commands_denied_by_default() {
+        let g = guidance(&facts(true, false, false)).unwrap();
+        assert_eq!(g.instructions, [RUN]);
+        assert_eq!(g.shell_denied, SHELL_PYTHON);
+        // curl and wget are not denied, nor named, while the online tool is not served
+        assert!(!g.shell_denied.iter().any(|c| c == "curl" || c == "wget"));
+        assert!(!g.text().unwrap().contains("run_python_online"));
+    }
+
+    #[test]
+    fn curl_and_wget_join_only_while_the_online_tool_is_served() {
+        let g = guidance(&facts(true, true, false)).unwrap();
+        assert_eq!(g.instructions, [RUN, ONLINE]);
+        let all: Vec<&str> = SHELL_PYTHON.iter().chain(SHELL_ONLINE).copied().collect();
+        assert_eq!(g.shell_denied, all);
+    }
+
+    #[test]
+    fn allowed_keeps_the_instruction_and_drops_the_deny() {
+        for online in [false, true] {
+            let g = guidance(&facts(true, online, true)).unwrap();
+            assert!(g.shell_denied.is_empty() && g.shell_patterns().is_empty());
+            assert!(g.text().unwrap().contains("`run_python`"));
+        }
+    }
+
+    /// The text names the commands it forbids: each denied program is in it (a command with a
+    /// subcommand by its program), so the two lists cannot drift.
+    #[test]
+    fn the_text_names_every_denied_program() {
+        let g = guidance(&facts(true, true, false)).unwrap();
+        let text = g.text().unwrap();
+        for c in &g.shell_denied {
+            let program = c.split_whitespace().next().unwrap().trim_end_matches('3');
+            assert!(text.contains(program), "{c}");
+        }
+    }
+
+    /// The block reserves [`GUIDANCE_MAX_CHARS`] for every feature's guidance together: this is the
+    /// feature's worst case (the tool and its online twin both served), the only longer text.
+    #[test]
+    fn the_text_fits_the_blocks_guidance_reserve() {
+        let n = guidance(&facts(true, true, false))
+            .unwrap()
+            .text()
+            .unwrap()
+            .chars()
+            .count();
+        assert!(n <= crate::agent::writer_prompt::GUIDANCE_MAX_CHARS, "{n}");
+    }
+
+    #[test]
+    fn the_shell_setting_is_blocked_unless_it_says_allowed() {
+        let schema = crate::config::settings_schema();
+        let d = schema
+            .iter()
+            .find(|d| d.key == "agent.python.shell")
+            .unwrap();
+        assert_eq!(
+            d.default,
+            crate::config::ConfigValue::String("blocked".into())
+        );
+    }
+
+    /// The settings decide the rest of the facts: online follows `agent.python.network` (and the
+    /// OS), the shell follows `agent.python.shell`; the same file read twice gives the same facts.
+    #[test]
+    fn the_facts_follow_the_settings() {
+        use crate::platform::Os;
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = settings_facts(dir.path(), Os::MacOs, true);
+        assert!(blocked.available && !blocked.online && !blocked.shell_allowed);
+        std::fs::write(
+            dir.path().join("config"),
+            "agent.python.shell = allowed\nagent.python.network = true\n",
+        )
+        .unwrap();
+        let on = settings_facts(dir.path(), Os::MacOs, true);
+        assert!(on.online && on.shell_allowed);
+        // online is never served on Linux, whatever the setting says
+        assert!(!settings_facts(dir.path(), Os::Linux, true).online);
+        assert!(!settings_facts(dir.path(), Os::MacOs, false).available);
+        // allowed drops the deny and keeps the text
+        let g = guidance(&on).unwrap();
+        assert!(g.shell_denied.is_empty() && g.text().is_some());
+    }
+}

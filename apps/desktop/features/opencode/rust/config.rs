@@ -10,8 +10,9 @@
 //!   and then allows), the roles as sub-agents (the adapter renders them, each
 //!   with its own rules), the built-in agents switched off so a model cannot launch one of them
 //!   past Writer's rules, and OpenCode's own title agent switched off (the one title trigger is
-//!   `title.rs`, A5). Within one list no action is named twice: a rule never depends on which of
-//!   two matches wins;
+//!   `title.rs`, A5). Within one list no rule repeats an action and pattern, and the only denies
+//!   after the allows are the shell patterns a Writer tool replaces: a rule never depends on which
+//!   of two matches wins;
 //! - `mcp.servers.writer`, with codemode left on (U4): the adapter's fragment;
 //! - `instructions` and `skills` as absolute paths: with the project's own config off the vault's
 //!   `AGENTS.md`, `CLAUDE.md` and skill folders load only when listed (spec 4.12).
@@ -95,6 +96,29 @@ pub fn writer_rules(table: &ToolTable, mcp_reads: &[String]) -> Vec<Value> {
                 .map(|n| rule(n, "allow")),
         )
         .collect()
+}
+
+/// Appends the denies of the shell commands a Writer tool replaces (`patterns`: neutral globs,
+/// `python`, `python *`; `McpWiring::shell_denied`, ADR 2026-12-01) to every agent whose list
+/// allows or asks for the shell action, by name or through the wildcard: the primary agent and any
+/// role that is granted the shell, today or later, so no agent can run around the deny. An agent
+/// that denies the shell already gets none. The denies come last (the last match wins), so no
+/// allow out-ranks them, and are the one action named more than once, each with its own pattern.
+fn deny_shell(agents: &mut Map<String, Value>, table: &ToolTable, patterns: &[String]) {
+    let Some(shell) = table.name_of(Role::Shell) else {
+        return;
+    };
+    for def in agents.values_mut() {
+        let Some(rules) = def.get_mut("permissions").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let reaches_shell = rules
+            .iter()
+            .any(|r| (r["action"] == "*" || r["action"] == shell) && r["effect"] != "deny");
+        if reaches_shell {
+            rules.extend(patterns.iter().map(|p| rule_json(shell, p, "deny")));
+        }
+    }
 }
 
 /// The ruleset of a role, from the tools its capabilities grant (`granted`, the adapter's
@@ -448,6 +472,7 @@ fn merge(into: &mut Value, from: Value) {
 /// nothing reloads nothing.
 pub fn build(input: &ConfigInput<'_>) -> Value {
     let mcp_reads: &[String] = input.mcp.map_or(&[], |m| m.allowed.as_slice());
+    let shell_denied: &[String] = input.mcp.map_or(&[], |m| m.shell_denied.as_slice());
     let mut agents = Map::new();
     for name in BUILT_IN_AGENTS.iter().chain([&TITLE_AGENT]) {
         agents.insert((*name).to_string(), json!({"disabled": true}));
@@ -485,6 +510,7 @@ pub fn build(input: &ConfigInput<'_>) -> Value {
     if let Some(Value::Object(roles)) = input.roles.and_then(|r| serde_json::from_str(r).ok()) {
         agents.extend(roles);
     }
+    deny_shell(&mut agents, input.table, shell_denied);
     let mut doc = json!({
         "permissions": [rule("*", "ask")],
         "default_agent": AGENT,
@@ -528,6 +554,16 @@ mod tests {
         .into()
     }
 
+    /// The shell commands a Writer tool replaces in the fixture vault (what the features' guidance
+    /// hands the wiring), as the neutral patterns the backends wrap.
+    fn shell_patterns() -> Vec<String> {
+        crate::features::guidance::Guidance {
+            instructions: vec![],
+            shell_denied: vec!["python".into(), "uv run".into(), "curl".into()],
+        }
+        .shell_patterns()
+    }
+
     /// The document of a fixed fake vault, as the golden pins it.
     pub(crate) fn fixture_doc() -> Value {
         let roles = OpencodeAdapter
@@ -541,7 +577,8 @@ mod tests {
             &OpencodeAdapter,
             Path::new("/app/bin/writer"),
             Path::new("/vault"),
-        );
+        )
+        .map(|w| w.with_shell_denied(shell_patterns()));
         build(&ConfigInput {
             table: table(),
             roles: roles.as_deref(),
@@ -587,10 +624,10 @@ mod tests {
 
     /// The captured shape: the base ask is the top level's and the primary agent's list repeats it
     /// as its head (a global agent called `writer` of the user's could out-rank the top level's,
-    /// capture C5 V2), then allows; the lists of the agents never name an action twice (so no rule
-    /// needs the last match to win).
+    /// capture C5 V2), then allows, then the shell denies; the lists of the agents never repeat a
+    /// rule's action and pattern (so no rule needs the last match to win).
     #[test]
-    fn the_base_ask_is_the_top_levels_and_no_action_is_named_twice_in_a_list() {
+    fn the_base_ask_is_the_top_levels_and_no_rule_is_named_twice_in_a_list() {
         let doc = fixture_doc();
         assert_eq!(doc["permissions"], json!([rule("*", "ask")]));
         assert_eq!(doc["default_agent"], AGENT);
@@ -600,19 +637,99 @@ mod tests {
             rule("*", "ask"),
             "the head closes a global agent's allow"
         );
-        assert!(writer[1..]
+        let allows = writer[1..]
             .iter()
-            .all(|r| r["action"] != "*" && r["effect"] == "allow"));
+            .take_while(|r| r["effect"] == "allow")
+            .count();
+        assert!(writer[1..=allows].iter().all(|r| r["action"] != "*"));
+        // what follows the allows is only shell denies, so nothing allowed can out-rank them
+        assert!(writer[1 + allows..]
+            .iter()
+            .all(|r| r["action"] == "shell" && r["effect"] == "deny"));
         for (name, def) in defined(&doc) {
             let mut seen = std::collections::HashSet::new();
             for r in def["permissions"].as_array().unwrap() {
                 assert!(
-                    seen.insert(r["action"].as_str().unwrap()),
-                    "{name} names {} twice",
-                    r["action"]
+                    seen.insert((
+                        r["action"].as_str().unwrap(),
+                        r["resource"].as_str().unwrap()
+                    )),
+                    "{name} names {} {} twice",
+                    r["action"],
+                    r["resource"]
                 );
             }
         }
+    }
+
+    /// The shell commands a Writer tool replaces are denied for every agent whose list allows or
+    /// asks for the shell action (the primary agent through its wildcard ask, a role granted the
+    /// shell by name), as `{action: shell, resource: <pattern>, effect: deny}` after its other
+    /// rules; an agent without the shell (today's roles, the title agents) and a document without
+    /// patterns get none.
+    #[test]
+    fn the_shell_denies_reach_every_agent_that_can_use_the_shell() {
+        let patterns = shell_patterns();
+        let expected: Vec<Value> = patterns
+            .iter()
+            .map(|p| rule_json("shell", p, "deny"))
+            .collect();
+        let doc = fixture_doc();
+        let writer = doc["agents"][AGENT]["permissions"].as_array().unwrap();
+        assert_eq!(
+            &writer[writer.len() - expected.len()..],
+            expected.as_slice()
+        );
+        for role in ["writer-explorer", "writer-worker"] {
+            let perms = doc["agents"][role]["permissions"].as_array().unwrap();
+            assert!(
+                perms
+                    .iter()
+                    .all(|r| r["action"] != "shell" || r["resource"] == "*"),
+                "{role} has no shell, so no pattern"
+            );
+        }
+        // a role granted the shell (a future one) gets them, after its own rules
+        let shelly = json!({
+            "writer-shelly": {"mode": "subagent", "permissions": [
+                rule("*", "deny"), rule("shell", "ask"), rule("read", "allow")]},
+            "writer-quiet": {"mode": "subagent", "permissions": [rule("*", "deny"), rule("read", "allow")]},
+        })
+        .to_string();
+        let mcp = wiring(&OpencodeAdapter, Path::new("/b/writer"), Path::new("/v"))
+            .map(|w| w.with_shell_denied(patterns.clone()));
+        let doc = build(&ConfigInput {
+            table: table(),
+            roles: Some(&shelly),
+            mcp: mcp.as_ref(),
+            found: &Discovered::default(),
+        });
+        let perms = |n: &str| doc["agents"][n]["permissions"].as_array().unwrap().clone();
+        let shelly = perms("writer-shelly");
+        assert_eq!(
+            shelly[..3],
+            [
+                rule("*", "deny"),
+                rule("shell", "ask"),
+                rule("read", "allow")
+            ]
+        );
+        assert_eq!(&shelly[3..], expected.as_slice());
+        assert_eq!(perms("writer-quiet").len(), 2);
+        // the title agents deny everything: nothing to add
+        assert_eq!(perms(TITLE_WRITER_AGENT), vec![rule("*", "deny")]);
+        // no patterns, no rule at all
+        let plain = build(&ConfigInput {
+            table: table(),
+            roles: None,
+            mcp: None,
+            found: &Discovered::default(),
+        });
+        assert!(plain["agents"][AGENT]["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["action"] != "shell"));
     }
 
     #[test]

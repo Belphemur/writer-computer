@@ -23,6 +23,7 @@ use super::roles::{Flags, RenderInput};
 use super::runner::{Session, SessionInit};
 use super::transport::{LaunchConfig, SpawnError};
 use super::writer_prompt::MemoryNote;
+use crate::features::guidance::Guidance;
 use crate::features::points::Points;
 use crate::features::scope::Spawner;
 use crate::plugin_proc::ProcManager;
@@ -511,6 +512,25 @@ impl AgentSessions {
             (Some(_), None) => Some(MemoryNote::Vault),
             (Some(_), Some(i)) => Some(MemoryNote::Project { vault_index: i }),
         };
+        // Writer's own MCP server (the search and vault tools), when the launcher exists and is a
+        // path the backend can be given. Built first: what the features tell every agent about
+        // their tools is only true while this server serves them.
+        let mcp = p.cli_dir.as_ref().and_then(|dir| {
+            mcp_wiring::wiring(
+                backend.mcp(),
+                &dir.join(super::cli_launcher::LAUNCHER_NAME),
+                &p.root,
+            )
+        });
+        // What the features on tell every agent about their tools and the shell commands those
+        // tools replace (ADR 2026-12-01), read once per session start.
+        let guidance = if mcp.is_some() {
+            self.shared.ports.guidance().guidance()
+        } else {
+            Guidance::default()
+        };
+        let mcp = mcp.map(|w| w.with_shell_denied(guidance.shell_patterns()));
+        let guidance_text = guidance.text();
         let system_prompt = project.append_system_prompt(&SpawnContext {
             root: &p.root,
             cwd,
@@ -522,16 +542,9 @@ impl AgentSessions {
             orchestration: rendered.as_ref(),
             memory: memory_note,
             tools: backend.mcp(),
+            guidance: guidance_text.as_deref(),
         })?;
         let agents = rendered.and_then(|r| r.config);
-        // Writer's own MCP server (the search and vault tools), when the launcher exists.
-        let mcp = p.cli_dir.as_ref().and_then(|dir| {
-            mcp_wiring::wiring(
-                backend.mcp(),
-                &dir.join(super::cli_launcher::LAUNCHER_NAME),
-                &p.root,
-            )
-        });
         let program = info.path.as_deref().map(PathBuf::from);
         let missing = (!info.found).then_some(SpawnError::NotFound);
         Ok((

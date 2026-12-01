@@ -14,10 +14,16 @@ use super::roles::Rendered;
 use super::tool_table::{Role, ToolTable};
 use crate::cli::mcp;
 
-/// The block's size budget in characters (about 775 tokens at 4 characters per token; it was 2000
-/// before the soul and the context line, which add about 900 and make the worst case 3026). A test
-/// fails above it: grow the block only by replacing text.
-pub const MAX_CHARS: usize = 3100;
+/// The block's size budget in characters (about 875 tokens at 4 characters per token; it was 2000
+/// before the soul and the context line, which add about 900 and make the worst case 3026, and 3100
+/// before the [`GUIDANCE_MAX_CHARS`] reserve of the features' guidance). A test fails above it:
+/// grow the block only by replacing text.
+pub const MAX_CHARS: usize = 3500;
+
+/// The share of [`MAX_CHARS`] the features' joined guidance may take (`PromptInput::guidance`,
+/// about 100 tokens); the budget tests render the worst case with a text of this length, and each
+/// feature that contributes one holds its own text to it.
+pub const GUIDANCE_MAX_CHARS: usize = 400;
 
 const HEADER: &str = "## Writer environment";
 
@@ -202,6 +208,9 @@ pub struct PromptInput<'a> {
     pub place: Place<'a>,
     /// The chat's backend: how it names Writer's tools in the search line.
     pub tools: &'a dyn ToolsAdapter,
+    /// What the features on tell every agent about their tools, joined
+    /// (`features::guidance::Guidance::text`): one line, last of the rules. `None`: no line.
+    pub guidance: Option<&'a str>,
 }
 
 /// The block: the soul, where the chat works, then the rules (the `writer` lines when
@@ -214,6 +223,7 @@ pub fn render(input: &PromptInput<'_>) -> String {
         memory,
         place,
         tools,
+        guidance,
     } = *input;
     let names = Names::of(tools.tool_table());
     let mut lines: Vec<String> = [INTRO, READ_EDIT, FRONTMATTER]
@@ -234,6 +244,7 @@ pub fn render(input: &PromptInput<'_>) -> String {
         ));
     }
     lines.push(names.fill(if writer_cli { BASH_CLI } else { BASH_PLAIN }));
+    lines.extend(guidance.map(str::to_string));
     lines.extend(orchestration.and_then(orchestration_line));
     lines.extend(memory.map(memory_line));
     let mut out = String::from(HEADER);
@@ -279,6 +290,7 @@ mod tests {
             memory,
             place,
             tools: &ClaudeAdapter,
+            guidance: None,
         })
     }
 
@@ -371,6 +383,33 @@ Vault: Notes. Working at the vault root.
         assert!(with.contains("Delegate bounded edits to named notes to `writer-worker`"));
         assert!(!without.contains("writer-worker"));
         assert!(with.contains("`writer-explorer`"));
+    }
+
+    /// The features' guidance is one rule of the block, after the shell rule and before
+    /// orchestration and memory; without any the block is the golden text.
+    #[test]
+    fn the_guidance_is_one_line_after_the_shell_rule() {
+        let text = "Use the tool.";
+        let with = |cli: bool, o: Option<&Rendered>, m: Option<MemoryNote<'_>>| {
+            render(&PromptInput {
+                writer_cli: cli,
+                orchestration: o,
+                memory: m,
+                place: PLACE,
+                tools: &ClaudeAdapter,
+                guidance: Some(text),
+            })
+        };
+        for cli in [false, true] {
+            let golden = if cli { GOLDEN_CLI } else { GOLDEN_PLAIN };
+            assert_eq!(with(cli, None, None), format!("{golden}- {text}\n"));
+        }
+        let rr = roles(true, false);
+        let full = with(true, Some(&rr), Some(VAULT));
+        let at = |needle: &str| full.find(needle).unwrap();
+        assert!(at("Use Bash only") < at(text) && at(text) < at("Orchestrate by default"));
+        assert!(at("Orchestrate by default") < at("Durable memory"));
+        assert_eq!(full.matches(text).count(), 1);
     }
 
     #[test]
@@ -529,12 +568,15 @@ Vault: Notes. Working at the vault root.
             vault: &name,
             project: Some((&name, &folder)),
         };
-        let n = render_at(
+        let guidance = "g".repeat(GUIDANCE_MAX_CHARS);
+        let n = render(&PromptInput {
+            writer_cli: true,
+            orchestration: Some(&rendered),
+            memory: Some(MemoryNote::Project { vault_index: &path }),
             place,
-            true,
-            Some(&rendered),
-            Some(MemoryNote::Project { vault_index: &path }),
-        )
+            tools: &ClaudeAdapter,
+            guidance: Some(&guidance),
+        })
         .chars()
         .count();
         assert!(
@@ -688,6 +730,7 @@ Vault: Notes. Working at the vault root.
             memory: None,
             place: PLACE,
             tools: &FakeAdapter,
+            guidance: None,
         });
         assert!(text.contains("`writer.search` first, also `files`, `graph_backlinks`"));
         assert!(!text.contains("mcp__"));

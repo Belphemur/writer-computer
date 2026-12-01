@@ -6,17 +6,21 @@
 //!
 //! - `cli.rs`: the `writer run_python` command. The MCP server turns every registry command into
 //!   a tool, so the tool reaches Claude, OpenCode and any later backend with no wiring of its own;
-//! - the `writer-python` agent skill (`../skills/`), contributed to the managed skills.
+//! - the `writer-python` agent skill (`../skills/`), contributed to the managed skills;
+//! - `guidance.rs`: the instruction to use `run_python` and the shell commands denied for it
+//!   (`Feature::agent_guidance`, ADR 2026-12-01).
 //!
 //! There is no state, no Tauri command and no hook. Switch off (`features.python.enabled`):
 //! `writer run_python` answers that the feature is off (so the tool is not listed), and the skill is
 //! not installed.
 
 mod cli;
+mod guidance;
 
 use crate::cli::registry::CommandSpec;
 use crate::features::Feature;
 use crate::managed_skills::{BundledFile, BundledSkill};
+use std::path::Path;
 use tauri::Runtime;
 
 pub struct Python;
@@ -44,6 +48,14 @@ impl<R: Runtime> Feature<R> for Python {
 
     fn skills(&self) -> &'static [BundledSkill] {
         SKILLS
+    }
+
+    fn agent_guidance(
+        &self,
+        data_dir: &Path,
+        find: &crate::features::guidance::Finder<'_>,
+    ) -> Option<crate::features::guidance::Guidance> {
+        guidance::of(data_dir, find)
     }
 }
 

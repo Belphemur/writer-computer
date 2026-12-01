@@ -88,6 +88,13 @@ pub struct Settings {
     pub network: bool,
 }
 
+/// Is there a program to run a script with: the setting, else `uv`, else `python3`. One of the
+/// two checks a run makes first (the other is the sandbox, [`host`]), so what the agent is told
+/// ([`crate::features::guidance`]) is what the tool does.
+pub fn runtime_found(settings: &Settings, find: &dyn Fn(&str) -> Option<PathBuf>) -> bool {
+    toolchain::select(settings.binary.as_deref(), find, false).is_ok()
+}
+
 /// The default and the most a script may run, in seconds (the tool's `timeout=`).
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub const MAX_TIMEOUT_SECS: u64 = 300;
