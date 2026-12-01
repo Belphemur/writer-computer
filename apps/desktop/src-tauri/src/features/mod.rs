@@ -1664,8 +1664,13 @@ mod tests {
                 },
             );
         });
-        // about two limits for the two hung hooks (measured here, before anything else runs)
-        assert!(started.elapsed() < limit * 4, "{:?}", started.elapsed());
+        // the two hung hooks (60 s each) are cut at their limit: far less than one hang, with room
+        // for a loaded CI runner (a 4x-limit bound failed there at 1.06 s)
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
         let log = entries(&LOG);
         assert!(log.iter().any(|e| e == "close(w-1):probe-c"), "{log:?}");
         assert!(

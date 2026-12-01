@@ -183,7 +183,12 @@ mod tests {
         assert_eq!(name_from(&"x".repeat(200)).chars().count(), MAX_NAME_CHARS);
         let fallback = name_from("   ");
         assert!(!fallback.is_empty());
-        assert_eq!(Some(fallback), hostname().or(Some("Unknown device".into())));
+        // the host name goes through the same cleaning (a CI runner's name is longer than the cap)
+        let expected = hostname()
+            .map(|h| clean_name(&h))
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| "Unknown device".into());
+        assert_eq!(fallback, expected);
     }
 
     #[test]
