@@ -13,7 +13,9 @@ vi.mock("../src/lib/tauri", () => ({
   importAttachmentFile: (...args: unknown[]) => importAttachmentFile(...args),
 }));
 vi.mock("../src/hooks/workspace-api", () => ({ getWorkspaceRoot: () => "/vault" }));
-vi.mock("../src/lib/logger", () => ({ logger: { warn: vi.fn(), error: vi.fn() } }));
+vi.mock("../src/lib/logger", () => ({
+  logger: { warn: vi.fn(), error: vi.fn(), log: vi.fn() },
+}));
 
 import { editorClipboardExtension } from "../src/components/editor-area/editor-clipboard";
 import {
