@@ -25,6 +25,8 @@ export type SlashItem = {
   name: string;
   /** One line; empty when unknown. */
   description: string;
+  /** What the command takes after its name (`[focus]`), shown in the menu; unset when nothing. */
+  argumentHint?: string;
   kind: "skill" | "command";
   /** `project` / `vault` / `global` for skills found on disk, `cli` for what only the session reported. */
   source: SlashSource;
@@ -89,6 +91,7 @@ export function mergeSlashItems(
     out.push({
       name: c.name,
       description: c.description,
+      argumentHint: c.argumentHint,
       kind: "command",
       source: "writer",
       path: null,

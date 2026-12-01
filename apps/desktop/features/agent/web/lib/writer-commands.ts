@@ -19,7 +19,7 @@ export type WriterCommandContext = {
   /** Text after the command name, trimmed; "" when none. */
   args: string;
   /** The store's `regenerateChatTitle`, injected so this module stays pure. */
-  regenerateTitle: (chatId: ChatId) => Promise<RegenerateOutcome>;
+  regenerateTitle: (chatId: ChatId, hint: string | null) => Promise<RegenerateOutcome>;
   /** The store's `reloadChatSession`: the notice to show now, or `null` when it started. */
   reloadSession: (chatId: ChatId) => Promise<string | null>;
 };
@@ -28,6 +28,8 @@ export type WriterCommand = {
   /** Without the leading slash, lower case. */
   name: string;
   description: string;
+  /** Shown after the name in the `/` menu when the command takes arguments, e.g. `[focus]`. */
+  argumentHint?: string;
   /** Runs locally; resolves to the one-line result shown in the transcript (errors included), or
    *  `null` when an event brings the notice. */
   run: (ctx: WriterCommandContext) => Promise<string | null>;
@@ -37,10 +39,11 @@ export const WRITER_COMMANDS: readonly WriterCommand[] = [
   {
     name: "regenerate-title",
     description: "Write a new title for this chat",
-    async run({ chat, chatId, regenerateTitle }) {
+    argumentHint: "[focus]",
+    async run({ chat, chatId, args, regenerateTitle }) {
       if (!chat.turns.some((t) => t.user)) return NOTHING_TO_TITLE_TEXT;
       try {
-        const out = await regenerateTitle(chatId);
+        const out = await regenerateTitle(chatId, args || null);
         return out.status === "done"
           ? `Title regenerated: ${out.summary.title}`
           : refusalText(out.reason, backendOrDefault(chat.backendId).product);

@@ -696,7 +696,8 @@ fn title_a_saved_chat(
     Rig2,
 ) {
     use crate::agent::backend::HelperCtx;
-    use crate::agent::chat_store;
+    use crate::agent::chat_store::{self, ChatAction};
+    use crate::agent::title::TitleRequest;
     let (_v, root) = vault();
     let note = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/agent-chat-notes/basic.md"),
@@ -736,8 +737,12 @@ fn title_a_saved_chat(
         &root,
         TITLE_CHAT,
         None,
-        Some("fake/chat"),
-        action,
+        match action {
+            ChatAction::RegenerateTitle => TitleRequest::Regenerate { hint: None },
+            _ => TitleRequest::Auto {
+                chat_model: Some("fake/chat"),
+            },
+        },
         &|_| {},
     );
     let (summary, _) = chat_store::load(&root, TITLE_CHAT).unwrap();
@@ -996,7 +1001,13 @@ fn a_switched_off_default_leaves_no_third_candidate_and_no_third_session() {
         text: "hello there".into(),
     }];
     assert_eq!(
-        crate::agent::title::suggest_checked(&*none, Some("fake/cheap"), None, &messages),
+        crate::agent::title::suggest_checked(
+            &*none,
+            Some("fake/cheap"),
+            None,
+            &messages,
+            &Default::default()
+        ),
         Err(crate::agent::title::TitleFailure::NoModel)
     );
     assert!(!requests(&r.launcher)

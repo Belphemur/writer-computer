@@ -133,6 +133,7 @@ export function Composer({
   const slashSuggestions: Suggestion[] = slashItems.map((i) => ({
     id: slashKey(i),
     label: `/${i.name}`,
+    argumentHint: i.argumentHint,
     detail: i.shadowed
       ? "Hidden by the Writer command of the same name"
       : i.description || (i.kind === "skill" ? "Skill" : "Command"),

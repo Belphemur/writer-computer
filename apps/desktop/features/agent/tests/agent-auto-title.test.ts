@@ -258,7 +258,7 @@ describe("auto title in the store", () => {
     expect(get().chats[id]!.title).toBe("Fresh words");
     expect(get().notes[id]!.meta).toMatchObject({ titleAuto: true, titleRenamed: false });
     expect(get().activeChatId).toBe(id);
-    expect(vi.mocked(client.regenerateTitle).mock.calls[0]).toEqual([id, null]);
+    expect(vi.mocked(client.regenerateTitle).mock.calls[0]).toEqual([id, null, null]);
   });
 
   it("a refusal or a closed chat changes nothing in the store", async () => {
@@ -402,6 +402,8 @@ describe("/regenerate-title: a Writer command run locally", () => {
     get().setDraft(id, { text: "/regenerate-title", mentions: [], parked: [] });
     await get().sendMessage("/regenerate-title");
     expect(client.regenerateTitle).toHaveBeenCalledTimes(1);
+    // no arguments: no hint
+    expect(vi.mocked(client.regenerateTitle).mock.calls[0]![2]).toBeNull();
     expect(send).not.toHaveBeenCalled();
     expect(get().chats[id]!.turns).toHaveLength(turns);
     expect(get().notes[id]!.messages).toHaveLength(messages);
@@ -413,7 +415,12 @@ describe("/regenerate-title: a Writer command run locally", () => {
   it("accepts arguments, and the next user turn clears the notice", async () => {
     const client = history({ regenerateTitle: done("Again") });
     const { id, mock } = await chatWithExchanges(client, 1);
-    await get().sendMessage("  /Regenerate-Title please ");
+    await get().sendMessage("  /Regenerate-Title  focus on the budget  ");
+    expect(vi.mocked(client.regenerateTitle).mock.calls[0]).toEqual([
+      id,
+      null,
+      "focus on the budget",
+    ]);
     expect(get().chats[id]!.localNotice).toBe("Title regenerated: Again");
     await exchange(mock, id, "carry on");
     expect(get().chats[id]!.localNotice).toBeNull();

@@ -130,11 +130,11 @@ describe("an OpenCode chat in the neutral pane", () => {
     get().openPane();
     const id = get().activeChatId!;
     await regenerateChatTitle(id);
-    expect(client.regenerateTitle).toHaveBeenCalledWith(id, "acme/small");
+    expect(client.regenerateTitle).toHaveBeenCalledWith(id, "acme/small", null);
     // a blank cheap tier is passed as blank: Rust falls back to the chat's own model
     useSettingsStore.setState({ settings: { ...SETTINGS, "agent.opencode.model-cheap": "" } });
     await regenerateChatTitle(id);
-    expect(client.regenerateTitle).toHaveBeenLastCalledWith(id, "");
+    expect(client.regenerateTitle).toHaveBeenLastCalledWith(id, "", null);
   });
 
   it("the settings of a backend are read through its descriptor only", () => {

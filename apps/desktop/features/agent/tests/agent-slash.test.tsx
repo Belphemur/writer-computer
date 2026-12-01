@@ -244,7 +244,7 @@ describe("the / menu in the composer", () => {
     type(ta(), "/");
     await flush(5);
     expect(rows()).toEqual([
-      "//regenerate-titleWrite a new title for this chatWriter",
+      "//regenerate-title[focus]Write a new title for this chatWriter",
       "//reloadRestart this chat's session to pick up new skills and MCP serversWriter",
       "//release-notesDraft bullets for a releaseproject",
       "//writer-cliUse the writer command linevault",
@@ -350,7 +350,7 @@ describe("the / menu in the composer", () => {
   it("lists the Writer command first, marked Writer; picking it inserts a Writer pill", async () => {
     type(ta(), "/regen");
     await flush(5);
-    expect(rows()).toEqual(["//regenerate-titleWrite a new title for this chatWriter"]);
+    expect(rows()).toEqual(["//regenerate-title[focus]Write a new title for this chatWriter"]);
     key(ta(), "Enter");
     await flush();
     expect(draftText()).toBe("/regenerate-title ");
@@ -391,7 +391,7 @@ describe("the / menu in the composer", () => {
     type(ta(), "/regenerate");
     await flush(5);
     expect(rows()).toEqual([
-      "//regenerate-titleWrite a new title for this chatWriter",
+      "//regenerate-title[focus]Write a new title for this chatWriter",
       "//regenerate-titleHidden by the Writer command of the same namevault",
     ]);
   });
@@ -439,7 +439,7 @@ describe("the / menu in the composer", () => {
     await flush(5);
     expect(useAgentStore.getState().skills[""]!.status).toBe("error");
     expect(rows()).toEqual([
-      "//regenerate-titleWrite a new title for this chatWriter",
+      "//regenerate-title[focus]Write a new title for this chatWriter",
       "//reloadRestart this chat's session to pick up new skills and MCP serversWriter",
     ]);
   });

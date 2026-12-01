@@ -33,7 +33,11 @@ export interface ChatHistoryClient {
   autoTitle(args: AutoTitleArgs): Promise<ChatSummary | null>;
   /** "Regenerate title" for any chat, open or not: the note on disk is the input. The user asked,
    *  so a title of their own is replaced too; the result is an automatic title. */
-  regenerateTitle(chatId: ChatId, titleModel: string | null): Promise<RegenerateOutcome>;
+  regenerateTitle(
+    chatId: ChatId,
+    titleModel: string | null,
+    hint: string | null,
+  ): Promise<RegenerateOutcome>;
   /** Capped replay text for a new CLI session when the old one is gone. */
   replay(chatId: ChatId, maxTokens?: number): Promise<ReplaySeed>;
   /** The summary a branch starts from, from the chat's own agent (or the replay that stands in
@@ -60,7 +64,8 @@ export const chatHistoryClient: ChatHistoryClient = {
   save: (a) => call("agent_save_chat", a),
   action: (chatId, action, title) => call("agent_chat_action", { chatId, action, title }),
   autoTitle: (a) => call("agent_auto_title", a),
-  regenerateTitle: (chatId, titleModel) => call("agent_regenerate_title", { chatId, titleModel }),
+  regenerateTitle: (chatId, titleModel, hint) =>
+    call("agent_regenerate_title", { chatId, titleModel, hint }),
   replay: (chatId, maxTokens) => call("agent_chat_replay", { chatId, maxTokens }),
   branchSummary: (chatId, upTo, titleModel) =>
     call("agent_branch_summary", { chatId, upTo, titleModel }),

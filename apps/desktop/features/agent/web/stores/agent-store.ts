@@ -835,15 +835,20 @@ function adoptTitleSummary(chatId: ChatId, summary: ChatSummary) {
   });
 }
 
-/** History "Regenerate title" for any chat, open or not. An open chat's pending save is flushed
+/** History "Regenerate title" for any chat, open or not (`hint`: the user's guidance, from
+ *  `/regenerate-title <hint>`; `null` none). An open chat's pending save is flushed
  *  first (the note is the input, and a stale save must not race the title); the result is adopted
  *  live. Never throws for a refusal: the outcome says why. */
-export async function regenerateChatTitle(chatId: ChatId): Promise<RegenerateOutcome> {
+export async function regenerateChatTitle(
+  chatId: ChatId,
+  hint: string | null = null,
+): Promise<RegenerateOutcome> {
   await persistence.saver().flush(chatId);
   const backendId = useAgentStore.getState().chats[chatId]?.backendId;
   const outcome = await persistence.history.regenerateTitle(
     chatId,
     titleModelSetting(backendId ?? backendOrDefault(null).id),
+    hint,
   );
   if (outcome.status === "done") adoptTitleSummary(chatId, outcome.summary);
   return outcome;

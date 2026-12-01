@@ -161,7 +161,7 @@ export interface AgentCommands {
   >;
   agent_regenerate_title: Command<
     "agent_regenerate_title",
-    { chatId: string; titleModel?: Opt<string> }
+    { chatId: string; titleModel?: Opt<string>; hint?: Opt<string> }
   >;
   agent_chat_replay: Command<"agent_chat_replay", { chatId: string; maxTokens?: Opt<number> }>;
   /** The summary a branched chat starts from: the chat's own agent writes it from the saved note

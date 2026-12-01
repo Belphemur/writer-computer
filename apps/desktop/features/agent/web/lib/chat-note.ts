@@ -697,7 +697,7 @@ export function contextLine(refs: readonly ContextRef[]): string {
         break;
       case "branch-summary": // named, never quoted here (the quote is the message's `summaries`)
         items.push(
-          `${r.replay ? "replay" : "summary"} of ${r.title.replace(/[,\[\]\n]+/g, " ").trim()}`,
+          `${r.replay ? "replay" : "summary"} of ${r.title.replace(/[,[\]\n]+/g, " ").trim()}`,
         );
         break;
       case "tag":

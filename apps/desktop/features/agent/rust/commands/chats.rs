@@ -274,8 +274,9 @@ pub async fn agent_auto_title<R: Runtime>(
             &root,
             &chat_id,
             title_model.as_deref(),
-            chat_model.as_deref(),
-            ChatAction::AutoTitle,
+            title::TitleRequest::Auto {
+                chat_model: chat_model.as_deref(),
+            },
             &own,
         )
         .inspect_err(|e| log::warn!(target: "agent", "agent: no automatic title applied ({})", title::reason(e)))
@@ -312,13 +313,15 @@ pub enum RegenerateOutcome {
 /// "Regenerate title" for ANY chat of the vault, open or not (spec "Automatic chat titles"): the
 /// same title input and call as the automatic title, applied as `RegenerateTitle` (the user asked,
 /// so it replaces even their own title and leaves an automatic one). Needs no live session of the
-/// chat: it runs the `claude` program `binary::find` locates. For an open chat the pane flushes
+/// chat: it runs the `claude` program `binary::find` locates. `hint` is the user's guidance for
+/// the title (`/regenerate-title <hint>`), never logged. For an open chat the pane flushes
 /// its pending save first (the note is the input).
 #[tauri::command]
 #[specta::specta]
 pub async fn agent_regenerate_title<R: Runtime>(
     chat_id: String,
     title_model: Option<String>,
+    hint: Option<String>,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
 ) -> Result<RegenerateOutcome, AppError> {
@@ -362,8 +365,9 @@ pub async fn agent_regenerate_title<R: Runtime>(
             &root,
             &chat_id,
             title_model.as_deref(),
-            None,
-            ChatAction::RegenerateTitle,
+            title::TitleRequest::Regenerate {
+                hint: hint.as_deref(),
+            },
             &own,
         );
         if let Err(e) = &result {

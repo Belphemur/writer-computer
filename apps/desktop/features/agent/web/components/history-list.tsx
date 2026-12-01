@@ -288,7 +288,7 @@ export function HistoryList({
   keepDays = 0,
   onReveal,
   copyText = (t) => navigator.clipboard.writeText(t),
-  regenerateTitle = (chatId) => client.regenerateTitle(chatId, null),
+  regenerateTitle = (chatId) => client.regenerateTitle(chatId, null, null),
   now = Date.now,
 }: HistoryListProps) {
   const [chats, setChats] = useState<ChatSummary[] | null>(null);

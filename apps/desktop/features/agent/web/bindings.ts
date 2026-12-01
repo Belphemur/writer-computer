@@ -114,10 +114,11 @@ export const commands = {
 	 *  "Regenerate title" for ANY chat of the vault, open or not (spec "Automatic chat titles"): the
 	 *  same title input and call as the automatic title, applied as `RegenerateTitle` (the user asked,
 	 *  so it replaces even their own title and leaves an automatic one). Needs no live session of the
-	 *  chat: it runs the `claude` program `binary::find` locates. For an open chat the pane flushes
+	 *  chat: it runs the `claude` program `binary::find` locates. `hint` is the user's guidance for
+	 *  the title (`/regenerate-title <hint>`), never logged. For an open chat the pane flushes
 	 *  its pending save first (the note is the input).
 	 */
-	agentRegenerateTitle: (chatId: string, titleModel: string | null, options?: InvokeOptions) => __TAURI_INVOKE<RegenerateOutcome>("plugin:agent|agent_regenerate_title", { chatId, titleModel }, options),
+	agentRegenerateTitle: (chatId: string, titleModel: string | null, hint: string | null, options?: InvokeOptions) => __TAURI_INVOKE<RegenerateOutcome>("plugin:agent|agent_regenerate_title", { chatId, titleModel, hint }, options),
 	/**
 	 *  The capped replay text for a new CLI session when the old one is gone (spec section 9).
 	 *  Not in `AgentCommandMap` of the contract; added for the runner/store glue.

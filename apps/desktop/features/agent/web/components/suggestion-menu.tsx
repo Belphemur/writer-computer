@@ -3,6 +3,8 @@ import type { CSSProperties, Ref } from "react";
 export type Suggestion = {
   id: string;
   label: string;
+  /** Muted, right after the label: what a command takes (`[focus]`). */
+  argumentHint?: string;
   detail?: string;
   /** Tooltip for the row (the complete path of a note). */
   title?: string;
@@ -66,6 +68,9 @@ export function SuggestionMenu({
           >
             <span className="shrink-0 text-text-icon-muted">{item.icon}</span>
             <span className="truncate text-text-primary">{item.label}</span>
+            {item.argumentHint && (
+              <span className="shrink-0 text-text-muted">{item.argumentHint}</span>
+            )}
             {item.detail && (
               <span className="min-w-0 flex-1 truncate text-text-muted">{item.detail}</span>
             )}
