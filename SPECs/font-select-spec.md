@@ -2,7 +2,7 @@
 
 ## Goal
 
-Use one ordinary HTML `<select>` for each Typography font setting. Remove the
+Use one dropdown for each Typography font setting (first an ordinary HTML select, now the shared searchable `Dropdown`, `docs/design.md` Overlays). Remove the
 macOS AppKit Font panel, its trigger, and the editable CSS-stack field.
 
 ## Behavior

@@ -1,10 +1,16 @@
 // The small inputs the quick add and the edit dialog share.
 import type { ReactNode } from "react";
+import { Dropdown } from "@/components/dropdown/dropdown";
 
 export const FIELD =
   "w-full rounded-lg border border-transparent bg-[var(--surface-input)] px-3 py-2 text-[13px] text-[var(--text-secondary)] outline-none focus:border-[var(--focus-border)]";
 
 export const PRIORITIES = ["", "highest", "high", "medium", "low", "lowest"] as const;
+
+const PRIORITY_OPTIONS = PRIORITIES.map((p) => ({
+  value: p,
+  label: p === "" ? "None" : p[0]!.toUpperCase() + p.slice(1),
+}));
 
 export function Labeled({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -23,13 +29,13 @@ export function PrioritySelect({
   onChange: (v: string) => void;
 }) {
   return (
-    <select className={FIELD} value={value} onChange={(e) => onChange(e.target.value)}>
-      {PRIORITIES.map((p) => (
-        <option key={p} value={p}>
-          {p === "" ? "None" : p[0]!.toUpperCase() + p.slice(1)}
-        </option>
-      ))}
-    </select>
+    <Dropdown
+      ariaLabel="Priority"
+      className={FIELD}
+      value={value}
+      options={PRIORITY_OPTIONS}
+      onChange={onChange}
+    />
   );
 }
 

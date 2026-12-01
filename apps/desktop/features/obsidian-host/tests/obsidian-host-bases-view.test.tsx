@@ -42,6 +42,7 @@ import {
   groupedResult,
   taskResult,
 } from "@features/bases/tests/helpers/bases-fixtures";
+import { dropdownText, pickDropdownValue } from "@tests/helpers/dropdown";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -575,12 +576,8 @@ describe("inside a base tab", () => {
       "views:\n  - type: fake\n    name: Fake\n    note: fresh\n",
     );
     // A dropdown in a group, a toggle and a new key are added in place.
-    const mode = el.querySelector<HTMLSelectElement>('select[aria-label="Mode"]')!;
-    expect(mode.value).toBe("a");
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!.call(mode, "b");
-      mode.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    expect(dropdownText("Mode", el)).toBe("A");
+    pickDropdownValue("Mode", "b", el);
     await act(async () => {
       await new Promise((r) => setTimeout(r, 20));
     });

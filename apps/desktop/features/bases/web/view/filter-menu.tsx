@@ -21,6 +21,13 @@ import type { MenuContext } from "./menu-context";
 import { PropertySelect, useVaultProperties } from "./property-select";
 import { FIELD, SMALL_BUTTON, ToolbarMenu } from "./toolbar-menu";
 import { errorMessage } from "./use-base-query";
+import { Dropdown } from "@/components/dropdown/dropdown";
+
+const OPERATOR_OPTIONS = FILTER_OPERATORS.map((o) => ({ value: o.id, label: o.label }));
+const MODE_OPTIONS = (Object.keys(FILTER_MODE_LABELS) as FilterMode[]).map((m) => ({
+  value: m,
+  label: FILTER_MODE_LABELS[m],
+}));
 
 type Scope = "view" | "base";
 
@@ -94,18 +101,13 @@ function RowEditor({
         vault={vault}
         onChange={(property) => onChange({ ...row, property })}
       />
-      <select
-        aria-label="Filter operator"
+      <Dropdown
+        ariaLabel="Filter operator"
         value={row.operator}
-        onChange={(e) => onChange({ ...row, operator: e.target.value as FilterOperator })}
+        options={OPERATOR_OPTIONS}
+        onChange={(operator) => onChange({ ...row, operator: operator as FilterOperator })}
         className={FIELD}
-      >
-        {FILTER_OPERATORS.map((o) => (
-          <option key={o.id} value={o.id}>
-            {o.label}
-          </option>
-        ))}
-      </select>
+      />
       {def.needsValue ? (
         <input
           aria-label="Filter value"
@@ -166,18 +168,13 @@ function FilterBody({ ctx, close }: { ctx: MenuContext; close: () => void }) {
           </button>
         ))}
       </div>
-      <select
-        aria-label="Combine filters"
+      <Dropdown
+        ariaLabel="Combine filters"
         value={model.mode}
-        onChange={(e) => setModel((m) => ({ ...m, mode: e.target.value as FilterMode }))}
+        options={MODE_OPTIONS}
+        onChange={(mode) => setModel((m) => ({ ...m, mode: mode as FilterMode }))}
         className={FIELD}
-      >
-        {(Object.keys(FILTER_MODE_LABELS) as FilterMode[]).map((m) => (
-          <option key={m} value={m}>
-            {FILTER_MODE_LABELS[m]}
-          </option>
-        ))}
-      </select>
+      />
 
       {model.items.length === 0 ? <div className="text-text-muted">No filters</div> : null}
       {model.items.map((item, i) => {

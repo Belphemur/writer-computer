@@ -36,6 +36,11 @@ function useModalFocus(cardRef: RefObject<HTMLElement | null>, behavior: ModalBe
     const onKeyDown = (event: KeyboardEvent) => {
       const card = cardRef.current;
       if (!card) return;
+      // a dropdown's popover is portalled out of the card but belongs to it: its keys are its own,
+      // except Tab, where focus in the popup counts as focus on the dropdown's trigger
+      const popup =
+        event.target instanceof Element ? event.target.closest("[data-dropdown-popup]") : null;
+      if (popup && event.key !== "Tab") return;
       const { onEscape, ignoreEscape, onKeyDown: custom } = latest.current;
       if (event.key === "Escape") {
         if (ignoreEscape?.(event)) return;
@@ -52,7 +57,8 @@ function useModalFocus(cardRef: RefObject<HTMLElement | null>, behavior: ModalBe
       if (focusable.length === 0) return;
       const first = focusable[0]!;
       const last = focusable[focusable.length - 1]!;
-      const active = document.activeElement;
+      const owner = popup?.getAttribute("data-dropdown-owner");
+      const active = (owner && document.getElementById(owner)) || document.activeElement;
       const inside = active instanceof Node && card.contains(active);
       if (!inside || (event.shiftKey && (active === first || active === card))) {
         event.preventDefault();

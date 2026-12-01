@@ -4,6 +4,12 @@ import type { MenuContext } from "./menu-context";
 import { GroupOrderSection } from "./group-order-section";
 import { PropertySelect, useVaultProperties } from "./property-select";
 import { FIELD, SMALL_BUTTON, ToolbarMenu } from "./toolbar-menu";
+import { Dropdown } from "@/components/dropdown/dropdown";
+
+const DIRECTIONS = [
+  { value: "ASC", label: "Ascending" },
+  { value: "DESC", label: "Descending" },
+];
 
 function DirectionSelect({
   value,
@@ -15,15 +21,13 @@ function DirectionSelect({
   onChange: (d: SortDirection) => void;
 }) {
   return (
-    <select
-      aria-label={label}
+    <Dropdown
+      ariaLabel={label}
       value={value}
-      onChange={(e) => onChange(e.target.value as SortDirection)}
+      options={DIRECTIONS}
+      onChange={(direction) => onChange(direction as SortDirection)}
       className={FIELD}
-    >
-      <option value="ASC">Ascending</option>
-      <option value="DESC">Descending</option>
-    </select>
+    />
   );
 }
 

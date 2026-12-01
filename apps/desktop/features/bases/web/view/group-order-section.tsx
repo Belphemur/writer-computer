@@ -3,6 +3,7 @@ import { groupOrderAdd, groupOrderMove, groupOrderRemove, groupOrderReset } from
 import { entryId, entryIsPresent, entryLabel, groupCandidates } from "../lib/group-order";
 import type { MenuContext } from "./menu-context";
 import { FIELD, SMALL_BUTTON } from "./toolbar-menu";
+import { Dropdown } from "@/components/dropdown/dropdown";
 
 /**
  * Group order of the active view: automatic (by key, in the direction above) or an explicit list
@@ -114,23 +115,18 @@ export function GroupOrderSection({ ctx }: { ctx: MenuContext }) {
           </p>
         </>
       ) : null}
-      <select
-        aria-label="Add group value"
+      <Dropdown
+        ariaLabel="Add group value"
         value=""
+        placeholder={addable.length === 0 ? "No more values to add" : "Add value…"}
         disabled={addable.length === 0}
-        onChange={(e) => {
-          const picked = addable[Number(e.target.value)];
+        options={addable.map((c, i) => ({ value: String(i), label: c.label }))}
+        onChange={(index) => {
+          const picked = addable[Number(index)];
           if (picked) run((t) => groupOrderAdd(t, ctx.viewIndex, picked.entry));
         }}
         className={FIELD}
-      >
-        <option value="">{addable.length === 0 ? "No more values to add" : "Add value…"}</option>
-        {addable.map((c, i) => (
-          <option key={entryId(c.entry)} value={String(i)}>
-            {c.label}
-          </option>
-        ))}
-      </select>
+      />
       {blocked.length > 0 ? (
         <p data-group-order-blocked className="m-0 text-[11px] text-text-muted">
           Not listable: {blocked.map((b) => `${b.label} (${b.reason})`).join("; ")}

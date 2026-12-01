@@ -1,15 +1,19 @@
+import { useMemo } from "react";
+import { Dropdown, DROPDOWN_SETTINGS_CLASS } from "@/components/dropdown/dropdown";
+
 interface SelectControlProps {
   value: string;
   options: string[];
   /** Display text by option value; an option without one shows its value. */
   labels?: Record<string, string>;
   onChange: (value: string) => void;
-  ariaLabel?: string;
+  ariaLabel: string;
   disabled?: boolean;
   className?: string;
 }
 
-/** Shared ordinary select used by enum, installed-font and terminal settings. */
+/** The settings dropdown of enum, installed-font and terminal settings: the shared `Dropdown`
+ *  over a list of plain values. */
 export function SelectControl({
   value,
   options,
@@ -19,19 +23,18 @@ export function SelectControl({
   disabled = false,
   className = "",
 }: SelectControlProps) {
+  const rows = useMemo(
+    () => options.map((option) => ({ value: option, label: labels?.[option] ?? option })),
+    [options, labels],
+  );
   return (
-    <select
+    <Dropdown
       value={value}
+      options={rows}
+      onChange={onChange}
+      ariaLabel={ariaLabel}
       disabled={disabled}
-      aria-label={ariaLabel}
-      onChange={(event) => onChange(event.target.value)}
-      className={`h-9 min-w-[140px] appearance-none rounded-lg border border-transparent bg-[var(--surface-input)] bg-[image:var(--select-chevron)] bg-[length:12px_12px] bg-[position:right_10px_center] bg-no-repeat pl-3 pr-8 text-[13px] text-[var(--text-secondary)] font-[inherit] outline-none focus:border-[var(--focus-border)] focus-visible:outline-none disabled:opacity-60 ${className}`}
-    >
-      {options.map((option) => (
-        <option key={option} value={option}>
-          {labels?.[option] ?? option}
-        </option>
-      ))}
-    </select>
+      className={`${DROPDOWN_SETTINGS_CLASS} ${className}`}
+    />
   );
 }

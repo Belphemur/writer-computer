@@ -5,6 +5,10 @@ import type { ColorRule, GroupBy } from "./config";
 import { vaultPropertyNames } from "./ipc";
 import { PALETTE } from "./theme";
 import { useGraphConfig } from "./store";
+import { Dropdown } from "@/components/dropdown/dropdown";
+
+const NONE = [{ value: "", label: "None" }];
+const LEVELS = ["1", "2", "3"].map((n) => ({ value: n, label: n }));
 
 const INPUT =
   "h-7 min-w-0 flex-1 rounded-md border border-transparent bg-[var(--surface-input)] px-2 text-[12px] text-[var(--text-secondary)] outline-none focus:border-[var(--focus-border)]";
@@ -99,31 +103,24 @@ export function GroupsPanel({ rules, groupBy }: { rules: readonly ColorRule[]; g
       <div className="mt-2 text-[11px] font-medium text-[var(--text-muted)]" id="gg-by">
         Group by
       </div>
-      <select
-        aria-labelledby="gg-by"
+      <Dropdown
+        ariaLabel="Group by"
         className={INPUT}
         value={groupBy.property ?? ""}
-        onChange={(e) => setGroupBy({ property: e.target.value || null })}
-      >
-        <option value="">None</option>
-        {options.map((o) => (
-          <option key={o} value={o}>
-            {o}
-          </option>
-        ))}
-      </select>
+        pinned={NONE}
+        options={options.map((o) => ({ value: o, label: o }))}
+        onChange={(property) => setGroupBy({ property: property || null })}
+      />
       {nested && (
         <label className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
           Nested level
-          <select
+          <Dropdown
+            ariaLabel="Nested level"
             className={`${INPUT} w-16 flex-none`}
-            value={groupBy.nestedLevel}
-            onChange={(e) => setGroupBy({ nestedLevel: Number(e.target.value) as 1 | 2 | 3 })}
-          >
-            <option value={1}>1</option>
-            <option value={2}>2</option>
-            <option value={3}>3</option>
-          </select>
+            value={String(groupBy.nestedLevel)}
+            options={LEVELS}
+            onChange={(level) => setGroupBy({ nestedLevel: Number(level) as 1 | 2 | 3 })}
+          />
         </label>
       )}
     </div>

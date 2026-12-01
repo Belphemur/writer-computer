@@ -20,6 +20,7 @@ vi.mock("@/lib/logger", () => ({
   describeError: (e: unknown) => ({ message: String(e) }),
 }));
 
+import { dropdownTrigger } from "@tests/helpers/dropdown";
 import { AgentSection } from "@features/agent/web/agent-section";
 import { resetBackendUsabilityForTests } from "@features/agent/web/stores/backend-usability";
 import { SETTINGS_SCHEMA } from "@/lib/settings-schema";
@@ -86,7 +87,7 @@ describe("a contributed backend inside Settings > Agent", () => {
     expect(container.textContent).not.toContain("panel exploded");
     // back to Claude's tab: its body is intact
     await act(async () => q("[data-agent-backend-tab=claude]")!.click());
-    expect(q('select[aria-label="Default model"]')).not.toBeNull();
+    expect(dropdownTrigger("Default model")).not.toBeNull();
   });
 
   it("names the backend's own program in its status text, never Claude's", async () => {

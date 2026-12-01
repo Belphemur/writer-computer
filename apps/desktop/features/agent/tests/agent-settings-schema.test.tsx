@@ -2,6 +2,16 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import {
+  closeDropdown,
+  dropdownOptions,
+  dropdownText,
+  dropdownTrigger,
+  dropdownValues,
+  openDropdown,
+  pickDropdownValue,
+  typeInDropdown,
+} from "@tests/helpers/dropdown";
 import { memoryOverview } from "@features/agent/tests/memory-fixture";
 import { mcpMenu } from "@features/agent/tests/mcp-fixture";
 
@@ -379,10 +389,22 @@ describe("Settings > Agent", { timeout: 30_000 }, () => {
       },
     });
     await mount();
-    const effort = q('select[aria-label="Default effort"]') as HTMLSelectElement;
-    expect(effort.disabled).toBe(true);
-    const model = q('select[aria-label="Default model"]') as HTMLSelectElement;
-    expect(model.value).toBe("haiku");
+    expect(dropdownTrigger("Default effort")!.disabled).toBe(true);
+    expect(dropdownText("Default model")).toBe("Haiku");
+  });
+
+  it("Default model and Default effort write the same values the selects wrote", async () => {
+    await mount();
+    expect(dropdownText("Default model")).toBe("Agent default");
+    pickDropdownValue("Default model", "opus");
+    await act(async () => {});
+    expect(setCalls.at(-1)).toEqual(["agent.model", "opus"]);
+    pickDropdownValue("Default model", "default"); // the default model is stored as empty
+    await act(async () => {});
+    expect(setCalls.at(-1)).toEqual(["agent.model", ""]);
+    pickDropdownValue("Default effort", "high");
+    await act(async () => {});
+    expect(setCalls.at(-1)).toEqual(["agent.effort", "high"]);
   });
 
   it("explains auto mode and edits the rule lists; bypass is not offered", async () => {
@@ -396,46 +418,44 @@ describe("Settings > Agent", { timeout: 30_000 }, () => {
 
   it("shows one dropdown per tier, fed by the model catalog, with a custom entry", async () => {
     await mount();
-    const select = (tier: string) =>
-      q(`[data-agent-tier-model="${tier}"] select`) as HTMLSelectElement;
-    expect(AGENT_TIERS.map((t) => select(t).value)).toEqual(["haiku", "sonnet", "default"]);
-    const ids = [...select("cheap").options].map((o) => o.value);
+    const trigger = (tier: string) =>
+      q(`[data-agent-tier-model="${tier}"] button[data-dropdown-trigger]`)!;
+    expect(AGENT_TIERS.map((t) => trigger(t).textContent)).toEqual([
+      "Haiku",
+      "Sonnet",
+      "Chat's own model",
+    ]);
+    openDropdown(trigger("cheap"));
+    const ids = dropdownValues();
+    // "Chat's own model" is pinned above the catalog
     expect(ids.slice(0, 4)).toEqual(["default", "opus", "sonnet", "haiku"]);
     expect(ids).toContain("claude-haiku-5-5");
-    expect(ids.at(-1)).toBe("__custom__");
-    // no bare text field until "Custom..." is chosen
+    // no bare text field and no Custom row until a name is typed
     expect(q('[data-agent-tier-model="cheap"] input')).toBeNull();
+    expect(dropdownOptions().some((o) => o.textContent?.startsWith("Custom"))).toBe(false);
+    closeDropdown();
 
-    const pick = async (el: HTMLSelectElement, value: string) =>
-      act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!.call(el, value);
-        el.dispatchEvent(new Event("change", { bubbles: true }));
-      });
-    await pick(select("cheap"), "claude-haiku-4-5");
+    pickDropdownValue(trigger("cheap"), "claude-haiku-4-5");
+    await act(async () => {});
     expect(setCalls.at(-1)).toEqual(["agent.claude.model-cheap", "claude-haiku-4-5"]);
 
-    await pick(select("standard"), "__custom__");
-    const input = q('[data-agent-tier-model="standard"] input') as HTMLInputElement;
-    const type = async (v: string) =>
-      act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, v);
-        input.dispatchEvent(new Event("input", { bubbles: true }));
-      });
-    await type("--bad");
-    await act(async () =>
-      input.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })),
-    );
-    expect(q('[data-agent-tier-model="standard"] [role="alert"]')?.textContent).toMatch(
+    openDropdown(trigger("standard"));
+    typeInDropdown("--bad");
+    expect(document.querySelector("[data-dropdown-popup] [role=alert]")?.textContent).toMatch(
       /letters, digits/,
     );
-    await type("my-org/model:1");
-    await act(async () =>
-      input.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })),
-    );
+    const free = () => document.querySelector<HTMLElement>("[data-dropdown-free]")!;
+    expect(free().getAttribute("aria-disabled")).toBe("true");
+    act(() => free().click());
+    expect(setCalls.at(-1)).toEqual(["agent.claude.model-cheap", "claude-haiku-4-5"]);
+    typeInDropdown("my-org/model:1");
+    expect(free().textContent).toBe('Use "my-org/model:1"');
+    act(() => free().click());
+    await act(async () => {});
     expect(setCalls.at(-1)).toEqual(["agent.claude.model-standard", "my-org/model:1"]);
   });
 
-  it("shows a stored custom model as the custom entry", async () => {
+  it("shows a stored custom model as itself on the trigger", async () => {
     useSettingsStore.setState({
       settings: {
         ...useSettingsStore.getState().settings,
@@ -443,12 +463,8 @@ describe("Settings > Agent", { timeout: 30_000 }, () => {
       },
     });
     await mount();
-    const cheap = q('[data-agent-tier-model="cheap"] select') as HTMLSelectElement;
-    expect(cheap.value).toBe("__custom__");
-    expect(cheap.selectedOptions[0]!.textContent).toBe("Custom: my-org/model:1");
-    expect((q('[data-agent-tier-model="cheap"] input') as HTMLInputElement).value).toBe(
-      "my-org/model:1",
-    );
+    const cheap = q('[data-agent-tier-model="cheap"] button[data-dropdown-trigger]')!;
+    expect(cheap.textContent).toBe("my-org/model:1");
   });
 
   it("no longer has the two old vendor-model settings", () => {

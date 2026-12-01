@@ -29,6 +29,7 @@ import { SETTINGS_SCHEMA } from "../src/lib/settings-schema";
 import { useSettingsStore } from "../src/stores/settings-store";
 import { useUIStore } from "../src/stores/ui-store";
 import { useWorkspaceStore } from "../src/stores/workspace-store";
+import { dropdownTrigger } from "./helpers/dropdown";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -146,7 +147,7 @@ describe("Settings > Agent before detection resolves", () => {
     await vi.waitFor(() => expect(q("[data-agent-section]")).not.toBeNull());
     expect(q("[data-agent-status]")?.dataset.agentStatus).toBe("checking");
     expect(q("[data-agent-header]")).not.toBeNull();
-    expect(container.querySelector('select[aria-label="Default model"]')).not.toBeNull();
+    expect(dropdownTrigger("Default model")).not.toBeNull();
     // Detection starts in an effect once the page's chunk has loaded; wait for it, never assume.
     await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
     await act(async () =>

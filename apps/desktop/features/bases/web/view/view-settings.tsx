@@ -6,6 +6,7 @@ import { ExpressionInput } from "./expression-input";
 import type { MenuContext } from "./menu-context";
 import { PropertySelect, useVaultProperties } from "./property-select";
 import { FIELD, ToolbarMenu } from "./toolbar-menu";
+import { Dropdown } from "@/components/dropdown/dropdown";
 
 function OptionControl({
   option,
@@ -26,18 +27,13 @@ function OptionControl({
   switch (option.type) {
     case "dropdown":
       return (
-        <select
-          aria-label={label}
+        <Dropdown
+          ariaLabel={label}
           value={typeof stored === "string" ? stored : (option.default ?? "")}
-          onChange={(e) => set(e.target.value)}
+          options={Object.entries(option.options).map(([value, text]) => ({ value, label: text }))}
+          onChange={set}
           className={FIELD}
-        >
-          {Object.entries(option.options).map(([value, text]) => (
-            <option key={value} value={value}>
-              {text}
-            </option>
-          ))}
-        </select>
+        />
       );
     case "toggle":
       return (

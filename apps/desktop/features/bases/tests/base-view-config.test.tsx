@@ -48,6 +48,7 @@ import {
   str,
   taskResult,
 } from "./helpers/bases-fixtures";
+import { pickDropdownValue } from "@tests/helpers/dropdown";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -222,18 +223,19 @@ async function click(el: Element) {
   await flush();
 }
 
-async function change(el: HTMLSelectElement | HTMLInputElement, value: string) {
+async function change(el: HTMLButtonElement | HTMLInputElement, value: string) {
+  if (el instanceof HTMLButtonElement) {
+    pickDropdownValue(el, value); // a Dropdown trigger: pick the row with this value
+    await flush();
+    return;
+  }
   await act(async () => {
     const proto =
-      el instanceof HTMLSelectElement
-        ? HTMLSelectElement.prototype
-        : (el as unknown) instanceof HTMLTextAreaElement
-          ? HTMLTextAreaElement.prototype
-          : HTMLInputElement.prototype;
+      (el as unknown) instanceof HTMLTextAreaElement
+        ? HTMLTextAreaElement.prototype
+        : HTMLInputElement.prototype;
     Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(el, value);
-    el.dispatchEvent(
-      new Event(el instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }),
-    );
+    el.dispatchEvent(new Event("input", { bubbles: true }));
   });
 }
 
@@ -257,7 +259,7 @@ async function pressEnter(el: Element) {
 const $ = <T extends Element = HTMLElement>(sel: string) => host.querySelector<T>(sel)!;
 const $$ = <T extends Element = HTMLElement>(sel: string) => [...host.querySelectorAll<T>(sel)];
 const byLabel = <T extends Element = HTMLElement>(label: string) =>
-  host.querySelector<T>(`[aria-label="${label}"]`)!;
+  host.querySelector<T>(`[aria-label="${label}"], [data-dropdown-trigger="${label}"]`)!;
 
 async function openMenu(name: string) {
   await click($(`[data-toolbar-menu="${name}"] button`));
@@ -573,7 +575,7 @@ describe("config menus write exact YAML", () => {
     await mount();
     await openMenu("Sort");
     expect(m.indexProperties).toHaveBeenCalled();
-    await change(byLabel<HTMLSelectElement>("Add sort"), "status");
+    await change(byLabel<HTMLButtonElement>("Add sort"), "status");
     expect(written().at(-1)).toBe(
       BASE_TEXT.replace(
         "        direction: ASC\n    columnSize",
@@ -581,7 +583,7 @@ describe("config menus write exact YAML", () => {
       ),
     );
     text = BASE_TEXT;
-    await change(byLabel<HTMLSelectElement>("Sort direction 1"), "DESC");
+    await change(byLabel<HTMLButtonElement>("Sort direction 1"), "DESC");
     expect(written().at(-1)).toBe(BASE_TEXT.replace("direction: ASC", "direction: DESC"));
     await click(byLabel("Remove sort 1"));
     expect(written().at(-1)).not.toContain("sort:");
@@ -591,7 +593,7 @@ describe("config menus write exact YAML", () => {
   it("group menu sets and clears groupBy", async () => {
     await mount();
     await openMenu("Group");
-    await change(byLabel<HTMLSelectElement>("Group by"), "status");
+    await change(byLabel<HTMLButtonElement>("Group by"), "status");
     expect(written().at(-1)).toBe(
       BASE_TEXT.replace(
         "    columnSize:\n      file.name: 300\n",
@@ -623,7 +625,7 @@ describe("config menus write exact YAML", () => {
     expect(written().at(-1)).toContain("      - status\n      - tags\n      - due\n");
     expect(written().at(-1)).not.toContain("      - done\n");
     text = BASE_TEXT;
-    await change(byLabel<HTMLSelectElement>("Add property"), "file.path");
+    await change(byLabel<HTMLButtonElement>("Add property"), "file.path");
     expect(written().at(-1)).toContain("      - formula.age\n      - file.path\n    sort:");
   });
 
@@ -698,7 +700,7 @@ describe("config menus write exact YAML", () => {
     await blur(slider);
     expect(written().at(-1)).toBe(BASE_TEXT.replace("cardSize: 220", "cardSize: 300"));
     text = BASE_TEXT;
-    await change(byLabel<HTMLSelectElement>("Image fit"), "contain");
+    await change(byLabel<HTMLButtonElement>("Image fit"), "contain");
     expect(written().at(-1)).toBe(
       BASE_TEXT.replace("    image: cover\n", "    image: cover\n    imageFit: contain\n"),
     );
@@ -716,8 +718,8 @@ describe("filter builder", () => {
     m.baseQueryText.mockImplementation(async () => resultFor(0));
     await mount();
     await addRow();
-    await change(byLabel<HTMLSelectElement>("Filter property"), "status");
-    await change(byLabel<HTMLSelectElement>("Filter operator"), "is");
+    await change(byLabel<HTMLButtonElement>("Filter property"), "status");
+    await change(byLabel<HTMLButtonElement>("Filter operator"), "is");
     await change(byLabel<HTMLInputElement>("Filter value"), "open");
     expect($("[data-filter-row] code").textContent).toBe('status == "open"');
     await flush(400);
@@ -744,7 +746,7 @@ describe("filter builder", () => {
     await click(byLabel("Filter scope").querySelectorAll("button")[1]!);
     // The existing leaf is not one the builder wrote: it is edited as a raw expression.
     expect(byLabel<HTMLTextAreaElement>("Filter expression").value).toBe('file.inFolder("Tasks")');
-    await change(byLabel<HTMLSelectElement>("Combine filters"), "or");
+    await change(byLabel<HTMLButtonElement>("Combine filters"), "or");
     await flush(400);
     await click(apply());
     expect(written().at(-1)).toContain('filters:\n  or:\n    - file.inFolder("Tasks")\n');

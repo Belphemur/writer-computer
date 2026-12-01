@@ -69,13 +69,15 @@ export function NumberControl({
 function EnumControl({
   value,
   options,
+  label,
   onChange,
 }: {
   value: string;
   options: string[];
+  label: string;
   onChange: (v: string) => void;
 }) {
-  return <SelectControl value={value} options={options} onChange={onChange} />;
+  return <SelectControl value={value} options={options} ariaLabel={label} onChange={onChange} />;
 }
 
 const HEX_RE = /^#([0-9a-f]{6}|[0-9a-f]{3})$/i;
@@ -241,7 +243,12 @@ function Control({
       return <FontControl def={def} value={value as string} onChange={onChange} />;
     case "enum":
       return (
-        <EnumControl value={value as string} options={def.options ?? []} onChange={onChange} />
+        <EnumControl
+          value={value as string}
+          options={def.options ?? []}
+          label={def.label}
+          onChange={onChange}
+        />
       );
     case "list":
       return <ListControl value={(value as string[]) ?? []} onChange={onChange} />;

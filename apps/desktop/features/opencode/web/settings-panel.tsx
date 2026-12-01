@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useAllSettings, useSetSetting } from "@/hooks/use-settings";
 import { useSettingsStore } from "@/stores/settings-store";
 import { switchedAfter } from "@/lib/switches";
-import { SELECT, SelectRow } from "@/components/settings-panel/select-row";
+import { Dropdown, type DropdownOption } from "@/components/dropdown/dropdown";
+import { SelectRow } from "@/components/settings-panel/select-row";
 import {
   agentBackendContributions,
-  EFFORT_LABEL,
+  EFFORT_OPTIONS,
   isModelOn,
+  orderByProvider,
   resolveModel,
   selectableEfforts,
   stringList,
@@ -42,7 +44,7 @@ const text = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 const labelOf = (key: string, fallback: string) =>
   SETTINGS_SCHEMA.find((d) => d.key === key)?.label ?? fallback;
 
-/** A select of the enabled models; `blank` is the entry for the empty value. A stored model the
+/** A dropdown of the enabled models, a header per provider; `blank` is the entry for the empty value. A stored model the
  *  list does not offer (switched off, retired) stays visible so the row never lies. */
 function ModelSelect({
   label,
@@ -62,23 +64,25 @@ function ModelSelect({
   offProviders: readonly string[];
   onChange: (value: string) => void;
 }) {
-  const offered = models.filter((m) => isModelOn(m, disabled, offProviders));
-  const stray = value && !offered.some((m) => m.id === value);
+  const options = useMemo(() => {
+    const offered = models.filter((m) => isModelOn(m, disabled, offProviders));
+    const rows: DropdownOption[] = orderByProvider(offered).map((m) => ({
+      value: m.id,
+      label: m.label,
+      group: m.provider,
+    }));
+    if (value && !offered.some((m) => m.id === value)) rows.unshift({ value, label: value });
+    return rows;
+  }, [models, disabled, offProviders, value]);
+  const pinned = useMemo(() => [{ value: "", label: blank }], [blank]);
   return (
-    <select
-      aria-label={label}
+    <Dropdown
+      ariaLabel={label}
       value={value}
-      className={SELECT}
-      onChange={(e) => onChange(e.target.value)}
-    >
-      <option value="">{blank}</option>
-      {stray && <option value={value}>{value}</option>}
-      {offered.map((m) => (
-        <option key={m.id} value={m.id}>
-          {m.label} ({m.provider})
-        </option>
-      ))}
-    </select>
+      pinned={pinned}
+      options={options}
+      onChange={onChange}
+    />
   );
 }
 
@@ -93,11 +97,16 @@ export function OpencodeSettingsPanel() {
     (b) => b.backendId === OPENCODE_BACKEND_ID,
   );
   const { state, reload } = useBackendModels(backend ?? null);
-  const disabled = stringList(settings[OPENCODE_KEYS.disabledModels]);
+  const disabledStored = settings[OPENCODE_KEYS.disabledModels];
+  const disabled = useMemo(() => stringList(disabledStored), [disabledStored]);
   const model = text(settings[OPENCODE_KEYS.model]);
   const effort = text(settings[OPENCODE_KEYS.effort]) || "default";
   const models = state.status === "ready" ? state.models : [];
-  const disabledProviders = stringList(settings[OPENCODE_KEYS.disabledProviders]);
+  const disabledProvidersStored = settings[OPENCODE_KEYS.disabledProviders];
+  const disabledProviders = useMemo(
+    () => stringList(disabledProvidersStored),
+    [disabledProvidersStored],
+  );
   const binaryPath = text(settings[OPENCODE_KEYS.binaryPath]);
   const [providers, setProviders] = useState<readonly ProviderRow[]>([]);
   const [providerError, setProviderError] = useState<string | null>(null);
@@ -152,6 +161,9 @@ export function OpencodeSettingsPanel() {
   // blank means the first enabled model of the list
   const effective = resolveModel(models, disabled, model || null);
   const levels = selectableEfforts(effective?.variants ?? []);
+  const effortOptions = EFFORT_OPTIONS.filter(
+    (o) => o.value === "default" || levels.includes(o.value),
+  );
 
   return (
     <div data-opencode-panel>
@@ -195,20 +207,13 @@ export function OpencodeSettingsPanel() {
         />
       </SelectRow>
       <SelectRow title={labelOf(OPENCODE_KEYS.effort, "Effort")} description="">
-        <select
-          aria-label="Default effort"
+        <Dropdown
+          ariaLabel="Default effort"
           disabled={levels.length === 0}
           value={levels.includes(effort) ? effort : "default"}
-          className={SELECT}
-          onChange={(e) => void setSetting(OPENCODE_KEYS.effort, e.target.value)}
-        >
-          <option value="default">Agent default</option>
-          {levels.map((l) => (
-            <option key={l} value={l}>
-              {EFFORT_LABEL[l as keyof typeof EFFORT_LABEL]}
-            </option>
-          ))}
-        </select>
+          options={effortOptions}
+          onChange={(level) => void setSetting(OPENCODE_KEYS.effort, level)}
+        />
       </SelectRow>
       {Object.entries(OPENCODE_KEYS.tiers).map(([tier, key]) => (
         <SelectRow key={tier} title={labelOf(key, tier)} description="">

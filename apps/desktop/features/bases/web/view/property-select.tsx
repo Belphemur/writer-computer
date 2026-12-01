@@ -4,6 +4,7 @@ import { propertyChoices } from "../lib/property-choices";
 import type { BaseDocument, VaultProperty } from "../lib/types";
 import { errorMessage } from "./use-base-query";
 import { FIELD } from "./toolbar-menu";
+import { Dropdown } from "@/components/dropdown/dropdown";
 
 /** Vault properties from the index, fetched when a menu that needs them opens. */
 export function useVaultProperties(): { properties: VaultProperty[]; error: string | null } {
@@ -36,7 +37,7 @@ interface Props {
   onChange: (id: string) => void;
 }
 
-/** A `<select>` of property ids; the current value stays selectable even when unknown. */
+/** A dropdown of property ids; the current value stays selectable even when unknown. */
 export function PropertySelect({ value, document, vault, exclude, none, label, onChange }: Props) {
   const choices = useMemo(() => {
     const all = propertyChoices(vault, document).filter(
@@ -46,18 +47,13 @@ export function PropertySelect({ value, document, vault, exclude, none, label, o
     return all;
   }, [vault, document, exclude, value]);
   return (
-    <select
-      aria-label={label}
+    <Dropdown
+      ariaLabel={label}
       value={value}
-      onChange={(e) => onChange(e.target.value)}
+      pinned={none !== undefined ? [{ value: "", label: none }] : undefined}
+      options={choices.map((c) => ({ value: c.id, label: c.label }))}
+      onChange={onChange}
       className={FIELD}
-    >
-      {none !== undefined ? <option value="">{none}</option> : null}
-      {choices.map((c) => (
-        <option key={c.id} value={c.id}>
-          {c.label}
-        </option>
-      ))}
-    </select>
+    />
   );
 }

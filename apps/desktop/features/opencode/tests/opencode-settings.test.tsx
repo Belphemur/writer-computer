@@ -8,6 +8,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import { memoryOverview } from "@features/agent/tests/memory-fixture";
 import { mcpMenu } from "@features/agent/tests/mcp-fixture";
 import { MODELS, STATUS_READY } from "./fixtures";
+import {
+  closeDropdown,
+  dropdownOptions,
+  dropdownTrigger,
+  dropdownValues,
+  openDropdown,
+  pickDropdownValue,
+  typeInDropdown,
+} from "@tests/helpers/dropdown";
 
 const invokeMock = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
@@ -581,13 +590,30 @@ describe("Settings > Agent > OpenCode", { timeout: 30_000 }, () => {
         settings: { ...s.settings, [DISABLED_KEY]: ["acme/small-1"] },
       }));
       await openTab();
-      const select = q("select[aria-label='Default model']") as HTMLSelectElement;
-      expect([...select.options].map((o) => o.value)).toEqual(["", "acme/big-1", "zed/free-1"]);
-      await act(async () => {
-        select.value = "zed/free-1";
-        select.dispatchEvent(new Event("change", { bubbles: true }));
-      });
+      openDropdown("Default model");
+      expect(dropdownValues()).toEqual(["", "acme/big-1", "zed/free-1"]);
+      closeDropdown();
+      pickDropdownValue("Default model", "zed/free-1");
+      await flush();
       expect(writes).toContainEqual(["agent.opencode.model", "zed/free-1"]);
+    });
+
+    it("group the models under one header per provider, with no provider suffix on a row", async () => {
+      await openTab();
+      openDropdown("Default model");
+      const headers = [...document.querySelectorAll("[data-dropdown-header]")].map(
+        (h) => h.textContent,
+      );
+      expect(headers.length).toBeGreaterThan(1);
+      expect(headers).toEqual([...headers].sort((a, b) => a!.localeCompare(b!)));
+      expect(new Set(headers).size).toBe(headers.length);
+      for (const row of dropdownOptions()) expect(row.textContent).not.toContain("(");
+      // the "First enabled" entry stays pinned above the headers, outside the filter
+      expect(dropdownOptions()[0]!.textContent).toBe("First enabled");
+      typeInDropdown("zed");
+      expect(dropdownOptions()[0]!.textContent).toBe("First enabled");
+      expect(dropdownValues().filter(Boolean).length).toBeGreaterThan(0);
+      closeDropdown();
     });
 
     it("the effort select offers the model's selectable levels and is off without any", async () => {
@@ -595,24 +621,25 @@ describe("Settings > Agent > OpenCode", { timeout: 30_000 }, () => {
         settings: { ...s.settings, "agent.opencode.model": "acme/big-1" },
       }));
       await openTab();
-      const effort = q("select[aria-label='Default effort']") as HTMLSelectElement;
-      expect([...effort.options].map((o) => o.value)).toEqual(["default", "low", "high", "max"]);
+      openDropdown("Default effort");
+      expect(dropdownValues()).toEqual(["default", "low", "high", "max"]);
+      closeDropdown();
       useSettingsStore.setState((s) => ({
         settings: { ...s.settings, "agent.opencode.model": "acme/small-1" },
       }));
       await flush();
-      expect((q("select[aria-label='Default effort']") as HTMLSelectElement).disabled).toBe(true);
+      expect(dropdownTrigger("Default effort")!.disabled).toBe(true);
     });
 
     it("three tier rows write agent.opencode.model-<tier>", async () => {
       await openTab();
       const tiers = qa("[data-opencode-tier]").map((t) => t.dataset.opencodeTier);
       expect(tiers).toEqual(["cheap", "standard", "strong"]);
-      const select = q("[data-opencode-tier=cheap] select") as HTMLSelectElement;
-      await act(async () => {
-        select.value = "acme/big-1";
-        select.dispatchEvent(new Event("change", { bubbles: true }));
-      });
+      pickDropdownValue(
+        q("[data-opencode-tier=cheap] button[data-dropdown-trigger]"),
+        "acme/big-1",
+      );
+      await flush();
       expect(writes).toContainEqual(["agent.opencode.model-cheap", "acme/big-1"]);
     });
   });
@@ -628,8 +655,9 @@ describe("Settings > Agent > OpenCode", { timeout: 30_000 }, () => {
       ];
       await openTab();
       for (const tier of ["cheap", "standard", "strong"]) {
-        const select = q(`[data-opencode-tier=${tier}] select`) as HTMLSelectElement;
-        const offered = [...select.options].map((o) => o.value).filter(Boolean);
+        openDropdown(q(`[data-opencode-tier=${tier}] button[data-dropdown-trigger]`));
+        const offered = dropdownValues().filter(Boolean);
+        closeDropdown();
         expect(offered.length).toBeGreaterThan(0);
         expect(offered.every((v) => v.startsWith("acme/"))).toBe(true);
       }

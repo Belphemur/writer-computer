@@ -20,12 +20,18 @@ import { LABEL_MODES, type LabelMode } from "./lod";
 import { useGraphConfig } from "./store";
 import { Check } from "./panel-controls";
 import { FIELD } from "./panel-style";
+import { Dropdown } from "@/components/dropdown/dropdown";
 
 const LABEL_NAMES: Record<LabelMode, string> = {
   hover: "On hover",
   zoom: "By zoom",
   always: "Always",
 };
+const LABEL_OPTIONS = LABEL_MODES.map((m) => ({ value: m, label: LABEL_NAMES[m] }));
+const CLUSTER_OPTIONS = [
+  { value: "communities", label: "Communities" },
+  { value: "folder", label: "Folder" },
+];
 
 function Section({
   title,
@@ -104,27 +110,22 @@ function DisplaySection({
   return (
     <div className="flex flex-col px-3 pb-2" data-testid="graph-display">
       <Row label="Labels">
-        <select
+        <Dropdown
+          ariaLabel="Labels"
           className={`${FIELD} w-28 flex-none`}
           value={d.labels}
-          onChange={(e) => setDisplay({ labels: e.target.value as LabelMode })}
-        >
-          {LABEL_MODES.map((m) => (
-            <option key={m} value={m}>
-              {LABEL_NAMES[m]}
-            </option>
-          ))}
-        </select>
+          options={LABEL_OPTIONS}
+          onChange={(labels) => setDisplay({ labels: labels as LabelMode })}
+        />
       </Row>
       <Row label="Cluster by">
-        <select
+        <Dropdown
+          ariaLabel="Cluster by"
           className={`${FIELD} w-28 flex-none`}
           value={d.clusterBy}
-          onChange={(e) => setDisplay({ clusterBy: e.target.value as "communities" | "folder" })}
-        >
-          <option value="communities">Communities</option>
-          <option value="folder">Folder</option>
-        </select>
+          options={CLUSTER_OPTIONS}
+          onChange={(clusterBy) => setDisplay({ clusterBy: clusterBy as "communities" | "folder" })}
+        />
       </Row>
       {depth && (
         <Row label={`Depth ${depth.value}`}>

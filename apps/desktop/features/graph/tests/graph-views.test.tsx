@@ -104,6 +104,7 @@ import { applySpec, buildSpec, createModel } from "../web/model";
 import { REFETCH_DEBOUNCE_MS, batchAffects } from "../web/use-graph-data";
 import { SAVE_DEBOUNCE_MS, setConfigPort, useGraphConfig } from "../web/store";
 import { edge, node, smallSlice, WITH_PROPERTIES } from "./fixtures";
+import { pickDropdownValue } from "@tests/helpers/dropdown";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -248,17 +249,8 @@ describe("global graph tab chrome", () => {
     render();
     await flush();
     await flush();
-    const selects = [
-      ...el.querySelectorAll<HTMLSelectElement>("[data-testid=graph-display] select"),
-    ];
-    const set = (select: HTMLSelectElement, value: string) =>
-      act(() => {
-        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!;
-        setter.call(select, value);
-        select.dispatchEvent(new Event("change", { bubbles: true }));
-      });
-    set(selects[0]!, "zoom");
-    set(selects[1]!, "folder");
+    pickDropdownValue("Labels", "zoom", el);
+    pickDropdownValue("Cluster by", "folder", el);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(SAVE_DEBOUNCE_MS + 10);
     });

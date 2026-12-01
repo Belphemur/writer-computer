@@ -6,6 +6,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 const listTerminals = vi.hoisted(() => vi.fn());
 vi.mock("../src/lib/tauri", () => ({ listTerminals }));
 
+import {
+  closeDropdown,
+  dropdownOptions,
+  dropdownTrigger,
+  openDropdown,
+  pickDropdown,
+  pickDropdownValue,
+} from "./helpers/dropdown";
 import { TerminalControl } from "../src/components/settings-panel/terminal-control";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -22,16 +30,14 @@ const onChange = vi.fn();
 async function mount(value = "") {
   await act(async () => root.render(<TerminalControl value={value} onChange={onChange} />));
 }
-const select = () => host.querySelector("select") as HTMLSelectElement;
-const optionLabels = () => [...select().options].map((o) => o.textContent);
+const trigger = () => dropdownTrigger("Default Terminal")!;
+const optionLabels = () => {
+  openDropdown(trigger());
+  const labels = dropdownOptions().map((o) => o.textContent);
+  closeDropdown();
+  return labels;
+};
 const textField = () => host.querySelector('input[type="text"]');
-
-async function choose(value: string) {
-  await act(async () => {
-    select().value = value;
-    select().dispatchEvent(new Event("change", { bubbles: true }));
-  });
-}
 
 beforeEach(() => {
   onChange.mockClear();
@@ -56,7 +62,7 @@ describe("TerminalControl", () => {
   it("choosing a terminal stores its id", async () => {
     listTerminals.mockResolvedValue(found);
     await mount();
-    await choose("kitty");
+    pickDropdownValue(trigger(), "kitty");
     expect(onChange).toHaveBeenCalledWith("kitty");
   });
 
@@ -64,7 +70,7 @@ describe("TerminalControl", () => {
     listTerminals.mockResolvedValue(found);
     await mount();
     expect(textField()).toBeNull();
-    await choose(select().options[select().options.length - 1]!.value);
+    pickDropdown(trigger(), "Other…");
     expect(textField()).not.toBeNull();
     expect(onChange).not.toHaveBeenCalled();
   });
@@ -73,6 +79,6 @@ describe("TerminalControl", () => {
     listTerminals.mockRejectedValue(new Error("no login shell"));
     await mount();
     expect(optionLabels()).toEqual(["System default", "Other…"]);
-    expect(select().disabled).toBe(false);
+    expect(trigger().disabled).toBe(false);
   });
 });

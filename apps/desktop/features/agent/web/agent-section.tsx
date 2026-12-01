@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { linkHandlers } from "@/lib/link-activation";
 import { useRovingTablist } from "@/hooks/use-roving-tablist";
 import { useAllSettings, useSetSetting } from "@/hooks/use-settings";
-import { EFFORT_LABEL, EFFORT_LEVELS } from "@/lib/features/agent-backends";
+import { EFFORT_OPTIONS } from "@/lib/features/agent-backends";
 import { FeaturePane } from "@/components/feature-pane";
 import {
   deriveBackendStatus,
@@ -32,7 +32,8 @@ import { AgentConfigureDialog, locateBinary } from "./agent-configure";
 import { AgentMcp } from "./agent-mcp";
 import { AgentMemory } from "./agent-memory";
 import { AgentModels } from "./agent-models";
-import { ROW, SELECT, SelectRow } from "@/components/settings-panel/select-row";
+import { Dropdown } from "@/components/dropdown/dropdown";
+import { ROW, SelectRow } from "@/components/settings-panel/select-row";
 import { TierModels } from "./tier-models";
 import { SettingRows } from "@/components/settings-panel/setting-rows";
 
@@ -225,11 +226,6 @@ function SchemaRows({ keys }: { keys: readonly string[] }) {
   return <SettingRows defs={keys.flatMap((k) => SETTINGS_SCHEMA.filter((d) => d.key === k))} />;
 }
 
-const EFFORT_OPTIONS: { value: string; label: string }[] = [
-  { value: "default", label: "Agent default" },
-  ...EFFORT_LEVELS.map((value) => ({ value, label: EFFORT_LABEL[value] })),
-];
-
 /** Settings > Agent: the same layout as Copilot's agent settings, on Writer's own components. */
 export function AgentSection() {
   const backends = useBackends();
@@ -267,6 +263,10 @@ export function AgentSection() {
   const modelRows = buildModelRows(enabled, { currentModel: model || null }).filter(
     (r) => r.enabled || r.id === modelSettingToId(model),
   );
+  const modelOptions = modelRows.map((r) => ({
+    value: r.id,
+    label: r.id === DEFAULT_MODEL_ID ? "Agent default" : r.label,
+  }));
   const effortOk = modelSupportsEffort(model);
 
   async function locate() {
@@ -353,18 +353,12 @@ export function AgentSection() {
               title="Default model"
               description="Used for new chats on this agent. Open chats switch on their next turn."
             >
-              <select
-                aria-label="Default model"
+              <Dropdown
+                ariaLabel="Default model"
                 value={modelSettingToId(model)}
-                className={SELECT}
-                onChange={(e) => void setSetting("agent.model", modelIdToSetting(e.target.value))}
-              >
-                {modelRows.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.id === DEFAULT_MODEL_ID ? "Agent default" : r.label}
-                  </option>
-                ))}
-              </select>
+                options={modelOptions}
+                onChange={(id) => void setSetting("agent.model", modelIdToSetting(id))}
+              />
             </SelectRow>
             <SelectRow
               title="Default effort"
@@ -374,19 +368,13 @@ export function AgentSection() {
                   : "The selected model has no effort levels."
               }
             >
-              <select
-                aria-label="Default effort"
+              <Dropdown
+                ariaLabel="Default effort"
                 disabled={!effortOk}
                 value={effortOk ? effort : "default"}
-                className={SELECT}
-                onChange={(e) => void setSetting("agent.effort", e.target.value)}
-              >
-                {EFFORT_OPTIONS.map((o) => (
-                  <option key={o.value} value={o.value}>
-                    {o.label}
-                  </option>
-                ))}
-              </select>
+                options={EFFORT_OPTIONS}
+                onChange={(level) => void setSetting("agent.effort", level)}
+              />
             </SelectRow>
 
             <AgentModels

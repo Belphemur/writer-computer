@@ -9,6 +9,7 @@ vi.mock("@/lib/preferences", () => ({
   setPreference: vi.fn(async () => {}),
 }));
 
+import { pickDropdownValue } from "@tests/helpers/dropdown";
 import { HistoryList } from "@features/agent/web/components/history-list";
 import type { ChatHistoryClient } from "@features/agent/web/lib/chat-history-client";
 import { serializeChatNote, emptyMeta } from "@features/agent/web/lib/chat-note";
@@ -143,11 +144,8 @@ describe("HistoryList", () => {
 
   it("filters to one project", async () => {
     await mount();
-    const select = container.querySelector<HTMLSelectElement>('select[aria-label="Project"]')!;
-    await act(async () => {
-      select.value = "Projects/Demo";
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    pickDropdownValue("Project", "Projects/Demo");
+    await act(async () => {});
     expect(ids()).toEqual(["alpha", "delta"]);
   });
 

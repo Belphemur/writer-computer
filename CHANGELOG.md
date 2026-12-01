@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Pickers: every dropdown (models and tiers, settings, Bases, tasks, graph, chat history, plugin browser) is one searchable picker: type to filter, arrows and Enter to pick, OpenCode models grouped by provider, and a typed custom Claude model offered as `Use "<name>"`.
 - Agent: dragging selected note text onto the chat composer pins it as a quote with its lines on macOS, where the drop never arrived before.
 - OpenCode: outside auto mode, Writer's own read and edit tools run without a card, called directly or through codemode; deleting, moving, git restore and sync, archiving a project, online Python and overwriting a note still ask. In auto, everything runs.
 - OpenCode: a "⋯" menu beside the models search in Settings > Agent > OpenCode enables or disables every model matching the tab, chips and search at once.

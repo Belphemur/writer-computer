@@ -1,3 +1,4 @@
+import { Dropdown } from "@/components/dropdown/dropdown";
 import { backendOrDefault } from "@features/agent/web/lib/backends";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHoverTooltip } from "@/components/hover-tooltip";
@@ -254,6 +255,11 @@ export type HistoryListProps = {
 };
 
 const ALL = "\u0000all";
+const ALL_PROJECTS = [{ value: ALL, label: "All projects" }];
+const SORTS = [
+  { value: "updated", label: "Last updated" },
+  { value: "created", label: "Created" },
+];
 
 /** Searchable chat history grouped by project (spec section 9): resume, rename, pin, archive,
  *  regenerate the title, copy as markdown, reveal the note, delete to the Trash (buttons on the
@@ -407,28 +413,21 @@ export function HistoryList({
           onChange={(e) => setQuery(e.target.value)}
           className={`${FIELD} min-w-0 flex-1`}
         />
-        <select
-          aria-label="Project"
+        <Dropdown
+          ariaLabel="Project"
           value={project}
-          onChange={(e) => setProject(e.target.value)}
+          pinned={ALL_PROJECTS}
+          options={projects.map((p) => ({ value: p ?? "", label: projectLabel(p) }))}
+          onChange={setProject}
           className={FIELD}
-        >
-          <option value={ALL}>All projects</option>
-          {projects.map((p) => (
-            <option key={p ?? ""} value={p ?? ""}>
-              {projectLabel(p)}
-            </option>
-          ))}
-        </select>
-        <select
-          aria-label="Sort"
+        />
+        <Dropdown
+          ariaLabel="Sort"
           value={sort}
-          onChange={(e) => setSort(e.target.value as HistorySort)}
+          options={SORTS}
+          onChange={(by) => setSort(by as HistorySort)}
           className={FIELD}
-        >
-          <option value="updated">Last updated</option>
-          <option value="created">Created</option>
-        </select>
+        />
         <label className="flex items-center gap-1 text-[12px] text-[var(--text-muted)]">
           <input
             type="checkbox"

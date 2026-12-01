@@ -52,32 +52,56 @@ describe("Settings font selects", function () {
     await $("[data-settings-panel]").waitForExist({ timeout: 5_000 });
   });
 
-  it("renders one Typography section with ordinary installed-font selects", async function () {
+  it("renders one Typography section with searchable installed-font dropdowns", async function () {
     const typography = await $('//section[.//h2[normalize-space()="Typography"]]');
     await typography.waitForExist({ timeout: 5_000 });
     strictEqual((await $$('//section[.//h2[normalize-space()="Typography"]]')).length, 1);
     strictEqual((await $$('//section[.//h2[normalize-space()="Fonts"]]')).length, 0);
 
     const labels = ["UI font", "Editor font", "Code font"];
-    let optionCounts;
-    await browser.waitUntil(
-      async () => {
-        optionCounts = await browser.execute(
-          (fontLabels) =>
-            fontLabels.map((label) => {
-              const select = document.querySelector(`select[aria-label="${label}"]`);
-              if (!(select instanceof HTMLSelectElement) || select.disabled) return 0;
-              return select.options.length;
-            }),
-          labels,
-        );
-        return optionCounts.every((count) => count > 20);
-      },
-      { timeout: 10_000, timeoutMsg: "installed font options did not load" },
-    );
-    labels.forEach((label, index) => {
-      ok((optionCounts?.[index] ?? 0) > 20, `${label} should list installed families`);
-    });
+    // open each dropdown, wait for its own popup to list the installed families, close it again
+    for (const label of labels) {
+      await browser.waitUntil(
+        () =>
+          browser.execute((name) => {
+            const trigger = document.querySelector(`button[data-dropdown-trigger="${name}"]`);
+            return trigger instanceof HTMLButtonElement && !trigger.disabled;
+          }, label),
+        { timeout: 10_000, timeoutMsg: `${label} stayed disabled` },
+      );
+      await browser.execute((name) => {
+        document.querySelector(`button[data-dropdown-trigger="${name}"]`).click();
+      }, label);
+      // React draws the popup after the click's script returns: wait for it
+      let popupId = null;
+      await browser.waitUntil(
+        async () => {
+          popupId = await browser.execute(
+            (name) =>
+              document
+                .querySelector(`button[data-dropdown-trigger="${name}"]`)
+                .getAttribute("aria-controls"),
+            label,
+          );
+          return Boolean(popupId);
+        },
+        { timeout: 5_000, timeoutMsg: `${label} did not open its popup` },
+      );
+      let count = 0;
+      await browser.waitUntil(
+        async () => {
+          count = await browser.execute(
+            (id) => document.getElementById(id)?.querySelectorAll("[role=option]").length ?? 0,
+            popupId,
+          );
+          return count > 20;
+        },
+        { timeout: 10_000, timeoutMsg: `${label} did not list installed families` },
+      );
+      await browser.execute((name) => {
+        document.querySelector(`button[data-dropdown-trigger="${name}"]`).click();
+      }, label);
+    }
 
     strictEqual(await typography.$("input").isExisting(), false);
     strictEqual(await typography.$('button[aria-label^="Show Fonts"]').isExisting(), false);
@@ -86,15 +110,24 @@ describe("Settings font selects", function () {
 
   it("changes the primary family while preserving the stored fallback tail", async function () {
     const initialFamily = await browser.execute(() => {
-      const fontSelect = document.querySelector('select[aria-label="Code font"]');
-      return fontSelect instanceof HTMLSelectElement ? fontSelect.value : null;
+      const trigger = document.querySelector('button[data-dropdown-trigger="Code font"]');
+      return trigger instanceof HTMLButtonElement ? trigger.textContent?.trim() : null;
     });
     strictEqual(initialFamily, "Custom Primary");
     await browser.execute(() => {
-      const fontSelect = document.querySelector('select[aria-label="Code font"]');
-      if (!(fontSelect instanceof HTMLSelectElement)) throw new Error("font select missing");
-      fontSelect.value = "Menlo";
-      fontSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      const trigger = document.querySelector('button[data-dropdown-trigger="Code font"]');
+      if (!(trigger instanceof HTMLButtonElement)) throw new Error("font dropdown missing");
+      trigger.click();
+    });
+    await browser.waitUntil(
+      () =>
+        browser.execute(() =>
+          Boolean(document.querySelector('[data-dropdown-popup] [data-dropdown-option="Menlo"]')),
+        ),
+      { timeout: 5_000, timeoutMsg: "Menlo is not listed" },
+    );
+    await browser.execute(() => {
+      document.querySelector('[data-dropdown-popup] [data-dropdown-option="Menlo"]').click();
     });
 
     let cssVariable;
@@ -124,8 +157,8 @@ describe("Settings font selects", function () {
       { timeout: 5_000, timeoutMsg: `font setting did not persist: ${persisted}` },
     );
     const selectedFamily = await browser.execute(() => {
-      const fontSelect = document.querySelector('select[aria-label="Code font"]');
-      return fontSelect instanceof HTMLSelectElement ? fontSelect.value : null;
+      const trigger = document.querySelector('button[data-dropdown-trigger="Code font"]');
+      return trigger instanceof HTMLButtonElement ? trigger.textContent?.trim() : null;
     });
     strictEqual(selectedFamily, "Menlo");
   });

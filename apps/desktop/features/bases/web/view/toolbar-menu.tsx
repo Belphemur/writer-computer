@@ -23,8 +23,8 @@ export function ToolbarMenu({ label, badge, title, align = "right", children }: 
     if (!open) return;
     const onPointer = (e: PointerEvent) => {
       const target = e.target as Node;
-      // A completion list is portaled out of the panel but belongs to it.
-      if ((target as Element).closest?.("[data-completion-popup]")) return;
+      // A completion list or a dropdown's popover is portaled out of the panel but belongs to it.
+      if ((target as Element).closest?.("[data-completion-popup], [data-dropdown-popup]")) return;
       if (!rootRef.current?.contains(target)) setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {

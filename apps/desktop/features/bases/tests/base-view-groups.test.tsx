@@ -36,6 +36,13 @@ import { useEditorStore } from "@/stores/editor-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { FUNCTIONS } from "./helpers/bases-functions";
 import { BASE_PATH, baseDocument, baseView, manyGroupsResult } from "./helpers/bases-fixtures";
+import {
+  closeDropdown,
+  dropdownOptions,
+  openDropdown,
+  pickDropdown,
+  pickDropdownValue,
+} from "@tests/helpers/dropdown";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -184,21 +191,14 @@ async function click(el: Element) {
   await flush();
 }
 
-async function change(
-  el: HTMLSelectElement | HTMLInputElement | HTMLTextAreaElement,
-  value: string,
-) {
+async function change(el: HTMLInputElement | HTMLTextAreaElement, value: string) {
   await act(async () => {
     const proto =
-      el instanceof HTMLSelectElement
-        ? HTMLSelectElement.prototype
-        : el instanceof HTMLTextAreaElement
-          ? HTMLTextAreaElement.prototype
-          : HTMLInputElement.prototype;
+      el instanceof HTMLTextAreaElement
+        ? HTMLTextAreaElement.prototype
+        : HTMLInputElement.prototype;
     Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(el, value);
-    el.dispatchEvent(
-      new Event(el instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }),
-    );
+    el.dispatchEvent(new Event("input", { bubbles: true }));
   });
   await flush();
 }
@@ -215,7 +215,7 @@ async function keydown(el: Element, key: string, init: KeyboardEventInit = {}) {
 const $ = <T extends Element = HTMLElement>(sel: string) => host.querySelector<T>(sel)!;
 const $$ = <T extends Element = HTMLElement>(sel: string) => [...host.querySelectorAll<T>(sel)];
 const byLabel = <T extends Element = HTMLElement>(label: string) =>
-  host.querySelector<T>(`[aria-label="${label}"]`)!;
+  host.querySelector<T>(`[aria-label="${label}"], [data-dropdown-trigger="${label}"]`)!;
 const written = () => m.baseWriteText.mock.calls.map((c) => c[1]);
 
 async function openMenu(name: string) {
@@ -468,20 +468,23 @@ describe("group order editing", () => {
   it("adds a value present in the groups, not one that is already listed", async () => {
     await mount("Table");
     await openMenu("Group");
-    const add = byLabel<HTMLSelectElement>("Add group value");
-    const options = [...add.options].map((o) => o.textContent);
+    const add = byLabel<HTMLButtonElement>("Add group value");
+    openDropdown(add);
+    const options = dropdownOptions().map((o) => o.textContent);
     expect(options).toContain("g2");
     expect(options).not.toContain("g0");
     expect(options).not.toContain("g1");
-    await change(add, String([...add.options].findIndex((o) => o.textContent === "g2") - 1));
+    closeDropdown();
+    pickDropdown(add, "g2");
+    await flush();
     expect(written().at(-1)).toBe(BASE_TEXT.replace("      - g0\n", "      - g0\n      - g2\n"));
   });
 
   it("adds the first value to a view without a list, creating the key", async () => {
     await mount("Second");
     await openMenu("Group");
-    const add = byLabel<HTMLSelectElement>("Add group value");
-    await change(add, "0");
+    pickDropdownValue(byLabel<HTMLButtonElement>("Add group value"), "0");
+    await flush();
     expect(written().at(-1)).toBe(
       BASE_TEXT.replace(
         "      direction: DESC\n",

@@ -1,5 +1,6 @@
 import { useCallback, type KeyboardEvent } from "react";
 import { scrollIntoScroller } from "@/lib/scroll-into";
+import { Dropdown } from "@/components/dropdown/dropdown";
 import type { StoreEntry } from "../host/store-client";
 import { PluginDetail } from "./plugin-detail";
 import { nextSelectionId } from "./list-nav";
@@ -75,30 +76,20 @@ function Toolbar() {
         value={search}
         onChange={(e) => actions.setSearch(e.target.value)}
       />
-      <select
-        aria-label="Sort plugins"
+      <Dropdown
+        ariaLabel="Sort plugins"
         className={FIELD}
         value={sort}
-        onChange={(e) => actions.setSort(e.target.value as SortKey)}
-      >
-        {SORTS.map((s) => (
-          <option key={s.value} value={s.value}>
-            {s.label}
-          </option>
-        ))}
-      </select>
-      <select
-        aria-label="Filter plugins"
+        options={SORTS}
+        onChange={(by) => actions.setSort(by as SortKey)}
+      />
+      <Dropdown
+        ariaLabel="Filter plugins"
         className={FIELD}
         value={filter}
-        onChange={(e) => actions.setFilter(e.target.value as CatalogFilter)}
-      >
-        {FILTERS.map((f) => (
-          <option key={f.value} value={f.value}>
-            {f.label}
-          </option>
-        ))}
-      </select>
+        options={FILTERS}
+        onChange={(next) => actions.setFilter(next as CatalogFilter)}
+      />
       <button className={FIELD} onClick={() => void actions.load(true)}>
         Refresh
       </button>

@@ -31,6 +31,13 @@ export const EFFORT_LABEL: Record<(typeof EFFORT_LEVELS)[number], string> = {
   max: "Max",
 };
 
+/** The effort dropdown's rows: the agent's own default, then every level. A model offers a subset
+ *  (`selectableEfforts`). */
+export const EFFORT_OPTIONS: readonly { value: string; label: string }[] = [
+  { value: "default", label: "Agent default" },
+  ...EFFORT_LEVELS.map((value) => ({ value, label: EFFORT_LABEL[value] })),
+];
+
 /** The variants of a model that are in `EFFORT_LEVELS`, in the backend's order. */
 export const selectableEfforts = (variants: readonly string[]): string[] =>
   variants.filter((v) => (EFFORT_LEVELS as readonly string[]).includes(v));
@@ -75,9 +82,15 @@ export function groupByProvider<T extends { provider?: string }>(
     .map(([provider, list]) => ({ provider, items: list }));
 }
 
+/** Items in the order a model dropdown draws them: the ones with no provider first, then each
+ *  provider's items, providers alphabetical (the order of `groupByProvider`). */
+export function orderByProvider<T extends { provider?: string }>(items: readonly T[]): T[] {
+  return [...items.filter((it) => !it.provider), ...groupByProvider(items).flatMap((g) => g.items)];
+}
+
 /** Does a row match what was typed in a search? The row's words (a model's provider and name, an
  *  MCP server's name and raw names), case-insensitive, blank matches all. The one rule of the
- *  models table, the model menu and the MCP servers menu. */
+ *  models table and the MCP servers menu (a model dropdown ranks with the Dropdown's own filter). */
 export const matchesQuery = (query: string, ...words: (string | undefined)[]): boolean => {
   const q = query.trim().toLowerCase();
   return (
