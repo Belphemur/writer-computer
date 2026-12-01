@@ -768,7 +768,7 @@ fn steer_and_queue_receipts_decode_only_for_ids_writer_made() {
     let mut state = MapState::new("ses_a");
     let enq = WireEvent::parse(
         &json!({"type": "session.inbox.enqueued", "data": {"sessionID": "ses_a", "inboxID": id,
-            "item": {"type": "user", "payload": {"text": "x"}, "delivery": "queue"}}})
+            "item": {"type": "user", "payload": {"text": "x"}, "delivery": "steer"}}})
         .to_string(),
     )
     .unwrap();
