@@ -37,10 +37,10 @@ pub enum Mode {
 }
 
 /// The whole budget of a sync at close or exit, every call and round included.
-pub const CLOSE_BUDGET: Duration = Duration::from_secs(6);
+pub const CLOSE_BUDGET: Duration = crate::close::FEATURE_BUDGET;
 /// How long the closing side waits for that sync's thread beyond its budget (the local work after
 /// the network).
-const CLOSE_GRACE: Duration = Duration::from_secs(2);
+pub const CLOSE_GRACE: Duration = crate::close::FEATURE_GRACE;
 /// The secret the token source answers from.
 pub const TOKEN_KEY: &str = "features.git.token";
 

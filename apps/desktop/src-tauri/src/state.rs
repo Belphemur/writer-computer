@@ -65,6 +65,11 @@ pub struct WorkspaceState {
     /// same file onto the existing window and as the target of the
     /// single-file watcher.
     pub standalone_file: RwLock<Option<PathBuf>>,
+    /// Held across everything that changes which vault (or file) this window hosts: opening,
+    /// closing, a standalone file, and the window's teardown. Switches run off the main thread
+    /// (`commands::blocking`), so without it an open, a close and a teardown of one window could
+    /// interleave. Take it through [`AppState::with_switch`], never directly.
+    pub switch: Mutex<()>,
 }
 
 pub type WorkspaceRuntimeDrop = (
@@ -88,6 +93,7 @@ impl Default for WorkspaceState {
             startup_open_taken: AtomicBool::new(false),
             pending_open: Mutex::new(VecDeque::new()),
             standalone_file: RwLock::new(None),
+            switch: Mutex::new(()),
         }
     }
 }
@@ -392,6 +398,23 @@ impl AppState {
 
     pub fn get(&self, label: &str) -> Option<Arc<WorkspaceState>> {
         self.windows.read().get(label).cloned()
+    }
+
+    /// Runs `f` with the window's switch lock held (one switch, close or teardown of a window at
+    /// a time). `None` without running `f` when the window is gone, checked again after the
+    /// lock was taken: a teardown that ran while this waited removed it, and a switch must not
+    /// bring its state back (`get`, never `get_or_create`).
+    pub fn with_switch<R>(
+        &self,
+        label: &str,
+        f: impl FnOnce(&Arc<WorkspaceState>) -> R,
+    ) -> Option<R> {
+        let state = self.get(label)?;
+        let _switch = state.switch.lock();
+        if !self.get(label).is_some_and(|s| Arc::ptr_eq(&s, &state)) {
+            return None;
+        }
+        Some(f(&state))
     }
 
     /// Remove and return a window's state. Called from the window-close

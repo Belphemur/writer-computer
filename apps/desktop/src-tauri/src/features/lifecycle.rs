@@ -22,6 +22,7 @@
 
 use super::scope::{self, Counts, FeatureScope, JOIN_WAIT};
 use super::{containment, fail, guard, id_of, switch_of, Boundary, Feature, Manifest, WindowCtx};
+use crate::close::{self, Limit};
 use crate::state::AppState;
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -455,11 +456,17 @@ pub fn settings_written<R: Runtime>(app: &AppHandle<R>, key: &str) {
     }
 }
 
+/// The one hook runner: `hook` for every started feature that has not failed, in order or
+/// reversed. With a `limit` each hook runs through [`close::step`] and one that overruns is
+/// left behind, logged and struck in containment (the strikes, not a skip list: a stuck hook of
+/// one window must not stop the next window's hook); with none it runs inline and in order,
+/// nothing is cut (the vault-switch path: a late hook must never touch the next vault).
 fn run_hooks<R: Runtime>(
     app: &AppHandle<R>,
     boundary: Boundary,
     reverse: bool,
-    hook: impl Fn(&dyn Feature<R>),
+    limit: Option<Limit>,
+    hook: impl Fn(&dyn Feature<R>) + Send + Sync + 'static,
 ) {
     let Some(r) = running(app) else {
         return;
@@ -468,43 +475,120 @@ fn run_hooks<R: Runtime>(
     if reverse {
         list.reverse();
     }
+    let hook = Arc::new(hook);
     for f in list {
         let id = id_of(f);
-        if containment(app).is_some_and(|c| c.is_failed(&id)) {
+        let c = containment(app);
+        if c.as_ref().is_some_and(|c| c.is_failed(&id)) {
             continue;
         }
-        // a panic is logged and announced by the guard; the other features still get the hook
-        let _ = guard(app, &id, boundary, || hook(f));
+        // the exit never starts a feature's exit hook while its own window hook is still going
+        if matches!(boundary, Boundary::Exit) && c.as_ref().is_some_and(|c| c.is_closing(&id)) {
+            log::warn!("close: {id} exit hook skipped, its window hook is still running");
+            continue;
+        }
+        let tracked = matches!(boundary, Boundary::WorkspaceClose);
+        if tracked {
+            if let Some(c) = &c {
+                c.close_hook_started(&id);
+            }
+        }
+        let run = {
+            let (a, h, hook_id) = (app.clone(), hook.clone(), id.clone());
+            // a panic is logged and announced by the guard; the other features still get the hook
+            move || {
+                let _ = guard(&a, &hook_id, boundary, || h(f));
+                if tracked {
+                    if let Some(c) = containment(&a) {
+                        c.close_hook_ended(&hook_id);
+                    }
+                }
+            }
+        };
+        let Some(limit) = limit else {
+            run();
+            continue;
+        };
+        let budget = limit.next();
+        if budget.is_zero() {
+            // the deadline passed before this hook's turn: not run, and not a strike (it was
+            // given no time to overrun)
+            log::warn!(
+                "close: {id} {} skipped, the close deadline passed",
+                boundary.name()
+            );
+            if tracked {
+                if let Some(c) = &c {
+                    c.close_hook_ended(&id);
+                }
+            }
+            continue;
+        }
+        let name = format!("{id} {}", boundary.name());
+        if !close::step(&name, budget, run) {
+            if let Some(c) = &c {
+                c.overran(app, &id);
+            }
+        }
     }
 }
 
 /// A window now has a workspace root.
 pub fn workspace_open<R: Runtime>(app: &AppHandle<R>, label: &str, root: &Path) {
-    let window = WindowCtx {
-        label,
-        root: Some(root),
-    };
-    run_hooks(app, Boundary::WorkspaceOpen, false, |f| {
-        f.on_workspace_open(app, &window)
+    let (a, label, root) = (app.clone(), label.to_string(), root.to_path_buf());
+    run_hooks(app, Boundary::WorkspaceOpen, false, None, move |f| {
+        let window = WindowCtx {
+            label: &label,
+            root: Some(&root),
+        };
+        f.on_workspace_open(&a, &window)
     });
 }
 
-/// A window was destroyed or left its workspace (`commands::plugins::stop_window_work` calls this).
+/// A window left its workspace for another (`commands::plugins::stop_window_work`): ordered,
+/// inline, nothing cut, so the next vault's open never meets a late hook of this one.
 pub fn workspace_close<R: Runtime>(app: &AppHandle<R>, label: &str) {
-    run_hooks(app, Boundary::WorkspaceClose, true, |f| {
-        f.on_workspace_close(app, label)
+    close_hooks(app, label, None);
+}
+
+/// A window was destroyed (on its teardown thread, `lib.rs`): the same hooks, each bounded.
+pub fn workspace_close_bounded<R: Runtime>(app: &AppHandle<R>, label: &str, limit: Limit) {
+    close_hooks(app, label, Some(limit));
+}
+
+fn close_hooks<R: Runtime>(app: &AppHandle<R>, label: &str, limit: Option<Limit>) {
+    let (a, label) = (app.clone(), label.to_string());
+    run_hooks(app, Boundary::WorkspaceClose, true, limit, move |f| {
+        f.on_workspace_close(&a, &label)
     });
 }
 
-/// The app is exiting: `on_exit` hooks in reverse, then every scope is released without waiting
-/// (no process of a feature outlives the app).
+/// The app is exiting (tests: under the default deadline; `lib.rs` uses [`exit_until`]):
+/// `on_exit` hooks in reverse, then every scope is released without waiting (no process of a
+/// feature outlives the app). The hooks share the one `until` deadline.
+#[cfg(test)]
 pub fn exit<R: Runtime>(app: &AppHandle<R>) {
-    run_hooks(app, Boundary::Exit, true, |f| f.on_exit(app));
+    exit_until(app, std::time::Instant::now() + close::CLOSE_TOTAL);
+}
+
+/// [`exit`] under a deadline the caller already started (`lib.rs`: the window teardowns it
+/// waited for count against it).
+pub fn exit_until<R: Runtime>(app: &AppHandle<R>, until: std::time::Instant) {
+    let a = app.clone();
+    run_hooks(
+        app,
+        Boundary::Exit,
+        true,
+        Some(Limit::until(until)),
+        move |f| f.on_exit(&a),
+    );
     if let Some(r) = running(app) {
         let scopes: Vec<FeatureScope> = r.started.lock().iter().map(|l| l.scope.clone()).collect();
-        for s in scopes.iter().rev() {
-            s.shutdown(Duration::ZERO);
-        }
+        close::step("feature scopes", close::step_limit(until), move || {
+            for s in scopes.iter().rev() {
+                s.shutdown(Duration::ZERO);
+            }
+        });
     }
     if let Some(c) = containment(app) {
         c.clean_exit();

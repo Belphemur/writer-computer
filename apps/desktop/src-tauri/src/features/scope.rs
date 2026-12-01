@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Listener, Runtime};
 
 /// How long a stop waits for the scope's threads before it counts them as leftovers.
-pub const JOIN_WAIT: Duration = Duration::from_secs(5);
+pub const JOIN_WAIT: Duration = crate::close::STEP_LIMIT;
 
 // ---------- cancellation ----------
 

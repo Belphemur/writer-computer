@@ -1517,7 +1517,10 @@ describe("workspace-store closeWorkspace", () => {
     );
     const closing = useWorkspaceStore.getState().closeWorkspace();
 
-    expect(mockedInvoke).toHaveBeenCalledWith("close_workspace", { root: "/test" });
+    // the before-window-close flush runs first, then the backend is told
+    await vi.waitFor(() =>
+      expect(mockedInvoke).toHaveBeenCalledWith("close_workspace", { root: "/test" }),
+    );
     expect(useWorkspaceStore.getState().root).toBe("/test");
 
     close.resolve(null);

@@ -176,6 +176,17 @@ pub fn stop_vault_work(app: &tauri::AppHandle, root: &Path) {
 /// A window closed or left its vault: stop what its plugins and the features started for it
 /// (`features::Feature::on_workspace_close`).
 pub fn stop_window_work(app: &tauri::AppHandle, label: &str) {
+    stop_window_work_with(app, label, None);
+}
+
+/// [`stop_window_work`] with the feature hooks bounded: for a window's own teardown thread
+/// (`lib.rs`, `Destroyed`). A vault switch passes `None`: ordered, inline, nothing cut.
+pub fn stop_window_work_with(
+    app: &tauri::AppHandle,
+    label: &str,
+    hooks: Option<crate::close::Limit>,
+) {
+    log::info!("close: window plugin work");
     if let Some(streams) = app.try_state::<StreamRegistry>() {
         streams.cancel_window(label);
     }
@@ -186,7 +197,12 @@ pub fn stop_window_work(app: &tauri::AppHandle, label: &str) {
         env.forget_window(label);
     }
     // Feature hooks (the agent's CLI processes of this window).
-    crate::features::workspace_close(app, label);
+    log::info!("close: feature window hooks");
+    match hooks {
+        Some(limit) => crate::features::workspace_close_bounded(app, label, limit),
+        None => crate::features::workspace_close(app, label),
+    }
+    log::info!("close: feature window hooks done");
 }
 
 #[tauri::command]

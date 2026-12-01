@@ -500,10 +500,18 @@ export function showMainWindow(): Promise<void> {
   return getCurrentWindow().show();
 }
 
-/** Request a close of this window. Goes through the close-requested event,
- *  so the main window is hidden rather than destroyed (`lib.rs`). */
+/** Request a close of this window. Goes through the close-requested event: on macOS the main
+ *  window is hidden rather than destroyed; elsewhere Rust asks this window to save and destroy
+ *  itself (`window:close-requested`, `src/stores/window-close.ts`) and does it anyway when it
+ *  does not answer (`close.rs`). */
 export function closeWindow(): Promise<void> {
   return getCurrentWindow().close();
+}
+
+/** Destroy this window without another close request: what the close flow ends with once
+ *  its files are saved. */
+export function destroyWindow(): Promise<void> {
+  return getCurrentWindow().destroy();
 }
 
 export function minimizeWindow(): Promise<void> {

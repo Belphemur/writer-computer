@@ -85,7 +85,7 @@ fn is_failed(app: &tauri::App<MockRuntime>, id: &str) -> bool {
 
 /// Runs `f` with the real log pipeline captured (`log` bridged into a file subscriber on this
 /// thread); returns the written lines.
-fn captured_log(f: impl FnOnce()) -> Vec<String> {
+pub(super) fn captured_log(f: impl FnOnce()) -> Vec<String> {
     crate::logging::test_logger();
     let dir = tempfile::tempdir().unwrap();
     let built = crate::logging::build(

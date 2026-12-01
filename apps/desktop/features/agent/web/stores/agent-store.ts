@@ -74,6 +74,8 @@ import { parseChatNote } from "@features/agent/web/lib/chat-note";
 import { hideSessionChanges } from "@features/agent/web/lib/session-changes";
 import { createChatSaver, type ChatSaver } from "@features/agent/web/lib/chat-saver";
 import { flushSave } from "@/lib/save";
+import { registerBeforeWindowClose } from "@/lib/features/before-window-close";
+import { ownerOf } from "@/lib/features/id";
 import {
   MAX_SELECTION_RANGES,
   getActiveSelectionCount,
@@ -698,6 +700,14 @@ function flushOpenChats() {
   if (key === chatRestore.lastKey) return;
   chatRestore.lastKey = key;
   void chatRestore.io.save(root, snap);
+}
+
+/** The open-chats snapshot and every chat's pending note, written now. */
+async function flushAgentChats(): Promise<void> {
+  flushOpenChats();
+  await Promise.all(
+    Object.keys(useAgentStore.getState().chats).map((id) => persistence.saver().flush(id)),
+  );
 }
 
 function scheduleOpenChatsSave() {
@@ -1878,10 +1888,8 @@ function wireAgentStore(ctx: FeatureContext) {
     )
       scheduleOpenChatsSave();
   });
-  if (typeof window !== "undefined") {
-    window.addEventListener("beforeunload", flushOpenChats);
-    ctx.onDispose(() => window.removeEventListener("beforeunload", flushOpenChats));
-  }
+  // the window's close (and its unload) saves the open-chats snapshot and every chat's note
+  ctx.onDispose(registerBeforeWindowClose("agent.chats", flushAgentChats, ownerOf(ctx.id)));
 
   // The last used project follows the active chat (a tab switch, a new chat, a changed project)
   // and is saved per vault once that vault's value was loaded.

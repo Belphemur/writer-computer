@@ -332,7 +332,22 @@ pub async fn app_menu_popup(
 /// Quit the app through the same exit path as the macOS quit item (Linux's Ctrl+Q).
 #[tauri::command]
 pub async fn quit_app(app: tauri::AppHandle) {
-    app.exit(0);
+    quit(&app);
+}
+
+/// Quit. Off macOS every window is closed through the one close path (its web half saves its
+/// dirty files, `close.rs`) and the last one ends the app; with no window left, or on macOS, the
+/// app exits at once.
+pub fn quit(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    let windows = app.webview_windows();
+    if crate::platform::Os::current() == crate::platform::Os::MacOs || windows.is_empty() {
+        app.exit(0);
+        return;
+    }
+    for window in windows.values() {
+        let _ = window.close();
+    }
 }
 
 #[cfg(test)]

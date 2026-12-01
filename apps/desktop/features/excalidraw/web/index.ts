@@ -13,6 +13,8 @@
 //
 // Switched off: a drawing's tab shows "Excalidraw is turned off" with Turn on and Open as text,
 // embeds fall back to plain wiki links, and the `writer excalidraw:*` commands say so.
+import { registerBeforeWindowClose } from "@/lib/features/before-window-close";
+import { ownerOf } from "@/lib/features/id";
 import { defineFeature } from "@/lib/features/registry";
 import type { CommandContribution } from "@/lib/features/types";
 import { DRAWING_FILES, type DrawingFiles } from "@/lib/drawing-files";
@@ -20,6 +22,7 @@ import { useEditorStore } from "@/stores/editor-store";
 import { useSettingsStore } from "@/stores/settings-store";
 import manifest from "../feature.json";
 import { diskSyncListener } from "./disk-sync";
+import { flushAllLiveViews } from "./lib/live-views";
 
 const isDrawingTab = (): boolean => {
   const { tabs, activeTabId } = useEditorStore.getState();
@@ -59,6 +62,12 @@ const commands: CommandContribution[] = [
 
 export default defineFeature({
   id: manifest.id,
+  // the window's close writes every open drawing's pending debounce (`live-views.ts`)
+  activate(ctx) {
+    ctx.onDispose(
+      registerBeforeWindowClose("excalidraw.sessions", flushAllLiveViews, ownerOf(ctx.id)),
+    );
+  },
   contributes: {
     commands,
     editorExtensions: [

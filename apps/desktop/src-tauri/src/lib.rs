@@ -5,6 +5,7 @@ pub mod bases;
 pub mod cli;
 #[cfg(unix)]
 pub mod cli_install;
+pub mod close;
 pub mod code_files;
 #[cfg(test)]
 mod code_files_tests;
@@ -115,13 +116,23 @@ fn attach_window_handlers(app: &tauri::AppHandle, window: &WebviewWindow) {
     let handle = app.clone();
     let this_window = window.clone();
     window.on_window_event(move |event| match event {
-        // macOS only (`Os::hides_window_on_close`): elsewhere there is no Dock to bring a
-        // hidden window back, so a close stays a close and the last one quits.
-        WindowEvent::CloseRequested { api, .. }
-            if platform::Os::current().hides_window_on_close(&label) =>
-        {
-            api.prevent_close();
-            let _ = this_window.hide();
+        WindowEvent::CloseRequested { api, .. } => {
+            match platform::Os::current().close_action(&label) {
+                platform::CloseAction::Hide => {
+                    log::info!("close: requested, hiding the window");
+                    api.prevent_close();
+                    let _ = this_window.hide();
+                }
+                // Off macOS (Writer's X, the desktop's frame, the menu, Ctrl+W): the window's web
+                // half saves its dirty files and destroys the window, and Rust destroys it anyway
+                // when the web does not answer (`close.rs`).
+                platform::CloseAction::AskWeb => {
+                    log::info!("close: requested");
+                    api.prevent_close();
+                    close::ask_web_to_close(&this_window);
+                }
+                platform::CloseAction::Close => log::info!("close: requested, closing the window"),
+            }
         }
         WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
             for path in paths {
@@ -132,13 +143,37 @@ fn attach_window_handlers(app: &tauri::AppHandle, window: &WebviewWindow) {
             }
         }
         WindowEvent::Destroyed => {
-            // Remove the state; the `WorkspaceState`'s `RecommendedWatcher`
-            // drops on the last `Arc` release, unregistering FSEvents/inotify.
-            commands::plugins::stop_window_work(&handle, &label);
-            commands::index::stop_window(&handle, &label);
-            commands::ipc::window_gone(&handle, &label);
-            commands::logs::window_gone(&label);
-            handle.state::<AppState>().remove(&label);
+            log::info!("close: window destroyed");
+            // The whole ordered teardown leaves the main thread: a feature's close hook that
+            // is slow (git's commit, a server's stop) must never freeze the event loop. The
+            // exit waits for it (`close::Teardowns::wait`). The `WorkspaceState`'s
+            // `RecommendedWatcher` drops on the last `Arc` release, unregistering
+            // FSEvents/inotify.
+            let app = handle.clone();
+            let label = label.clone();
+            // the same total deadline as the exit's: this teardown is over by then
+            let until = std::time::Instant::now() + close::CLOSE_TOTAL;
+            close::teardowns(&handle).begin(&label.clone(), move || {
+                // under the window's switch lock: an open, a close or a standalone watch of
+                // this window that is still running finishes first, and its hooks are then
+                // closed here (never the reverse, which would leave an entry for a dead window)
+                let done = app.state::<AppState>().with_switch(&label, |_| {
+                    commands::plugins::stop_window_work_with(
+                        &app,
+                        &label,
+                        Some(close::Limit::until(until)),
+                    );
+                    commands::index::stop_window(&app, &label);
+                    commands::ipc::window_gone(&app, &label);
+                    commands::logs::window_gone(&label);
+                    app.state::<AppState>().remove(&label);
+                });
+                if done.is_some() {
+                    log::info!("close: window state released");
+                } else {
+                    log::info!("close: window already released");
+                }
+            });
         }
         _ => {}
     });
@@ -380,7 +415,7 @@ fn install_app_menu(
             // Ordinary items standing in for predefined ones GTK lacks (see `app_menu`). Quit
             // goes through `exit`, the same path as the macOS quit item; the window ones act on
             // the window the popup was opened on.
-            Action::Quit => app.exit(0),
+            Action::Quit => app_menu::quit(app),
             Action::Minimize => {
                 if let Some(w) = menu_window(app) {
                     let _ = w.minimize();
@@ -586,6 +621,7 @@ pub fn run() {
             commands::plugins::handle_scheme(ctx.app_handle(), ctx.webview_label(), &request)
         })
         .manage(AppState::new())
+        .manage(close::Teardowns::default())
         .manage(plugin_http::StreamRegistry::default())
         .manage(plugin_proc::ProcManager::default())
         .manage(plugin_env::PluginEnv::default())
@@ -835,9 +871,27 @@ pub fn run() {
             }
             if matches!(_event, tauri::RunEvent::Exit) {
                 logging::log_exit("exit", None);
-                _app.state::<plugin_proc::ProcManager>().kill_all();
-                commands::ipc::stop(_app);
-                features::exit(_app);
+                // One deadline for the whole exit: the window teardowns still running (git's
+                // save at close), then the exit hooks. Nothing is cut sooner than a feature's
+                // own deadline (`close.rs`).
+                let until = std::time::Instant::now() + close::CLOSE_TOTAL;
+                log::info!("close: waiting for the window teardowns");
+                let late = close::teardowns(_app).wait(until);
+                log::info!(
+                    "close: window teardowns done ({} still running)",
+                    late.len()
+                );
+                let app = _app.clone();
+                close::step("child processes", close::step_limit(until), move || {
+                    app.state::<plugin_proc::ProcManager>().kill_all();
+                });
+                let app = _app.clone();
+                close::step("cli socket", close::step_limit(until), move || {
+                    commands::ipc::stop(&app);
+                });
+                log::info!("close: feature exit hooks");
+                features::exit_until(_app, until);
+                log::info!("close: exit done");
                 logging::shutdown();
             }
             // Dock click with every window hidden or closed: bring the main

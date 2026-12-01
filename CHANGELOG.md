@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Linux: the window's close button closes it at once, after saving unsaved notes, drawings and agent chats; closing one of several windows closes only that one, and switching or closing a vault no longer freezes the window. Refs #10.
 - Tabs: the new-tab page lists the open tabs of your other devices (synced through the vault by git or any sync tool), to open here. On by default under Settings > Workspace; turning it off removes this device's entry. Devices not seen for an hour are hidden. Fixes #3.
 - Agent: every agent (Claude and OpenCode) gets a sandboxed Python tool through Writer's MCP server. Scripts run with uv (or python), see only the notes you list, and have no network unless you approve an online run (macOS only). Settings > Agent > Python.
 - Linux: in the AppImage, git, the agent, links and every other program Writer starts get your own environment, not the AppImage's libraries and Python, so git no longer warns about libpcre2 and Python credential helpers work. A file with an exec bit opens only when it is a note, image, PDF, base or drawing, and tel: links no longer open. Fixes #4.

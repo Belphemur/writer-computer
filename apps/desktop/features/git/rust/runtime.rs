@@ -828,7 +828,7 @@ pub fn flush<R: Runtime>(app: &AppHandle<R>, label: &str) {
         });
         if started.is_ok()
             && rx
-                .recv_timeout(super::sync::CLOSE_BUDGET + Duration::from_secs(2))
+                .recv_timeout(super::sync::CLOSE_BUDGET + super::sync::CLOSE_GRACE)
                 .is_err()
         {
             log::warn!(target: "git", "git: the save at close did not finish in time");

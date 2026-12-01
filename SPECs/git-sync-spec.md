@@ -206,7 +206,7 @@ The state before a sync is recorded in `.writer/git/sync-state.json` (device-loc
 
 **Open notes.** `git:applying` comes twice with one payload (`{ paths, done }`): before the writes (the editors hold every save of those notes, `lib/save.ts` `holdSaves`) and after them (the written notes are applied at the typing idle, the others released). A watcher event during a save in flight is never dropped behind it. When the buffer overlaps the synced change, the conflict is recorded in Rust (`git_conflict_record`: base = the text last saved, the buffer written as the user's version, under the write lock) so the note bar shows and no automatic commit takes the user's text over the other device's.
 
-**Close and exit.** The sync at close runs on a feature scope thread with one deadline for all its calls and rounds (6 s); the closing side waits for it that long plus a short grace, never running network git itself. The cadence starts its syncs on scope threads too, so the ticker never waits on the network.
+**Close and exit.** The sync at close runs on a feature scope thread with one deadline for all its calls and rounds (8 s, `close::FEATURE_BUDGET`, the one close budget; the window teardown that runs it is off the main thread and the exit waits for it under one total deadline, `SPECs/linux-support-spec.md` "Closing"); the closing side waits for it that long plus a short grace, never running network git itself. The cadence starts its syncs on scope threads too, so the ticker never waits on the network.
 
 ## Merge
 

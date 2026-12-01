@@ -5,7 +5,8 @@ import { getFrontmatterDisplayDate, inferTitle, type TitleSource } from "@/lib/f
 import { parseOpenedFile } from "@/lib/open-file-parse";
 import { noteTyping } from "@/lib/typing-idle";
 import { getDocumentStats, type DocumentStats } from "@/lib/document-stats";
-import { cancelSave, scheduleSave, registerSaveStore } from "@/lib/save";
+import { cancelSave, flushSave, scheduleSave, registerSaveStore } from "@/lib/save";
+import { registerBeforeWindowClose } from "@/lib/features/before-window-close";
 import {
   locationBehavior,
   locationForPath,
@@ -1782,6 +1783,21 @@ registerSaveStore({
     useEditorStore.getState().markSaved(path, diskContent, hasNewerChanges),
   setSaveError: (path, error) => useEditorStore.getState().setSaveError(path, error),
 });
+
+/** Writes every dirty open file through the normal save (throttle skipped, features'
+ *  before-save work included, a save in flight awaited). Every file is tried; the first failure
+ *  is thrown after the others finished. A flusher of the window's close and of "Close
+ *  workspace" (`lib/features/before-window-close.ts`). */
+export async function flushDirtyFiles(): Promise<void> {
+  const dirty = [...useEditorStore.getState().openFiles.entries()]
+    .filter(([, file]) => file.isDirty)
+    .map(([path]) => path);
+  const results = await Promise.allSettled(dirty.map((path) => flushSave(path)));
+  const failed = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+  if (failed) throw failed.reason;
+}
+
+registerBeforeWindowClose("core.dirty-files", flushDirtyFiles);
 
 export function getEditorSessionSnapshot(state: Pick<EditorState, "tabs" | "activeTabId">) {
   const tabs: SessionTab[] = [];

@@ -44,11 +44,8 @@ mod tests {
     /// command that touches disk, SQLite, a keychain or a process? Make it `async` and run the
     /// work through `blocking` instead of extending this list.
     const SYNC_ALLOWED: &[&str] = &[
-        "close_workspace",
-        "open_workspace",
         "open_workspace_in_new_window",
         "open_file_in_standalone_window",
-        "watch_standalone_file",
         "take_pending_open",
         "plugin_http_stream_cancel",
         "plugin_proc_close_stdin",

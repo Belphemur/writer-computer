@@ -5,6 +5,9 @@ import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type { Loaded } from "../web/lib/drawing-file";
 import type { ExcalidrawApi } from "../web/lib/excalidraw-lib";
 import { parseDrawing, type ParsedDrawing, type SceneElement } from "../web/lib/excalidraw-md";
+import { runBeforeWindowClose } from "@/lib/features/before-window-close";
+import excalidraw from "../web/index";
+import { registerLiveView } from "../web/lib/live-views";
 import { DrawingSession, SAVE_DEBOUNCE_MS, signature, type SessionDeps } from "../web/lib/session";
 
 const NEVER = Symbol("never");
@@ -169,6 +172,27 @@ describe("saving", () => {
     u.session.handleChange([el("a"), el("z")], { viewBackgroundColor: "#ffffff" }, {});
     u.session.dispose();
     await vi.waitFor(() => expect(u.save).toHaveBeenCalledTimes(1));
+  });
+
+  it("the window's close writes a drawing's pending debounce, through the feature's flusher", async () => {
+    const t = await opened([el("a")]);
+    t.session.handleChange([el("a"), el("b")], { viewBackgroundColor: "#ffffff" }, {});
+    // the debounce has not fired: nothing is on disk yet
+    expect(t.save).not.toHaveBeenCalled();
+    const unregister = registerLiveView("/v/a.excalidraw", { flush: () => t.session.flush() });
+    const disposers: (() => void)[] = [];
+    await excalidraw.activate?.({
+      id: "excalidraw",
+      onDispose: (fn: () => void) => {
+        disposers.push(fn);
+        return fn;
+      },
+    } as never);
+    await runBeforeWindowClose();
+    expect(t.save).toHaveBeenCalledTimes(1);
+    expect(t.session.hasUnsavedChanges).toBe(false);
+    unregister();
+    disposers.forEach((d) => d());
   });
 
   it("a failed save says so and keeps the change for the next one", async () => {

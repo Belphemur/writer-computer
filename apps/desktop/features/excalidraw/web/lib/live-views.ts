@@ -17,3 +17,8 @@ export function registerLiveView(path: string, view: LiveView): () => void {
 export async function flushLiveView(path: string): Promise<void> {
   await views.get(path)?.flush();
 }
+
+/** Every open drawing session writes its pending edits (the window is closing). */
+export async function flushAllLiveViews(): Promise<void> {
+  await Promise.all([...views.values()].map((v) => v.flush()));
+}

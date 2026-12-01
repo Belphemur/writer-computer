@@ -1670,7 +1670,10 @@ fn closing_never_waits_on_a_signer_longer_than_its_budget_and_commits_nothing_un
     let started = Instant::now();
     runtime::flush(app.handle(), "main");
     let took = started.elapsed();
-    assert!(took < Duration::from_secs(9), "{took:?}");
+    assert!(
+        took < sync::CLOSE_BUDGET + Duration::from_secs(3),
+        "{took:?}"
+    );
     assert_eq!(subjects(&root).len(), 1, "no commit, signed or not");
     let repo = crate::git::Repo::open(&root).unwrap().unwrap();
     assert_eq!(
@@ -1682,6 +1685,34 @@ fn closing_never_waits_on_a_signer_longer_than_its_budget_and_commits_nothing_un
         vaults.failure_of("main").map(|e| e.line),
         Some("Signing failed: unlock your key".to_string())
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_commit_at_close_that_takes_longer_than_the_old_five_seconds_still_lands_through_the_hook_runner(
+) {
+    if !have_git() {
+        return;
+    }
+    let app = app_with(vec![&Git], &[]);
+    // a signer slower than the five seconds a close was once cut at, inside git's own budget
+    let (_dir, root, calls_file) = signing_vault(&format!("sleep 5.5\n{SIGN_OK}"));
+    runtime::vaults(app.handle()).unwrap().open("main", &root);
+    write(&root, "a.md", "2");
+    let started = Instant::now();
+    // the hook as the window teardown runs it: bounded, through the one hook runner
+    crate::features::workspace_close_bounded(
+        app.handle(),
+        "main",
+        crate::close::Limit::each(crate::close::HOOK_LIMIT),
+    );
+    let took = started.elapsed();
+    assert!(took > Duration::from_secs(5), "{took:?}");
+    assert!(calls(&calls_file) >= 1, "the signer ran");
+    assert!(took < sync::CLOSE_BUDGET, "{took:?}");
+    assert_eq!(subjects(&root).len(), 2, "the pending edit was committed");
+    let repo = crate::git::Repo::open(&root).unwrap().unwrap();
+    assert!(repo.changes().unwrap().is_empty(), "nothing left pending");
 }
 
 #[cfg(unix)]

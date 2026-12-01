@@ -83,11 +83,14 @@ pub mod recovery;
 pub mod scope;
 pub mod secrets;
 
+#[cfg(test)]
+pub use lifecycle::exit;
 #[allow(unused_imports)]
 // the surface of the lifecycle for features and core; each is used somewhere
 pub use lifecycle::{
-    busy, exit, is_started, scope_of, settings_written, start_feature, started_ids, state_of,
-    stop_feature, workspace_close, workspace_open, Busy, Running, STARTED_EVENT, STOPPED_EVENT,
+    busy, exit_until, is_started, scope_of, settings_written, start_feature, started_ids, state_of,
+    stop_feature, workspace_close, workspace_close_bounded, workspace_open, Busy, Running,
+    STARTED_EVENT, STOPPED_EVENT,
 };
 use scope::FeatureScope;
 
@@ -578,6 +581,9 @@ pub struct Containment {
     failures: Mutex<BTreeMap<String, Failure>>,
     /// Leaks per feature after a stop (`lifecycle::STRIKE_LIMIT` fail it for the session).
     strikes: Mutex<BTreeMap<String, u32>>,
+    /// Close hooks per feature that have started and not finished (an overrun one included): the
+    /// exit does not start the feature's own exit hook while one is still going.
+    closing: Mutex<BTreeMap<String, u32>>,
     /// Open `inside` markers, innermost last; the file holds the innermost.
     inside: Mutex<Vec<(u64, recovery::Marker)>>,
     active: Mutex<Vec<recovery::Active>>,
@@ -594,6 +600,7 @@ impl Containment {
             crashed: boot.crashed,
             failures: Mutex::new(BTreeMap::new()),
             strikes: Mutex::new(BTreeMap::new()),
+            closing: Mutex::new(BTreeMap::new()),
             inside: Mutex::new(Vec::new()),
             active: Mutex::new(Vec::new()),
             next_token: std::sync::atomic::AtomicU64::new(0),
@@ -627,6 +634,34 @@ impl Containment {
     fn forget(&self, id: &str) {
         self.failures.lock().remove(id);
         self.strikes.lock().remove(id);
+    }
+
+    /// A close or exit hook of the feature overran a limit it was really given: it counts a
+    /// strike, and three fail the feature (as three leaks do).
+    fn overran<R: Runtime>(&self, app: &AppHandle<R>, id: &str) {
+        if self.strike(id) >= lifecycle::STRIKE_LIMIT {
+            fail(app, id, "close hook", true);
+        }
+    }
+
+    /// A close hook of the feature started (counted until [`Self::close_hook_ended`]).
+    fn close_hook_started(&self, id: &str) {
+        *self.closing.lock().entry(id.to_string()).or_insert(0) += 1;
+    }
+
+    fn close_hook_ended(&self, id: &str) {
+        let mut closing = self.closing.lock();
+        if let Some(n) = closing.get_mut(id) {
+            *n -= 1;
+            if *n == 0 {
+                closing.remove(id);
+            }
+        }
+    }
+
+    /// Is a close hook of the feature still going?
+    pub(crate) fn is_closing(&self, id: &str) -> bool {
+        self.closing.lock().contains_key(id)
     }
 
     fn record(&self, id: &str, boundary: &str) {
@@ -1181,6 +1216,10 @@ mod tests {
         Ok,
         Error,
         Panic,
+        /// Starts fine; its window-close and exit hooks never return.
+        HangOnClose,
+        /// Starts fine; its window-close hook takes a moment.
+        SlowOnClose,
     }
 
     /// A feature that records every hook into a log shared with the test.
@@ -1192,6 +1231,16 @@ mod tests {
     }
 
     impl Probe {
+        fn hang_if_asked(&self, label: &str) {
+            let wait = match self.mode {
+                Mode::HangOnClose => 60_000,
+                Mode::SlowOnClose => 400,
+                _ => return,
+            };
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            self.note(&format!("closed({label})"));
+        }
+
         fn note(&self, what: &str) {
             let id = Feature::<tauri::test::MockRuntime>::manifest(self)
                 .unwrap()
@@ -1207,7 +1256,7 @@ mod tests {
         fn start(&self, _app: &AppHandle<R>, _scope: &FeatureScope) -> Result<(), String> {
             self.note("setup");
             match self.mode {
-                Mode::Ok => Ok(()),
+                Mode::Ok | Mode::HangOnClose | Mode::SlowOnClose => Ok(()),
                 Mode::Error => Err("forced setup error".into()),
                 Mode::Panic => panic!("forced setup panic"),
             }
@@ -1217,9 +1266,11 @@ mod tests {
         }
         fn on_workspace_close(&self, _app: &AppHandle<R>, label: &str) {
             self.note(&format!("close({label})"));
+            self.hang_if_asked(label);
         }
         fn on_exit(&self, _app: &AppHandle<R>) {
             self.note("exit");
+            self.hang_if_asked("exit");
         }
         fn index_ddl(&self) -> Option<&'static str> {
             self.ddl
@@ -1354,6 +1405,361 @@ mod tests {
         workspace_close(app.handle(), "main");
         exit(app.handle());
         assert!(entries(&LOG).is_empty(), "{:?}", entries(&LOG));
+    }
+
+    const C: &str = r#"{"id":"probe-c","name":"C","version":"1.0.0"}"#;
+
+    #[test]
+    fn a_window_teardown_leaves_the_calling_thread_and_the_exit_waits_for_it() {
+        use crate::close::{Limit, Teardowns};
+        use std::time::{Duration, Instant};
+        static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        static SLOW: Probe = Probe {
+            manifest: A,
+            log: &LOG,
+            mode: Mode::SlowOnClose,
+            ddl: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let s = settings_with(dir.path(), &[]);
+        let app = mock_app();
+        install_features(app.handle(), vec![&SLOW], &s);
+        let teardowns = Teardowns::default();
+        let handle = app.handle().clone();
+        let started = Instant::now();
+        // what `Destroyed` does: hand the ordered sequence to a thread and return
+        teardowns.begin("w-1", move || {
+            workspace_close_bounded(&handle, "w-1", Limit::each(Duration::from_secs(5)));
+        });
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "Destroyed returned after {:?}",
+            started.elapsed()
+        );
+        // the exit waits for it, up to its deadline
+        let late = teardowns.wait(Instant::now() + Duration::from_millis(30));
+        assert_eq!(
+            late,
+            ["w-1"],
+            "the hook is still sleeping at a short deadline"
+        );
+        assert!(teardowns
+            .wait(Instant::now() + Duration::from_secs(10))
+            .is_empty());
+        assert!(
+            entries(&LOG).iter().any(|e| e == "closed(w-1):probe-a"),
+            "{:?}",
+            entries(&LOG)
+        );
+    }
+
+    use std::collections::BTreeMap;
+    static SWITCH_MAP: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+    /// A feature whose close hook is slow and removes its window's entry: late, it would remove
+    /// the next vault's.
+    struct Switch;
+    impl<R: Runtime> Feature<R> for Switch {
+        fn manifest_source(&self) -> &'static str {
+            A
+        }
+        fn on_workspace_open(&self, _app: &AppHandle<R>, w: &WindowCtx<'_>) {
+            let root = w.root.map(|r| r.display().to_string()).unwrap_or_default();
+            SWITCH_MAP.lock().unwrap().insert(w.label.to_string(), root);
+        }
+        fn on_workspace_close(&self, _app: &AppHandle<R>, label: &str) {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            SWITCH_MAP.lock().unwrap().remove(label);
+        }
+    }
+    static SWITCH: Switch = Switch;
+
+    #[test]
+    fn a_vault_switch_closes_inline_so_a_slow_hook_never_outlives_the_next_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = settings_with(dir.path(), &[]);
+        let app = mock_app();
+        install_features(app.handle(), vec![&SWITCH], &s);
+        workspace_open(app.handle(), "inline", Path::new("/vault-a"));
+        // the switch: close the old vault's work, then open the new one
+        workspace_close(app.handle(), "inline");
+        workspace_open(app.handle(), "inline", Path::new("/vault-b"));
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert_eq!(
+            SWITCH_MAP.lock().unwrap().get("inline").map(String::as_str),
+            Some("/vault-b"),
+            "the new vault's entry survived the old vault's slow close"
+        );
+    }
+
+    #[test]
+    fn a_vault_switch_through_blocking_frees_the_caller_and_keeps_its_order() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let s = settings_with(dir.path(), &[]);
+        let app = mock_app();
+        install_features(app.handle(), vec![&SWITCH], &s);
+        workspace_open(app.handle(), "async", Path::new("/vault-a"));
+        let handle = app.handle().clone();
+        let started = Instant::now();
+        // what `open_workspace` does: the whole ordered switch on the blocking pool
+        let switch = tauri::async_runtime::spawn(crate::commands::blocking(move || {
+            workspace_close(&handle, "async");
+            workspace_open(&handle, "async", Path::new("/vault-b"));
+            Ok(())
+        }));
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "the caller waited {:?} for a slow close hook",
+            started.elapsed()
+        );
+        tauri::async_runtime::block_on(switch).unwrap().unwrap();
+        assert_eq!(
+            SWITCH_MAP.lock().unwrap().get("async").map(String::as_str),
+            Some("/vault-b")
+        );
+    }
+
+    /// The pattern of `open_workspace`: the switch lock, the old vault's close, the new open.
+    fn switch_to(
+        app: &AppHandle<tauri::test::MockRuntime>,
+        label: &str,
+        root: &'static str,
+        now: &Mutex<String>,
+    ) {
+        app.state::<AppState>().with_switch(label, |_| {
+            workspace_close(app, label);
+            workspace_open(app, label, Path::new(root));
+            *now.lock().unwrap() = root.to_string();
+        });
+    }
+
+    #[test]
+    fn two_switches_of_one_window_never_interleave_and_the_features_follow_the_last() {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let s = settings_with(dir.path(), &[]);
+        let app = mock_app();
+        app.manage(AppState::new());
+        app.state::<AppState>().get_or_create("two");
+        install_features(app.handle(), vec![&SWITCH], &s);
+        let now = Arc::new(Mutex::new(String::new()));
+        let switches: Vec<_> = ["/a", "/b"]
+            .into_iter()
+            .map(|root| {
+                let (h, now) = (app.handle().clone(), now.clone());
+                tauri::async_runtime::spawn(crate::commands::blocking(move || {
+                    switch_to(&h, "two", root, &now);
+                    Ok(())
+                }))
+            })
+            .collect();
+        for sw in switches {
+            tauri::async_runtime::block_on(sw).unwrap().unwrap();
+        }
+        let last = now.lock().unwrap().clone();
+        assert_eq!(
+            SWITCH_MAP.lock().unwrap().get("two").map(String::as_str),
+            Some(last.as_str()),
+            "the feature's entry matches the window's final root"
+        );
+    }
+
+    #[test]
+    fn a_teardown_during_an_open_waits_for_it_and_leaves_no_entry_for_the_window() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let s = settings_with(dir.path(), &[]);
+        let app = mock_app();
+        app.manage(AppState::new());
+        app.state::<AppState>().get_or_create("gone");
+        install_features(app.handle(), vec![&SWITCH], &s);
+        let opening = {
+            let h = app.handle().clone();
+            std::thread::spawn(move || {
+                h.state::<AppState>().with_switch("gone", |_| {
+                    workspace_open(&h, "gone", Path::new("/a"));
+                    std::thread::sleep(Duration::from_millis(200));
+                });
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        // the window's `Destroyed` teardown, as `lib.rs` runs it
+        let teardown = {
+            let h = app.handle().clone();
+            std::thread::spawn(move || {
+                h.state::<AppState>().with_switch("gone", |_| {
+                    workspace_close(&h, "gone");
+                    h.state::<AppState>().remove("gone");
+                })
+            })
+        };
+        opening.join().unwrap();
+        assert!(teardown.join().unwrap().is_some());
+        assert!(
+            SWITCH_MAP.lock().unwrap().get("gone").is_none(),
+            "no entry for a dead window"
+        );
+        assert!(app.state::<AppState>().get("gone").is_none());
+        // a switch that waited behind the teardown does not bring the window back
+        let late = app.state::<AppState>().with_switch("gone", |_| ());
+        assert!(late.is_none());
+    }
+
+    #[test]
+    fn hooks_that_overrun_are_cut_struck_and_logged_and_the_next_window_still_runs_them() {
+        use crate::close::Limit;
+        use std::time::{Duration, Instant};
+        static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        static HANGS_A: Probe = Probe {
+            manifest: A,
+            log: &LOG,
+            mode: Mode::HangOnClose,
+            ddl: None,
+        };
+        static HANGS_B: Probe = Probe {
+            manifest: B,
+            log: &LOG,
+            mode: Mode::HangOnClose,
+            ddl: None,
+        };
+        static FINE: Probe = Probe {
+            manifest: C,
+            log: &LOG,
+            mode: Mode::Ok,
+            ddl: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let s = settings_with(dir.path(), &[]);
+        let app = mock_app();
+        install_features(app.handle(), vec![&HANGS_A, &HANGS_B, &FINE], &s);
+        let limit = Duration::from_millis(150);
+        let started = Instant::now();
+        let until = || Instant::now() + Duration::from_secs(30);
+        let lines = containment_tests::captured_log(|| {
+            // reverse order: C runs, then B and A are each cut at their limit
+            workspace_close_bounded(
+                app.handle(),
+                "w-1",
+                Limit {
+                    each: limit,
+                    until: Some(until()),
+                },
+            );
+        });
+        // about two limits for the two hung hooks (measured here, before anything else runs)
+        assert!(started.elapsed() < limit * 4, "{:?}", started.elapsed());
+        let log = entries(&LOG);
+        assert!(log.iter().any(|e| e == "close(w-1):probe-c"), "{log:?}");
+        assert!(
+            lines.iter().filter(|l| l.contains("took over")).count() >= 2,
+            "{lines:?}"
+        );
+        let c = app.state::<Containment>();
+        assert_eq!((c.strikes_of("probe-a"), c.strikes_of("probe-b")), (1, 1));
+        assert_eq!(c.strikes_of("probe-c"), 0);
+        // a second window: the hooks run again (strikes, not a skip list)
+        workspace_close_bounded(
+            app.handle(),
+            "w-2",
+            Limit {
+                each: limit,
+                until: Some(until()),
+            },
+        );
+        let log = entries(&LOG);
+        for want in [
+            "close(w-2):probe-a",
+            "close(w-2):probe-b",
+            "close(w-2):probe-c",
+        ] {
+            assert!(log.iter().any(|e| e == want), "{want} in {log:?}");
+        }
+        assert_eq!(c.strikes_of("probe-a"), 2);
+        // the exit does not start an exit hook of a feature whose close hook is still stuck
+        exit_until(app.handle(), Instant::now() + Duration::from_secs(30));
+        let log = entries(&LOG);
+        assert!(log.iter().any(|e| e == "exit:probe-c"), "{log:?}");
+        assert!(
+            !log.iter()
+                .any(|e| e == "exit:probe-a" || e == "exit:probe-b"),
+            "{log:?}"
+        );
+    }
+
+    #[test]
+    fn a_slow_teardown_outlives_a_short_exit_deadline_and_fast_exit_hooks_are_not_struck() {
+        use crate::close::{Limit, Teardowns};
+        use std::time::{Duration, Instant};
+        static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        static SLOW: Probe = Probe {
+            manifest: A,
+            log: &LOG,
+            mode: Mode::SlowOnClose,
+            ddl: None,
+        };
+        static FAST: Probe = Probe {
+            manifest: B,
+            log: &LOG,
+            mode: Mode::Ok,
+            ddl: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let s = settings_with(dir.path(), &[]);
+        let app = mock_app();
+        install_features(app.handle(), vec![&SLOW, &FAST], &s);
+        let teardowns = Teardowns::default();
+        let handle = app.handle().clone();
+        let until = Instant::now() + Duration::from_secs(30);
+        teardowns.begin("w-1", move || {
+            workspace_close_bounded(&handle, "w-1", Limit::until(until));
+        });
+        // the slow close hook is running
+        let c = app.state::<Containment>();
+        let t0 = Instant::now();
+        while !c.is_closing("probe-a") && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(c.is_closing("probe-a"));
+        // a short exit deadline: the exit waits for the teardown that long, then goes on
+        let exit_until_at = Instant::now() + Duration::from_millis(100);
+        let late = teardowns.wait(exit_until_at);
+        assert_eq!(late, ["w-1"], "the teardown outlives the exit deadline");
+        exit_until(app.handle(), Instant::now() + Duration::from_secs(10));
+        let log = entries(&LOG);
+        assert!(log.iter().any(|e| e == "exit:probe-b"), "{log:?}");
+        assert!(
+            !log.iter().any(|e| e == "exit:probe-a"),
+            "the slow feature's on_exit never starts while its close hook runs: {log:?}"
+        );
+        assert_eq!((c.strikes_of("probe-a"), c.strikes_of("probe-b")), (0, 0));
+        assert!(teardowns
+            .wait(Instant::now() + Duration::from_secs(10))
+            .is_empty());
+    }
+
+    #[test]
+    fn a_hook_whose_deadline_already_passed_is_skipped_and_never_struck() {
+        use std::time::{Duration, Instant};
+        static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        static FINE: Probe = Probe {
+            manifest: A,
+            log: &LOG,
+            mode: Mode::Ok,
+            ddl: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let s = settings_with(dir.path(), &[]);
+        let app = mock_app();
+        install_features(app.handle(), vec![&FINE], &s);
+        std::thread::sleep(Duration::from_millis(5));
+        exit_until(app.handle(), Instant::now() - Duration::from_millis(1));
+        assert!(
+            entries(&LOG).iter().all(|e| e != "exit:probe-a"),
+            "{:?}",
+            entries(&LOG)
+        );
+        assert_eq!(app.state::<Containment>().strikes_of("probe-a"), 0);
     }
 
     #[test]

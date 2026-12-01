@@ -357,22 +357,31 @@ pub async fn open_workspace_in_file_manager(
     .map_err(|error| AppError::Io(error.to_string()))?
 }
 
+/// Leaves the vault: ordered and uncut (the feature hooks finish before the state is cleared),
+/// but off the main thread, which a slow hook (git's save) would freeze.
 #[tauri::command]
-pub fn close_workspace(
+pub async fn close_workspace(
     root: String,
     webview: tauri::Webview,
     app: tauri::AppHandle,
 ) -> Result<(), AppError> {
-    let state = app.state::<AppState>().get_or_create(webview.label());
-    let expected_root = PathBuf::from(&root);
-    crate::commands::plugins::stop_window_work(&app, webview.label());
-    let runtime = state
-        .clear_workspace_if_current(&expected_root)
-        .map_err(|()| {
-            AppError::InvalidPath("Workspace changed before it could be closed".into())
-        })?;
-    drop_workspace_runtime_off_thread(runtime);
-    Ok(())
+    let label = webview.label().to_string();
+    crate::commands::blocking(move || {
+        let expected_root = PathBuf::from(&root);
+        app.state::<AppState>()
+            .with_switch(&label, |state| {
+                crate::commands::plugins::stop_window_work(&app, &label);
+                let runtime = state
+                    .clear_workspace_if_current(&expected_root)
+                    .map_err(|()| {
+                        AppError::InvalidPath("Workspace changed before it could be closed".into())
+                    })?;
+                drop_workspace_runtime_off_thread(runtime);
+                Ok(())
+            })
+            .unwrap_or_else(|| Err(window_gone()))
+    })
+    .await
 }
 
 /// The terminals found on this machine for the Default Terminal dropdown. Probes the disk (and the
@@ -488,12 +497,30 @@ fn allow_standalone_assets(app: &tauri::AppHandle, file: &Path) {
     }
 }
 
+/// The window closed while a switch waited for its lock.
+fn window_gone() -> AppError {
+    AppError::NotFound("the window was closed".into())
+}
+
 fn prepare_workspace_state(
     app: &tauri::AppHandle,
     label: &str,
     path: &str,
 ) -> Result<WorkspaceInfo, AppError> {
     let root = canonicalize_workspace_root(path)?;
+    app.state::<AppState>()
+        .with_switch(label, |state| prepare_locked(app, label, &root, state))
+        .unwrap_or_else(|| Err(window_gone()))
+}
+
+/// The open, under the window's switch lock.
+fn prepare_locked(
+    app: &tauri::AppHandle,
+    label: &str,
+    root: &Path,
+    state: &Arc<WorkspaceState>,
+) -> Result<WorkspaceInfo, AppError> {
+    let root = root.to_path_buf();
     crate::logging::register_vault_root(&root);
     let canonical_path = root.to_string_lossy().to_string();
 
@@ -501,8 +528,6 @@ fn prepare_workspace_state(
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| canonical_path.clone());
-
-    let state = app.state::<AppState>().get_or_create(label);
 
     // Plugin streams/processes belong to the vault being left.
     crate::commands::plugins::stop_window_work(app, label);
@@ -661,13 +686,16 @@ fn epoch_is_current(state: &WorkspaceState, captured: u64) -> bool {
     state.workspace_epoch.load(Ordering::SeqCst) == captured
 }
 
+/// Opens a vault in this window: the old vault's work is closed first, in order and uncut, off
+/// the main thread (see `close_workspace`).
 #[tauri::command]
-pub fn open_workspace(
+pub async fn open_workspace(
     path: String,
     webview: tauri::Webview,
     app: tauri::AppHandle,
 ) -> Result<WorkspaceInfo, AppError> {
-    prepare_workspace_state(&app, webview.label(), &path)
+    let label = webview.label().to_string();
+    crate::commands::blocking(move || prepare_workspace_state(&app, &label, &path)).await
 }
 
 /// Bundled workspace restore payload. Replaces the four-step `open_workspace`
@@ -889,7 +917,21 @@ pub(crate) fn watch_standalone_file_impl(
         .canonicalize()
         .map_err(|e| AppError::Io(e.to_string()))?;
 
-    let state = app.state::<AppState>().get_or_create(label);
+    app.state::<AppState>()
+        .with_switch(label, |state| {
+            watch_standalone_locked(app, label, &file, state)
+        })
+        .unwrap_or_else(|| Err(window_gone()))
+}
+
+/// The standalone file's watch, under the window's switch lock.
+fn watch_standalone_locked(
+    app: &tauri::AppHandle,
+    label: &str,
+    file: &Path,
+    state: &Arc<WorkspaceState>,
+) -> Result<(), AppError> {
+    let file = file.to_path_buf();
     crate::commands::plugins::stop_window_work(app, label);
     allow_standalone_assets(app, &file);
     let epoch = state.workspace_epoch.fetch_add(1, Ordering::SeqCst) + 1;
@@ -902,19 +944,20 @@ pub(crate) fn watch_standalone_file_impl(
         .map_err(|e| AppError::Io(e.to_string()))?;
 
     let mut guard = state.watcher_handle.write();
-    if epoch_is_current(&state, epoch) {
+    if epoch_is_current(state, epoch) {
         *guard = Some(watcher);
     }
     Ok(())
 }
 
 #[tauri::command]
-pub fn watch_standalone_file(
+pub async fn watch_standalone_file(
     path: String,
     webview: tauri::Webview,
     app: tauri::AppHandle,
 ) -> Result<(), AppError> {
-    watch_standalone_file_impl(&app, webview.label(), &path)
+    let label = webview.label().to_string();
+    crate::commands::blocking(move || watch_standalone_file_impl(&app, &label, &path)).await
 }
 
 // --- Session persistence (stored in app data dir) ---

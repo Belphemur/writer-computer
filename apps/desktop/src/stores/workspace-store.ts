@@ -5,6 +5,11 @@ import * as tauri from "@/lib/tauri";
 import { getParentDir } from "@/lib/paths";
 import { getPreference, setPreference } from "@/lib/preferences";
 import { persistTabs, loadSession } from "@/lib/session";
+import { flushBounded } from "@/lib/close-window";
+import {
+  registerBeforeWindowClose,
+  runBeforeWindowClose,
+} from "@/lib/features/before-window-close";
 import { installDeviceTabsSync } from "@/lib/device-tabs";
 import { getEditorSessionSnapshot, useEditorStore } from "@/stores/editor-store";
 
@@ -165,8 +170,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   closeWorkspace: async () => {
     const root = get().root;
     if (!root) return;
-    const snapshot = getEditorSessionSnapshot(useEditorStore.getState());
-    persistTabs(root, snapshot);
+    // the one flush list (session, dirty files, features' pending writes), bounded, before the
+    // editor state it reads is cleared
+    await flushBounded(runBeforeWindowClose);
     await tauri.closeWorkspace(root);
     if (get().root !== root) return;
     useEditorStore.setState({
@@ -436,6 +442,10 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
 
 // Recent workspaces are hydrated by resolveStartup() via get_startup_state before the first render.
 
+/** Saves this window's session now (cancels the debounce). Resolves when written; a flusher of
+ *  `lib/features/before-window-close.ts` (the close flow and `beforeunload` both run it). */
+export let flushSessionNow: () => Promise<void> = () => Promise.resolve();
+
 // Save session whenever tabs change (debounced) and on window close
 if (typeof window !== "undefined") {
   let sessionSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -449,7 +459,7 @@ if (typeof window !== "undefined") {
       const root = useWorkspaceStore.getState().root;
       if (!root) return;
       const snapshot = getEditorSessionSnapshot(useEditorStore.getState());
-      persistTabs(root, snapshot);
+      void persistTabs(root, snapshot);
     }, 500);
   });
 
@@ -458,11 +468,13 @@ if (typeof window !== "undefined") {
     snapshot: () => getEditorSessionSnapshot(useEditorStore.getState()),
   });
 
-  window.addEventListener("beforeunload", () => {
+  flushSessionNow = () => {
     if (sessionSaveTimer) clearTimeout(sessionSaveTimer);
     const root = useWorkspaceStore.getState().root;
-    if (!root) return;
+    if (!root) return Promise.resolve();
     const snapshot = getEditorSessionSnapshot(useEditorStore.getState());
-    persistTabs(root, snapshot);
-  });
+    return persistTabs(root, snapshot);
+  };
 }
+
+registerBeforeWindowClose("core.session", () => flushSessionNow());

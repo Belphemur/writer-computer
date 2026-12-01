@@ -14,9 +14,11 @@ interface Session {
 export function persistTabs(
   workspaceRoot: string,
   snapshot: { tabs: SessionTabData[]; activeIndex: number | null },
-): void {
-  void saveSession(workspaceRoot, snapshot.tabs, snapshot.activeIndex);
-  void shareDeviceTabs(workspaceRoot, snapshot.tabs, snapshot.activeIndex);
+): Promise<void> {
+  return Promise.all([
+    saveSession(workspaceRoot, snapshot.tabs, snapshot.activeIndex),
+    shareDeviceTabs(workspaceRoot, snapshot.tabs, snapshot.activeIndex),
+  ]).then(() => undefined);
 }
 
 /** The local restore only (no sharing): gated by `workspace.restore-open-files`. */
