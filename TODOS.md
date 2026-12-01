@@ -72,6 +72,16 @@ Done in code and tested (Rust and jsdom). Not yet seen in a running app. One lin
 
 Open code tasks.
 
+- Review: OpenCode auto mode answers codemode calls and read-only shell commands itself; every unquoted glob, brace, `=word`, expansion and `cd` asks (`ls *.md` asks), `jq` is off the read-only list (decided in auto mode).
+- Review: in auto, codemode answers every inner MCP action, writes by any enabled global MCP server included (the user said "fully"). Decide whether to limit it to Writer's own tools.
+- Review: Python sandbox: online runs are refused on Linux (the shared network namespace exposes localhost and abstract sockets) and deny unix sockets and localhost on macOS but not the Mac's own LAN address; the Landlock fallback fails closed with a libc seccomp filter (socket, x32, io_uring); the environment cache is LRU-bound (8 envs, 2 GiB); `run_python` stays allowed in plan mode, with package names as a known low-bandwidth channel (decided in auto mode).
+- Review: OpenCode (#9): a user config that loads too slowly is skipped for the rest of that server's life, not retried on the next start (decided in auto mode).
+- Review: opening a file (#4): any exec bit refuses the open unless the file is a note, image, PDF, base or drawing (code files with the bit are refused); a Linux noexec mount ignores the bit (decided in auto mode).
+- Review: OpenCode titles: a first line that reads like a refusal is refused as a title; a title session whose create times out client-side but succeeds on the server is not cleaned up later (open point).
+- Review: window close (#10): the close budget is 8 s (was 6 s; git's signed close commit needs it); off macOS the window flushes the one before-window-close list (dirty files, session, Excalidraw, agent chats) before it destroys itself, Rust destroys it after 8 s; vault switches are async and serialized per window (decided in auto mode).
+- Needs you: #10 is finished, reviewed and staged in `.claude/worktrees/issue-10` but NOT committed: 1Password signing was locked overnight. Unlock it, then: commit it signed, rebase onto `writer-computer-agents`, add its CHANGELOG line, run `vp check` from the repo root, push. On KDE, check: the X closes only that window at once, an unsaved edit survives, closing a window mid-open, "Close workspace" with an unsaved edit.
+- Needs you: close or comment on the GitHub issues (my comments are blocked in auto mode): #3, #4 and #9 landed with "Fixes" and should be closed; #8 and #10 need a Linux log from the reporter.
+- Needs you: the Linux half of the Python sandbox (bubblewrap, Landlock, seccomp) has only been compiled by CI; run it once on a real Linux box.
 - [ ] Review: the IPC wrapper logs raw error text, which can contain vault-relative paths
 
 **Git: gix for everything but push and LFS, and Clone from Git** ([ADR gix](docs/decisions/2026-11-24-use-gix-for-everything-but-push-and-lfs.md), [ADR clone](docs/decisions/2026-11-24-start-a-workspace-from-a-git-repository.md), [`SPECs/git-sync-spec.md`](SPECs/git-sync-spec.md)); in order, 1 and 2 in parallel
