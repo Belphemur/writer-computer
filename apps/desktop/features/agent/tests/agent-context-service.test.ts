@@ -60,14 +60,14 @@ describe("agent.context", () => {
       fromLine: 3,
       toLine: 4,
     } as const;
-    await service.attachSelection(sel);
+    await service.attachSelections([sel]);
     let s = useAgentStore.getState();
     expect(s.drafts[s.activeChatId!]!.mentions).toEqual([sel]);
     expect(usePaneStore.getState().open).toBe(true);
     // the exact same snapshot again is one pin; a different snapshot stacks
-    await service.attachSelection(sel);
+    await service.attachSelections([sel]);
     expect(s.drafts[s.activeChatId!]!.mentions).toHaveLength(1);
-    await service.attachSelection({ ...sel, toLine: 5 });
+    await service.attachSelections([{ ...sel, toLine: 5 }]);
     s = useAgentStore.getState();
     expect(s.drafts[s.activeChatId!]!.mentions).toEqual([sel, { ...sel, toLine: 5 }]);
     // no token went into the text: a pin has none

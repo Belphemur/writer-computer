@@ -202,6 +202,10 @@ Pure-helper tests (`computeToggleSelection`-style) catch math bugs but not focus
 
 When a widget has a click → dispatch → mode-change cycle, mount a real `EditorView` with two instances and simulate clicks. Assert against `view.state.selection.main` and `view.state.field(foldExtension)`, not against helper outputs.
 
+## Commands over several ranges: map every range or say it is main-only
+
+Cmd/Ctrl+click, Cmd+D and Cmd+Shift+L make real multi-range selections (`multiRangeSelection`), so a command no longer sees one caret. A command either handles every range (`state.changeByRange`, or iterate `state.selection.ranges`) or says in a comment that it acts on the main range only (`state.selection.main`) and why. Many formatting, list and table commands are main-only today; that is allowed if stated, never an accident. Pointer handlers that place a caret must honour the add-range click (`clickAddsSelectionRange`): `listPrefixMouseHandler` adds a caret instead of collapsing. The agent reads every non-empty range (one quote each, capped by `MAX_SELECTION_RANGES`), so any new reader of the selection should go through `getActiveSelections` / `selectionsOf` rather than `selection.main`.
+
 ## Per-block horizontal scroll goes through a decoration, not a scroll container
 
 Code lines don't wrap (`white-space: pre`). A block is a run of sibling `.cm-line`s with nothing wrapping them, so there is no element to give `overflow-x: auto`. Don't make the lines themselves scroll containers either: `drawSelection` paints the caret and selection in layers beside the content, so a natively scrolled line leaves them stale until the next update, and CodeMirror's scroll-into-view (`scrollRectIntoView` walks every ancestor whose `scrollWidth` exceeds its `clientWidth`) would scroll one line out of step with its block.

@@ -1,5 +1,5 @@
-import { isTabPinnable, isTabPinned, useEditorStore } from "@/stores/editor-store";
-import { openFileSelection, openSettings } from "./editor-api";
+import { NO_SELECTION, isTabPinnable, isTabPinned, useEditorStore } from "@/stores/editor-store";
+import { openSettings } from "./editor-api";
 import type { DocumentStats } from "@/lib/document-stats";
 
 export type { OpenFile, Tab, Location, FileLocation, SessionTab } from "@/stores/editor-store";
@@ -35,16 +35,16 @@ export function useActiveFilePath() {
   return useEditorStore((s) => s.activeFilePath);
 }
 
-/** The active file's live editor selection (`getActiveSelection`, reactively): null unless the
- *  active tab's editor holds a non-collapsed selection. The live-selection chip subscribes to
- *  this; the lines and text derive from the in-memory document through the one computation,
- *  `openFileSelection`. */
-export function useActiveSelection() {
-  const path = useActiveFilePath();
-  const range = useEditorStore((s) => (path ? (s.openFiles.get(path)?.selection ?? null) : null));
-  const content = useEditorStore((s) => (path ? (s.openFiles.get(path)?.content ?? "") : ""));
-  if (!path || !range) return null;
-  return openFileSelection({ path, content, selection: range });
+/** The active file's live selection ranges (the store's mirror, empty when collapsed or
+ *  swapped away). The list changes identity only when the selection does, not on every keystroke,
+ *  so a chip row can subscribe to it; lines and text are read on render through
+ *  `getActiveSelections`. */
+export function useActiveSelectionRanges() {
+  return useEditorStore((s) =>
+    s.activeFilePath
+      ? (s.openFiles.get(s.activeFilePath)?.selections ?? NO_SELECTION)
+      : NO_SELECTION,
+  );
 }
 
 export function useResolvedDocumentTitle(path: string | null) {

@@ -2,6 +2,9 @@
 // `@` does (the pure part is `mentionPatch`): the user sees the pills and can edit before sending.
 import { openAgentPane } from "@features/agent/web/hooks/agent-api";
 import { EMPTY_DRAFT, useAgentStore } from "@features/agent/web/stores/agent-store";
+import { MAX_SELECTION_RANGES } from "@/hooks/editor-api";
+import { contextRefKey } from "./context-text";
+import { showSelectionLimitNotice } from "./selection";
 import type { ChatId, SelectionRef } from "./events";
 import { mentionPatch, type MentionTarget } from "./mentions";
 
@@ -31,17 +34,29 @@ export function attachNotesToDraft(paths: readonly string[]): void {
     );
 }
 
-/** Snapshots a selection into the active chat's draft as a pin (a new chat when there is none)
- *  and opens the pane. A pin is a snapshot: what the user saw when pinning is what is sent.
- *  Several pins stack; pinning the exact same snapshot twice is one pin. */
-export function attachSelectionToDraft(sel: SelectionRef): void {
+/** Snapshots selections (one per range, in order) into the active chat's draft as pins (a new
+ *  chat when there is none) and opens the pane. The one pin path: the right-click item and a
+ *  drop onto the composer both end here. A pin is a snapshot: what the user saw when pinning is
+ *  what is sent. Several pins stack (at most `MAX_SELECTION_RANGES` per message, else none and a notice);
+ *  pinning the exact same snapshot twice is one pin. */
+export function attachSelectionsToDraft(sels: readonly SelectionRef[]): void {
+  if (sels.length === 0) return;
   const chatId = ensureChat();
   if (chatId === null) return;
   const store = useAgentStore.getState();
   const draft = store.drafts[chatId] ?? EMPTY_DRAFT;
-  if (
-    draft.mentions.some((m) => m.kind === "selection" && JSON.stringify(m) === JSON.stringify(sel))
-  )
+  const mentions = [...draft.mentions];
+  const known = new Set(mentions.map(contextRefKey));
+  // the same snapshot twice, in the draft or in `sels`, is one pin
+  const fresh = sels.filter((s) => {
+    const key = contextRefKey(s);
+    if (known.has(key)) return false;
+    known.add(key);
+    return true;
+  });
+  if (mentions.filter((m) => m.kind === "selection").length + fresh.length > MAX_SELECTION_RANGES) {
+    showSelectionLimitNotice();
     return;
-  store.setDraft(chatId, { mentions: [...draft.mentions, sel] });
+  }
+  if (fresh.length > 0) store.setDraft(chatId, { mentions: [...mentions, ...fresh] });
 }

@@ -1,7 +1,9 @@
 import { isolateHistory } from "@codemirror/commands";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type DragEvent } from "react";
 import { showEditorNotice } from "@/components/editor-area/editor-notice-store";
-import { mentionInDraft } from "@features/agent/web/lib/attach-notes";
+import { attachSelectionsToDraft, mentionInDraft } from "@features/agent/web/lib/attach-notes";
+import { selectionDropOf, showSelectionLimitNotice } from "@features/agent/web/lib/selection";
+import { hasEditorDragSource } from "@/lib/editor-drag-source";
 import {
   decideAgentPermission,
   hasPendingAgentPermission,
@@ -166,6 +168,36 @@ export function Composer({
     },
     [chatId, projectPath],
   );
+  // Text dragged out of a note (HTML5 drag, its source on the drag) pins as "Add selection to
+  // chat" does: the same pin entry, never a second path, one pin per dragged range. Any other drop
+  // (and a source that cannot be pinned: another vault) is left to the editor. `enter` counts
+  // dragenter/dragleave pairs so the highlight does not flicker over children (WebKit).
+  const dragDepth = useRef(0);
+  const selectionDrop = {
+    onDragEnter: (e: DragEvent<HTMLElement>) => {
+      if (!hasEditorDragSource(e.dataTransfer)) return;
+      dragDepth.current += 1;
+      setDropOver(true);
+    },
+    onDragOver: (e: DragEvent<HTMLElement>) => {
+      if (hasEditorDragSource(e.dataTransfer)) e.preventDefault();
+    },
+    onDragLeave: (e: DragEvent<HTMLElement>) => {
+      if (!hasEditorDragSource(e.dataTransfer)) return;
+      dragDepth.current = Math.max(0, dragDepth.current - 1);
+      if (dragDepth.current === 0) setDropOver(false);
+    },
+    onDrop: (e: DragEvent<HTMLElement>) => {
+      dragDepth.current = 0;
+      if (!hasEditorDragSource(e.dataTransfer)) return;
+      setDropOver(false);
+      const { refs, tooMany } = selectionDropOf(e.dataTransfer, getWorkspaceRoot());
+      if (refs.length === 0 && !tooMany) return;
+      e.preventDefault();
+      if (tooMany) showSelectionLimitNotice();
+      else attachSelectionsToDraft(refs);
+    },
+  };
   const latestAttach = useRef(attachFiles);
   latestAttach.current = attachFiles;
   useEffect(
@@ -482,7 +514,7 @@ export function Composer({
   });
 
   return (
-    <div ref={wrapRef} className="relative">
+    <div ref={wrapRef} className="relative" {...selectionDrop}>
       {menu && (
         <SuggestionMenu
           id={listId}

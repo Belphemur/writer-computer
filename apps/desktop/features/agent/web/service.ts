@@ -8,9 +8,9 @@ export const agentContextService: AgentContextService = {
     const { attachNotesToDraft } = await import("./lib/attach-notes");
     attachNotesToDraft(paths);
   },
-  async attachSelection(sel) {
-    const { attachSelectionToDraft } = await import("./lib/attach-notes");
-    attachSelectionToDraft(sel);
+  async attachSelections(sels) {
+    const { attachSelectionsToDraft } = await import("./lib/attach-notes");
+    attachSelectionsToDraft(sels);
   },
 };
 

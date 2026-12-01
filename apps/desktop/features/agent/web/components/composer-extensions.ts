@@ -5,6 +5,8 @@
  * the document, the clipboard and the sent prompt keep the token string. Pure CodeMirror, no
  * React: the model is testable with an `EditorState` (see features/agent/tests/agent-composer-pills.test.ts).
  */
+import { getWorkspaceRoot } from "@/hooks/workspace-api";
+import { selectionDropOf } from "@features/agent/web/lib/selection";
 import { history, historyKeymap, standardKeymap } from "@codemirror/commands";
 import {
   EditorSelection,
@@ -119,11 +121,21 @@ export function pillMouse(): Extension {
 const pillElement = (t: EventTarget | null) =>
   t instanceof Element ? t.closest<HTMLElement>(".agent-pill") : null;
 
+const claimsEditorDrop = (data: DataTransfer | null) => {
+  const { refs, tooMany } = selectionDropOf(data, getWorkspaceRoot());
+  return refs.length > 0 || tooMany;
+};
+
 /** A paste or drop that carries images attaches them instead of inserting anything; text-only
- *  transfers fall through to the editor. */
+ *  transfers fall through to the editor. Text dragged from a note is claimed too when it can be pinned
+ *  (never inserted: the composer box pins it); one that cannot (another vault) is plain text. */
 function imageTransfer(onImageFiles: (files: File[]) => void): Extension {
   const take = (e: ClipboardEvent | DragEvent) => {
     const data = "clipboardData" in e ? e.clipboardData : e.dataTransfer;
+    if (e.type === "drop" && claimsEditorDrop(data)) {
+      e.preventDefault();
+      return true;
+    }
     const files = data ? chatFilesOfTransfer(data) : [];
     if (files.length === 0) return false;
     e.preventDefault();

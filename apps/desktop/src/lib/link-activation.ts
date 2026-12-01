@@ -46,10 +46,17 @@ interface Gesture {
 
 const MIDDLE = 1;
 
+/** Is the platform's own modifier down: Cmd on macOS (Ctrl+click is the context menu there), Ctrl
+ *  elsewhere. The one rule behind the link gestures and the editor's add-a-range click. */
+export function hasPlatformModifier(
+  g: Pick<Gesture, "metaKey" | "ctrlKey">,
+  platform: Platform = detectPlatform(),
+): boolean {
+  return platform === "macos" ? g.metaKey : g.ctrlKey;
+}
+
 function modifierIntent(g: Gesture, platform: Platform): LinkIntent {
-  // Ctrl+click is the context menu on macOS, so only Cmd counts there.
-  const mod = platform === "macos" ? g.metaKey : g.ctrlKey;
-  if (!mod) return "current";
+  if (!hasPlatformModifier(g, platform)) return "current";
   return g.shiftKey ? "new-tab-active" : "new-tab-background";
 }
 
@@ -66,8 +73,7 @@ export function linkIntent(g: Gesture, platform: Platform = detectPlatform()): L
  *  binding leaves it to CodeMirror instead of opening the link. Other surfaces keep treating it as
  *  a plain click (`linkIntent` is unchanged). */
 function isShiftExtend(g: Gesture, platform: Platform = detectPlatform()): boolean {
-  const mod = platform === "macos" ? g.metaKey : g.ctrlKey;
-  return g.shiftKey && !mod && (g.button ?? 0) === 0;
+  return g.shiftKey && !hasPlatformModifier(g, platform) && (g.button ?? 0) === 0;
 }
 
 /** The keyboard twin: `Enter` is a left click, `Cmd/Ctrl+Enter` a modifier click. */

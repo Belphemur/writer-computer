@@ -13,10 +13,10 @@ export interface AgentContextService {
   /** Attach notes (vault-relative paths) to the draft of the active chat, as `@` mentions do, and
    *  show the pane. A new chat is made when none is open. */
   attachNotes(paths: readonly string[]): Promise<void>;
-  /** Snapshot a text selection (a `selection` ref: path, lines and the quoted text) into the
-   *  draft of the active chat as a pin, and show the pane. A new chat is made when none is
-   *  open. */
-  attachSelection(sel: SelectionRef): Promise<void>;
+  /** Snapshot text selections (`selection` refs: path, lines and the quoted text, one per
+   *  selected range) into the draft of the active chat as pins, and show the pane. A new chat is
+   *  made when none is open. */
+  attachSelections(sels: readonly SelectionRef[]): Promise<void>;
 }
 
 /** The service id of the chats, one of the manifest's `provides`. */

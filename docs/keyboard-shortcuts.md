@@ -159,15 +159,16 @@ Every other table action (add or delete rows and columns, sort, align, transpose
 
 These also apply while you are typing in a note.
 
-<!-- Inherited from CodeMirror's basic setup. -->
+<!-- Inherited from CodeMirror's basic setup. Several ranges: `multiRangeSelection` in `editor-extensions.ts` (add-range click = the platform modifier, as for links; a press on a link opens the link and adds no range). The agent sends each range as its own quote, up to `MAX_SELECTION_RANGES`. Commands outside CodeMirror's own act on the main range only unless they use `changeByRange` (docs/editor.md). -->
 
 | Shortcut             | Action                               |
 | -------------------- | ------------------------------------ |
 | Cmd+Z                | Undo                                 |
 | Cmd+Shift+Z          | Redo                                 |
 | Cmd+A                | Select all                           |
-| Cmd+D                | Select next occurrence               |
-| Cmd+Shift+L          | Select all occurrences               |
+| Cmd+D                | Add the next occurrence as a range   |
+| Cmd+Shift+L          | Select all occurrences as ranges     |
+| Cmd+click or drag    | Add a range (Ctrl on Linux)          |
 | Alt+ArrowUp          | Move line up                         |
 | Alt+ArrowDown        | Move line down                       |
 | Alt+Shift+ArrowUp    | Copy line up                         |

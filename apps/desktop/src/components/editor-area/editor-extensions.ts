@@ -1,5 +1,6 @@
 import { EditorView, ViewPlugin, drawSelection } from "@codemirror/view";
-import { type Compartment, type Extension, Prec } from "@codemirror/state";
+import { hasPlatformModifier } from "@/lib/link-activation";
+import { type Compartment, EditorState, type Extension, Prec } from "@codemirror/state";
 import { html } from "@codemirror/lang-html";
 import { markdown } from "@codemirror/lang-markdown";
 import { history } from "@codemirror/commands";
@@ -17,6 +18,7 @@ import { featureEditorExtensions } from "@/lib/features/editor-extensions";
 import { editorNotePath } from "@/lib/editor-views";
 import { calloutDecorations } from "./callout-decorations";
 import { dragFreezeExtensions } from "./drag-selection-gate";
+import { editorSelectionDragExtension } from "./editor-selection-drag";
 import { editorBodyContextMenuExtension } from "./editor-body-menu";
 import { editorClipboardExtension } from "./editor-clipboard";
 import { imageInsertExtension } from "./editor-image-insert";
@@ -83,16 +85,16 @@ export function storeSyncExtension(getFilePath: () => string): Extension {
     const isSwap = update.transactions.some((tr) => tr.isUserEvent("writer"));
     const path = getFilePath();
     if (isSwap) {
-      if (lastPath && lastPath !== path) editorApi.updateSelection(lastPath, null);
-      editorApi.updateSelection(path, null);
+      if (lastPath && lastPath !== path)
+        editorApi.updateSelections(lastPath, editorApi.NO_SELECTION);
+      editorApi.updateSelections(path, editorApi.NO_SELECTION);
     }
     if (update.docChanged && !isSwap) {
       editorApi.updateContent(path, update.state.doc.toString());
     }
     if (update.selectionSet && !isSwap) {
       editorApi.updateCursorPos(path, update.state.selection.main.head);
-      const { from, to } = update.state.selection.main;
-      editorApi.updateSelection(path, from === to ? null : { from, to });
+      editorApi.updateSelections(path, editorApi.nonEmptyRanges(update.state.selection));
     }
     if (update.docChanged || update.selectionSet) {
       useEditorSearchStore.getState().bumpDocVersion(update.view);
@@ -100,6 +102,15 @@ export function storeSyncExtension(getFilePath: () => string): Extension {
     lastPath = path;
   });
 }
+
+// Several selected ranges in one note: Cmd (macOS) / Ctrl (elsewhere) plus a click or drag adds a
+// range, the platform modifier the links use (`hasPlatformModifier`). A press on a link is claimed
+// by the link binding first (it opens the link, no range is added); anywhere else it adds a range.
+// The agent ships each non-empty range as its own selection (spec 3.11).
+export const multiRangeSelection = [
+  EditorState.allowMultipleSelections.of(true),
+  EditorView.clickAddsSelectionRange.of((event) => hasPlatformModifier(event)),
+];
 
 // The HTML dialect lang-markdown parses inline and block HTML with. Its
 // default auto-closes a tag as soon as its `>` is typed; in prose that puts
@@ -131,6 +142,7 @@ export function createEditorExtensions(
     // pointerdown selection snapshot; the unfreeze on pointerup re-asserts
     // selection so a single rebuild runs against the final live ranges.
     dragFreezeExtensions,
+    multiRangeSelection,
     drawSelection(),
     prosemarkBaseThemeSetup(),
     headingWeightHighlight,
@@ -150,6 +162,7 @@ export function createEditorExtensions(
     tagDecorations(),
     markdownFormatting,
     storeSyncExtension(getFilePath),
+    editorSelectionDragExtension(),
     editorClipboardExtension(getFilePath),
     imageInsertExtension(getFilePath, isDisposed),
     focusOnRevealExtension(isDisposed),

@@ -8,9 +8,11 @@ import {
   createTasksTab,
   useEditorStore,
   type OpenFile,
+  type SelectionRange,
 } from "@/stores/editor-store";
 import { pageKind, type GraphLocation, type Location } from "@/components/editor-area/page-kinds";
 export type { OpenFile, Tab, SessionTab, LinkOpenOutcome } from "@/stores/editor-store";
+export { NO_SELECTION } from "@/stores/editor-store";
 
 export function getOpenFile(path: string) {
   return useEditorStore.getState().openFiles.get(path) ?? null;
@@ -46,12 +48,12 @@ export function updateCursorPos(path: string, pos: number) {
   useEditorStore.getState().updateCursorPos(path, pos);
 }
 
-export function updateSelection(path: string, selection: { from: number; to: number } | null) {
-  useEditorStore.getState().updateSelection(path, selection);
+export function updateSelections(path: string, selections: readonly SelectionRange[]) {
+  useEditorStore.getState().updateSelections(path, selections);
 }
 
-/** The active file's live selection, as the agent's auto path reads it: 1-based lines and the
- *  text from the in-memory document (unsaved edits count, the open-tabs decision). */
+/** One selected range of the active file: 1-based lines and the text from the in-memory document
+ *  (unsaved edits count, the open-tabs decision). */
 export interface ActiveSelection {
   path: string;
   fromLine: number;
@@ -59,45 +61,74 @@ export interface ActiveSelection {
   text: string;
 }
 
-/** The 1-based start and end line of the offsets `from`/`to` in `content` (`\n` separated; a
- *  `\r` before it is part of the line's text, so CRLF content numbers the same). The one
- *  computation behind `openFileSelection` and the agent's pin builder
+/** Most selection ranges a message carries (`Mod-d` and `Mod-Shift-l` can make thousands). The
+ *  number only: the agent enforces it once over everything it would send (`contextForSend`, the
+ *  pin entry); the sources (live selection, the right-click item) pass every range through, and a
+ *  drag too long to carry says so with a marker flavour instead of a list. */
+export const MAX_SELECTION_RANGES = 20;
+
+/** The ranges `ranges` (document order, as CodeMirror keeps them) of `content` as
+ *  `ActiveSelection`s: offsets clamped to the document (a range mirrored before a shrinking edit
+ *  cannot read past it), lines counted in ONE forward pass over the ranges (CRLF numbers like LF:
+ *  only `\n` counts, a `\r` is part of the line's text). The one line computation behind the
+ *  store reads (`openFileSelections`), the drag source and the agent's pin builder
  *  (`features/agent/web/lib/selection.ts`). */
-export function selectionLines(
+export function selectionsOf(
+  path: string,
   content: string,
-  from: number,
-  to: number,
-): { fromLine: number; toLine: number } {
-  const fromLine = content.slice(0, from).split("\n").length;
-  return { fromLine, toLine: fromLine + content.slice(from, to).split("\n").length - 1 };
-}
-
-/** The selection a store entry mirrors: 1-based lines and text from the in-memory document; null
- *  when collapsed or gone. The one computation `getActiveSelection` and `useActiveSelection`
- *  share. Offsets are clamped so a selection mirrored before a shrinking edit cannot read past
- *  the document. */
-export function openFileSelection(
-  file: Pick<OpenFile, "path" | "content" | "selection">,
-): ActiveSelection | null {
-  if (!file.selection || file.selection.from === file.selection.to) return null;
-  const from = Math.max(0, Math.min(file.selection.from, file.content.length));
-  const to = Math.max(0, Math.min(file.selection.to, file.content.length));
-  const { fromLine, toLine } = selectionLines(file.content, from, to);
-  return {
-    path: file.path,
-    fromLine,
-    toLine,
-    text: file.content.slice(from, to),
+  ranges: readonly SelectionRange[],
+): ActiveSelection[] {
+  let pos = 0;
+  let line = 1;
+  const advance = (to: number) => {
+    for (let i = content.indexOf("\n", pos); i !== -1 && i < to; i = content.indexOf("\n", i + 1))
+      line++;
+    pos = to;
   };
+  return ranges.flatMap((r) => {
+    const from = Math.max(0, Math.min(r.from, content.length));
+    const to = Math.max(0, Math.min(r.to, content.length));
+    if (from >= to) return [];
+    if (from < pos) [pos, line] = [0, 1]; // out of order: count again from the top
+    advance(from);
+    const fromLine = line;
+    advance(to);
+    return [{ path, text: content.slice(from, to), fromLine, toLine: line }];
+  });
 }
 
-/** The live selection of the ACTIVE file: null unless the active tab's editor currently holds a
- *  non-collapsed selection. The mirror clears on a swap, a reload and the view going away, so a
- *  selection a tab switched away from cannot leak here (the agent ships no stale selection). */
-export function getActiveSelection(): ActiveSelection | null {
+/** The non-empty ranges of a CodeMirror selection, in document order: what the store mirrors and
+ *  the drag carries. */
+export function nonEmptyRanges(selection: {
+  ranges: readonly { from: number; to: number; empty: boolean }[];
+}): SelectionRange[] {
+  return selection.ranges.filter((r) => !r.empty).map(({ from, to }) => ({ from, to }));
+}
+
+/** The ranges a store entry mirrors, as selections of the in-memory document; empty when
+ *  collapsed or gone. The one read `getActiveSelections` shares (the mirror holds non-empty
+ *  ranges only). */
+export function openFileSelections(
+  file: Pick<OpenFile, "path" | "content" | "selections">,
+): ActiveSelection[] {
+  return selectionsOf(file.path, file.content, file.selections);
+}
+
+/** How many ranges the ACTIVE file's editor holds selected: a cheap count, so a caller can refuse
+ *  a huge selection before computing lines for it. */
+export function getActiveSelectionCount(): number {
+  const { activeFilePath, openFiles } = useEditorStore.getState();
+  return (activeFilePath ? openFiles.get(activeFilePath)?.selections.length : 0) ?? 0;
+}
+
+/** The live selections of the ACTIVE file, in document order: empty unless the active tab's
+ *  editor currently holds a non-collapsed selection. The mirror clears on a swap, a reload and the
+ *  view going away, so a selection a tab switched away from cannot leak here (the agent ships no
+ *  stale selection). */
+export function getActiveSelections(): ActiveSelection[] {
   const { activeFilePath, openFiles } = useEditorStore.getState();
   const file = activeFilePath ? openFiles.get(activeFilePath) : undefined;
-  return file ? openFileSelection(file) : null;
+  return file ? openFileSelections(file) : [];
 }
 
 export function updateScrollPos(path: string, pos: number) {

@@ -18,6 +18,12 @@ import {
   type SerializedLocation,
 } from "@/components/editor-area/page-kinds";
 
+/** A non-collapsed selection range, document offsets. */
+export type SelectionRange = { from: number; to: number };
+
+/** The shared "nothing selected" list (stable identity, so subscribers do not re-render). */
+export const NO_SELECTION: readonly SelectionRange[] = [];
+
 export interface OpenFile {
   path: string;
   frontmatter: string | null;
@@ -31,10 +37,11 @@ export interface OpenFile {
   reloadVersion: number;
   scrollPos: number;
   cursorPos: number;
-  /** The live editor's non-collapsed selection (document offsets), mirrored by
-   *  `storeSyncExtension`. Null once collapsed, swapped or reloaded away, or the view went
-   *  away: a stale one must never be read back (`getActiveSelection`). */
-  selection: { from: number; to: number } | null;
+  /** The live editor's non-collapsed selection ranges (document offsets, in document order: one
+   *  per Cmd/Ctrl-added range), mirrored by `storeSyncExtension`. Empty once collapsed, swapped
+   *  or reloaded away, or the view went away: a stale one must never be read back
+   *  (`getActiveSelections`). */
+  selections: readonly SelectionRange[];
   displayDate: string | null;
   stats: DocumentStats;
 }
@@ -179,7 +186,7 @@ interface EditorState {
   updateScrollPos: (path: string, pos: number) => void;
   updateCursorPos: (path: string, pos: number) => void;
   /** The store mirror of the live editor's selection; null clears it (collapse, swap, reload). */
-  updateSelection: (path: string, selection: { from: number; to: number } | null) => void;
+  updateSelections: (path: string, selections: readonly SelectionRange[]) => void;
 }
 
 type EditorStateSetter = (
@@ -287,7 +294,7 @@ function createLoadingFile(path: string): OpenFile {
     reloadVersion: 0,
     scrollPos: 0,
     cursorPos: 0,
-    selection: null,
+    selections: NO_SELECTION,
     displayDate: null,
     stats: EMPTY_STATS,
   };
@@ -1747,20 +1754,20 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     });
   },
 
-  updateSelection: (path, selection) => {
+  updateSelections: (path, selections) => {
     set((state) => {
       const file = state.openFiles.get(path);
       if (!file) return state;
       const same =
-        file.selection === selection ||
-        (file.selection !== null &&
-          selection !== null &&
-          file.selection.from === selection.from &&
-          file.selection.to === selection.to);
+        file.selections === selections ||
+        (file.selections.length === selections.length &&
+          file.selections.every(
+            (r, i) => r.from === selections[i]!.from && r.to === selections[i]!.to,
+          ));
       if (same) return state;
 
       const files = new Map(state.openFiles);
-      files.set(path, { ...file, selection });
+      files.set(path, { ...file, selections: selections.length === 0 ? NO_SELECTION : selections });
       return { openFiles: files };
     });
   },

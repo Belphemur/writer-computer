@@ -7,15 +7,18 @@ vi.mock("@tauri-apps/plugin-store", () => ({
   load: vi.fn(async () => ({ get: async () => undefined, set: async () => {} })),
 }));
 
+import { MAX_SELECTION_RANGES } from "@/hooks/editor-api";
+import { useEditorNoticeStore } from "@/components/editor-area/editor-notice-store";
+import { buildPrompt, contextRefKey } from "@features/agent/web/lib/context-text";
 import type { AgentClient } from "@features/agent/web/lib/client";
-import type { AgentEvent } from "@features/agent/web/lib/events";
+import type { AgentEvent, SelectionRef } from "@features/agent/web/lib/events";
 import { createMockAgentClient, type Goldens } from "@features/agent/web/lib/mock-client";
 import {
   classifyStartError,
   configureAgentRuntimeForTests,
   configureRefIoForTests,
   contextForSend,
-  toVaultRelative,
+  pendingSelections,
   useAgentStore,
 } from "@features/agent/web/stores/agent-store";
 import { AGENT_PANE_DEFAULT_WIDTH, usePaneStore } from "@features/agent/web/stores/pane-store";
@@ -818,7 +821,7 @@ describe("agent store: a turn against the recorded backend", () => {
     const seedFile = (
       rel: string,
       content: string,
-      selection: { from: number; to: number } | null = null,
+      selection: { from: number; to: number } | { from: number; to: number }[] | null = null,
     ) => {
       const path = `/v/${rel}`;
       useEditorStore.setState((s) => {
@@ -836,7 +839,7 @@ describe("agent store: a turn against the recorded backend", () => {
           reloadVersion: 0,
           scrollPos: 0,
           cursorPos: 0,
-          selection,
+          selections: selection === null ? [] : Array.isArray(selection) ? selection : [selection],
           displayDate: null,
           stats: { words: 0, characters: 0, paragraphs: 0 },
         });
@@ -944,7 +947,7 @@ describe("agent store: a turn against the recorded backend", () => {
       get().openPane();
       const id = get().activeChatId!;
       const send = vi.spyOn(mock, "send");
-      get().setDraft(id, { selectionRemoved: true });
+      get().setDraft(id, { removedSelections: ["selection:Notes/Today.md:2-2:beta"] });
       await get().sendMessage("first");
       expect(send.mock.calls[0]![0].context).toEqual([
         { kind: "active-note", path: "Notes/Today.md", inline: false },
@@ -983,7 +986,149 @@ describe("agent store: a turn against the recorded backend", () => {
       await mock.idle(id);
     });
 
-    it("a pin of the same lines as the live selection collapses to the one ref", () => {
+    it("two ranges ride as two refs in document order, two footer entries, both stored", async () => {
+      seedFile("Notes/Today.md", "alpha\nbeta\ngamma\ndelta", [
+        { from: 6, to: 10 }, // beta
+        { from: 17, to: 22 }, // delta
+      ]);
+      setActive("Notes/Today.md");
+      get().openPane();
+      const id = get().activeChatId!;
+      const send = vi.spyOn(mock, "send");
+      await get().sendMessage("compare");
+      const context = send.mock.calls[0]![0].context;
+      expect(context).toEqual([
+        { kind: "active-note", path: "Notes/Today.md", inline: false },
+        { kind: "selection", path: "Notes/Today.md", text: "beta", fromLine: 2, toLine: 2 },
+        { kind: "selection", path: "Notes/Today.md", text: "delta", fromLine: 4, toLine: 4 },
+      ]);
+      const prompt = buildPrompt({ text: "compare", refs: context, cwd: "/v" });
+      expect(prompt).toMatch(/- selection in @\S*Today\.md, lines 2-2:\n {2}beta/);
+      expect(prompt).toMatch(/- selection in @\S*Today\.md, lines 4-4:\n {2}delta/);
+      expect(prompt.indexOf("lines 2-2")).toBeLessThan(prompt.indexOf("lines 4-4"));
+      expect(get().notes[id]!.messages[0]!.selections).toEqual([
+        { path: "Notes/Today.md", from: 2, to: 2, text: "beta" },
+        { path: "Notes/Today.md", from: 4, to: 4, text: "delta" },
+      ]);
+      await mock.idle(id);
+    });
+
+    it("two snippets of one line are two refs and two footer entries; one removed chip skips only its own", async () => {
+      // a paragraph is one line: "alpha" and "gamma" differ by text alone
+      seedFile("Notes/Today.md", "alpha beta gamma\ndelta", [
+        { from: 0, to: 5 },
+        { from: 11, to: 16 },
+        { from: 17, to: 22 },
+      ]);
+      setActive("Notes/Today.md");
+      get().openPane();
+      const id = get().activeChatId!;
+      get().setDraft(id, { text: "go", activeNote: true });
+      const texts = (refs: readonly { kind: string }[]) =>
+        refs.flatMap((r) => (r.kind === "selection" ? [(r as SelectionRef).text] : []));
+      expect(texts(pendingSelections(get().drafts[id]!, "go").refs)).toEqual([
+        "alpha",
+        "gamma",
+        "delta",
+      ]);
+      const context = contextForSend(get().drafts[id]!, "go");
+      expect(texts(context)).toEqual(["alpha", "gamma", "delta"]);
+      const prompt = buildPrompt({ text: "go", refs: context, cwd: "/v" });
+      expect(prompt).toMatch(/lines 1-1:\n {2}alpha/);
+      expect(prompt).toMatch(/lines 1-1:\n {2}gamma/);
+      expect(prompt.match(/selection in/g)).toHaveLength(3);
+      const gamma = pendingSelections(get().drafts[id]!, "go").refs[1]!;
+      get().setDraft(id, { removedSelections: [contextRefKey(gamma)] });
+      expect(texts(pendingSelections(get().drafts[id]!, "go").refs)).toEqual(["alpha", "delta"]);
+    });
+
+    it("two pins of one line with different text are both sent; the same range twice is one", () => {
+      seedFile("Notes/Today.md", "alpha beta gamma");
+      get().openPane();
+      const id = get().activeChatId!;
+      const pin = (text: string) =>
+        ({ kind: "selection", path: "Notes/Today.md", text, fromLine: 1, toLine: 1 }) as never;
+      get().setDraft(id, {
+        text: "go",
+        mentions: [pin("alpha"), pin("gamma"), pin("alpha")],
+        activeNote: false,
+      });
+      const sel = contextForSend(get().drafts[id]!, "go").filter((r) => r.kind === "selection");
+      expect(sel.map((r) => (r as SelectionRef).text)).toEqual(["alpha", "gamma"]);
+      const prompt = buildPrompt({ text: "go", refs: sel, cwd: "/v" });
+      expect(prompt.match(/selection in/g)).toHaveLength(2);
+    });
+
+    it("the active note and its selection carry the same path", () => {
+      seedFile("Notes/Today.md", "alpha\nbeta", { from: 6, to: 10 });
+      setActive("Notes/Today.md");
+      get().openPane();
+      const id = get().activeChatId!;
+      get().setDraft(id, { text: "go", activeNote: true });
+      const [note, sel] = contextForSend(get().drafts[id]!, "go") as { path: string }[];
+      expect(note!.path).toBe("Notes/Today.md");
+      expect(sel!.path).toBe(note!.path);
+    });
+
+    it("the cap holds over pins plus live: 20 pins and a 2-range selection carry at most 20, with the notice", async () => {
+      seedFile("Notes/Today.md", "alpha beta gamma", [
+        { from: 0, to: 5 },
+        { from: 11, to: 16 },
+      ]);
+      setActive("Notes/Today.md");
+      get().openPane();
+      const id = get().activeChatId!;
+      useEditorNoticeStore.getState().dismissNotice();
+      const pins = Array.from({ length: MAX_SELECTION_RANGES }, (_, i) => ({
+        kind: "selection" as const,
+        path: "Other/Plan.md",
+        text: `pin ${i}`,
+        fromLine: i + 1,
+        toLine: i + 1,
+      }));
+      get().setDraft(id, { text: "go", mentions: pins, activeNote: true });
+      const sel = contextForSend(get().drafts[id]!, "go").filter((r) => r.kind === "selection");
+      expect(sel).toEqual(pins); // the live ranges are the ones left out
+      expect(pendingSelections(get().drafts[id]!, "go").tooMany).toBe(2);
+      await get().sendMessage("go");
+      expect(useEditorNoticeStore.getState().message).toBe(
+        `At most ${MAX_SELECTION_RANGES} selections per message`,
+      );
+      await mock.idle(id);
+    });
+
+    it("the cap hint follows the same rules as the send: attach-selection off or no active note, no hint", () => {
+      const ranges = Array.from({ length: MAX_SELECTION_RANGES + 5 }, (_, i) => ({
+        from: i * 2,
+        to: i * 2 + 1,
+      }));
+      seedFile("Notes/Today.md", "x\n".repeat(60), ranges);
+      setActive("Notes/Today.md");
+      get().openPane();
+      const id = get().activeChatId!;
+      get().setDraft(id, { text: "go", activeNote: true });
+      expect(pendingSelections(get().drafts[id]!, "go").tooMany).toBe(MAX_SELECTION_RANGES + 5);
+      get().setDraft(id, { activeNote: false });
+      expect(pendingSelections(get().drafts[id]!, "go").tooMany).toBe(0);
+      get().setDraft(id, { activeNote: true });
+      useSettingsStore.setState({ settings: { "agent.attach-selection": false } } as never);
+      expect(pendingSelections(get().drafts[id]!, "go").tooMany).toBe(0);
+    });
+
+    it("a pin and the live selection of the same range are the same key", () => {
+      seedFile("Notes/Today.md", "alpha\nbeta", { from: 6, to: 10 });
+      setActive("Notes/Today.md");
+      get().openPane();
+      const id = get().activeChatId!;
+      const live = pendingSelections({ text: "", mentions: [], activeNote: true }, "").refs[0]!;
+      expect(contextRefKey({ ...live })).toBe(contextRefKey(live));
+      get().setDraft(id, { text: "go", mentions: [{ ...live }], activeNote: true });
+      expect(contextForSend(get().drafts[id]!, "go").filter((r) => r.kind === "selection")).toEqual(
+        [live],
+      );
+    });
+
+    it("a pin of the same lines but other text is its own snapshot, beside the live one", () => {
       seedFile("Notes/Today.md", "alpha\nbeta", { from: 6, to: 10 });
       setActive("Notes/Today.md");
       get().openPane();
@@ -998,9 +1143,11 @@ describe("agent store: a turn against the recorded backend", () => {
       } as const;
       get().setDraft(id, { text: "go", mentions: [stalePin as never], activeNote: true });
       const context = contextForSend(get().drafts[id]!, "go");
-      // one ref, and it is the live one: the card and the footer agree by construction
+      // a different text is a different snapshot (a paragraph is one line): both ride, the card
+      // and the footer agree by construction (the same key)
       expect(context.filter((r) => r.kind === "selection")).toEqual([
         { kind: "selection", path: "Notes/Today.md", text: "beta", fromLine: 2, toLine: 2 },
+        stalePin,
       ]);
     });
   });
@@ -1065,14 +1212,5 @@ describe("agent store: failures", () => {
     expect(chat().turns).toHaveLength(2);
     expect(chat().turns[1]!.user?.text).toBe("try me");
     expect(chat().turns[1]!.status).toBe("completed");
-  });
-});
-
-describe("paths", () => {
-  it("makes vault-relative paths", () => {
-    expect(toVaultRelative("/v/Notes/a.md", "/v")).toBe("Notes/a.md");
-    expect(toVaultRelative("/other/a.md", "/v")).toBeNull();
-    expect(toVaultRelative("/v2/a.md", "/v")).toBeNull();
-    expect(toVaultRelative("/v/a.md", null)).toBeNull();
   });
 });

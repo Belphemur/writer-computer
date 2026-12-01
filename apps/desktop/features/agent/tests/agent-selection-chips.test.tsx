@@ -12,8 +12,9 @@ vi.mock("@tauri-apps/plugin-store", () => ({
   load: vi.fn(async () => ({ get: async () => undefined, set: async () => {} })),
 }));
 
+import { MAX_SELECTION_RANGES } from "@/hooks/editor-api";
 import { ContextChips } from "@features/agent/web/components/context-chips";
-import { useAgentStore } from "@features/agent/web/stores/agent-store";
+import { contextForSend, useAgentStore } from "@features/agent/web/stores/agent-store";
 import { AGENT_PANE_DEFAULT_WIDTH, usePaneStore } from "@features/agent/web/stores/pane-store";
 import { useEditorStore } from "@/stores/editor-store";
 import { useSettingsStore } from "@/stores/settings-store";
@@ -27,7 +28,7 @@ const EMPTY_STATS = { words: 0, characters: 0, paragraphs: 0 };
 function seedActiveFile(
   rel: string,
   content: string,
-  selection: { from: number; to: number } | null,
+  selection: { from: number; to: number } | { from: number; to: number }[] | null,
 ) {
   const path = `/v/${rel}`;
   useEditorStore.setState((s) => {
@@ -45,7 +46,7 @@ function seedActiveFile(
       reloadVersion: 0,
       scrollPos: 0,
       cursorPos: 0,
-      selection,
+      selections: selection === null ? [] : Array.isArray(selection) ? selection : [selection],
       displayDate: null,
       stats: EMPTY_STATS,
     });
@@ -106,8 +107,50 @@ describe("the selection chips", () => {
     );
     // removing it marks this message's draft, not the chat
     act(() => chipButton("Today L2-2").click());
-    expect(useAgentStore.getState().drafts[chatId]!.selectionRemoved).toBe(true);
+    expect(useAgentStore.getState().drafts[chatId]!.removedSelections).toEqual([
+      "selection:Notes/Today.md:2-2:beta",
+    ]);
     expect(useAgentStore.getState().drafts[chatId]!.activeNote).toBe(true);
+  });
+
+  it("two ranges show two live chips in order; removing one skips only that range", () => {
+    seedActiveFile("Notes/Today.md", "alpha\nbeta\ngamma\ndelta", [
+      { from: 6, to: 10 },
+      { from: 17, to: 22 },
+    ]);
+    useAgentStore.getState().setDraft(chatId, { text: "look" });
+    render();
+    expect(chips().map((c) => c.querySelector("button")!.textContent)).toEqual([
+      "Today", // the active note
+      "Today L2-2",
+      "Today L4-4",
+    ]);
+    act(() => chipButton("Today L2-2").click());
+    expect(useAgentStore.getState().drafts[chatId]!.removedSelections).toEqual([
+      "selection:Notes/Today.md:2-2:beta",
+    ]);
+    render();
+    expect(chips().map((c) => c.querySelector("button")!.textContent)).toEqual([
+      "Today",
+      "Today L4-4",
+    ]);
+  });
+
+  it("above the range cap there are no live chips, one hint, and nothing is sent", () => {
+    const content = "x\n".repeat(60);
+    const ranges = Array.from({ length: MAX_SELECTION_RANGES + 1 }, (_, i) => ({
+      from: i * 2,
+      to: i * 2 + 1,
+    }));
+    seedActiveFile("Notes/Today.md", content, ranges);
+    render();
+    expect(chips().map((c) => c.querySelector("button")!.textContent)).toEqual(["Today"]);
+    expect(container.querySelector("[data-agent-selection-limit]")!.textContent).toContain(
+      `max ${MAX_SELECTION_RANGES}`,
+    );
+    expect(contextForSend({ text: "", mentions: [], activeNote: true }, "")).toEqual([
+      { kind: "active-note", path: "Notes/Today.md", inline: false },
+    ]);
   });
 
   it("no live chip without a selection, when collapsed, or when the note is detached", () => {

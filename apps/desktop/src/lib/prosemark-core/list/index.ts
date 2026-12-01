@@ -741,7 +741,18 @@ const listPrefixMouseHandler = Prec.highest(
       if (pos === null) return false;
       event.preventDefault();
       event.stopPropagation();
-      view.dispatch({ selection: { anchor: pos }, scrollIntoView: true, userEvent: "select" });
+      // The add-a-range click (Cmd/Ctrl, `clickAddsSelectionRange`) adds a caret here instead of
+      // collapsing the other ranges.
+      const adds =
+        view.state.facet(EditorState.allowMultipleSelections) &&
+        view.state.facet(EditorView.clickAddsSelectionRange).some((f) => f(event));
+      view.dispatch({
+        selection: adds
+          ? view.state.selection.addRange(EditorSelection.cursor(pos))
+          : { anchor: pos },
+        scrollIntoView: true,
+        userEvent: "select",
+      });
       view.focus();
       return true;
     },

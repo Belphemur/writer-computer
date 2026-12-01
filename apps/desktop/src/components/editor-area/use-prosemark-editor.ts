@@ -88,7 +88,7 @@ export function useProsemarkEditor(
       }
       // The editor that held the selection is gone: its mirror must not survive it (a stale
       // selection must never be read back).
-      editorApi.updateSelection(filePathRef.current, null);
+      editorApi.updateSelections(filePathRef.current, editorApi.NO_SELECTION);
       viewRef.current = null;
       unregisterViewRef.current?.();
       unregisterViewRef.current = null;

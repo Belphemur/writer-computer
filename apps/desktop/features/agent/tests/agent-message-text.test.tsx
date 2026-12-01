@@ -217,6 +217,53 @@ describe("selection blockquotes", () => {
   });
 });
 
+describe("several ranges of one note", () => {
+  let container: HTMLElement;
+  let root: Root;
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it("a reopened chat redraws one blockquote per stored range, in order", async () => {
+    const { parseChatNote, serializeChatNote, emptyMeta } =
+      await import("@features/agent/web/lib/chat-note");
+    const { chatFromNote } = await import("@features/agent/web/lib/chat-from-note");
+    const doc: ChatNoteDoc = {
+      meta: emptyMeta("chat", 0),
+      trimmed: 0,
+      extraFrontmatter: "",
+      messages: [
+        {
+          role: "user",
+          id: "u1",
+          at: 0,
+          text: "compare these",
+          context: "selection of [[Notes/A]] (lines 2-2), selection of [[Notes/A]] (lines 9-10)",
+          selections: [
+            { path: "Notes/A.md", from: 2, to: 2, text: "first range" },
+            { path: "Notes/A.md", from: 9, to: 10, text: "second\nrange" },
+          ],
+        },
+      ],
+    };
+    const chat = chatFromNote(parseChatNote(serializeChatNote(doc)), { projectPath: null });
+    const user = chat.turns[0]!.user!;
+    act(() => root.render(<UserTurnCard message={{ messageId: "m", ...user, ts: 0 } as never} />));
+    const quotes = [...container.querySelectorAll<HTMLElement>("[data-agent-selection]")];
+    expect(quotes.map((q) => q.querySelector("button")!.textContent)).toEqual([
+      "A L2-2",
+      "A L9-10",
+    ]);
+    expect(quotes[1]!.textContent).toContain("second\nrange");
+  });
+});
+
 describe("renderUserMessage", () => {
   it("keeps tokens out of Markdown (underscores, asterisks) and out of attributes", () => {
     const r = renderUserMessage('see @"my_file_name_*x*.md" and [t](@Docs)', [

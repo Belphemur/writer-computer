@@ -148,15 +148,15 @@ export default defineFeature({
           // Loaded here, not at startup (`contributedMenuItems` awaits); the snapshot is pure:
           // what the user saw when pinning is what is sent.
           items: async (view) => {
-            const { selectionRefOfView } = await import("./lib/selection");
-            const sel = selectionRefOfView(view, useWorkspaceStore.getState().root);
-            return sel
+            const { selectionRefsOfView } = await import("./lib/selection");
+            const sels = selectionRefsOfView(view, useWorkspaceStore.getState().root);
+            return sels.length > 0
               ? [
                   {
                     kind: "item",
                     id: "agent.add-selection",
                     text: "Add selection to chat",
-                    action: () => void agentContextService.attachSelection(sel),
+                    action: () => void agentContextService.attachSelections(sels),
                   },
                 ]
               : [];

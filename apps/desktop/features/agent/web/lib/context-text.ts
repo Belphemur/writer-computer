@@ -10,6 +10,15 @@ import { isActiveNoteToken, mentionToken } from "./mentions";
 import { openTabsBlock, type OpenTab } from "./open-tabs";
 import { tokenizeMessage } from "./trigger";
 
+/** The identity of a ref wherever refs are deduplicated (the send, the live chips, the footer): by
+ *  path, except a selection, which is its file, line span and text. The text is part of it
+ *  because a paragraph is one line, so two snippets of one paragraph differ by text alone; a pin
+ *  and the live selection of the same range are equal and collapse. */
+export function contextRefKey(r: ContextRef): string {
+  if (r.kind === "selection") return `selection:${r.path}:${r.fromLine}-${r.toLine}:${r.text}`;
+  return `${r.kind}:${"path" in r ? r.path : JSON.stringify(r)}`;
+}
+
 export function contextRefLabel(ref: ContextRef): string {
   switch (ref.kind) {
     case "active-note":
@@ -119,7 +128,7 @@ export function buildPrompt({ text, refs, cwd, skills = [], openTabs = [] }: Pro
         const token = sentToken(r.path);
         const quoted = r.text.split("\n").map((l) => `  ${l}`);
         add(
-          `selection:${token}:${r.fromLine}-${r.toLine}`,
+          contextRefKey(r),
           [`- selection in ${token}, lines ${r.fromLine}-${r.toLine}:`, ...quoted].join("\n"),
         );
         break;

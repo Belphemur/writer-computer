@@ -5,7 +5,7 @@ import { EditorScrollContainer } from "./editor-scroll-container";
 import { EditorSearchOverview } from "./editor-search-overview";
 import { SectionRail } from "./section-rail";
 import { useCloseEditorSearchWhenInactive } from "./use-close-editor-search-when-inactive";
-import { updateSelection } from "@/hooks/editor-api";
+import { nonEmptyRanges, updateSelections } from "@/hooks/editor-api";
 import { useIsFileLoading } from "@/hooks/use-tabs";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 
@@ -35,8 +35,7 @@ export const EditorPane = memo(function EditorPane({ path, isActive }: EditorPan
   // what the other (now hidden) editor held.
   useEffect(() => {
     if (!isActive || !editorView) return;
-    const { from, to } = editorView.state.selection.main;
-    updateSelection(path, from === to ? null : { from, to });
+    updateSelections(path, nonEmptyRanges(editorView.state.selection));
   }, [isActive, editorView, path]);
 
   const getScrollContainer = useCallback(() => scrollContainerRef.current, []);

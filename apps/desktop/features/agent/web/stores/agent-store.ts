@@ -63,7 +63,7 @@ import {
   shouldAutoTitle,
   type RegenerateOutcome,
 } from "@features/agent/web/lib/auto-title";
-import { buildPrompt, relativeToCwd } from "@features/agent/web/lib/context-text";
+import { buildPrompt, contextRefKey, relativeToCwd } from "@features/agent/web/lib/context-text";
 import { mentionsActiveNote } from "@features/agent/web/lib/mentions";
 import { openTabsBlock, openTabsFrom, type OpenTab } from "@features/agent/web/lib/open-tabs";
 import { propertyTypeInfo } from "@/stores/property-types-store";
@@ -74,13 +74,19 @@ import { parseChatNote } from "@features/agent/web/lib/chat-note";
 import { hideSessionChanges } from "@features/agent/web/lib/session-changes";
 import { createChatSaver, type ChatSaver } from "@features/agent/web/lib/chat-saver";
 import { flushSave } from "@/lib/save";
-import { getActiveSelection } from "@/hooks/editor-api";
+import {
+  MAX_SELECTION_RANGES,
+  getActiveSelectionCount,
+  getActiveSelections,
+} from "@/hooks/editor-api";
+import { selectionRefOf, showSelectionLimitNotice } from "@features/agent/web/lib/selection";
 import {
   chatHistoryClient,
   type ChatHistoryClient,
 } from "@features/agent/web/lib/chat-history-client";
 import { reloadChatNoteIfOpen } from "@features/agent/web/lib/chat-editor-sync";
 import { logger } from "@/lib/logger";
+import { relativeInVault } from "@/lib/paths";
 import { loadAgentChats, saveAgentChats, type AgentChatsSession } from "@/lib/session";
 import { useEditorStore } from "@/stores/editor-store";
 import { useSettingsStore } from "@/stores/settings-store";
@@ -111,9 +117,9 @@ export type Draft = {
   mentions: ContextRef[];
   /** False once the user removed the active-note chip for this chat. */
   activeNote: boolean;
-  /** True once the user removed the live-selection chip for the next message. Not sticky: send
-   *  consumes it and the next send re-attaches while a selection exists. */
-  selectionRemoved?: boolean;
+  /** Keys (`contextRefKey`) of the live-selection chips the user removed for the next message.
+   *  Not sticky: send consumes them and the next send re-attaches while a selection exists. */
+  removedSelections?: string[];
   /** Refs whose last token left the text (`draft-refs.ts`); undo or a paste brings them back. */
   parked?: ContextRef[];
 };
@@ -314,13 +320,6 @@ export function configureAgentRuntimeForTests(
 
 const newId = () => crypto.randomUUID();
 
-/** Vault-relative form of an absolute path; null when it is outside the vault. */
-export function toVaultRelative(path: string, root: string | null): string | null {
-  if (!root) return null;
-  const base = root.endsWith("/") ? root : `${root}/`;
-  return path.startsWith(base) ? path.slice(base.length) : null;
-}
-
 /** Maps what a failed start/send throws (an `AppError` or a string) to an error kind. */
 export function classifyStartError(e: unknown): { kind: AgentErrorKind; message: string } {
   const raw =
@@ -367,7 +366,8 @@ function knownSkillNames(s: AgentState, chat: Chat): string[] {
 
 function activeNoteRef(): ContextRef | null {
   const path = useEditorStore.getState().activeFilePath;
-  const rel = path ? toVaultRelative(path, useWorkspaceStore.getState().root) : null;
+  const root = useWorkspaceStore.getState().root;
+  const rel = path && root ? relativeInVault(path, root) : null;
   return rel ? { kind: "active-note", path: rel, inline: false } : null;
 }
 
@@ -379,24 +379,12 @@ function attachSelectionDefault(): boolean {
   return useSettingsStore.getState().settings["agent.attach-selection"] !== false;
 }
 
-/** The live editor selection as a `selection` ref, null when there is none or it is outside the
- *  vault. By construction it is the active note's selection: `getActiveSelection` reads the
- *  active file, as `activeNoteRef` does. */
-function activeSelectionRef(): Extract<ContextRef, { kind: "selection" }> | null {
-  const sel = getActiveSelection();
-  const rel = sel ? toVaultRelative(sel.path, useWorkspaceStore.getState().root) : null;
-  return sel && rel
-    ? { kind: "selection", path: rel, text: sel.text, fromLine: sel.fromLine, toLine: sel.toLine }
-    : null;
-}
-
-/** The dedupe key of a ref in `contextForSend`: by path, except a selection, which is identified
- *  by its file and line range (text excluded, so a pin and the live selection of the same lines
- *  collapse here instead of disagreeing with the footer, which keys the same way). */
-function refKey(r: ContextRef): string {
-  if (r.kind === "selection") return `selection:${r.path}:${r.fromLine}-${r.toLine}`;
-  return `${r.kind}:${"path" in r ? r.path : JSON.stringify(r)}`;
-}
+/** The live editor selections as `selection` refs, one per selected range in document order;
+ *  empty when there are none or the note is outside the vault.
+ *  By construction they are the active note's: `getActiveSelections` reads the active file, as
+ *  `activeNoteRef` does. */
+const activeSelectionRefs = (): SelectionRef[] =>
+  getActiveSelections().flatMap((s) => selectionRefOf(s, useWorkspaceStore.getState().root) ?? []);
 
 function shareOpenTabsSetting(): boolean {
   return useSettingsStore.getState().settings["agent.share-open-tabs"] !== false;
@@ -411,7 +399,7 @@ function currentOpenTabs(cwd: string | null): OpenTab[] {
     tabs,
     activeTabId,
     toSentPath: (p) => {
-      const rel = toVaultRelative(p, root);
+      const rel = root ? relativeInVault(p, root) : null;
       return rel ? relativeToCwd(rel, cwd) : null;
     },
     frontmatterOf: (p) => openFiles.get(p)?.frontmatter,
@@ -422,34 +410,76 @@ function currentOpenTabs(cwd: string | null): OpenTab[] {
 /** Signature of the `<open-tabs>` block last sent per chat; a turn repeats it only when it changed. */
 const lastOpenTabsSent = new Map<ChatId, string>();
 
-/** The refs sent with a message: the active note unless removed, then the live selection of that
- *  note (unless removed for this message or off), then the explicit mentions and pins. */
+/** The live selections the message would carry with the active note: one ref per selected range
+ *  (a single range is a list of one; identical ranges collapse), minus the chips removed for this
+ *  message; none when `agent.attach-selection` is off. `tooMany` is the range count when the live
+ *  ranges plus the pinned selections exceed `MAX_SELECTION_RANGES`: then none ride, and the chip
+ *  row and the send say so. The cap is enforced here and in `attachSelectionsToDraft`, nowhere
+ *  else; a huge selection is refused by its count before any line is computed. */
+function liveSelections(draft: Draft): { refs: SelectionRef[]; tooMany: number } {
+  const none = { refs: [], tooMany: 0 };
+  if (!attachSelectionDefault()) return none;
+  const count = getActiveSelectionCount();
+  if (count === 0) return none;
+  const pinned = new Set(draft.mentions.filter((m) => m.kind === "selection").map(contextRefKey));
+  if (count + pinned.size > MAX_SELECTION_RANGES) return { refs: [], tooMany: count };
+  const skip = new Set(draft.removedSelections);
+  // The same range twice is one ref (first wins), as a pin of that range is: the card and the
+  // footer never show more than the agent was told.
+  const refs = activeSelectionRefs().filter((r) => {
+    const key = contextRefKey(r);
+    if (skip.has(key)) return false;
+    skip.add(key);
+    return true;
+  });
+  return { refs, tooMany: 0 };
+}
+
+/** Is the active note attached to the next message (the selections ride with it)? */
+function activeNoteWanted(draft: Draft, text: string): boolean {
+  return mentionsActiveNote(text) || (draft.activeNote && attachActiveNoteDefault());
+}
+
+/** The refs sent with a message: the active note unless removed, then the live selections of that
+ *  note, then the explicit mentions and pins. */
 export function contextForSend(draft: Draft, text = ""): ContextRef[] {
   const refs: ContextRef[] = [];
   // `@activenote` typed in the text attaches the note even when its chip was removed.
-  const wanted = mentionsActiveNote(text) || (draft.activeNote && attachActiveNoteDefault());
-  const note = wanted ? activeNoteRef() : null;
+  const note = activeNoteWanted(draft, text) ? activeNoteRef() : null;
   if (note) refs.push(note);
   // The selection rides with the active note (the user's "if the active note is present"): the
   // note stays attached as a path and the selection adds its lines and text.
-  if (note && !draft.selectionRemoved && attachSelectionDefault()) {
-    const sel = activeSelectionRef();
-    if (sel) refs.push(sel);
-  }
-  const seen = new Set(refs.map(refKey));
+  if (note) refs.push(...liveSelections(draft).refs);
+  const seen = new Set(refs.map(contextRefKey));
   for (const m of draft.mentions) {
-    const key = refKey(m);
+    const key = contextRefKey(m);
     if (!seen.has(key)) refs.push(m);
     seen.add(key);
   }
-  return refs;
+  // The one cap over every selection ref, live and pinned: never more than a message carries.
+  let selections = 0;
+  return refs.filter((r) => r.kind !== "selection" || ++selections <= MAX_SELECTION_RANGES);
 }
 
-/** The selection ref the next message from this draft would carry, null when none would (the
- *  live chip shows it and its remove drives `draft.selectionRemoved`). One policy, shared with
- *  the send: `contextForSend`. */
-export function pendingSelectionRef(draft: Draft, text: string): SelectionRef | null {
-  return contextForSend(draft, text).find((r): r is SelectionRef => r.kind === "selection") ?? null;
+/** The live selections the next message from this draft would carry (one chip each, its remove
+ *  drives `draft.removedSelections`; `tooMany` when none ride because of the cap); none unless
+ *  the active note rides along. One policy, shared with the send: `contextForSend`. */
+export function pendingSelections(
+  draft: Draft,
+  text: string,
+): { refs: SelectionRef[]; tooMany: number } {
+  return activeNoteWanted(draft, text) && activeNoteRef()
+    ? liveSelections(draft)
+    : { refs: [], tooMany: 0 };
+}
+
+/** Would the send leave selections out because of the cap? (Pins are refused at the pin entry,
+ *  so only live ranges, or a draft set around it, can.) */
+function selectionsOverCap(draft: Draft, text: string): boolean {
+  return (
+    pendingSelections(draft, text).tooMany > 0 ||
+    draft.mentions.filter((m) => m.kind === "selection").length > MAX_SELECTION_RANGES
+  );
 }
 
 /** The open note is on disk before the send resolves its context, so the lines of a selection —
@@ -1335,14 +1365,16 @@ export const useAgentStore = create<AgentState>((set, get) => {
         }
         return;
       }
-      const context = contextForSend(get().drafts[chatId] ?? EMPTY_DRAFT, text);
+      const draftNow = get().drafts[chatId] ?? EMPTY_DRAFT;
+      const context = contextForSend(draftNow, text);
+      if (selectionsOverCap(draftNow, text)) showSelectionLimitNotice();
       // Clear the draft now; the mentions and the selection flag are consumed, the active-note
       // choice persists.
       get().setDraft(chatId, {
         text: "",
         mentions: [],
         parked: [],
-        selectionRemoved: false,
+        removedSelections: [],
       });
       if (opts.steer && canSteer(chat)) {
         await deliver(chatId, text, context, { steer: true });

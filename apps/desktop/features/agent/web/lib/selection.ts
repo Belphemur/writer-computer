@@ -1,30 +1,60 @@
 /**
- * The editor selection as a `selection` ref: what "Add selection to chat" pins. The snapshot is
- * taken from the live document (unsaved edits count, the open-tabs decision); the lines are the
- * 1-based ones the prompt footer names (the one computation, `selectionLines`). Pure over the
- * view; the vault root comes from the caller.
+ * The editor selection as `selection` refs (one per selected range): what "Add selection to chat"
+ * pins, and what a drag of editor text onto the composer pins. The snapshot is taken from the live document (unsaved edits
+ * count, the open-tabs decision); the lines are the 1-based ones the prompt footer names (the one
+ * computation, `selectionsOf`, also run at dragstart). Pure; the vault root comes from the caller.
  */
 import type { EditorView } from "@codemirror/view";
 import { editorNotePath } from "@/lib/editor-views";
-import { selectionLines } from "@/hooks/editor-api";
+import {
+  MAX_SELECTION_RANGES,
+  nonEmptyRanges,
+  selectionsOf,
+  type ActiveSelection,
+} from "@/hooks/editor-api";
+import { showEditorNotice } from "@/components/editor-area/editor-notice-store";
+import { editorDragSourceOf, isTooManyEditorDrag } from "@/lib/editor-drag-source";
 import { relativeInVault } from "@/lib/paths";
 import type { SelectionRef } from "./events";
 
-/** The selection of `view` as a ref, null when it is collapsed or the view shows nothing inside
- *  the vault. */
-export function selectionRefOfView(view: EditorView, root: string | null): SelectionRef | null {
-  const { from, to } = view.state.selection.main;
-  if (from === to) return null;
+/** A selection (path as the tab has it) as a ref, null when it lies outside the vault. */
+export function selectionRefOf(sel: ActiveSelection, root: string | null): SelectionRef | null {
   if (!root) return null;
-  const rel = relativeInVault(view.state.facet(editorNotePath)(), root);
+  const rel = relativeInVault(sel.path, root);
   if (!rel) return null;
-  const content = view.state.doc.toString();
-  const { fromLine, toLine } = selectionLines(content, from, to);
   return {
     kind: "selection",
     path: rel,
-    text: content.slice(from, to),
-    fromLine,
-    toLine,
+    text: sel.text,
+    fromLine: sel.fromLine,
+    toLine: sel.toLine,
   };
+}
+
+/** The selected ranges of `view` as refs, in document order: empty when it is collapsed or the
+ *  view shows nothing inside the vault. A single range is a list of one. Every range passes
+ *  through: the cap is enforced once, where refs are pinned or sent. */
+export function selectionRefsOfView(view: EditorView, root: string | null): SelectionRef[] {
+  const content = view.state.doc.toString();
+  const path = view.state.facet(editorNotePath)();
+  return refsOf(selectionsOf(path, content, nonEmptyRanges(view.state.selection)), root);
+}
+
+/** What a drop of editor text carries here: the refs of the dragged ranges (empty for any other
+ *  drag, a foreign text drop, files, and a source outside the vault), or `tooMany` for the marker
+ *  a drag of more than `MAX_SELECTION_RANGES` ranges sets. A drop with refs or `tooMany` is the
+ *  composer's to claim; anything else stays plain text or a file. */
+export function selectionDropOf(
+  data: DataTransfer | null,
+  root: string | null,
+): { refs: SelectionRef[]; tooMany: boolean } {
+  return { refs: refsOf(editorDragSourceOf(data), root), tooMany: isTooManyEditorDrag(data) };
+}
+
+const refsOf = (sels: readonly ActiveSelection[], root: string | null): SelectionRef[] =>
+  sels.flatMap((s) => selectionRefOf(s, root) ?? []);
+
+/** The one notice for a selection set the message cannot carry. */
+export function showSelectionLimitNotice(): void {
+  showEditorNotice(`At most ${MAX_SELECTION_RANGES} selections per message`);
 }

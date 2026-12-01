@@ -1,7 +1,8 @@
 import { Cancel01Icon, File02Icon, Folder01Icon, Pdf02Icon } from "@hugeicons/core-free-icons";
 import { useEffect, useState } from "react";
 import { setAgentDraft } from "@features/agent/web/hooks/agent-api";
-import { useActiveFilePath, useActiveSelection } from "@/hooks/use-tabs";
+import { MAX_SELECTION_RANGES } from "@/hooks/editor-api";
+import { useActiveFilePath, useActiveSelectionRanges } from "@/hooks/use-tabs";
 import { relativeInVault } from "@/lib/paths";
 import { useWorkspaceRoot } from "@/hooks/use-workspace";
 import {
@@ -11,7 +12,8 @@ import {
   selectionName,
 } from "@features/agent/web/lib/context-text";
 import {
-  pendingSelectionRef,
+  contextRefKey,
+  pendingSelections,
   useAttachActiveNoteSetting,
   type Draft,
 } from "@features/agent/web/hooks/use-agent";
@@ -136,11 +138,15 @@ export function ContextChips({ chatId, draft }: { chatId: ChatId; draft: Draft }
   const activePath = useActiveFilePath();
   const activeRel = activePath && root ? relativeInVault(activePath, root) : null;
   const showActive = allowed && draft.activeNote && activeRel !== null;
-  // The live selection chip is what the next send would carry (one policy, `contextForSend`);
-  // the subscription re-renders the row while the selection changes.
-  const liveSelection = useActiveSelection();
-  const liveRef = liveSelection && root ? pendingSelectionRef(draft, draft.text) : null;
-  if (!showActive && !liveRef && draft.mentions.length === 0) return null;
+  // The live selection chips are what the next send would carry, one per selected range (one
+  // policy, `contextForSend`); the subscription re-renders the row while the selection changes.
+  const ranges = useActiveSelectionRanges();
+  // What the next send carries: the same policy as the send (`pendingSelections`), so the hint
+  // respects `agent.attach-selection` and the active note being attached.
+  const { refs: liveRefs, tooMany } =
+    ranges.length > 0 && root ? pendingSelections(draft, draft.text) : { refs: [], tooMany: 0 };
+  if (!showActive && liveRefs.length === 0 && tooMany === 0 && draft.mentions.length === 0)
+    return null;
   const remove = (ref: ContextRef) =>
     setAgentDraft(chatId, { mentions: draft.mentions.filter((m) => m !== ref) });
   return (
@@ -157,12 +163,22 @@ export function ContextChips({ chatId, draft }: { chatId: ChatId; draft: Draft }
           onRemove={() => setAgentDraft(chatId, { activeNote: false })}
         />
       )}
-      {liveRef && (
-        <SelectionChip
-          sel={liveRef}
-          onRemove={() => setAgentDraft(chatId, { selectionRemoved: true })}
-        />
+      {tooMany > 0 && (
+        <span data-agent-selection-limit className="self-center text-[11.5px] text-text-muted">
+          {`${tooMany} ranges: none sent (max ${MAX_SELECTION_RANGES})`}
+        </span>
       )}
+      {liveRefs.map((ref) => (
+        <SelectionChip
+          key={`live:${contextRefKey(ref)}`}
+          sel={ref}
+          onRemove={() =>
+            setAgentDraft(chatId, {
+              removedSelections: [...(draft.removedSelections ?? []), contextRefKey(ref)],
+            })
+          }
+        />
+      ))}
       {draft.mentions.map((ref, i) =>
         ref.kind === "document" ? (
           <PdfChip
