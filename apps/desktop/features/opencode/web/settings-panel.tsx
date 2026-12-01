@@ -6,6 +6,7 @@ import { SELECT, SelectRow } from "@/components/settings-panel/select-row";
 import {
   agentBackendContributions,
   EFFORT_LABEL,
+  isModelOn,
   resolveModel,
   selectableEfforts,
   stringList,
@@ -23,7 +24,6 @@ import {
   type ProviderRow,
 } from "./ipc";
 import { ModelsTable } from "./models-table";
-import { isModelOn, offProviderNames } from "./lib/models";
 import { SavedRules } from "./saved-rules";
 
 const BUTTON =
@@ -51,7 +51,7 @@ function ModelSelect({
   value: string;
   models: readonly BackendModel[];
   disabled: readonly string[];
-  /** Provider names switched off: none of their models is offered. */
+  /** Provider ids switched off (`agent.opencode.disabled-providers`): none of their models is offered. */
   offProviders: readonly string[];
   onChange: (value: string) => void;
 }) {
@@ -93,7 +93,6 @@ export function OpencodeSettingsPanel() {
   const disabledProviders = stringList(settings[OPENCODE_KEYS.disabledProviders]);
   const binaryPath = text(settings[OPENCODE_KEYS.binaryPath]);
   const [providers, setProviders] = useState<readonly ProviderRow[]>([]);
-  const offProviders = offProviderNames(providers, disabledProviders);
   const [providerError, setProviderError] = useState<string | null>(null);
   const [globalConfig, setGlobalConfig] = useState<GlobalConfig | null>(null);
   const ready = state.status === "ready";
@@ -184,7 +183,7 @@ export function OpencodeSettingsPanel() {
           value={model}
           models={models}
           disabled={disabled}
-          offProviders={offProviders}
+          offProviders={disabledProviders}
           onChange={(v) => void setSetting(OPENCODE_KEYS.model, v)}
         />
       </SelectRow>
@@ -213,7 +212,7 @@ export function OpencodeSettingsPanel() {
               value={text(settings[key])}
               models={models}
               disabled={disabled}
-              offProviders={offProviders}
+              offProviders={disabledProviders}
               onChange={(v) => void setSetting(key, v)}
             />
           </div>
