@@ -188,7 +188,7 @@ fn default_program(appimage: Option<OsString>, exe: Option<PathBuf>) -> OsString
 /// started with).
 #[cfg(not(target_os = "macos"))]
 fn app_command(program: &std::ffi::OsStr, target: Option<&Path>) -> std::process::Command {
-    app_command_with(program, target, |c| crate::host_env::apply(c))
+    app_command_with(program, target, crate::host_env::apply)
 }
 
 /// [`app_command`] with the environment cleaning as a parameter (the test seam).
