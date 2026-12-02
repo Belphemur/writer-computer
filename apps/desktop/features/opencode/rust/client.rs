@@ -101,9 +101,8 @@ impl std::fmt::Display for ApiError {
 
 /// How long a request may take. A prompt boots the session's location on its first call (1.7 s in
 /// the spike, minutes with a large user config): it gets the long one.
-/// Tests have a few seconds, so a stuck call fails the test instead of holding the suite.
-pub const SHORT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 30 });
-pub const LONG: Duration = Duration::from_secs(if cfg!(test) { 8 } else { 180 });
+pub const SHORT: Duration = Duration::from_secs(30);
+pub const LONG: Duration = Duration::from_secs(180);
 
 /// The runtime every request and every stream of one server owner runs on.
 pub struct Io {

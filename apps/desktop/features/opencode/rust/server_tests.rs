@@ -18,6 +18,11 @@ pub(super) struct Harness {
 }
 
 pub(super) fn harness(version: &str) -> Harness {
+    harness_with(version, ServerWaits::default())
+}
+
+/// `harness` whose server waits `waits` (a test that needs a wait to run out).
+pub(super) fn harness_with(version: &str, waits: ServerWaits) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let spawner = Spawner::detached();
     let io = Io::start(&spawner).unwrap();
@@ -29,6 +34,7 @@ pub(super) fn harness(version: &str) -> Harness {
         config_home: dir.path().join("opencode/xdg-config"),
         shell_wrapper: dir.path().join("opencode/writer-shell"),
         app_data: dir.path().to_path_buf(),
+        waits,
     };
     let inherited: Box<dyn Fn() -> Vec<(String, String)> + Send + Sync> = Box::new(|| {
         vec![
@@ -87,6 +93,7 @@ fn the_environment_drops_every_inherited_opencode_variable_and_keeps_the_home() 
         config_home: "/w/opencode/xdg-config".into(),
         shell_wrapper: "/w/opencode/writer-shell".into(),
         app_data: "/w".into(),
+        waits: ServerWaits::default(),
     };
     let env = isolated_env(
         [
@@ -154,6 +161,7 @@ fn settings_in(dir: &std::path::Path) -> ServerSettings {
         config_home: dir.join("opencode/xdg-config"),
         shell_wrapper: dir.join("opencode/writer-shell"),
         app_data: dir.to_path_buf(),
+        waits: ServerWaits::default(),
     }
 }
 
@@ -402,12 +410,20 @@ fn a_version_older_than_the_pinned_one_is_refused_and_its_process_stopped() {
     h.server.shutdown();
 }
 
+/// A server that gives up on the user's config after a second and says "loading" after a third.
+pub(super) fn short_config_waits() -> ServerWaits {
+    ServerWaits {
+        config_read: Duration::from_secs(1),
+        loading_notice: Duration::from_millis(300),
+    }
+}
+
 /// A user config that takes too long to load (the first location call does not answer) ends the
 /// wait: the chats are told, the process goes and the start runs without the user's config
 /// (decided in auto mode, spec "A slow user config"), for later starts too.
 #[test]
 fn a_user_config_that_takes_too_long_to_load_is_skipped_with_a_notice() {
-    let h = harness("2.4.0");
+    let h = harness_with("2.4.0", short_config_waits());
     let (_key, seen) = collect(&h.server);
     *h.launcher.delays.lock() = vec![("/api/config".into(), Duration::from_secs(4))];
     let t = Instant::now();
@@ -587,9 +603,7 @@ fn the_real_launcher_runs_a_program_reads_its_ready_line_and_stops_its_group() {
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let launcher = ProcessLauncher {
-        spawner: Spawner::detached(),
-    };
+    let launcher = ProcessLauncher::new(Spawner::detached());
     let spec = LaunchSpec {
         program: script,
         root: dir.path().to_path_buf(),
@@ -620,9 +634,7 @@ fn a_program_that_exits_before_it_listens_is_a_failed_start() {
     let script = dir.path().join("dies");
     std::fs::write(&script, "#!/bin/sh\nexit 3\n").unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let launcher = ProcessLauncher {
-        spawner: Spawner::detached(),
-    };
+    let launcher = ProcessLauncher::new(Spawner::detached());
     let spec = LaunchSpec {
         program: script,
         root: dir.path().to_path_buf(),
@@ -647,9 +659,7 @@ fn a_program_that_exits_before_it_listens_is_a_failed_start() {
 #[test]
 fn a_program_that_dies_at_launch_is_reported_with_its_exit_code_and_redacted_stderr_tail() {
     let dir = tempfile::tempdir().unwrap();
-    let launcher = ProcessLauncher {
-        spawner: Spawner::detached(),
-    };
+    let launcher = ProcessLauncher::new(Spawner::detached());
     let spec = LaunchSpec {
         program: script(
             dir.path(),
@@ -686,9 +696,7 @@ fn a_program_that_dies_at_launch_is_reported_with_its_exit_code_and_redacted_std
 #[test]
 fn a_late_stderr_line_is_in_the_failure_text() {
     let dir = tempfile::tempdir().unwrap();
-    let launcher = ProcessLauncher {
-        spawner: Spawner::detached(),
-    };
+    let launcher = ProcessLauncher::new(Spawner::detached());
     let spec = LaunchSpec {
         program: script(
             dir.path(),
@@ -711,7 +719,8 @@ fn a_late_stderr_line_is_in_the_failure_text() {
 fn a_program_that_never_listens_is_a_failed_start_after_the_wait_with_what_it_printed() {
     let dir = tempfile::tempdir().unwrap();
     let launcher = ProcessLauncher {
-        spawner: Spawner::detached(),
+        ready_wait: Duration::from_secs(5),
+        ..ProcessLauncher::new(Spawner::detached())
     };
     let spec = LaunchSpec {
         program: script(dir.path(), "echo 'still booting' >&2\nexec sleep 60"),
@@ -760,9 +769,7 @@ fn a_ready_line_naming_another_host_is_a_failed_start_and_the_process_is_stopped
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let launcher = ProcessLauncher {
-        spawner: Spawner::detached(),
-    };
+    let launcher = ProcessLauncher::new(Spawner::detached());
     let spec = LaunchSpec {
         program: script,
         root: dir.path().to_path_buf(),
@@ -794,6 +801,7 @@ fn a_config_home_that_is_not_writers_own_is_never_deleted() {
         config_home: other.clone(),
         shell_wrapper: h.dir.path().join("opencode/writer-shell"),
         app_data: h.dir.path().to_path_buf(),
+        waits: ServerWaits::default(),
     };
     assert!(!settings.config_home_is_ours());
     h.server = OpencodeServer::new(io, h.launcher.clone(), settings, Box::new(Vec::new));
@@ -818,9 +826,7 @@ fn script(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
 #[test]
 fn the_endpoint_is_the_one_the_ready_line_names_and_only_loopback_is_accepted() {
     let dir = tempfile::tempdir().unwrap();
-    let launcher = ProcessLauncher {
-        spawner: Spawner::detached(),
-    };
+    let launcher = ProcessLauncher::new(Spawner::detached());
     let spec = |program| LaunchSpec {
         program,
         root: dir.path().to_path_buf(),

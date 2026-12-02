@@ -15,8 +15,8 @@ use super::client::{Client, Io, SHORT};
 use super::config::{self, ConfigInput};
 use super::opencode_api as api;
 use super::server::{
-    Launcher, OpencodeServer, ProcessLauncher, ServerSettings, Stored, CONFIG_HOME_NAME,
-    SHELL_WRAPPER_NAME,
+    Launcher, OpencodeServer, ProcessLauncher, ServerSettings, ServerWaits, Stored,
+    CONFIG_HOME_NAME, SHELL_WRAPPER_NAME,
 };
 use crate::agent::binary::{self, Program};
 use crate::agent::pending_delete::PendingDeletes;
@@ -73,9 +73,7 @@ pub use crate::agent::pending_delete::vault_id;
 impl<R: Runtime> Servers<R> {
     pub fn new(app: AppHandle<R>, spawner: Spawner) -> Self {
         let app_data = app.path().app_data_dir().ok();
-        let launcher = Arc::new(ProcessLauncher {
-            spawner: spawner.clone(),
-        });
+        let launcher = Arc::new(ProcessLauncher::new(spawner.clone()));
         // the login shell's PATH with the launcher's folder first, and the user's own SHELL (the
         // server hands it to its wrapper): `agent::env`, the same environment a Claude chat gets
         let env: Env = Arc::new(env::current);
@@ -212,6 +210,7 @@ impl<R: Runtime> Servers<R> {
             config_home: home.join(CONFIG_HOME_NAME),
             shell_wrapper: home.join(SHELL_WRAPPER_NAME),
             app_data: app_data.clone(),
+            waits: ServerWaits::default(),
         };
         let io = Io::start(&self.spawner)?;
         let owed = self.pending.clone();

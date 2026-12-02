@@ -5,7 +5,7 @@ use super::fake_server_tests::*;
 use super::modes::ModePolicy;
 use super::opencode_api::{message_id_for, receipt_for, ModelRef};
 use super::server::Process;
-use super::server_tests::{harness, Harness};
+use super::server_tests::{harness, harness_with, short_config_waits, Harness};
 use super::transport::*;
 use crate::agent::events::*;
 use crate::agent::files::{FileKind, FilePart};
@@ -71,9 +71,32 @@ impl Rig {
         Rig::build(version, setup, policy)
     }
 
+    /// A rig whose configuration gate gives up after a third of a second, for the tests of its
+    /// refusal (the others keep the real wait, so a slow machine cannot refuse a start that is
+    /// still settling).
+    fn refusing() -> Rig {
+        Rig::build_waits(
+            "2.4.0",
+            |_| {},
+            policy,
+            Waits {
+                gate: Duration::from_millis(300),
+                ..Waits::default()
+            },
+        )
+    }
+
     /// A rig whose start watchdog waits `stall` (the others wait a minute: it never fires).
     fn stalled(stall: Duration) -> Rig {
-        Rig::build_stalled("2.4.0", |_| {}, policy, stall)
+        Rig::build_waits(
+            "2.4.0",
+            |_| {},
+            policy,
+            Waits {
+                stall,
+                ..Waits::default()
+            },
+        )
     }
 
     fn build(
@@ -81,22 +104,30 @@ impl Rig {
         setup: impl FnOnce(&FakeLauncher),
         policy: impl FnOnce(&std::path::Path) -> Arc<ModePolicy>,
     ) -> Rig {
-        Rig::build_stalled(version, setup, policy, Duration::from_secs(60))
+        Rig::build_waits(version, setup, policy, Waits::default())
     }
 
-    fn build_stalled(
+    fn build_waits(
         version: &str,
         setup: impl FnOnce(&FakeLauncher),
         policy: impl FnOnce(&std::path::Path) -> Arc<ModePolicy>,
-        stall: Duration,
+        waits: Waits,
     ) -> Rig {
-        let h = harness(version);
+        Rig::build_in(harness(version), setup, policy, waits)
+    }
+
+    fn build_in(
+        h: Harness,
+        setup: impl FnOnce(&FakeLauncher),
+        policy: impl FnOnce(&std::path::Path) -> Arc<ModePolicy>,
+        waits: Waits,
+    ) -> Rig {
         setup(&h.launcher);
         let policy = policy(&h.dir.path().canonicalize().unwrap());
         let (tx, rx) = channel();
         let root = h.dir.path().canonicalize().unwrap();
         let cwd = root.join("project");
-        let t = OpencodeTransport::with_stall(
+        let t = OpencodeTransport::with_waits(
             TransportInit {
                 procs: Arc::default(),
                 label: "t".into(),
@@ -108,7 +139,7 @@ impl Rig {
             },
             Arc::clone(&h.server),
             policy,
-            stall,
+            waits,
         );
         Rig {
             h,
@@ -1375,29 +1406,39 @@ fn no_stall_error(r: &Rig) -> bool {
     })
 }
 
-/// The session's own `execution.started` disarms the watchdog, then silence: no false error.
+/// Wakes the watchdog of a disarmed chat, as if its wait had run out, and waits for the wake that
+/// found it disarmed (no clock: a loaded machine changes nothing).
+fn fire_disarmed_watchdog(r: &Rig) {
+    r.t.fire_watchdog();
+    wait_for("the watchdog to wake disarmed", 10, || {
+        r.t.stale_wakes() == 1
+    });
+}
+
+/// The session's own `execution.started` disarms the watchdog; when it wakes later it says
+/// nothing.
 #[test]
 fn a_turn_whose_execution_started_is_never_called_stalled() {
-    let r = Rig::stalled(Duration::from_millis(200));
+    let r = Rig::new("2.4.0");
     r.first_message();
     let fake = r.fake();
     wait_for("the stream", 5, || fake.streams() == 1);
     assert!(r.t.watching());
     emit_of(&fake, "text", "session.execution.started");
     wait_for("the watchdog is disarmed", 5, || !r.t.watching());
-    std::thread::sleep(Duration::from_millis(500));
+    fire_disarmed_watchdog(&r);
     assert!(no_stall_error(&r));
 }
 
 /// An interrupt inside the window disarms it: no "did not start" card afterwards.
 #[test]
 fn an_interrupt_inside_the_wait_leaves_no_stall_card() {
-    let r = Rig::stalled(Duration::from_millis(400));
+    let r = Rig::new("2.4.0");
     r.first_message();
     assert!(r.t.watching());
     r.t.interrupt();
     wait_for("the watchdog is disarmed", 5, || !r.t.watching());
-    std::thread::sleep(Duration::from_millis(700));
+    fire_disarmed_watchdog(&r);
     assert!(no_stall_error(&r));
 }
 
@@ -1406,9 +1447,12 @@ fn an_interrupt_inside_the_wait_leaves_no_stall_card() {
 /// notice, both on the start's generation and before the session starts.
 #[test]
 fn a_slow_config_read_tells_the_starting_chat_loading_then_started_without_it() {
-    let r = Rig::with("2.4.0", |l| {
-        *l.delays.lock() = vec![("/api/config".into(), Duration::from_secs(4))];
-    });
+    let r = Rig::build_in(
+        harness_with("2.4.0", short_config_waits()),
+        |l| *l.delays.lock() = vec![("/api/config".into(), Duration::from_secs(4))],
+        policy,
+        Waits::default(),
+    );
     r.start(7, false, "chat").unwrap();
     r.until("both notices", |l| {
         let notices: Vec<bool> = l
@@ -2354,7 +2398,7 @@ fn an_enabled_agent_that_is_not_writers_refuses_the_start_with_a_card_and_no_pro
         json!([{"id": "writer", "mode": "primary"}, {"id": "mine", "mode": "all"}]),
         json!([{"id": "writer", "mode": "primary"}, {"id": "general", "mode": "subagent"}]),
     ] {
-        let r = Rig::new("2.4.0");
+        let r = Rig::refusing();
         r.start(1, false, "chat").unwrap();
         *r.fake().shared.handler.lock() = Some(agent_list(list));
         send_first(&r);
@@ -2507,7 +2551,7 @@ fn an_mcp_server_that_runs_unasked_is_held_off_by_name_and_the_start_goes_on() {
 /// no prompt; the next start is a new process.
 #[test]
 fn an_mcp_server_that_still_runs_after_the_rewrite_stops_the_server_and_refuses_the_chat() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::refusing();
     r.start(1, false, "chat").unwrap();
     *r.fake().shared.mcp_reply.lock() = Some(json!({"data": [
         {"name": "writer", "status": {"status": "connected"}},
@@ -2707,7 +2751,7 @@ fn hidden_disabled_and_writers_own_agents_are_fine() {
 
 #[test]
 fn a_server_that_never_shows_writers_agent_is_refused_too() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::refusing();
     r.start(1, false, "chat").unwrap();
     // only the built-in list: the config did not load
     *r.fake().shared.handler.lock() = Some(agent_list(json!([{"id": "build", "mode": "primary"}])));
@@ -2733,6 +2777,8 @@ fn a_reload_puts_the_instruction_entry_of_every_live_chat_back_once() {
             "data": {"sessionID": SESSION}})
         .to_string(),
     );
+    // the server has seen the turn start (a loaded machine may take a while to)
+    wait_for("the turn to run", 10, || r.h.server.running_turns() == 1);
     r.h.server.apply_config("{\"v\":1}\n").unwrap();
     std::thread::sleep(Duration::from_millis(200));
     assert!(fake.find("POST", "/api/location/reload").is_empty());
@@ -2876,7 +2922,7 @@ fn a_gate_reload_that_fails_stops_the_server_and_the_next_send_passes() {
 /// Any refusal that follows a rewrite stops the process, not only an MCP one.
 #[test]
 fn a_refusal_after_a_rewrite_stops_the_process() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::refusing();
     r.start(1, false, "chat").unwrap();
     // the foreign agent stays listed after the rewrite and its reload
     *r.fake().shared.handler.lock() = Some(agent_list(
@@ -2894,7 +2940,7 @@ fn a_refusal_after_a_rewrite_stops_the_process() {
 /// with no card (the cause of a refusal that sometimes never arrived).
 #[test]
 fn the_gates_deadline_is_a_card_and_never_a_silent_end() {
-    let r = Rig::new("2.4.0");
+    let r = Rig::refusing();
     r.start(1, false, "chat").unwrap();
     r.fake()
         .shared

@@ -131,13 +131,35 @@ enum Problem {
 }
 
 /// How long the server may take to put Writer's configuration in force (about a second in the
-/// spike), in all: the agent list is looked at, a quarter of a second apart, until then.
-const AGENT_DEADLINE: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 20_000 });
+/// spike), in all: the agent list is looked at, a quarter of a second apart, until then. A test
+/// that needs the deadline to fall gives its chat a shorter one ([`Waits`]); the others keep this
+/// one, so a slow machine cannot turn a settling reload into a refusal.
+const AGENT_DEADLINE: Duration = Duration::from_millis(20_000);
+/// A poll interval only sets how soon a change is seen, never whether it is: short in the tests.
 const AGENT_POLL: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 250 });
 /// How long a posted message may wait for its session's `session.execution.started` (or the inbox
 /// `delivered` of its id) before the turn is ended with an error that says what to look at (a
 /// server that took the prompt and never ran it, or a start blocked behind the user's own servers).
 const START_STALL: Duration = Duration::from_secs(90);
+/// The waits of one chat's transport: production values by default, shorter ones only for a test
+/// that needs a wait to run out.
+#[derive(Clone, Copy)]
+pub struct Waits {
+    /// The start watchdog's wait ([`START_STALL`]).
+    pub stall: Duration,
+    /// The configuration gate's wait ([`AGENT_DEADLINE`]).
+    pub gate: Duration,
+}
+
+impl Default for Waits {
+    fn default() -> Self {
+        Self {
+            stall: START_STALL,
+            gate: AGENT_DEADLINE,
+        }
+    }
+}
+
 /// What a chat is told when the server took the message and never started it.
 const NOT_STARTED: &str = "OpenCode took the message but did not start it. Check that a provider is connected, then send again.";
 
@@ -280,8 +302,13 @@ struct TInner {
     cmd: UnboundedSender<Cmd>,
     st: Mutex<TState>,
     waiters: Mutex<HashMap<String, Waiter>>,
-    /// The start watchdog's wait ([`START_STALL`]; a rig brings a short one).
-    stall: Duration,
+    waits: Waits,
+    /// A test fires the start watchdog itself (no clock) and counts its wakes that found it
+    /// disarmed.
+    #[cfg(test)]
+    fire_watch: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    stale_wakes: std::sync::atomic::AtomicUsize,
 }
 
 pub struct OpencodeTransport {
@@ -290,15 +317,15 @@ pub struct OpencodeTransport {
 
 impl OpencodeTransport {
     pub fn new(init: TransportInit, server: Arc<OpencodeServer>, policy: Arc<dyn Policy>) -> Self {
-        Self::with_stall(init, server, policy, START_STALL)
+        Self::with_waits(init, server, policy, Waits::default())
     }
 
-    /// `new` with the start watchdog's wait given.
-    pub fn with_stall(
+    /// `new` with the waits given.
+    pub fn with_waits(
         init: TransportInit,
         server: Arc<OpencodeServer>,
         policy: Arc<dyn Policy>,
-        stall: Duration,
+        waits: Waits,
     ) -> Self {
         let (cmd, cmd_rx) = unbounded_channel();
         let (ev, ev_rx) = unbounded_channel();
@@ -321,7 +348,11 @@ impl OpencodeTransport {
                 ..TState::default()
             }),
             waiters: Mutex::default(),
-            stall,
+            waits,
+            #[cfg(test)]
+            fire_watch: Arc::default(),
+            #[cfg(test)]
+            stale_wakes: std::sync::atomic::AtomicUsize::new(0),
         });
         let io = Arc::clone(server.io());
         // both tasks own the chat until their channel closes: the commands queued before a drop
@@ -333,6 +364,20 @@ impl OpencodeTransport {
 
     fn queue(&self, cmd: Cmd) {
         let _ = self.inner.cmd.send(cmd);
+    }
+
+    /// Wakes the start watchdog now, as if its wait had run out.
+    #[cfg(test)]
+    pub(super) fn fire_watchdog(&self) {
+        self.inner.fire_watch.notify_one();
+    }
+
+    /// How many times the watchdog woke and found itself disarmed.
+    #[cfg(test)]
+    pub(super) fn stale_wakes(&self) -> usize {
+        self.inner
+            .stale_wakes
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether the start watchdog is armed.
@@ -952,7 +997,8 @@ impl TInner {
             return Ok(());
         }
         let began = Instant::now();
-        log::info!(target: "opencode", "opencode: checking that the server runs Writer's configuration (waits up to {} s)", AGENT_DEADLINE.as_secs());
+        let wait = self.waits.gate;
+        log::info!(target: "opencode", "opencode: checking that the server runs Writer's configuration (waits up to {} ms)", wait.as_millis());
         let checked = self.check_in_force(client).await;
         log::info!(
             target: "opencode",
@@ -986,7 +1032,7 @@ impl TInner {
         let ours = self.policy.known_agents();
         let mode = self.st.lock().mode.unwrap_or(AgentPermissionMode::Manual);
         let sentinel = self.policy.agent(mode);
-        let until = tokio::time::Instant::now() + AGENT_DEADLINE;
+        let until = tokio::time::Instant::now() + self.waits.gate;
         // what is wrong now, for the refusal when the deadline comes, and whether a reload is
         // settling (then the answer may still change)
         let mut problem: Option<Problem> = None;
@@ -1395,13 +1441,24 @@ impl TInner {
             st.watch = Some(st.watch_seq);
             st.watch_seq
         };
-        let (weak, stall) = (Arc::downgrade(self), self.stall);
+        let (weak, stall) = (Arc::downgrade(self), self.waits.stall);
+        #[cfg(test)]
+        let fire = Arc::clone(&self.fire_watch);
         self.server.io().spawn(async move {
+            #[cfg(test)]
+            tokio::select! {
+                () = tokio::time::sleep(stall) => {}
+                () = fire.notified() => {}
+            }
+            #[cfg(not(test))]
             tokio::time::sleep(stall).await;
             let Some(me) = weak.upgrade() else { return };
             {
                 let mut st = me.st.lock();
                 if st.watch != Some(token) {
+                    #[cfg(test)]
+                    me.stale_wakes
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     return;
                 }
                 st.watch = None;

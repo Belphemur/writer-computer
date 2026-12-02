@@ -32,12 +32,32 @@ const DISABLED_MODELS_SETTING: &str = "agent.opencode.disabled-models";
 /// How long the list of MCP servers may take.
 const MCP_LIST_WAIT: Duration = Duration::from_secs(20);
 /// How long a title call may take, in all (a session made, asked and deleted).
-const TITLE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 45 });
+const TITLE_WAIT: Duration = Duration::from_secs(45);
 /// The most time the candidates of one title may take together.
 const TITLE_TOTAL: Duration = Duration::from_secs(75);
 
+/// The waits of the title calls: production values by default, shorter ones only for a test that
+/// needs a wait to run out.
+#[derive(Clone, Copy)]
+pub struct TitleWaits {
+    /// [`TITLE_WAIT`].
+    pub call: Duration,
+    /// [`TITLE_TOTAL`].
+    pub total: Duration,
+}
+
+impl Default for TitleWaits {
+    fn default() -> Self {
+        Self {
+            call: TITLE_WAIT,
+            total: TITLE_TOTAL,
+        }
+    }
+}
+
 pub struct Driver<R: Runtime> {
     servers: Arc<Servers<R>>,
+    title_waits: TitleWaits,
 }
 
 impl<R: Runtime> Driver<R> {
@@ -59,10 +79,18 @@ impl<R: Runtime> Driver<R> {
 
 /// The backend value the feature answers `agent.backends` with.
 pub fn backend<R: Runtime>(servers: Arc<Servers<R>>) -> Arc<Backend> {
+    backend_with(servers, TitleWaits::default())
+}
+
+/// [`backend`] whose title calls wait `title_waits`.
+pub fn backend_with<R: Runtime>(servers: Arc<Servers<R>>, title_waits: TitleWaits) -> Arc<Backend> {
     Arc::new(Backend::new(
         ID,
         &OpencodeAdapter,
-        Arc::new(Driver { servers }),
+        Arc::new(Driver {
+            servers,
+            title_waits,
+        }),
     ))
 }
 
@@ -168,7 +196,13 @@ impl<R: Runtime> BackendOps for Driver<R> {
         // own start uses
         let policy = self.switch_policy(ctx.label);
         let off: Off = Arc::new(move |m| policy.refuse_model(m).is_some());
-        Some(titler_for(server, ctx.cwd.to_path_buf(), leaked, off))
+        Some(titler_for(
+            server,
+            ctx.cwd.to_path_buf(),
+            leaked,
+            off,
+            self.title_waits,
+        ))
     }
 
     /// Deleted now when the server is up, else kept and deleted when one starts: nothing is started
@@ -186,12 +220,14 @@ pub(super) fn titler_for<'a>(
     cwd: PathBuf,
     leaked: Leaked,
     off: Off,
+    waits: TitleWaits,
 ) -> Box<dyn TitleAsker + 'a> {
     Box::new(Asker {
         server,
         cwd,
         leaked,
         off,
+        waits,
         started: Instant::now(),
     })
 }
@@ -211,6 +247,7 @@ struct Asker {
     cwd: PathBuf,
     leaked: Leaked,
     off: Off,
+    waits: TitleWaits,
     /// When the title was first asked: the overall cap [`TITLE_TOTAL`] counts from here.
     started: Instant,
 }
@@ -246,11 +283,12 @@ fn failure_of(e: &ApiError) -> TitleFailure {
 }
 
 /// What is left of the title's budget for one call, `None` when the cap is spent.
-fn budget_left(started: Instant, now: Instant) -> Option<Duration> {
-    TITLE_TOTAL
+fn budget_left(waits: TitleWaits, started: Instant, now: Instant) -> Option<Duration> {
+    waits
+        .total
         .checked_sub(now.saturating_duration_since(started))
         .filter(|d| !d.is_zero())
-        .map(|d| d.min(TITLE_WAIT))
+        .map(|d| d.min(waits.call))
 }
 
 impl Asker {
@@ -317,7 +355,7 @@ impl TitleAsker for Asker {
         _system: &str,
         prompt: &str,
     ) -> Result<String, TitleFailure> {
-        let Some(budget) = budget_left(self.started, Instant::now()) else {
+        let Some(budget) = budget_left(self.waits, self.started, Instant::now()) else {
             log::debug!(target: "opencode", "opencode: title call skipped (the time for titles is spent)");
             return Err(TitleFailure::Other);
         };
@@ -534,11 +572,12 @@ mod tests {
     #[test]
     fn the_budget_of_a_call_is_what_is_left_and_ends_at_the_cap() {
         let t0 = Instant::now();
-        assert_eq!(budget_left(t0, t0), Some(TITLE_WAIT));
+        let w = TitleWaits::default();
+        assert_eq!(budget_left(w, t0, t0), Some(TITLE_WAIT));
         assert_eq!(
-            budget_left(t0, t0 + TITLE_TOTAL - TITLE_WAIT / 2),
+            budget_left(w, t0, t0 + TITLE_TOTAL - TITLE_WAIT / 2),
             Some(TITLE_WAIT / 2)
         );
-        assert_eq!(budget_left(t0, t0 + TITLE_TOTAL), None);
+        assert_eq!(budget_left(w, t0, t0 + TITLE_TOTAL), None);
     }
 }

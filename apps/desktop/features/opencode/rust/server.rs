@@ -186,6 +186,7 @@ pub struct ServerSettings {
     pub shell_wrapper: PathBuf,
     /// The app data directory the config home and the wrapper must live in.
     pub app_data: PathBuf,
+    pub waits: ServerWaits,
 }
 
 impl ServerSettings {
@@ -696,13 +697,14 @@ impl OpencodeServer {
         if mode == GlobalConfig::Loaded {
             // the first location-scoped call: it boots the user's config, so a stall here is the
             // user's servers starting (up to LONG)
-            log::info!(target: "opencode", "opencode: reading the server's configuration (waits up to {} s)", LONG.as_secs());
+            log::info!(target: "opencode", "opencode: reading the server's configuration (waits up to {} ms)", inner.settings.waits.config_read.as_millis());
             // said only when the read is slow: a fast one flashes nothing
             let read = Arc::new(AtomicBool::new(false));
             {
                 let (read, weak) = (Arc::clone(&read), Arc::downgrade(inner));
+                let loading_after = inner.settings.waits.loading_notice;
                 inner.io.spawn(async move {
-                    tokio::time::sleep(LOADING_NOTICE_AFTER).await;
+                    tokio::time::sleep(loading_after).await;
                     if let Some(inner) = weak.upgrade().filter(|_| !read.load(Ordering::SeqCst)) {
                         inner.broadcast(&ChatInput::Start(StartStatus::LoadingConfig));
                     }
@@ -726,8 +728,8 @@ impl OpencodeServer {
                 Ok(NamesStep::TimedOut) => {
                     log::warn!(
                         target: "opencode",
-                        "opencode: loading the user's config took more than {} s, starting without it",
-                        CONFIG_READ_WAIT.as_secs()
+                        "opencode: loading the user's config took more than {} ms, starting without it",
+                        inner.settings.waits.config_read.as_millis()
                     );
                     inner.broadcast(&ChatInput::Start(StartStatus::ConfigSkipped));
                     process.stop();
@@ -809,12 +811,10 @@ impl OpencodeServer {
     /// document of the user's sets an `mcp.use` policy.
     fn names_step(&self, client: &Client) -> Result<NamesStep, ServerError> {
         let c = client.clone();
+        let wait = self.inner.settings.waits.config_read;
         let reply = self.inner.io.call(
-            async move {
-                c.request(&api::CONFIG, &[], &[], None, CONFIG_READ_WAIT)
-                    .await
-            },
-            CONFIG_READ_WAIT,
+            async move { c.request(&api::CONFIG, &[], &[], None, wait).await },
+            wait,
         );
         let reply = match reply {
             Some(Ok(v)) => v,
@@ -1384,6 +1384,17 @@ async fn stream_task(
 /// Starts `opencode serve` as a child of the scope.
 pub struct ProcessLauncher {
     pub spawner: Spawner,
+    /// How long a server may take to print its ready line ([`READY_WAIT`]).
+    pub ready_wait: Duration,
+}
+
+impl ProcessLauncher {
+    pub fn new(spawner: Spawner) -> Self {
+        Self {
+            spawner,
+            ready_wait: READY_WAIT,
+        }
+    }
 }
 
 struct ChildProcess {
@@ -1428,14 +1439,30 @@ impl Process for ChildProcess {
 
 /// How long the first location call (which loads the user's global config and starts the servers
 /// in it) may take before the server is started without that config.
-const CONFIG_READ_WAIT: Duration = if cfg!(test) {
-    Duration::from_secs(1)
-} else {
-    LONG
-};
-
+const CONFIG_READ_WAIT: Duration = LONG;
 /// How long the config read may run before the chats are told it is loading.
-const LOADING_NOTICE_AFTER: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 2000 });
+const LOADING_NOTICE_AFTER: Duration = Duration::from_millis(2000);
+/// How long a server may take to print its ready line.
+const READY_WAIT: Duration = Duration::from_secs(30);
+
+/// The waits of one server owner: production values by default, shorter ones only for a test
+/// that needs a wait to run out.
+#[derive(Debug, Clone, Copy)]
+pub struct ServerWaits {
+    /// [`CONFIG_READ_WAIT`].
+    pub config_read: Duration,
+    /// [`LOADING_NOTICE_AFTER`].
+    pub loading_notice: Duration,
+}
+
+impl Default for ServerWaits {
+    fn default() -> Self {
+        Self {
+            config_read: CONFIG_READ_WAIT,
+            loading_notice: LOADING_NOTICE_AFTER,
+        }
+    }
+}
 
 /// What the names step found.
 enum NamesStep {
@@ -1450,8 +1477,6 @@ enum NamesStep {
 const STREAM_WAIT: Duration = Duration::from_secs(15);
 /// The arguments of the process: fixed, no secret in them (the password goes by the environment).
 const SERVE_ARGS: [&str; 5] = ["serve", "--hostname", "127.0.0.1", "--port", "0"];
-/// How long a server may take to print its ready line.
-const READY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 /// How long an exit that is being looked for may take to be seen (the waiter polls every 100 ms).
 const EXIT_WAIT: Duration = Duration::from_millis(1500);
 
@@ -1657,7 +1682,7 @@ impl Launcher for ProcessLauncher {
             // logged once, by `ensure_started`, with the elapsed time
             LaunchError::Failed(failure(reason, exit, &tail))
         };
-        let deadline = began + READY_WAIT;
+        let deadline = began + self.ready_wait;
         loop {
             match ready_rx.recv_timeout(Duration::from_millis(100)) {
                 // the process says where it listens; only loopback is ever talked to
@@ -1686,8 +1711,8 @@ impl Launcher for ProcessLauncher {
             }
             if Instant::now() > deadline {
                 let reason = format!(
-                    "OpenCode did not print its ready line within {} s",
-                    READY_WAIT.as_secs()
+                    "OpenCode did not print its ready line within {} ms",
+                    self.ready_wait.as_millis()
                 );
                 process.stop();
                 return Err(fail(&reason, None));

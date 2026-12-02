@@ -395,10 +395,23 @@ fn backend_and_servers(
     Arc<Servers<MockRuntime>>,
     Rig2,
 ) {
+    backend_and_servers_with(r, super::driver::TitleWaits::default())
+}
+
+/// [`backend_and_servers`] whose title calls wait `waits`.
+fn backend_and_servers_with(
+    r: Rig,
+    waits: super::driver::TitleWaits,
+) -> (
+    Arc<crate::agent::backend::Backend>,
+    Arc<FakeLauncher>,
+    Arc<Servers<MockRuntime>>,
+    Rig2,
+) {
     let launcher = Arc::clone(&r.launcher);
     let servers = Arc::new(r.servers);
     (
-        super::driver::backend(Arc::clone(&servers)),
+        super::driver::backend_with(Arc::clone(&servers), waits),
         launcher,
         servers,
         Rig2 {
@@ -653,13 +666,39 @@ fn title_with(
         + Sync
         + 'static,
 ) -> (Option<String>, Arc<FakeLauncher>, Vec<String>, Rig2) {
+    title_with_waits(handler, super::driver::TitleWaits::default())
+}
+
+/// [`title_with`] for a test that needs the call's wait to run out: a call is cut after a second.
+fn title_with_short_call(
+    handler: impl Fn(&super::fake_server_tests::Req) -> Option<(u16, serde_json::Value)>
+        + Send
+        + Sync
+        + 'static,
+) -> (Option<String>, Arc<FakeLauncher>, Vec<String>, Rig2) {
+    title_with_waits(
+        handler,
+        super::driver::TitleWaits {
+            call: std::time::Duration::from_secs(1),
+            ..super::driver::TitleWaits::default()
+        },
+    )
+}
+
+fn title_with_waits(
+    handler: impl Fn(&super::fake_server_tests::Req) -> Option<(u16, serde_json::Value)>
+        + Send
+        + Sync
+        + 'static,
+    waits: super::driver::TitleWaits,
+) -> (Option<String>, Arc<FakeLauncher>, Vec<String>, Rig2) {
     use crate::agent::backend::HelperCtx;
     use crate::agent::title::{suggest, TitleMessage, TitleRole};
     let (_v, root) = vault();
     let r = rig();
     r.servers.ensure_up("main", &root).unwrap();
     *r.launcher.current().server.shared.handler.lock() = Some(Box::new(handler));
-    let (backend, launcher, servers, keep) = backend_and_servers(r);
+    let (backend, launcher, servers, keep) = backend_and_servers_with(r, waits);
     let spawner = Spawner::detached();
     let asker = backend
         .ops()
@@ -854,6 +893,7 @@ fn without_a_usable_model_name_the_title_call_uses_the_servers_default_model() {
         root.clone(),
         std::sync::Arc::new(|_| {}),
         std::sync::Arc::new(|_| false),
+        super::driver::TitleWaits::default(),
     );
     let messages = [TitleMessage {
         role: TitleRole::User,
@@ -960,6 +1000,7 @@ fn a_switched_off_title_model_is_never_asked() {
         root.clone(),
         std::sync::Arc::new(|_| {}),
         std::sync::Arc::new(|m| m.providerID == "off"),
+        super::driver::TitleWaits::default(),
     );
     assert_eq!(
         asker.candidates(Some("off/cheap"), Some("fake/chat")),
@@ -981,6 +1022,7 @@ fn a_switched_off_default_leaves_no_third_candidate_and_no_third_session() {
         root.clone(),
         std::sync::Arc::new(|_| {}),
         std::sync::Arc::new(|m| m.id == "default"),
+        super::driver::TitleWaits::default(),
     );
     assert_eq!(
         asker.candidates(Some("fake/cheap"), Some("fake/chat")),
@@ -995,6 +1037,7 @@ fn a_switched_off_default_leaves_no_third_candidate_and_no_third_session() {
         root.clone(),
         std::sync::Arc::new(|_| {}),
         std::sync::Arc::new(|_| true),
+        super::driver::TitleWaits::default(),
     );
     assert!(none.candidates(Some("fake/cheap"), None).is_empty());
     // and no candidate is no call: the reason is `NoModel`
@@ -1083,24 +1126,39 @@ fn a_slow_generate_ends_with_its_session_gone_before_the_next_candidate_starts()
 
 #[test]
 fn a_session_create_that_outlasts_the_budget_sends_no_generate_and_fails_within_it() {
-    let started = std::time::Instant::now();
-    let (title, launcher, _owed, _keep) = title_with(|req| {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // the server holds each session create until the title call has given up (or ten seconds:
+    // a call that was not cut at its deadline would sit there that long), so no clock is read
+    let released = Arc::new(AtomicBool::new(false));
+    let waited_out = Arc::new(AtomicBool::new(false));
+    let (hold, out) = (Arc::clone(&released), Arc::clone(&waited_out));
+    let (title, launcher, _owed, _keep) = title_with_short_call(move |req| {
         if req.method == "POST" && req.path == "/api/session" {
-            std::thread::sleep(std::time::Duration::from_millis(2500));
+            let began = std::time::Instant::now();
+            while !hold.load(Ordering::SeqCst) {
+                if began.elapsed() > std::time::Duration::from_secs(10) {
+                    out.store(true, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
         None
     });
+    released.store(true, Ordering::SeqCst);
     assert_eq!(title, None);
     assert!(!requests(&launcher)
         .iter()
         .any(|(_, p, _)| p.ends_with("/generate")));
-    // the budget of a call is one second here: two candidates, each cut at its deadline
-    assert!(started.elapsed() < std::time::Duration::from_secs(6));
+    assert!(
+        !waited_out.load(Ordering::SeqCst),
+        "each call was cut at its own deadline, not at the server's answer"
+    );
 }
 
 #[test]
 fn a_generate_that_hangs_past_its_deadline_is_cut_and_its_session_deleted_not_leaked() {
-    let (title, launcher, owed, _keep) = title_with(|req| {
+    let (title, launcher, owed, _keep) = title_with_short_call(|req| {
         if req.path.ends_with("/generate") {
             std::thread::sleep(std::time::Duration::from_millis(2500));
         }
