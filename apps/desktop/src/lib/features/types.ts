@@ -39,6 +39,9 @@ export interface FeatureManifest {
   enabledByDefault?: boolean;
   /** The prefix of the feature's own settings keys when it is not the id (`agent.opencode`). */
   settingsNamespace?: string;
+  /** The feature this one is nested under (ADR 2026-12-02): live only while the parent is, listed
+   *  under it in Settings. One level deep; the Rust contract test holds the rule. */
+  parent?: string;
   /** Activation events: `onStartup`, `onWorkspaceOpen`, `onFileKind:<kind>`, ... */
   activation?: string[];
   /** Shown in Settings > Features so users see what the feature costs. */

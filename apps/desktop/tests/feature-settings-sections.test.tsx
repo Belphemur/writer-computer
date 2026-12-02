@@ -175,3 +175,60 @@ describe("a feature without a page of its own", () => {
     expect(q(`[data-feature="${PLAIN_ID}"]`)).not.toBeNull();
   });
 });
+
+describe("a nested feature (ADR 2026-12-02: Python sandbox under the Agent)", () => {
+  it("is listed once, indented right under the Agent, and not among the top-level features", async () => {
+    featureHost.register(agentFeature);
+    await mount("editor");
+    const names = tabs();
+    expect(names.indexOf("Python sandbox")).toBe(names.indexOf("Agent") + 1);
+    expect(q("[id='settings-tab-feature:python']")!.getAttribute("data-nav-depth")).toBe("1");
+    expect(q("#settings-tab-agent")!.getAttribute("data-nav-depth")).toBe("0");
+    // the Features page lists it after its parent, indented, with its own switch
+    await act(async () => root.render(<FeaturesSection />));
+    const rows = [...container.querySelectorAll<HTMLElement>("[data-feature]")];
+    const ids = rows.map((r) => r.dataset.feature);
+    expect(ids.indexOf("python")).toBe(ids.indexOf("agent") + 1);
+    expect(rows[ids.indexOf("python")].dataset.featureDepth).toBe("1");
+    expect(rows[ids.indexOf("agent")].dataset.featureDepth).toBe("0");
+    expect(rows[ids.indexOf("python")].querySelector("[role='switch']")).not.toBeNull();
+  });
+
+  it("is hidden, in the sidebar and on the Features page, while the Agent is off", async () => {
+    featureHost.register(agentFeature);
+    await mount("editor");
+    expect(tabs()).toContain("Python sandbox");
+    // the Agent's switch off: its own page goes (the host unregisters it) and the child's with it
+    setSettings({ "features.agent.enabled": false });
+    await act(async () => featureHost.unregister("agent"));
+    await flush();
+    expect(tabs()).not.toContain("Agent");
+    expect(tabs()).not.toContain("Python sandbox");
+    await act(async () => root.render(<FeaturesSection />));
+    expect(q('[data-feature="agent"]')).not.toBeNull();
+    expect(q('[data-feature="python"]')).toBeNull();
+    // back on: the child's own switch (still on) shows it again
+    setSettings({});
+    featureHost.register(agentFeature);
+    await act(async () => root.render(<FeaturesSection />));
+    expect(q('[data-feature="python"]')).not.toBeNull();
+    // its own switch off hides only its page, and the row stays to turn it back on
+    setSettings({ "features.python.enabled": false });
+    await mount("editor");
+    expect(tabs()).not.toContain("Python sandbox");
+    await act(async () => root.render(<FeaturesSection />));
+    const toggle = q('[data-feature="python"] [role="switch"]')!;
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("is hidden with its parent when the Agent failed for the session", async () => {
+    featureHost.register(agentFeature);
+    await mount("editor");
+    expect(tabs()).toContain("Python sandbox");
+    useFeatureHealth.setState({ sessionOff: { agent: true } } as never);
+    await act(async () => featureHost.unregister("agent"));
+    await flush();
+    expect(tabs()).not.toContain("Agent");
+    expect(tabs()).not.toContain("Python sandbox");
+  });
+});

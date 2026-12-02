@@ -3,6 +3,7 @@
 // contribute (the Obsidian host's plugin pages among them) are merged in by `buildSettingsNav`. No React here so stores and hooks can import it.
 import type { ComponentType } from "react";
 import { FEATURE_GROUP_LABEL } from "@/lib/features/origin";
+import { nestUnderParent } from "@/lib/features/manifests";
 import { FEATURE_SETTINGS, SETTINGS_SCHEMA } from "@/lib/settings-schema";
 
 /** What a section's content pane is made of. Each type has exactly one renderer in
@@ -138,6 +139,11 @@ export interface FeatureNavSection {
   load: () => Promise<{ default: ComponentType }>;
   /** The sidebar group (`SettingsSectionContribution.group`), "Features" when absent. */
   group?: SettingsGroup;
+  /** The feature this page belongs to (generated and contributed pages both carry it). */
+  featureId?: string;
+  /** The feature that page's feature is nested under (ADR 2026-12-02): the item is drawn indented
+   *  right after that feature's own page, which is in the sidebar only while the parent is on. */
+  parentFeatureId?: string;
   /** Hidden when no workspace is open. */
   requiresWorkspace?: boolean;
   /** Small count next to the label (plugin updates on "Manage plugins"). */
@@ -155,6 +161,8 @@ export interface NavItem {
   /** The feature page this entry mounts. */
   feature?: FeatureNavSection;
   badge?: number;
+  /** 1 for the page of a nested feature, drawn indented under its parent's. */
+  depth?: 0 | 1;
 }
 
 export interface NavGroup {
@@ -194,11 +202,24 @@ export function buildSettingsNav(opts: {
         ...(feature.badge ? { badge: feature.badge } : {}),
       })),
   ].sort((a, b) => a.order - b.order);
+  const nested = nestUnderParents(items);
   return SETTINGS_GROUPS.map((group) => ({
     group,
     isFeatureGroup: group === FEATURE_GROUP_LABEL,
-    items: items.filter((i) => i.group === group),
+    items: nested.filter((i) => i.group === group),
   })).filter((g) => g.items.length > 0);
+}
+
+/** Draws the page of a nested feature right after its parent's page, in the parent's group,
+ *  `depth` 1 (`nestUnderParent`: one without its parent's page is not listed). */
+function nestUnderParents(items: readonly NavItem[]): NavItem[] {
+  const parentOf = (i: NavItem) => i.feature?.parentFeatureId;
+  const idOf = (i: NavItem) => i.feature?.featureId ?? i.id;
+  return nestUnderParent(items, idOf, parentOf).map(({ item, depth }) => {
+    if (!depth) return item;
+    const parent = items.find((p) => idOf(p) === parentOf(item));
+    return { ...item, group: parent?.group ?? item.group, depth };
+  });
 }
 
 /** The selected item: `selectedId` if it is in the nav, else the first one (e.g. a remembered

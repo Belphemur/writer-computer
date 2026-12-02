@@ -891,3 +891,64 @@ fn a_key_written_twice_in_a_manifest_fails_at_any_depth() {
         assert!(e.contains("duplicate key"), "{bad}: {e}");
     }
 }
+
+fn pairs(list: &[(&str, Option<&str>)]) -> Vec<(String, Option<String>)> {
+    list.iter()
+        .map(|(id, p)| (id.to_string(), p.map(str::to_string)))
+        .collect()
+}
+
+#[test]
+fn every_shipped_manifest_nests_under_an_existing_parent_one_level_deep() {
+    let dir = crate_dir().join("../features");
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+        let path = entry.path().join("feature.json");
+        if path.is_file() {
+            let m = read_json(&path);
+            found.push((
+                m["id"].as_str().unwrap().to_string(),
+                m["parent"].as_str().map(str::to_string),
+            ));
+        }
+    }
+    super::nesting::check(&found).unwrap();
+    // the first user, and the manifest field the build and the registry both read
+    assert!(found.contains(&("python".into(), Some("agent".into()))));
+    let python: Manifest = read_manifest(&dir.join("python/feature.json"));
+    assert_eq!(python.parent.as_deref(), Some("agent"));
+}
+
+#[test]
+fn an_unknown_parent_a_two_level_chain_or_a_cycle_fails_the_contract() {
+    use super::nesting::check;
+    assert!(check(&pairs(&[("a", None), ("b", Some("a"))])).is_ok());
+    // two children of one parent are fine
+    assert!(check(&pairs(&[("a", None), ("b", Some("a")), ("c", Some("a"))])).is_ok());
+    let unknown = check(&pairs(&[("b", Some("ghost"))])).unwrap_err();
+    assert!(unknown.contains("ghost is not a feature"), "{unknown}");
+    let deep = check(&pairs(&[("a", None), ("b", Some("a")), ("c", Some("b"))])).unwrap_err();
+    assert!(deep.contains("one level deep"), "{deep}");
+    let cycle = check(&pairs(&[("a", Some("b")), ("b", Some("a"))])).unwrap_err();
+    assert!(cycle.contains("one level deep"), "{cycle}");
+    let own = check(&pairs(&[("a", Some("a"))])).unwrap_err();
+    assert!(own.contains("its own parent"), "{own}");
+}
+
+#[test]
+fn every_parent_comes_before_its_children_in_the_registry() {
+    let manifests: Vec<Manifest> = registry::<Wry>()
+        .iter()
+        .map(|f| f.manifest().unwrap())
+        .collect();
+    for (i, m) in manifests.iter().enumerate() {
+        if let Some(parent) = &m.parent {
+            let at = manifests.iter().position(|p| &p.id == parent);
+            assert!(
+                at.is_some_and(|at| at < i),
+                "{}: parent {parent} must be registered before it (start order)",
+                m.id
+            );
+        }
+    }
+}

@@ -67,3 +67,23 @@ describe("Settings > Features", () => {
     expect(setSetting).toHaveBeenCalledWith("features.agent.enabled", false);
   });
 });
+
+describe("nested features (ADR 2026-12-02)", () => {
+  it("lists Python sandbox right after the Agent, indented, with its own switch", () => {
+    const rows = [...container.querySelectorAll<HTMLElement>("[data-feature]")];
+    const ids = rows.map((r) => r.dataset.feature);
+    expect(ids.indexOf("python")).toBe(ids.indexOf("agent") + 1);
+    expect(rows[ids.indexOf("python")].dataset.featureDepth).toBe("1");
+  });
+
+  it("writes the child's own switch and hides the child while the parent is off", async () => {
+    const toggle = row("python").querySelector<HTMLButtonElement>("[role='switch']")!;
+    await act(async () => toggle.click());
+    expect(setSetting).toHaveBeenCalledWith("features.python.enabled", false);
+
+    useSettingsStore.setState({ settings: { "features.agent.enabled": false } } as never);
+    await act(async () => root.render(<FeaturesSection />));
+    expect(row("agent")).toBeTruthy();
+    expect(container.querySelector('[data-feature="python"]')).toBeNull();
+  });
+});

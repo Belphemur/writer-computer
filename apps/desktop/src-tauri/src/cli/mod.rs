@@ -327,15 +327,22 @@ pub fn is_parity_invocation(args: &[String]) -> bool {
 /// The one gate for every feature's CLI commands (`CommandSpec::feature`), then the command's own
 /// extra condition (`CommandSpec::gate`).
 pub(crate) fn feature_off(spec: &registry::CommandSpec, env: &Env) -> Option<String> {
-    if let Some(id) = spec.feature {
-        let on = env
-            .data_dir()
-            .map_or(true, |dir| crate::features::cli_enabled(&dir, id));
-        if !on {
-            return Some(format!(
-                "{}: the {id} feature is turned off (features.{id}.enabled); turn it on in Writer's Settings > Features",
-                spec.name
-            ));
+    if let (Some(id), Ok(dir)) = (spec.feature, env.data_dir()) {
+        match crate::features::cli_off(&dir, id) {
+            Some(crate::features::Off::Itself) => {
+                return Some(format!(
+                    "{}: the {id} feature is turned off (features.{id}.enabled); turn it on in Writer's Settings > Features",
+                    spec.name
+                ));
+            }
+            // a nested feature (ADR 2026-12-02) lives only while its parent does
+            Some(crate::features::Off::WithParent(parent)) => {
+                return Some(format!(
+                    "{}: the {id} feature is turned off with {parent}; turn {parent} on in Writer's Settings > Features",
+                    spec.name
+                ));
+            }
+            None => {}
         }
     }
     spec.gate.and_then(|gate| gate(env))

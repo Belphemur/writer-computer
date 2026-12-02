@@ -5,6 +5,7 @@
   "description": "Gives every agent run_python and run_python_online tools: scripts run in a sandbox with no network, no access to your files beyond the ones listed, and dependencies from uv.",
   "enabledByDefault": true,
   "activation": ["onStartup"],
+  "parent": "agent",
   "settingsNamespace": "agent.python",
   "memory": {
     "level": "low",

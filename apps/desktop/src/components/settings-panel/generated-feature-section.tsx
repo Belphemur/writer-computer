@@ -35,7 +35,7 @@ const cache = new Map<string, FeatureNavSection>();
 /** The generated page of `manifest`, or `null` when it has neither settings nor secrets (then the
  *  feature has no sidebar item). Memoised per feature id: the `load` identity must stay stable. */
 export function generatedFeatureSection(
-  manifest: Pick<FeatureManifest, "id" | "name" | "contributes">,
+  manifest: Pick<FeatureManifest, "id" | "name" | "contributes" | "parent">,
   defs: readonly SettingDef[],
 ): FeatureNavSection | null {
   const secrets = manifest.contributes?.secrets ?? [];
@@ -50,6 +50,8 @@ export function generatedFeatureSection(
     id,
     label: manifest.name,
     order: GENERATED_SECTION_ORDER,
+    featureId: manifest.id,
+    parentFeatureId: manifest.parent,
     load: async () => ({ default: Page }),
   };
   cache.set(id, section);

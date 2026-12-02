@@ -1,17 +1,24 @@
 import { useFeatureHealth } from "@/stores/feature-health-store";
 import { useAllSettings, useSetSetting } from "@/hooks/use-settings";
-import { enabledKey, FEATURE_MANIFESTS, isFeatureEnabled } from "@/lib/features/manifests";
+import {
+  enabledKey,
+  FEATURE_MANIFESTS,
+  nestUnderParent,
+  ownSwitch,
+  parentSwitchOn,
+} from "@/lib/features/manifests";
 import type { FeatureManifest } from "@/lib/features/types";
 import { BooleanControl } from "./setting-control";
 
-function FeatureRow({ manifest }: { manifest: FeatureManifest }) {
+function FeatureRow({ manifest, depth }: { manifest: FeatureManifest; depth: 0 | 1 }) {
   const settings = useAllSettings();
   const setSetting = useSetSetting();
   const failure = useFeatureHealth((s) => s.failures[manifest.id]);
   const sessionOff = useFeatureHealth((s) => s.sessionOff[manifest.id] === true);
   const crash = useFeatureHealth((s) => s.crashDisabled.find((c) => c.id === manifest.id));
   const clear = useFeatureHealth((s) => s.clear);
-  const enabled = isFeatureEnabled(manifest, settings);
+  // its own switch: a nested feature whose parent is off is not listed at all
+  const enabled = ownSwitch(manifest, settings);
   // "Turn back on": the setting a crash turned off (the narrowest one) is set again, and the
   // session failure state is cleared, so Rust starts the feature again at once and the web half follows.
   const turnBackOn = () => {
@@ -21,7 +28,8 @@ function FeatureRow({ manifest }: { manifest: FeatureManifest }) {
   return (
     <section
       data-feature={manifest.id}
-      className="overflow-hidden rounded-2xl border border-[var(--line-subtler)] bg-[var(--surface-card)]"
+      data-feature-depth={depth}
+      className={`overflow-hidden rounded-2xl border border-[var(--line-subtler)] bg-[var(--surface-card)] ${depth > 0 ? "ml-6" : ""}`}
     >
       <div className="flex items-start justify-between gap-4 px-4 py-3.5">
         <div className="min-w-0 flex-1">
@@ -73,13 +81,20 @@ export function FeaturesSection({
 }: {
   manifests?: readonly FeatureManifest[];
 }) {
+  const settings = useAllSettings();
+  // a nested feature is listed under its parent and only while the parent is on
+  const rows = nestUnderParent(
+    manifests.filter((m) => parentSwitchOn(m, settings, manifests)),
+    (m) => m.id,
+    (m) => m.parent,
+  );
   return (
     <div className="flex flex-col gap-3">
       <p className="mb-1 text-[13px] text-[var(--text-muted)]">
         Turn features off to save memory. Core editing, tabs and the sidebar always run.
       </p>
-      {manifests.map((m) => (
-        <FeatureRow key={m.id} manifest={m} />
+      {rows.map(({ item, depth }) => (
+        <FeatureRow key={item.id} manifest={item} depth={depth} />
       ))}
     </div>
   );

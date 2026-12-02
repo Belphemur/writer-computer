@@ -1058,6 +1058,36 @@ mod tests {
         assert_eq!(r["error"]["code"], INVALID_PARAMS);
     }
 
+    /// ADR 2026-12-02: Python is nested under the agent, so no `run_python` tool is served while
+    /// the agent is off, whatever Python's own switch says, and it comes back with the agent.
+    #[test]
+    fn a_nested_feature_serves_no_tools_while_its_parent_is_off() {
+        let f = Fixture::new();
+        let names = |f: &Fixture| -> Vec<String> {
+            f.request("tools/list", Value::Null)["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert!(names(&f).contains(&"run_python".to_string()));
+        std::fs::write(
+            f.data.path().join("config"),
+            "features.agent.enabled = false\n",
+        )
+        .unwrap();
+        let off = names(&f);
+        assert!(!off.contains(&"run_python".to_string()));
+        assert!(off.contains(&"search".to_string()));
+        std::fs::write(
+            f.data.path().join("config"),
+            "features.agent.enabled = true\nfeatures.python.enabled = false\n",
+        )
+        .unwrap();
+        assert!(!names(&f).contains(&"run_python".to_string()));
+    }
+
     #[test]
     fn the_mcp_command_refuses_to_start_without_a_vault() {
         let f = Fixture::new();

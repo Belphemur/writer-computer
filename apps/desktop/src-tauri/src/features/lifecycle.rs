@@ -79,6 +79,8 @@ struct Live<R: Runtime> {
 /// Every registered feature and the ones that are started now, in start order. Managed state.
 pub struct Running<R: Runtime> {
     all: Vec<&'static dyn Feature<R>>,
+    /// The manifest of each of `all`, parsed once here: liveness is asked on every gated call.
+    manifests: Vec<Option<Manifest>>,
     started: Mutex<Vec<Live<R>>>,
     /// Serialises start and stop.
     toggle: Mutex<()>,
@@ -88,6 +90,7 @@ pub struct Running<R: Runtime> {
 impl<R: Runtime> Running<R> {
     pub(super) fn new(all: Vec<&'static dyn Feature<R>>) -> Self {
         Self {
+            manifests: all.iter().map(|f| manifest_of(*f)).collect(),
             all,
             started: Mutex::new(Vec::new()),
             toggle: Mutex::new(()),
@@ -97,6 +100,11 @@ impl<R: Runtime> Running<R> {
 
     fn is_started(&self, id: &str) -> bool {
         self.started.lock().iter().any(|l| l.id == id)
+    }
+
+    /// The cached manifest of feature `id`.
+    fn manifest(&self, id: &str) -> Option<&Manifest> {
+        self.manifests.iter().flatten().find(|m| m.id == id)
     }
 
     /// The started features, in start order.
@@ -375,12 +383,25 @@ fn manifest_of<R: Runtime>(f: &dyn Feature<R>) -> Option<Manifest> {
     f.manifest().ok()
 }
 
+/// The manifests of every registered feature (what the nesting rule reads, `features::off_reason`).
+pub(super) fn all_manifests<R: Runtime>(app: &AppHandle<R>) -> Vec<Manifest> {
+    running(app)
+        .map(|r| r.manifests.iter().flatten().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// The parent of feature `id`, from its cached manifest.
+pub(super) fn parent_of<R: Runtime>(app: &AppHandle<R>, id: &str) -> Option<String> {
+    running(app)?.manifest(id)?.parent.clone()
+}
+
 fn feature_of<R: Runtime>(app: &AppHandle<R>, id: &str) -> Option<&'static dyn Feature<R>> {
-    running(app)?
-        .all
+    let r = running(app)?;
+    let i = r
+        .manifests
         .iter()
-        .copied()
-        .find(|f| manifest_of(*f).is_some_and(|m| m.id == id))
+        .position(|m| m.as_ref().is_some_and(|m| m.id == id))?;
+    Some(r.all[i])
 }
 
 /// Why [`reconcile`] runs.
@@ -394,6 +415,9 @@ pub(super) enum Trigger {
     Setting,
     /// The feature failed: it is released, whatever its switch says.
     Failure,
+    /// Its parent changed (switched, started, failed): the child follows its own switch again,
+    /// and keeps a failure of its own (only the user's switch forgets it).
+    Parent,
 }
 
 /// Brings feature `f` to the state its switch, a failure and safe mode ask for, deciding under
@@ -409,11 +433,29 @@ pub(super) fn reconcile<R: Runtime>(
     let Some(r) = running(app) else {
         return Err("features are not installed".into());
     };
+    let _toggle = r.toggle.lock();
+    let result = reconcile_locked(app, &r, f, trigger);
+    // What is live changed: the skill bundle follows (a launch writes it once, after the last
+    // feature started, `features::install`)
+    if trigger != Trigger::Launch {
+        super::refresh_skills_bundle(app, crate::managed_skills::Sweep::Keep);
+    }
+    result
+}
+
+/// [`reconcile`] under the toggle lock, then the same for each child of `f` (nested one level,
+/// ADR 2026-12-02): a child is live only while its parent is, so turning the parent off stops it
+/// and turning the parent on starts it when its own switch is on.
+fn reconcile_locked<R: Runtime>(
+    app: &AppHandle<R>,
+    r: &Running<R>,
+    f: &'static dyn Feature<R>,
+    trigger: Trigger,
+) -> Result<(), String> {
     let Some(manifest) = manifest_of(f) else {
         return Ok(());
     };
     let id = manifest.id.clone();
-    let _toggle = r.toggle.lock();
     let safe = containment(app).is_some_and(|c| c.is_safe_mode());
     let on = match trigger {
         Trigger::Launch => true,
@@ -428,22 +470,63 @@ pub(super) fn reconcile<R: Runtime>(
         }
         failed = false;
     }
-    let want = on && !safe && !failed;
-    if started && (!want || failed_before) {
+    // a parent that failed takes its children down; a parent that is only not started yet (launch
+    // starts it first) does not
+    let parent_failed = manifest
+        .parent
+        .as_deref()
+        .is_some_and(|p| is_failed(app, p));
+    let want = on && !safe && !failed && !parent_failed;
+    // children go before their parent stops, and after it starts
+    let stopping = started && (!want || failed_before);
+    let mut result = Ok(());
+    if stopping {
+        result = reconcile_children(app, r, &id, trigger);
         // a failed feature is not trusted to run code: no hooks, no `stop`
-        stop_locked(app, &r, &id, !failed_before);
+        stop_locked(app, r, &id, !failed_before);
     }
-    let result = if want && (!started || failed_before) {
-        start_locked(app, &r, f)
-    } else {
-        Ok(())
-    };
-    // What is live changed: the skill bundle follows (a launch writes it once, after the last
-    // feature started, `features::install`)
-    if trigger != Trigger::Launch {
-        super::refresh_skills_bundle(app, crate::managed_skills::Sweep::Keep);
+    if want && (!started || failed_before) {
+        result = start_locked(app, r, f)
+            .and_then(|()| reconcile_children(app, r, &id, trigger))
+            .and(result);
+    } else if !stopping {
+        result = reconcile_children(app, r, &id, trigger);
     }
     result
+}
+
+/// [`reconcile_locked`] for each child of `id`. A launch plans the children itself
+/// (`features::plan` held them by their switches) and its settings are not read again.
+fn reconcile_children<R: Runtime>(
+    app: &AppHandle<R>,
+    r: &Running<R>,
+    id: &str,
+    trigger: Trigger,
+) -> Result<(), String> {
+    let children = if trigger == Trigger::Launch {
+        Vec::new()
+    } else {
+        children_of(r, id)
+    };
+    let mut result = Ok(());
+    for child in children {
+        let outcome = reconcile_locked(app, r, child, Trigger::Parent);
+        if result.is_ok() {
+            result = outcome;
+        }
+    }
+    result
+}
+
+/// The registered features nested under `id`.
+fn children_of<R: Runtime>(r: &Running<R>, id: &str) -> Vec<&'static dyn Feature<R>> {
+    r.all
+        .iter()
+        .copied()
+        .zip(&r.manifests)
+        .filter(|(_, m)| m.as_ref().is_some_and(|m| m.parent.as_deref() == Some(id)))
+        .map(|(f, _)| f)
+        .collect()
 }
 
 /// Starts each feature in `features` (the caller already chose them by their switch). Returns

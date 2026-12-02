@@ -180,4 +180,20 @@ mod tests {
         assert!(collect::<MockRuntime>(&[off], dir.path(), &none).is_empty());
         assert!(collect::<MockRuntime>(&[], dir.path(), &none).is_empty());
     }
+
+    #[test]
+    fn a_nested_feature_says_nothing_while_its_parent_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        // `python` is nested under `agent` (its manifest says so, the registry is read by id)
+        let python: &'static Voice = leak(Voice {
+            manifest: manifest!("python"),
+            says: g("Use run_python.", &["python"]),
+        });
+        let said = |config: &str| {
+            std::fs::write(dir.path().join("config"), config).unwrap();
+            collect::<MockRuntime>(&[python], dir.path(), &none).instructions
+        };
+        assert_eq!(said(""), ["Use run_python."]);
+        assert!(said("features.agent.enabled = false\n").is_empty());
+    }
 }

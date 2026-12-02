@@ -1,5 +1,9 @@
 use std::{fs, path::Path};
 
+// the nesting rule of `parent`, shared with the contract test (ADR 2026-12-02)
+#[path = "src/features/nesting.rs"]
+mod nesting;
+
 /// Built-in features (SPECs/builtin-plugins-spec.md): `apps/desktop/features/<id>/feature.json` names the
 /// feature and its `rust.commands`; each becomes an inlined Tauri plugin so its commands get
 /// `<id>:allow-<command>` permissions and are called as `plugin:<id>|<command>`. The capability
@@ -34,6 +38,25 @@ fn write_manifest_list() {
         format!("pub const FEATURE_MANIFESTS: &[&str] = &[\n{items}];\n"),
     )
     .unwrap();
+}
+
+/// Refuses a manifest whose `parent` is unknown, nested deeper than one level or its own parent.
+fn check_nesting() {
+    let pairs: Vec<(String, Option<String>)> = manifest_paths()
+        .iter()
+        .map(|path| {
+            let raw = fs::read_to_string(path).unwrap();
+            let m: serde_json::Value = serde_json::from_str(&raw)
+                .unwrap_or_else(|e| panic!("{}: not valid JSON: {e}", path.display()));
+            (
+                m["id"].as_str().expect("feature.json: id").to_owned(),
+                m["parent"].as_str().map(str::to_owned),
+            )
+        })
+        .collect();
+    if let Err(e) = nesting::check(&pairs) {
+        panic!("feature.json: {e}");
+    }
 }
 
 fn features(attrs: tauri_build::Attributes) -> tauri_build::Attributes {
@@ -73,6 +96,7 @@ fn main() {
     println!("cargo::rerun-if-env-changed=WRITER_POSTHOG_KEY");
     println!("cargo::rerun-if-env-changed=WRITER_POSTHOG_HOST");
 
+    check_nesting();
     write_manifest_list();
     tauri_build::try_build(features(tauri_build::Attributes::new())).unwrap();
 }

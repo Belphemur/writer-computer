@@ -2044,6 +2044,31 @@ fn project_commands_follow_the_agent_feature_switch() {
 }
 
 #[test]
+fn a_nested_feature_says_it_is_turned_off_with_its_parent() {
+    let t = T::new();
+    t.switch("agent", false);
+    let o = t.run(&["run_python", "code=print(1)"]);
+    assert_eq!(o.code, EXIT_FAIL);
+    // the parent's name comes from its manifest, not from this test's wording of an id
+    assert!(
+        o.stderr
+            .contains("the python feature is turned off with Agent"),
+        "{}",
+        o.stderr
+    );
+    // its own switch off says so in its own words, with the parent on
+    t.switch("agent", true);
+    t.switch("python", false);
+    let o = t.run(&["run_python", "code=print(1)"]);
+    assert!(
+        o.stderr
+            .contains("the python feature is turned off (features.python.enabled)"),
+        "{}",
+        o.stderr
+    );
+}
+
+#[test]
 fn icon_commands_set_get_and_remove_through_the_one_store() {
     let t = T::new();
     assert_eq!(

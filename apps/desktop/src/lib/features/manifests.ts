@@ -30,11 +30,59 @@ export function hasRustHalf(manifest: Pick<FeatureManifest, "rust">): boolean {
   );
 }
 
-/** The kill switch: `features.<id>.enabled`, else the manifest's default. */
-export function isFeatureEnabled(
+type Switched = Pick<FeatureManifest, "id" | "enabledByDefault" | "parent">;
+
+/** One feature's own switch: `features.<id>.enabled`, else the manifest's default. */
+export function ownSwitch(
   manifest: Pick<FeatureManifest, "id" | "enabledByDefault">,
   settings: Record<string, unknown>,
 ): boolean {
   const v = settings[enabledKey(manifest.id)];
   return typeof v === "boolean" ? v : (manifest.enabledByDefault ?? true);
+}
+
+/** The parent's own switch (`true` without a parent, or one missing from `all`: the Rust contract
+ *  test refuses such a manifest). */
+export function parentSwitchOn(
+  manifest: Switched,
+  settings: Record<string, unknown>,
+  all: readonly Switched[] = FEATURE_MANIFESTS,
+): boolean {
+  const parent = manifest.parent ? all.find((m) => m.id === manifest.parent) : undefined;
+  return !parent || ownSwitch(parent, settings);
+}
+
+/** Is the feature switched on: its own switch and, for a nested feature (ADR 2026-12-02), its
+ *  parent's. The web twin of Rust's `features::off_reason`; `all` is where the parent is looked up. */
+export function isFeatureEnabled(
+  manifest: Switched,
+  settings: Record<string, unknown>,
+  all: readonly Switched[] = FEATURE_MANIFESTS,
+): boolean {
+  return ownSwitch(manifest, settings) && parentSwitchOn(manifest, settings, all);
+}
+
+/** Is the feature off for this session (`isOff`: safe mode, repeated failures), or is its parent?
+ *  A nested feature goes with its parent, like in Rust's `is_live`. */
+export function isOffWithParent(
+  manifest: Pick<FeatureManifest, "id" | "parent">,
+  isOff: (id: string) => boolean,
+): boolean {
+  return isOff(manifest.id) || (!!manifest.parent && isOff(manifest.parent));
+}
+
+/** The one nesting order: each top-level item, then the items nested under it (`depth` 1). An item
+ *  whose parent is not in `items` is dropped (the parent is off, failed or has no page), never
+ *  shown at the top level. */
+export function nestUnderParent<T>(
+  items: readonly T[],
+  idOf: (item: T) => string,
+  parentOf: (item: T) => string | undefined,
+): { item: T; depth: 0 | 1 }[] {
+  return items
+    .filter((i) => !parentOf(i))
+    .flatMap((i) => [
+      { item: i, depth: 0 as const },
+      ...items.filter((c) => parentOf(c) === idOf(i)).map((c) => ({ item: c, depth: 1 as const })),
+    ]);
 }

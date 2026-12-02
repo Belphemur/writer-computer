@@ -7,14 +7,14 @@ import { useSettingsStore } from "@/stores/settings-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { startFeatureHealthBridge } from "./health-bridge";
 import { createFeatureHost, featureHost } from "./registry";
-import { hasRustHalf, isFeatureEnabled, MANIFEST_BY_PATH } from "./manifests";
+import { hasRustHalf, isFeatureEnabled, isOffWithParent, MANIFEST_BY_PATH } from "./manifests";
 import type { FeatureDefinition, FeatureManifest } from "./types";
 
 type Host = ReturnType<typeof createFeatureHost>;
 
 export { isFeatureEnabled };
 
-type Manifest = Pick<FeatureManifest, "id" | "enabledByDefault" | "rust"> & {
+type Manifest = Pick<FeatureManifest, "id" | "enabledByDefault" | "rust" | "parent"> & {
   /** Activation events from `feature.json`; `onStartup` and `onWorkspaceOpen` are acted on here,
    *  the rest are lazy by use. */
   activation?: string[];
@@ -38,7 +38,7 @@ export function syncBuiltinFeatures(
   for (const { manifest, definition } of features) {
     const want =
       isFeatureEnabled(manifest, settings) &&
-      !isOff(manifest.id) &&
+      !isOffWithParent(manifest, isOff) &&
       (!hasRustHalf(manifest) || isStarted(manifest.id));
     if (want && !registered.has(manifest.id)) {
       host.register(definition);

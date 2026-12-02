@@ -37,6 +37,8 @@ Required: `id`, `name`, `version`, `description`, `enabledByDefault`, `memory: {
 
 `settingsNamespace` (optional): the prefix of the fragment's keys when it is not the id, for a backend of the agent that keeps its settings next to the agent's (`agent.opencode`; the contract test holds every key to it).
 
+`parent` (optional): the id of the feature this one nests under (one level, the parent exists; `python` under `agent`). It is live only while the parent is, and Settings lists it indented under the parent; never branch on an id for that (spec 2.1).
+
 `rust`: `commands` (must equal the `#[tauri::command]` fns, contract test), `events` (`<id>:<name>`, never a dot), `hooks` (`setup`, `onWorkspaceOpen`, `onWorkspaceClose`, `onExit`), `skills`, `cliCommands`, `indexDdl`.
 
 `contributes` (every contributed id starts with `<id>.`):

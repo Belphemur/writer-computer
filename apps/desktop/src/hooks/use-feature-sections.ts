@@ -2,7 +2,8 @@ import { useEffect, useMemo } from "react";
 import { preloadSections } from "@/lib/features/section-loader";
 import { generatedFeatureSection } from "@/components/settings-panel/generated-feature-section";
 import type { FeatureNavSection } from "@/components/settings-panel/settings-sections";
-import { FEATURE_MANIFESTS, isFeatureEnabled } from "@/lib/features/manifests";
+import { FEATURE_MANIFESTS, isFeatureEnabled, isOffWithParent } from "@/lib/features/manifests";
+import { featureOfOwner } from "@/lib/features/id";
 import { agentBackendContributions } from "@/lib/features/agent-backends";
 import {
   featuresWithOwnPage,
@@ -29,9 +30,16 @@ export function useFeatureSections(): FeatureNavSection[] {
       (m) =>
         !own.has(m.id) &&
         isFeatureEnabled(m, settings) &&
-        !isOffForSession({ safeMode, sessionOff }, m.id),
+        !isOffWithParent(m, (id) => isOffForSession({ safeMode, sessionOff }, id)),
     ).flatMap((m) => generatedFeatureSection(m, FEATURE_SETTINGS[m.id] ?? []) ?? []);
-    return [...contributed, ...generated];
+    // a contributed page carries its feature and the feature's parent (ADR 2026-12-02), so the
+    // sidebar nests it; a feature that is not on has no page here at all
+    const owned = contributed.map((c) => {
+      const featureId = featureOfOwner(c.owner) ?? undefined;
+      const parentFeatureId = FEATURE_MANIFESTS.find((m) => m.id === featureId)?.parent;
+      return { ...c, featureId, parentFeatureId };
+    });
+    return [...owned, ...generated];
   }, [contributed, backends, settings, safeMode, sessionOff]);
 }
 

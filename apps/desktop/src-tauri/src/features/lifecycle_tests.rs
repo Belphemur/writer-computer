@@ -19,8 +19,25 @@ fn app_with(features: Vec<&'static dyn Feature<MockRuntime>>) -> tauri::App<Mock
     app_keeping(features).0
 }
 
+/// `features` and the registered features they are nested under (ADR 2026-12-02): a child is live
+/// only with its parent, so a test of one feature installs both.
+pub(super) fn with_parents(
+    features: Vec<&'static dyn Feature<MockRuntime>>,
+) -> Vec<&'static dyn Feature<MockRuntime>> {
+    let parents: Vec<String> = features
+        .iter()
+        .filter_map(|f| f.manifest().ok()?.parent)
+        .collect();
+    let mut all: Vec<_> = registry::<MockRuntime>()
+        .into_iter()
+        .filter(|f| parents.contains(&id_of(*f)))
+        .collect();
+    all.extend(features);
+    all
+}
+
 /// [`app_with`] and the settings directory, which a test that writes a switch must keep alive.
-fn app_keeping(
+pub(super) fn app_keeping(
     features: Vec<&'static dyn Feature<MockRuntime>>,
 ) -> (tauri::App<MockRuntime>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
@@ -41,7 +58,7 @@ fn app_keeping(
 }
 
 /// Writes feature `id`'s switch the way the Settings page does, then runs the lifecycle's reaction.
-fn write_switch(app: &AppHandle<MockRuntime>, id: &str, on: bool) {
+pub(super) fn write_switch(app: &AppHandle<MockRuntime>, id: &str, on: bool) {
     let key = format!("features.{id}.enabled");
     app.state::<AppState>()
         .get("main")
@@ -55,7 +72,7 @@ fn write_switch(app: &AppHandle<MockRuntime>, id: &str, on: bool) {
     settings_written(app, &key);
 }
 
-fn wait_for(what: &str, cond: impl Fn() -> bool) {
+pub(super) fn wait_for(what: &str, cond: impl Fn() -> bool) {
     let start = Instant::now();
     while !cond() {
         assert!(
@@ -237,7 +254,7 @@ fn is_live_agrees_with_started_through_start_stop_and_failure_for_every_feature(
     all.extend(fixture::registry::<MockRuntime>());
     for f in all {
         let id = id_of(f);
-        let (app, _dir) = app_keeping(vec![f]);
+        let (app, _dir) = app_keeping(with_parents(vec![f]));
         let live = |app: &tauri::App<MockRuntime>| is_live(app.handle(), &id);
         assert!(is_started(app.handle(), &id) && live(&app), "{id}: started");
         stop_feature(app.handle(), &id, true);
@@ -449,7 +466,7 @@ fn bundled(data: &Path) -> Vec<String> {
 #[test]
 fn the_skill_bundle_follows_what_is_live_and_a_switch_rewrites_it() {
     use crate::managed_skills::{Sweep, SKILLS};
-    let (app, _settings) = app_keeping(vec![&python::Python]);
+    let (app, _settings) = app_keeping(with_parents(vec![&python::Python]));
     let data = tempfile::tempdir().unwrap();
     // an app that never names the folder (every other test) writes nothing
     refresh_skills_bundle(app.handle(), Sweep::Startup);
@@ -469,6 +486,18 @@ fn the_skill_bundle_follows_what_is_live_and_a_switch_rewrites_it() {
     assert!(core.iter().all(|c| off.iter().any(|w| w == c)));
     // and back on
     write_switch(app.handle(), "python", true);
+    assert!(bundled(data.path()).iter().any(|w| w == "writer-python"));
+    // ADR 2026-12-02: with the agent off Python is not live, its own switch still on, and the
+    // bundle holds its skill out; the agent back on brings it back
+    write_switch(app.handle(), "agent", false);
+    assert!(!is_live(app.handle(), "python"));
+    let parent_off = bundled(data.path());
+    assert!(
+        !parent_off.iter().any(|w| w == "writer-python"),
+        "{parent_off:?}"
+    );
+    write_switch(app.handle(), "agent", true);
+    assert!(is_live(app.handle(), "python"));
     assert!(bundled(data.path()).iter().any(|w| w == "writer-python"));
 }
 

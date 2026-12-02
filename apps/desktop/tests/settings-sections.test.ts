@@ -173,3 +173,39 @@ describe("selected section persistence", () => {
     expect(useUIStore.getState().settingsSection).toBe(DEFAULT_SETTINGS_SECTION);
   });
 });
+
+describe("nested feature pages", () => {
+  const page = (id: string, order: number, over: object = {}) => ({
+    id,
+    label: id,
+    order,
+    featureId: id,
+    load,
+    ...over,
+  });
+
+  it("puts a child right after its parent's page, indented, in the parent's group", () => {
+    const groups = buildSettingsNav({
+      hasWorkspace: true,
+      featureSections: [
+        page("agent", 150),
+        page("graph", 160),
+        // ordered before the parent, still drawn after it
+        page("python", 90, { parentFeatureId: "agent" }),
+        page("tasks", 170),
+      ],
+    });
+    const features = groups.find((g) => g.isFeatureGroup)!.items;
+    expect(features.map((i) => i.id)).toEqual(["agent", "python", "graph", "tasks"]);
+    expect(features.map((i) => i.depth ?? 0)).toEqual([0, 1, 0, 0]);
+  });
+
+  it("drops a page whose parent has no page (off or failed)", () => {
+    const groups = buildSettingsNav({
+      hasWorkspace: true,
+      featureSections: [page("python", 90, { parentFeatureId: "agent" }), page("graph", 160)],
+    });
+    const features = groups.find((g) => g.isFeatureGroup)!.items;
+    expect(features.map((i) => [i.id, i.depth ?? 0])).toEqual([["graph", 0]]);
+  });
+});

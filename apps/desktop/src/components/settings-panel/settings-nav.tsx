@@ -70,7 +70,8 @@ export function SettingsNav({
                   onClick={() => onSelect(item.id)}
                   onPointerEnter={() => onIntent?.(item.id)}
                   onFocus={() => onIntent?.(item.id)}
-                  className="shrink-0 truncate rounded-lg px-2.5 py-1.5 text-left text-[13px] text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-subtle-strong)] hover:text-[var(--text-primary)] aria-selected:bg-[var(--surface-card)] aria-selected:text-[var(--text-primary)]"
+                  data-nav-depth={item.depth ?? 0}
+                  className={`shrink-0 truncate rounded-lg px-2.5 py-1.5 text-left text-[13px] text-[var(--text-muted)] transition-colors hover:bg-[var(--surface-subtle-strong)] hover:text-[var(--text-primary)] aria-selected:bg-[var(--surface-card)] aria-selected:text-[var(--text-primary)] ${item.depth ? "md:ml-3" : ""}`}
                 >
                   {item.label}
                   {item.badge ? (

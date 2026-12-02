@@ -79,6 +79,8 @@ use tauri::{AppHandle, Emitter, Manager, Runtime, Wry};
 
 pub mod guidance;
 mod lifecycle;
+#[cfg(test)]
+mod nesting;
 pub mod points;
 pub mod recovery;
 pub mod scope;
@@ -123,6 +125,8 @@ pub(crate) mod fixture;
 mod ipc_tests;
 #[cfg(test)]
 mod lifecycle_tests;
+#[cfg(test)]
+mod nesting_tests;
 
 #[path = "../../../features/agent/rust/mod.rs"]
 mod agent;
@@ -185,6 +189,11 @@ pub struct Manifest {
     /// holds every key of the fragment to `<namespace>.`.
     #[serde(default)]
     pub settings_namespace: Option<String>,
+    /// The feature this one is nested under (ADR 2026-12-02): it lives only while the parent
+    /// does, and Settings lists it under the parent. One level deep, the parent exists: the
+    /// contract test and `build.rs` hold both.
+    #[serde(default)]
+    pub parent: Option<String>,
 }
 
 /// A point the feature owns: `id` is `<feature id>.<point>`, `kind` is `hook` (the only kind built).
@@ -421,16 +430,55 @@ pub fn is_enabled(settings: &Settings, manifest: &Manifest) -> bool {
         .unwrap_or(manifest.enabled_by_default)
 }
 
-/// The features `install` sets up: enabled ones with a readable manifest. A setting for an id
-/// that is not in `features` is never looked at, so a stale `features.gone.enabled` is ignored.
+/// Why a feature is switched off ([`off_reason`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Off {
+    /// Its own switch.
+    Itself,
+    /// Its parent's switch (the parent's name, for "turned off with Agent").
+    WithParent(String),
+}
+
+/// The manifests of `features` (the unreadable are skipped).
+fn manifests_of<R: Runtime>(features: &[&'static dyn Feature<R>]) -> Vec<Manifest> {
+    features.iter().filter_map(|f| f.manifest().ok()).collect()
+}
+
+/// Why `manifest` is not switched on, or `None`: its own switch (`own` reads one manifest's
+/// switch) first, then its parent's. The one rule of nesting (ADR 2026-12-02), read by the app's
+/// settings, the CLI, the skills and the plan; a parent missing from `all` counts as on (the
+/// contract test refuses such a manifest).
+pub fn off_reason(
+    manifest: &Manifest,
+    all: &[Manifest],
+    own: impl Fn(&Manifest) -> bool,
+) -> Option<Off> {
+    if !own(manifest) {
+        return Some(Off::Itself);
+    }
+    let parent = all
+        .iter()
+        .find(|m| Some(&m.id) == manifest.parent.as_ref())?;
+    (!own(parent)).then(|| Off::WithParent(parent.name.clone()))
+}
+
+/// [`off_reason`] is `None`.
+pub fn switched_on(manifest: &Manifest, all: &[Manifest], own: impl Fn(&Manifest) -> bool) -> bool {
+    off_reason(manifest, all, own).is_none()
+}
+
+/// The features `install` sets up: enabled ones (and whose parent is) with a readable manifest.
+/// A setting for an id that is not in `features` is never looked at, so a stale
+/// `features.gone.enabled` is ignored.
 pub fn plan<R: Runtime>(
     features: Vec<&'static dyn Feature<R>>,
     settings: &Settings,
 ) -> Vec<&'static dyn Feature<R>> {
+    let all = manifests_of(&features);
     features
         .into_iter()
         .filter(|f| match f.manifest() {
-            Ok(m) => is_enabled(settings, &m),
+            Ok(m) => switched_on(&m, &all, |m| is_enabled(settings, m)),
             Err(e) => {
                 log::error!("feature manifest is unreadable, feature skipped: {e}");
                 false
@@ -882,11 +930,9 @@ pub fn contain<R: Runtime>(
     }
 }
 
-/// Is the feature's switch on? `features.<id>.enabled` read live from the global settings (every
-/// window shares them), the manifest default while the settings are not loaded. The one read of
-/// the switch: the lifecycle decides to start or stop from it, and nothing else asks it whether
-/// the feature is usable ([`is_live`] does).
-pub(crate) fn switch_of<R: Runtime>(app: &AppHandle<R>, manifest: &Manifest) -> bool {
+/// One manifest's own switch: `features.<id>.enabled` read live from the global settings (every
+/// window shares them), the manifest default while the settings are not loaded.
+fn own_switch<R: Runtime>(app: &AppHandle<R>, manifest: &Manifest) -> bool {
     let Some(state) = app
         .try_state::<AppState>()
         .and_then(|s| s.get(crate::MAIN_WINDOW_LABEL))
@@ -899,12 +945,25 @@ pub(crate) fn switch_of<R: Runtime>(app: &AppHandle<R>, manifest: &Manifest) -> 
         .map_or(manifest.enabled_by_default, |s| is_enabled(s, manifest))
 }
 
+/// Is the feature switched on, with its parent's switch ([`off_reason`])? The one read of the
+/// switches: the lifecycle decides to start or stop from it, and nothing else asks whether the
+/// feature is usable ([`is_live`] does).
+pub(crate) fn switch_of<R: Runtime>(app: &AppHandle<R>, manifest: &Manifest) -> bool {
+    switched_on(manifest, &lifecycle::all_manifests(app), |m| {
+        own_switch(app, m)
+    })
+}
+
 /// Is the feature usable right now: started (its Rust half is up), not failed this session, not
-/// safe mode. The one liveness: the lifecycle starts and stops a feature from its switch
+/// safe mode, and its parent (if it has one) started and not failed either. The one liveness:
+/// the lifecycle starts and stops a feature from its switch and its parent's
 /// (`lifecycle::reconcile`), so a switch just written applies here once `settings_written` ran.
 /// Every Rust-side gate asks this (a gated command, a point, the IPC allowlist, held skills).
 pub fn is_live<R: Runtime>(app: &AppHandle<R>, id: &str) -> bool {
-    !containment(app).is_some_and(|c| c.safe_mode || c.is_failed(id)) && is_started(app, id)
+    let up = |id: &str| !containment(app).is_some_and(|c| c.is_failed(id)) && is_started(app, id);
+    !containment(app).is_some_and(|c| c.safe_mode)
+        && up(id)
+        && lifecycle::parent_of(app, id).is_none_or(|parent| up(&parent))
 }
 
 /// Wraps the app's invoke handler for a feature whose commands stay registered by the app: a
@@ -1095,11 +1154,10 @@ fn file_kinds_of<R: Runtime>(features: &[&'static dyn Feature<R>]) -> Vec<&'stat
 /// reads (`code_files::Policy::features_off`). `is_on` is the caller's way to read the switch
 /// (live settings in the app, [`cli_enabled`] in the CLI), like [`held_skills`].
 pub fn switched_off(is_on: impl Fn(&Manifest) -> bool) -> std::collections::HashSet<String> {
-    registry::<Wry>()
-        .iter()
-        .filter_map(|f| f.manifest().ok())
-        .filter(|m| !is_on(m))
-        .map(|m| m.id)
+    let all = manifests_of(&registry::<Wry>());
+    all.iter()
+        .filter(|m| !switched_on(m, &all, &is_on))
+        .map(|m| m.id.clone())
         .collect()
 }
 
@@ -1126,17 +1184,21 @@ pub fn fail_ipc_command<R: Runtime>(app: &AppHandle<R>, id: &str) {
     fail(app, id, "ipc", true);
 }
 
-/// Is the feature `id` switched on, for a process that has no settings layer (the `writer` CLI)?
-/// Reads the global `config` file in `data_dir`, like [`is_enabled`] over [`Settings`]: the
-/// setting, else the manifest default. An id that is not a registered feature counts as on
-/// (the CLI never gates what is not a feature).
-pub fn cli_enabled(data_dir: &Path, id: &str) -> bool {
-    let manifests = registry::<Wry>()
-        .into_iter()
-        .filter_map(|f| f.manifest().ok());
-    manifests.into_iter().find(|m| m.id == id).is_none_or(|m| {
+/// Why feature `id` is off, for a process that has no settings layer (the `writer` CLI): reads
+/// the global `config` file in `data_dir`, like [`is_enabled`] over [`Settings`] (the setting,
+/// else the manifest default), through [`off_reason`]. `None` when it is on, and for an id that
+/// is not a registered feature (the CLI never gates what is not a feature).
+pub fn cli_off(data_dir: &Path, id: &str) -> Option<Off> {
+    let all = manifests_of(&registry::<Wry>());
+    let own = |m: &Manifest| {
         crate::config::read_global_bool(data_dir, &m.enabled_key()).unwrap_or(m.enabled_by_default)
-    })
+    };
+    off_reason(all.iter().find(|m| m.id == id)?, &all, own)
+}
+
+/// [`cli_off`] is `None`.
+pub fn cli_enabled(data_dir: &Path, id: &str) -> bool {
+    cli_off(data_dir, id).is_none()
 }
 
 /// The bundled skills whose feature is switched off, by name: the sync neither installs nor
@@ -1150,9 +1212,10 @@ fn held_skills_of<R: Runtime>(
     features: &[&'static dyn Feature<R>],
     is_on: impl Fn(&Manifest) -> bool,
 ) -> Vec<&'static str> {
+    let all = manifests_of(features);
     features
         .iter()
-        .filter(|f| f.manifest().is_ok_and(|m| !is_on(&m)))
+        .filter(|f| f.manifest().is_ok_and(|m| !switched_on(&m, &all, &is_on)))
         .flat_map(|f| f.skills())
         .map(|s| s.name)
         .collect()
