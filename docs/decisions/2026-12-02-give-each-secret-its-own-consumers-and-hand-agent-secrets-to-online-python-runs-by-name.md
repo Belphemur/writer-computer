@@ -145,6 +145,42 @@ Verification, in addition to the list above:
 - [ ] After Save, `list_secrets` lists the name and `run_python_online` with it runs after its approval card; after Not now, the agent is told and nothing is stored.
 - [ ] No `writer` CLI command opens the card.
 
+## Addendum, 2026-12-02 (2): values never leave the app; the approval shows the run
+
+Decided by the lead after the security review of the first implementation; the maintainer can review it. It makes the rule "the agent never sees the secret" hold against the agent's own shell.
+
+The review found three problems:
+
+- **Values reached a process the agent could talk to.** Point 4 sent the values to the `writer mcp` that asked, over the CLI-to-app socket. Any process holding that socket's token could ask the same way, and the agent's Bash tool can read the token file. It can also read the chat id from `ps`.
+- **The approval card showed only secret names.** The script, its files and its dependencies were not on it, and the app took the call's digest from the client unchecked.
+- **Plugins can change grants.** They run in the same webview and can `invoke` any command (ADR 2026-11-13, no in-page sandbox), so they can call the grant and approval commands directly.
+
+So:
+
+1. **An online run that uses secrets runs in the app.** `writer mcp` forwards the call (code, dependencies, files, timeout, secret names) as one IPC command. The app then:
+   - checks the grants;
+   - computes the call's digest itself, over the code, the dependencies, the secret names and the **contents** of the staged files;
+   - asks for approval;
+   - reads the values from the keyring;
+   - runs `pysandbox::run` with them in the run's env;
+   - scrubs the output and returns only the scrubbed report.
+
+   No IPC command returns a secret value, whatever the caller. A test calls every IPC command with a fake host holding a granted, approved sentinel secret, and checks that the sentinel never comes back.
+
+2. **The approval card shows what will run:** the script, the dependencies and the files, as the backend card did, plus the secret names. "Always allow" stays per secret, per project. It covers a run only when every secret it names is approved for that project. The card is a Writer card, whatever the backend's permission mode.
+3. **Routing is checked against the vault.** A request whose chat is not live, or whose chat belongs to another vault than the request, is refused before any approval is looked at.
+4. **Grants and "Always allow" need a native confirmation.** Turning a consumer on for a secret, replacing a value from a card, and "Always allow" each need a native dialog (`tauri-plugin-dialog`, already a dependency) that names the secret and the consumer. A plugin can call the command, but it cannot answer the native dialog. "Allow once" stays in the card. The spec's residual-risk section says that a trusted plugin can still press it.
+5. **A value the user types into a card goes to the Agent consumer only.** "Replace" sets the secret's access to exactly Agent, so a plugin that created the name first cannot read the new value. A plugin cannot create an env-shaped secret name (`^[A-Z][A-Z0-9_]*$`), so those names belong to the user and the agent.
+6. **The rules are rechecked at read time.** A granted value shorter than 8 bytes is refused, and so is a name the sandbox sets itself (`HOME`, `TMPDIR`, `PATH`, `LANG`, `TZ` and the other variables `narrow` sets). The rules live in one shared JSON file with test cases, read by both Rust and TypeScript.
+
+The checklist below adds to the earlier ones:
+
+- [ ] No IPC command returns a value (sentinel test over every command).
+- [ ] The card shows the script, the files and the dependencies, and the digest is computed in the app over the file contents.
+- [ ] A stale chat, or a vault that doesn't match the request, is refused before any approval check.
+- [ ] A grant, a replace or an Always allow without the native confirmation changes nothing.
+- [ ] A plugin that pre-creates `JIRA_TOKEN` cannot read the value typed into the card.
+
 ## More Information
 
 - Phase 2 (host enforcement through a Writer proxy) needs its own ADR: what the proxy is, how the sandbox forces traffic through it on macOS, and whether it adds a dependency.
