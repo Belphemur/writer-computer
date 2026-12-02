@@ -2,11 +2,12 @@
 
 ## Unreleased
 
+## 0.11.0 - 2026-12-02
+
 - Agent skills: Writer no longer copies its skills into the vault by default (Settings > Agent > "Install Writer's skills in the vault", for agents you run outside Writer). On the first open of each vault, the copies Writer made are removed (an edited one goes to the Trash) and a notice says how many; your own skills are never touched. `writer skills:sync` says to turn the setting on first.
 - CLI and agent: `writer search` and `search:context` take a `score` flag that prefixes each result with its confidence (`1.00` is the best match of the query) and match kind (`text`, `filter`, `regex`); JSON results gain `score` and `match`. The agent's search tools show them by default.
 - Agent skills: every chat now gets Writer's skills straight from the app, whatever is in the vault: Claude sees them as `/writer:writer-python` and so on, OpenCode by their plain names, and the `/` menu inserts the right one. A copy in the vault with the same name is hidden behind Writer's own. Turning a feature on or off gives new chats its skills at once.
 - Agent: a new chat opens on a welcome page that names its project (a chip to switch it before the first message), with the composer centred, the project's chats from the last 14 days below, and a search over the titles and text of every chat of that project. While the vault index builds or has failed, the search says so; a failed index scan no longer shows as indexing forever.
-- Agent skills: Writer installs its skills through an `.agents/skills` or `.claude/skills` folder that is a link inside the vault (it used to skip it, so new skills such as `writer-python` never arrived); nothing is ever removed or written through a link inside a skill, and a link out of the vault is refused. A copy you placed there yourself is now kept up to date: remove its `writer-managed` marker to keep your edits.
 - Agent: when an organization's Claude policy blocks Writer's MCP server, the agent is told to run the same `writer` command in the shell (a Python script goes on stdin with `code=-`, passed as written), and that command is never caught by the shell Python block; the CLI uses the chat's vault, and the block is logged.
 - Agent: renaming a chat (by hand or by its automatic title) now rewrites every link to its note, and an open tab, a pin and the saved tabs follow the new name, so a restart no longer goes back to the old chat.
 - Agent: `/regenerate-title` takes an optional focus (`/regenerate-title the release checklist`) and also reads the chat's latest exchange, so a long chat that changed topic gets a title that fits it.
