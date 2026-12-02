@@ -194,11 +194,13 @@ export function AgentPane() {
             <SubagentTray chat={chat} />
             <Composer chat={chat} draft={draft} hasQueued={queued !== undefined} />
             <UsageLine chat={chat} />
-            {centered && <NewChatRecent
+            {centered && (
+              <NewChatRecent
                 // Keyed by project: a switch drops the old project's query and hits at once.
                 key={chat.projectPath ?? ""}
                 projectPath={chat.projectPath}
-              />}
+              />
+            )}
           </div>
         ) : null}
       </div>
