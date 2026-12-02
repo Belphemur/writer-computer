@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Agent secrets: each secret in Settings > Secrets has its own switches for Plugins and Agent (a new secret starts with both off; existing ones keep Plugins), confirmed by a system dialog. An agent's online Python run can use secrets by name: Writer runs the script itself, shows it on an approval card (Allow once, Always allow for this project), and masks the values in the output, so the agent never sees a value. An agent that needs a missing secret asks with a card in its chat; the value goes straight to your system keychain.
 - Agent: the Python sandbox is part of Agent. Settings shows it under Agent, and turning Agent off also stops the Python tools; the CLI says "turned off with Agent".
 
 ## 0.11.0 - 2026-12-02
