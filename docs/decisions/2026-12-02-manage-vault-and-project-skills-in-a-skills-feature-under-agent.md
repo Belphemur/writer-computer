@@ -1,0 +1,171 @@
+---
+status: accepted
+date: 2026-12-02
+decision-makers: Writer maintainers
+---
+
+# Manage vault and project skills in a Skills feature under Agent
+
+Builds on:
+
+- [Give Writer's skills to every agent session through its backend adapter](2026-12-01-give-writers-skills-to-every-agent-session-through-its-backend-adapter-and-migrate-the-vault-copies-out.md): the session bundle and `SkillsAdapter`.
+- [Nest a feature under its parent](2026-12-02-nest-a-feature-under-its-parent-feature-with-a-parent-field-in-its-manifest.md): the feature sits under Agent.
+- [Give each secret its own consumers](2026-12-02-give-each-secret-its-own-consumers-and-hand-agent-secrets-to-online-python-runs-by-name.md): secrets by name, `ask_user_for_secret`, and the rule that the agent never sees a value.
+
+UX mockup, agreed with the maintainer on 2026-12-02: [`assets/2026-12-02-skills-feature-mockup.html`](assets/2026-12-02-skills-feature-mockup.html). Open it in a browser; it follows the system theme. The steps below refer to it.
+
+![Skills feature mockup, dark](assets/2026-12-02-skills-feature-mockup-dark.png)
+
+Light theme: [`assets/2026-12-02-skills-feature-mockup-light.png`](assets/2026-12-02-skills-feature-mockup-light.png).
+
+## Context and Problem Statement
+
+Today Writer only **lists** skills.
+
+- `agent/skills.rs` reads `<name>/SKILL.md` from `.claude/skills` and `.agents/skills` in the project, the vault and the home folder, and the `/` menu shows them.
+- There is no way to create a skill, no switch to stop one being used, and no feature switch.
+- Nothing teaches the agent how a good Writer skill is built: a script for the work, secrets by name, questions to the user when unsure.
+- A skill reaches Claude only when Claude happens to scan its folder, and reaches OpenCode only through its own config. So the same skill behaves differently per backend.
+
+The maintainer, 2026-12-02:
+
+> "a good way to create new skill for the vault / project and be sure the agent is aware of how to run python, manage secret, create the skill, ask quesiton to the user and have a clear consistent storage for the skill and be sure they are loaded and follow the skills.md spec and are enableable disabalbe in the UI as its own /feature like we have for the python sandboxing"
+
+Then, on the mockup:
+
+- "We need to be sure skills are available to all agents, so we'll manage the symlinks to .claude if needs be or injecting better through plugin".
+- "most skill should have a clear coding component for clear determinism and lead the agents towards that".
+- "When creating a skill that needs a secret, it should be asked as part of the creation of the skill, either by the agent or by the UI for the user."
+- The skills list has no project dropdown: "remove the project dropdown there".
+
+## Decision Drivers
+
+- **One storage place, one format.**
+  - Skills live at `<root>/.agents/skills/<name>/SKILL.md`, where `<root>` is the vault or a project folder.
+  - The format is the [Agent Skills specification](https://agentskills.io/specification) (`name`, `description`, optional `license`, `compatibility`, `metadata`, `allowed-tools`; optional `scripts/`, `references/`, `assets/`).
+- **Every agent gets the same skills,** and the switch works the same for each.
+- **Deterministic first.** A skill's work is done by a script; its instructions say when and how to run it.
+- **The agent never sees a secret.** Secrets are asked for during creation, by name, through Writer's own surfaces.
+- **Write only in Writer's places.** Writer writes no symlinks or other tools' config into the vault. It writes only the skill files the user or the agent creates, and Writer's own `.writer/` file.
+- DRY > SOLID > KISS: one validator, used by the form, the agent's tools and the list.
+
+## Considered Options
+
+- **Reach, A (chosen):** Writer hands the switched-on skills to each backend through its session plugin, the same seam as Writer's own bundle (`SkillsAdapter`).
+- **Reach, B:** symlink `.agents/skills/<name>` into `.claude/skills`. Rejected: it writes into the vault, Claude would load the skills outside Writer with no switch, and OpenCode still needs its own path.
+- **Storage, `.claude/skills`:** rejected. Claude scans it natively, so a switch cannot stop it.
+- **Storage, app data:** rejected. It is not synced with the vault and is invisible to agents run outside Writer.
+- **On/off in SKILL.md front matter:** rejected. It is not in the spec, and other tools would strip it.
+
+## Decision Outcome
+
+1. **The feature.**
+   - `features/skills/` (id `skills`, name "Skills") has `"parent": "agent"`, and its own switch `features.skills.enabled` (default on).
+   - Off means: no vault or project skills are handed to any chat, there is no Skills settings page, and the skill tools are not served.
+   - Writer's own bundled skills follow the features that contribute them, never this switch.
+   - Its own managed skill, `writer-skills`, is contributed through `Feature`, as `writer-python` is.
+2. **Storage.**
+   - A skill is a folder `<root>/.agents/skills/<name>/` holding `SKILL.md`, plus the spec's optional folders.
+   - Its secrets are listed in the front matter, under the spec's free `metadata` map: `writer-secrets: "JIRA_TOKEN JIRA_SITE"` (names separated by spaces).
+   - Existing `.claude/skills` and home skills are still read and listed.
+3. **On/off.**
+   - `.writer/skills.json` holds `{"version":1,"off":["<root-relative skill path>"]}`, written atomically through one write path. It syncs with the vault.
+   - A missing file means every valid skill is on. A new skill is on.
+   - Home (global) skills keep their switch in the app data dir, per device (`skills/global-off.json`), because they are not in the vault.
+   - SKILL.md is never edited for a switch.
+4. **Reach: every backend, through the session plugin.**
+   - At session start, Writer builds, in the app data dir, the list of switched-on skills for that chat: its project, the vault, global, never shadowing a bundled name.
+   - Claude gets them through a second `--plugin-dir`: a folder of symlinks `skills/<name>` pointing to each skill folder, written atomically. Writer writes no file in the vault for this.
+   - OpenCode gets the folders as `skills` paths in its config.
+   - This is a new `SkillsAdapter` method beside `launch_bundle`.
+   - A skill in `.claude/skills` is still loaded by Claude natively, whatever the switch says. Its row says so and offers **Move to .agents** (a `relocate`-style move of the folder).
+   - A chat keeps the skills it started with. Changes apply to the next chat.
+5. **One validator** (`skills_spec.rs`, Tauri-free) implements the spec:
+   - the name is 1–64 characters, `[a-z0-9]` and single hyphens, no leading or trailing hyphen, and equal to the folder name;
+   - the description is 1–1024 characters;
+   - `compatibility` is at most 500 characters;
+   - `metadata` maps strings to strings;
+   - the size caps already in `agent/skills.rs` still apply.
+
+   Its findings are typed. An error means the skill is not loaded. A hint means it still loads: "Instructions only: a script would make it repeatable". The form, the agent's tools, the list and the loader all use it.
+
+6. **Settings > Agent > Skills** (the mockup's step 1):
+   - scope tabs All / Vault / Global, plus search;
+   - groups by place, one group per project, with no project filter;
+   - per skill: name, description, badges (scripts, secrets, `.claude`), the switch, and a ⋯ menu (Open SKILL.md, Reveal, Move to .agents, Delete to trash);
+   - errors in the danger colour, hints in grey;
+   - Writer's skills listed read-only, as "Follows its feature".
+7. **New skill form** (the mockup's step 2):
+   - Name and Description, checked live by the validator.
+   - Where: the vault, or one project folder.
+   - Instructions.
+   - Folders, with `scripts/` on by default: a `scripts/run.py` starter, run through `run_python` / `run_python_online`.
+   - "Secrets the script needs": for each name, either "Already stored · granted to Agent" or a password field.
+   - Create writes the files, stores the filled secrets through the one Keychain write path, granting them to Agent, turns the skill on and opens SKILL.md in a tab.
+   - An "Ask the agent to write it" button starts a chat with the form's content as the request.
+8. **The agent's tools** on Writer's MCP server, served while Skills is live:
+   - `skill_list`: names, places, on/off and findings.
+   - `skill_create` / `skill_update`: place, name, description, body, files under `scripts/`, `references/` and `assets/`, and `secrets` (names).
+   - Each write first runs the validator; a finding is returned to the agent and nothing is written.
+   - Each write **always shows a card**, in every permission mode including auto: a skill is instructions every later chat follows. The card shows the place, the files and their full text, and the secrets.
+   - A secret not yet stored has its password field **in the same card**, with the agent's hint labelled as written by the agent, and the sentence "The agent never sees these values. Only Writer stores them, in your system keychain."
+   - Create writes the skill and stores the secrets. The tool result names the secrets, never a value.
+   - The agent cannot delete a skill or switch one off; only the user can, in Settings.
+9. **The `writer-skills` skill** teaches the agent:
+   - the spec and Writer's storage;
+   - to put the work in a script with a dry run where it changes things, and keep the instructions to when and how to run it;
+   - to declare secrets by name, never in a file;
+   - to ask the user, with the question tool, when the target or a choice is unclear;
+   - to test the script with `run_python` before creating the skill.
+
+   `writer-python` keeps the details of running Python and secrets, and links to `writer-skills`.
+
+10. **The `/` menu** shows each skill with its place as a badge (Project, Vault, Global, Writer). A skill that is off or invalid is not listed.
+
+### Consequences
+
+- Good: one place and one format for skills, the same skills for Claude and OpenCode, and a real switch.
+- Good: skills lean on scripts, so their results repeat, and secrets never pass through the agent.
+- Good: the card on every agent write keeps a model from quietly planting instructions for later chats.
+- Bad: `.claude/skills` skills cannot be switched off for Claude. Mitigation: the row says so and offers the move.
+- Bad: a second plugin folder per session in the app data dir. It is small (symlinks), and is rebuilt only when its list changes.
+- Neutral: `writer-secrets` lives in the spec's free `metadata` map, so other tools keep it unchanged and ignore it.
+
+## Implementation Plan
+
+- **Order:** after the parent nesting and the secrets work land; the creation card needs the secrets write path.
+- **Affected paths:**
+  - `apps/desktop/features/skills/` (manifest with `parent`, settings fragment, `rust/` commands, CLI and MCP tools, `skills/writer-skills/SKILL.md`, `web/` Settings page, form and card);
+  - `src-tauri/src/agent/skills.rs` (scan `.agents/skills` as the primary place, apply the switch, findings);
+  - a new Tauri-free `skills_spec.rs` (the validator) and `skills_state.rs` (`.writer/skills.json`, global switch file);
+  - `agent/skills_wiring.rs` (`SkillsAdapter` gains the user-skills launch) with `claude_adapter.rs` and `features/opencode/`;
+  - `managed_skills/bundle_dir.rs` (the per-session user-skills folder, atomic);
+  - `features/agent/web/components/` (skill create card, `/` menu badges);
+  - `plugin_secrets.rs` (used, not changed);
+  - `SPECs/agent-skills-spec.md` (new);
+  - `AGENTS.md`; bump `BUNDLE_VERSION`.
+- **Patterns to follow:**
+  - the `Feature` trait and nesting;
+  - the bundle's atomic folder writes;
+  - `fs_entry` and confinement for every path;
+  - `relocate` for moves;
+  - the existing permission card;
+  - the secrets write path;
+  - `docs/design.md` terse UI.
+- **Patterns to avoid:**
+  - writing `.claude/` or `.obsidian/`;
+  - symlinks or config in the vault;
+  - a second validator in TypeScript (the web calls the Rust one);
+  - any secret value in a tool result, file, log or event;
+  - `if backend == "claude"` outside the adapters.
+
+## Verification
+
+- [ ] The validator matches the spec: name rules, the name equals the folder, description and compatibility lengths, metadata types. It is pinned by vectors shared with the web form's display.
+- [ ] A valid skill in `.agents/skills` of the vault or a project reaches both Claude (plugin dir) and OpenCode (skills path) through fakes. Switched off, it reaches neither. Invalid, it reaches neither and shows its finding.
+- [ ] `.writer/skills.json` is the only file written for a switch; global switches go to the app data dir; SKILL.md is unchanged.
+- [ ] `skill_create` always shows a card, auto mode included; a finding writes nothing; the agent cannot delete or switch off.
+- [ ] Secrets typed in the form or the card reach the Keychain document and nothing else (sentinel test); the tool result names them only.
+- [ ] Skills feature off: no user skills in any chat, no Settings page, no skill tools; Writer's bundled skills unchanged. Agent off hides and stops Skills.
+- [ ] No file is written under `.claude/` or `.obsidian/`, and no symlink is created in the vault.
+- [ ] `vp check`, `vp test run`, `cargo test`, `cargo clippy -- -D warnings`, `cargo fmt --check` and `node scripts/check-adr.cjs --dir docs/decisions` pass.

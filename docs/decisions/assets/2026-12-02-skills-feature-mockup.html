@@ -1,0 +1,1416 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Writer Skills UX</title>
+    <meta name="claude:viewport-fit-sides" content="cover" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap"
+    />
+    <style>
+      /* Layout: a column of numbered mockup frames (the real order of the flow), each a Writer window fragment with a short caption beside it. */
+      :root {
+        --accent: #e05a00;
+        --page: #f3f2f0;
+        --win: #ffffff;
+        --fg: #1b1a19;
+        --fg-dim: #6b6763;
+        --line: #e3e0dc;
+        --card: #f7f6f4;
+        --input: #efedea;
+        --ok: #1a7f37;
+        --warn: #9a6700;
+        --danger: #cf222e;
+        --agent-bg: #fff4ec;
+        --font-ui: "Inter", -apple-system, "Segoe UI", system-ui, sans-serif;
+        --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme="light"]) {
+          --accent: #ff6a00;
+          --page: #0b0b0b;
+          --win: #161616;
+          --fg: #fcfcfc;
+          --fg-dim: #9a9690;
+          --line: #2b2a28;
+          --card: #1e1d1c;
+          --input: #262523;
+          --ok: #3fb950;
+          --warn: #e0a526;
+          --danger: #ef5b60;
+          --agent-bg: #24180f;
+          color-scheme: dark;
+        }
+      }
+      :root[data-theme="dark"] {
+        --accent: #ff6a00;
+        --page: #0b0b0b;
+        --win: #161616;
+        --fg: #fcfcfc;
+        --fg-dim: #9a9690;
+        --line: #2b2a28;
+        --card: #1e1d1c;
+        --input: #262523;
+        --ok: #3fb950;
+        --warn: #e0a526;
+        --danger: #ef5b60;
+        --agent-bg: #24180f;
+        color-scheme: dark;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        background: var(--page);
+        color: var(--fg);
+        font-family: var(--font-ui);
+        font-size: 13px;
+        line-height: 1.5;
+        padding-block: 32px 64px;
+        padding-left: max(16px, env(safe-area-inset-left, 0px));
+        padding-right: max(16px, env(safe-area-inset-right, 0px));
+      }
+      .wrap {
+        max-width: 1080px;
+        margin: 0 auto;
+        display: grid;
+        gap: 40px;
+      }
+      header h1 {
+        font-size: 22px;
+        font-weight: 600;
+        margin: 0 0 6px;
+        text-wrap: balance;
+        letter-spacing: -0.01em;
+      }
+      header p {
+        margin: 0;
+        color: var(--fg-dim);
+        max-width: 68ch;
+      }
+      .legend {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px 16px;
+        margin-top: 12px;
+        color: var(--fg-dim);
+        font-size: 12px;
+      }
+      .legend code {
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        color: var(--fg);
+      }
+
+      .step {
+        display: grid;
+        grid-template-columns: 240px minmax(0, 1fr);
+        gap: 24px;
+        align-items: start;
+      }
+      @media (max-width: 820px) {
+        .step {
+          grid-template-columns: minmax(0, 1fr);
+          gap: 12px;
+        }
+      }
+      .cap .n {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        color: var(--accent);
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+      }
+      .cap h2 {
+        font-size: 15px;
+        font-weight: 600;
+        margin: 4px 0 6px;
+        text-wrap: balance;
+      }
+      .cap p {
+        margin: 0 0 8px;
+        color: var(--fg-dim);
+      }
+      .cap ul {
+        margin: 0;
+        padding-left: 16px;
+        color: var(--fg-dim);
+        display: grid;
+        gap: 4px;
+      }
+
+      .win {
+        background: var(--win);
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        overflow: hidden;
+        min-width: 0;
+        box-shadow: 0 1px 0 var(--line);
+      }
+      .bar {
+        height: 30px;
+        border-bottom: 1px solid var(--line);
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 0 12px;
+        color: var(--fg-dim);
+        font-size: 11.5px;
+      }
+      .dot {
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: var(--line);
+      }
+      .bar .t {
+        margin-left: 8px;
+      }
+
+      /* settings */
+      .settings {
+        display: grid;
+        grid-template-columns: 180px minmax(0, 1fr);
+        min-height: 420px;
+      }
+      @media (max-width: 600px) {
+        .settings {
+          grid-template-columns: minmax(0, 1fr);
+        }
+        .nav {
+          display: none;
+        }
+      }
+      .nav {
+        border-right: 1px solid var(--line);
+        padding: 12px 8px;
+        display: grid;
+        align-content: start;
+        gap: 1px;
+        font-size: 12.5px;
+      }
+      .nav .h {
+        font-size: 10.5px;
+        text-transform: uppercase;
+        letter-spacing: 0.07em;
+        color: var(--fg-dim);
+        padding: 10px 8px 4px;
+      }
+      .nav a {
+        padding: 4px 8px;
+        border-radius: 5px;
+        color: var(--fg);
+        text-decoration: none;
+      }
+      .nav a.sub {
+        padding-left: 22px;
+        color: var(--fg-dim);
+      }
+      .nav a.on {
+        background: var(--input);
+        color: var(--fg);
+      }
+      .pane {
+        padding: 16px 20px;
+        min-width: 0;
+        display: grid;
+        gap: 14px;
+        align-content: start;
+      }
+      .pane-h {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      .pane-h h3 {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 600;
+        flex: 1;
+      }
+      .seg {
+        display: inline-flex;
+        background: var(--input);
+        border-radius: 6px;
+        padding: 2px;
+        gap: 2px;
+      }
+      .seg button {
+        font: inherit;
+        font-size: 12px;
+        border: 0;
+        background: transparent;
+        color: var(--fg-dim);
+        padding: 3px 10px;
+        border-radius: 4px;
+        cursor: pointer;
+      }
+      .seg button[aria-pressed="true"] {
+        background: var(--win);
+        color: var(--fg);
+        box-shadow: 0 0 0 1px var(--line);
+      }
+      .btn {
+        font: inherit;
+        font-size: 12.5px;
+        border: 1px solid var(--line);
+        background: var(--card);
+        color: var(--fg);
+        padding: 4px 10px;
+        border-radius: 6px;
+        cursor: pointer;
+      }
+      .btn.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #fff;
+      }
+      .btn.quiet {
+        background: transparent;
+        border-color: transparent;
+        color: var(--fg-dim);
+      }
+      .btn:focus-visible,
+      .seg button:focus-visible,
+      .sw:focus-visible,
+      input:focus-visible,
+      textarea:focus-visible,
+      select:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 1px;
+      }
+      .proj {
+        font: inherit;
+        font-size: 12px;
+        color: var(--fg);
+        background: var(--input);
+        border: 0;
+        border-radius: 6px;
+        padding: 4px 8px;
+      }
+      .info {
+        color: var(--fg-dim);
+      }
+      .secret-row {
+        display: grid;
+        grid-template-columns: max-content minmax(0, 1fr) auto;
+        gap: 8px;
+        align-items: center;
+      }
+      .secret-row .mono {
+        font-weight: 500;
+      }
+      .secret-row input {
+        font: inherit;
+        color: var(--fg);
+        background: var(--input);
+        border: 1px solid transparent;
+        border-radius: 6px;
+        padding: 5px 9px;
+        min-width: 0;
+        width: 100%;
+      }
+      .ok-badge {
+        font-size: 11.5px;
+        color: var(--ok);
+      }
+      @media (max-width: 600px) {
+        .secret-row {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+      .search {
+        flex: 1 1 200px;
+        min-width: 0;
+        background: var(--input);
+        border: 0;
+        border-radius: 6px;
+        padding: 5px 9px;
+        font: inherit;
+        color: var(--fg);
+      }
+
+      .group {
+        display: grid;
+        gap: 0;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        overflow: hidden;
+      }
+      .group-h {
+        font-size: 10.5px;
+        text-transform: uppercase;
+        letter-spacing: 0.07em;
+        color: var(--fg-dim);
+        padding: 8px 12px;
+        background: var(--card);
+        border-bottom: 1px solid var(--line);
+        display: flex;
+        gap: 8px;
+      }
+      .group-h span:last-child {
+        margin-left: auto;
+        text-transform: none;
+        letter-spacing: 0;
+        font-family: var(--font-mono);
+      }
+      .row {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        gap: 4px 12px;
+        padding: 9px 12px;
+        border-bottom: 1px solid var(--line);
+        align-items: center;
+      }
+      .row:last-child {
+        border-bottom: 0;
+      }
+      .row .name {
+        font-family: var(--font-mono);
+        font-size: 12.5px;
+        font-weight: 500;
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      .row .desc {
+        grid-column: 1;
+        color: var(--fg-dim);
+        font-size: 12px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .row .issue {
+        grid-column: 1 / -1;
+        font-size: 11.5px;
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      .row .issue.warn {
+        color: var(--warn);
+      }
+      .row .issue.err {
+        color: var(--danger);
+      }
+      .row .issue a {
+        color: var(--fg);
+        text-decoration: underline;
+        text-underline-offset: 2px;
+        cursor: pointer;
+      }
+      .row.off .name,
+      .row.off .desc {
+        opacity: 0.55;
+      }
+      .ctl {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        grid-row: 1 / span 2;
+        grid-column: 2;
+      }
+      .pill {
+        font-family: var(--font-ui);
+        font-size: 10.5px;
+        font-weight: 500;
+        padding: 0 6px;
+        border-radius: 9px;
+        border: 1px solid var(--line);
+        color: var(--fg-dim);
+        line-height: 16px;
+      }
+      .pill.acc {
+        color: var(--accent);
+        border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+      }
+      .kebab {
+        color: var(--fg-dim);
+        font-size: 15px;
+        line-height: 1;
+        padding: 0 4px;
+        cursor: pointer;
+        background: none;
+        border: 0;
+      }
+
+      .sw {
+        width: 28px;
+        height: 16px;
+        border-radius: 8px;
+        background: var(--line);
+        border: 0;
+        position: relative;
+        cursor: pointer;
+        padding: 0;
+        flex: none;
+      }
+      .sw::after {
+        content: "";
+        position: absolute;
+        top: 2px;
+        left: 2px;
+        width: 12px;
+        height: 12px;
+        border-radius: 50%;
+        background: var(--win);
+        transition: transform 0.15s;
+      }
+      .sw[aria-checked="true"] {
+        background: var(--accent);
+      }
+      .sw[aria-checked="true"]::after {
+        transform: translateX(12px);
+      }
+      .sw[disabled] {
+        opacity: 0.45;
+        cursor: default;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .sw::after {
+          transition: none;
+        }
+      }
+
+      .note {
+        font-size: 11.5px;
+        color: var(--fg-dim);
+      }
+      .note code,
+      .mono {
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+      }
+
+      /* form */
+      .form {
+        padding: 16px 20px;
+        display: grid;
+        gap: 14px;
+      }
+      .field {
+        display: grid;
+        gap: 4px;
+      }
+      .field label {
+        font-size: 12px;
+        font-weight: 500;
+      }
+      .field input,
+      .field textarea,
+      .field select {
+        font: inherit;
+        color: var(--fg);
+        background: var(--input);
+        border: 1px solid transparent;
+        border-radius: 6px;
+        padding: 6px 9px;
+        width: 100%;
+        min-width: 0;
+      }
+      .field textarea {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        min-height: 110px;
+        resize: vertical;
+      }
+      .field .help {
+        font-size: 11.5px;
+        color: var(--fg-dim);
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .field.bad input {
+        border-color: var(--danger);
+      }
+      .field .help .e {
+        color: var(--danger);
+      }
+      .field .help .k {
+        color: var(--ok);
+      }
+      .two {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+        gap: 14px;
+      }
+      @media (max-width: 600px) {
+        .two {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+      .checks {
+        display: flex;
+        gap: 14px;
+        flex-wrap: wrap;
+        font-size: 12px;
+      }
+      .checks label {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+        font-weight: 400;
+      }
+      .tree {
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        background: var(--card);
+        border-radius: 6px;
+        padding: 8px 10px;
+        color: var(--fg-dim);
+        white-space: pre;
+        overflow-x: auto;
+      }
+      .tree b {
+        color: var(--fg);
+        font-weight: 500;
+      }
+      .actions {
+        display: flex;
+        gap: 8px;
+        justify-content: flex-end;
+        flex-wrap: wrap;
+      }
+
+      /* chat */
+      .chat {
+        padding: 14px 16px;
+        display: grid;
+        gap: 12px;
+        background: var(--win);
+      }
+      .msg {
+        max-width: 70ch;
+      }
+      .msg.user {
+        justify-self: end;
+        background: var(--input);
+        padding: 7px 11px;
+        border-radius: 10px;
+      }
+      .msg.agent {
+        color: var(--fg);
+      }
+      .tool {
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        color: var(--fg-dim);
+        display: flex;
+        gap: 8px;
+        align-items: center;
+      }
+      .tool::before {
+        content: "";
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: var(--accent);
+      }
+      .card {
+        border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+        background: var(--card);
+        border-radius: 9px;
+        padding: 12px 14px;
+        display: grid;
+        gap: 10px;
+        max-width: 640px;
+      }
+      .card-h {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      .card-h strong {
+        font-size: 13px;
+      }
+      .card-h .pill {
+        margin-left: auto;
+      }
+      .by-agent {
+        background: var(--agent-bg);
+        border-radius: 6px;
+        padding: 8px 10px;
+        display: grid;
+        gap: 4px;
+      }
+      .by-agent .lbl {
+        font-size: 10.5px;
+        text-transform: uppercase;
+        letter-spacing: 0.07em;
+        color: var(--accent);
+      }
+      .never {
+        display: flex;
+        gap: 8px;
+        align-items: flex-start;
+        font-weight: 500;
+        font-size: 12.5px;
+      }
+      .never svg {
+        flex: none;
+        margin-top: 2px;
+      }
+      .kv {
+        display: grid;
+        grid-template-columns: max-content minmax(0, 1fr);
+        gap: 3px 12px;
+        font-size: 12px;
+      }
+      .kv dt {
+        color: var(--fg-dim);
+      }
+      .kv dd {
+        margin: 0;
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        overflow-wrap: anywhere;
+      }
+      .diff {
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        border-radius: 6px;
+        background: var(--win);
+        border: 1px solid var(--line);
+        overflow-x: auto;
+        max-height: 220px;
+      }
+      .diff div {
+        padding: 0 10px;
+        white-space: pre;
+      }
+      .diff .a {
+        background: color-mix(in srgb, var(--ok) 13%, transparent);
+      }
+      .diff .a::before {
+        content: "+ ";
+        color: var(--ok);
+      }
+      .sys {
+        font-size: 11.5px;
+        color: var(--fg-dim);
+        text-align: center;
+        border-top: 1px dashed var(--line);
+        padding-top: 8px;
+      }
+      .slash {
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--win);
+        max-width: 460px;
+        overflow: hidden;
+        box-shadow: 0 6px 20px rgb(0 0 0 / 0.12);
+      }
+      .slash .it {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        padding: 6px 10px;
+        gap: 2px 10px;
+      }
+      .slash .it.sel {
+        background: var(--input);
+      }
+      .slash .it .nm {
+        font-family: var(--font-mono);
+        font-size: 12px;
+      }
+      .slash .it .ds {
+        grid-column: 1;
+        color: var(--fg-dim);
+        font-size: 11.5px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .slash .it .pill {
+        grid-row: 1 / span 2;
+        grid-column: 2;
+        align-self: center;
+      }
+      .slash .sh {
+        font-size: 10.5px;
+        text-transform: uppercase;
+        letter-spacing: 0.07em;
+        color: var(--fg-dim);
+        padding: 6px 10px 2px;
+      }
+      .composer {
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 8px 10px;
+        background: var(--input);
+        font-family: var(--font-mono);
+        font-size: 12.5px;
+        max-width: 460px;
+      }
+
+      .decisions {
+        border-top: 1px solid var(--line);
+        padding-top: 20px;
+        display: grid;
+        gap: 8px;
+      }
+      .decisions h2 {
+        margin: 0;
+        font-size: 15px;
+      }
+      .decisions ol {
+        margin: 0;
+        padding-left: 18px;
+        color: var(--fg-dim);
+        display: grid;
+        gap: 5px;
+        max-width: 80ch;
+      }
+      .decisions b {
+        color: var(--fg);
+        font-weight: 500;
+      }
+    </style>
+
+    <div class="wrap">
+      <header>
+        <h1>Writer Skills: proposed UX</h1>
+        <p>
+          A built-in feature nested under Agent, like the Python sandbox. Skills live in
+          <code class="mono">.agents/skills/&lt;name&gt;/SKILL.md</code>, follow the Agent Skills
+          spec, and switch on and off per scope. Switches are interactive; the data is example data.
+        </p>
+        <div class="legend">
+          <span>Storage <code>.agents/skills/</code></span
+          ><span>On/off <code>.writer/skills.json</code></span
+          ><span>Feature <code>features/skills</code> (parent <code>agent</code>)</span>
+        </div>
+      </header>
+
+      <!-- 1 -->
+      <section class="step">
+        <div class="cap">
+          <div class="n">Step 1</div>
+          <h2>Settings &gt; Agent &gt; Skills</h2>
+          <p>One list of every skill a chat can see, grouped by where it lives.</p>
+          <ul>
+            <li>
+              Scope: All, Vault, Global (home). Project skills show under All, one group per
+              project; search narrows the list.
+            </li>
+            <li>
+              Each row has a switch. On means Writer hands it to every agent (Claude and OpenCode)
+              through its own session plugin; nothing is symlinked into the vault.
+            </li>
+            <li>A skill with no script gets a grey hint: scripts make a skill repeatable.</li>
+            <li>Invalid skills say why they are not loaded, in amber or red, with the fix.</li>
+            <li>
+              A <code class="mono">.claude/skills</code> skill: Claude loads it itself, so the
+              switch cannot stop it. "Move to .agents" fixes that.
+            </li>
+            <li>Writer's own skills are listed read-only, owned by their feature.</li>
+          </ul>
+        </div>
+        <div class="win" role="img" aria-label="Settings Skills page mockup">
+          <div class="bar">
+            <span class="dot"></span><span class="dot"></span><span class="dot"></span
+            ><span class="t">Settings</span>
+          </div>
+          <div class="settings">
+            <nav class="nav">
+              <div class="h">App</div>
+              <a>General</a><a>Editor</a><a>Secrets</a>
+              <div class="h">Features</div>
+              <a>Agent</a><a class="sub">Python sandbox</a><a class="sub on">Skills</a><a>Bases</a
+              ><a>Git</a><a>Graph</a>
+            </nav>
+            <div class="pane">
+              <div class="pane-h">
+                <h3>Skills</h3>
+                <button class="btn primary" type="button" id="new-skill">New skill</button>
+              </div>
+              <div class="pane-h">
+                <div class="seg" role="group" aria-label="Scope">
+                  <button type="button" aria-pressed="true">All</button>
+                  <button type="button" aria-pressed="false">Vault</button>
+                  <button type="button" aria-pressed="false">Global</button>
+                </div>
+                <input
+                  class="search"
+                  id="skill-search"
+                  placeholder="Search skills"
+                  aria-label="Search skills"
+                />
+              </div>
+
+              <div class="group">
+                <div class="group-h"><span>Projects/Sprints</span><span>.agents/skills</span></div>
+                <div class="row">
+                  <div class="name">
+                    jira-sprint <span class="pill acc">scripts</span
+                    ><span class="pill">JIRA_TOKEN</span>
+                  </div>
+                  <div class="desc">
+                    Moves tickets between sprints and reports carry-over, using the Jira REST API.
+                  </div>
+                  <div class="ctl">
+                    <button
+                      class="sw"
+                      role="switch"
+                      aria-checked="true"
+                      aria-label="jira-sprint"
+                    ></button
+                    ><button class="kebab" aria-label="More">⋯</button>
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="name">standup-notes</div>
+                  <div class="desc">
+                    Writes today's standup from yesterday's daily note and open tasks.
+                  </div>
+                  <div class="ctl">
+                    <button
+                      class="sw"
+                      role="switch"
+                      aria-checked="true"
+                      aria-label="standup-notes"
+                    ></button
+                    ><button class="kebab" aria-label="More">⋯</button>
+                  </div>
+                  <div class="issue info">
+                    Instructions only. A script would make it give the same result every time.
+                    <a>Ask the agent to add one</a>
+                  </div>
+                </div>
+                <div class="row off">
+                  <div class="name">Release_Notes</div>
+                  <div class="desc">Drafts release notes from merged PR titles.</div>
+                  <div class="ctl">
+                    <button
+                      class="sw"
+                      role="switch"
+                      aria-checked="false"
+                      aria-label="Release_Notes"
+                      disabled
+                    ></button
+                    ><button class="kebab" aria-label="More">⋯</button>
+                  </div>
+                  <div class="issue err">
+                    Not loaded: the name must be lowercase letters, digits and hyphens, and match
+                    its folder. <a>Fix name</a>
+                  </div>
+                </div>
+              </div>
+
+              <div class="group">
+                <div class="group-h">
+                  <span>Vault</span><span>.agents/skills · .claude/skills</span>
+                </div>
+                <div class="row">
+                  <div class="name">meeting-summary</div>
+                  <div class="desc">
+                    Summarises a meeting note into decisions, owners and dates.
+                  </div>
+                  <div class="ctl">
+                    <button
+                      class="sw"
+                      role="switch"
+                      aria-checked="true"
+                      aria-label="meeting-summary"
+                    ></button
+                    ><button class="kebab" aria-label="More">⋯</button>
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="name">book-notes <span class="pill">.claude</span></div>
+                  <div class="desc">Turns highlights into a literature note with citations.</div>
+                  <div class="ctl">
+                    <button
+                      class="sw"
+                      role="switch"
+                      aria-checked="true"
+                      aria-label="book-notes"
+                      disabled
+                    ></button
+                    ><button class="kebab" aria-label="More">⋯</button>
+                  </div>
+                  <div class="issue warn">
+                    Claude loads <span class="mono">.claude/skills</span> itself, so this switch
+                    can't stop it. <a>Move to .agents</a>
+                  </div>
+                </div>
+              </div>
+
+              <div class="group">
+                <div class="group-h"><span>Writer</span><span>from features</span></div>
+                <div class="row">
+                  <div class="name">writer-python <span class="pill">Python sandbox</span></div>
+                  <div class="desc">
+                    Run Python in Writer's sandbox, online runs, secrets by name.
+                  </div>
+                  <div class="ctl"><span class="note">Follows its feature</span></div>
+                </div>
+                <div class="row">
+                  <div class="name">writer-skills <span class="pill">Skills</span></div>
+                  <div class="desc">How to write, store and test a skill in this vault.</div>
+                  <div class="ctl"><span class="note">Follows its feature</span></div>
+                </div>
+              </div>
+              <div class="note">
+                Changes apply to the next chat; an open chat keeps the skills it started with.
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2 -->
+      <section class="step">
+        <div class="cap">
+          <div class="n">Step 2</div>
+          <h2>New skill</h2>
+          <p>The same rules the agent's tool uses, checked as you type.</p>
+          <ul>
+            <li>Name: 1–64 chars, lowercase, digits, single hyphens; it is the folder name.</li>
+            <li>Description: 1–1024 chars, says what it does and when to use it.</li>
+            <li>Where: the vault or a project picked from the dropdown.</li>
+            <li>
+              Script first: a <code class="mono">scripts/run.py</code> starter is on by default. The
+              instructions say when to run it; the script does the work.
+            </li>
+            <li>
+              Secrets: name the ones the script needs. A missing one is filled in right here, before
+              Create.
+            </li>
+            <li>
+              Create writes the files, stores the secrets, turns the skill on and opens
+              <code class="mono">SKILL.md</code>.
+            </li>
+          </ul>
+        </div>
+        <div class="win">
+          <div class="bar">
+            <span class="dot"></span><span class="dot"></span><span class="dot"></span
+            ><span class="t">New skill</span>
+          </div>
+          <form class="form" id="skill-form">
+            <div class="two">
+              <div class="field" id="f-name">
+                <label for="sk-name">Name</label>
+                <input id="sk-name" value="jira-sprint" autocomplete="off" spellcheck="false" />
+                <div class="help">
+                  <span id="name-msg" class="k">Valid</span><span id="name-count">11/64</span>
+                </div>
+              </div>
+              <div class="field">
+                <label for="sk-where">Where</label>
+                <select id="sk-where">
+                  <option>Project · Projects/Sprints</option>
+                  <option>Project · Projects/Book</option>
+                  <option>Project · Work/Infra</option>
+                  <option>Vault</option>
+                </select>
+                <div class="help">
+                  <span>Saved in <span class="mono">.agents/skills</span></span>
+                </div>
+              </div>
+            </div>
+            <div class="field">
+              <label for="sk-desc">Description</label>
+              <input
+                id="sk-desc"
+                value="Moves Jira tickets between sprints and reports carry-over. Use when asked to plan, close or review a sprint."
+              />
+              <div class="help">
+                <span>What it does and when to use it. The agent picks skills by this line.</span
+                ><span id="desc-count">0/1024</span>
+              </div>
+            </div>
+            <div class="field">
+              <label for="sk-body">Instructions</label>
+              <textarea id="sk-body">
+## When to use
+Closing, rolling over or reviewing a sprint.
+
+## Steps
+1. If the sprint is not named, ask the user which one.
+2. Run `scripts/run.py --sprint <name> --dry-run` with `run_python_online`, `secrets: ["JIRA_TOKEN"]`, and show the plan.
+3. After the user agrees, run it again without `--dry-run`.</textarea>
+              <div class="help">
+                <span
+                  >Keep the logic in the script; the instructions say when and how to run it.</span
+                >
+              </div>
+            </div>
+            <div class="field">
+              <label>Folders</label>
+              <div class="checks">
+                <label
+                  ><input type="checkbox" id="c-scripts" checked /> scripts (starter
+                  <span class="mono">run.py</span>)</label
+                >
+                <label><input type="checkbox" id="c-refs" /> references</label>
+                <label><input type="checkbox" id="c-assets" /> assets</label>
+              </div>
+            </div>
+            <div class="field">
+              <label>Secrets the script needs</label>
+              <div class="secret-row">
+                <span class="mono">JIRA_TOKEN</span
+                ><input
+                  type="password"
+                  id="sk-sec-jira"
+                  placeholder="Not stored yet: paste the value"
+                  autocomplete="off"
+                /><button class="btn quiet" type="button">Remove</button>
+              </div>
+              <div class="secret-row">
+                <span class="mono">JIRA_SITE</span
+                ><span class="ok-badge">Already stored · granted to Agent</span
+                ><button class="btn quiet" type="button">Remove</button>
+              </div>
+              <div class="help">
+                <span
+                  ><button class="btn quiet" type="button" style="padding: 0">
+                    + Add secret
+                  </button></span
+                ><span
+                  >The agent never sees these values. Only Writer stores them, in your system
+                  keychain.</span
+                >
+              </div>
+            </div>
+            <div class="tree" id="tree" aria-live="polite"></div>
+            <div class="actions">
+              <button class="btn quiet" type="button">Cancel</button
+              ><button class="btn" type="button">Ask the agent to write it</button
+              ><button class="btn primary" type="submit" id="create">Create</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- 3 -->
+      <section class="step">
+        <div class="cap">
+          <div class="n">Step 3</div>
+          <h2>The agent creates a skill</h2>
+          <p>
+            The <code class="mono">writer-skills</code> skill teaches the agent the spec and
+            Writer's rules. It writes through one validating tool, never with raw file edits.
+          </p>
+          <ul>
+            <li>
+              <code class="mono">writer-skills</code> leads the agent to put the work in a script
+              and keep the instructions short.
+            </li>
+            <li>
+              <code class="mono">skill_create</code> / <code class="mono">skill_update</code> always
+              show a card with the full files: a skill is instructions every later chat follows.
+            </li>
+            <li>
+              The skill's secrets are part of the same card. A missing one has its field right
+              there, so the skill is ready to run once you press Create.
+            </li>
+            <li>The agent cannot delete or switch off skills; you do that in Settings.</li>
+          </ul>
+        </div>
+        <div class="win">
+          <div class="bar">
+            <span class="dot"></span><span class="dot"></span><span class="dot"></span
+            ><span class="t">Agent · Sprint planning</span>
+          </div>
+          <div class="chat">
+            <div class="msg user">
+              Make me a skill that moves unfinished Jira tickets to the next sprint.
+            </div>
+            <div class="msg agent">
+              I'll make a project skill whose script does the moving, with a dry run first. It needs
+              a Jira API token; you can add it in the card.
+            </div>
+            <div class="tool">skill_create jira-sprint</div>
+            <div class="card" role="group" aria-label="Create skill">
+              <div class="card-h">
+                <strong>Create skill jira-sprint</strong><span class="pill acc">New skill</span>
+              </div>
+              <dl class="kv">
+                <dt>Where</dt>
+                <dd>Projects/Sprints/.agents/skills/jira-sprint/</dd>
+                <dt>Files</dt>
+                <dd>SKILL.md · scripts/run.py (84 lines)</dd>
+                <dt>Uses</dt>
+                <dd>run_python_online</dd>
+              </dl>
+              <div class="diff" aria-label="SKILL.md contents">
+                <div class="a">---</div>
+                <div class="a">name: jira-sprint</div>
+                <div class="a">
+                  description: Moves unfinished Jira tickets to the next sprint. Use when
+                </div>
+                <div class="a">asked to close, roll over or review a sprint.</div>
+                <div class="a">metadata:</div>
+                <div class="a">writer-secrets: JIRA_TOKEN JIRA_SITE</div>
+                <div class="a">---</div>
+                <div class="a">## Steps</div>
+                <div class="a">1. Ask which sprint to close if it is not named.</div>
+                <div class="a">
+                  2. Run scripts/run.py --sprint NAME --dry-run (run_python_online,
+                </div>
+                <div class="a">secrets JIRA_TOKEN JIRA_SITE) and show the plan.</div>
+                <div class="a">3. After the user agrees, run it without --dry-run.</div>
+              </div>
+              <div class="field">
+                <label>Secrets this skill needs</label>
+                <div class="secret-row">
+                  <span class="mono">JIRA_TOKEN</span
+                  ><input
+                    type="password"
+                    id="card-sec-jira"
+                    placeholder="Not stored yet: paste the value"
+                    autocomplete="off"
+                  /><span></span>
+                </div>
+                <div class="secret-row">
+                  <span class="mono">JIRA_SITE</span
+                  ><span class="ok-badge">Already stored · granted to Agent</span><span></span>
+                </div>
+                <div class="by-agent">
+                  <span class="lbl">Written by the agent</span
+                  ><span class="note"
+                    >JIRA_TOKEN: Atlassian &gt; Account settings &gt; Security &gt; API
+                    tokens.</span
+                  >
+                </div>
+                <div class="never">
+                  <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+                    <path
+                      fill="currentColor"
+                      d="M8 1 2 3.5v4C2 11 4.6 14 8 15c3.4-1 6-4 6-7.5v-4L8 1Zm-1 9.6L4.6 8.2l1-1L7 8.6l3.4-3.4 1 1L7 10.6Z"
+                    /></svg
+                  ><span
+                    >The agent never sees these values. Only Writer stores them, in your system
+                    keychain.</span
+                  >
+                </div>
+              </div>
+              <div class="actions" style="justify-content: flex-start">
+                <button class="btn primary" type="button">Create</button
+                ><button class="btn" type="button">Open in editor</button
+                ><button class="btn quiet" type="button">Deny</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4 -->
+      <section class="step">
+        <div class="cap">
+          <div class="n">Step 4</div>
+          <h2>The agent asks for a secret later</h2>
+          <p>
+            For a secret needed outside skill creation (a one-off script, or a skill that gains one
+            later). <code class="mono">ask_user_for_secret</code> shows this card and returns at
+            once. Your answer reaches the agent on its next turn, as a name only.
+          </p>
+          <ul>
+            <li>The agent's reason and hint are labelled as written by the agent.</li>
+            <li>Save stores it in the system keychain and grants it to Agent.</li>
+            <li>The agent never sees the value. Only Writer does.</li>
+          </ul>
+        </div>
+        <div class="win">
+          <div class="bar">
+            <span class="dot"></span><span class="dot"></span><span class="dot"></span
+            ><span class="t">Agent · Sprint planning</span>
+          </div>
+          <div class="chat">
+            <div class="tool">ask_user_for_secret JIRA_TOKEN</div>
+            <div class="card" role="group" aria-label="Add a secret">
+              <div class="card-h">
+                <strong>Add secret JIRA_TOKEN</strong><span class="pill">Agent</span>
+              </div>
+              <div class="by-agent">
+                <span class="lbl">Written by the agent</span>
+                <span
+                  >The jira-sprint script calls the Jira API to move tickets between sprints.</span
+                >
+                <span class="note"
+                  >Get one at Atlassian &gt; Account settings &gt; Security &gt; API tokens.</span
+                >
+              </div>
+              <div class="field">
+                <label for="sec-val">Value</label>
+                <input
+                  id="sec-val"
+                  type="password"
+                  value="example-token-value"
+                  autocomplete="off"
+                />
+              </div>
+              <div class="never">
+                <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+                  <path
+                    fill="currentColor"
+                    d="M8 1 2 3.5v4C2 11 4.6 14 8 15c3.4-1 6-4 6-7.5v-4L8 1Zm-1 9.6L4.6 8.2l1-1L7 8.6l3.4-3.4 1 1L7 10.6Z"
+                  />
+                </svg>
+                <span
+                  >The agent never sees this value. Only Writer stores it, in your system keychain,
+                  and puts it in online runs you approve.</span
+                >
+              </div>
+              <div class="actions" style="justify-content: flex-start">
+                <button class="btn primary" type="button">Save</button
+                ><button class="btn quiet" type="button">Not now</button>
+              </div>
+            </div>
+            <div class="sys">JIRA_TOKEN was added. The agent was told, without the value.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5 -->
+      <section class="step">
+        <div class="cap">
+          <div class="n">Step 5</div>
+          <h2>Using it</h2>
+          <p>
+            The <code class="mono">/</code> menu shows each skill with where it comes from. A
+            switched-off skill is not listed.
+          </p>
+          <ul>
+            <li>The run asks for approval and names the secret, as in the secrets ADR.</li>
+            <li>If the agent is unsure, it asks you with a question card before acting.</li>
+          </ul>
+        </div>
+        <div class="win">
+          <div class="bar">
+            <span class="dot"></span><span class="dot"></span><span class="dot"></span
+            ><span class="t">Agent · Sprint planning</span>
+          </div>
+          <div class="chat">
+            <div class="slash" role="listbox" aria-label="Skills">
+              <div class="sh">Skills</div>
+              <div class="it sel">
+                <span class="nm">/jira-sprint</span><span class="pill">Project</span
+                ><span class="ds">Moves unfinished Jira tickets to the next sprint.</span>
+              </div>
+              <div class="it">
+                <span class="nm">/meeting-summary</span><span class="pill">Vault</span
+                ><span class="ds">Summarises a meeting note into decisions, owners and dates.</span>
+              </div>
+              <div class="it">
+                <span class="nm">/writer:writer-python</span><span class="pill">Writer</span
+                ><span class="ds">Run Python in Writer's sandbox.</span>
+              </div>
+            </div>
+            <div class="composer">/jira-sprint</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="decisions">
+        <h2>Decided so far</h2>
+        <ol>
+          <li>
+            <b>Storage:</b> <span class="mono">.agents/skills/&lt;name&gt;/</span> in the project or
+            the vault. <span class="mono">.claude/skills</span> stays readable, with a move action.
+          </li>
+          <li>
+            <b>On/off:</b> <span class="mono">.writer/skills.json</span>, synced with the vault.
+            SKILL.md is never edited for it. Global (home) skills keep their switch in the app data,
+            per device.
+          </li>
+          <li>
+            <b>Creation:</b> both the New skill form and the agent's validating tools, with a card
+            for every agent write. The skill's secrets are filled in as part of creating it, in the
+            form or the card.
+          </li>
+          <li>
+            <b>Reach:</b> every agent gets the switched-on skills from Writer, through its session
+            plugin (Claude <span class="mono">--plugin-dir</span>, OpenCode
+            <span class="mono">skills</span> paths). Writer writes no symlinks into the vault.
+          </li>
+          <li>
+            <b>Deterministic first:</b> new skills start with a script;
+            <span class="mono">writer-skills</span> tells the agent to put the logic in code and
+            keep the instructions to when and how to run it.
+          </li>
+          <li>
+            <b>Projects:</b> the list groups project skills by project, with no project filter. The
+            New skill form's Where picks the vault or one project.
+          </li>
+          <li>
+            <b>Feature off:</b> no vault or project skills in chats, no Skills page, no creation
+            tools. Writer's own skills follow their features.
+          </li>
+        </ol>
+      </section>
+    </div>
+
+    <script>
+      (function () {
+        document.querySelectorAll(".sw:not([disabled])").forEach(function (s) {
+          s.addEventListener("click", function () {
+            var on = s.getAttribute("aria-checked") !== "true";
+            s.setAttribute("aria-checked", String(on));
+            var row = s.closest(".row");
+            if (row) row.classList.toggle("off", !on);
+          });
+        });
+        document.querySelectorAll(".seg").forEach(function (g) {
+          g.addEventListener("click", function (e) {
+            var b = e.target.closest("button");
+            if (!b) return;
+            g.querySelectorAll("button").forEach(function (x) {
+              x.setAttribute("aria-pressed", String(x === b));
+            });
+          });
+        });
+        var name = document.getElementById("sk-name"),
+          desc = document.getElementById("sk-desc");
+        var where = document.getElementById("sk-where"),
+          tree = document.getElementById("tree");
+        var re = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+        function check() {
+          var v = name.value,
+            f = document.getElementById("f-name"),
+            m = document.getElementById("name-msg");
+          var ok = v.length > 0 && v.length <= 64 && re.test(v);
+          f.classList.toggle("bad", !ok);
+          m.className = ok ? "k" : "e";
+          m.textContent = ok
+            ? "Valid"
+            : v.length === 0
+              ? "Required"
+              : v.length > 64
+                ? "At most 64 characters"
+                : "Lowercase letters, digits and single hyphens";
+          document.getElementById("name-count").textContent = v.length + "/64";
+          document.getElementById("desc-count").textContent = desc.value.length + "/1024";
+          document.getElementById("create").disabled = !ok || desc.value.trim().length === 0;
+          var n = ok ? v : "…";
+          var base = where.value.indexOf("Project · ") === 0 ? where.value.slice(10) + "/" : "";
+          var lines = "<b>" + base + ".agents/skills/" + n + "/</b>\n  SKILL.md";
+          if (document.getElementById("c-scripts").checked) lines += "\n  scripts/run.py";
+          if (document.getElementById("c-refs").checked) lines += "\n  references/";
+          if (document.getElementById("c-assets").checked) lines += "\n  assets/";
+          tree.innerHTML = lines;
+        }
+        ["input", "change"].forEach(function (ev) {
+          document.getElementById("skill-form").addEventListener(ev, check);
+        });
+        document.getElementById("skill-form").addEventListener("submit", function (e) {
+          e.preventDefault();
+        });
+        check();
+      })();
+    </script>
+</html>
