@@ -298,6 +298,96 @@ fn no_claude_tool_name_in_shared_agent_code() {
     );
 }
 
+/// A bundled skill's name as a whole word, `-` and `_` inside it: `writer-cli-read` (a role
+/// capability) is not `writer-cli`.
+fn names_a_skill(skills: &[&str], text: &str) -> Option<String> {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    skills
+        .iter()
+        .find(|n| {
+            text.match_indices(**n).any(|(i, _)| {
+                !text[..i].chars().next_back().is_some_and(word)
+                    && !text[i + n.len()..].chars().next().is_some_and(word)
+            })
+        })
+        .map(|n| n.to_string())
+}
+
+/// The format a backend is handed Writer's skills in, as a quoted literal: Claude's flag and the
+/// plugin namespace (`<plugin>:`), spelled only by the Claude adapter (ADR 2026-12-01).
+const SKILL_FORMATS: [&str; 2] = ["--plugin-dir", ".claude-plugin"];
+
+/// ADR 2026-12-01: shared agent code names no Writer skill and no backend's skill format. A text
+/// for the model that mentions a skill gets its name from the backend's `SkillsAdapter::skill_name`
+/// (the skills' names come from `managed_skills`); how a backend takes the bundle is its adapter's.
+#[test]
+fn no_skill_name_or_skill_format_in_shared_agent_code() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/agent");
+    let mut files = Vec::new();
+    sources(&dir, &mut files);
+    // the text the features tell every agent (`features::guidance`, each feature's `guidance.rs`)
+    // reaches the model too: it names no skill either
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut guidance = vec![manifest.join("src/features/guidance.rs")];
+    for entry in std::fs::read_dir(manifest.join("../features"))
+        .unwrap()
+        .flatten()
+    {
+        guidance.push(entry.path().join("rust/guidance.rs"));
+    }
+    let guidance: Vec<_> = guidance.into_iter().filter(|p| p.is_file()).collect();
+    assert!(guidance.len() >= 2, "the scan found {guidance:?}");
+    files.extend(guidance);
+    let skills: Vec<&str> = crate::managed_skills::all_skills()
+        .map(|s| s.name)
+        .collect();
+    assert!(skills.len() >= 8, "the scan knows the skills: {skills:?}");
+    let plugin = format!("{}:", crate::managed_skills::PLUGIN_NAME);
+    let mut offenders = Vec::new();
+    for file in &files {
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        let src = std::fs::read_to_string(file).unwrap();
+        for (line, text) in production_strings(&src) {
+            let hit = names_a_skill(&skills, &text)
+                .or_else(|| {
+                    SKILL_FORMATS
+                        .iter()
+                        .find(|f| text.contains(**f))
+                        .map(|f| f.to_string())
+                })
+                .or_else(|| {
+                    text.contains(&format!("{plugin}{}", skills[0]))
+                        .then(|| plugin.clone())
+                });
+            if let Some(hit) = hit {
+                let shown: String = text.chars().take(70).collect();
+                offenders.push(format!("{name}:{line} {hit}: {shown}"));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "a Writer skill name or a skill format in shared agent code (ask `SkillsAdapter`, or the \
+         names in `managed_skills`):\n{}",
+        offenders.join("\n")
+    );
+}
+
+#[test]
+fn the_skill_scan_tells_a_skill_from_a_capability_that_starts_like_it() {
+    let skills = ["writer-cli", "writer-search"];
+    assert_eq!(names_a_skill(&skills, "writer-cli-read"), None);
+    assert_eq!(names_a_skill(&skills, "my_writer-cli"), None);
+    assert_eq!(
+        names_a_skill(&skills, "use writer-cli, then more").as_deref(),
+        Some("writer-cli")
+    );
+    assert_eq!(
+        names_a_skill(&skills, "writer-search").as_deref(),
+        Some("writer-search")
+    );
+}
+
 #[test]
 fn the_scan_sees_a_name_in_a_literal_or_a_prose_constant_and_skips_tests_and_comments() {
     let names = names();

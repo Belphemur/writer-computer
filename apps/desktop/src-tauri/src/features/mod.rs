@@ -72,7 +72,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::ipc::Invoke;
 use tauri::{AppHandle, Emitter, Manager, Runtime, Wry};
@@ -1036,6 +1036,24 @@ fn install_booted<R: Runtime>(
             let _ = guard(app, &id, Boundary::Stop, || f.off());
         }
     }
+    // the skill bundle of this run, once every feature has its state, off the thread that runs
+    // the setup (the app's setup names the folder; a test runtime has none and writes nothing).
+    // A chat that starts before it is written simply has no bundle.
+    if app.try_state::<SkillsBundleHome>().is_some() {
+        let app = app.clone();
+        let spawned = std::thread::Builder::new()
+            .name("skills-bundle".into())
+            .spawn(move || {
+                // under the toggle lock, like every switch: the live set it reads is the one it
+                // writes, and a switch cannot slip in between and be overwritten by a stale set
+                lifecycle::under_toggle(&app, || {
+                    refresh_skills_bundle(&app, crate::managed_skills::Sweep::Startup)
+                })
+            });
+        if let Err(e) = spawned {
+            log::warn!("skill bundle: could not start the writer thread: {e}");
+        }
+    }
 }
 
 /// Feeds every feature's settings-dependent core state (`Feature::apply_settings`): at startup
@@ -1144,6 +1162,32 @@ fn held_skills_of<R: Runtime>(
 /// skills ([`is_live`]).
 pub fn held_skills_live<R: Runtime>(app: &AppHandle<R>) -> Vec<&'static str> {
     held_skills(|m| is_live(app, &m.id))
+}
+
+/// Where the app keeps Writer's skill bundle (`managed_skills::ensure_bundle`): managed by the
+/// app's setup only, so a test runtime (which never sets it) never writes into an app data folder.
+pub struct SkillsBundleHome(pub PathBuf);
+
+/// Makes the skill bundle hold the core skills and the skills of the features that are live now
+/// ([`held_skills_live`]): at startup (`sweep`: also removes what an earlier swap left) and after
+/// every change of what is live (`lifecycle::reconcile`). The caller holds the toggle lock (inside
+/// `reconcile`; at startup through `lifecycle::under_toggle`), so reading the live set and writing
+/// the bundle are one step. A running session keeps the folder it was given: a write adds a new
+/// folder and keeps the others (`managed_skills::bundle_dir`). Blocking, a few small files; failures are logged, never
+/// raised: a chat without the bundle still runs.
+pub fn refresh_skills_bundle<R: Runtime>(app: &AppHandle<R>, sweep: crate::managed_skills::Sweep) {
+    let Some(home) = app.try_state::<SkillsBundleHome>() else {
+        return;
+    };
+    let held = held_skills_live(app);
+    let live: Vec<&BundledSkill> = crate::managed_skills::all_skills()
+        .filter(|s| !held.contains(&s.name))
+        .collect();
+    match crate::managed_skills::ensure_bundle(&home.0, &live, sweep) {
+        Ok((_, crate::managed_skills::BundleWritten::Unchanged)) => {}
+        Ok((_, written)) => log::info!("skill bundle {written:?}: {} skills", live.len()),
+        Err(e) => log::warn!("skill bundle not written: {e}"),
+    }
 }
 
 /// Feature skills, for `managed_skills`.

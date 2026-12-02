@@ -175,8 +175,8 @@ export function useAttachActiveNoteSetting(): boolean {
 }
 
 /** Skills on disk for a chat's project (vault root when null), as last loaded. */
-export function useDiskSkills(projectPath: string | null) {
-  return useAgentStore((s) => s.skills[skillsKey(projectPath)]);
+export function useDiskSkills(projectPath: string | null, backendId: string) {
+  return useAgentStore((s) => s.skills[skillsKey(projectPath, backendId)]);
 }
 
 /** The note open in the editor, vault-relative; null when none is open or it is outside the vault. */

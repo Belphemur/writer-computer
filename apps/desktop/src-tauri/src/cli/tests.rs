@@ -1482,6 +1482,44 @@ fn skills_sync_installs_checks_and_reports_conflicts() {
     assert_eq!(t.read(".obsidian/app.json"), "{}");
 }
 
+/// ADR 2026-12-01: `skills:bundle` prints where the bundle is and its stamp, reads only, and is
+/// not an MCP tool (it prints a path of the app's own folder).
+#[test]
+fn skills_bundle_prints_the_folder_and_the_stamp_and_writes_nothing() {
+    use crate::managed_skills::{ensure_bundle, Sweep, SKILLS};
+    let t = T::new();
+    let o = t.run(&["skills:bundle"]);
+    assert_eq!(o.code, crate::cli::EXIT_FAIL, "no bundle yet: {}", o.stdout);
+    assert!(o.stderr.contains("no skill bundle"), "{}", o.stderr);
+    assert!(
+        !t.data.path().join("agent-skills").exists(),
+        "reading writes nothing"
+    );
+    let skills: Vec<_> = SKILLS.iter().collect();
+    let (bundle, _) = ensure_bundle(t.data.path(), &skills, Sweep::Startup).unwrap();
+    let out = t.ok(&["skills:bundle"]);
+    let mut lines = out.lines();
+    assert_eq!(lines.next().unwrap(), bundle.path().display().to_string());
+    let stamp = crate::managed_skills::read_bundle_stamp(t.data.path()).unwrap();
+    assert_eq!(
+        lines.next().unwrap(),
+        format!("version\t{}", crate::managed_skills::BUNDLE_VERSION)
+    );
+    assert_eq!(
+        lines.next().unwrap(),
+        format!("fingerprint\t{}", stamp.fingerprint)
+    );
+    assert_eq!(lines.next().unwrap(), "skills\twriter-cli writer-search");
+    assert!(!crate::cli::mcp::is_tool(
+        crate::cli::registry::commands()
+            .find(|c| c.name == "skills:bundle")
+            .unwrap()
+    ));
+    assert_eq!(t.code(&["skills:bundle", "bogus=1"]).0, EXIT_USAGE);
+    // the vault is not touched either way
+    assert!(!t.exists(".agents") && !t.exists(".claude"));
+}
+
 #[cfg(unix)]
 #[test]
 fn skills_sync_warns_about_a_dangling_skills_link() {

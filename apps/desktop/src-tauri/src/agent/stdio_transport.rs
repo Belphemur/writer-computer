@@ -569,6 +569,7 @@ impl Transport for StdioTransport {
             agents: launch.agents.as_deref(),
             memory_dir: launch.memory_dir.as_deref(),
             mcp: launch.mcp.as_ref(),
+            skills: launch.skills.as_ref(),
         })
         .map_err(SpawnError::Invalid)?;
         // may run the login shell: no lock is held

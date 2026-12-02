@@ -385,6 +385,7 @@ impl Policy for ModePolicy {
             table: self.table,
             roles: launch.agents.as_deref(),
             mcp: launch.mcp.as_ref(),
+            skills: launch.skills.as_ref(),
             found: &config::discover(root),
         })))
     }
@@ -1494,6 +1495,33 @@ mod tests {
                 .config(&launch)
                 .unwrap()
                 .unwrap()
+        );
+    }
+
+    /// A chat start renders the config from its own launch: a feature switch between two starts
+    /// gives the next chat the bundle's new folder (ADR 2026-12-01), and the same launch the same text.
+    #[test]
+    fn each_start_puts_its_bundle_folder_in_the_config() {
+        use crate::agent::skills_wiring::SkillsAdapter;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".agents/skills")).unwrap();
+        let policy = ModePolicy::new(table()).for_vault(root.clone());
+        let skills_of = |bundle: &str| {
+            let mut launch = super::super::transport_tests::launch(AgentPermissionMode::Manual);
+            let b = crate::managed_skills::Bundle::at(bundle, &["writer-cli"]);
+            launch.skills = Some(super::super::adapter::OpencodeAdapter.launch_bundle(&b));
+            let text = policy.config(&launch).unwrap().unwrap();
+            serde_json::from_str::<Value>(&text).unwrap()["skills"].clone()
+        };
+        let vault = root.join(".agents/skills").to_string_lossy().into_owned();
+        assert_eq!(
+            skills_of("/data/agent-skills/writer-aaaaaaaa"),
+            json!([vault, "/data/agent-skills/writer-aaaaaaaa/skills"])
+        );
+        assert_eq!(
+            skills_of("/data/agent-skills/writer-bbbbbbbb"),
+            json!([vault, "/data/agent-skills/writer-bbbbbbbb/skills"])
         );
     }
 }

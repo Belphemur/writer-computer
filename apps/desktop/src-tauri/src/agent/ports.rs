@@ -13,6 +13,7 @@
 use super::events::AgentPermissionMode;
 use super::mcp_wiring::ToolsAdapter;
 use super::roles::Rendered;
+use super::skills_wiring::SkillsAdapter;
 use super::writer_prompt::MemoryNote;
 use crate::features::guidance::Guidance;
 use parking_lot::RwLock;
@@ -63,6 +64,10 @@ pub struct SpawnContext<'a> {
     pub memory: Option<MemoryNote<'a>>,
     /// The chat's backend: how the Writer block names Writer's tools.
     pub tools: &'a dyn ToolsAdapter,
+    /// The chat's backend: how a text for the model names one of Writer's skills.
+    pub skills: &'a dyn SkillsAdapter,
+    /// The bundled skills that teach vault queries and are in the chat's bundle.
+    pub query_skills: &'a [&'static str],
     /// What the features on tell every agent about their tools, joined
     /// ([`GuidancePort`]); the Writer block's guidance line. `None`: no line.
     pub guidance: Option<&'a str>,

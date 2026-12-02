@@ -18,6 +18,7 @@
 use super::events::*;
 use super::files::FilePart;
 use super::mcp_wiring::McpWiring;
+use super::skills_wiring::SkillsLaunch;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -174,6 +175,10 @@ pub struct LaunchConfig {
     pub memory_dir: Option<PathBuf>,
     /// Writer's own MCP server for the chat (`mcp_wiring`), `None` without a launcher.
     pub mcp: Option<McpWiring>,
+    /// How the bundle of Writer's skills is handed to the backend (`SkillsAdapter::launch`),
+    /// `None` while the app has no bundle. The path is the one given at this start: a running
+    /// process keeps it.
+    pub skills: Option<SkillsLaunch>,
     pub settings: AgentSettings,
     /// The backend's `RoleAdapter::restart_on_config_change`.
     pub restart_on_config_change: bool,

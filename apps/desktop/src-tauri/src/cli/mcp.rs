@@ -17,9 +17,9 @@ use std::path::Path;
 /// The server's name in the client's config. How a tool is named to the model is the backend
 /// adapter's business (`agent::mcp_wiring::ToolsAdapter`), never decided here.
 pub const SERVER_NAME: &str = "writer";
-/// Commands that are not tools: meta commands, the server itself, and the one that rewrites the
-/// agent's own skill files.
-const EXCLUDED: &[&str] = &["help", "version", "mcp", "skills:sync"];
+/// Commands that are not tools: meta commands, the server itself, the one that rewrites the
+/// agent's own skill files and the one that prints where Writer keeps its skill bundle.
+const EXCLUDED: &[&str] = &["help", "version", "mcp", "skills:sync", "skills:bundle"];
 /// The largest message the loop accepts, in bytes (a tool call carrying a whole note fits).
 pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 /// The most bytes of a tool's text one result carries; the rest is cut with a note.

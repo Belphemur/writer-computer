@@ -57,6 +57,7 @@ pub struct Git;
 
 static SKILLS: &[BundledSkill] = &[BundledSkill {
     name: "writer-git",
+    query: false,
     files: &[BundledFile {
         rel: "SKILL.md",
         content: include_str!("../skills/writer-git/SKILL.md"),

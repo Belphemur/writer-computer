@@ -19,6 +19,7 @@ use super::events::McpServerStatus;
 use super::mcp_menu::{Applies, SwitchSpec};
 use super::mcp_wiring::ToolsAdapter;
 use super::roles::RoleAdapter;
+use super::skills_wiring::SkillsAdapter;
 use super::title::{ClaudeAsker, TitleAsker};
 use super::tool_table::ToolTable;
 use super::transport::{Transport, TransportInit};
@@ -122,6 +123,12 @@ impl Backend {
     }
 
     pub fn mcp(&self) -> &'static dyn ToolsAdapter {
+        self.roles
+    }
+
+    /// How the backend is handed Writer's skill bundle and names its skills. Required: it is a
+    /// supertrait of the role adapter every backend is built from (`skills_wiring.rs`).
+    pub fn skills(&self) -> &'static dyn SkillsAdapter {
         self.roles
     }
 

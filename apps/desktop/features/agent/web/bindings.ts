@@ -70,10 +70,12 @@ export const commands = {
 	/**
 	 *  Skills in `.claude/skills` and `.agents/skills` of `project_path` (vault-relative), the vault
 	 *  root and, read-only, the user's home (`~/.claude/skills`, `~/.agents/skills`), de-duplicated by
-	 *  name. Plugin-provided skills are not here: the CLI reports those in `session-started`. Logs
-	 *  counts only.
+	 *  name, and Writer's own bundled skills (scope `writer`; a copy of one of their names elsewhere
+	 *  is left out and listed in the bundled entry's `shadows`). Plugin-provided skills are not here:
+	 *  the CLI reports those in `session-started`. `backend` is the chat's (`None`: the core's), whose
+	 *  adapter gives each bundled skill's `invoke` name. Logs counts only.
 	 */
-	agentListSkills: (projectPath: string | null, options?: InvokeOptions) => __TAURI_INVOKE<DiskSkill[]>("plugin:agent|agent_list_skills", { projectPath }, options),
+	agentListSkills: (projectPath: string | null, backend: string | null, options?: InvokeOptions) => __TAURI_INVOKE<DiskSkill[]>("plugin:agent|agent_list_skills", { projectPath, backend }, options),
 	/**
 	 *  The menu: the backend's rows over what is known (`refresh`: read the list now, one read at a
 	 *  time per backend and vault; otherwise only what the chats and earlier reads have seen). `None`
@@ -540,10 +542,25 @@ export type DiskSkill = {
 	name: string,
 	/**  One line, at most 300 characters; empty when the skill has none. */
 	description: string,
-	/**  `project` (the active project's folder), `vault` (the vault root) or `global` (the home). */
+	/**
+	 *  `writer` (Writer's own bundle, loaded in every chat), `project` (the active project's
+	 *  folder), `vault` (the vault root) or `global` (the home).
+	 */
 	scope: string,
-	/**  Vault-relative path of the `SKILL.md`; the absolute path for a `global` skill. */
+	/**  Vault-relative path of the `SKILL.md`; the absolute path for a `global` or `writer` skill. */
 	path: string,
+	/**
+	 *  What the chat's backend takes after the `/` to run it: the skill's name, except for a
+	 *  bundled one, which the backend names (`SkillsAdapter::skill_name`: Claude `writer:<name>`).
+	 *  The pane inserts this, and matches the backend's own row for the skill by it.
+	 */
+	invoke: string,
+	/**
+	 *  The copies of this skill's name left out of the list because this bundled one stands for
+	 *  them (`writer` scope only, else empty): same paths as `path` of their scope. Settings says
+	 *  "shadowed by Writer's skill" for each.
+	 */
+	shadows: string[],
 };
 
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";

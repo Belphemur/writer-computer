@@ -159,3 +159,15 @@ Chosen: **A**.
 
 - The probe script (synthetic plugin, fresh temp folder) is kept in the session scratchpad. A contract test with a fake `claude` replaces it in CI.
 - If a future Claude CLI drops `--plugin-dir`, the fallback is `--add-dir` on a folder holding `.claude/skills`. That would be a new ADR.
+
+### Implementation notes, 2026-12-02 (part 1)
+
+- **Where the bundle lives.** The bundle lives in `<app data>/agent-skills/writer-<fp8>/`, with `fp8` being 8 hex characters of the content fingerprint. A pointer file `writer-current.json` names the current folder (`managed_skills/bundle_dir.rs`).
+  - **A rewrite** builds a temp sibling, renames it once and replaces the pointer atomically, so a folder a running session holds is never written.
+  - **Removal.** Only the startup sweep removes old folders, and it keeps the folder the pointer named on entry (a chat may have just been given it) until the next startup.
+  - **Locking.** The startup refresh runs on its own thread under the feature toggle lock, so it never interleaves with a feature switch.
+- **Adapter naming.** The adapter trait is `SkillsAdapter` (`launch_bundle`, `skill_name`). `skill_name` is the one place that decides the name a backend invokes a skill by (`writer:<name>` for Claude, the plain name for OpenCode). The web's `/` menu inserts that name as given and never parses namespaces.
+- **Query skills.** Each skill's owner declares `BundledSkill.query` (core's `writer-search`, the `bases` feature's `writer-bases`). The project block names only the query skills the bundle holds.
+- **OpenCode duplicates.** For two skills of one name, OpenCode keeps the one from the LAST folder in config `skills`, probed with one isolated `opencode serve` 2.4.3 and synthetic data. The bundle is listed last, so it wins over a vault copy.
+- **Shadowing.** A vault or global skill with a bundled name is shadowed in the list and the `/` menu (point 3). The bundled row carries `invoke`.
+- **Part 2** is still to do: the migration, default off, the Settings text, the notice and the `skills:sync` refusal.

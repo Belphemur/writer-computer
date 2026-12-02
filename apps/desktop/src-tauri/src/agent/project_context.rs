@@ -17,6 +17,7 @@ use super::mcp_wiring::ToolsAdapter;
 use super::ports::{InjectAgentsMd, ProjectPort, SpawnContext};
 use super::project::{self, ProjectDetail, ProjectUpdate, AGENTS_FILE, CLAUDE_FILE};
 use super::roles::Rendered;
+use super::skills_wiring::SkillsAdapter;
 use super::writer_prompt::{self, MemoryNote};
 use crate::index::{FileFilter, Index};
 use serde::{Deserialize, Serialize};
@@ -594,6 +595,11 @@ pub struct BundleInput<'a> {
     pub memory: Option<MemoryNote<'a>>,
     /// The chat's backend: how its Writer block names Writer's tools.
     pub tools: &'a dyn ToolsAdapter,
+    /// The chat's backend: how its text names Writer's skills.
+    pub skills: &'a dyn SkillsAdapter,
+    /// The bundled skills that teach vault queries and are in the chat's bundle
+    /// (`managed_skills::query_skills`); the project block names them.
+    pub query_skills: &'a [&'static str],
     /// The features' joined guidance for the Writer block's last rule (`None`: no line).
     pub guidance: Option<&'a str>,
 }
@@ -695,9 +701,21 @@ pub fn build(input: &BundleInput) -> std::io::Result<ContextBundle> {
         }
         s.push_str(&format!("Project folder: {}\n", p.info.path));
         if let Some(t) = &manifest_text {
-            s.push_str(
-                "\nContext sources of this project (a focus aid, not a boundary). Read notes on demand; resolve tags and properties with the writer CLI skills (writer-search, writer-bases):\n",
-            );
+            // the skills that document the property, tag and link queries (the ones the bundle
+            // holds), by the backend's names
+            let skills: Vec<String> = input
+                .query_skills
+                .iter()
+                .map(|n| input.skills.skill_name(n))
+                .collect();
+            let with = if skills.is_empty() {
+                String::new()
+            } else {
+                format!(" with the writer CLI skills ({})", skills.join(", "))
+            };
+            s.push_str(&format!(
+                "\nContext sources of this project (a focus aid, not a boundary). Read notes on demand; resolve tags and properties{with}:\n"
+            ));
             s.push_str(t);
         }
         sections.push(s);
@@ -759,6 +777,8 @@ impl ProjectPort for ProjectLibrary {
             orchestration: ctx.orchestration,
             memory: ctx.memory,
             tools: ctx.tools,
+            skills: ctx.skills,
+            query_skills: ctx.query_skills,
             guidance: ctx.guidance,
         })
         .map_err(|e| e.to_string())?;
@@ -837,6 +857,8 @@ mod tests {
             orchestration: None,
             memory: None,
             tools: &ClaudeAdapter,
+            skills: &ClaudeAdapter,
+            query_skills: &["writer-search", "writer-bases"],
             guidance: None,
         })
     }
@@ -970,6 +992,8 @@ mod tests {
             orchestration: None,
             memory: None,
             tools: &ClaudeAdapter,
+            skills: &ClaudeAdapter,
+            query_skills: &["writer-search", "writer-bases"],
             guidance: None,
         };
         let s = lib.append_system_prompt(&ctx).unwrap().unwrap();
@@ -1130,6 +1154,8 @@ mod tests {
             orchestration: None,
             memory: None,
             tools: &ClaudeAdapter,
+            skills: &ClaudeAdapter,
+            query_skills: &["writer-search", "writer-bases"],
             guidance: None,
         })
         .unwrap();
@@ -1156,6 +1182,8 @@ mod tests {
             orchestration: None,
             memory: None,
             tools: &ClaudeAdapter,
+            skills: &ClaudeAdapter,
+            query_skills: &["writer-search", "writer-bases"],
             guidance: None,
         };
         for cli in [false, true] {
@@ -1177,6 +1205,8 @@ mod tests {
             orchestration: None,
             memory: None,
             tools: &ClaudeAdapter,
+            skills: &ClaudeAdapter,
+            query_skills: &["writer-search", "writer-bases"],
             guidance: None,
         })
         .unwrap();
@@ -1202,6 +1232,8 @@ mod tests {
             orchestration: None,
             memory: None,
             tools: &ClaudeAdapter,
+            skills: &ClaudeAdapter,
+            query_skills: &["writer-search", "writer-bases"],
             guidance: None,
         })
         .unwrap();

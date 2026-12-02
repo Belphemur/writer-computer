@@ -57,7 +57,7 @@ const FULL: { [K in keyof AgentCommands]: AgentArgs<K> } = {
   agent_turn_changes: { chatId: "c", turnId: "t" },
   agent_session_changes: { chatId: "c" },
   agent_revert_changes: { chatId: "c", turnId: "t", paths: [] },
-  agent_list_skills: { projectPath: null },
+  agent_list_skills: { projectPath: null, backend: null },
   agent_mcp_servers: { backend: null, refresh: false },
   agent_mcp_apply: { backend: null },
   agent_memory_list: { projectPath: null },

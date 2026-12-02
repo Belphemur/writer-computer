@@ -7,13 +7,13 @@
 /// Bump when any bundled file changes (`tests::bundle_fingerprint_is_current`
 /// tells you the new fingerprint). The version orders installs: a vault whose
 /// installed version is newer than this binary's is left alone.
-pub const BUNDLE_VERSION: u32 = 31;
+pub const BUNDLE_VERSION: u32 = 32;
 
 /// SHA-256 over every bundled file (see `mod.rs::bundle_fingerprint`). It exists
 /// only to make a forgotten `BUNDLE_VERSION` bump a failing test.
 #[cfg(test)]
 pub const BUNDLE_FINGERPRINT: &str =
-    "55de5e086d0032bd33143d224d48ad8df003075e554ba56a4d2565ba98da266b";
+    "e8ee010228d7cf4a6b451e481d46dd869affa2c51a32125536325da371a1f13c";
 
 pub struct BundledFile {
     /// Path inside the skill directory, forward slashes.
@@ -24,6 +24,10 @@ pub struct BundledFile {
 pub struct BundledSkill {
     /// Directory name and the `name:` of its `SKILL.md`.
     pub name: &'static str,
+    /// The skill teaches vault queries (properties, tags, links): the project block of a chat's
+    /// instructions names it, through the backend's `SkillsAdapter::skill_name`, when the bundle
+    /// holds it. Declared by the skill's owner, core or feature.
+    pub query: bool,
     /// `SKILL.md` first, then references.
     pub files: &'static [BundledFile],
 }
@@ -46,6 +50,7 @@ macro_rules! file {
 pub static SKILLS: &[BundledSkill] = &[
     BundledSkill {
         name: "writer-cli",
+        query: false,
         files: &[
             file!("writer-cli", "SKILL.md"),
             file!("writer-cli", "references/commands.md"),
@@ -53,6 +58,7 @@ pub static SKILLS: &[BundledSkill] = &[
     },
     BundledSkill {
         name: "writer-search",
+        query: true,
         files: &[file!("writer-search", "SKILL.md")],
     },
 ];

@@ -118,7 +118,9 @@ export type SkillsEntry = {
   items: DiskSkill[];
   error: string | null;
 };
-export const skillsKey = (projectPath: string | null) => projectPath ?? "";
+/** The disk list is per project and per backend: the backend names the bundled skills. */
+export const skillsKey = (projectPath: string | null, backendId: string) =>
+  `${backendId}\u0000${projectPath ?? ""}`;
 
 export type AgentView = "chat" | "history" | "projects" | "project";
 export type AgentBackend = "tauri" | "mock";
@@ -228,7 +230,7 @@ interface AgentState {
   /** The failed card's x: forgets the wait; the chat stays branched, with no summary. */
   dropBranch: (childId: ChatId) => void;
   /** Reads the skills on disk for a project (cached entry stays visible while it refreshes). */
-  loadSkills: (projectPath: string | null) => Promise<void>;
+  loadSkills: (projectPath: string | null, backendId: string) => Promise<void>;
   /** Switches the active chat's model (and effort): live when a session runs (`set_model`), else
    *  at the next start. `effort` undefined keeps the current one. */
   setChatModel: (model: string | null, effort?: ChatModelChoice["effort"]) => Promise<void>;
@@ -396,8 +398,8 @@ async function resolveRefs(text: string, refs: ContextRef[]): Promise<ContextRef
 
 /** Skill names this chat can use: its session's, the window's last CLI lists, the disk scan. */
 function knownSkillNames(s: AgentState, chat: Chat): string[] {
-  const disk = s.skills[skillsKey(chat.projectPath)]?.items ?? [];
-  return [...disk.map((d) => d.name), ...(chat.session?.skills ?? s.cliCatalog?.skills ?? [])];
+  const disk = s.skills[skillsKey(chat.projectPath, chat.backendId)]?.items ?? [];
+  return [...disk.map((d) => d.invoke), ...(chat.session?.skills ?? s.cliCatalog?.skills ?? [])];
 }
 
 function activeNoteRef(): ContextRef | null {
@@ -1866,8 +1868,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
       flushHeld(chatId);
     },
 
-    loadSkills: async (projectPath) => {
-      const key = skillsKey(projectPath);
+    loadSkills: async (projectPath, backendId) => {
+      const key = skillsKey(projectPath, backendId);
       set((s) => ({
         skills: {
           ...s.skills,
@@ -1876,7 +1878,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
       }));
       try {
         const { client } = await ensureRuntime();
-        const items = await client.listSkills({ projectPath });
+        const items = await client.listSkills({ projectPath, backend: backendId });
         set((s) => ({ skills: { ...s.skills, [key]: { status: "ready", items, error: null } } }));
       } catch (e) {
         set((s) => ({

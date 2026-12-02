@@ -7,6 +7,7 @@ import { detectPlatform } from "@/lib/platform";
 import { useCliCatalog, useDiskSkills, type Chat } from "@features/agent/web/hooks/use-agent";
 import {
   SOURCE_LABEL,
+  isOutsideVault,
   loadedLabel,
   mergeSlashItems,
   type SlashItem,
@@ -63,7 +64,7 @@ export function SkillsChip({ chat }: { chat: Chat }) {
   const wrapRef = useRef<HTMLDivElement>(null);
   usePopoverDismiss(wrapRef, wrapRef, () => setOpen(false), open);
   const placement = usePopoverPlacement(wrapRef, open, { width: 320, maxHeight: 288 });
-  const disk = useDiskSkills(chat.projectPath);
+  const disk = useDiskSkills(chat.projectPath, chat.backendId);
   const catalog = useCliCatalog();
   const skills = useMemo(
     () =>
@@ -142,13 +143,13 @@ export function SkillsChip({ chat }: { chat: Chat }) {
                   {s.path && (
                     <button
                       type="button"
-                      // a global skill lives outside the vault: reveal it; the rest are note links
-                      {...(s.source === "global"
+                      // a global or bundled skill lives outside the vault: reveal it; the rest are note links
+                      {...(isOutsideVault(s.source)
                         ? { onClick: () => void revealItemInDir(s.path!) }
                         : vaultLinkHandlers(s.path))}
                       className="mt-0.5 text-[11px] text-text-muted underline hover:text-text-primary"
                     >
-                      {s.source === "global"
+                      {isOutsideVault(s.source)
                         ? revealLabelForPlatform(detectPlatform())
                         : "Open SKILL.md"}
                     </button>

@@ -29,6 +29,8 @@ import type { DiskSkill } from "@features/agent/web/lib/events";
 import { createMockAgentClient, type Goldens } from "@features/agent/web/lib/mock-client";
 import {
   SLASH_EMPTY_TEXT,
+  SOURCE_LABEL,
+  isOutsideVault,
   loadedLabel,
   filterSlash,
   mergeSlashItems,
@@ -46,29 +48,46 @@ import { goldens } from "@features/agent/tests/helpers/agent-goldens";
 const DISK: DiskSkill[] = [
   {
     name: "writer-cli",
+    invoke: "writer-cli",
     description: "Use the writer command line",
     scope: "vault",
     path: ".claude/skills/writer-cli/SKILL.md",
+    shadows: [],
   },
   {
     name: "writer-search",
+    invoke: "writer-search",
     description: "Search the vault from the shell",
     scope: "vault",
     path: ".agents/skills/writer-search/SKILL.md",
+    shadows: [],
   },
   {
     name: "release-notes",
+    invoke: "release-notes",
     description: "Draft bullets for a release",
     scope: "project",
     path: "P/.claude/skills/release-notes/SKILL.md",
+    shadows: [],
   },
   {
     name: "my-global",
+    invoke: "my-global",
     description: "Mine, from the home folder",
     scope: "global",
     path: "/Users/me/.claude/skills/my-global/SKILL.md",
+    shadows: [],
   },
 ];
+
+const bundled = (invoke: string): DiskSkill => ({
+  name: "writer-python",
+  invoke,
+  description: "Run python",
+  scope: "writer",
+  path: "/data/agent-skills/writer/skills/writer-python/SKILL.md",
+  shadows: [".claude/skills/writer-python/SKILL.md"],
+});
 
 describe("slash menu logic", () => {
   it("merges disk skills and the CLI's list by name: project, vault, global, then Claude-only", () => {
@@ -109,12 +128,56 @@ describe("slash menu logic", () => {
     });
   });
 
+  it("lists a bundled skill once: the backend's row for it is that row, matched by its invoke name", () => {
+    const cli = {
+      slashCommands: ["writer:writer-python", "compact"],
+      skills: ["writer:writer-python", "mine"],
+    };
+    const items = mergeSlashItems([bundled("writer:writer-python"), ...DISK], cli);
+    const rows = items.filter((i) => i.name.includes("writer-python"));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      source: "bundled",
+      kind: "skill",
+      invoke: "writer:writer-python",
+      loaded: true,
+    });
+    expect(SOURCE_LABEL.bundled).toBe("Writer skill");
+    expect(isOutsideVault("bundled")).toBe(true);
+    expect(isOutsideVault("vault")).toBe(false);
+    // not reported by the session: not loaded; before a session: unknown
+    const b = [bundled("writer:writer-python")];
+    expect(
+      mergeSlashItems(b, { slashCommands: [], skills: [] }).find((i) => i.name === "writer-python")
+        ?.loaded,
+    ).toBe(false);
+    expect(mergeSlashItems(b, null).find((i) => i.name === "writer-python")?.loaded).toBeNull();
+    // another namespace with the same skill name is its own row, and does not make it loaded
+    const other = mergeSlashItems(b, { slashCommands: [], skills: ["acme:writer-python"] });
+    expect(other.find((i) => i.name === "acme:writer-python")).toMatchObject({ source: "cli" });
+    expect(other.find((i) => i.name === "writer-python")?.loaded).toBe(false);
+    // a backend that names it plainly lists it under the plain name: one row
+    const plain = mergeSlashItems([bundled("writer-python")], {
+      slashCommands: ["writer-python"],
+      skills: ["writer-python"],
+    });
+    expect(plain.filter((i) => i.name === "writer-python")).toHaveLength(1);
+    // the bundled one outranks the same name in the vault (the backend already left it out)
+    const dup = mergeSlashItems(
+      [{ ...DISK[0], name: "writer-python", invoke: "writer-python" }, bundled("writer-python")],
+      null,
+    );
+    expect(dup.filter((i) => i.name === "writer-python")).toMatchObject([{ source: "bundled" }]);
+  });
+
   it("precedence project over vault over global for the same name", () => {
     const mk = (scope: DiskSkill["scope"], d: string): DiskSkill => ({
       name: "dup",
+      invoke: "dup",
       description: d,
       scope,
       path: d,
+      shadows: [],
     });
     const items = mergeSlashItems([mk("global", "g"), mk("vault", "v"), mk("project", "p")], null);
     expect(items.filter((i) => i.name === "dup")).toHaveLength(1);
@@ -162,7 +225,14 @@ describe("slash menu logic", () => {
 
   it("a skill or CLI command named like a Writer command is still listed, with its source, marked shadowed", () => {
     const disk: DiskSkill[] = [
-      { name: "regenerate-title", description: "mine", scope: "vault", path: "v/SKILL.md" },
+      {
+        name: "regenerate-title",
+        invoke: "regenerate-title",
+        description: "mine",
+        scope: "vault",
+        path: "v/SKILL.md",
+        shadows: [],
+      },
     ];
     const items = mergeSlashItems(disk, { slashCommands: ["Regenerate-Title"], skills: [] });
     const rows = items.filter((i) => i.name.toLowerCase() === "regenerate-title");
@@ -251,7 +321,7 @@ describe("the / menu in the composer", () => {
       "//writer-searchSearch the vault from the shellvault",
       "//my-globalMine, from the home folderglobal",
     ]);
-    expect(useAgentStore.getState().skills[""]!.status).toBe("ready");
+    expect(Object.values(useAgentStore.getState().skills)[0]!.status).toBe("ready");
   });
 
   it("filters while typing, and Enter or Tab inserts '/name ' for the user to add arguments", async () => {
@@ -273,6 +343,22 @@ describe("the / menu in the composer", () => {
     key(ta(), "ArrowDown");
     key(ta(), "Tab");
     expect(useAgentStore.getState().drafts[id]!.text).toBe("/writer-cli ");
+  });
+
+  it("picking a bundled skill inserts the backend's own name for it", async () => {
+    for (const [invoke, expected] of [
+      ["writer:writer-python", "/writer:writer-python "],
+      ["writer-python", "/writer-python "],
+    ]) {
+      disk = [{ ...DISK[0], name: "mine", invoke: "mine" }, { ...bundled(invoke) }];
+      useAgentStore.setState({ skills: {}, drafts: {} });
+      type(ta(), "/pyth");
+      await flush(5);
+      expect(rows()).toHaveLength(1);
+      key(ta(), "Enter");
+      const id = useAgentStore.getState().activeChatId!;
+      expect(useAgentStore.getState().drafts[id]!.text).toBe(expected);
+    }
   });
 
   it("the typed text, not a rewritten one, is what gets sent", async () => {
@@ -386,7 +472,16 @@ describe("the / menu in the composer", () => {
   });
 
   it("a skill with a Writer name is listed next to the Writer row, with its source", async () => {
-    disk = [{ name: "regenerate-title", description: "mine", scope: "vault", path: "v" }];
+    disk = [
+      {
+        name: "regenerate-title",
+        invoke: "regenerate-title",
+        description: "mine",
+        scope: "vault",
+        path: "v",
+        shadows: [],
+      },
+    ];
     act(() => useAgentStore.setState({ skills: {} }));
     type(ta(), "/regenerate");
     await flush(5);
@@ -437,7 +532,7 @@ describe("the / menu in the composer", () => {
     act(() => useAgentStore.setState({ skills: {} })); // the mount-time load already ran
     type(ta(), "/");
     await flush(5);
-    expect(useAgentStore.getState().skills[""]!.status).toBe("error");
+    expect(Object.values(useAgentStore.getState().skills)[0]!.status).toBe("error");
     expect(rows()).toEqual([
       "//regenerate-title[focus]Write a new title for this chatWriter",
       "//reloadRestart this chat's session to pick up new skills and MCP serversWriter",

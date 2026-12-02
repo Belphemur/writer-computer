@@ -10,6 +10,7 @@
 //! name.
 
 use super::mcp_wiring::ToolsAdapter;
+use super::skills_wiring::SkillsAdapter;
 use crate::cli::mcp;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -203,7 +204,7 @@ impl Rendered {
 
 /// One backend's translation of the registry. Pure: no IO, no Tauri. A backend's role text names
 /// Writer's own tools, so its adapter is also its [`ToolsAdapter`] (ADR 2026-11-19).
-pub trait RoleAdapter: ToolsAdapter {
+pub trait RoleAdapter: ToolsAdapter + SkillsAdapter {
     /// Capability to this backend's tools. Every registry capability must answer (a test).
     fn capability(&self, capability: &str) -> CapabilitySupport;
     /// Roles, tiers and flags to this backend's config.

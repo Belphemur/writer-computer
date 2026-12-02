@@ -118,7 +118,10 @@ export interface AgentCommands {
     "agent_revert_changes",
     { chatId: string; turnId: string; paths: string[] }
   >;
-  agent_list_skills: Command<"agent_list_skills", { projectPath: string | null }>;
+  agent_list_skills: Command<
+    "agent_list_skills",
+    { projectPath: string | null; backend: string | null }
+  >;
   /** A backend's MCP servers menu (null: Claude). `refresh` reads the list now; without it only
    *  what the chats and earlier reads have seen comes back. */
   agent_mcp_servers: Command<"agent_mcp_servers", { backend: string | null; refresh: boolean }>;

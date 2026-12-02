@@ -52,7 +52,7 @@ See [references/commands.md](references/commands.md) for every command with its 
 | Graph      | `graph:neighbors`, `graph:path`, `graph:relationships`, `graph:backlinks`, `graph:related`, `graph:hubs`, `graph:components`, `graph:orphans`, `graph:deadends`, `graph:unresolved` |
 | Structure  | `outline`, `wordcount`                                                                                                                                                              |
 | App        | `status`, `open`, `reveal`, `active`                                                                                                                                                |
-| Skills     | `skills:sync`                                                                                                                                                                       |
+| Skills     | `skills:sync`, `skills:bundle`                                                                                                                                                      |
 | Meta       | `mcp`, `help`, `version`                                                                                                                                                            |
 | Agent      | `project:archive`, `project:unarchive`                                                                                                                                              |
 | Bases      | `bases`, `base:views`, `base:create`, `base:query`                                                                                                                                  |

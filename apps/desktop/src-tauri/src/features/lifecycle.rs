@@ -117,6 +117,20 @@ fn running<R: Runtime>(app: &AppHandle<R>) -> Option<tauri::State<'_, Running<R>
     app.try_state::<Running<R>>()
 }
 
+/// Runs `f` under the toggle lock, the one that serialises every start and stop: what `f` reads of
+/// the live set cannot change before it has acted on it (the skill bundle's startup write, which
+/// every later switch repeats from inside [`reconcile`]). Not reentrant: never call it from `f`
+/// or from a function that already holds the lock.
+pub(super) fn under_toggle<R: Runtime>(app: &AppHandle<R>, f: impl FnOnce()) {
+    match running(app) {
+        Some(r) => {
+            let _toggle = r.toggle.lock();
+            f();
+        }
+        None => f(),
+    }
+}
+
 /// Is the feature started (its Rust half is up)?
 pub fn is_started<R: Runtime>(app: &AppHandle<R>, id: &str) -> bool {
     running(app).is_some_and(|r| r.is_started(id))
@@ -419,10 +433,17 @@ pub(super) fn reconcile<R: Runtime>(
         // a failed feature is not trusted to run code: no hooks, no `stop`
         stop_locked(app, &r, &id, !failed_before);
     }
-    if want && (!started || failed_before) {
-        return start_locked(app, &r, f);
+    let result = if want && (!started || failed_before) {
+        start_locked(app, &r, f)
+    } else {
+        Ok(())
+    };
+    // What is live changed: the skill bundle follows (a launch writes it once, after the last
+    // feature started, `features::install`)
+    if trigger != Trigger::Launch {
+        super::refresh_skills_bundle(app, crate::managed_skills::Sweep::Keep);
     }
-    Ok(())
+    result
 }
 
 /// Starts each feature in `features` (the caller already chose them by their switch). Returns

@@ -111,8 +111,8 @@ export function hasPendingAgentPermission(): boolean {
   return (chat?.pendingPermissions.length ?? 0) > 0;
 }
 
-export const loadAgentSkills = (projectPath: string | null) =>
-  useAgentStore.getState().loadSkills(projectPath);
+export const loadAgentSkills = (projectPath: string | null, backendId: string) =>
+  useAgentStore.getState().loadSkills(projectPath, backendId);
 
 /** The chats that were open in this vault come back (once per vault); a failure is logged, the
  *  pane starts empty. Called by the pane when it mounts, so the store loads on first use. */

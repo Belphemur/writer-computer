@@ -32,6 +32,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     ("telemetry.rs", 1, "atomic write of the app's own file"),
     ("hotkeys.rs", 1, "app data (`hotkeys.json`)"),
+    (
+        "managed_skills/bundle_dir.rs",
+        1,
+        "the swap of the skill bundle in the app data dir (never a vault note)",
+    ),
     ("plugins.rs", 1, "plugin install in the app's data dir"),
     (
         "plugin_home_files.rs",

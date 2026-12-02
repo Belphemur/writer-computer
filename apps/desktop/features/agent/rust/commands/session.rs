@@ -51,6 +51,13 @@ fn launcher_dir<R: Runtime>(app: &tauri::AppHandle<R>) -> Option<PathBuf> {
         .and_then(|d| cli_launcher::shared_dir(&d))
 }
 
+/// Writer's skill bundle as written for this run (`features::refresh_skills_bundle`), `None`
+/// before it exists. Blocking: file IO.
+fn skills_bundle<R: Runtime>(app: &tauri::AppHandle<R>) -> Option<crate::managed_skills::Bundle> {
+    let dir = app.path().app_data_dir().ok()?;
+    crate::managed_skills::Bundle::open(&dir)
+}
+
 /// `{ binaryOverride?: string | null }` -> where `claude` is and its version. Without an override
 /// the `agent.binary-path` setting is used.
 #[tauri::command]
@@ -95,11 +102,13 @@ pub async fn agent_start<R: Runtime>(
         },
         inject_agents_md: inject_setting(&app, &label),
         cli_dir: None,
+        skills_bundle: None,
         sink: sink_for(&app, &label),
     };
     blocking(move || {
         let params = StartParams {
             cli_dir: launcher_dir(&app),
+            skills_bundle: skills_bundle(&app),
             ..params
         };
         sessions(&app)?.start(params).map_err(rejected)

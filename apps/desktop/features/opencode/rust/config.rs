@@ -32,6 +32,7 @@ use crate::agent::mcp_wiring::{server_key, Launch, McpWiring, ToolsAdapter};
 use crate::agent::permission_update::rule_json;
 use crate::agent::project::{AGENTS_FILE, CLAUDE_FILE};
 use crate::agent::skills::SKILL_DIRS;
+use crate::agent::skills_wiring::SkillsLaunch;
 use crate::agent::tool_table::{Kind, Role, ToolTable};
 use crate::cli::mcp::SERVER_NAME;
 use crate::fs_entry::{self, LinkTarget};
@@ -448,6 +449,8 @@ pub struct ConfigInput<'a> {
     pub roles: Option<&'a str>,
     /// Writer's MCP server (the adapter's fragment and its read tools); `None` without launcher.
     pub mcp: Option<&'a McpWiring>,
+    /// How Writer's skill bundle is handed over (`SkillsAdapter::launch`); `None` without one.
+    pub skills: Option<&'a SkillsLaunch>,
     pub found: &'a Discovered,
 }
 
@@ -524,8 +527,22 @@ pub fn build(input: &ConfigInput<'_>) -> Value {
     if !input.found.instructions.is_empty() {
         doc["instructions"] = json!(input.found.instructions);
     }
-    if !input.found.skills.is_empty() {
-        doc["skills"] = json!(input.found.skills);
+    // the vault's skill folders, then Writer's bundle. Of two skills with one name OpenCode keeps
+    // the LAST one (probed with 2.4.3, spec "Config"), so a vault copy of a bundled skill's name
+    // never stands in for Writer's own: the bundle goes after the vault folders.
+    let mut skill_paths: Vec<Value> = input.found.skills.iter().map(|s| json!(s)).collect();
+    if let Some(Launch::Config(fragment)) = input.skills {
+        if let Ok(Value::Object(f)) = serde_json::from_str::<Value>(fragment) {
+            skill_paths.extend(
+                f.get("skills")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    if !skill_paths.is_empty() {
+        doc["skills"] = Value::Array(skill_paths);
     }
     doc
 }
@@ -583,6 +600,7 @@ mod tests {
             table: table(),
             roles: roles.as_deref(),
             mcp: mcp.as_ref(),
+            skills: None,
             found: &Discovered {
                 instructions: vec!["/vault/AGENTS.md".into(), "/vault/CLAUDE.md".into()],
                 skills: vec![
@@ -610,6 +628,52 @@ mod tests {
             .iter()
             .filter(|(_, d)| d["disabled"] != true)
             .collect()
+    }
+
+    /// ADR 2026-12-01: Writer's bundle is the last of the config's `skills` paths, after the
+    /// vault's folders; with no vault folder it is the only one; the rest of the document is the
+    /// pinned one.
+    #[test]
+    fn the_skill_bundle_follows_the_vaults_skill_folders() {
+        use crate::agent::skills_wiring::SkillsAdapter;
+        let bundle = crate::managed_skills::Bundle::at("/app data/agent-skills/writer", &[]);
+        let launch = OpencodeAdapter.launch_bundle(&bundle);
+        let doc_of = |skills: Vec<String>, launch: Option<&SkillsLaunch>| {
+            build(&ConfigInput {
+                table: table(),
+                roles: None,
+                mcp: None,
+                skills: launch,
+                found: &Discovered {
+                    instructions: vec![],
+                    skills,
+                },
+            })
+        };
+        let both = vec![
+            "/vault/.claude/skills".to_string(),
+            "/vault/.agents/skills".to_string(),
+        ];
+        let doc = doc_of(both.clone(), Some(&launch));
+        assert_eq!(
+            doc["skills"],
+            json!([
+                "/vault/.claude/skills",
+                "/vault/.agents/skills",
+                "/app data/agent-skills/writer/skills"
+            ])
+        );
+        assert_eq!(
+            doc_of(vec![], Some(&launch))["skills"],
+            json!(["/app data/agent-skills/writer/skills"])
+        );
+        // without a bundle the document is what it was
+        assert_eq!(doc_of(both.clone(), None)["skills"], json!(both));
+        assert!(doc_of(vec![], None).get("skills").is_none());
+        let mut plain = doc.clone();
+        plain["skills"] = json!(both);
+        assert_eq!(plain, doc_of(both, None));
+        assert_eq!(OpencodeAdapter.skill_name("writer-python"), "writer-python");
     }
 
     #[test]
@@ -702,6 +766,7 @@ mod tests {
             table: table(),
             roles: Some(&shelly),
             mcp: mcp.as_ref(),
+            skills: None,
             found: &Discovered::default(),
         });
         let perms = |n: &str| doc["agents"][n]["permissions"].as_array().unwrap().clone();
@@ -723,6 +788,7 @@ mod tests {
             table: table(),
             roles: None,
             mcp: None,
+            skills: None,
             found: &Discovered::default(),
         });
         assert!(plain["agents"][AGENT]["permissions"]
@@ -972,6 +1038,7 @@ mod tests {
             table: table(),
             roles: None,
             mcp: None,
+            skills: None,
             found: &Discovered::default(),
         });
         let doc = overrides(bare, &known);

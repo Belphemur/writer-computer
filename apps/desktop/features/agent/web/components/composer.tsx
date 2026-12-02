@@ -125,9 +125,9 @@ export function Composer({
 
   const activeNote = useActiveNoteRelative();
   const attachByDefault = useAttachActiveNoteSetting();
-  const disk = useDiskSkills(chat.projectPath);
+  const disk = useDiskSkills(chat.projectPath, chat.backendId);
   const catalog = useCliCatalog();
-  useLoadSkillsOnMount(chat.projectPath);
+  useLoadSkillsOnMount(chat.projectPath, chat.backendId);
   const allSlash = useMemo(
     () => mergeSlashItems(disk?.items ?? [], chat.session, catalog),
     [disk?.items, chat.session, catalog],
@@ -280,7 +280,7 @@ export function Composer({
     }
     searchSeq.current++;
     // Opening the menu re-reads the skills on disk (they may have changed); the cache shows meanwhile.
-    if (menu?.kind !== "slash") void loadAgentSkills(chat.projectPath);
+    if (menu?.kind !== "slash") void loadAgentSkills(chat.projectPath, chat.backendId);
     setMenu({ kind: "slash", trigger, active: 0 });
   }
 
@@ -333,7 +333,7 @@ export function Composer({
   function pickSlash(s: Suggestion) {
     if (menu?.kind !== "slash") return;
     const item = slashItems.find((i) => slashKey(i) === s.id);
-    if (item) replaceToken(menu.trigger, `/${item.name}`);
+    if (item) replaceToken(menu.trigger, `/${item.invoke}`);
   }
 
   // Shortcuts (`@activenote`) come first, then folders and notes from the search.

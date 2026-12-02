@@ -1,5 +1,5 @@
 //! `skills:sync`: install or update the Writer-managed agent skills of the
-//! vault (`SPECs/managed-vault-skills-spec.md`).
+//! vault, and `skills:bundle`: where the session bundle is (`SPECs/managed-vault-skills-spec.md`).
 
 use super::args::Args;
 use super::registry::CommandSpec;
@@ -37,4 +37,26 @@ pub fn skills_sync(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, Cl
     } else {
         Err(CliError::fail(errors.join("; ")))
     }
+}
+
+/// `skills:bundle`: where Writer keeps the skill bundle every agent chat is handed (ADR
+/// 2026-12-01), and its stamp. Reads only: the app writes the bundle (it alone knows which
+/// features are live), so a CLI that wrote it too could disagree with it.
+pub fn skills_bundle(ctx: &Ctx, _: &Args, _: &CommandSpec) -> Result<String, CliError> {
+    let dir = ctx.env.data_dir()?;
+    let (Some(bundle), Some(stamp)) = (
+        managed_skills::Bundle::open(&dir),
+        managed_skills::read_bundle_stamp(&dir),
+    ) else {
+        return Err(CliError::fail(
+            "there is no skill bundle yet: open Writer once, it writes the bundle at startup",
+        ));
+    };
+    Ok(format!(
+        "{}\nversion\t{}\nfingerprint\t{}\nskills\t{}\n",
+        bundle.path().display(),
+        stamp.version,
+        stamp.fingerprint,
+        stamp.skills.join(" ")
+    ))
 }

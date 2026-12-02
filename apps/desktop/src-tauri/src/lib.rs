@@ -669,6 +669,11 @@ pub fn run() {
                     None => features::Boot::none(),
                 }
             };
+            // Writer's skill bundle lives in the app data folder; `install` writes it once the
+            // features have their state, and every later switch rewrites it
+            if let Ok(dir) = app.path().app_data_dir() {
+                app.manage(features::SkillsBundleHome(dir));
+            }
             if let Some(settings) = main_state.settings.read().as_ref() {
                 features::install(app.handle(), settings, boot);
             }

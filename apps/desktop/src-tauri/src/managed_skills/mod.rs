@@ -30,10 +30,15 @@
 //! `.git`, and only files Writer wrote are ever deleted.
 
 mod bundle;
+mod bundle_dir;
 #[cfg(test)]
 mod tests;
 
 pub use bundle::{all as all_skills, BundledFile, BundledSkill, BUNDLE_VERSION, SKILLS};
+pub use bundle_dir::{
+    ensure as ensure_bundle, read_stamp as read_bundle_stamp, Bundle, Stamp as BundleStamp, Sweep,
+    Written as BundleWritten, PLUGIN_NAME,
+};
 
 use crate::vault_ops::{self, VaultOpError};
 use serde::Serialize;
@@ -42,6 +47,16 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+
+/// The skills that teach the vault queries (`BundledSkill::query`, declared by their owners), among
+/// the ones `present` names (a bundle's skills; `None`: every bundled one, for a backend with no
+/// bundle). The project block of a chat's instructions names these.
+pub fn query_skills(present: Option<&[String]>) -> Vec<&'static str> {
+    all_skills()
+        .filter(|s| s.query && present.is_none_or(|p| p.iter().any(|n| n == s.name)))
+        .map(|s| s.name)
+        .collect()
+}
 
 /// Where each agent family looks for skills, relative to the vault root.
 pub const SKILL_ROOTS: [&str; 2] = [".agents/skills", CLAUDE_SKILL_ROOT];

@@ -841,6 +841,38 @@ fn bundle_matches_skills_directory() {
     }
 }
 
+/// The query role is declared by the skill's owner (core: `writer-search`; the `bases` feature:
+/// `writer-bases`) and the line names only what the bundle holds.
+#[test]
+fn query_skills_follow_the_declaring_skills_and_what_the_bundle_holds() {
+    assert_eq!(query_skills(None), ["writer-search", "writer-bases"]);
+    let core: Vec<String> = SKILLS.iter().map(|s| s.name.to_string()).collect();
+    assert_eq!(query_skills(Some(&core)), ["writer-search"]);
+    assert!(query_skills(Some(&[])).is_empty());
+    assert!(all_skills()
+        .filter(|s| s.query)
+        .all(|s| s.files[0].content.contains("writer")));
+}
+
+/// The session bundle (ADR 2026-12-01) is made from the same table: every skill of the bundled
+/// sources is in it, file by file and byte for byte (so without the vault install's marker).
+#[test]
+fn the_session_bundle_holds_every_bundled_skill_as_written_in_the_sources() {
+    let data = tempfile::tempdir().unwrap();
+    let all: Vec<&BundledSkill> = all_skills().collect();
+    let (bundle, _) = ensure_bundle(data.path(), &all, Sweep::Startup).unwrap();
+    for s in &all {
+        for f in s.files {
+            let text =
+                std::fs::read_to_string(bundle.skills_dir().join(s.name).join(f.rel)).unwrap();
+            assert_eq!(text, f.content, "{}/{}", s.name, f.rel);
+        }
+    }
+    let stamp = read_bundle_stamp(data.path()).unwrap();
+    assert_eq!(stamp.skills.len(), all.len());
+    assert_eq!(stamp.version, BUNDLE_VERSION);
+}
+
 #[test]
 fn bundle_fingerprint_is_current() {
     assert_eq!(

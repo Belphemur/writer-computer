@@ -168,6 +168,20 @@ impl ToolsAdapter for FakeAdapter {
 }
 
 #[cfg(test)]
+impl crate::agent::skills_wiring::SkillsAdapter for FakeAdapter {
+    fn launch_bundle(&self, bundle: &crate::managed_skills::Bundle) -> Launch {
+        Launch::Env(vec![(
+            "WRITER_SKILLS".into(),
+            bundle.path().to_string_lossy().into_owned(),
+        )])
+    }
+
+    fn skill_name(&self, name: &str) -> String {
+        format!("fake/{name}")
+    }
+}
+
+#[cfg(test)]
 impl crate::agent::roles::RoleAdapter for FakeAdapter {
     fn capability(&self, capability: &str) -> crate::agent::roles::CapabilitySupport {
         use crate::agent::roles::{leak_read_tools, CapabilitySupport};

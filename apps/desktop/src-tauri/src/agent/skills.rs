@@ -15,6 +15,7 @@
 //! `SKILL.md` must resolve to a regular file. The scan is bounded (entries per folder, total
 //! skills, bytes read per file, description length).
 
+use super::skills_wiring::SkillsAdapter;
 use crate::vault_ops::{self, VaultOpError};
 use serde::Serialize;
 use std::fs;
@@ -37,10 +38,19 @@ pub struct DiskSkill {
     pub name: String,
     /// One line, at most 300 characters; empty when the skill has none.
     pub description: String,
-    /// `project` (the active project's folder), `vault` (the vault root) or `global` (the home).
+    /// `writer` (Writer's own bundle, loaded in every chat), `project` (the active project's
+    /// folder), `vault` (the vault root) or `global` (the home).
     pub scope: &'static str,
-    /// Vault-relative path of the `SKILL.md`; the absolute path for a `global` skill.
+    /// Vault-relative path of the `SKILL.md`; the absolute path for a `global` or `writer` skill.
     pub path: String,
+    /// What the chat's backend takes after the `/` to run it: the skill's name, except for a
+    /// bundled one, which the backend names (`SkillsAdapter::skill_name`: Claude `writer:<name>`).
+    /// The pane inserts this, and matches the backend's own row for the skill by it.
+    pub invoke: String,
+    /// The copies of this skill's name left out of the list because this bundled one stands for
+    /// them (`writer` scope only, else empty): same paths as `path` of their scope. Settings says
+    /// "shadowed by Writer's skill" for each.
+    pub shadows: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -141,65 +151,101 @@ fn rel(root: &Path, abs: &Path) -> Option<String> {
 /// root for vault and project folders (everything must stay inside it) and `None` for the home.
 fn scan_dir(limit: Option<&Path>, base: &Path, scope: &'static str, out: &mut Vec<DiskSkill>) {
     for sub in SKILL_DIRS {
-        let Some(dir) = resolve(limit, &base.join(sub)).filter(|d| d.is_dir()) else {
-            continue;
-        };
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut names: Vec<_> = entries
-            .filter_map(Result::ok)
-            .filter_map(|e| e.file_name().into_string().ok())
-            .collect();
-        names.sort();
-        for dir_name in names.into_iter().take(MAX_ENTRIES_PER_DIR) {
-            if out.len() >= MAX_SKILLS {
-                return;
-            }
-            if !valid_name(&dir_name) {
-                continue;
-            }
-            // The skill folder and its SKILL.md may be symlinks (inside the vault, for vault folders).
-            let Some(skill_dir) = resolve(limit, &dir.join(&dir_name)).filter(|d| d.is_dir())
-            else {
-                continue;
-            };
-            // `is_file` on the canonical path: a regular file, not a folder, socket or pipe.
-            let Some(file) = resolve(limit, &skill_dir.join("SKILL.md")).filter(|f| f.is_file())
-            else {
-                continue;
-            };
-            let Some(text) = read_capped(&file) else {
-                continue;
-            };
-            let (name, description) = parse_frontmatter(&text);
-            let name = name.filter(|n| valid_name(n)).unwrap_or(dir_name);
-            let path = match limit {
-                Some(root) => match rel(root, &file) {
-                    Some(p) => p,
-                    None => continue,
-                },
-                None => file.to_string_lossy().into_owned(),
-            };
-            out.push(DiskSkill {
-                name,
-                description: description.unwrap_or_default(),
-                scope,
-                path,
-            });
-        }
+        scan_folder(limit, &base.join(sub), scope, out);
     }
 }
 
+/// Reads the skills of one folder of skill folders (`<dir>/<name>/SKILL.md`).
+fn scan_folder(limit: Option<&Path>, folder: &Path, scope: &'static str, out: &mut Vec<DiskSkill>) {
+    let Some(dir) = resolve(limit, folder).filter(|d| d.is_dir()) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    let mut names: Vec<_> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    for dir_name in names.into_iter().take(MAX_ENTRIES_PER_DIR) {
+        if out.len() >= MAX_SKILLS {
+            return;
+        }
+        if !valid_name(&dir_name) {
+            continue;
+        }
+        // The skill folder and its SKILL.md may be symlinks (inside the vault, for vault folders).
+        let Some(skill_dir) = resolve(limit, &dir.join(&dir_name)).filter(|d| d.is_dir()) else {
+            continue;
+        };
+        // `is_file` on the canonical path: a regular file, not a folder, socket or pipe.
+        let Some(file) = resolve(limit, &skill_dir.join("SKILL.md")).filter(|f| f.is_file()) else {
+            continue;
+        };
+        let Some(text) = read_capped(&file) else {
+            continue;
+        };
+        let (name, description) = parse_frontmatter(&text);
+        let name = name.filter(|n| valid_name(n)).unwrap_or(dir_name);
+        let path = match limit {
+            Some(root) => match rel(root, &file) {
+                Some(p) => p,
+                None => continue,
+            },
+            None => file.to_string_lossy().into_owned(),
+        };
+        out.push(DiskSkill {
+            invoke: name.clone(),
+            name,
+            description: description.unwrap_or_default(),
+            scope,
+            path,
+            shadows: Vec::new(),
+        });
+    }
+}
+
+/// Writer's own skills, read from the bundle folder (`managed_skills::Bundle`, the same bounds
+/// as every other read; the folder must stay inside itself, so a link out of it is skipped). The
+/// `path` of an entry is the absolute path of its `SKILL.md`.
+fn scan_bundle(bundle: &BundleSource<'_>, out: &mut Vec<DiskSkill>) {
+    let Ok(real) = bundle.path.canonicalize() else {
+        return;
+    };
+    let from = out.len();
+    scan_folder(Some(&real), &real.join("skills"), "writer", out);
+    for s in &mut out[from..] {
+        s.path = real.join(&s.path).to_string_lossy().into_owned();
+        s.invoke = bundle.names.skill_name(&s.name);
+    }
+}
+
+/// Writer's skill bundle as a chat's backend sees it: where it is and how the backend names its
+/// skills.
+pub struct BundleSource<'a> {
+    pub path: &'a Path,
+    pub names: &'a dyn SkillsAdapter,
+}
+
 /// Skills visible to a chat whose cwd is `project_path` (vault-relative) or the vault root, plus
-/// the user's global ones when `home` is given, de-duplicated by name (project over vault over
-/// global, `.claude` over `.agents`), sorted by name. `root` must be canonical.
+/// the user's global ones when `home` is given and Writer's own when `bundle` is, de-duplicated
+/// by name (Writer's over project over vault over global, `.claude` over `.agents`), sorted by
+/// name. `root` must be canonical.
+///
+/// A skill of any other place with the name of a bundled one is left out (ADR 2026-12-01: the
+/// bundle is Writer's, a copy in a vault is ignored in Writer's chats, whether Writer wrote it or
+/// not): the bundled entry stands for it and lists its path in `shadows`.
 pub fn list_skills(
     root: &Path,
     project_path: Option<&str>,
     home: Option<&Path>,
+    bundle: Option<&BundleSource<'_>>,
 ) -> Result<Vec<DiskSkill>, SkillsError> {
     let mut found = Vec::new();
+    if let Some(bundle) = bundle {
+        scan_bundle(bundle, &mut found);
+    }
     if let Some(p) = project_path.map(str::trim).filter(|p| !p.is_empty()) {
         let confined = vault_ops::confine(root, p)?;
         if confined.abs.is_dir() {
@@ -210,11 +256,18 @@ pub fn list_skills(
     if let Some(home) = home {
         scan_dir(None, home, "global", &mut found);
     }
-    let mut seen = std::collections::HashSet::new();
-    let mut out: Vec<DiskSkill> = found
-        .into_iter()
-        .filter(|s| seen.insert(s.name.to_lowercase()))
-        .collect();
+    let mut out: Vec<DiskSkill> = Vec::new();
+    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for s in found {
+        match at.get(&s.name.to_lowercase()) {
+            Some(&i) if out[i].scope == "writer" => out[i].shadows.push(s.path),
+            Some(_) => {}
+            None => {
+                at.insert(s.name.to_lowercase(), out.len());
+                out.push(s);
+            }
+        }
+    }
     out.sort_by_key(|a| a.name.to_lowercase());
     Ok(out)
 }
@@ -222,6 +275,7 @@ pub fn list_skills(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::claude_adapter::ClaudeAdapter;
 
     fn vault() -> (tempfile::TempDir, PathBuf) {
         let t = tempfile::tempdir().unwrap();
@@ -299,7 +353,7 @@ mod tests {
             "elsewhere",
             "name: elsewhere",
         );
-        let got = list_skills(&root, Some("Projects/Demo"), None).unwrap();
+        let got = list_skills(&root, Some("Projects/Demo"), None, None).unwrap();
         let names: Vec<_> = got.iter().map(|s| (s.name.as_str(), s.scope)).collect();
         assert_eq!(
             names,
@@ -312,7 +366,7 @@ mod tests {
         assert_eq!(got[0].path, "Projects/Demo/.claude/skills/local/SKILL.md");
         assert_eq!(got[1].description, "CLI help");
         // Without a project only the vault's skills show.
-        let vault_only = list_skills(&root, None, None).unwrap();
+        let vault_only = list_skills(&root, None, None, None).unwrap();
         assert_eq!(vault_only.len(), 2);
     }
 
@@ -337,10 +391,10 @@ mod tests {
             "dup",
             "name: dup\ndescription: project agents",
         );
-        let got = list_skills(&root, Some("P"), None).unwrap();
+        let got = list_skills(&root, Some("P"), None, None).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].description, "project agents");
-        let v = list_skills(&root, None, None).unwrap();
+        let v = list_skills(&root, None, None, None).unwrap();
         assert_eq!(v[0].description, "vault claude");
     }
 
@@ -359,7 +413,7 @@ mod tests {
             "also-dir",
             "name: not valid!\ndescription: bad name",
         );
-        let got = list_skills(&root, None, None).unwrap();
+        let got = list_skills(&root, None, None, None).unwrap();
         assert_eq!(
             got.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
             vec!["also-dir", "from-dir"]
@@ -373,17 +427,19 @@ mod tests {
         fs::create_dir_all(root.join(".claude/skills/.hidden")).unwrap();
         fs::write(root.join(".claude/skills/loose.md"), "x").unwrap();
         skill(&root, ".claude/skills", ".dot", "name: dot");
-        assert!(list_skills(&root, None, None).unwrap().is_empty());
+        assert!(list_skills(&root, None, None, None).unwrap().is_empty());
     }
 
     #[test]
     fn rejects_project_paths_that_leave_the_vault() {
         let (_t, root) = vault();
-        assert!(list_skills(&root, Some("../outside"), None).is_err());
-        assert!(list_skills(&root, Some("/etc"), None).is_err());
-        assert!(list_skills(&root, Some(".git"), None).is_err());
+        assert!(list_skills(&root, Some("../outside"), None, None).is_err());
+        assert!(list_skills(&root, Some("/etc"), None, None).is_err());
+        assert!(list_skills(&root, Some(".git"), None, None).is_err());
         // A missing project folder is not an error: it just has no skills.
-        assert!(list_skills(&root, Some("Nope"), None).unwrap().is_empty());
+        assert!(list_skills(&root, Some("Nope"), None, None)
+            .unwrap()
+            .is_empty());
     }
 
     #[cfg(unix)]
@@ -406,10 +462,12 @@ mod tests {
         let d = root.join(".claude/skills/file-link");
         fs::create_dir_all(&d).unwrap();
         symlink(out.join("skills/evil/SKILL.md"), d.join("SKILL.md")).unwrap();
-        assert!(list_skills(&root, Some("A"), None).unwrap().is_empty());
+        assert!(list_skills(&root, Some("A"), None, None)
+            .unwrap()
+            .is_empty());
         // a project folder that is itself a symlink out is refused by confinement
         symlink(&out, root.join("Linked")).unwrap();
-        assert!(list_skills(&root, Some("Linked"), None).is_err());
+        assert!(list_skills(&root, Some("Linked"), None, None).is_err());
     }
 
     #[cfg(unix)]
@@ -429,7 +487,7 @@ mod tests {
             root.join(".claude/skills/shared"),
         )
         .unwrap();
-        let got = list_skills(&root, None, None).unwrap();
+        let got = list_skills(&root, None, None, None).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].path, "LLM-Agents/skills/shared/SKILL.md");
     }
@@ -478,7 +536,7 @@ mod tests {
             "clash",
             "name: clash\ndescription: vault clash",
         );
-        let got = list_skills(&root, None, Some(&home)).unwrap();
+        let got = list_skills(&root, None, Some(&home), None).unwrap();
         let names: Vec<_> = got.iter().map(|s| (s.name.as_str(), s.scope)).collect();
         assert_eq!(
             names,
@@ -494,7 +552,7 @@ mod tests {
             g.path.starts_with(home.to_str().unwrap()) && g.path.ends_with("g-claude/SKILL.md")
         );
         // no home, no global skills
-        assert_eq!(list_skills(&root, None, None).unwrap().len(), 1);
+        assert_eq!(list_skills(&root, None, None, None).unwrap().len(), 1);
     }
 
     #[cfg(unix)]
@@ -523,7 +581,7 @@ mod tests {
         symlink(&store, home.join(".claude/skills/linkdir/SKILL.md")).unwrap();
         // a dangling link is skipped, not an error
         symlink(store.join("missing"), home.join(".claude/skills/dangling")).unwrap();
-        let got = list_skills(&root, None, Some(&home)).unwrap();
+        let got = list_skills(&root, None, Some(&home), None).unwrap();
         assert_eq!(
             got.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
             vec!["linked"]
@@ -541,7 +599,7 @@ mod tests {
                 "description: x",
             );
         }
-        assert!(list_skills(&root, None, None).unwrap().len() <= MAX_SKILLS);
+        assert!(list_skills(&root, None, None, None).unwrap().len() <= MAX_SKILLS);
         // a huge SKILL.md is read only up to the cap and still parses its frontmatter
         let d = root.join(".agents/skills/big");
         fs::create_dir_all(&d).unwrap();
@@ -554,5 +612,128 @@ mod tests {
         let text = read_capped(&d.join("SKILL.md")).unwrap();
         assert!(text.len() as u64 <= MAX_SKILL_FILE_BYTES);
         assert_eq!(parse_frontmatter(&text).0.as_deref(), Some("big"));
+    }
+    /// A backend that names a skill by its name (OpenCode's way).
+    #[derive(Debug)]
+    struct PlainNames;
+    impl SkillsAdapter for PlainNames {
+        fn launch_bundle(
+            &self,
+            _: &crate::managed_skills::Bundle,
+        ) -> super::super::skills_wiring::SkillsLaunch {
+            unreachable!("the list never launches")
+        }
+        fn skill_name(&self, name: &str) -> String {
+            name.to_string()
+        }
+    }
+
+    fn src<'a>(path: &'a Path, names: &'a dyn SkillsAdapter) -> BundleSource<'a> {
+        BundleSource { path, names }
+    }
+
+    /// A bundle folder as `managed_skills::ensure_bundle` writes it, with synthetic skills.
+    fn bundle(dir: &Path, names: &[&str]) -> PathBuf {
+        let root = dir.join("agent-skills/writer");
+        for n in names {
+            skill(
+                &root,
+                "skills",
+                n,
+                &format!("name: {n}\ndescription: Writer's {n}"),
+            );
+        }
+        root
+    }
+
+    /// ADR 2026-12-01: a vault or project skill with a bundled skill's name (marked or not) is
+    /// left out of the list; the bundled entry stands for it and says which copies it hides.
+    #[test]
+    fn a_bundled_skill_stands_for_the_vault_and_project_copies_of_its_name() {
+        let (t, root) = vault();
+        let data = t.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let bundle = bundle(&data, &["writer-cli", "writer-python"]);
+        // an unmarked copy and a marked one, a project copy, and the user's own skill
+        skill(
+            &root,
+            ".claude/skills",
+            "writer-cli",
+            "name: writer-cli\ndescription: mine",
+        );
+        skill(
+            &root,
+            ".agents/skills",
+            "writer-cli",
+            "name: writer-cli\nwriter-managed: true",
+        );
+        skill(
+            &root,
+            "P/.claude/skills",
+            "writer-python",
+            "name: writer-python",
+        );
+        skill(&root, ".claude/skills", "mine", "name: mine");
+        let got = list_skills(&root, Some("P"), None, Some(&src(&bundle, &ClaudeAdapter))).unwrap();
+        let rows: Vec<_> = got.iter().map(|s| (s.name.as_str(), s.scope)).collect();
+        assert_eq!(
+            rows,
+            [
+                ("mine", "vault"),
+                ("writer-cli", "writer"),
+                ("writer-python", "writer")
+            ]
+        );
+        let cli = &got[1];
+        assert_eq!(cli.description, "Writer's writer-cli");
+        assert!(
+            Path::new(&cli.path).is_absolute() && cli.path.ends_with("skills/writer-cli/SKILL.md")
+        );
+        assert_eq!(
+            cli.shadows,
+            [
+                ".claude/skills/writer-cli/SKILL.md",
+                ".agents/skills/writer-cli/SKILL.md"
+            ]
+        );
+        assert_eq!(got[2].shadows, ["P/.claude/skills/writer-python/SKILL.md"]);
+        // the backend names the bundled ones; the rest is invoked by name
+        assert_eq!(got[1].invoke, "writer:writer-cli");
+        assert_eq!(got[0].invoke, "mine");
+        let oc = list_skills(&root, Some("P"), None, Some(&src(&bundle, &PlainNames))).unwrap();
+        assert_eq!(oc[1].invoke, "writer-cli");
+        assert!(got[0].shadows.is_empty());
+        // no bundle: nothing is shadowed, the vault copies are listed as before
+        let plain = list_skills(&root, Some("P"), None, None).unwrap();
+        assert!(plain
+            .iter()
+            .all(|s| s.scope != "writer" && s.shadows.is_empty()));
+        assert_eq!(plain.len(), 3);
+    }
+
+    #[test]
+    fn the_bundle_is_read_with_the_same_bounds_and_never_through_a_link_out_of_it() {
+        let (t, root) = vault();
+        let data = t.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let bundle = bundle(&data, &["writer-cli"]);
+        let outside = t.path().join("outside");
+        skill(&outside, "x", "leak", "name: leak");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("x/leak"), bundle.join("skills/leak")).unwrap();
+        // a missing bundle is no skill and no error
+        assert!(list_skills(
+            &root,
+            None,
+            None,
+            Some(&src(&data.join("nope"), &ClaudeAdapter))
+        )
+        .unwrap()
+        .is_empty());
+        let got = list_skills(&root, None, None, Some(&src(&bundle, &ClaudeAdapter))).unwrap();
+        assert_eq!(
+            got.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["writer-cli"]
+        );
     }
 }

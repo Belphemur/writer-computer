@@ -11,9 +11,11 @@ use super::roles::{
     backend_name, delegation_sentence, leak_read_tools, offered_roles, role_prompt, role_tools,
     CapabilitySupport, RenderInput, Rendered, RenderedRole, RoleAdapter,
 };
+use super::skills_wiring::{SkillsAdapter, SkillsLaunch};
 use super::subagents::role_model;
 use super::tool_table::{Role, ToolTable};
 use crate::cli::mcp::{self, ToolSpec};
+use crate::managed_skills::{Bundle, PLUGIN_NAME};
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
@@ -100,6 +102,23 @@ impl ToolsAdapter for ClaudeAdapter {
 fn writer_read_tools() -> &'static [&'static str] {
     static TOOLS: OnceLock<&'static [&'static str]> = OnceLock::new();
     TOOLS.get_or_init(|| leak_read_tools(&ClaudeAdapter))
+}
+
+/// Claude Code's way to be handed Writer's skills (ADR 2026-12-01): `--plugin-dir <bundle>` loads
+/// the bundle as a plugin for this session only, beside the user's own plugins and skills, and a
+/// plugin's skill is named `<plugin>:<skill>` (verified with 2.1.333: `system/init` lists
+/// `writer:writer-probe` from `writer@inline`).
+impl SkillsAdapter for ClaudeAdapter {
+    fn launch_bundle(&self, bundle: &Bundle) -> SkillsLaunch {
+        Launch::Argv(vec![
+            "--plugin-dir".into(),
+            bundle.path().to_string_lossy().into_owned(),
+        ])
+    }
+
+    fn skill_name(&self, name: &str) -> String {
+        format!("{PLUGIN_NAME}:{name}")
+    }
 }
 
 impl RoleAdapter for ClaudeAdapter {

@@ -225,9 +225,11 @@ export function createMockAgentClient(opts: MockOptions): AgentClient & {
     listSkills: async () => [
       {
         name: "summarize-note",
+        invoke: "summarize-note",
         description: "Summarize the open note in five bullets.",
         scope: "vault",
         path: ".claude/skills/summarize-note/SKILL.md",
+        shadows: [],
       },
     ],
     close: async ({ chatId }) => {

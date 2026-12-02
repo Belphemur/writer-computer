@@ -48,15 +48,19 @@ import { goldens } from "@features/agent/tests/helpers/agent-goldens";
 const DISK: DiskSkill[] = [
   {
     name: "writer-cli",
+    invoke: "writer-cli",
     description: "Use the writer command line",
     scope: "vault",
     path: ".claude/skills/writer-cli/SKILL.md",
+    shadows: [],
   },
   {
     name: "my-global",
+    invoke: "my-global",
     description: "Mine, from the home folder",
     scope: "global",
     path: "/Users/me/.claude/skills/my-global/SKILL.md",
+    shadows: [],
   },
 ];
 

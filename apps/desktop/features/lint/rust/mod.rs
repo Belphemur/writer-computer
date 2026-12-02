@@ -30,6 +30,7 @@ pub struct Lint;
 
 static SKILLS: &[BundledSkill] = &[BundledSkill {
     name: "writer-lint",
+    query: false,
     files: &[BundledFile {
         rel: "SKILL.md",
         content: include_str!("../skills/writer-lint/SKILL.md"),

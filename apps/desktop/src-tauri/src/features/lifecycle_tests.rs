@@ -436,3 +436,82 @@ fn a_failure_while_start_runs_leaves_the_feature_stopped_and_turn_back_on_starts
     assert!(!c.is_failed("flaky"));
     assert_eq!(FLAKY_STARTS.load(Ordering::SeqCst), 2);
 }
+
+// ---- Writer's skill bundle (ADR 2026-12-01) ----
+
+/// The skills in the bundle under `data`.
+fn bundled(data: &Path) -> Vec<String> {
+    crate::managed_skills::read_bundle_stamp(data)
+        .expect("a bundle is written")
+        .skills
+}
+
+#[test]
+fn the_skill_bundle_follows_what_is_live_and_a_switch_rewrites_it() {
+    use crate::managed_skills::{Sweep, SKILLS};
+    let (app, _settings) = app_keeping(vec![&python::Python]);
+    let data = tempfile::tempdir().unwrap();
+    // an app that never names the folder (every other test) writes nothing
+    refresh_skills_bundle(app.handle(), Sweep::Startup);
+    assert!(crate::managed_skills::read_bundle_stamp(data.path()).is_none());
+    app.manage(SkillsBundleHome(data.path().to_path_buf()));
+    refresh_skills_bundle(app.handle(), Sweep::Startup);
+    let core: Vec<&str> = SKILLS.iter().map(|s| s.name).collect();
+    let with = bundled(data.path());
+    assert!(core.iter().all(|c| with.iter().any(|w| w == c)));
+    assert!(with.iter().any(|w| w == "writer-python"), "{with:?}");
+    // the features that are not installed hold their skills out
+    assert!(!with.iter().any(|w| w == "writer-bases"), "{with:?}");
+    // switched off: the lifecycle stops the feature and the bundle drops its skill
+    write_switch(app.handle(), "python", false);
+    let off = bundled(data.path());
+    assert!(!off.iter().any(|w| w == "writer-python"), "{off:?}");
+    assert!(core.iter().all(|c| off.iter().any(|w| w == c)));
+    // and back on
+    write_switch(app.handle(), "python", true);
+    assert!(bundled(data.path()).iter().any(|w| w == "writer-python"));
+}
+
+/// ADR 2026-12-01, contract: every backend a chat can run on is handed the bundle by its adapter.
+/// The backends are the core's Claude and every feature that extends `agent.backends` (answering
+/// for its own id), so a backend added tomorrow is covered the day it is registered. Asking is
+/// all it takes: `SkillsAdapter` is a supertrait of the `RoleAdapter` every `Backend::new` takes,
+/// so a backend without it does not compile (`agent/skills_wiring.rs`).
+#[test]
+fn every_registered_backend_hands_over_the_bundle() {
+    use crate::agent::api::BACKENDS;
+    use crate::agent::skills_wiring::launch_text;
+    use crate::managed_skills::Bundle;
+    let bundle = Bundle::at("/synthetic/agent-skills/writer", &[]);
+    let mut backends = vec![crate::agent::backend::claude_shared()];
+    for f in registry::<MockRuntime>() {
+        let m = f.manifest().unwrap();
+        if m.extends.iter().any(|p| p == BACKENDS.id) {
+            let app = app_with(vec![f]);
+            let backend = app
+                .state::<points::Points>()
+                .ask(&BACKENDS, &m.id)
+                .unwrap_or_else(|| {
+                    panic!("{} extends {} and answers for its id", m.id, BACKENDS.id)
+                });
+            backends.push(backend);
+        }
+    }
+    assert!(
+        backends.len() >= 2,
+        "claude and at least one feature backend"
+    );
+    for b in backends {
+        let launch = launch_text(&b.skills().launch_bundle(&bundle));
+        assert!(
+            launch.contains("/synthetic/agent-skills/writer"),
+            "{}: its launch carries the bundle: {launch}",
+            b.id
+        );
+        assert!(
+            b.skills().skill_name("writer-cli").ends_with("writer-cli"),
+            "{}",
+            b.id
+        );
+    }
+}

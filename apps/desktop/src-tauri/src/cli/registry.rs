@@ -793,6 +793,17 @@ pub static COMMANDS: &[CommandSpec] = &[
         writes,
         cmd_skills::skills_sync
     ),
+    cmd!(
+        "skills:bundle",
+        "Skills",
+        "Print the folder and stamp of the skill bundle Writer hands to every agent chat",
+        NO_PARAMS,
+        NO_FLAGS,
+        NO_FORMATS,
+        None,
+        reads,
+        cmd_skills::skills_bundle
+    ),
     // Meta
     cmd!(
         "mcp",

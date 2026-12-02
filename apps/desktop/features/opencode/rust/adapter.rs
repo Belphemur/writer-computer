@@ -12,8 +12,10 @@ use crate::agent::roles::{
     backend_name, delegation_sentence, leak_read_tools, offered_roles, role_prompt, role_tools,
     CapabilitySupport, RenderInput, Rendered, RenderedRole, Role as RoleDef, RoleAdapter,
 };
+use crate::agent::skills_wiring::{SkillsAdapter, SkillsLaunch};
 use crate::agent::tool_table::{is_writer_read_tool, Kind, Role, ToolTable};
 use crate::cli::mcp::{self, ToolSpec};
+use crate::managed_skills::Bundle;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -116,6 +118,19 @@ fn role_model(role: &RoleDef, tier_models: &BTreeMap<String, Option<String>>) ->
         return None;
     }
     ModelRef::parse(chosen).map(|m| m.slug())
+}
+
+/// Writer's skills for OpenCode (ADR 2026-12-01): its config takes folders of skills in `skills`,
+/// so the bundle's `skills` folder is a config fragment the builder appends after the vault's own
+/// folders ([`super::config::build`]); a skill keeps its own name.
+impl SkillsAdapter for OpencodeAdapter {
+    fn launch_bundle(&self, bundle: &Bundle) -> SkillsLaunch {
+        Launch::Config(json!({"skills": [bundle.skills_dir()]}).to_string())
+    }
+
+    fn skill_name(&self, name: &str) -> String {
+        name.to_string()
+    }
 }
 
 impl RoleAdapter for OpencodeAdapter {

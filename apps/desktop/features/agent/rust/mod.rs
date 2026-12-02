@@ -515,6 +515,7 @@ mod tests {
             },
             inject_agents_md: InjectAgentsMd::Auto,
             cli_dir: None,
+            skills_bundle: None,
             sink,
         };
         sessions.start(params).unwrap();

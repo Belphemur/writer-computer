@@ -22,6 +22,7 @@ use super::claude_adapter::ClaudeAdapter;
 use super::events::*;
 use super::files::{FileKind, FilePart};
 use super::mcp_wiring::{Launch, McpWiring, ToolsAdapter};
+use super::skills_wiring::SkillsLaunch;
 use super::sub_tracker::subagent_step;
 use super::tool_table::Role;
 use serde_json::{json, Map, Value};
@@ -1030,6 +1031,9 @@ pub struct ClaudeSpawn<'a> {
     /// Writer's own MCP server (`mcp_wiring`): `--mcp-config` plus the allow rules of its
     /// read-only tools, `None` when the chat has no `writer` launcher.
     pub mcp: Option<&'a McpWiring>,
+    /// How the bundle of Writer's skills is handed over (`SkillsAdapter::launch`): the plugin
+    /// directory. `None` when the app has no bundle (tests, a failed write).
+    pub skills: Option<&'a SkillsLaunch>,
 }
 
 /// The `--settings` JSON that points the CLI's auto memory at `dir` (the `memory_directory`
@@ -1174,6 +1178,21 @@ pub fn build_args(spawn: &ClaudeSpawn) -> Result<Vec<String>, String> {
             Launch::Argv(args) => {
                 if args.iter().any(|v| v.is_empty() || v.contains('\0')) {
                     return Err("invalid MCP config".into());
+                }
+                a.extend(args.iter().cloned());
+            }
+            Launch::Env(_) | Launch::Config(_) => {
+                return Err("this launch is not implemented for claude".into());
+            }
+        }
+    }
+    if let Some(skills) = spawn.skills {
+        // Added to what the user's own settings load, for this session only (the bundle is
+        // Writer's, in the app data folder; no config of the user's is touched).
+        match skills {
+            Launch::Argv(args) => {
+                if args.iter().any(|v| v.is_empty() || v.contains('\0')) {
+                    return Err("invalid skills bundle".into());
                 }
                 a.extend(args.iter().cloned());
             }
@@ -2794,6 +2813,45 @@ mod tests {
 
     const UUID: &str = "5328964b-5fe4-4e06-8843-5cf92bdc9e7c";
 
+    /// ADR 2026-12-01: the bundle of Writer's skills is the session's plugin directory, from the
+    /// adapter's launch; without a bundle the flag is absent, and a launch that is not argv is
+    /// refused.
+    #[test]
+    fn the_skill_bundle_is_the_plugin_directory_of_the_session() {
+        use crate::agent::skills_wiring::SkillsAdapter;
+        let s = settings();
+        let bundle =
+            crate::managed_skills::Bundle::at("/app data/agent-skills/writer-0badc0de", &[]);
+        let launch = ClaudeAdapter.launch_bundle(&bundle);
+        let argv = |skills: Option<&SkillsLaunch>| {
+            build_args(&ClaudeSpawn {
+                session: SessionRef::New(UUID.into()),
+                settings: &s,
+                append_system_prompt: None,
+                add_dirs: &[],
+                agents: None,
+                memory_dir: None,
+                mcp: None,
+                skills,
+            })
+        };
+        let with = argv(Some(&launch)).unwrap();
+        let at = with.iter().position(|a| a == "--plugin-dir").unwrap();
+        assert_eq!(with[at + 1], "/app data/agent-skills/writer-0badc0de");
+        assert_eq!(with.iter().filter(|a| *a == "--plugin-dir").count(), 1);
+        // the one change over the argv without a bundle
+        let mut without = argv(None).unwrap();
+        assert!(!without.contains(&"--plugin-dir".to_string()));
+        without.splice(at..at, with[at..at + 2].iter().cloned());
+        assert_eq!(without, with);
+        assert!(argv(Some(&Launch::Config("{}".into()))).is_err());
+        assert!(argv(Some(&Launch::Argv(vec!["--plugin-dir".into(), "".into()]))).is_err());
+        assert_eq!(
+            ClaudeAdapter.skill_name("writer-python"),
+            "writer:writer-python"
+        );
+    }
+
     #[test]
     fn args_for_new_and_resumed_sessions() {
         let s = settings();
@@ -2805,6 +2863,7 @@ mod tests {
             agents: None,
             memory_dir: None,
             mcp: None,
+            skills: None,
         })
         .unwrap();
         assert_eq!(&args[..3], ["-p", "--input-format", "stream-json"]);
@@ -2837,6 +2896,7 @@ mod tests {
             agents: None,
             memory_dir: None,
             mcp: None,
+            skills: None,
         })
         .unwrap();
         assert!(resumed.contains(&"--resume".to_string()));
@@ -2864,6 +2924,7 @@ mod tests {
                 agents: None,
                 memory_dir: None,
                 mcp: None,
+                skills: None,
             })
             .unwrap();
             let at = args.iter().position(|a| a == "--thinking-display");
@@ -2888,6 +2949,7 @@ mod tests {
             agents: None,
             memory_dir: None,
             mcp: None,
+            skills: None,
         })
         .unwrap();
         let pos = |f: &str| args.iter().position(|a| a == f).unwrap();
@@ -2913,6 +2975,7 @@ mod tests {
                 agents: None,
                 memory_dir: None,
                 mcp: None,
+                skills: None,
             })
         };
         assert!(bad(&|_| {}, SessionRef::New("not-a-uuid".into())).is_err());
@@ -2997,6 +3060,7 @@ mod tests {
                 agents,
                 memory_dir: None,
                 mcp: None,
+                skills: None,
             })
             .unwrap()
         };
@@ -3035,6 +3099,7 @@ mod tests {
                 agents: None,
                 memory_dir: None,
                 mcp,
+                skills: None,
             })
             .unwrap()
         };
@@ -3097,6 +3162,7 @@ mod tests {
             agents: None,
             memory_dir: None,
             mcp: Some(&bad),
+            skills: None,
         })
         .is_err());
     }
@@ -3123,6 +3189,7 @@ mod tests {
                 agents: None,
                 memory_dir: None,
                 mcp,
+                skills: None,
             })
             .unwrap()
         };
@@ -3174,6 +3241,7 @@ mod tests {
                 agents: None,
                 memory_dir,
                 mcp: None,
+                skills: None,
             })
             .unwrap()
         };

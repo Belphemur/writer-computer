@@ -26,6 +26,7 @@ use super::writer_prompt::MemoryNote;
 use crate::features::guidance::Guidance;
 use crate::features::points::Points;
 use crate::features::scope::Spawner;
+use crate::managed_skills::Bundle;
 use crate::plugin_proc::ProcManager;
 use parking_lot::{Condvar, Mutex};
 use serde::Serialize;
@@ -307,6 +308,9 @@ pub struct StartParams {
     pub inject_agents_md: InjectAgentsMd,
     /// Directory with the `writer` launcher (`cli_launcher`), `None` when none could be made.
     pub cli_dir: Option<PathBuf>,
+    /// Writer's skill bundle as written for this run (`managed_skills::Bundle::open`), `None`
+    /// when there is none: the backend's adapter says how it is handed over.
+    pub skills_bundle: Option<Bundle>,
     pub sink: Sink,
 }
 
@@ -478,7 +482,16 @@ impl AgentSessions {
         };
         // Named only when the command is really there: the skills are installed for the spawned
         // CLI AND the launcher directory is on its PATH (spec "Writer CLI for the agent").
-        let writer_cli = p.cli_dir.is_some() && backend.writer_skills_installed(&p.root);
+        // The bundle holds the skills for every chat; the vault copies serve only a backend that
+        // has no bundle.
+        let writer_cli = p.cli_dir.is_some()
+            && (p.skills_bundle.is_some() || backend.writer_skills_installed(&p.root));
+        let query_skills =
+            crate::managed_skills::query_skills(p.skills_bundle.as_ref().map(|b| b.skills()));
+        let skills = p
+            .skills_bundle
+            .as_ref()
+            .map(|bundle| backend.skills().launch_bundle(bundle));
         // The roles the backend's adapter produces for this session (Claude: the `--agents` JSON)
         // and, from the same output, the orchestration line of the system block.
         let rendered = settings.orchestrate.then(|| {
@@ -542,6 +555,8 @@ impl AgentSessions {
             orchestration: rendered.as_ref(),
             memory: memory_note,
             tools: backend.mcp(),
+            skills: backend.skills(),
+            query_skills: &query_skills,
             guidance: guidance_text.as_deref(),
         })?;
         let agents = rendered.and_then(|r| r.config);
@@ -557,6 +572,7 @@ impl AgentSessions {
                 cli_dir: p.cli_dir.clone(),
                 memory_dir,
                 mcp,
+                skills,
                 settings,
                 restart_on_config_change: backend.roles().restart_on_config_change(),
             },
@@ -586,6 +602,7 @@ impl AgentSessions {
             cli_dir: None,
             memory_dir: None,
             mcp: None,
+            skills: None,
             settings,
             restart_on_config_change: false,
         };
@@ -715,6 +732,7 @@ impl AgentSessions {
             cli_dir: None,
             memory_dir: None,
             mcp: None,
+            skills: None,
             settings: req.settings.clone(),
             restart_on_config_change: false,
         });

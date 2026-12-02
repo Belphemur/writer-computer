@@ -46,6 +46,7 @@ mod runner_tests;
 pub mod session;
 pub mod shell_readonly;
 pub mod skills;
+pub mod skills_wiring;
 pub mod stdio_transport;
 pub mod sub_tracker;
 pub mod subagents;

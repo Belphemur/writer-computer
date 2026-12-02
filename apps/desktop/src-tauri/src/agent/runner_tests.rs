@@ -339,6 +339,7 @@ impl Harness {
             },
             inject_agents_md: InjectAgentsMd::Auto,
             cli_dir: None,
+            skills_bundle: None,
             sink: Arc::clone(&self.sink),
         }
     }
@@ -3145,6 +3146,79 @@ fn the_system_block_claims_writer_only_when_the_launcher_is_on_the_path() {
     p.cli_dir = Some(PathBuf::from("/writer/launcher/bin"));
     h.sessions.start(p).unwrap();
     assert_eq!(*seen.0.lock(), vec![false, true]);
+}
+
+/// What the port was told about the skills: `writer_cli` and the query skills the project block
+/// would name.
+struct SkillsSeen(Mutex<Vec<(bool, Vec<&'static str>)>>);
+
+impl ProjectPort for SkillsSeen {
+    fn resolve_cwd(&self, root: &Path, project: Option<&str>) -> Result<PathBuf, String> {
+        super::ports::DefaultProject.resolve_cwd(root, project)
+    }
+    fn append_system_prompt(&self, ctx: &SpawnContext<'_>) -> Result<Option<String>, String> {
+        self.0
+            .lock()
+            .push((ctx.writer_cli, ctx.query_skills.to_vec()));
+        Ok(None)
+    }
+    fn project_permission_mode(&self, _: &Path, _: Option<&str>) -> Option<AgentPermissionMode> {
+        None
+    }
+    fn touch_last_used(&self, _root: &Path, _project: &str) {}
+}
+
+/// ADR 2026-12-01: a start given the bundle hands it to the backend (argv `--plugin-dir <path>`
+/// for Claude, from the adapter), names only the query skills the bundle holds, and promises the
+/// `writer` command with the launcher alone, whatever the vault holds (no vault install here);
+/// without the launcher it promises nothing, and without a bundle nothing is passed.
+#[test]
+fn a_start_hands_the_bundle_to_the_backend_and_the_block_follows_it() {
+    use crate::managed_skills::Bundle;
+    let h = Harness::new(&["ok-turn", "ok-turn", "ok-turn"], "normal");
+    let seen = Arc::new(SkillsSeen(Mutex::new(vec![])));
+    h.sessions.ports().set_project(seen.clone());
+    let bundle_path = "/app data/agent-skills/writer-0badc0de";
+    let params = |chat: &str, launcher: bool, bundle: bool| {
+        let mut p = h.params(chat, "w", None);
+        p.cli_dir = launcher.then(|| PathBuf::from("/writer/launcher/bin"));
+        p.skills_bundle = bundle.then(|| Bundle::at(bundle_path, &["writer-cli", "writer-search"]));
+        p
+    };
+    // bundle and launcher, no vault install: promised, the core query skill only
+    h.sessions
+        .start(params("5328964b-5fe4-4e06-8843-5cf92bdc9e7c", true, true))
+        .unwrap();
+    // bundle, no launcher: nothing promised
+    h.sessions
+        .start(params("6a2f41a2-9b7c-4d52-8c36-2f1c4ee0a111", false, true))
+        .unwrap();
+    // launcher, no bundle (and no vault install): nothing promised, no flag
+    h.sessions
+        .start(params("7b3f52b3-ac8d-4e63-9d47-3a2d5ff1b222", true, false))
+        .unwrap();
+    assert_eq!(
+        *seen.0.lock(),
+        vec![
+            (true, vec!["writer-search"]),
+            (false, vec!["writer-search"]),
+            (false, vec!["writer-search", "writer-bases"]),
+        ]
+    );
+    h.wait_until("three processes", || {
+        h.log("argv.log").matches("--session-id").count() == 3
+    });
+    let argvs: Vec<String> = h
+        .log("argv.log")
+        .split("-p --input-format")
+        .skip(1)
+        .map(String::from)
+        .collect();
+    let flag = format!("--plugin-dir {bundle_path}");
+    let of = |id: &str| argvs.iter().find(|a| a.contains(id)).unwrap();
+    assert!(of("5328964b").contains(&flag));
+    assert!(of("6a2f41a2").contains(&flag));
+    assert!(!of("7b3f52b3").contains("--plugin-dir"));
 }
 
 /// A fixed [`GuidancePort`](super::ports::GuidancePort): what the features say, whatever machine
