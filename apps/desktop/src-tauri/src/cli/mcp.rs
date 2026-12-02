@@ -124,10 +124,11 @@ fn tool_json(spec: &CommandSpec) -> Value {
         }
     }
     for (flag, desc) in spec.flags {
-        properties.insert(
-            (*flag).to_string(),
-            json!({ "type": "boolean", "description": desc }),
-        );
+        let mut prop = json!({ "type": "boolean", "description": desc });
+        if spec.mcp_default_flags.contains(flag) {
+            prop["default"] = json!(true);
+        }
+        properties.insert((*flag).to_string(), prop);
     }
     let mut schema = json!({
         "type": "object",
@@ -169,13 +170,19 @@ fn invocation_for(
     let mut inv = Invocation {
         vault: Some(vault.to_string()),
         command: spec.name.to_string(),
+        flags: spec
+            .mcp_default_flags
+            .iter()
+            .map(|f| f.to_string())
+            .collect(),
         ..Invocation::default()
     };
     for (key, value) in arguments {
         if spec.flags.iter().any(|(f, _)| f == key) {
             match value {
-                Value::Bool(true) => inv.flags.push(key.clone()),
-                Value::Bool(false) | Value::Null => {}
+                Value::Bool(true) if !inv.flags.contains(key) => inv.flags.push(key.clone()),
+                Value::Bool(true) | Value::Null => {}
+                Value::Bool(false) => inv.flags.retain(|f| f != key),
                 _ => return Err(format!("{key} is a flag: give true or false")),
             }
         } else if value.is_null() {
@@ -698,6 +705,19 @@ mod tests {
             }
             for (flag, _) in spec.flags {
                 assert_eq!(props[*flag]["type"], "boolean", "{}", spec.name);
+                assert_eq!(
+                    props[*flag].get("default").is_some(),
+                    spec.mcp_default_flags.contains(flag),
+                    "{}: {flag}",
+                    spec.name
+                );
+            }
+            for d in spec.mcp_default_flags {
+                assert!(
+                    spec.flags.iter().any(|(f, _)| f == d),
+                    "{}: default flag {d} is not a flag",
+                    spec.name
+                );
             }
             assert_eq!(t["description"], spec.summary);
             assert_eq!(
@@ -843,6 +863,35 @@ mod tests {
         // a number is taken as its text; the vault is the server's, never an argument
         let r = f.call("files", json!({"ext": "md", "folder": null}));
         assert_eq!(r["isError"], false);
+    }
+
+    #[test]
+    fn search_tools_score_by_default_and_the_schema_says_so() {
+        let f = Fixture::new();
+        f.write("Note.md", "zebra\n");
+        for tool in ["search", "search_context"] {
+            let listed = f.request("tools/list", json!({}));
+            let t = listed["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == tool)
+                .unwrap()
+                .clone();
+            assert_eq!(t["inputSchema"]["properties"]["score"]["type"], "boolean");
+            assert_eq!(t["inputSchema"]["properties"]["score"]["default"], true);
+            assert!(t["inputSchema"]["properties"]["case"]
+                .get("default")
+                .is_none());
+        }
+        let on = text_of(&f.call("search", json!({"query": "zebra"})));
+        assert!(on.contains("1.00") && on.contains("text"), "{on}");
+        let ctx = text_of(&f.call("search_context", json!({"query": "zebra"})));
+        assert!(ctx.starts_with("1.00 text Note.md:1: zebra"), "{ctx}");
+        let off = text_of(&f.call("search", json!({"query": "zebra", "score": false})));
+        assert_eq!(off, "Note.md\n");
+        let off = text_of(&f.call("search_context", json!({"query": "zebra", "score": false})));
+        assert_eq!(off, "Note.md:1: zebra\n");
     }
 
     #[test]

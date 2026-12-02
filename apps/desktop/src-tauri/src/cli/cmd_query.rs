@@ -9,7 +9,7 @@ use super::format::{cell_text, json_pretty, list_lines, pretty_object, render, T
 use super::registry::CommandSpec;
 use super::{CliError, Ctx};
 use crate::index::patch::{self, ValueType};
-use crate::index::{FileFilter, MetaSelector, SearchHit, SearchOptions, TaskFilter};
+use crate::index::{FileFilter, MetaSelector, Relevance, SearchHit, SearchOptions, TaskFilter};
 use crate::vault_ops;
 use serde_json::{json, Value as Json};
 use std::collections::BTreeMap;
@@ -121,6 +121,7 @@ pub fn search(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
     let query = require_query(args)?;
     let limit = parse_limit(args)?;
     let mut hits: Vec<String> = Vec::new();
+    let mut rel: Vec<Relevance> = Vec::new();
     if let Some(m) = Matcher::regex(query, args.flag("case"))? {
         let root = ctx.root()?.to_path_buf();
         for row in regex_files(ctx, args)? {
@@ -136,11 +137,15 @@ pub fn search(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
             }
             if hit {
                 hits.push(row.path);
+                rel.push(Relevance::REGEX);
             }
         }
     } else {
         // Snippets are only needed to verify `case`.
         let found = fts_collect(ctx, args, query, 0, |_| 1, limit)?;
+        if args.flag("score") && !args.flag("total") {
+            rel = crate::index::relevance(&found, crate::index::has_text_terms(query)?);
+        }
         hits = found.into_iter().map(|h| h.path).collect();
         if let Some(l) = limit {
             hits.truncate(l);
@@ -148,6 +153,22 @@ pub fn search(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
     }
     if args.flag("total") {
         return Ok(count(hits.len()));
+    }
+    if args.flag("score") {
+        return Ok(if format == "json" {
+            let v: Vec<Json> = hits
+                .iter()
+                .zip(&rel)
+                .map(|(path, r)| json!({"path": path, "score": r.score, "match": r.kind.as_str()}))
+                .collect();
+            format!("{}\n", json_pretty(&Json::Array(v)))
+        } else {
+            list_lines(
+                hits.iter()
+                    .zip(&rel)
+                    .map(|(path, r)| format!("{}{path}", score_prefix(r))),
+            )
+        });
     }
     Ok(if format == "json" {
         format!("{}\n", json_pretty(&json!(hits)))
@@ -168,6 +189,15 @@ struct Located {
     path: String,
     place: Place,
     text: String,
+    /// Its file's confidence, filled only with the `score` flag.
+    rel: Option<Relevance>,
+}
+
+/// The text form of a relevance, in front of a result: `0.92 text ` (two decimals), or `- filter `
+/// when there is no score. The one place that decides it, for `search` and `search:context`.
+fn score_prefix(r: &Relevance) -> String {
+    let s = r.score.map_or("-".to_string(), |s| format!("{s:.2}"));
+    format!("{s} {} ", r.kind.as_str())
 }
 
 fn place_of(s: &crate::index::Snippet) -> Place {
@@ -182,6 +212,7 @@ pub fn search_context(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<Stri
     let format = args.format(spec)?;
     let query = require_query(args)?;
     let limit = parse_limit(args)?;
+    let scored = args.flag("score");
     let mut hits: Vec<Located> = Vec::new();
     if let Some(m) = Matcher::regex(query, args.flag("case"))? {
         let root = ctx.root()?.to_path_buf();
@@ -202,6 +233,7 @@ pub fn search_context(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<Stri
                         path: row.path.clone(),
                         place: Place::Line(i + 1),
                         text: line.trim_end().to_string(),
+                        rel: scored.then_some(Relevance::REGEX),
                     });
                 }
             }
@@ -214,7 +246,15 @@ pub fn search_context(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<Stri
         } else {
             Vec::new()
         };
-        for h in found {
+        let rels = if scored {
+            crate::index::relevance(&found, true)
+                .into_iter()
+                .map(Some)
+                .collect()
+        } else {
+            vec![None; found.len()]
+        };
+        for (h, rel) in found.into_iter().zip(rels) {
             if h.stale {
                 ctx.warn(format!(
                     "{} changed while searching; lines are current",
@@ -226,6 +266,7 @@ pub fn search_context(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<Stri
                     path: h.path.clone(),
                     place: place_of(&s),
                     text: s.text,
+                    rel,
                 });
             }
         }
@@ -236,18 +277,29 @@ pub fn search_context(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<Stri
     Ok(if format == "json" {
         let v: Vec<Json> = hits
             .iter()
-            .map(|h| match h.place {
-                Place::Line(l) => json!({"path": h.path, "line": l, "text": h.text}),
-                Place::Page(p) => json!({"path": h.path, "page": p, "text": h.text}),
-                Place::Extracted => json!({"path": h.path, "text": h.text}),
+            .map(|h| {
+                let mut o = match h.place {
+                    Place::Line(l) => json!({"path": h.path, "line": l, "text": h.text}),
+                    Place::Page(p) => json!({"path": h.path, "page": p, "text": h.text}),
+                    Place::Extracted => json!({"path": h.path, "text": h.text}),
+                };
+                if let Some(r) = &h.rel {
+                    o["score"] = json!(r.score);
+                    o["match"] = json!(r.kind.as_str());
+                }
+                o
             })
             .collect();
         format!("{}\n", json_pretty(&Json::Array(v)))
     } else {
-        list_lines(hits.into_iter().map(|h| match h.place {
-            Place::Line(l) => format!("{}:{l}: {}", h.path, h.text),
-            Place::Page(p) => format!("{}:p{p}: {}", h.path, h.text),
-            Place::Extracted => format!("{}: {}", h.path, h.text),
+        list_lines(hits.into_iter().map(|h| {
+            // `score match ` first (`0.92 text `, `- regex `): fixed tokens, then the line as ever.
+            let prefix = h.rel.as_ref().map_or(String::new(), score_prefix);
+            match h.place {
+                Place::Line(l) => format!("{prefix}{}:{l}: {}", h.path, h.text),
+                Place::Page(p) => format!("{prefix}{}:p{p}: {}", h.path, h.text),
+                Place::Extracted => format!("{prefix}{}: {}", h.path, h.text),
+            }
         }))
     })
 }

@@ -879,3 +879,58 @@ fn base_files_are_listed_by_name_even_when_many_notes_match_the_text() {
     let plain = index.search("tasks", &SearchOptions::default()).unwrap();
     assert!(!paths(&plain).contains(&"Bases/Projects/tasks.base"));
 }
+
+fn scored_hit(score: f64, fuzzy: bool) -> SearchHit {
+    SearchHit {
+        path: "a.md".into(),
+        title: "a".into(),
+        title_override: None,
+        folder: String::new(),
+        kind: "note".into(),
+        score,
+        fuzzy,
+        snippets: Vec::new(),
+        stale: false,
+    }
+}
+
+#[test]
+fn relevance_is_relative_to_the_best_text_hit() {
+    let hits = [
+        scored_hit(8.0, false),
+        scored_hit(6.0, false),
+        scored_hit(1.0, false),
+    ];
+    let r = relevance(&hits, true);
+    assert_eq!(
+        r.iter().map(|r| r.score).collect::<Vec<_>>(),
+        [Some(1.0), Some(0.75), Some(0.13)]
+    );
+    assert!(r.iter().all(|r| r.kind == MatchKind::Text));
+}
+
+#[test]
+fn relevance_best_is_the_max_whatever_the_order_and_rounds_to_two_decimals() {
+    let r = relevance(&[scored_hit(1.0, false), scored_hit(3.0, false)], true);
+    assert_eq!(r[0].score, Some(0.33));
+    assert_eq!(r[1].score, Some(1.0));
+}
+
+#[test]
+fn relevance_fuzzy_hits_are_marked_and_carry_no_score() {
+    let r = relevance(&[scored_hit(10.0, false), scored_hit(0.2, true)], true);
+    assert_eq!((r[0].kind, r[0].score), (MatchKind::Text, Some(1.0)));
+    assert_eq!((r[1].kind, r[1].score), (MatchKind::Fuzzy, None));
+    let r = relevance(&[scored_hit(0.2, true)], true);
+    assert_eq!((r[0].kind, r[0].score), (MatchKind::Fuzzy, None));
+}
+
+#[test]
+fn relevance_edge_cases() {
+    assert!(relevance(&[], true).is_empty());
+    let r = relevance(&[scored_hit(0.0, false), scored_hit(0.0, false)], true);
+    assert!(r.iter().all(|r| r.score == Some(0.0)));
+    // a query of filters alone is listed, not ranked
+    let r = relevance(&[scored_hit(0.0, false)], false);
+    assert_eq!((r[0].kind, r[0].score), (MatchKind::Filter, None));
+}

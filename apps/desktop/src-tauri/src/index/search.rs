@@ -172,6 +172,86 @@ struct RawHit {
     size: i64,
 }
 
+/// How a result was found; the confidence a reader may put in it (`SPECs/search-spec.md`
+/// "Confidence (`score` flag)").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchKind {
+    /// Full-text hit (the confident kind).
+    Text,
+    /// The fuzzy fallback: a similar name, heading or tag, no snippet.
+    Fuzzy,
+    /// A query of filters alone: a list of files, no relevance.
+    Filter,
+    /// A `/regex/` query: a scan, no relevance.
+    Regex,
+}
+
+impl MatchKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MatchKind::Text => "text",
+            MatchKind::Fuzzy => "fuzzy",
+            MatchKind::Filter => "filter",
+            MatchKind::Regex => "regex",
+        }
+    }
+}
+
+/// A result's confidence: its relevance to the best hit of the query, and how it was found.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Relevance {
+    /// 0.00 to 1.00, the best text hit being 1.00; `None` for a fuzzy hit and for a filter or
+    /// regex query.
+    pub score: Option<f64>,
+    pub kind: MatchKind,
+}
+
+impl Relevance {
+    /// A result of a `/regex/` scan: matched, not ranked.
+    pub const REGEX: Relevance = Relevance {
+        score: None,
+        kind: MatchKind::Regex,
+    };
+}
+
+/// The relevance of every hit of one query, in order. `hits` is everything collected for the
+/// query (every page), so the denominator, the best full-text score, never depends on paging.
+/// A fuzzy hit has no score (its value is on another scale, so it cannot be compared with the text
+/// hits'); a query with no text hit, or a best score of zero, gives 0.00. `has_text` is false for a query of
+/// filters alone (`has_text_terms`): its hits are listed, not ranked.
+pub fn relevance(hits: &[SearchHit], has_text: bool) -> Vec<Relevance> {
+    if !has_text {
+        return hits
+            .iter()
+            .map(|_| Relevance {
+                score: None,
+                kind: MatchKind::Filter,
+            })
+            .collect();
+    }
+    let best = hits
+        .iter()
+        .filter(|h| !h.fuzzy)
+        .map(|h| h.score)
+        .fold(0.0_f64, f64::max);
+    hits.iter()
+        .map(|h| Relevance {
+            score: (!h.fuzzy).then(|| {
+                if best > 0.0 {
+                    ((h.score / best).clamp(0.0, 1.0) * 100.0).round() / 100.0
+                } else {
+                    0.0
+                }
+            }),
+            kind: if h.fuzzy {
+                MatchKind::Fuzzy
+            } else {
+                MatchKind::Text
+            },
+        })
+        .collect()
+}
+
 /// Whether `query` has a positive text term, so a search of it can have lines to show (a query of
 /// filters alone lists files and has none).
 pub fn has_text_terms(query: &str) -> Res<bool> {

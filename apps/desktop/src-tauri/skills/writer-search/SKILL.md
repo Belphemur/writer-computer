@@ -8,16 +8,16 @@ description: Search the text of a vault with the `writer` CLI (full-text, ranked
 Two commands query the vault's full-text index (SQLite FTS5). Both are read-only. See the `writer-cli` skill for the general grammar, vault selection and exit codes.
 
 ```
-writer search query=<query> [path=<folder>] [limit=<n>] [format=text|json] [total] [case]
-writer search:context query=<query> [path=<folder>] [limit=<n>] [format=text|json] [case]
+writer search query=<query> [path=<folder>] [limit=<n>] [format=text|json] [total] [case] [score]
+writer search:context query=<query> [path=<folder>] [limit=<n>] [format=text|json] [case] [score]
 ```
 
-- `search` lists matching **files**, best match first (one path per line, or a JSON array of paths with `format=json`). `total` prints only the number of matching files. `limit=` caps files.
+- `search` lists matching **files**, best match first (one path per line, or a JSON array of paths with `format=json`; with `score`, each path is prefixed `1.00 text `, and in the agent pane, where `score` is on, JSON items are objects `{path, score, match}`). `total` prints only the number of matching files. `limit=` caps files.
 - `search:context` lists matching **lines** as `path:line: text`, best file first. JSON is an array of `{path, line, text}`. `limit=` caps lines, so it is the one to use before editing: the line numbers let you read just the right region. A PDF hit has a page instead of a line (`path:p3: text`, JSON `{path, page, text}`), and a drawing's text has neither (`path: text`).
 - `path=<folder>` restricts to a folder (a vault-relative folder, not a pattern). The in-query `path:` filter below is different: it matches anywhere in the path.
 - What is searched is the vault's listed files by **kind**: `note` (Markdown), `pdf` (the text of the pages, plus the document title), `code` (the text files the code-files setting lists), `drawing` (the text of an Excalidraw drawing's elements). `image` and `base` files are found by name only, and a PDF that is encrypted or damaged is found by name only. Hidden folders, `.obsidian`, secret-looking names (`.env`, `secrets.yaml`) and other attachments are not searched.
 
-In Writer's agent pane these are the tools `mcp__writer__search` and `mcp__writer__search_context` (`query`, `path`, `limit`, `format` as strings, `total` and `case` as booleans). Pass the query as plain text: the quoting section below is only for the shell, so a lone phrase is `"exact phrase"` with its own quotes and nothing extra.
+`score` adds how confident the result is (below). Without it the output is only paths, or `path:line: text`. In Writer's agent pane these are the tools `mcp__writer__search` and `mcp__writer__search_context` (`query`, `path`, `limit`, `format` as strings, `total`, `case` and `score` as booleans); there `score` is on unless you pass `false`. Pass the query as plain text: the quoting section below is only for the shell, so a lone phrase is `"exact phrase"` with its own quotes and nothing extra.
 
 ## Query syntax
 
@@ -73,6 +73,14 @@ Use the cheaper, exact commands when the question is structured:
 - Filtered tables over many properties: a base view, see the `writer-bases` skill.
 
 Use search for words, phrases and anything in the body.
+
+## Reading the score
+
+With `score`, `search` puts `score match ` before each path (`0.92 text notes/a.md`; JSON: `[{path, score, match}]`), and `search:context` before each line (`0.92 text notes/a.md:6: ...`; JSON adds `score` and `match` to each line object, the file's value). `total` ignores it.
+
+- `score` is 0.00 to 1.00 **relative to the best match of this query**: the top hit is always 1.00, a hit at 0.40 is well below it. It is not a probability and says nothing across queries: a 1.00 can still be the wrong note when the query is vague.
+- `match` is `text` (a full-text hit: the confident kind), `filter` (a query of filters alone: a list, no ranking) or `regex` (a scan, no ranking). Without a ranking the score is `-` (`null` in JSON). Treat any result without a score as unranked and read it to verify.
+- Trust a clear gap (one hit at 1.00 and the next far lower); when several hits sit close to 1.00 or all are low, narrow the query or read the top few before acting.
 
 ## Reading results
 

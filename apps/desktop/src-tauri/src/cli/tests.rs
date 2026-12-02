@@ -480,6 +480,149 @@ fn search_formats_regex_case_and_limit() {
     );
 }
 
+fn json_of(t: &T, line: &[&str]) -> serde_json::Value {
+    serde_json::from_str(&t.ok(line)).unwrap()
+}
+
+#[test]
+fn search_score_adds_relevance_and_match_and_nothing_without_the_flag() {
+    let t = T::new();
+    let before = t.ok(&["search", "query=beta"]);
+    // text: `score match path`, no header
+    let text = t.ok(&["search", "query=beta", "score"]);
+    let mut lines = text.lines();
+    assert_eq!(lines.next().unwrap(), "1.00 text Projects/Beta.md");
+    for l in lines {
+        let c: Vec<&str> = l.splitn(3, ' ').collect();
+        let s: f64 = c[0].parse().unwrap();
+        assert!((0.0..=1.0).contains(&s) && c[1] == "text", "{l}");
+    }
+    // json: objects, the best one is 1.0
+    let j = json_of(&t, &["search", "query=beta", "score", "format=json"]);
+    assert_eq!(j[0]["path"], "Projects/Beta.md");
+    assert_eq!(j[0]["score"], 1.0);
+    assert_eq!(j[0]["match"], "text");
+    assert_eq!(j.as_array().unwrap().len(), before.lines().count());
+    // the same paths in the same order, with or without the flag
+    let paths: Vec<&str> = j
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, before.lines().collect::<Vec<_>>());
+    // total is the count, whatever score says
+    assert_eq!(t.ok(&["search", "query=beta", "total", "score"]), "4\n");
+    // without the flag nothing changed
+    assert_eq!(
+        t.ok(&["search", "query=needle", "format=json"]),
+        "[\n  \"Projects/Beta.md\"\n]\n"
+    );
+}
+
+#[test]
+fn search_score_text_keeps_a_path_with_a_space_whole_and_no_hits_print_nothing() {
+    let t = T::new();
+    t.write("My Note.md", "quokka\n");
+    assert_eq!(
+        t.ok(&["search", "query=quokka", "score"]),
+        "1.00 text My Note.md\n"
+    );
+    assert_eq!(t.ok(&["search", "query=nothingmatches", "score"]), "");
+}
+
+#[test]
+fn search_score_marks_filter_and_regex_queries_as_unranked() {
+    let t = T::new();
+    let j = json_of(
+        &t,
+        &["search", "query=path:Projects", "score", "format=json"],
+    );
+    assert_eq!(j.as_array().unwrap().len(), 2);
+    for h in j.as_array().unwrap() {
+        assert_eq!(h["match"], "filter");
+        assert!(h["score"].is_null());
+    }
+    let text = t.ok(&["search", "query=path:Projects", "score"]);
+    assert!(text.lines().all(|l| l.starts_with("- filter ")), "{text}");
+    assert_eq!(text.lines().count(), 2);
+    assert_eq!(
+        t.ok(&["search", "query=/pl(an|ain)/", "score"]),
+        "- regex Projects/Alpha.md\n"
+    );
+    let j = json_of(
+        &t,
+        &["search", "query=/pl(an|ain)/", "score", "format=json"],
+    );
+    assert_eq!(j[0]["path"], "Projects/Alpha.md");
+    assert_eq!(j[0]["match"], "regex");
+    assert!(j[0]["score"].is_null());
+}
+
+#[test]
+fn search_context_score_carries_the_files_relevance() {
+    let t = T::new();
+    assert_eq!(
+        t.ok(&["search:context", "query=needle", "score"]),
+        "1.00 text Projects/Beta.md:6: beta body with the word Needle\n"
+    );
+    assert_eq!(
+        t.ok(&["search:context", "query=/needle/", "score"]),
+        "- regex Projects/Beta.md:6: beta body with the word Needle\n"
+    );
+    let j = json_of(
+        &t,
+        &["search:context", "query=task", "score", "format=json"],
+    );
+    assert_eq!(j[0]["line"], 6);
+    assert_eq!(j[0]["match"], "text");
+    assert_eq!(j[0]["score"], 1.0);
+    // a filters-only query has no lines, so nothing to score
+    assert_eq!(
+        t.ok(&["search:context", "query=path:Projects", "score"]),
+        ""
+    );
+    // unchanged without the flag
+    let j = json_of(&t, &["search:context", "query=task", "format=json"]);
+    assert!(j[0].get("score").is_none() && j[0].get("match").is_none());
+}
+
+#[test]
+fn search_score_denominator_is_the_best_hit_of_the_whole_query_not_of_a_page() {
+    let t = T::new();
+    // More notes than one index page (SEARCH_PAGE); the best have five terms, the rest one.
+    for i in 0..230 {
+        let n = i % 5 + 1;
+        t.write(
+            &format!("Zoo/Note{i:03}.md"),
+            &format!("{}{}\n", "zebra ".repeat(n), "filler ".repeat(20 - n)),
+        );
+    }
+    let all = json_of(
+        &t,
+        &["search", "query=zebra", "score", "format=json", "path=Zoo"],
+    );
+    let all = all.as_array().unwrap();
+    assert_eq!(all.len(), 230);
+    assert_eq!(all[0]["score"], 1.0);
+    assert!(
+        all[210]["score"].as_f64().unwrap() < 1.0,
+        "page two was normalised on its own"
+    );
+    let few = json_of(
+        &t,
+        &[
+            "search",
+            "query=zebra",
+            "score",
+            "format=json",
+            "path=Zoo",
+            "limit=5",
+        ],
+    );
+    assert_eq!(few.as_array().unwrap()[..], all[..5]);
+}
+
 #[test]
 fn search_uses_the_full_text_index_with_its_query_language() {
     let t = T::new();

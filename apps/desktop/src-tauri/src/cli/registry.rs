@@ -50,6 +50,10 @@ pub struct CommandSpec {
     /// reason it is not (a setting is off, the OS cannot), `None` when it is. While it gives one the
     /// command reports it instead of running and is not served as a tool.
     pub gate: Option<fn(&super::Env) -> Option<String>>,
+    /// Flags the MCP tool sets unless the caller gives `false` (the tool schema says `default:
+    /// true`): a flag an agent should not have to remember (`score` on `search`). The command
+    /// line is unchanged.
+    pub mcp_default_flags: &'static [&'static str],
 }
 
 pub(crate) const fn p(name: &'static str, desc: &'static str) -> ParamSpec {
@@ -163,10 +167,14 @@ macro_rules! cmd {
             destructive: $crate::cli::registry::destructive!($access),
             destroys_when: None,
             gate: None,
+            mcp_default_flags: &[],
         }
     };
 }
 pub(crate) use cmd;
+
+/// The `score` flag of the two search commands.
+const SCORE_HELP: &str = "add score 0-1 (1 = best of this query) and match kind";
 
 pub static COMMANDS: &[CommandSpec] = &[
     // Vault
@@ -380,7 +388,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         cmd_notes::delete
     ),
     // Search
-    cmd!(
+    CommandSpec {
+        mcp_default_flags: &["score"],
+        ..cmd!(
         "search",
         "Search",
         "List files whose text or name matches a query, best match first",
@@ -395,14 +405,18 @@ pub static COMMANDS: &[CommandSpec] = &[
         ],
         &[
             ("total", "print only the count"),
-            ("case", "case sensitive")
+            ("case", "case sensitive"),
+            ("score", SCORE_HELP)
         ],
         &["text", "json"],
         Some("text"),
         reads,
         cmd_query::search
-    ),
-    cmd!(
+    )
+    },
+    CommandSpec {
+        mcp_default_flags: &["score"],
+        ..cmd!(
         "search:context",
         "Search",
         "Matching lines as path:line: text, best file first",
@@ -415,12 +429,13 @@ pub static COMMANDS: &[CommandSpec] = &[
             p("limit", "maximum number of lines"),
             p("format", "text | json")
         ],
-        &[("case", "case sensitive")],
+        &[("case", "case sensitive"), ("score", SCORE_HELP)],
         &["text", "json"],
         Some("text"),
         reads,
         cmd_query::search_context
-    ),
+    )
+    },
     // Properties
     cmd!(
         "properties",
