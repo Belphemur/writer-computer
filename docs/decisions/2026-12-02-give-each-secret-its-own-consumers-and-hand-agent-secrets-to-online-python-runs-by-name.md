@@ -120,6 +120,8 @@ The maintainer, the same day:
 
 > "We should also provide as part of our plugin / tool way for agent to ask for secret value to be added, like when making a new script, that the frontend can be trigger to show a clear way to input a secret with the explanation about it. … I think IPC better, since CLI triggering a UI element feels iffy and bad seggreation of access."
 
+**The rule: the agent never sees the secret. Only Writer does.** The value goes from the user to Writer and from Writer into an approved run's environment. It is never returned to the agent, never in its context, a tool result, the transcript, the chat note, an event or a log. The agent only ever handles the name. This sentence is said in three places, in these words or nearly: the `ask_user_for_secret` tool description, the card ("The agent never sees this value. Only Writer stores it."), and the `writer-python` skill.
+
 1. **Two new tools on Writer's MCP server,** served to every backend (Claude and OpenCode) like the Python tools, and only while the Python sandbox is live:
    - `list_secrets`: the names of the secrets granted to Agent, with the ones already approved for this project marked. Never a value.
    - `ask_user_for_secret`: `name` (env-shaped, `^[A-Z][A-Z0-9_]*$`), `reason` (one or two sentences the user reads: what the script does with it) and an optional `hint` (where to get it, such as "Atlassian > Account settings > API tokens"). It needs no approval card of its own, because its only effect is a form the user answers.
