@@ -823,6 +823,8 @@ pub fn run() {
             commands::settings::reset_setting,
             commands::skills::sync_managed_skills,
             commands::skills::list_managed_skill_dirs,
+            commands::skills::skills_migration,
+            commands::skills::take_skills_notice,
             telemetry::telemetry_should_prompt,
             telemetry::telemetry_mark_prompted,
             telemetry::telemetry_report_declined,

@@ -1399,11 +1399,21 @@ fn outline_and_wordcount() {
 impl T {
     /// What the app writes when the user flips a feature's switch (global `config`, data dir).
     fn switch(&self, id: &str, on: bool) {
-        fs::write(
-            self.data.path().join("config"),
-            format!("features.{id}.enabled = {on}\n"),
-        )
-        .unwrap();
+        self.set_config(&format!("features.{id}.enabled"), &on.to_string());
+    }
+
+    /// One key of the global config, the others kept.
+    fn set_config(&self, key: &str, value: &str) {
+        let path = self.data.path().join("config");
+        let old = fs::read_to_string(&path).unwrap_or_default();
+        let mut next = crate::config::remove_key_from_config(key, &old);
+        next.push_str(&format!("{key} = {value}\n"));
+        fs::write(path, next).unwrap();
+    }
+
+    /// The vault install of Writer's skills, off by default (ADR 2026-12-01).
+    fn skills_install(&self, on: bool) {
+        self.set_config(crate::managed_skills::SETTING_KEY, &on.to_string());
     }
 }
 
@@ -1441,6 +1451,7 @@ fn a_feature_that_is_off_answers_that_it_is_off_instead_of_running_its_commands(
 #[test]
 fn skills_sync_holds_the_skill_of_a_feature_that_is_off_and_leaves_what_is_installed() {
     let t = T::new();
+    t.skills_install(true);
     t.switch("bases", false);
     let out = t.ok(&["skills:sync"]);
     assert!(
@@ -1589,6 +1600,7 @@ fn apply_insert_pure_cases() {
 #[test]
 fn skills_sync_installs_checks_and_reports_conflicts() {
     let t = T::new();
+    t.skills_install(true);
     let out = t.ok(&["skills:sync", "check"]);
     assert!(
         out.contains(".agents/skills/writer-cli\tinstalled"),
@@ -1623,6 +1635,34 @@ fn skills_sync_installs_checks_and_reports_conflicts() {
     assert_eq!(t.code(&["skills:sync", "bogus=1"]).0, EXIT_USAGE);
     assert!(t.exists(".obsidian/app.json"));
     assert_eq!(t.read(".obsidian/app.json"), "{}");
+}
+
+/// ADR 2026-12-01 point 6: the vault install is opt-in, so `skills:sync` (and `check`) refuse
+/// while it is off, or unset, and point to the setting; nothing is written.
+#[test]
+fn skills_sync_refuses_while_the_vault_install_is_off() {
+    let t = T::new();
+    for setup in [None, Some(false)] {
+        if let Some(on) = setup {
+            t.skills_install(on);
+        }
+        for argv in [&["skills:sync"][..], &["skills:sync", "check"]] {
+            let o = t.run(argv);
+            assert_eq!(o.code, crate::cli::EXIT_FAIL, "{argv:?}: {}", o.stdout);
+            assert!(
+                o.stderr.contains("workspace.managed-agent-skills")
+                    && o.stderr.contains("Settings"),
+                "{}",
+                o.stderr
+            );
+        }
+        assert!(
+            !t.exists(".agents") && !t.exists(".claude"),
+            "nothing written"
+        );
+    }
+    t.skills_install(true);
+    assert!(t.ok(&["skills:sync"]).contains("installed"));
 }
 
 /// ADR 2026-12-01: `skills:bundle` prints where the bundle is and its stamp, reads only, and is
@@ -1667,6 +1707,7 @@ fn skills_bundle_prints_the_folder_and_the_stamp_and_writes_nothing() {
 #[test]
 fn skills_sync_warns_about_a_dangling_skills_link() {
     let t = T::new();
+    t.skills_install(true);
     fs::create_dir_all(t.vault.path().join(".agents")).unwrap();
     std::os::unix::fs::symlink("../nowhere", t.vault.path().join(".agents/skills")).unwrap();
     let o = t.run(&["skills:sync"]);

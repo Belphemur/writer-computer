@@ -1066,3 +1066,530 @@ fn managed_dirs_lists_only_marked_skill_folders() {
         vec![".agents/skills/writer-cli".to_string()]
     );
 }
+
+// ------------------------------------------------- vault cleanup and migration
+
+/// A `SKILL.md` as Writer installs it: the marker lists the files besides `SKILL.md`.
+fn marked(name: &str, version: u32, files: &[&str]) -> String {
+    let list = if files.is_empty() {
+        String::new()
+    } else {
+        format!("{KEY_FILES}: \"{}\"\n", files.join(","))
+    };
+    format!("---\nname: {name}\n{KEY_MANAGED}: true\n{KEY_VERSION}: {version}\n{list}---\nbody\n")
+}
+
+fn skill_dirs(root: &Path, base: &str) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(root.join(base))
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// The injected Trash: records what it was given and moves the file away like the real one
+/// (or refuses, to see a file stay). The real Trash is never touched by a test.
+struct FakeTrash {
+    taken: std::sync::Mutex<Vec<PathBuf>>,
+    refuse: bool,
+}
+
+impl FakeTrash {
+    fn new() -> FakeTrash {
+        FakeTrash {
+            taken: Default::default(),
+            refuse: false,
+        }
+    }
+    fn refusing() -> FakeTrash {
+        FakeTrash {
+            refuse: true,
+            ..FakeTrash::new()
+        }
+    }
+    fn trash(&self, path: &Path) -> Result<(), String> {
+        if self.refuse {
+            return Err("no trash here".into());
+        }
+        self.taken.lock().unwrap().push(path.to_path_buf());
+        fs::remove_file(path).map_err(|e| e.to_string())
+    }
+    fn taken(&self) -> Vec<PathBuf> {
+        self.taken.lock().unwrap().clone()
+    }
+}
+
+fn cleanup(root: &Path, t: &FakeTrash) -> Cleanup {
+    remove_vault_copies(root, &|p| t.trash(p)).unwrap()
+}
+
+/// `config` of the app data folder, as the setting is saved there.
+fn set_install(data: &Path, on: Option<bool>) {
+    let text = on
+        .map(|v| format!("{SETTING_KEY} = {v}\n"))
+        .unwrap_or_else(|| "other.setting = 1\n".into());
+    fs::write(data.join("config"), text).unwrap();
+}
+
+fn job(data: &Path, root: &Path, job: Job, t: &FakeTrash) -> Outcome {
+    run_job_with(data, root, &[], job, &|p| t.trash(p)).unwrap()
+}
+
+fn migrated(o: Outcome) -> Migration {
+    match o {
+        Outcome::Migrated(m) => m,
+        other => panic!("expected a migration, got {other:?}"),
+    }
+}
+
+#[test]
+fn cleanup_removes_marked_copies_of_every_version_in_both_roots() {
+    let (_t, root) = vault();
+    sync(&root, Mode::Apply).unwrap();
+    // an older and a newer Writer's copy, with a listed file in a sub-folder
+    touch(
+        &root,
+        ".agents/skills/old/SKILL.md",
+        &marked("old", 1, &["references/a.md"]),
+    );
+    touch(&root, ".agents/skills/old/references/a.md", "a");
+    touch(
+        &root,
+        ".claude/skills/future/SKILL.md",
+        &marked("future", BUNDLE_VERSION + 5, &[]),
+    );
+    let n = all_skills().count();
+    let trash = FakeTrash::new();
+    let c = cleanup(&root, &trash);
+    assert_eq!(
+        c,
+        Cleanup {
+            removed: 2 * n + 2,
+            kept: 0,
+            failed: 0
+        }
+    );
+    assert!(skill_dirs(&root, ".agents/skills").is_empty());
+    assert!(skill_dirs(&root, ".claude/skills").is_empty());
+    // what this version installs was deleted; the copies it does not ship went to the Trash
+    assert_eq!(trash.taken().len(), 3, "{:?}", trash.taken());
+    // a second run finds nothing
+    assert_eq!(cleanup(&root, &trash), Cleanup::default());
+}
+
+#[test]
+fn an_edited_file_goes_to_the_trash_and_an_unchanged_one_is_deleted() {
+    let (_t, root) = vault();
+    sync(&root, Mode::Apply).unwrap();
+    let name = all_skills().next().unwrap().name;
+    let edited = root.join(format!(".agents/skills/{name}/SKILL.md"));
+    fs::write(
+        &edited,
+        format!("{}\nmy note\n", fs::read_to_string(&edited).unwrap()),
+    )
+    .unwrap();
+    let trash = FakeTrash::new();
+    let c = cleanup(&root, &trash);
+    assert_eq!(c.failed, 0);
+    assert_eq!(
+        trash.taken(),
+        vec![edited.canonicalize().unwrap_or(edited.clone())]
+    );
+    assert!(skill_dirs(&root, ".agents/skills").is_empty());
+}
+
+#[test]
+fn a_trash_that_refuses_keeps_the_file_and_counts_it_kept_not_failed() {
+    let (_t, root) = vault();
+    let d = TempDir::new().unwrap();
+    sync(&root, Mode::Apply).unwrap();
+    let name = all_skills().next().unwrap().name;
+    let edited = root.join(format!(".agents/skills/{name}/SKILL.md"));
+    let text = format!("{}\nmy note\n", fs::read_to_string(&edited).unwrap());
+    fs::write(&edited, &text).unwrap();
+    let t = FakeTrash::refusing();
+    let c = cleanup(&root, &t);
+    assert_eq!((c.kept, c.failed), (1, 0), "{c:?}");
+    assert_eq!(fs::read_to_string(&edited).unwrap(), text, "kept, not lost");
+    // it does not hold the migration back: no retry forever
+    let m = migrated(job(d.path(), &root, Job::Open, &t));
+    assert!(matches!(m, Migration::Done(c) if c.failed == 0), "{m:?}");
+    assert!(migration_recorded(d.path(), &root).is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_goes_through_an_in_vault_link_and_drops_the_link_it_emptied() {
+    let (_t, root) = vault();
+    sync(&root, Mode::Apply).unwrap();
+    // `.claude/skills` is a link to `.agents/skills`, and one skill is linked by name
+    fs::remove_dir_all(root.join(".claude/skills")).unwrap();
+    std::os::unix::fs::symlink("../.agents/skills", root.join(".claude/skills")).unwrap();
+    touch(
+        &root,
+        "Shared/writer-extra/SKILL.md",
+        &marked("writer-extra", 3, &[]),
+    );
+    std::os::unix::fs::symlink(
+        "../../Shared/writer-extra",
+        root.join(".agents/skills/writer-extra"),
+    )
+    .unwrap();
+    let n = all_skills().count();
+    let c = cleanup(&root, &FakeTrash::new());
+    assert_eq!((c.removed, c.failed), (n + 1, 0), "{c:?}");
+    assert!(skill_dirs(&root, ".agents/skills").is_empty());
+    assert!(!root.join("Shared/writer-extra").exists());
+    assert!(
+        fs::symlink_metadata(root.join(".agents/skills/writer-extra")).is_err(),
+        "the dangling link went"
+    );
+    // the linked skills folder itself is the user's: it stays
+    assert!(fs::symlink_metadata(root.join(".claude/skills"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_folder_that_keeps_an_unlisted_file_stays_with_it() {
+    let (_t, root) = vault();
+    sync(&root, Mode::Apply).unwrap();
+    let name = all_skills().next().unwrap().name;
+    let real = format!(".agents/skills/{name}");
+    let link = format!(".claude/skills/{name}");
+    fs::remove_dir_all(root.join(&link)).unwrap();
+    std::os::unix::fs::symlink(format!("../../{real}"), root.join(&link)).unwrap();
+    touch(&root, &format!("{real}/notes.txt"), "mine");
+    let n = all_skills().count();
+    let c = cleanup(&root, &FakeTrash::new());
+    assert_eq!(
+        c,
+        Cleanup {
+            removed: 2 * n - 2,
+            kept: 1,
+            failed: 0
+        }
+    );
+    assert_eq!(read(&root, &format!("{real}/notes.txt")), "mine");
+    assert!(
+        fs::symlink_metadata(root.join(&link))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the link stays while its folder does"
+    );
+    assert_eq!(read(&root, &format!("{link}/notes.txt")), "mine");
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_keeps_what_is_not_provably_writers() {
+    let (_t, root) = vault();
+    let (_o, outside) = vault();
+    sync(&root, Mode::Apply).unwrap();
+    let skill_name = all_skills().next().unwrap().name;
+    // unmarked folder, adopted skill (marker removed), unlisted file in a marked folder
+    touch(
+        &root,
+        ".agents/skills/mine/SKILL.md",
+        "---\nname: mine\n---\n",
+    );
+    fs::remove_dir_all(root.join(format!(".claude/skills/{skill_name}"))).unwrap();
+    touch(
+        &root,
+        &format!(".claude/skills/{skill_name}/SKILL.md"),
+        "---\nname: adopted\n---\nmine now\n",
+    );
+    touch(
+        &root,
+        &format!(".agents/skills/{skill_name}/notes.txt"),
+        "user file",
+    );
+    // a link out of the vault to a folder with a marker
+    touch(&outside, "away/SKILL.md", &marked("away", 2, &[]));
+    std::os::unix::fs::symlink(outside.join("away"), root.join(".claude/skills/away")).unwrap();
+    let n = all_skills().count();
+    let c = cleanup(&root, &FakeTrash::new());
+    assert_eq!((c.removed, c.kept), (2 * n - 2, 1), "{c:?}");
+    assert_eq!(
+        read(&root, &format!(".claude/skills/{skill_name}/SKILL.md")),
+        "---\nname: adopted\n---\nmine now\n"
+    );
+    assert_eq!(
+        read(&root, &format!(".agents/skills/{skill_name}/notes.txt")),
+        "user file"
+    );
+    assert!(!root
+        .join(format!(".agents/skills/{skill_name}/SKILL.md"))
+        .exists());
+    assert!(root.join(".agents/skills/mine/SKILL.md").exists());
+    assert!(
+        outside.join("away/SKILL.md").exists(),
+        "never out of the vault"
+    );
+    assert!(fs::symlink_metadata(root.join(".claude/skills/away")).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_never_removes_through_a_link_inside_a_skill() {
+    let (_t, root) = vault();
+    touch(&root, "Notes/real.md", "my note");
+    touch(
+        &root,
+        ".agents/skills/writer-x/SKILL.md",
+        &marked("writer-x", 2, &["ref.md"]),
+    );
+    std::os::unix::fs::symlink(
+        "../../../Notes/real.md",
+        root.join(".agents/skills/writer-x/ref.md"),
+    )
+    .unwrap();
+    let c = cleanup(&root, &FakeTrash::new());
+    assert_eq!((c.removed, c.kept, c.failed), (0, 1, 0));
+    assert_eq!(read(&root, "Notes/real.md"), "my note");
+}
+
+#[cfg(unix)]
+#[test]
+fn every_listed_path_is_checked_before_the_first_file_goes() {
+    let (_t, root) = vault();
+    let (_o, outside) = vault();
+    let d = TempDir::new().unwrap();
+    touch(&outside, "secret.md", "not Writer's");
+    touch(
+        &root,
+        ".agents/skills/writer-x/SKILL.md",
+        &marked("writer-x", 2, &["plain.md", "out.md"]),
+    );
+    touch(&root, ".agents/skills/writer-x/plain.md", "listed, plain");
+    std::os::unix::fs::symlink(
+        outside.join("secret.md"),
+        root.join(".agents/skills/writer-x/out.md"),
+    )
+    .unwrap();
+    let t = FakeTrash::new();
+    let c = cleanup(&root, &t);
+    assert_eq!((c.removed, c.kept, c.failed), (0, 1, 0), "{c:?}");
+    assert_eq!(
+        read(&root, ".agents/skills/writer-x/plain.md"),
+        "listed, plain",
+        "a plain file listed before the link is kept too"
+    );
+    assert!(root.join(".agents/skills/writer-x/SKILL.md").exists());
+    assert_eq!(read(&outside, "secret.md"), "not Writer's");
+    assert!(t.taken().is_empty());
+    // a kept folder is not a failure: the migration records
+    let m = migrated(job(d.path(), &root, Job::Open, &t));
+    assert!(
+        matches!(m, Migration::Done(c) if c.kept == 1 && c.failed == 0),
+        "{m:?}"
+    );
+    assert!(migration_recorded(d.path(), &root).is_some());
+}
+
+#[test]
+fn marker_entries_that_leave_the_folder_touch_nothing_outside_it() {
+    for entry in ["../../x", "a/../../x", "/etc/x", "./x"] {
+        let (_t, root) = vault();
+        touch(
+            &root,
+            ".agents/skills/writer-t/SKILL.md",
+            &marked("writer-t", 2, &[entry]),
+        );
+        let decoys = [
+            ".agents/x",
+            ".agents/skills/x",
+            ".agents/skills/writer-t/x",
+            ".agents/skills/writer-t/a/x",
+            "etc/x",
+        ];
+        for d in decoys {
+            touch(&root, d, "keep");
+        }
+        let t = FakeTrash::new();
+        let c = cleanup(&root, &t);
+        assert_eq!((c.removed, c.kept, c.failed), (0, 1, 0), "{entry}: {c:?}");
+        for d in decoys {
+            assert_eq!(read(&root, d), "keep", "{entry}: {d}");
+        }
+        assert!(
+            root.join(".agents/skills/writer-t/SKILL.md").exists(),
+            "{entry}: the folder is left whole"
+        );
+        assert!(t.taken().is_empty(), "{entry}");
+    }
+}
+
+#[test]
+fn install_on_reads_the_file_and_falls_back_to_the_schema_default() {
+    let d = TempDir::new().unwrap();
+    assert!(!install_on(d.path()), "no file");
+    set_install(d.path(), None);
+    assert!(!install_on(d.path()), "key absent: the schema default, off");
+    set_install(d.path(), Some(true));
+    assert!(install_on(d.path()));
+    set_install(d.path(), Some(false));
+    assert!(!install_on(d.path()));
+}
+
+#[test]
+fn a_job_acts_on_the_file_as_it_is_when_it_runs_not_on_what_its_caller_knew() {
+    let (_t, root) = vault();
+    let d = TempDir::new().unwrap();
+    let t = FakeTrash::new();
+    sync(&root, Mode::Apply).unwrap();
+    let before = snapshot(&root);
+    // the caller's settings said off when it spawned; the file says on when the job runs
+    set_install(d.path(), Some(true));
+    for j in [Job::Setting, Job::Open] {
+        assert!(matches!(job(d.path(), &root, j, &t), Outcome::Synced(_)));
+        assert_eq!(snapshot(&root), before, "nothing removed ({j:?})");
+    }
+    assert!(
+        migration_recorded(d.path(), &root).is_none(),
+        "nothing recorded"
+    );
+    assert!(t.taken().is_empty());
+    // and the other way: off now, so the cleanup runs
+    set_install(d.path(), Some(false));
+    assert!(matches!(job(d.path(), &root, Job::Setting, &t), Outcome::Cleaned(c) if c.removed > 0));
+    assert!(skill_dirs(&root, ".agents/skills").is_empty());
+    // on again: the copies are installed again
+    set_install(d.path(), Some(true));
+    job(d.path(), &root, Job::Setting, &t);
+    assert_all_installed(&root);
+}
+
+#[test]
+fn migration_runs_once_and_is_recorded_outside_the_vault() {
+    let (_t, root) = vault();
+    let d = TempDir::new().unwrap();
+    let t = FakeTrash::new();
+    sync(&root, Mode::Apply).unwrap();
+    let n = all_skills().count();
+    let Migration::Done(c) = migrated(job(d.path(), &root, Job::Open, &t)) else {
+        panic!("expected a migration");
+    };
+    assert_eq!(c.removed, 2 * n);
+    assert_eq!(
+        migration_recorded(d.path(), &root),
+        Some(MigrationEntry { removed: 2 * n })
+    );
+    assert!(d.path().join("agent-skills/migrated.json").exists());
+    assert!(
+        !root.join("agent-skills").exists() && !root.join(".writer").exists(),
+        "the record is not in the vault"
+    );
+    // copies that come back (an old Writer) are not a new migration
+    sync(&root, Mode::Apply).unwrap();
+    assert_eq!(
+        migrated(job(d.path(), &root, Job::Open, &t)),
+        Migration::AlreadyDone
+    );
+    assert!(root.join(".agents/skills/writer-cli/SKILL.md").exists());
+    // another vault is migrated on its own
+    let (_t2, other) = vault();
+    assert!(matches!(
+        migrated(job(d.path(), &other, Job::Open, &t)),
+        Migration::Done(_)
+    ));
+    assert_eq!(
+        migration_recorded(d.path(), &root),
+        Some(MigrationEntry { removed: 2 * n }),
+        "the first record is kept"
+    );
+}
+
+#[test]
+fn two_migrations_at_once_run_one_and_the_record_keeps_its_count() {
+    let (_t, root) = vault();
+    let d = TempDir::new().unwrap();
+    sync(&root, Mode::Apply).unwrap();
+    let n = all_skills().count();
+    let results: Vec<Migration> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..2)
+            .map(|_| {
+                s.spawn(|| {
+                    let t = FakeTrash::new();
+                    migrated(job(d.path(), &root, Job::Open, &t))
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(
+        results
+            .iter()
+            .filter(|m| matches!(m, Migration::Done(_)))
+            .count(),
+        1,
+        "{results:?}"
+    );
+    assert!(results.contains(&Migration::AlreadyDone));
+    assert_eq!(
+        migration_recorded(d.path(), &root),
+        Some(MigrationEntry { removed: 2 * n })
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_is_not_recorded_after_a_failure_and_retries() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_t, root) = vault();
+    let d = TempDir::new().unwrap();
+    let t = FakeTrash::new();
+    sync(&root, Mode::Apply).unwrap();
+    let locked = root.join(".agents/skills/writer-cli");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    let outcome = migrated(job(d.path(), &root, Job::Open, &t));
+    // restore first so the temp dir can be cleaned even if an assert fails
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        matches!(outcome, Migration::Failed(c) if c.failed == 1),
+        "{outcome:?}"
+    );
+    assert!(
+        migration_recorded(d.path(), &root).is_none(),
+        "a failure is not recorded"
+    );
+    assert!(matches!(
+        migrated(job(d.path(), &root, Job::Open, &t)),
+        Migration::Done(_)
+    ));
+    assert!(migration_recorded(d.path(), &root).is_some());
+    assert!(skill_dirs(&root, ".agents/skills").is_empty());
+}
+
+#[test]
+fn a_damaged_record_migrates_again_instead_of_failing() {
+    let (_t, root) = vault();
+    let d = TempDir::new().unwrap();
+    touch(d.path(), "agent-skills/migrated.json", "{ not json");
+    assert!(matches!(
+        migrated(job(d.path(), &root, Job::Open, &FakeTrash::new())),
+        Migration::Done(_)
+    ));
+    assert!(migration_recorded(d.path(), &root).is_some());
+}
+
+#[test]
+fn the_vault_install_is_off_by_default_and_lives_in_settings_agent() {
+    let defaults = crate::config::default_settings();
+    assert_eq!(
+        defaults.get(SETTING_KEY).and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    let def = crate::config::settings_schema()
+        .into_iter()
+        .find(|d| d.key == SETTING_KEY)
+        .expect("in the schema");
+    assert_eq!(def.category, "Agent");
+}

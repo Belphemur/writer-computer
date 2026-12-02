@@ -60,6 +60,9 @@ pub struct WorkspaceState {
     /// slot has been read. Drained by the frontend once startup hydration
     /// completes. Never read by `get_startup_state`.
     pub pending_open: Mutex<VecDeque<PendingOpenPayload>>,
+    /// The notice of the skills migration of this window's vault: `(epoch, copies removed)`, kept
+    /// until the web takes it (`take_skills_notice`) and dropped when the epoch has moved on.
+    pub skills_notice: Mutex<Option<(u64, usize)>>,
     /// The single file hosted by this window when it runs in standalone
     /// compact mode (no workspace root). Used to dedupe repeat opens of the
     /// same file onto the existing window and as the target of the
@@ -92,6 +95,7 @@ impl Default for WorkspaceState {
             startup_open: Mutex::new(None),
             startup_open_taken: AtomicBool::new(false),
             pending_open: Mutex::new(VecDeque::new()),
+            skills_notice: Mutex::new(None),
             standalone_file: RwLock::new(None),
             switch: Mutex::new(()),
         }

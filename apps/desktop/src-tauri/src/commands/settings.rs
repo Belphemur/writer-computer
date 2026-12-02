@@ -172,6 +172,15 @@ pub async fn get_setting(
     })
 }
 
+/// What a written or reset global key sets going, with no settings lock held: a feature's switch
+/// starts or stops it now, the vault install of Writer's skills syncs or cleans every open vault.
+fn after_global_write(app: &tauri::AppHandle, key: &str) {
+    crate::features::settings_written(app, key);
+    if key == crate::managed_skills::SETTING_KEY {
+        crate::commands::skills::install_setting_written(app);
+    }
+}
+
 #[tauri::command]
 pub async fn set_setting(
     key: String,
@@ -216,8 +225,7 @@ fn set_setting_blocking(
         with_global_settings_mut(app.state::<AppState>().inner(), &state, persist)?
     };
     if scope != "workspace" {
-        // a feature's switch starts or stops it now, with no settings lock held
-        crate::features::settings_written(app, key);
+        after_global_write(app, key);
     }
     Ok(config_value_to_json(&persisted))
 }
@@ -251,7 +259,7 @@ fn reset_setting_blocking(
         with_settings_mut(app, label, reset)?
     } else {
         with_global_settings_mut(app.state::<AppState>().inner(), &state, reset)?;
-        crate::features::settings_written(app, key);
+        after_global_write(app, key);
         Ok(())
     }
 }

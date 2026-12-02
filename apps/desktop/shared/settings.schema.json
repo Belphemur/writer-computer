@@ -392,12 +392,12 @@
     },
     {
       "key": "workspace.managed-agent-skills",
-      "label": "Install Agent Skills",
-      "description": "Keep Writer's agent skills (writer-cli, writer-search, writer-bases) in .agents/skills and .claude/skills of every workspace you open, so Claude Code and other agents know how to use the writer command. Writer overwrites those skill files when it updates them and never touches skills it did not write. Commit them with your notes if you want to share them.",
-      "category": "Workspace",
+      "label": "Install Writer's skills in the vault (for agents run outside Writer)",
+      "description": "Writer's chats load its skills without it. Turn this on to also keep them in .agents/skills and .claude/skills, for agents you start yourself. Turning it off removes Writer's own copies (edited ones go to the Trash).",
+      "category": "Agent",
       "type": "boolean",
       "scope": "global",
-      "default": true
+      "default": false
     },
     {
       "key": "workspace.sync-open-tabs",

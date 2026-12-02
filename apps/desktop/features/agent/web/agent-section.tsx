@@ -31,6 +31,7 @@ import { SETTINGS_SCHEMA } from "@/lib/settings-schema";
 import { AgentConfigureDialog, locateBinary } from "./agent-configure";
 import { AgentMcp } from "./agent-mcp";
 import { AgentMemory } from "./agent-memory";
+import { AgentSkills } from "./agent-skills";
 import { AgentModels } from "./agent-models";
 import { Dropdown } from "@/components/dropdown/dropdown";
 import { ROW, SelectRow } from "@/components/settings-panel/select-row";
@@ -436,6 +437,9 @@ export function AgentSection() {
       />
 
       <AgentMemory />
+
+      <AgentSkills backendId={backend.id} />
+      <SchemaRows keys={["workspace.managed-agent-skills"]} />
 
       {!panel && (
         <>

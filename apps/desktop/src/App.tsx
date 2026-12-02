@@ -11,6 +11,7 @@ import { useNativeDecorations } from "./hooks/use-chrome-frame";
 import { useKeyboardShortcuts } from "./hooks/use-keyboard-shortcuts";
 import { useMenuEvents } from "./hooks/use-menu-events";
 import { useOpenDrop } from "./hooks/use-open-drop";
+import { useSkillsMigrationNotice } from "./hooks/use-skills-migration-notice";
 import "./lib/features/builtin";
 import "./lib/global-recents";
 import "./lib/standalone-watch";
@@ -24,6 +25,7 @@ function App() {
   useMenuEvents();
   useNativeDecorations();
   useOpenDrop();
+  useSkillsMigrationNotice();
   useIpcRequests(isStartupResolved);
 
   if (!isStartupResolved) {

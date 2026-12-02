@@ -170,4 +170,17 @@ Chosen: **A**.
 - **Query skills.** Each skill's owner declares `BundledSkill.query` (core's `writer-search`, the `bases` feature's `writer-bases`). The project block names only the query skills the bundle holds.
 - **OpenCode duplicates.** For two skills of one name, OpenCode keeps the one from the LAST folder in config `skills`, probed with one isolated `opencode serve` 2.4.3 and synthetic data. The bundle is listed last, so it wins over a vault copy.
 - **Shadowing.** A vault or global skill with a bundled name is shadowed in the list and the `/` menu (point 3). The bundled row carries `invoke`.
-- **Part 2** is still to do: the migration, default off, the Settings text, the notice and the `skills:sync` refusal.
+
+### Implementation notes, 2026-12-02 (part 2)
+
+- **Explicitly on.** The setting's default is off, so a value of on can only come from the user's `config` file. The app and the CLI both read it through `managed_skills::install_on`, from the file, and a job reads it inside the sync lock right before it acts (a window with a stale `Settings` never decides). A user of the old default-on has no key and is migrated; one who had saved `true` keeps the install.
+- **One cleanup.** `managed_skills::remove_vault_copies` serves the migration and the setting turned off. It shares `remove_marked_files` with the obsolete-skill pass. Listed folders are grouped by real path, so a linked skills root counts each copy once; a link to a folder it emptied is dropped.
+- **A listed file behind a link inside a skill** is kept and does not hold the migration back (it would never succeed); an I/O failure does, and the next open retries.
+- **Install on records nothing**, so turning it off later is handled by the setting's own cleanup.
+
+### Implementation notes, 2026-12-02 (review fixes, the lead's decisions)
+
+- **Edited copies are never lost** (the lead's decision). The cleanup deletes a marked file only when it is byte for byte what the current version installs. Any other marked file (edited, or from an older version) goes to the OS Trash; when the Trash fails the file stays and counts as kept, not failed, so the migration does not retry forever. This replaces the sentence of point 4 that removed "the files the marker lists" without condition; the setting's hint says so.
+- **Where the setting lives.** It is in Settings > Agent, as point 5 says: its schema category is `Agent` and the Agent page lists its row. The CLI refusal points to Settings > Agent.
+- **Checks before any delete.** Every listed path is validated (inside the skill folder, no link, confined) before the first file goes; a refusal keeps the whole folder and is not a failure.
+- **The notice is pulled** by the web (`take_skills_notice`), with the window's epoch checked, so it shows exactly once and never for another vault.

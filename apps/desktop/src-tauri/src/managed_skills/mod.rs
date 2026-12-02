@@ -31,6 +31,7 @@
 
 mod bundle;
 mod bundle_dir;
+mod migrate;
 #[cfg(test)]
 mod tests;
 
@@ -38,6 +39,10 @@ pub use bundle::{all as all_skills, BundledFile, BundledSkill, BUNDLE_VERSION, S
 pub use bundle_dir::{
     ensure as ensure_bundle, read_stamp as read_bundle_stamp, Bundle, Stamp as BundleStamp, Sweep,
     Written as BundleWritten, PLUGIN_NAME,
+};
+pub use migrate::{
+    recorded as migration_recorded, remove_vault_copies, run_job, run_job_with, system_trash,
+    Cleanup, Entry as MigrationEntry, Job, Migration, Outcome,
 };
 
 use crate::vault_ops::{self, VaultOpError};
@@ -66,6 +71,19 @@ pub const CLAUDE_SKILL_ROOT: &str = ".claude/skills";
 
 /// The app-wide setting (global scope, default true) that turns the sync off.
 pub const SETTING_KEY: &str = "workspace.managed-agent-skills";
+
+/// Is the vault install on, as the global config file says right now (`workspace.managed-agent-skills`;
+/// the schema's default when the user never set it, off). The one reader, for the app glue and the
+/// CLI: a job reads it inside `SYNC_LOCK` right before it acts, so the last setting wins and a
+/// window holding an older `Settings` never acts on a stale value.
+pub fn install_on(data_dir: &Path) -> bool {
+    crate::config::read_global_bool(data_dir, SETTING_KEY).unwrap_or_else(|| {
+        crate::config::default_settings()
+            .get(SETTING_KEY)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    })
+}
 
 pub const KEY_MANAGED: &str = "writer-managed";
 pub const KEY_VERSION: &str = "writer-skills-version";
@@ -735,6 +753,98 @@ fn remove_stale(
     Ok(())
 }
 
+/// Why [`remove_marked_files`] stopped.
+#[derive(Debug)]
+enum RemoveError {
+    /// Left as it is, for good: a listed path goes through a link or leaves the skill folder, or
+    /// the Trash would not take an edited file. It never succeeds on a retry, so it is not a failure.
+    Kept(String),
+    Io(String),
+}
+
+impl std::fmt::Display for RemoveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RemoveError::Kept(m) | RemoveError::Io(m) => f.write_str(m),
+        }
+    }
+}
+
+/// How a marked file leaves the vault.
+enum Disposal<'a> {
+    /// A skill the bundle no longer ships: its files go as they are.
+    Delete,
+    /// The vault cleanup (data must not be lost): a file that is byte for byte what this version
+    /// installs is deleted; any other (edited, from an older version, of a skill this bundle does
+    /// not ship) goes to the Trash through the function, and stays when that fails.
+    TrashUnlessCurrent(&'a dyn Fn(&Path) -> Result<(), String>),
+}
+
+/// A marker entry stays inside its skill folder: plain names only (no `..`, no root, no `.`).
+fn inside_skill_folder(rel: &str) -> bool {
+    !rel.is_empty()
+        && Path::new(rel)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// Is `abs` exactly the text this version installs as `rel` of `skill`?
+fn is_current(skill: Option<&BundledSkill>, rel: &str, abs: &Path) -> bool {
+    let Some(skill) = skill else { return false };
+    let Some(file) = skill.files.iter().find(|f| f.rel == rel) else {
+        return false;
+    };
+    std::fs::read_to_string(abs).is_ok_and(|have| have == render(skill, file))
+}
+
+/// Remove a managed skill folder: the files its marker lists, `SKILL.md`, the sub-folders that
+/// leaves empty and the folder itself when empty (an unlisted file keeps it). The one removal
+/// of Writer's own files, for a skill the bundle no longer ships and for the vault cleanup
+/// (`migrate.rs`). `dir_rel` must not go through a link (a caller that followed one passes the
+/// real path). Every listed path is checked (inside the folder, no link in it, confined) before
+/// the first file goes, as `sync_skill` does, so a refusal leaves the folder whole.
+fn remove_marked_files(
+    v: &Vault,
+    dir_rel: &str,
+    dir_abs: &Path,
+    marker: &Marker,
+    disposal: &Disposal<'_>,
+) -> Result<(), RemoveError> {
+    let mut targets = Vec::new();
+    for rel in marker.files.iter().map(String::as_str).chain([SKILL_FILE]) {
+        if !inside_skill_folder(rel) {
+            return Err(RemoveError::Kept(
+                "a marker entry leaves the skill folder".into(),
+            ));
+        }
+        let rel_path = format!("{dir_rel}/{rel}");
+        refuse_link(&v.root, &rel_path).map_err(RemoveError::Kept)?;
+        let abs = v.confine(&rel_path).map_err(RemoveError::Kept)?;
+        targets.push((rel, abs));
+    }
+    let skill = dir_rel
+        .rsplit('/')
+        .next()
+        .and_then(|name| all_skills().find(|s| s.name == name));
+    for (rel, abs) in targets {
+        match disposal {
+            Disposal::TrashUnlessCurrent(trash) if !is_current(skill, rel, &abs) => {
+                if std::fs::symlink_metadata(&abs).is_ok() && v.mode == Mode::Apply {
+                    trash(&abs).map_err(RemoveError::Kept)?;
+                }
+            }
+            _ => v.remove_file(&abs).map_err(RemoveError::Io)?,
+        }
+        if let Some(p) = abs.parent() {
+            if p != dir_abs {
+                v.remove_empty_dir(p);
+            }
+        }
+    }
+    v.remove_empty_dir(dir_abs);
+    Ok(())
+}
+
 /// Remove managed skills under `base` that this bundle no longer ships.
 fn remove_obsolete(v: &Vault, base: &str, out: &mut Vec<SkillOutcome>) {
     let Ok(base_abs) = v.confine(base) else {
@@ -777,25 +887,8 @@ fn remove_obsolete(v: &Vault, base: &str, out: &mut Vec<SkillOutcome>) {
         if marker.version.unwrap_or(0) > BUNDLE_VERSION {
             continue; // a newer Writer's skill
         }
-        let mut result = Ok(());
-        for rel in marker.files.iter().map(String::as_str).chain([SKILL_FILE]) {
-            let rel_path = format!("{dir_rel}/{rel}");
-            let step = v.confine(&rel_path).and_then(|abs| {
-                refuse_link(&v.root, &rel_path)?;
-                v.remove_file(&abs)?;
-                if let Some(p) = abs.parent() {
-                    if p != dir_abs {
-                        v.remove_empty_dir(p);
-                    }
-                }
-                Ok(())
-            });
-            if let Err(e) = step {
-                result = Err(e);
-                break;
-            }
-        }
-        v.remove_empty_dir(&dir_abs);
+        let result = remove_marked_files(v, &dir_rel, &dir_abs, &marker, &Disposal::Delete)
+            .map_err(|e| e.to_string());
         out.push(match result {
             Ok(()) => outcome(
                 &dir_rel,
@@ -819,13 +912,25 @@ pub fn sync(root: &Path, mode: Mode) -> Result<SyncReport, String> {
 /// `features::held_skills`): reported as [`Action::SkippedFeatureOff`], never installed, updated
 /// or removed.
 pub fn sync_except(root: &Path, mode: Mode, held: &[&str]) -> Result<SyncReport, String> {
+    let root = open_root(root)?;
+    let _guard = SYNC_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    Ok(sync_locked(root, mode, held))
+}
+
+/// The vault root, canonical, or why it cannot be opened. The reason names no path: it reaches
+/// the log (`spawn_skills_job`), which carries error classes only.
+fn open_root(root: &Path) -> Result<PathBuf, String> {
     let root = root
         .canonicalize()
-        .map_err(|e| format!("cannot open vault {}: {e}", root.display()))?;
+        .map_err(|e| format!("cannot open the vault: {}", e.kind()))?;
     if !root.is_dir() {
-        return Err(format!("{} is not a directory", root.display()));
+        return Err("the vault is not a directory".to_string());
     }
-    let _guard = SYNC_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    Ok(root)
+}
+
+/// [`sync_except`] with `SYNC_LOCK` already held by the caller (a job that read the setting inside it).
+fn sync_locked(root: PathBuf, mode: Mode, held: &[&str]) -> SyncReport {
     let v = Vault { root, mode };
     let mut outcomes = Vec::new();
     for base in SKILL_ROOTS {
@@ -842,9 +947,9 @@ pub fn sync_except(root: &Path, mode: Mode, held: &[&str]) -> Result<SyncReport,
         }
         remove_obsolete(&v, base, &mut outcomes);
     }
-    Ok(SyncReport {
+    SyncReport {
         bundle_version: BUNDLE_VERSION,
         applied: mode == Mode::Apply,
         outcomes,
-    })
+    }
 }
