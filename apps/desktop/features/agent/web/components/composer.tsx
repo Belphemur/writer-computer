@@ -236,7 +236,8 @@ export function Composer({
         ...(activeNote ? [{ kind: "active-note" as const, path: activeNote, inline: false }] : []),
         ...draft.mentions,
       ],
-      skills: allSlash.length > 0 ? new Set(allSlash.map((i) => i.invoke.toLowerCase())) : undefined,
+      skills:
+        allSlash.length > 0 ? new Set(allSlash.map((i) => i.invoke.toLowerCase())) : undefined,
     }),
     [activeNote, draft.mentions, allSlash],
   );
