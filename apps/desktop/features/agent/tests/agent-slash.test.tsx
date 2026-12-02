@@ -358,6 +358,10 @@ describe("the / menu in the composer", () => {
       key(ta(), "Enter");
       const id = useAgentStore.getState().activeChatId!;
       expect(useAgentStore.getState().drafts[id]!.text).toBe(expected);
+      // the inserted name is a known skill, chipped like any other, never "Unknown command"
+      await flush(5);
+      const pill = document.querySelector<HTMLElement>("[data-pill-kind='skill']");
+      expect(pill?.title).toBe("Skill");
     }
   });
 
