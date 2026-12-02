@@ -1,0 +1,120 @@
+---
+status: accepted
+date: 2026-12-02
+decision-makers: Writer maintainers
+---
+
+# Give each secret its own consumers, and hand agent secrets to online Python runs by name
+
+Refines [Store plugin secrets in the OS credential store](2026-11-13-store-plugin-secrets-in-the-os-keychain.md) and [Keep all plugin secrets in one Keychain item](2026-11-17-keep-all-plugin-secrets-in-one-keychain-item-and-run-plugins-without-them-when-it-is-unreadable.md); the one item and its failure behaviour stand. It extends the Python sandbox ([`SPECs/agent-python-sandbox-spec.md`](../../SPECs/agent-python-sandbox-spec.md)) and uses the nesting of [Nest a feature under its parent](2026-12-02-nest-a-feature-under-its-parent-feature-with-a-parent-field-in-its-manifest.md).
+
+## Context and Problem Statement
+
+An agent asked to update a Jira sprint through a Python script could not do it. The script needs an API token, and it reads that token from `~/.atlassian.key`. `run_python` has no network and cannot read outside the files it is given. `run_python_online` was not offered because the setting was off. Even with it on, no secret reaches the script: the sandbox gives it the locale, the time zone and a few fixed paths, nothing else (`pysandbox/run.rs` `narrow`). The agent ended up offering to run the script in the shell, which bypasses the sandbox.
+
+Writer already keeps secrets safely: one Keychain item (`secrets:v2`), read once per process. But today every plugin can read every secret, and the agent can read none.
+
+The maintainer, 2026-12-02:
+
+> "would there be a clean way for the agent feature to inject and provide safely secrets from writer secrets without relying on a CLI?"
+
+Then:
+
+> "the secret module we already have could have a way to say who has access to this secret, agent, plugins, etc … if plugins are disabled, not showing it, if agent are disable, not showing it, by default off, user need to toggle it on, this can be changed anytime. Approval should be able to say always allow"
+
+Then: "For always allow would be PER secret, per project".
+
+The maintainer also chose two defaults (2026-12-02):
+
+- existing secrets keep their current access;
+- "Always allow" is remembered for one project.
+
+## Decision Drivers
+
+- **The agent never sees a secret's value.** Not in the prompt, a tool result, the transcript or a log.
+- **Only the user grants access**, per secret and per consumer, and it can be revoked at any time. An agent or a plugin must not be able to grant itself access, even with shell or file access.
+- **Nothing that works today breaks** (plugins that store their own keys).
+- **One store and one write path** (DRY). No second secrets file, and no CLI that carries values.
+- **Fail closed.** A secret that is missing, not granted or unreadable means the run is refused with a message; the script never runs without the secret it was promised.
+
+## Considered Options
+
+- **A (chosen):** per-secret consumer grants and per-project approvals, kept in the same Keychain document. The agent names a secret in `run_python_online`'s new `secrets` parameter. Writer puts the value in that run's environment and scrubs it from the output.
+- **B:** mount key files (such as `~/.atlassian.key`) into the sandbox. Rejected: it widens the file rules outside the vault, and a file's contents cannot be scrubbed by name.
+- **C:** allow the script in the shell. Rejected: it bypasses the sandbox entirely.
+- **D:** pass secrets through the `writer` CLI. Rejected: values on a command line end up in process lists and shell history.
+- **E:** keep grants and approvals in an app-data JSON file. Rejected: an agent with shell access could edit it and grant itself access.
+
+## Decision Outcome
+
+Chosen: **A**.
+
+1. **Consumers.** A consumer is something that may read secrets: **Plugins** (the Obsidian plugin host's `app.secretStorage`) and **Agent** (online Python runs). Each is declared once in a registry and contributed by the feature that owns it, so a later consumer is one more entry. A consumer whose feature is off is not shown, and while it is off it cannot read any secret.
+2. **Grants, in the Keychain document.** The one item gains an `access` map, `{"<secret id>": ["plugins", "agent"]}`, in the same JSON document, written through the same single write path.
+   - A secret with no `access` entry has the access it has today: a secret that already exists, or that a plugin creates itself, keeps **Plugins**.
+   - A secret the user adds by hand starts with every consumer **off**.
+   - Plugins can still create and read the keys they own, as today. A plugin cannot grant itself the Agent consumer, or grant any consumer to another key.
+3. **Settings > Secrets.** Each secret shows one toggle per consumer that is on (Plugins, Agent). A toggle changes at once, and the value is never shown.
+   - A secret the agent may use has an env-shaped name: `^[A-Z][A-Z0-9_]*$`, such as `JIRA_TOKEN`.
+4. **`run_python_online` takes `secrets`.** This is a list of secret names. Every name must exist and be granted to Agent, or the call is refused before anything runs, with the missing names listed.
+   - Writer reads the values at the moment of the run, in the app process. It sends them over the existing CLI-to-app socket to the `writer mcp` that asked; they are never written to disk.
+   - The values are set in that run's environment only (`os.environ["JIRA_TOKEN"]`).
+   - `run_python`, the offline tool, refuses `secrets`, since a script with no network has no use for one.
+5. **The approval card** names each secret the run will use ("uses JIRA_TOKEN"). It offers **Allow once**, **Always allow**, and **Deny**.
+   - **Always allow** is remembered **per secret, per project**: online runs in that project that use only already-approved secrets stop asking. A run that adds a new secret asks again.
+   - The approvals live in the same Keychain document (`approvals: {"<secret>": ["<project canonical path>"]}`), so neither the agent nor a plugin can write them.
+   - Settings > Agent > Python sandbox lists them and can revoke each one.
+   - A run with no secrets keeps the current rule (ask every call), plus the same Always allow for the project.
+6. **Output is scrubbed.** Before stdout and stderr go back to the agent, Writer replaces each secret value used in the run with `[NAME]`. Values shorter than 8 characters are refused as agent secrets, so scrubbing never mangles ordinary text.
+7. **Logs and errors** carry secret names and counts only, never values or the project path.
+8. **The skill.** `writer-python` documents `secrets` and tells the agent: never look for key files; ask the user to add the secret in Settings and grant it to Agent.
+9. **Phase 2 (later, a separate change): enforce hosts.** Each agent secret gets the hosts it may be sent to (`*.atlassian.net`). A run with secrets sends its traffic through a small Writer proxy that allows only those hosts. Until then, the card says that a secret could be sent to any host the script reaches.
+
+### Consequences
+
+- Good: the Jira script works with `secrets: JIRA_TOKEN`, without a key file, the shell, or the value in the chat.
+- Good: plugins can no longer read a secret the user did not grant them, once it has an `access` entry.
+- Good: neither an agent nor a plugin can grant itself access or approve itself, because grants and approvals live in the Keychain.
+- Bad: before phase 2, a granted and approved secret can be sent to any host the script reaches. Mitigations: the card names the secret, and approvals are per project.
+- Bad: scrubbing catches exact values only. A script that encodes the value before printing it is not caught. Phase 2 and the approval are the real guards.
+- Neutral: the Keychain document keeps version 2, and the new keys are optional. An older Writer ignores them.
+
+## Implementation Plan
+
+- **Affected paths:**
+  - `src-tauri/src/plugin_secrets.rs` (the `access` and `approvals` maps, typed accessors, the default rule for entries without `access`, through the one write path);
+  - a Tauri-free consumer registry beside it (`features::secrets`);
+  - the plugin host's `secretStorage` bridge (checks the Plugins grant);
+  - `features/python/rust/` (`secrets` on `run_python_online`; the refusal; reading values in the app and sending them over the CLI socket; the env of the run in `pysandbox/run.rs`; the scrubber; the approval scope);
+  - `features/agent/web/components/permission-card.tsx` (secret names, Always allow per secret);
+  - Settings (`src/components/settings-panel/secrets-section.tsx`, `secret-form.tsx`, the Python sandbox sub-page);
+  - the `writer-python` skill (bump `BUNDLE_VERSION`);
+  - `SPECs/agent-python-sandbox-spec.md` and the plugins spec's "Plugin secrets".
+- **Patterns to follow:**
+  - the single Keychain document and its cache rules;
+  - the existing permission card and its neutral "Always allow" conversion;
+  - the CLI-to-app socket;
+  - `fs_entry` and confinement in the sandbox;
+  - errors without values.
+- **Patterns to avoid:**
+  - any secret value in argv, a file, a log, an event or a tool result;
+  - grants or approvals outside the Keychain;
+  - a consumer named in core code (use the registry);
+  - mounting key files.
+- **Order:** this needs the parent nesting (the Python sandbox under Agent) first.
+
+## Verification
+
+- [ ] Grants: a hand-added secret starts with no consumer; an existing or plugin-created one keeps Plugins; a toggle takes effect at once; a consumer whose feature is off is hidden and reads nothing.
+- [ ] A plugin reading a secret not granted to Plugins gets nothing. A plugin cannot change grants.
+- [ ] `run_python_online` with an unknown or ungranted secret is refused before running. `run_python` with `secrets` is refused.
+- [ ] A granted secret reaches the script's environment and appears in no tool result, log line, event or transcript. A printed value comes back as `[NAME]`.
+- [ ] The card names the secrets. Always allow is remembered per secret per project; a new secret asks again; revoking one in Settings makes it ask again.
+- [ ] Grants and approvals are in the Keychain document; editing app-data files grants nothing.
+- [ ] Tests use a fake Keychain backend and a fake sandbox. No real key and no real network.
+- [ ] `vp check`, `vp test run`, `cargo test`, `cargo clippy -- -D warnings`, `cargo fmt --check` and `node scripts/check-adr.cjs --dir docs/decisions` pass.
+
+## More Information
+
+- Phase 2 (host enforcement through a Writer proxy) needs its own ADR: what the proxy is, how the sandbox forces traffic through it on macOS, and whether it adds a dependency.
+- Linux has no `run_python_online` yet. This decision applies there once it does.

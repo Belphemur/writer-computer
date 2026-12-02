@@ -70,6 +70,7 @@ Done in code and tested (Rust and jsdom). Not yet seen in a running app. One lin
 
 ## Up Next
 
+- [ ] Agent secrets and nested features (decided 2026-12-02): (1) the Python sandbox nested under Agent, [ADR](docs/decisions/2026-12-02-nest-a-feature-under-its-parent-feature-with-a-parent-field-in-its-manifest.md); (2) per-secret consumers (Plugins, Agent) in the Keychain document, `run_python_online` `secrets` by name, Always allow per secret per project, output scrubbed, [ADR](docs/decisions/2026-12-02-give-each-secret-its-own-consumers-and-hand-agent-secrets-to-online-python-runs-by-name.md); phase 2 host enforcement needs its own ADR.
 - OpenCode capture: a queued line (`delivery:"steer"`) posted during a final, tool-free reply. Record when `inbox.delivered` lands relative to `execution.succeeded` (extend `fixtures/tools/s06_interrupt_steer_queue.py`) and add an `events_tests` replay asserting `taken` before `TurnFinished`.
 
 - Decide: edits made in a revealed chat note tab are overwritten by the chat pane's next save (last writer wins). Options: open revealed chat notes read-only, or warn before the pane overwrites them.
