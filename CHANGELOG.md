@@ -4,6 +4,7 @@
 
 ## 0.11.0 - 2026-12-02
 
+- Agent: the composer's `/` and `@` menus, the chip menus and the Skills list are no longer cut off on the new chat page; they open on the side with room, follow the composer as it grows, and the arrow keys keep the highlighted row in view. `/writer-search` shows its description again.
 - Agent skills: Writer no longer copies its skills into the vault by default (Settings > Agent > "Install Writer's skills in the vault", for agents you run outside Writer). On the first open of each vault, the copies Writer made are removed (an edited one goes to the Trash) and a notice says how many; your own skills are never touched. `writer skills:sync` says to turn the setting on first.
 - CLI and agent: `writer search` and `search:context` take a `score` flag that prefixes each result with its confidence (`1.00` is the best match of the query) and match kind (`text`, `filter`, `regex`); JSON results gain `score` and `match`. The agent's search tools show them by default.
 - Agent skills: every chat now gets Writer's skills straight from the app, whatever is in the vault: Claude sees them as `/writer:writer-python` and so on, OpenCode by their plain names, and the `/` menu inserts the right one. A copy in the vault with the same name is hidden behind Writer's own. Turning a feature on or off gives new chats its skills at once.
