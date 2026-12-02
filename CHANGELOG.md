@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Agent: the Python sandbox is part of Agent. Settings shows it under Agent, and turning Agent off also stops the Python tools; the CLI says "turned off with Agent".
+
 ## 0.11.0 - 2026-12-02
 
 - Tabs: a graph, Tasks or other non-note tab opened after a note shows its own page instead of the previous note, and switching back to a note puts the cursor in it again.
