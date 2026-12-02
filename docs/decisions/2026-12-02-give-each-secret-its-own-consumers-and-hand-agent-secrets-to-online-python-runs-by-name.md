@@ -114,6 +114,33 @@ Chosen: **A**.
 - [ ] Tests use a fake Keychain backend and a fake sandbox. No real key and no real network.
 - [ ] `vp check`, `vp test run`, `cargo test`, `cargo clippy -- -D warnings`, `cargo fmt --check` and `node scripts/check-adr.cjs --dir docs/decisions` pass.
 
+## Addendum, 2026-12-02: the agent can ask for a secret
+
+The maintainer, the same day:
+
+> "We should also provide as part of our plugin / tool way for agent to ask for secret value to be added, like when making a new script, that the frontend can be trigger to show a clear way to input a secret with the explanation about it. … I think IPC better, since CLI triggering a UI element feels iffy and bad seggreation of access."
+
+1. **Two new tools on Writer's MCP server,** served to every backend (Claude and OpenCode) like the Python tools, and only while the Python sandbox is live:
+   - `list_secrets`: the names of the secrets granted to Agent, with the ones already approved for this project marked. Never a value.
+   - `request_secret`: `name` (env-shaped, `^[A-Z][A-Z0-9_]*$`), `reason` (one or two sentences the user reads: what the script does with it) and an optional `hint` (where to get it, such as "Atlassian > Account settings > API tokens"). It needs no approval card of its own, because its only effect is a form the user answers.
+2. **The path is IPC, not a CLI command.** `writer mcp` sends the request over the authenticated CLI-to-app socket as a feature IPC command (`Feature::ipc_commands`), and the app hands it to the chat that started that MCP server. Writer passes the chat id in the server's arguments when it wires the server for a session. No `writer` shell command can open the form or carry a value. A request whose chat is gone, or no longer the chat's live session, is refused.
+3. **The form is a card in that chat,** in the same place as the approval cards:
+   - It shows the name, the agent's reason and hint, labelled as written by the agent.
+   - It has one password field, never echoed, never put in the transcript or the chat note.
+   - It shows what saving does: the secret is stored in the Keychain and granted to Agent, and it is sent to the network only in online runs you approve.
+   - Its buttons are **Save** and **Not now**. If the name already exists, the card offers to grant it to Agent or to replace it.
+   - The value goes from the card straight to the one Keychain write path (`plugin_secrets.rs`). It never reaches the agent, the event stream or a log.
+4. **The tool returns at once**, because a request has a 5 s limit and the user may take longer. It says "Asked the user to add `NAME`; wait for their answer." When the user answers, the chat gets one short system line ("`NAME` was added" or "The user did not add `NAME`"). This line goes to the agent with the next turn, never with the value. The agent can also call `list_secrets` again.
+5. **Limits.** At most one open request per chat; a new one replaces the old. Saving through the card is the user's grant of Agent for that secret; it is not an approval for any run, so the first online run that uses it still shows its card.
+6. **The skill.** `writer-python` explains the flow: call `list_secrets`; if the secret is missing, call `request_secret` with a clear reason and hint, and stop until the user answers. Never ask for the value in the chat, never read key files, and never put a secret in a script, a note or argv.
+
+Verification, in addition to the list above:
+
+- [ ] `request_secret` from a chat's MCP server shows the card in that chat only; a request for another chat or a gone chat is refused.
+- [ ] The value typed in the card reaches the Keychain document and nothing else: not the transcript, the chat note, an event, a log or a tool result (tested with a sentinel value).
+- [ ] After Save, `list_secrets` lists the name and `run_python_online` with it runs after its approval card; after Not now, the agent is told and nothing is stored.
+- [ ] No `writer` CLI command opens the card.
+
 ## More Information
 
 - Phase 2 (host enforcement through a Writer proxy) needs its own ADR: what the proxy is, how the sandbox forces traffic through it on macOS, and whether it adds a dependency.
