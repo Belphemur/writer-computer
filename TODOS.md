@@ -73,7 +73,6 @@ Done in code and tested (Rust and jsdom). Not yet seen in a running app. One lin
 - OpenCode capture: a queued line (`delivery:"steer"`) posted during a final, tool-free reply. Record when `inbox.delivered` lands relative to `execution.succeeded` (extend `fixtures/tools/s06_interrupt_steer_queue.py`) and add an `events_tests` replay asserting `taken` before `TurnFinished`.
 
 - Decide: edits made in a revealed chat note tab are overwritten by the chat pane's next save (last writer wins). Options: open revealed chat notes read-only, or warn before the pane overwrites them.
-- Tests: the `obsidian-host` real-plugin tests read bundles from the maintainer's own vault (`~/Documents/Vault/PersonalVault/.obsidian/plugins`, one path hard-coded) and fail where it cannot be read; take the folder from an env var, skip when unset, drop the hard-coded path.
 
 - Python sandbox for agents (feature `python`, `run_python` and `run_python_online`): [`SPECs/agent-python-sandbox-spec.md`](SPECs/agent-python-sandbox-spec.md), ADR 2026-11-30. Review: real session check on Linux (`bwrap`), and the Landlock fallback; follow-ups: an `outputs` list, `host_env` routing (issue #4).
 

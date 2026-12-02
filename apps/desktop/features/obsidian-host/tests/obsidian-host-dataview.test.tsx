@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
-// Read-only integration test: loads the REAL installed Dataview bundle (third-party plugin, never
+// Read-only integration test: loads the real Dataview bundle (third-party plugin, never
 // modified) through PluginHost against a SYNTHETIC in-memory vault, waits for its index, and
 // renders ```dataview / ```dataviewjs blocks and inline queries through the editor widget path.
-// Skipped when the bundle is not on disk. Nothing from the user's vault is read except the bundle.
-import { existsSync, readFileSync } from "node:fs";
+// Real-bundle test, opt-in: see helpers/real-plugins.ts. Never reads the user's vault.
+import { readFileSync } from "node:fs";
 import { EditorSelection, EditorState } from "@codemirror/state";
 import { markdown } from "@codemirror/lang-markdown";
 import { EditorView } from "@codemirror/view";
@@ -17,9 +17,7 @@ import { resetMarkdownProcessorCaches } from "../web/host/markdown-processors";
 import { createMemoryVaultIo, FakeHostIpc } from "../web/host/testing";
 import { prosemarkMarkdownSyntaxExtensions } from "@/lib/prosemark-core/main";
 import { withFullParse } from "@tests/helpers/parsed-state";
-
-const BUNDLE_DIR = "/Users/antoinea/Documents/Vault/PersonalVault/.obsidian/plugins/dataview";
-const hasBundle = existsSync(`${BUNDLE_DIR}/main.js`) && existsSync(`${BUNDLE_DIR}/manifest.json`);
+import { describeRealPlugin } from "./helpers/real-plugins";
 
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 async function until(cond: () => boolean, ms = 8000): Promise<void> {
@@ -60,10 +58,10 @@ const NOTES: Record<string, string> = {
   "Projects/Gamma.md": "---\nstatus: active\nowner: Cy\n---\n# Gamma\n\nLinks to [[Alpha]].\n",
 };
 
-describe.skipIf(!hasBundle)(
+describeRealPlugin(
+  "dataview",
   "real Dataview bundle in the host (synthetic vault)",
-  { timeout: 30000 },
-  () => {
+  (BUNDLE_DIR) => {
     let host: PluginHost;
     let view: EditorView;
     let parent: HTMLElement;
@@ -207,4 +205,5 @@ describe.skipIf(!hasBundle)(
       expect(errors.filter((e) => e.startsWith("[plugin]"))).toEqual([]);
     });
   },
+  30000,
 );

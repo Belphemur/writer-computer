@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 // Real plugins call `app.metadataTypeManager.setType`, which records in the backend.
@@ -18,6 +17,7 @@ import { detachedBridge } from "../web/host/api/views";
 import { PluginHost, type ScriptLoader } from "../web/host/loader";
 import { createMemoryVaultIo, FakeHostIpc } from "../web/host/testing";
 import { flushPromises } from "@tests/helpers/events";
+import { itRealPlugin } from "./helpers/real-plugins";
 
 beforeAll(() => installDomHelpers(window));
 afterEach(() => document.body.replaceChildren());
@@ -290,10 +290,7 @@ describe("declarative settings tab", () => {
 
 // ------------------------------------------------------------ real bundles (read-only)
 
-const PLUGINS = join(homedir(), "Documents/Vault/PersonalVault/.obsidian/plugins");
-
-async function realTab(id: string, data: Record<string, unknown>) {
-  const dir = join(PLUGINS, id);
+async function realTab(id: string, dir: string, data: Record<string, unknown>) {
   const source = readFileSync(join(dir, "main.js"), "utf8");
   const manifest = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
   const g = globalThis as unknown as { __writerPluginDefine: (id: string, f: unknown) => void };
@@ -319,7 +316,7 @@ async function realTab(id: string, data: Record<string, unknown>) {
   return { host, tabs: host.services.settingTabs.list().filter((t) => t.owner === id) };
 }
 
-describe.skipIf(!existsSync(PLUGINS))("real plugin bundles render their settings", () => {
+describe("real plugin bundles render their settings", () => {
   const cases: [string, number][] = [
     ["templater-obsidian", 15],
     ["obsidian-linter", 15],
@@ -328,19 +325,24 @@ describe.skipIf(!existsSync(PLUGINS))("real plugin bundles render their settings
     ["obsidian-languagetool-plugin", 15],
   ];
   for (const [id, min] of cases) {
-    it(`${id} renders at least ${min} rows`, async () => {
-      const { host, tabs } = await realTab(id, {});
-      try {
-        expect(tabs.length).toBeGreaterThan(0);
-        const el = document.createElement("div");
-        document.body.append(el);
-        const mounted = mountSettingTab(el, id, tabs[0].tab);
-        expect(mounted.error).toBeNull();
-        expect(el.querySelectorAll(".setting-item").length).toBeGreaterThanOrEqual(min);
-        mounted.dispose();
-      } finally {
-        await host.shutdown();
-      }
-    }, 30_000);
+    itRealPlugin(
+      id,
+      `${id} renders at least ${min} rows`,
+      async (dir) => {
+        const { host, tabs } = await realTab(id, dir, {});
+        try {
+          expect(tabs.length).toBeGreaterThan(0);
+          const el = document.createElement("div");
+          document.body.append(el);
+          const mounted = mountSettingTab(el, id, tabs[0].tab);
+          expect(mounted.error).toBeNull();
+          expect(el.querySelectorAll(".setting-item").length).toBeGreaterThanOrEqual(min);
+          mounted.dispose();
+        } finally {
+          await host.shutdown();
+        }
+      },
+      30_000,
+    );
   }
 });

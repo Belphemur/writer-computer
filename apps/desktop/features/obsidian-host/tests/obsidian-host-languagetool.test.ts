@@ -1,17 +1,17 @@
 // @vitest-environment jsdom
-// The REAL installed LanguageTool plugin (read-only, never copied or modified) through PluginHost,
+// The real LanguageTool plugin (read-only, never copied or modified) through PluginHost,
 // a real CodeMirror editor and a faked LanguageTool server: after a check, putting the caret in the
 // error opens the plugin's suggestion card as a CodeMirror tooltip. Regression for "the suggestion
 // popup is white text on CodeMirror's light tooltip surface": the host's sheet must restyle exactly
 // that element, and with a selector CodeMirror's injected `.cm-tooltip` rule cannot outrank.
-// Skipped when the plugin is not installed at the usual place on this machine.
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+// Real-bundle test, opt-in: see helpers/real-plugins.ts. Never reads the user's vault.
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { markdown } from "@codemirror/lang-markdown";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
+import { describeRealPlugin } from "./helpers/real-plugins";
 import { installDomHelpers } from "../web/host/api/dom";
 import { setNetIpc } from "../web/host/api/network";
 import { OBSIDIAN_THEME_CSS } from "../web/host/api/theme-compat";
@@ -25,7 +25,6 @@ import { PluginHost, type ScriptLoader } from "../web/host/loader";
 import { createMemoryVaultIo, FakeHostIpc } from "../web/host/testing";
 
 const ID = "obsidian-languagetool-plugin";
-const DIR = join(homedir(), "Documents/Vault/PersonalVault/.obsidian/plugins", ID);
 
 describe("plugin tooltips take Writer's surface", () => {
   // CodeMirror's baseTheme rule is `.ͼ2 .cm-tooltip` (two classes) and is injected unlayered.
@@ -55,7 +54,7 @@ describe("plugin tooltips take Writer's surface", () => {
   });
 });
 
-describe.skipIf(!existsSync(join(DIR, "main.js")))("real LanguageTool plugin", () => {
+describeRealPlugin(ID, "real LanguageTool plugin", (DIR) => {
   it("opens its suggestion card for the error under the caret, and the sheet restyles it", async () => {
     installDomHelpers(window);
     const source = readFileSync(join(DIR, "main.js"), "utf8");
