@@ -61,16 +61,19 @@ describe("Writer app", function () {
       // Verify on the host filesystem that the IPC actually wrote the bytes.
       strictEqual(readFileSync(filePath, "utf-8"), expectedContent);
     } finally {
-      // Opening the workspace starts the managed-skills sync on its own thread (`.claude/skills`,
-      // `.agents/skills`), which can outlast the test on a slow runner. Wait until a check-only
-      // sync has nothing left to write (at most 60 s), then close the workspace and delete it.
+      // Opening the workspace starts the managed-skills job on its own thread: the once-per-vault
+      // migration while the vault install is off (the default), the sync while it is on. It can
+      // outlast the test on a slow runner, so wait (under the 30 s WebDriver request timeout)
+      // until the migration is recorded or a check-only sync has nothing left to write, then
+      // close the workspace and delete it.
       await browser.executeAsync((root, done) => {
         void (async () => {
           const { invoke } = window.__TAURI_INTERNALS__;
           const writes = new Set(["installed", "updated", "restored", "removed"]);
-          const deadline = Date.now() + 60_000;
+          const deadline = Date.now() + 20_000;
           while (Date.now() < deadline) {
             try {
+              if ((await invoke("skills_migration")) != null) break;
               const report = await invoke("sync_managed_skills", { check: true });
               if (!report.outcomes.some((o) => writes.has(o.action))) break;
             } catch {
