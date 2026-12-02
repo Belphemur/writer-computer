@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- CLI and agent: `writer search` and `search:context` take a `score` flag that prefixes each result with its confidence (`1.00` is the best match of the query) and match kind (`text`, `filter`, `regex`); JSON results gain `score` and `match`. The agent's search tools show them by default.
 - Agent skills: every chat now gets Writer's skills straight from the app, whatever is in the vault: Claude sees them as `/writer:writer-python` and so on, OpenCode by their plain names, and the `/` menu inserts the right one. A copy in the vault with the same name is hidden behind Writer's own. Turning a feature on or off gives new chats its skills at once.
 - Agent: a new chat opens on a welcome page that names its project (a chip to switch it before the first message), with the composer centred, the project's chats from the last 14 days below, and a search over the titles and text of every chat of that project. While the vault index builds or has failed, the search says so; a failed index scan no longer shows as indexing forever.
 - Agent skills: Writer installs its skills through an `.agents/skills` or `.claude/skills` folder that is a link inside the vault (it used to skip it, so new skills such as `writer-python` never arrived); nothing is ever removed or written through a link inside a skill, and a link out of the vault is refused. A copy you placed there yourself is now kept up to date: remove its `writer-managed` marker to keep your edits.
