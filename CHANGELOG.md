@@ -4,6 +4,7 @@
 
 ## 0.11.0 - 2026-12-02
 
+- Tabs: a graph, Tasks or other non-note tab opened after a note shows its own page instead of the previous note, and switching back to a note puts the cursor in it again.
 - Agent: the `writer-python` skill explains how to make internet calls with `run_python_online` (approval per call, what a script can reach, timeouts, an example), so agents stop reaching for shell `curl`.
 - Agent: the composer's `/` and `@` menus, the chip menus and the Skills list are no longer cut off on the new chat page; they open on the side with room, follow the composer as it grows, and the arrow keys keep the highlighted row in view. `/writer-search` shows its description again, and a Writer skill picked from the menu (`/writer:writer-cli`) is chipped like any other skill instead of looking unknown.
 - Agent skills: Writer no longer copies its skills into the vault by default (Settings > Agent > "Install Writer's skills in the vault", for agents you run outside Writer). On the first open of each vault, the copies Writer made are removed (an edited one goes to the Trash) and a notice says how many; your own skills are never touched. `writer skills:sync` says to turn the setting on first.
