@@ -107,7 +107,7 @@ Then, on the mockup:
    - `skill_list`: names, places, on/off and findings.
    - `skill_create` / `skill_update`: place, name, description, body, files under `scripts/`, `references/` and `assets/`, and `secrets` (names).
    - Each write first runs the validator; a finding is returned to the agent and nothing is written.
-   - Each write **always shows a card**, in every permission mode including auto: a skill is instructions every later chat follows. The card shows the place, the files and their full text, and the secrets.
+   - Each write **shows a card** in every permission mode, including auto, except the automatic mode of point 10: a skill is instructions every later chat follows. The card shows the place, the files and their full text, and the secrets.
    - A secret not yet stored has its password field **in the same card**, with the agent's hint labelled as written by the agent, and the sentence "The agent never sees these values. Only Writer stores them, in your system keychain."
    - Create writes the skill and stores the secrets. The tool result names the secrets, never a value.
    - The agent cannot delete a skill or switch one off; only the user can, in Settings.
@@ -120,7 +120,23 @@ Then, on the mockup:
 
    `writer-python` keeps the details of running Python and secrets, and links to `writer-skills`.
 
-10. **The `/` menu** shows each skill with its place as a badge (Project, Vault, Global, Writer). A skill that is off or invalid is not listed.
+10. **The agent proposes skills on its own (system prompt).**
+    - Like Hermes Agent's skills, the agent is told to turn complex or repetitive work into a skill.
+    - The maintainer, 2026-12-02: "clearly say as part of system prompt that creating skill is the way to go when work is complex or is repetitive and that a skill will be usueful to track more about this and suggest the user to create one or even create one automatically and tell the user about it, like how Hermes does that".
+    - The Skills feature contributes one guidance line to Writer's system prompt for every backend, through the same contribution the Python sandbox uses (`features/python/rust/guidance.rs`). It is present only while Skills is live. It says:
+      - When a task is complex, has several steps, or the user has asked for it before, it belongs in a skill: a script for the work, and short instructions for when and how to run it.
+      - A skill also keeps what was learned (the commands, the edge cases, the user's choices), so the next chat starts from it.
+      - Before ending such a task, check `skill_list`. Then, depending on the setting below, offer the skill or create it, and always tell the user its name and where it lives.
+      - Prefer updating an existing skill to creating a near-duplicate.
+    - **Setting** `agent.skills.auto-create`, under Settings > Agent > Skills:
+      - **Suggest** (default): the agent offers it in one line ("This would make a good skill, `jira-sprint`. Create it?"). Its `skill_create` shows the card of point 8.
+      - **Automatically**: the agent creates or updates the skill without asking first. The chat then shows a "Skill created" card naming the skill and its place, with **Open**, **Switch off** and **Delete**.
+    - The front matter of an agent-made skill gets `metadata: writer-created-by: agent`, and the Settings list marks it.
+    - Two exceptions, in both modes:
+      - A skill that needs a secret not yet stored always shows the point 8 card, with its secret fields, because only the user can enter a value.
+      - An update to a skill the user wrote always shows the card.
+    - Decided by the lead from the maintainer's words (2026-12-02). Default **Suggest**: an automatic write is instructions every later chat follows. Review.
+11. **The `/` menu** shows each skill with its place as a badge (Project, Vault, Global, Writer). A skill that is off or invalid is not listed.
 
 ### Consequences
 
@@ -166,6 +182,7 @@ Then, on the mockup:
 - [ ] `.writer/skills.json` is the only file written for a switch; global switches go to the app data dir; SKILL.md is unchanged.
 - [ ] `skill_create` always shows a card, auto mode included; a finding writes nothing; the agent cannot delete or switch off.
 - [ ] Secrets typed in the form or the card reach the Keychain document and nothing else (sentinel test); the tool result names them only.
+- [ ] The system prompt has the skills line only while Skills is live, for Claude and OpenCode. In Suggest mode `skill_create` shows the card. In Automatically mode it writes, then shows the "Skill created" card with Open, Switch off and Delete. A missing secret, or a skill the user wrote, always shows the card.
 - [ ] Skills feature off: no user skills in any chat, no Settings page, no skill tools; Writer's bundled skills unchanged. Agent off hides and stops Skills.
 - [ ] No file is written under `.claude/` or `.obsidian/`, and no symlink is created in the vault.
 - [ ] `vp check`, `vp test run`, `cargo test`, `cargo clippy -- -D warnings`, `cargo fmt --check` and `node scripts/check-adr.cjs --dir docs/decisions` pass.
