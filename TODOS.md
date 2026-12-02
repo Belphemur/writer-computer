@@ -70,6 +70,8 @@ Done in code and tested (Rust and jsdom). Not yet seen in a running app. One lin
 
 ## Up Next
 
+- [ ] Shell gate: one Writer decision for every agent shell call (Claude PreToolUse hook over stdio, OpenCode shell always asks Writer, Writer-side Always allow), after secrets and Skills land. ADR [2026-12-02](docs/decisions/2026-12-02-gate-every-agent-shell-call-through-one-writer-decision-before-it-runs.md)
+
 - [ ] Skills feature under Agent: storage `.agents/skills`, switches in `.writer/skills.json`, every backend through the session plugin, New skill form, `skill_create`/`skill_update` with a card and secrets asked during creation, `writer-skills` skill (after nesting and secrets land). ADR [2026-12-02](docs/decisions/2026-12-02-manage-vault-and-project-skills-in-a-skills-feature-under-agent.md)
 
 - [ ] Agent secrets and nested features (decided 2026-12-02): (1) the Python sandbox nested under Agent, [ADR](docs/decisions/2026-12-02-nest-a-feature-under-its-parent-feature-with-a-parent-field-in-its-manifest.md); (2) per-secret consumers (Plugins, Agent) in the Keychain document, `run_python_online` `secrets` by name, Always allow per secret per project, output scrubbed, [ADR](docs/decisions/2026-12-02-give-each-secret-its-own-consumers-and-hand-agent-secrets-to-online-python-runs-by-name.md); phase 2 host enforcement needs its own ADR.

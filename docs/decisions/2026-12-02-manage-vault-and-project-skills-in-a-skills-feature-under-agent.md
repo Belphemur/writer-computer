@@ -209,8 +209,7 @@ The maintainer, 2026-12-02: "security matters, catching skill call and redirecti
    - The approval lives in the keyring document with the other approvals.
 3. **Catching shell runs.** A shell call that runs a file in a skill folder is refused before it runs, on every backend and in every mode. That covers any skill folder Writer lists: `.agents/skills/*/`, `.claude/skills/*/`, the home ones and Writer's bundle. "Runs" means an interpreter, or the file executed directly; the same check covers a `cd` into the folder followed by a relative run.
    - The refusal tells the agent to call `skill_run` with that skill and script.
-   - Claude: a `PreToolUse` hook, passed with the session's launch arguments (`--settings` as inline JSON, never a file in the vault or in `~/.claude`), that calls `writer hook pre-tool` and answers deny with the reason.
-   - OpenCode: the matching permission rule in the session config Writer writes, plus the server's pre-tool event if the rule cannot match on a path.
+   - How the shell is caught, for both backends and in every mode, is [Gate every agent shell call through one Writer decision](2026-12-02-gate-every-agent-shell-call-through-one-writer-decision-before-it-runs.md): a `PreToolUse` hook over Claude's stdio control channel, and OpenCode's shell always asking Writer.
    - The check is pure Rust, shared by both backends, and its cases are pinned by test vectors.
 4. **Only Python runs in the sandbox.** A script that is not Python gets the finding "Writer runs Python skill scripts only; this one cannot run". It is refused both by `skill_run` and by the shell catch. The New skill form and the `writer-skills` skill create Python scripts only.
 5. **The guidance line and `writer-skills`** tell the agent to run skill scripts with `skill_run` only, and that the shell refuses them.

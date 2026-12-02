@@ -1,0 +1,125 @@
+---
+status: accepted
+date: 2026-12-02
+decision-makers: Writer maintainers
+---
+
+# Gate every agent shell call through one Writer decision before it runs
+
+Decided in auto mode by the lead, from the maintainer's request (2026-12-02); for review.
+
+- Refines [the agent pane over stream-json](2026-11-17-build-a-first-party-agent-pane-over-the-claude-clis-stream-json-protocol.md) (the shell card) and the read-only shell decision of 2026-11-30.
+- Hardens `McpWiring::shell_denied` (ADR 2026-12-01).
+- The first rules to enforce come from the Skills addendum ([skill_run](2026-12-02-manage-vault-and-project-skills-in-a-skills-feature-under-agent.md)) and the secrets ADR ([values never leave the app](2026-12-02-give-each-secret-its-own-consumers-and-hand-agent-secrets-to-online-python-runs-by-name.md)).
+
+## Context and Problem Statement
+
+The maintainer, 2026-12-02: "check how we process the call to shell tool and see how we can properly interact with it for all agents claude code and opencode", after: "catching skill call and redirecting them is a way to do it for writer to be sure its actually running the python etc ... with the right way to have secrets".
+
+Today a shell call reaches Writer in different ways per backend, and some never reach it.
+
+**Claude (stream-json over stdio)**
+
+- `--disallowedTools Bash(<pattern>)` holds in every mode. These are static prefix patterns from `shell_denied` (`python:*`, …). `/usr/bin/python3 x.py`, `env python3 …`, `./run.py` and `bash -c '…'` all pass them.
+- `can_use_tool` reaches Writer only when the CLI decides to ask. Calls that an allow rule, accept-edits, auto or bypass already allow never reach Writer.
+- `hook_callback` control requests are answered "unsupported" (`claude_stream.rs`).
+
+**OpenCode (HTTP server)**
+
+- The session config Writer writes holds deny rules (`deny_shell`, last match wins) and empty session rules.
+- `permission.asked` events are answered by Writer itself (`modes.rs`: read-only shell, Writer's own tools, codemode in auto), or shown as a card.
+- Writer's "Always allow" there becomes OpenCode's **saved rule** (`transport.rs`, `PermissionPersist::Project` → `"always"`). Later matching calls never reach Writer.
+
+So Writer can't reliably stop a shell call that runs a skill's script, runs Python outside the sandbox, or reads a secret file, in every mode on both backends.
+
+## Decision Drivers
+
+- One decision, in pure Rust, for both backends (DRY), pinned by test vectors.
+- It holds in every permission mode, including Claude's auto and bypass, and after any "Always allow".
+- No file written in the vault, `~/.claude` or `~/.config/opencode`.
+- Fail closed when a backend can't be gated: say so, never assume.
+- Keep the fast path fast: read-only commands are still answered at once.
+
+## Considered Options
+
+- **A (chosen):** a Writer gate per backend, built on each backend's own pre-run seam.
+  - Claude: a `PreToolUse` hook registered over the existing stdio control channel.
+  - OpenCode: the shell always asks, and Writer keeps its own "Always allow".
+- **B:** more static deny patterns only. Rejected: prefix globs are easy to get around, as above.
+- **C:** a hook in a Claude settings file, or an OpenCode plugin file. Rejected: it writes another tool's config or a file in the vault. A JS plugin would also duplicate the Rust logic.
+
+## Decision Outcome
+
+1. **One gate.** `agent/shell_gate.rs` is Tauri-free. It exposes `decide(command, ctx) -> Allow | Ask | Deny { reason, redirect }`. `ctx` holds the vault root, the cwd, the skill folders Writer lists, the shell commands features replace, and the read-only rules.
+   - Rules, in order:
+     1. **deny:** runs a file inside a skill folder: an interpreter on it, executing it, or `cd` into it and then a relative run. The redirect is `skill_run`.
+     2. **deny:** a command a feature replaces, matched by program, not by prefix text: any path to `python*`, `pip`, `uv run`, `uvx`, and those behind `env` / `bash -c` when the inner text parses. The redirect is `run_python`.
+     3. **deny:** reads a Writer secret store or the IPC token: the app data `ipc/` folder, or the keychain CLI on Writer's item.
+     4. **allow:** read-only (`shell_readonly`).
+     5. **ask:** everything else.
+   - A command the gate can't parse (`$(…)`, `eval`, here-docs) that names a skill folder or a replaced program is denied.
+   - The deny reason is the text the agent sees, for example "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them".
+   - `shell_denied` becomes an input of the gate, not a separate mechanism.
+2. **Claude: a `PreToolUse` hook over stdio.**
+   - At session start, Writer sends the `initialize` control request with `hooks: {"PreToolUse": [{"matcher": "<shell tool>", "hookCallbackIds": ["writer-shell-gate"]}]}`. The shell tool comes from the tool table. This is the same channel the agent SDKs use.
+   - Each `hook_callback` for it is answered from `decide`:
+     - Deny: `permissionDecision: "deny"` with the reason.
+     - Ask: `"ask"`, so the CLI shows its own permission request and Writer's card follows.
+     - Allow: no decision, so the CLI's own rules apply.
+   - Hooks run in every permission mode, before allow rules.
+   - Writer's existing `--disallowedTools` patterns stay as a backstop.
+   - **Pin it first.** A golden fixture captured with the real CLI in a temp dir with synthetic data shows the `initialize` request accepted and a `hook_callback` for Bash. If the CLI version lacks it, Writer refuses to start a chat in auto or bypass mode with "This Claude version can't be gated; update Claude Code". It falls back to manual-only, failing closed.
+3. **OpenCode: the shell always asks Writer.**
+   - The config Writer writes gives the shell tool `ask` for every agent that has it, in every mode but Plan, where it stays denied. It never writes an allow rule for the shell, and the gate's denies come last.
+   - Each `permission.asked` for the shell is answered from `decide`:
+     - Allow: `once`.
+     - Deny: `reject` with the reason as `message`.
+     - Ask: Writer's card.
+   - **Writer's "Always allow" for a shell command is Writer's own rule.** It is stored with the chat's project in Writer's app data, matched by Writer and answered `once`. It is never OpenCode's saved rule, so a later call still meets the gate first. Existing saved shell rules from earlier versions are listed in Settings > Agent > OpenCode with Remove. Writer never edits OpenCode's own files.
+4. **Both backends use the same vectors** (`shared/shell-gate-vectors.json`), with cases such as:
+   - `python3 .agents/skills/x/scripts/run.py`
+   - `cd .agents/skills/x && ./scripts/run.py`
+   - `/usr/bin/env python3 …`
+   - `bash -c 'uv run …'`
+   - `cat ~/Library/Application Support/<id>/ipc/ipc.token`
+   - read-only commands
+5. **Logs** carry the rule's id and the program name only, never the command text, because it can contain paths and secrets typed by the agent.
+
+### Consequences
+
+- Good: one place decides every shell call for both agents, in every mode. Skill scripts go through `skill_run`, and secrets through the app.
+- Good: "Always allow" can't open a path around the gate.
+- Bad: text analysis of shell commands can't see everything. A script that writes a copy of a skill's script elsewhere and runs it is not caught. The guarantee for secrets is that values never leave the app (secrets Addendum (2)); the gate is the guard for the common paths.
+- Bad: OpenCode asks Writer for every shell call. Read-only commands are still answered at once, without a card.
+- Neutral: older OpenCode saved shell rules keep working until removed. Settings shows them.
+
+## Implementation Plan
+
+- **Order:**
+  1. after the secrets lane and the Skills lane land;
+  2. `shell_gate.rs` and its vectors;
+  3. Claude: the `initialize` hook, the `hook_callback` answer and the golden fixture;
+  4. OpenCode: config `ask`, the answers, and Writer-side "Always allow";
+  5. Settings: the list of legacy saved rules.
+- **Affected paths:**
+  - `src-tauri/src/agent/{shell_gate.rs (new), claude_stream.rs, claude_adapter.rs, runner.rs, shell_readonly.rs, mcp_wiring.rs, permission_rules.rs}`
+  - `features/opencode/rust/{config.rs, modes.rs, transport.rs}`
+  - `shared/shell-gate-vectors.json`
+  - `SPECs/native-agent-spec.md`, `SPECs/opencode-backend-spec.md`
+- **Patterns to follow:**
+  - the tool table for tool names (no Claude names in shared code: `boundary_tests.rs`);
+  - golden fixtures;
+  - the neutral "Always allow" conversion (`permission_update.rs`).
+- **Patterns to avoid:**
+  - writing `.claude/settings*.json`, `~/.config/opencode` or a plugin file;
+  - a second decision function per backend;
+  - logging command text.
+
+## Verification
+
+- [ ] The vectors pass for both backends' adapters, through the one `decide`.
+- [ ] Claude in auto and in bypass mode is denied a skill-script run, with the redirect reason (fixture plus fake transport). A CLI without hook support refuses auto and bypass with the message.
+- [ ] OpenCode: a shell call reaches Writer even after "Always allow" of a matching command, and no saved OpenCode rule is written.
+- [ ] Read-only commands still run with no card on both backends.
+- [ ] No file is written outside Writer's app data. No log line holds a command.
+- [ ] `vp check`, `vp test run`, `cargo test`, `cargo clippy -- -D warnings`, `cargo fmt --check` and `node scripts/check-adr.cjs --dir docs/decisions` pass.
