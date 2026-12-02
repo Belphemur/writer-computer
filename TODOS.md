@@ -166,6 +166,7 @@ Open code tasks.
 
 ## Backlog
 
+- [ ] Skills ADR 2026-12-01 follow-ups (its "Verification, 2026-12-02" note): `commands/skills.rs::log_report` logs the vault root on sync problems (privacy rule: classes, never paths); tests for the epoch-checked notice (`take_skills_notice`), the startup/open/setting-write wiring and a failed or safe-mode feature held out of the bundle; one isolated OpenCode run on the bundle and config Writer writes.
 - [ ] Managed skills: `remove_stale` (stale files of a current skill) still has its own confine / refuse_link / remove loop; a tampered marker entry (`a/../x`) makes that skill fail every sync instead of being skipped. Move it onto the per-file checks of `remove_marked_files` (`inside_skill_folder`).
 - [ ] OpenCode tests still flaky under extreme load only (80 CPU hogs, 6 parallel runs): `server_tests::a_late_stderr_line_is_in_the_failure_text` (a background `sleep 0.6` against the production `EXIT_WAIT` of 1.5 s) and `feature_tests::a_version_of_another_major_is_found_but_not_supported` (the version probe timeout). Give their owners per-instance waits like `ServerWaits` if CI ever hits them.
 - [ ] Idea, parked (2026-12-02): semantic search with embeddings as its own feature. First prove it beats full-text plus cheaper agent levers: [`docs/ideas/semantic-search.md`](docs/ideas/semantic-search.md).

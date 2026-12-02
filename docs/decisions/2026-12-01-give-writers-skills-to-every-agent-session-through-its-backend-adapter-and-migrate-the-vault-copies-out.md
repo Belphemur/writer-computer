@@ -184,3 +184,34 @@ Chosen: **A**.
 - **Where the setting lives.** It is in Settings > Agent, as point 5 says: its schema category is `Agent` and the Agent page lists its row. The CLI refusal points to Settings > Agent.
 - **Checks before any delete.** Every listed path is validated (inside the skill folder, no link, confined) before the first file goes; a refusal keeps the whole folder and is not a failure.
 - **The notice is pulled** by the web (`take_skills_notice`), with the window's epoch checked, so it shows exactly once and never for another vault.
+
+### Verification, 2026-12-02
+
+Checked on `writer-computer-agents` at 759ccdbd. The targeted `cargo test --lib` filters ran 93 tests, all passing. The full suites (`cargo test`, clippy, fmt, `vp check`, `vp test run`, `check-adr`) passed when that commit landed.
+
+- **Argv golden: partly.** There is no argv golden file: `shared/agent-golden/` holds event streams only, so "the argv golden pins it" in Consequences is not literally true. Two tests pin the flag instead:
+  - `agent/claude_stream.rs::the_skill_bundle_is_the_plugin_directory_of_the_session`: the argv with a bundle is the argv without one plus `--plugin-dir <bundle>`.
+  - `agent/runner_tests.rs::a_start_hands_the_bundle_to_the_backend_and_the_block_follows_it`: a fake `claude` records the flag only when there is a bundle.
+- **OpenCode order: met.** `features/opencode/rust/config.rs::the_skill_bundle_follows_the_vaults_skill_folders`.
+- **Contract: met.** `features/lifecycle_tests.rs::every_registered_backend_hands_over_the_bundle`. `SkillsAdapter` is a supertrait of `RoleAdapter` with no `Option` and no default method, so a backend without one does not compile.
+- **Bundle: met.** The `managed_skills/bundle_dir.rs` tests, and `features/lifecycle_tests.rs::the_skill_bundle_follows_what_is_live_and_a_switch_rewrites_it`.
+- **Shadowing: met.** `agent/skills.rs::a_bundled_skill_stands_for_the_vault_and_project_copies_of_its_name`, plus the web tests `agent-skills.test.tsx` and `agent-slash.test.tsx`.
+- **Migration: met.** The `managed_skills/tests.rs` cleanup and migration tests:
+  - every version in both roots is covered, including through an in-vault link;
+  - unmarked, adopted and unlisted files are kept, and a link out of the vault is left alone;
+  - nothing is removed when the setting is explicitly on;
+  - the record is written only on full success, and a failure retries;
+  - two migrations started at once run once;
+  - a damaged record migrates again;
+  - an edited file goes to the Trash.
+- **Setting off and on: met.** `a_job_acts_on_the_file_as_it_is_when_it_runs_not_on_what_its_caller_knew`.
+- **CLI: met.** `cli/tests.rs::skills_sync_refuses_while_the_vault_install_is_off` and `skills_bundle_prints_the_folder_and_the_stamp_and_writes_nothing`.
+- **Real temp-dir run: partly.**
+  - **Claude:** a fresh temp folder with `--plugin-dir` on a bundle written by Writer's code. `system/init` listed plugin `writer` from `writer@inline`, with all eight skills as `writer:<name>`. That bundle predates the `writer-<fp8>` layout.
+  - **OpenCode:** only the isolated order probe ran, with synthetic folders and a hand-written config.
+  - **Still to do:** an OpenCode run on the bundle and config Writer writes, tracked in `TODOS.md`.
+- **Not covered by a test, tracked in `TODOS.md`:**
+  - the once-per-window, epoch-checked notice;
+  - the startup, open and setting-write wiring;
+  - a failed or safe-mode feature held out of the bundle;
+  - `commands/skills.rs::log_report`, which still logs the vault root on sync problems (the install-on path).
