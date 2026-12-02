@@ -80,6 +80,7 @@ All docs except CLAUDE.md, AGENTS.md, TODOS.md, and CHANGELOG.md live in `./docs
 
 - [docs/decisions/README.md](./docs/decisions/README.md) — architecture decision records (ADRs): why the stack, plugin trust model, vault index, Bases engine and CLI are the way they are, ordered by date with status and links to specs
 - [TODOS.md](./TODOS.md) — task backlog and work-in-progress tracking
+- [docs/ideas/](./docs/ideas/README.md) — parked ideas, not planned: each says what must be proven before it becomes a spec
 - [CHANGELOG.md](./CHANGELOG.md) — user-visible changes log
 - [SPECs/](./SPECs/) — human-written feature and bug specs
 
