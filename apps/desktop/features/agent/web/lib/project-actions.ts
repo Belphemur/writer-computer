@@ -54,6 +54,14 @@ export function chooseProject(path: string | null): void {
   startNewAgentChat(path);
 }
 
+/** The new chat page's chip: moves this unstarted chat to `path` (null = the vault root), draft
+ *  kept, and makes it the default for new chats. A chat that has started cannot move: that is
+ *  `chooseProject`, a new chat in the project. */
+export function retargetChatProject(chatId: string, path: string | null): void {
+  useAgentStore.setState({ currentProjectPath: path });
+  if (!useAgentStore.getState().retargetUnstartedChat(chatId, path)) chooseProject(path);
+}
+
 /** The detail view of one project (a list row, the switcher's "Project home"). It shows that
  *  project only; the pane's current project does not change. */
 export function openProjectDetail(path: string): void {

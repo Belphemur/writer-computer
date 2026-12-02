@@ -22,7 +22,7 @@ vi.mock("../src/components/command-palette/use-search-kinds", () => ({
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ContentSearchPalette } from "../src/components/command-palette/content-search-palette";
-import { CONTENT_SEARCH_DEBOUNCE_MS } from "../src/components/command-palette/use-content-search";
+import { CONTENT_SEARCH_DEBOUNCE_MS } from "../src/hooks/use-content-search";
 import { openFileAtLine } from "../src/components/editor-area/reveal-line";
 import { activateLink, openPathAtAnchor, tagLinkTarget } from "../src/lib/link-activation";
 import {

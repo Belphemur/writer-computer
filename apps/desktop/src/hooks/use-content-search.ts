@@ -23,18 +23,34 @@ function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+/** What a surface asks of the one content search besides the words: the defaults are the palette's
+ *  (3 snippets of 140 characters, recently opened first, similar names appended). */
+export interface ContentSearchOptions {
+  /** Keep only these file kinds (the palette's chip, a scoped kind such as the chats'). */
+  kinds?: readonly string[];
+  /** Vault-relative folder: the folder and everything below it. */
+  folder?: string;
+  maxSnippets?: number;
+  snippetLen?: number;
+  recency?: boolean;
+  fuzzy?: boolean;
+}
+
 /**
  * Debounced content search with stale-response protection: every request takes a ticket and
  * only the newest ticket may write state, so a slow answer for "ha" never overwrites the
- * answer for "harbour". `kind` narrows the search to one file kind (the palette's chip). A cold
+ * answer for "harbour". `options` narrows or shapes the one `index_search` command. A cold
  * index reports `building`; the search re-runs when the backend
  * announces a full `index://changed` (the cold build finished).
  */
 export function useContentSearch(
   query: string,
   enabled: boolean,
-  kind: string | null = null,
+  options: ContentSearchOptions = {},
 ): ContentSearchState {
+  const { folder, maxSnippets = 3, snippetLen = 140, recency = true, fuzzy = true } = options;
+  // a primitive key: callers pass a fresh options object every render
+  const kindsKey = options.kinds?.join("\0") ?? "";
   const [state, setState] = useState<ContentSearchState>(IDLE);
   const [retry, setRetry] = useState(0);
   const ticket = useRef(0);
@@ -57,12 +73,13 @@ export function useContentSearch(
       indexSearch({
         query: trimmed,
         limit: RESULT_LIMIT,
-        snippetLen: 140,
-        maxSnippets: 3,
+        snippetLen,
+        maxSnippets,
         asYouType: true,
-        recency: true,
-        fuzzy: true,
-        ...(kind ? { kinds: [kind] } : {}),
+        recency,
+        fuzzy,
+        ...(kindsKey ? { kinds: kindsKey.split("\0") } : {}),
+        ...(folder ? { folder } : {}),
       }).then(
         (page) => {
           if (mine === ticket.current) {
@@ -80,7 +97,7 @@ export function useContentSearch(
       );
     }, CONTENT_SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [active, trimmed, retry, kind]);
+  }, [active, trimmed, retry, kindsKey, folder, maxSnippets, snippetLen, recency, fuzzy]);
 
   // Listener registered once per open palette; reads nothing but bumps the retry counter.
   // eslint-disable-next-line react-doctor/no-event-handler

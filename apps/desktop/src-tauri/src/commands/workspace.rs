@@ -30,6 +30,33 @@ struct IndexCompleteEvent {
     file_count: usize,
 }
 
+/// The vault index could not be built or opened (`index:failed`): the web ends "indexing" and
+/// shows the surfaces that need the index as unavailable. The reason stays in the log (it may
+/// name paths), never in the event.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IndexFailedEvent {
+    workspace: crate::watcher::WorkspaceIdentity,
+}
+
+fn emit_index_failed<R: tauri::Runtime>(
+    handle: &tauri::AppHandle<R>,
+    label: &str,
+    root: &str,
+    epoch: u64,
+) {
+    let _ = handle.emit_to(
+        label.to_string(),
+        "index:failed",
+        IndexFailedEvent {
+            workspace: crate::watcher::WorkspaceIdentity {
+                root: root.to_string(),
+                epoch,
+            },
+        },
+    );
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct TerminalLaunchSpec {
     program: OsString,
@@ -646,6 +673,7 @@ fn run_workspace_bootstrap(
         Ok(index) => index,
         Err(e) => {
             log::error!("vault index open failed for window {label}: {e}");
+            emit_index_failed(&handle, &label, &root_string, epoch);
             return;
         }
     };
@@ -653,9 +681,12 @@ fn run_workspace_bootstrap(
         if cancel.load(Ordering::Relaxed) || matches!(e, crate::index::IndexError::Cancelled) {
             return;
         }
-        // The index status carries the error (`fuzzy_search` surfaces it);
-        // the frontend keeps showing "indexing" rather than a wrong list.
+        // The index status carries the error (`fuzzy_search` surfaces it); `index:failed` tells
+        // the web to stop showing "indexing" and mark the index unavailable.
         log::error!("vault index scan failed for window {label}: {e}");
+        if epoch_is_current(&state, epoch) {
+            emit_index_failed(&handle, &label, &root_string, epoch);
+        }
         return;
     }
     if !epoch_is_current(&state, epoch) {
@@ -666,6 +697,7 @@ fn run_workspace_bootstrap(
         Ok(_) => state.names.len(),
         Err(e) => {
             log::error!("file-name mirror load failed for window {label}: {e}");
+            emit_index_failed(&handle, &label, &root_string, epoch);
             return;
         }
     };
@@ -1166,6 +1198,27 @@ mod tests {
         let mut context = tauri::test::mock_context(tauri::test::noop_assets());
         context.config_mut().app.security.asset_protocol = asset;
         tauri::test::mock_builder().build(context).unwrap()
+    }
+
+    /// A failed scan must end the web's "indexing": the event reaches the window, carries the
+    /// workspace identity the web checks, and holds no reason (it may name paths).
+    #[test]
+    fn a_failed_index_emits_index_failed_with_the_workspace_identity_only() {
+        use tauri::Listener;
+        let app = app_with_shipped_asset_scope();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&seen);
+        app.handle().listen_any("index:failed", move |e| {
+            sink.lock().push(e.payload().to_string())
+        });
+        emit_index_failed(app.handle(), "main", "/v/Vault", 7);
+        let got = seen.lock().clone();
+        assert_eq!(got.len(), 1);
+        let v: serde_json::Value = serde_json::from_str(&got[0]).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"workspace": {"root": "/v/Vault", "epoch": 7}})
+        );
     }
 
     /// Pasted chat images live in hidden folders (`.writer/chats/assets`, `<project>/.chats/assets`)

@@ -1,0 +1,11 @@
+{
+  "$comment": "Where chat notes live: a project's `<project>/.chats` and the vault's own `.writer/chats` (spec SPECs/native-agent-spec.md section 9). Rust: PROJECT_CHATS_DIR and VAULT_CHATS_DIR in src-tauri/src/code_files.rs, pinned to this file by a test. Web: chatsFolderOf in features/agent/web/lib/chat-history.ts. `vectors` pin the project-to-folder rule on both sides.",
+  "projectDir": ".chats",
+  "vaultDir": ".writer/chats",
+  "vectors": [
+    { "project": "Projects/Acme", "folder": "Projects/Acme/.chats" },
+    { "project": "Projects/Acme/", "folder": "Projects/Acme/.chats" },
+    { "project": "Notes", "folder": "Notes/.chats" },
+    { "project": null, "folder": ".writer/chats" }
+  ]
+}

@@ -24,7 +24,7 @@ import { KindChips } from "./kind-chips";
 import { cycleKindOnTab, effectiveKind, kindChoices } from "./kind-choices";
 import { NoteResultTitle } from "./note-result-title";
 import { ResultIcon } from "./result-icon";
-import { CONTENT_SEARCH_MIN_CHARS, useContentSearch } from "./use-content-search";
+import { CONTENT_SEARCH_MIN_CHARS, useContentSearch } from "@/hooks/use-content-search";
 import { useSearchKinds } from "./use-search-kinds";
 
 function Marked({ text, ranges }: { text: string; ranges: [number, number][] }) {
@@ -68,7 +68,7 @@ export function ContentSearchPalette() {
   const kinds = useSearchKinds(isOpen);
   const choices = kindChoices(kinds);
   const kind = effectiveKind(choices, sharedKind);
-  const result = useContentSearch(search, isOpen, kind);
+  const result = useContentSearch(search, isOpen, { kinds: kind ? [kind] : undefined });
   const hits = result.status === "ready" || result.status === "loading" ? result.hits : [];
 
   const listRef = useRef<HTMLDivElement>(null);

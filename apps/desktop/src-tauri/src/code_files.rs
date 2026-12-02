@@ -623,6 +623,14 @@ impl std::fmt::Display for GuardError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_chats_folders_are_the_shared_vectors() {
+        let shared: serde_json::Value =
+            serde_json::from_str(include_str!("../../shared/chats-folders.json")).unwrap();
+        assert_eq!(shared["projectDir"], PROJECT_CHATS_DIR);
+        assert_eq!(shared["vaultDir"], VAULT_CHATS_DIR);
+    }
+
     use super::*;
     use std::fs;
     use tempfile::TempDir;

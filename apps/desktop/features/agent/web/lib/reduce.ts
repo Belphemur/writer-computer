@@ -919,6 +919,11 @@ export const isBusy = (chat: Chat): boolean =>
   chat.state === "cancelling" ||
   chat.state === "starting";
 
+/** A turn is in flight, as the tab's spinner and the new chat page's dot show it: `isBusy`'s
+ *  working states and a stream that is reconnecting (a permission wait is its own state). */
+export const isWorking = (state: Chat["state"]): boolean =>
+  state === "running" || state === "starting" || state === "cancelling" || state === "reconnecting";
+
 /** Error kinds for which sending again cannot work until the user fixes something. */
 export const BLOCKING_ERROR_KINDS = ["binary-not-found", "spawn-denied", "auth"] as const;
 

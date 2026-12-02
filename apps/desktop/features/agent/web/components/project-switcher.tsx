@@ -1,6 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { usePopoverDismiss } from "@/hooks/use-popover-dismiss";
-import { usePopoverPlacement } from "@/hooks/use-popover-placement";
+import { AnchoredPopover } from "@/components/editor-area/anchored-popover";
 import { ArrowDown01Icon, Folder01Icon } from "@hugeicons/core-free-icons";
 import { openNewProjectDialog } from "@features/agent/web/hooks/agent-api";
 import {
@@ -8,6 +7,7 @@ import {
   openProjectDetail,
   openProjectsList,
 } from "@features/agent/web/lib/project-actions";
+import { VAULT_GROUP_LABEL } from "@features/agent/web/lib/chat-history";
 import { useWorkspaceRoot } from "@/hooks/use-workspace";
 import { useProjectsStore } from "@features/agent/web/stores/projects-store";
 import { Ico } from "./agent-icon";
@@ -22,7 +22,15 @@ import { ProjectRowLabel } from "./project-row";
  * chats and starts a chat in it; "No project" does the same for the vault root. The popover has
  * a filter box, "Project home" and "New project". Mounted by `ProjectSwitcherSlot` in `slots.tsx`.
  */
-export function ProjectSwitcher({ projectPath }: { projectPath: string | null }) {
+export function ProjectSwitcher({
+  projectPath,
+  onChoose = chooseProject,
+}: {
+  projectPath: string | null;
+  /** What picking a project does: the header starts a chat in it (`chooseProject`); the new chat
+   *  page moves its own unstarted chat. */
+  onChoose?: (path: string | null) => void;
+}) {
   const root = useWorkspaceRoot();
   const projects = useProjectsStore((s) => s.projects);
   const loadedRoot = useProjectsStore((s) => s.loadedRoot);
@@ -41,13 +49,6 @@ export function ProjectSwitcher({ projectPath }: { projectPath: string | null })
     if (root && loadedRoot !== root) void useProjectsStore.getState().refresh();
   }, [root, loadedRoot]);
 
-  usePopoverDismiss(wrapRef, wrapRef, () => setOpen(false), open);
-  const placement = usePopoverPlacement(wrapRef, open, {
-    width: 288,
-    side: "bottom",
-    maxHeight: 520,
-  });
-
   const vaultName = root ? (root.split("/").filter(Boolean).pop() ?? "Vault") : "Agent";
   const current = projects.find((p) => p.path === projectPath);
   const label = projectPath
@@ -57,8 +58,12 @@ export function ProjectSwitcher({ projectPath }: { projectPath: string | null })
   const options = useMemo(() => {
     const q = filter.trim().toLowerCase();
     const rows: { key: string; path: string | null; text: string; detail: string }[] = [];
-    if (q === "" || "no project".includes(q) || vaultName.toLowerCase().includes(q)) {
-      rows.push({ key: "root", path: null, text: "No project", detail: "Vault root" });
+    if (
+      q === "" ||
+      VAULT_GROUP_LABEL.toLowerCase().includes(q) ||
+      vaultName.toLowerCase().includes(q)
+    ) {
+      rows.push({ key: "root", path: null, text: VAULT_GROUP_LABEL, detail: "Vault root" });
     }
     for (const p of projects) {
       if (q === "" || p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q)) {
@@ -75,7 +80,7 @@ export function ProjectSwitcher({ projectPath }: { projectPath: string | null })
   }
 
   function choose(path: string | null) {
-    chooseProject(path);
+    onChoose(path);
     setOpen(false);
     setFilter("");
   }
@@ -103,9 +108,13 @@ export function ProjectSwitcher({ projectPath }: { projectPath: string | null })
         <Ico icon={ArrowDown01Icon} size={12} className="shrink-0 text-text-icon-muted" />
       </button>
       {open ? (
-        <div
-          style={placement}
-          className="absolute left-0 top-full z-50 mt-1 overflow-y-auto rounded-lg border border-[var(--border-color)] bg-[var(--surface-primary)] p-1 shadow-lg"
+        <AnchoredPopover
+          anchorRef={wrapRef}
+          width={288}
+          maxHeight={520}
+          role="dialog"
+          label="Projects"
+          onDismiss={() => setOpen(false)}
         >
           <input
             autoFocus
@@ -226,7 +235,7 @@ export function ProjectSwitcher({ projectPath }: { projectPath: string | null })
               New project
             </button>
           </div>
-        </div>
+        </AnchoredPopover>
       ) : null}
       {menuFor ? (
         <ProjectActionsMenu

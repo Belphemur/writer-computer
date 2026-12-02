@@ -123,8 +123,9 @@ afterEach(() => {
   container.remove();
 });
 
+// the switcher's popover is portalled to the body (`AnchoredPopover`), so lookups use `document`
 const button = (text: string, label?: string) =>
-  [...container.querySelectorAll("button")].find((b) =>
+  [...document.querySelectorAll("button")].find((b) =>
     label ? b.getAttribute("aria-label") === label : b.textContent?.trim().includes(text),
   )!;
 
@@ -162,7 +163,7 @@ describe("the one archived rule", () => {
     await act(async () =>
       container.querySelector<HTMLButtonElement>("button[aria-haspopup=listbox]")!.click(),
     );
-    const options = [...container.querySelectorAll("[role=option]")].map((o) => o.textContent);
+    const options = [...document.querySelectorAll("[role=option]")].map((o) => o.textContent);
     expect(options.some((t) => t?.includes("Acme"))).toBe(true);
     expect(options.some((t) => t?.includes("Old"))).toBe(false);
   });
@@ -387,7 +388,7 @@ describe("Project menus (switcher rows and Projects list rows)", () => {
       container.querySelector<HTMLButtonElement>("button[aria-haspopup=listbox]")!.click(),
     );
     if (viaRightClick) {
-      const row = [...container.querySelectorAll("[role=option]")].find((o) =>
+      const row = [...document.querySelectorAll("[role=option]")].find((o) =>
         o.textContent?.includes("Acme"),
       )!;
       await act(async () => {
@@ -395,7 +396,7 @@ describe("Project menus (switcher rows and Projects list rows)", () => {
       });
     } else {
       await act(async () =>
-        container
+        document
           .querySelector<HTMLButtonElement>("button[aria-label='Actions for Acme']")!
           .dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true })),
       );

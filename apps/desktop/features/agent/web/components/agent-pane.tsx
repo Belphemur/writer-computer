@@ -25,6 +25,7 @@ import { Composer } from "./composer";
 import { BranchedFromHeader } from "./branch-links";
 import { BranchDraftCard, useShowsBranchCard } from "./branch-summary-card";
 import { EmptyState } from "./empty-state";
+import { NewChatRecent } from "./new-chat-recent";
 import { PinnedStack } from "./pinned-stack";
 import { SubagentTray } from "./subagent-tray";
 import { ProjectsList } from "./projects-list";
@@ -51,6 +52,9 @@ export function AgentPane() {
   const queued = useQueuedMessage(chatId);
   const showsBranchCard = useShowsBranchCard(chatId);
   const backendId = chat?.backendId ?? DEFAULT_BACKEND_ID;
+  // no message yet: the new chat page (heading, composer and recent chats centred and scrolling)
+  const unstarted = !!chat && chat.turns.length === 0 && !chat.error && !chat.localNotice;
+  const centered = unstarted && !showsBranchCard;
   const binary = useAgentBinary(backendId);
   const [dragging, setDragging] = useState(false);
   // The chats open in this vault come back when the pane first mounts (and on a vault switch).
@@ -162,8 +166,15 @@ export function AgentPane() {
         ) : view === "history" ? (
           <HistorySlot />
         ) : chat ? (
-          <>
-            {chat.turns.length === 0 && !chat.error && !chat.localNotice ? (
+          // One body for both layouts, so the composer stays mounted (and focused) when the first
+          // message docks it: with no message the body is the page's one scroller and the heading
+          // above the composer and the recent chats below it share its height equally.
+          <div
+            data-agent-chat-body
+            data-centered={centered || undefined}
+            className={`flex min-h-0 flex-1 flex-col ${centered ? "overflow-y-auto" : ""}`}
+          >
+            {unstarted ? (
               showsBranchCard ? (
                 // a branched chat starts with its summary as the first item, under the header
                 <div
@@ -174,10 +185,7 @@ export function AgentPane() {
                   <BranchDraftCard chatId={chat.chatId} />
                 </div>
               ) : (
-                <>
-                  <BranchedFromHeader chatId={chat.chatId} className="px-4 pt-3" />
-                  <EmptyState chatId={chat.chatId} />
-                </>
+                <EmptyState chatId={chat.chatId} />
               )
             ) : (
               <Transcript chat={chat} />
@@ -186,7 +194,12 @@ export function AgentPane() {
             <SubagentTray chat={chat} />
             <Composer chat={chat} draft={draft} hasQueued={queued !== undefined} />
             <UsageLine chat={chat} />
-          </>
+            {centered && <NewChatRecent
+                // Keyed by project: a switch drops the old project's query and hits at once.
+                key={chat.projectPath ?? ""}
+                projectPath={chat.projectPath}
+              />}
+          </div>
         ) : null}
       </div>
     </aside>

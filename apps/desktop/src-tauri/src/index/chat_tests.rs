@@ -432,3 +432,80 @@ fn the_message_comments_of_a_chat_are_not_searchable_text() {
     assert_eq!(hits("secretfilename"), 0, "the `writer:*` comments are not");
     assert_eq!(hits("zebrabash"), 0);
 }
+
+#[test]
+fn a_folder_scope_keeps_only_the_chats_under_that_folder_and_no_scope_is_unchanged() {
+    let v = vault();
+    let index = v.index();
+    let hits = |q: &str, folder: Option<&str>| -> Result<Vec<String>, IndexError> {
+        let opts = SearchOptions {
+            kinds: vec!["chat".into()],
+            folder: folder.map(str::to_string),
+            ..SearchOptions::default()
+        };
+        let mut p: Vec<String> = index
+            .search(q, &opts)?
+            .hits
+            .into_iter()
+            .map(|h| h.path)
+            .collect();
+        p.sort();
+        Ok(p)
+    };
+    // no scope: both the project's chat and the vault's own, as before
+    assert_eq!(
+        hits("zebracrossing", None).unwrap(),
+        vec![OWN.to_string(), PARENT.to_string()]
+    );
+    // a project's chats folder (hidden folder, trailing slash tolerated), and the vault's own
+    assert_eq!(
+        hits("zebracrossing", Some("Projects/Demo/.chats")).unwrap(),
+        vec![PARENT.to_string()]
+    );
+    assert_eq!(
+        hits("zebracrossing", Some("Projects/Demo/.chats/")).unwrap(),
+        vec![PARENT.to_string()]
+    );
+    assert_eq!(
+        hits("zebracrossing", Some(".writer/chats")).unwrap(),
+        vec![OWN.to_string()]
+    );
+    // a sibling folder that shares the prefix is not inside it
+    assert!(hits("zebracrossing", Some("Projects/Dem"))
+        .unwrap()
+        .is_empty());
+    // a scope that climbs out is refused
+    assert!(matches!(
+        hits("zebracrossing", Some("Projects/../.writer/chats")),
+        Err(IndexError::Invalid(_))
+    ));
+}
+
+#[test]
+fn with_the_agent_off_a_folder_scope_over_the_chats_folders_finds_nothing() {
+    let v = vault();
+    let index = v.index();
+    let scoped = |folder: &str| {
+        let opts = SearchOptions {
+            kinds: vec!["chat".into()],
+            folder: Some(folder.into()),
+            ..SearchOptions::default()
+        };
+        index.search("zebracrossing", &opts).map(|p| p.hits.len())
+    };
+    assert_eq!(scoped("Projects/Demo/.chats").unwrap(), 1);
+    let mut off = crate::code_files::Policy::default();
+    off.features_off.insert("agent".into());
+    *index.shared.policy_override.lock() = Some(off);
+    index.refresh_blocking().unwrap();
+    // the kind is gone with the feature, and so are the rows under both folders
+    assert!(matches!(
+        scoped("Projects/Demo/.chats"),
+        Ok(0) | Err(IndexError::Invalid(_))
+    ));
+    assert!(matches!(
+        scoped(".writer/chats"),
+        Ok(0) | Err(IndexError::Invalid(_))
+    ));
+    *index.shared.policy_override.lock() = None;
+}

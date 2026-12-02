@@ -238,6 +238,10 @@ interface AgentState {
   setBackend: (backend: AgentBackend) => void;
   /** `backendId`: start on that backend (the user's pick, kept over a later re-resolution). */
   newChat: (projectPath?: string | null, backendId?: string) => ChatId;
+  /** Moves a chat nothing was sent in to another project (null = the vault root), keeping its
+   *  draft: the one write of an unstarted chat's project. `false`: the chat has started or is
+   *  not there, nothing changed. */
+  retargetUnstartedChat: (chatId: ChatId, path: string | null) => boolean;
   closeChat: (chatId: ChatId) => void;
   selectChat: (chatId: ChatId) => void;
   cycleChat: (delta: 1 | -1) => void;
@@ -1363,6 +1367,26 @@ export const useAgentStore = create<AgentState>((set, get) => {
       get().newChat();
     },
 
+    retargetUnstartedChat: (chatId, path) => {
+      const chat = get().chats[chatId];
+      if (!chat || hasChatStarted(chat)) return false;
+      set((s) => ({
+        chats: { ...s.chats, [chatId]: { ...chat, projectPath: path } },
+        notes: s.notes[chatId]
+          ? {
+              ...s.notes,
+              [chatId]: {
+                ...s.notes[chatId],
+                meta: { ...s.notes[chatId].meta, projectPath: path },
+              },
+            }
+          : s.notes,
+        view: "chat",
+        focusComposerTick: s.focusComposerTick + 1,
+      }));
+      return true;
+    },
+
     newChat: (projectPath, wantedBackend) => {
       // Switching project while the active chat is untouched reuses it instead of stacking
       // another empty "New chat": only its project changes (nothing to carry over). A plain
@@ -1375,21 +1399,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
         active &&
         isUntouchedChat(active, get().drafts[active.chatId])
       ) {
-        const target = projectPath ?? defaultProjectPath();
-        set((s) => ({
-          chats: { ...s.chats, [active.chatId]: { ...active, projectPath: target } },
-          notes: s.notes[active.chatId]
-            ? {
-                ...s.notes,
-                [active.chatId]: {
-                  ...s.notes[active.chatId],
-                  meta: { ...s.notes[active.chatId].meta, projectPath: target },
-                },
-              }
-            : s.notes,
-          view: "chat",
-          focusComposerTick: s.focusComposerTick + 1,
-        }));
+        get().retargetUnstartedChat(active.chatId, projectPath ?? defaultProjectPath());
         return active.chatId;
       }
       const chatId = newId();

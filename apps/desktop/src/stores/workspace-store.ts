@@ -22,6 +22,8 @@ interface WorkspaceState {
   chromeMode: WorkspaceChromeMode;
   fileCount: number;
   isIndexing: boolean;
+  /** The vault index could not be built (`index:failed`): "indexing" ended, search is unavailable. */
+  indexFailed: boolean;
   isStartupResolved: boolean;
   directoryCache: Map<string, DirEntry[]>;
   expandedDirs: Set<string>;
@@ -103,6 +105,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   chromeMode: "workspace",
   fileCount: 0,
   isIndexing: false,
+  indexFailed: false,
   isStartupResolved: false,
   directoryCache: new Map(),
   expandedDirs: new Set(),
@@ -149,6 +152,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         chromeMode: "workspace",
         fileCount: info.file_count,
         isIndexing: true,
+        indexFailed: false,
         directoryCache: new Map([[info.root, entries]]),
         expandedDirs: new Set(),
         pinnedFiles: [],
@@ -193,6 +197,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         pinnedFiles: [],
         sidebarMetadataVersion: 0,
         isIndexing: false,
+        indexFailed: false,
       }),
     );
   },
@@ -214,6 +219,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
         chromeMode: "workspace",
         fileCount: bundle.workspace.file_count,
         isIndexing: true,
+        indexFailed: false,
         directoryCache: new Map([[bundle.workspace.root, bundle.entries]]),
         expandedDirs: new Set(),
         pinnedFiles: [],

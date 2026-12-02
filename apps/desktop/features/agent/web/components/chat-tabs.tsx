@@ -25,6 +25,7 @@ import { Ico } from "./agent-icon";
 import { Spinner } from "@/components/spinner";
 import { RowMenu } from "@/components/row-menu";
 import { ProjectPathIcon } from "./project-icon";
+import { isWorking } from "@features/agent/web/lib/reduce";
 
 export async function requestCloseChat(chatId: ChatId, busy: boolean) {
   if (busy) {
@@ -53,11 +54,7 @@ function Tab({
   const state = useChatState(id);
   // a branched chat waiting for its summary shows the spinner of a running turn
   const waiting = useBranchLoad(id)?.status === "loading";
-  const busy =
-    state === "running" ||
-    state === "starting" ||
-    state === "cancelling" ||
-    state === "reconnecting";
+  const busy = isWorking(state);
   const status =
     state === "awaiting-permission"
       ? "needs permission"

@@ -1,16 +1,14 @@
-import { setAgentDraft, detectAgentBinary } from "@features/agent/web/hooks/agent-api";
+import { detectAgentBinary } from "@features/agent/web/hooks/agent-api";
 import { useAgentBackend, useAgentBinary, useAgentChat } from "@features/agent/web/hooks/use-agent";
 import { backendOrDefault } from "@features/agent/web/lib/backends";
 import type { ChatId } from "@features/agent/web/lib/events";
 import { openExternal } from "@/lib/link-activation";
+import { SparklesIcon } from "@hugeicons/core-free-icons";
+import { retargetChatProject } from "@features/agent/web/lib/project-actions";
+import { Ico } from "./agent-icon";
+import { BranchedFromHeader } from "./branch-links";
 import { Button, chooseBinary } from "./error-card";
-
-/** Static, no AI: three starting points that only fill the composer. */
-export const SUGGESTIONS = [
-  "Summarize the note I have open",
-  "Find notes related to this one and list them",
-  "Draft an outline for a new note about…",
-] as const;
+import { ProjectSwitcher } from "./project-switcher";
 
 export function BinaryMissingCard({ backendId }: { backendId: string }) {
   const backend = backendOrDefault(backendId);
@@ -38,37 +36,29 @@ export function BinaryMissingCard({ backendId }: { backendId: string }) {
   );
 }
 
+/** The heading of a chat with no message yet (spec "New chat page"): where the chat starts, with
+ *  the project switcher as a chip. The pane puts the composer right under it and the recent chats
+ *  below (`NewChatRecent`); the whole page is the one scroller. */
 export function EmptyState({ chatId }: { chatId: ChatId }) {
   const chat = useAgentChat(chatId);
   const backend = backendOrDefault(chat?.backendId);
   const binary = useAgentBinary(backend.id);
   const transport = useAgentBackend();
   return (
-    <div
-      data-agent-empty
-      className="flex min-h-0 flex-1 flex-col justify-center gap-4 overflow-y-auto px-5 py-6"
-    >
-      <div>
-        <h2 className="text-[15px] font-medium text-text-primary">Ask your agent</h2>
-        <p className="mt-1 text-[13px] leading-relaxed text-text-secondary">
-          Chat with {backend.product} in this vault. It reads your notes, and asks before it changes
-          anything. Use @ to add notes or folders as context.
-        </p>
+    <div data-agent-empty className="flex flex-1 flex-col justify-end gap-3 px-5 pt-6 pb-2">
+      <BranchedFromHeader chatId={chatId} className="" />
+      <div className="flex items-center gap-2">
+        <Ico icon={SparklesIcon} size={22} className="text-[var(--accent)]" />
+        <h2 className="text-[22px] font-medium text-text-primary">Welcome</h2>
+      </div>
+      <div className="flex flex-wrap items-center gap-x-1.5 text-[13px] text-text-secondary">
+        <span>You&apos;re starting a chat in</span>
+        <ProjectSwitcher
+          projectPath={chat?.projectPath ?? null}
+          onChoose={(path) => retargetChatProject(chatId, path)}
+        />
       </div>
       {binary?.found === false && <BinaryMissingCard backendId={backend.id} />}
-      <ul className="space-y-1.5" aria-label="Suggestions">
-        {SUGGESTIONS.map((s) => (
-          <li key={s}>
-            <button
-              type="button"
-              onClick={() => setAgentDraft(chatId, { text: s })}
-              className="w-full rounded-lg border border-[var(--line-subtler)] px-3 py-2 text-left text-[13px] text-text-secondary hover:bg-[var(--item-hover-bg)]"
-            >
-              {s}
-            </button>
-          </li>
-        ))}
-      </ul>
       {transport === "mock" && (
         <p data-agent-demo className="text-[12px] text-text-muted">
           Demo backend: replies are recorded sessions. Try the words <em>write</em> (permission),{" "}

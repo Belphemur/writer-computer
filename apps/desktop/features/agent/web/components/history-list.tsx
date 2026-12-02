@@ -132,6 +132,53 @@ function rowActions(p: RowProps): RowMenuItem[] {
   ];
 }
 
+/** The one chat title line: title (pinned mark), a running dot when `running`, the relative date.
+ *  History's rows and the new chat page's rows both draw it. */
+export function ChatTitleLine({
+  title,
+  pinned = false,
+  when,
+  titleRef,
+  running = false,
+}: {
+  title: string;
+  pinned?: boolean;
+  when: string | null;
+  titleRef?: React.Ref<HTMLSpanElement>;
+  running?: boolean;
+}) {
+  return (
+    <div className="flex items-baseline gap-2">
+      <span
+        ref={titleRef}
+        className="min-w-0 flex-1 truncate text-[13px] font-medium text-[var(--text-primary)]"
+      >
+        {pinned ? "\u{1F4CC} " : ""}
+        {title}
+      </span>
+      {running && (
+        <span
+          role="img"
+          aria-label="Running"
+          data-agent-running
+          className="size-1.5 shrink-0 self-center rounded-full bg-[var(--accent)]"
+        />
+      )}
+      {when && <span className="shrink-0 text-[11px] text-[var(--text-muted)]">{when}</span>}
+    </div>
+  );
+}
+
+/** Where a branch sits under its parent (`nestChats` depth). */
+export function branchIndent(depth: number): React.CSSProperties | undefined {
+  return depth > 0 ? { marginLeft: `${Math.min(depth, 4) * 14}px` } : undefined;
+}
+
+/** A chat's last activity as the lists show it. */
+export function chatWhen(chat: ChatSummary, now: number): string | null {
+  return formatRelativeTime(Math.floor(chat.updatedAt / 1000), Math.floor(now / 1000));
+}
+
 function ChatRow(p: RowProps) {
   const { chat } = p;
   const [draft, setDraft] = useState(chat.title);
@@ -141,13 +188,13 @@ function ChatRow(p: RowProps) {
     labelRef: titleRef,
     content: { title: chat.title },
   });
-  const when = formatRelativeTime(Math.floor(chat.updatedAt / 1000), Math.floor(p.now / 1000));
+  const when = chatWhen(chat, p.now);
   const actions = rowActions(p);
   return (
     <li
       data-agent-history-row={chat.chatId}
       data-agent-branch-depth={p.depth || undefined}
-      style={p.depth > 0 ? { marginLeft: `${Math.min(p.depth, 4) * 14}px` } : undefined}
+      style={branchIndent(p.depth)}
       data-pinned={chat.pinned || undefined}
       data-archived={chat.archived || undefined}
       onContextMenu={(e) => {
@@ -179,16 +226,7 @@ function ChatRow(p: RowProps) {
           onClick={p.onOpen}
           className="block w-full text-left"
         >
-          <div className="flex items-baseline gap-2">
-            <span
-              ref={titleRef}
-              className="min-w-0 flex-1 truncate text-[13px] font-medium text-[var(--text-primary)]"
-            >
-              {chat.pinned ? "\u{1F4CC} " : ""}
-              {chat.title}
-            </span>
-            {when && <span className="shrink-0 text-[11px] text-[var(--text-muted)]">{when}</span>}
-          </div>
+          <ChatTitleLine title={chat.title} pinned={chat.pinned} when={when} titleRef={titleRef} />
           {chat.preview && (
             <div className="truncate text-[12px] text-[var(--text-muted)]">{chat.preview}</div>
           )}

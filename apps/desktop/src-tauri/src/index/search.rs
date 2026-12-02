@@ -196,6 +196,11 @@ fn conditions(q: &ParsedQuery, o: &SearchOptions) -> Res<(String, Vec<SqlValue>)
     let mut sql = String::new();
     let mut args: Vec<SqlValue> = Vec::new();
     if let Some(folder) = o.folder.as_deref().map(|f| f.trim_matches('/')) {
+        // the scope is a prefix of vault-relative indexed paths: a `..` or `.` segment names no
+        // folder of the vault and is refused, never matched or resolved against the disk
+        if folder.split('/').any(|seg| seg == ".." || seg == ".") {
+            return Err(IndexError::Invalid(format!("invalid folder: {folder}")));
+        }
         if !folder.is_empty() {
             sql.push_str(" AND f.path >= ? AND f.path < ?");
             args.push(format!("{folder}/").into());

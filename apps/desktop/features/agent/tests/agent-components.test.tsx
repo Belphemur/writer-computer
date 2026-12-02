@@ -136,9 +136,9 @@ describe("AgentPane", () => {
     expect($("[data-agent-pane]")).toBeNull();
   });
 
-  it("a suggestion fills the composer; Enter sends; Shift+Enter does not", async () => {
+  it("typing fills the composer; Enter sends; Shift+Enter does not", async () => {
     await openPane();
-    act(() => button(/Summarize the note/).click());
+    type(null, "Summarize the note I have open");
     const ta = $("[data-agent-composer]")!;
     expect(composerText(composerView(container))).toContain("Summarize");
     key(ta, "Enter", { shiftKey: true });

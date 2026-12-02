@@ -2,6 +2,7 @@
  * Pure view logic of the history list: search, sort, group by project, clean-up candidates.
  * No React, no IO (`web/components/history-list.tsx` renders it).
  */
+import chatsFolders from "@shared/chats-folders.json";
 import type { ChatSummary } from "./events";
 
 export type HistorySort = "updated" | "created";
@@ -20,12 +21,46 @@ export function filterChats(chats: readonly ChatSummary[], query: string): ChatS
 }
 
 /** Pinned first, then newest by the chosen date, ties by id so the order is stable. */
-export function sortChats(chats: readonly ChatSummary[], by: HistorySort): ChatSummary[] {
+export function sortChats(
+  chats: readonly ChatSummary[],
+  by: HistorySort,
+  pinnedFirst = true,
+): ChatSummary[] {
   const key = (c: ChatSummary) => (by === "created" ? c.createdAt : c.updatedAt);
   return [...chats].sort(
     (a, b) =>
-      Number(b.pinned) - Number(a.pinned) || key(b) - key(a) || a.chatId.localeCompare(b.chatId),
+      (pinnedFirst ? Number(b.pinned) - Number(a.pinned) : 0) ||
+      key(b) - key(a) ||
+      a.chatId.localeCompare(b.chatId),
   );
+}
+
+/** The new chat page lists the chats of its project active within this many days. */
+export const RECENT_CHAT_DAYS = 14;
+
+/** The unarchived chats of `projectPath` (null = the vault's own) last active within
+ *  `RECENT_CHAT_DAYS` days of `now`, newest first (pins do not jump the queue). */
+export function recentChatsOf(
+  chats: readonly ChatSummary[],
+  projectPath: string | null,
+  now: number,
+): ChatSummary[] {
+  const since = now - RECENT_CHAT_DAYS * DAY_MS;
+  return sortChats(
+    chats.filter((c) => c.projectPath === projectPath && !c.archived && c.updatedAt >= since),
+    "updated",
+    false,
+  );
+}
+
+/** The vault-relative folder that holds a project's chat notes (`.chats` under the project, or
+ *  `.writer/chats` for the vault's own): the scope of the project's chat search. The names are
+ *  shared data (`shared/chats-folders.json`); Rust's `chats_folder_of` is pinned by the same
+ *  vectors. */
+export function chatsFolderOf(projectPath: string | null): string {
+  return projectPath
+    ? `${projectPath.replace(/\/+$/, "")}/${chatsFolders.projectDir}`
+    : chatsFolders.vaultDir;
 }
 
 export type ChatGroup = {

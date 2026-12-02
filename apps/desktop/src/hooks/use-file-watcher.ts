@@ -65,10 +65,21 @@ export function useFileWatcher() {
         useWorkspaceStore.setState((state) => ({
           fileCount: event.payload.fileCount,
           isIndexing: false,
+          indexFailed: false,
           sidebarMetadataVersion: state.sidebarMetadataVersion + 1,
         }));
       }
     });
+
+    // The scan or the name mirror failed: "indexing" ends, the index is marked unavailable.
+    const unlistenIndexFailed = listen<{ workspace: WorkspaceIdentity }>(
+      "index:failed",
+      (event) => {
+        if (isWorkspaceEventCurrent(event.payload.workspace, getWorkspaceEventIdentity())) {
+          useWorkspaceStore.setState({ isIndexing: false, indexFailed: true });
+        }
+      },
+    );
 
     const unlistenSidebarMetadata = listen<WriteResult>("sidebar:metadata-changed", (event) => {
       const { bumpSidebarMetadataVersion, updateEntryModifiedAt } = useWorkspaceStore.getState();
@@ -122,6 +133,7 @@ export function useFileWatcher() {
     return () => {
       void unlistenFile.then((fn) => fn());
       void unlistenIndexComplete.then((fn) => fn());
+      void unlistenIndexFailed.then((fn) => fn());
       void unlistenSidebarMetadata.then((fn) => fn());
       void unlistenSettings.then((fn) => fn());
       void unlistenWatchFailed.then((fn) => fn());
