@@ -166,6 +166,7 @@ Open code tasks.
 
 ## Backlog
 
+- [ ] Managed skills: `remove_stale` (stale files of a current skill) still has its own confine / refuse_link / remove loop; a tampered marker entry (`a/../x`) makes that skill fail every sync instead of being skipped. Move it onto the per-file checks of `remove_marked_files` (`inside_skill_folder`).
 - [ ] OpenCode tests still flaky under extreme load only (80 CPU hogs, 6 parallel runs): `server_tests::a_late_stderr_line_is_in_the_failure_text` (a background `sleep 0.6` against the production `EXIT_WAIT` of 1.5 s) and `feature_tests::a_version_of_another_major_is_found_but_not_supported` (the version probe timeout). Give their owners per-instance waits like `ServerWaits` if CI ever hits them.
 - [ ] Idea, parked (2026-12-02): semantic search with embeddings as its own feature. First prove it beats full-text plus cheaper agent levers: [`docs/ideas/semantic-search.md`](docs/ideas/semantic-search.md).
 - [ ] Refactor: one test override mechanism for the process-wide policies and switches (`code_files::TEST_POLICY` and `with_policy_for_test`, `index::Shared.policy_override`, `icons::TEST_SWITCH`), or an injected policy owner, so a test never needs to know which global a feature start, stop or settings write publishes to. Today each global has its own guard and a new publisher needs every test that reaches it wrapped (see the code-files policy race fix).
