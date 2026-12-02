@@ -1,7 +1,6 @@
 import { useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { useMenuKeyboard } from "@/hooks/use-menu-keyboard";
-import { usePopoverDismiss } from "@/hooks/use-popover-dismiss";
-import { usePopoverPlacement } from "@/hooks/use-popover-placement";
+import { AnchoredPopover } from "@/components/editor-area/anchored-popover";
 
 type DataAttrs = { [data: `data-${string}`]: unknown };
 type ButtonProps = ComponentProps<"button"> & DataAttrs;
@@ -67,7 +66,7 @@ export function ChipMenuItem({
 }
 
 /**
- * The composer's chip with a menu above it (mode, model, harness): the button, the popover's
+ * The composer's chip with a menu next to it (above when there is room, portalled) (mode, model, harness): the button, the popover's
  * placement and dismissal, and the keyboard of `useMenuKeyboard`. Content is the caller's, given
  * a `close`.
  */
@@ -88,8 +87,6 @@ export function ChipMenu({
   const wrapRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  usePopoverDismiss(wrapRef, wrapRef, () => setOpen(false), open);
-  const placement = usePopoverPlacement(wrapRef, open, { width, maxHeight });
   const onKeyDown = useMenuKeyboard(menuRef, {
     onClose: () => setOpen(false),
     returnFocusTo: buttonRef,
@@ -109,15 +106,17 @@ export function ChipMenu({
         onClick={() => setOpen((v) => !v)}
       />
       {open && (
-        <div
-          ref={menuRef}
+        <AnchoredPopover
+          anchorRef={wrapRef}
+          width={width}
+          maxHeight={maxHeight}
+          side="auto"
           role="menu"
-          aria-label={menuLabel}
-          style={placement}
-          className="absolute bottom-full left-0 z-30 mb-1 overflow-y-auto rounded-lg border border-[var(--line-subtle)] bg-[var(--surface-primary)] p-1 shadow-lg"
+          label={menuLabel}
+          onDismiss={() => setOpen(false)}
         >
-          {children(() => setOpen(false))}
-        </div>
+          <div ref={menuRef}>{children(() => setOpen(false))}</div>
+        </AnchoredPopover>
       )}
     </div>
   );

@@ -45,16 +45,16 @@ describe("the model chip on a backend with a live list", () => {
   let unregister: () => void;
   let setSetting: ReturnType<typeof vi.fn>;
   let setModel: ReturnType<typeof vi.fn>;
-  const $ = (sel: string) => container.querySelector<HTMLElement>(sel);
+  const $ = (sel: string) => document.querySelector<HTMLElement>(sel);
   /** The model rows (the effort rows carry an aria-label). */
   const items = () =>
-    [...container.querySelectorAll<HTMLElement>("[role=menuitemradio]:not([aria-label])")].map(
-      (b) => (b.textContent ?? "").replace("✓ ", ""),
+    [...document.querySelectorAll<HTMLElement>("[role=menuitemradio]:not([aria-label])")].map((b) =>
+      (b.textContent ?? "").replace("✓ ", ""),
     );
   const chip = () => $("[data-agent-model-chip]")!;
   const flush = () => act(async () => await new Promise((r) => setTimeout(r, 0)));
   const choose = async (label: RegExp) => {
-    const item = [...container.querySelectorAll<HTMLElement>("[role=menuitemradio]")].find((b) =>
+    const item = [...document.querySelectorAll<HTMLElement>("[role=menuitemradio]")].find((b) =>
       label.test((b.textContent ?? "").replace("✓ ", "")),
     )!;
     await act(async () => item.click());
@@ -165,7 +165,7 @@ describe("the model chip on a backend with a live list", () => {
     await mount({ [FIXTURE_KEYS.model]: "acme/big" });
     expect(chip().textContent).toContain("Big");
     act(() => chip().click());
-    const efforts = [...container.querySelectorAll<HTMLElement>("[aria-label^='Effort ']")].map(
+    const efforts = [...document.querySelectorAll<HTMLElement>("[aria-label^='Effort ']")].map(
       (b) => b.getAttribute("aria-label"),
     );
     expect(efforts).toEqual(["Effort Default", "Effort low", "Effort high"]);
@@ -176,7 +176,7 @@ describe("the model chip on a backend with a live list", () => {
   it("shows no effort levels for a model without variants", async () => {
     await mount({ [FIXTURE_KEYS.model]: "acme/plain" });
     act(() => chip().click());
-    expect(container.querySelectorAll("[aria-label^='Effort ']")).toHaveLength(0);
+    expect(document.querySelectorAll("[aria-label^='Effort ']")).toHaveLength(0);
   });
 
   it("picking a model before the first message sets the chat's choice with no live call", async () => {
@@ -205,7 +205,7 @@ describe("the model chip on a backend with a live list", () => {
     act(() => chip().click());
     await act(async () => $("[aria-label='Effort high']")!.click());
     act(() => chip().click());
-    const setDefault = [...container.querySelectorAll<HTMLElement>("[role=menuitem]")].find((b) =>
+    const setDefault = [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].find((b) =>
       /Set as default/.test(b.textContent ?? ""),
     )!;
     await act(async () => setDefault.click());

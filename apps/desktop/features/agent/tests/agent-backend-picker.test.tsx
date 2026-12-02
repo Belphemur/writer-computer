@@ -45,9 +45,9 @@ describe("the harness chip", () => {
   let container: HTMLElement;
   let root: Root;
   let unregister: () => void;
-  const q = (sel: string) => container.querySelector<HTMLElement>(sel);
+  const q = (sel: string) => document.querySelector<HTMLElement>(sel);
   const options = () =>
-    [...container.querySelectorAll<HTMLElement>("[data-agent-backend-option]")].map(
+    [...document.querySelectorAll<HTMLElement>("[data-agent-backend-option]")].map(
       (o) => o.dataset.agentBackendOption,
     );
 

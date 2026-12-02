@@ -126,7 +126,7 @@ describe("the store keeps the context live", () => {
 describe("ContextRing", () => {
   let container: HTMLElement;
   let root: Root;
-  const $ = (sel: string) => container.querySelector<HTMLElement>(sel);
+  const $ = (sel: string) => document.querySelector<HTMLElement>(sel);
   const flush = async () => act(async () => void (await new Promise((r) => setTimeout(r, 0))));
 
   const setChat = (chat: Chat) =>
@@ -227,5 +227,27 @@ describe("ContextRing", () => {
     await flush();
     act(() => ring().click());
     expect($("[data-agent-context-popover]")!.textContent).not.toContain("Consider starting");
+  });
+
+  it("stays open while the pointer moves from the ring into its portalled popover, closes leaving it", async () => {
+    setChat(chatWith(42_000, 200_000));
+    await flush();
+    const move = (from: Element, to: Element) =>
+      act(() => {
+        from.dispatchEvent(
+          new MouseEvent("mouseout", { bubbles: true, relatedTarget: to, cancelable: true }),
+        );
+        to.dispatchEvent(
+          new MouseEvent("mouseover", { bubbles: true, relatedTarget: from, cancelable: true }),
+        );
+      });
+    move(document.body, ring());
+    const popover = () => $("[data-agent-context-popover]");
+    expect(popover()).not.toBeNull();
+    expect(popover()!.closest("[role=dialog]")!.parentElement).toBe(document.body);
+    move(ring(), popover()!);
+    expect(popover()).not.toBeNull();
+    move(popover()!, document.body);
+    expect(popover()).toBeNull();
   });
 });

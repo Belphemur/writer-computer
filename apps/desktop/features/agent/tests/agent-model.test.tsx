@@ -52,8 +52,8 @@ describe("the model chip", () => {
   let setModel: ReturnType<typeof vi.fn>;
   let start: ReturnType<typeof vi.fn>;
   let setSetting: ReturnType<typeof vi.fn>;
-  const $ = (sel: string) => container.querySelector<HTMLElement>(sel);
-  const $$ = (sel: string) => [...container.querySelectorAll<HTMLElement>(sel)];
+  const $ = (sel: string) => document.querySelector<HTMLElement>(sel);
+  const $$ = (sel: string) => [...document.querySelectorAll<HTMLElement>(sel)];
   const flush = async (ms = 0) =>
     act(async () => void (await new Promise((r) => setTimeout(r, ms))));
   const key = (el: Element, k: string) =>

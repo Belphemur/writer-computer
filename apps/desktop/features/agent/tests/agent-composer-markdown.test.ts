@@ -153,6 +153,7 @@ describe("markdown in the composer view", () => {
           onChange: () => {},
           onCompositionStart: () => {},
           onCompositionEnd: () => {},
+          onBlur: () => {},
           onImageFiles: () => {},
         }),
       }),

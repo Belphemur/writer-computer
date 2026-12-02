@@ -1,6 +1,5 @@
 import { useRef, useState } from "react";
-import { usePopoverDismiss } from "@/hooks/use-popover-dismiss";
-import { usePopoverPlacement } from "@/hooks/use-popover-placement";
+import { AnchoredPopover } from "@/components/editor-area/anchored-popover";
 import { useAgentChat, useChatContext } from "@features/agent/web/hooks/use-agent";
 import { backendOrDefault } from "@features/agent/web/lib/backends";
 import type { ChatId } from "@features/agent/web/lib/events";
@@ -42,8 +41,6 @@ export function ContextRing({ chatId }: { chatId: ChatId }) {
     setPinned(false);
     setHover(false);
   };
-  usePopoverDismiss(wrapRef, wrapRef, close, open);
-  const placement = usePopoverPlacement(wrapRef, open, { width: 244, maxHeight: 260 });
   if (!status) return null;
 
   const summary = contextSummary(status);
@@ -104,27 +101,35 @@ export function ContextRing({ chatId }: { chatId: ChatId }) {
         </svg>
       </button>
       {open && (
-        <div
+        <AnchoredPopover
+          anchorRef={wrapRef}
+          width={244}
+          maxHeight={260}
+          side="auto"
           role="dialog"
-          aria-label="Context usage"
-          data-agent-context-popover
-          style={placement}
-          className="absolute bottom-full left-0 z-30 mb-1 rounded-lg border border-[var(--line-subtle)] bg-[var(--surface-primary)] p-3 text-[12px] shadow-lg"
+          label="Context usage"
+          onDismiss={close}
+          bare
         >
-          <p className="font-medium text-text-primary">{summary}</p>
-          {b && <TokenBreakdown usage={b} className="mt-2" />}
-          <p className="mt-2 text-[10.5px] text-text-muted">
-            {b ? "Last request to the model. " : ""}
-            {status.window === null && b
-              ? "The window size is reported after the first finished turn."
-              : `Window size as reported by ${product}.`}
-          </p>
-          {status.level === "danger" && (
-            <p role="note" className="mt-2 text-[var(--danger)]">
-              Consider starting a new chat or compacting.
+          <div
+            data-agent-context-popover
+            className="rounded-lg border border-[var(--line-subtle)] bg-[var(--surface-primary)] p-3 text-[12px] shadow-lg"
+          >
+            <p className="font-medium text-text-primary">{summary}</p>
+            {b && <TokenBreakdown usage={b} className="mt-2" />}
+            <p className="mt-2 text-[10.5px] text-text-muted">
+              {b ? "Last request to the model. " : ""}
+              {status.window === null && b
+                ? "The window size is reported after the first finished turn."
+                : `Window size as reported by ${product}.`}
             </p>
-          )}
-        </div>
+            {status.level === "danger" && (
+              <p role="note" className="mt-2 text-[var(--danger)]">
+                Consider starting a new chat or compacting.
+              </p>
+            )}
+          </div>
+        </AnchoredPopover>
       )}
     </div>
   );

@@ -197,9 +197,9 @@ describe("the MCP status display", () => {
       ]),
     );
     await act(async () => root.render(<SkillsChip chat={chat} />));
-    expect(container.querySelector("[data-agent-skills-chip]")!.textContent).toContain("⚠");
-    act(() => container.querySelector<HTMLElement>("[data-agent-skills-chip]")!.click());
-    const rows = [...container.querySelectorAll("[data-agent-mcp-row]")].map((r) => r.textContent);
+    expect(document.querySelector("[data-agent-skills-chip]")!.textContent).toContain("⚠");
+    act(() => document.querySelector<HTMLElement>("[data-agent-skills-chip]")!.click());
+    const rows = [...document.querySelectorAll("[data-agent-mcp-row]")].map((r) => r.textContent);
     expect(rows).toEqual(["notesconnected", "webneeds sign-in"]);
   });
 
@@ -212,22 +212,22 @@ describe("the MCP status display", () => {
       ]),
     );
     await act(async () => root.render(<SkillsChip chat={chat} />));
-    expect(container.querySelector("[data-agent-skills-chip]")!.textContent).not.toContain("⚠");
-    act(() => container.querySelector<HTMLElement>("[data-agent-skills-chip]")!.click());
-    const rows = [...container.querySelectorAll("[data-agent-mcp-row]")].map((r) => r.textContent);
+    expect(document.querySelector("[data-agent-skills-chip]")!.textContent).not.toContain("⚠");
+    act(() => document.querySelector<HTMLElement>("[data-agent-skills-chip]")!.click());
+    const rows = [...document.querySelectorAll("[data-agent-mcp-row]")].map((r) => r.textContent);
     expect(rows).toEqual(["notesconnected", "dboff"]);
   });
 
   it("after a reload it says the status comes with the next message, then shows the new one", async () => {
     await act(async () => root.render(<McpSection servers={null} />));
-    expect(container.querySelector("[data-agent-mcp-pending]")!.textContent).toBe(
+    expect(document.querySelector("[data-agent-mcp-pending]")!.textContent).toBe(
       "Status appears with your next message.",
     );
     await act(async () =>
       root.render(<McpSection servers={[{ name: "n", status: "connected" }]} />),
     );
-    expect(container.querySelector("[data-agent-mcp-pending]")).toBeNull();
-    expect(container.querySelector("[data-agent-mcp-row]")!.textContent).toBe("nconnected");
+    expect(document.querySelector("[data-agent-mcp-pending]")).toBeNull();
+    expect(document.querySelector("[data-agent-mcp-row]")!.textContent).toBe("nconnected");
     await act(async () => root.render(<McpSection servers={[]} />));
     expect(container.textContent).toContain("None reported");
   });

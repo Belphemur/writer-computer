@@ -107,7 +107,7 @@ export function ProjectIconPopover({
   const [error, setError] = useState<string | null>(null);
   const ref = useRef<HTMLDivElement>(null);
   usePopoverDismiss(ref, anchorRef, onClose);
-  const placement = usePopoverPlacement(anchorRef, true, {
+  const { style: placement } = usePopoverPlacement(anchorRef, true, {
     width: PANEL_WIDTH + 16,
     side: "bottom",
     maxHeight: 460,

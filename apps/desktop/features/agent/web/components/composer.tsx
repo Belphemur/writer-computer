@@ -60,8 +60,6 @@ import {
 import { applyTrigger, findTrigger, type Trigger } from "@features/agent/web/lib/trigger";
 import { getWorkspaceRoot } from "@/hooks/workspace-api";
 import { getRelativePath } from "@/lib/paths";
-import { usePopoverDismiss } from "@/hooks/use-popover-dismiss";
-import { usePopoverPlacement } from "@/hooks/use-popover-placement";
 import { fuzzySearch } from "@/lib/tauri";
 import { ComposerActions } from "./composer-actions";
 import { insertQuotesInView } from "./composer-quotes";
@@ -120,7 +118,6 @@ export function Composer({
   const wrapRef = useRef<HTMLDivElement>(null);
   /** Tokens whose "not attached" hint the user closed (the hint never blocks sending). */
   const [hintClosed, setHintClosed] = useState<ReadonlySet<string>>(new Set());
-  const menuRef = useRef<HTMLDivElement>(null);
   const focusTick = useFocusComposerTick();
 
   const activeNote = useActiveNoteRelative();
@@ -501,6 +498,10 @@ export function Composer({
         composing.current = true;
         closeMenu();
       },
+      // Not when the whole window lost focus (switching apps): the menu is there on return.
+      onBlur: () => {
+        if (document.hasFocus()) closeMenu();
+      },
       onCompositionEnd: () => {
         composing.current = false;
         dismissed.current = null;
@@ -521,30 +522,25 @@ export function Composer({
     [chatId, view],
   );
   useFocusOnTick(contentRef, focusTick);
-  usePopoverDismiss(menuRef, contentRef, closeMenu, menu !== null);
-  const placement = usePopoverPlacement(wrapRef, menu !== null, {
-    width: 520,
-    maxHeight: 224,
-    side: "top",
-    watch: menu?.trigger.start,
-    anchorX: () => {
-      const v = view.current;
-      if (!v || !menu) return null;
-      try {
-        return v.coordsAtPos(menu.trigger.start)?.left ?? null;
-      } catch {
-        return null; // no layout (not rendered yet)
-      }
-    },
-  });
+  const caretLeft = () => {
+    const v = view.current;
+    if (!v || !menu) return null;
+    try {
+      return v.coordsAtPos(menu.trigger.start)?.left ?? null;
+    } catch {
+      return null; // no layout (not rendered yet)
+    }
+  };
 
   return (
     <div ref={wrapRef} className="relative" {...selectionDrop}>
       {menu && (
         <SuggestionMenu
           id={listId}
-          menuRef={menuRef}
-          style={placement}
+          anchorRef={wrapRef}
+          onDismiss={closeMenu}
+          anchorX={caretLeft}
+          watch={menu.trigger.start}
           hint={
             menu.kind === "slash" && !menu.trigger.atStart
               ? "Mid-message: referenced by name"

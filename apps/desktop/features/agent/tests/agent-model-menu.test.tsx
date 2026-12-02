@@ -33,8 +33,8 @@ describe("the model menu", () => {
   let container: HTMLElement;
   let root: Root;
   const picked = vi.fn();
-  const q = (sel: string) => container.querySelector<HTMLElement>(sel);
-  const qa = (sel: string) => [...container.querySelectorAll<HTMLElement>(sel)];
+  const q = (sel: string) => document.querySelector<HTMLElement>(sel);
+  const qa = (sel: string) => [...document.querySelectorAll<HTMLElement>(sel)];
   const labels = () => qa("[role=menuitemradio]").map((e) => e.textContent!.replace("✓ ", ""));
 
   async function mount(models: ModelChoice[]) {

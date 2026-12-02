@@ -169,6 +169,8 @@ export type ComposerExtras = {
   onChange: (text: string, caret: number, composing: boolean) => void;
   onCompositionStart: () => void;
   onCompositionEnd: () => void;
+  /** The editor lost focus (a click on a chip, another pane): a menu that follows it closes. */
+  onBlur: () => void;
   /** Image files from a paste or an HTML5 drop (a browser drag); the composer attaches them. */
   onImageFiles: (files: File[]) => void;
 };
@@ -192,6 +194,7 @@ export function composerExtensions(extras: ComposerExtras): Extension[] {
     EditorView.domEventHandlers({
       compositionstart: () => extras.onCompositionStart(),
       compositionend: () => void setTimeout(extras.onCompositionEnd, 0),
+      blur: () => extras.onBlur(),
     }),
     EditorView.updateListener.of((u) => {
       if (u.docChanged || u.selectionSet)

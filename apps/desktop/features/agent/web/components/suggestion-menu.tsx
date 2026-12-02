@@ -1,4 +1,6 @@
-import type { CSSProperties, Ref } from "react";
+import { useEffect, type RefObject } from "react";
+import { AnchoredPopover } from "@/components/editor-area/anchored-popover";
+import { scrollIntoScroller } from "@/lib/scroll-into";
 
 export type Suggestion = {
   id: string;
@@ -15,8 +17,10 @@ export type Suggestion = {
   status?: string;
 };
 
-/** Listbox popover above the composer for `@` mentions and `/` commands. The textarea keeps
- *  focus and drives `activeIndex` (combobox pattern), so typing never leaves the composer. */
+/** Listbox popover for `@` mentions and `/` commands, portalled out of the page's scroller
+ *  (`AnchoredPopover`: above the composer when there is room, else below, never over it). The
+ *  editor keeps focus and drives `activeIndex` (combobox pattern), so typing never leaves the
+ *  composer. */
 export function SuggestionMenu({
   id,
   label,
@@ -25,8 +29,10 @@ export function SuggestionMenu({
   onPick,
   emptyText = "No matches",
   hint,
-  menuRef,
-  style,
+  anchorRef,
+  onDismiss,
+  anchorX,
+  watch,
 }: {
   id: string;
   label: string;
@@ -37,18 +43,31 @@ export function SuggestionMenu({
   emptyText?: string;
   /** A subtle line under the rows (not an option). */
   hint?: string;
-  menuRef?: Ref<HTMLDivElement>;
-  /** Placement from `usePopoverPlacement` (left, width, max height). */
-  style?: CSSProperties;
+  /** The composer: the menu opens next to it and a press on it is not "outside". */
+  anchorRef: RefObject<HTMLElement | null>;
+  onDismiss: () => void;
+  /** The caret's left edge, so the menu starts under the token; `watch` re-reads it. */
+  anchorX?: () => number | null;
+  watch?: unknown;
 }) {
+  // The arrows move `activeIndex` while focus stays in the editor: keep that row in the menu's view.
+  useEffect(() => {
+    const row = document.getElementById(`${id}-${activeIndex}`);
+    if (row) scrollIntoScroller(row, { block: "nearest" });
+  }, [id, activeIndex, items]);
   return (
-    <div
+    <AnchoredPopover
       id={id}
-      ref={menuRef}
+      anchorRef={anchorRef}
+      width={520}
+      maxHeight={224}
+      side="auto"
       role="listbox"
-      aria-label={label}
-      style={style}
-      className="absolute bottom-full z-30 mb-1 max-h-56 overflow-y-auto rounded-lg border border-[var(--line-subtle)] bg-[var(--surface-primary)] p-1 shadow-lg"
+      label={label}
+      onDismiss={onDismiss}
+      keepFocus
+      anchorX={anchorX}
+      watch={watch}
     >
       {items.length === 0 ? (
         <p className="px-2 py-1.5 text-[12.5px] text-text-muted">{emptyText}</p>
@@ -60,10 +79,8 @@ export function SuggestionMenu({
             role="option"
             title={item.title}
             aria-selected={i === activeIndex}
-            onMouseDown={(e) => {
-              e.preventDefault(); // keep focus in the textarea
-              onPick(item);
-            }}
+            // the popover's `keepFocus` stops the press from blurring the editor
+            onMouseDown={() => onPick(item)}
             className="flex cursor-pointer items-baseline gap-2 rounded-md px-2 py-1.5 text-[12.5px] aria-selected:bg-[var(--item-active-bg)]"
           >
             <span className="shrink-0 text-text-icon-muted">{item.icon}</span>
@@ -93,6 +110,6 @@ export function SuggestionMenu({
         ))
       )}
       {hint && <p className="px-2 pt-1 text-[11px] text-text-muted">{hint}</p>}
-    </div>
+    </AnchoredPopover>
   );
 }

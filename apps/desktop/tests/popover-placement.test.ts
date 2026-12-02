@@ -47,4 +47,43 @@ describe("computePlacement", () => {
     const p = computePlacement({ left: 0, top: 20, bottom: 50 }, pane, 800, { width: 200 });
     expect(p.maxHeight).toBe(120);
   });
+
+  it("an explicit side keeps its geometry: default top, floor 120", () => {
+    const p = computePlacement({ left: 0, top: 300, bottom: 330 }, pane, 800, { width: 200 });
+    expect(p).toMatchObject({ side: "top", maxHeight: 284 });
+    const b = computePlacement({ left: 0, top: 300, bottom: 330 }, pane, 800, {
+      width: 200,
+      side: "bottom",
+    });
+    expect(b).toMatchObject({ side: "bottom", maxHeight: 320 });
+  });
+
+  describe("side auto", () => {
+    const auto = (top: number, below: number, maxHeight = 320) =>
+      computePlacement({ left: 0, top, bottom: top + 30 }, pane, top + 30 + below + 16, {
+        width: 200,
+        side: "auto",
+        maxHeight,
+      });
+
+    it("opens on top when the room above holds the height", () => {
+      expect(auto(400, 100)).toMatchObject({ side: "top", maxHeight: 320 });
+    });
+
+    it("opens below when above is short and below has more room", () => {
+      expect(auto(170 + 16, 600)).toMatchObject({ side: "bottom", maxHeight: 320 });
+    });
+
+    it("takes the roomier side when neither fits, capped to that room", () => {
+      expect(auto(300 + 16, 50)).toMatchObject({ side: "top", maxHeight: 300 });
+      expect(auto(40, 200)).toMatchObject({ side: "bottom", maxHeight: 200 });
+    });
+
+    it("stays inside the window when both sides are tiny", () => {
+      const p = auto(30, 10);
+      expect(p.side).toBe("top");
+      expect(p.maxHeight).toBeLessThanOrEqual(14);
+      expect(p.maxHeight).toBeGreaterThanOrEqual(0);
+    });
+  });
 });

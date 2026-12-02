@@ -1,6 +1,6 @@
 ---
 name: writer-search
-description: Search the text of a vault with the `writer` CLI (full-text, ranked, with tag/path/file/kind/ext filters): notes, PDFs, code files and drawings. Use when the user asks to find notes, mentions, phrases, lines or a PDF's contents in the vault, or when you must locate where something is written before reading or editing it. Also use to decide between full-text search and the cheaper property, tag, link and file queries.
+description: "Search the text of a vault with the `writer` CLI (full-text, ranked, with tag/path/file/kind/ext filters): notes, PDFs, code files and drawings. Use when the user asks to find notes, mentions, phrases, lines or a PDF's contents in the vault, or when you must locate where something is written before reading or editing it. Also use to decide between full-text search and the cheaper property, tag, link and file queries."
 ---
 
 # Searching a vault with Writer

@@ -873,6 +873,23 @@ fn the_session_bundle_holds_every_bundled_skill_as_written_in_the_sources() {
     assert_eq!(stamp.version, BUNDLE_VERSION);
 }
 
+/// A bundled skill whose front matter does not parse (an unquoted `: ` in the description is
+/// invalid YAML) would list as the bare fallback "Skill" in the slash menu and Skills chip.
+#[test]
+fn every_bundled_skill_front_matter_parses_with_a_description() {
+    for skill in bundle::all() {
+        let text = skill.files[0].content;
+        let (name, description) = crate::agent::skills::parse_frontmatter(text);
+        assert_eq!(name.as_deref(), Some(skill.name), "{}: name", skill.name);
+        let description = description.unwrap_or_default();
+        assert!(
+            !description.is_empty() && description != "Skill",
+            "{}: SKILL.md front matter has no parsable description (quote it if it holds ': ')",
+            skill.name
+        );
+    }
+}
+
 #[test]
 fn bundle_fingerprint_is_current() {
     assert_eq!(

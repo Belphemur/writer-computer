@@ -50,8 +50,8 @@ let mock: ReturnType<typeof createMockAgentClient>;
 const get = () => useAgentStore.getState();
 const chat = () => get().chats[get().activeChatId!]!;
 const flush = async (ms = 0) => act(async () => void (await new Promise((r) => setTimeout(r, ms))));
-const $ = (sel: string) => container.querySelector<HTMLElement>(sel);
-const $$ = (sel: string) => [...container.querySelectorAll<HTMLElement>(sel)];
+const $ = (sel: string) => document.querySelector<HTMLElement>(sel);
+const $$ = (sel: string) => [...document.querySelectorAll<HTMLElement>(sel)];
 const button = (name: string | RegExp) =>
   $$("button").find((b) =>
     typeof name === "string"

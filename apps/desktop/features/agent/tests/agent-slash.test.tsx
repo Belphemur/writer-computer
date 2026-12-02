@@ -261,8 +261,8 @@ describe("the / menu in the composer", () => {
   let root: Root;
   let mock: ReturnType<typeof createMockAgentClient>;
   let disk: DiskSkill[];
-  const $ = (sel: string) => container.querySelector<HTMLElement>(sel);
-  const $$ = (sel: string) => [...container.querySelectorAll<HTMLElement>(sel)];
+  const $ = (sel: string) => document.querySelector<HTMLElement>(sel);
+  const $$ = (sel: string) => [...document.querySelectorAll<HTMLElement>(sel)];
   const flush = async (ms = 0) =>
     act(async () => void (await new Promise((r) => setTimeout(r, ms))));
   const type = typeInComposer;
