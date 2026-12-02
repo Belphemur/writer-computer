@@ -1,0 +1,109 @@
+//! Everything a run needs from the machine, owned, so the CLI (`writer run_python`) and the app
+//! (`python:run_online`, which runs a call that names secrets) build one the same way and a test
+//! builds one with a fake interpreter and sandbox.
+
+use super::run::{run, Context, Report};
+use super::secrets::Approver;
+use super::{Error, Limits, Request, Settings};
+use crate::features::scope::Spawner;
+use crate::platform::Os;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Looks a program up (`plugin_env::which` in the app, a fake in a test).
+pub type Find = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
+
+pub struct Engine {
+    pub os: Os,
+    /// Writer's app data folder (the engine owns `python/` in it).
+    pub data_dir: PathBuf,
+    pub settings: Settings,
+    /// The agent's child environment (secrets stripped); a run keeps a few names of it.
+    pub env: Vec<(String, String)>,
+    pub find: Find,
+    pub sandbox: Box<dyn super::Sandbox>,
+}
+
+/// `agent.python.*` from the global config file in `data_dir` (the CLI reads it like the other
+/// features' settings; the app writes it).
+pub fn settings_from_config(data_dir: &Path) -> Settings {
+    use crate::config::{read_global_bool, read_global_string};
+    Settings {
+        binary: read_global_string(data_dir, "agent.python.binary")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+        network: read_global_bool(data_dir, "agent.python.network").unwrap_or(false),
+    }
+}
+
+impl Engine {
+    /// This machine's engine: the real lookup, the host's sandbox and the agent's environment.
+    pub fn system(data_dir: PathBuf) -> Result<Engine, Error> {
+        let find = |name: &str| crate::plugin_env::which(name).ok().flatten();
+        let os = Os::current();
+        let sandbox = super::host(os, &find)?;
+        let env = crate::agent::env::child_env(
+            crate::host_env::vars_utf8().into_iter(),
+            &crate::plugin_env::login_path(),
+            None,
+        );
+        Ok(Engine {
+            os,
+            settings: settings_from_config(&data_dir),
+            data_dir,
+            env,
+            find: Arc::new(find),
+            sandbox,
+        })
+    }
+
+    /// Runs `req` over the vault `vault_root` (canonical). `network` is the tool's own (the
+    /// offline tool never has it, the online one is only served while the setting is on);
+    /// `approver` decides a request that names secrets. `spawner` owns the run's processes: the
+    /// app passes the Python feature's scope (stopping the feature, closing the vault or quitting
+    /// kills the run's process group), the CLI `Spawner::detached()`.
+    pub fn run(
+        &self,
+        vault_root: PathBuf,
+        req: &Request,
+        network: bool,
+        approver: Option<&dyn Approver>,
+        spawner: &Spawner,
+    ) -> Result<Report, Error> {
+        let mut settings = self.settings.clone();
+        settings.network = network;
+        let find = |name: &str| (self.find)(name);
+        let ctx = Context {
+            settings,
+            data_dir: self.data_dir.clone(),
+            vault_root,
+            env: self.env.clone(),
+            find: &find,
+            sandbox: self.sandbox.as_ref(),
+            spawner,
+            limits: Limits::default(),
+            secrets: approver,
+        };
+        run(&ctx, req)
+    }
+}
+
+/// `timeout=` in seconds: absent is the default; anything else is a whole number in range.
+pub fn parse_timeout(text: Option<&str>) -> Result<std::time::Duration, String> {
+    let secs = match text {
+        None => super::DEFAULT_TIMEOUT_SECS,
+        Some(t) => t
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|s| (1..=super::MAX_TIMEOUT_SECS).contains(s))
+            .ok_or_else(|| {
+                format!(
+                    "timeout= is a number of seconds from 1 to {}",
+                    super::MAX_TIMEOUT_SECS
+                )
+            })?,
+    };
+    Ok(std::time::Duration::from_secs(secs))
+}

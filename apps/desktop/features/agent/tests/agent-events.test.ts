@@ -61,6 +61,9 @@ describe("agent event contract", () => {
       "message-received", // the runner turns the CLI's echo of a queued line into this
       "subagent-started", // the runner resolves the role and the model
       "notice", // the transport's word on a start (no golden: no capture shows one)
+      "secret-request", // the runner opens it for a request that came over the socket
+      "secret-run-request", // the runner opens it when an online run asks for secrets
+      "secret-resolved", // the runner closes it when the card is answered
       "retrying", // a retry is not in the goldens (synthetic mapper tests cover it)
     ]);
     for (const t of AGENT_EVENT_TYPES) {
@@ -128,6 +131,12 @@ describe("agent event contract", () => {
           return e.model;
         case "subagent-status":
           return e.status;
+        case "secret-request":
+          return e.name;
+        case "secret-run-request":
+          return e.secrets.join(",");
+        case "secret-resolved":
+          return e.outcome;
         default: {
           const never: never = e;
           return never;

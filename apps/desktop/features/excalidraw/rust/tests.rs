@@ -55,6 +55,7 @@ impl Vaults {
             launcher: Box::new(crate::writer_cli::SystemLauncher),
             launch_wait: std::time::Duration::ZERO,
             read_stdin: fake_stdin,
+            mcp: std::sync::OnceLock::new(),
         };
         let argv: Vec<String> = line.iter().map(|s| s.to_string()).collect();
         execute(&argv, self.vault.path(), &env)

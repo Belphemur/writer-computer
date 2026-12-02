@@ -84,7 +84,7 @@ Every `graph:*` command takes `format=` (text, json or tsv; default text, use js
 
 ## Meta
 
-- `mcp` — Serve the commands as MCP tools on stdin and stdout, for an agent (one vault; not a tool itself).
+- `mcp` — Serve the commands as MCP tools on stdin and stdout, for an agent (one vault; not a tool itself). Params: `chat=` (the Writer chat this server belongs to (set by Writer; ties a request for a secret to that chat)).
 - `help` — List commands, or show help for one.
 - `version` — Show the Writer version.
 
@@ -139,7 +139,7 @@ Every `graph:*` command takes `format=` (text, json or tsv; default text, use js
 ## Python
 
 - `run_python` — Run a Python script in a sandbox and return its exit code, stdout and stderr: no network, reads only the vault files listed in files, writes only a temporary folder deleted afterwards. Prefer it to shell commands for calculations and data work. Params: `code=` (required; the script: a whole program, print what you need to see), `dependencies=` (packages, one per line, installed with uv before the run (numpy>=1.26); needs uv), `files=` (vault-relative files or folders the script may read, one per line; they appear read-only under vault/ in its working directory), `timeout=` (seconds the script may run, default 30, at most 300).
-- `run_python_online` — Like run_python, with network access, for HTTP and downloads (urllib, or requests via dependencies): prefer it to shell curl. Asks the user each time, because a script that can read listed files and reach the network can send them out. Off unless the user enabled it in settings; not on Linux yet. Params: `code=` (required; the script: a whole program, print what you need to see), `dependencies=` (packages, one per line, installed with uv before the run (numpy>=1.26); needs uv), `files=` (vault-relative files or folders the script may read, one per line; they appear read-only under vault/ in its working directory), `timeout=` (seconds the script may run, default 30, at most 300).
+- `run_python_online` — Like run_python, with network access, for HTTP and downloads (urllib, or requests via dependencies): prefer it to shell curl. Asks the user each time, because a script that can read listed files and reach the network can send them out. Takes secrets by name: You never see a secret's value: only Writer stores it and puts it in the environment of approved run_python_online runs. You only use the name. Off unless the user enabled it in settings; not on Linux yet. Params: `code=` (required; the script: a whole program, print what you need to see), `dependencies=` (packages, one per line, installed with uv before the run (numpy>=1.26); needs uv), `files=` (vault-relative files or folders the script may read, one per line; they appear read-only under vault/ in its working directory), `timeout=` (seconds the script may run, default 30, at most 300), `secrets=` (names of secrets the user stored in Writer and granted to the agent, one per line (JIRA_TOKEN). You never see a secret's value: only Writer stores it and puts it in the environment of approved run_python_online runs. You only use the name. Writer puts the value in this run's environment (os.environ["JIRA_TOKEN"]) and replaces it with [JIRA_TOKEN] in the output. Use list_secrets for the names. The first call asks the user and comes back waiting; call again with the same arguments after they answer).
 
 ## Spelling
 

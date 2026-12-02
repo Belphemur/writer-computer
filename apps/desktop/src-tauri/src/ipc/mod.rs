@@ -28,6 +28,6 @@ mod windows;
 #[cfg(test)]
 mod tests;
 
-pub use host::{BoxFuture, Host};
+pub use host::{BoxFuture, ChatHandle, Host, RunApproval};
 pub use protocol::{ErrorCode, IpcError};
 pub use registry::{boxed, Call, IpcCommand, Registry, VaultRule};

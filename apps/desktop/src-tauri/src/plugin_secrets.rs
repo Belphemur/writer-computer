@@ -17,7 +17,7 @@
 //! of the user, like Obsidian's keychain.
 //!
 //! Feature secrets (`features.<id>.<key>`, `features::secrets`) live in the same document and so
-//! in the same single item. The `features.` prefix is reserved: [`PluginSecrets::load_all`] and
+//! in the same single item. The `features.` prefix is reserved: [`PluginSecrets::load_granted`] and
 //! [`PluginSecrets::list_ids`] (what plugins and Settings > Secrets see) leave those entries out,
 //! and [`PluginSecrets::set`] / [`PluginSecrets::delete`] refuse them, so a plugin or a stray id
 //! cannot read, list or overwrite a feature's secret. Only the `feature_*` methods reach them.
@@ -26,6 +26,7 @@
 //! Windows Credential Manager caps a blob at 2560 bytes and `keyring` stores UTF-16, so the
 //! whole document is capped at 1280 UTF-8 bytes there and 64 KiB elsewhere.
 
+use crate::secret_consumers;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -34,7 +35,6 @@ use std::collections::BTreeMap;
 pub const FEATURE_PREFIX: &str = "features.";
 const DOC_ACCOUNT: &str = "secrets:v2";
 const DOC_VERSION: u32 = 2;
-const MAX_ID_LEN: usize = 256;
 const MAX_SECRET_BYTES: usize = 2048;
 const MAX_SECRETS: usize = 256;
 #[cfg(windows)]
@@ -80,22 +80,75 @@ impl SecretBackend for KeyringBackend {
 }
 
 type Secrets = BTreeMap<String, String>;
+/// `secret id -> consumers` (grants) or `secret id -> project paths` (approvals).
+type Lists = BTreeMap<String, Vec<String>>;
+
+/// The document in memory: the values, who may read each one, and the runs the user approved.
+#[derive(Clone, Default)]
+struct State {
+    secrets: Secrets,
+    /// `access`: the consumers (`secret_consumers`) a secret is granted to. No entry: the default
+    /// rule ([`secret_consumers::PLUGINS`] only), which is what every secret had before grants.
+    access: Lists,
+    /// `approvals`: per secret, the projects (canonical paths) where the user chose "Always
+    /// allow" for an online run that uses it. [`NO_SECRET_RUNS`] holds the projects approved for
+    /// runs that use no secret. Only the user's own actions write it.
+    approvals: Lists,
+}
+
+/// The `approvals` key of the runs that use no secret. It can never be an agent secret's name (an
+/// env-shaped name starts with a letter), so it cannot collide with one.
+pub const NO_SECRET_RUNS: &str = "*";
 
 pub struct PluginSecrets {
     backend: Box<dyn SecretBackend>,
     /// The cached document (`None` until a read succeeded). Also serialises read-modify-write.
-    cache: Mutex<Option<Secrets>>,
+    cache: Mutex<Option<State>>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Doc {
     version: u32,
     secrets: Secrets,
+    /// Optional: an older Writer ignores them, a document without them has the default rule.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    access: Lists,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    approvals: Lists,
+}
+
+/// One secret as Settings shows it: the name and the consumers that may read it, never a value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SecretEntry {
+    pub id: String,
+    pub consumers: Vec<String>,
+}
+
+/// Values handed to one consumer; no `Display` and a redacted `Debug`, so a log line or an error
+/// that formats it cannot leak a value.
+#[derive(Default)]
+pub struct SecretValues(pub BTreeMap<String, String>);
+
+impl std::fmt::Debug for SecretValues {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SecretValues(<{} redacted>)", self.0.len())
+    }
+}
+
+/// The answer of [`PluginSecrets::values_for`]: the values of the names the consumer may read, and
+/// the names it may not (unknown or not granted), in the order given. Names only.
+#[derive(Debug, Default)]
+pub struct Lookup {
+    pub values: SecretValues,
+    pub refused: Vec<String>,
 }
 
 fn check_id(id: &str) -> Result<(), String> {
-    if id.is_empty() || id.len() > MAX_ID_LEN || id.chars().any(|c| c.is_control()) {
-        return Err("EINVAL: secret id must be 1-256 characters without control characters".into());
+    let max = secret_consumers::rules().id_max_length;
+    if id.is_empty() || id.len() > max || id.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "EINVAL: secret id must be 1-{max} characters without control characters"
+        ));
     }
     Ok(())
 }
@@ -109,6 +162,16 @@ fn check_plugin_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A plugin never creates, overwrites or deletes an env-shaped name (`JIRA_TOKEN`): those names
+/// belong to the user and the agent, so a plugin cannot get in first under the name of a secret the
+/// user will later type into a card.
+fn check_not_env_shaped(id: &str) -> Result<(), String> {
+    if secret_consumers::is_env_name(id) {
+        return Err("EACCES: names like JIRA_TOKEN belong to the user and the agent".into());
+    }
+    Ok(())
+}
+
 fn check_feature_key(key: &str) -> Result<(), String> {
     if !key.starts_with(FEATURE_PREFIX) {
         return Err(format!(
@@ -118,10 +181,12 @@ fn check_feature_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn encode(secrets: &Secrets) -> Result<String, String> {
+fn encode(state: &State) -> Result<String, String> {
     let raw = serde_json::to_string(&Doc {
         version: DOC_VERSION,
-        secrets: secrets.clone(),
+        secrets: state.secrets.clone(),
+        access: state.access.clone(),
+        approvals: state.approvals.clone(),
     })
     .map_err(|_| "EIO: could not encode the secrets".to_string())?;
     if raw.len() > MAX_DOC_BYTES {
@@ -130,6 +195,34 @@ fn encode(secrets: &Secrets) -> Result<String, String> {
         ));
     }
     Ok(raw)
+}
+
+impl State {
+    /// The consumers `id` is granted to: its `access` entry, else the default rule.
+    fn grants(&self, id: &str) -> Vec<String> {
+        self.access
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| vec![secret_consumers::PLUGINS.to_string()])
+    }
+
+    fn granted(&self, id: &str, consumer: &str) -> bool {
+        match self.access.get(id) {
+            Some(list) => list.iter().any(|c| c == consumer),
+            None => consumer == secret_consumers::PLUGINS,
+        }
+    }
+
+    /// Takes `id` out with its grants and approvals.
+    fn forget(&mut self, id: &str) -> bool {
+        self.access.remove(id);
+        self.approvals.remove(id);
+        self.secrets.remove(id).is_some()
+    }
+}
+
+fn plugin_visible(id: &str) -> bool {
+    !id.starts_with(FEATURE_PREFIX)
 }
 
 impl PluginSecrets {
@@ -147,14 +240,18 @@ impl PluginSecrets {
 
     /// Reads the document into the cache if it is not there yet. A failed read leaves the
     /// cache empty so the next call tries again.
-    fn loaded<'a>(&self, guard: &'a mut Option<Secrets>) -> Result<&'a mut Secrets, String> {
+    fn loaded<'a>(&self, guard: &'a mut Option<State>) -> Result<&'a mut State, String> {
         if guard.is_none() {
-            let secrets = match self.backend.get(DOC_ACCOUNT)? {
-                None => Secrets::new(),
+            let state = match self.backend.get(DOC_ACCOUNT)? {
+                None => State::default(),
                 // Corrupt = error, never empty: writing over it would destroy the user's keys.
                 // The parse error is not echoed: it can quote document content.
                 Some(raw) => match serde_json::from_str::<Doc>(&raw) {
-                    Ok(d) if d.version == DOC_VERSION => d.secrets,
+                    Ok(d) if d.version == DOC_VERSION => State {
+                        secrets: d.secrets,
+                        access: d.access,
+                        approvals: d.approvals,
+                    },
                     Ok(_) => return Err("EIO: the secret store has an unsupported version".into()),
                     Err(e) => {
                         return Err(format!(
@@ -165,67 +262,263 @@ impl PluginSecrets {
                     }
                 },
             };
-            *guard = Some(secrets);
+            *guard = Some(state);
         }
         Ok(guard.as_mut().expect("just loaded"))
     }
 
-    /// Every plugin secret as `id -> value` (a feature's secrets are never in it).
-    pub fn load_all(&self) -> Result<Secrets, String> {
+    /// Every secret `consumer` may read, as `id -> value` (a feature's secrets are never in it).
+    /// The plugin host asks for [`secret_consumers::PLUGINS`]: a secret granted to others only is
+    /// not in the answer.
+    pub fn load_granted(&self, consumer: &str) -> Result<Secrets, String> {
         let mut g = self.cache.lock();
-        Ok(self
-            .loaded(&mut g)?
+        let st = self.loaded(&mut g)?;
+        Ok(st
+            .secrets
             .iter()
-            .filter(|(id, _)| !id.starts_with(FEATURE_PREFIX))
+            .filter(|(id, _)| plugin_visible(id) && st.granted(id, consumer))
             .map(|(id, v)| (id.clone(), v.clone()))
             .collect())
     }
 
-    /// Ids of the plugin secrets, sorted. The Settings UI lists names only.
+    /// Ids of the plugin secrets, sorted. Names only.
     pub fn list_ids(&self) -> Result<Vec<String>, String> {
         let mut g = self.cache.lock();
         Ok(self
             .loaded(&mut g)?
+            .secrets
             .keys()
-            .filter(|id| !id.starts_with(FEATURE_PREFIX))
+            .filter(|id| plugin_visible(id))
+            .cloned()
+            .collect())
+    }
+
+    /// The secrets Settings lists, with the consumers each is granted to.
+    pub fn list_entries(&self) -> Result<Vec<SecretEntry>, String> {
+        let mut g = self.cache.lock();
+        let st = self.loaded(&mut g)?;
+        Ok(st
+            .secrets
+            .keys()
+            .filter(|id| plugin_visible(id))
+            .map(|id| SecretEntry {
+                id: id.clone(),
+                consumers: st.grants(id),
+            })
+            .collect())
+    }
+
+    /// The values of `names` for `consumer`: those it may read, and the names it may not (unknown,
+    /// or not granted). The one read an agent run uses, so one rule decides both.
+    pub fn values_for(&self, consumer: &str, names: &[String]) -> Result<Lookup, String> {
+        let mut g = self.cache.lock();
+        let st = self.loaded(&mut g)?;
+        let mut out = Lookup::default();
+        for name in names {
+            match st.secrets.get(name) {
+                Some(v) if plugin_visible(name) && st.granted(name, consumer) => {
+                    out.values.0.insert(name.clone(), v.clone());
+                }
+                _ => out.refused.push(name.clone()),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The names granted to `consumer`, sorted.
+    pub fn names_granted(&self, consumer: &str) -> Result<Vec<String>, String> {
+        let mut g = self.cache.lock();
+        let st = self.loaded(&mut g)?;
+        Ok(st
+            .secrets
+            .keys()
+            .filter(|id| plugin_visible(id) && st.granted(id, consumer))
             .cloned()
             .collect())
     }
 
     /// Writes `next` as the whole document, then makes it the cache.
-    fn commit(&self, guard: &mut Option<Secrets>, next: Secrets) -> Result<(), String> {
+    fn commit(&self, guard: &mut Option<State>, next: State) -> Result<(), String> {
         let raw = encode(&next)?;
         self.backend.set(DOC_ACCOUNT, &raw)?;
         *guard = Some(next);
         Ok(())
     }
 
-    /// Sets a plugin secret. A reserved (`features.`) id is refused.
+    /// A plugin sets its secret. A reserved (`features.`) id is refused, and so is a secret that
+    /// exists and is not granted to Plugins: a plugin never overwrites what it may not read. A
+    /// plugin creates a secret under the default rule and cannot change any grant.
     pub fn set(&self, id: &str, value: &str) -> Result<(), String> {
         check_plugin_id(id)?;
-        self.put(id, value)
+        check_not_env_shaped(id)?;
+        self.put(id, value, Who::Plugin)
     }
 
     pub fn delete(&self, id: &str) -> Result<(), String> {
         check_plugin_id(id)?;
-        self.remove(id)
+        check_not_env_shaped(id)?;
+        self.remove(id, Who::Plugin)
+    }
+
+    /// The user adds or replaces a secret in Settings. A new one starts granted to no consumer
+    /// (the user turns each on); a replaced one keeps its grants and approvals.
+    pub fn user_set(&self, id: &str, value: &str) -> Result<(), String> {
+        check_plugin_id(id)?;
+        self.put(id, value, Who::User)
+    }
+
+    pub fn user_delete(&self, id: &str) -> Result<(), String> {
+        check_plugin_id(id)?;
+        self.remove(id, Who::User)
+    }
+
+    /// The user turns `consumer` on or off for `id`. `consumer.check` can refuse a secret that
+    /// consumer cannot use (the agent's name and length rules); turning off never fails on it.
+    /// Turning the agent off also forgets its approvals for the secret (no other consumer's).
+    pub fn set_access(
+        &self,
+        id: &str,
+        consumer: &secret_consumers::Consumer,
+        on: bool,
+    ) -> Result<(), String> {
+        check_plugin_id(id)?;
+        let mut g = self.cache.lock();
+        let mut next = self.loaded(&mut g)?.clone();
+        let Some(value) = next.secrets.get(id) else {
+            return Err("ENOENT: no such secret".into());
+        };
+        if on {
+            (consumer.check)(id, value)?;
+        }
+        let mut list = next.grants(id);
+        list.retain(|c| c != consumer.id);
+        if on {
+            list.push(consumer.id.to_string());
+            list.sort();
+        } else if consumer.id == secret_consumers::AGENT {
+            // "Always allow" is for the agent's runs: only turning the agent off forgets it
+            next.approvals.remove(id);
+        }
+        next.access.insert(id.to_string(), list);
+        self.commit(&mut g, next)
+    }
+
+    /// The user answers a secret request: saves `value` under `id` and grants it to `consumer`
+    /// ONLY, in one write: the secret's access becomes exactly that consumer, so a plugin that
+    /// created the name first, or a consumer the user had turned on, can no longer read the value
+    /// the user just typed. Nothing is approved for any run.
+    pub fn user_save_granted(
+        &self,
+        id: &str,
+        value: &str,
+        consumer: &secret_consumers::Consumer,
+    ) -> Result<(), String> {
+        check_plugin_id(id)?;
+        check_id(id)?;
+        (consumer.check)(id, value)?;
+        self.put_with(id, value, Who::User, |st| {
+            st.access
+                .insert(id.to_string(), vec![consumer.id.to_string()]);
+        })
+    }
+
+    /// Grants an existing secret to `consumer` (the "grant it" answer of a request).
+    pub fn grant_existing(
+        &self,
+        id: &str,
+        consumer: &secret_consumers::Consumer,
+    ) -> Result<(), String> {
+        self.set_access(id, consumer, true)
+    }
+
+    /// Is every secret in `names` approved for `project` (a run with none: the project's
+    /// no-secret approval)?
+    pub fn approved(&self, project: &str, names: &[String]) -> Result<bool, String> {
+        let mut g = self.cache.lock();
+        let st = self.loaded(&mut g)?;
+        let has = |key: &str| {
+            st.approvals
+                .get(key)
+                .is_some_and(|ps| ps.iter().any(|p| p == project))
+        };
+        Ok(if names.is_empty() {
+            has(NO_SECRET_RUNS)
+        } else {
+            names.iter().all(|n| has(n))
+        })
+    }
+
+    /// "Always allow" for a run: remembers `project` for each of `names` (the no-secret key when
+    /// there are none). A name that is not a stored secret is refused, so a card cannot approve
+    /// what does not exist.
+    pub fn approve(&self, project: &str, names: &[String]) -> Result<(), String> {
+        check_id(project)?;
+        let mut g = self.cache.lock();
+        let mut next = self.loaded(&mut g)?.clone();
+        let keys: Vec<String> = if names.is_empty() {
+            vec![NO_SECRET_RUNS.to_string()]
+        } else {
+            for n in names {
+                if !next.secrets.contains_key(n) {
+                    return Err("ENOENT: no such secret".into());
+                }
+            }
+            names.to_vec()
+        };
+        for k in keys {
+            let list = next.approvals.entry(k).or_default();
+            if !list.iter().any(|p| p == project) {
+                list.push(project.to_string());
+                list.sort();
+            }
+        }
+        self.commit(&mut g, next)
+    }
+
+    /// Forgets one approval (`secret` may be [`NO_SECRET_RUNS`]).
+    pub fn revoke(&self, secret: &str, project: &str) -> Result<(), String> {
+        let mut g = self.cache.lock();
+        let mut next = self.loaded(&mut g)?.clone();
+        let Some(list) = next.approvals.get_mut(secret) else {
+            return Ok(());
+        };
+        let before = list.len();
+        list.retain(|p| p != project);
+        if list.len() == before {
+            return Ok(());
+        }
+        if list.is_empty() {
+            next.approvals.remove(secret);
+        }
+        self.commit(&mut g, next)
+    }
+
+    /// Every approval as `(secret, project)`, for the revoke list.
+    pub fn approval_list(&self) -> Result<Vec<(String, String)>, String> {
+        let mut g = self.cache.lock();
+        Ok(self
+            .loaded(&mut g)?
+            .approvals
+            .iter()
+            .flat_map(|(s, ps)| ps.iter().map(move |p| (s.clone(), p.clone())))
+            .collect())
     }
 
     /// The value of a feature secret (`key` is the full `features.<id>.<key>`), if set.
     pub fn feature_get(&self, key: &str) -> Result<Option<String>, String> {
         check_feature_key(key)?;
         let mut g = self.cache.lock();
-        Ok(self.loaded(&mut g)?.get(key).cloned())
+        Ok(self.loaded(&mut g)?.secrets.get(key).cloned())
     }
 
     pub fn feature_set(&self, key: &str, value: &str) -> Result<(), String> {
         check_feature_key(key)?;
-        self.put(key, value)
+        self.put(key, value, Who::Feature)
     }
 
     pub fn feature_delete(&self, key: &str) -> Result<(), String> {
         check_feature_key(key)?;
-        self.remove(key)
+        self.remove(key, Who::Feature)
     }
 
     /// Which of `keys` (full feature keys) hold a value. Names only, never values.
@@ -234,12 +527,24 @@ impl PluginSecrets {
         let doc = self.loaded(&mut g)?;
         Ok(keys
             .iter()
-            .filter(|k| doc.contains_key(*k))
+            .filter(|k| doc.secrets.contains_key(*k))
             .cloned()
             .collect())
     }
 
-    fn put(&self, id: &str, value: &str) -> Result<(), String> {
+    fn put(&self, id: &str, value: &str, who: Who) -> Result<(), String> {
+        self.put_with(id, value, who, |_| {})
+    }
+
+    /// The one write of a value. `also` edits the next state before it is committed (a grant that
+    /// goes in the same write as the value).
+    fn put_with(
+        &self,
+        id: &str,
+        value: &str,
+        who: Who,
+        also: impl FnOnce(&mut State),
+    ) -> Result<(), String> {
         check_id(id)?;
         if value.len() > MAX_SECRET_BYTES {
             return Err(format!(
@@ -249,22 +554,46 @@ impl PluginSecrets {
         let mut g = self.cache.lock();
         // Never writes unless the full document was read first: no partial overwrite.
         let mut next = self.loaded(&mut g)?.clone();
-        if !next.contains_key(id) && next.len() >= MAX_SECRETS {
+        let exists = next.secrets.contains_key(id);
+        if who == Who::Plugin && exists && !next.granted(id, secret_consumers::PLUGINS) {
+            return Err("EACCES: this secret is not granted to plugins".into());
+        }
+        if !exists && next.secrets.len() >= MAX_SECRETS {
             return Err(format!("EINVAL: at most {MAX_SECRETS} secrets"));
         }
-        next.insert(id.to_string(), value.to_string());
+        if !exists && who == Who::User {
+            // a secret added by hand starts with every consumer off
+            next.access.insert(id.to_string(), Vec::new());
+        }
+        next.secrets.insert(id.to_string(), value.to_string());
+        also(&mut next);
         self.commit(&mut g, next)
     }
 
-    fn remove(&self, id: &str) -> Result<(), String> {
+    fn remove(&self, id: &str, who: Who) -> Result<(), String> {
         check_id(id)?;
         let mut g = self.cache.lock();
         let mut next = self.loaded(&mut g)?.clone();
-        if next.remove(id).is_none() {
+        if who == Who::Plugin
+            && next.secrets.contains_key(id)
+            && !next.granted(id, secret_consumers::PLUGINS)
+        {
+            return Err("EACCES: this secret is not granted to plugins".into());
+        }
+        if !next.forget(id) {
             return Ok(());
         }
         self.commit(&mut g, next)
     }
+}
+
+/// Who writes: a plugin (bound by the grants), the user (Settings, a request card) or a built-in
+/// feature (its own reserved keys).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Who {
+    Plugin,
+    User,
+    Feature,
 }
 
 #[cfg(test)]
@@ -305,7 +634,7 @@ mod tests {
     #[test]
     fn fresh_install_is_empty_and_writes_nothing() {
         let (s, f) = secrets();
-        assert!(s.load_all().unwrap().is_empty());
+        assert!(s.load_granted("plugins").unwrap().is_empty());
         assert!(s.list_ids().unwrap().is_empty());
         assert!(f.map.lock().is_empty());
     }
@@ -316,7 +645,7 @@ mod tests {
         s.set("openai", "k1").unwrap();
         s.set("anthropic", "k2").unwrap();
         s.set("openai", "k3").unwrap();
-        assert_eq!(s.load_all().unwrap()["openai"], "k3");
+        assert_eq!(s.load_granted("plugins").unwrap()["openai"], "k3");
         assert_eq!(s.list_ids().unwrap(), ["anthropic", "openai"]);
         s.delete("openai").unwrap();
         s.delete("openai").unwrap();
@@ -339,12 +668,12 @@ mod tests {
         s.set("a", "1").unwrap();
         *f.gets.lock() = 0;
         let again = PluginSecrets::new(Box::new(f.clone()));
-        again.load_all().unwrap();
+        again.load_granted("plugins").unwrap();
         again.list_ids().unwrap();
         again.set("b", "2").unwrap();
         again.delete("b").unwrap();
         assert_eq!(*f.gets.lock(), 1);
-        assert_eq!(again.load_all().unwrap()["a"], "1");
+        assert_eq!(again.load_granted("plugins").unwrap()["a"], "1");
     }
 
     #[test]
@@ -352,7 +681,7 @@ mod tests {
         let (s, f) = secrets();
         f.set("__index__", r#"["old"]"#).unwrap();
         f.set("secret:old", "legacy-value").unwrap();
-        assert!(s.load_all().unwrap().is_empty());
+        assert!(s.load_granted("plugins").unwrap().is_empty());
         s.set("new", "v").unwrap();
         assert_eq!(s.list_ids().unwrap(), ["new"]);
         assert_eq!(f.get("secret:old").unwrap().unwrap(), "legacy-value");
@@ -363,7 +692,7 @@ mod tests {
         for bad in ["{not json", r#"{"version":1,"secrets":{}}"#, "[1,2]"] {
             let (s, f) = secrets();
             f.set(DOC_ACCOUNT, bad).unwrap();
-            assert!(s.load_all().is_err());
+            assert!(s.load_granted("plugins").is_err());
             assert!(s.list_ids().is_err());
             assert!(s.set("a", "1").is_err());
             assert!(s.delete("a").is_err());
@@ -377,12 +706,12 @@ mod tests {
         s.set("a", "1").unwrap();
         let s = PluginSecrets::new(Box::new(f.clone()));
         *f.fail.lock() = Some("user canceled".into());
-        assert!(s.load_all().is_err());
+        assert!(s.load_granted("plugins").is_err());
         assert!(s.set("b", "2").is_err());
         assert!(s.delete("a").is_err());
         *f.fail.lock() = None;
         // the retry works without a restart, and nothing was lost or overwritten
-        assert_eq!(s.load_all().unwrap().len(), 1);
+        assert_eq!(s.load_granted("plugins").unwrap().len(), 1);
         s.set("b", "2").unwrap();
         assert_eq!(s.list_ids().unwrap(), ["a", "b"]);
     }
@@ -455,7 +784,7 @@ mod tests {
             &format!(r#"{{"version":"{secret}","secrets":{{}}}}"#),
         )
         .unwrap();
-        let e = s2.load_all().unwrap_err();
+        let e = s2.load_granted("plugins").unwrap_err();
         assert!(!e.contains(secret), "{e}");
         let e = s2.set("c", "v").unwrap_err();
         assert!(!e.contains(secret), "{e}");
@@ -473,7 +802,7 @@ mod tests {
         assert_eq!(s.feature_get("features.x.other").unwrap(), None);
         // plugins and Settings > Secrets see the plugin secret only
         assert_eq!(s.list_ids().unwrap(), ["plug"]);
-        assert_eq!(s.load_all().unwrap().len(), 1);
+        assert_eq!(s.load_granted("plugins").unwrap().len(), 1);
         // and cannot reach a feature's secret, nor the other way round
         assert!(s.set("features.x.token", "evil").is_err());
         assert!(s.delete("features.x.token").is_err());
@@ -488,6 +817,301 @@ mod tests {
         assert_eq!(s.feature_get("features.x.token").unwrap(), None);
         // still exactly one keychain item
         assert_eq!(f.map.lock().keys().collect::<Vec<_>>(), [DOC_ACCOUNT]);
+    }
+
+    const PLUGINS: secret_consumers::Consumer = secret_consumers::Consumer {
+        id: "plugins",
+        label: "Plugins",
+        check: secret_consumers::any_secret,
+    };
+    const AGENT: secret_consumers::Consumer = secret_consumers::Consumer {
+        id: "agent",
+        label: "Agent",
+        check: |id, value| {
+            if secret_consumers::is_env_name(id) && value.len() >= 8 {
+                Ok(())
+            } else {
+                Err("EINVAL: not usable by the agent".into())
+            }
+        },
+    };
+
+    fn doc(f: &Fake) -> serde_json::Value {
+        serde_json::from_str(&f.get(DOC_ACCOUNT).unwrap().unwrap()).unwrap()
+    }
+
+    fn grants_of(s: &PluginSecrets, id: &str) -> Vec<String> {
+        s.list_entries()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == id)
+            .unwrap()
+            .consumers
+    }
+
+    const SENTINEL: &str = "sentinel-Zq93-VALUE";
+
+    #[test]
+    fn a_hand_added_secret_starts_with_no_consumer_and_an_existing_one_keeps_plugins() {
+        let (_, f) = secrets();
+        // a document from before grants has no `access`: every secret keeps Plugins
+        f.set(DOC_ACCOUNT, r#"{"version":2,"secrets":{"old":"o"}}"#)
+            .unwrap();
+        let s = PluginSecrets::new(Box::new(f.clone()));
+        assert_eq!(grants_of(&s, "old"), ["plugins"]);
+        // a plugin creates its own key under the default rule, and writes no grant
+        s.set("plug", "p").unwrap();
+        assert_eq!(grants_of(&s, "plug"), ["plugins"]);
+        assert!(doc(&f).get("access").is_none());
+        // the user adds one by hand: an explicit empty list
+        s.user_set("JIRA_TOKEN", SENTINEL).unwrap();
+        assert!(grants_of(&s, "JIRA_TOKEN").is_empty());
+        assert_eq!(doc(&f)["access"]["JIRA_TOKEN"], serde_json::json!([]));
+        // replacing it keeps its grants
+        s.set_access("JIRA_TOKEN", &AGENT, true).unwrap();
+        s.user_set("JIRA_TOKEN", "another-87654321").unwrap();
+        assert_eq!(grants_of(&s, "JIRA_TOKEN"), ["agent"]);
+    }
+
+    #[test]
+    fn a_toggle_takes_effect_at_once_and_is_written_to_the_document() {
+        let (s, f) = secrets();
+        s.user_set("JIRA_TOKEN", SENTINEL).unwrap();
+        s.set("plug", "p").unwrap();
+        // not granted to plugins: not what the plugin host loads
+        assert_eq!(
+            s.load_granted("plugins")
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["plug"]
+        );
+        s.set_access("JIRA_TOKEN", &PLUGINS, true).unwrap();
+        assert_eq!(s.load_granted("plugins").unwrap().len(), 2);
+        s.set_access("JIRA_TOKEN", &PLUGINS, false).unwrap();
+        assert_eq!(s.load_granted("plugins").unwrap().len(), 1);
+        s.set_access("JIRA_TOKEN", &AGENT, true).unwrap();
+        assert_eq!(
+            doc(&f)["access"]["JIRA_TOKEN"],
+            serde_json::json!(["agent"])
+        );
+        assert_eq!(
+            s.names_granted("agent").unwrap(),
+            ["JIRA_TOKEN"],
+            "read at once"
+        );
+    }
+
+    #[test]
+    fn a_plugin_cannot_read_write_delete_or_grant_what_is_not_granted_to_it() {
+        let (s, f) = secrets();
+        s.user_set("JIRA_TOKEN", SENTINEL).unwrap();
+        s.set_access("JIRA_TOKEN", &AGENT, true).unwrap();
+        let before = f.get(DOC_ACCOUNT).unwrap();
+        // reads nothing of it, overwrites nothing, deletes nothing
+        assert!(s.load_granted("plugins").unwrap().is_empty());
+        assert!(s
+            .set("JIRA_TOKEN", "evil-evil-evil")
+            .unwrap_err()
+            .starts_with("EACCES"));
+        assert!(s.delete("JIRA_TOKEN").unwrap_err().starts_with("EACCES"));
+        assert_eq!(f.get(DOC_ACCOUNT).unwrap(), before);
+        // and the plugin path has no way to change a grant: a key it creates has none written
+        s.set("mine", "v").unwrap();
+        assert!(doc(&f)["access"].get("mine").is_none());
+        s.set("mine", "w").unwrap();
+        assert!(doc(&f)["access"].get("mine").is_none());
+    }
+
+    #[test]
+    fn the_agent_gets_only_what_is_granted_to_it_and_a_refusal_lists_names_only() {
+        let (s, _) = secrets();
+        s.user_set("JIRA_TOKEN", SENTINEL).unwrap();
+        s.user_set("OTHER_TOKEN", "another-87654321").unwrap();
+        s.set("plug", "plug-value-1").unwrap();
+        s.set_access("JIRA_TOKEN", &AGENT, true).unwrap();
+        let names = ["JIRA_TOKEN", "OTHER_TOKEN", "plug", "MISSING"].map(String::from);
+        let got = s.values_for("agent", &names).unwrap();
+        assert_eq!(got.values.0.len(), 1);
+        assert_eq!(got.values.0["JIRA_TOKEN"], SENTINEL);
+        assert_eq!(got.refused, ["OTHER_TOKEN", "plug", "MISSING"]);
+        // the lookup prints without a value
+        assert!(!format!("{got:?}").contains(SENTINEL));
+        // a feature's reserved secret is never an agent secret
+        s.feature_set("features.x.k", "feature-secret-1").unwrap();
+        let r = s
+            .values_for("agent", &["features.x.k".to_string()])
+            .unwrap();
+        assert!(r.values.0.is_empty());
+    }
+
+    #[test]
+    fn the_agent_needs_a_shaped_name_and_a_long_value_and_turning_it_off_never_fails() {
+        let (s, _) = secrets();
+        s.user_set("jira-token", SENTINEL).unwrap();
+        s.user_set("SHORT_ONE", "short").unwrap();
+        let e = s.set_access("jira-token", &AGENT, true).unwrap_err();
+        assert!(e.starts_with("EINVAL") && !e.contains(SENTINEL));
+        assert!(s.set_access("SHORT_ONE", &AGENT, true).is_err());
+        s.set_access("SHORT_ONE", &AGENT, false).unwrap();
+        assert!(s.set_access("MISSING", &AGENT, true).is_err());
+    }
+
+    #[test]
+    fn approvals_are_per_secret_and_per_project_and_revocable() {
+        let (s, f) = secrets();
+        for n in ["JIRA_TOKEN", "OTHER_TOKEN"] {
+            s.user_set(n, SENTINEL).unwrap();
+            s.set_access(n, &AGENT, true).unwrap();
+        }
+        let one = ["JIRA_TOKEN".to_string()];
+        let both = ["JIRA_TOKEN".to_string(), "OTHER_TOKEN".to_string()];
+        assert!(!s.approved("/v/P", &one).unwrap());
+        s.approve("/v/P", &one).unwrap();
+        assert!(s.approved("/v/P", &one).unwrap());
+        assert!(!s.approved("/v/Q", &one).unwrap(), "per project");
+        assert!(
+            !s.approved("/v/P", &both).unwrap(),
+            "a new secret asks again"
+        );
+        // a run with no secrets: its own approval, apart from any secret's
+        assert!(!s.approved("/v/P", &[]).unwrap());
+        s.approve("/v/P", &[]).unwrap();
+        assert!(s.approved("/v/P", &[]).unwrap());
+        assert_eq!(
+            doc(&f)["approvals"]["JIRA_TOKEN"],
+            serde_json::json!(["/v/P"])
+        );
+        // revoking makes it ask again
+        s.revoke("JIRA_TOKEN", "/v/P").unwrap();
+        assert!(!s.approved("/v/P", &one).unwrap());
+        assert_eq!(
+            s.approval_list().unwrap(),
+            [("*".to_string(), "/v/P".to_string())]
+        );
+        // a card cannot approve what does not exist
+        assert!(s.approve("/v/P", &["NOPE_NOPE".to_string()]).is_err());
+        // turning the agent off, or deleting the secret, forgets its approvals
+        s.approve("/v/P", &both).unwrap();
+        s.set_access("OTHER_TOKEN", &AGENT, false).unwrap();
+        s.user_delete("JIRA_TOKEN").unwrap();
+        assert_eq!(
+            s.approval_list().unwrap(),
+            [("*".to_string(), "/v/P".to_string())]
+        );
+    }
+
+    #[test]
+    fn saving_for_the_agent_grants_it_in_the_same_write_and_approves_no_run() {
+        let (s, f) = secrets();
+        s.user_save_granted("JIRA_TOKEN", SENTINEL, &AGENT).unwrap();
+        assert_eq!(grants_of(&s, "JIRA_TOKEN"), ["agent"]);
+        assert!(doc(&f).get("approvals").is_none());
+        assert!(s.user_save_granted("jira", SENTINEL, &AGENT).is_err());
+        assert!(s.user_save_granted("NEW_TOKEN", "short", &AGENT).is_err());
+        assert_eq!(
+            s.list_ids().unwrap(),
+            ["JIRA_TOKEN"],
+            "a refused save stores nothing"
+        );
+    }
+
+    /// The Keychain is the only store: a keyring that cannot be read or written refuses every
+    /// grant, approval and save, and nothing is written anywhere else (no file in any folder).
+    #[test]
+    fn a_failing_keyring_refuses_and_writes_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = std::env::current_dir().unwrap();
+        let (s, f) = secrets();
+        s.user_set("JIRA_TOKEN", SENTINEL).unwrap();
+        let s = PluginSecrets::new(Box::new(f.clone()));
+        *f.fail.lock() = Some("keychain locked".into());
+        assert!(s.values_for("agent", &["JIRA_TOKEN".to_string()]).is_err());
+        assert!(s.set_access("JIRA_TOKEN", &AGENT, true).is_err());
+        assert!(s.approve("/v/P", &["JIRA_TOKEN".to_string()]).is_err());
+        assert!(s.approved("/v/P", &[]).is_err());
+        assert!(s.user_save_granted("NEW_TOKEN", SENTINEL, &AGENT).is_err());
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+        assert_eq!(std::env::current_dir().unwrap(), before);
+        *f.fail.lock() = None;
+        assert_eq!(
+            s.list_ids().unwrap(),
+            ["JIRA_TOKEN"],
+            "nothing was lost or half-written"
+        );
+    }
+
+    #[test]
+    fn the_new_keys_are_optional_and_an_unknown_document_shape_stays_an_error() {
+        let (s, f) = secrets();
+        s.set("a", "1").unwrap();
+        // no access, no approvals: the documented v2 shape is unchanged
+        assert_eq!(
+            f.get(DOC_ACCOUNT).unwrap().unwrap(),
+            r#"{"version":2,"secrets":{"a":"1"}}"#
+        );
+        s.user_set("B_TOKEN", SENTINEL).unwrap();
+        let raw = f.get(DOC_ACCOUNT).unwrap().unwrap();
+        assert!(raw.contains(r#""access":{"B_TOKEN":[]}"#), "{raw}");
+        // an older Writer's document (without them) and this one both load
+        assert!(PluginSecrets::new(Box::new(f.clone())).list_ids().is_ok());
+    }
+
+    /// The name `JIRA_TOKEN` belongs to the user and the agent: a plugin cannot get in first, so
+    /// what the user later types into a card is never readable by it.
+    #[test]
+    fn a_plugin_cannot_create_overwrite_or_delete_an_env_shaped_name() {
+        let (s, _) = secrets();
+        for id in ["JIRA_TOKEN", "A", "X_1"] {
+            assert!(s
+                .set(id, "plugin-value-1")
+                .unwrap_err()
+                .starts_with("EACCES"));
+            assert!(s.delete(id).unwrap_err().starts_with("EACCES"));
+        }
+        assert!(s.list_ids().unwrap().is_empty());
+        // Obsidian's own ids still work
+        s.set("my-key", "v").unwrap();
+        // the user can hold an env-shaped name
+        s.user_set("JIRA_TOKEN", SENTINEL).unwrap();
+        assert!(s.set("JIRA_TOKEN", "evil-value-1").is_err());
+        assert!(!s
+            .load_granted("plugins")
+            .unwrap()
+            .contains_key("JIRA_TOKEN"));
+    }
+
+    /// A card's Replace sets the access to exactly the answering consumer.
+    #[test]
+    fn a_value_saved_from_a_card_is_granted_to_that_consumer_only() {
+        let (s, _) = secrets();
+        s.user_set("JIRA_TOKEN", "old-value-1234").unwrap();
+        s.set_access("JIRA_TOKEN", &PLUGINS, true).unwrap();
+        assert!(s
+            .load_granted("plugins")
+            .unwrap()
+            .contains_key("JIRA_TOKEN"));
+        s.user_save_granted("JIRA_TOKEN", SENTINEL, &AGENT).unwrap();
+        assert_eq!(grants_of(&s, "JIRA_TOKEN"), ["agent"]);
+        assert!(!s
+            .load_granted("plugins")
+            .unwrap()
+            .contains_key("JIRA_TOKEN"));
+        assert_eq!(s.load_granted("agent").unwrap()["JIRA_TOKEN"], SENTINEL);
+    }
+
+    /// "Always allow" belongs to the agent: turning Plugins off must not forget it.
+    #[test]
+    fn only_turning_the_agent_off_forgets_its_approvals() {
+        let (s, _) = secrets();
+        s.user_set("JIRA_TOKEN", SENTINEL).unwrap();
+        s.set_access("JIRA_TOKEN", &AGENT, true).unwrap();
+        s.set_access("JIRA_TOKEN", &PLUGINS, true).unwrap();
+        s.approve("/vault/P", &["JIRA_TOKEN".to_string()]).unwrap();
+        s.set_access("JIRA_TOKEN", &PLUGINS, false).unwrap();
+        assert!(s.approved("/vault/P", &["JIRA_TOKEN".to_string()]).unwrap());
+        s.set_access("JIRA_TOKEN", &AGENT, false).unwrap();
+        assert!(!s.approved("/vault/P", &["JIRA_TOKEN".to_string()]).unwrap());
     }
 
     #[test]

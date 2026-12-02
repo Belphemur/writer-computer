@@ -25,6 +25,8 @@ import type {
   PermissionPersist,
   ProjectUpdate,
   QuestionAnswer,
+  SecretAnswer,
+  SecretRunAnswer,
   commands,
 } from "./bindings";
 
@@ -94,6 +96,16 @@ export interface AgentCommands {
   agent_answer_question: Command<
     "agent_answer_question",
     { chatId: string; requestId: string; answers?: Opt<QuestionAnswer[]> }
+  >;
+  /** Answers an open secret request card. The value goes to the secrets store and nowhere else. */
+  agent_answer_secret: Command<
+    "agent_answer_secret",
+    { chatId: string; requestId: string; answer: SecretAnswer; value?: Opt<string> }
+  >;
+  /** Answers the approval of an online run's secrets: once (a one-shot ticket), always or deny. */
+  agent_answer_secret_run: Command<
+    "agent_answer_secret_run",
+    { chatId: string; requestId: string; answer: SecretRunAnswer }
   >;
   agent_set_permission_mode: Command<
     "agent_set_permission_mode",

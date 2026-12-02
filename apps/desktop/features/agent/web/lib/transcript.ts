@@ -199,6 +199,27 @@ export type PermissionView = {
   by?: string | null;
 };
 
+/** A request for a secret that waits for the user (`secret-request`): a name, the agent's own
+ *  reason and hint, never a value. Transient: never saved to the chat note. */
+export type SecretRequestView = {
+  requestId: string;
+  name: string;
+  reason: string;
+  hint?: string | null;
+  /** A secret of this name is stored: the card offers to grant or replace it. */
+  exists: boolean;
+};
+
+/** Writer's own approval of an online run that uses stored secrets (`secret-run-request`): the
+ *  names and the run, never a value. Transient: never saved to the chat note. */
+export type SecretRunView = {
+  requestId: string;
+  secrets: string[];
+  /** The call as the app observed it (`code`, `dependencies`, `files`, `timeout`, `secrets`): what
+   *  the card shows, as the permission card shows a tool input. */
+  input: unknown;
+};
+
 export type ChatError = {
   kind: AgentErrorKind;
   message: string;
@@ -252,6 +273,10 @@ export type Chat = {
   session: SessionInfo | null;
   /** Permission requests waiting for an answer, oldest first. */
   pendingPermissions: PermissionView[];
+  /** The one open request for a secret, shown in the pinned stack; null or absent: none. */
+  secretRequest?: SecretRequestView | null;
+  /** The one open approval of an online run's secrets; null or absent: none. */
+  secretRun?: SecretRunView | null;
   error: ChatError | null;
   /** Shown as a banner row ("Connection lost, resuming"). */
   banner: string | null;

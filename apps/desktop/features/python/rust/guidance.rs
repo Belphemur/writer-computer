@@ -64,6 +64,13 @@ fn sandbox_found(os: crate::platform::Os, find: &Finder<'_>) -> bool {
         })
 }
 
+/// Can `run_python` run here (a sandbox and a runtime, looked up by `find`)? What the secrets
+/// tools wait for (`cli::sandbox_gate`), the way the guidance does.
+pub(super) fn live(data_dir: &Path, find: &Finder<'_>) -> bool {
+    crate::pysandbox::runtime_found(&cli::settings(data_dir), find)
+        && sandbox_found(crate::platform::Os::current(), find)
+}
+
 /// The facts the settings in `data_dir` decide, given whether the tool can run here.
 pub(super) fn facts(data_dir: &Path, os: crate::platform::Os, available: bool) -> Facts {
     Facts {
@@ -78,7 +85,5 @@ pub(super) fn facts(data_dir: &Path, os: crate::platform::Os, available: bool) -
 /// (the caller decides how, see [`Finder`]).
 pub(super) fn of(data_dir: &Path, find: &Finder<'_>) -> Option<Guidance> {
     let os = crate::platform::Os::current();
-    let available =
-        crate::pysandbox::runtime_found(&cli::settings(data_dir), find) && sandbox_found(os, find);
-    guidance(&facts(data_dir, os, available))
+    guidance(&facts(data_dir, os, live(data_dir, find)))
 }

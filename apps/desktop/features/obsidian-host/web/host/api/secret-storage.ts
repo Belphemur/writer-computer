@@ -94,6 +94,26 @@ export class SecretStorage {
     this.pending.delete(id);
   }
 
+  /**
+   * Reads what the plugins may see again and makes it the cache: a grant changed in Settings >
+   * Secrets (the store decides, so a secret turned off disappears and one turned on appears).
+   * Never throws; a failed read leaves the cache as it was.
+   */
+  async reconcile(): Promise<void> {
+    const backend = this.backend;
+    if (!backend) return;
+    try {
+      const loaded = await backend.secretsLoad();
+      this.secrets.clear();
+      this.touched.clear();
+      for (const [id, value] of Object.entries(loaded)) this.secrets.set(id, value);
+      this.pending.clear();
+    } catch (e) {
+      this.report("reconcile", e);
+    }
+    this.emit();
+  }
+
   listSecrets(): string[] {
     return [...this.secrets.keys()];
   }

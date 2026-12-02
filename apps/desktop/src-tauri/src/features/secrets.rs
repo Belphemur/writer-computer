@@ -270,7 +270,7 @@ mod tests {
         let ms = manifests();
         set_in(&s, &ms, "fixture-secrets", KEY, VALUE).unwrap();
         assert!(s.list_ids().unwrap().is_empty());
-        assert!(s.load_all().unwrap().is_empty());
+        assert!(s.load_granted("plugins").unwrap().is_empty());
         assert!(s.set(KEY, "overwrite").is_err());
         assert!(s.delete(KEY).is_err());
     }

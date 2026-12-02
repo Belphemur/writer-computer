@@ -28,6 +28,8 @@ pub struct Context<'a> {
     /// Starts the processes (the app's feature scope, or `Spawner::detached()` for the CLI).
     pub spawner: &'a Spawner,
     pub limits: Limits,
+    /// Decides a run that names secrets and reads their values; `None`: such a run is refused.
+    pub secrets: Option<&'a dyn super::secrets::Approver>,
 }
 
 /// The result of a script that ran.
@@ -136,6 +138,37 @@ fn home_vars(work: &Work) -> Vec<(String, String)> {
         pair("MPLCONFIGDIR", lossy(&work.dir.join("mpl"))),
         pair("NO_COLOR", "1"),
     ]
+}
+
+/// Every variable name a run's environment sets itself, for the test that keeps
+/// `shared/secret-rules.json` (`reservedNames`) in step: a secret under one of them would
+/// override Writer's own value.
+#[cfg(test)]
+pub fn env_names_set_by_the_sandbox() -> Vec<String> {
+    // never dropped: `Work` removes its folder
+    let work = std::mem::ManuallyDrop::new(Work {
+        dir: PathBuf::from("/nowhere"),
+    });
+    let mut names: Vec<String> = home_vars(&work).into_iter().map(|(k, _)| k).collect();
+    names.extend(
+        [
+            "MPLBACKEND",
+            "PYTHONUNBUFFERED",
+            "PATH",
+            "DEVELOPER_DIR",
+            "UV_CACHE_DIR",
+            "UV_NO_CONFIG",
+            "UV_PYTHON_DOWNLOADS",
+            "UV_LINK_MODE",
+            "UV_NO_PROGRESS",
+            "LANG",
+            "LANGUAGE",
+            "TZ",
+            "LC_ALL",
+        ]
+        .map(String::from),
+    );
+    names
 }
 
 #[cfg(unix)]
@@ -398,6 +431,35 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     let work = Work::create(&runs)?;
     fs::write(work.script(), &req.code).map_err(Error::from)?;
     let staged = stage::stage(&ctx.vault_root, &work.vault(), &req.files, &ctx.limits)?;
+    // A run that names secrets is decided here, on what the app observed: after staging (so the
+    // files' contents are in the digest) and before anything executes or installs. The values
+    // exist from this point only, and only in this function's `values`.
+    let values = if req.secrets.is_empty() {
+        super::secrets::SecretPairs::default()
+    } else {
+        let approver = ctx.secrets.ok_or_else(|| {
+            Error::Denied(super::secrets::Denied::Unavailable(
+                "this run names secrets, which only the Writer app can approve and read".into(),
+            ))
+        })?;
+        let digest = super::secrets::call_digest(
+            &req.code,
+            &requirements,
+            &req.secrets,
+            &stage::content_digest(&work.vault())?,
+            req.timeout.as_secs(),
+        );
+        approver
+            .approve(&super::secrets::RunCall {
+                names: &req.secrets,
+                digest: &digest,
+                code: &req.code,
+                requirements: &requirements,
+                files: &staged,
+                timeout_secs: req.timeout.as_secs(),
+            })
+            .map_err(Error::Denied)?
+    };
 
     let (python, mut roots, installed) = match &chosen {
         Toolchain::Uv(uv) => {
@@ -428,6 +490,8 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     env.extend(home_vars(&work));
     env.push(pair("MPLBACKEND", "Agg"));
     env.push(pair("PYTHONUNBUFFERED", "1"));
+    // the one place a secret enters a run: the script's own environment, after the install phase
+    env.extend(values.0.iter().cloned());
     let bin = match &chosen {
         Toolchain::Uv(_) => format!("{}:", lossy(python.parent().unwrap_or(Path::new("/")))),
         Toolchain::Python(_) => String::new(),
@@ -450,7 +514,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     )?;
     let duration = started.elapsed();
     log::info!(
-        "python run: sandbox={} toolchain={} deps={} files={} exit={:?} timed_out={} ms={}",
+        "python run: sandbox={} toolchain={} deps={} files={} secrets={} exit={:?} timed_out={} ms={}",
         ctx.sandbox.name(),
         match chosen {
             Toolchain::Uv(_) => "uv",
@@ -458,17 +522,27 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         },
         requirements.len(),
         staged.len(),
+        values.0.len(),
         done.output.code,
         done.timed_out,
         duration.as_millis()
     );
+    let [out, err] = &done.raw;
+    let (stdout, stderr) = if values.0.is_empty() {
+        (done.output.stdout.clone(), done.output.stderr.clone())
+    } else {
+        (
+            super::secrets::scrub_stream(out, &values.0),
+            super::secrets::scrub_stream(err, &values.0),
+        )
+    };
     Ok(Report {
         exit: done.output.code,
         timed_out: done.timed_out,
         timeout: req.timeout,
         duration,
-        stdout: done.output.stdout,
-        stderr: done.output.stderr,
+        stdout,
+        stderr,
         cut: done.cut,
         installed,
     })

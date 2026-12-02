@@ -16,6 +16,8 @@ import type {
   ContextRef,
   PermissionPersist,
   QuestionAnswer,
+  SecretAnswer,
+  SecretRunAnswer,
 } from "@features/agent/web/lib/events";
 import { backendOrDefault } from "@features/agent/web/lib/backends";
 import { logger } from "@/lib/logger";
@@ -87,6 +89,10 @@ export const decideAgentPermission = (
 ) => useAgentStore.getState().decidePermission(requestId, decision, persist, message, rules);
 export const answerAgentQuestion = (requestId: string, answers: QuestionAnswer[] | null) =>
   useAgentStore.getState().answerQuestion(requestId, answers);
+export const answerAgentSecret = (requestId: string, answer: SecretAnswer, value?: string) =>
+  useAgentStore.getState().answerSecret(requestId, answer, value);
+export const answerAgentSecretRun = (requestId: string, answer: SecretRunAnswer) =>
+  useAgentStore.getState().answerSecretRun(requestId, answer);
 export const setAgentPermissionMode = (m: AgentPermissionMode) =>
   useAgentStore.getState().setPermissionMode(m);
 export const setAgentChatModel = (model: string | null, effort?: ChatModelChoice["effort"]) =>

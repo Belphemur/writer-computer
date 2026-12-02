@@ -34,4 +34,75 @@ pub trait Host: Send + Sync + 'static {
         topic: &'a str,
         payload: Value,
     ) -> BoxFuture<'a, Result<Value, IpcError>>;
+    /// The secrets store (the one Keychain document), for the commands that hand a value to a
+    /// consumer. `None` where the host has none (a test host). Reads the keyring: call from
+    /// blocking code.
+    fn secrets(&self) -> Option<&crate::plugin_secrets::PluginSecrets> {
+        None
+    }
+    /// Writer's app data folder, where the Python engine keeps its runs and environments. `None`
+    /// where the host has none (a test host).
+    fn data_dir(&self) -> Option<PathBuf> {
+        None
+    }
+    /// An engine for online Python runs, when the host has one to give (a test's fake). `None`:
+    /// the command builds this machine's from [`Host::data_dir`].
+    fn python_engine(&self) -> Option<std::sync::Arc<crate::pysandbox::Engine>> {
+        None
+    }
+    /// The Python feature's spawner (its owning scope), which owns an in-app run's processes so
+    /// stopping the feature, closing the vault or quitting kills them. `None` while the feature is
+    /// not started: such a run is refused, never run unowned.
+    fn python_spawner(&self) -> Option<crate::features::scope::Spawner> {
+        None
+    }
+    /// The live chat `chat_id`, for a request that comes from the chat's own MCP server (a request
+    /// for a secret). `None` when there is no such chat or it has no live session.
+    fn chat(&self, _chat_id: &str) -> Option<std::sync::Arc<dyn ChatHandle>> {
+        None
+    }
+    /// The chat a request from a SHARED server (one server for every chat of the vault `root`)
+    /// belongs to: the one chat whose turn is running. Refused, with the words the agent reads,
+    /// when none or several are.
+    fn route_chat(&self, _root: &Path) -> Result<std::sync::Arc<dyn ChatHandle>, String> {
+        Err(
+            "this tool needs the Writer chat that started the agent; it is not available here"
+                .into(),
+        )
+    }
+}
+
+/// An online run that wants secrets, as the app observed it: what the approval card shows and what
+/// a one-shot ticket is tied to.
+pub struct RunApproval<'a> {
+    pub names: &'a [String],
+    /// The hash of the script, requirements, names and staged file contents (`call_digest`),
+    /// computed by the app.
+    pub digest: &'a str,
+    /// The call as the card shows it, in the tool's own argument shape (`code`, `dependencies`,
+    /// `files`, `timeout`, `secrets`).
+    pub input: Value,
+}
+
+/// What the socket's commands may do to one chat: nothing that carries a value.
+pub trait ChatHandle: Send + Sync {
+    /// The chat's working folder (canonical): the project its approvals are kept for.
+    fn project(&self) -> PathBuf;
+    /// The vault the chat belongs to (canonical): a request for another vault is refused.
+    fn root(&self) -> PathBuf;
+    /// Writer's own approval of an online run that uses `run.names`: `true` when the values may be
+    /// read now (the project's "Always allow" covers them, or a one-shot ticket for this exact call
+    /// was consumed); `false` when a card is open and the call must wait. Decided in the app,
+    /// whatever the backend's permission mode. A chat that is not live is an error, before any
+    /// approval is looked at.
+    fn approve_run(&self, run: &RunApproval) -> Result<bool, String>;
+    /// Opens a card in the chat asking the user for a secret named `name`. Replaces the chat's
+    /// open request. Returns the request's id.
+    fn ask_secret(
+        &self,
+        name: &str,
+        reason: &str,
+        hint: Option<&str>,
+        exists: bool,
+    ) -> Result<String, String>;
 }

@@ -32,6 +32,8 @@ import type {
   DiskSkill,
   PermissionPersist,
   QuestionAnswer,
+  SecretAnswer,
+  SecretRunAnswer,
   SelectionRef,
 } from "@features/agent/web/lib/events";
 import {
@@ -274,6 +276,11 @@ interface AgentState {
   ) => Promise<void>;
   /** Answers the open question card; `answers` null skips it. */
   answerQuestion: (requestId: string, answers: QuestionAnswer[] | null) => Promise<void>;
+  /** Answers the open secret request card. Resolves to an error message (the card shows it and
+   *  stays open), null when it is answered. The value is passed on and never kept here. */
+  answerSecret: (requestId: string, answer: SecretAnswer, value?: string) => Promise<string | null>;
+  /** The user's answer to the approval of an online run's secrets; an error text or null. */
+  answerSecretRun: (requestId: string, answer: SecretRunAnswer) => Promise<string | null>;
   setPermissionMode: (mode: AgentPermissionMode) => Promise<void>;
   retry: () => Promise<void>;
   /** Detects a backend's program (the chat's not-found card reads it); resolves to what it found,
@@ -1648,6 +1655,28 @@ export const useAgentStore = create<AgentState>((set, get) => {
       await answerOpenRequest((client, chatId) =>
         client.permission({ chatId, requestId, decision, persist, message, rules }),
       );
+    },
+    answerSecret: async (requestId, answer, value) => {
+      const chatId = get().activeChatId;
+      if (!chatId) return "No chat is open.";
+      try {
+        const { client } = await ensureRuntime();
+        await client.answerSecret({ chatId, requestId, answer, value: value ?? null });
+        return null;
+      } catch (e) {
+        return classifyStartError(e).message;
+      }
+    },
+    answerSecretRun: async (requestId, answer) => {
+      const chatId = get().activeChatId;
+      if (!chatId) return "No chat is open.";
+      try {
+        const { client } = await ensureRuntime();
+        await client.answerSecretRun({ chatId, requestId, answer });
+        return null;
+      } catch (e) {
+        return classifyStartError(e).message;
+      }
     },
     answerQuestion: async (requestId, answers) => {
       await answerOpenRequest((client, chatId) =>

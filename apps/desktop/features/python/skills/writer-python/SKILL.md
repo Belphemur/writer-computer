@@ -24,7 +24,7 @@ For HTTP APIs, downloads and scraping a page. Same parameters as `run_python`. S
 
 - The user approves every call, and the tool exists only while Settings > Agent > Python online runs is on, and not on Linux yet. Batch the requests into one script, and say in the call what is fetched and why.
 - Reachable: the public internet and the local network. Localhost and the host's local sockets are blocked. Proxy settings are not passed to the script, only direct connections work.
-- The script gets no secrets or API keys from the environment. If an API needs a key, ask the user. Use a key only when they give it for that call, and never write it into a note.
+- The script gets no secrets or API keys from the environment, except the ones you name in `secrets` (see Secrets below).
 - Never send note contents to a third-party service unless the user asked for it.
 - Set a timeout on every request, below the run `timeout`. Output is capped, and downloads vanish with the run: print a summary.
 - Respect robots.txt and rate limits.
@@ -42,6 +42,21 @@ print(data["full_name"], data["stargazers_count"])
 ```
 
 With `dependencies=requests`: `r = requests.get(url, headers=..., timeout=10); r.raise_for_status(); r.json()`.
+
+## Secrets
+
+You never see a secret's value: only Writer stores it and puts it in the environment of approved `run_python_online` runs. You only use the name.
+
+For an API that needs a key or a token (a Jira API token), the user stores it in Writer once and turns on Agent for it. Then name it in `secrets` (one name per line, like `JIRA_TOKEN`) and read it in the script as `os.environ["JIRA_TOKEN"]`. A run that names secrets runs inside the Writer app, not in your shell, and only its output comes back, with every value replaced by `[JIRA_TOKEN]`.
+
+Writer asks the user to approve the run. The card shows them your script, its dependencies and files, and the secret names. The user answers Allow once (this exact run), Always allow (any later run in this project that uses only secrets they approved this way) or Deny. So the first call comes back saying it is waiting for the user, with no result: stop. Writer tells you the answer in a short message; then call `run_python_online` again with exactly the same arguments (a changed script, dependency list, file or secret set needs a new approval). If they denied it, say so and do not retry.
+
+1. Call `list_secrets`: it gives the names you may use. It never gives a value.
+2. If the one you need is not there, call `ask_user_for_secret` with the `name` (capitals, digits and underscores, like `JIRA_TOKEN`), a clear `reason` (one or two sentences: what the script does with it) and a `hint` (where the user gets it, such as "Atlassian > Account settings > API tokens"). It returns at once.
+3. Stop and wait for the user to answer. You are told with their next message ("`JIRA_TOKEN` was added." or "The user did not add `JIRA_TOKEN`."). Then call `run_python_online` with `secrets=JIRA_TOKEN`.
+4. Never ask for a value in the chat. Never look for key files such as `~/.atlassian.key`, read the shell environment for keys, or run the script in the shell to get around this. Never put a secret in a script, a note, a command line or `files`.
+
+`run_python` (offline) takes no `secrets`. If `list_secrets` or `ask_user_for_secret` is not offered, there is no sandbox here: tell the user what the tool says.
 
 ## Limits to plan for
 

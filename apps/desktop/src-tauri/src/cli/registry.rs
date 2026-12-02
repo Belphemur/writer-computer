@@ -54,6 +54,13 @@ pub struct CommandSpec {
     /// true`): a flag an agent should not have to remember (`score` on `search`). The command
     /// line is unchanged.
     pub mcp_default_flags: &'static [&'static str],
+    /// The parameter that names stored secrets the call uses, one per line (`run_python_online`'s
+    /// `secrets`). The agent's permission card reads it from the registry, so it names the secrets
+    /// a call uses and remembers "Always allow" per secret without knowing any one tool.
+    pub secret_param: Option<&'static str>,
+    /// Served by `writer mcp` only: run from a shell it is refused. A tool that opens a card in
+    /// the chat that owns the server (`ask_user_for_secret`) must not be reachable from a shell.
+    pub mcp_only: bool,
 }
 
 pub(crate) const fn p(name: &'static str, desc: &'static str) -> ParamSpec {
@@ -168,6 +175,8 @@ macro_rules! cmd {
             destroys_when: None,
             gate: None,
             mcp_default_flags: &[],
+            secret_param: None,
+            mcp_only: false,
         }
     };
 }
@@ -824,7 +833,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "mcp",
         "Meta",
         "Serve the commands as MCP tools on stdin and stdout, for an agent (one vault; not a tool itself)",
-        NO_PARAMS,
+        &[p("chat", "the Writer chat this server belongs to (set by Writer; ties a request for a secret to that chat)")],
         NO_FLAGS,
         NO_FORMATS,
         None,
@@ -858,6 +867,12 @@ pub static COMMANDS: &[CommandSpec] = &[
 /// Every command: the core table followed by the ones features contribute
 /// (`features::Feature::cli_commands`). This, not `COMMANDS`, is what `find`, `help` and dispatch
 /// read.
+/// The commands a shell can run: [`commands`] without the tools only `writer mcp` serves
+/// (`CommandSpec::mcp_only`). What the CLI skill and its reference list.
+pub fn shell_commands() -> impl Iterator<Item = &'static CommandSpec> {
+    commands().filter(|c| !c.mcp_only)
+}
+
 pub fn commands() -> impl Iterator<Item = &'static CommandSpec> {
     COMMANDS.iter().chain(crate::features::cli_commands())
 }
@@ -899,7 +914,7 @@ pub fn removed_message(name: &str, replacement: &str) -> String {
 /// group merge): what `help` and the skill reference print.
 pub fn groups() -> Vec<(&'static str, Vec<&'static CommandSpec>)> {
     let mut out: Vec<(&'static str, Vec<&'static CommandSpec>)> = Vec::new();
-    for c in commands() {
+    for c in shell_commands() {
         match out.iter_mut().find(|(g, _)| *g == c.group) {
             Some((_, list)) => list.push(c),
             None => out.push((c.group, vec![c])),

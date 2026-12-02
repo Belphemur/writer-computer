@@ -263,6 +263,103 @@ pub async fn agent_answer_question<R: Runtime>(
     .await
 }
 
+/// The user's answer to a secret request card (ADR 2026-12-02 addendum).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, specta::Type)]
+#[serde(rename_all = "kebab-case")]
+pub enum SecretAnswer {
+    /// Store `value` under the requested name and grant it to the agent.
+    Save,
+    /// Grant the existing secret of that name to the agent; no value.
+    Grant,
+    NotNow,
+}
+
+/// Answers an open secret request. The name is the request's own (never the card's), the value goes
+/// from here straight to the secrets store (the Keychain) and nowhere else: not an event, not the
+/// agent's next message, not a log line. A store that cannot be written leaves the request open.
+#[tauri::command]
+#[specta::specta]
+pub async fn agent_answer_secret<R: Runtime>(
+    chat_id: ChatId,
+    request_id: String,
+    answer: SecretAnswer,
+    value: Option<String>,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+) -> Result<(), AppError> {
+    let label = webview.label().to_string();
+    let consumers = crate::features::live_secret_consumers(&app);
+    blocking(move || {
+        let sessions = sessions(&app)?;
+        let name = sessions
+            .open_secret_name(&label, &chat_id, &request_id)
+            .map_err(rejected)?;
+        let outcome = match answer {
+            SecretAnswer::NotNow => SecretOutcome::Declined,
+            _ => {
+                let consumer = consumers
+                    .iter()
+                    .find(|c| c.id == crate::secret_consumers::AGENT)
+                    .ok_or_else(|| AppError::Io("the agent cannot use secrets right now".into()))?;
+                let store = app.state::<crate::plugin_secrets::PluginSecrets>();
+                // a plugin can invoke this command too: whatever it would store or grant is
+                // confirmed in a native dialog first (`secret_confirm`)
+                let confirm = &*app.state::<crate::commands::confirm::ConfirmPort>().0;
+                let io = |e: String| AppError::Io(e);
+                match answer {
+                    SecretAnswer::Save => {
+                        let value = value
+                            .filter(|v| !v.is_empty())
+                            .ok_or_else(|| AppError::Io("enter a value".into()))?;
+                        let replaced = crate::secret_confirm::save_from_card(
+                            &store, confirm, &name, &value, consumer,
+                        )
+                        .map_err(io)?;
+                        if replaced {
+                            SecretOutcome::Replaced
+                        } else {
+                            SecretOutcome::Saved
+                        }
+                    }
+                    _ => {
+                        if !store.list_ids().map_err(io)?.contains(&name) {
+                            return Err(AppError::Io("no such secret".into()));
+                        }
+                        crate::secret_confirm::grant_from_card(&store, confirm, &name, consumer)
+                            .map_err(io)?;
+                        SecretOutcome::Granted
+                    }
+                }
+            }
+        };
+        sessions
+            .finish_secret(&label, &chat_id, &request_id, outcome)
+            .map_err(rejected)
+    })
+    .await
+}
+
+/// Answers Writer's own approval of an online run's secrets (Allow once, Always allow, Deny). The
+/// decision is the app's: a one-shot ticket for exactly the call that asked, or the project's
+/// remembered approval in the keyring. A store that cannot be written keeps the card open.
+#[tauri::command]
+#[specta::specta]
+pub async fn agent_answer_secret_run<R: Runtime>(
+    chat_id: ChatId,
+    request_id: String,
+    answer: SecretRunAnswer,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+) -> Result<(), AppError> {
+    let label = webview.label().to_string();
+    blocking(move || {
+        sessions(&app)?
+            .answer_secret_run(&label, &chat_id, &request_id, answer)
+            .map_err(rejected)
+    })
+    .await
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn agent_set_permission_mode<R: Runtime>(

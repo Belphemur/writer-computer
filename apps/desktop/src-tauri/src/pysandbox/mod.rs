@@ -22,17 +22,22 @@
 //! or a path.
 
 mod deps;
+mod engine;
 mod envs;
 mod landlock_sandbox;
 mod policy;
 mod run;
+pub mod secrets;
 mod stage;
 mod toolchain;
 
 pub use deps::parse_list as file_list;
+pub use engine::{parse_timeout, settings_from_config, Engine};
 pub use policy::{
     host, install_hint, pick, Bubblewrap, Landlock, Policy, Reads, Sandbox, SandboxExec, Wrapped,
 };
+#[cfg(test)]
+pub use run::env_names_set_by_the_sandbox;
 pub use run::{run, Context, Report};
 pub use toolchain::Toolchain;
 
@@ -108,6 +113,11 @@ pub struct Request {
     /// Vault-relative files or folders the script may read.
     pub files: Vec<String>,
     pub timeout: Duration,
+    /// The names of the secrets this run asks for. The values are never part of a request: after
+    /// the files are staged the context's [`secrets::Approver`] decides and reads them, they are
+    /// set in the script's environment only, and are replaced by `[NAME]` in the output. Empty for
+    /// an ordinary run.
+    pub secrets: Vec<String>,
 }
 
 /// Why a run did not happen. The text is what the agent reads, so it says what to do.
@@ -129,6 +139,9 @@ pub enum Error {
     Install(String),
     #[error("could not run the script: {0}")]
     Io(String),
+    /// The run names secrets and was not approved (or could not be): no value was read.
+    #[error("{0}")]
+    Denied(secrets::Denied),
 }
 
 impl From<std::io::Error> for Error {

@@ -100,6 +100,7 @@ export default defineFeature({
         onFileChanged: (kind, path) => usePluginsStore.getState().notifyExternal(kind, path),
         onSecretChanged: (id, value) => usePluginsStore.getState().syncSecret(id, value),
         onSecretsReady: () => usePluginsStore.getState().retrySecrets(),
+        onSecretsChanged: () => usePluginsStore.getState().reloadSecrets(),
       },
     ],
     docks: [

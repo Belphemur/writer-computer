@@ -48,6 +48,15 @@ impl WriterServer {
     /// The server for the `writer` launcher (`cli_launcher`, the app binary under its CLI name)
     /// and the vault root. `None` when either path is not plain text the CLI can be given.
     pub fn new(launcher: &Path, root: &Path) -> Option<Self> {
+        Self::for_chat(launcher, root, None)
+    }
+
+    /// The server of one chat: `mcp chat=<id>` ties the requests the server makes of the app (a
+    /// request for a secret) to that chat's card. The id is a UUID; anything else gives no server.
+    pub fn for_chat(launcher: &Path, root: &Path, chat: Option<&str>) -> Option<Self> {
+        if chat.is_some_and(|c| !c.chars().all(|c| c.is_ascii_hexdigit() || c == '-')) {
+            return None;
+        }
         let (command, root) = (launcher.to_str()?, root.to_str()?);
         if [command, root]
             .iter()
@@ -58,7 +67,10 @@ impl WriterServer {
         Some(WriterServer {
             command: command.to_string(),
             // `vault=` has to come first, then the command (the CLI's grammar)
-            args: vec![vault_arg(root), "mcp".to_string()],
+            args: [vault_arg(root), "mcp".to_string()]
+                .into_iter()
+                .chain(chat.map(|c| format!("chat={c}")))
+                .collect(),
         })
     }
 }
@@ -101,6 +113,14 @@ pub trait ToolsAdapter: std::fmt::Debug {
     fn deny_server(&self, server: &str) -> String {
         format!("{}*", self.server_prefix(server))
     }
+    /// Does the backend start its own copy of Writer's server for each chat (Claude: one process per
+    /// chat)? Only then can the server carry its chat's id (`mcp chat=<id>`). A backend whose one
+    /// server serves every chat of a vault (OpenCode) says no: a chat id baked into it would send
+    /// a request to whichever chat started it first, so its requests name no chat and a card is
+    /// never opened for them.
+    fn server_per_chat(&self) -> bool {
+        false
+    }
     /// How the backend is handed the server.
     fn launch(&self, server: &WriterServer) -> Launch;
     /// How the read tools skip the permission prompt, from the registry's tools (Claude:
@@ -130,7 +150,18 @@ impl McpWiring {
 /// The wiring of the `writer` launcher on the vault root for `adapter`'s backend. `None` when
 /// either path is not plain text the CLI can be given.
 pub fn wiring(adapter: &dyn ToolsAdapter, launcher: &Path, root: &Path) -> Option<McpWiring> {
-    let server = WriterServer::new(launcher, root)?;
+    wiring_for_chat(adapter, launcher, root, None)
+}
+
+/// [`wiring`] for one chat's session: the one wiring both backends take (ADR 2026-12-02 addendum).
+pub fn wiring_for_chat(
+    adapter: &dyn ToolsAdapter,
+    launcher: &Path,
+    root: &Path,
+    chat: Option<&str>,
+) -> Option<McpWiring> {
+    let server =
+        WriterServer::for_chat(launcher, root, chat.filter(|_| adapter.server_per_chat()))?;
     Some(McpWiring {
         launch: adapter.launch(&server),
         allowed: adapter.read_rules(&mcp::tools()),
@@ -152,6 +183,10 @@ impl ToolsAdapter for FakeAdapter {
 
     fn tool_name(&self, tool: &ToolSpec) -> String {
         format!("{}.{}", mcp::SERVER_NAME, tool.name)
+    }
+
+    fn server_per_chat(&self) -> bool {
+        true
     }
 
     fn launch(&self, server: &WriterServer) -> Launch {
@@ -272,6 +307,30 @@ mod tests {
             assert_eq!(inv.vault.as_deref(), Some(root), "{root}");
             assert_eq!(inv.command, "mcp");
         }
+    }
+
+    #[test]
+    fn a_chats_server_carries_its_chat_id_for_every_backend() {
+        let chat = "0b6f3c1e-2a4d-4f7a-9c1e-3d5b7a9c1e2f";
+        let s =
+            WriterServer::for_chat(Path::new("/bin/writer"), Path::new("/v"), Some(chat)).unwrap();
+        assert_eq!(s.args, ["vault=/v", "mcp", &format!("chat={chat}")]);
+        let w = wiring_for_chat(
+            &FakeAdapter,
+            Path::new("/bin/writer"),
+            Path::new("/v"),
+            Some(chat),
+        )
+        .unwrap();
+        assert_eq!(
+            w.launch,
+            Launch::Env(vec![(
+                "WRITER_MCP".into(),
+                format!("vault=/v mcp chat={chat}")
+            )])
+        );
+        // a chat id the CLI grammar could misread gives no server
+        assert!(WriterServer::for_chat(Path::new("/b"), Path::new("/v"), Some("a b")).is_none());
     }
 
     #[test]

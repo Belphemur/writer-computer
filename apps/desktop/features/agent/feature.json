@@ -37,6 +37,8 @@
       "agent_mcp_servers",
       "agent_make_project",
       "agent_answer_question",
+      "agent_answer_secret",
+      "agent_answer_secret_run",
       "agent_permission",
       "agent_permission_rules",
       "agent_project_manifest",

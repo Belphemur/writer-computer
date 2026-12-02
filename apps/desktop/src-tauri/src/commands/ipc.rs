@@ -61,6 +61,41 @@ impl Host for TauriHost {
         features::is_live(&self.app, id)
     }
 
+    fn secrets(&self) -> Option<&crate::plugin_secrets::PluginSecrets> {
+        self.app
+            .try_state::<crate::plugin_secrets::PluginSecrets>()
+            .map(|s| s.inner())
+    }
+
+    fn data_dir(&self) -> Option<PathBuf> {
+        self.app.path().app_data_dir().ok()
+    }
+
+    fn python_spawner(&self) -> Option<crate::features::scope::Spawner> {
+        features::scope_of::<tauri::Wry>(&self.app, "python").map(|s| s.spawner())
+    }
+
+    /// A chat with a live agent only: a session that ended is not a chat that can ask.
+    fn chat(&self, chat_id: &str) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
+        let session = features::state_of::<tauri::Wry, crate::agent::session::AgentSessions>(
+            &self.app, "agent",
+        )?
+        .by_chat(chat_id)
+        .filter(|s| s.is_live())?;
+        Some(Arc::new(SessionChat(session)))
+    }
+
+    fn route_chat(&self, root: &Path) -> Result<Arc<dyn crate::ipc::ChatHandle>, String> {
+        let sessions = features::state_of::<tauri::Wry, crate::agent::session::AgentSessions>(
+            &self.app, "agent",
+        )
+        .ok_or_else(|| "the agent is not running".to_string())?;
+        sessions
+            .route_shared(root)
+            .map(|s| Arc::new(SessionChat(s)) as Arc<dyn crate::ipc::ChatHandle>)
+            .map_err(|r| r.message().to_string())
+    }
+
     fn command_panicked(&self, feature: Option<&'static str>) {
         if let Some(id) = feature {
             features::fail_ipc_command(&self.app, id);
@@ -192,4 +227,32 @@ pub async fn ipc_reply(
     };
     bridge.reply(window.label(), &id, answer);
     Ok(())
+}
+
+/// A chat's live session as the socket sees it ([`crate::ipc::ChatHandle`]).
+struct SessionChat(Arc<crate::agent::runner::Session>);
+
+impl crate::ipc::ChatHandle for SessionChat {
+    fn project(&self) -> PathBuf {
+        self.0.project_dir().to_path_buf()
+    }
+
+    fn root(&self) -> PathBuf {
+        let root = self.0.root_dir();
+        root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
+    }
+
+    fn approve_run(&self, run: &crate::ipc::RunApproval) -> Result<bool, String> {
+        self.0.approve_run(run.names, run.digest, run.input.clone())
+    }
+
+    fn ask_secret(
+        &self,
+        name: &str,
+        reason: &str,
+        hint: Option<&str>,
+        exists: bool,
+    ) -> Result<String, String> {
+        self.0.ask_secret(name, reason, hint, exists)
+    }
 }

@@ -584,6 +584,30 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
       return afterPermissionChange(next, removePending(next, event.requestId));
     }
 
+    case "secret-request":
+      return {
+        ...chat,
+        secretRequest: {
+          requestId: event.requestId,
+          name: event.name,
+          reason: event.reason,
+          hint: event.hint ?? null,
+          exists: event.exists,
+        },
+      };
+
+    case "secret-run-request":
+      return {
+        ...chat,
+        secretRun: { requestId: event.requestId, secrets: event.secrets, input: event.input },
+      };
+
+    case "secret-resolved":
+      if (chat.secretRun?.requestId === event.requestId) return { ...chat, secretRun: null };
+      return chat.secretRequest?.requestId === event.requestId
+        ? { ...chat, secretRequest: null }
+        : chat;
+
     case "question-request": {
       let next = inTurn(active(chat), now, (t) => t);
       if (!event.toolCallId) return next;

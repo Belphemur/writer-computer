@@ -16,6 +16,7 @@
 
 mod cli;
 mod guidance;
+pub(crate) mod ipc;
 
 use crate::cli::registry::CommandSpec;
 use crate::features::Feature;
@@ -45,6 +46,14 @@ impl<R: Runtime> Feature<R> for Python {
 
     fn cli_commands(&self) -> &'static [CommandSpec] {
         cli::COMMANDS
+    }
+
+    fn ipc_commands(&self) -> &'static [crate::ipc::IpcCommand] {
+        ipc::COMMANDS
+    }
+
+    fn secret_consumers(&self) -> &'static [crate::secret_consumers::Consumer] {
+        &[crate::pysandbox::secrets::CONSUMER]
     }
 
     fn skills(&self) -> &'static [BundledSkill] {

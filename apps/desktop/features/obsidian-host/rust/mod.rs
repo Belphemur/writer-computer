@@ -27,9 +27,21 @@ const MANIFEST: &str = include_str!("../feature.json");
 
 pub struct ObsidianHost;
 
+/// The plugin host reads secrets through `app.secretStorage`: the consumer every secret had
+/// before grants existed (`secret_consumers::PLUGINS`).
+pub const SECRET_CONSUMER: crate::secret_consumers::Consumer = crate::secret_consumers::Consumer {
+    id: crate::secret_consumers::PLUGINS,
+    label: "Plugins",
+    check: crate::secret_consumers::any_secret,
+};
+
 impl<R: Runtime> Feature<R> for ObsidianHost {
     fn manifest_source(&self) -> &'static str {
         MANIFEST
+    }
+
+    fn secret_consumers(&self) -> &'static [crate::secret_consumers::Consumer] {
+        &[SECRET_CONSUMER]
     }
 
     fn start(&self, app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), String> {
@@ -201,6 +213,24 @@ mod tests {
         assert!(err.contains("Feature unavailable"), "{err}");
         assert_eq!(CALLS.load(Ordering::SeqCst), before, "no handler ran");
         assert!(!is_live(app.handle()), "the scheme handler reads this");
+        // a consumer whose feature is off is hidden (Settings lists none for it) and gets nothing
+        let consumers = |app: &tauri::App<MockRuntime>| {
+            crate::features::live_secret_consumers(app.handle())
+                .iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            !consumers(&app).contains(&SECRET_CONSUMER.id),
+            "hidden while off"
+        );
+        let err = get_ipc_response(&w, request("plugin_secrets_load", serde_json::json!({})))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Feature unavailable"),
+            "no secret loads: {err}"
+        );
         // an app command, and the ungated secret list, still reach the handler
         get_ipc_response(&w, request("secrets_list_ids", serde_json::json!({}))).unwrap();
         get_ipc_response(&w, request("read_file", serde_json::json!({}))).unwrap();
@@ -209,6 +239,10 @@ mod tests {
         // switched on: applies at once (the lifecycle starts the host)
         set_switch(&app, dir.path(), true);
         assert!(is_live(app.handle()));
+        assert!(
+            consumers(&app).contains(&SECRET_CONSUMER.id),
+            "listed when on"
+        );
         get_ipc_response(&w, request("plugins_state", serde_json::json!({}))).unwrap();
         assert_eq!(CALLS.load(Ordering::SeqCst), before + 3);
     }

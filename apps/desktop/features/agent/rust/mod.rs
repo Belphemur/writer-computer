@@ -26,7 +26,7 @@ mod bindings;
 mod cli;
 mod commands;
 
-use crate::agent::ports::{GuidancePort, SettingsPort};
+use crate::agent::ports::{ApprovalsPort, GuidancePort, SettingsPort};
 use crate::agent::project_context::ProjectLibrary;
 use crate::agent::session::{AgentSessions, Timing};
 use crate::cli::registry::CommandSpec;
@@ -62,6 +62,40 @@ impl<R: Runtime> GuidancePort for FeatureGuidance<R> {
                 features::agent_guidance(&dir, &|n| crate::plugin_env::which(n).ok().flatten())
             })
             .unwrap_or_default()
+    }
+}
+
+/// [`ApprovalsPort`] over the secrets store: the user's "Always allow" for a call that uses
+/// secrets, per secret and per project, kept in the Keychain document and nowhere else. A store
+/// that cannot be read means "not approved" (the call asks); one that cannot be written fails the
+/// approval and nothing is kept.
+struct KeychainApprovals<R: Runtime>(AppHandle<R>);
+
+impl<R: Runtime> KeychainApprovals<R> {
+    fn project(project: &std::path::Path) -> String {
+        project.to_string_lossy().into_owned()
+    }
+}
+
+impl<R: Runtime> ApprovalsPort for KeychainApprovals<R> {
+    fn approved(&self, project: &std::path::Path, names: &[String]) -> bool {
+        self.0
+            .try_state::<crate::plugin_secrets::PluginSecrets>()
+            .is_some_and(|s| s.approved(&Self::project(project), names).unwrap_or(false))
+    }
+
+    /// "Always allow" is confirmed in a native dialog first (a plugin can reach the commands that
+    /// call this); a store, or a dialog, that is not there refuses.
+    fn approve(&self, project: &std::path::Path, names: &[String]) -> Result<(), String> {
+        let store = self
+            .0
+            .try_state::<crate::plugin_secrets::PluginSecrets>()
+            .ok_or_else(|| "no secret store".to_string())?;
+        let confirm = self
+            .0
+            .try_state::<crate::commands::confirm::ConfirmPort>()
+            .ok_or_else(|| "no confirmation dialog".to_string())?;
+        crate::secret_confirm::approve_always(&store, &*confirm.0, &Self::project(project), names)
     }
 }
 
@@ -108,6 +142,9 @@ impl<R: Runtime> Feature<R> for Agent {
         state
             .ports()
             .set_guidance(Arc::new(FeatureGuidance(app.clone())));
+        state
+            .ports()
+            .set_approvals(Arc::new(KeychainApprovals(app.clone())));
         let sessions = scope.manage(state);
         // What the scope counts, stops and reports, without keeping the state alive past its stop.
         let weak = Arc::downgrade(&sessions);

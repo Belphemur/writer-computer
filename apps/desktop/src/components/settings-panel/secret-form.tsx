@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { isValidSecretId } from "@/lib/secrets-client";
+import { isValidSettingsSecretName } from "@/lib/secrets-client";
 
 export const ROW = "flex items-center justify-between gap-4 px-4 py-3";
 export const BUTTON =
@@ -31,8 +31,8 @@ export function SecretForm({
   const [problem, setProblem] = useState<string | null>(null);
 
   async function submit() {
-    if (fixedName === undefined && !isValidSecretId(name)) {
-      setProblem("Use lowercase letters, digits and dashes for the name.");
+    if (fixedName === undefined && !isValidSettingsSecretName(name)) {
+      setProblem("Use lowercase letters, digits and dashes, or a name like JIRA_TOKEN.");
       return;
     }
     if (!value) {

@@ -102,6 +102,26 @@ pub struct Finished {
     pub output: Output,
     pub timed_out: bool,
     pub cut: u64,
+    /// The two streams as bytes, with where each was cut, for a caller that must work on them
+    /// before they are decoded (the secret scrubber: a lossy decode shifts the join).
+    pub raw: [Kept; 2],
+}
+
+/// One stream as kept: its first bytes, its last bytes and how many were cut between them.
+/// Without a cut `tail` is empty and `head` is everything (`read_kept` guarantees it).
+#[derive(Debug, Default, Clone)]
+pub struct Kept {
+    pub head: Vec<u8>,
+    pub tail: Vec<u8>,
+    pub cut: u64,
+}
+
+impl Kept {
+    fn text(&self) -> String {
+        let mut all = self.head.clone();
+        all.extend_from_slice(&self.tail);
+        String::from_utf8_lossy(&all).into_owned()
+    }
 }
 
 /// Has the child exited, without reaping it? Its process group id stays reserved until it is
@@ -130,12 +150,15 @@ fn exited_unreaped(_: u32) -> bool {
     false
 }
 
-/// One stream's reader: the kept text and the number of bytes left out.
-fn read_kept(pipe: &mut dyn Read, keep: Keep, cap: u64) -> (Vec<u8>, u64) {
+/// One stream's reader: the kept bytes and the number of bytes left out.
+pub(crate) fn read_kept(pipe: &mut dyn Read, keep: Keep, cap: u64) -> Kept {
     if keep == Keep::Head {
         let mut buf = Vec::new();
         let _ = pipe.take(cap).read_to_end(&mut buf);
-        return (buf, 0);
+        return Kept {
+            head: buf,
+            ..Kept::default()
+        };
     }
     let half = (cap / 2) as usize;
     let (mut head, mut tail) = (Vec::new(), std::collections::VecDeque::<u8>::new());
@@ -152,8 +175,13 @@ fn read_kept(pipe: &mut dyn Read, keep: Keep, cap: u64) -> (Vec<u8>, u64) {
         tail.drain(..excess);
         cut += excess as u64;
     }
-    head.extend(tail);
-    (head, cut)
+    let mut tail: Vec<u8> = tail.into_iter().collect();
+    if cut == 0 {
+        // nothing was cut: the stream is one contiguous buffer, not a head and a tail (a value
+        // that straddles the half-way byte must be found whole)
+        head.append(&mut tail);
+    }
+    Kept { head, tail, cut }
 }
 
 /// [`run`] to its end, with the choice of what to keep ([`Keep`]) and the output of a run the
@@ -185,13 +213,12 @@ pub fn run_to_end(
             return Err(RunError::Cancelled);
         }
     }
-    let (tx, rx) = mpsc::channel::<(bool, Vec<u8>, u64)>();
+    let (tx, rx) = mpsc::channel::<(bool, Kept)>();
     let cap = opts.max_out;
     let drain = |is_err: bool, mut pipe: Box<dyn Read + Send>| {
         let tx = tx.clone();
         spawner.spawn("run-io", move |_| {
-            let (buf, cut) = read_kept(&mut pipe, keep, cap);
-            let _ = tx.send((is_err, buf, cut));
+            let _ = tx.send((is_err, read_kept(&mut pipe, keep, cap)));
         })
     };
     let mut pending = 0;
@@ -248,26 +275,27 @@ pub fn run_to_end(
             },
             timed_out,
             cut: 0,
+            raw: [Kept::default(), Kept::default()],
         });
     }
     let wait = Duration::from_secs(if timed_out { 2 } else { 5 });
-    let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
-    let (mut stdout, mut stderr, mut cut) = (String::new(), String::new(), 0);
+    let mut raw = [Kept::default(), Kept::default()];
     for _ in 0..pending {
         match rx.recv_timeout(wait) {
-            Ok((false, b, c)) => (stdout, cut) = (text(b), cut + c),
-            Ok((true, b, c)) => (stderr, cut) = (text(b), cut + c),
+            Ok((is_err, k)) => raw[usize::from(is_err)] = k,
             Err(_) => break,
         }
     }
+    let cut = raw[0].cut + raw[1].cut;
     Ok(Finished {
         output: Output {
             code: status.and_then(|s| s.code()),
-            stdout,
-            stderr,
+            stdout: raw[0].text(),
+            stderr: raw[1].text(),
         },
         timed_out,
         cut,
+        raw,
     })
 }
 

@@ -99,6 +99,7 @@ impl Rig {
             sandbox,
             spawner: &SPAWNER,
             limits: Limits::default(),
+            secrets: None,
         }
     }
 }
@@ -109,11 +110,13 @@ fn request(code: &str) -> Request {
         dependencies: String::new(),
         files: vec![],
         timeout: Duration::from_secs(20),
+        secrets: vec![],
     }
 }
 
 #[cfg(unix)]
 mod fake {
+    use super::secrets::{Approver, Denied, RunCall, SecretPairs};
     use super::*;
 
     fn python_only(rig: &Rig) -> impl Fn(&str) -> Option<PathBuf> {
@@ -195,6 +198,132 @@ mod fake {
             .find_map(|l| l.strip_prefix("HOME="))
             .unwrap();
         assert!(Path::new(home).starts_with(rig.data.join("python/runs")));
+    }
+
+    /// `(digest, names, files, requirements)` of a call the approver was shown.
+    type Seen = (String, Vec<String>, Vec<String>, Vec<String>);
+
+    /// An approver that approves everything and records what it was shown.
+    #[derive(Default)]
+    struct Approves {
+        seen: std::sync::Mutex<Vec<Seen>>,
+    }
+
+    const SENTINEL: &str = "sentinel-Zq93-VALUE";
+
+    impl Approver for Approves {
+        fn approve(&self, call: &RunCall) -> Result<SecretPairs, Denied> {
+            self.seen.lock().unwrap().push((
+                call.digest.to_string(),
+                call.names.to_vec(),
+                call.files.to_vec(),
+                call.requirements.to_vec(),
+            ));
+            Ok(SecretPairs(vec![("JIRA_TOKEN".into(), SENTINEL.into())]))
+        }
+    }
+
+    fn with_secret(code: &str) -> Request {
+        Request {
+            secrets: vec!["JIRA_TOKEN".into()],
+            ..request(code)
+        }
+    }
+
+    /// A sentinel the whole way: it reaches the script's environment, and a script that prints it,
+    /// on stdout or stderr, gets `[NAME]` back. The variable is not there for an ordinary run, and
+    /// the agent's own environment still never carries it.
+    #[test]
+    fn a_granted_secret_reaches_the_environment_and_is_scrubbed_from_both_streams() {
+        let rig = Rig::new();
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let approver = Approves::default();
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.secrets = Some(&approver);
+        let r = run(
+            &ctx,
+            &with_secret(
+                "echo \"token=$JIRA_TOKEN\"; echo \"err $JIRA_TOKEN\" >&2; test -n \"$JIRA_TOKEN\"",
+            ),
+        )
+        .unwrap();
+        assert!(r.succeeded(), "the script saw the variable");
+        assert_eq!(r.stdout, "token=[JIRA_TOKEN]\n");
+        assert_eq!(r.stderr, "err [JIRA_TOKEN]\n");
+        assert!(!r.render().contains(SENTINEL));
+        // not given: not there
+        let none = run(&ctx, &request("echo \"[$JIRA_TOKEN]\"")).unwrap();
+        assert_eq!(none.stdout, "[]\n");
+        assert_eq!(
+            approver.seen.lock().unwrap().len(),
+            1,
+            "asked once, for the secret run only"
+        );
+    }
+
+    /// The value is split by the cut, after a byte that is not UTF-8: no fragment of 2 bytes or
+    /// more reaches the report.
+    #[test]
+    fn a_value_across_the_cut_after_a_non_utf8_byte_leaks_no_fragment() {
+        let rig = Rig::new();
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let approver = Approves::default();
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.secrets = Some(&approver);
+        let half = Limits::default().max_out / 2;
+        // the head is exactly `half` bytes: one invalid byte, filler, then the value's first 3
+        // bytes; the rest of the value is in the middle, which is cut away
+        let code = format!(
+            "printf '\\377'; yes x | head -c {}; printf '%s' \"$JIRA_TOKEN\"; yes y | head -c 200000; echo END",
+            half - 1 - 3
+        );
+        let r = run(&ctx, &with_secret(&code)).unwrap();
+        assert!(r.cut > 0, "the output was cut");
+        for k in 2..=SENTINEL.len() {
+            for from in 0..=SENTINEL.len() - k {
+                let piece = &SENTINEL[from..from + k];
+                assert!(!r.stdout.contains(piece), "{piece} leaked");
+            }
+        }
+        assert!(r.stdout.contains("[JIRA_TOKEN]"));
+    }
+
+    /// The approver is shown what the app observed after staging, and a changed file is a
+    /// different call.
+    #[test]
+    fn the_approver_sees_the_staged_files_and_the_digest_follows_their_contents() {
+        let rig = Rig::new();
+        fs::write(rig.vault.join("a.csv"), "1,2\n").unwrap();
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let approver = Approves::default();
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.secrets = Some(&approver);
+        let req = Request {
+            files: vec!["a.csv".into()],
+            ..with_secret(":")
+        };
+        run(&ctx, &req).unwrap();
+        run(&ctx, &req).unwrap();
+        fs::write(rig.vault.join("a.csv"), "1,3\n").unwrap();
+        run(&ctx, &req).unwrap();
+        let seen = approver.seen.lock().unwrap();
+        assert_eq!(seen[0], seen[1], "the same call hashes the same");
+        assert_ne!(seen[1].0, seen[2].0, "a changed file is a different call");
+        assert_eq!(seen[0].2, ["a.csv"]);
+    }
+
+    #[test]
+    fn a_run_that_names_secrets_without_an_approver_is_refused_before_it_runs() {
+        let rig = Rig::new();
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let ctx = rig.context(&sb, &find, Settings::default());
+        let marker = rig.data.join("ran");
+        let code = format!("touch {}", marker.display());
+        assert!(matches!(
+            run(&ctx, &with_secret(&code)),
+            Err(Error::Denied(Denied::Unavailable(_)))
+        ));
+        assert!(!marker.exists());
     }
 
     #[test]

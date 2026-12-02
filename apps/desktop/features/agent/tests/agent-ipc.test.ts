@@ -48,6 +48,8 @@ const FULL: { [K in keyof AgentCommands]: AgentArgs<K> } = {
     message: null,
   },
   agent_answer_question: { chatId: "c", requestId: "r", answers: null },
+  agent_answer_secret_run: { chatId: "c", requestId: "r", answer: "deny" },
+  agent_answer_secret: { chatId: "c", requestId: "r", answer: "not-now", value: null },
   agent_set_permission_mode: { chatId: "c", mode: "manual" },
   agent_set_model: { chatId: "c", model: null, effort: null },
   agent_reload: { chatId: "c" },

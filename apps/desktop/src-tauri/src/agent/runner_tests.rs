@@ -4313,3 +4313,548 @@ fn a_chat_starts_on_the_backend_it_asked_for_and_is_judged_by_its_session_id_rul
         .0
         .contains("not a session id"));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Calls that use stored secrets (ADR 2026-12-02): the card, "Always allow" per secret and per
+// project, and the agent's request for a secret.
+
+/// An [`ApprovalsPort`](super::ports::ApprovalsPort) over a list, recording what was approved.
+#[derive(Default)]
+struct FakeApprovals {
+    approved: parking_lot::Mutex<Vec<(PathBuf, Vec<String>)>>,
+    fail_write: std::sync::atomic::AtomicBool,
+}
+
+impl super::ports::ApprovalsPort for FakeApprovals {
+    fn approved(&self, project: &Path, names: &[String]) -> bool {
+        self.approved
+            .lock()
+            .iter()
+            .any(|(p, n)| p == project && names.iter().all(|x| n.contains(x)))
+    }
+
+    fn approve(&self, project: &Path, names: &[String]) -> Result<(), String> {
+        if self.fail_write.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("keychain locked".into());
+        }
+        self.approved
+            .lock()
+            .push((project.to_path_buf(), names.to_vec()));
+        Ok(())
+    }
+}
+
+const SECRET_TOOL: &str = "mcp__writer__run_python_online";
+
+/// The captured Write + Bash turn with its first request turned into an online Python call that
+/// names `secrets` (the Bash request that follows stays: it proves the turn went on).
+fn secret_run_turn(h: &Harness, secrets: &str) {
+    let derived = std::fs::read_to_string(fixture("permission-allow"))
+        .unwrap()
+        .replace(
+            r#""tool_name":"Write","display_name":"Write","input":{"file_path":"/vault/Projects/Demo/notes.txt","content":"hello"}"#,
+            &format!(
+                r#""tool_name":"{SECRET_TOOL}","display_name":"run_python_online","input":{{"code":"print(1)","secrets":"{secrets}"}}"#
+            ),
+        );
+    std::fs::write(h.fdir.join("derived.jsonl"), derived).unwrap();
+    std::fs::write(
+        h.fdir.join("turns.txt"),
+        format!("{}\n", h.fdir.join("derived.jsonl").display()),
+    )
+    .unwrap();
+}
+
+fn next_request(h: &mut Harness) -> (String, String, Vec<serde_json::Value>) {
+    match h.next(CHAT, "permission-request", |e| {
+        matches!(e, AgentEvent::PermissionRequest { .. })
+    }) {
+        AgentEvent::PermissionRequest {
+            request_id,
+            tool,
+            suggestions,
+            ..
+        } => (request_id, tool, suggestions),
+        _ => unreachable!(),
+    }
+}
+
+/// The call as the app observed it, as the card shows it.
+fn observed() -> serde_json::Value {
+    serde_json::json!({"code": "print(1)", "files": "a.csv", "dependencies": "requests"})
+}
+
+fn names(list: &[&str]) -> Vec<String> {
+    list.iter().map(|n| n.to_string()).collect()
+}
+
+/// A started chat whose first turn is the secret call; its run-approval request, once asked.
+fn started_session(h: &mut Harness) -> Arc<super::runner::Session> {
+    h.start(CHAT);
+    h.send(CHAT, "run it");
+    h.sessions.by_chat(CHAT).expect("a session by its chat id")
+}
+
+fn run_request_id(h: &mut Harness) -> (String, Vec<String>) {
+    match h.next(CHAT, "secret-run-request", |e| {
+        matches!(e, AgentEvent::SecretRunRequest { .. })
+    }) {
+        AgentEvent::SecretRunRequest {
+            request_id,
+            secrets,
+            ..
+        } => (request_id, secrets),
+        _ => unreachable!(),
+    }
+}
+
+fn answer(h: &Harness, id: &str, a: SecretRunAnswer) -> Result<(), super::session::Rejected> {
+    h.sessions.answer_secret_run("w", CHAT, id, a)
+}
+
+/// The backend never asks about a call that names secrets, in any mode: Writer's own card, asked
+/// when the call reaches the app, is the only one (so no second card, and no mode skips it).
+#[test]
+fn a_secret_call_gets_no_backend_card_and_the_app_asks_in_every_mode() {
+    for mode in [
+        AgentPermissionMode::Manual,
+        AgentPermissionMode::AcceptEdits,
+        AgentPermissionMode::Auto,
+        AgentPermissionMode::DontAsk,
+    ] {
+        let mut h = Harness::new(&["permission-allow"], "normal");
+        secret_run_turn(&h, "JIRA_TOKEN");
+        let session = started_session(&mut h);
+        let _ = h.sessions.set_permission_mode("w", CHAT, mode);
+        // the first card the user sees is the Bash one: the secret call never asked
+        let (_, tool, _) = next_request(&mut h);
+        assert_eq!(tool, "Bash", "{mode:?}");
+        assert!(
+            !h.seen.iter().any(|e| matches!(
+                &e.event,
+                AgentEvent::PermissionRequest { tool, .. } if tool == SECRET_TOOL
+            )),
+            "no backend card under {mode:?}"
+        );
+        // and the values are still refused until the user answers in the app
+        assert_eq!(
+            session.approve_run(&names(&["JIRA_TOKEN"]), "d", observed()),
+            Ok(false)
+        );
+        let (_, secrets) = run_request_id(&mut h);
+        assert_eq!(secrets, ["JIRA_TOKEN"], "{mode:?}");
+    }
+}
+
+/// Claude runs one server per chat, so a call from it names its chat: it is never routed by
+/// which turn happens to be running.
+#[test]
+fn a_claude_chat_is_never_routed_by_its_running_turn() {
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let _session = started_session(&mut h);
+    let root = h.root.clone();
+    assert!(matches!(
+        h.sessions.route_shared(&root),
+        Err(super::session::Route::NoneRunning)
+    ));
+}
+
+#[test]
+fn allow_once_mints_a_one_shot_ticket_for_this_chat_secret_set_and_script() {
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let session = started_session(&mut h);
+    let jira = names(&["JIRA_TOKEN"]);
+    assert_eq!(
+        session.approve_run(&jira, "script-1", observed()),
+        Ok(false)
+    );
+    let (id, secrets) = run_request_id(&mut h);
+    assert_eq!(secrets, ["JIRA_TOKEN"]);
+    // the same call while the card is open does not open another
+    assert_eq!(
+        session.approve_run(&jira, "script-1", observed()),
+        Ok(false)
+    );
+    answer(&h, &id, SecretRunAnswer::Once).unwrap();
+    assert!(
+        answer(&h, &id, SecretRunAnswer::Once).is_err(),
+        "answered once"
+    );
+    // a changed script, or a changed secret set, needs a new ticket (and opens a new card)
+    assert_eq!(
+        session.approve_run(&jira, "script-2", observed()),
+        Ok(false)
+    );
+    let (id2, _) = run_request_id(&mut h);
+    assert_ne!(id2, id);
+    answer(&h, &id2, SecretRunAnswer::Deny).unwrap();
+    assert_eq!(
+        session.approve_run(
+            &names(&["JIRA_TOKEN", "OTHER_TOKEN"]),
+            "script-1",
+            observed()
+        ),
+        Ok(false)
+    );
+    // the retry of the approved call consumes the ticket; the next one asks again
+    assert_eq!(session.approve_run(&jira, "script-1", observed()), Ok(true));
+    assert_eq!(
+        session.approve_run(&jira, "script-1", observed()),
+        Ok(false)
+    );
+    // the secret order and repeats do not matter to the ticket
+    // (the card of the two-secret call was replaced by this one: one open card per chat)
+    let (_, two) = run_request_id(&mut h);
+    assert_eq!(two, ["JIRA_TOKEN", "OTHER_TOKEN"]);
+    let (id3, _) = run_request_id(&mut h);
+    answer(&h, &id3, SecretRunAnswer::Once).unwrap();
+    assert_eq!(
+        session.approve_run(
+            &names(&["JIRA_TOKEN", "JIRA_TOKEN"]),
+            "script-1",
+            observed()
+        ),
+        Ok(true)
+    );
+}
+
+#[test]
+fn a_ticket_expires_after_ten_minutes() {
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let session = started_session(&mut h);
+    let jira = names(&["JIRA_TOKEN"]);
+    let now = Instant::now();
+    assert_eq!(
+        session.approve_run_at(&jira, "d", observed(), now),
+        Ok(false)
+    );
+    let (id, _) = run_request_id(&mut h);
+    answer(&h, &id, SecretRunAnswer::Once).unwrap();
+    let late = Instant::now() + super::runner::TICKET_TTL + Duration::from_secs(1);
+    assert_eq!(
+        session.approve_run_at(&jira, "d", observed(), late),
+        Ok(false),
+        "expired"
+    );
+    // a fresh ticket inside the window works
+    let (id, _) = run_request_id(&mut h);
+    answer(&h, &id, SecretRunAnswer::Once).unwrap();
+    assert_eq!(
+        session.approve_run_at(
+            &jira,
+            "d",
+            observed(),
+            Instant::now() + Duration::from_secs(599)
+        ),
+        Ok(true)
+    );
+}
+
+/// A chat that is not live is refused before any approval is looked at: a remembered "Always allow"
+/// never lets a dead session's call through.
+#[test]
+fn a_session_that_ended_is_refused_before_an_approval_is_looked_at() {
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let port = Arc::new(FakeApprovals::default());
+    port.approved
+        .lock()
+        .push((h.root.clone(), names(&["JIRA_TOKEN"])));
+    h.sessions.ports().set_approvals(port);
+    let session = started_session(&mut h);
+    h.turn_finished(CHAT);
+    let jira = names(&["JIRA_TOKEN"]);
+    assert_eq!(session.approve_run(&jira, "d", observed()), Ok(true));
+    h.sessions.close("w", CHAT).unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while session.is_live() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!session.is_live());
+    assert!(session.approve_run(&jira, "d", observed()).is_err());
+}
+
+/// After an answer on a chat whose turn has ended, the note goes as a message of its own, so the
+/// agent hears it and retries the call that was waiting.
+#[test]
+fn an_answer_on_an_idle_chat_sends_the_note_so_the_agent_retries() {
+    let mut h = Harness::new(&["ok-turn", "ok-turn"], "normal");
+    let session = started_session(&mut h);
+    h.turn_finished(CHAT);
+    assert_eq!(
+        session.approve_run(&names(&["JIRA_TOKEN"]), "d", observed()),
+        Ok(false)
+    );
+    let (id, _) = run_request_id(&mut h);
+    answer(&h, &id, SecretRunAnswer::Once).unwrap();
+    h.turn_finished(CHAT);
+    let sent = h.log("stdin.log");
+    assert!(
+        sent.contains("[Writer] The user approved the secrets for the run: call run_python_online again with the same arguments"),
+        "{sent}"
+    );
+    assert!(
+        session.secret_note_count() == 0,
+        "the note went with its message"
+    );
+}
+
+/// An answer given while a turn runs reaches the agent when that turn ends, as exactly one message.
+#[test]
+fn an_answer_during_a_turn_reaches_the_agent_when_the_turn_ends_in_one_message() {
+    let mut h = Harness::new(&["ok-turn", "ok-turn", "ok-turn"], "normal");
+    let session = started_session(&mut h);
+    h.turn_finished(CHAT);
+    // a card is asked and answered on the session itself while "a turn runs" is simulated by
+    // answering through the runner after a second turn started
+    h.send(CHAT, "second");
+    assert_eq!(
+        session.approve_run(&names(&["JIRA_TOKEN"]), "d", observed()),
+        Ok(false)
+    );
+    let (id, _) = run_request_id(&mut h);
+    answer(&h, &id, SecretRunAnswer::Once).unwrap();
+    // whichever side of the turn's end the answer fell on, the note went once and only once
+    h.turn_finished(CHAT);
+    let end = Instant::now() + Duration::from_secs(10);
+    while session.secret_note_count() > 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let sent = h.log("stdin.log");
+    assert_eq!(
+        sent.matches("The user approved the secrets for the run")
+            .count(),
+        1,
+        "{sent}"
+    );
+}
+
+/// Two sends can never both carry the notes: they are claimed in one step.
+#[test]
+fn the_notes_are_claimed_once_and_restored_when_a_send_fails() {
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let session = started_session(&mut h);
+    h.turn_finished(CHAT);
+    let id = session.ask_secret("N_KEY", "why", None, false).unwrap();
+    session.finish_secret(&id, SecretOutcome::Declined);
+    let first = session.claim_secret_notes();
+    assert_eq!(first.len(), 1);
+    assert!(
+        session.claim_secret_notes().is_empty(),
+        "the second send gets none"
+    );
+    session.restore_secret_notes(first);
+    assert_eq!(session.secret_note_count(), 1);
+}
+
+/// A note is dropped only after its message went: a send that fails keeps it for the next one.
+#[test]
+fn a_note_is_kept_when_the_message_fails_and_dropped_once_one_goes() {
+    let mut h = Harness::new(&["ok-turn", "ok-turn"], "normal");
+    let session = started_session(&mut h);
+    h.turn_finished(CHAT);
+    // a note with no resume: the answer is given on the session itself
+    let id = session.ask_secret("N_KEY", "why", None, false).unwrap();
+    session.finish_secret(&id, SecretOutcome::Declined);
+    assert_eq!(session.secret_note_count(), 1);
+    let outside = ContextRef::Note {
+        path: "../../outside.md".into(),
+    };
+    assert!(h.sessions.send("w", CHAT, "hi".into(), &[outside]).is_err());
+    assert_eq!(session.secret_note_count(), 1, "kept after a failed send");
+    h.sessions.send("w", CHAT, "hi".into(), &[]).unwrap();
+    h.turn_finished(CHAT);
+    assert!(session.secret_note_count() == 0);
+    assert!(h.log("stdin.log").contains("The user did not add `N_KEY`"));
+}
+
+#[test]
+fn deny_mints_nothing_and_always_allow_is_recorded_in_the_keyring() {
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let port = Arc::new(FakeApprovals::default());
+    h.sessions.ports().set_approvals(port.clone());
+    let session = started_session(&mut h);
+    let jira = names(&["JIRA_TOKEN"]);
+    assert_eq!(session.approve_run(&jira, "d", observed()), Ok(false));
+    let (id, _) = run_request_id(&mut h);
+    answer(&h, &id, SecretRunAnswer::Deny).unwrap();
+    assert!(port.approved.lock().is_empty());
+    assert_eq!(
+        session.approve_run(&jira, "d", observed()),
+        Ok(false),
+        "no ticket from a deny"
+    );
+
+    let (id, _) = run_request_id(&mut h);
+    answer(&h, &id, SecretRunAnswer::Always).unwrap();
+    assert_eq!(
+        port.approved.lock().as_slice(),
+        [(h.root.clone(), jira.clone())]
+    );
+    // approved for the project: any later call with these secrets, any script, goes straight through
+    assert_eq!(
+        session.approve_run(&jira, "another script", observed()),
+        Ok(true)
+    );
+    assert_eq!(session.approve_run(&jira, "d", observed()), Ok(true));
+    // another secret is not covered
+    assert_eq!(
+        session.approve_run(&names(&["OTHER_TOKEN"]), "d", observed()),
+        Ok(false)
+    );
+}
+
+#[test]
+fn a_store_that_cannot_be_written_keeps_the_card_open_and_remembers_nothing() {
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let port = Arc::new(FakeApprovals::default());
+    port.fail_write
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    h.sessions.ports().set_approvals(port.clone());
+    let session = started_session(&mut h);
+    let jira = names(&["JIRA_TOKEN"]);
+    assert_eq!(session.approve_run(&jira, "d", observed()), Ok(false));
+    let (id, _) = run_request_id(&mut h);
+    let err = answer(&h, &id, SecretRunAnswer::Always).unwrap_err();
+    assert!(
+        err.0.contains("keychain") && !err.0.contains("locked"),
+        "{err:?}"
+    );
+    assert!(port.approved.lock().is_empty());
+    // the request is still open: Allow once works
+    answer(&h, &id, SecretRunAnswer::Once).unwrap();
+    assert_eq!(session.approve_run(&jira, "d", observed()), Ok(true));
+}
+
+#[test]
+fn a_no_secret_online_call_keeps_the_backend_card_with_writers_always_allow() {
+    let mut h = Harness::new(&["permission-allow"], "normal");
+    secret_run_turn(&h, "");
+    let port = Arc::new(FakeApprovals::default());
+    h.sessions.ports().set_approvals(port.clone());
+    h.start(CHAT);
+    h.send(CHAT, "run it");
+    let (id, tool, suggestions) = next_request(&mut h);
+    assert_eq!(tool, SECRET_TOOL);
+    assert_eq!(suggestions.len(), 1);
+    assert_eq!(suggestions[0]["type"], super::secret_approval::SUGGESTION);
+    h.sessions
+        .permission(
+            "w",
+            CHAT,
+            &id,
+            PermissionDecision::Allow,
+            Some(PermissionPersist::Project),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        port.approved.lock().as_slice(),
+        [(h.root.clone(), Vec::<String>::new())]
+    );
+    let (_, bash, _) = next_request(&mut h);
+    assert_eq!(bash, "Bash", "the turn went on");
+}
+
+/// A sentinel typed in the card goes to the store and nowhere else: not the request event, not the
+/// resolved event, not the line the agent gets with its next message.
+#[test]
+fn a_request_for_a_secret_opens_one_card_and_the_answer_reaches_the_agent_without_a_value() {
+    const SENTINEL: &str = "sentinel-Zq93-VALUE";
+    let mut h = Harness::new(&["ok-turn", "ok-turn"], "normal");
+    h.start(CHAT);
+    h.send(CHAT, "first");
+    h.turn_finished(CHAT);
+    let session = h.sessions.by_chat(CHAT).expect("a session by its chat id");
+    assert!(h
+        .sessions
+        .by_chat("00000000-0000-4000-8000-00000000dead")
+        .is_none());
+
+    let first = session
+        .ask_secret(
+            "JIRA_TOKEN",
+            "to update the sprint",
+            Some("Account settings"),
+            false,
+        )
+        .unwrap();
+    match h.next(CHAT, "secret-request", |e| {
+        matches!(e, AgentEvent::SecretRequest { .. })
+    }) {
+        AgentEvent::SecretRequest {
+            request_id,
+            name,
+            reason,
+            hint,
+            exists,
+        } => {
+            assert_eq!(request_id, first);
+            assert_eq!(
+                (name.as_str(), reason.as_str(), hint.as_deref(), exists),
+                (
+                    "JIRA_TOKEN",
+                    "to update the sprint",
+                    Some("Account settings"),
+                    false
+                )
+            );
+        }
+        _ => unreachable!(),
+    }
+    // one open request per chat: a new one replaces the old
+    let second = session
+        .ask_secret("OTHER_TOKEN", "why", None, true)
+        .unwrap();
+    assert_eq!(
+        h.next(CHAT, "the old one declined", |e| matches!(
+            e,
+            AgentEvent::SecretResolved { .. }
+        )),
+        AgentEvent::SecretResolved {
+            request_id: first.clone(),
+            outcome: SecretOutcome::Declined
+        }
+    );
+    assert!(session.open_secret_name(&first).is_err(), "gone");
+    assert_eq!(session.open_secret_name(&second).unwrap(), "OTHER_TOKEN");
+    // the card's name is the request's own, whatever the card sends
+    assert!(h.sessions.open_secret_name("w", CHAT, &second).is_ok());
+
+    // the user answers (the value went to the store in the command, never into the session)
+    h.sessions
+        .finish_secret("w", CHAT, &second, SecretOutcome::Saved)
+        .unwrap();
+    // the agent hears it with the next message, as one short line
+    h.send(CHAT, "next");
+    h.wait_until("the second message reached the agent", || {
+        h.log("stdin.log").contains("`OTHER_TOKEN` was added.")
+    });
+    h.turn_finished(CHAT);
+    h.drain();
+    // the sentinel is in nothing the agent or the window can receive
+    let everything = format!(
+        "{}{}",
+        h.log("stdin.log"),
+        serde_json::to_string(&h.seen.iter().map(|e| &e.event).collect::<Vec<_>>()).unwrap()
+    );
+    assert!(!everything.contains(SENTINEL));
+    // answered once, not twice
+    assert!(h
+        .sessions
+        .finish_secret("w", CHAT, &second, SecretOutcome::Declined)
+        .is_ok());
+    h.send(CHAT, "again");
+}
+
+#[test]
+fn a_request_for_a_chat_without_a_live_agent_opens_nothing() {
+    let h = Harness::new(&["ok-turn"], "normal");
+    h.start(CHAT);
+    let session = h.sessions.by_chat(CHAT).unwrap();
+    h.sessions.close("w", CHAT).ok();
+    h.wait_until("the session ended", || {
+        session.ask_secret("JIRA_TOKEN", "r", None, false).is_err()
+    });
+}

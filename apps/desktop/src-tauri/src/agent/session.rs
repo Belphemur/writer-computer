@@ -276,6 +276,37 @@ pub struct StartedIds {
     pub session_id: String,
 }
 
+/// Why a request from a shared server could not be tied to one chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// No turn is running: nothing could have asked.
+    NoneRunning,
+    /// More than one is: the asker cannot be told apart.
+    SeveralRunning,
+}
+
+impl Route {
+    /// What the agent reads.
+    pub fn message(self) -> &'static str {
+        match self {
+            Route::NoneRunning => {
+                "can't tell which chat asked: no chat of this vault has a turn running"
+            }
+            Route::SeveralRunning => "can't tell which chat asked; ask in one chat at a time",
+        }
+    }
+}
+
+/// The one item whose flag says its turn is running; none or several is a [`Route`] error.
+pub(crate) fn pick_running<T>(items: Vec<(T, bool)>) -> Result<T, Route> {
+    let mut running = items.into_iter().filter(|(_, r)| *r).map(|(t, _)| t);
+    match (running.next(), running.next()) {
+        (Some(one), None) => Ok(one),
+        (None, _) => Err(Route::NoneRunning),
+        _ => Err(Route::SeveralRunning),
+    }
+}
+
 /// A rejected call (bad input), as opposed to a spawn failure, which is an `error` event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rejected(pub String);
@@ -448,6 +479,43 @@ impl AgentSessions {
         Ok(s)
     }
 
+    /// A chat's session by its id alone: for the requests that come from the chat's own MCP
+    /// server over the socket (they know the chat, not the window). `None` for a chat that has no
+    /// session.
+    pub fn by_chat(&self, chat_id: &str) -> Option<Arc<Session>> {
+        self.shared.sessions.lock().get(chat_id).cloned()
+    }
+
+    /// The chat a request from a SHARED server belongs to (OpenCode: one server for every chat of a
+    /// vault, so the request names no chat): the one chat of that vault, on a backend that shares
+    /// its server, whose turn is running right now. A tool call can only come from a running turn.
+    /// None or several running: refused, because the asker cannot be told apart.
+    pub fn route_shared(&self, root: &Path) -> Result<Arc<Session>, Route> {
+        let candidates: Vec<(Arc<Session>, bool)> = self
+            .shared
+            .sessions
+            .lock()
+            .values()
+            .filter(|s| s.shares_server() && s.root_dir() == root)
+            .map(|s| (Arc::clone(s), s.turn_running()))
+            .collect();
+        pick_running(candidates)
+    }
+
+    pub fn answer_secret_run(
+        &self,
+        label: &str,
+        chat_id: &str,
+        request_id: &str,
+        answer: SecretRunAnswer,
+    ) -> Result<(), Rejected> {
+        self.get(label, chat_id)?
+            .answer_secret_run(request_id, answer)
+            .map_err(Rejected)?;
+        self.resume_if_idle(label, chat_id);
+        Ok(())
+    }
+
     /// Live agent processes of a window.
     pub fn live_count(&self, label: &str) -> usize {
         self.shared.live_in_window(label)
@@ -529,10 +597,11 @@ impl AgentSessions {
         // path the backend can be given. Built first: what the features tell every agent about
         // their tools is only true while this server serves them.
         let mcp = p.cli_dir.as_ref().and_then(|dir| {
-            mcp_wiring::wiring(
+            mcp_wiring::wiring_for_chat(
                 backend.mcp(),
                 &dir.join(super::cli_launcher::LAUNCHER_NAME),
                 &p.root,
+                Some(&req.chat_id),
             )
         });
         // What the features on tell every agent about their tools and the shell commands those
@@ -775,9 +844,11 @@ impl AgentSessions {
         text: String,
         context: &[ContextRef],
     ) -> Result<(), Rejected> {
-        let (s, out) = self.outgoing(label, chat_id, text, context)?;
-        s.send(out)
-            .map_err(|e| Rejected(format!("cannot send: {e:?}")))
+        let (s, out, notes) = self.outgoing(label, chat_id, text, context)?;
+        s.send(out).map_err(|e| {
+            s.restore_secret_notes(notes);
+            Rejected(format!("cannot send: {e:?}"))
+        })
     }
 
     /// A message sent while a turn runs: written to the CLI at once as a plain line, which the CLI
@@ -791,9 +862,11 @@ impl AgentSessions {
         text: String,
         context: &[ContextRef],
     ) -> Result<(), Rejected> {
-        let (s, out) = self.outgoing(label, chat_id, text, context)?;
-        s.queue_line(out, message_id)
-            .map_err(|e| Rejected(format!("cannot send: {e:?}")))
+        let (s, out, notes) = self.outgoing(label, chat_id, text, context)?;
+        s.queue_line(out, message_id).map_err(|e| {
+            s.restore_secret_notes(notes);
+            Rejected(format!("cannot send: {e:?}"))
+        })
     }
 
     /// Takes a message written by `queue_line` back before the CLI took it: `true` when it was
@@ -814,22 +887,35 @@ impl AgentSessions {
         text: String,
         context: &[ContextRef],
     ) -> Result<(), Rejected> {
-        let (s, out) = self.outgoing(label, chat_id, text, context)?;
-        s.steer(out, message_id)
-            .map_err(|e| Rejected(format!("cannot send: {e:?}")))
+        let (s, out, notes) = self.outgoing(label, chat_id, text, context)?;
+        s.steer(out, message_id).map_err(|e| {
+            s.restore_secret_notes(notes);
+            Rejected(format!("cannot send: {e:?}"))
+        })
     }
 
-    /// The validated message of a send or a steer, with its session.
+    /// The validated message of a send or a steer, with its session and the number of secret notes
+    /// it carries (claimed here, given back by the caller if the message does not go).
     fn outgoing(
         &self,
         label: &str,
         chat_id: &str,
         text: String,
         context: &[ContextRef],
-    ) -> Result<(Arc<Session>, Outgoing), Rejected> {
+    ) -> Result<(Arc<Session>, Outgoing, Vec<String>), Rejected> {
         let s = self.get(label, chat_id)?;
         validate_context(&s.root, context).map_err(Rejected)?;
         let files = files::load_parts(&s.root, context).map_err(Rejected)?;
+        // what the user answered to a request for a secret since the last message, as short lines
+        // that name no value (ADR 2026-12-02): the agent learns it with this message
+        let notes = s.claim_secret_notes();
+        let text = if notes.is_empty() {
+            text
+        } else if text.trim().is_empty() {
+            format!("[Writer] {}", notes.join(" "))
+        } else {
+            format!("[Writer] {}\n\n{text}", notes.join(" "))
+        };
         Ok((
             s,
             Outgoing {
@@ -838,7 +924,43 @@ impl AgentSessions {
                 receipt: None,
                 start: None,
             },
+            notes,
         ))
+    }
+
+    /// After the user answered a card on a chat whose turn has ended, the agent must hear it: the
+    /// note goes as a message of its own, so the agent retries the call that was waiting. A turn
+    /// still running keeps the note: it goes when that turn ends (`Session::on_mapped`).
+    fn resume_if_idle(&self, label: &str, chat_id: &str) {
+        if let Ok(s) = self.get(label, chat_id) {
+            if !s.turn_running() {
+                s.resume_with_notes();
+            }
+        }
+    }
+
+    /// The name an open secret request is for, checked against the window the card is in.
+    pub fn open_secret_name(
+        &self,
+        label: &str,
+        chat_id: &str,
+        request_id: &str,
+    ) -> Result<String, Rejected> {
+        self.get(label, chat_id)?
+            .open_secret_name(request_id)
+            .map_err(Rejected)
+    }
+
+    pub fn finish_secret(
+        &self,
+        label: &str,
+        chat_id: &str,
+        request_id: &str,
+        outcome: SecretOutcome,
+    ) -> Result<(), Rejected> {
+        self.get(label, chat_id)?.finish_secret(request_id, outcome);
+        self.resume_if_idle(label, chat_id);
+        Ok(())
     }
 
     pub fn cancel(&self, label: &str, chat_id: &str) -> Result<(), Rejected> {
@@ -1067,6 +1189,27 @@ pub fn validate_context(root: &Path, refs: &[ContextRef]) -> Result<(), String> 
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn a_shared_server_routes_to_the_one_running_turn_and_refuses_none_or_several() {
+        assert_eq!(
+            pick_running(vec![("a", false), ("b", false)]),
+            Err(Route::NoneRunning)
+        );
+        assert_eq!(pick_running::<&str>(vec![]), Err(Route::NoneRunning));
+        assert_eq!(pick_running(vec![("a", false), ("b", true)]), Ok("b"));
+        assert_eq!(
+            pick_running(vec![("a", true), ("b", true), ("c", false)]),
+            Err(Route::SeveralRunning)
+        );
+        assert_eq!(
+            Route::SeveralRunning.message(),
+            "can't tell which chat asked; ask in one chat at a time"
+        );
+        assert!(Route::NoneRunning
+            .message()
+            .starts_with("can't tell which chat asked"));
+    }
 
     fn collect_log() -> (Arc<EventLog>, mpsc::Receiver<AgentEventEnvelope>) {
         let (tx, rx) = mpsc::channel();

@@ -78,6 +78,7 @@ impl T {
             launcher: Box::new(NoLauncher),
             launch_wait: std::time::Duration::ZERO,
             read_stdin: || Ok(String::new()),
+            mcp: std::sync::OnceLock::new(),
         };
         let argv: Vec<String> = line.iter().map(|s| s.to_string()).collect();
         execute(&argv, cwd, &env)
@@ -2222,6 +2223,7 @@ fn a_verbatim_script_on_stdin_arrives_byte_for_byte() {
         launcher: Box::new(NoLauncher),
         launch_wait: std::time::Duration::ZERO,
         read_stdin: || Ok(SCRIPT.to_string()),
+        mcp: std::sync::OnceLock::new(),
     };
     let argv = ["run_python", "code=-"].map(String::from);
     let inv = args::parse(&argv).unwrap();

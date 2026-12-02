@@ -30,6 +30,8 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             session::agent_cancel::<Wry>,
             session::agent_permission::<Wry>,
             session::agent_answer_question::<Wry>,
+            session::agent_answer_secret::<Wry>,
+            session::agent_answer_secret_run::<Wry>,
             session::agent_set_permission_mode::<Wry>,
             session::agent_set_model::<Wry>,
             session::agent_reload::<Wry>,

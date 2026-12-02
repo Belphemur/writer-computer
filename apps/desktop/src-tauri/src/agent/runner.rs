@@ -22,6 +22,7 @@ use super::files::Outgoing;
 use super::mcp_menu::Switches;
 use super::permission_update::updated_permissions;
 use super::ports::{AgentPorts, ChatSessionInfo};
+use super::secret_approval;
 use super::session::{EventLog, Shared, Sink, Timing};
 use super::sub_tracker::{Author, Decided, SubTracker};
 use super::subagents::resolve_launch;
@@ -218,6 +219,63 @@ struct PendingPerm {
     /// An open question card (`AskUserQuestion`): the call it belongs to. It is answered by
     /// [`Session::answer_question`], never by a permission decision, and is as busy as a card.
     question: Option<QuestionPending>,
+    /// The secrets of a call that uses some (`secret_approval`): "Always allow" remembers them for
+    /// the project in the secrets store instead of a backend rule. `None` for any other request.
+    secrets: Option<Vec<String>>,
+}
+
+/// How long an "Allow once" ticket lives: the agent's retry follows the answer, not a day later.
+pub(crate) const TICKET_TTL: Duration = Duration::from_secs(600);
+
+/// An online run's secrets waiting for the user: the names and the digest of the call (script and
+/// arguments) the answer is for.
+struct OpenRun {
+    request_id: String,
+    names: Vec<String>,
+    digest: String,
+}
+
+/// "Allow once": good for one call with these secrets and this digest, until `expires`.
+struct Ticket {
+    key: String,
+    expires: Instant,
+}
+
+/// What the card says when "Always allow" could not be remembered: a declined confirmation, or the
+/// keychain (never its own words, which can name a path).
+fn approval_error(e: String) -> String {
+    if e == crate::secret_confirm::DECLINED {
+        "Not confirmed in the dialog; nothing was saved".to_string()
+    } else {
+        "Writer could not save the approval in the system keychain".to_string()
+    }
+}
+
+/// The key a ticket and an open request are matched by: the secret set (order and repeats do not
+/// matter) and the digest of the call.
+fn run_key(names: &[String], digest: &str) -> String {
+    let mut sorted: Vec<&str> = names.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    format!("{}\u{0}{digest}", sorted.join(","))
+}
+
+/// Consumes the ticket for `key` when one is there and not expired; expired ones are dropped.
+fn take_ticket(tickets: &mut Vec<Ticket>, key: &str, now: Instant) -> bool {
+    tickets.retain(|t| t.expires > now);
+    match tickets.iter().position(|t| t.key == key) {
+        Some(i) => {
+            tickets.remove(i);
+            true
+        }
+        None => false,
+    }
+}
+
+/// A request for a secret that waits for the user's answer.
+struct OpenSecret {
+    request_id: String,
+    name: String,
 }
 
 struct QuestionPending {
@@ -272,6 +330,16 @@ struct Inner {
     /// The last `session-changes` event sent, so an unchanged list is not sent again.
     last_session: Option<SessionChangesSummary>,
     pending: HashMap<String, PendingPerm>,
+    /// The one open request for a secret of this chat (`ask_user_for_secret`): in memory only, a
+    /// name, a reason and a hint, never a value.
+    secret_open: Option<OpenSecret>,
+    /// The one open approval of an online run's secrets (Writer's own card): in memory only.
+    run_open: Option<OpenRun>,
+    /// One-shot tickets minted by "Allow once", consumed by the retried call.
+    tickets: Vec<Ticket>,
+    /// What the user answered to requests since the last message: told to the agent, as short
+    /// lines naming no value, with the next message.
+    secret_notes: Vec<String>,
     turn_active: bool,
     /// The model the last usage report named for this turn (handed to `agent.turn-finished`).
     turn_model: Option<String>,
@@ -482,6 +550,10 @@ impl Session {
                 background_open: false,
                 last_session: None,
                 pending: HashMap::new(),
+                secret_open: None,
+                run_open: None,
+                tickets: Vec::new(),
+                secret_notes: Vec::new(),
                 turn_active: false,
                 turn_model: None,
                 sub_models: SubModels::default(),
@@ -779,7 +851,56 @@ impl Session {
         });
     }
 
-    fn on_mapped(self: &Arc<Self>, gen: u64, out: Mapped) {
+    /// The requests of calls that use stored secrets, settled before the session lock is taken
+    /// (the store is the Keychain): one the user already approved for this project, for every
+    /// secret it names, is allowed here and never shown; any other keeps its card, with Writer's
+    /// own "Always allow" in place of the backend's rule (which would allow every later call, with
+    /// any secret).
+    fn settle_secret_requests(&self, events: &mut Vec<AgentEvent>) {
+        let tools = self.backend.tools();
+        let mut allowed: Vec<(String, Value)> = Vec::new();
+        events.retain_mut(|ev| {
+            let AgentEvent::PermissionRequest {
+                request_id,
+                tool,
+                input,
+                suggestions,
+                ..
+            } = ev
+            else {
+                return true;
+            };
+            let Some(names) = secret_approval::secrets_of_call(tools, tool, input) else {
+                return true;
+            };
+            // A call that names secrets is let through here: Writer's own approval is asked when it
+            // asks the app for the values (`approve_run`), decided in the app, so no permission
+            // mode, rule or card of the backend can skip it and none asks a second time. A call that
+            // names none (offline-looking online run) keeps the backend card, with Writer's own
+            // "Always allow" for the project.
+            if !names.is_empty() || self.ports.approvals().approved(&self.cwd, &names) {
+                allowed.push((request_id.clone(), input.clone()));
+                return false;
+            }
+            *suggestions = vec![secret_approval::suggestion()];
+            true
+        });
+        for (request_id, input) in allowed {
+            log::info!(target: "agent", "agent: a call with approved secrets is allowed");
+            self.transport.answer_permission(
+                &request_id,
+                PermissionReply::Allow {
+                    input: &input,
+                    persist: None,
+                    rules: None,
+                    suggestions: &[],
+                },
+            );
+        }
+    }
+
+    fn on_mapped(self: &Arc<Self>, gen: u64, mut out: Mapped) {
+        self.settle_secret_requests(&mut out.events);
         let tools = self.backend.tools();
         let mut started: Option<ChatSessionInfo> = None;
         // snapshots to take and the turn to finish happen after the lock is released (file IO)
@@ -789,6 +910,8 @@ impl Session {
         let mut turn_over: Option<Vec<String>> = None;
         // an edit call ended: the session's counts may have changed
         let mut edit_ended = false;
+        // an answer to a card came while the turn ran: the agent hears it now that the turn ended
+        let mut resume = false;
         {
             let mut g = self.inner.lock();
             if g.live_gen != Some(gen) {
@@ -908,6 +1031,9 @@ impl Session {
                         // (the tracker's rule; settled runs stay known for a later resume)
                         let (keep_open, ended) = g.subs.on_turn_finished(*reason);
                         g.background_open = keep_open;
+                        resume = !keep_open
+                            && matches!(reason, TurnFinishReason::Completed)
+                            && !g.secret_notes.is_empty();
                         if !keep_open {
                             let main = g.turn_model.take();
                             let mut models: Vec<String> = main.into_iter().collect();
@@ -977,6 +1103,9 @@ impl Session {
         }
         if let Some(info) = started {
             self.ports.chats().session_started(&self.root, &info);
+        }
+        if resume {
+            self.resume_with_notes();
         }
     }
 
@@ -1133,6 +1262,11 @@ impl Session {
                             .clone()
                             .filter(|_| self.backend.tools().is_shell(tool)),
                         question: None,
+                        secrets: secret_approval::secrets_of_call(
+                            self.backend.tools(),
+                            tool,
+                            input,
+                        ),
                     },
                 );
                 if g.state != AgentSessionState::Cancelling {
@@ -1151,6 +1285,7 @@ impl Session {
                         input: Value::Null,
                         suggestions: vec![],
                         command_call: None,
+                        secrets: None,
                         question: Some(QuestionPending {
                             tool_call_id: tool_call_id.clone(),
                         }),
@@ -2057,6 +2192,31 @@ impl Session {
         rules: Option<Vec<String>>,
         message: Option<String>,
     ) -> Result<(), String> {
+        // "Always allow" for a call that uses secrets goes to the secrets store, outside the
+        // session lock; the request then continues as an "Allow once" (no backend rule)
+        let to_remember = if decision == PermissionDecision::Allow
+            && persist == Some(PermissionPersist::Project)
+        {
+            self.inner
+                .lock()
+                .pending
+                .get(request_id)
+                .and_then(|p| p.secrets.clone())
+        } else {
+            None
+        };
+        let persist = match to_remember {
+            Some(names) => {
+                // a store that cannot be written leaves the request open and remembers nothing
+                self.ports
+                    .approvals()
+                    .approve(&self.cwd, &names)
+                    .map_err(approval_error)?;
+                log::info!(target: "agent", "agent: approved {} secret(s) for a project", names.len());
+                None
+            }
+            None => persist,
+        };
         let mut g = self.inner.lock();
         if g.live_gen.is_none() {
             return Err("this chat has no running process".into());
@@ -2157,6 +2317,241 @@ impl Session {
             g.state = AgentSessionState::Running;
         }
         Ok(())
+    }
+
+    /// The agent asks the user to store a secret. At most one request is open: a new one replaces
+    /// the old (which resolves as declined). Refused when the chat has no live process, so a
+    /// request for a gone chat opens nothing. Returns the request's id.
+    pub(crate) fn ask_secret(
+        &self,
+        name: &str,
+        reason: &str,
+        hint: Option<&str>,
+        exists: bool,
+    ) -> Result<String, String> {
+        let mut g = self.inner.lock();
+        if g.terminal || g.live_gen.is_none() {
+            return Err("this chat has no running agent".into());
+        }
+        if let Some(old) = g.secret_open.take() {
+            self.log.push(AgentEvent::SecretResolved {
+                request_id: old.request_id,
+                outcome: SecretOutcome::Declined,
+            });
+        }
+        let request_id = uuid::Uuid::new_v4().to_string();
+        g.secret_open = Some(OpenSecret {
+            request_id: request_id.clone(),
+            name: name.to_string(),
+        });
+        log::info!(target: "agent", "agent: asked the user for a secret");
+        self.log.push(AgentEvent::SecretRequest {
+            request_id: request_id.clone(),
+            name: name.to_string(),
+            reason: reason.to_string(),
+            hint: hint.map(str::to_string),
+            exists,
+        });
+        Ok(request_id)
+    }
+
+    /// Writer's own approval of an online run that uses `names`, for the call whose script and
+    /// arguments hash to `digest`. `Ok(true)`: the call may have the values now (the user's
+    /// "Always allow" covers every secret for this project, or a one-shot ticket for exactly this
+    /// call was consumed). `Ok(false)`: a card is open (or was just opened) and the call must wait;
+    /// no value is handed over. Decided here, in the app: the backend's permission mode is never
+    /// consulted, so no mode can skip it. Refused when the chat has no live agent.
+    pub(crate) fn approve_run(
+        &self,
+        names: &[String],
+        digest: &str,
+        input: Value,
+    ) -> Result<bool, String> {
+        self.approve_run_at(names, digest, input, Instant::now())
+    }
+
+    pub(crate) fn approve_run_at(
+        &self,
+        names: &[String],
+        digest: &str,
+        input: Value,
+        now: Instant,
+    ) -> Result<bool, String> {
+        // a chat that is not live is refused before any approval is looked at: a remembered
+        // "Always allow" never lets a dead session's call through
+        if !self.is_live() {
+            return Err("this chat has no running agent".into());
+        }
+        // the store is the Keychain: asked before the session lock is taken
+        if self.ports.approvals().approved(&self.cwd, names) {
+            return Ok(true);
+        }
+        let key = run_key(names, digest);
+        let mut g = self.inner.lock();
+        if g.terminal || g.live_gen.is_none() {
+            return Err("this chat has no running agent".into());
+        }
+        if take_ticket(&mut g.tickets, &key, now) {
+            return Ok(true);
+        }
+        if g.run_open
+            .as_ref()
+            .is_some_and(|o| run_key(&o.names, &o.digest) == key)
+        {
+            return Ok(false);
+        }
+        if let Some(old) = g.run_open.take() {
+            self.log.push(AgentEvent::SecretResolved {
+                request_id: old.request_id,
+                outcome: SecretOutcome::Declined,
+            });
+        }
+        let request_id = uuid::Uuid::new_v4().to_string();
+        g.run_open = Some(OpenRun {
+            request_id: request_id.clone(),
+            names: names.to_vec(),
+            digest: digest.to_string(),
+        });
+        log::info!(target: "agent", "agent: asked the user to approve {} secret(s) for a run", names.len());
+        self.log.push(AgentEvent::SecretRunRequest {
+            request_id,
+            secrets: names.to_vec(),
+            input,
+        });
+        Ok(false)
+    }
+
+    /// The user's answer to the open run approval. "Allow once" mints the one-shot ticket (this
+    /// chat, this secret set, this call's digest, ten minutes); "Always allow" records the
+    /// approvals in the keyring (a store that cannot be written keeps the card open); "Deny" mints
+    /// nothing. The agent hears the answer as a short line with its next message.
+    pub(crate) fn answer_secret_run(
+        &self,
+        request_id: &str,
+        answer: SecretRunAnswer,
+    ) -> Result<(), String> {
+        let (names, digest) = {
+            let g = self.inner.lock();
+            let open = g
+                .run_open
+                .as_ref()
+                .filter(|o| o.request_id == request_id)
+                .ok_or_else(|| "unknown or already answered request".to_string())?;
+            (open.names.clone(), open.digest.clone())
+        };
+        if answer == SecretRunAnswer::Always {
+            self.ports
+                .approvals()
+                .approve(&self.cwd, &names)
+                .map_err(approval_error)?;
+        }
+        let mut g = self.inner.lock();
+        if g.run_open.take_if(|o| o.request_id == request_id).is_none() {
+            return Err("unknown or already answered request".into());
+        }
+        let outcome = match answer {
+            SecretRunAnswer::Once => {
+                g.tickets.push(Ticket {
+                    key: run_key(&names, &digest),
+                    expires: Instant::now() + TICKET_TTL,
+                });
+                SecretOutcome::Approved
+            }
+            SecretRunAnswer::Always => SecretOutcome::ApprovedAlways,
+            SecretRunAnswer::Deny => SecretOutcome::Denied,
+        };
+        g.secret_notes.push(match outcome {
+            SecretOutcome::Denied => "The user denied the secrets for the run.".to_string(),
+            _ => "The user approved the secrets for the run: call run_python_online again with the same arguments.".to_string(),
+        });
+        self.log.push(AgentEvent::SecretResolved {
+            request_id: request_id.to_string(),
+            outcome,
+        });
+        Ok(())
+    }
+
+    /// Does a turn run right now? What the routing of a shared server's requests reads.
+    pub(crate) fn turn_running(&self) -> bool {
+        self.inner.lock().turn_active
+    }
+
+    /// Does the backend run one server for every chat of a vault (so a request carries no chat id)?
+    pub(crate) fn shares_server(&self) -> bool {
+        !self.backend.mcp().server_per_chat()
+    }
+
+    pub(crate) fn root_dir(&self) -> &std::path::Path {
+        &self.root
+    }
+
+    /// The name the open request `request_id` is for: what the card saves under (never a name the
+    /// card sends).
+    pub(crate) fn open_secret_name(&self, request_id: &str) -> Result<String, String> {
+        self.inner
+            .lock()
+            .secret_open
+            .as_ref()
+            .filter(|o| o.request_id == request_id)
+            .map(|o| o.name.clone())
+            .ok_or_else(|| "unknown or already answered request".to_string())
+    }
+
+    /// The request is answered (the value, if any, is already in the store): closes it, tells the
+    /// card, and keeps one short line for the agent's next message.
+    pub(crate) fn finish_secret(&self, request_id: &str, outcome: SecretOutcome) {
+        let mut g = self.inner.lock();
+        let Some(open) = g.secret_open.take_if(|o| o.request_id == request_id) else {
+            return;
+        };
+        g.secret_notes.push(match outcome {
+            SecretOutcome::Declined => format!("The user did not add `{}`.", open.name),
+            _ => format!("`{}` was added.", open.name),
+        });
+        self.log.push(AgentEvent::SecretResolved {
+            request_id: request_id.to_string(),
+            outcome,
+        });
+    }
+
+    /// The lines for the agent that the user's answers left since its last message; empties them.
+    /// Takes the notes in one step: two sends can never both carry them. A send that fails gives
+    /// them back ([`Session::restore_secret_notes`]), so a note is lost only by being delivered.
+    pub(crate) fn claim_secret_notes(&self) -> Vec<String> {
+        std::mem::take(&mut self.inner.lock().secret_notes)
+    }
+
+    pub(crate) fn restore_secret_notes(&self, mut notes: Vec<String>) {
+        let mut g = self.inner.lock();
+        notes.append(&mut g.secret_notes);
+        g.secret_notes = notes;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn secret_note_count(&self) -> usize {
+        self.inner.lock().secret_notes.len()
+    }
+
+    /// The agent hears what the user answered (a card) as a message of its own, so it retries the
+    /// call that was waiting. Called when an answer is given on an idle chat and when a turn ends
+    /// with an answer pending. The notes are claimed atomically and restored if the send fails.
+    pub(crate) fn resume_with_notes(self: &Arc<Self>) {
+        let notes = self.claim_secret_notes();
+        if notes.is_empty() {
+            return;
+        }
+        let out = Outgoing {
+            text: format!("[Writer] {}", notes.join(" ")),
+            ..Outgoing::default()
+        };
+        if let Err(e) = self.send(out) {
+            log::warn!(target: "agent", "agent: could not tell the agent about an answer: {e:?}");
+            self.restore_secret_notes(notes);
+        }
+    }
+
+    pub(crate) fn project_dir(&self) -> &std::path::Path {
+        &self.cwd
     }
 
     pub(crate) fn set_permission_mode(&self, mode: AgentPermissionMode) {

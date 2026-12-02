@@ -219,6 +219,8 @@ export function createMockAgentClient(opts: MockOptions): AgentClient & {
       w(decision === "allow" ? "allowed" : "denied");
     },
     answerQuestion: async () => {},
+    answerSecret: async () => {},
+    answerSecretRun: async () => {},
     setPermissionMode: async () => {},
     setModel: async () => {},
     reload: async () => "started",

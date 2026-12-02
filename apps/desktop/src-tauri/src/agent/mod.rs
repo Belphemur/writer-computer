@@ -43,6 +43,7 @@ pub mod roles;
 pub mod runner;
 #[cfg(all(test, unix))]
 mod runner_tests;
+pub mod secret_approval;
 pub mod session;
 pub mod shell_readonly;
 pub mod skills;

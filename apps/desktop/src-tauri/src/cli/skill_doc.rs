@@ -6,7 +6,7 @@
 //! `WRITER_UPDATE_GOLDEN=1 cargo test skill_doc` rewrites it. A change here changes the bundled
 //! skill, so `managed_skills::BUNDLE_VERSION` must be bumped (a test says so).
 
-use super::registry::{commands, groups, CommandSpec, ParamSpec, FILE, PATH};
+use super::registry::{groups, shell_commands as commands, CommandSpec, ParamSpec, FILE, PATH};
 
 /// Prose that belongs to a whole group, shown under its heading in the reference.
 const GROUP_NOTES: &[(&str, &str)] = &[

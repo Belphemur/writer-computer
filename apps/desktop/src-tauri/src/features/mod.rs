@@ -366,6 +366,12 @@ pub trait Feature<R: Runtime>: Send + Sync {
     fn ipc_commands(&self) -> &'static [IpcCommand] {
         &[]
     }
+    /// The kinds of reader of secrets this feature owns (`secret_consumers`): Settings > Secrets
+    /// shows one toggle per consumer of a live feature, and a consumer whose feature is off reads
+    /// nothing. Pure data.
+    fn secret_consumers(&self) -> &'static [crate::secret_consumers::Consumer] {
+        &[]
+    }
     /// Managed agent skills, appended to `managed_skills::SKILLS` (changing one needs a
     /// `BUNDLE_VERSION` bump, a test says so).
     fn skills(&self) -> &'static [BundledSkill] {
@@ -1158,6 +1164,21 @@ pub fn switched_off(is_on: impl Fn(&Manifest) -> bool) -> std::collections::Hash
     all.iter()
         .filter(|m| !switched_on(m, &all, &is_on))
         .map(|m| m.id.clone())
+        .collect()
+}
+
+/// The secret consumers of the features that are live right now, in registry order: what
+/// Settings > Secrets offers a toggle for.
+pub fn live_secret_consumers<R: Runtime>(
+    app: &AppHandle<R>,
+) -> Vec<crate::secret_consumers::Consumer> {
+    registry::<R>()
+        .iter()
+        .filter(|f| {
+            f.manifest()
+                .is_ok_and(|m| !f.secret_consumers().is_empty() && is_live(app, &m.id))
+        })
+        .flat_map(|f| f.secret_consumers().iter().copied())
         .collect()
 }
 
@@ -2056,6 +2077,8 @@ mod tests {
                 "lint:fix",
                 "run_python",
                 "run_python_online",
+                "list_secrets",
+                "ask_user_for_secret",
                 "check",
                 "task:add",
                 "task:done",
@@ -2077,7 +2100,10 @@ mod tests {
                 "dataview"
             } else if c.name == "lint" || c.name == "lint:fix" {
                 "lint"
-            } else if c.name.starts_with("run_python") {
+            } else if c.name.starts_with("run_python")
+                || c.name == "list_secrets"
+                || c.name == "ask_user_for_secret"
+            {
                 "python"
             } else if c.name == "check" {
                 "spellcheck"
@@ -2103,7 +2129,7 @@ mod tests {
             .all(|c| c.is_ascii_digit()));
         assert_eq!(
             crate::cli::registry::commands().count(),
-            crate::cli::registry::COMMANDS.len() + 33
+            crate::cli::registry::COMMANDS.len() + 35
         );
         assert_eq!(
             crate::managed_skills::all_skills().count(),

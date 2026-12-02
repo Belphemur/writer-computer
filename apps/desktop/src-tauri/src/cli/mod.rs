@@ -120,6 +120,16 @@ pub struct Env {
     pub launch_wait: std::time::Duration,
     /// Standard input as text, for a verbatim parameter written `-`.
     pub read_stdin: fn() -> std::io::Result<String>,
+    /// Set by `writer mcp` for the life of the server: what a tool that only the server serves
+    /// (`CommandSpec::mcp_only`) needs to know about it. Empty in a shell.
+    pub mcp: std::sync::OnceLock<McpSession>,
+}
+
+/// The MCP server a tool call runs in.
+#[derive(Debug, Clone, Default)]
+pub struct McpSession {
+    /// The Writer chat that started the server (`mcp chat=<id>`); `None` when it was started by hand.
+    pub chat: Option<String>,
 }
 
 fn system_stdin() -> std::io::Result<String> {
@@ -138,6 +148,7 @@ impl Env {
             launcher: Box::new(crate::writer_cli::SystemLauncher),
             launch_wait: std::time::Duration::from_secs(20),
             read_stdin: system_stdin,
+            mcp: std::sync::OnceLock::new(),
         }
     }
 
@@ -388,6 +399,15 @@ pub fn execute_invocation(inv: &args::Invocation, cwd: &Path, env: &Env) -> Outc
             stdout: registry::help_for(spec),
             stderr: String::new(),
         };
+    }
+    if spec.mcp_only && env.mcp.get().is_none() {
+        return usage_outcome(
+            &format!(
+                "{} is a tool of Writer's agent server, not a shell command",
+                spec.name
+            ),
+            None,
+        );
     }
     let parsed = match args::validate(inv, spec) {
         Ok(a) => a,

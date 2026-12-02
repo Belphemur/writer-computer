@@ -285,7 +285,12 @@ pub async fn plugin_secrets_load(
     app: tauri::AppHandle,
 ) -> Result<BTreeMap<String, String>, AppError> {
     trusted_ctx(&webview, &app)?;
-    blocking(move || app.state::<PluginSecrets>().load_all().map_err(io)).await
+    blocking(move || {
+        app.state::<PluginSecrets>()
+            .load_granted(crate::secret_consumers::PLUGINS)
+            .map_err(io)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -317,7 +322,8 @@ pub async fn secrets_list_ids(app: tauri::AppHandle) -> Result<Vec<String>, AppE
 }
 
 /// Sets or replaces a secret from Settings > Secrets. The name follows Obsidian's rule
-/// (lowercase letters, digits and dashes; mirrored by `isValidSecretId` in the frontend).
+/// (lowercase letters, digits and dashes) or an environment-variable name (`JIRA_TOKEN`); the one
+/// rule is `shared/secret-rules.json`, mirrored by `isValidSettingsSecretName` in the frontend.
 #[tauri::command]
 pub async fn secrets_set(
     app: tauri::AppHandle,
@@ -326,23 +332,135 @@ pub async fn secrets_set(
 ) -> Result<(), AppError> {
     if !is_valid_secret_name(&id) {
         return Err(io(
-            "EINVAL: a secret name uses lowercase letters, digits and dashes".to_string(),
+            "EINVAL: a secret name uses capitals, digits and underscores (JIRA_TOKEN), or lowercase letters, digits and dashes".to_string(),
         ));
     }
-    blocking(move || app.state::<PluginSecrets>().set(&id, &secret).map_err(io)).await
+    blocking(move || {
+        app.state::<PluginSecrets>()
+            .user_set(&id, &secret)
+            .map_err(io)
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn secrets_delete(app: tauri::AppHandle, id: String) -> Result<(), AppError> {
-    blocking(move || app.state::<PluginSecrets>().delete(&id).map_err(io)).await
+    blocking(move || app.state::<PluginSecrets>().user_delete(&id).map_err(io)).await
 }
 
+/// Obsidian's rule (lowercase letters, digits and dashes), or an environment-variable name
+/// (`JIRA_TOKEN`), the shape a secret an agent may use needs.
 fn is_valid_secret_name(id: &str) -> bool {
     !id.is_empty()
-        && id.len() <= 256
-        && id
+        && id.len() <= crate::secret_consumers::rules().id_max_length
+        && (id
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            || crate::secret_consumers::is_env_name(id))
+}
+
+/// A consumer as Settings shows its toggle.
+#[derive(serde::Serialize)]
+pub struct ConsumerView {
+    id: &'static str,
+    label: &'static str,
+}
+
+/// What Settings > Secrets lists: each secret with the consumers it is granted to, and the
+/// consumers of the features that are live (one toggle each). Names only, never a value.
+#[derive(serde::Serialize)]
+pub struct SecretsView {
+    entries: Vec<crate::plugin_secrets::SecretEntry>,
+    consumers: Vec<ConsumerView>,
+}
+
+#[tauri::command]
+pub async fn secrets_list_entries(app: tauri::AppHandle) -> Result<SecretsView, AppError> {
+    let consumers = crate::features::live_secret_consumers(&app);
+    blocking(move || {
+        let live: Vec<&str> = consumers.iter().map(|c| c.id).collect();
+        let mut entries = app.state::<PluginSecrets>().list_entries().map_err(io)?;
+        // a consumer whose feature is off is hidden, so it is not in the grants shown either
+        for e in &mut entries {
+            e.consumers.retain(|c| live.contains(&c.as_str()));
+        }
+        Ok(SecretsView {
+            entries,
+            consumers: consumers
+                .iter()
+                .map(|c| ConsumerView {
+                    id: c.id,
+                    label: c.label,
+                })
+                .collect(),
+        })
+    })
+    .await
+}
+
+/// A toggle of Settings > Secrets: takes effect at once (the write is the grant). Only a live
+/// consumer can be toggled. Turning one on asks in a native dialog, because a plugin runs in the
+/// same webview and could call this command itself.
+#[tauri::command]
+pub async fn secrets_set_access(
+    app: tauri::AppHandle,
+    id: String,
+    consumer: String,
+    on: bool,
+) -> Result<(), AppError> {
+    let live = crate::features::live_secret_consumers(&app);
+    blocking(move || {
+        let c = live
+            .iter()
+            .find(|c| c.id == consumer)
+            .ok_or_else(|| io("EINVAL: that consumer is not available".to_string()))?;
+        // a plugin can invoke this command, so turning a consumer ON asks through a native dialog
+        // a plugin cannot press (`secret_confirm`)
+        crate::secret_confirm::set_access(
+            &app.state::<PluginSecrets>(),
+            &*app.state::<crate::commands::confirm::ConfirmPort>().0,
+            &id,
+            c,
+            on,
+        )
+        .map_err(io)
+    })
+    .await
+}
+
+/// One "Always allow" of an online run: the secret (`*`: runs without a secret) and the project.
+#[derive(serde::Serialize)]
+pub struct ApprovalView {
+    secret: String,
+    project: String,
+}
+
+#[tauri::command]
+pub async fn secrets_approvals(app: tauri::AppHandle) -> Result<Vec<ApprovalView>, AppError> {
+    blocking(move || {
+        Ok(app
+            .state::<PluginSecrets>()
+            .approval_list()
+            .map_err(io)?
+            .into_iter()
+            .map(|(secret, project)| ApprovalView { secret, project })
+            .collect())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn secrets_revoke_approval(
+    app: tauri::AppHandle,
+    secret: String,
+    project: String,
+) -> Result<(), AppError> {
+    blocking(move || {
+        app.state::<PluginSecrets>()
+            .revoke(&secret, &project)
+            .map_err(io)
+    })
+    .await
 }
 
 /// Store list needs no vault: it only reads the public community list.

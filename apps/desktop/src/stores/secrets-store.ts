@@ -3,14 +3,24 @@
 // After a write it mirrors the change into the running plugin host's cache (`syncSecret`) so a
 // plugin's getSecret/SecretComponent sees it without a restart.
 import { create } from "zustand";
-import { tauriSecretsClient, type SecretsClient } from "@/lib/secrets-client";
-import { emitSecretChanged, emitSecretsReady } from "@/lib/features/workspace-events";
+import {
+  tauriSecretsClient,
+  type SecretConsumer,
+  type SecretEntry,
+  type SecretsClient,
+} from "@/lib/secrets-client";
+import { emitSecretsChanged, emitSecretsReady } from "@/lib/features/workspace-events";
 
 const messageOf = (e: unknown): string =>
-  (e instanceof Error ? e.message : String(e)).replace(/^IO error:\s*/i, "");
+  (e instanceof Error ? e.message : String(e))
+    .replace(/^IO error:\s*/i, "")
+    .replace(/^E[A-Z]+:\s*/, "");
 
 interface SecretsState {
   ids: readonly string[];
+  /** Each secret with the consumers it is granted to (names only), and the consumers to offer. */
+  entries: readonly SecretEntry[];
+  consumers: readonly SecretConsumer[];
   /** "error" = the credential store could not be read (`error` says why). */
   status: "idle" | "loading" | "ready" | "error";
   error: string | null;
@@ -22,6 +32,8 @@ interface SecretsState {
   /** Creates or replaces a secret. Resolves true on success. */
   save: (id: string, value: string) => Promise<boolean>;
   remove: (id: string) => Promise<boolean>;
+  /** A toggle: takes effect at once (the write is the grant). Resolves true on success. */
+  setAccess: (id: string, consumer: string, on: boolean) => Promise<boolean>;
 }
 
 let client: SecretsClient = tauriSecretsClient;
@@ -32,12 +44,14 @@ export function setSecretsClient(next: SecretsClient): void {
 
 export const useSecretsStore = create<SecretsState>((set, get) => {
   let seq = 0;
-  async function write(run: () => Promise<void>, mirror: () => void): Promise<boolean> {
+  // After a write the plugin host reads what it may see from Rust again (`emitSecretsChanged`):
+  // this store never decides who can read a secret, so it names no consumer.
+  async function write(run: () => Promise<void>): Promise<boolean> {
     if (get().busy) return false;
     set({ busy: true, actionError: null });
     try {
       await run();
-      mirror();
+      await emitSecretsChanged();
     } catch (e) {
       set({ busy: false, actionError: messageOf(e) });
       await get().refresh();
@@ -49,6 +63,8 @@ export const useSecretsStore = create<SecretsState>((set, get) => {
   }
   return {
     ids: [],
+    entries: [],
+    consumers: [],
     status: "idle",
     error: null,
     actionError: null,
@@ -58,23 +74,17 @@ export const useSecretsStore = create<SecretsState>((set, get) => {
       const mine = ++seq;
       if (get().status !== "ready") set({ status: "loading", error: null });
       try {
-        const ids = await client.listIds();
-        if (mine === seq) set({ ids, status: "ready", error: null });
+        const { entries, consumers } = await client.listEntries();
+        const ids = entries.map((e) => e.id);
+        if (mine === seq) set({ ids, entries, consumers, status: "ready", error: null });
         // The Rust side has the document now, so a host that hydrated empty can fill its cache.
         await emitSecretsReady();
       } catch (e) {
         if (mine === seq) set({ status: "error", error: messageOf(e) });
       }
     },
-    save: (id, value) =>
-      write(
-        () => client.set(id, value),
-        () => void emitSecretChanged(id, value),
-      ),
-    remove: (id) =>
-      write(
-        () => client.delete(id),
-        () => void emitSecretChanged(id, null),
-      ),
+    save: (id, value) => write(() => client.set(id, value)),
+    setAccess: (id, consumer, on) => write(() => client.setAccess(id, consumer, on)),
+    remove: (id) => write(() => client.delete(id)),
   };
 });

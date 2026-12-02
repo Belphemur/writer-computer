@@ -209,7 +209,25 @@ pub struct NoChats;
 impl ChatPort for NoChats {}
 
 /// The installed ports. Managed by `AgentSessions`; cheap to clone the `Arc`s out of.
+/// The user's "Always allow" for a tool call that uses stored secrets, kept per secret and per
+/// project in the secrets store (the Keychain; never in a file the agent could write). Blocking:
+/// the runner calls it outside its session lock. A store that cannot be read or written answers
+/// "not approved" and an error, so a call asks again and nothing is remembered elsewhere.
+pub trait ApprovalsPort: Send + Sync {
+    /// Is every secret in `names` approved for `project` (none: a call without secrets)?
+    fn approved(&self, _project: &Path, _names: &[String]) -> bool {
+        false
+    }
+    fn approve(&self, _project: &Path, _names: &[String]) -> Result<(), String> {
+        Err("approvals are not available".into())
+    }
+}
+
+struct NoApprovals;
+impl ApprovalsPort for NoApprovals {}
+
 pub struct AgentPorts {
+    approvals: RwLock<Arc<dyn ApprovalsPort>>,
     project: RwLock<Arc<dyn ProjectPort>>,
     chats: RwLock<Arc<dyn ChatPort>>,
     settings: RwLock<Arc<dyn SettingsPort>>,
@@ -219,6 +237,7 @@ pub struct AgentPorts {
 impl Default for AgentPorts {
     fn default() -> Self {
         Self {
+            approvals: RwLock::new(Arc::new(NoApprovals)),
             project: RwLock::new(Arc::new(DefaultProject)),
             chats: RwLock::new(Arc::new(NoChats)),
             settings: RwLock::new(Arc::new(NoSettings)),
@@ -242,6 +261,14 @@ impl AgentPorts {
 
     pub fn guidance(&self) -> Arc<dyn GuidancePort> {
         Arc::clone(&self.guidance.read())
+    }
+
+    pub fn approvals(&self) -> Arc<dyn ApprovalsPort> {
+        Arc::clone(&self.approvals.read())
+    }
+
+    pub fn set_approvals(&self, port: Arc<dyn ApprovalsPort>) {
+        *self.approvals.write() = port;
     }
 
     pub fn set_guidance(&self, port: Arc<dyn GuidancePort>) {

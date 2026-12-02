@@ -48,6 +48,8 @@ mod process_run;
 pub mod property_types;
 pub mod pysandbox;
 pub mod relocate;
+mod secret_confirm;
+mod secret_consumers;
 pub mod spellcheck;
 mod state;
 mod system_open;
@@ -393,6 +395,8 @@ fn install_app_menu(
             &app.config().identifier,
         )),
     )));
+    // the native dialog every grant, replace and "Always allow" goes through
+    app.manage(commands::confirm::ConfirmPort::native(app.clone()));
 
     #[cfg(unix)]
     if let Some(cli_item) = built.items.remove(app_menu::CLI_ID) {
@@ -839,6 +843,10 @@ pub fn run() {
             commands::plugins::plugin_secret_set,
             commands::plugins::plugin_secret_delete,
             commands::plugins::secrets_list_ids,
+            commands::plugins::secrets_list_entries,
+            commands::plugins::secrets_set_access,
+            commands::plugins::secrets_approvals,
+            commands::plugins::secrets_revoke_approval,
             commands::plugins::secrets_set,
             commands::plugins::secrets_delete,
             commands::plugins::plugin_store_list,

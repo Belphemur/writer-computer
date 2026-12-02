@@ -171,6 +171,35 @@ fn copy_dir(
     Ok(())
 }
 
+/// The hash of everything staged under `dir` (`vault/` of a run's folder): each file's relative
+/// path and bytes, in sorted order. What an approval is tied to, so a file that changed between two
+/// calls is a different call.
+pub fn content_digest(dir: &Path) -> Result<String, Error> {
+    use sha2::{Digest, Sha256};
+    fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) -> std::io::Result<()> {
+        for e in fs::read_dir(dir)? {
+            let e = e?;
+            let name = format!("{rel}{}", e.file_name().to_string_lossy());
+            if e.file_type()?.is_dir() {
+                walk(&e.path(), &format!("{name}/"), out)?;
+            } else {
+                out.push((name, e.path()));
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk(dir, "", &mut files).map_err(Error::from)?;
+    files.sort();
+    let mut hasher = Sha256::new();
+    for (rel, path) in files {
+        let bytes = fs::read(&path).map_err(Error::from)?;
+        hasher.update(format!("{}:{rel};{}:", rel.len(), bytes.len()).as_bytes());
+        hasher.update(&bytes);
+    }
+    Ok(crate::hash::hex(&hasher.finalize()))
+}
+
 /// Copies `inputs` (vault-relative files or folders) from the vault `root` (canonical) into
 /// `dest` at the same relative paths; returns those paths. A listed file that is missing, outside
 /// the vault, protected (`.obsidian`, `.git`), hidden or secret-named is an error that names it.

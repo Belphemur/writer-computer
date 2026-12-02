@@ -6,7 +6,8 @@ import { useSecretsStore } from "@/stores/secrets-store";
 import { BUTTON, ROW, SecretForm } from "./secret-form";
 
 export function SecretsSection() {
-  const { ids, status, error, actionError, busy } = useSecretsStore();
+  const { entries, consumers, status, error, actionError, busy } = useSecretsStore();
+  const setAccess = useSecretsStore((s) => s.setAccess);
   const refresh = useSecretsStore((s) => s.refresh);
   const save = useSecretsStore((s) => s.save);
   const remove = useSecretsStore((s) => s.remove);
@@ -19,7 +20,7 @@ export function SecretsSection() {
 
   async function onDelete(id: string) {
     const ok = await confirmAction(
-      `Delete the secret "${id}"? Plugins that use it will no longer find a value.`,
+      `Delete the secret "${id}"? Anything that uses it will no longer find a value.`,
       "Delete secret",
     );
     if (ok) await remove(id);
@@ -27,9 +28,8 @@ export function SecretsSection() {
 
   return (
     <section className="mb-10" data-secrets>
-      <p className="mb-4 text-[13px] text-[var(--text-muted)]">
-        Secrets such as API keys live in your system {store.toLowerCase()} and are shared by all
-        plugins and vaults. Plugins pick a secret by name; values are never shown here.
+      <p className="mb-4 text-[13px] text-[var(--text-muted)]" data-secrets-keychain>
+        Stored in your system {store.toLowerCase()}. Values are never shown.
       </p>
       {status === "error" && (
         <div
@@ -53,12 +53,12 @@ export function SecretsSection() {
         <div className="mb-6 overflow-hidden rounded-2xl border border-[var(--line-subtler)] bg-[var(--surface-card)]">
           {status !== "ready" ? (
             <div className="px-4 py-3.5 text-[13px] text-[var(--text-muted)]">Loading…</div>
-          ) : ids.length === 0 ? (
+          ) : entries.length === 0 ? (
             <div data-secrets-empty className="px-4 py-3.5 text-[13px] text-[var(--text-muted)]">
-              No secrets stored yet. Add one below, or let a plugin create it.
+              No secrets yet.
             </div>
           ) : (
-            ids.map((id, i) => (
+            entries.map(({ id, consumers: granted }, i) => (
               <div
                 key={id}
                 data-secret={id}
@@ -69,6 +69,22 @@ export function SecretsSection() {
                     {id}
                   </div>
                   <div className="flex shrink-0 items-center gap-2">
+                    {consumers.map((c) => (
+                      <label
+                        key={c.id}
+                        data-secret-consumer={c.id}
+                        className="inline-flex items-center gap-1 text-[12px] text-[var(--text-secondary)]"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={granted.includes(c.id)}
+                          disabled={busy}
+                          aria-label={`${c.label} can use ${id}`}
+                          onChange={(e) => void setAccess(id, c.id, e.target.checked)}
+                        />
+                        {c.label}
+                      </label>
+                    ))}
                     <button
                       type="button"
                       className={BUTTON}

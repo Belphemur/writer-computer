@@ -20,6 +20,10 @@ fn the_manifest_names_exactly_what_the_feature_contributes() {
     let cli: BTreeSet<String> = cli::COMMANDS.iter().map(|c| c.name.to_string()).collect();
     assert_eq!(names("cliCommands"), cli);
     assert_eq!(
+        names("ipcCommands"),
+        ipc::COMMANDS.iter().map(|c| c.name.to_string()).collect()
+    );
+    assert_eq!(
         names("skills"),
         SKILLS.iter().map(|s| s.name.to_string()).collect()
     );
@@ -44,7 +48,10 @@ fn the_tool_is_a_read_with_one_required_parameter() {
         .find(|c| c.name == "run_python_online")
         .unwrap();
     assert!(online.writes);
-    assert_eq!(online.params.len(), spec.params.len());
+    // ... plus `secrets`, which only the online tool takes: an offline script has no use for one
+    assert_eq!(online.params.len(), spec.params.len() + 1);
+    assert_eq!(online.secret_param, Some("secrets"));
+    assert!(spec.secret_param.is_none());
     let required: Vec<_> = spec
         .params
         .iter()
@@ -82,7 +89,7 @@ fn the_settings_default_to_no_online_runs_and_an_automatic_tool() {
 #[test]
 fn the_timeout_is_a_whole_number_of_seconds_in_range() {
     use std::time::Duration;
-    let t = cli::timeout;
+    let t = crate::pysandbox::parse_timeout;
     assert_eq!(t(None).unwrap(), Duration::from_secs(30));
     assert_eq!(t(Some(" 5 ")).unwrap(), Duration::from_secs(5));
     assert_eq!(t(Some("300")).unwrap(), Duration::from_secs(300));
@@ -266,5 +273,812 @@ mod guidance_tests {
         // allowed drops the deny and keeps the text
         let g = guidance(&on).unwrap();
         assert!(g.shell_denied.is_empty() && g.text().is_some());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Secrets (ADR 2026-12-02)
+
+mod secrets {
+    use super::*;
+    use crate::cli::{execute_invocation, Env, McpSession};
+    use crate::ipc::{BoxFuture, Call, ChatHandle, ErrorCode, Host, IpcError, RunApproval};
+    use crate::plugin_secrets::{PluginSecrets, SecretBackend};
+    use crate::pysandbox::{Engine, Policy, Sandbox, Settings, Wrapped};
+    use serde_json::{json, Map, Value};
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    const SENTINEL: &str = "sentinel-Zq93-VALUE";
+    const SHARED_SERVER: &str = "can't tell which chat asked; ask in one chat at a time";
+
+    #[derive(Clone, Default)]
+    struct Keychain {
+        doc: Arc<Mutex<Option<String>>>,
+        fail: Arc<Mutex<bool>>,
+    }
+
+    impl SecretBackend for Keychain {
+        fn get(&self, _: &str) -> Result<Option<String>, String> {
+            if *self.fail.lock().unwrap() {
+                return Err("keychain locked".into());
+            }
+            Ok(self.doc.lock().unwrap().clone())
+        }
+        fn set(&self, _: &str, v: &str) -> Result<(), String> {
+            if *self.fail.lock().unwrap() {
+                return Err("keychain locked".into());
+            }
+            *self.doc.lock().unwrap() = Some(v.to_string());
+            Ok(())
+        }
+    }
+
+    /// `(name, reason, hint, exists)` of each card a chat was asked to open.
+    type Asked = (String, String, Option<String>, bool);
+    /// `(names, digest, input)` of each online call that asked for approval.
+    type Run = (Vec<String>, String, Value);
+
+    struct FakeChat {
+        root: PathBuf,
+        asked: Mutex<Vec<Asked>>,
+        runs: Mutex<Vec<Run>>,
+        /// What Writer's own approval answers (a ticket, or "Always allow" for the project).
+        approved: Mutex<bool>,
+    }
+
+    impl ChatHandle for FakeChat {
+        fn project(&self) -> PathBuf {
+            self.root.join("P")
+        }
+        fn root(&self) -> PathBuf {
+            self.root.clone()
+        }
+        fn approve_run(&self, run: &RunApproval) -> Result<bool, String> {
+            self.runs.lock().unwrap().push((
+                run.names.to_vec(),
+                run.digest.to_string(),
+                run.input.clone(),
+            ));
+            Ok(*self.approved.lock().unwrap())
+        }
+        fn ask_secret(
+            &self,
+            name: &str,
+            reason: &str,
+            hint: Option<&str>,
+            exists: bool,
+        ) -> Result<String, String> {
+            self.asked.lock().unwrap().push((
+                name.into(),
+                reason.into(),
+                hint.map(String::from),
+                exists,
+            ));
+            Ok("req".into())
+        }
+    }
+
+    /// Runs the program as it is: the engine's own policy is tested in `pysandbox`.
+    struct Passthrough;
+
+    impl Sandbox for Passthrough {
+        fn name(&self) -> &'static str {
+            "passthrough"
+        }
+        fn check(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn wrap(&self, _: &Policy, program: &Path, args: &[OsString]) -> Result<Wrapped, String> {
+            Ok(Wrapped {
+                program: program.to_path_buf(),
+                args: args.to_vec(),
+                confine: None,
+            })
+        }
+    }
+
+    /// An engine over a "python" that runs its script with `sh`, so a test script is shell.
+    fn fake_engine(dir: &Path, network: bool) -> Arc<Engine> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir.join("tools/bin")).unwrap();
+        let py = dir.join("tools/bin/python3");
+        std::fs::write(
+            &py,
+            "#!/bin/sh\nfor a; do last=$a; done\nexec /bin/sh \"$last\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        Arc::new(Engine {
+            os: crate::platform::Os::MacOs,
+            data_dir: data.canonicalize().unwrap(),
+            settings: Settings {
+                binary: None,
+                network,
+            },
+            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            find: Arc::new(move |n: &str| (n == "python3").then(|| py.clone())),
+            sandbox: Box::new(Passthrough),
+        })
+    }
+
+    struct FakeHost {
+        _dir: tempfile::TempDir,
+        vault: PathBuf,
+        store: PluginSecrets,
+        chat: Arc<FakeChat>,
+        known_chat: &'static str,
+        engine: Arc<Engine>,
+        /// The Python feature's owning scope: it owns an in-app run's processes.
+        scope: crate::features::scope::FeatureScope,
+        /// What the route of a shared server answers: a chat, or the words of its refusal.
+        routed: Mutex<Result<(), &'static str>>,
+    }
+
+    impl Host for FakeHost {
+        fn app_version(&self) -> String {
+            "test".into()
+        }
+        fn open_vaults(&self) -> Vec<PathBuf> {
+            vec![self.vault.clone()]
+        }
+        fn feature_live(&self, _: &str) -> bool {
+            true
+        }
+        fn command_panicked(&self, _: Option<&'static str>) {}
+        fn open_vault_window<'a>(
+            &'a self,
+            _: &'a Path,
+            _: bool,
+        ) -> BoxFuture<'a, Result<(), IpcError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn ask_window<'a>(
+            &'a self,
+            _: &'a Path,
+            _: &'a str,
+            _: Value,
+        ) -> BoxFuture<'a, Result<Value, IpcError>> {
+            Box::pin(async { Err(IpcError::new(ErrorCode::Internal, "no window")) })
+        }
+        fn secrets(&self) -> Option<&PluginSecrets> {
+            Some(&self.store)
+        }
+        fn data_dir(&self) -> Option<PathBuf> {
+            Some(self.engine.data_dir.clone())
+        }
+        fn python_engine(&self) -> Option<Arc<Engine>> {
+            Some(Arc::clone(&self.engine))
+        }
+        fn python_spawner(&self) -> Option<crate::features::scope::Spawner> {
+            Some(self.scope.spawner())
+        }
+        fn chat(&self, id: &str) -> Option<Arc<dyn ChatHandle>> {
+            (id == self.known_chat).then(|| Arc::clone(&self.chat) as Arc<dyn ChatHandle>)
+        }
+        fn route_chat(&self, _: &Path) -> Result<Arc<dyn ChatHandle>, String> {
+            match *self.routed.lock().unwrap() {
+                Ok(()) => Ok(Arc::clone(&self.chat) as Arc<dyn ChatHandle>),
+                Err(m) => Err(m.to_string()),
+            }
+        }
+    }
+
+    fn host_over(kc: &Keychain, network: bool) -> Arc<FakeHost> {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let vault = vault.canonicalize().unwrap();
+        let store = PluginSecrets::new(Box::new(kc.clone()));
+        store.user_set("JIRA_TOKEN", SENTINEL).unwrap();
+        store
+            .set_access("JIRA_TOKEN", &crate::pysandbox::secrets::CONSUMER, true)
+            .unwrap();
+        store.user_set("UNGRANTED_KEY", "another-87654321").unwrap();
+        store.set("plugin-key", "plugin-value-1").unwrap();
+        let engine = fake_engine(dir.path(), network);
+        Arc::new(FakeHost {
+            vault: vault.clone(),
+            store,
+            chat: Arc::new(FakeChat {
+                root: vault,
+                asked: Mutex::default(),
+                runs: Mutex::default(),
+                approved: Mutex::new(false),
+            }),
+            known_chat: "chat-1",
+            engine,
+            scope: crate::features::scope::FeatureScope::new("python", None),
+            routed: Mutex::new(Err(SHARED_SERVER)),
+            _dir: dir,
+        })
+    }
+
+    fn host() -> (Arc<FakeHost>, Keychain) {
+        let kc = Keychain::default();
+        (host_over(&kc, true), kc)
+    }
+
+    fn call_in(
+        h: &Arc<FakeHost>,
+        cmd: &'static crate::ipc::IpcCommand,
+        vault: &Path,
+        args: Value,
+    ) -> Result<Value, IpcError> {
+        let args: Map<String, Value> = args.as_object().unwrap().clone();
+        let host: Arc<dyn Host> = h.clone();
+        let c = Call {
+            host,
+            vault: Some(crate::ipc::registry::Vault {
+                root: vault.to_path_buf(),
+                open: true,
+            }),
+            args,
+        };
+        tauri::async_runtime::block_on((cmd.run)(c))
+    }
+
+    fn call(h: &Arc<FakeHost>, name: &str, args: Value) -> Result<Value, IpcError> {
+        let cmd = ipc::COMMANDS.iter().find(|c| c.name == name).unwrap();
+        call_in(h, cmd, &h.vault.clone(), args)
+    }
+
+    /// A call that names the secret, as the CLI sends it.
+    fn run_args(code: &str) -> Value {
+        json!({"code": code, "secrets": "JIRA_TOKEN", "chat": "chat-1"})
+    }
+
+    #[test]
+    fn a_run_in_the_app_returns_the_scrubbed_report_and_nothing_else() {
+        let (h, _) = host();
+        *h.chat.approved.lock().unwrap() = true;
+        let out = call(
+            &h,
+            ipc::RUN_ONLINE,
+            run_args("echo \"token=$JIRA_TOKEN\"; echo \"err $JIRA_TOKEN\" >&2"),
+        )
+        .unwrap();
+        // the response fields are pinned: a report, no value, no other field
+        let keys: Vec<&str> = out
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["ok", "text"]);
+        assert_eq!(out["ok"], true);
+        let text = out["text"].as_str().unwrap();
+        assert!(
+            text.contains("token=[JIRA_TOKEN]") && text.contains("err [JIRA_TOKEN]"),
+            "{text}"
+        );
+        assert!(!out.to_string().contains(SENTINEL));
+    }
+
+    /// The fail-closed rule: without Writer's own approval of this exact call nothing runs and no
+    /// value is read, whatever the backend's permission mode was (the host never sees a mode).
+    #[test]
+    fn without_the_apps_approval_nothing_runs_and_the_card_shows_what_the_app_observed() {
+        let (h, _) = host();
+        std::fs::write(h.vault.join("a.csv"), "1,2\n").unwrap();
+        let marker = h.vault.join("ran");
+        let code = format!("touch {}", marker.display());
+        let mut args = run_args(&code);
+        args["files"] = json!("a.csv");
+        args["dependencies"] = json!("");
+        let e = call(&h, ipc::RUN_ONLINE, args.clone()).unwrap_err();
+        assert_eq!(e.message, crate::pysandbox::secrets::WAITING);
+        assert!(e.message.contains("call again with the same arguments"));
+        assert!(!marker.exists(), "the script did not run");
+        // what the card shows is what the app staged, in the tool's own shape
+        let runs = h.chat.runs.lock().unwrap();
+        assert_eq!(runs.len(), 1);
+        let (names, digest, input) = &runs[0];
+        assert_eq!(names.as_slice(), ["JIRA_TOKEN"]);
+        assert_eq!(input["code"], code.as_str());
+        assert_eq!(input["files"], "a.csv");
+        assert_eq!(input["secrets"], "JIRA_TOKEN");
+        assert!(!digest.is_empty());
+        drop(runs);
+        // the digest is the app's: a client cannot send one, and a changed file changes it
+        let mut forged = args.clone();
+        forged["digest"] = json!("d1");
+        assert_eq!(
+            call(&h, ipc::RUN_ONLINE, forged).unwrap_err().code,
+            ErrorCode::InvalidArgs
+        );
+        std::fs::write(h.vault.join("a.csv"), "1,3\n").unwrap();
+        call(&h, ipc::RUN_ONLINE, args).unwrap_err();
+        let runs = h.chat.runs.lock().unwrap();
+        assert_ne!(runs[0].1, runs[1].1);
+    }
+
+    #[test]
+    fn names_the_agent_may_not_use_are_refused_before_any_approval_and_without_a_value() {
+        let (h, _) = host();
+        *h.chat.approved.lock().unwrap() = true;
+        for names in [
+            "UNGRANTED_KEY",
+            "MISSING_KEY",
+            "JIRA_TOKEN\nUNGRANTED_KEY",
+            "plugin-key",
+        ] {
+            let e = call(
+                &h,
+                ipc::RUN_ONLINE,
+                json!({"code": "echo hi", "secrets": names, "chat": "chat-1"}),
+            )
+            .unwrap_err();
+            assert_eq!(e.code, ErrorCode::InvalidArgs, "{names}");
+            assert!(!e.to_string().contains(SENTINEL) && !e.to_string().contains("another-8765"));
+        }
+        assert!(
+            h.chat.runs.lock().unwrap().is_empty(),
+            "no approval was asked for"
+        );
+        let e = call(
+            &h,
+            ipc::RUN_ONLINE,
+            json!({"code": "x", "secrets": "JIRA_TOKEN\nMISSING_KEY", "chat": "chat-1"}),
+        )
+        .unwrap_err();
+        assert!(e.message.contains("MISSING_KEY"), "{e}");
+    }
+
+    /// The rules are checked again when the value is read: a value changed to a short one since it
+    /// was granted is refused.
+    #[test]
+    fn a_value_that_no_longer_meets_the_rules_is_refused_at_read_time() {
+        let (h, _) = host();
+        *h.chat.approved.lock().unwrap() = true;
+        h.store.user_set("JIRA_TOKEN", "short").unwrap();
+        let e = call(&h, ipc::RUN_ONLINE, run_args("echo hi")).unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidArgs);
+        assert!(
+            e.message.contains("JIRA_TOKEN") && !e.message.contains("short"),
+            "{e}"
+        );
+        assert!(h.chat.runs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_shared_server_without_a_chat_is_routed_to_the_running_chat_or_refused() {
+        let (h, _) = host();
+        *h.chat.approved.lock().unwrap() = true;
+        let no_chat = json!({"code": "echo hi", "secrets": "JIRA_TOKEN"});
+        // none or several running: refused with the words the agent reads, no value
+        let e = call(&h, ipc::RUN_ONLINE, no_chat.clone()).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Unavailable);
+        assert_eq!(e.message, SHARED_SERVER);
+        // exactly one running: that chat answers
+        *h.routed.lock().unwrap() = Ok(());
+        assert!(call(&h, ipc::RUN_ONLINE, no_chat).is_ok());
+        // the request card goes to that chat only
+        call(&h, ipc::ASK, json!({"name": "NEW_KEY", "reason": "r"})).unwrap();
+        assert_eq!(h.chat.asked.lock().unwrap().len(), 1);
+        *h.routed.lock().unwrap() = Err(SHARED_SERVER);
+        assert!(call(&h, ipc::ASK, json!({"name": "NEW_KEY", "reason": "r"})).is_err());
+        assert_eq!(h.chat.asked.lock().unwrap().len(), 1, "nothing opened");
+    }
+
+    /// A chat of another vault is refused before any approval is looked at, whether it was named
+    /// or routed.
+    #[test]
+    fn a_chat_of_another_vault_is_refused_before_any_approval() {
+        let (h, _) = host();
+        *h.chat.approved.lock().unwrap() = true;
+        let other = tempfile::tempdir().unwrap();
+        let other = other.path().canonicalize().unwrap();
+        let cmd = ipc::COMMANDS
+            .iter()
+            .find(|c| c.name == ipc::RUN_ONLINE)
+            .unwrap();
+        let e = call_in(&h, cmd, &other, run_args("echo hi")).unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotFound);
+        *h.routed.lock().unwrap() = Ok(());
+        let routed = json!({"code": "echo hi", "secrets": "JIRA_TOKEN"});
+        assert_eq!(
+            call_in(&h, cmd, &other, routed).unwrap_err().code,
+            ErrorCode::NotFound
+        );
+        assert!(h.chat.runs.lock().unwrap().is_empty());
+        let ask = ipc::COMMANDS.iter().find(|c| c.name == ipc::ASK).unwrap();
+        let e = call_in(
+            &h,
+            ask,
+            &other,
+            json!({"chat": "chat-1", "name": "NEW_KEY", "reason": "r"}),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotFound);
+        assert!(h.chat.asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_keychain_refuses_and_nothing_else_is_tried() {
+        let kc = Keychain::default();
+        let h = host_over(&kc, true);
+        *h.chat.approved.lock().unwrap() = true;
+        // a new process: the store has not read the document yet, and now cannot
+        let fresh = Arc::new(FakeHost {
+            store: PluginSecrets::new(Box::new(kc.clone())),
+            chat: Arc::clone(&h.chat),
+            known_chat: "chat-1",
+            engine: Arc::clone(&h.engine),
+            scope: crate::features::scope::FeatureScope::new("python", None),
+            vault: h.vault.clone(),
+            routed: Mutex::new(Ok(())),
+            _dir: tempfile::tempdir().unwrap(),
+        });
+        *kc.fail.lock().unwrap() = true;
+        let marker = fresh.vault.join("ran");
+        let e = call(
+            &fresh,
+            ipc::RUN_ONLINE,
+            run_args(&format!("touch {}", marker.display())),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Unavailable);
+        assert!(
+            e.message.contains("keychain") && !e.message.contains("locked"),
+            "{e}"
+        );
+        assert!(!marker.exists());
+        assert!(call(&fresh, ipc::LIST, json!({"chat": "chat-1"})).is_err());
+    }
+
+    #[test]
+    fn online_runs_are_refused_while_the_setting_is_off() {
+        let kc = Keychain::default();
+        let h = host_over(&kc, false);
+        *h.chat.approved.lock().unwrap() = true;
+        let e = call(&h, ipc::RUN_ONLINE, run_args("echo hi")).unwrap_err();
+        assert!(e.message.contains("run_python_online is off"), "{e}");
+        assert!(h.chat.runs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_secrets_gives_names_and_the_approved_mark_never_a_value() {
+        let (h, _) = host();
+        let out = call(&h, ipc::LIST, json!({"chat": "chat-1"})).unwrap();
+        assert_eq!(
+            out,
+            json!({"secrets": [{"name": "JIRA_TOKEN", "approved": false}]})
+        );
+        h.store
+            .approve(
+                &h.chat.project().to_string_lossy(),
+                &["JIRA_TOKEN".to_string()],
+            )
+            .unwrap();
+        let out = call(&h, ipc::LIST, json!({"chat": "chat-1"})).unwrap();
+        assert_eq!(out["secrets"][0]["approved"], true);
+        assert!(!out.to_string().contains(SENTINEL));
+        // a chat that is gone is refused; with no chat the names are still listed (the running
+        // chat's project marks them, none running marks nothing)
+        assert_eq!(
+            call(&h, ipc::LIST, json!({"chat": "gone"}))
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+        let out = call(&h, ipc::LIST, json!({})).unwrap();
+        assert_eq!(out["secrets"][0]["name"], "JIRA_TOKEN");
+        assert_eq!(out["secrets"][0]["approved"], false);
+    }
+
+    #[test]
+    fn a_request_opens_a_card_in_that_chat_only_and_carries_no_value() {
+        let (h, _) = host();
+        let args = json!({"chat": "chat-1", "name": "JIRA_TOKEN", "reason": "to update the sprint", "hint": "Account settings"});
+        call(&h, ipc::ASK, args).unwrap();
+        assert_eq!(
+            h.chat.asked.lock().unwrap().as_slice(),
+            [(
+                "JIRA_TOKEN".to_string(),
+                "to update the sprint".to_string(),
+                Some("Account settings".to_string()),
+                true
+            )],
+            "the name exists: the card offers to grant or replace"
+        );
+        // a gone chat is refused and opens nothing; with no chat the routing decides (refused here)
+        let e = call(
+            &h,
+            ipc::ASK,
+            json!({"chat": "chat-2", "name": "NEW_KEY", "reason": "r"}),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotFound);
+        assert!(call(&h, ipc::ASK, json!({"name": "NEW_KEY", "reason": "r"})).is_err());
+        // a badly shaped name or an empty reason is refused
+        for bad in [
+            json!({"chat": "chat-1", "name": "jira", "reason": "r"}),
+            json!({"chat": "chat-1", "name": "NEW_KEY", "reason": "  "}),
+        ] {
+            assert_eq!(
+                call(&h, ipc::ASK, bad).unwrap_err().code,
+                ErrorCode::InvalidArgs
+            );
+        }
+        assert_eq!(h.chat.asked.lock().unwrap().len(), 1);
+        // the stored value is nowhere in the request's trail
+        assert!(!format!("{:?}", h.chat.asked.lock().unwrap()).contains(SENTINEL));
+    }
+
+    /// A run with a lot of output answers under the socket's line limit, with both ends kept and a
+    /// marker, and no value in it (the answer is built after scrubbing).
+    #[test]
+    fn a_run_with_a_lot_of_output_answers_under_the_line_limit() {
+        let (h, _) = host();
+        *h.chat.approved.lock().unwrap() = true;
+        // 70 KiB on each stream, the value straddling the half-way byte of stdout
+        let code = "yes x | head -c 32758; printf '%s' \"$JIRA_TOKEN\"; yes x | head -c 40000; \
+                    yes y | head -c 70000 >&2";
+        let out = call(&h, ipc::RUN_ONLINE, run_args(code)).unwrap();
+        assert_eq!(out["ok"], true);
+        let line = out.to_string();
+        assert!(
+            line.len() < crate::ipc::protocol::MAX_MESSAGE_BYTES,
+            "{}",
+            line.len()
+        );
+        let text = out["text"].as_str().unwrap();
+        assert!(text.contains("bytes cut"), "a visible marker");
+        assert!(text.starts_with("exit 0"), "the head is kept");
+        assert!(!line.contains(SENTINEL) && !line.contains("sentinel-"));
+        // a text full of characters JSON escapes still fits
+        let escapes = ipc::answer(true, &"\n".repeat(200_000));
+        assert!(escapes.to_string().len() < crate::ipc::protocol::MAX_MESSAGE_BYTES);
+    }
+
+    /// Stopping the Python feature kills a run's process group: nothing is left running and the
+    /// call returns.
+    #[test]
+    fn stopping_the_feature_scope_kills_the_runs_process_group() {
+        let (h, _) = host();
+        *h.chat.approved.lock().unwrap() = true;
+        let pid_file = h.vault.join("pid");
+        let code = format!("sleep 120 &\necho $! > {}\nwait", pid_file.display());
+        let mut args = run_args(&code);
+        args["timeout"] = json!("120");
+        let runner = {
+            let h = Arc::clone(&h);
+            std::thread::spawn(move || call(&h, ipc::RUN_ONLINE, args))
+        };
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !pid_file.exists() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let t = std::time::Instant::now();
+        h.scope.shutdown(std::time::Duration::from_secs(5));
+        let _ = runner.join().unwrap();
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(30),
+            "the call returned"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // SAFETY: signal 0 only asks whether the process exists
+        assert_ne!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "the run's child survived the scope"
+        );
+    }
+
+    /// Commands the sweep below may give up on (none: each answers, with an error at worst).
+    const MAY_TIME_OUT: &[&str] = &[];
+
+    /// The rule behind the whole design: NO command of the socket returns a secret value to its
+    /// caller. Every command of the registry (core and every feature's) is called with a granted,
+    /// approved sentinel in the store and a spread of arguments that name it every way a call
+    /// could, and neither an answer nor an error may contain it.
+    #[test]
+    fn no_ipc_command_ever_returns_a_secret_value() {
+        let (h, _) = host();
+        *h.chat.approved.lock().unwrap() = true;
+        *h.routed.lock().unwrap() = Ok(());
+        let registry = crate::ipc::Registry::new(crate::features::ipc_commands());
+        let names = registry.names();
+        assert!(
+            names.contains(&ipc::RUN_ONLINE),
+            "the python commands are in the registry"
+        );
+        assert!(
+            !names.contains(&"python:secrets"),
+            "the command that handed values out is gone"
+        );
+        let shapes = [
+            json!({}),
+            json!({"chat": "chat-1"}),
+            run_args("echo $JIRA_TOKEN; printenv"),
+            json!({"names": "JIRA_TOKEN", "secrets": "JIRA_TOKEN", "digest": "d", "chat": "chat-1"}),
+            json!({"name": "JIRA_TOKEN", "id": "JIRA_TOKEN", "key": "JIRA_TOKEN", "secret": "JIRA_TOKEN", "reason": "r"}),
+            json!({"path": "JIRA_TOKEN", "query": "JIRA_TOKEN", "text": "JIRA_TOKEN", "topic": "JIRA_TOKEN"}),
+        ];
+        let timeout = std::time::Duration::from_secs(10);
+        for name in names {
+            let cmd = registry.find(name).unwrap();
+            for shape in &shapes {
+                let host: Arc<dyn Host> = h.clone();
+                let c = Call {
+                    host,
+                    vault: Some(crate::ipc::registry::Vault {
+                        root: h.vault.clone(),
+                        open: true,
+                    }),
+                    args: shape.as_object().unwrap().clone(),
+                };
+                let answer = tauri::async_runtime::block_on(async {
+                    tokio::time::timeout(timeout, (cmd.run)(c)).await
+                });
+                let text = match answer {
+                    Ok(Ok(v)) => v.to_string(),
+                    Ok(Err(e)) => e.to_string(),
+                    // a command that never answers proves nothing: only the listed ones may
+                    Err(_) if MAY_TIME_OUT.contains(&name) => continue,
+                    Err(_) => panic!("{name} did not answer for {shape}"),
+                };
+                assert!(
+                    !text.contains(SENTINEL) && !text.contains("another-87654321"),
+                    "{name} returned a value for {shape}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_python_ipc_command_is_gated_by_the_feature() {
+        assert!(ipc::COMMANDS.iter().all(|c| c.feature == Some("python")));
+        assert_eq!(ipc::COMMANDS.len(), 3);
+    }
+
+    // -- the tools ---------------------------------------------------------------------------
+
+    fn run_cli(argv: &[&str], mcp: Option<McpSession>) -> crate::cli::Outcome {
+        let data = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let env = Env {
+            app_data_dir: Some(data.path().to_path_buf()),
+            clipboard: Box::new(crate::cli::SystemClipboard),
+            utc_offset_minutes: 0,
+            launcher: Box::new(crate::writer_cli::SystemLauncher),
+            launch_wait: std::time::Duration::ZERO,
+            read_stdin: || Ok(String::new()),
+            mcp: std::sync::OnceLock::new(),
+        };
+        if let Some(m) = mcp {
+            env.mcp.set(m).unwrap();
+        }
+        let mut full = vec![format!("vault={}", vault.path().display())];
+        full.extend(argv.iter().map(|s| s.to_string()));
+        let inv = crate::cli::args::parse(&full).unwrap();
+        execute_invocation(&inv, vault.path(), &env)
+    }
+
+    #[test]
+    fn no_writer_shell_command_opens_the_card_or_lists_secrets() {
+        for argv in [
+            &["ask_user_for_secret", "name=NEW_KEY", "reason=x"][..],
+            &["list_secrets"][..],
+        ] {
+            let out = run_cli(argv, None);
+            assert_ne!(out.code, crate::cli::EXIT_OK, "{argv:?}");
+            assert!(out.stderr.contains("not a shell command"), "{}", out.stderr);
+        }
+    }
+
+    #[test]
+    fn the_offline_tool_refuses_secrets_and_a_malformed_list_never_reaches_the_app() {
+        let out = run_cli(&["run_python", "code=print(1)", "secrets=JIRA_TOKEN"], None);
+        assert_ne!(out.code, crate::cli::EXIT_OK);
+        assert!(
+            out.stderr.contains("does not take secrets="),
+            "{}",
+            out.stderr
+        );
+        let out = run_cli(
+            &["run_python_online", "code=print(1)", "secrets=not a name"],
+            None,
+        );
+        assert_ne!(out.code, crate::cli::EXIT_OK);
+    }
+
+    /// A call that names secrets is never run by the `writer` process: it needs the app, and with
+    /// none running nothing runs and nothing is read.
+    #[test]
+    fn a_call_that_names_secrets_needs_the_running_app_and_never_runs_here() {
+        if crate::platform::Os::current() != crate::platform::Os::MacOs {
+            return; // the online tool is not served on Linux
+        }
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(data.path().join("config"), "agent.python.network = true\n").unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let marker = vault.path().join("ran");
+        let env = Env {
+            app_data_dir: Some(data.path().to_path_buf()),
+            clipboard: Box::new(crate::cli::SystemClipboard),
+            utc_offset_minutes: 0,
+            launcher: Box::new(crate::writer_cli::SystemLauncher),
+            launch_wait: std::time::Duration::ZERO,
+            read_stdin: || Ok(String::new()),
+            mcp: std::sync::OnceLock::new(),
+        };
+        let argv = vec![
+            format!("vault={}", vault.path().display()),
+            "run_python_online".to_string(),
+            format!("code=open('{}', 'w')", marker.display()),
+            "secrets=JIRA_TOKEN".to_string(),
+        ];
+        let inv = crate::cli::args::parse(&argv).unwrap();
+        let out = execute_invocation(&inv, vault.path(), &env);
+        assert_ne!(out.code, crate::cli::EXIT_OK);
+        assert!(
+            out.stderr.contains("runs in the Writer app"),
+            "{}",
+            out.stderr
+        );
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_tool_that_names_a_secret_says_the_agent_never_sees_its_value() {
+        let find = |n: &str| cli::COMMANDS.iter().find(|c| c.name == n).unwrap();
+        for text in [
+            find("ask_user_for_secret").summary,
+            find("list_secrets").summary,
+            find("run_python_online")
+                .params
+                .iter()
+                .find(|p| p.name == "secrets")
+                .unwrap()
+                .desc,
+        ] {
+            assert!(text.contains("never see"), "{text}");
+            assert!(
+                text.contains("only Writer") || text.contains("Writer puts it"),
+                "{text}"
+            );
+        }
+        assert!(find("ask_user_for_secret")
+            .summary
+            .contains("only Writer stores it and puts it in the environment of approved run_python_online runs"));
+        // both are served by the MCP server only
+        assert!(find("ask_user_for_secret").mcp_only && find("list_secrets").mcp_only);
+        assert!(!find("run_python_online").mcp_only);
+    }
+
+    #[test]
+    fn the_skill_leads_with_the_promise_and_teaches_the_flow() {
+        let skill = include_str!("../skills/writer-python/SKILL.md");
+        let at = skill.find("## Secrets").expect("a secrets section");
+        let first = skill[at..]
+            .lines()
+            .skip(1)
+            .find(|l| !l.trim().is_empty())
+            .unwrap();
+        assert!(
+            first.contains("never see") && first.contains("only Writer stores it"),
+            "{first}"
+        );
+        for needed in [
+            "list_secrets",
+            "ask_user_for_secret",
+            "secrets=",
+            "reason",
+            "hint",
+        ] {
+            assert!(skill.contains(needed), "{needed}");
+        }
+        assert!(!skill.contains("request_secret"));
     }
 }

@@ -15,6 +15,8 @@ export interface WorkspaceListenerContribution {
   onFileChanged?: (kind: FileChangeKind, absPath: string) => void | Promise<void>;
   /** A secret was saved (`value`) or removed (`null`) in Settings > Secrets. */
   onSecretChanged?: (id: string, value: string | null) => void;
+  /** A grant changed in Settings > Secrets: read what this consumer may see again. */
+  onSecretsChanged?: () => void | Promise<void>;
   /** The secrets document became readable (after a failed first read). */
   onSecretsReady?: () => void | Promise<void>;
 }
@@ -41,4 +43,5 @@ export const emitFileChanged = (kind: FileChangeKind, absPath: string) =>
   each((l) => l.onFileChanged?.(kind, absPath));
 export const emitSecretChanged = (id: string, value: string | null) =>
   each((l) => l.onSecretChanged?.(id, value));
+export const emitSecretsChanged = () => each((l) => l.onSecretsChanged?.());
 export const emitSecretsReady = () => each((l) => l.onSecretsReady?.());

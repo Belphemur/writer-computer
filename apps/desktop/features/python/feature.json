@@ -12,7 +12,8 @@
     "note": "Nothing runs until an agent calls the tool. A script is a short-lived child process in its own sandbox; dependency environments are kept in the app data folder."
   },
   "rust": {
-    "cliCommands": ["run_python", "run_python_online"],
+    "cliCommands": ["run_python", "run_python_online", "list_secrets", "ask_user_for_secret"],
+    "ipcCommands": ["python:run_online", "python:list_secrets", "python:ask_user_for_secret"],
     "skills": ["writer-python"]
   }
 }

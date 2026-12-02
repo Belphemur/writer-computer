@@ -51,6 +51,37 @@ pub enum QuestionResolution {
     Cancelled,
 }
 
+/// The user's answer to Writer's approval of an online run's secrets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "kebab-case")]
+pub enum SecretRunAnswer {
+    /// This call only: a one-shot ticket.
+    Once,
+    /// Every later run in this project that uses only these secrets.
+    Always,
+    Deny,
+}
+
+/// How a secret request ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "kebab-case")]
+pub enum SecretOutcome {
+    /// Stored and granted to the agent.
+    Saved,
+    /// An existing secret was granted to the agent.
+    Granted,
+    /// An existing secret got a new value and was granted.
+    Replaced,
+    /// "Not now", or a newer request replaced this one.
+    Declined,
+    /// The user allowed one online run that uses secrets (a one-shot ticket).
+    Approved,
+    /// The user chose "Always allow" for the run's secrets in this project.
+    ApprovedAlways,
+    /// The user denied the run's secrets.
+    Denied,
+}
+
 /// One choice of a [`Question`]; `preview` is optional monospace content shown while the option
 /// is focused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
@@ -301,6 +332,35 @@ pub enum AgentEvent {
         /// What the user answered; empty unless `answered`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         answers: Vec<QuestionAnswer>,
+    },
+    /// The agent asked the user to store a secret (`ask_user_for_secret`, ADR 2026-12-02): the card
+    /// names it with the agent's reason and hint, labelled as the agent's words. It carries no
+    /// value, now or later: the value goes from the card to the secrets store, never through this
+    /// stream. Answered by `agent_answer_secret`.
+    SecretRequest {
+        request_id: String,
+        name: String,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
+        /// A secret of this name is already stored: the card offers to grant or replace it.
+        exists: bool,
+    },
+    /// Writer asks the user to approve the secrets an online run uses (ADR 2026-12-02): decided in
+    /// the app, whatever the backend's permission mode. The run waits: its call returned at once and
+    /// the agent calls again after the answer. Answered by `agent_answer_secret_run`; closed by
+    /// [`AgentEvent::SecretResolved`].
+    SecretRunRequest {
+        request_id: String,
+        secrets: Vec<String>,
+        /// The call as the app observed it (`code`, `dependencies`, `files`, `timeout`,
+        /// `secrets`, in the tool's own shape): what the card shows, never taken from the client.
+        #[specta(type = specta_typescript::Unknown)]
+        input: Value,
+    },
+    SecretResolved {
+        request_id: String,
+        outcome: SecretOutcome,
     },
     Usage {
         scope: UsageScope,
@@ -1155,6 +1215,22 @@ mod tests {
                     question: "Which?".into(),
                     answers: vec!["A".into(), "typed".into()],
                 }],
+            },
+            AgentEvent::SecretRequest {
+                request_id: "s".into(),
+                name: "JIRA_TOKEN".into(),
+                reason: "to update the sprint".into(),
+                hint: Some("Account settings".into()),
+                exists: false,
+            },
+            AgentEvent::SecretResolved {
+                request_id: "s".into(),
+                outcome: SecretOutcome::Saved,
+            },
+            AgentEvent::SecretRunRequest {
+                request_id: "r".into(),
+                secrets: vec!["JIRA_TOKEN".into()],
+                input: json!({"code":"print(1)","files":"a.csv"}),
             },
             AgentEvent::Usage {
                 scope: UsageScope::Turn,

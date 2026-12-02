@@ -4,14 +4,20 @@ import type { Chat, QueuedMessage } from "@features/agent/web/hooks/use-agent";
 import { Ico } from "./agent-icon";
 import { backendOrDefault } from "@features/agent/web/lib/backends";
 import { PermissionCard } from "./permission-card";
+import { SecretCard } from "./secret-card";
+import { SecretRunCard } from "./secret-run-card";
 
 /** Between the transcript and the composer: the permission card (first request, "+N more"),
  *  then the queued-message chip. Precedes the composer in DOM order (spec 3.7). */
 export function PinnedStack({ chat, queued }: { chat: Chat; queued: QueuedMessage | undefined }) {
   const [first, ...rest] = chat.pendingPermissions;
-  if (!first && !queued) return null;
+  const secret = chat.secretRequest;
+  const secretRun = chat.secretRun;
+  if (!first && !queued && !secret && !secretRun) return null;
   return (
     <div data-agent-pinned className="space-y-2 px-3 pt-2">
+      {secret && <SecretCard key={secret.requestId} request={secret} />}
+      {secretRun && <SecretRunCard key={secretRun.requestId} run={secretRun} />}
       {first && (
         <PermissionCard
           key={first.requestId}

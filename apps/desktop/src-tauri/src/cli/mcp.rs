@@ -282,7 +282,7 @@ fn guidance_text_of(
 
 /// Looks a program up over this process's own PATH (and the well-known install folders), never
 /// the user's login shell: nothing here can start one, whatever the process-wide caches hold.
-fn mcp_finder() -> impl Fn(&str) -> Option<std::path::PathBuf> {
+pub(crate) fn mcp_finder() -> impl Fn(&str) -> Option<std::path::PathBuf> {
     mcp_finder_over(
         &crate::plugin_env::app_path(),
         crate::plugin_env::home_dir().as_deref(),
@@ -444,7 +444,14 @@ pub fn serve(
 }
 
 /// `writer mcp`: serve this vault on stdin and stdout until the client closes the pipe.
-pub fn run(ctx: &Ctx, _: &Args, _: &CommandSpec) -> Result<String, CliError> {
+pub fn run(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
+    // the chat this server belongs to: given by Writer's wiring, never by a tool call
+    let _ = ctx.env.mcp.set(super::McpSession {
+        chat: args
+            .get("chat")
+            .map(str::to_string)
+            .filter(|c| !c.is_empty()),
+    });
     // Fail at start, with the usual message, when there is no vault to serve.
     let vault = ctx.root()?.to_string_lossy().into_owned();
     let stdin = std::io::stdin();
@@ -500,6 +507,7 @@ mod tests {
                 launcher: Box::new(crate::writer_cli::SystemLauncher),
                 launch_wait: std::time::Duration::ZERO,
                 read_stdin: || Ok(String::new()),
+                mcp: std::sync::OnceLock::new(),
             }
         }
 

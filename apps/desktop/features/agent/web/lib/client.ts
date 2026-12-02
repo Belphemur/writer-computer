@@ -36,6 +36,8 @@ export interface AgentClient {
   cancel(args: Args<"agent_cancel">): Promise<void>;
   permission(args: Args<"agent_permission">): Promise<void>;
   answerQuestion(args: Args<"agent_answer_question">): Promise<void>;
+  answerSecret(args: Args<"agent_answer_secret">): Promise<void>;
+  answerSecretRun(args: Args<"agent_answer_secret_run">): Promise<void>;
   setPermissionMode(args: Args<"agent_set_permission_mode">): Promise<void>;
   setModel(args: Args<"agent_set_model">): Promise<void>;
   reload(args: Args<"agent_reload">): Promise<Result<"agent_reload">>;
@@ -63,6 +65,8 @@ export function createTauriAgentClient(): AgentClient {
     cancel: (a) => done(call("agent_cancel", a)),
     permission: (a) => done(call("agent_permission", a)),
     answerQuestion: (a) => done(call("agent_answer_question", a)),
+    answerSecret: (a) => done(call("agent_answer_secret", a)),
+    answerSecretRun: (a) => done(call("agent_answer_secret_run", a)),
     setPermissionMode: (a) => done(call("agent_set_permission_mode", a)),
     setModel: (a) => done(call("agent_set_model", a)),
     reload: (a) => call("agent_reload", a),

@@ -75,6 +75,10 @@ impl ToolsAdapter for ClaudeAdapter {
         table()
     }
 
+    fn server_per_chat(&self) -> bool {
+        true
+    }
+
     fn launch(&self, server: &WriterServer) -> Launch {
         let config = json!({
             "mcpServers": {

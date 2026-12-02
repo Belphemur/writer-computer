@@ -162,6 +162,8 @@ interface PluginsState {
   ensureFileLeaf: (tabId: string, target: { path: string; viewType: string }) => Promise<void>;
   /** Mirrors a Settings > Secrets change into the running host (null = deleted). */
   syncSecret: (id: string, value: string | null) => void;
+  /** A grant changed in Settings > Secrets: the host reads what plugins may see again. */
+  reloadSecrets: () => Promise<void>;
   /** Re-attempts the host's keychain read after a denial; no-op when it already succeeded. */
   retrySecrets: () => Promise<void>;
 }
@@ -630,6 +632,7 @@ export const usePluginsStore = create<PluginsState>((set, get) => {
     paneWidth: PANE_DEFAULT_WIDTH,
 
     syncSecret: (id, value) => session?.host.app.secretStorage.applyExternal(id, value),
+    reloadSecrets: async () => await session?.host.app.secretStorage.reconcile(),
     retrySecrets: async () => void (await session?.host.app.secretStorage.retry()),
 
     attach: (root, deps) => {
