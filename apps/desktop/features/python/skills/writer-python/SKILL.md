@@ -18,10 +18,35 @@ writer run_python code='print(sum(range(10)))'
 - `files`: vault-relative files or folders the script may read, one per line. They appear read-only under `vault/` in the script's working directory (`open("vault/Notes/data.csv")`), never at their real path. Hidden and secret files are not shared.
 - `timeout`: seconds, default 30, at most 300. The script is killed when it runs out.
 
+## Internet calls (`run_python_online`)
+
+For HTTP APIs, downloads and scraping a page. Same parameters as `run_python`. Shell `curl` and `wget` are denied while it is on.
+
+- The user approves every call, and the tool exists only while Settings > Agent > Python online runs is on, and not on Linux yet. Batch the requests into one script, and say in the call what is fetched and why.
+- Reachable: the public internet and the local network. Localhost and the host's local sockets are blocked. Proxy settings are not passed to the script, only direct connections work.
+- The script gets no secrets or API keys from the environment. If an API needs a key, ask the user. Use a key only when they give it for that call, and never write it into a note.
+- Never send note contents to a third-party service unless the user asked for it.
+- Set a timeout on every request, below the run `timeout`. Output is capped, and downloads vanish with the run: print a summary.
+- Respect robots.txt and rate limits.
+
+```python
+import json, urllib.request
+
+req = urllib.request.Request(
+    "https://api.github.com/repos/python/cpython",
+    headers={"User-Agent": "writer-agent/1.0", "Accept": "application/json"},
+)
+with urllib.request.urlopen(req, timeout=10) as r:
+    data = json.load(r)
+print(data["full_name"], data["stargazers_count"])
+```
+
+With `dependencies=requests`: `r = requests.get(url, headers=..., timeout=10); r.raise_for_status(); r.json()`.
+
 ## Limits to plan for
 
 - Output is capped: the first and last 32 KiB of each stream. Print summaries, not whole tables.
 - Nothing is returned except text. A file the script writes is gone when it ends; print what you need, or return it as text and write the note yourself.
-- `run_python` has no network. For HTTP and downloads use `run_python_online` (same parameters; urllib, or `requests` in `dependencies`) instead of shell `curl`: it asks the user each time, is not offered until the user enables it in Settings, and is not available on Linux yet. A failed install (offline, unknown package, no wheel) is reported with uv's own message.
+- `run_python` has no network. For HTTP use `run_python_online` (see below), never shell `curl` or `wget`. A failed install (offline, unknown package, no wheel) is reported with uv's own message.
 - Shell Python is blocked by default: the shell's Python, pip and uv commands are denied, so use `run_python`. The user can allow them in Settings (Shell Python).
 - If the tool says uv or Python is missing, or that there is no sandbox, tell the user what it says; do not try to install anything yourself.
