@@ -5,6 +5,7 @@
 // needs no per-editor argument (`createEditorExtensions` provides it).
 import { Facet } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
+import { isPaneShown } from "./page-visibility";
 
 const views = new Map<EditorView, () => string>();
 
@@ -22,18 +23,13 @@ export const editorNotePath = Facet.define<() => string, () => string>({
   combine: (getters) => getters[0] ?? (() => ""),
 });
 
-function isVisible(view: EditorView): boolean {
-  const pane = view.dom.closest<HTMLElement>("[data-pane]");
-  return !pane || !pane.classList.contains("invisible");
-}
-
 /** The editor showing `path`; a visible pane wins when several panes show the same file. */
 export function findEditorView(path: string | null): EditorView | null {
   if (!path) return null;
   let fallback: EditorView | null = null;
   for (const [view, getPath] of views) {
     if (getPath() !== path) continue;
-    if (isVisible(view)) return view;
+    if (isPaneShown(view.dom)) return view;
     fallback ??= view;
   }
   return fallback;

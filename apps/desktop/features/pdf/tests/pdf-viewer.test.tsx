@@ -579,16 +579,11 @@ describe("links inside the PDF", () => {
 });
 
 describe("keep-alive", () => {
-  it("an inactive tab hides itself, absolutely placed, and keeps its zoom", async () => {
+  it("an inactive tab stays mounted and keeps its zoom", async () => {
     await mount(10);
-    const root_ = () => el.querySelector<HTMLElement>("[data-testid=pdf-viewer]")!;
-    expect(root_().className).toContain("relative");
-    expect(root_().className).not.toContain("invisible");
     click("pdf-zoom-in");
     await act(async () => render(false));
-    expect(root_().className).toContain("absolute inset-0 invisible pointer-events-none");
     await act(async () => render(true));
-    expect(root_().className).not.toContain("invisible");
     expect(zoomText()).toBe(`${Math.round(FIT * 1.25 * 100)}%`);
   });
 });

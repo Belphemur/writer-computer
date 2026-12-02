@@ -40,6 +40,8 @@ export function PluginFileTab({
     if (isActive && leaf) leaf.onResize();
   }, [isActive, leaf]);
 
+  // Host behaviour, not page visibility: an inactive tab is `display: none`, as in Obsidian, so a
+  // plugin sees a 0x0 view and pauses; `onResize` above nudges it when the tab comes back.
   const hidden = isActive ? "" : "hidden";
   if (leaf && entry?.status === "ready") {
     return (

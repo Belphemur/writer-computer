@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { ReactNode, Ref } from "react";
 
 /**
  * The one container every page kind's body mounts in. The window chrome (tab strip, back and
@@ -8,9 +8,10 @@ import type { ReactNode } from "react";
  * `invisible`, canvases) to the body. A view that must draw outside it (menus, popovers) portals
  * to `document.body` on purpose; `tests/page-body-contract.test.tsx` lists those.
  */
-export function PageBody({ children }: { children: ReactNode }) {
+export function PageBody({ children, ref }: { children: ReactNode; ref?: Ref<HTMLDivElement> }) {
   return (
     <div
+      ref={ref}
       data-testid="page-body"
       className="absolute inset-x-0 bottom-0 min-h-0 overflow-clip"
       style={{ top: "var(--chrome-bar-height)" }}

@@ -148,12 +148,7 @@ export const CodeEditorPane = memo(function CodeEditorPane({
   const content = editorApi.getOpenFile(path)?.content ?? "";
   const readOnly = !isLoading && isOverReadOnlyLimit(content);
   return (
-    <div
-      data-pane
-      className={
-        isActive ? "relative z-10 h-full" : "absolute inset-0 invisible pointer-events-none"
-      }
-    >
+    <div data-pane className="relative h-full">
       {isLoading ? (
         <div className="flex h-full items-center justify-center text-[13px] text-[var(--text-muted)]">
           …

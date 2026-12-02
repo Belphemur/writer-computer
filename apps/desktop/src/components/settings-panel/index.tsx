@@ -31,13 +31,7 @@ export function SettingsPanel({ isActive }: { isActive: boolean }) {
   const current = resolveNavItem(groups, selectedId);
 
   return (
-    <div
-      data-settings-panel
-      className={
-        isActive ? "relative z-10 h-full" : "absolute inset-0 invisible pointer-events-none h-full"
-      }
-      aria-hidden={!isActive}
-    >
+    <div data-settings-panel className="relative h-full">
       <div className="flex h-full flex-col md:flex-row">
         <SettingsNav
           groups={groups}

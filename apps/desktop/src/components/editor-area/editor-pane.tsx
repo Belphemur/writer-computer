@@ -42,11 +42,7 @@ export const EditorPane = memo(function EditorPane({ path, isActive }: EditorPan
 
   if (isLoading) {
     return (
-      <div
-        className={
-          isActive ? "relative z-10 h-full" : "absolute inset-0 invisible pointer-events-none"
-        }
-      >
+      <div className="relative h-full">
         <div className="flex h-full items-center justify-center text-[13px] text-[var(--text-muted)]">
           <AsciiSpinner />
         </div>
@@ -55,12 +51,7 @@ export const EditorPane = memo(function EditorPane({ path, isActive }: EditorPan
   }
 
   return (
-    <div
-      data-pane
-      className={
-        isActive ? "relative z-10 h-full" : "absolute inset-0 invisible pointer-events-none"
-      }
-    >
+    <div data-pane className="relative h-full">
       <EditorScrollContainer ref={scrollContainerRef}>
         <div
           className="mx-auto w-full"

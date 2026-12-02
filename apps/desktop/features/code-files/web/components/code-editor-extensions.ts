@@ -1,6 +1,5 @@
 import {
   EditorView,
-  ViewPlugin,
   drawSelection,
   dropCursor,
   highlightActiveLine,
@@ -27,6 +26,7 @@ import { generalSyntaxHighlights } from "@/lib/prosemark-core/syntaxHighlighting
 import { editorSearchExtensions } from "@/components/editor-area/editor-search-extensions";
 import { useEditorSearchStore } from "@/components/editor-area/editor-search-store";
 import * as editorApi from "@/hooks/editor-api";
+import { focusOnReveal } from "@/lib/page-visibility";
 import { type IndentStyle } from "../lib/code-language";
 
 /** The per-view compartments the pane reconfigures: language, indentation, wrapping, read-only, history. */
@@ -103,23 +103,6 @@ function storeSync(getFilePath: () => string): Extension {
     if (update.docChanged || update.selectionSet) {
       useEditorSearchStore.getState().bumpDocVersion(update.view);
     }
-  });
-}
-
-/** Focus the editor when its pane is revealed (tab switch); panes hide with an `invisible` class. */
-function focusOnReveal(isDisposed: () => boolean): Extension {
-  return ViewPlugin.define((view) => {
-    const pane = view.dom.closest<HTMLElement>("[data-pane]");
-    if (!pane) return { destroy() {} };
-    let wasHidden = pane.classList.contains("invisible");
-    const mo = new MutationObserver(() => {
-      if (isDisposed()) return;
-      const hidden = pane.classList.contains("invisible");
-      if (wasHidden && !hidden) view.focus();
-      wasHidden = hidden;
-    });
-    mo.observe(pane, { attributes: true, attributeFilter: ["class"] });
-    return { destroy: () => mo.disconnect() };
   });
 }
 

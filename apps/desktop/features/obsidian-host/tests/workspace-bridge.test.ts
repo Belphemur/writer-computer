@@ -17,6 +17,7 @@ import {
   setPluginEditorExtensions,
 } from "../web/host/editor-bridge";
 import { findEditorView, registerEditorView } from "@/lib/editor-views";
+import { PAGE_ACTIVE_ATTR, PAGE_KIND_ATTR, pageSlotProps } from "@/lib/page-visibility";
 
 function makePane() {
   const fns = {
@@ -130,11 +131,13 @@ describe("editor view registry and plugin extensions", () => {
   it("prefers the visible pane when two panes show one file", () => {
     const hidden = makeView("x");
     const shown = makeView("x");
-    const pane = document.createElement("div");
-    pane.setAttribute("data-pane", "");
-    pane.className = "invisible";
-    hidden.dom.parentElement!.replaceWith(pane);
-    pane.appendChild(hidden.dom);
+    // The slot markup PageSlot renders for an inactive tab, built from its one definition.
+    const slot = document.createElement("div");
+    const props = pageSlotProps("file", false);
+    slot.setAttribute(PAGE_KIND_ATTR, String(props[PAGE_KIND_ATTR]));
+    slot.setAttribute(PAGE_ACTIVE_ATTR, String(props[PAGE_ACTIVE_ATTR]));
+    hidden.dom.parentElement!.replaceWith(slot);
+    slot.appendChild(hidden.dom);
     const offA = registerEditorView(hidden, () => "/ws/a.md");
     const offB = registerEditorView(shown, () => "/ws/a.md");
     expect(findEditorView("/ws/a.md")).toBe(shown);

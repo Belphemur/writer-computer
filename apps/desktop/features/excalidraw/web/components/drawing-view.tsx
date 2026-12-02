@@ -12,10 +12,10 @@ import { DrawingCanvas } from "./drawing-canvas";
 /**
  * The drawing tab (page kind `drawing`, slot `page-view:drawing`): the shared canvas over one
  * file, plus the tab's own pieces: the deleted notice and the SVG export button (docs/design.md:
- * it mounts in `PageBody`, owns no scroller of its own, and a kept-alive tab hides when
+ * it mounts in `PageBody`, owns no scroller of its own, and `PageSlot` hides it when its tab is
  * inactive). The session, its saves and the reload from outside are `lib/sessions.ts`'s.
  */
-export function DrawingView({ location, isActive }: PageViewProps<DrawingLocation>) {
+export function DrawingView({ location }: PageViewProps<DrawingLocation>) {
   const path = location.path;
   const deleted = useDiskStore((s) => s.views[path]?.deleted ?? false);
 
@@ -39,15 +39,7 @@ export function DrawingView({ location, isActive }: PageViewProps<DrawingLocatio
   }, [path]);
 
   return (
-    <div
-      data-pane
-      data-testid="drawing-view"
-      className={
-        isActive
-          ? "relative z-10 flex h-full flex-col"
-          : "absolute inset-0 invisible pointer-events-none"
-      }
-    >
+    <div data-pane data-testid="drawing-view" className="relative flex h-full flex-col">
       {deleted ? (
         <div
           data-testid="drawing-deleted"

@@ -137,15 +137,7 @@ export function ImageViewer({ location, isActive }: PageViewProps<ImageLocation>
   const name = getFileName(path);
 
   return (
-    <div
-      data-pane
-      data-testid="image-viewer"
-      className={
-        isActive
-          ? "relative z-10 flex h-full flex-col"
-          : "absolute inset-0 invisible pointer-events-none"
-      }
-    >
+    <div data-pane data-testid="image-viewer" className="relative flex h-full flex-col">
       <div
         ref={stageRef}
         data-testid="image-viewer-stage"

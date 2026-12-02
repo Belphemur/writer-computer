@@ -21,7 +21,7 @@ const NO_FIND = { query: "", count: 0, current: 0, searching: false };
  * path (`lib/pending-anchor.ts`): it is taken when the tab mounts or becomes active, and an open
  * active tab scrolls at once through the registered reveal. Cmd/Ctrl `=`, `-`, `0` and `F` reach
  * the reader through `../lib/viewer-controller.ts`. Kept alive like every viewer tab: inactive, it
- * hides with `invisible` (docs/design.md).
+ * is hidden by `PageSlot` (docs/design.md).
  */
 export function PdfViewer({ location, isActive }: PageViewProps<PdfLocation>) {
   const path = location.path;
@@ -81,15 +81,7 @@ export function PdfViewer({ location, isActive }: PageViewProps<PdfLocation>) {
 
   const name = getFileName(path);
   return (
-    <div
-      data-pane
-      data-testid="pdf-viewer"
-      className={
-        isActive
-          ? "relative z-10 flex h-full flex-col"
-          : "absolute inset-0 invisible pointer-events-none"
-      }
-    >
+    <div data-pane data-testid="pdf-viewer" className="relative flex h-full flex-col">
       <div className="relative min-h-0 flex-1">
         {source.status === "ready" ? (
           <PdfReader

@@ -92,13 +92,7 @@ export function BaseView({
   const selected = location.view ?? result?.view.name ?? names[0];
 
   return (
-    <div
-      data-base-view={location.path}
-      className={`${
-        isActive ? "relative z-10 h-full" : "absolute inset-0 invisible pointer-events-none h-full"
-      } flex min-h-0 flex-col`}
-      aria-hidden={!isActive}
-    >
+    <div data-base-view={location.path} className="relative flex h-full min-h-0 flex-col">
       <BaseToolbar
         views={choices}
         selected={selected}

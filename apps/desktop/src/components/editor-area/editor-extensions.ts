@@ -1,4 +1,4 @@
-import { EditorView, ViewPlugin, drawSelection } from "@codemirror/view";
+import { EditorView, drawSelection } from "@codemirror/view";
 import { hasPlatformModifier } from "@/lib/link-activation";
 import { type Compartment, EditorState, type Extension, Prec } from "@codemirror/state";
 import { html } from "@codemirror/lang-html";
@@ -34,30 +34,7 @@ import { mermaidDecorations } from "./mermaid-decorations";
 import { tagDecorations } from "./tag-decorations";
 import { viewportParsePlugin } from "./viewport-parse";
 import { wikiLinkExtension } from "./wiki-link-extension";
-
-// Focus the editor when its pane is revealed (tab switch). Panes hide via an
-// `invisible` class, so watch for that flipping off.
-function focusOnRevealExtension(isDisposed: () => boolean): Extension {
-  return ViewPlugin.define((view) => {
-    const pane = view.dom.closest<HTMLElement>("[data-pane]");
-    if (!pane) return { destroy() {} };
-
-    let wasHidden = pane.classList.contains("invisible");
-
-    const mo = new MutationObserver(() => {
-      if (isDisposed()) return;
-      const isHidden = pane.classList.contains("invisible");
-      if (wasHidden && !isHidden) {
-        view.focus();
-      }
-      wasHidden = isHidden;
-    });
-
-    mo.observe(pane, { attributes: true, attributeFilter: ["class"] });
-
-    return { destroy: () => mo.disconnect() };
-  });
-}
+import { focusOnReveal } from "@/lib/page-visibility";
 
 const headingWeightHighlight = Prec.highest(
   syntaxHighlighting(
@@ -165,6 +142,6 @@ export function createEditorExtensions(
     editorSelectionDragExtension(),
     editorClipboardExtension(getFilePath),
     imageInsertExtension(getFilePath, isDisposed),
-    focusOnRevealExtension(isDisposed),
+    focusOnReveal(isDisposed),
   ];
 }
