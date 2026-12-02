@@ -49,6 +49,8 @@ The maintainer also chose two defaults (2026-12-02):
 
 Chosen: **A**.
 
+**Storage: the secrets module relies fully on the OS keyring.** Values, `access` grants and `approvals` live only in the one item Writer keeps through the `keyring` crate (the macOS Keychain; the Secret Service on Linux), in `plugin_secrets.rs`. There is no file, no app-data JSON, no SQLite row and no fallback store for any of them, and nothing is cached on disk. In memory, Writer keeps only the per-process cache that already exists, and an open `ask_user_for_secret` request (name, reason, hint; never a value). If the keyring cannot be read or written, agent secrets fail closed: the run or the save is refused with a message, and nothing is written anywhere else.
+
 1. **Consumers.** A consumer is something that may read secrets: **Plugins** (the Obsidian plugin host's `app.secretStorage`) and **Agent** (online Python runs). Each is declared once in a registry and contributed by the feature that owns it, so a later consumer is one more entry. A consumer whose feature is off is not shown, and while it is off it cannot read any secret.
 2. **Grants, in the Keychain document.** The one item gains an `access` map, `{"<secret id>": ["plugins", "agent"]}`, in the same JSON document, written through the same single write path.
    - A secret with no `access` entry has the access it has today: a secret that already exists, or that a plugin creates itself, keeps **Plugins**.
