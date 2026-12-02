@@ -186,3 +186,38 @@ Then, on the mockup:
 - [ ] Skills feature off: no user skills in any chat, no Settings page, no skill tools; Writer's bundled skills unchanged. Agent off hides and stops Skills.
 - [ ] No file is written under `.claude/` or `.obsidian/`, and no symlink is created in the vault.
 - [ ] `vp check`, `vp test run`, `cargo test`, `cargo clippy -- -D warnings`, `cargo fmt --check` and `node scripts/check-adr.cjs --dir docs/decisions` pass.
+
+## Addendum, 2026-12-02: Writer runs a skill's scripts; shell runs are caught and redirected
+
+The maintainer, 2026-12-02: "security matters, catching skill call and redirecting them is a way to do it for writer to be sure its actually running the python etc ... with the right way to have secrets". Decided in auto mode by the lead; for the maintainer to review.
+
+1. **`skill_run`.** A new MCP tool served while Skills is live, for every backend. Its arguments:
+   - `skill`, the name;
+   - `script`, a path under that skill's `scripts/`;
+   - `args`, a list of strings;
+   - optional `files`, the same as `run_python`'s.
+
+   Writer resolves the script inside the skill folder, with confinement and no symlink out. It then runs the script **in the app** through the same path as an online Python run with secrets (secrets ADR, Addendum (2)):
+   - the secrets are the skill's own `metadata.writer-secrets`, never ones the agent names;
+   - the values are read from the keyring in the app;
+   - the output is scrubbed.
+
+   A skill whose scripts don't use the network runs offline, through `run_python`'s rules. A skill declares that it needs the network with `metadata.writer-network: "online"`, shown on its card and in Settings.
+
+2. **Its approval** is a Writer card, in every permission mode. It shows the skill, the script's full text, the arguments, the files and the secrets.
+   - **Always allow** is per skill, per project, bound to a hash of the skill folder's contents (SKILL.md and `scripts/`). Editing the skill makes it ask again.
+   - The approval lives in the keyring document with the other approvals.
+3. **Catching shell runs.** A shell call that runs a file in a skill folder is refused before it runs, on every backend and in every mode. That covers any skill folder Writer lists: `.agents/skills/*/`, `.claude/skills/*/`, the home ones and Writer's bundle. "Runs" means an interpreter, or the file executed directly; the same check covers a `cd` into the folder followed by a relative run.
+   - The refusal tells the agent to call `skill_run` with that skill and script.
+   - Claude: a `PreToolUse` hook, passed with the session's launch arguments (`--settings` as inline JSON, never a file in the vault or in `~/.claude`), that calls `writer hook pre-tool` and answers deny with the reason.
+   - OpenCode: the matching permission rule in the session config Writer writes, plus the server's pre-tool event if the rule cannot match on a path.
+   - The check is pure Rust, shared by both backends, and its cases are pinned by test vectors.
+4. **Only Python runs in the sandbox.** A script that is not Python gets the finding "Writer runs Python skill scripts only; this one cannot run". It is refused both by `skill_run` and by the shell catch. The New skill form and the `writer-skills` skill create Python scripts only.
+5. **The guidance line and `writer-skills`** tell the agent to run skill scripts with `skill_run` only, and that the shell refuses them.
+
+Verification, in addition to the list above:
+
+- [ ] `skill_run` runs the skill's Python script in the app, with that skill's declared secrets only, and returns scrubbed output. A value never appears in a result (sentinel test).
+- [ ] The card shows the script text and arguments. Always allow stops asking for that skill and project until a file of the skill changes.
+- [ ] Shell calls are refused with the redirect, with test vectors for `python3 .agents/skills/x/scripts/run.py`, `cd .agents/skills/x && ./scripts/run.py`, `uv run …/scripts/run.py` and a `.claude/skills` script. This holds in auto mode for Claude (hook) and OpenCode.
+- [ ] No hook config is written to a file in the vault or in `~/.claude`.
