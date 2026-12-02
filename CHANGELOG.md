@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Agent: a new chat opens on a welcome page that names its project (a chip to switch it before the first message), with the composer centred, the project's chats from the last 14 days below, and a search over the titles and text of every chat of that project. While the vault index builds or has failed, the search says so; a failed index scan no longer shows as indexing forever.
 - Agent skills: Writer installs its skills through an `.agents/skills` or `.claude/skills` folder that is a link inside the vault (it used to skip it, so new skills such as `writer-python` never arrived); nothing is ever removed or written through a link inside a skill, and a link out of the vault is refused. A copy you placed there yourself is now kept up to date: remove its `writer-managed` marker to keep your edits.
 - Agent: when an organization's Claude policy blocks Writer's MCP server, the agent is told to run the same `writer` command in the shell (a Python script goes on stdin with `code=-`, passed as written), and that command is never caught by the shell Python block; the CLI uses the chat's vault, and the block is logged.
 - Agent: renaming a chat (by hand or by its automatic title) now rewrites every link to its note, and an open tab, a pin and the saved tabs follow the new name, so a restart no longer goes back to the old chat.
