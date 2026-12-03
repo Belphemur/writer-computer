@@ -22,6 +22,11 @@ export interface ToolCardProps {
    *  chat and wait key): the card then shows its answered form under its row. `null` or absent
    *  while waiting, and for a card that never waits. */
   answer?: string | null;
+  /** What the card waits on while the call still blocks (a review's id, from the app's pending card:
+   *  `result` is `null` then); the same key the result's marker gives later. */
+  waitKey?: string | null;
+  /** The call is blocked on this card (the agent is waiting for the answer). */
+  agentWaiting?: boolean;
   /** The card reports the user's answer, or that there is nothing left to answer: it leaves the
    *  pinned stack and every row of the same wait shows the answered form. */
   onAnswer?: (answer: string) => void;

@@ -172,10 +172,12 @@ async fn run(shared: &Shared, admitted: Admitted, peer: Option<PeerId>) -> Resul
         peer: shared.peer(peer),
     };
     let run = command.run;
-    let mut task = tokio::spawn(async move { run(call).await });
-    match tokio::time::timeout(command.timeout, &mut task).await {
+    // aborted when this future is dropped (the caller closed: `serve_one`), so a wait the command
+    // holds ends with it
+    let mut task = AbortOnDrop(tokio::spawn(async move { run(call).await }));
+    match tokio::time::timeout(command.timeout, &mut task.0).await {
         Err(_) => {
-            task.abort();
+            task.0.abort();
             Err(IpcError::new(
                 ErrorCode::Timeout,
                 "the command took too long",
@@ -188,6 +190,15 @@ async fn run(shared: &Shared, admitted: Admitted, peer: Option<PeerId>) -> Resul
             }
             Err(IpcError::new(ErrorCode::Internal, "the command failed"))
         }
+    }
+}
+
+/// A spawned command that is aborted when its owner goes away.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -258,11 +269,40 @@ async fn serve_one<R: AsyncBufRead + Unpin>(
         Ok(admitted) => {
             let id = admitted.request.id.clone();
             let command = admitted.command.name;
+            // The caller sends one line and then only waits. A call that waits on a card (ADR
+            // 2026-12-02, addendum D8) must not outlive the caller: when the peer closes (the
+            // client's read timed out, the shell command was killed) the command's future is
+            // dropped, so its card wait ends and a later answer reaches the agent as a note
+            // instead of a result nobody reads. A client keeps its end open until it has read the
+            // answer (the `writer` client never half-closes).
+            let outcome = tokio::select! {
+                biased;
+                outcome = run(shared, admitted, peer) => outcome,
+                () = peer_closed(reader) => {
+                    tracing::info!(target: "ipc", command, "the caller closed before the answer");
+                    Err(IpcError::new(ErrorCode::Unavailable, "the caller closed the connection"))
+                }
+            };
             Finished {
                 id,
                 command,
-                outcome: run(shared, admitted, peer).await,
+                outcome,
             }
+        }
+    }
+}
+
+/// Ends when the peer has closed its side: after the request line it sends nothing, so any read
+/// that returns is end of stream or an error. Bytes that do arrive are dropped.
+async fn peer_closed<R: AsyncBufRead + Unpin>(reader: &mut R) {
+    use tokio::io::AsyncBufReadExt;
+    loop {
+        match reader.fill_buf().await {
+            Ok(buf) if !buf.is_empty() => {
+                let n = buf.len();
+                reader.consume(n);
+            }
+            _ => return,
         }
     }
 }
@@ -277,10 +317,14 @@ where
     let (read, mut write) = tokio::io::split(stream);
     let mut reader = BufReader::new(read);
     let done = serve_one(&shared, &mut reader, peer).await;
-    let _ = write
+    let delivered = write
         .write_all(&response_line(&done.id, &done.outcome))
         .await;
     let _ = write.shutdown().await;
+    if delivered.is_err() {
+        // the command is named, nothing of the answer
+        tracing::warn!(target: "ipc", command = done.command, "the answer was not delivered");
+    }
     let outcome = match &done.outcome {
         Ok(_) => "ok",
         Err(e) => e.code.as_str(),

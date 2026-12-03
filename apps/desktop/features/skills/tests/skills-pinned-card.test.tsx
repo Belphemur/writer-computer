@@ -25,6 +25,13 @@ import { PinnedStack } from "@features/agent/web/components/pinned-stack";
 import { ChatIdContext } from "@features/agent/web/lib/chat-id-context";
 import { useCardAnswers } from "@features/agent/web/stores/card-answers-store";
 import type { Chat, ToolBlock } from "@features/agent/web/lib/transcript";
+import {
+  appendUserTurn,
+  createChat,
+  reduceEvents,
+  withCardWaits,
+} from "@features/agent/web/lib/reduce";
+import type { AgentEvent } from "@features/agent/web/lib/events";
 import skills from "../web/index";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -263,5 +270,176 @@ describe("a card that waits for the user", () => {
     await mount([block("t1", "plain output")]);
     expect(header().getAttribute("aria-expanded")).toBe("false");
     expect(container.querySelector("[data-agent-pinned]")).toBeNull();
+  });
+});
+
+// D8: a call that opens a review blocks until the user answers, so while it waits it has no result.
+// The pinned card then comes from the app's pending card (`card-waiting`), by the same id the
+// result's marker would name; one source, one key, never a second card.
+const mcp = (command: string, id: string, over: Partial<ToolBlock> = {}): ToolBlock => ({
+  ...block(id, null),
+  tool: `mcp__writer__${command}`,
+  status: "running",
+  ...over,
+});
+const written = (tool: string) =>
+  marker({ status: "written", tool, name: "aws", place: "vault", folder: "skills/aws" });
+const reviewFor = (tool: string, id: string) =>
+  marker({ status: "review", tool, name: "aws", place: "vault", reviewId: id, kind: "write" });
+const waiting = (command: string, id: string, over: Partial<ToolBlock> = {}) =>
+  mcp(command, "t1", { waitingCard: { key: id, command }, ...over });
+
+describe("a call that waits on its review (D8)", () => {
+  for (const command of ["skill_create", "skill_update", "skill_run"]) {
+    it(`pins ${command}'s card while the call is still running`, async () => {
+      await mount([waiting(command, "r1")]);
+      expect(pinnedCards().length).toBe(1);
+      expect(ipc.skillsReviewGet).toHaveBeenCalledWith("r1", "chat-1");
+    });
+
+    it(`pins ${command}'s card from its review marker too (the wait ran out)`, async () => {
+      await mount([mcp(command, "t1", { status: "ok", output: reviewFor(command, "r1") })]);
+      expect(pinnedCards().length).toBe(1);
+    });
+  }
+
+  it("shows that the agent is waiting on the pinned card when the app said so", async () => {
+    const chat = {
+      chatId: "chat-1",
+      backendId: "claude",
+      pendingPermissions: [],
+      turns: [],
+      cardWaits: { r1: true },
+    };
+    const blocks = [waiting("skill_update", "r1")];
+    chat.turns = [{ id: "u1", blocks }] as never;
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <ChatIdContext.Provider value="chat-1">
+          <PinnedStack chat={chat as unknown as Chat} queued={undefined} />
+        </ChatIdContext.Provider>,
+      );
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    expect(container.querySelector("[data-agent-pinned] [data-agent-waiting]")?.textContent).toBe(
+      "The agent is waiting for your answer.",
+    );
+  });
+
+  it("after Approve the call returns and no second card appears", async () => {
+    const running = waiting("skill_update", "r1");
+    await mount([running]);
+    await click(button(/^Approve/));
+    expect(pinnedCards().length).toBe(0);
+    // the call returns its written outcome in the same call: the row is the result's card, once
+    act(() => root!.unmount());
+    container.replaceChildren();
+    await mount([{ ...running, status: "ok", output: written("skill_update") }]);
+    expect(container.querySelector("[data-agent-pinned]")).toBeNull();
+    await click(header());
+    expect(container.querySelector("[data-agent-card-waiting]")).toBeNull();
+    expect(allCards().length).toBe(0);
+  });
+
+  it("is the same wait as the later marker: one card for the call's two moments", async () => {
+    await mount([
+      waiting("skill_create", "r1"),
+      mcp("skill_create", "t2", { status: "ok", output: reviewFor("skill_create", "r1") }),
+    ]);
+    expect(pinnedCards().length).toBe(1);
+  });
+
+  it("a finished call that waits on nothing is not pinned by an old wait", async () => {
+    await mount([waiting("skill_update", "r1", { status: "ok", output: written("skill_update") })]);
+    expect(container.querySelector("[data-agent-pinned]")).toBeNull();
+  });
+});
+
+describe("card-waiting in the reducer", () => {
+  const ev = (e: object) => ({ chatId: "chat-1", ...e }) as unknown as AgentEvent;
+  const started = (id: string, tool: string): AgentEvent[] => [
+    ev({
+      type: "tool-call-started",
+      toolCallId: id,
+      messageId: "m1",
+      tool,
+      parentToolCallId: null,
+    }),
+  ];
+  const withTurn = () =>
+    appendUserTurn(createChat("chat-1"), { messageId: "u1", text: "hi", context: [] }, 1, true);
+  const tools = (chat: Chat) => chat.turns[chat.turns.length - 1]!.blocks as ToolBlock[];
+
+  it("marks the call the route named, and says the card waits until the app says it does not", () => {
+    let chat = reduceEvents(withTurn(), [
+      ...started("t1", "mcp__writer__skill_update"),
+      ...started("t2", "mcp__writer__skill_update"),
+      ev({
+        type: "card-waiting",
+        cardId: "r1",
+        waiting: true,
+        command: "skill_update",
+        toolCallId: "t1",
+      }),
+    ]);
+    expect(tools(chat)[0]!.waitingCard).toEqual({ key: "r1", command: "skill_update" });
+    expect(tools(chat)[1]!.waitingCard).toBeUndefined();
+    expect(chat.cardWaits).toEqual({ r1: true });
+    chat = reduceEvents(chat, [ev({ type: "card-waiting", cardId: "r1", waiting: false })]);
+    expect(chat.cardWaits).toEqual({});
+    // the card stays known: the call is still unanswered for the pane until its result
+    expect(tools(chat)[0]!.waitingCard).toBeDefined();
+  });
+
+  it("without a call id, takes the newest working call of that command, else the newest shell call", () => {
+    let chat = reduceEvents(withTurn(), [
+      ...started("t1", "mcp__writer__skill_update"),
+      ...started("t2", "mcp__writer__skill_create"),
+      ev({ type: "card-waiting", cardId: "r1", waiting: true, command: "skill_update" }),
+    ]);
+    expect(tools(chat)[0]!.waitingCard?.key).toBe("r1");
+    expect(tools(chat)[1]!.waitingCard).toBeUndefined();
+    chat = reduceEvents(withTurn(), [
+      ...started("t1", "Bash"),
+      ev({ type: "card-waiting", cardId: "r2", waiting: true, command: "skill_create" }),
+    ]);
+    expect(tools(chat)[0]!.waitingCard).toEqual({ key: "r2", command: "skill_create" });
+  });
+
+  it("a card that is not a feature's (no command) only records the wait", () => {
+    const chat = reduceEvents(withTurn(), [
+      ...started("t1", "mcp__writer__run_python"),
+      ev({ type: "card-waiting", cardId: "s1", waiting: true }),
+    ]);
+    expect(chat.cardWaits).toEqual({ s1: true });
+    expect(tools(chat)[0]!.waitingCard).toBeUndefined();
+  });
+
+  it("a resync replaces the waits the events said with the ones the app reports, marking the row", () => {
+    let chat = reduceEvents(withTurn(), [
+      ...started("t1", "mcp__writer__skill_update"),
+      ev({ type: "card-waiting", cardId: "old", waiting: true }),
+    ]);
+    expect(chat.cardWaits).toEqual({ old: true });
+    chat = withCardWaits(chat, [{ cardId: "r1", command: "skill_update", toolCallId: "t1" }]);
+    expect(chat.cardWaits).toEqual({ r1: true });
+    expect(tools(chat)[0]!.waitingCard).toEqual({ key: "r1", command: "skill_update" });
+    expect(withCardWaits(chat, []).cardWaits).toEqual({});
+  });
+
+  it("a closed request clears its wait, whichever event said so first", () => {
+    let chat = reduceEvents(withTurn(), [
+      ev({ type: "secret-request", requestId: "q1", secrets: [] }),
+      ev({ type: "card-waiting", cardId: "q1", waiting: true }),
+    ]);
+    expect(chat.cardWaits).toEqual({ q1: true });
+    chat = reduceEvents(chat, [
+      ev({ type: "secret-resolved", requestId: "q1", outcome: "declined" }),
+    ]);
+    expect(chat.cardWaits).toEqual({});
+    expect(chat.secretRequest ?? null).toBeNull();
   });
 });

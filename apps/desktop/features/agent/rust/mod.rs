@@ -97,6 +97,15 @@ impl<R: Runtime> ApprovalsPort for KeychainApprovals<R> {
             .ok_or_else(|| "no confirmation dialog".to_string())?;
         crate::secret_confirm::approve_always(&store, &*confirm.0, &Self::project(project), names)
     }
+
+    /// "Allow for this chat" is confirmed in the same native dialog.
+    fn approve_for_chat(&self, names: &[String]) -> Result<(), String> {
+        let confirm = self
+            .0
+            .try_state::<crate::commands::confirm::ConfirmPort>()
+            .ok_or_else(|| "no confirmation dialog".to_string())?;
+        crate::secret_confirm::approve_for_chat(&*confirm.0, names)
+    }
 }
 
 /// The sessions of the started agent, `None` while the feature is off.

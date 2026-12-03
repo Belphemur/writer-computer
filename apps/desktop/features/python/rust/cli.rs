@@ -14,7 +14,7 @@
 //! This is the glue (parameters, settings, environment); the run is `crate::pysandbox`.
 
 use crate::cli::args::Args;
-use crate::cli::registry::{cmd, p, req, reqs, CommandSpec, NO_FLAGS, NO_FORMATS, NO_PARAMS};
+use crate::cli::registry::{cmd, p, pvs, reqs, CommandSpec, NO_FLAGS, NO_FORMATS, NO_PARAMS};
 use crate::cli::{CliError, Ctx, Env};
 use crate::ipc::client::ClientError;
 use crate::ipc::ErrorCode;
@@ -101,10 +101,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         feature: FEATURE,
         agent_only: true,
         gate: Some(sandbox_gate),
+        shell_forms: &[
+            "writer ask_user_for_secret name=… reason=…",
+            "writer ask_user_for_secret secrets=- <<'EOF' … EOF",
+        ],
         ..cmd!(
             "ask_user_for_secret",
             "Python",
-            concat!("Asks the user to store a secret in Writer under NAME. ", crate::never_sees!(), " Returns at once; stop and wait for the user's answer, which you get with their next message. Never ask for a value in chat, and never read key files"),
+            concat!("Asks the user to store secrets in Writer: one card, one row per secret. Ask for every secret a task needs in ONE call (an API key and an app key from the same service, for example), at most 5; one is name and reason, several are secrets, a JSON list. ", crate::never_sees!(), " Waits for the user's answer, up to about 100 seconds, and returns it: which secrets were added and which were not. If it comes back with no answer yet, stop and wait: you are told with their next message. Never ask for a value in chat, and never read key files"),
             ASK_PARAMS,
             NO_FLAGS,
             NO_FORMATS,
@@ -120,9 +124,10 @@ pub static COMMANDS: &[CommandSpec] = &[
 const NEVER_SEES: &str = crate::never_sees!();
 
 const ASK_PARAMS: &[Param] = &[
-    req("name", "the secret's name, like JIRA_TOKEN: capitals, digits and underscores, starting with a letter"),
-    req("reason", "one or two sentences the user reads: what the script does with it"),
-    p("hint", "where the user gets it, such as Atlassian > Account settings > API tokens"),
+    pvs("secrets", "JSON list of the secrets to ask for, at most 5: [{\"name\":\"DD_API_KEY\",\"reason\":\"what the script does with it\",\"hint\":\"where the user gets it\"}]. Name capitals, digits and underscores, starting with a letter, like JIRA_TOKEN; the hint is optional. Use it, or name and reason for one"),
+    p("name", "one secret's name, like JIRA_TOKEN (instead of secrets)"),
+    p("reason", "one or two sentences the user reads: what the script does with it (with name)"),
+    p("hint", "where the user gets it, such as Atlassian > Account settings > API tokens (with name)"),
 ];
 
 /// The secrets tools are served while the Python sandbox can run: the same test as the agent's
@@ -176,16 +181,33 @@ fn list_secrets(ctx: &Ctx, _: &Args, _: &CommandSpec) -> Result<String, CliError
 }
 
 fn ask_user_for_secret(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
-    let name = args.require("name")?.trim().to_string();
+    // checked here before the app is asked, and again by the app: one parser (`asks.rs`)
+    let asks = super::asks::parse(
+        args.get("secrets"),
+        args.get("name"),
+        args.get("reason"),
+        args.get("hint"),
+    )
+    .map_err(CliError::Usage)?;
     let mut call = with_agent_call(ctx, serde_json::Map::new());
-    call.insert("name".into(), serde_json::json!(name));
-    call.insert("reason".into(), serde_json::json!(args.require("reason")?));
-    if let Some(h) = args.get("hint") {
-        call.insert("hint".into(), serde_json::json!(h));
+    call.insert(
+        "secrets".into(),
+        serde_json::json!(super::asks::to_json(&asks)),
+    );
+    let reply = to_app(ctx, super::ipc::ASK, call)?;
+    // the app waited for the user: their answer is the result (a stop or the chat's end is a
+    // failed call, a line the agent reads)
+    if let Some(text) = reply.get("answer").and_then(serde_json::Value::as_str) {
+        return if reply.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+            Err(CliError::fail(text))
+        } else {
+            Ok(format!("{text}\n"))
+        };
     }
-    to_app(ctx, super::ipc::ASK, call)?;
+    let names: Vec<&str> = asks.iter().map(|a| a.name.as_str()).collect();
     Ok(format!(
-        "Asked the user to add `{name}`; wait for their answer.\n"
+        "Asked the user to add {}; they have not answered yet. Stop and wait: you are told with their next message.\n",
+        crate::agent::card_note::quoted(&names)
     ))
 }
 

@@ -78,6 +78,18 @@ pub struct ChatAllowance {
     pub secrets: Vec<String>,
 }
 
+pub use crate::ipc::SecretRow;
+
+/// A call that waits on a card now: what a resync says again, so the pane keeps the card pinned
+/// and marked even after the ring dropped the event that announced it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CardWaitRow {
+    pub card_id: String,
+    pub command: Option<String>,
+    pub tool_call_id: Option<String>,
+}
+
 /// How a secret request ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "kebab-case")]
@@ -352,19 +364,19 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         answers: Vec<QuestionAnswer>,
     },
-    /// The agent asked the user to store a secret (`ask_user_for_secret`, ADR 2026-12-02): the card
-    /// names it with the agent's reason and hint, labelled as the agent's words. It carries no
-    /// value, now or later: the value goes from the card to the secrets store, never through this
-    /// stream. Answered by `agent_answer_secret`.
+    /// The agent asked the user to store secrets (`ask_user_for_secret`, ADR 2026-12-02 and its
+    /// addendum of 2026-12-03): one card, one row per secret, each naming it with the agent's reason
+    /// and hint, labelled as the agent's words. It carries no value, now or later: the value goes
+    /// from the card's entry window to the secrets store, never through this stream. Answered by
+    /// `agent_answer_secret`; each row stored is [`AgentEvent::SecretRowStored`], the card's end is
+    /// [`AgentEvent::SecretResolved`].
     SecretRequest {
         request_id: String,
-        name: String,
-        reason: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        hint: Option<String>,
-        /// A secret of this name is already stored: the card offers to grant or replace it.
-        exists: bool,
+        secrets: Vec<SecretRow>,
     },
+    /// One row of the open request is stored (or an existing secret granted): the card shows it as
+    /// stored while the others are open.
+    SecretRowStored { request_id: String, name: String },
     /// Writer asks the user to approve the secrets an online run uses (ADR 2026-12-02): decided in
     /// the app, whatever the backend's permission mode. The run waits: its call returned at once and
     /// the agent calls again after the answer. Answered by `agent_answer_secret_run`; closed by
@@ -384,12 +396,34 @@ pub enum AgentEvent {
         request_id: String,
         outcome: SecretOutcome,
     },
+    /// A call of the agent waits for the answer to the card `card_id` (ADR 2026-12-02, addendum
+    /// D8), or no longer does (`waiting: false`: it gave up after its bound, was stopped, or the
+    /// card closed). The card says "The agent is waiting for your answer" while one does. For a
+    /// card a feature raised (a skill's review) the pane also reads the card from this, so it is
+    /// pinned while the call has no result yet: `tool_call_id` names the call when the route knows
+    /// it (OpenCode's plugin call).
+    CardWaiting {
+        card_id: String,
+        waiting: bool,
+        /// A feature's card: the command of Writer's server the waiting call is (`skill_update`),
+        /// what the pane finds the card's contribution by.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+    },
     /// Every "Allow for this chat" the chat holds now (addendum D7), in the order they were given:
     /// the whole list each time, so the latest event is the state (an empty list: none left).
     ChatSecretAllowances { allowances: Vec<ChatAllowance> },
     /// A run that names `secrets` went ahead under one of those allowances, with no card: the
     /// compact row under its tool call, so no use is silent.
-    SecretRunCovered { secrets: Vec<String> },
+    SecretRunCovered {
+        secrets: Vec<String>,
+        /// The tool call it covers, when the route knows it (OpenCode's plugin call id): the row
+        /// goes under that call. Absent, the pane shows a line of its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+    },
     Usage {
         scope: UsageScope,
         input_tokens: u64,
@@ -1247,10 +1281,22 @@ mod tests {
             },
             AgentEvent::SecretRequest {
                 request_id: "s".into(),
+                secrets: vec![SecretRow {
+                    name: "JIRA_TOKEN".into(),
+                    reason: "to update the sprint".into(),
+                    hint: Some("Account settings".into()),
+                    exists: false,
+                }],
+            },
+            AgentEvent::SecretRowStored {
+                request_id: "s".into(),
                 name: "JIRA_TOKEN".into(),
-                reason: "to update the sprint".into(),
-                hint: Some("Account settings".into()),
-                exists: false,
+            },
+            AgentEvent::CardWaiting {
+                card_id: "s".into(),
+                waiting: true,
+                command: Some("skill_update".into()),
+                tool_call_id: Some("call-1".into()),
             },
             AgentEvent::SecretResolved {
                 request_id: "s".into(),
@@ -1270,6 +1316,7 @@ mod tests {
             },
             AgentEvent::SecretRunCovered {
                 secrets: vec!["JIRA_TOKEN".into()],
+                tool_call_id: Some("call-1".into()),
             },
             AgentEvent::Usage {
                 scope: UsageScope::Turn,

@@ -265,16 +265,18 @@ pub struct ReviewAnswered {
     pub told: bool,
 }
 
-/// Tells the chat's agent what the user chose on a card (`AgentSessions::review_closed`). `false`
+/// Tells the chat's agent what the user chose on the card `card` (`AgentSessions::review_closed`):
+/// a call that waits on it takes the answer, else the agent hears a note. `false`
 /// with the agent feature off, an answer that names no chat, or a chat that ended.
 pub fn tell_agent(
     sessions: Option<&crate::agent::session::AgentSessions>,
     label: &str,
     chat: Option<&str>,
+    card: &str,
     note: &crate::agent::card_note::CardNote,
 ) -> bool {
     match (sessions, chat) {
-        (Some(s), Some(chat)) => s.review_closed(label, chat, note),
+        (Some(s), Some(chat)) => s.review_closed(label, chat, card, note),
         _ => false,
     }
 }
@@ -764,10 +766,14 @@ mod tests {
 
     #[test]
     fn the_agent_is_told_only_with_the_feature_on_and_a_chat_named() {
-        let note = crate::agent::card_note::CardNote::SecretAdded { name: "K".into() };
-        assert!(!tell_agent(None, "w", Some("c1"), &note), "agent off");
+        let note = crate::agent::card_note::CardNote::Secrets {
+            added: vec!["K".into()],
+            not_added: vec![],
+            muted: false,
+        };
+        assert!(!tell_agent(None, "w", Some("c1"), "r1", &note), "agent off");
         // an answer that names no chat tells nobody, with or without the agent
-        assert!(!tell_agent(None, "w", None, &note));
+        assert!(!tell_agent(None, "w", None, "r1", &note));
     }
 
     #[test]

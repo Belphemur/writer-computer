@@ -45,14 +45,28 @@ export function PinnedStack({ chat, queued }: { chat: Chat; queued: QueuedMessag
               result={block.output}
               chatId={chat.chatId}
               pinned
+              waitKey={waitKey}
+              agentWaiting={chat.cardWaits?.[waitKey] === true}
               answer={null}
               onAnswer={(a) => answered(chat.chatId, waitKey, a)}
             />
           ))}
         </div>
       )}
-      {secret && <SecretCard key={secret.requestId} request={secret} />}
-      {secretRun && <SecretRunCard key={secretRun.requestId} run={secretRun} />}
+      {secret && (
+        <SecretCard
+          key={secret.requestId}
+          request={secret}
+          waiting={chat.cardWaits?.[secret.requestId] === true}
+        />
+      )}
+      {secretRun && (
+        <SecretRunCard
+          key={secretRun.requestId}
+          run={secretRun}
+          waiting={chat.cardWaits?.[secretRun.requestId] === true}
+        />
+      )}
       {first && (
         <PermissionCard
           key={first.requestId}

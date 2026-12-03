@@ -20,7 +20,12 @@ let registryVersion = 0;
 agentToolCardContributions.subscribe(() => registryVersion++);
 const cache = new WeakMap<
   ToolBlock,
-  { output: string | null; version: number; value: BlockCard | undefined }
+  {
+    output: string | null;
+    waiting: ToolBlock["waitingCard"];
+    version: number;
+    value: BlockCard | undefined;
+  }
 >();
 
 /** The card of a tool row, if a feature's is on: by the command the call is known to be (an MCP
@@ -29,14 +34,32 @@ const cache = new WeakMap<
  *  is not Writer's). One resolution for the row and the pinned stack. */
 export function blockCard(block: ToolBlock): BlockCard | undefined {
   const hit = cache.get(block);
-  if (hit && hit.output === block.output && hit.version === registryVersion) return hit.value;
-  const known = writerCommandOf(block.tool) ?? block.writerCommand?.command;
+  if (
+    hit &&
+    hit.output === block.output &&
+    hit.waiting === block.waitingCard &&
+    hit.version === registryVersion
+  ) {
+    return hit.value;
+  }
+  const known =
+    writerCommandOf(block.tool) ?? block.writerCommand?.command ?? block.waitingCard?.command;
   const card = resolveToolCard(
     known,
     known !== undefined || toolKind(block.tool) === "execute" ? block.output : null,
   );
-  const value = card && { card, waitKey: card.waitKey(block.output) };
-  cache.set(block, { output: block.output, version: registryVersion, value });
+  // a call still blocking waits on the card the app has pending (its id); once it has a result,
+  // the result says what it waits on (the same id for a review that outlived the wait)
+  const value = card && {
+    card,
+    waitKey: block.output === null ? (block.waitingCard?.key ?? null) : card.waitKey(block.output),
+  };
+  cache.set(block, {
+    output: block.output,
+    waiting: block.waitingCard,
+    version: registryVersion,
+    value,
+  });
   return value;
 }
 

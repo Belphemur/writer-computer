@@ -100,12 +100,12 @@ export interface AgentCommands {
   /** Answers an open secret request card without a value (grant, not now, don't ask again). */
   agent_answer_secret: Command<
     "agent_answer_secret",
-    { chatId: string; requestId: string; answer: SecretAnswer }
+    { chatId: string; requestId: string; answer: SecretAnswer; name?: Opt<string> }
   >;
-  /** Opens the secret-entry window for the open request card: the value is typed there. */
+  /** Opens the secret-entry window for a row of the open request card: the value is typed there. */
   agent_open_secret_entry: Command<
     "agent_open_secret_entry",
-    { chatId: string; requestId: string }
+    { chatId: string; requestId: string; name: string }
   >;
   /** Opens the same window for a token the composer found; the value is held there. */
   agent_open_secret_entry_with_value: Command<

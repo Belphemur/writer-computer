@@ -2,6 +2,7 @@
 //! (`commands/ipc.rs`) implements it over the `AppHandle` and the windows; the tests implement it
 //! with a fake. Nothing in `ipc/` names a Tauri type.
 
+use super::card_wait::CardWaiter;
 use super::protocol::IpcError;
 use serde_json::Value;
 use std::future::Future;
@@ -95,6 +96,16 @@ pub struct RunApproval<'a> {
     /// How the call reached the socket (the card says when it came by the shell). No standing
     /// approval covers a run that names a secret, on any route; the route is a second guard.
     pub route: ToolRoute,
+    /// The backend's id of the tool call, when the route knows it (OpenCode's plugin call): a run
+    /// that an allowance covers is shown under that call. `None` on the routes that do not carry it.
+    pub tool_call: Option<String>,
+}
+
+/// What the app decided about an online run.
+pub enum Approval {
+    Granted,
+    /// A card is open; the call waits on it.
+    Waiting(CardWaiter),
 }
 
 /// How a chat-bound call reached the socket, told by which of the chat's keys it carried.
@@ -106,6 +117,17 @@ pub enum ToolRoute {
     Shell,
 }
 
+impl ToolRoute {
+    /// The longest a call on this route may take before the backend gives up on it, when Writer has
+    /// to answer inside it: a shell command's limit. The agent's own tools have none to respect.
+    pub fn tool_limit(self) -> Option<std::time::Duration> {
+        match self {
+            ToolRoute::Agent => None,
+            ToolRoute::Shell => Some(super::card_wait::SHELL_TOOL_LIMIT),
+        }
+    }
+}
+
 /// What the socket's commands may do to one chat: nothing that carries a value.
 pub trait ChatHandle: Send + Sync {
     /// The chat's id, as the card in its pane knows it: what a ticket for a skill write or run is
@@ -115,21 +137,31 @@ pub trait ChatHandle: Send + Sync {
     fn project(&self) -> PathBuf;
     /// The vault the chat belongs to (canonical): a request for another vault is refused.
     fn root(&self) -> PathBuf;
-    /// Writer's own approval of an online run that uses `run.names`: `true` when the values may be
-    /// read now (the project's "Always allow" covers them, or a one-shot ticket for this exact call
-    /// was consumed); `false` when a card is open and the call must wait. Decided in the app,
+    /// Writer's own approval of an online run that uses `run.names`: [`Approval::Granted`] when the
+    /// values may be read now (an allowance covers them, or a one-shot ticket for this exact call
+    /// was consumed); [`Approval::Waiting`] when a card is open (or was just opened) and the call
+    /// waits on it, the waiter made in the same step the card was made. Decided in the app,
     /// whatever the backend's permission mode. A chat that is not live is an error, before any
     /// approval is looked at.
-    fn approve_run(&self, run: &RunApproval) -> Result<bool, String>;
-    /// Opens a card in the chat asking the user for a secret named `name`. Replaces the chat's
-    /// open request. Returns the request's id.
-    fn ask_secret(
-        &self,
-        name: &str,
-        reason: &str,
-        hint: Option<&str>,
-        exists: bool,
-    ) -> Result<String, String>;
+    fn approve_run(&self, run: &RunApproval) -> Result<Approval, String>;
+    /// Opens one card in the chat asking the user for the secrets in `rows` (one row each, at most
+    /// one open request: it replaces the chat's open one). Takes one slot of the chat's limits,
+    /// whatever the rows. The call waits on the returned waiter for the card's close.
+    fn ask_secrets(&self, rows: &[crate::ipc::SecretRow]) -> Result<CardWaiter, String>;
+    /// A wait on a card a feature raised (a skill's review, by its id, for the call of `command`),
+    /// registered now. Tells the pane which card the running call waits on (`card-waiting`, with
+    /// the command and the tool call when the route knows it) so it is pinned while the call has no result yet. The card's answer reaches the
+    /// waiter through the one path that answers cards (`AgentSessions::review_closed`).
+    fn wait_card(&self, card: &str, command: &str, tool_call: Option<String>) -> CardWaiter;
+    /// How long a call waits on a card of this chat: [`super::CARD_WAIT`]; a test host shortens it.
+    fn card_wait(&self) -> std::time::Duration {
+        super::CARD_WAIT
+    }
+    /// The time a call on `route` has before the backend gives up on it ([`ToolRoute::tool_limit`]);
+    /// a test host sets its own.
+    fn tool_limit(&self, route: ToolRoute) -> Option<std::time::Duration> {
+        route.tool_limit()
+    }
     /// One prompt for a secret's value that is not a request card: a skill's review card that
     /// names secrets not stored yet. Takes a slot of the same counters a request does (3 a turn,
     /// 10 a chat), and is refused with the words the agent reads once the chat is muted or over

@@ -397,7 +397,13 @@ pub async fn skills_review_answer<R: Runtime>(
         // tell)
         let sessions =
             crate::features::state_of::<R, crate::agent::session::AgentSessions>(&app, "agent");
-        let told = core::tell_agent(sessions.as_deref(), &label, chat.as_deref(), &answered.note);
+        let told = core::tell_agent(
+            sessions.as_deref(),
+            &label,
+            chat.as_deref(),
+            &answer.id,
+            &answered.note,
+        );
         Ok(core::ReviewAnswered {
             recorded: answered.recorded,
             told,

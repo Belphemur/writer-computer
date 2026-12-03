@@ -7,9 +7,11 @@
 //! its caller, whoever holds the socket's token: the values exist only inside the run. Logs and
 //! errors carry names and counts, never a value.
 
-use crate::agent::api::{SkillScriptAnswer, SkillScriptAsk, SKILL_SCRIPT};
+use crate::agent::api::{SkillScriptAnswer, SkillScriptAsk, SkillScriptReply, SKILL_SCRIPT};
+use crate::ipc::SecretRow;
 use crate::ipc::{
-    boxed, identity, Call, ErrorCode, IpcCommand, IpcError, RunApproval, ToolBinding, VaultRule,
+    boxed, identity, Approval, Call, CardAnswer, CardWaiter, ErrorCode, IpcCommand, IpcError,
+    RunApproval, ToolBinding, VaultRule, Waited, CARD_COMMAND_TIMEOUT,
 };
 use crate::pysandbox::app_run;
 use crate::pysandbox::secrets::{self as engine, Approver, Denied, RunCall, SecretPairs};
@@ -57,10 +59,12 @@ pub static COMMANDS: &[IpcCommand] = &[
     },
     IpcCommand {
         feature: Some("python"),
+        // the user's answer, then a line: the wait and some room
+        timeout: CARD_COMMAND_TIMEOUT,
         tools: &[ToolBinding {
             tool: "ask_user_for_secret",
             selector: None,
-            keys: &["name", "reason", "hint"],
+            keys: &["secrets", "name", "reason", "hint"],
             normalize: ask_text,
         }],
         ..IpcCommand::core(ASK, VaultRule::MustBeOpen, |c| boxed(ask(c)))
@@ -80,41 +84,13 @@ fn run_text(key: &str, text: String) -> String {
     names.join("\n")
 }
 
-/// The CLI trims the name it asks the user for.
+/// The CLI trims the name it asks the user for, and a list of them is read as the one JSON it is.
 fn ask_text(key: &str, text: String) -> String {
     if key == "name" {
         text.trim().to_string()
     } else {
         text
     }
-}
-
-/// Longest reason and hint a card shows: they are the agent's words, read by the user.
-const MAX_REASON: usize = 400;
-const MAX_HINT: usize = 200;
-
-/// Characters that change how text reads without showing: zero-width spaces and joiners, the
-/// left-to-right and right-to-left marks, the embeddings and overrides, the isolates and the byte
-/// order mark. An agent's words on a card must read as they are written (a bidi override can make
-/// one address look like another).
-fn is_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
-}
-
-fn plain(text: &str, max: usize) -> String {
-    text.chars()
-        .filter(|c| (!c.is_control() || *c == '\n') && !is_invisible(*c))
-        .take(max)
-        .collect::<String>()
-        .trim()
-        .to_string()
 }
 
 fn store_error(_: String) -> IpcError {
@@ -147,42 +123,54 @@ async fn list(call: Call) -> Result<Value, IpcError> {
     Ok(json!({ "secrets": rows }))
 }
 
-/// `chat`, `name`, `reason`, `hint`. Opens the card in that chat and returns at once: the user
-/// answers in their own time and the agent hears it with its next message.
+/// `chat` and `secrets` (a JSON list), or `name`, `reason`, `hint` for one. Opens one card in that
+/// chat, one row per secret, and waits for the user to close it (ADR 2026-12-02, addendum D8): the
+/// answer names the secrets that were added and the ones that were not. Past the wait's bound it
+/// answers `{ "asked": [...] }` alone: the card stays, and the agent hears the answer with its
+/// next message.
 async fn ask(call: Call) -> Result<Value, IpcError> {
-    call.only_args(&["chat", "name", "reason", "hint"])?;
+    call.only_args(&["chat", "secrets", "name", "reason", "hint"])?;
     let chat = call.chat()?;
-    let name = call.require_str("name")?.to_string();
-    if !crate::secret_consumers::is_env_name(&name) {
-        return Err(IpcError::invalid_args(
-            "name is like JIRA_TOKEN: capitals, digits and underscores, starting with a letter",
-        ));
-    }
-    let reason = plain(call.require_str("reason")?, MAX_REASON);
-    if reason.is_empty() {
-        return Err(IpcError::invalid_args(
-            "reason is required: one or two sentences the user reads, saying what the script does with it",
-        ));
-    }
-    let hint = call
-        .str_arg("hint")?
-        .map(|h| plain(h, MAX_HINT))
-        .filter(|h| !h.is_empty());
+    let asks = super::asks::parse(
+        call.str_arg("secrets")?,
+        call.str_arg("name")?,
+        call.str_arg("reason")?,
+        call.str_arg("hint")?,
+    )
+    .map_err(IpcError::invalid_args)?;
     let host = call.host.clone();
-    let exists = {
-        let name = name.clone();
-        tokio::task::spawn_blocking(move || {
-            let store = host.secrets().ok_or_else(|| "no store".to_string())?;
-            Ok::<_, String>(store.list_ids()?.contains(&name))
+    let stored = tokio::task::spawn_blocking(move || {
+        let store = host.secrets().ok_or_else(|| "no store".to_string())?;
+        store.list_ids()
+    })
+    .await
+    .map_err(|_| IpcError::new(ErrorCode::Internal, "the lookup did not finish"))?
+    .map_err(store_error)?;
+    let names: Vec<String> = asks.iter().map(|a| a.name.clone()).collect();
+    let rows: Vec<SecretRow> = asks
+        .into_iter()
+        .map(|a| SecretRow {
+            exists: stored.contains(&a.name),
+            name: a.name,
+            reason: a.reason,
+            hint: a.hint,
         })
-        .await
-        .map_err(|_| IpcError::new(ErrorCode::Internal, "the lookup did not finish"))?
-        .map_err(store_error)?
-    };
-    chat.ask_secret(&name, &reason, hint.as_deref(), exists)
+        .collect();
+    let waiter = chat
+        .ask_secrets(&rows)
         .map_err(|m| IpcError::new(ErrorCode::NotFound, m))?;
-    Ok(json!({ "asked": name }))
+    Ok(match waiter.wait(chat.card_wait()).await {
+        Waited::Answered(CardAnswer::Said { text, ok }) => {
+            json!({ "asked": names, "answer": text, "ok": ok })
+        }
+        // a request card has no approval: its close is always a line
+        Waited::Answered(CardAnswer::Approved) | Waited::StillWaiting => json!({ "asked": names }),
+    })
 }
+
+/// The wait a pass of the engine left behind: the approver found a card open for the call and put
+/// the waiter here, answering the engine "waiting" so nothing was read and nothing ran.
+type Parked = Arc<std::sync::Mutex<Option<CardWaiter>>>;
 
 /// What the run asks of the app, over the chat that asked: grants, the read-time rules, Writer's own
 /// approval, then the Keychain value, in that order.
@@ -190,6 +178,9 @@ struct AppApprover {
     host: Arc<dyn crate::ipc::Host>,
     chat: Arc<dyn crate::ipc::ChatHandle>,
     route: crate::ipc::ToolRoute,
+    /// The tool call's id when the route carries it (OpenCode's plugin).
+    tool_call: Option<String>,
+    parked: Parked,
 }
 
 impl Approver for AppApprover {
@@ -218,9 +209,14 @@ impl Approver for AppApprover {
             digest: call.digest,
             input,
             route: self.route,
+            tool_call: self.tool_call.clone(),
         }) {
-            Ok(true) => Ok(values),
-            Ok(false) => Err(Denied::Waiting),
+            Ok(Approval::Granted) => Ok(values),
+            Ok(Approval::Waiting(waiter)) => {
+                // the engine stops here; the async side waits (`run_online`), on no thread
+                *self.parked.lock().unwrap_or_else(|p| p.into_inner()) = Some(waiter);
+                Err(Denied::Waiting)
+            }
             Err(_) => Err(app_run::unavailable("run_python")),
         }
     }
@@ -228,9 +224,12 @@ impl Approver for AppApprover {
 
 /// `code`, `dependencies`, `files`, `timeout`, `secrets`, `chat`. Runs the call in the app and
 /// answers `{ "ok", "text" }`: the scrubbed report, never a value. Without Writer's approval of
-/// this exact call (the project's "Always allow" for a run that names no secret, or a one-shot
-/// ticket for exactly this script, requirements, secrets and file contents) it opens a card in the chat and answers at
-/// once with [`engine::WAITING`]: nothing was read and nothing ran.
+/// this exact call (an allowance of the chat, or a one-shot ticket for exactly this script,
+/// requirements, secrets and file contents) it opens a card in the chat and WAITS for the user
+/// (ADR 2026-12-02, addendum D8): approved, the run happens in this same call and its report is
+/// the answer; denied, stopped or ended, the answer says so. Past the wait's bound it answers
+/// [`engine::WAITING`] (nothing was read, nothing ran) and the card stays; the agent then hears
+/// the answer as a note.
 async fn run_online(call: Call) -> Result<Value, IpcError> {
     call.only_args(&[RUN_KEYS, &["chat", SKILLS_ONLY]].concat())?;
     let vault = call.vault()?.root.clone();
@@ -245,14 +244,25 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
     let timeout = crate::pysandbox::parse_timeout(call.str_arg("timeout")?)
         .map_err(IpcError::invalid_args)?;
     let (chat, route) = call.chat_routed()?;
+    let tool_call = call.tool_call_id()?;
+    let budget = crate::ipc::Budget::start(chat.tool_limit(route));
     let files = call
         .str_arg("files")?
         .map(crate::pysandbox::file_list)
         .unwrap_or_default();
-    // a skill's script is `skill_run`'s, whatever route the call came by
-    if let Some(a) =
-        ask_skill_script(&call.host, &vault, &chat, route, &code, &files, &names).await?
-    {
+    // a skill's script is `skill_run`'s, whatever route the call came by; its card is waited on
+    // here, on the async side, like this tool's own
+    let ask = SkillScriptAsk {
+        host: call.host.clone(),
+        root: vault.clone(),
+        chat: chat.clone(),
+        route,
+        tool_call: tool_call.clone(),
+        code: code.clone(),
+        files: files.clone(),
+        secrets: names.clone(),
+    };
+    if let Some(a) = ask_skill_script(ask).await? {
         let mut line = answer(a.ok, &a.text);
         line["found"] = json!(true);
         return Ok(line);
@@ -270,54 +280,74 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
         secrets: names,
     };
     let count = request.secrets.len();
-    // the run is the app's own (`app_run`): owned by the Python feature's scope, the same
-    // refusals as the tool, and the approver asks the chat's card
-    let report = app_run::run_in_app(
-        &call.host,
-        app_run::AppRun {
-            vault,
-            request,
-            network: true,
-            ask: true,
-            approver: Some(Box::new(AppApprover {
-                host: call.host.clone(),
-                chat,
-                route,
-            })),
-        },
-    )
-    .await?;
-    log::info!("python run with secrets finished: count={count}");
-    Ok(answer(report.succeeded(), &report.render()))
+    let deadline = tokio::time::Instant::now() + chat.card_wait();
+    // two passes at most: the first may park on the card, the second runs what was approved. A
+    // second park (the files changed between the passes, so it is another call) is not waited for
+    for pass in 0..2 {
+        let parked: Parked = Parked::default();
+        // the run is the app's own (`app_run`): owned by the Python feature's scope, the same
+        // refusals as the tool, and the approver asks the chat's card
+        let result = app_run::run_in_app(
+            &call.host,
+            app_run::AppRun {
+                vault: vault.clone(),
+                request: request.clone(),
+                network: true,
+                ask: true,
+                approver: Some(Box::new(AppApprover {
+                    host: call.host.clone(),
+                    chat: chat.clone(),
+                    route,
+                    tool_call: tool_call.clone(),
+                    parked: Arc::clone(&parked),
+                })),
+            },
+        )
+        .await;
+        let waiter = parked.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let (Err(e), Some(waiter), 0) = (&result, waiter, pass) else {
+            let report = result?;
+            log::info!("python run with secrets finished: count={count}");
+            return Ok(answer(report.succeeded(), &report.render()));
+        };
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match waiter.wait(left).await {
+            Waited::Answered(CardAnswer::Approved) => {
+                // the ticket is minted; a run that would not finish inside the shell's limit is
+                // left for the agent's next call, which it takes
+                let deps = !request.dependencies.trim().is_empty();
+                if !budget.covers(app_run::worst_case(request.timeout, deps)) {
+                    return Ok(answer(true, &app_run::approved_call_again("run_python")));
+                }
+                continue;
+            }
+            Waited::Answered(CardAnswer::Said { text, ok }) => return Ok(answer(ok, &text)),
+            // the card stays: today's answer, and the note when the user answers later
+            Waited::StillWaiting => {
+                return Err(IpcError::new(ErrorCode::Unavailable, e.message.clone()))
+            }
+        }
+    }
+    unreachable!("the second pass returns")
 }
 
 /// Asks the point whether the call is a skill's script; `None` when nothing answers (the Skills
-/// feature is off, or the call is not one) and the call runs as asked. The question may include
-/// the skill's whole run, so it is asked off the async threads.
-async fn ask_skill_script(
-    host: &Arc<dyn crate::ipc::Host>,
-    vault: &std::path::Path,
-    chat: &Arc<dyn crate::ipc::ChatHandle>,
-    route: crate::ipc::ToolRoute,
-    code: &str,
-    files: &[String],
-    names: &[String],
-) -> Result<Option<SkillScriptAnswer>, IpcError> {
-    let Some(points) = host.points() else {
+/// feature is off, or the call is not one) and the call runs as asked. The question reads the skill
+/// folders, so it is asked off the async threads; what waits (the skill's card, its run) is awaited
+/// here.
+async fn ask_skill_script(ask: SkillScriptAsk) -> Result<Option<SkillScriptAnswer>, IpcError> {
+    let Some(points) = ask.host.points() else {
         return Ok(None);
     };
-    let ask = SkillScriptAsk {
-        host: host.clone(),
-        root: vault.to_path_buf(),
-        chat: chat.clone(),
-        route,
-        code: code.to_string(),
-        files: files.to_vec(),
-        secrets: names.to_vec(),
-    };
-    tokio::task::spawn_blocking(move || points.ask(&SKILL_SCRIPT, &ask))
+    let reply = tokio::task::spawn_blocking(move || points.ask(&SKILL_SCRIPT, &ask))
         .await
-        .map_err(|_| IpcError::new(ErrorCode::Internal, "the check did not finish"))
+        .map_err(|_| IpcError::new(ErrorCode::Internal, "the check did not finish"))?;
+    Ok(match reply {
+        None => None,
+        Some(SkillScriptReply::Done(a)) => Some(a),
+        // the card and the run wait here, on no thread
+        Some(SkillScriptReply::Then(rest)) => Some(rest().await),
+    })
 }
 
 pub(super) use app_run::answer;

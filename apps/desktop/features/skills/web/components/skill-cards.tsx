@@ -11,6 +11,8 @@ import { useEffect, useRef, useState } from "react";
 import { openPath } from "@/lib/link-activation";
 import { absoluteInVault } from "@/lib/paths";
 import { logger } from "@/lib/logger";
+import { AgentWaiting } from "@/components/agent-waiting";
+import { SecretRow } from "@/components/secret-row";
 import { onSecretEntryDone } from "@/stores/secrets-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import type { ToolCardProps } from "@/lib/features/agent-tool-cards";
@@ -41,24 +43,31 @@ const noop = () => {};
 export function SkillToolCard({
   result,
   chatId,
+  waitKey = null,
+  agentWaiting = false,
   pinned = false,
   answer = null,
   onAnswer = noop,
 }: ToolCardProps) {
   const outcome = result ? parseOutcome(result) : null;
-  if (!outcome) return null;
-  if (outcome.status === "review" && outcome.reviewId) {
+  // a call still blocking has no result: its card is the app's pending one, by the id the pane got
+  // with `card-waiting` (the result's marker, if the wait runs out, names the same id)
+  const reviewId =
+    outcome?.status === "review" ? outcome.reviewId : result === null ? waitKey : null;
+  if (reviewId) {
     return (
       <ReviewCard
-        key={outcome.reviewId}
-        reviewId={outcome.reviewId}
+        key={reviewId}
+        reviewId={reviewId}
         chatId={chatId}
         pinned={pinned}
+        agentWaiting={agentWaiting}
         answer={answer}
         onAnswer={onAnswer}
       />
     );
   }
+  if (!outcome) return null;
   if (outcome.status === "written" && outcome.folder) return <CreatedCard outcome={outcome} />;
   return null;
 }
@@ -102,12 +111,14 @@ function ReviewCard({
   reviewId,
   chatId,
   pinned,
+  agentWaiting,
   answer,
   onAnswer,
 }: {
   reviewId: string;
   chatId: string | null;
   pinned: boolean;
+  agentWaiting: boolean;
   answer: string | null;
   onAnswer: (answer: string) => void;
 }) {
@@ -131,18 +142,28 @@ function ReviewCard({
       </p>
     );
   }
-  return <PendingReview reviewId={reviewId} chatId={chatId} pinned={pinned} onAnswer={onAnswer} />;
+  return (
+    <PendingReview
+      reviewId={reviewId}
+      chatId={chatId}
+      pinned={pinned}
+      agentWaiting={agentWaiting}
+      onAnswer={onAnswer}
+    />
+  );
 }
 
 function PendingReview({
   reviewId,
   chatId,
   pinned,
+  agentWaiting,
   onAnswer,
 }: {
   reviewId: string;
   chatId: string | null;
   pinned: boolean;
+  agentWaiting: boolean;
   onAnswer: (answer: string) => void;
 }) {
   const [preview, setPreview] = useState<Preview | null>(null);
@@ -247,6 +268,7 @@ function PendingReview({
       aria-label="Review"
       className={`${pinned ? "" : "ml-8 "}mt-1 space-y-2 rounded-xl border border-[var(--agent-warn)] bg-[var(--surface-card)] p-3 text-[12.5px]`}
     >
+      {agentWaiting && <AgentWaiting />}
       <div className="flex flex-wrap items-center gap-1.5">
         {card ? (
           <strong data-skill-card-reason className="font-medium">
@@ -300,26 +322,13 @@ function PendingReview({
             {run ? "Secrets this skill declares" : "Secrets the script needs"}
           </div>
           {preview.secrets.map((name) => (
-            <div key={name} className="mb-1 flex items-center gap-2">
-              <span className="w-40 shrink-0 font-mono text-[12px]">{name}</span>
-              {stored.has(name) ? (
-                <span className="text-[11.5px] text-[var(--text-muted)]">
-                  Already stored · granted to Agent
-                </span>
-              ) : (
-                <span className="flex items-center gap-2 text-[11.5px] text-[var(--text-muted)]">
-                  Not stored
-                  <button
-                    type="button"
-                    aria-label={`Save ${name}`}
-                    onClick={() => void saveSecret(name)}
-                    className="rounded-md bg-[var(--surface-subtle)] px-2 py-0.5 font-medium text-[var(--text-primary)]"
-                  >
-                    Save…
-                  </button>
-                </span>
-              )}
-            </div>
+            <SecretRow
+              key={name}
+              name={name}
+              stored={stored.has(name)}
+              storedLabel="Already stored · granted to Agent"
+              onSave={() => void saveSecret(name)}
+            />
           ))}
           <p className="text-[11.5px] text-[var(--text-muted)]">
             The agent never sees these values. Only Writer stores them, in your system keychain.

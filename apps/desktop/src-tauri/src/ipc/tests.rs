@@ -100,6 +100,8 @@ impl Host for FakeHost {
 
 use crate::features::fixture::{ipc_greet as greet, IPC_COMMANDS as FEATURE_COMMANDS};
 
+static GONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 static TEST_COMMANDS: &[IpcCommand] = &[
     IpcCommand {
         name: "test:slow",
@@ -108,6 +110,23 @@ static TEST_COMMANDS: &[IpcCommand] = &[
         feature: None,
         tools: &[],
         run: |_| boxed(std::future::pending()),
+    },
+    // holds a card's wait the way a waiting call does; `GONE` counts the waits dropped unanswered
+    IpcCommand {
+        name: "test:holds",
+        vault: VaultRule::Optional,
+        timeout: Duration::from_secs(60),
+        feature: None,
+        tools: &[],
+        run: |_| {
+            boxed(async {
+                let (_tx, waiter) = super::CardWaiter::new(Box::new(|| {
+                    GONE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }));
+                let _ = waiter.wait(Duration::from_secs(60)).await;
+                Ok(json!({}))
+            })
+        },
     },
     IpcCommand {
         name: "test:panic",
@@ -138,10 +157,19 @@ fn rt() -> tokio::runtime::Runtime {
 
 /// Send `bytes` as one connection and return the answer line, parsed, and the bytes after it.
 async fn exchange_bytes(shared: &Arc<Shared>, bytes: &[u8]) -> (Value, Vec<u8>) {
+    exchange(shared, bytes, false).await
+}
+
+/// [`exchange_bytes`] where the client closes its end after the bytes (a request that never
+/// completes its line has nothing else to say).
+async fn exchange(shared: &Arc<Shared>, bytes: &[u8], close: bool) -> (Value, Vec<u8>) {
     let (mut client, server) = tokio::io::duplex(1 << 20);
     let task = tokio::spawn(handle_connection(server, shared.clone(), None));
     client.write_all(bytes).await.unwrap();
-    client.shutdown().await.unwrap(); // the end of what the client has to say
+    // a client keeps its end open until it has the answer: the server reads a close as "gone"
+    if close {
+        client.shutdown().await.unwrap();
+    }
     let mut out = Vec::new();
     client.read_to_end(&mut out).await.unwrap();
     task.await.unwrap();
@@ -350,11 +378,43 @@ fn a_request_that_does_not_arrive_in_time_times_out() {
 fn a_line_without_a_newline_or_with_garbage_is_a_bad_request() {
     rt().block_on(async {
         let s = shared(Arc::new(FakeHost::default()));
-        let (answer, _) = exchange_bytes(&s, b"{\"v\":1").await;
+        let (answer, _) = exchange(&s, b"{\"v\":1", true).await;
         assert_eq!(code_of(&answer), "bad_request");
         let (answer, _) = exchange_bytes(&s, b"hello\n").await;
         assert_eq!(code_of(&answer), "bad_request");
         assert_eq!(answer["id"], "");
+    });
+}
+
+/// A caller that closes while its call waits (ADR 2026-12-02, addendum D8): the command's future is
+/// dropped, so its wait ends (the session then sends a later answer as a note) and the connection
+/// is finished at once, not at the command's own deadline.
+#[test]
+fn a_caller_that_closes_during_a_wait_ends_the_wait() {
+    rt().block_on(async {
+        let host = Arc::new(FakeHost::default());
+        let s = shared_with(host, TEST_COMMANDS);
+        let before = GONE.load(std::sync::atomic::Ordering::SeqCst);
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let task = tokio::spawn(handle_connection(server, s.clone(), None));
+        let mut line = serde_json::to_vec(&protocol::request_json(
+            "1",
+            TOKEN,
+            "test:holds",
+            None,
+            &serde_json::Map::new(),
+        ))
+        .unwrap();
+        line.push(b'\n');
+        client.write_all(&line).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished(), "the call is waiting");
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the connection ended with the caller")
+            .unwrap();
+        assert_eq!(GONE.load(std::sync::atomic::Ordering::SeqCst), before + 1);
     });
 }
 

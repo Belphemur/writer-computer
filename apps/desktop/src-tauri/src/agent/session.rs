@@ -960,32 +960,33 @@ impl AgentSessions {
         }
     }
 
-    /// A feature's review in this chat was answered (the Skills review card): the agent is told,
-    /// by the one path of the other cards' answers (`CardNote`, `resume_if_idle`): a message of
+    /// A feature's review `card` in this chat was answered (the Skills review card): a call waiting
+    /// on it takes the answer; else the agent is told, by the one path of the other cards' answers (`CardNote`, `resume_if_idle`): a message of
     /// its own on an idle chat, with the next message while a turn runs. `true` when the chat is live
     /// and the note was queued for it, `false` when nobody will hear it (the chat ended). The message also lets
     /// the deferred automatic reload run, first (`Session::send` restarts a stale idle chat
     /// before it writes). Nothing for an unknown chat.
-    pub fn review_closed(&self, label: &str, chat_id: &str, note: &CardNote) -> bool {
+    pub fn review_closed(&self, label: &str, chat_id: &str, card: &str, note: &CardNote) -> bool {
         let Ok(s) = self.get(label, chat_id) else {
             return false;
         };
-        if !s.note_card(note) {
+        if !s.note_card(card, note) {
             return false;
         }
         self.resume_if_idle(label, chat_id);
         true
     }
 
-    /// The name an open secret request is for, checked against the window the card is in.
-    pub fn open_secret_name(
+    /// The name of an open row of a secret request, checked against the window the card is in.
+    pub fn open_secret_row(
         &self,
         label: &str,
         chat_id: &str,
         request_id: &str,
+        name: &str,
     ) -> Result<String, Rejected> {
         self.get(label, chat_id)?
-            .open_secret_name(request_id)
+            .open_secret_row(request_id, name)
             .map_err(Rejected)
     }
 
@@ -993,6 +994,18 @@ impl AgentSessions {
     /// limited to.
     pub fn project_of(&self, label: &str, chat_id: &str) -> Result<PathBuf, Rejected> {
         Ok(self.get(label, chat_id)?.project_dir().to_path_buf())
+    }
+
+    /// "Not now" on an open request: every row still open is declined.
+    pub fn decline_secrets(
+        &self,
+        label: &str,
+        chat_id: &str,
+        request_id: &str,
+    ) -> Result<(), Rejected> {
+        self.get(label, chat_id)?.decline_secrets(request_id);
+        self.resume_if_idle(label, chat_id);
+        Ok(())
     }
 
     /// "Don't ask again in this chat" on an open request.
@@ -1007,14 +1020,17 @@ impl AgentSessions {
         Ok(())
     }
 
-    pub fn finish_secret(
+    /// One row of an open request is stored or granted.
+    pub fn finish_secret_row(
         &self,
         label: &str,
         chat_id: &str,
         request_id: &str,
+        name: &str,
         outcome: SecretOutcome,
     ) -> Result<(), Rejected> {
-        self.get(label, chat_id)?.finish_secret(request_id, outcome);
+        self.get(label, chat_id)?
+            .finish_secret_row(request_id, name, outcome);
         self.resume_if_idle(label, chat_id);
         Ok(())
     }
@@ -1112,6 +1128,20 @@ impl AgentSessions {
             Ok(s) => s.snapshot(after_seq),
             Err(_) => (AgentSessionState::Ended, Vec::new()),
         }
+    }
+
+    /// The chat's "Allow for this chat" list, `[]` for an unknown chat (see [`Session::allowances`]).
+    pub fn allowances(&self, label: &str, chat_id: &str) -> Vec<ChatAllowance> {
+        self.get(label, chat_id)
+            .map(|s| s.allowances())
+            .unwrap_or_default()
+    }
+
+    /// The cards a running call waits on in the chat, `[]` for an unknown chat.
+    pub fn card_waits(&self, label: &str, chat_id: &str) -> Vec<CardWaitRow> {
+        self.get(label, chat_id)
+            .map(|s| s.card_waits())
+            .unwrap_or_default()
     }
 
     /// Before a project folder is moved: close the idle chats whose working directory is inside

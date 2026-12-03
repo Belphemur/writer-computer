@@ -161,6 +161,7 @@ export function ToolRow({ block, nested }: { block: ToolBlock; nested?: boolean 
           input={cardInput}
           result={block.output}
           chatId={chatId}
+          waitKey={found?.waitKey ?? null}
           answer={answer}
         />
       )}

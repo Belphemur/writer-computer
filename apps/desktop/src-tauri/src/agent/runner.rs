@@ -33,6 +33,8 @@ use super::transport::{
 };
 use crate::features::points::Points;
 use crate::features::scope::{CancelToken, Spawner};
+use crate::ipc::card_wait::CardSignal;
+use crate::ipc::{Approval, CardAnswer, CardWaiter};
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -257,10 +259,7 @@ fn approval_error(e: String) -> String {
 /// The key a ticket and an open request are matched by: the secret set (order and repeats do not
 /// matter) and the digest of the call.
 fn run_key(names: &[String], digest: &str) -> String {
-    let mut sorted: Vec<&str> = names.iter().map(String::as_str).collect();
-    sorted.sort_unstable();
-    sorted.dedup();
-    format!("{}\u{0}{digest}", sorted.join(","))
+    format!("{}\u{0}{digest}", sorted_names(names).join(","))
 }
 
 /// Consumes the ticket for `key` when one is there and not expired; expired ones are dropped.
@@ -298,10 +297,60 @@ pub(crate) const MAX_SECRET_ASKS_PER_CHAT: u32 = 10;
 /// What the agent reads when the user chose "Don't ask again in this chat".
 pub(crate) const MUTED_MESSAGE: &str = "The user chose not to be asked for secrets in this chat. Do not ask again: tell them which secret you need and that they can add it in Settings > Secrets";
 
-/// A request for a secret that waits for the user's answer.
+/// What a call waiting on a card is told when a newer card took the card's place.
+fn replaced() -> CardAnswer {
+    CardAnswer::Said {
+        text: "A newer request took this one's place; the user will answer that one".into(),
+        ok: false,
+    }
+}
+
+/// The calls waiting on one card, and what the pane needs to tell which tool row they are (kept
+/// so a resync can say it again).
+#[derive(Default)]
+struct CardWaits {
+    command: Option<String>,
+    tool_call: Option<String>,
+    signals: Vec<CardSignal>,
+}
+
+/// What a second call waiting on a card that was approved is told: the first one does the work.
+fn took_over() -> CardAnswer {
+    CardAnswer::Said {
+        text: "The user approved; another call of yours on the same request does the work. Do not repeat this one.".into(),
+        ok: false,
+    }
+}
+
+/// The request card for secrets that waits for the user's answer: one row per secret, in the
+/// card's order.
 struct OpenSecret {
     request_id: String,
+    rows: Vec<OpenRow>,
+}
+
+struct OpenRow {
     name: String,
+    /// Stored, or an existing secret granted.
+    stored: bool,
+}
+
+impl OpenSecret {
+    /// What the agent is told when the card closes: the rows stored and the rows not.
+    fn note(&self, muted: bool) -> CardNote {
+        let names = |stored| {
+            self.rows
+                .iter()
+                .filter(|r| r.stored == stored)
+                .map(|r| r.name.clone())
+                .collect::<Vec<_>>()
+        };
+        CardNote::Secrets {
+            added: names(true),
+            not_added: names(false),
+            muted,
+        }
+    }
 }
 
 struct QuestionPending {
@@ -356,8 +405,8 @@ struct Inner {
     /// The last `session-changes` event sent, so an unchanged list is not sent again.
     last_session: Option<SessionChangesSummary>,
     pending: HashMap<String, PendingPerm>,
-    /// The one open request for a secret of this chat (`ask_user_for_secret`): in memory only, a
-    /// name, a reason and a hint, never a value.
+    /// The one open request for secrets of this chat (`ask_user_for_secret`): in memory only, the
+    /// names, never a value.
     secret_open: Option<OpenSecret>,
     /// Requests for a secret made in this turn and in this chat (counted when one is accepted), and
     /// whether the user chose "Don't ask again in this chat". In memory only.
@@ -377,6 +426,10 @@ struct Inner {
     /// What the user answered to requests since the last message: told to the agent, as short
     /// lines naming no value, with the next message.
     secret_notes: Vec<String>,
+    /// The calls that wait on a card (ADR 2026-12-02, addendum D8), by the card's id: the ends of
+    /// their waits. The one card-answer path signals them (`settle_card`), Stop and the chat's end
+    /// release them; nothing polls and no thread is held per call.
+    card_waits: HashMap<String, CardWaits>,
     turn_active: bool,
     /// The model the last usage report named for this turn (handed to `agent.turn-finished`).
     turn_model: Option<String>,
@@ -623,6 +676,7 @@ impl Session {
                 last_session: None,
                 pending: HashMap::new(),
                 secret_open: None,
+                card_waits: HashMap::new(),
                 secret_asks_turn: 0,
                 secret_asks_chat: 0,
                 secrets_muted: false,
@@ -1790,6 +1844,114 @@ impl Session {
         }
     }
 
+    /// Registers a call's wait on `card` and tells the pane a call waits on it. Made in the same
+    /// step as the card (or its lookup), so an answer can never land between the two.
+    fn register_wait(
+        &self,
+        g: &mut Inner,
+        card: &str,
+        command: Option<String>,
+        tool_call: Option<String>,
+    ) -> CardWaiter {
+        let me = self.me.clone();
+        let id = card.to_string();
+        let (tx, waiter) = CardWaiter::new(Box::new(move || {
+            if let Some(s) = me.upgrade() {
+                s.wait_gone(&id);
+            }
+        }));
+        let waits = g.card_waits.entry(card.to_string()).or_default();
+        waits.signals.push(tx);
+        waits.command = command.clone().or(waits.command.take());
+        waits.tool_call = tool_call.clone().or(waits.tool_call.take());
+        self.log.push(AgentEvent::CardWaiting {
+            card_id: card.to_string(),
+            waiting: true,
+            command,
+            tool_call_id: tool_call,
+        });
+        waiter
+    }
+
+    /// A call stopped waiting on `card` without an answer (its bound passed, or the call ended):
+    /// the card no longer says an agent waits, unless another call still does. Takes the state
+    /// lock: never called with it held (a waiter is dropped by its caller).
+    fn wait_gone(&self, card: &str) {
+        let mut g = self.inner.lock();
+        let Some(waits) = g.card_waits.get_mut(card) else {
+            return;
+        };
+        waits.signals.retain(|t| !t.is_closed());
+        if waits.signals.is_empty() {
+            g.card_waits.remove(card);
+            self.log.push(AgentEvent::CardWaiting {
+                card_id: card.to_string(),
+                waiting: false,
+                command: None,
+                tool_call_id: None,
+            });
+        }
+    }
+
+    /// The one place a card's answer reaches the calls waiting on it. `true` when a waiting call
+    /// took it: that call's answer is what the agent learns, so no note is sent for the card.
+    /// An approval goes to exactly one live call (the first): it does the work, so a second call
+    /// on the same card must not do it again, and is told so.
+    fn settle_card(&self, g: &mut Inner, card: &str, answer: &CardAnswer) -> bool {
+        let Some(waits) = g.card_waits.remove(card) else {
+            return false;
+        };
+        let mut taken = false;
+        for signal in waits.signals {
+            let mine = if taken && *answer == CardAnswer::Approved {
+                took_over()
+            } else {
+                answer.clone()
+            };
+            taken |= signal.send(mine).is_ok();
+        }
+        if taken {
+            self.log.push(AgentEvent::CardWaiting {
+                card_id: card.to_string(),
+                waiting: false,
+                command: None,
+                tool_call_id: None,
+            });
+        }
+        taken
+    }
+
+    /// A card was answered: a waiting call takes the answer, or (none waits, the call gave up or
+    /// never came) the agent is told with its next message.
+    fn answered(&self, g: &mut Inner, card: &str, note: &CardNote) {
+        if !self.settle_card(g, card, &note.answer()) {
+            g.secret_notes.push(note.text());
+        }
+    }
+
+    /// Every waiting call is answered `text` (Stop, the chat's end): none is left holding a wait.
+    fn release_waits(&self, g: &mut Inner, text: &str) {
+        for (card, waits) in std::mem::take(&mut g.card_waits) {
+            let mut released = false;
+            for signal in waits.signals {
+                released |= signal
+                    .send(CardAnswer::Said {
+                        text: text.to_string(),
+                        ok: false,
+                    })
+                    .is_ok();
+            }
+            if released {
+                self.log.push(AgentEvent::CardWaiting {
+                    card_id: card,
+                    waiting: false,
+                    command: None,
+                    tool_call_id: None,
+                });
+            }
+        }
+    }
+
     fn drop_pending(&self, g: &mut Inner) {
         let all: Vec<(String, PendingPerm)> = g.pending.drain().collect();
         for (id, p) in all {
@@ -1811,6 +1973,7 @@ impl Session {
     /// The chat ended with a request for a secret or an approval of a run still open: both
     /// resolve as declined, so the card says why it is closed instead of waiting for ever.
     fn drop_open_cards(&self, g: &mut Inner) {
+        self.release_waits(g, crate::ipc::CHAT_ENDED);
         let ids = [
             g.secret_open.take().map(|o| o.request_id),
             g.run_open.take().map(|o| o.request_id),
@@ -1831,15 +1994,18 @@ impl Session {
     /// The chat's allowances as the one event the line shows (the whole list each time).
     fn push_allowances(&self, g: &Inner) {
         self.log.push(AgentEvent::ChatSecretAllowances {
-            allowances: g
-                .chat_allows
-                .iter()
-                .map(|a| ChatAllowance {
-                    id: a.id.clone(),
-                    secrets: a.names.clone(),
-                })
-                .collect(),
+            allowances: Self::allowance_rows(g),
         });
+    }
+
+    fn allowance_rows(g: &Inner) -> Vec<ChatAllowance> {
+        g.chat_allows
+            .iter()
+            .map(|a| ChatAllowance {
+                id: a.id.clone(),
+                secrets: a.names.clone(),
+            })
+            .collect()
     }
 
     fn finish_terminal(
@@ -2450,6 +2616,8 @@ impl Session {
 
     pub(crate) fn cancel(self: &Arc<Self>) {
         let mut g = self.inner.lock();
+        // Stop answers every call that waits on a card; the cards stay as they are
+        self.release_waits(&mut g, "Cancelled: the user stopped the turn");
         g.queue.clear();
         self.forget_unechoed(&mut g);
         if g.live_gen.is_none() {
@@ -2588,23 +2756,23 @@ impl Session {
         Ok(())
     }
 
-    /// The agent asks the user to store a secret. At most one request is open: a new one replaces
-    /// the old (which resolves as declined). Refused when the chat has no live process, so a
-    /// request for a gone chat opens nothing. Returns the request's id.
-    pub(crate) fn ask_secret(
-        &self,
-        name: &str,
-        reason: &str,
-        hint: Option<&str>,
-        exists: bool,
-    ) -> Result<String, String> {
+    /// The agent asks the user to store secrets (one card, one row each). At most one request is
+    /// open: a new one replaces the old (which resolves as declined). Refused when the chat has no
+    /// live process, so a request for a gone chat opens nothing, and when the request is empty or
+    /// repeats a name. A card takes one slot of each limit, whatever its rows. Returns the
+    /// request's id.
+    pub(crate) fn ask_secrets(&self, rows: &[SecretRow]) -> Result<(String, CardWaiter), String> {
         let mut g = self.inner.lock();
         if g.terminal || g.live_gen.is_none() {
             return Err("this chat has no running agent".into());
         }
+        if rows.is_empty() {
+            return Err("no secret named".into());
+        }
         // limits first: a refused request opens nothing and replaces nothing
         g.take_secret_prompt()?;
         if let Some(old) = g.secret_open.take() {
+            self.settle_card(&mut g, &old.request_id, &replaced());
             self.log.push(AgentEvent::SecretResolved {
                 request_id: old.request_id,
                 outcome: SecretOutcome::Declined,
@@ -2613,17 +2781,21 @@ impl Session {
         let request_id = uuid::Uuid::new_v4().to_string();
         g.secret_open = Some(OpenSecret {
             request_id: request_id.clone(),
-            name: name.to_string(),
+            rows: rows
+                .iter()
+                .map(|r| OpenRow {
+                    name: r.name.clone(),
+                    stored: false,
+                })
+                .collect(),
         });
-        log::info!(target: "agent", "agent: asked the user for a secret");
+        log::info!(target: "agent", "agent: asked the user for {} secret(s)", rows.len());
         self.log.push(AgentEvent::SecretRequest {
             request_id: request_id.clone(),
-            name: name.to_string(),
-            reason: reason.to_string(),
-            hint: hint.map(str::to_string),
-            exists,
+            secrets: rows.to_vec(),
         });
-        Ok(request_id)
+        let waiter = self.register_wait(&mut g, &request_id, None, None);
+        Ok((request_id, waiter))
     }
 
     /// Writer's own approval of an online run that uses `names` (none: an online run with no secret), for the call whose script and
@@ -2645,6 +2817,7 @@ impl Session {
     /// that names a secret, on any route; `route` is a second guard (ADR 2026-12-02, D4: the
     /// shell's key is readable by every process of the agent) and tells the card where the call
     /// came from. A one-shot ticket for this exact call still counts.
+    #[cfg(test)]
     pub(crate) fn approve_run_for(
         &self,
         route: crate::ipc::ToolRoute,
@@ -2655,6 +2828,7 @@ impl Session {
         self.approve_run_at(route, names, digest, input, Instant::now())
     }
 
+    #[cfg(test)]
     pub(crate) fn approve_run_at(
         &self,
         route: crate::ipc::ToolRoute,
@@ -2663,6 +2837,22 @@ impl Session {
         input: Value,
         now: Instant,
     ) -> Result<bool, String> {
+        self.approve_run_call(route, names, digest, input, None, now)
+            .map(|a| matches!(a, Approval::Granted))
+    }
+
+    /// [`Session::approve_run_at`] for a call whose tool call id the route knows (`tool_call`):
+    /// granted, or a wait on the card (made in the same step as the card, or found open for this
+    /// same call: ADR 2026-12-02, addendum D8).
+    pub(crate) fn approve_run_call(
+        &self,
+        route: crate::ipc::ToolRoute,
+        names: &[String],
+        digest: &str,
+        input: Value,
+        tool_call: Option<String>,
+        now: Instant,
+    ) -> Result<Approval, String> {
         // a chat that is not live is refused before any approval is looked at: a remembered
         // "Always allow" never lets a dead session's call through
         if !self.is_live() {
@@ -2675,7 +2865,7 @@ impl Session {
             && names.is_empty()
             && self.ports.approvals().approved(&self.cwd, names)
         {
-            return Ok(true);
+            return Ok(Approval::Granted);
         }
         let key = run_key(names, digest);
         let mut g = self.inner.lock();
@@ -2683,23 +2873,31 @@ impl Session {
             return Err("this chat has no running agent".into());
         }
         if take_ticket(&mut g.tickets, &key, now) {
-            return Ok(true);
+            return Ok(Approval::Granted);
         }
         // "Allow for this chat" (addendum D7): exactly this set of secrets, any code, either route.
         // The project's grants and the values were checked by the caller before this, every run.
         let sorted = sorted_names(names);
         if !sorted.is_empty() && g.chat_allows.iter().any(|a| a.names == sorted) {
-            self.log
-                .push(AgentEvent::SecretRunCovered { secrets: sorted });
-            return Ok(true);
+            self.log.push(AgentEvent::SecretRunCovered {
+                secrets: sorted,
+                tool_call_id: tool_call,
+            });
+            return Ok(Approval::Granted);
         }
-        if g.run_open
+        let same = g
+            .run_open
             .as_ref()
-            .is_some_and(|o| run_key(&o.names, &o.digest) == key)
-        {
-            return Ok(false);
+            .filter(|o| run_key(&o.names, &o.digest) == key)
+            .map(|o| o.request_id.clone());
+        if let Some(open) = same {
+            // the same call again while its card is open: it waits on that card too
+            return Ok(Approval::Waiting(
+                self.register_wait(&mut g, &open, None, tool_call),
+            ));
         }
         if let Some(old) = g.run_open.take() {
+            self.settle_card(&mut g, &old.request_id, &replaced());
             self.log.push(AgentEvent::SecretResolved {
                 request_id: old.request_id,
                 outcome: SecretOutcome::Declined,
@@ -2714,12 +2912,17 @@ impl Session {
         });
         log::info!(target: "agent", "agent: asked the user to approve a run with {} secret(s)", names.len());
         self.log.push(AgentEvent::SecretRunRequest {
-            request_id,
+            request_id: request_id.clone(),
             secrets: names.to_vec(),
             input,
             via_shell: route == crate::ipc::ToolRoute::Shell,
         });
-        Ok(false)
+        Ok(Approval::Waiting(self.register_wait(
+            &mut g,
+            &request_id,
+            None,
+            tool_call,
+        )))
     }
 
     /// The user's answer to the open run approval. "Allow once" mints the one-shot ticket (this
@@ -2742,8 +2945,16 @@ impl Session {
         // "Always allow" is for a run that names no secret, on the agent's own route: the project's
         // approval goes to the secrets store, outside the session lock; a store that cannot be
         // written leaves the card open and remembers nothing
-        if answer == SecretRunAnswer::ForChat && names.is_empty() {
-            return Err("only a run that names secrets can be allowed for this chat".into());
+        if answer == SecretRunAnswer::ForChat {
+            if names.is_empty() {
+                return Err("only a run that names secrets can be allowed for this chat".into());
+            }
+            // confirmed in the native dialog (a plugin can reach the command): declined, the card
+            // stays open and no allowance is made
+            self.ports
+                .approvals()
+                .approve_for_chat(&sorted_names(&names))
+                .map_err(approval_error)?;
         }
         if answer == SecretRunAnswer::Always {
             if !names.is_empty() || via_shell {
@@ -2781,22 +2992,22 @@ impl Session {
             }
             SecretRunAnswer::Deny => SecretOutcome::Denied,
         };
-        g.secret_notes.push(
-            match answer {
-                SecretRunAnswer::ForChat => CardNote::RunForChat {
-                    secrets: sorted_names(&names),
+        let note = match answer {
+            SecretRunAnswer::ForChat => CardNote::RunForChat {
+                secrets: sorted_names(&names),
+            },
+            _ => CardNote::Run {
+                with_secrets: !names.is_empty(),
+                outcome: if outcome == SecretOutcome::Denied {
+                    ReviewOutcome::Denied
+                } else {
+                    ReviewOutcome::Approved
                 },
-                _ => CardNote::Run {
-                    with_secrets: !names.is_empty(),
-                    outcome: if outcome == SecretOutcome::Denied {
-                        ReviewOutcome::Denied
-                    } else {
-                        ReviewOutcome::Approved
-                    },
-                },
-            }
-            .text(),
-        );
+            },
+        };
+        // a call waiting on the card takes the answer (and does the run in the same call); none
+        // waits, the agent is told with its next message
+        self.answered(&mut g, request_id, &note);
         self.log.push(AgentEvent::SecretResolved {
             request_id: request_id.to_string(),
             outcome,
@@ -2831,15 +3042,16 @@ impl Session {
         &self.root
     }
 
-    /// The name the open request `request_id` is for: what the card saves under (never a name the
-    /// card sends).
-    pub(crate) fn open_secret_name(&self, request_id: &str) -> Result<String, String> {
+    /// The name of a row of the open request `request_id` that is not stored yet: what the card
+    /// saves under (never a name the card sends that the request did not ask for).
+    pub(crate) fn open_secret_row(&self, request_id: &str, name: &str) -> Result<String, String> {
         self.inner
             .lock()
             .secret_open
             .as_ref()
             .filter(|o| o.request_id == request_id)
-            .map(|o| o.name.clone())
+            .and_then(|o| o.rows.iter().find(|r| r.name == name && !r.stored))
+            .map(|r| r.name.clone())
             .ok_or_else(|| "unknown or already answered request".to_string())
     }
 
@@ -2849,40 +3061,64 @@ impl Session {
         self.inner.lock().take_secret_prompt()
     }
 
-    /// "Don't ask again in this chat": the open request is declined, and every later request of
-    /// this chat is refused with a message to the agent. In memory: a restarted app asks again.
-    pub(crate) fn mute_secret_asks(&self, request_id: &str) {
-        let mut g = self.inner.lock();
-        let Some(open) = g.secret_open.take_if(|o| o.request_id == request_id) else {
-            return;
-        };
-        g.secrets_muted = true;
-        g.secret_notes
-            .push(CardNote::SecretMuted { name: open.name }.text());
-        self.log.push(AgentEvent::SecretResolved {
-            request_id: request_id.to_string(),
-            outcome: SecretOutcome::Declined,
-        });
-    }
-
-    /// The request is answered (the value, if any, is already in the store): closes it, tells the
-    /// card, and keeps one short line for the agent's next message.
-    pub(crate) fn finish_secret(&self, request_id: &str, outcome: SecretOutcome) {
-        let mut g = self.inner.lock();
-        let Some(open) = g.secret_open.take_if(|o| o.request_id == request_id) else {
-            return;
-        };
-        g.secret_notes.push(
-            match outcome {
-                SecretOutcome::Declined => CardNote::SecretDeclined { name: open.name },
-                _ => CardNote::SecretAdded { name: open.name },
-            }
-            .text(),
-        );
+    /// Closes the open request: the card resolves (`outcome` for the card), the agent is told
+    /// once what was and was not stored. `None` when `request_id` is not the open one.
+    fn close_secret_card(
+        &self,
+        g: &mut Inner,
+        request_id: &str,
+        outcome: SecretOutcome,
+        muted: bool,
+    ) -> Option<()> {
+        let open = g.secret_open.take_if(|o| o.request_id == request_id)?;
+        if muted {
+            g.secrets_muted = true;
+        }
+        self.answered(g, request_id, &open.note(muted));
         self.log.push(AgentEvent::SecretResolved {
             request_id: request_id.to_string(),
             outcome,
         });
+        Some(())
+    }
+
+    /// "Not now": every row still open is declined and the card closes.
+    pub(crate) fn decline_secrets(&self, request_id: &str) {
+        let mut g = self.inner.lock();
+        self.close_secret_card(&mut g, request_id, SecretOutcome::Declined, false);
+    }
+
+    /// "Don't ask again in this chat": the open request is declined, and every later request of
+    /// this chat is refused with a message to the agent. In memory: a restarted app asks again.
+    pub(crate) fn mute_secret_asks(&self, request_id: &str) {
+        let mut g = self.inner.lock();
+        self.close_secret_card(&mut g, request_id, SecretOutcome::Declined, true);
+    }
+
+    /// One row of the request is answered (the value, if any, is already in the store): the card
+    /// shows it stored. The last row stored closes the card, with one line for the agent's next
+    /// message. A row that is not open (stored already, or not asked for) changes nothing.
+    pub(crate) fn finish_secret_row(&self, request_id: &str, name: &str, outcome: SecretOutcome) {
+        let mut g = self.inner.lock();
+        let Some(open) = g
+            .secret_open
+            .as_mut()
+            .filter(|o| o.request_id == request_id)
+        else {
+            return;
+        };
+        let Some(row) = open.rows.iter_mut().find(|r| r.name == name && !r.stored) else {
+            return;
+        };
+        row.stored = true;
+        let all = open.rows.iter().all(|r| r.stored);
+        self.log.push(AgentEvent::SecretRowStored {
+            request_id: request_id.to_string(),
+            name: name.to_string(),
+        });
+        if all {
+            self.close_secret_card(&mut g, request_id, outcome, false);
+        }
     }
 
     /// The lines for the agent that the user's answers left since its last message; empties them.
@@ -2900,7 +3136,7 @@ impl Session {
 
     /// The id of the open secret request, if any (a test reads that a refusal replaced nothing).
     #[cfg(test)]
-    pub(crate) fn open_secret_name_any(&self) -> Option<String> {
+    pub(crate) fn open_secret_id_any(&self) -> Option<String> {
         self.inner
             .lock()
             .secret_open
@@ -2913,16 +3149,36 @@ impl Session {
         self.inner.lock().secret_notes.len()
     }
 
-    /// A feature's review was answered in this chat: the agent hears it with its next message, or
-    /// as a message of its own on an idle chat (the caller then calls [`Self::resume_with_notes`]).
-    /// `false` for a chat that has ended: nobody will hear it, so nothing is kept.
-    pub(crate) fn note_card(&self, note: &CardNote) -> bool {
+    /// A feature's review `card` was answered in this chat: a call waiting on it takes the answer
+    /// (and no note is kept), else the agent hears it with its next message, or as a message of its
+    /// own on an idle chat (the caller then calls [`Self::resume_with_notes`]). `false` for a chat
+    /// that has ended: nobody will hear it, so nothing is kept.
+    pub(crate) fn note_card(&self, card: &str, note: &CardNote) -> bool {
         let mut g = self.inner.lock();
         if g.terminal {
             return false;
         }
-        g.secret_notes.push(note.text());
+        self.answered(&mut g, card, note);
         true
+    }
+
+    /// A call of a feature waits on its card `card` (a skill's review): registered now, and the
+    /// pane told which card the running call waits on. The answer reaches it through
+    /// [`Self::note_card`].
+    pub(crate) fn wait_card(
+        &self,
+        card: &str,
+        command: &str,
+        tool_call: Option<String>,
+    ) -> CardWaiter {
+        let mut g = self.inner.lock();
+        if g.terminal {
+            return CardWaiter::answered(CardAnswer::Said {
+                text: crate::ipc::CHAT_ENDED.into(),
+                ok: false,
+            });
+        }
+        self.register_wait(&mut g, card, Some(command.to_string()), tool_call)
     }
 
     /// The agent hears what the user answered (a card) as a message of its own, so it retries the
@@ -3117,6 +3373,39 @@ impl Session {
     pub(crate) fn snapshot(&self, after_seq: u64) -> (AgentSessionState, Vec<AgentEventEnvelope>) {
         let state = self.inner.lock().state;
         (state, self.log.snapshot(after_seq))
+    }
+
+    /// Pushes `n` events of no meaning, to fill the ring past its cap.
+    #[cfg(test)]
+    pub(crate) fn flood_events(&self, n: usize) {
+        for i in 0..n {
+            self.log.push(AgentEvent::Notice {
+                text: format!("{i}"),
+                lasting: false,
+            });
+        }
+    }
+
+    /// The chat's "Allow for this chat" list: session state, so a resync after the ring dropped
+    /// the event that announced it still shows it (and its Stop).
+    pub(crate) fn allowances(&self) -> Vec<ChatAllowance> {
+        Self::allowance_rows(&self.inner.lock())
+    }
+
+    /// The cards a running call waits on now, for a resync (same reason as [`Self::allowances`]).
+    pub(crate) fn card_waits(&self) -> Vec<CardWaitRow> {
+        let g = self.inner.lock();
+        let mut rows: Vec<CardWaitRow> = g
+            .card_waits
+            .iter()
+            .map(|(id, w)| CardWaitRow {
+                card_id: id.clone(),
+                command: w.command.clone(),
+                tool_call_id: w.tool_call.clone(),
+            })
+            .collect();
+        rows.sort_by(|a, b| a.card_id.cmp(&b.card_id));
+        rows
     }
 }
 

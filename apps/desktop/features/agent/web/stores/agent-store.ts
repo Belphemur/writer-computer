@@ -47,6 +47,7 @@ import {
   isComposerDisabled,
   markCancelling,
   reduceEvents,
+  withCardWaits,
 } from "@features/agent/web/lib/reduce";
 import type { Chat } from "@features/agent/web/lib/transcript";
 import {
@@ -279,10 +280,10 @@ interface AgentState {
   answerQuestion: (requestId: string, answers: QuestionAnswer[] | null) => Promise<void>;
   /** Answers the open secret request card without a value (Grant, Not now, Don't ask again).
    *  Resolves to an error message (the card shows it and stays open), null when it is answered. */
-  answerSecret: (requestId: string, answer: SecretAnswer) => Promise<string | null>;
+  answerSecret: (requestId: string, answer: SecretAnswer, name?: string) => Promise<string | null>;
   /** Opens the secret-entry window for the open request card: the value is typed there, in a
    *  window of its own, and this store never holds one. An error message or null. */
-  openSecretEntry: (requestId: string) => Promise<string | null>;
+  openSecretEntry: (requestId: string, name: string) => Promise<string | null>;
   /** "Save as secret" on a token found in the composer: the one time a value passes through here,
    *  on its way into the entry window; it is not kept. An error message or null. */
   openSecretEntryWithValue: (
@@ -336,12 +337,29 @@ async function ensureRuntime(): Promise<Runtime> {
       snapshot: (a) => client.snapshot(a),
       schedule: testClient?.schedule,
       onBatch: (id, events, last) => useAgentStore.getState().ingest(id, events, last),
-      onResync: (id, state) =>
+      onResync: (id, state, allowances, cardWaits) =>
         useAgentStore.setState((s) => {
           const chat = s.chats[id];
-          return chat && chat.state !== state && chat.state !== "starting"
-            ? { chats: { ...s.chats, [id]: { ...chat, state } } }
-            : s;
+          if (!chat) return s;
+          const sameState = chat.state === state || chat.state === "starting";
+          const sameAllowances =
+            JSON.stringify(chat.secretAllowances ?? []) === JSON.stringify(allowances);
+          // the waits are session state too: what the app reports now replaces what events said
+          const folded = withCardWaits(chat, cardWaits);
+          const sameWaits =
+            JSON.stringify(Object.keys(chat.cardWaits ?? {}).sort()) ===
+            JSON.stringify(Object.keys(folded.cardWaits ?? {}).sort());
+          if (sameState && sameAllowances && sameWaits) return s;
+          return {
+            chats: {
+              ...s.chats,
+              [id]: {
+                ...folded,
+                state: sameState ? chat.state : state,
+                secretAllowances: allowances,
+              },
+            },
+          };
         }),
     });
     const unsubscribe = await client.subscribe((e) => pump.push(e));
@@ -351,6 +369,22 @@ async function ensureRuntime(): Promise<Runtime> {
     runtimeStarting = null;
   });
   return runtimeStarting;
+}
+
+/** A command on the active chat's behalf that answers an error text or null (the card shows it and
+ *  stays open): "No chat is open." with no active chat, the classified error when it fails. */
+async function onActiveChat(
+  f: (client: AgentClient, chatId: ChatId) => Promise<unknown>,
+): Promise<string | null> {
+  const chatId = useAgentStore.getState().activeChatId;
+  if (!chatId) return "No chat is open.";
+  try {
+    const { client } = await ensureRuntime();
+    await f(client, chatId);
+    return null;
+  } catch (e) {
+    return classifyStartError(e).message;
+  }
 }
 
 /** The one client, for the stores that call agent commands outside this one (turn changes). */
@@ -1670,28 +1704,10 @@ export const useAgentStore = create<AgentState>((set, get) => {
         client.permission({ chatId, requestId, decision, persist, message, rules }),
       );
     },
-    answerSecret: async (requestId, answer) => {
-      const chatId = get().activeChatId;
-      if (!chatId) return "No chat is open.";
-      try {
-        const { client } = await ensureRuntime();
-        await client.answerSecret({ chatId, requestId, answer });
-        return null;
-      } catch (e) {
-        return classifyStartError(e).message;
-      }
-    },
-    openSecretEntry: async (requestId) => {
-      const chatId = get().activeChatId;
-      if (!chatId) return "No chat is open.";
-      try {
-        const { client } = await ensureRuntime();
-        await client.openSecretEntry({ chatId, requestId });
-        return null;
-      } catch (e) {
-        return classifyStartError(e).message;
-      }
-    },
+    answerSecret: async (requestId, answer, name) =>
+      onActiveChat((client, chatId) => client.answerSecret({ chatId, requestId, answer, name })),
+    openSecretEntry: async (requestId, name) =>
+      onActiveChat((client, chatId) => client.openSecretEntry({ chatId, requestId, name })),
     openSecretEntryWithValue: async (projectPath, suggestedName, value) => {
       try {
         const { client } = await ensureRuntime();
@@ -1701,28 +1717,10 @@ export const useAgentStore = create<AgentState>((set, get) => {
         return classifyStartError(e).message;
       }
     },
-    answerSecretRun: async (requestId, answer) => {
-      const chatId = get().activeChatId;
-      if (!chatId) return "No chat is open.";
-      try {
-        const { client } = await ensureRuntime();
-        await client.answerSecretRun({ chatId, requestId, answer });
-        return null;
-      } catch (e) {
-        return classifyStartError(e).message;
-      }
-    },
-    revokeChatAllow: async (allowId) => {
-      const chatId = get().activeChatId;
-      if (!chatId) return "No chat is open.";
-      try {
-        const { client } = await ensureRuntime();
-        await client.revokeChatAllow({ chatId, allowId });
-        return null;
-      } catch (e) {
-        return classifyStartError(e).message;
-      }
-    },
+    answerSecretRun: async (requestId, answer) =>
+      onActiveChat((client, chatId) => client.answerSecretRun({ chatId, requestId, answer })),
+    revokeChatAllow: async (allowId) =>
+      onActiveChat((client, chatId) => client.revokeChatAllow({ chatId, allowId })),
     answerQuestion: async (requestId, answers) => {
       await answerOpenRequest((client, chatId) =>
         client.answerQuestion({ chatId, requestId, answers }),

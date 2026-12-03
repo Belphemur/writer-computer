@@ -12,11 +12,13 @@
 //! * `server.rs` — the accept loop and the guards a request meets
 //! * `client.rs` — the blocking client of the `writer` CLI
 //! * `host.rs` — the port to the running app
+//! * `card_wait.rs` — a call that opens a Writer card waits for the user's answer (async, bounded)
 //! * `peer.rs` — who is on the other end: the process tree a chat-bound call must come from
 //! * `bridge.rs` — asking a window's web half and waiting for its answer
 
 pub mod bridge;
 pub mod call_digest;
+pub mod card_wait;
 pub mod client;
 pub mod commands;
 pub mod endpoint;
@@ -24,6 +26,7 @@ pub mod host;
 pub mod peer;
 pub mod protocol;
 pub mod registry;
+pub mod secret_request;
 pub mod server;
 #[cfg(windows)]
 mod windows;
@@ -43,6 +46,10 @@ pub const CHAT_KEY_ARG: &str = "chat_key";
 /// 2026-12-02 D6): with `session` it must name a `writer_<tool>` part the app's own OpenCode event
 /// stream shows running for that session, and it is served once.
 pub const CALL_ARG: &str = "call";
-pub use host::{BoxFuture, ChatHandle, Host, RunApproval, ToolRoute};
+pub use card_wait::{
+    Budget, CardAnswer, CardWaiter, Waited, CARD_COMMAND_TIMEOUT, CARD_WAIT, CHAT_ENDED,
+};
+pub use host::{Approval, BoxFuture, ChatHandle, Host, RunApproval, ToolRoute};
 pub use protocol::{ErrorCode, IpcError};
 pub use registry::{boxed, identity, Call, IpcCommand, Registry, ToolBinding, VaultRule};
+pub use secret_request::SecretRow;

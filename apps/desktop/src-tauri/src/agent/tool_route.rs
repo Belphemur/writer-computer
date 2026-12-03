@@ -90,7 +90,10 @@ pub fn notice(reason: Reason) -> String {
 
 /// One tool as the shell takes it: `writer name key=…`, a verbatim parameter (a script) as `key=-`
 /// with a heredoc. From the registry's own parameters, never written by hand.
-fn shell_form(spec: &CommandSpec) -> String {
+fn shell_form(spec: &CommandSpec) -> Vec<String> {
+    if !spec.shell_forms.is_empty() {
+        return spec.shell_forms.iter().map(|f| f.to_string()).collect();
+    }
     let mut line = format!("writer {}", spec.name);
     for p in spec.params.iter().filter(|p| p.required) {
         if p.stdin {
@@ -99,7 +102,7 @@ fn shell_form(spec: &CommandSpec) -> String {
             line.push_str(&format!(" {}=…", p.name));
         }
     }
-    line
+    vec![line]
 }
 
 /// The tools that matter without the server, as shell commands: the ones that only an agent can
@@ -115,7 +118,7 @@ pub fn shell_forms(env: &Env) -> Vec<String> {
     mcp::tool_specs(env)
         .into_iter()
         .filter(|s| needs_the_note(s))
-        .map(shell_form)
+        .flat_map(shell_form)
         .collect()
 }
 
@@ -249,14 +252,35 @@ mod tests {
     #[test]
     fn the_shell_forms_come_from_the_registry_parameters() {
         let run = crate::cli::registry::find("run_python").expect("run_python");
-        assert_eq!(shell_form(run), "writer run_python code=- <<'EOF' … EOF");
+        assert_eq!(shell_form(run), ["writer run_python code=- <<'EOF' … EOF"]);
+        // one secret or several: both forms come from the spec's own data
         let ask = crate::cli::registry::find("ask_user_for_secret").expect("ask_user_for_secret");
         assert_eq!(
             shell_form(ask),
-            "writer ask_user_for_secret name=… reason=…"
+            [
+                "writer ask_user_for_secret name=… reason=…",
+                "writer ask_user_for_secret secrets=- <<'EOF' … EOF"
+            ]
         );
         let list = crate::cli::registry::find("list_secrets").expect("list_secrets");
-        assert_eq!(shell_form(list), "writer list_secrets");
+        assert_eq!(shell_form(list), ["writer list_secrets"]);
+        // the note the agent reads carries both forms of the ask tool
+        let n = note(Reason::Policy, &shell_form(ask), "");
+        assert!(
+            n.contains("`writer ask_user_for_secret name=… reason=…`"),
+            "{n}"
+        );
+        assert!(
+            n.contains("`writer ask_user_for_secret secrets=- <<'EOF' … EOF`"),
+            "{n}"
+        );
+        // a tool whose heredoc parameter is optional is not shown with it
+        let update = crate::cli::registry::find("skill_update").expect("skill_update");
+        assert!(
+            !shell_form(update)[0].contains("=-"),
+            "{:?}",
+            shell_form(update)
+        );
     }
 
     #[test]

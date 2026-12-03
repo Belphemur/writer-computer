@@ -10,6 +10,7 @@ import { DEFAULT_BACKEND_ID } from "./backends";
 import type {
   AgentEvent,
   AgentSessionState,
+  CardWaitRow,
   ChatId,
   ContextRef,
   MessageId,
@@ -20,6 +21,7 @@ import type {
 import { contextTokensOf } from "./context-usage";
 import { foldSessionChanges } from "./session-changes";
 import { splitRuns } from "./subagents";
+import { writerCommandOf } from "./tool-kinds";
 import type {
   Block,
   Chat,
@@ -122,6 +124,57 @@ function mapBlock(blocks: Block[], id: string, fn: (b: Block) => Block): Block[]
 }
 
 /** Any turn's tool block (a late result can arrive after the turn closed). */
+const without = (waits: Chat["cardWaits"], id: string): NonNullable<Chat["cardWaits"]> => {
+  const { [id]: _gone, ...rest } = waits ?? {};
+  return rest;
+};
+
+/** A call waits on the card `cardId`: the card says so, and for a feature's card (the app named
+ *  the command) the call's row carries the card, so it is pinned from the app's own card while the
+ *  call blocks. */
+function markWaiting(
+  chat: Chat,
+  cardId: string,
+  command: string | null,
+  toolCallId: string | null,
+): Chat {
+  const next = { ...chat, cardWaits: { ...chat.cardWaits, [cardId]: true as const } };
+  if (!command) return next;
+  const call = callFor(chat, toolCallId, (b) => commandOf(b) === command);
+  return call
+    ? patchTool(next, call.id, (b) => ({ ...b, waitingCard: { key: cardId, command } }))
+    : next;
+}
+
+/** The waits the app reports after a resync: session state, so it replaces what the events said. */
+export function withCardWaits(chat: Chat, rows: readonly CardWaitRow[]): Chat {
+  return rows.reduce((c, r) => markWaiting(c, r.cardId, r.command, r.toolCallId), {
+    ...chat,
+    cardWaits: {},
+  } as Chat);
+}
+
+/** The command of Writer's server a tool row is: by its tool name (MCP, the plugin), else by the
+ *  bare `writer <command>` the backend read from a shell call. */
+const commandOf = (b: ToolBlock): string | undefined =>
+  writerCommandOf(b.tool) ?? b.writerCommand?.command;
+
+/** The tool call of the last turn a card raised by a call belongs to: the one the route named
+ *  (OpenCode's plugin), else the newest still-working call `isIt` accepts, else the newest working
+ *  call that is no Writer tool (a shell call the pane could not read). One rule for every card
+ *  that attaches to a row (`secret-run-covered`, `card-waiting`). */
+function callFor(
+  chat: Chat,
+  toolCallId: string | null | undefined,
+  isIt: (b: ToolBlock) => boolean,
+): ToolBlock | undefined {
+  const blocks = chat.turns[chat.turns.length - 1]?.blocks ?? [];
+  const tools = blocks.filter((b): b is ToolBlock => b.kind === "tool");
+  if (toolCallId) return tools.find((b) => b.id === toolCallId);
+  const working = tools.filter((b) => b.status === "running" || b.status === "waiting").reverse();
+  return working.find(isIt) ?? working.find((b) => writerCommandOf(b.tool) === undefined);
+}
+
 function patchTool(chat: Chat, toolCallId: string, fn: (b: ToolBlock) => ToolBlock): Chat {
   for (let t = chat.turns.length - 1; t >= 0; t--) {
     const turn = chat.turns[t]!;
@@ -590,12 +643,28 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
         ...chat,
         secretRequest: {
           requestId: event.requestId,
-          name: event.name,
-          reason: event.reason,
-          hint: event.hint ?? null,
-          exists: event.exists,
+          secrets: event.secrets.map((r) => ({
+            name: r.name,
+            reason: r.reason,
+            hint: r.hint ?? null,
+            exists: r.exists,
+            stored: false,
+          })),
         },
       };
+
+    case "secret-row-stored":
+      return chat.secretRequest?.requestId === event.requestId
+        ? {
+            ...chat,
+            secretRequest: {
+              ...chat.secretRequest,
+              secrets: chat.secretRequest.secrets.map((r) =>
+                r.name === event.name ? { ...r, stored: true } : r,
+              ),
+            },
+          }
+        : chat;
 
     case "secret-run-request":
       return {
@@ -608,26 +677,31 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
         },
       };
 
-    case "secret-resolved":
-      if (chat.secretRun?.requestId === event.requestId) return { ...chat, secretRun: null };
+    case "secret-resolved": {
+      // the card is closed: no call waits on it any more, whichever event said so first
+      const closed = { ...chat, cardWaits: without(chat.cardWaits, event.requestId) };
+      if (chat.secretRun?.requestId === event.requestId) return { ...closed, secretRun: null };
       return chat.secretRequest?.requestId === event.requestId
-        ? { ...chat, secretRequest: null }
-        : chat;
+        ? { ...closed, secretRequest: null }
+        : closed;
+    }
 
     case "chat-secret-allowances":
       return { ...chat, secretAllowances: event.allowances };
 
     case "secret-run-covered": {
-      // under the call that ran: the newest tool call of the turn still working
-      const turn = chat.turns[chat.turns.length - 1];
-      const call = [...(turn?.blocks ?? [])]
-        .reverse()
-        .find(
-          (b): b is ToolBlock =>
-            b.kind === "tool" && (b.status === "running" || b.status === "waiting"),
-        );
-      return call ? patchTool(chat, call.id, (b) => ({ ...b, secretsUsed: event.secrets })) : chat;
+      // under the call that ran: the one the route named, else the working run_python (or the
+      // shell call that is one); with none, a line of its own, never silent
+      const call = callFor(chat, event.toolCallId, (b) => commandOf(b) === "run_python");
+      return call
+        ? patchTool(chat, call.id, (b) => ({ ...b, secretsUsed: event.secrets }))
+        : { ...chat, localNotice: `${event.secrets.join(", ")} used (allowed for this chat)` };
     }
+
+    case "card-waiting":
+      return event.waiting
+        ? markWaiting(chat, event.cardId, event.command ?? null, event.toolCallId ?? null)
+        : { ...chat, cardWaits: without(chat.cardWaits, event.cardId) };
 
     case "question-request": {
       let next = inTurn(active(chat), now, (t) => t);

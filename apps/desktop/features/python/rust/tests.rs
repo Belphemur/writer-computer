@@ -320,7 +320,7 @@ mod secrets {
     /// The key the fake chat gives its processes (the socket compares it in constant time).
     const TEST_KEY: &str = "test-chat-key-0123456789";
 
-    /// `(name, reason, hint, exists)` of each card a chat was asked to open.
+    /// `(name, reason, hint, exists)` of each row of each card a chat was asked to open.
     type Asked = (String, String, Option<String>, bool);
     /// `(names, digest, input)` of each online call that asked for approval.
     type Run = (Vec<String>, String, Value);
@@ -328,9 +328,36 @@ mod secrets {
     struct FakeChat {
         root: PathBuf,
         asked: Mutex<Vec<Asked>>,
+        /// The rows of each card, in the order the cards were opened.
+        cards: Mutex<Vec<usize>>,
         runs: Mutex<Vec<Run>>,
         /// What Writer's own approval answers (a ticket, or "Always allow" for the project).
         approved: Mutex<bool>,
+        /// The cards a feature's call waited on (`wait_card`).
+        cards_waited: Mutex<Vec<String>>,
+        /// The ends of the waits the chat made: what the user's answer signals.
+        signals: Mutex<Vec<crate::ipc::card_wait::CardSignal>>,
+        /// How long a call waits here: short, so a card nobody answers ends the call at once.
+        limit: Mutex<std::time::Duration>,
+        /// What `tool_limit` answers (no route limit unless a test sets one).
+        route_limit: Mutex<Option<std::time::Duration>>,
+    }
+
+    impl FakeChat {
+        fn waiter(&self) -> crate::ipc::CardWaiter {
+            let (tx, w) = crate::ipc::CardWaiter::new(Box::new(|| {}));
+            self.signals.lock().unwrap().push(tx);
+            w
+        }
+
+        /// The user answers every card a call waits on; `true` when a call took it.
+        fn answer(&self, answer: crate::ipc::CardAnswer) -> bool {
+            let mut taken = false;
+            for tx in self.signals.lock().unwrap().drain(..) {
+                taken |= tx.send(answer.clone()).is_ok();
+            }
+            taken
+        }
     }
 
     impl ChatHandle for FakeChat {
@@ -349,28 +376,37 @@ mod secrets {
         fn backend_pid(&self) -> Option<u32> {
             Some(crate::ipc::peer::testkit::BACKEND_PID)
         }
-        fn approve_run(&self, run: &RunApproval) -> Result<bool, String> {
+        fn approve_run(&self, run: &RunApproval) -> Result<crate::ipc::Approval, String> {
             self.runs.lock().unwrap().push((
                 run.names.to_vec(),
                 run.digest.to_string(),
                 run.input.clone(),
             ));
-            Ok(*self.approved.lock().unwrap())
+            if *self.approved.lock().unwrap() {
+                return Ok(crate::ipc::Approval::Granted);
+            }
+            Ok(crate::ipc::Approval::Waiting(self.waiter()))
         }
-        fn ask_secret(
+        fn ask_secrets(
             &self,
-            name: &str,
-            reason: &str,
-            hint: Option<&str>,
-            exists: bool,
-        ) -> Result<String, String> {
-            self.asked.lock().unwrap().push((
-                name.into(),
-                reason.into(),
-                hint.map(String::from),
-                exists,
-            ));
-            Ok("req".into())
+            rows: &[crate::ipc::SecretRow],
+        ) -> Result<crate::ipc::CardWaiter, String> {
+            self.cards.lock().unwrap().push(rows.len());
+            self.asked.lock().unwrap().extend(
+                rows.iter()
+                    .map(|r| (r.name.clone(), r.reason.clone(), r.hint.clone(), r.exists)),
+            );
+            Ok(self.waiter())
+        }
+        fn card_wait(&self) -> std::time::Duration {
+            *self.limit.lock().unwrap()
+        }
+        fn tool_limit(&self, _: crate::ipc::ToolRoute) -> Option<std::time::Duration> {
+            *self.route_limit.lock().unwrap()
+        }
+        fn wait_card(&self, card: &str, _: &str, _: Option<String>) -> crate::ipc::CardWaiter {
+            self.cards_waited.lock().unwrap().push(card.to_string());
+            self.waiter()
         }
         fn count_secret_prompt(&self) -> Result<(), String> {
             Ok(())
@@ -455,8 +491,13 @@ mod secrets {
             chat: Arc::new(FakeChat {
                 root: vault,
                 asked: Mutex::default(),
+                cards: Mutex::default(),
                 runs: Mutex::default(),
                 approved: Mutex::new(false),
+                cards_waited: Mutex::default(),
+                signals: Mutex::default(),
+                limit: Mutex::new(std::time::Duration::from_millis(30)),
+                route_limit: Mutex::new(None),
             }),
             known_chat: "chat-1",
             engine,
@@ -477,6 +518,16 @@ mod secrets {
         vault: &Path,
         args: Value,
     ) -> Result<Value, IpcError> {
+        tauri::async_runtime::block_on(call_future(h, cmd, vault, args))
+    }
+
+    /// The call as the socket would run it, not yet awaited.
+    fn call_future(
+        h: &Arc<FakeHost>,
+        cmd: &'static crate::ipc::IpcCommand,
+        vault: &Path,
+        args: Value,
+    ) -> BoxFuture<'static, Result<Value, IpcError>> {
         let mut args: Map<String, Value> = args.as_object().unwrap().clone();
         // the key of the chat's own process, unless the test sends another
         args.entry(crate::ipc::CHAT_KEY_ARG)
@@ -492,7 +543,7 @@ mod secrets {
             command: cmd,
             peer: crate::ipc::peer::testkit::agent_peer(),
         };
-        tauri::async_runtime::block_on((cmd.run)(c))
+        (cmd.run)(c)
     }
 
     fn call(h: &Arc<FakeHost>, name: &str, args: Value) -> Result<Value, IpcError> {
@@ -872,6 +923,360 @@ mod secrets {
         assert!(!format!("{:?}", h.chat.asked.lock().unwrap()).contains(SENTINEL));
     }
 
+    /// Addendum of 2026-12-03: one call with several names opens one card with one row each; the
+    /// one-name form still does; six names, a repeat, a bad name and a mix of the two forms are
+    /// refused before any card opens.
+    #[test]
+    fn one_call_of_several_names_opens_one_card_and_bad_lists_open_none() {
+        let (h, _) = host();
+        let list = r#"[{"name":"DD_API_KEY","reason":"queries"},{"name":"JIRA_TOKEN","reason":"sync","hint":"Account"}]"#;
+        call(&h, ipc::ASK, json!({"chat": "chat-1", "secrets": list})).unwrap();
+        assert_eq!(h.chat.cards.lock().unwrap().as_slice(), [2]);
+        {
+            let asked = h.chat.asked.lock().unwrap();
+            assert_eq!(asked[0].0, "DD_API_KEY");
+            assert!(!asked[0].3, "not stored");
+            assert_eq!(asked[1].0, "JIRA_TOKEN");
+            assert!(asked[1].3, "stored: grant or replace");
+            assert_eq!(asked[1].2.as_deref(), Some("Account"));
+        }
+        // the one-name form is a card of one
+        call(
+            &h,
+            ipc::ASK,
+            json!({"chat": "chat-1", "name": "NEW_KEY", "reason": "r"}),
+        )
+        .unwrap();
+        assert_eq!(h.chat.cards.lock().unwrap().as_slice(), [2, 1]);
+        let six = (0..6)
+            .map(|i| format!(r#"{{"name":"K{i}_KEY","reason":"r"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        for bad in [
+            json!({"chat": "chat-1", "secrets": format!("[{six}]")}),
+            json!({"chat": "chat-1", "secrets": r#"[{"name":"A_KEY","reason":"r"},{"name":"A_KEY","reason":"r"}]"#}),
+            json!({"chat": "chat-1", "secrets": r#"[{"name":"bad","reason":"r"}]"#}),
+            json!({"chat": "chat-1", "secrets": "[]"}),
+            json!({"chat": "chat-1", "secrets": list, "name": "X_KEY", "reason": "r"}),
+        ] {
+            assert_eq!(
+                call(&h, ipc::ASK, bad.clone()).unwrap_err().code,
+                ErrorCode::InvalidArgs,
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            h.chat.cards.lock().unwrap().len(),
+            2,
+            "no card for a bad list"
+        );
+        assert!(!format!("{:?}", h.chat.asked.lock().unwrap()).contains(SENTINEL));
+    }
+
+    /// The `writer` side checks the same list before it asks the app, and the tool says how to ask
+    /// for several.
+    #[test]
+    fn the_tool_teaches_several_at_once_and_takes_its_list_on_stdin() {
+        let spec = cli::COMMANDS
+            .iter()
+            .find(|c| c.name == "ask_user_for_secret")
+            .unwrap();
+        assert!(spec.summary.contains("ONE call"));
+        assert!(spec
+            .params
+            .iter()
+            .any(|p| p.name == "secrets" && p.stdin && p.verbatim));
+        assert!(spec.params.iter().all(|p| !p.required));
+    }
+
+    // ---- the call waits for the card (ADR 2026-12-02, addendum D8) --------------------------
+
+    use crate::ipc::CardAnswer;
+
+    /// A call run on a thread of its own (the fake's wait is a real async wait), the card's
+    /// answer given by the test.
+    fn spawn_call(
+        h: &Arc<FakeHost>,
+        name: &'static str,
+        args: Value,
+    ) -> std::thread::JoinHandle<Result<Value, IpcError>> {
+        let h = Arc::clone(h);
+        std::thread::spawn(move || call(&h, name, args))
+    }
+
+    /// Waits until `n` calls wait on a card.
+    fn until_waiting(h: &FakeHost, n: usize) {
+        let start = std::time::Instant::now();
+        while h.chat.signals.lock().unwrap().len() < n {
+            assert!(start.elapsed().as_secs() < 20, "no call is waiting");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn patient(h: &FakeHost) {
+        *h.chat.limit.lock().unwrap() = std::time::Duration::from_secs(30);
+    }
+
+    #[test]
+    fn an_approved_run_happens_in_the_same_call_and_its_report_is_the_answer() {
+        let (h, _) = host();
+        patient(&h);
+        let waiting = spawn_call(&h, ipc::RUN_ONLINE, run_args("echo \"token=$JIRA_TOKEN\""));
+        until_waiting(&h, 1);
+        assert!(h.chat.runs.lock().unwrap().len() == 1, "one card asked");
+        // the user approves: the one-shot ticket is in place, the signal reaches the call
+        *h.chat.approved.lock().unwrap() = true;
+        assert!(
+            h.chat.answer(CardAnswer::Approved),
+            "a call took the answer"
+        );
+        let out = waiting.join().unwrap().unwrap();
+        assert_eq!(out["ok"], true, "{out}");
+        assert!(out["text"].as_str().unwrap().contains("token=[JIRA_TOKEN]"));
+        assert!(!out.to_string().contains(SENTINEL));
+        assert_eq!(h.chat.runs.lock().unwrap().len(), 2, "asked again, granted");
+    }
+
+    /// A late approval that the route's remaining time cannot cover does not run inline: the call
+    /// says to call again (the ticket is minted), and nothing ran in this one.
+    #[test]
+    fn a_late_approval_the_routes_time_cannot_cover_says_call_again_and_runs_nothing() {
+        let (h, _) = host();
+        patient(&h);
+        // a shell-like limit the default 30 s script cannot fit in once the wait has begun
+        *h.chat.route_limit.lock().unwrap() = Some(std::time::Duration::from_secs(10));
+        let marker = h.vault.join("ran");
+        let code = format!("touch {}", marker.display());
+        let waiting = spawn_call(&h, ipc::RUN_ONLINE, run_args(&code));
+        until_waiting(&h, 1);
+        *h.chat.approved.lock().unwrap() = true;
+        assert!(h.chat.answer(CardAnswer::Approved));
+        let out = waiting.join().unwrap().unwrap();
+        assert!(
+            out["text"]
+                .as_str()
+                .unwrap()
+                .contains("call run_python again"),
+            "{out}"
+        );
+        assert!(!marker.exists(), "nothing ran in the late call");
+        assert_eq!(h.chat.runs.lock().unwrap().len(), 1, "no second pass");
+        // with room, the same approval runs inline (the test above)
+    }
+
+    #[test]
+    fn a_denied_stopped_or_ended_run_answers_with_the_line_and_runs_nothing() {
+        for line in [
+            "The user denied the secrets for the run; don't retry it, ask them what they want instead.",
+            "Cancelled: the user stopped the turn",
+            "The chat ended",
+        ] {
+            let (h, _) = host();
+            patient(&h);
+            let marker = h.vault.join("ran");
+            let code = format!("touch {}", marker.display());
+            let waiting = spawn_call(&h, ipc::RUN_ONLINE, run_args(&code));
+            until_waiting(&h, 1);
+            assert!(h.chat.answer(CardAnswer::Said {
+                text: line.into(),
+                ok: false
+            }));
+            let out = waiting.join().unwrap().unwrap();
+            assert_eq!(out["ok"], false);
+            assert_eq!(out["text"], line);
+            assert!(!marker.exists(), "{line}");
+        }
+    }
+
+    /// Past the bound the call answers as before (the card stays) and a later answer finds nobody
+    /// waiting, so the session sends the note.
+    #[test]
+    fn past_the_bound_the_call_answers_waiting_and_a_late_answer_is_not_taken() {
+        let (h, _) = host();
+        let e = call(&h, ipc::RUN_ONLINE, run_args("echo hi")).unwrap_err();
+        assert_eq!(e.message, crate::pysandbox::secrets::WAITING);
+        assert!(
+            !h.chat.answer(CardAnswer::Approved),
+            "nobody was waiting: the note goes instead"
+        );
+    }
+
+    #[test]
+    fn ask_user_for_secret_returns_which_names_were_added() {
+        let (h, _) = host();
+        patient(&h);
+        let list = r#"[{"name":"DD_API_KEY","reason":"a"},{"name":"DD_APP_KEY","reason":"b"}]"#;
+        let waiting = spawn_call(&h, ipc::ASK, json!({"chat": "chat-1", "secrets": list}));
+        until_waiting(&h, 1);
+        let line = "The user added `DD_API_KEY`; `DD_APP_KEY` was not added.";
+        assert!(h.chat.answer(CardAnswer::Said {
+            text: line.into(),
+            ok: true
+        }));
+        let out = waiting.join().unwrap().unwrap();
+        assert_eq!(out["answer"], line);
+        assert_eq!(out["asked"], json!(["DD_API_KEY", "DD_APP_KEY"]));
+        assert_eq!(out["ok"], true);
+        // past the bound: asked, no answer yet
+        *h.chat.limit.lock().unwrap() = std::time::Duration::from_millis(20);
+        let out = call(
+            &h,
+            ipc::ASK,
+            json!({"chat": "chat-1", "name": "NEW_KEY", "reason": "r"}),
+        )
+        .unwrap();
+        assert!(out.get("answer").is_none(), "{out}");
+        assert_eq!(out["asked"], json!(["NEW_KEY"]));
+    }
+
+    /// No thread is held per waiting call: two hundred calls wait on a runtime of ONE thread (a
+    /// blocked thread each would never let the others start), and all finish on their answers.
+    #[test]
+    fn many_waiting_calls_hold_no_thread() {
+        let (h, _) = host();
+        patient(&h);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut set = tokio::task::JoinSet::new();
+            for i in 0..200 {
+                let cmd = ipc::COMMANDS.iter().find(|c| c.name == ipc::ASK).unwrap();
+                let args = json!({"chat": "chat-1", "name": format!("K{i}_KEY"), "reason": "r"});
+                set.spawn(call_future(&h, cmd, &h.vault.clone(), args));
+            }
+            let start = std::time::Instant::now();
+            while h.chat.signals.lock().unwrap().len() < 200 {
+                assert!(start.elapsed().as_secs() < 30, "the calls did not all wait");
+                tokio::task::yield_now().await;
+            }
+            h.chat.answer(CardAnswer::Said {
+                text: "done".into(),
+                ok: true,
+            });
+            let mut done = 0;
+            while let Some(r) = set.join_next().await {
+                assert_eq!(r.unwrap().unwrap()["answer"], "done");
+                done += 1;
+            }
+            assert_eq!(done, 200);
+        });
+    }
+
+    /// A caller that goes away mid-wait (the server drops the call's future): the wait is dropped
+    /// with it, so the user's later approval finds no taker (the session sends it as a note), and
+    /// nothing runs: the engine is not asked a second time.
+    #[test]
+    fn a_dropped_call_takes_no_answer_and_runs_nothing() {
+        let (h, _) = host();
+        patient(&h);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let cmd = ipc::COMMANDS
+                .iter()
+                .find(|c| c.name == ipc::RUN_ONLINE)
+                .unwrap();
+            let mut set = tokio::task::JoinSet::new();
+            set.spawn(call_future(&h, cmd, &h.vault.clone(), run_args("echo hi")));
+            while h.chat.signals.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            set.abort_all();
+            while set.join_next().await.is_some() {}
+            // the engine's blocking pass may still be finishing: the wait is dropped when it ends
+            let start = std::time::Instant::now();
+            while !h.chat.signals.lock().unwrap().iter().all(|t| t.is_closed()) {
+                assert!(start.elapsed().as_secs() < 20, "the wait was not dropped");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            *h.chat.approved.lock().unwrap() = true;
+            assert!(
+                !h.chat.answer(CardAnswer::Approved),
+                "nobody waits any more: the answer is the session's note"
+            );
+            assert_eq!(
+                h.chat.runs.lock().unwrap().len(),
+                1,
+                "one ask, no second pass"
+            );
+        });
+    }
+
+    /// The same on the skill-script route (the point `agent.skill-script`): the point's blocking
+    /// part only decides and hands back the part that waits, which is awaited on the async side. Two
+    /// hundred such calls wait on a runtime of ONE thread, and every blocking part has returned
+    /// while they all still wait.
+    #[test]
+    fn many_waiting_skill_script_calls_hold_no_thread() {
+        let (h, _) = host();
+        patient(&h);
+        let returned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (chat, count) = (h.chat.clone(), returned.clone());
+        h.points.provide_raw(
+            &crate::agent::api::SKILL_SCRIPT,
+            "waiting-probe",
+            move |ask| {
+                let (chat, code) = (chat.clone(), ask.code.clone());
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(crate::agent::api::SkillScriptReply::Then(Box::new(
+                    move || {
+                        Box::pin(async move {
+                            let limit = chat.card_wait();
+                            let text = match chat.waiter().wait(limit).await {
+                                crate::ipc::Waited::Answered(CardAnswer::Said { text, .. }) => text,
+                                _ => "still waiting".into(),
+                            };
+                            crate::agent::api::SkillScriptAnswer {
+                                ok: true,
+                                text: format!("{code}: {text}"),
+                            }
+                        })
+                    },
+                )))
+            },
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut set = tokio::task::JoinSet::new();
+            for i in 0..200 {
+                let cmd = ipc::COMMANDS
+                    .iter()
+                    .find(|c| c.name == ipc::RUN_ONLINE)
+                    .unwrap();
+                let args = json!({"code": format!("echo {i}"), "chat": "chat-1"});
+                set.spawn(call_future(&h, cmd, &h.vault.clone(), args));
+            }
+            let start = std::time::Instant::now();
+            while h.chat.signals.lock().unwrap().len() < 200 {
+                assert!(start.elapsed().as_secs() < 30, "the calls did not all wait");
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                returned.load(std::sync::atomic::Ordering::SeqCst),
+                200,
+                "every blocking part returned before the wait"
+            );
+            h.chat.answer(CardAnswer::Said {
+                text: "done".into(),
+                ok: true,
+            });
+            let mut done = 0;
+            while let Some(r) = set.join_next().await {
+                let v = r.unwrap().unwrap();
+                assert!(v["text"].as_str().unwrap().ends_with(": done"), "{v}");
+                done += 1;
+            }
+            assert_eq!(done, 200);
+        });
+    }
+
     /// A run with a lot of output answers under the socket's line limit, with both ends kept and a
     /// marker, and no value in it (the answer is built after scrubbing).
     #[test]
@@ -1016,10 +1421,12 @@ mod secrets {
                     ask.files.clone(),
                     ask.secrets.clone(),
                 ));
-                Some(crate::agent::api::SkillScriptAnswer {
-                    ok,
-                    text: format!("answered {}", ask.code),
-                })
+                Some(crate::agent::api::SkillScriptReply::Done(
+                    crate::agent::api::SkillScriptAnswer {
+                        ok,
+                        text: format!("answered {}", ask.code),
+                    },
+                ))
             });
         asked
     }

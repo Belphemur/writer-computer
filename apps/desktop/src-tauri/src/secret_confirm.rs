@@ -3,8 +3,10 @@
 //! any command, so the commands that grant a consumer, replace a value from a card or remember an
 //! "Always allow" cannot trust their caller: each asks the person through a native dialog first
 //! (`tauri-plugin-dialog`), which a plugin can neither see through nor press. A declined dialog
-//! changes nothing. "Allow once" stays in the card (a one-shot ticket reveals nothing by itself),
-//! and the spec's residual-risk section says a trusted plugin can still press it.
+//! changes nothing. "Allow for this chat" (the exact secrets, any code, until the chat ends) asks
+//! like "Always allow" does ([`approve_for_chat`]). "Allow once" stays in the card (a one-shot
+//! ticket for exactly the call shown reveals nothing by itself), and the spec's residual-risk
+//! section says a trusted plugin can still press it.
 //!
 //! Tauri-free: the dialog is the [`Confirm`] seam, a fake in the tests; the Tauri half is
 //! `commands::confirm`. The messages name the secret and the consumer, never a value.
@@ -152,6 +154,22 @@ pub fn approve_always(
     store.approve(project, names)
 }
 
+/// "Allow for this chat" of a run's secrets (ADR 2026-12-02, addendum D7): later runs that name
+/// exactly these secrets go ahead with no card, whatever code they hold, until the chat ends. It
+/// widens what one press allows beyond the call the card showed, so it is confirmed natively,
+/// naming the secrets and the chat. Nothing is stored: the allowance lives in the session.
+pub fn approve_for_chat(confirm: &dyn Confirm, names: &[String]) -> Result<(), String> {
+    let list = names
+        .iter()
+        .map(|n| format!("\"{n}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    ask(
+        confirm,
+        format!("Let the agent use {list} in every Python run of this chat, with any code, until the chat ends?"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,10 +243,28 @@ mod tests {
             DECLINED
         );
         assert_eq!(widen_agent(&s, &no, "JIRA_TOKEN").unwrap_err(), DECLINED);
+        // an Allow for this chat
+        assert_eq!(
+            approve_for_chat(&no, &["JIRA_TOKEN".into()]).unwrap_err(),
+            DECLINED
+        );
         assert_eq!(doc(&kc), before, "nothing was written");
         assert!(!s.approved("/vault/P", &[]).unwrap());
         assert!(s.names_granted("agent").unwrap().is_empty());
-        assert_eq!(no.asked.lock().len(), 6, "each one asked");
+        assert_eq!(no.asked.lock().len(), 7, "each one asked");
+    }
+
+    #[test]
+    fn allow_for_this_chat_names_every_secret_and_the_chat() {
+        let yes = fake(true);
+        approve_for_chat(&yes, &["A_TOKEN".into(), "B_TOKEN".into()]).unwrap();
+        let asked = yes.asked.lock();
+        assert!(
+            asked[0].contains("\"A_TOKEN\", \"B_TOKEN\""),
+            "{}",
+            asked[0]
+        );
+        assert!(asked[0].contains("this chat"), "{}", asked[0]);
     }
 
     #[test]

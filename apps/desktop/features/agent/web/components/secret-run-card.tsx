@@ -1,3 +1,4 @@
+import { AgentWaiting } from "@/components/agent-waiting";
 import { useState } from "react";
 import { Key01Icon } from "@hugeicons/core-free-icons";
 import { answerAgentSecretRun } from "@features/agent/web/hooks/agent-api";
@@ -26,7 +27,7 @@ export const SHELL_CHAT_NOTE =
  * once, and in its dropdown Allow for this chat (this set of secrets, any code, until the chat
  * ends; ADR 2026-12-02, addendum D7), on either route.
  */
-export function SecretRunCard({ run }: { run: SecretRunView }) {
+export function SecretRunCard({ run, waiting = false }: { run: SecretRunView; waiting?: boolean }) {
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
 
@@ -73,6 +74,7 @@ export function SecretRunCard({ run }: { run: SecretRunView }) {
           )}
         </span>
       </div>
+      {waiting && <AgentWaiting />}
       <div className="mt-2" data-agent-secret-run-input>
         <CodeBlock text={inputJson(run.input, "")} label="What will run" />
       </div>

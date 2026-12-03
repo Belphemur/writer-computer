@@ -111,9 +111,11 @@ fn a_skill_script_is_asked_of_the_feature_and_nothing_answers_while_it_is_off() 
         &[],
         &[],
     );
-    let answer = points
-        .ask(&SKILL_SCRIPT, &by_file)
-        .expect("the feature answers");
+    let Some(crate::agent::api::SkillScriptReply::Done(answer)) =
+        points.ask(&SKILL_SCRIPT, &by_file)
+    else {
+        panic!("the feature answers with a refusal");
+    };
     assert!(!answer.ok && answer.text.contains("call skill_run skill=`echoer`"));
     // a call that is no skill's script has no answer, and neither has one while the feature is off
     let plain = ask(&h, ToolRoute::Agent, "print(1)", &[], &[]);

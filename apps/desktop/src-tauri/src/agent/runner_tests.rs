@@ -3729,17 +3729,33 @@ fn an_online_run_card_defers_the_reload_until_it_is_answered() {
     );
 }
 
+/// A request card of one secret, as the agent's one-secret form makes it.
+fn ask1(
+    session: &super::runner::Session,
+    name: &str,
+    reason: &str,
+    hint: Option<&str>,
+    exists: bool,
+) -> Result<String, String> {
+    session
+        .ask_secrets(&[SecretRow {
+            name: name.into(),
+            reason: reason.into(),
+            hint: hint.map(String::from),
+            exists,
+        }])
+        .map(|(id, _)| id)
+}
+
 #[test]
 fn a_secret_request_defers_the_reload_until_it_is_answered() {
     held_by_a_card(
         |_, s| {
-            s.ask_secret("N_KEY", "why", None, false).unwrap();
+            ask1(s, "N_KEY", "why", None, false).unwrap();
         },
         |h, s| {
-            let id = s.open_secret_name_any().unwrap();
-            h.sessions
-                .finish_secret("w", CHAT, &id, SecretOutcome::Declined)
-                .unwrap();
+            let id = s.open_secret_id_any().unwrap();
+            h.sessions.decline_secrets("w", CHAT, &id).unwrap();
         },
         "The user did not add `N_KEY`",
     );
@@ -3771,7 +3787,7 @@ fn a_feature_review_defers_the_reload_and_the_answer_tells_the_agent_once() {
                 name: "jira-api".into(),
                 outcome: ReviewOutcome::Approved,
             };
-            h.sessions.review_closed("w", CHAT, &note);
+            h.sessions.review_closed("w", CHAT, "review-1", &note);
         },
         "The user approved skill_update of `jira-api`: call it again with the same arguments now.",
     );
@@ -3807,7 +3823,7 @@ fn a_review_answered_during_a_turn_reaches_the_agent_when_it_ends_once() {
         name: "aws-cost-investigation".into(),
         outcome: ReviewOutcome::Denied,
     };
-    h.sessions.review_closed("w", CHAT, &note);
+    h.sessions.review_closed("w", CHAT, "review-1", &note);
     h.turn_finished(CHAT);
     let end = Instant::now() + Duration::from_secs(10);
     while session.secret_note_count() > 0 && Instant::now() < end {
@@ -3829,7 +3845,7 @@ fn ending_a_chat_resolves_its_open_cards() {
     let mut h = Harness::new(&["ok-turn"], "normal");
     first_turn(&mut h);
     let session = h.sessions.by_chat(CHAT).unwrap();
-    session.ask_secret("N_KEY", "why", None, false).unwrap();
+    ask1(&session, "N_KEY", "why", None, false).unwrap();
     assert_eq!(
         session.approve_run(&names(&["JIRA_TOKEN"]), "d", observed()),
         Ok(false)
@@ -3859,7 +3875,7 @@ fn an_effort_change_waits_for_an_open_card_and_the_answer_restarts_first() {
     let mut h = Harness::new(&["ok-turn", "ok-turn"], "normal");
     first_turn(&mut h);
     let session = h.sessions.by_chat(CHAT).unwrap();
-    let id = session.ask_secret("N_KEY", "why", None, false).unwrap();
+    let id = ask1(&session, "N_KEY", "why", None, false).unwrap();
     let pid: i32 = h.lines("pids.log")[0].parse().unwrap();
     h.sessions
         .set_model("w", CHAT, None, Some(Effort::High))
@@ -3867,9 +3883,7 @@ fn an_effort_change_waits_for_an_open_card_and_the_answer_restarts_first() {
     std::thread::sleep(Duration::from_millis(500));
     assert!(alive(pid), "not while a card waits");
     assert_eq!(h.lines("pids.log").len(), 1);
-    h.sessions
-        .finish_secret("w", CHAT, &id, SecretOutcome::Declined)
-        .unwrap();
+    h.sessions.decline_secrets("w", CHAT, &id).unwrap();
     h.wait_until("old process restarted away", || !alive(pid));
     h.turn_finished(CHAT);
     assert_eq!(h.lines("pids.log").len(), 2);
@@ -3904,12 +3918,20 @@ fn a_chat_that_ended_hears_no_review_and_announces_its_end_once() {
         name: "jira-api".into(),
         outcome: ReviewOutcome::Approved,
     };
-    assert!(h.sessions.review_closed("w", CHAT, &note), "live chat");
+    assert!(
+        h.sessions.review_closed("w", CHAT, "review-1", &note),
+        "live chat"
+    );
     h.turn_finished(CHAT);
     h.sessions.close("w", CHAT).unwrap();
     h.wait_until("the chat ended", || ended.load(Ordering::SeqCst) == 1);
-    assert!(!h.sessions.review_closed("w", CHAT, &note), "ended chat");
-    assert!(!h.sessions.review_closed("w", "no-such-chat", &note));
+    assert!(
+        !h.sessions.review_closed("w", CHAT, "review-1", &note),
+        "ended chat"
+    );
+    assert!(!h
+        .sessions
+        .review_closed("w", "no-such-chat", "review-1", &note));
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(ended.load(Ordering::SeqCst), 1);
 }
@@ -4589,6 +4611,9 @@ fn a_chat_starts_on_the_backend_it_asked_for_and_is_judged_by_its_session_id_rul
 struct FakeApprovals {
     approved: parking_lot::Mutex<Vec<(PathBuf, Vec<String>)>>,
     fail_write: std::sync::atomic::AtomicBool,
+    /// The native dialog of "Allow for this chat": what it was asked, and whether it is declined.
+    chat_asked: parking_lot::Mutex<Vec<Vec<String>>>,
+    decline_chat: std::sync::atomic::AtomicBool,
 }
 
 impl super::ports::ApprovalsPort for FakeApprovals {
@@ -4606,6 +4631,14 @@ impl super::ports::ApprovalsPort for FakeApprovals {
         self.approved
             .lock()
             .push((project.to_path_buf(), names.to_vec()));
+        Ok(())
+    }
+
+    fn approve_for_chat(&self, names: &[String]) -> Result<(), String> {
+        self.chat_asked.lock().push(names.to_vec());
+        if self.decline_chat.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("EPERM: not confirmed in the dialog; nothing was changed".into());
+        }
         Ok(())
     }
 }
@@ -4756,6 +4789,9 @@ fn allow_for_chat(
     n: &[&str],
     route: crate::ipc::ToolRoute,
 ) -> String {
+    h.sessions
+        .ports()
+        .set_approvals(Arc::new(FakeApprovals::default()));
     assert_eq!(
         session.approve_run_for(route, &names(n), "first-script", observed()),
         Ok(false)
@@ -4787,7 +4823,11 @@ fn allow_for_this_chat_covers_the_same_secret_set_for_any_code_on_both_routes() 
             Ok(true)
         );
         match h.next(CHAT, "secret-run-covered", covered_event) {
-            AgentEvent::SecretRunCovered { secrets } => {
+            AgentEvent::SecretRunCovered {
+                secrets,
+                tool_call_id,
+            } => {
+                assert_eq!(tool_call_id, None, "these routes carry no call id");
                 assert_eq!(secrets, ["A_TOKEN", "B_TOKEN"])
             }
             _ => unreachable!(),
@@ -4802,6 +4842,34 @@ fn allow_for_this_chat_covers_the_same_secret_set_for_any_code_on_both_routes() 
         let (id, asked) = run_request_id(&mut h);
         assert_eq!(asked.len(), set.len());
         answer(&h, &id, SecretRunAnswer::Deny).unwrap();
+    }
+}
+
+/// Review M3: a route that knows the tool call (OpenCode's plugin) names it on the covered row.
+#[test]
+fn a_covered_run_names_its_tool_call_when_the_route_knows_it() {
+    use crate::ipc::ToolRoute::Agent;
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    allow_for_chat(&mut h, &session, &["A_TOKEN"], Agent);
+    assert_eq!(
+        session
+            .approve_run_call(
+                Agent,
+                &names(&["A_TOKEN"]),
+                "other",
+                observed(),
+                Some("call-9".into()),
+                Instant::now()
+            )
+            .map(|a| matches!(a, crate::ipc::Approval::Granted)),
+        Ok(true)
+    );
+    match h.next(CHAT, "secret-run-covered", covered_event) {
+        AgentEvent::SecretRunCovered { tool_call_id, .. } => {
+            assert_eq!(tool_call_id.as_deref(), Some("call-9"))
+        }
+        _ => unreachable!(),
     }
 }
 
@@ -4901,6 +4969,63 @@ fn allow_for_this_chat_ends_when_the_projects_chat_is_closed_by_a_move() {
     );
     assert_eq!(h.sessions.stop_idle_in(&folder), Ok(1));
     assert!(next_allowances(&mut h).is_empty());
+}
+
+/// Review M1: "Allow for this chat" is confirmed natively like "Always allow", naming the secrets;
+/// a declined dialog leaves the card open and makes no allowance.
+#[test]
+fn allow_for_this_chat_asks_in_the_native_dialog_and_a_decline_makes_no_allowance() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    let port = Arc::new(FakeApprovals::default());
+    port.decline_chat
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    h.sessions.ports().set_approvals(port.clone());
+    assert_eq!(
+        session.approve_run(&names(&["B_TOKEN", "A_TOKEN"]), "d", observed()),
+        Ok(false)
+    );
+    let (id, _) = run_request_id(&mut h);
+    let e = answer(&h, &id, SecretRunAnswer::ForChat).unwrap_err();
+    assert!(e.0.contains("Not confirmed"), "{e:?}");
+    assert_eq!(
+        port.chat_asked.lock().as_slice(),
+        [names(&["A_TOKEN", "B_TOKEN"])],
+        "the dialog was asked for the sorted set"
+    );
+    assert!(session.allowances().is_empty());
+    // the card is still open: allow it once, and the next run still asks
+    port.decline_chat
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    answer(&h, &id, SecretRunAnswer::ForChat).unwrap();
+    assert_eq!(session.allowances().len(), 1);
+}
+
+/// Review M2: the allowance list is session state: a snapshot after the ring dropped the event
+/// that announced it still carries it.
+#[test]
+fn the_allowances_survive_the_ring_dropping_their_event() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    allow_for_chat(
+        &mut h,
+        &session,
+        &["JIRA_TOKEN"],
+        crate::ipc::ToolRoute::Agent,
+    );
+    session.flood_events(super::session::RING_CAP + 5);
+    // the log's pump thread moves events into the ring: wait until the old one fell out
+    h.wait_until("the ring dropped the event", || {
+        !h.sessions
+            .snapshot("w", CHAT, 0)
+            .1
+            .iter()
+            .any(|e| matches!(e.event, AgentEvent::ChatSecretAllowances { .. }))
+    });
+    let list = h.sessions.allowances("w", CHAT);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].secrets, ["JIRA_TOKEN"]);
+    assert!(h.sessions.allowances("w", "nope").is_empty());
 }
 
 #[test]
@@ -5136,8 +5261,8 @@ fn the_notes_are_claimed_once_and_restored_when_a_send_fails() {
     let mut h = Harness::new(&["ok-turn"], "normal");
     let session = started_session(&mut h);
     h.turn_finished(CHAT);
-    let id = session.ask_secret("N_KEY", "why", None, false).unwrap();
-    session.finish_secret(&id, SecretOutcome::Declined);
+    let id = ask1(&session, "N_KEY", "why", None, false).unwrap();
+    session.decline_secrets(&id);
     let first = session.claim_secret_notes();
     assert_eq!(first.len(), 1);
     assert!(
@@ -5155,8 +5280,8 @@ fn a_note_is_kept_when_the_message_fails_and_dropped_once_one_goes() {
     let session = started_session(&mut h);
     h.turn_finished(CHAT);
     // a note with no resume: the answer is given on the session itself
-    let id = session.ask_secret("N_KEY", "why", None, false).unwrap();
-    session.finish_secret(&id, SecretOutcome::Declined);
+    let id = ask1(&session, "N_KEY", "why", None, false).unwrap();
+    session.decline_secrets(&id);
     assert_eq!(session.secret_note_count(), 1);
     let outside = ContextRef::Note {
         path: "../../outside.md".into(),
@@ -5218,27 +5343,32 @@ fn a_request_for_a_secret_opens_one_card_and_the_answer_reaches_the_agent_withou
         .by_chat("00000000-0000-4000-8000-00000000dead")
         .is_none());
 
-    let first = session
-        .ask_secret(
-            "JIRA_TOKEN",
-            "to update the sprint",
-            Some("Account settings"),
-            false,
-        )
-        .unwrap();
+    let first = ask1(
+        &session,
+        "JIRA_TOKEN",
+        "to update the sprint",
+        Some("Account settings"),
+        false,
+    )
+    .unwrap();
     match h.next(CHAT, "secret-request", |e| {
         matches!(e, AgentEvent::SecretRequest { .. })
     }) {
         AgentEvent::SecretRequest {
             request_id,
-            name,
-            reason,
-            hint,
-            exists,
+            secrets,
         } => {
             assert_eq!(request_id, first);
+            let [row] = secrets.as_slice() else {
+                panic!("one row");
+            };
             assert_eq!(
-                (name.as_str(), reason.as_str(), hint.as_deref(), exists),
+                (
+                    row.name.as_str(),
+                    row.reason.as_str(),
+                    row.hint.as_deref(),
+                    row.exists
+                ),
                 (
                     "JIRA_TOKEN",
                     "to update the sprint",
@@ -5250,9 +5380,7 @@ fn a_request_for_a_secret_opens_one_card_and_the_answer_reaches_the_agent_withou
         _ => unreachable!(),
     }
     // one open request per chat: a new one replaces the old
-    let second = session
-        .ask_secret("OTHER_TOKEN", "why", None, true)
-        .unwrap();
+    let second = ask1(&session, "OTHER_TOKEN", "why", None, true).unwrap();
     assert_eq!(
         h.next(CHAT, "the old one declined", |e| matches!(
             e,
@@ -5263,19 +5391,32 @@ fn a_request_for_a_secret_opens_one_card_and_the_answer_reaches_the_agent_withou
             outcome: SecretOutcome::Declined
         }
     );
-    assert!(session.open_secret_name(&first).is_err(), "gone");
-    assert_eq!(session.open_secret_name(&second).unwrap(), "OTHER_TOKEN");
-    // the card's name is the request's own, whatever the card sends
-    assert!(h.sessions.open_secret_name("w", CHAT, &second).is_ok());
+    assert!(
+        session.open_secret_row(&first, "JIRA_TOKEN").is_err(),
+        "gone"
+    );
+    assert_eq!(
+        session.open_secret_row(&second, "OTHER_TOKEN").unwrap(),
+        "OTHER_TOKEN"
+    );
+    // the card's name is a row the request asked for, whatever the card sends
+    assert!(h
+        .sessions
+        .open_secret_row("w", CHAT, &second, "OTHER_TOKEN")
+        .is_ok());
+    assert!(h
+        .sessions
+        .open_secret_row("w", CHAT, &second, "JIRA_TOKEN")
+        .is_err());
 
     // the user answers (the value went to the store in the command, never into the session)
     h.sessions
-        .finish_secret("w", CHAT, &second, SecretOutcome::Saved)
+        .finish_secret_row("w", CHAT, &second, "OTHER_TOKEN", SecretOutcome::Saved)
         .unwrap();
     // the agent hears it with the next message, as one short line
     h.send(CHAT, "next");
     h.wait_until("the second message reached the agent", || {
-        h.log("stdin.log").contains("`OTHER_TOKEN` was added.")
+        h.log("stdin.log").contains("The user added `OTHER_TOKEN`.")
     });
     h.turn_finished(CHAT);
     h.drain();
@@ -5287,11 +5428,428 @@ fn a_request_for_a_secret_opens_one_card_and_the_answer_reaches_the_agent_withou
     );
     assert!(!everything.contains(SENTINEL));
     // answered once, not twice
+    assert!(h.sessions.decline_secrets("w", CHAT, &second).is_ok());
+    h.send(CHAT, "again");
+}
+
+/// A request card of `rows`; the id of its request (the call's wait is dropped: no call waits).
+fn ask_rows(session: &super::runner::Session, rows: &[SecretRow]) -> Result<String, String> {
+    session.ask_secrets(rows).map(|(id, _)| id)
+}
+
+fn rows(names: &[&str]) -> Vec<SecretRow> {
+    names
+        .iter()
+        .map(|n| SecretRow {
+            name: (*n).into(),
+            reason: "why".into(),
+            hint: None,
+            exists: false,
+        })
+        .collect()
+}
+
+/// Addendum of 2026-12-03: one call with two names is one card with two rows. Each row stored shows
+/// as stored; the agent hears one note, when the card closes, naming both.
+#[test]
+fn one_card_of_two_rows_closes_when_both_are_stored_and_sends_one_note() {
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let session = started_session(&mut h);
+    h.turn_finished(CHAT);
+    let id = ask_rows(&session, &rows(&["A_KEY", "B_KEY"])).unwrap();
+    match h.next(CHAT, "request", |e| {
+        matches!(e, AgentEvent::SecretRequest { .. })
+    }) {
+        AgentEvent::SecretRequest { secrets, .. } => assert_eq!(secrets.len(), 2),
+        _ => unreachable!(),
+    }
+    assert!(
+        session.open_secret_row(&id, "C_KEY").is_err(),
+        "not asked for"
+    );
+    session.finish_secret_row(&id, "A_KEY", SecretOutcome::Saved);
+    assert_eq!(
+        h.next(CHAT, "row stored", |e| matches!(
+            e,
+            AgentEvent::SecretRowStored { .. }
+        )),
+        AgentEvent::SecretRowStored {
+            request_id: id.clone(),
+            name: "A_KEY".into()
+        }
+    );
+    assert_eq!(
+        session.secret_note_count(),
+        0,
+        "nothing while a row is open"
+    );
+    assert!(
+        session.open_secret_row(&id, "A_KEY").is_err(),
+        "a stored row is not open"
+    );
+    assert!(session.open_secret_row(&id, "B_KEY").is_ok());
+    session.finish_secret_row(&id, "B_KEY", SecretOutcome::Replaced);
+    assert_eq!(
+        h.next(CHAT, "resolved", |e| matches!(
+            e,
+            AgentEvent::SecretResolved { .. }
+        )),
+        AgentEvent::SecretResolved {
+            request_id: id.clone(),
+            outcome: SecretOutcome::Replaced
+        }
+    );
+    assert_eq!(
+        session.claim_secret_notes(),
+        ["The user added `A_KEY`, `B_KEY`."]
+    );
+}
+
+#[test]
+fn storing_one_row_and_dismissing_names_each_in_the_note_and_mute_closes_every_row() {
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let session = started_session(&mut h);
+    h.turn_finished(CHAT);
+    let id = ask_rows(&session, &rows(&["A_KEY", "B_KEY"])).unwrap();
+    session.finish_secret_row(&id, "A_KEY", SecretOutcome::Saved);
+    session.decline_secrets(&id);
+    assert_eq!(
+        session.claim_secret_notes(),
+        ["The user added `A_KEY`; `B_KEY` was not added."]
+    );
+    assert!(
+        session.open_secret_row(&id, "B_KEY").is_err(),
+        "the card is closed"
+    );
+    let id = ask_rows(&session, &rows(&["C_KEY", "D_KEY"])).unwrap();
+    session.mute_secret_asks(&id);
+    assert_eq!(
+        session.claim_secret_notes(),
+        ["The user did not add `C_KEY`, `D_KEY` and asked not to be asked for secrets in this chat."]
+    );
+    assert!(ask_rows(&session, &rows(&["E_KEY"])).is_err(), "muted");
+}
+
+/// A card of several names takes one slot of each limit, as one card does.
+#[test]
+fn a_card_of_several_names_takes_one_slot_of_each_limit() {
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let session = started_session(&mut h);
+    let five = ["A_KEY", "B_KEY", "C_KEY", "D_KEY", "E_KEY"];
+    for _ in 0..3 {
+        ask_rows(&session, &rows(&five)).unwrap();
+    }
+    let e = ask_rows(&session, &rows(&five)).unwrap_err();
+    assert!(e.contains("3 secrets in this turn"), "{e}");
+    assert!(session.ask_secrets(&[]).is_err());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Addendum D8: a call that opens a card waits for the answer, signalled from the one answer path
+
+use crate::agent::card_note::{CardNote, ReviewOutcome};
+use crate::ipc::{Approval, CardAnswer, CardWaiter, Waited};
+
+/// The wait, ended within `ms`: an answer, or "still waiting".
+fn waited(w: CardWaiter, ms: u64) -> Waited {
+    tauri::async_runtime::block_on(w.wait(Duration::from_millis(ms)))
+}
+
+/// The answer reached no message: an idle chat sends a note as a message of its own at once, so
+/// after a moment none has gone.
+fn no_note(h: &Harness) {
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!h.log("stdin.log").contains("[Writer]"), "a note was sent");
+}
+
+fn waiting(a: Result<Approval, String>) -> CardWaiter {
+    match a {
+        Ok(Approval::Waiting(w)) => w,
+        Ok(Approval::Granted) => panic!("granted, not waiting"),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+fn approve_call(
+    session: &super::runner::Session,
+    n: &[&str],
+    digest: &str,
+) -> Result<Approval, String> {
+    session.approve_run_call(
+        crate::ipc::ToolRoute::Agent,
+        &names(n),
+        digest,
+        observed(),
+        None,
+        Instant::now(),
+    )
+}
+
+/// Approve: the waiting call takes the answer (and goes on, its ticket in place); Deny: it takes
+/// the denial. Neither sends a note.
+#[test]
+fn a_waiting_call_takes_the_answer_and_no_note_is_sent() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    let w = waiting(approve_call(&session, &["JIRA_TOKEN"], "d"));
+    let (id, _) = run_request_id(&mut h);
+    answer(&h, &id, SecretRunAnswer::Once).unwrap();
+    assert_eq!(waited(w, 2000), Waited::Answered(CardAnswer::Approved));
+    assert!(
+        session.claim_secret_notes().is_empty(),
+        "no note for a wait that took it"
+    );
+    // the ticket is there for the call's second pass
+    assert!(matches!(
+        approve_call(&session, &["JIRA_TOKEN"], "d"),
+        Ok(Approval::Granted)
+    ));
+    // a denial is the call's own answer
+    let w = waiting(approve_call(&session, &["JIRA_TOKEN"], "d2"));
+    let (id, _) = run_request_id(&mut h);
+    answer(&h, &id, SecretRunAnswer::Deny).unwrap();
+    match waited(w, 2000) {
+        Waited::Answered(CardAnswer::Said { text, ok }) => {
+            assert!(!ok);
+            assert!(text.contains("don't retry it"), "{text}");
+        }
+        other => panic!("{other:?}"),
+    }
+    no_note(&h);
+}
+
+/// No call waits (it gave up, or never came): the note goes out, once, as before.
+#[test]
+fn an_answer_nobody_waits_for_is_a_note_and_a_wait_that_ran_out_leaves_the_card() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    let w = waiting(approve_call(&session, &["JIRA_TOKEN"], "d"));
+    let (id, _) = run_request_id(&mut h);
+    // past the bound: the call answers "still waiting"; the card stays open and shows no waiting call
+    assert_eq!(waited(w, 20), Waited::StillWaiting);
+    match h.next(CHAT, "no longer waited on", |e| {
+        matches!(e, AgentEvent::CardWaiting { waiting: false, .. })
+    }) {
+        AgentEvent::CardWaiting { card_id, .. } => assert_eq!(card_id, id),
+        _ => unreachable!(),
+    }
+    answer(&h, &id, SecretRunAnswer::Once).unwrap();
+    h.wait_until("the note went to the agent", || {
+        h.log("stdin.log").matches("[Writer]").count() == 1
+    });
+}
+
+/// The card says an agent waits while a call does (`card-waiting`), after the card's own event.
+#[test]
+fn the_card_is_marked_while_a_call_waits() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    let _w = waiting(approve_call(&session, &["JIRA_TOKEN"], "d"));
+    let (id, _) = run_request_id(&mut h);
+    match h.next(CHAT, "waiting", |e| {
+        matches!(e, AgentEvent::CardWaiting { waiting: true, .. })
+    }) {
+        AgentEvent::CardWaiting { card_id, .. } => assert_eq!(card_id, id),
+        _ => unreachable!(),
+    }
+}
+
+/// The same call again while its card is open waits on the same card; a denial settles both, an
+/// approval goes to exactly one (the first), which does the work: the other is told so and does
+/// not run it a second time.
+#[test]
+fn two_calls_on_one_card_share_a_denial_and_split_an_approval() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    let a = waiting(approve_call(&session, &["JIRA_TOKEN"], "d"));
+    let b = waiting(approve_call(&session, &["JIRA_TOKEN"], "d"));
+    let (id, _) = run_request_id(&mut h);
+    answer(&h, &id, SecretRunAnswer::Deny).unwrap();
+    for w in [a, b] {
+        assert!(matches!(
+            waited(w, 2000),
+            Waited::Answered(CardAnswer::Said { ok: false, .. })
+        ));
+    }
+    no_note(&h);
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    let a = waiting(approve_call(&session, &["JIRA_TOKEN"], "d"));
+    let b = waiting(approve_call(&session, &["JIRA_TOKEN"], "d"));
+    let (id, _) = run_request_id(&mut h);
+    answer(&h, &id, SecretRunAnswer::Once).unwrap();
+    assert_eq!(waited(a, 2000), Waited::Answered(CardAnswer::Approved));
+    assert!(matches!(
+        waited(b, 2000),
+        Waited::Answered(CardAnswer::Said { ok: false, .. })
+    ));
+    no_note(&h);
+}
+
+/// A caller that went away (its wait dropped: the socket closed) takes no answer: the approval
+/// that follows is the note, once, and the card no longer says a call waits.
+#[test]
+fn an_approval_after_the_caller_went_away_is_one_note() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    let w = waiting(approve_call(&session, &["JIRA_TOKEN"], "d"));
+    let (id, _) = run_request_id(&mut h);
+    drop(w);
+    h.next(CHAT, "no longer waited on", |e| {
+        matches!(e, AgentEvent::CardWaiting { waiting: false, .. })
+    });
+    assert!(session.card_waits().is_empty());
+    answer(&h, &id, SecretRunAnswer::Once).unwrap();
+    h.wait_until("the note went to the agent", || {
+        h.log("stdin.log").matches("[Writer]").count() == 1
+    });
+}
+
+/// What a resync says: the cards a call waits on now, with the tool row they belong to, and a
+/// settled card says no more (the answer also ends the mark).
+#[test]
+fn the_cards_a_call_waits_on_are_session_state_for_a_resync() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    let w = session.wait_card("review-9", "skill_update", Some("call-9".into()));
+    assert_eq!(
+        session.card_waits(),
+        vec![CardWaitRow {
+            card_id: "review-9".into(),
+            command: Some("skill_update".into()),
+            tool_call_id: Some("call-9".into()),
+        }]
+    );
+    session.note_card(
+        "review-9",
+        &CardNote::Review {
+            tool: "skill_update".into(),
+            name: "demo".into(),
+            outcome: ReviewOutcome::Approved,
+        },
+    );
+    assert_eq!(waited(w, 2000), Waited::Answered(CardAnswer::Approved));
+    assert!(session.card_waits().is_empty());
+    h.next(CHAT, "settled", |e| {
+        matches!(e, AgentEvent::CardWaiting { waiting: false, .. })
+    });
+}
+
+/// A request for secrets: the waiting call's answer is which names were added; no note.
+#[test]
+fn a_waiting_request_for_secrets_is_answered_with_the_names_and_sends_no_note() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    let (id, w) = session.ask_secrets(&rows(&["A_KEY", "B_KEY"])).unwrap();
+    session.finish_secret_row(&id, "A_KEY", SecretOutcome::Saved);
+    session.decline_secrets(&id);
+    assert_eq!(
+        waited(w, 2000),
+        Waited::Answered(CardAnswer::Said {
+            text: "The user added `A_KEY`; `B_KEY` was not added.".into(),
+            ok: true
+        })
+    );
+    no_note(&h);
+    // a newer request takes the older one's place: its call is answered, not left to the bound
+    let (_, old) = session.ask_secrets(&rows(&["C_KEY"])).unwrap();
+    let (_, _new) = session.ask_secrets(&rows(&["D_KEY"])).unwrap();
+    assert!(matches!(
+        waited(old, 2000),
+        Waited::Answered(CardAnswer::Said { ok: false, .. })
+    ));
+}
+
+/// Stop answers every waiting call (the cards stay as they are today); the chat's end answers them
+/// and resolves the cards.
+#[test]
+fn stop_and_the_chats_end_release_the_waiting_calls() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    let w = waiting(approve_call(&session, &["JIRA_TOKEN"], "d"));
+    let (_, w2) = session.ask_secrets(&rows(&["A_KEY"])).unwrap();
+    h.sessions.cancel("w", CHAT).unwrap();
+    for w in [w, w2] {
+        match waited(w, 2000) {
+            Waited::Answered(CardAnswer::Said { text, ok }) => {
+                assert!(!ok && text.contains("stopped the turn"), "{text}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(
+        session.open_secret_id_any().is_some(),
+        "Stop leaves the card"
+    );
+    // the chat ends
+    let w = waiting(approve_call(&session, &["OTHER_TOKEN"], "d3"));
+    h.sessions.close("w", CHAT).unwrap();
+    match waited(w, 2000) {
+        Waited::Answered(CardAnswer::Said { text, ok }) => assert!(!ok && text == "The chat ended"),
+        other => panic!("{other:?}"),
+    }
+    for _ in 0..2 {
+        h.next(CHAT, "secret-resolved", |e| {
+            matches!(e, AgentEvent::SecretResolved { .. })
+        });
+    }
+}
+
+/// A feature's review: the call waits on its id; the answer path (`review_closed`) hands the
+/// answer to it, with the tool call named on the event, and no note.
+#[test]
+fn a_waiting_review_takes_the_answer_through_the_one_answer_path() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    let w = session.wait_card("review-1", "skill_update", Some("call-3".into()));
+    match h.next(CHAT, "review waiting", |e| {
+        matches!(e, AgentEvent::CardWaiting { waiting: true, .. })
+    }) {
+        AgentEvent::CardWaiting {
+            card_id,
+            command,
+            tool_call_id,
+            ..
+        } => {
+            assert_eq!(card_id, "review-1");
+            assert_eq!(command.as_deref(), Some("skill_update"));
+            assert_eq!(tool_call_id.as_deref(), Some("call-3"));
+        }
+        _ => unreachable!(),
+    }
+    let note = |outcome| CardNote::Review {
+        tool: "skill_update".into(),
+        name: "jira".into(),
+        outcome,
+    };
     assert!(h
         .sessions
-        .finish_secret("w", CHAT, &second, SecretOutcome::Declined)
-        .is_ok());
-    h.send(CHAT, "again");
+        .review_closed("w", CHAT, "review-1", &note(ReviewOutcome::Approved)));
+    assert_eq!(waited(w, 2000), Waited::Answered(CardAnswer::Approved));
+    no_note(&h);
+    // denied: the call's answer is the denial line
+    let w = session.wait_card("review-2", "skill_update", None);
+    assert!(h
+        .sessions
+        .review_closed("w", CHAT, "review-2", &note(ReviewOutcome::Denied)));
+    match waited(w, 2000) {
+        Waited::Answered(CardAnswer::Said { text, ok }) => {
+            assert!(
+                !ok && text.starts_with("The user denied skill_update of `jira`"),
+                "{text}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    no_note(&h);
+    // nobody waits for this one: the note
+    assert!(h
+        .sessions
+        .review_closed("w", CHAT, "review-3", &note(ReviewOutcome::Approved)));
+    h.wait_until("the note went to the agent", || {
+        h.log("stdin.log")
+            .contains("The user approved skill_update of `jira`")
+    });
 }
 
 /// ADR 2026-12-02, addendum 3, point 6: at most 3 requests for a secret per turn and 10 per chat.
@@ -5303,15 +5861,15 @@ fn at_most_three_requests_per_turn_and_ten_per_chat() {
         "normal",
     );
     let session = started_session(&mut h);
-    let ask = |n: usize| session.ask_secret(&format!("K{n}_TOKEN"), "why", None, false);
+    let ask = |n: usize| ask1(&session, &format!("K{n}_TOKEN"), "why", None, false);
     for n in 0..3 {
         ask(n).unwrap();
     }
-    let open = session.open_secret_name_any();
+    let open = session.open_secret_id_any();
     let e = ask(3).unwrap_err();
     assert!(e.contains("3 secrets in this turn"), "{e}");
     assert_eq!(
-        session.open_secret_name_any(),
+        session.open_secret_id_any(),
         open,
         "a refusal replaced nothing"
     );
@@ -5344,13 +5902,12 @@ fn an_entry_prompt_from_a_skill_card_counts_against_the_same_limits_and_the_mute
     let mut h = Harness::new(&["ok-turn", "ok-turn"], "normal");
     let session = started_session(&mut h);
     // two request cards and one skill card fill the turn
-    session.ask_secret("A_TOKEN", "why", None, false).unwrap();
-    session.ask_secret("B_TOKEN", "why", None, false).unwrap();
+    ask1(&session, "A_TOKEN", "why", None, false).unwrap();
+    ask1(&session, "B_TOKEN", "why", None, false).unwrap();
     assert!(session.take_entry_prompt().is_ok());
     let e = session.take_entry_prompt().unwrap_err();
     assert!(e.contains("3 secrets in this turn"), "{e}");
-    assert!(session
-        .ask_secret("C_TOKEN", "why", None, false)
+    assert!(ask1(&session, "C_TOKEN", "why", None, false)
         .unwrap_err()
         .contains("in this turn"));
     // the next turn starts over
@@ -5358,7 +5915,7 @@ fn an_entry_prompt_from_a_skill_card_counts_against_the_same_limits_and_the_mute
     h.send(CHAT, "again");
     assert!(session.take_entry_prompt().is_ok());
     // muting the chat refuses a skill card's prompt too
-    let id = session.ask_secret("D_TOKEN", "why", None, false).unwrap();
+    let id = ask1(&session, "D_TOKEN", "why", None, false).unwrap();
     h.sessions.mute_secret_asks("w", CHAT, &id).unwrap();
     assert!(session
         .take_entry_prompt()
@@ -5372,9 +5929,7 @@ fn an_entry_prompt_from_a_skill_card_counts_against_the_same_limits_and_the_mute
 fn dont_ask_again_in_this_chat_refuses_the_chats_later_requests() {
     let mut h = Harness::new(&["ok-turn", "ok-turn"], "normal");
     let session = started_session(&mut h);
-    let id = session
-        .ask_secret("JIRA_TOKEN", "why", None, false)
-        .unwrap();
+    let id = ask1(&session, "JIRA_TOKEN", "why", None, false).unwrap();
     h.sessions.mute_secret_asks("w", CHAT, &id).unwrap();
     assert_eq!(
         h.next(CHAT, "declined", |e| matches!(
@@ -5386,17 +5941,13 @@ fn dont_ask_again_in_this_chat_refuses_the_chats_later_requests() {
             outcome: SecretOutcome::Declined
         }
     );
-    let e = session
-        .ask_secret("OTHER_TOKEN", "why", None, false)
-        .unwrap_err();
+    let e = ask1(&session, "OTHER_TOKEN", "why", None, false).unwrap_err();
     assert_eq!(e, super::runner::MUTED_MESSAGE);
     assert!(e.contains("Do not ask again"), "{e}");
     // still refused in a later turn
     h.turn_finished(CHAT);
     h.send(CHAT, "again");
-    assert!(session
-        .ask_secret("OTHER_TOKEN", "why", None, false)
-        .is_err());
+    assert!(ask1(&session, "OTHER_TOKEN", "why", None, false).is_err());
     h.wait_until("the agent heard it", || {
         h.log("stdin.log")
             .contains("asked not to be asked for secrets in this chat")
@@ -5410,7 +5961,7 @@ fn a_request_for_a_chat_without_a_live_agent_opens_nothing() {
     let session = h.sessions.by_chat(CHAT).unwrap();
     h.sessions.close("w", CHAT).ok();
     h.wait_until("the session ended", || {
-        session.ask_secret("JIRA_TOKEN", "r", None, false).is_err()
+        ask1(&session, "JIRA_TOKEN", "r", None, false).is_err()
     });
 }
 

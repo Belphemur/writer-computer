@@ -29,23 +29,72 @@ pub enum CardNote {
     },
     /// "Allow for this chat" of a run's secrets (ADR 2026-12-02, addendum D7): the exact set, for
     /// any code, until the chat ends.
-    RunForChat {
-        secrets: Vec<String>,
-    },
-    /// A requested secret was stored.
-    SecretAdded {
-        name: String,
-    },
-    SecretDeclined {
-        name: String,
-    },
-    /// Declined, and no more requests in this chat.
-    SecretMuted {
-        name: String,
+    RunForChat { secrets: Vec<String> },
+    /// A request card for secrets closed (ADR 2026-12-02, addendum of 2026-12-03): the names that
+    /// were stored (or an existing secret granted) and the ones that were not, in the card's
+    /// order. `muted`: the user also asked not to be asked again in this chat.
+    Secrets {
+        added: Vec<String>,
+        not_added: Vec<String>,
+        muted: bool,
     },
 }
 
+/// Names as the agent reads them: `A`, `B`. The one place the list is made (the notes and the
+/// answer of a call that waited).
+pub fn quoted<S: AsRef<str>>(names: &[S]) -> String {
+    names
+        .iter()
+        .map(|n| format!("`{}`", n.as_ref()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// "The user added `A`, `B`." / "The user added `A`; `B` was not added." / "The user did not add
+/// `A`."; a muted card ends with what that means.
+fn secrets_text(added: &[String], not_added: &[String], muted: bool) -> String {
+    let mut out = match (added.is_empty(), not_added.is_empty()) {
+        (false, true) => format!("The user added {}.", quoted(added)),
+        (false, false) => format!(
+            "The user added {}; {} {} not added.",
+            quoted(added),
+            quoted(not_added),
+            if not_added.len() == 1 { "was" } else { "were" }
+        ),
+        _ => format!("The user did not add {}.", quoted(not_added)),
+    };
+    if muted {
+        out.pop();
+        out.push_str(" and asked not to be asked for secrets in this chat.");
+    }
+    out
+}
+
 impl CardNote {
+    /// What a call that waited on this card is answered with: the approval (the call then does
+    /// what the card was for), or the line itself.
+    pub fn answer(&self) -> crate::ipc::CardAnswer {
+        use crate::ipc::CardAnswer;
+        let approved = matches!(
+            self,
+            CardNote::Review {
+                outcome: ReviewOutcome::Approved,
+                ..
+            } | CardNote::Run {
+                outcome: ReviewOutcome::Approved,
+                ..
+            } | CardNote::RunForChat { .. }
+        );
+        if approved {
+            return CardAnswer::Approved;
+        }
+        CardAnswer::Said {
+            text: self.text(),
+            // a secret request that closed with some or none stored is an answer, not a failure
+            ok: matches!(self, CardNote::Secrets { .. }),
+        }
+    }
+
     pub fn text(&self) -> String {
         match self {
             CardNote::Review {
@@ -76,25 +125,21 @@ impl CardNote {
                         "The user approved {what}: call run_python again with the same arguments."
                     )
                 } else {
-                    format!("The user denied {what}.")
+                    format!("The user denied {what}; don't retry it, ask them what they want instead.")
                 }
             }
             CardNote::RunForChat { secrets } => {
-                let names = secrets
-                    .iter()
-                    .map(|n| format!("`{n}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let names = quoted(secrets);
                 format!(
                     "The user allowed {names} for runs in this chat: call run_python again with the same arguments. \
                      A later run that uses exactly these secrets needs no approval; one that adds another asks again."
                 )
             }
-            CardNote::SecretAdded { name } => format!("`{name}` was added."),
-            CardNote::SecretDeclined { name } => format!("The user did not add `{name}`."),
-            CardNote::SecretMuted { name } => format!(
-                "The user did not add `{name}` and asked not to be asked for secrets in this chat."
-            ),
+            CardNote::Secrets {
+                added,
+                not_added,
+                muted,
+            } => secrets_text(added, not_added, *muted),
         }
     }
 }
@@ -130,8 +175,14 @@ mod tests {
             }
             .text()
         };
-        assert_eq!(run(false, no), "The user denied the run.");
-        assert_eq!(run(true, no), "The user denied the secrets for the run.");
+        assert_eq!(
+            run(false, no),
+            "The user denied the run; don't retry it, ask them what they want instead."
+        );
+        assert_eq!(
+            run(true, no),
+            "The user denied the secrets for the run; don't retry it, ask them what they want instead."
+        );
         assert!(run(true, yes)
             .starts_with("The user approved the secrets for the run: call run_python again"));
         assert_eq!(
@@ -141,14 +192,29 @@ mod tests {
             .text(),
             "The user allowed `A`, `B` for runs in this chat: call run_python again with the same arguments. A later run that uses exactly these secrets needs no approval; one that adds another asks again."
         );
-        let n = || "K".to_string();
-        assert_eq!(CardNote::SecretAdded { name: n() }.text(), "`K` was added.");
-        assert_eq!(
-            CardNote::SecretDeclined { name: n() }.text(),
-            "The user did not add `K`."
-        );
-        assert!(CardNote::SecretMuted { name: n() }
+        let names = |l: &[&str]| l.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let secrets = |added: &[&str], not_added: &[&str], muted| {
+            CardNote::Secrets {
+                added: names(added),
+                not_added: names(not_added),
+                muted,
+            }
             .text()
-            .contains("asked not to be asked"));
+        };
+        assert_eq!(secrets(&["K"], &[], false), "The user added `K`.");
+        assert_eq!(secrets(&["A", "B"], &[], false), "The user added `A`, `B`.");
+        assert_eq!(
+            secrets(&["A"], &["B"], false),
+            "The user added `A`; `B` was not added."
+        );
+        assert_eq!(
+            secrets(&["A"], &["B", "C"], false),
+            "The user added `A`; `B`, `C` were not added."
+        );
+        assert_eq!(secrets(&[], &["K"], false), "The user did not add `K`.");
+        assert_eq!(
+            secrets(&[], &["K"], true),
+            "The user did not add `K` and asked not to be asked for secrets in this chat."
+        );
     }
 }

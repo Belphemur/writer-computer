@@ -2,6 +2,8 @@ import { useState } from "react";
 import { Key01Icon } from "@hugeicons/core-free-icons";
 import { answerAgentSecret, openAgentSecretEntry } from "@features/agent/web/hooks/agent-api";
 import type { SecretRequestView } from "@features/agent/web/lib/transcript";
+import { AgentWaiting } from "@/components/agent-waiting";
+import { SecretRow } from "@/components/secret-row";
 import { NEVER_SEES } from "@/lib/secret-copy";
 import { Ico } from "./agent-icon";
 import { PlainText } from "./plain-text";
@@ -17,13 +19,21 @@ const BUTTON =
   "rounded-md border border-[var(--line-subtle)] px-2.5 py-1 text-[12.5px] hover:bg-[var(--item-hover-bg)] disabled:opacity-50";
 
 /**
- * The agent asked the user to store a secret (`ask_user_for_secret`), pinned above the composer
- * like the permission card. It shows only what is asked: the name (the request's own), the agent's
- * reason and hint as plain text, and the warnings. The value is NOT typed here: Save and Replace
- * open the secret-entry window, a Writer window of its own that never loads the plugin host, and
- * the card learns the result from the request's resolution. No value is ever in this webview.
+ * The agent asked the user to store secrets (`ask_user_for_secret`), pinned above the composer
+ * like the permission card: one card, one row per secret (the shared `SecretRow` of the skill
+ * card). A row shows the name (the request's own), the agent's reason and hint as plain text and
+ * whether it is stored; the warnings are said once for the card. The value is NOT typed here:
+ * Save… and Replace… open the secret-entry window, a Writer window of its own that never loads
+ * the plugin host, and the card learns the result from the request's events. No value is ever in
+ * this webview. Not now and Don't ask again are for the whole card.
  */
-export function SecretCard({ request }: { request: SecretRequestView }) {
+export function SecretCard({
+  request,
+  waiting = false,
+}: {
+  request: SecretRequestView;
+  waiting?: boolean;
+}) {
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
 
@@ -34,8 +44,8 @@ export function SecretCard({ request }: { request: SecretRequestView }) {
     setBusy(false);
     if (error) setProblem(error);
   }
-  const answer = (kind: "grant" | "not-now" | "mute") =>
-    run(() => answerAgentSecret(request.requestId, kind));
+  const answer = (kind: "grant" | "not-now" | "mute", name?: string) =>
+    run(() => answerAgentSecret(request.requestId, kind, name));
 
   return (
     <div
@@ -51,20 +61,46 @@ export function SecretCard({ request }: { request: SecretRequestView }) {
         }
       }}
     >
-      <div className="flex items-center gap-2 font-medium">
+      <div className="mb-1.5 flex items-center gap-2 font-medium">
         <Ico icon={Key01Icon} size={15} className="text-[var(--agent-warn)]" />
-        <span>
-          Add <code data-agent-secret-name>{request.name}</code>
-        </span>
+        <span>{request.secrets.length === 1 ? "Add a secret" : "Add secrets"}</span>
       </div>
-      <p className="mt-1.5 text-[12px] text-text-muted" data-agent-secret-reason>
-        The agent says: <PlainText text={request.reason} />
-        {request.hint && (
-          <span className="block">
-            Where to find it: <PlainText text={request.hint} />
-          </span>
-        )}
-      </p>
+      {waiting && <AgentWaiting />}
+      {request.secrets.map((row) => (
+        <SecretRow
+          key={row.name}
+          name={row.name}
+          stored={row.stored}
+          disabled={busy}
+          notStoredLabel={row.exists ? "Stored, not granted" : "Not stored"}
+          saveLabel={row.exists ? "Replace…" : "Save…"}
+          saveAria={`${row.exists ? "Replace" : "Save"} ${row.name}`}
+          onSave={() => void run(() => openAgentSecretEntry(request.requestId, row.name))}
+          actions={
+            row.exists && (
+              <button
+                type="button"
+                disabled={busy}
+                aria-label={`Grant ${row.name}`}
+                onClick={() => void answer("grant", row.name)}
+                className="rounded-md bg-[var(--surface-subtle)] px-2 py-0.5 font-medium text-[var(--text-primary)] disabled:opacity-50"
+              >
+                Grant
+              </button>
+            )
+          }
+          reason={
+            <span data-agent-secret-reason>
+              The agent says: <PlainText text={row.reason} />
+              {row.hint && (
+                <span className="block">
+                  Where to find it: <PlainText text={row.hint} />
+                </span>
+              )}
+            </span>
+          }
+        />
+      ))}
       <p className="mt-1.5 text-[11.5px] text-text-muted" data-agent-secret-warning="agent">
         {WRITTEN_BY_AGENT}
       </p>
@@ -75,24 +111,6 @@ export function SecretCard({ request }: { request: SecretRequestView }) {
         {NEVER_SEES}
       </p>
       <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => void run(() => openAgentSecretEntry(request.requestId))}
-          className={BUTTON}
-        >
-          {request.exists ? "Replace" : "Save"}
-        </button>
-        {request.exists && (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void answer("grant")}
-            className={BUTTON}
-          >
-            Grant
-          </button>
-        )}
         <button
           type="button"
           disabled={busy}

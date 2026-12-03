@@ -1,8 +1,7 @@
 import { useRef, useState, type ReactNode } from "react";
 import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { AnchoredPopover } from "@/components/editor-area/anchored-popover";
-import { useMenuKeyboard } from "@/hooks/use-menu-keyboard";
+import { RowMenu } from "@/components/row-menu";
 
 type DataAttrs = { [data: `data-${string}`]: unknown };
 
@@ -28,8 +27,8 @@ interface SplitButtonProps extends DataAttrs {
 
 /**
  * A button with a dropdown of its other choices ("Allow once" with "Allow for this chat"): the
- * main half acts, the chevron half opens a menu with the keyboard of `useMenuKeyboard` (arrows,
- * Enter, Escape back to the chevron). Content and choices are the caller's.
+ * main half acts, the chevron half opens the shared `RowMenu` (arrows, Enter, Escape back to the
+ * chevron). Content and choices are the caller's.
  */
 export function SplitButton({
   label,
@@ -43,14 +42,8 @@ export function SplitButton({
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
   const chevronRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-  const onKeyDown = useMenuKeyboard(menuRef, {
-    onClose: () => setOpen(false),
-    returnFocusTo: chevronRef,
-    open,
-  });
   return (
-    <div ref={wrapRef} className="relative inline-flex" onKeyDown={onKeyDown} {...data}>
+    <div ref={wrapRef} className="relative inline-flex" {...data}>
       <button
         type="button"
         disabled={disabled}
@@ -72,37 +65,14 @@ export function SplitButton({
         <HugeiconsIcon icon={ArrowDown01Icon} size={12} />
       </button>
       {open && (
-        <AnchoredPopover
+        <RowMenu
+          items={items.map((item) => ({ ...item, id: item.label }))}
           anchorRef={wrapRef}
+          returnFocusTo={chevronRef}
           width={240}
-          side="auto"
-          role="menu"
           label={menuLabel}
-          onDismiss={() => setOpen(false)}
-        >
-          <div ref={menuRef}>
-            {items.map((item) => (
-              <div key={item.label}>
-                <button
-                  role="menuitem"
-                  type="button"
-                  onClick={() => {
-                    setOpen(false);
-                    item.onSelect();
-                  }}
-                  className="block w-full rounded-md px-2 py-1.5 text-left text-[12.5px] hover:bg-[var(--item-hover-bg)]"
-                >
-                  {item.label}
-                </button>
-                {item.note && (
-                  <p className="px-2 pb-1 text-[11.5px] text-text-muted" data-split-button-note>
-                    {item.note}
-                  </p>
-                )}
-              </div>
-            ))}
-          </div>
-        </AnchoredPopover>
+          onClose={() => setOpen(false)}
+        />
       )}
     </div>
   );

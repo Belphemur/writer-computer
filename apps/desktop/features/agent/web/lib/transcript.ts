@@ -93,6 +93,10 @@ export type ToolBlock = {
   /** The secrets this run used under an "allowed for this chat" (`secret-run-covered`): the compact
    *  row under the call, names only. */
   secretsUsed?: string[];
+  /** The card this call waits on while it blocks (`card-waiting`): the app's pending card by its id,
+   *  and the command of Writer's server the call is, as the app named it (a shell call the pane
+   *  could not read has none of its own). The result's own marker names the same id, so one card. */
+  waitingCard?: { key: string; command: string };
   /** Set when the call is a question to the user: it renders as a question card, not a tool row. */
   question?: QuestionState;
 };
@@ -207,15 +211,22 @@ export type PermissionView = {
   by?: string | null;
 };
 
-/** A request for a secret that waits for the user (`secret-request`): a name, the agent's own
- *  reason and hint, never a value. Transient: never saved to the chat note. */
-export type SecretRequestView = {
-  requestId: string;
+/** One row of a request for secrets: a name, the agent's own reason and hint, never a value. */
+export type SecretRowView = {
   name: string;
   reason: string;
   hint?: string | null;
-  /** A secret of this name is stored: the card offers to grant or replace it. */
+  /** A secret of this name is stored: the row offers to grant or replace it. */
   exists: boolean;
+  /** Stored (or granted) while the card is open: shown as stored. */
+  stored: boolean;
+};
+
+/** A request for secrets that waits for the user (`secret-request`): one card, one row each.
+ *  Transient: never saved to the chat note. */
+export type SecretRequestView = {
+  requestId: string;
+  secrets: SecretRowView[];
 };
 
 /** Writer's own approval of an online run that uses stored secrets (`secret-run-request`): the
@@ -290,6 +301,8 @@ export type Chat = {
   /** The "allowed for this chat" lines (`chat-secret-allowances`): the latest event is the state.
    *  In memory in the session, so never saved to the chat note. */
   secretAllowances?: ChatAllowance[];
+  /** The cards a running call waits on (`card-waiting`), by id: the pane says so on the card. */
+  cardWaits?: Readonly<Record<string, true>>;
   error: ChatError | null;
   /** Shown as a banner row ("Connection lost, resuming"). */
   banner: string | null;

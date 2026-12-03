@@ -18,6 +18,8 @@ import {
   type AgentEvent,
   type AgentEventEnvelope,
   type AgentSessionState,
+  type CardWaitRow,
+  type ChatAllowance,
   type ChatId,
 } from "./events";
 
@@ -96,8 +98,15 @@ export type PumpOptions = {
   snapshot: AgentClient["snapshot"];
   /** One call per chat per frame with the new events in order and the last applied `seq`. */
   onBatch: (chatId: ChatId, events: AgentEvent[], lastSeq: number) => void;
-  /** The backend's view of the session state after a resync (the events alone can miss it). */
-  onResync?: (chatId: ChatId, state: AgentSessionState) => void;
+  /** The backend's view of the session state after a resync (the events alone can miss it), and
+   *  the chat's "Allow for this chat" list, which is session state too: the event that announced
+   *  it may have left the ring. */
+  onResync?: (
+    chatId: ChatId,
+    state: AgentSessionState,
+    allowances: ChatAllowance[],
+    cardWaits: CardWaitRow[],
+  ) => void;
   onResyncError?: (chatId: ChatId, error: unknown) => void;
   /** Defaults to `requestAnimationFrame`, falling back to a 16 ms timeout. */
   schedule?: (flush: () => void) => void;
@@ -167,7 +176,7 @@ export function createEventPump(opts: PumpOptions): EventPump {
       .then((snap) => {
         for (const env of [...snap.events].sort((a, b) => a.seq - b.seq))
           if (env.seq > c.last) accept(id, c, env);
-        opts.onResync?.(id, snap.state);
+        opts.onResync?.(id, snap.state, snap.allowances, snap.cardWaits);
       })
       .catch((error: unknown) => opts.onResyncError?.(id, error))
       .finally(() => {

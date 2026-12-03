@@ -238,6 +238,7 @@ The call answers "waiting for the user; call again after they answer", and then 
    - The bound is one constant, and a test checks it stays below the backend's limit for the shell.
 3. **No double telling.** If the user's answer reached a waiting call, that call's answer is what the agent learns, so no `CardNote` is sent for that card. A note goes out only when no call was waiting at the moment of the answer.
 4. **Stop and the chat ending release the wait.** "Stop" (cancel the turn), the chat ending, or Writer quitting all answer a waiting call with "Cancelled: the user stopped the turn" or "The chat ended". The card is resolved as it is today, through `drop_open_cards`.
+   - 2026-12-03, review of the D8 lane (decided with the maintainer): **Stop releases the waiting call; the card stays open and its answer becomes a note.** Only the chat ending (and Writer quitting) resolves the card. A caller that goes away (its socket closes) also ends its wait, and a later answer is a note. An approval goes to exactly one live waiting call per card. After an approval a call runs inline only when its route's remaining time covers the run (a shell command is cut at its limit); otherwise it answers "approved: call again", the ticket already minted.
 5. **Busy while waiting.** The turn is active, so reloads stay held back (already true through `cards_open`). A waiting call adds nothing new.
 6. **The CLI shows that it is waiting.** On the shell route, `writer` prints nothing until the answer, so the agent's tool row shows the call as running. The card says "The agent is waiting for your answer."
 
@@ -258,7 +259,7 @@ The call answers "waiting for the user; call again after they answer", and then 
 
 - [ ] A run with secrets on the shell route waits, and Approve returns the run's output in the same call. Deny returns the denial. Neither sends a note.
 - [ ] Past 100 s, the call answers "still waiting", the card stays, and answering later sends the note once.
-- [ ] Stop and the chat ending answer a waiting call, and the card resolves.
+- [ ] Stop and the chat ending answer a waiting call; the chat ending resolves the card, Stop leaves it open and its answer is a note (2026-12-03).
 - [ ] A skill review approved during the wait returns the write's or run's result.
 - [ ] `ask_user_for_secret` returns which names were added.
 - [ ] The same holds on the MCP route and OpenCode's plugin route (fakes).

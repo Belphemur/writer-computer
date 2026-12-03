@@ -15,13 +15,16 @@
 
 use super::ipc::{reply_of, run_checked, Reply};
 use super::write::{listed, place_of, RunArgs};
-use crate::agent::api::{SkillScriptAnswer, SkillScriptAsk};
+use crate::agent::api::{SkillScriptAnswer, SkillScriptAsk, SkillScriptReply};
 use crate::agent::skills::DiskSkill;
 use crate::skills_run::{self, Via};
 use std::path::{Path, PathBuf};
 
-fn refused(text: String) -> Option<SkillScriptAnswer> {
-    Some(SkillScriptAnswer { ok: false, text })
+fn refused(text: String) -> Option<SkillScriptReply> {
+    Some(SkillScriptReply::Done(SkillScriptAnswer {
+        ok: false,
+        text,
+    }))
 }
 
 /// Why a skill that was found cannot be used, `None` when it is on and valid.
@@ -40,8 +43,9 @@ fn unusable(skill: &DiskSkill) -> Option<String> {
 }
 
 /// The answer for `ask`, `None` when the call is no skill's script (it runs as asked). Blocking:
-/// it reads the skill folders and, for the same text, waits for the skill's card or its run.
-pub(crate) fn answer(data_dir: Option<&Path>, ask: &SkillScriptAsk) -> Option<SkillScriptAnswer> {
+/// it reads the skill folders. A refusal is the answer; for the same text the rest (the skill's
+/// card, its run) comes back as a future the caller awaits.
+pub(crate) fn answer(data_dir: Option<&Path>, ask: &SkillScriptAsk) -> Option<SkillScriptReply> {
     let home = crate::plugin_env::home_dir();
     let skills = match listed(&ask.root, data_dir, home.as_deref()) {
         Ok(s) => s,
@@ -101,45 +105,64 @@ pub(crate) fn answer(data_dir: Option<&Path>, ask: &SkillScriptAsk) -> Option<Sk
         place: Some(place_of(skill)),
         files: ask.files.clone(),
     };
-    let ran = tauri::async_runtime::block_on(run_checked(
+    // the card and the run wait on the async side (ADR 2026-12-02, addendum D8): this part only
+    // read the folders and decided
+    let (name, script) = (skill.name.clone(), script.to_string());
+    let ask = ask.clone();
+    Some(SkillScriptReply::Then(Box::new(move || {
+        Box::pin(finish(ask, run, name, script))
+    })))
+}
+
+/// `skill_run`'s own path for the recognised script, and the answer the agent reads: the first
+/// line says what happened.
+async fn finish(
+    ask: SkillScriptAsk,
+    run: RunArgs,
+    name: String,
+    script: String,
+) -> SkillScriptAnswer {
+    let ran = run_checked(
         &ask.host,
         ask.root.clone(),
         ask.chat.clone(),
         ask.route,
+        ask.tool_call.clone(),
         run,
-    ));
-    let first = |line: String, text: &str| format!("{line}\n{text}");
-    Some(
-        match ran.map_err(|e| e.message).and_then(|v| reply_of(&v)) {
-            Err(message) => SkillScriptAnswer {
-                ok: false,
-                text: skills_run::refused_by_skill_run(&skill.name, script, &message),
-            },
-            // the card is open: nothing ran yet. The line above says what to do; the outcome's
-            // own prose ("call again with the same arguments") would say another thing, so only
-            // its marker line (the card's) stays
-            Ok(reply @ Reply::Outcome(_)) => SkillScriptAnswer {
-                ok: true,
-                text: first(
-                    skills_run::waiting_on_card(&skill.name, script),
-                    &reply
-                        .rendered()
-                        .1
-                        .lines()
-                        .filter(|l| l.starts_with("writer-skill "))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                ),
-            },
-            Ok(reply) => {
-                let (ok, text) = reply.rendered();
-                SkillScriptAnswer {
-                    ok,
-                    text: first(skills_run::ran_as(&skill.name, script), &text),
-                }
-            }
-        },
     )
+    .await;
+    let first = |line: String, text: &str| format!("{line}\n{text}");
+    match ran.map_err(|e| e.message).and_then(|v| reply_of(&v)) {
+        Err(message) => SkillScriptAnswer {
+            ok: false,
+            text: skills_run::refused_by_skill_run(&name, &script, &message),
+        },
+        // the card is still open (the wait ran out): nothing ran yet. The line above says what to
+        // do; the outcome's own prose ("call again with the same arguments") would say another
+        // thing, so only its marker line (the card's) stays
+        Ok(reply @ Reply::Outcome(_)) => SkillScriptAnswer {
+            ok: true,
+            text: first(
+                skills_run::waiting_on_card(&name, &script),
+                &reply
+                    .rendered()
+                    .1
+                    .lines()
+                    .filter(|l| l.starts_with("writer-skill "))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        },
+        // the user answered during the wait: their denial, a stop, or the run's report
+        Ok(Reply::Said { ok, text }) => SkillScriptAnswer { ok, text },
+        Ok(reply) => {
+            let (ok, text) = reply.rendered();
+            SkillScriptAnswer {
+                ok,
+                text: first(skills_run::ran_as(&name, &script), &text),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -206,8 +229,27 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    struct Chat {
+    /// The chat the point is asked for: a card's wait here ends on the test's say (`signals`) or
+    /// after `limit` (short by default, so a card nobody answers ends the call at once).
+    pub(crate) struct Chat {
         root: PathBuf,
+        waited: std::sync::Mutex<Vec<String>>,
+        signals: std::sync::Mutex<Vec<crate::ipc::card_wait::CardSignal>>,
+        limit: std::time::Duration,
+        /// What `tool_limit` answers: no route limit unless a test sets one.
+        route_limit: std::sync::Mutex<Option<std::time::Duration>>,
+    }
+
+    impl Chat {
+        pub(crate) fn new(root: &Path, limit: std::time::Duration) -> Arc<Chat> {
+            Arc::new(Chat {
+                root: root.to_path_buf(),
+                waited: Default::default(),
+                signals: Default::default(),
+                limit,
+                route_limit: Default::default(),
+            })
+        }
     }
 
     impl ChatHandle for Chat {
@@ -220,11 +262,26 @@ pub(crate) mod tests {
         fn root(&self) -> PathBuf {
             self.root.clone()
         }
-        fn approve_run(&self, _: &RunApproval) -> Result<bool, String> {
-            Ok(true)
+        fn approve_run(&self, _: &RunApproval) -> Result<crate::ipc::Approval, String> {
+            Ok(crate::ipc::Approval::Granted)
         }
-        fn ask_secret(&self, _: &str, _: &str, _: Option<&str>, _: bool) -> Result<String, String> {
+        fn ask_secrets(
+            &self,
+            _: &[crate::ipc::SecretRow],
+        ) -> Result<crate::ipc::CardWaiter, String> {
             Err("no card".into())
+        }
+        fn wait_card(&self, card: &str, _: &str, _: Option<String>) -> crate::ipc::CardWaiter {
+            self.waited.lock().unwrap().push(card.to_string());
+            let (tx, w) = crate::ipc::CardWaiter::new(Box::new(|| {}));
+            self.signals.lock().unwrap().push(tx);
+            w
+        }
+        fn card_wait(&self) -> std::time::Duration {
+            self.limit
+        }
+        fn tool_limit(&self, _: ToolRoute) -> Option<std::time::Duration> {
+            *self.route_limit.lock().unwrap()
         }
         fn count_secret_prompt(&self) -> Result<(), String> {
             Ok(())
@@ -254,21 +311,42 @@ pub(crate) mod tests {
         files: &[&str],
         secrets: &[&str],
     ) -> SkillScriptAsk {
+        ask_in(
+            h,
+            Chat::new(&h.vault, std::time::Duration::from_millis(30)),
+            route,
+            code,
+            files,
+            secrets,
+        )
+    }
+
+    pub(crate) fn ask_in(
+        h: &Arc<SkillHost>,
+        chat: Arc<Chat>,
+        route: ToolRoute,
+        code: &str,
+        files: &[&str],
+        secrets: &[&str],
+    ) -> SkillScriptAsk {
         SkillScriptAsk {
             host: h.clone(),
             root: h.vault.clone(),
-            chat: Arc::new(Chat {
-                root: h.vault.clone(),
-            }),
+            chat,
             route,
+            tool_call: None,
             code: code.to_string(),
             files: files.iter().map(|s| s.to_string()).collect(),
             secrets: secrets.iter().map(|s| s.to_string()).collect(),
         }
     }
 
+    /// The point's answer with its waiting part awaited, as the caller's async side does.
     fn asked(a: &SkillScriptAsk) -> Option<SkillScriptAnswer> {
-        answer(Some(&shared().data), a)
+        match answer(Some(&shared().data), a)? {
+            SkillScriptReply::Done(done) => Some(done),
+            SkillScriptReply::Then(rest) => Some(tauri::async_runtime::block_on(rest())),
+        }
     }
 
     /// The review the answer waits on, from the marker its text ends with.
@@ -602,5 +680,96 @@ pub(crate) mod tests {
         assert!(asked(&ask(&h, ToolRoute::Agent, "echo from sh", &[], &[])).is_none());
         let by_ref = "exec(open('.agents/skills/echoer/scripts/run.sh').read())";
         assert!(asked(&ask(&h, ToolRoute::Agent, by_ref, &[], &[])).is_none());
+    }
+
+    /// The user's answer lands while the call waits: the card is answered (the one-shot ticket
+    /// minted) and the chat's answer path signals the wait, as `commands.rs` does.
+    fn approve_during_the_wait(h: &Arc<SkillHost>, chat: &Arc<Chat>) {
+        let start = Instant::now();
+        let id = loop {
+            if let Some(id) = chat.waited.lock().unwrap().first() {
+                break id.clone();
+            }
+            assert!(start.elapsed().as_secs() < 20, "the call did not wait");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        approve(h, &id, false);
+        let tx = chat.signals.lock().unwrap().pop().expect("a waiting call");
+        tx.send(crate::ipc::CardAnswer::Approved).unwrap();
+    }
+
+    /// ADR 2026-12-02, addendum D8, on the skill-script route: the card is waited on by the async
+    /// side, and an approval during the wait runs the script in the same call.
+    #[test]
+    fn an_approval_during_the_wait_returns_the_scripts_report_in_the_same_call() {
+        shared();
+        let h = host(false, true);
+        skill(&h.vault, "", SCRIPT);
+        let chat = Chat::new(&h.vault, std::time::Duration::from_secs(30));
+        let a = ask_in(&h, chat.clone(), ToolRoute::Agent, "echo hello", &[], &[]);
+        let call = std::thread::spawn(move || asked(&a).unwrap());
+        approve_during_the_wait(&h, &chat);
+        let done = call.join().unwrap();
+        assert!(done.ok, "{}", done.text);
+        assert_eq!(first_line(&done.text), RAN_AS);
+        assert!(done.text.contains("hello"), "{}", done.text);
+        assert!(review_id(&done.text).is_none(), "no card is left open");
+    }
+
+    /// A denial during the wait is the call's answer, and nothing runs.
+    #[test]
+    fn a_denial_during_the_wait_is_the_answer_and_nothing_runs() {
+        shared();
+        let h = host(false, true);
+        skill(&h.vault, "", SCRIPT);
+        let chat = Chat::new(&h.vault, std::time::Duration::from_secs(30));
+        let a = ask_in(&h, chat.clone(), ToolRoute::Agent, "echo hello", &[], &[]);
+        let call = std::thread::spawn(move || asked(&a).unwrap());
+        while chat.signals.lock().unwrap().is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let tx = chat.signals.lock().unwrap().pop().unwrap();
+        tx.send(crate::ipc::CardAnswer::Said {
+            text: "The user denied the run; don't retry it".into(),
+            ok: false,
+        })
+        .unwrap();
+        let done = call.join().unwrap();
+        assert!(!done.ok && done.text.contains("denied"), "{}", done.text);
+        assert!(!done.text.contains("hello"));
+    }
+
+    /// A late approval does not run inline when the route's remaining time cannot cover the
+    /// script: the call says so, the ticket is minted, and the same call again runs at once.
+    #[test]
+    fn a_late_approval_that_the_routes_time_cannot_cover_says_call_again() {
+        shared();
+        let h = host(false, true);
+        skill(&h.vault, "", SCRIPT);
+        let chat = Chat::new(&h.vault, std::time::Duration::from_secs(30));
+        *chat.route_limit.lock().unwrap() = Some(std::time::Duration::from_secs(10));
+        let a = ask_in(&h, chat.clone(), ToolRoute::Shell, "echo hello", &[], &[]);
+        let again = a.clone();
+        let call = std::thread::spawn(move || asked(&a).unwrap());
+        approve_during_the_wait(&h, &chat);
+        let late = call.join().unwrap();
+        assert!(
+            late.ok && late.text.contains("call skill_run again"),
+            "{}",
+            late.text
+        );
+        assert!(!late.text.contains("hello"), "nothing ran");
+        // the ticket is in place: the call again runs
+        let ran = asked(&ask_in(
+            &h,
+            Chat::new(&h.vault, std::time::Duration::from_millis(30)),
+            ToolRoute::Shell,
+            "echo hello",
+            &[],
+            &[],
+        ))
+        .unwrap();
+        assert!(ran.text.contains("hello"), "{}", ran.text);
+        drop(again);
     }
 }

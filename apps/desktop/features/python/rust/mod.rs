@@ -14,6 +14,7 @@
 //! `writer run_python` answers that the feature is off (so the tool is not listed), and the skill is
 //! not installed.
 
+mod asks;
 mod cli;
 mod guidance;
 pub(crate) mod ipc;

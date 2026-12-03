@@ -192,6 +192,9 @@ pub struct SkillScriptAsk {
     pub root: PathBuf,
     pub chat: Arc<dyn crate::ipc::ChatHandle>,
     pub route: crate::ipc::ToolRoute,
+    /// The tool call's id when the route carries it (OpenCode's plugin): the pane ties the card to
+    /// the row.
+    pub tool_call: Option<String>,
     pub code: String,
     pub files: Vec<String>,
     /// The secret names the call passes, sorted.
@@ -206,11 +209,20 @@ pub struct SkillScriptAnswer {
     pub text: String,
 }
 
+/// What the Skills feature answers: the result, or the rest of the work for the caller's async side.
+/// A skill's script that is not approved opens a card the call WAITS on (ADR 2026-12-02, addendum
+/// D8), and a wait must never sit inside the blocking thread the point is asked from: so the
+/// blocking part only decides, and the part that waits comes back as a future to await.
+pub enum SkillScriptReply {
+    Done(SkillScriptAnswer),
+    Then(Box<dyn FnOnce() -> crate::ipc::BoxFuture<'static, SkillScriptAnswer> + Send>),
+}
+
 /// The Skills feature answers while it is live, from its own listing of the skill folders and
 /// its own `skill_run` path; "no answer" is both the feature being off and a call that is not a
-/// skill's script, so `run_python` goes on as it always did. Asked from a blocking thread: the
-/// answer may include the run, which waits for the user's card or the script.
-pub static SKILL_SCRIPT: Provider<SkillScriptAsk, SkillScriptAnswer> =
+/// skill's script, so `run_python` goes on as it always did. Asked from a blocking thread, which
+/// reads the skill folders; the card and the run are in the future of [`SkillScriptReply::Then`].
+pub static SKILL_SCRIPT: Provider<SkillScriptAsk, SkillScriptReply> =
     Provider::new("agent.skill-script", "agent");
 
 /// A call reduced to what the question of [`SKILL_SCRIPT`] can still read when the whole call is

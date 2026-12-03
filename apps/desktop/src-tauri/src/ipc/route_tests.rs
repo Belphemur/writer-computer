@@ -33,6 +33,9 @@ struct Chat {
     /// The plugin tool calls its backend's stream showed running: `(session, call)` to the tool,
     /// the digest of its input and whether it was served (what `serve_plugin_call` spends).
     calls: std::sync::Mutex<std::collections::HashMap<(String, String), RunningCall>>,
+    /// When set, `wait_card` is a real wait: the user's approval comes this long after the wait was
+    /// made. Unset: the card is answered at once.
+    approve_after: std::sync::Mutex<Option<Duration>>,
 }
 
 /// A running call: its tool, the digest of its input, and whether it was served.
@@ -106,11 +109,24 @@ impl ChatHandle for Chat {
     fn root(&self) -> PathBuf {
         self.root.clone()
     }
-    fn approve_run(&self, _: &RunApproval) -> Result<bool, String> {
-        Ok(true)
+    fn approve_run(&self, _: &RunApproval) -> Result<crate::ipc::Approval, String> {
+        Ok(crate::ipc::Approval::Granted)
     }
-    fn ask_secret(&self, _: &str, _: &str, _: Option<&str>, _: bool) -> Result<String, String> {
-        Ok("req".into())
+    fn ask_secrets(&self, _: &[crate::ipc::SecretRow]) -> Result<crate::ipc::CardWaiter, String> {
+        Ok(crate::ipc::CardWaiter::answered(
+            crate::ipc::CardAnswer::Approved,
+        ))
+    }
+    fn wait_card(&self, _: &str, _: &str, _: Option<String>) -> crate::ipc::CardWaiter {
+        let Some(after) = *self.approve_after.lock().unwrap() else {
+            return crate::ipc::CardWaiter::answered(crate::ipc::CardAnswer::Approved);
+        };
+        let (tx, waiter) = crate::ipc::CardWaiter::new(Box::new(|| {}));
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            let _ = tx.send(crate::ipc::CardAnswer::Approved);
+        });
+        waiter
     }
     fn route_of_key(&self, key: &str) -> Option<ToolRoute> {
         self.keys.route_of(key)
@@ -195,6 +211,7 @@ fn chat(id: &'static str, root: &Path, shell_open: bool) -> Arc<Chat> {
         shell_open: AtomicBool::new(shell_open),
         starting: AtomicBool::new(false),
         calls: Default::default(),
+        approve_after: Default::default(),
         backend: if id == "chat-b" {
             testkit::OTHER_BACKEND
         } else {
@@ -313,6 +330,46 @@ fn the_route_is_told_from_the_key_the_shells_is_served_only_while_the_mcp_server
         );
         assert_eq!(c.chat().is_ok(), open, "a client cannot claim a route");
     }
+}
+
+/// ADR 2026-12-02, addendum D8: the `writer` client's wait for these commands (their socket
+/// timeout, the one the CLI reads) is longer than the wait on a card, so the client never gives up
+/// on a call the app is still holding for the user.
+#[test]
+fn the_clients_wait_for_a_command_that_waits_on_a_card_is_longer_than_the_card_wait() {
+    for name in [
+        "python:run_online",
+        "python:ask_user_for_secret",
+        "skills:write",
+        "skills:run",
+    ] {
+        assert!(
+            crate::ipc::registry::client_timeout(name) > crate::ipc::CARD_WAIT,
+            "{name}"
+        );
+    }
+}
+
+/// Only the plugin route names the tool call (session and call together); the other routes have
+/// none, so a card raised for their call is shown by what the pane can tell.
+#[test]
+fn only_the_plugin_route_carries_a_tool_call_id() {
+    let plugin = call(false, |a, _| {
+        a.running("ses_abc", "call-1");
+        json!({SESSION_ARG: "ses_abc", CALL_ARG: "call-1", CHAT_KEY_ARG: a.keys.agent})
+    });
+    assert_eq!(plugin.tool_call_id().unwrap().as_deref(), Some("call-1"));
+    let mcp = call(
+        true,
+        |a, _| json!({"chat": "chat-a", CHAT_KEY_ARG: a.keys.agent}),
+    );
+    assert_eq!(mcp.tool_call_id().unwrap(), None);
+    // a call id with no session is nobody's
+    let stray = call(
+        true,
+        |a, _| json!({"chat": "chat-a", CALL_ARG: "call-1", CHAT_KEY_ARG: a.keys.agent}),
+    );
+    assert_eq!(stray.tool_call_id().unwrap(), None);
 }
 
 #[test]
@@ -646,4 +703,65 @@ fn always_allow_is_judged_by_the_route_of_the_real_peer() {
     );
     // a shell command holding the agent's key (read from the server's config) is not the agent
     assert!(routed(testkit::SHELL_PEER, |a| a.keys.agent.clone()).is_err());
+}
+
+/// What a command that opens a card does on any route (ADR 2026-12-02, addendum D8): resolve the
+/// chat once, wait on the card on the async side, and take the answer in the same call. The tool
+/// call it reports is the one the route carried.
+async fn wait_on_a_card(call: Call) -> (Option<String>, crate::ipc::Waited, Duration) {
+    let started = std::time::Instant::now();
+    let (chat, _route) = call.chat_routed().unwrap();
+    let tool_call = call.tool_call_id().unwrap();
+    let waiter = chat.wait_card("card-1", "test", tool_call.clone());
+    let waited = waiter.wait(Duration::from_secs(5)).await;
+    (tool_call, waited, started.elapsed())
+}
+
+fn waits_for_the_answer(c: Call, expect_call: Option<&str>) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (tool_call, waited, took) = rt.block_on(wait_on_a_card(c));
+    assert_eq!(tool_call.as_deref(), expect_call);
+    assert_eq!(
+        waited,
+        crate::ipc::Waited::Answered(crate::ipc::CardAnswer::Approved)
+    );
+    assert!(
+        took >= Duration::from_millis(50),
+        "the call waited: {took:?}"
+    );
+}
+
+/// The agent's own tool (Writer's MCP server): the call waits for the user's answer and has no
+/// tool call id.
+#[test]
+fn a_call_on_the_mcp_route_waits_for_the_answer() {
+    let c = call(false, |a, _| {
+        *a.approve_after.lock().unwrap() = Some(Duration::from_millis(60));
+        json!({"chat": "chat-a", CHAT_KEY_ARG: a.keys.agent})
+    });
+    waits_for_the_answer(c, None);
+}
+
+/// OpenCode's plugin tool: the same wait, with the tool call the card is shown under.
+#[test]
+fn a_call_on_the_plugin_route_waits_for_the_answer_under_its_tool_call() {
+    let c = call(false, |a, _| {
+        *a.approve_after.lock().unwrap() = Some(Duration::from_millis(60));
+        a.running("ses_abc", "call-1");
+        json!({SESSION_ARG: "ses_abc", CALL_ARG: "call-1", "code": "print(1)", "secrets": "A_TOKEN", CHAT_KEY_ARG: a.keys.agent})
+    });
+    waits_for_the_answer(c, Some("call-1"));
+}
+
+/// The shell's `writer` command (the third route): the same wait.
+#[test]
+fn a_call_on_the_shell_route_waits_for_the_answer() {
+    let c = call_from(testkit::AGENT_PEER, true, |a, _| {
+        *a.approve_after.lock().unwrap() = Some(Duration::from_millis(60));
+        json!({"chat": "chat-a", CHAT_KEY_ARG: a.keys.shell})
+    });
+    waits_for_the_answer(c, None);
 }

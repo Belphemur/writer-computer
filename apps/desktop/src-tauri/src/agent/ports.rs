@@ -221,6 +221,11 @@ pub trait ApprovalsPort: Send + Sync {
     fn approve(&self, _project: &Path, _names: &[String]) -> Result<(), String> {
         Err("approvals are not available".into())
     }
+    /// "Allow for this chat" of `names` (any code, until the chat ends): confirmed natively first,
+    /// nothing is stored. An error leaves the card open and no allowance.
+    fn approve_for_chat(&self, _names: &[String]) -> Result<(), String> {
+        Err("approvals are not available".into())
+    }
 }
 
 struct NoApprovals;

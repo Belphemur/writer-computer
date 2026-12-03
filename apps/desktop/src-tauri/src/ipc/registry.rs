@@ -71,6 +71,18 @@ impl Call {
         self.chat_routed().map(|(chat, _)| chat)
     }
 
+    /// The backend's id of the tool call that makes this request, when the route carries it
+    /// (OpenCode's plugin tool: the session and the call; [`Call::chat_routed`] has checked it
+    /// against the app's own stream): what a card raised for the call names, so the pane shows it
+    /// under that call.
+    pub fn tool_call_id(&self) -> Result<Option<String>, IpcError> {
+        let session = self.str_arg(super::SESSION_ARG)?.filter(|s| !s.is_empty());
+        Ok(session
+            .and(self.str_arg(super::CALL_ARG)?)
+            .filter(|c| !c.is_empty())
+            .map(str::to_string))
+    }
+
     /// [`Call::chat`] with the route the call's key opened, for a command whose approval depends on
     /// it (a standing "Always allow" never covers the shell route).
     pub fn chat_routed(

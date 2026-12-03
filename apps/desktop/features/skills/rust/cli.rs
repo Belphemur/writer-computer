@@ -180,7 +180,17 @@ pub(super) const RUN_KEYS: &[&str] = &["skill", "script", "args", "place", "file
 fn write_tool(ctx: &Ctx, args: &Args, tool: &str) -> Result<String, CliError> {
     match from_app(ctx, "skills:write", forwarded(Some(tool), args, WRITE_KEYS))? {
         Reply::Outcome(o) => Ok(o.render(None)),
+        Reply::Said { ok, text } => said(ok, text),
         Reply::Ran { .. } => Err(CliError::fail("Writer answered a write with a run")),
+    }
+}
+
+/// The app's answer was a line (the user denied the review, stopped the turn, the chat ended).
+fn said(ok: bool, text: String) -> Result<String, CliError> {
+    if ok {
+        Ok(format!("{text}\n"))
+    } else {
+        Err(CliError::fail(text))
     }
 }
 
@@ -197,12 +207,17 @@ fn skill_update(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliEr
 /// side only forwards the call and renders the answer.
 fn skill_run(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     let map = forwarded(None, args, RUN_KEYS);
-    let (ok, text) = from_app(ctx, "skills:run", map)?.rendered();
-    // a failed script is a failed tool call: the whole report is the error text
-    if ok {
-        Ok(text)
-    } else {
-        Err(CliError::fail(text))
+    match from_app(ctx, "skills:run", map)? {
+        Reply::Said { ok, text } => said(ok, text),
+        reply => {
+            let (ok, text) = reply.rendered();
+            // a failed script is a failed tool call: the whole report is the error text
+            if ok {
+                Ok(text)
+            } else {
+                Err(CliError::fail(text))
+            }
+        }
     }
 }
 

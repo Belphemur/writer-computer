@@ -241,19 +241,31 @@ impl crate::ipc::ChatHandle for SessionChat {
         root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
     }
 
-    fn approve_run(&self, run: &crate::ipc::RunApproval) -> Result<bool, String> {
-        self.0
-            .approve_run_for(run.route, run.names, run.digest, run.input.clone())
+    fn approve_run(&self, run: &crate::ipc::RunApproval) -> Result<crate::ipc::Approval, String> {
+        self.0.approve_run_call(
+            run.route,
+            run.names,
+            run.digest,
+            run.input.clone(),
+            run.tool_call.clone(),
+            std::time::Instant::now(),
+        )
     }
 
-    fn ask_secret(
+    fn ask_secrets(
         &self,
-        name: &str,
-        reason: &str,
-        hint: Option<&str>,
-        exists: bool,
-    ) -> Result<String, String> {
-        self.0.ask_secret(name, reason, hint, exists)
+        rows: &[crate::ipc::SecretRow],
+    ) -> Result<crate::ipc::CardWaiter, String> {
+        self.0.ask_secrets(rows).map(|(_, waiter)| waiter)
+    }
+
+    fn wait_card(
+        &self,
+        card: &str,
+        command: &str,
+        tool_call: Option<String>,
+    ) -> crate::ipc::CardWaiter {
+        self.0.wait_card(card, command, tool_call)
     }
 
     fn count_secret_prompt(&self) -> Result<(), String> {

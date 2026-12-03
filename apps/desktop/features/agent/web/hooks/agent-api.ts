@@ -89,10 +89,10 @@ export const decideAgentPermission = (
 ) => useAgentStore.getState().decidePermission(requestId, decision, persist, message, rules);
 export const answerAgentQuestion = (requestId: string, answers: QuestionAnswer[] | null) =>
   useAgentStore.getState().answerQuestion(requestId, answers);
-export const answerAgentSecret = (requestId: string, answer: SecretAnswer) =>
-  useAgentStore.getState().answerSecret(requestId, answer);
-export const openAgentSecretEntry = (requestId: string) =>
-  useAgentStore.getState().openSecretEntry(requestId);
+export const answerAgentSecret = (requestId: string, answer: SecretAnswer, name?: string) =>
+  useAgentStore.getState().answerSecret(requestId, answer, name);
+export const openAgentSecretEntry = (requestId: string, name: string) =>
+  useAgentStore.getState().openSecretEntry(requestId, name);
 export const openAgentSecretEntryWithValue = (
   projectPath: string | null,
   suggestedName: string | null,

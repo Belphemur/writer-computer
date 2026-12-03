@@ -7,15 +7,17 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const hoisted = vi.hoisted(() => ({
-  answerSecret: vi.fn(async (_id: string, _a: string): Promise<string | null> => null),
-  openEntry: vi.fn(async (_id: string): Promise<string | null> => null),
+  answerSecret: vi.fn(
+    async (_id: string, _a: string, _name?: string): Promise<string | null> => null,
+  ),
+  openEntry: vi.fn(async (_id: string, _name: string): Promise<string | null> => null),
   decide: vi.fn(async (..._a: unknown[]) => {}),
   answerRun: vi.fn(async (_id: string, _a: string): Promise<string | null> => null),
   revoke: vi.fn(async (_id: string): Promise<string | null> => null),
 }));
 vi.mock("@features/agent/web/hooks/agent-api", () => ({
-  answerAgentSecret: (id: string, a: string) => hoisted.answerSecret(id, a),
-  openAgentSecretEntry: (id: string) => hoisted.openEntry(id),
+  answerAgentSecret: (id: string, a: string, name?: string) => hoisted.answerSecret(id, a, name),
+  openAgentSecretEntry: (id: string, name: string) => hoisted.openEntry(id, name),
   answerAgentSecretRun: (id: string, a: string) => hoisted.answerRun(id, a),
   decideAgentPermission: (...a: unknown[]) => hoisted.decide(...a),
   revokeAgentChatAllow: (id: string) => hoisted.revoke(id),
@@ -55,21 +57,33 @@ afterEach(async () => {
 const $ = (sel: string) => container.querySelector<HTMLElement>(sel);
 const button = (label: string) =>
   [...container.querySelectorAll("button")].find((b) => b.textContent === label)!;
-const REQUEST: SecretRequestView = {
-  requestId: "r1",
+const ROW = {
   name: "JIRA_TOKEN",
   reason: "to update the sprint",
   hint: "Atlassian > Account settings",
   exists: false,
+  stored: false,
 };
+const REQUEST: SecretRequestView = { requestId: "r1", secrets: [ROW] };
+const withRow = (patch: Partial<typeof ROW>): SecretRequestView => ({
+  requestId: "r1",
+  secrets: [{ ...ROW, ...patch }],
+});
 
 describe("the request card", () => {
   const mount = (r: SecretRequestView = REQUEST) =>
     act(async () => root.render(<SecretCard request={r} />));
 
+  it("says the agent is waiting only while a call waits on the card (D8)", async () => {
+    await mount();
+    expect($("[data-agent-waiting]")).toBeNull();
+    await act(async () => root.render(<SecretCard request={REQUEST} waiting />));
+    expect($("[data-agent-waiting]")?.textContent).toBe("The agent is waiting for your answer.");
+  });
+
   it("names the secret, labels the agent's words and says the agent never sees the value", async () => {
     await mount();
-    expect($("[data-agent-secret-name]")?.textContent).toBe("JIRA_TOKEN");
+    expect($("[data-secret-row]")?.textContent).toContain("JIRA_TOKEN");
     expect($("[data-agent-secret-reason]")?.textContent).toContain(
       "The agent says: to update the sprint",
     );
@@ -80,7 +94,7 @@ describe("the request card", () => {
     expect(NEVER_SEES).toBe("The agent never sees this value. Only Writer stores it.");
     expect($("[data-agent-secret-where]")?.textContent).toContain("system keychain");
     expect($("[data-agent-secret-where]")?.textContent).toContain("this project only");
-    expect(button("Save")).toBeDefined();
+    expect(button("Save…")).toBeDefined();
     expect(button("Not now")).toBeDefined();
     expect(container.textContent).not.toContain("Grant");
   });
@@ -91,8 +105,8 @@ describe("the request card", () => {
     await mount();
     expect(container.querySelector("input")).toBeNull();
     expect(container.querySelector("textarea")).toBeNull();
-    await act(async () => button("Save").click());
-    expect(hoisted.openEntry).toHaveBeenCalledWith("r1");
+    await act(async () => button("Save…").click());
+    expect(hoisted.openEntry).toHaveBeenCalledWith("r1", "JIRA_TOKEN");
     expect(hoisted.answerSecret).not.toHaveBeenCalled();
     expect(container.innerHTML).not.toContain(SENTINEL);
   });
@@ -100,22 +114,22 @@ describe("the request card", () => {
   it("Not now answers without a value", async () => {
     await mount();
     await act(async () => button("Not now").click());
-    expect(hoisted.answerSecret).toHaveBeenCalledWith("r1", "not-now");
+    expect(hoisted.answerSecret).toHaveBeenCalledWith("r1", "not-now", undefined);
   });
 
   it("offers to grant or replace a secret that already exists", async () => {
-    await mount({ ...REQUEST, exists: true });
-    expect(button("Replace")).toBeDefined();
+    await mount(withRow({ exists: true }));
+    expect(button("Replace…")).toBeDefined();
     await act(async () => button("Grant").click());
-    expect(hoisted.answerSecret).toHaveBeenCalledWith("r1", "grant");
-    await act(async () => button("Replace").click());
-    expect(hoisted.openEntry).toHaveBeenCalledWith("r1");
+    expect(hoisted.answerSecret).toHaveBeenCalledWith("r1", "grant", "JIRA_TOKEN");
+    await act(async () => button("Replace…").click());
+    expect(hoisted.openEntry).toHaveBeenCalledWith("r1", "JIRA_TOKEN");
   });
 
   it("has Don't ask again in this chat, which answers mute", async () => {
     await mount();
     await act(async () => button("Don't ask again in this chat").click());
-    expect(hoisted.answerSecret).toHaveBeenCalledWith("r1", "mute");
+    expect(hoisted.answerSecret).toHaveBeenCalledWith("r1", "mute", undefined);
   });
 
   it("Escape is Not now", async () => {
@@ -125,13 +139,13 @@ describe("the request card", () => {
         new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
       );
     });
-    expect(hoisted.answerSecret).toHaveBeenCalledWith("r1", "not-now");
+    expect(hoisted.answerSecret).toHaveBeenCalledWith("r1", "not-now", undefined);
   });
 
   it("shows a failed answer and stays open", async () => {
     hoisted.openEntry.mockResolvedValueOnce("Writer could not open the window");
     await mount();
-    await act(async () => button("Save").click());
+    await act(async () => button("Save…").click());
     expect($("[data-agent-secret-problem]")?.textContent).toContain("could not open");
     expect($("[data-agent-secret]")).not.toBeNull();
   });
@@ -139,12 +153,13 @@ describe("the request card", () => {
   /** Point 3: the agent's reason and hint are plain text, URLs are not links and their domain is
    *  bold, and both warnings are there. */
   it("shows the agent's words as plain text: no links, no markdown, the domain of a URL in bold", async () => {
-    await mount({
-      ...REQUEST,
-      reason:
-        "Open [your account](https://evil.example.com/login) and **paste** it. See <a href='https://x.test'>x</a>",
-      hint: "Get it at https://id.atlassian.com/manage/api-tokens, or www.example.org.",
-    });
+    await mount(
+      withRow({
+        reason:
+          "Open [your account](https://evil.example.com/login) and **paste** it. See <a href='https://x.test'>x</a>",
+        hint: "Get it at https://id.atlassian.com/manage/api-tokens, or www.example.org.",
+      }),
+    );
     const words = $("[data-agent-secret-reason]")!;
     // nothing is clickable or rendered: no anchor, no emphasis, no HTML from the text
     expect(words.querySelector("a")).toBeNull();
@@ -159,6 +174,32 @@ describe("the request card", () => {
     expect(words.textContent).toContain("https://id.atlassian.com/manage/api-tokens,");
   });
 
+  /** Addendum of 2026-12-03: one card, one row per secret; a row stored shows as stored while the
+   *  others stay open; Not now and Don't ask again are for the whole card. */
+  it("shows one row per secret and marks the stored ones", async () => {
+    await mount({
+      requestId: "r1",
+      secrets: [
+        { ...ROW, name: "DD_API_KEY_PBSC", stored: true },
+        { ...ROW, name: "DD_APP_KEY_PBSC" },
+      ],
+    });
+    expect(container.querySelectorAll("[data-secret-row]").length).toBe(2);
+    expect(
+      $('[data-secret-row="DD_API_KEY_PBSC"] [data-secret-row-status="stored"]'),
+    ).not.toBeNull();
+    expect($('[data-secret-row="DD_APP_KEY_PBSC"] [data-secret-row-status="open"]')).not.toBeNull();
+    // only the open row can be saved; each Save names its own row
+    expect(container.querySelectorAll("button[aria-label^='Save ']").length).toBe(1);
+    await act(async () => $("button[aria-label='Save DD_APP_KEY_PBSC']")!.click());
+    expect(hoisted.openEntry).toHaveBeenCalledWith("r1", "DD_APP_KEY_PBSC");
+    expect(container.querySelectorAll("[data-agent-secret-never-sees]").length).toBe(1);
+    expect(
+      container.querySelectorAll("button[aria-label='Save DD_APP_KEY_PBSC'], button").length,
+    ).toBeGreaterThan(2);
+    expect(container.innerHTML).not.toContain(SENTINEL);
+  });
+
   it("carries both warnings, in these words", async () => {
     await mount();
     expect($('[data-agent-secret-warning="agent"]')?.textContent).toBe(WRITTEN_BY_AGENT);
@@ -167,6 +208,39 @@ describe("the request card", () => {
       "Written by the agent. It may come from something it read; check the service and the address before you paste.",
     );
     expect(TRUST_THE_SCRIPTS).toBe("Only add a secret you'd trust the scripts you approve with.");
+  });
+});
+
+describe("the request reducer", () => {
+  const event = (e: Record<string, unknown>) => e as unknown as AgentEvent;
+  it("builds the rows, marks one stored, and clears the card when it resolves", () => {
+    let chat = reduceEvent(
+      createChat("c"),
+      event({
+        type: "secret-request",
+        requestId: "r1",
+        secrets: [
+          { name: "A_KEY", reason: "a", exists: false },
+          { name: "B_KEY", reason: "b", hint: "h", exists: true },
+        ],
+      }),
+    );
+    expect(chat.secretRequest?.secrets.map((r) => [r.name, r.stored, r.hint ?? null])).toEqual([
+      ["A_KEY", false, null],
+      ["B_KEY", false, "h"],
+    ]);
+    chat = reduceEvent(
+      chat,
+      event({ type: "secret-row-stored", requestId: "other", name: "A_KEY" }),
+    );
+    expect(chat.secretRequest?.secrets[0]?.stored).toBe(false);
+    chat = reduceEvent(chat, event({ type: "secret-row-stored", requestId: "r1", name: "A_KEY" }));
+    expect(chat.secretRequest?.secrets.map((r) => r.stored)).toEqual([true, false]);
+    chat = reduceEvent(
+      chat,
+      event({ type: "secret-resolved", requestId: "r1", outcome: "declined" }),
+    );
+    expect(chat.secretRequest).toBeNull();
   });
 });
 
@@ -185,6 +259,13 @@ describe("Writer's own approval of an online run", () => {
     viaShell: false,
   };
   const mountRun = () => act(async () => root.render(<SecretRunCard run={RUN} />));
+
+  it("says the agent is waiting only while a call waits on the card (D8)", async () => {
+    await mountRun();
+    expect($("[data-agent-waiting]")).toBeNull();
+    await act(async () => root.render(<SecretRunCard run={RUN} waiting />));
+    expect($("[data-agent-waiting]")?.textContent).toBe("The agent is waiting for your answer.");
+  });
 
   it("names the secrets, says the agent never sees them and warns the script can send them anywhere", async () => {
     await mountRun();
@@ -271,7 +352,7 @@ describe("Writer's own approval of an online run", () => {
     expect(menuItems()).toEqual([]);
     await act(async () => chevron().click());
     expect(menuItems()).toEqual(["Allow for this chat"]);
-    expect(document.querySelector("[data-split-button-note]")).toBeNull();
+    expect(document.querySelector("[data-row-menu-note]")).toBeNull();
     await act(async () => (document.querySelector("[role=menuitem]") as HTMLElement).click());
     expect(hoisted.answerRun).toHaveBeenLastCalledWith("run1", "for-chat");
     expect(menuItems()).toEqual([]);
@@ -280,9 +361,15 @@ describe("Writer's own approval of an online run", () => {
   it("says on the shell route, and only there, that the shell's programs can use the secrets", async () => {
     await act(async () => root.render(<SecretRunCard run={{ ...RUN, viaShell: true }} />));
     await act(async () => chevron().click());
-    expect(document.querySelector("[data-split-button-note]")?.textContent).toBe(
+    expect(document.querySelector("[data-row-menu-note]")?.textContent).toBe(
       "Programs the agent's shell starts in this chat can use these secrets too.",
     );
+    // the note is the item's description for a screen reader
+    const note = document.querySelector("[data-row-menu-note]")!;
+    expect(document.querySelector("[role=menuitem]")?.getAttribute("aria-describedby")).toBe(
+      note.id,
+    );
+    expect(note.id).not.toBe("");
   });
 
   it("the dropdown opens and closes from the keyboard, Escape closing it without denying", async () => {
@@ -331,6 +418,50 @@ describe("Writer's own approval of an online run", () => {
     expect(chat.secretAllowances).toEqual([]);
   });
 
+  /** Review M3: the row goes under the call the route named; a call that is not in the transcript
+   *  (or none named and none running) leaves a line of its own, not silence. */
+  it("a covered run is attached to the call the route named, else a line says it was used", () => {
+    const ev = (e: unknown) => e as AgentEvent;
+    const start = (id: string) =>
+      ev({
+        type: "tool-call-started",
+        toolCallId: id,
+        messageId: "m1",
+        tool: "run_python",
+        parentToolCallId: null,
+      });
+    let chat = reduceEvent(createChat("c"), start("t1"));
+    chat = reduceEvent(chat, start("t2"));
+    chat = reduceEvent(chat, ev({ type: "secret-run-covered", secrets: ["A"], toolCallId: "t1" }));
+    const blocks = chat.turns[chat.turns.length - 1]!.blocks;
+    expect(blocks.find((b) => b.id === "t1")).toMatchObject({ secretsUsed: ["A"] });
+    expect(blocks.find((b) => b.id === "t2")).not.toHaveProperty("secretsUsed");
+    expect(chat.localNotice ?? null).toBeNull();
+    // none named: the working run_python, not merely the newest tool of the turn
+    let mixed = reduceEvent(createChat("c"), start("t1"));
+    mixed = reduceEvent(
+      mixed,
+      ev({
+        type: "tool-call-started",
+        toolCallId: "t2",
+        messageId: "m1",
+        tool: "mcp__writer__search",
+        parentToolCallId: null,
+      }),
+    );
+    mixed = reduceEvent(mixed, ev({ type: "secret-run-covered", secrets: ["A"] }));
+    const rows = mixed.turns[mixed.turns.length - 1]!.blocks;
+    expect(rows.find((b) => b.id === "t1")).toMatchObject({ secretsUsed: ["A"] });
+    expect(rows.find((b) => b.id === "t2")).not.toHaveProperty("secretsUsed");
+    chat = reduceEvent(
+      chat,
+      ev({ type: "secret-run-covered", secrets: ["A", "B"], toolCallId: "gone" }),
+    );
+    expect(chat.localNotice).toBe("A, B used (allowed for this chat)");
+    const bare = reduceEvent(createChat("c"), ev({ type: "secret-run-covered", secrets: ["A"] }));
+    expect(bare.localNotice).toBe("A used (allowed for this chat)");
+  });
+
   it("the line names the secrets and Stop revokes by id", async () => {
     await act(async () =>
       root.render(<ChatAllowanceLine allowance={{ id: "a1", secrets: ["A", "B"] }} />),
@@ -338,6 +469,15 @@ describe("Writer's own approval of an online run", () => {
     expect($("[data-agent-chat-allowance]")?.textContent).toBe("A, B allowed for this chatStop");
     await act(async () => button("Stop").click());
     expect(hoisted.revoke).toHaveBeenCalledWith("a1");
+  });
+
+  it("shows a failed Stop inline", async () => {
+    hoisted.revoke.mockResolvedValueOnce("This allowance is gone");
+    await act(async () =>
+      root.render(<ChatAllowanceLine allowance={{ id: "a1", secrets: ["A"] }} />),
+    );
+    await act(async () => button("Stop").click());
+    expect($("[data-agent-allowance-problem]")?.textContent).toBe("This allowance is gone");
   });
 
   it("shows a failed answer and stays open", async () => {

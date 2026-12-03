@@ -335,15 +335,17 @@ pub enum SecretAnswer {
     Mute,
 }
 
-/// Answers an open secret request without a value. The name is the request's own (never the
-/// card's). Granting asks in a native dialog first (a plugin can call this command too) and is for
-/// this chat's project only.
+/// Answers an open secret request without a value. `Grant` is for one row of the card, named by
+/// `name` (one the request asked for, never an arbitrary one); `NotNow` and `Mute` are for the whole
+/// card. Granting asks in a native dialog first (a plugin can call this command too) and is for this
+/// chat's project only.
 #[tauri::command]
 #[specta::specta]
 pub async fn agent_answer_secret<R: Runtime>(
     chat_id: ChatId,
     request_id: String,
     answer: SecretAnswer,
+    name: Option<String>,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
 ) -> Result<(), AppError> {
@@ -351,17 +353,22 @@ pub async fn agent_answer_secret<R: Runtime>(
     let consumers = crate::features::live_secret_consumers(&app);
     blocking(move || {
         let sessions = sessions(&app)?;
-        let name = sessions
-            .open_secret_name(&label, &chat_id, &request_id)
-            .map_err(rejected)?;
         match answer {
             SecretAnswer::NotNow => sessions
-                .finish_secret(&label, &chat_id, &request_id, SecretOutcome::Declined)
+                .decline_secrets(&label, &chat_id, &request_id)
                 .map_err(rejected),
             SecretAnswer::Mute => sessions
                 .mute_secret_asks(&label, &chat_id, &request_id)
                 .map_err(rejected),
             SecretAnswer::Grant => {
+                let name = sessions
+                    .open_secret_row(
+                        &label,
+                        &chat_id,
+                        &request_id,
+                        &name.ok_or_else(|| AppError::Refused("which secret?".into()))?,
+                    )
+                    .map_err(rejected)?;
                 let consumer = consumers
                     .iter()
                     .find(|c| c.id == crate::secret_consumers::AGENT)
@@ -386,7 +393,7 @@ pub async fn agent_answer_secret<R: Runtime>(
                 )
                 .map_err(io)?;
                 sessions
-                    .finish_secret(&label, &chat_id, &request_id, SecretOutcome::Granted)
+                    .finish_secret_row(&label, &chat_id, &request_id, &name, SecretOutcome::Granted)
                     .map_err(rejected)
             }
         }
@@ -394,15 +401,16 @@ pub async fn agent_answer_secret<R: Runtime>(
     .await
 }
 
-/// Opens the secret-entry window for an open request card ("Save" or "Replace"): the value is
-/// typed there and stored for the agent in this chat's project, after the native confirmation. The
-/// card is told only by the request's own resolution (`secret-resolved`). Nothing about a value
-/// passes through this command.
+/// Opens the secret-entry window for a row of an open request card ("Save" or "Replace"): the
+/// value is typed there and stored for the agent in this chat's project, after the native
+/// confirmation. The card is told only by the request's own events (`secret-row-stored`,
+/// `secret-resolved`). Nothing about a value passes through this command.
 #[tauri::command]
 #[specta::specta]
 pub async fn agent_open_secret_entry<R: Runtime>(
     chat_id: ChatId,
     request_id: String,
+    name: String,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
 ) -> Result<(), AppError> {
@@ -410,7 +418,7 @@ pub async fn agent_open_secret_entry<R: Runtime>(
     blocking(move || {
         let agents = sessions(&app)?;
         let name = agents
-            .open_secret_name(&label, &chat_id, &request_id)
+            .open_secret_row(&label, &chat_id, &request_id, &name)
             .map_err(rejected)?;
         let project = agents
             .project_of(&label, &chat_id)
@@ -418,11 +426,12 @@ pub async fn agent_open_secret_entry<R: Runtime>(
             .to_string_lossy()
             .into_owned();
         let done: Box<dyn FnOnce(&crate::secret_entry::Saved) + Send> = {
-            let (app, label, chat_id, request_id) = (
+            let (app, label, chat_id, request_id, name) = (
                 app.clone(),
                 label.clone(),
                 chat_id.clone(),
                 request_id.clone(),
+                name.clone(),
             );
             Box::new(move |saved| {
                 let outcome = if saved.replaced {
@@ -431,7 +440,8 @@ pub async fn agent_open_secret_entry<R: Runtime>(
                     SecretOutcome::Saved
                 };
                 if let Ok(sessions) = sessions(&app) {
-                    let _ = sessions.finish_secret(&label, &chat_id, &request_id, outcome);
+                    let _ =
+                        sessions.finish_secret_row(&label, &chat_id, &request_id, &name, outcome);
                 }
             })
         };
@@ -612,9 +622,14 @@ pub async fn agent_resume<R: Runtime>(
 }
 
 #[derive(Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
 pub struct SnapshotReply {
     pub state: AgentSessionState,
     pub events: Vec<AgentEventEnvelope>,
+    /// The chat's "Allow for this chat" list now: session state, not only an event of the ring.
+    pub allowances: Vec<crate::agent::events::ChatAllowance>,
+    /// The cards a running call waits on now.
+    pub card_waits: Vec<crate::agent::events::CardWaitRow>,
 }
 
 /// Events with `seq > afterSeq` still in the ring (the last 2,000), plus the current state.
@@ -628,8 +643,16 @@ pub async fn agent_snapshot<R: Runtime>(
 ) -> Result<SnapshotReply, AppError> {
     let label = webview.label().to_string();
     blocking(move || {
-        let (state, events) = sessions(&app)?.snapshot(&label, &chat_id, after_seq);
-        Ok(SnapshotReply { state, events })
+        let sessions = sessions(&app)?;
+        let (state, events) = sessions.snapshot(&label, &chat_id, after_seq);
+        let allowances = sessions.allowances(&label, &chat_id);
+        let card_waits = sessions.card_waits(&label, &chat_id);
+        Ok(SnapshotReply {
+            state,
+            events,
+            allowances,
+            card_waits,
+        })
     })
     .await
 }

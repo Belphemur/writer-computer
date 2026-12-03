@@ -62,10 +62,12 @@ describe("agent event contract", () => {
       "subagent-started", // the runner resolves the role and the model
       "notice", // the transport's word on a start (no golden: no capture shows one)
       "secret-request", // the runner opens it for a request that came over the socket
+      "secret-row-stored", // the runner marks one row of a request card stored
       "secret-run-request", // the runner opens it when an online run asks for secrets
       "secret-resolved", // the runner closes it when the card is answered
       "chat-secret-allowances", // the runner lists the chat's "Allow for this chat" (D7)
       "secret-run-covered", // the runner notes a run an allowance covered (D7)
+      "card-waiting", // the runner says a running call waits on a card (D8)
       "retrying", // a retry is not in the goldens (synthetic mapper tests cover it)
     ]);
     for (const t of AGENT_EVENT_TYPES) {
@@ -134,6 +136,8 @@ describe("agent event contract", () => {
         case "subagent-status":
           return e.status;
         case "secret-request":
+          return e.secrets.map((r) => r.name).join(",");
+        case "secret-row-stored":
           return e.name;
         case "secret-run-request":
           return e.secrets.join(",");
@@ -143,6 +147,8 @@ describe("agent event contract", () => {
           return e.allowances.map((a) => a.id).join(",");
         case "secret-run-covered":
           return e.secrets.join(",");
+        case "card-waiting":
+          return e.cardId;
         default: {
           const never: never = e;
           return never;

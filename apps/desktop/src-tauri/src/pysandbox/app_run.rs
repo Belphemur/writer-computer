@@ -13,9 +13,29 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// How long a socket call that runs a script waits for it: its install (180 s) and its script (300 s
-/// at most); a call that waits for the user's answer returns at once, so the wait is the run's own.
-/// The one constant for `python:run_online` and `skills:run`.
+/// at most), after the wait for the user's answer (`CARD_WAIT`, ADR 2026-12-02 addendum D8) that
+/// the call may have spent first. The one constant for `python:run_online` and `skills:run`.
 pub const RUN_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The longest a run can take once it starts: its script's timeout and, with dependencies, the
+/// install before it. What a call that waited on a card checks against its route's remaining time
+/// (`ipc::Budget`) before it runs inline.
+pub fn worst_case(timeout: std::time::Duration, has_dependencies: bool) -> std::time::Duration {
+    let install = if has_dependencies {
+        super::Limits::default().install_timeout
+    } else {
+        std::time::Duration::ZERO
+    };
+    timeout + install
+}
+
+/// What a call answers when the user approved during its wait but the run no longer fits in the
+/// route's time: the approval is in place, so the same call again runs at once.
+pub fn approved_call_again(tool: &str) -> String {
+    format!(
+        "The user approved this run. It would not finish inside the time this call has left: call {tool} again with exactly the same arguments and it runs now."
+    )
+}
 
 /// Why a run cannot have the network, or `None` when it can: not on Linux (its sandbox cannot keep
 /// a script from localhost and the host's local sockets while the network is on, ADR 2026-11-30),

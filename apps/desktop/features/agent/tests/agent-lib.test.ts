@@ -212,6 +212,7 @@ describe("event pump", () => {
     const snapshot = vi.fn(async ({ afterSeq }: { afterSeq: number }) => ({
       state: "running" as const,
       events: [env("c", 2), env("c", 3)].filter((e) => e.seq > afterSeq),
+      allowances: [],
     }));
     const { p, batches, frame } = pump(snapshot);
     p.push(env("c", 1));
@@ -223,6 +224,29 @@ describe("event pump", () => {
     frame();
     expect(snapshot).toHaveBeenCalledWith({ chatId: "c", afterSeq: 1 });
     expect(texts(batches)).toEqual(["1", "2", "3", "4", "5"]);
+  });
+
+  it("a resync hands the chat's allowances to the store, not only the events", async () => {
+    const allowances = [{ id: "a1", secrets: ["JIRA_TOKEN"] }];
+    const cardWaits = [{ cardId: "r1", command: "skill_update", toolCallId: null }];
+    const snapshot = vi.fn(async () => ({
+      state: "idle" as const,
+      events: [],
+      allowances,
+      cardWaits,
+    }));
+    const onResync = vi.fn();
+    const p = createEventPump({
+      snapshot,
+      onBatch: () => {},
+      onResync,
+      schedule: (f) => f(),
+    });
+    p.push(env("c", 1));
+    p.push(env("c", 4)); // a gap: the ring may have dropped the event that announced the allowance
+    await vi.waitFor(() =>
+      expect(onResync).toHaveBeenCalledWith("c", "idle", allowances, cardWaits),
+    );
   });
 
   it("a failed snapshot does not stall the stream", async () => {
@@ -246,7 +270,7 @@ describe("event pump", () => {
   });
 
   it("a stream starting above seq 1 is a gap; setLastSeq declares what is already applied", async () => {
-    const a = pump(vi.fn(async () => ({ state: "idle" as const, events: [] })));
+    const a = pump(vi.fn(async () => ({ state: "idle" as const, events: [], allowances: [] })));
     a.p.push(env("c", 3));
     await vi.waitFor(() => expect(a.snapshot).toHaveBeenCalled());
     const b = pump();
