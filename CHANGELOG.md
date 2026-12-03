@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Skills: a skill create or update the agent runs through the shell now shows its review card under the call, so it can be approved; a pending review shows again after the chat pane reloads.
 - Agent: Python has one tool, `run_python`, with an `online` flag (secrets imply it). With Network off for Python, an online run is refused with a message saying where to turn it on. An online run asks on a card in the app whatever the chat's mode; Always allow is offered only for runs that use no secrets.
 - Git: Writer's Git login is handed only to the Git that Writer itself started. Running Writer's credential helper from a shell, or from a program the vault's Git config or hooks start, gets nothing. A repository whose config runs programs or redirects requests is refused with a clear line. A sync with Writer closed that needs your login says "Open Writer to sync with your login".
 - Skills: Open SKILL.md opens the skill in a new tab beside Settings, and Open and Reveal work for global skills too; a failure shows on the page instead of silently reloading it. Fix skills counts the skills the agent can repair and says how many it can't (reached through a link or in .claude). A fix to a skill reached through a link reloads the chats that use it.

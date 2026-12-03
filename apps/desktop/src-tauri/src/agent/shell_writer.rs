@@ -169,6 +169,18 @@ mod tests {
         assert!(one("writer run_python code=- <<'EOF' && rm x\nx\nEOF").is_none());
     }
 
+    /// The cause of the missing skill cards: a `skill_update` whose quoted value spans lines is no
+    /// bare call (only a single-quoted heredoc may), so its row is a plain shell row and carries no
+    /// `writerCommand`. Its card then comes from the result's outcome marker, not from this
+    /// classification (`agent-tool-cards.ts`, `resolveToolCard`).
+    #[test]
+    fn a_multi_line_quoted_value_is_a_plain_shell_call() {
+        // an escaped `\n` stays on one line: a bare call
+        assert!(one(r##"writer skill_update name=jira body="# Jira\nuse it""##).is_some());
+        // a real line break inside the quotes: a plain shell call
+        assert!(one("writer skill_update name=jira body=\"# Jira\nuse it\"").is_none());
+    }
+
     #[test]
     fn anything_beside_the_call_makes_it_a_plain_shell_call() {
         for text in [

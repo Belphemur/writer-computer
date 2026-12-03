@@ -7,6 +7,7 @@ import { createElement, useEffect, useState, type ComponentType } from "react";
 import { defineFeature } from "@/lib/features/registry";
 import type { ToolCardProps } from "@/lib/features/agent-tool-cards";
 import manifest from "../feature.json";
+import { parseOutcome } from "./lib/outcome";
 
 export const SKILLS_SECTION_ID = "skills";
 
@@ -38,6 +39,14 @@ export default defineFeature({
       order: 31,
       load: () => import("./components/skills-section").then((m) => ({ default: m.SkillsSection })),
     },
-    agentToolCards: [{ id: "skills.tool-cards", commands: CARD_COMMANDS, Card: lazyCard() }],
+    agentToolCards: [
+      {
+        id: "skills.tool-cards",
+        commands: CARD_COMMANDS,
+        Card: lazyCard(),
+        // a shell call that is not a bare `writer` call still ends with the outcome marker
+        commandOfResult: (result) => parseOutcome(result)?.tool,
+      },
+    ],
   },
 });

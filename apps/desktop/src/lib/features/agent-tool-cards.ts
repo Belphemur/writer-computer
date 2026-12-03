@@ -23,6 +23,11 @@ export interface AgentToolCardContribution {
   /** The commands of Writer's server this card is for. */
   commands: readonly string[];
   Card: ComponentType<ToolCardProps>;
+  /** The command a tool result is the answer of, read from the structured data the result ends
+   *  with, `undefined` when it is none of this card's. It is how a call the pane could not tie to a
+   *  command (a shell call that is not a bare `writer <command>`: a multi-line value, a pipe) still
+   *  gets its card: the card is never invisible for the route the call took. */
+  commandOfResult?: (result: string) => string | undefined;
 }
 
 export type OwnedAgentToolCard = AgentToolCardContribution & { owner: string };
@@ -33,4 +38,23 @@ export const agentToolCardContributions = new OwnedRegistry<OwnedAgentToolCard>(
  *  is off). */
 export function toolCardFor(command: string): ComponentType<ToolCardProps> | undefined {
   return agentToolCardContributions.list().find((c) => c.commands.includes(command))?.Card;
+}
+
+/** The card of a row: by the command it is known to be (an MCP call, a bare shell call), else by
+ *  what its result says it answered (`commandOfResult`). One rule for every card a feature
+ *  contributes, whatever route the call took. */
+export function resolveToolCard(
+  command: string | undefined,
+  result: string | null,
+): { command: string; Card: ComponentType<ToolCardProps> } | undefined {
+  if (command) {
+    const Card = toolCardFor(command);
+    return Card && { command, Card };
+  }
+  if (result === null) return undefined;
+  for (const c of agentToolCardContributions.list()) {
+    const found = c.commandOfResult?.(result);
+    if (found && c.commands.includes(found)) return { command: found, Card: c.Card };
+  }
+  return undefined;
 }

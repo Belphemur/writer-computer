@@ -22,7 +22,7 @@ import {
   type ToolKind,
 } from "@features/agent/web/lib/tool-kinds";
 import { viaShellLabel } from "@features/agent/web/lib/shell-writer";
-import { toolCardFor } from "@/lib/features/agent-tool-cards";
+import { resolveToolCard } from "@/lib/features/agent-tool-cards";
 import { useChatId } from "@features/agent/web/lib/chat-id-context";
 import { Ico } from "./agent-icon";
 import { Spinner } from "@/components/spinner";
@@ -108,9 +108,8 @@ export function ToolRow({ block, nested }: { block: ToolBlock; nested?: boolean 
     ? viaShellLabel(viaShell, running)
     : toolLabel(block.tool, block.input, running);
   // a feature's card for a command of Writer's own server (`agentToolCards`), if one is on
-  const command = writerCommandOf(block.tool) ?? viaShell?.command;
+  const card = resolveToolCard(writerCommandOf(block.tool) ?? viaShell?.command, block.output);
   const cardInput = viaShell ? viaShell.input : block.input;
-  const Card = command ? toolCardFor(command) : undefined;
   const kind = viaShell ? writerCommandKind(viaShell.command) : toolKind(block.tool);
   return (
     <div data-agent-tool data-status={block.status} className={nested ? "pl-4" : undefined}>
@@ -143,8 +142,8 @@ export function ToolRow({ block, nested }: { block: ToolBlock; nested?: boolean 
           )}
         </div>
       )}
-      {Card && command && (
-        <Card command={command} input={cardInput} result={block.output} chatId={chatId} />
+      {card && (
+        <card.Card command={card.command} input={cardInput} result={block.output} chatId={chatId} />
       )}
     </div>
   );
