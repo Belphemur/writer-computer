@@ -22,7 +22,6 @@ use super::files::Outgoing;
 use super::mcp_menu::Switches;
 use super::permission_update::updated_permissions;
 use super::ports::{AgentPorts, ChatSessionInfo};
-use super::secret_approval;
 use super::session::{EventLog, Shared, Sink, Timing};
 use super::sub_tracker::{Author, Decided, SubTracker};
 use super::subagents::resolve_launch;
@@ -220,9 +219,6 @@ struct PendingPerm {
     /// An open question card (`AskUserQuestion`): the call it belongs to. It is answered by
     /// [`Session::answer_question`], never by a permission decision, and is as busy as a card.
     question: Option<QuestionPending>,
-    /// The secrets of a call that uses some (`secret_approval`): "Always allow" remembers them for
-    /// the project in the secrets store instead of a backend rule. `None` for any other request.
-    secrets: Option<Vec<String>>,
 }
 
 /// How long an "Allow once" ticket lives: the agent's retry follows the answer, not a day later.
@@ -234,6 +230,8 @@ struct OpenRun {
     request_id: String,
     names: Vec<String>,
     digest: String,
+    /// The call came by the agent's shell: no standing approval covers it.
+    via_shell: bool,
 }
 
 /// "Allow once": good for one call with these secrets and this digest, until `expires`.
@@ -910,56 +908,7 @@ impl Session {
         });
     }
 
-    /// The requests of calls that use stored secrets, settled before the session lock is taken
-    /// (the store is the Keychain): one the user already approved for this project, for every
-    /// secret it names, is allowed here and never shown; any other keeps its card, with Writer's
-    /// own "Always allow" in place of the backend's rule (which would allow every later call, with
-    /// any secret).
-    fn settle_secret_requests(&self, events: &mut Vec<AgentEvent>) {
-        let tools = self.backend.tools();
-        let mut allowed: Vec<(String, Value)> = Vec::new();
-        events.retain_mut(|ev| {
-            let AgentEvent::PermissionRequest {
-                request_id,
-                tool,
-                input,
-                suggestions,
-                ..
-            } = ev
-            else {
-                return true;
-            };
-            let Some(names) = secret_approval::secrets_of_call(tools, tool, input) else {
-                return true;
-            };
-            // A call that names secrets is let through here: Writer's own approval is asked when it
-            // asks the app for the values (`approve_run`), decided in the app, so no permission
-            // mode, rule or card of the backend can skip it and none asks a second time. A call that
-            // names none (offline-looking online run) keeps the backend card, with Writer's own
-            // "Always allow" for the project.
-            if !names.is_empty() || self.ports.approvals().approved(&self.cwd, &names) {
-                allowed.push((request_id.clone(), input.clone()));
-                return false;
-            }
-            *suggestions = vec![secret_approval::suggestion()];
-            true
-        });
-        for (request_id, input) in allowed {
-            log::info!(target: "agent", "agent: a call with approved secrets is allowed");
-            self.transport.answer_permission(
-                &request_id,
-                PermissionReply::Allow {
-                    input: &input,
-                    persist: None,
-                    rules: None,
-                    suggestions: &[],
-                },
-            );
-        }
-    }
-
-    fn on_mapped(self: &Arc<Self>, gen: u64, mut out: Mapped) {
-        self.settle_secret_requests(&mut out.events);
+    fn on_mapped(self: &Arc<Self>, gen: u64, out: Mapped) {
         let tools = self.backend.tools();
         let mut started: Option<ChatSessionInfo> = None;
         // snapshots to take and the turn to finish happen after the lock is released (file IO)
@@ -1350,11 +1299,6 @@ impl Session {
                             .clone()
                             .filter(|_| self.backend.tools().is_shell(tool)),
                         question: None,
-                        secrets: secret_approval::secrets_of_call(
-                            self.backend.tools(),
-                            tool,
-                            input,
-                        ),
                     },
                 );
                 if g.state != AgentSessionState::Cancelling {
@@ -1373,7 +1317,6 @@ impl Session {
                         input: Value::Null,
                         suggestions: vec![],
                         command_call: None,
-                        secrets: None,
                         question: Some(QuestionPending {
                             tool_call_id: tool_call_id.clone(),
                         }),
@@ -2435,31 +2378,6 @@ impl Session {
         rules: Option<Vec<String>>,
         message: Option<String>,
     ) -> Result<(), String> {
-        // "Always allow" for a call that uses secrets goes to the secrets store, outside the
-        // session lock; the request then continues as an "Allow once" (no backend rule)
-        let to_remember = if decision == PermissionDecision::Allow
-            && persist == Some(PermissionPersist::Project)
-        {
-            self.inner
-                .lock()
-                .pending
-                .get(request_id)
-                .and_then(|p| p.secrets.clone())
-        } else {
-            None
-        };
-        let persist = match to_remember {
-            Some(names) => {
-                // a store that cannot be written leaves the request open and remembers nothing
-                self.ports
-                    .approvals()
-                    .approve(&self.cwd, &names)
-                    .map_err(approval_error)?;
-                log::info!(target: "agent", "agent: approved {} secret(s) for a project", names.len());
-                None
-            }
-            None => persist,
-        };
         let mut g = self.inner.lock();
         if g.live_gen.is_none() {
             return Err("this chat has no running process".into());
@@ -2600,7 +2518,7 @@ impl Session {
         Ok(request_id)
     }
 
-    /// Writer's own approval of an online run that uses `names`, for the call whose script and
+    /// Writer's own approval of an online run that uses `names` (none: an online run with no secret), for the call whose script and
     /// arguments hash to `digest`. `Ok(true)`: the call may have the values now (a one-shot ticket
     /// for exactly this call was consumed; no standing approval covers a run that names a secret). `Ok(false)`: a card is open (or was just opened) and the call must wait;
     /// no value is handed over. Decided here, in the app: the backend's permission mode is never
@@ -2676,8 +2594,9 @@ impl Session {
             request_id: request_id.clone(),
             names: names.to_vec(),
             digest: digest.to_string(),
+            via_shell: route == crate::ipc::ToolRoute::Shell,
         });
-        log::info!(target: "agent", "agent: asked the user to approve {} secret(s) for a run", names.len());
+        log::info!(target: "agent", "agent: asked the user to approve a run with {} secret(s)", names.len());
         self.log.push(AgentEvent::SecretRunRequest {
             request_id,
             secrets: names.to_vec(),
@@ -2695,21 +2614,34 @@ impl Session {
         request_id: &str,
         answer: SecretRunAnswer,
     ) -> Result<(), String> {
-        let (names, digest) = {
+        let (names, digest, via_shell) = {
             let g = self.inner.lock();
             let open = g
                 .run_open
                 .as_ref()
                 .filter(|o| o.request_id == request_id)
                 .ok_or_else(|| "unknown or already answered request".to_string())?;
-            (open.names.clone(), open.digest.clone())
+            (open.names.clone(), open.digest.clone(), open.via_shell)
         };
+        // "Always allow" is for a run that names no secret, on the agent's own route: the project's
+        // approval goes to the secrets store, outside the session lock; a store that cannot be
+        // written leaves the card open and remembers nothing
+        if answer == SecretRunAnswer::Always {
+            if !names.is_empty() || via_shell {
+                return Err("this run cannot be allowed for good".into());
+            }
+            self.ports
+                .approvals()
+                .approve(&self.cwd, &names)
+                .map_err(approval_error)?;
+            log::info!(target: "agent", "agent: approved online runs without secrets for a project");
+        }
         let mut g = self.inner.lock();
         if g.run_open.take_if(|o| o.request_id == request_id).is_none() {
             return Err("unknown or already answered request".into());
         }
         let outcome = match answer {
-            SecretRunAnswer::Once => {
+            SecretRunAnswer::Once | SecretRunAnswer::Always => {
                 g.tickets.push(Ticket {
                     key: run_key(&names, &digest),
                     expires: Instant::now() + TICKET_TTL,
@@ -2718,9 +2650,16 @@ impl Session {
             }
             SecretRunAnswer::Deny => SecretOutcome::Denied,
         };
+        let what = if names.is_empty() {
+            "the run"
+        } else {
+            "the secrets for the run"
+        };
         g.secret_notes.push(match outcome {
-            SecretOutcome::Denied => "The user denied the secrets for the run.".to_string(),
-            _ => "The user approved the secrets for the run: call run_python_online again with the same arguments.".to_string(),
+            SecretOutcome::Denied => format!("The user denied {what}."),
+            _ => {
+                format!("The user approved {what}: call run_python again with the same arguments.")
+            }
         });
         self.log.push(AgentEvent::SecretResolved {
             request_id: request_id.to_string(),

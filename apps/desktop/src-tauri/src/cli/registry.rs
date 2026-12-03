@@ -42,19 +42,27 @@ pub struct CommandSpec {
     /// answers Writer's own tools itself still asks for it (like for `open_world`). The MCP
     /// `destructiveHint` stays `true` for every write. Set by `destroys` in the `cmd!` macro.
     pub destructive: bool,
-    /// The flag that makes one call destructive though the command is not (`overwrite` on
-    /// `create`): a backend that answers Writer's tools itself asks for a call that sets it, or
-    /// whose arguments it cannot see.
-    pub destroys_when: Option<&'static str>,
+    /// The arguments (flags or parameters) that make one call ask though the command does not:
+    /// `overwrite` on `create`, `online` and `secrets` on `run_python`. The one source of an
+    /// input-dependent permission, read through [`CommandSpec::asked_by`]. Who asks depends on
+    /// `approves_in_app`: for a command that does not, the backend asks for such a call
+    /// ([`crate::cli::mcp::ToolSpec::backend_asks`]: OpenCode's `ModePolicy`; the command is no
+    /// allow rule's); for one that does, the app asks, in the command itself, whatever the
+    /// backend's mode (`run_python`: its card, a ticket or the project's "Always allow").
+    pub asks_when: &'static [&'static str],
     /// An extra condition on the command being available, checked where the feature switch is: a
     /// reason it is not (a setting is off, the OS cannot), `None` when it is. While it gives one the
     /// command reports it instead of running and is not served as a tool.
     pub gate: Option<fn(&super::Env) -> Option<String>>,
+    /// What the tool's description says in this environment, appended to `summary` in the tool
+    /// list (a setting the model should know: whether the network is available). `None`: the
+    /// summary alone. Never part of `help`, which is the same everywhere.
+    pub note: Option<fn(&super::Env) -> String>,
     /// Flags the MCP tool sets unless the caller gives `false` (the tool schema says `default:
     /// true`): a flag an agent should not have to remember (`score` on `search`). The command
     /// line is unchanged.
     pub mcp_default_flags: &'static [&'static str],
-    /// The parameter that names stored secrets the call uses, one per line (`run_python_online`'s
+    /// The parameter that names stored secrets the call uses, one per line (`run_python`'s
     /// `secrets`). The agent's permission card reads it from the registry, so it names the secrets
     /// a call uses and remembers "Always allow" per secret without knowing any one tool.
     pub secret_param: Option<&'static str>,
@@ -64,21 +72,53 @@ pub struct CommandSpec {
     /// `WRITER_CHAT`), refused from any other shell (ADR 2026-12-02 "Deliver Writer's tools as
     /// each backend's own plugin").
     pub agent_only: bool,
-    /// A write that does not change anything by itself: the call goes to the running app, which
-    /// shows the user a card and writes only when the user approves (`skill_create`, `skill_run`).
-    /// The backend therefore never asks, in any permission mode: Claude lists the tool in its
-    /// allowed tools, OpenCode answers it itself. It is still a write for read-only roles and for
-    /// Plan mode, which never get it.
+    /// The call goes to the running app, which shows the user a card and acts only when the user
+    /// approves (`skill_create`, `skill_run`, and `run_python` for a call that sets one of its
+    /// `asks_when`). The backend therefore never asks, in any permission mode: Claude lists the
+    /// tool in its allowed tools, OpenCode answers it itself. A write stays a write for read-only
+    /// roles and for Plan mode, which never get it.
     pub approves_in_app: bool,
 }
 
 impl CommandSpec {
+    /// Does this call set one of the arguments that make it ask (`asks_when`)? What the command
+    /// itself reads when the app asks (`run_python`). The arguments are read as the JSON the MCP
+    /// route carries (a flag given is `true`, a parameter its text), through the one predicate
+    /// [`asks_in`] that `ToolSpec::backend_asks` uses too.
+    pub fn asked_by(&self, args: &super::args::Args) -> bool {
+        asks_in(self.asks_when, &args.as_json())
+    }
+
     /// Does a call need the chat that makes it (a card in that chat, a secret named by a run)?
     /// What OpenCode serves as its plugin's tools instead of through the shared MCP server, whose
     /// requests do not name a chat (ADR 2026-12-02).
     pub fn chat_bound(&self) -> bool {
         self.agent_only || self.secret_param.is_some()
     }
+}
+
+/// Is this argument value "set"? The one definition of every `asks_when` check: absent, null,
+/// `false` and a blank string are not; anything else is.
+pub fn value_is_set(v: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.trim().is_empty(),
+        _ => true,
+    }
+}
+
+/// Does a call with these arguments set any of `asks_when`? Arguments that are not an object are
+/// not understood, so they count (fail closed). The one predicate of [`CommandSpec::asked_by`]
+/// and `ToolSpec::backend_asks`.
+pub fn asks_in(asks_when: &[&str], args: &serde_json::Value) -> bool {
+    let Some(map) = args.as_object() else {
+        return true;
+    };
+    asks_when
+        .iter()
+        .any(|a| map.get(*a).is_some_and(value_is_set))
 }
 
 pub(crate) const fn p(name: &'static str, desc: &'static str) -> ParamSpec {
@@ -190,8 +230,9 @@ macro_rules! cmd {
             feature: None,
             open_world: false,
             destructive: $crate::cli::registry::destructive!($access),
-            destroys_when: None,
+            asks_when: &[],
             gate: None,
+            note: None,
             mcp_default_flags: &[],
             secret_param: None,
             agent_only: false,
@@ -295,7 +336,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         cmd_notes::read
     ),
     CommandSpec {
-        destroys_when: Some("overwrite"),
+        asks_when: &["overwrite"],
         ..cmd!(
         "create",
         "Content",

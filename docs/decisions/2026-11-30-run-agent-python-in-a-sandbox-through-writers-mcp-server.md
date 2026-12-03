@@ -100,3 +100,30 @@ Spec: [agent-python-sandbox-spec.md](../../SPECs/agent-python-sandbox-spec.md). 
 - Landlock without UDP (reviewed: seccomp also denies io_uring and x32): fail closed with a seccomp `socket()` filter through `libc` (no new crate) for offline runs, and no online runs under Landlock. Refusing every offline run under Landlock-only was the alternative; the filter is about forty lines and removes the gap.
 - Environment cache: bounded by count (8) and size (2 GiB), least recently used first, trimmed after each build; stale and interrupted builds are swept.
 - macOS online no longer opens `network*`: it reached every unix socket the user owns (password-manager and SSH agents, Writer's `ipc.sock`) and listened on localhost; now only `network-outbound (remote ip)` with localhost denied.
+
+## Addendum (2026-12-03, decided with the maintainer): one `run_python` tool
+
+The maintainer, 2026-12-03: "we should avoid having two different command, just one and check the setting if online mode is enabled to simplify agent UX and clear refusal if online is disabled."
+
+- **One tool, `run_python`**, on every route: MCP, OpenCode's plugin tool, and `writer run_python` in the shell. `run_python_online` is removed, with no alias. The bundled skills, the guidance (`features/python/rust/guidance.rs`), the tool tables, the permission answers and OpenCode's plugin list change with it, and `BUNDLE_VERSION` is bumped.
+- **A run asks for the network per call:** `online=true`. `secrets=...` implies it.
+- **The setting decides** (`agent.python.network`, and Linux, where online runs stay refused). The tool is always listed, and its description says whether the network is available. A call that asks for the network while it is off is refused with one clear line, and nothing runs: "Network is off for Python: turn it on in Settings > Agent > Python, or run without online=true."
+- **Approval follows the call, not the tool name:**
+  - an offline run is a read and asks nothing;
+  - an online run asks every call, as `run_python_online` did. Writer's permission answer reads the input;
+  - a run with secrets opens Writer's own card.
+  - The rule lives in one place, shared by Rust and the web tool table. The tool table has no per-name special case.
+- **One route per session** (ADR 2026-12-02 "Deliver Writer's tools as each backend's own plugin"). Because the tool can carry secrets, it is chat-bound: on OpenCode, `run_python` is the plugin's tool and leaves the MCP list. On Claude it stays on MCP, with the shell fallback.
+- **Decided by the lead, 2026-12-03, review: the app approves, no backend mode is consulted.** `run_python` stays in Claude's allowed tools and OpenCode answers it itself, so no mode (`dontAsk`, plan, auto, default) denies or prompts for it. A call that sets `online` or `secrets` is run by the app, which asks on Writer's own card: an online run with no secret offers Allow once, Always allow (for the project, the agent's own route only) and Deny; a run with secrets keeps the secret card with no Always allow. An offline call goes through. `CommandSpec::asks_when` stays the one source of which arguments ask; `approves_in_app` says the app, not the backend, asks (for a command without it, the backend asks, as for `create overwrite`).
+- A read-only role may ask for an online or secret run (decided by the lead, 2026-12-03, review): it holds `run_python` among its reads, and the app's card gates the call; a test pins it (`roles.rs`).
+- Decided during the work: (1) the permission rule is a registry field (`asks_when`), not a field of the shared tool-table JSON, because the web decides no permission; (2) on Linux the refusal reads "Network is not available for Python on Linux yet: run without online=true."; (3) `online` is a boolean flag (`writer run_python online code=...` in a shell; `online=true` and `online=false` work too, one grammar rule for every flag).
+
+## Addendum (2026-12-03, decided with the maintainer): always uv, and `requests` always available
+
+The maintainer, 2026-12-03: "Also requests should be supported and we should under the hood always use uv".
+
+- **Every run goes through uv**, `run_python`, `skill_run` and the shell rewrites alike. Writer uses uv's own managed Python, so the system or Homebrew Python never matters. `agent.python.binary` is removed.
+- **What a run's environment holds:** a small default set, which starts with `requests`, plus the call's `dependencies`, plus the script's PEP 723 header (`skill_run`, Skills ADR addendum of the same day). The environment cache (count- and size-bounded, LRU) is keyed by the resolved set. The default set lives in one list in `pysandbox`. Adding to it is a change to this ADR.
+- **The network is used to install packages only, outside the sandbox,** as today. An offline run stays offline.
+- **If uv is missing**, the run is refused with one line: "Writer runs Python with uv, which isn't installed: brew install uv (or see docs.astral.sh/uv)." Bundling uv inside the app would be a new dependency. It is the maintainer's decision, listed in TODOS.
+- The spec (`SPECs/agent-python-sandbox-spec.md`) and the bundled `writer-python` skill say this. The skill drops its advice to avoid third-party packages.

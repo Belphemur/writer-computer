@@ -297,11 +297,6 @@ export function permissionChoices(
   ticked?: readonly string[],
 ): PermissionChoice[] {
   const out: PermissionChoice[] = [];
-  // a call of a secret-taking tool that names none: Writer's own choice, remembered per project in
-  // the keychain (`secret_approval.rs`), never a backend rule
-  if (suggestions.some((x) => x.type === "writerApproval")) {
-    return [{ persist: "project", label: "In this project", rule: null }];
-  }
   const primary = primaryRules(suggestions);
   if (primary) {
     const chips = ruleChips(suggestions);

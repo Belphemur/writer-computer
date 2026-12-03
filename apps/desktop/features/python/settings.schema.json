@@ -13,8 +13,8 @@
     },
     {
       "key": "agent.python.network",
-      "label": "Python online runs",
-      "description": "Let agents use run_python_online, scripts with network access. It asks every time; macOS only for now. Off: scripts run offline; dependencies are still installed first.",
+      "label": "Python network",
+      "description": "Let run_python give a script the network when a call asks (online=true). It asks every time; macOS only for now. Off: such a call is refused; scripts run offline; dependencies are still installed first.",
       "category": "Agent",
       "type": "boolean",
       "scope": "global",

@@ -19,7 +19,7 @@ pub const AGENT: &str = "agent";
 #[macro_export]
 macro_rules! never_sees {
     () => {
-        "You never see a secret's value: only Writer stores it and puts it in the environment of approved run_python_online runs. You only use the name."
+        "You never see a secret's value: only Writer stores it and puts it in the environment of approved run_python runs that use the network. You only use the name."
     };
 }
 

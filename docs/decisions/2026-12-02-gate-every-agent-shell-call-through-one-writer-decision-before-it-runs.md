@@ -123,3 +123,39 @@ So Writer can't reliably stop a shell call that runs a skill's script, runs Pyth
 - [ ] Read-only commands still run with no card on both backends.
 - [ ] No file is written outside Writer's app data. No log line holds a command.
 - [ ] `vp check`, `vp test run`, `cargo test`, `cargo clippy -- -D warnings`, `cargo fmt --check` and `node scripts/check-adr.cjs --dir docs/decisions` pass.
+
+## Addendum (2026-12-03, decided with the maintainer): Python in the shell runs in the sandbox
+
+The maintainer, 2026-12-03, on rewriting the shell's `python` into the sandbox: "Yes one liner is good, and yes we should build it."
+
+- **A fourth outcome: `Rewrite { command, note }`.** Rule 2 no longer denies plain Python. It rewrites it to `writer run_python` (one tool, Python sandbox ADR addendum 2026-12-03), offline. The rewrite applies to these forms:
+  - `python3 -c '…'`;
+  - `python3 file.py [args]`, with the file given to the run;
+  - `python3 - <<'TAG' … TAG`.
+
+  It covers `python` and `python3` by any path, and behind `env`. The command must be that alone: no pipe, `&&`, `;`, redirection, command substitution or variable expansion.
+
+- **Anything else stays denied, with a reason:**
+  - a compound or unparsable Python command: "Run Python with run_python; the shell runs only a plain python3 command";
+  - `pip`, `uv run` and `uvx`: "Declare packages in run_python".
+- **The agent's output starts with one line:** "Ran in Writer's Python sandbox (no network; writes go to <run folder>)." It continues with "For network, call run_python with online=true." while the network setting is on, or with "Network is off in Settings > Agent > Python." while it is off. A failure the sandbox causes can then be understood without a retry loop.
+- **Claude:** the `PreToolUse` hook answer carries the rewritten command (`updatedInput`).
+- **OpenCode:** the permission flow can't change a command. Writer's generated plugin asks Writer from `tool.execute.before` for the shell tool and applies the command Writer returns. The decision stays in Rust, and the JS only copies it.
+- **The vectors** (`shared/shell-gate-vectors.json`) gain the rewrite cases, the compound refusals and the exact note.
+
+## Addendum (2026-12-03, decided with the maintainer): a skill script run in the shell becomes `skill_run`
+
+The maintainer, 2026-12-03, on skills written to run outside Writer: "This kind of issue is going to be present for a lot of existing skills that are meant to run outside Writer before and need to be migrated to run into Writer", choosing all three layers of the plan (this one, and the two in the Skills ADR addendum of the same day).
+
+- **Rule 1 rewrites instead of denying** when the command is a plain run of a script inside a listed skill folder:
+  - `uv run [--with …] [-q] <skill>/scripts/<file>.py [args]`;
+  - `python3 <skill>/scripts/<file>.py [args]`;
+  - the same after `cd <skill folder> &&`;
+  - a shell function or alias the skill's body defines for that run, when the gate can resolve it to one of these forms.
+
+  The rewrite is `writer skill_run skill=<name> script=scripts/<file>.py args=…`, offline unless the skill declares `writer-network: online`. The skill's card and its "Always allow" apply as for a direct `skill_run`.
+
+- `uv run --with <pkg>` packages that the script's own PEP 723 header doesn't declare are named in the note, so the agent can add them to the header.
+- Everything else under a skill folder stays denied with the redirect to `skill_run`, as before: a pipe, a compound command, an unknown script, or a script outside `scripts/`.
+- **The note line** is the one of the Python rewrite, naming the skill: "Ran <skill>'s <script> with skill_run (Writer's Python sandbox; …)".
+- **The vectors** gain the skill cases: `uv run` with and without `--with`, `cd … &&`, an absolute path to the skill folder, and a path through a link.

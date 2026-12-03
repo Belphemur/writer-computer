@@ -3,8 +3,9 @@
 //! lets the shell keep them (`agent.python.shell`). Said once here, delivered by the core to the
 //! Writer system block, the MCP `initialize` answer and each backend's permission rules.
 //!
-//! Promised only when the tool can run: the sandbox and a runtime are found. `run_python_online`
-//! is named, and `curl` and `wget` denied, only while that tool is served.
+//! Promised only when the tool can run: the sandbox and a runtime are found. HTTP through
+//! `run_python` (`online=true`) is named, and `curl` and `wget` denied, only while the network is
+//! available (the setting is on, not Linux).
 
 use super::cli;
 use crate::features::guidance::{Finder, Guidance};
@@ -15,18 +16,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const SHELL_ALLOWED: &str = "allowed";
 
 pub(super) const RUN: &str = "Use the `run_python` tool (Writer's sandbox) for Python, calculations and data work, not python, pip, uv or uvx in the shell; if it is missing, `writer run_python code=- <<'EOF' … EOF`.";
-pub(super) const ONLINE: &str = "For HTTP requests use `run_python_online`, not curl or wget.";
+pub(super) const ONLINE: &str = "For HTTP use `run_python` with `online=true`, not curl or wget.";
 
 /// The shell commands `run_python` replaces.
 pub(super) const SHELL_PYTHON: &[&str] = &["python", "python3", "pip", "pip3", "uv run", "uvx"];
-/// The ones `run_python_online` replaces, denied only while it is served.
+/// The ones `run_python online=true` replaces, denied only while the network is available.
 pub(super) const SHELL_ONLINE: &[&str] = &["curl", "wget"];
 
 /// What decides the guidance.
 pub(super) struct Facts {
     /// `run_python` can run (`pysandbox::available`).
     pub available: bool,
-    /// `run_python_online` is served (`cli::online_refusal` has no reason).
+    /// `run_python` may have the network (`cli::online_refusal` has no reason).
     pub online: bool,
     /// `agent.python.shell` is `allowed`.
     pub shell_allowed: bool,

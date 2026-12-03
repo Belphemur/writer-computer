@@ -51,14 +51,17 @@ pub enum QuestionResolution {
     Cancelled,
 }
 
-/// The user's answer to Writer's approval of an online run's secrets. There is no "always":
-/// an ad-hoc run that uses a secret is allowed once at a time, and only a skill's script, bound to
-/// its hash, is allowed for good (ADR 2026-12-02, addendum 3).
+/// The user's answer to Writer's approval of an online run. A run that uses a secret is allowed
+/// once at a time, and only a skill's script, bound to its hash, is allowed for good (ADR
+/// 2026-12-02, addendum 3); a run that names no secret may also be allowed for the project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "kebab-case")]
 pub enum SecretRunAnswer {
     /// This call only: a one-shot ticket.
     Once,
+    /// A run that names no secret, from the agent's own route (never the shell's): every later
+    /// such run of this project, remembered in the secrets store. Refused for any other run.
+    Always,
     Deny,
 }
 

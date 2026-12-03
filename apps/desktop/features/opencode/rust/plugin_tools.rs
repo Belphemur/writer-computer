@@ -45,12 +45,12 @@ pub fn dir_of(config_file: &Path) -> PathBuf {
 }
 
 /// What one tool is to the plugin.
-fn tool_entry(spec: &CommandSpec) -> Value {
+fn tool_entry(spec: &CommandSpec, env: &crate::cli::Env) -> Value {
     let tool = ToolSpec::from(spec);
     json!({
         "name": tool.name,
         "action": OpencodeAdapter.tool_name(&tool),
-        "description": spec.summary,
+        "description": mcp::description(spec, env),
         "input": mcp::input_schema(spec),
     })
 }
@@ -60,7 +60,7 @@ fn tool_entry(spec: &CommandSpec) -> Value {
 pub fn entries(env: &crate::cli::Env) -> Vec<Value> {
     mcp::chat_bound_tool_specs(env)
         .into_iter()
-        .map(tool_entry)
+        .map(|spec| tool_entry(spec, env))
         .collect()
 }
 
@@ -302,7 +302,7 @@ mod tests {
             [
                 "ask_user_for_secret",
                 "list_secrets",
-                "run_python_online",
+                "run_python",
                 "skill_create",
                 "skill_run",
                 "skill_update"
@@ -326,7 +326,7 @@ mod tests {
         assert!(listed_names.contains("skill_run"), "{listed_names:?}");
         for e in &listed {
             let spec = registry::find(e["name"].as_str().unwrap()).unwrap();
-            assert_eq!(e["description"], spec.summary);
+            assert_eq!(e["description"], mcp::description(spec, &env(data.path())));
             assert_eq!(
                 e["input"],
                 mcp::input_schema(spec),
@@ -557,7 +557,11 @@ mod tests {
             .any(|a| a.as_str().is_some_and(|a| a.starts_with("session="))));
         assert!(args.contains(&json!("arguments=-")));
         // and the generated file passes the same things to the same command
-        let text = render(&command(), &[tool_entry(spec)], &key_file());
+        let text = render(
+            &command(),
+            &[tool_entry(spec, &crate::cli::Env::system())],
+            &key_file(),
+        );
         for needle in [
             "`name=${name}`",
             "`session=${session}`",

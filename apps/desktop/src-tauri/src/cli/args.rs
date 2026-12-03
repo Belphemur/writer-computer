@@ -185,6 +185,19 @@ impl Args {
         }
     }
 
+    /// The arguments as the JSON the MCP route carries: each parameter its text, each flag given
+    /// `true`. What `asks_when` is checked on, so a shell and a tool call read alike.
+    pub fn as_json(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        for (k, v) in &self.params {
+            map.insert(k.clone(), serde_json::Value::String(v.clone()));
+        }
+        for f in &self.flags {
+            map.insert(f.clone(), serde_json::Value::Bool(true));
+        }
+        serde_json::Value::Object(map)
+    }
+
     pub fn flag(&self, name: &str) -> bool {
         self.flags.iter().any(|f| f == name)
     }
@@ -210,6 +223,32 @@ impl Args {
 
 /// Check params and flags against `spec`.
 pub fn validate(inv: &Invocation, spec: &CommandSpec) -> Result<Args, CliError> {
+    // One grammar rule for a flag: `online` is the same as `online=true`, and `online=false` is it
+    // not given (what the MCP route says with a boolean). A parameter of the same name stays one.
+    let mut inv = inv.clone();
+    let params = std::mem::take(&mut inv.params);
+    for (k, v) in params {
+        let is_flag =
+            spec.flags.iter().any(|(n, _)| *n == k) && !spec.params.iter().any(|p| p.name == k);
+        if !is_flag {
+            inv.params.push((k, v));
+            continue;
+        }
+        match v.as_str() {
+            "true" => {
+                if !inv.flags.contains(&k) {
+                    inv.flags.push(k);
+                }
+            }
+            "false" => {}
+            _ => {
+                return Err(CliError::Usage(format!(
+                    "{k} is a flag: give {k}, {k}=true or {k}=false"
+                )))
+            }
+        }
+    }
+    let inv = &inv;
     for (k, _) in &inv.params {
         if !spec.params.iter().any(|p| p.name == k) {
             return Err(CliError::Usage(format!(
@@ -257,6 +296,24 @@ mod tests {
 
     fn t(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_string).collect()
+    }
+
+    /// One grammar rule for a flag (`files` has the flag `total`): bare, `=true`, or `=false` (not
+    /// given), as the MCP route says it with a boolean; anything else is a usage error.
+    #[test]
+    fn a_flag_takes_true_or_false_as_its_value() {
+        let spec = crate::cli::registry::find("files").unwrap();
+        let args = |line: &str| validate(&parse(&t(line)).unwrap(), spec);
+        assert!(args("files total").unwrap().flag("total"));
+        assert!(args("files total=true").unwrap().flag("total"));
+        assert!(!args("files total=false").unwrap().flag("total"));
+        assert!(!args("files").unwrap().flag("total"));
+        assert!(args("files total total=true").unwrap().flag("total"));
+        let e = args("files total=maybe").unwrap_err();
+        assert!(e.text().contains("total is a flag"), "{}", e.text());
+        // a name that is not a flag stays a parameter, and an unknown one is refused as before
+        assert_eq!(args("files folder=a").unwrap().get("folder"), Some("a"));
+        assert!(args("files nope=true").is_err());
     }
 
     #[test]

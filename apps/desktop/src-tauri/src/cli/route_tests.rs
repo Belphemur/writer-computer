@@ -160,7 +160,6 @@ fn a_failed_agent_call_logs_the_command_and_the_exit_code_and_no_text() {
         "mcp",
         "skill_run",
         "ask_user_for_secret",
-        "run_python_online",
         "run_python",
     ] {
         let line = failure_line(Some(command), &out);

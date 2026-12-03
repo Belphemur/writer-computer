@@ -30,6 +30,10 @@ pub struct Context<'a> {
     pub limits: Limits,
     /// Decides a run that names secrets and reads their values; `None`: such a run is refused.
     pub secrets: Option<&'a dyn super::secrets::Approver>,
+    /// The approver also decides this run when it names no secret (an agent's online run: the app's
+    /// card, no value). Asked for explicitly, never inferred from the approver or the network; with
+    /// no approver such a run is refused.
+    pub ask: bool,
 }
 
 /// The result of a script that ran.
@@ -443,12 +447,14 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     // A run that names secrets is decided here, on what the app observed: after staging (so the
     // files' contents are in the digest) and before anything executes or installs. The values
     // exist from this point only, and only in this function's `values`.
-    let values = if req.secrets.is_empty() {
+    // A run that names none is decided there too when the caller asked (`Context::ask`): the same
+    // card, no value.
+    let values = if req.secrets.is_empty() && !ctx.ask {
         super::secrets::SecretPairs::default()
     } else {
         let approver = ctx.secrets.ok_or_else(|| {
             Error::Denied(super::secrets::Denied::Unavailable(
-                "this run names secrets, which only the Writer app can approve and read".into(),
+                "this run needs the Writer app to approve it, which only the app can do".into(),
             ))
         })?;
         let digest = super::secrets::call_digest(

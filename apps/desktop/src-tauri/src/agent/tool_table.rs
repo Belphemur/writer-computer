@@ -298,6 +298,14 @@ pub fn is_writer_read_tool(tool: &crate::cli::mcp::ToolSpec) -> bool {
     !tool.writes && matches!(writer_mcp_kind(&tool.name), Some(Kind::Read | Kind::Search))
 }
 
+/// Whether Plan mode allows a tool of Writer's server: a read ([`is_writer_read_tool`]) or a read
+/// the app approves itself (`approves_in_app` and not a write: `run_python`, whose online calls are
+/// the app's card in every mode, Plan included). Pass the registry's tools (`mcp::tools`), whose
+/// `writes` is true for the app-approved writes (`skill_create`), never `app_approved_tools`.
+pub fn is_plan_tool(tool: &crate::cli::mcp::ToolSpec) -> bool {
+    is_writer_read_tool(tool) || (!tool.writes && tool.approves_in_app)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

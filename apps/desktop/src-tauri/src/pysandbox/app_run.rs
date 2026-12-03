@@ -17,16 +17,21 @@ use std::sync::Arc;
 /// The one constant for `python:run_online` and `skills:run`.
 pub const RUN_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// Why `run_python_online` is not available, or `None` when it is: not on Linux (its sandbox
-/// cannot keep a script from localhost and the host's local sockets while the network is on, ADR
-/// 2026-11-30), and not while the person has not turned it on. Not available means not served as
-/// a tool at all. Also what the agent's guidance asks, so the instruction names the tool only
-/// while it is served.
+/// Why a run cannot have the network, or `None` when it can: not on Linux (its sandbox cannot keep
+/// a script from localhost and the host's local sockets while the network is on, ADR 2026-11-30),
+/// and not while the person has not turned it on. The refusal of a call that asks for it
+/// (`online=true`, `secrets`; ADR 2026-11-30 addendum 2026-12-03), and what decides the agent's
+/// guidance about HTTP.
 pub fn online_refusal(os: crate::platform::Os, network_on: bool) -> Option<String> {
     if os == crate::platform::Os::Linux {
-        return Some("run_python_online is not available on Linux yet: its sandbox cannot keep a script from localhost and the host's local sockets while the network is on. Use run_python".into());
+        return Some(
+            "Network is not available for Python on Linux yet: run without online=true.".into(),
+        );
     }
-    (!network_on).then(|| "run_python_online is off: the user can turn on Python online runs in Writer's settings (Agent). Use run_python for work that needs no network".into())
+    (!network_on).then(|| {
+        "Network is off for Python: turn it on in Settings > Agent > Python, or run without online=true."
+            .into()
+    })
 }
 
 /// The refusal text of names the agent may not use: they are unknown or not granted to the Agent.
@@ -108,16 +113,19 @@ pub struct AppRun {
     /// The vault root (canonical).
     pub vault: PathBuf,
     pub request: Request,
-    /// The online tool's network; the offline run never has it.
+    /// The run's network; an offline run never has it.
     pub network: bool,
-    /// Decides a request that names secrets (and hands their values); `None` for one that names
-    /// none.
+    /// Decides a request that names secrets (and hands their values), and one that names none when
+    /// `ask` is set; `None` for a run nobody decides.
     pub approver: Option<Box<dyn Approver + Send>>,
+    /// The approver decides this run though it names no secret (an agent's online run). Explicit:
+    /// the engine never infers it from the approver or the network.
+    pub ask: bool,
 }
 
 /// Runs `run` off the async threads, owned by the Python feature's scope, and answers its report.
 /// Refused, never run unowned, while the feature is not started; an online run is refused the
-/// way the tool is not served ([`online_refusal`]).
+/// way a tool call is ([`online_refusal`]).
 pub async fn run_in_app(host: &Arc<dyn Host>, run: AppRun) -> Result<Report, IpcError> {
     let engine = engine_of(host.as_ref())?;
     let spawner = host.python_spawner().ok_or_else(|| {
@@ -134,6 +142,7 @@ pub async fn run_in_app(host: &Arc<dyn Host>, run: AppRun) -> Result<Report, Ipc
             &run.request,
             run.network,
             run.approver.as_deref().map(|a| a as &dyn Approver),
+            run.ask,
             &spawner,
         )
     })

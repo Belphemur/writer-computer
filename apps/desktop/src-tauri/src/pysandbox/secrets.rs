@@ -99,8 +99,8 @@ impl std::fmt::Debug for SecretPairs {
     }
 }
 
-/// The message of a call that waits for the user's approval: no value was read.
-pub const WAITING: &str = "Waiting for the user to approve the secrets for this run; call again with the same arguments after they answer";
+/// The message of a call that waits for the user's approval: no value was read, nothing ran.
+pub const WAITING: &str = "Waiting for the user to approve this run; call again with the same arguments after they answer";
 
 /// Why a run that names secrets did not start. The text is what the agent reads: names and
 /// counts, never a value.

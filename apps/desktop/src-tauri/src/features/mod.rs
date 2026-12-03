@@ -2085,7 +2085,6 @@ mod tests {
                 "lint",
                 "lint:fix",
                 "run_python",
-                "run_python_online",
                 "list_secrets",
                 "ask_user_for_secret",
                 "skill_list",
@@ -2145,7 +2144,7 @@ mod tests {
             .all(|c| c.is_ascii_digit()));
         assert_eq!(
             crate::cli::registry::commands().count(),
-            crate::cli::registry::COMMANDS.len() + 39
+            crate::cli::registry::COMMANDS.len() + 38
         );
         assert_eq!(
             crate::managed_skills::all_skills().count(),

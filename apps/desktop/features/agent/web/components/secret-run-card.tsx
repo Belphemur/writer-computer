@@ -12,14 +12,19 @@ const BUTTON =
   "rounded-md border border-[var(--line-subtle)] px-2.5 py-1 text-[12.5px] hover:bg-[var(--item-hover-bg)] disabled:opacity-50";
 
 /**
- * Writer's own approval of an online Python run that uses stored secrets, pinned above the
- * composer. It is decided in the app, so no permission mode of the agent skips it; the agent's
- * call waits until this is answered and is then repeated. It shows what will run, as the app
- * observed it (the script, the dependencies, the files) and the secret names, never a value.
+ * Writer's own approval of an online Python run, pinned above the composer: one that uses stored
+ * secrets, or one that only uses the network. It is decided in the app, so no permission mode of
+ * the agent skips it; the agent's call waits until this is answered and is then repeated. It shows
+ * what will run, as the app observed it (the script, the dependencies, the files) and the secret
+ * names, never a value. A run with no secret may be allowed for the project (Always allow), never
+ * one with a secret or one that came by the shell.
  */
 export function SecretRunCard({ run }: { run: SecretRunView }) {
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+
+  const withSecrets = run.secrets.length > 0;
+  const canAlways = !withSecrets && !run.viaShell;
 
   async function answer(kind: SecretRunAnswer) {
     setBusy(true);
@@ -46,27 +51,39 @@ export function SecretRunCard({ run }: { run: SecretRunView }) {
       <div className="flex items-center gap-2 font-medium">
         <Ico icon={Key01Icon} size={15} className="text-[var(--agent-warn)]" />
         <span>
-          Run uses{" "}
-          {run.secrets.map((n, i) => (
-            <span key={n}>
-              {i > 0 && ", "}
-              <code data-agent-secret-run-name>{n}</code>
-            </span>
-          ))}
+          {withSecrets ? (
+            <>
+              Run uses{" "}
+              {run.secrets.map((n, i) => (
+                <span key={n}>
+                  {i > 0 && ", "}
+                  <code data-agent-secret-run-name>{n}</code>
+                </span>
+              ))}
+            </>
+          ) : (
+            "Run uses the network"
+          )}
         </span>
       </div>
       <div className="mt-2" data-agent-secret-run-input>
         <CodeBlock text={inputJson(run.input, "")} label="What will run" />
       </div>
-      <p className="mt-2 text-[12.5px] font-medium" data-agent-secret-never-sees>
-        {NEVER_SEES}
-      </p>
+      {withSecrets && (
+        <p className="mt-2 text-[12.5px] font-medium" data-agent-secret-never-sees>
+          {NEVER_SEES}
+        </p>
+      )}
       <p className="mt-1 text-[12px] text-text-muted" data-agent-secret-run-warning>
-        The script can send it to any host.
+        {withSecrets
+          ? "The script can send it to any host."
+          : "The script can send the files it reads to any host."}
       </p>
-      <p className="mt-0.5 text-[12px] text-text-muted" data-agent-secret-run-skill>
-        To allow this every time, make it a skill.
-      </p>
+      {withSecrets && (
+        <p className="mt-0.5 text-[12px] text-text-muted" data-agent-secret-run-skill>
+          To allow this every time, make it a skill.
+        </p>
+      )}
       <div className="mt-2 flex flex-wrap items-center gap-1.5">
         <button
           type="button"
@@ -76,6 +93,16 @@ export function SecretRunCard({ run }: { run: SecretRunView }) {
         >
           Allow once
         </button>
+        {canAlways && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void answer("always")}
+            className={BUTTON}
+          >
+            Always allow
+          </button>
+        )}
         <button
           type="button"
           disabled={busy}

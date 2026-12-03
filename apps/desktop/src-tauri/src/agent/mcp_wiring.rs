@@ -385,7 +385,10 @@ pub fn wiring_for_chat(
     Some(McpWiring {
         launch: adapter.launch(&server),
         // the reads, and the writes whose approval is the app's own card (a call reaches the app
-        // in every permission mode and nothing is written without the user's click)
+        // in every permission mode and nothing is written without the user's click). `run_python`
+        // is a read the app approves itself (`approves_in_app`): in this list for every mode, so
+        // no mode (dontAsk, plan, auto) denies or prompts for it, and the app asks for a call that
+        // asks for the network.
         allowed: adapter
             .read_rules(&mcp::tools())
             .into_iter()
@@ -775,6 +778,19 @@ mod tests {
                 .read_rules(&mcp::tools())
                 .contains(&format!("mcp__writer__{tool}")));
         }
+        // `run_python` is a read the app approves itself: allowed in every mode (dontAsk and plan
+        // included), listed once, and a role lists it among its reads
+        assert_eq!(
+            claude
+                .allowed
+                .iter()
+                .filter(|a| *a == "mcp__writer__run_python")
+                .count(),
+            1
+        );
+        assert!(ClaudeAdapter
+            .read_rules(&mcp::tools())
+            .contains(&"mcp__writer__run_python".to_string()));
         // a write that needs no app card is still not allowed
         assert!(!claude.allowed.contains(&"mcp__writer__create".to_string()));
         assert!(!claude.allowed.contains(&"mcp__writer__delete".to_string()));

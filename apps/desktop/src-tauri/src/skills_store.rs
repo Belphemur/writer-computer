@@ -448,8 +448,8 @@ pub fn apply(plan: &Plan) -> Result<Applied, StoreError> {
     })
 }
 
-/// The starter script of a new skill (the form's "scripts" folder): run through `run_python` or
-/// `run_python_online`, a dry run first where it changes things.
+/// The starter script of a new skill (the form's "scripts" folder): run through `run_python`
+/// (`online=true` for the network), a dry run first where it changes things.
 pub fn starter_script(name: &str) -> String {
     format!(
         "\"\"\"{name}: the work of this skill. SKILL.md says when and how to run it.\n\n\

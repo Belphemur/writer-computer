@@ -5,7 +5,7 @@ description: Run Python in Writer's sandbox with the run_python tool (or `writer
 
 # Python in the sandbox
 
-`run_python` runs a script and returns its exit code, stdout and stderr. The script is confined: it has no network, it cannot read the vault or the home folder except the files you list, and the only place it can write is a fresh temporary folder that is deleted afterwards. Nothing it does changes a note.
+`run_python` runs a script and returns its exit code, stdout and stderr. The script is confined: it has no network unless you ask for it (`online`, below), it cannot read the vault or the home folder except the files you list, and the only place it can write is a fresh temporary folder that is deleted afterwards. Nothing it does changes a note.
 
 ```sh
 writer run_python code='print(sum(range(10)))'
@@ -17,12 +17,15 @@ writer run_python code='print(sum(range(10)))'
 - `dependencies`: packages, one per line (`numpy>=1.26`). They are installed first, from wheels only, before the script runs with no network; the same list is reused on later runs. The script's own `# /// script` block (PEP 723) works too. Needs `uv`; without it only the standard library is available.
 - `files`: vault-relative files or folders the script may read, one per line. They appear read-only under `vault/` in the script's working directory (`open("vault/Notes/data.csv")`), never at their real path. Hidden and secret files are not shared.
 - `timeout`: seconds, default 30, at most 300. The script is killed when it runs out.
+- `online`: `true` gives the script the network (below). Naming `secrets` implies it.
+- `secrets`: names of stored secrets for the run (see Secrets below).
 
-## Internet calls (`run_python_online`)
+## Internet calls (`online=true`)
 
-For HTTP APIs, downloads and scraping a page. Same parameters as `run_python`. Shell `curl` and `wget` are denied while it is on.
+For HTTP APIs, downloads and scraping a page. Same tool, same parameters, plus `online=true`. Shell `curl` and `wget` are denied while the network is available.
 
-- The user approves every call, and the tool exists only while Settings > Agent > Python online runs is on, and not on Linux yet. Batch the requests into one script, and say in the call what is fetched and why.
+- The tool's description says whether the network is available. The user turns it on in Settings > Agent > Python (Python network), and it is not available on Linux yet. A call with `online=true` while it is not is refused with one line and nothing runs: run without `online`, or tell the user.
+- The user approves every call with `online=true` in Writer's own card; a call without it asks nothing. The first call may come back waiting for the answer: stop, then call again with exactly the same arguments. Batch the requests into one script, and say in the call what is fetched and why.
 - Reachable: the public internet and the local network. Localhost and the host's local sockets are blocked. Proxy settings are not passed to the script, only direct connections work.
 - The script gets no secrets or API keys from the environment, except the ones you name in `secrets` (see Secrets below).
 - Never send note contents to a third-party service unless the user asked for it.
@@ -45,28 +48,28 @@ With `dependencies=requests`: `r = requests.get(url, headers=..., timeout=10); r
 
 ## Secrets
 
-You never see a secret's value: only Writer stores it and puts it in the environment of approved `run_python_online` runs. You only use the name.
+You never see a secret's value: only Writer stores it and puts it in the environment of approved `run_python` runs that use the network. You only use the name.
 
 For an API that needs a key or a token (a Jira API token), the user stores it in Writer once and turns on Agent for it. Then name it in `secrets` (one name per line, like `JIRA_TOKEN`) and read it in the script as `os.environ["JIRA_TOKEN"]`. A run that names secrets runs inside the Writer app, not in your shell, and only its output comes back, with every value replaced by `[JIRA_TOKEN]`.
 
-Writer asks the user to approve the run. The card shows them your script, its dependencies and files, and the secret names. The user answers Allow once (this exact run) or Deny; there is no Always allow for a run that uses a secret, and each later run asks again. To have a script that uses a secret allowed every time, make it a skill (see `writer-skills`): the user can allow a skill's fixed code for good. A secret the user saved from a card in this chat is for this project only; in another project it is not listed or usable until they allow it there. So the first call comes back saying it is waiting for the user, with no result: stop. Writer tells you the answer in a short message; then call `run_python_online` again with exactly the same arguments (a changed script, dependency list, file or secret set needs a new approval). If they denied it, say so and do not retry.
+Writer asks the user to approve the run. The card shows them your script, its dependencies and files, and the secret names. The user answers Allow once (this exact run) or Deny; there is no Always allow for a run that uses a secret, and each later run asks again. To have a script that uses a secret allowed every time, make it a skill (see `writer-skills`): the user can allow a skill's fixed code for good. A secret the user saved from a card in this chat is for this project only; in another project it is not listed or usable until they allow it there. So the first call comes back saying it is waiting for the user, with no result: stop. Writer tells you the answer in a short message; then call `run_python` again with exactly the same arguments (a changed script, dependency list, file or secret set needs a new approval). If they denied it, say so and do not retry.
 
 1. Call `list_secrets`: it gives the names you may use. It never gives a value.
 2. If the one you need is not there, call `ask_user_for_secret` with the `name` (capitals, digits and underscores, like `JIRA_TOKEN`), a clear `reason` (one or two sentences: what the script does with it) and a `hint` (where the user gets it, such as "Atlassian > Account settings > API tokens"). It returns at once.
-3. Stop and wait for the user to answer. Ask at most three times in a turn and ten in a chat; if the user chose "Don't ask again", you are refused: tell them which secret you need and that they can add it in Settings > Secrets. You are told with their next message ("`JIRA_TOKEN` was added." or "The user did not add `JIRA_TOKEN`."). Then call `run_python_online` with `secrets=JIRA_TOKEN`.
+3. Stop and wait for the user to answer. Ask at most three times in a turn and ten in a chat; if the user chose "Don't ask again", you are refused: tell them which secret you need and that they can add it in Settings > Secrets. You are told with their next message ("`JIRA_TOKEN` was added." or "The user did not add `JIRA_TOKEN`."). Then call `run_python` with `secrets=JIRA_TOKEN`.
 4. Never ask for a value in the chat. Never look for key files such as `~/.atlassian.key`, read the shell environment for keys, or run the script in the shell to get around this. Never put a secret in a script, a note, a command line or `files`.
 
-`run_python` (offline) takes no `secrets`. If `list_secrets` or `ask_user_for_secret` is not offered, there is no sandbox here: tell the user what the tool says.
+A run without `online` or `secrets` has no network, so no key is of use to it. If `list_secrets` or `ask_user_for_secret` is not offered, there is no sandbox here: tell the user what the tool says.
 
 ## Limits to plan for
 
 - Output is capped: the first and last 32 KiB of each stream. Print summaries, not whole tables.
 - Nothing is returned except text. A file the script writes is gone when it ends; print what you need, or return it as text and write the note yourself.
-- `run_python` has no network. For HTTP use `run_python_online` (see below), never shell `curl` or `wget`. A failed install (offline, unknown package, no wheel) is reported with uv's own message.
+- `run_python` has no network unless the call sets `online=true` (see above). For HTTP use that, never shell `curl` or `wget`. A failed install (offline, unknown package, no wheel) is reported with uv's own message.
 - Shell Python is blocked by default: the shell's Python, pip and uv commands are denied, so use `run_python`. The user can allow them in Settings (Shell Python).
 - If the tool says uv or Python is missing, or that there is no sandbox, tell the user what it says; do not try to install anything yourself.
 - To keep a script you wrote and tested for later chats, make it a skill: see `writer-skills`. A skill's script runs with `skill_run`, not from the shell.
 
 ## When the tool is missing
 
-If `run_python` is not offered as a tool (an organization's policy can keep Writer's MCP server out; Writer says so in the chat), run the same call in the shell, which Writer started for this chat: `writer run_python code=- <<'EOF' … EOF`, with `dependencies=`, `files=` and `timeout=` as `key=value`. For the other tools: `writer run_python_online …`, `writer list_secrets`, `writer ask_user_for_secret name=… reason=…`. A call that names `secrets` still runs inside the Writer app and only its output comes back. While the tools are offered, use them: the `writer` command for `list_secrets` and `ask_user_for_secret` refuses and says so.
+If `run_python` is not offered as a tool (an organization's policy can keep Writer's MCP server out; Writer says so in the chat), run the same call in the shell, which Writer started for this chat: `writer run_python code=- <<'EOF' … EOF`, with `dependencies=`, `files=` and `timeout=` as `key=value`. For the network add the flag: `writer run_python online code=- <<'EOF' … EOF`. For the other tools: `writer list_secrets`, `writer ask_user_for_secret name=… reason=…`. A call that names `secrets` still runs inside the Writer app and only its output comes back. While the tools are offered, use them: the `writer` command for `list_secrets` and `ask_user_for_secret` refuses and says so.

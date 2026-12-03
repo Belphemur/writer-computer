@@ -100,6 +100,7 @@ impl Rig {
             spawner: &SPAWNER,
             limits: Limits::default(),
             secrets: None,
+            ask: false,
         }
     }
 }
@@ -313,6 +314,39 @@ mod fake {
             1,
             "asked once, for the secret run only"
         );
+    }
+
+    /// ADR 2026-11-30 addendum 2026-12-03: whether the approver decides a run that names no secret
+    /// is asked for (`Context::ask`), never inferred from the approver or the network.
+    #[test]
+    fn an_online_run_without_secrets_is_decided_only_when_the_caller_asks() {
+        let rig = Rig::new();
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let approver = Approves::default();
+        let online = Settings {
+            network: true,
+            ..Settings::default()
+        };
+        let mut ctx = rig.context(&sb, &find, online.clone());
+        ctx.secrets = Some(&approver);
+        run(&ctx, &request("echo hi")).unwrap();
+        assert!(
+            approver.seen.lock().unwrap().is_empty(),
+            "ask: false never asks"
+        );
+        ctx.ask = true;
+        run(&ctx, &request("echo hi")).unwrap();
+        let seen = approver.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].1.is_empty(), "no names");
+        drop(seen);
+        // asked for with nobody to ask: refused, nothing runs
+        let mut ctx = rig.context(&sb, &find, online);
+        ctx.ask = true;
+        assert!(matches!(
+            run(&ctx, &request("echo hi")),
+            Err(Error::Denied(Denied::Unavailable(_)))
+        ));
     }
 
     /// The value is split by the cut, after a byte that is not UTF-8: no fragment of 2 bytes or

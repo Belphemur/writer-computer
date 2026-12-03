@@ -33,25 +33,35 @@ fn the_manifest_names_exactly_what_the_feature_contributes() {
     assert_eq!(manifest().id, "python");
 }
 
-/// The tool is a read: the sandbox leaves nothing to ask about, so no backend prompts for it
-/// (`ToolsAdapter::read_rules` lists every tool that does not write).
+/// One tool, a read: an offline run asks nothing (`ToolsAdapter::read_rules` lists every tool that
+/// does not write), and the arguments that ask for the network are the registry's `asks_when`.
 #[test]
-fn the_tool_is_a_read_with_one_required_parameter() {
+fn the_one_tool_is_a_read_that_asks_by_its_network_arguments() {
+    assert_eq!(
+        cli::COMMANDS.iter().filter(|c| c.group == "Python").count(),
+        3
+    );
+    assert!(cli::COMMANDS.iter().all(|c| !c.name.ends_with("_online")));
     let spec = cli::COMMANDS
         .iter()
         .find(|c| c.name == "run_python")
         .unwrap();
-    assert!(!spec.writes);
-    // the online twin asks on every call: same parameters, a write
-    let online = cli::COMMANDS
-        .iter()
-        .find(|c| c.name == "run_python_online")
-        .unwrap();
-    assert!(online.writes);
-    // ... plus `secrets`, which only the online tool takes: an offline script has no use for one
-    assert_eq!(online.params.len(), spec.params.len() + 1);
-    assert_eq!(online.secret_param, Some("secrets"));
-    assert!(spec.secret_param.is_none());
+    assert!(!spec.writes && !spec.open_world && !spec.destructive);
+    // the app approves a call that asks for the network, whatever the backend's mode
+    assert!(spec.approves_in_app);
+    assert_eq!(spec.asks_when, ["online", "secrets"]);
+    assert_eq!(spec.secret_param, Some("secrets"));
+    // every asking argument is one the tool takes, a flag or a parameter
+    for a in spec.asks_when {
+        assert!(
+            spec.flags.iter().any(|(f, _)| f == a) || spec.params.iter().any(|p| p.name == *a),
+            "{a}"
+        );
+    }
+    assert_eq!(
+        spec.flags.iter().map(|(f, _)| *f).collect::<Vec<_>>(),
+        ["online"]
+    );
     let required: Vec<_> = spec
         .params
         .iter()
@@ -60,7 +70,7 @@ fn the_tool_is_a_read_with_one_required_parameter() {
         .collect();
     assert_eq!(required, ["code"]);
     let all: Vec<_> = spec.params.iter().map(|p| p.name).collect();
-    assert_eq!(all, ["code", "dependencies", "files", "timeout"]);
+    assert_eq!(all, ["code", "dependencies", "files", "timeout", "secrets"]);
     // plain strings (the MCP schema has no arrays); only the script is taken as written
     let verbatim: Vec<_> = spec
         .params
@@ -69,6 +79,8 @@ fn the_tool_is_a_read_with_one_required_parameter() {
         .map(|p| p.name)
         .collect();
     assert_eq!(verbatim, ["code"]);
+    // no gate: the tool is always listed, its description says what the network is
+    assert!(spec.gate.is_none() && spec.note.is_some());
 }
 
 #[test]
@@ -107,45 +119,45 @@ fn the_skill_teaches_the_tool_without_naming_a_backend() {
     }
 }
 
+/// ADR 2026-11-30 addendum 2026-12-03: the tool is listed with the network setting off and on, and
+/// its description says which; the refusal of a call that asks for it is the one line.
 #[test]
-fn the_online_tool_is_open_world_and_hidden_while_its_setting_is_off() {
-    use crate::cli::{feature_off, Env};
-    let online = cli::COMMANDS
+fn the_tool_is_always_listed_and_its_description_says_whether_the_network_is_available() {
+    use crate::cli::{feature_off, mcp, Env};
+    let spec = cli::COMMANDS
         .iter()
-        .find(|c| c.name == "run_python_online")
+        .find(|c| c.name == "run_python")
         .unwrap();
-    assert!(online.open_world && online.gate.is_some());
-    assert!(
-        !cli::COMMANDS
-            .iter()
-            .find(|c| c.name == "run_python")
-            .unwrap()
-            .open_world
-    );
     let dir = tempfile::tempdir().unwrap();
     let env = Env {
         app_data_dir: Some(dir.path().to_path_buf()),
         ..Env::system()
     };
-    // off by default: reported, not served
-    let why = feature_off(online, &env).unwrap();
-    assert!(why.contains("run_python_online"), "{why}");
-    std::fs::write(dir.path().join("config"), "agent.python.network = true\n").unwrap();
-    // on: served on macOS; on Linux it stays unavailable whatever the setting says
-    let on = feature_off(online, &env).is_none();
-    assert_eq!(
-        on,
-        crate::platform::Os::current() == crate::platform::Os::MacOs
+    let listed = |env: &Env| mcp::tool_specs(env).iter().any(|c| c.name == "run_python");
+    // off by default: still listed and served
+    assert!(feature_off(spec, &env).is_none() && listed(&env));
+    let off = mcp::description(spec, &env);
+    assert!(off.starts_with(spec.summary), "{off}");
+    assert!(
+        off.ends_with(NETWORK_OFF) || cfg!(target_os = "linux"),
+        "{off}"
     );
-    assert!(feature_off(
-        cli::COMMANDS
-            .iter()
-            .find(|c| c.name == "run_python")
-            .unwrap(),
-        &env
-    )
-    .is_none());
+    assert!(!off.contains("run_python_online"));
+    std::fs::write(dir.path().join("config"), "agent.python.network = true\n").unwrap();
+    assert!(feature_off(spec, &env).is_none() && listed(&env));
+    let on = mcp::description(spec, &env);
+    if crate::platform::Os::current() == crate::platform::Os::MacOs {
+        assert!(on.contains("The network is available"), "{on}");
+        assert!(!on.contains(NETWORK_OFF));
+    } else {
+        // Linux never has it, whatever the setting says
+        assert!(on.contains("Linux"), "{on}");
+    }
 }
+
+/// The exact line of a call that asks for the network while the setting is off.
+const NETWORK_OFF: &str =
+    "Network is off for Python: turn it on in Settings > Agent > Python, or run without online=true.";
 
 mod guidance_tests {
     use super::super::guidance::{
@@ -174,15 +186,17 @@ mod guidance_tests {
         let g = guidance(&facts(true, false, false)).unwrap();
         assert_eq!(g.instructions, [RUN]);
         assert_eq!(g.shell_denied, SHELL_PYTHON);
-        // curl and wget are not denied, nor named, while the online tool is not served
+        // curl and wget are not denied, nor named, while the network is not available
         assert!(!g.shell_denied.iter().any(|c| c == "curl" || c == "wget"));
-        assert!(!g.text().unwrap().contains("run_python_online"));
+        assert!(!g.text().unwrap().contains("online"));
     }
 
     #[test]
-    fn curl_and_wget_join_only_while_the_online_tool_is_served() {
+    fn curl_and_wget_join_only_while_the_network_is_available() {
         let g = guidance(&facts(true, true, false)).unwrap();
         assert_eq!(g.instructions, [RUN, ONLINE]);
+        assert!(ONLINE.contains("`run_python`") && ONLINE.contains("online=true"));
+        assert!(!g.text().unwrap().contains("run_python_online"));
         let all: Vec<&str> = SHELL_PYTHON.iter().chain(SHELL_ONLINE).copied().collect();
         assert_eq!(g.shell_denied, all);
     }
@@ -243,7 +257,7 @@ mod guidance_tests {
     }
 
     /// The block reserves [`GUIDANCE_MAX_CHARS`] for every feature's guidance together: this is the
-    /// feature's worst case (the tool and its online twin both served), the only longer text.
+    /// feature's worst case (the tool with the network available), the only longer text.
     #[test]
     fn the_text_fits_the_blocks_guidance_reserve() {
         let n = guidance(&facts(true, true, false))
@@ -489,6 +503,25 @@ mod secrets {
         json!({"code": code, "secrets": "JIRA_TOKEN", "chat": "chat-1"})
     }
 
+    /// ADR 2026-11-30 addendum 2026-12-03: an online run that names no secret is the app's to approve
+    /// too: it asks the chat's card with no name, waits, and runs once approved.
+    #[test]
+    fn an_online_run_without_secrets_is_asked_in_the_app_and_runs_once_approved() {
+        let (h, _) = host();
+        let args = json!({"code": "echo hi", "chat": "chat-1"});
+        let e = call(&h, ipc::RUN_ONLINE, args.clone()).unwrap_err();
+        assert_eq!(e.message, crate::pysandbox::secrets::WAITING);
+        {
+            let runs = h.chat.runs.lock().unwrap();
+            assert_eq!(runs.len(), 1);
+            assert!(runs[0].0.is_empty(), "no secret named");
+        }
+        *h.chat.approved.lock().unwrap() = true;
+        let out = call(&h, ipc::RUN_ONLINE, args).unwrap();
+        assert_eq!(out["ok"], true, "{out}");
+        assert!(out["text"].as_str().unwrap().contains("hi"));
+    }
+
     #[test]
     fn a_run_in_the_app_returns_the_scrubbed_report_and_nothing_else() {
         let (h, _) = host();
@@ -695,7 +728,7 @@ mod secrets {
         let h = host_over(&kc, false);
         *h.chat.approved.lock().unwrap() = true;
         let e = call(&h, ipc::RUN_ONLINE, run_args("echo hi")).unwrap_err();
-        assert!(e.message.contains("run_python_online is off"), "{e}");
+        assert_eq!(e.message, NETWORK_OFF);
         assert!(h.chat.runs.lock().unwrap().is_empty());
     }
 
@@ -970,8 +1003,13 @@ mod secrets {
     // -- the tools ---------------------------------------------------------------------------
 
     fn run_cli(argv: &[&str], mcp: Option<AgentCall>) -> crate::cli::Outcome {
-        let data = tempfile::tempdir().unwrap();
         let vault = tempfile::tempdir().unwrap();
+        run_cli_in(vault.path(), argv, mcp)
+    }
+
+    /// [`run_cli`] over a vault the caller made (to look at what a run left in it).
+    fn run_cli_in(vault: &Path, argv: &[&str], mcp: Option<AgentCall>) -> crate::cli::Outcome {
+        let data = tempfile::tempdir().unwrap();
         let env = Env {
             app_data_dir: Some(data.path().to_path_buf()),
             clipboard: Box::new(crate::cli::SystemClipboard),
@@ -984,10 +1022,10 @@ mod secrets {
         if let Some(m) = mcp {
             env.mcp.set(m).unwrap();
         }
-        let mut full = vec![format!("vault={}", vault.path().display())];
+        let mut full = vec![format!("vault={}", vault.display())];
         full.extend(argv.iter().map(|s| s.to_string()));
         let inv = crate::cli::args::parse(&full).unwrap();
-        execute_invocation(&inv, vault.path(), &env)
+        execute_invocation(&inv, vault, &env)
     }
 
     #[test]
@@ -1002,19 +1040,26 @@ mod secrets {
         }
     }
 
+    /// A call that asks for the network (`online`, or `secrets`, which implies it) while the setting
+    /// is off is refused with the one line, before anything runs or the app is asked; a malformed
+    /// secrets list never reaches the app either.
     #[test]
-    fn the_offline_tool_refuses_secrets_and_a_malformed_list_never_reaches_the_app() {
-        let out = run_cli(&["run_python", "code=print(1)", "secrets=JIRA_TOKEN"], None);
-        assert_ne!(out.code, crate::cli::EXIT_OK);
-        assert!(
-            out.stderr.contains("does not take secrets="),
-            "{}",
-            out.stderr
-        );
-        let out = run_cli(
-            &["run_python_online", "code=print(1)", "secrets=not a name"],
-            None,
-        );
+    fn a_call_that_asks_for_the_network_is_refused_while_it_is_off_and_nothing_runs() {
+        let vault = tempfile::tempdir().unwrap();
+        let marker = vault.path().join("ran");
+        let code = format!("code=open('{}', 'w')", marker.display());
+        for extra in ["online", "secrets=JIRA_TOKEN"] {
+            let out = run_cli_in(vault.path(), &["run_python", &code, extra], None);
+            assert_ne!(out.code, crate::cli::EXIT_OK, "{extra}");
+            let want = if crate::platform::Os::current() == crate::platform::Os::Linux {
+                "Network is not available for Python on Linux yet"
+            } else {
+                NETWORK_OFF
+            };
+            assert!(out.stderr.contains(want), "{extra}: {}", out.stderr);
+            assert!(!marker.exists(), "{extra}");
+        }
+        let out = run_cli(&["run_python", "code=print(1)", "secrets=not a name"], None);
         assert_ne!(out.code, crate::cli::EXIT_OK);
     }
 
@@ -1040,7 +1085,7 @@ mod secrets {
         };
         let argv = vec![
             format!("vault={}", vault.path().display()),
-            "run_python_online".to_string(),
+            "run_python".to_string(),
             format!("code=open('{}', 'w')", marker.display()),
             "secrets=JIRA_TOKEN".to_string(),
         ];
@@ -1048,11 +1093,70 @@ mod secrets {
         let out = execute_invocation(&inv, vault.path(), &env);
         assert_ne!(out.code, crate::cli::EXIT_OK);
         assert!(
-            out.stderr.contains("runs in the Writer app"),
+            out.stderr.contains("run by the Writer app"),
             "{}",
             out.stderr
         );
         assert!(!marker.exists());
+    }
+
+    /// The routing line of `run_python`: with the network on, an agent's online call (the process
+    /// knows its chat) is the app's to approve and run, and with the app not running nothing runs;
+    /// the same call from a plain shell (a person) runs where it is.
+    #[test]
+    fn an_agents_online_call_goes_to_the_app_and_a_persons_runs_locally() {
+        if crate::platform::Os::current() != crate::platform::Os::MacOs {
+            return; // the network is not available on Linux
+        }
+        let run = |agent: Option<AgentCall>| {
+            let data = tempfile::tempdir().unwrap();
+            std::fs::write(data.path().join("config"), "agent.python.network = true\n").unwrap();
+            let vault = tempfile::tempdir().unwrap();
+            let marker = vault.path().join("ran");
+            let env = Env {
+                app_data_dir: Some(data.path().to_path_buf()),
+                clipboard: Box::new(crate::cli::SystemClipboard),
+                utc_offset_minutes: 0,
+                launcher: Box::new(crate::writer_cli::SystemLauncher),
+                launch_wait: std::time::Duration::ZERO,
+                read_stdin: || Ok(String::new()),
+                mcp: std::sync::OnceLock::new(),
+            };
+            if let Some(a) = agent {
+                env.mcp.set(a).unwrap();
+            }
+            let argv = vec![
+                format!("vault={}", vault.path().display()),
+                "run_python".to_string(),
+                "online".to_string(),
+                format!("code=open('{}', 'w')", marker.display()),
+            ];
+            let inv = crate::cli::args::parse(&argv).unwrap();
+            let out = execute_invocation(&inv, vault.path(), &env);
+            (out, marker.exists())
+        };
+        let agent = AgentCall {
+            chat: Some("chat-1".into()),
+            session: None,
+            call: None,
+            key: Some(TEST_KEY.into()),
+            native_chat_bound: false,
+        };
+        let (out, ran) = run(Some(agent));
+        assert_ne!(out.code, crate::cli::EXIT_OK);
+        assert!(
+            out.stderr.contains("run by the Writer app"),
+            "{}",
+            out.stderr
+        );
+        assert!(!ran, "an agent's online call never runs in this process");
+        // a person's shell has no chat to ask: it is not sent to the app
+        let (out, _) = run(None);
+        assert!(
+            !out.stderr.contains("run by the Writer app"),
+            "{}",
+            out.stderr
+        );
     }
 
     #[test]
@@ -1061,7 +1165,7 @@ mod secrets {
         for text in [
             find("ask_user_for_secret").summary,
             find("list_secrets").summary,
-            find("run_python_online")
+            find("run_python")
                 .params
                 .iter()
                 .find(|p| p.name == "secrets")
@@ -1076,10 +1180,10 @@ mod secrets {
         }
         assert!(find("ask_user_for_secret")
             .summary
-            .contains("only Writer stores it and puts it in the environment of approved run_python_online runs"));
+            .contains("only Writer stores it and puts it in the environment of approved run_python runs that use the network"));
         // both are agent-only: MCP, OpenCode's plugin tool, or the chat's own shell
         assert!(find("ask_user_for_secret").agent_only && find("list_secrets").agent_only);
-        assert!(!find("run_python_online").agent_only);
+        assert!(!find("run_python").agent_only && find("run_python").chat_bound());
     }
 
     #[test]

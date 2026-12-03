@@ -1,5 +1,6 @@
 //! What `writer mcp` asks the running app for, over the CLI-to-app socket (ADR 2026-12-02 and its
-//! second addendum): an online run that uses secrets runs HERE, in the app, and only its scrubbed
+//! second addendum, ADR 2026-11-30 addendum 2026-12-03): an online run, with secrets or without,
+//! runs HERE, in the app, and only its scrubbed
 //! report goes back. The app checks the grants, stages the files, computes the call's digest itself
 //! over what it staged, asks the user (a Writer card, whatever the backend's permission mode),
 //! reads the Keychain and runs the sandbox. No command of this socket returns a secret value to
@@ -14,7 +15,7 @@ use crate::pysandbox::secrets::{self as engine, Approver, Denied, RunCall, Secre
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-/// Runs an online call that names secrets and answers `{ "ok": bool, "text": report }`.
+/// Runs an online call (it names secrets or not) and answers `{ "ok": bool, "text": report }`.
 pub const RUN_ONLINE: &str = "python:run_online";
 
 pub const LIST: &str = "python:list_secrets";
@@ -25,7 +26,7 @@ pub static COMMANDS: &[IpcCommand] = &[
         feature: Some("python"),
         timeout: app_run::RUN_WAIT,
         tools: &[ToolBinding {
-            tool: "run_python_online",
+            tool: "run_python",
             selector: None,
             keys: &["code", "dependencies", "files", "timeout", "secrets"],
             normalize: run_text,
@@ -183,12 +184,16 @@ impl Approver for AppApprover {
     fn approve(&self, call: &RunCall) -> Result<SecretPairs, Denied> {
         // grants, the read-time rules and the Keychain read (`app_run::values`, shared with the
         // skills' runs), then Writer's own approval of this exact call on the chat's card
-        let values = app_run::values(
-            self.host.as_ref(),
-            &self.chat.project(),
-            call.names,
-            "run_python_online",
-        )?;
+        let values = if call.names.is_empty() {
+            SecretPairs::default()
+        } else {
+            app_run::values(
+                self.host.as_ref(),
+                &self.chat.project(),
+                call.names,
+                "run_python",
+            )?
+        };
         let input = json!({
             "code": call.code,
             "dependencies": call.requirements.join("\n"),
@@ -204,7 +209,7 @@ impl Approver for AppApprover {
         }) {
             Ok(true) => Ok(values),
             Ok(false) => Err(Denied::Waiting),
-            Err(_) => Err(app_run::unavailable("run_python_online")),
+            Err(_) => Err(app_run::unavailable("run_python")),
         }
     }
 }
@@ -228,11 +233,9 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
     if code.trim().is_empty() {
         return Err(IpcError::invalid_args("code= is empty"));
     }
-    let names =
-        engine::parse_names(call.require_str("secrets")?).map_err(IpcError::invalid_args)?;
-    if names.is_empty() {
-        return Err(IpcError::invalid_args("secrets= names no secret"));
-    }
+    // no secret is fine: an online run is the app's to approve with or without one
+    let names = engine::parse_names(call.str_arg("secrets")?.unwrap_or(""))
+        .map_err(IpcError::invalid_args)?;
     let timeout = crate::pysandbox::parse_timeout(call.str_arg("timeout")?)
         .map_err(IpcError::invalid_args)?;
     let (chat, route) = call.chat_routed()?;
@@ -257,6 +260,7 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
             vault,
             request,
             network: true,
+            ask: true,
             approver: Some(Box::new(AppApprover {
                 host: call.host.clone(),
                 chat,

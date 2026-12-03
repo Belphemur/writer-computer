@@ -68,11 +68,25 @@ pub struct ToolSpec {
     /// The tool is destructive or reaches the network (`CommandSpec::destructive`, `open_world`):
     /// a backend that answers Writer's own writes itself still asks first.
     pub needs_card: bool,
-    /// The flag that makes one call destructive (`CommandSpec::destroys_when`).
-    pub destroys_when: Option<&'static str>,
+    /// The arguments that make one call ask (`CommandSpec::asks_when`).
+    pub asks_when: &'static [&'static str],
     /// The app shows the card and writes only on approval (`CommandSpec::approves_in_app`): the
     /// backend lets the call through in every mode.
     pub approves_in_app: bool,
+}
+
+impl ToolSpec {
+    /// Does the BACKEND ask for a call with these arguments, though the tool does not always
+    /// (`asks_when`)? It does when the call sets one of them (`registry::value_is_set`, the same
+    /// predicate as `CommandSpec::asked_by`) or when its arguments are not known (`None` or not an
+    /// object: fail closed). Never for a
+    /// tool the app approves itself (`approves_in_app`): the app asks, whatever the backend does.
+    pub fn backend_asks(&self, args: Option<&Value>) -> bool {
+        if self.asks_when.is_empty() || self.approves_in_app {
+            return false;
+        }
+        args.is_none_or(|a| registry::asks_in(self.asks_when, a))
+    }
 }
 
 impl From<&CommandSpec> for ToolSpec {
@@ -81,7 +95,7 @@ impl From<&CommandSpec> for ToolSpec {
             name: tool_name(spec),
             writes: spec.writes,
             needs_card: spec.destructive || spec.open_world,
-            destroys_when: spec.destroys_when,
+            asks_when: spec.asks_when,
             approves_in_app: spec.approves_in_app,
         }
     }
@@ -95,7 +109,7 @@ pub fn tool_of(command: &str) -> ToolSpec {
             name: tool_name_of(command),
             writes: false,
             needs_card: false,
-            destroys_when: None,
+            asks_when: &[],
             approves_in_app: false,
         })
 }
@@ -123,12 +137,6 @@ pub fn chat_bound_tool_specs(env: &Env) -> Vec<&'static CommandSpec> {
         .collect()
 }
 
-/// The JSON Schema of a tool's arguments (the `inputSchema` the server lists), for a plugin that
-/// declares the tool to its own host: one definition for the server and the plugin.
-pub fn input_schema(spec: &CommandSpec) -> Value {
-    tool_json(spec)["inputSchema"].clone()
-}
-
 /// Every tool the server can serve, read and write, from the registry (feature switches aside,
 /// like [`is_tool`]): the one list a backend adapter derives its names and rules from.
 pub fn tools() -> Vec<ToolSpec> {
@@ -138,11 +146,12 @@ pub fn tools() -> Vec<ToolSpec> {
         .collect()
 }
 
-/// The tools whose approval is the app's own card, as reads (`writes: false`) so an adapter's
-/// `read_rules` lists them for the main agent only: a read-only role never gets them.
+/// The writes whose approval is the app's own card, as reads (`writes: false`) so an adapter's
+/// `read_rules` lists them for the main agent only: a read-only role never gets them. (A read the
+/// app approves, like `run_python`, is in every `read_rules` already.)
 pub fn app_approved_tools() -> Vec<ToolSpec> {
     registry::commands()
-        .filter(|c| is_tool(c) && c.approves_in_app)
+        .filter(|c| is_tool(c) && c.approves_in_app && c.writes)
         .map(|c| ToolSpec {
             writes: false,
             ..ToolSpec::from(c)
@@ -154,9 +163,20 @@ fn string_property(desc: &str) -> Value {
     json!({ "type": "string", "description": desc })
 }
 
-/// The MCP tool definition of a command: one string property per parameter, a boolean per flag,
-/// `format` an enum of the formats the command lists.
-fn tool_json(spec: &CommandSpec) -> Value {
+/// The description of a tool in this environment: its summary and, when the command has one, the
+/// sentence that says what is true here (`CommandSpec::note`). What the MCP server lists and the
+/// OpenCode plugin declares, so both say the same.
+pub fn description(spec: &CommandSpec, env: &Env) -> String {
+    match spec.note {
+        Some(note) => format!("{}. {}", spec.summary.trim_end_matches('.'), note(env)),
+        None => spec.summary.to_string(),
+    }
+}
+
+/// The JSON Schema of a tool's arguments (the `inputSchema` the server lists), for a plugin that
+/// declares the tool to its own host: one definition for the server and the plugin. One string
+/// property per parameter, a boolean per flag, `format` an enum of the formats the command lists.
+pub fn input_schema(spec: &CommandSpec) -> Value {
     let mut properties = Map::new();
     let mut required = Vec::new();
     for p in spec.params {
@@ -184,13 +204,19 @@ fn tool_json(spec: &CommandSpec) -> Value {
     if !required.is_empty() {
         schema["required"] = json!(required);
     }
+    schema
+}
+
+/// The MCP tool definition of a command.
+fn tool_json(spec: &CommandSpec, env: &Env) -> Value {
+    let schema = input_schema(spec);
     let mut annotations = json!({ "readOnlyHint": !spec.writes, "openWorldHint": spec.open_world });
     if spec.writes {
         annotations["destructiveHint"] = json!(true);
     }
     json!({
         "name": tool_name(spec),
-        "description": spec.summary,
+        "description": description(spec, env),
         "inputSchema": schema,
         "annotations": annotations,
     })
@@ -298,7 +324,7 @@ fn handle(message: &Value, cwd: &Path, env: &Env, vault: &str) -> Option<Value> 
         "initialize" => Ok(initialize_result(params, guidance_text(env))),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({
-            "tools": tool_specs(env).into_iter().map(tool_json).collect::<Vec<_>>()
+            "tools": tool_specs(env).into_iter().map(|s| tool_json(s, env)).collect::<Vec<_>>()
         })),
         "tools/call" => tools_call(params, cwd, env, vault),
         m if m.starts_with("notifications/") => return None,
@@ -744,7 +770,7 @@ mod tests {
             .map(tool_name)
             .collect();
         assert_eq!(listed, expected);
-        // a command with an unmet gate (`run_python_online` while its setting is off) is not a tool
+        // one Python tool, always listed whatever the network setting says (its description does)
         assert!(!listed.contains(&"run_python_online"));
         for name in EXCLUDED {
             assert!(registry::find(name).is_some(), "{name} is not a command");
@@ -758,7 +784,7 @@ mod tests {
         let f = Fixture::new();
         let env = f.env();
         for spec in tool_specs(&env) {
-            let t = tool_json(spec);
+            let t = tool_json(spec, &env);
             let props = t["inputSchema"]["properties"].as_object().unwrap();
             let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
             keys.sort();
@@ -818,7 +844,7 @@ mod tests {
                     spec.name
                 );
             }
-            assert_eq!(t["description"], spec.summary);
+            assert_eq!(t["description"], description(spec, &env));
             assert_eq!(
                 t["annotations"]["readOnlyHint"], !spec.writes,
                 "{}",
@@ -826,6 +852,54 @@ mod tests {
             );
             assert_eq!(t["inputSchema"]["additionalProperties"], false);
         }
+    }
+
+    /// One predicate for "this call sets an asking argument", read through the MCP route's JSON
+    /// (`ToolSpec::backend_asks`) and the shell's arguments (`CommandSpec::asked_by`): blank,
+    /// `false` and null are not set.
+    #[test]
+    fn the_asking_predicate_reads_the_same_through_json_and_the_shell() {
+        use crate::cli::args::Args;
+        const ASKS: &[&str] = &["online", "secrets", "overwrite"];
+        let tool = ToolSpec {
+            name: "t".into(),
+            writes: true,
+            needs_card: false,
+            asks_when: ASKS,
+            approves_in_app: false,
+        };
+        let vectors: [(Value, bool); 8] = [
+            (json!({"online": false}), false),
+            (json!({"online": null}), false),
+            (json!({"secrets": ""}), false),
+            (json!({"secrets": "  \n"}), false),
+            (json!({"secrets": "A"}), true),
+            (json!({"overwrite": true}), true),
+            (json!({"code": "x"}), false),
+            (json!({}), false),
+        ];
+        for (args, asks) in &vectors {
+            assert_eq!(tool.backend_asks(Some(args)), *asks, "{args}");
+            // the shell's Args for the same call: a true flag, a text parameter, the rest absent
+            let mut params: Vec<(&str, &str)> = Vec::new();
+            let mut flags: Vec<&str> = Vec::new();
+            for (k, v) in args.as_object().unwrap() {
+                match v {
+                    Value::Bool(true) => flags.push(k),
+                    Value::String(s) => params.push((k, s)),
+                    _ => {}
+                }
+            }
+            let shell = Args::new(params, flags);
+            assert_eq!(registry::asks_in(ASKS, &shell.as_json()), *asks, "{args}");
+        }
+        // fail closed on arguments nobody understood, and the app's own tools never ask the backend
+        assert!(tool.backend_asks(None) && tool.backend_asks(Some(&json!("x"))));
+        let app = ToolSpec {
+            approves_in_app: true,
+            ..tool
+        };
+        assert!(!app.backend_asks(None));
     }
 
     #[test]

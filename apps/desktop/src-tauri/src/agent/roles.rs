@@ -396,6 +396,22 @@ mod tests {
         }
     }
 
+    /// Decided by the lead, 2026-12-03 (ADR 2026-11-30 addendum): a read-only role may ask for an
+    /// online or secret `run_python`. It holds the tool among its reads (an offline run changes
+    /// nothing), and the app's card gates a call that asks for the network, whoever asks.
+    #[test]
+    fn a_read_only_role_holds_run_python_and_the_app_gates_its_online_calls() {
+        let role = registry()
+            .roles
+            .iter()
+            .find(|r| r.read_only && r.capabilities.iter().any(|c| c == WRITER_CLI_READ))
+            .expect("a read-only role with the writer tools");
+        let tools = role_tools(&ClaudeAdapter, role, true);
+        assert!(tools.contains(&"mcp__writer__run_python"), "{tools:?}");
+        let spec = mcp::tool_of("run_python");
+        assert!(!spec.writes && spec.approves_in_app && !spec.asks_when.is_empty());
+    }
+
     #[test]
     fn read_only_roles_hold_no_write_capability() {
         for role in &registry().roles {

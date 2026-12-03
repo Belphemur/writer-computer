@@ -19,7 +19,6 @@ vi.mock("@features/agent/web/hooks/agent-api", () => ({
   decideAgentPermission: (...a: unknown[]) => hoisted.decide(...a),
 }));
 
-import { PermissionCard } from "@features/agent/web/components/permission-card";
 import {
   NEVER_SEES,
   SecretCard,
@@ -28,9 +27,8 @@ import {
 } from "@features/agent/web/components/secret-card";
 import { SecretRunCard } from "@features/agent/web/components/secret-run-card";
 import { createChat, reduceEvent } from "@features/agent/web/lib/reduce";
-import { permissionChoices } from "@features/agent/web/lib/tool-kinds";
-import type { AgentEvent, PermissionSuggestion } from "@features/agent/web/lib/events";
-import type { PermissionView, SecretRequestView } from "@features/agent/web/lib/transcript";
+import type { AgentEvent } from "@features/agent/web/lib/events";
+import type { SecretRequestView } from "@features/agent/web/lib/transcript";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -169,30 +167,6 @@ describe("the request card", () => {
   });
 });
 
-describe("the approval card of a secret-taking tool that names no secret", () => {
-  const suggestions: PermissionSuggestion[] = [{ type: "writerApproval", behavior: "allow" }];
-  const REQ: PermissionView = {
-    requestId: "p1",
-    toolCallId: "t1",
-    tool: "mcp__writer__run_python_online",
-    displayName: "run_python_online",
-    input: { code: "print(1)" },
-    description: null,
-    decisionReason: null,
-    suggestions,
-  };
-
-  it("keeps its card and offers Always allow in this project, and nothing wider", async () => {
-    expect(permissionChoices(suggestions)).toEqual([
-      { persist: "project", label: "In this project", rule: null },
-    ]);
-    await act(async () => root.render(<PermissionCard request={REQ} more={0} />));
-    expect($("[data-agent-permission-secrets]")).toBeNull();
-    await act(async () => button("Always allow").click());
-    expect(hoisted.decide).toHaveBeenCalledWith("p1", "allow", "project", undefined, undefined);
-  });
-});
-
 describe("Writer's own approval of an online run", () => {
   const INPUT = {
     code: "import os\nprint(os.environ['JIRA_TOKEN'])",
@@ -251,6 +225,28 @@ describe("Writer's own approval of an online run", () => {
       );
     });
     expect(hoisted.answerRun).toHaveBeenLastCalledWith("run1", "deny");
+  });
+
+  /** ADR 2026-11-30 addendum 2026-12-03: an online run with no secret is Writer's card too. */
+  it("asks about the network alone, with Always allow, and names no secret", async () => {
+    const plain = { ...RUN, secrets: [], input: { code: "print(1)", online: true } };
+    await act(async () => root.render(<SecretRunCard run={plain} />));
+    expect(container.textContent).toContain("Run uses the network");
+    expect($("[data-agent-secret-run-name]")).toBeNull();
+    expect($("[data-agent-secret-never-sees]")).toBeNull();
+    expect([...container.querySelectorAll("button")].map((b) => b.textContent)).toEqual([
+      "Allow once",
+      "Always allow",
+      "Deny",
+    ]);
+    await act(async () => button("Always allow").click());
+    expect(hoisted.answerRun).toHaveBeenLastCalledWith("run1", "always");
+    // not from the shell
+    await act(async () => root.render(<SecretRunCard run={{ ...plain, viaShell: true }} />));
+    expect([...container.querySelectorAll("button")].map((b) => b.textContent)).toEqual([
+      "Allow once",
+      "Deny",
+    ]);
   });
 
   it("offers no Always allow for a run that came by the shell", async () => {

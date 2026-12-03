@@ -60,7 +60,8 @@ impl Engine {
 
     /// Runs `req` over the vault `vault_root` (canonical). `network` is the tool's own (the
     /// offline tool never has it, the online one is only served while the setting is on);
-    /// `approver` decides a request that names secrets. `spawner` owns the run's processes: the
+    /// `approver` decides a request that names secrets, and one that names none when `ask` is set
+    /// (an agent's online run, approved by the app's card). `spawner` owns the run's processes: the
     /// app passes the Python feature's scope (stopping the feature, closing the vault or quitting
     /// kills the run's process group), the CLI `Spawner::detached()`.
     pub fn run(
@@ -69,6 +70,7 @@ impl Engine {
         req: &Request,
         network: bool,
         approver: Option<&dyn Approver>,
+        ask: bool,
         spawner: &Spawner,
     ) -> Result<Report, Error> {
         let mut settings = self.settings.clone();
@@ -84,6 +86,7 @@ impl Engine {
             spawner,
             limits: Limits::default(),
             secrets: approver,
+            ask,
         };
         run(&ctx, req)
     }

@@ -63,7 +63,7 @@ See [references/commands.md](references/commands.md) for every command with its 
 | Git        | `git:status`, `git:log`, `git:diff`, `git:show`, `git:restore`, `git:sync`, `git:resolve`, `git:commit`                                                                             |
 | Icons      | `icon:set`, `icon:get`, `icon:remove`                                                                                                                                               |
 | Lint       | `lint`, `lint:fix`                                                                                                                                                                  |
-| Python     | `run_python`, `run_python_online`                                                                                                                                                   |
+| Python     | `run_python`                                                                                                                                                                        |
 | Spelling   | `check`                                                                                                                                                                             |
 
 <!-- END GENERATED: groups -->

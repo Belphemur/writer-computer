@@ -24,7 +24,7 @@
       }
     },
     {
-      "match": "^run_python(_online)?$",
+      "match": "^run_python$",
       "kind": "execute",
       "past": "Ran Python",
       "present": "Running Python",

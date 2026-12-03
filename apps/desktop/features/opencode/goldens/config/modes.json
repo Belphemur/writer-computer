@@ -305,6 +305,11 @@
         "action": "writer_dql",
         "resource": "*",
         "effect": "allow"
+      },
+      {
+        "action": "writer_run_python",
+        "resource": "*",
+        "effect": "allow"
       }
     ],
     "childRules": [
@@ -505,6 +510,11 @@
       },
       {
         "action": "writer_dql",
+        "resource": "*",
+        "effect": "allow"
+      },
+      {
+        "action": "writer_run_python",
         "resource": "*",
         "effect": "allow"
       }

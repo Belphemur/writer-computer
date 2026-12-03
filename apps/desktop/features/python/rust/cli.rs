@@ -1,12 +1,15 @@
 //! `writer run_python`: the one tool, written once. The MCP server serves every registry command
 //! as a tool (`cli::mcp`), so this command is `run_python` for every agent backend; run by hand it
-//! is the same sandboxed run. `run_python` is declared as a read: the sandbox leaves the vault, the network and the
-//! home folder out of reach, so a call needs no permission prompt in any mode (ADR 2026-11-30).
+//! is the same sandboxed run. `run_python` is declared as a read: an offline run leaves the vault, the
+//! network and the home folder out of reach, so it needs no permission prompt in any mode.
 //! Tagged with the feature, so the CLI's one gate answers "turned off" while
 //! `features.python.enabled` is false and the tool is not listed.
 //!
-//! `run_python_online` is the same run with the network on, a write so every call asks, and
-//! refused while `agent.python.network` is off.
+//! One tool, whatever the network: `online=true` (or `secrets=...`, which implies it) asks for it
+//! for one call (ADR 2026-11-30, addendum 2026-12-03). The setting `agent.python.network` and the
+//! OS decide, the tool is always listed and its description says which, and a call that asks for
+//! the network while it is not available is refused with one clear line before anything runs. The
+//! permission follows the call (`CommandSpec::asks_when`): offline reads, online asks every call.
 //!
 //! This is the glue (parameters, settings, environment); the run is `crate::pysandbox`.
 
@@ -17,8 +20,6 @@ use crate::pysandbox::{self, Request, Settings};
 use std::path::Path;
 
 const FEATURE: Option<&str> = Some("python");
-
-const ONLINE: &str = "run_python_online";
 
 type Param = crate::cli::registry::ParamSpec;
 
@@ -35,7 +36,7 @@ const TIMEOUT: Param = p(
     "timeout",
     "seconds the script may run, default 30, at most 300",
 );
-/// The online tool's only: an offline script has no network to use a key on.
+/// Implies `online`: an offline script has no network to use a key on.
 const SECRETS: Param = p(
     "secrets",
     concat!(
@@ -45,41 +46,34 @@ const SECRETS: Param = p(
     ),
 );
 
-const PARAMS: &[Param] = &[CODE, DEPENDENCIES, FILES, TIMEOUT];
-const ONLINE_PARAMS: &[Param] = &[CODE, DEPENDENCIES, FILES, TIMEOUT, SECRETS];
+const PARAMS: &[Param] = &[CODE, DEPENDENCIES, FILES, TIMEOUT, SECRETS];
 
-/// Two tools over one engine: the permission layers decide by tool name, never by argument, so
-/// "needs the network" has to be a tool of its own. Offline is a read (no prompt in any mode);
-/// online is a write (asks on every call).
+/// The flag that asks for the network for one call.
+const ONLINE: &str = "online";
+const FLAGS: &[(&str, &str)] = &[(
+    ONLINE,
+    "give the script the network, for HTTP and downloads; asks the user every call; refused while the network is off (the description says)",
+)];
+
+/// One tool over one engine. A read, so an offline run asks nothing in any mode; the arguments that
+/// ask for the network (`asks_when`) make a call ask every time, answered by its input, never by
+/// the tool's name.
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         feature: FEATURE,
+        secret_param: Some("secrets"),
+        asks_when: &[ONLINE, "secrets"],
+        approves_in_app: true,
+        note: Some(network_note),
         ..cmd!(
             "run_python",
             "Python",
-            "Run a Python script in a sandbox and return its exit code, stdout and stderr: no network, reads only the vault files listed in files, writes only a temporary folder deleted afterwards. Prefer it to shell commands for calculations and data work",
+            "Run a Python script in a sandbox and return its exit code, stdout and stderr: reads only the vault files listed in files, writes only a temporary folder deleted afterwards, no network unless online is set. Prefer it to shell commands for calculations and data work, and to curl for HTTP",
             PARAMS,
-            NO_FLAGS,
+            FLAGS,
             NO_FORMATS,
             None,
             reads,
-            run_python
-        )
-    },
-    CommandSpec {
-        feature: FEATURE,
-        open_world: true,
-        secret_param: Some("secrets"),
-        gate: Some(online_gate),
-        ..cmd!(
-            "run_python_online",
-            "Python",
-            concat!("Like run_python, with network access, for HTTP and downloads (urllib, or requests via dependencies): prefer it to shell curl. Asks the user each time, because a script that can read listed files and reach the network can send them out. Takes secrets by name: ", crate::never_sees!(), " Off unless the user enabled it in settings; not on Linux yet"),
-            ONLINE_PARAMS,
-            NO_FLAGS,
-            NO_FORMATS,
-            None,
-            writes,
             run_python
         )
     },
@@ -195,9 +189,19 @@ fn ask_user_for_secret(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String
 
 pub(super) use crate::pysandbox::app_run::online_refusal;
 
-fn online_gate(env: &Env) -> Option<String> {
+/// Why a call that asks for the network is refused here, `None` when it may have it: the setting
+/// `agent.python.network`, and the OS (Linux never).
+fn network_refusal(env: &Env) -> Option<String> {
     let on = env.data_dir().is_ok_and(|dir| settings(&dir).network);
     online_refusal(crate::platform::Os::current(), on)
+}
+
+/// The sentence the tool's description ends with: whether `online` works now.
+fn network_note(env: &Env) -> String {
+    match network_refusal(env) {
+        None => "The network is available: online=true asks the user every call, because a script that can read listed files and reach the network can send them out. secrets implies it".into(),
+        Some(why) => why,
+    }
 }
 
 /// `agent.python.*` from the global config file in `data_dir` (the CLI reads it like the other
@@ -211,11 +215,21 @@ fn run_python(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
     if code.trim().is_empty() {
         return Err(CliError::Usage("code= is empty".into()));
     }
-    // the offline tool has no `secrets` parameter, so `validate` already refused it by name
     let names = secret_names(args, spec)?;
+    // the arguments that ask for the network (`asks_when`: `online`, `secrets`)
+    let online = spec.asked_by(args);
     // validated here too, so a bad value fails before the app is asked
     let timeout = pysandbox::parse_timeout(args.get("timeout")).map_err(CliError::Usage)?;
-    if !names.is_empty() {
+    // asked for while the network is not available: nothing runs and nothing is asked
+    if online {
+        if let Some(why) = network_refusal(ctx.env) {
+            return Err(CliError::fail(why));
+        }
+    }
+    // an online run of an agent is approved by the app, which runs it (a card, a ticket or the
+    // project's "Always allow", whatever the backend's permission mode), and so is any run that
+    // names secrets; a person at a plain shell has no chat to ask and runs an online run here
+    if !names.is_empty() || (online && ctx.env.mcp.get().is_some()) {
         return run_in_app(ctx, args, &names);
     }
     let request = Request {
@@ -232,14 +246,14 @@ fn run_python(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
     };
     let engine = pysandbox::Engine::system(ctx.env.data_dir()?)
         .map_err(|e| CliError::fail(e.to_string()))?;
-    // the offline tool never has the network, whatever the setting says; the online one is only
-    // served while the setting is on (`online_gate`)
+    // the network only for a call that asked for it, and only past the refusal above
     let report = engine
         .run(
             ctx.root()?.canonicalize()?,
             &request,
-            spec.name == ONLINE,
+            online,
             None,
+            false,
             &crate::features::scope::Spawner::detached(),
         )
         .map_err(|e| CliError::fail(e.to_string()))?;
@@ -265,7 +279,7 @@ fn secret_names(args: &Args, spec: &CommandSpec) -> Result<Vec<String>, CliError
     }
 }
 
-/// A call that names secrets runs in the running Writer app, never here: this process cannot read
+/// An online call of an agent runs in the running Writer app, never here: this process cannot read
 /// the Keychain and is never handed a value. It sends the call (script, dependencies, files, timeout,
 /// secret names) and gets back the scrubbed report. The app grants, shows the user what will run,
 /// reads the Keychain and runs the sandbox; without the user's approval of this exact call it
@@ -277,12 +291,14 @@ fn run_in_app(ctx: &Ctx, args: &Args, names: &[String]) -> Result<String, CliErr
             call.insert(key.into(), serde_json::json!(v));
         }
     }
-    call.insert("secrets".into(), serde_json::json!(names.join("\n")));
+    if !names.is_empty() {
+        call.insert("secrets".into(), serde_json::json!(names.join("\n")));
+    }
     let answer = match crate::cli::cmd_app::call_app(ctx, super::ipc::RUN_ONLINE, Some(ctx.root()?), call) {
         Ok(a) => a,
         Err(CliError::NotRunning) => {
             return Err(CliError::fail(
-                "run_python_online was not run: a run that uses secrets runs in the Writer app, which is not running",
+                "run_python was not run: an online run is approved and run by the Writer app, which is not running",
             ))
         }
         Err(e) => return Err(e),

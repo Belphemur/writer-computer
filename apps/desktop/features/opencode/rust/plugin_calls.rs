@@ -277,12 +277,12 @@ mod tests {
     fn a_running_skill_run_part_with_input_x_serves_neither_another_tool_nor_another_input() {
         let p = PluginCalls::default();
         running(&p, "ses_a", "call-1");
-        // run_python_online with the very same input
+        // run_python with the very same input
         assert!(!p.serve(
             "ses_a",
             "call-1",
-            "run_python_online",
-            &call_digest("run_python_online", &X())
+            "run_python",
+            &call_digest("run_python", &X())
         ));
         // skill_run with input Y
         assert!(!p.serve(
@@ -296,7 +296,7 @@ mod tests {
             "ses_a",
             "call-1",
             "skill_run",
-            &call_digest("run_python_online", &X())
+            &call_digest("run_python", &X())
         ));
         // none of those spent it: the exact call is still served
         assert!(p.serve("ses_a", "call-1", "skill_run", &dx()));

@@ -30,7 +30,7 @@ A call is at most 64 KiB in all (every file's text together, JSON-encoded). A sk
 A skill whose work is a script gives the same result every time. The instructions say when to run it and how, and what to show the user.
 
 1. Write the script in `scripts/` (Python: `scripts/run.py`). It takes arguments, prints what it did, and has `--dry-run` where it changes anything: the dry run prints the plan and changes nothing.
-2. Test it with `run_python` before you create the skill, on a real input. Use `run_python_online` only when it needs the network; the user approves each call. See `writer-python` for the sandbox, its limits and the files a script may read.
+2. Test it with `run_python` before you create the skill, on a real input. Add `online=true` only when it needs the network; the user approves each such call. See `writer-python` for the sandbox, its limits and the files a script may read.
 3. Once the skill exists, run its script only with `skill_run`. A shell command that runs a file from a skill folder is refused: use `skill_run`. The user sees the script and the arguments on a card and can tick "Always allow" for that skill until it changes. A skill whose scripts need the network says so in its front matter (`metadata: writer-network: online`).
 4. In the body: run it with `--dry-run`, show the plan, then run it for real after the user agrees.
 

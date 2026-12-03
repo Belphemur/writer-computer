@@ -2,7 +2,7 @@
   "id": "python",
   "name": "Python sandbox",
   "version": "1.0.0",
-  "description": "Gives every agent run_python and run_python_online tools: scripts run in a sandbox with no network, no access to your files beyond the ones listed, and dependencies from uv.",
+  "description": "Gives every agent a run_python tool: scripts run in a sandbox with no network unless a call asks and you allow it, no access to your files beyond the ones listed, and dependencies from uv.",
   "enabledByDefault": true,
   "activation": ["onStartup"],
   "parent": "agent",
@@ -12,7 +12,7 @@
     "note": "Nothing runs until an agent calls the tool. A script is a short-lived child process in its own sandbox; dependency environments are kept in the app data folder."
   },
   "rust": {
-    "cliCommands": ["run_python", "run_python_online", "list_secrets", "ask_user_for_secret"],
+    "cliCommands": ["run_python", "list_secrets", "ask_user_for_secret"],
     "ipcCommands": ["python:run_online", "python:list_secrets", "python:ask_user_for_secret"],
     "skills": ["writer-python"]
   }

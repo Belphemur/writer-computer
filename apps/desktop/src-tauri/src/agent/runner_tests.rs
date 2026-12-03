@@ -4378,41 +4378,6 @@ impl super::ports::ApprovalsPort for FakeApprovals {
     }
 }
 
-const SECRET_TOOL: &str = "mcp__writer__run_python_online";
-
-/// The captured Write + Bash turn with its first request turned into an online Python call that
-/// names `secrets` (the Bash request that follows stays: it proves the turn went on).
-fn secret_run_turn(h: &Harness, secrets: &str) {
-    let derived = std::fs::read_to_string(fixture("permission-allow"))
-        .unwrap()
-        .replace(
-            r#""tool_name":"Write","display_name":"Write","input":{"file_path":"/vault/Projects/Demo/notes.txt","content":"hello"}"#,
-            &format!(
-                r#""tool_name":"{SECRET_TOOL}","display_name":"run_python_online","input":{{"code":"print(1)","secrets":"{secrets}"}}"#
-            ),
-        );
-    std::fs::write(h.fdir.join("derived.jsonl"), derived).unwrap();
-    std::fs::write(
-        h.fdir.join("turns.txt"),
-        format!("{}\n", h.fdir.join("derived.jsonl").display()),
-    )
-    .unwrap();
-}
-
-fn next_request(h: &mut Harness) -> (String, String, Vec<serde_json::Value>) {
-    match h.next(CHAT, "permission-request", |e| {
-        matches!(e, AgentEvent::PermissionRequest { .. })
-    }) {
-        AgentEvent::PermissionRequest {
-            request_id,
-            tool,
-            suggestions,
-            ..
-        } => (request_id, tool, suggestions),
-        _ => unreachable!(),
-    }
-}
-
 /// The call as the app observed it, as the card shows it.
 fn observed() -> serde_json::Value {
     serde_json::json!({"code": "print(1)", "files": "a.csv", "dependencies": "requests"})
@@ -4446,38 +4411,84 @@ fn answer(h: &Harness, id: &str, a: SecretRunAnswer) -> Result<(), super::sessio
     h.sessions.answer_secret_run("w", CHAT, id, a)
 }
 
-/// The backend never asks about a call that names secrets, in any mode: Writer's own card, asked
-/// when the call reaches the app, is the only one (so no second card, and no mode skips it).
+/// ADR 2026-11-30 addendum 2026-12-03, decided by the lead: `run_python` is in the backend's allow
+/// list in every mode (so none, `dontAsk` and plan included, denies or prompts for it), and the
+/// app decides a call that asks for the network. An online run with no secret opens Writer's own
+/// card in every mode; "Always allow" remembers it for the project (the agent's route only), and
+/// a ticket covers exactly one call.
 #[test]
-fn a_secret_call_gets_no_backend_card_and_the_app_asks_in_every_mode() {
+fn an_online_run_without_secrets_opens_the_apps_card_in_every_mode() {
     for mode in [
         AgentPermissionMode::Manual,
         AgentPermissionMode::AcceptEdits,
         AgentPermissionMode::Auto,
         AgentPermissionMode::DontAsk,
+        AgentPermissionMode::Plan,
     ] {
-        let mut h = Harness::new(&["permission-allow"], "normal");
-        secret_run_turn(&h, "JIRA_TOKEN");
+        let mut h = Harness::new(&["ok-turn"], "normal");
         let session = started_session(&mut h);
         let _ = h.sessions.set_permission_mode("w", CHAT, mode);
-        // the first card the user sees is the Bash one: the secret call never asked
-        let (_, tool, _) = next_request(&mut h);
-        assert_eq!(tool, "Bash", "{mode:?}");
-        assert!(
-            !h.seen.iter().any(|e| matches!(
-                &e.event,
-                AgentEvent::PermissionRequest { tool, .. } if tool == SECRET_TOOL
-            )),
-            "no backend card under {mode:?}"
-        );
-        // and the values are still refused until the user answers in the app
         assert_eq!(
-            session.approve_run(&names(&["JIRA_TOKEN"]), "d", observed()),
-            Ok(false)
+            session.approve_run(&[], "online-1", observed()),
+            Ok(false),
+            "{mode:?}"
         );
-        let (_, secrets) = run_request_id(&mut h);
-        assert_eq!(secrets, ["JIRA_TOKEN"], "{mode:?}");
+        let (id, secrets) = run_request_id(&mut h);
+        assert!(secrets.is_empty(), "{mode:?}");
+        answer(&h, &id, SecretRunAnswer::Once).unwrap();
+        // the ticket covers exactly this call
+        assert_eq!(session.approve_run(&[], "online-1", observed()), Ok(true));
+        assert_eq!(session.approve_run(&[], "online-1", observed()), Ok(false));
     }
+}
+
+/// "Always allow" on the app's card remembers the project for runs without a secret: the next such
+/// run, whatever its script, goes through with no card; a store that cannot be written keeps the
+/// card open.
+#[test]
+fn always_allow_remembers_the_project_for_online_runs_without_secrets() {
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let port = Arc::new(FakeApprovals::default());
+    h.sessions.ports().set_approvals(port.clone());
+    let session = started_session(&mut h);
+    port.fail_write
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(session.approve_run(&[], "a", observed()), Ok(false));
+    let (id, _) = run_request_id(&mut h);
+    assert!(answer(&h, &id, SecretRunAnswer::Always).is_err());
+    assert!(port.approved.lock().is_empty());
+    port.fail_write
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    answer(&h, &id, SecretRunAnswer::Always).unwrap();
+    assert_eq!(
+        port.approved.lock().as_slice(),
+        [(h.root.clone(), Vec::<String>::new())]
+    );
+    assert_eq!(
+        session.approve_run(&[], "another script", observed()),
+        Ok(true)
+    );
+}
+
+#[test]
+fn always_allow_is_for_a_run_without_secrets_on_the_agents_own_route_only() {
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let session = started_session(&mut h);
+    // a run that names a secret cannot be allowed for good
+    assert_eq!(
+        session.approve_run(&names(&["JIRA_TOKEN"]), "d", observed()),
+        Ok(false)
+    );
+    let (id, _) = run_request_id(&mut h);
+    assert!(answer(&h, &id, SecretRunAnswer::Always).is_err());
+    answer(&h, &id, SecretRunAnswer::Deny).unwrap();
+    // nor one that came by the shell
+    assert_eq!(
+        session.approve_run_for(crate::ipc::ToolRoute::Shell, &[], "d2", observed()),
+        Ok(false)
+    );
+    let (id, _) = run_request_id(&mut h);
+    assert!(answer(&h, &id, SecretRunAnswer::Always).is_err());
 }
 
 #[test]
@@ -4667,7 +4678,7 @@ fn an_answer_on_an_idle_chat_sends_the_note_so_the_agent_retries() {
     h.turn_finished(CHAT);
     let sent = h.log("stdin.log");
     assert!(
-        sent.contains("[Writer] The user approved the secrets for the run: call run_python_online again with the same arguments"),
+        sent.contains("[Writer] The user approved the secrets for the run: call run_python again with the same arguments"),
         "{sent}"
     );
     assert!(
@@ -4778,37 +4789,6 @@ fn deny_mints_nothing_and_a_secret_run_has_no_always_allow() {
         1,
         "only the one it started with"
     );
-}
-
-#[test]
-fn a_no_secret_online_call_keeps_the_backend_card_with_writers_always_allow() {
-    let mut h = Harness::new(&["permission-allow"], "normal");
-    secret_run_turn(&h, "");
-    let port = Arc::new(FakeApprovals::default());
-    h.sessions.ports().set_approvals(port.clone());
-    h.start(CHAT);
-    h.send(CHAT, "run it");
-    let (id, tool, suggestions) = next_request(&mut h);
-    assert_eq!(tool, SECRET_TOOL);
-    assert_eq!(suggestions.len(), 1);
-    assert_eq!(suggestions[0]["type"], super::secret_approval::SUGGESTION);
-    h.sessions
-        .permission(
-            "w",
-            CHAT,
-            &id,
-            PermissionDecision::Allow,
-            Some(PermissionPersist::Project),
-            None,
-            None,
-        )
-        .unwrap();
-    assert_eq!(
-        port.approved.lock().as_slice(),
-        [(h.root.clone(), Vec::<String>::new())]
-    );
-    let (_, bash, _) = next_request(&mut h);
-    assert_eq!(bash, "Bash", "the turn went on");
 }
 
 /// A sentinel typed in the card goes to the store and nowhere else: not the request event, not the

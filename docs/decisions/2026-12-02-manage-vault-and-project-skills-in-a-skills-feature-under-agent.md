@@ -299,3 +299,25 @@ Review notes on Addendum (3), by the lead after the first review. Each is decide
 - **One switch per pair.** A native `.claude/skills/<name>` whose same-place twin of `.agents/skills` exists takes the twin's switch (`inherit_twin_switch`, through `claude_twin_dir`, in the scan): the page writes the `.agents` key only. A pair switched off is refused at launch as `Skill(<name>)` whether the twin is a link or a copy.
 - **A handed skill held back says so.** When a native copy that is off or invalid refuses a name, the row of the skill of Writer's storage with that name reads "Not loaded: the .claude copy is off" (or "invalid"), from the same `Refusals` a launch uses (`DiskSkill.held_back`). A name the refusal cannot spell (`valid_name`) gets no deny, is not handed and its row says so.
 - **Git's ignore lines are asked in three ways.** `git.ignore-lines` answers `NotYet` (the contributor has not refreshed that vault: git keeps the lines it has and asks again on its next pass), `Lines { lines, generation }` (written when the generation is not the one last written), and no contributor (the lines go). Git applies `is_literal_line` to what it is given, since it owns the file.
+
+## Addendum (2026-12-03, decided with the maintainer): skills written for outside Writer
+
+Many existing skills were written to run outside Writer. They use a shell `uv run`, a secret read from a file in the home folder, and packages installed with `uv run --with`. In Writer each of these fails differently, and the agent falls back to inline `run_python` with a card on every call. The maintainer chose all three layers (the first is in the shell gate ADR's addendum of the same day):
+
+- **`skill_run` installs the script's own dependencies.** It reads the script's PEP 723 header (`# /// script` with `dependencies = [...]`) and installs them through the sandbox's environment cache, exactly as `run_python`'s `dependencies` does. The header is part of the script, so it is in the skill's hash: a changed header asks again. Today's `dependencies: String::new()` in `features/skills/rust/ipc.rs` goes away.
+- **The checker flags "written for outside Writer"** (`skills_spec.rs`, hints, never errors: the skill still loads). It flags:
+  - a script that reads a file under `$HOME` or `~` that looks like a credential (`*.key`, `*token*`, `.netrc`, `~/.config/*/credentials`);
+  - a script that imports a module that is neither in the standard library nor in its PEP 723 header;
+  - a script that opens network connections while the skill has no `writer-network: online`;
+  - a body that tells the agent to run the script with `uv run`, `python` or a shell function, rather than `skill_run`.
+
+  Each hint says what to change. The detection is heuristic and lives in one place, with shared vectors.
+
+- **"Migrate N skills"**, beside "Fix N skills" in Settings > Agent > Skills, counts the writable skills that have those hints. It opens a chat that asks the agent to update each one with `skill_update` (one review card per skill). The changes follow the recipe in the bundled `writer-skills` skill:
+  1. declare each secret by name in `metadata.writer-secrets`. The user enters the value in Writer's entry window, never in the chat;
+  2. read it from the environment variable of that name, falling back to the old file only when the variable is unset, so the skill still works outside Writer;
+  3. add `writer-network: online` when it uses the network;
+  4. add the PEP 723 header for its packages;
+  5. rewrite the body's run instructions to `skill_run` (`writer skill_run …` when the tools are missing), keeping the outside-Writer form in a short "Outside Writer" note.
+
+  The recipe never moves a secret's value. It never reads the old file itself, and never asks the user to paste it.

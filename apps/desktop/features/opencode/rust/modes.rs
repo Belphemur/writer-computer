@@ -17,8 +17,10 @@
 //!   "Always allow" (ADR 2026-11-30);
 //! - a call of **Writer's own MCP tools** that reads or edits (direct, or inside a codemode script)
 //!   is answered `once` in every mode but Plan; a destructive or open-world one (delete, move,
-//!   restore, sync, archive, `run_python_online`: `CommandSpec::destructive`/`open_world`) and any
-//!   other server's tool ask (decided with the user, ADR 2026-11-30 amended 2026-12-01);
+//!   restore, sync, archive: `CommandSpec::destructive`/`open_world`), a call that sets an argument
+//!   of the tool's `asks_when` (`create overwrite`) and any other server's tool ask. `run_python`
+//!   is answered whatever it sets: the app asks for an online call (`approves_in_app`, ADR
+//!   2026-11-30 addendum 2026-12-03) (decided with the user, ADR 2026-11-30 amended 2026-12-01);
 //! - `auto` is accept-edits plus the **codemode** `execute` tool: the inner calls of a script
 //!   (`source` = the `execute` call) are answered `once`, whatever server they target; direct
 //!   shell, web and other tools still ask. `dontAsk` is manual (decided with the user,
@@ -32,7 +34,7 @@ use crate::agent::events::AgentPermissionMode;
 use crate::agent::mcp_wiring::ToolsAdapter;
 use crate::agent::roles::{backend_name, registry};
 use crate::agent::shell_readonly;
-use crate::agent::tool_table::{is_writer_read_tool, Kind, Role, ToolTable};
+use crate::agent::tool_table::{is_plan_tool, Kind, Role, ToolTable};
 use crate::agent::transport::LaunchConfig;
 use crate::cli::mcp::{self, ToolSpec};
 use crate::vault_ops;
@@ -52,7 +54,9 @@ pub type Disabled = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 /// - the table's question tool (`Role::Question`) and its launch tool (`Role::Launch`: a
 ///   sub-agent is held to Plan as well, it inherits these rules and is given them again);
 /// - Writer's own MCP tools whose class in `writer-mcp.json` is `read` or `search` and that the
-///   registry does not mark as writing (both must say read), spelled with the table's MCP prefix.
+///   registry does not mark as writing (both must say read), and the reads the app approves itself
+///   (`approves_in_app`: `run_python`, whose online calls are the app's card), spelled with the
+///   table's MCP prefix (`is_plan_tool`).
 ///
 /// Everything else stays denied: edit, write, patch, shell, the codemode `execute` tool (its inner
 /// calls were never captured against session rules, so it is not allowed), todos, skills, and any
@@ -70,7 +74,7 @@ pub fn plan_rules(table: &ToolTable, mcp_tools: &[ToolSpec]) -> Vec<Value> {
     names.extend(
         mcp_tools
             .iter()
-            .filter(|t| is_writer_read_tool(t))
+            .filter(|t| is_plan_tool(t))
             .map(|t| OpencodeAdapter.tool_name(t)),
     );
     let mut rules = vec![config::rule("*", "deny")];
@@ -127,14 +131,14 @@ fn vault_file(ask: &Ask<'_>, resource: &str) -> Option<PathBuf> {
 }
 
 /// The permission actions of Writer's own MCP tools that Writer answers itself (see
-/// `ModePolicy::writer_tools`), each with the flag that makes one call destructive
-/// (`ToolSpec::destroys_when`): the registry's tools as the adapter names them, but not one that
+/// `ModePolicy::writer_tools`), each with the arguments that make one call ask
+/// (`ToolSpec::asks_when`): the registry's tools as the adapter names them, but not one that
 /// is `destructive` or `open_world` (`ToolSpec::needs_card`), which keeps its card.
-fn writer_tool_actions(mcp_tools: &[ToolSpec]) -> HashMap<String, Option<&'static str>> {
+fn writer_tool_actions(mcp_tools: &[ToolSpec]) -> HashMap<String, ToolSpec> {
     mcp_tools
         .iter()
         .filter(|t| !t.needs_card)
-        .map(|t| (OpencodeAdapter.tool_name(t), t.destroys_when))
+        .map(|t| (OpencodeAdapter.tool_name(t), t.clone()))
         .collect()
 }
 
@@ -191,7 +195,7 @@ pub struct ModePolicy {
     /// so the server name is the one signal there is; `writer` is Writer's own config entry (the
     /// config reserves the name and the `writer_` namespace), and a name no tool of the registry
     /// has is not Writer's.
-    writer_tools: HashMap<String, Option<&'static str>>,
+    writer_tools: HashMap<String, ToolSpec>,
     /// The vault root (canonical): without it the policy does not own the config file.
     root: Option<PathBuf>,
 }
@@ -257,29 +261,23 @@ impl ModePolicy {
     /// that may write. A call that sets the tool's destructive flag (`create overwrite`) is a
     /// card, and so is one whose arguments Writer cannot see.
     fn writer_tool_call(&self, ask: &Ask<'_>) -> bool {
-        let Some(flag) = self.writer_tools.get(ask.action) else {
+        let Some(tool) = self.writer_tools.get(ask.action) else {
             return false;
         };
         ask.mode != AgentPermissionMode::Plan
-            && flag.is_none_or(|f| !self.sets_flag(ask, f))
+            && !tool.backend_asks(self.arguments(ask))
             && match ask.from {
                 Asker::Own => true,
                 Asker::SubAgent(agent) => may_write(agent),
             }
     }
 
-    /// Whether the call sets `flag`, or may: anything but an absent, null or `false` value counts,
-    /// and unknown arguments too (fail closed). An inner call's arguments are the permission's
-    /// own; a direct call's are the call's input; the input of a codemode call is its script.
-    fn sets_flag(&self, ask: &Ask<'_>, flag: &str) -> bool {
+    /// The arguments of the call, when they are known: an inner call's are the permission's own; a
+    /// direct call's are the call's input; the input of a codemode call is its script (unknown).
+    /// What `ToolSpec::backend_asks` reads, which fails closed on `None`.
+    fn arguments<'a>(&self, ask: &Ask<'a>) -> Option<&'a Value> {
         let direct = ask.input.filter(|_| ask.via != self.codemode.as_deref());
-        let Some(args) = ask.args.or(direct) else {
-            return true;
-        };
-        !matches!(
-            args.get(flag),
-            None | Some(Value::Null | Value::Bool(false))
-        )
+        ask.args.or(direct)
     }
 
     /// In `auto`, any call a codemode script makes, whatever server it targets (the permission's
@@ -395,7 +393,6 @@ impl Policy for ModePolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::tool_table::writer_mcp_kind;
     use serde_json::json;
 
     fn table() -> &'static ToolTable {
@@ -461,8 +458,7 @@ mod tests {
         let mcp_names: Vec<&String> = names.iter().filter(|n| n.starts_with("writer_")).collect();
         assert!(!mcp_names.is_empty());
         for t in &tools {
-            let is_read =
-                !t.writes && matches!(writer_mcp_kind(&t.name), Some(Kind::Read | Kind::Search));
+            let is_read = is_plan_tool(t);
             assert_eq!(
                 names.contains(&format!("writer_{}", t.name)),
                 is_read,
@@ -471,6 +467,9 @@ mod tests {
                 t.writes
             );
         }
+        // `run_python` too, by the registry's `approves_in_app` and no name: an offline run goes
+        // through in Plan as it does on Claude, and the app asks for an online or secret call
+        assert!(names.contains(&"writer_run_python".to_string()));
         // the search and read tools the agent uses are among them; a writing tool never is
         for n in ["writer_search", "writer_read"] {
             assert!(names.contains(&n.to_string()), "{n}");
@@ -1273,22 +1272,62 @@ mod tests {
                     "writer_git_restore",
                     "writer_git_sync",
                     "writer_project_archive",
-                    "writer_run_python_online",
                 ] {
                     assert!(!via(&p, mode, Asker::Own, card, call), "{card} {mode:?}");
                 }
             }
         }
         // `auto` lets a script's call of any of them through
-        for card in ["writer_delete", "writer_run_python_online"] {
-            assert!(via(
+        assert!(via(
+            &p,
+            AgentPermissionMode::Auto,
+            Asker::Own,
+            "writer_delete",
+            Some(execute)
+        ));
+    }
+
+    /// ADR 2026-11-30 addendum 2026-12-03: one `run_python`, and the app decides. The backend never
+    /// asks for it, whatever the call sets (the app's own card, ticket or "Always allow" does, in
+    /// every mode): answered in every mode but Plan, which the server denies. A tool the backend
+    /// asks about by an argument (`create overwrite`) still asks.
+    #[test]
+    fn run_python_is_the_apps_to_approve_and_the_backend_never_asks() {
+        let p = ModePolicy::new(table());
+        let action = "writer_run_python";
+        for mode in [
+            AgentPermissionMode::Manual,
+            AgentPermissionMode::AcceptEdits,
+            AgentPermissionMode::DontAsk,
+        ] {
+            for args in [
+                Some(json!({"code": "print(1)"})),
+                Some(json!({"code": "x", "online": true})),
+                Some(json!({"code": "x", "secrets": "A_KEY"})),
+                None,
+            ] {
+                assert!(
+                    via_args(&p, mode, Asker::Own, action, None, args.as_ref()),
+                    "{mode:?} {args:?}"
+                );
+            }
+            assert!(!via_args(
                 &p,
-                AgentPermissionMode::Auto,
+                mode,
                 Asker::Own,
-                card,
-                Some(execute)
+                "writer_create",
+                None,
+                Some(&json!({"overwrite": true}))
             ));
         }
+        assert!(!via_args(
+            &p,
+            AgentPermissionMode::Plan,
+            Asker::Own,
+            action,
+            None,
+            Some(&json!({"code": "x"}))
+        ));
     }
 
     /// ADR 2026-12-02 Addendum: the skill tools carry no backend card in any mode. The call goes to
@@ -1430,7 +1469,7 @@ mod tests {
             if c.destructive || c.open_world {
                 destructive.push(c.name.to_string());
             }
-            if let Some(f) = c.destroys_when {
+            for f in c.asks_when {
                 flagged.push(format!("{}:{f}", c.name));
             }
         }
@@ -1445,11 +1484,18 @@ mod tests {
                 "git:sync",
                 "move",
                 "project:archive",
-                "project:unarchive",
-                "run_python_online"
+                "project:unarchive"
             ]
         );
-        assert_eq!(flagged, ["create:overwrite", "excalidraw:create:overwrite"]);
+        assert_eq!(
+            flagged,
+            [
+                "create:overwrite",
+                "excalidraw:create:overwrite",
+                "run_python:online",
+                "run_python:secrets"
+            ]
+        );
     }
 
     /// Only the registry's tools of the `writer` server are Writer's: a name that merely starts
