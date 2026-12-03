@@ -50,6 +50,12 @@ export async function skillsDelete(dir: string): Promise<void> {
   await commands.skillsDelete(dir);
 }
 
+/** Shows a listed skill's folder, or its `SKILL.md`, in the file manager. Rust finds it in its own
+ *  scan by (scope, dir): a global or Writer skill works, no other path does. */
+export async function skillsReveal(scope: string, dir: string, file: boolean): Promise<void> {
+  await commands.skillsReveal(scope, dir, file);
+}
+
 /** A `.claude/skills` skill to `.agents/skills`; answers the new folder. */
 export function skillsMoveToAgents(dir: string): Promise<string> {
   return commands.skillsMoveToAgents(dir);

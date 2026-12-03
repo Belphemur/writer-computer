@@ -26,6 +26,7 @@
       "skills_open_secret_entry",
       "skills_remove_claude_copy",
       "skills_review_answer",
+      "skills_reveal",
       "skills_review_get",
       "skills_secret_names",
       "skills_set_enabled"

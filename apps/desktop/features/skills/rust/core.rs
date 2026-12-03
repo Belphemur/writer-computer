@@ -11,7 +11,7 @@ use crate::skills_state;
 use crate::skills_store::{self, Draft, Place, StoreError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// One row of Settings > Skills: the skill and, for one of Writer's, the feature that owns it.
 #[derive(Debug, Clone, Serialize, specta::Type)]
@@ -30,6 +30,64 @@ pub struct Inventory {
     pub projects: Vec<String>,
 }
 
+fn project_folders(root: &Path) -> Vec<String> {
+    crate::agent::project::list(root, false)
+        .map(|v| v.into_iter().map(|p| p.info.path).collect())
+        .unwrap_or_default()
+}
+
+/// Every skill the scan finds, before the rows are paired: the one listing the inventory and
+/// [`locate`] both read.
+fn listed(
+    root: &Path,
+    data_dir: Option<&Path>,
+    home: Option<&Path>,
+    bundle: Option<&Bundle>,
+) -> Result<Vec<DiskSkill>, String> {
+    let switches = skills_state::read_switches(root, data_dir);
+    let source = bundle.map(|b| BundleSource {
+        path: b.path(),
+        names: None,
+    });
+    skills::inventory(
+        root,
+        &project_folders(root),
+        home,
+        source.as_ref(),
+        &switches,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// The folder (or its `SKILL.md`) of the listed skill `dir` of `scope`, as the OS needs it: the
+/// scan's own canonical target, never a path the page built. A global or Writer row is found the
+/// same way, so one listed skill can be shown in the file manager and nothing else can.
+pub fn locate(
+    root: &Path,
+    data_dir: Option<&Path>,
+    home: Option<&Path>,
+    bundle: Option<&Bundle>,
+    scope: &str,
+    dir: &str,
+    file: bool,
+) -> Result<PathBuf, String> {
+    let all = listed(root, data_dir, home, bundle)?;
+    let skill = all
+        .iter()
+        .find(|s| s.scope == scope && s.dir == dir)
+        .ok_or_else(|| "that is not a listed skill".to_string())?;
+    // a Writer skill has no scan target: its folder is listed by its absolute path
+    let folder = skill
+        .target
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(&skill.dir));
+    Ok(if file {
+        folder.join("SKILL.md")
+    } else {
+        folder
+    })
+}
+
 /// Everything Settings lists. `owners` maps a bundled skill's name to its feature's name;
 /// `refusals` is the active backend's (`SkillsAdapter::refusals`), whose held-back names the rows say.
 pub fn inventory(
@@ -40,17 +98,9 @@ pub fn inventory(
     owners: &dyn Fn(&str) -> Option<String>,
     refusals: &dyn Fn(&[DiskSkill], &[String]) -> skills::Refusals,
 ) -> Result<Inventory, String> {
-    let projects: Vec<String> = crate::agent::project::list(root, false)
-        .map(|v| v.into_iter().map(|p| p.info.path).collect())
-        .unwrap_or_default();
-    let switches = skills_state::read_switches(root, data_dir);
-    let source = bundle.map(|b| BundleSource {
-        path: b.path(),
-        names: None,
-    });
+    let projects = project_folders(root);
     // Settings shows one row per skill: a `.agents` skill takes its `.claude` twin's place
-    let mut all = skills::inventory(root, &projects, home, source.as_ref(), &switches)
-        .map_err(|e| e.to_string())?;
+    let mut all = listed(root, data_dir, home, bundle)?;
     // what a launch refuses by name because of a native copy, said on the rows it holds back
     let bundled: Vec<String> = bundle.map(|b| b.skills().to_vec()).unwrap_or_default();
     let refused = refusals(&all, &bundled);
@@ -277,6 +327,101 @@ mod tests {
     }
 
     const SENTINEL: &str = "s3cr3t-SENTINEL-value";
+
+    fn write_skill(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            format!(
+                "---\nname: {}\ndescription: Use when testing.\n---\n\nbody\n",
+                dir.file_name().unwrap().to_string_lossy()
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn locate_answers_only_a_listed_skill_and_its_own_target() {
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path().canonicalize().unwrap();
+        let (root, home) = (base.join("vault"), base.join("home"));
+        write_skill(&root.join(".agents/skills/plain"));
+        write_skill(&home.join(".claude/skills/glob"));
+        fs::create_dir_all(home.join("secret")).unwrap();
+        let find = |scope: &str, dir: &str, file: bool| {
+            locate(&root, None, Some(&home), None, scope, dir, file)
+        };
+        assert_eq!(
+            find("vault", ".agents/skills/plain", false).unwrap(),
+            root.join(".agents/skills/plain")
+        );
+        assert_eq!(
+            find("vault", ".agents/skills/plain", true).unwrap(),
+            root.join(".agents/skills/plain/SKILL.md")
+        );
+        // a global skill is listed by its absolute folder, and accepted
+        let glob = home
+            .join(".claude/skills/glob")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            find("global", &glob, false).unwrap(),
+            home.join(".claude/skills/glob")
+        );
+        // a home path nothing lists, a listed dir under the wrong scope, a `..` walk: refused
+        let other = home.join("secret").to_string_lossy().into_owned();
+        assert!(find("global", &other, false).is_err());
+        assert!(find("vault", &glob, false).is_err());
+        assert!(find("vault", ".agents/skills/../../..", false).is_err());
+    }
+
+    /// The shape the TS tests build their linked rows from (`tests/fixtures/linked-row.json`):
+    /// what the scan really sends for a vault whose `.agents/skills` is a link into the vault.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_linked_row_has_the_shape_the_web_fixture_holds() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        write_skill(&root.join("Store/skills/viaclaude"));
+        fs::create_dir(root.join(".agents")).unwrap();
+        std::os::unix::fs::symlink("../Store/skills", root.join(".agents/skills")).unwrap();
+        let inv = inventory(&root, None, None, None, &|_| None, &|_, _| {
+            crate::agent::skills::Refusals::default()
+        })
+        .unwrap();
+        let rows: Vec<_> = inv
+            .rows
+            .iter()
+            .filter(|r| r.skill.scope == "vault")
+            .collect();
+        assert_eq!(rows.len(), 1, "one row per real folder");
+        let got = serde_json::to_value(&rows[0].skill).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../features/skills/tests/fixtures/linked-row.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        for (key, want) in fixture["skill"].as_object().unwrap() {
+            assert_eq!(&got[key], want, "field {key}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn locate_gives_the_real_folder_of_a_skill_listed_through_a_link() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        write_skill(&root.join("Store/skills/x"));
+        fs::create_dir(root.join(".agents")).unwrap();
+        std::os::unix::fs::symlink("../Store/skills", root.join(".agents/skills")).unwrap();
+        let got = locate(&root, None, None, None, "vault", ".agents/skills/x", false).unwrap();
+        assert_eq!(got, root.join("Store/skills/x"));
+        let md = locate(&root, None, None, None, "vault", ".agents/skills/x", true).unwrap();
+        assert!(md.is_file(), "{}", md.display());
+    }
 
     fn form(name: &str) -> CheckDraft {
         CheckDraft {

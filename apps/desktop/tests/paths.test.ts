@@ -6,6 +6,7 @@ import {
   getFileStem,
   getRelativePath,
   relativeInVault,
+  absoluteInVault,
   normalizeLocalMarkdownDestination,
   normalizeMarkdownDestination,
   normalizePath,
@@ -370,5 +371,18 @@ describe("relativeInVault", () => {
   });
   test("getRelativePath falls back to the normalised path", () => {
     expect(getRelativePath("C:\\o\\a.md", "/v")).toBe("C:/o/a.md");
+  });
+});
+
+describe("absoluteInVault", () => {
+  test("joins with one slash whatever the edges hold", () => {
+    expect(absoluteInVault("a/b.md", "/v")).toBe("/v/a/b.md");
+    expect(absoluteInVault("/a/b.md", "/v/")).toBe("/v/a/b.md");
+    expect(absoluteInVault("a\\b.md", "/v//")).toBe("/v/a/b.md");
+  });
+  test("is the inverse of relativeInVault", () => {
+    expect(relativeInVault(absoluteInVault(".agents/skills/x/SKILL.md", "/v/"), "/v")).toBe(
+      ".agents/skills/x/SKILL.md",
+    );
   });
 });

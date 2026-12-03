@@ -1,0 +1,13 @@
+{
+  "layout": ".agents/skills is a link to Store/skills; the skill is `viaclaude`",
+  "skill": {
+    "name": "viaclaude",
+    "scope": "vault",
+    "path": "Store/skills/viaclaude/SKILL.md",
+    "dir": ".agents/skills/viaclaude",
+    "native": false,
+    "writable": false,
+    "linked": "folder",
+    "realDir": "Store/skills/viaclaude"
+  }
+}

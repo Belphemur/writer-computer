@@ -62,6 +62,66 @@ impl Reason {
     }
 }
 
+/// The skill folders a chat's CLI scans that are reached through a link: `(real, listed)`, both
+/// absolute, `real` canonical. The watcher reports a change at the real path (`Store/skills/x/..`),
+/// which [`affects_chat`] would not recognise: [`through_links`] puts it back at the listed path.
+/// A link is judged on the folder (`.agents/skills -> ../Store/skills`) and on each entry of it
+/// (`.claude/skills/x -> ../../Store/x`). A pair is kept only when the one canonicalize that
+/// decides it lands inside the canonical vault root, is not the root and is not an ancestor of the
+/// listed path, and, for an entry, holds a `SKILL.md`; nothing outside the vault is read beyond
+/// that canonicalize. Two small folder reads per base, made only for a batch that matched nothing
+/// directly.
+pub fn skill_links(chat_cwd: &Path, vault_root: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut out = Vec::new();
+    let Ok(root_real) = vault_root.canonicalize() else {
+        return out;
+    };
+    let mut bases = vec![vault_root.to_path_buf()];
+    if chat_cwd != vault_root {
+        bases.push(chat_cwd.to_path_buf());
+    }
+    let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    // inside the vault, below its root, and not a folder the listed path lives in
+    let keep = |real: &Path, listed: &Path| {
+        real.starts_with(&root_real) && real != root_real && !listed.starts_with(real)
+    };
+    for base in bases {
+        for top in [".claude", ".agents"] {
+            let folder = base.join(top).join("skills");
+            if is_link(&folder) {
+                if let Ok(real) = folder.canonicalize() {
+                    if keep(&real, &folder) {
+                        out.push((real, folder));
+                    }
+                }
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&folder) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let listed = e.path();
+                if is_link(&listed) {
+                    if let Ok(real) = listed.canonicalize() {
+                        if keep(&real, &listed) && real.join("SKILL.md").is_file() {
+                            out.push((real, listed));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `path` as the chat's CLI sees it: a path under the real folder of a linked skill (or skills
+/// folder) moved to the listed one; `None` when no link leads to it.
+pub fn through_links(path: &Path, links: &[(PathBuf, PathBuf)]) -> Option<PathBuf> {
+    links
+        .iter()
+        .find_map(|(real, listed)| path.strip_prefix(real).ok().map(|rest| listed.join(rest)))
+}
+
 /// Is `path` (an absolute path from the watcher) one the CLI of a chat in `chat_cwd`, inside
 /// `vault_root`, read at start?
 ///
@@ -405,7 +465,16 @@ impl Worker {
                         }
                         s.own_paths_written(&own_paths);
                         s.vault_paths_changed(&external, at);
-                        let hit = paths.iter().find_map(|p| affects_chat(p, &s.cwd, &s.root));
+                        let hit = paths
+                            .iter()
+                            .find_map(|p| affects_chat(p, &s.cwd, &s.root))
+                            .or_else(|| {
+                                // a skill reached through a link changes at its real path
+                                let links = skill_links(&s.cwd, &s.root);
+                                paths.iter().find_map(|p| {
+                                    affects_chat(&through_links(p, &links)?, &s.cwd, &s.root)
+                                })
+                            });
                         if let Some(reason) = hit {
                             if s.config_changed(reason) {
                                 debounce.insert(
@@ -670,6 +739,61 @@ mod tests {
         assert_eq!(w("/home/u/.claude.json"), None);
         assert_eq!(w("/home/u/CLAUDE.md"), None);
         assert!(w("/home/u/Vault/CLAUDE.md").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_change_in_the_real_folder_of_a_linked_skill_is_the_listed_skill() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("Store/skills/x")).unwrap();
+        std::fs::create_dir_all(root.join(".agents")).unwrap();
+        std::os::unix::fs::symlink("../Store/skills", root.join(".agents/skills")).unwrap();
+        let links = skill_links(&root, &root);
+        assert_eq!(links.len(), 1);
+        let real = root.join("Store/skills/x/SKILL.md");
+        assert_eq!(affects_chat(&real, &root, &root), None, "not matched as is");
+        let mapped = through_links(&real, &links).unwrap();
+        assert_eq!(mapped, root.join(".agents/skills/x/SKILL.md"));
+        assert_eq!(
+            affects_chat(&mapped, &root, &root),
+            Some(Reason::Skill("x".into()))
+        );
+        // a file elsewhere is not mapped
+        assert_eq!(through_links(&root.join("note.md"), &links), None);
+        // a link to the root's parent, and to a folder outside the vault, give no pairs
+        let outside = tempfile::tempdir().unwrap();
+        let out_dir = outside.path().canonicalize().unwrap();
+        std::fs::create_dir_all(out_dir.join("skills")).unwrap();
+        let v2 = tempfile::tempdir().unwrap();
+        let r2 = v2.path().canonicalize().unwrap();
+        std::fs::create_dir(r2.join(".agents")).unwrap();
+        std::os::unix::fs::symlink("..", r2.join(".agents/skills")).unwrap();
+        assert!(skill_links(&r2, &r2).is_empty(), "the root's own folder");
+        std::fs::remove_file(r2.join(".agents/skills")).unwrap();
+        std::os::unix::fs::symlink(out_dir.join("skills"), r2.join(".agents/skills")).unwrap();
+        assert!(skill_links(&r2, &r2).is_empty(), "outside the vault");
+        let note = out_dir.join("skills/n.md");
+        std::fs::write(&note, "x").unwrap();
+        assert_eq!(
+            through_links(&note, &skill_links(&r2, &r2)).and_then(|p| affects_chat(&p, &r2, &r2)),
+            None
+        );
+        // an entry link, in .claude
+        std::fs::create_dir_all(root.join(".claude/skills")).unwrap();
+        std::fs::create_dir_all(root.join("Other/y")).unwrap();
+        // an entry link without a SKILL.md behind it is no skill
+        assert!(skill_links(&root, &root)
+            .iter()
+            .all(|(_, l)| l != &root.join(".claude/skills/y")));
+        std::fs::write(root.join("Other/y/SKILL.md"), "x").unwrap();
+        std::os::unix::fs::symlink("../../Other/y", root.join(".claude/skills/y")).unwrap();
+        let links = skill_links(&root, &root);
+        let mapped = through_links(&root.join("Other/y/SKILL.md"), &links).unwrap();
+        assert_eq!(
+            affects_chat(&mapped, &root, &root),
+            Some(Reason::Skill("y".into()))
+        );
     }
 
     #[test]

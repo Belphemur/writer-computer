@@ -16,7 +16,8 @@ import { useBooleanSetting } from "@/hooks/use-settings";
 import { RowMenu, type RowMenuItem } from "@/components/row-menu";
 import { openPath } from "@/lib/link-activation";
 import { FEATURE_SETTINGS, SETTINGS_SCHEMA, type SettingDef } from "@/lib/settings-schema";
-import { confirmAction, revealInFileManager } from "@/lib/tauri";
+import { absoluteInVault } from "@/lib/paths";
+import { confirmAction } from "@/lib/tauri";
 import { logger } from "@/lib/logger";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { HugeiconsIcon } from "@hugeicons/react";
@@ -29,6 +30,7 @@ import {
   skillsInventory,
   skillsMoveToAgents,
   skillsRemoveClaudeCopy,
+  skillsReveal,
   skillsSetEnabled,
   type Allowance,
   type ClaudeFolderPending,
@@ -36,7 +38,7 @@ import {
   type SkillRow,
 } from "../ipc";
 import { askAgent, canAskAgent } from "../lib/ask-agent";
-import { fixable, fixMessage } from "../lib/fix-skills";
+import { byHand, fixable, fixMessage } from "../lib/fix-skills";
 import {
   badges,
   canMove,
@@ -93,26 +95,39 @@ function RowActions({
   const anchor = useRef<HTMLButtonElement>(null);
   const s = row.skill;
   const outside = s.scope === "global" || s.scope === "writer";
-  const run = (what: () => Promise<unknown>) => () =>
-    void what()
-      .then(onChanged)
-      .catch((e) => onError(String(e)));
+  // the one wrapper of a row action: a failure is logged and shown on the page, never left as an
+  // unhandled rejection; `refresh` reloads the list after one that changed something
+  const attempt =
+    (what: () => Promise<unknown> | void, opts: { refresh?: boolean } = {}) =>
+    () =>
+      void Promise.resolve()
+        .then(what)
+        .then(() => {
+          if (opts.refresh) onChanged();
+        })
+        .catch((e) => {
+          logger.warn("skills", `a row action failed: ${String(e)}`);
+          onError(String(e));
+        });
   const items: RowMenuItem[] = [
     {
       id: "open",
       label: "Open SKILL.md",
       icon: File01Icon,
-      onSelect: () =>
-        outside ? void revealInFileManager(s.path) : void openPath(s.path, "current"),
+      // a vault skill opens beside Settings (never over it: one that cannot be opened must not
+      // replace the page); a global or Writer one is outside the window, so it is shown in the
+      // file manager, found by Rust in its own listing
+      onSelect: attempt(() => {
+        if (outside) return skillsReveal(s.scope, s.dir, true);
+        if (!root) throw new Error("No vault is open.");
+        return openPath(absoluteInVault(s.path, root), "new-tab-active");
+      }),
     },
     {
       id: "reveal",
       label: "Reveal",
       icon: FolderOpenIcon,
-      onSelect: () => {
-        const abs = outside ? s.dir : root ? `${root}/${s.dir}` : null;
-        if (abs) void revealInFileManager(abs);
-      },
+      onSelect: attempt(() => skillsReveal(s.scope, s.dir, false)),
     },
   ];
   if (canMove(row)) {
@@ -120,7 +135,7 @@ function RowActions({
       id: "move",
       label: "Move to .agents",
       icon: FolderTransferIcon,
-      onSelect: run(() => skillsMoveToAgents(s.dir)),
+      onSelect: attempt(() => skillsMoveToAgents(s.dir), { refresh: true }),
     });
   }
   if (!outside) {
@@ -133,7 +148,7 @@ function RowActions({
       onSelect: () => {
         const note = deleteNote(row);
         if (note) setConfirming(note);
-        else run(() => skillsDelete(s.dir))();
+        else attempt(() => skillsDelete(s.dir), { refresh: true })();
       },
     });
   }
@@ -247,7 +262,7 @@ function Row({
               className="underline"
               onClick={() => {
                 const request = fixMessage([row]);
-                if (request) void askAgent(request, null);
+                if (request) askAgent(request, null).catch((e) => onError(String(e)));
               }}
             >
               Ask the agent to add one
@@ -453,6 +468,7 @@ export function SkillsSection() {
   }
   const shown = inv ? groups(inv, scope, query) : [];
   const toFix = inv ? fixable(inv.rows).length : 0;
+  const byHandCount = inv ? byHand(inv.rows).length : 0;
   return (
     <div className="space-y-4" data-skills-section>
       <div className="flex items-center justify-between gap-3">
@@ -487,7 +503,7 @@ export function SkillsSection() {
               data-fix-skills
               onClick={() => {
                 const request = fixMessage(inv.rows);
-                if (request) void askAgent(request, null);
+                if (request) askAgent(request, null).catch((e) => setError(String(e)));
               }}
               className="h-8 rounded-lg bg-[var(--surface-subtle)] px-3 text-[13px] text-[var(--text-primary)] hover:bg-[var(--item-hover-bg)]"
             >
@@ -508,6 +524,12 @@ export function SkillsSection() {
         Switches apply to agents Writer starts; with Claude Code outside Writer on, also to Claude
         Code in a terminal.
       </p>
+
+      {byHandCount > 0 && (
+        <p data-skills-by-hand className="px-1 text-[12px] text-[var(--text-muted)]">
+          {`${byHandCount} ${byHandCount === 1 ? "skill" : "skills"} can't be fixed by the agent: reached through a link or in .claude.`}
+        </p>
+      )}
 
       {error && (
         <p role="alert" className="text-[12.5px] text-[var(--danger)]">

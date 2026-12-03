@@ -98,6 +98,39 @@ pub async fn skills_inventory<R: Runtime>(
     .await
 }
 
+/// "Reveal" and "Open SKILL.md" of a row Settings lists (a global or Writer one included): the
+/// file manager shows the folder or its `SKILL.md`, found in the scan by (`scope`, `dir`) so
+/// nothing but a listed skill is reachable. Nothing is widened: no path from the page is used.
+#[tauri::command]
+#[specta::specta]
+pub async fn skills_reveal<R: Runtime>(
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+    scope: String,
+    dir: String,
+    file: bool,
+) -> Result<(), AppError> {
+    let root = root_of(&app, &webview)?;
+    let data = data_dir(&app).ok();
+    blocking(move || {
+        let bundle = data
+            .as_deref()
+            .and_then(crate::managed_skills::Bundle::open);
+        let path = core::locate(
+            &root,
+            data.as_deref(),
+            crate::plugin_env::home_dir().as_deref(),
+            bundle.as_ref(),
+            &scope,
+            &dir,
+            file,
+        )
+        .map_err(AppError::InvalidPath)?;
+        crate::commands::fs::reveal_in_file_manager_impl(&path.to_string_lossy())
+    })
+    .await
+}
+
 /// The findings of the form as it stands (the one validator) and the limits it shows; writes
 /// nothing, and is given names only, never a typed value.
 #[tauri::command]

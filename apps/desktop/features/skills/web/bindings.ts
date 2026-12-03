@@ -12,6 +12,12 @@ export const commands = {
 	/**  Every skill Settings lists: the vault, each project, the home and Writer's own. */
 	skillsInventory: (options?: InvokeOptions) => __TAURI_INVOKE<Inventory>("plugin:skills|skills_inventory", undefined, options),
 	/**
+	 *  "Reveal" and "Open SKILL.md" of a row Settings lists (a global or Writer one included): the
+	 *  file manager shows the folder or its `SKILL.md`, found in the scan by (`scope`, `dir`) so
+	 *  nothing but a listed skill is reachable. Nothing is widened: no path from the page is used.
+	 */
+	skillsReveal: (scope: string, dir: string, file: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:skills|skills_reveal", { scope, dir, file }, options),
+	/**
 	 *  The findings of the form as it stands (the one validator) and the limits it shows; writes
 	 *  nothing, and is given names only, never a typed value.
 	 */

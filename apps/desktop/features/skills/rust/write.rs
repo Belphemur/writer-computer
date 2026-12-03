@@ -752,6 +752,57 @@ mod tests {
         assert!(approved(&f).is_none());
     }
 
+    /// Today's behaviour, pinned: a skill listed through a linked skills folder (`.agents/skills`
+    /// is a link to `Store/skills`) runs from its real, in-vault folder, and "Always allow" holds
+    /// on the next call. Only a *write* refuses a link (`skill_update`), never a run.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_works_through_a_linked_skills_folder_and_always_allow_holds() {
+        let f = Fixture::new();
+        let real = f.root.join("Store/skills/tool");
+        fs::create_dir_all(real.join("scripts")).unwrap();
+        fs::write(
+            real.join("SKILL.md"),
+            "---\nname: tool\ndescription: Does a thing. Use when asked.\n---\n\nbody\n",
+        )
+        .unwrap();
+        fs::write(real.join("scripts/run.py"), "print('hi')\n").unwrap();
+        fs::create_dir_all(f.root.join(".agents")).unwrap();
+        std::os::unix::fs::symlink("../Store/skills", f.root.join(".agents/skills")).unwrap();
+        let first = match handle_run(&f.env(false), &f.root, run_args("tool")).unwrap() {
+            RunDecision::Review(o) => *o,
+            RunDecision::Approved(_) => panic!("a first run asks"),
+        };
+        let rec = f
+            .reviews
+            .answer(
+                first.review_id.as_deref().unwrap(),
+                &f.root,
+                Some("c1".into()),
+                true,
+                true,
+                Instant::now(),
+            )
+            .unwrap()
+            .expect("a run offers Always allow");
+        f.allow.allow(&rec).unwrap();
+        for _ in 0..2 {
+            match handle_run(&f.env(false), &f.root, run_args("tool")).unwrap() {
+                RunDecision::Approved(a) => assert_eq!(a.code, "print('hi')\n"),
+                RunDecision::Review(_) => panic!("always allowed holds"),
+            }
+        }
+        // a write through the same link stays refused
+        let upd = Write::parse(
+            "skill_update",
+            json!({"name": "tool", "description": "Changed. Use when asked."})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(handle_write(&f.env(false), &f.root, upd).is_err());
+    }
+
     /// N5-b: a `skill_run` card counts like any other review card, through the one place cards are
     /// made: in a muted chat a run of a skill with an unstored secret is refused and makes no card.
     #[test]

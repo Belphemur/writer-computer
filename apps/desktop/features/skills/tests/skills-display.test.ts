@@ -16,7 +16,8 @@ import {
   TWIN_LINES,
 } from "../web/lib/rows";
 import { askAgentPrompt } from "../web/lib/ask-agent";
-import { fixable, fixMessage } from "../web/lib/fix-skills";
+import { byHand, fixable, fixMessage } from "../web/lib/fix-skills";
+import linkedFixture from "./fixtures/linked-row.json";
 
 const skill = (over: Partial<DiskSkill>): DiskSkill => ({
   name: "a",
@@ -215,19 +216,12 @@ describe("the Fix skills message", () => {
       findings: [f("hint", "G words")],
     }),
     row({ name: "n", native: true, dir: ".claude/skills/n", findings: [f("error", "N words")] }),
-    // reached through a link: Writer's skill_update refuses it, so it is not "writable"
-    row({
-      name: "l",
-      dir: ".agents/skills/l",
-      writable: false,
-      linked: "folder",
-      realDir: ".claude/skills/l",
-      findings: [f("error", "L words")],
-    }),
+    // reached through a link, shaped as Rust sends it (`tests/fixtures/linked-row.json`)
+    row({ ...(linkedFixture.skill as Partial<DiskSkill>), findings: [f("error", "L words")] }),
   ];
   const paragraphs = (m: string) => m.split("\n\n");
 
-  it("lists each writable skill with its place and findings, errors first, in the validator's words", () => {
+  it("counts and lists only what skill_update can write, errors first, in the validator's words", () => {
     expect(fixable(rows()).map((r) => r.skill.name)).toEqual(["a", "b"]);
     const m = fixMessage(rows())!;
     const mine = paragraphs(m)[2]!;
@@ -235,31 +229,33 @@ describe("the Fix skills message", () => {
     expect(mine.indexOf("E1 words")).toBeLessThan(mine.indexOf("H1 words"));
     expect(mine).toContain("- `a` (`.agents/skills/a`, in the vault)");
     expect(mine).toContain("- `b` (`Projects/X/.agents/skills/b`, in the project `Projects/X`)");
-    for (const other of ["clean", "WRITERHINT", "G words", "N words", "L words"]) {
-      expect(m.indexOf(other) === -1 || !mine.includes(other), other).toBe(true);
+    for (const other of ["N words", "L words", "G words", "WRITERHINT"]) {
+      expect(mine, other).not.toContain(other);
     }
     expect(m).not.toContain("clean");
     expect(m).not.toContain("WRITERHINT");
   });
 
-  it("puts what Writer cannot change in its own groups: .claude, linked, and global by hand", () => {
+  it("lists a link or .claude skill for the user, never as something to edit", () => {
+    expect(byHand(rows()).map((r) => r.skill.name)).toEqual(["n", "viaclaude"]);
     const m = fixMessage(rows())!;
-    const [, , , h1, claude, h2, linked, h3, global] = paragraphs(m);
-    expect(h1).toContain("Move each to .agents first");
-    expect(claude).toContain("N words");
-    expect(h2).toContain("reached through a link");
-    expect(linked).toContain("L words");
-    expect(linked).toContain("`.agents/skills/l` is `.claude/skills/l`");
-    // a global skill is never told to move: its own sentence, and `~`, never the home path
-    expect(h3).toContain("outside the vault: fix them by hand");
-    expect(global).toContain("G words");
-    expect(global).toContain("`~/.agents/skills/g`");
+    const [, , , heading, theirs] = paragraphs(m);
+    expect(heading).toContain("do not edit them");
+    expect(heading).toContain("by hand");
+    expect(theirs).toContain("N words");
+    expect(theirs).toContain("L words");
+    expect(theirs).toContain("`.agents/skills/viaclaude` is `Store/skills/viaclaude`");
+    // the one route the agent is given is skill_update, never a plain edit
+    expect(m).toContain("skill_update");
+    expect(m).not.toMatch(/\b(Edit|Write)\b/);
     expect(m).not.toContain("/Users/someone");
-    expect(claude).not.toContain("G words");
+    expect(m).not.toContain("G words");
   });
 
-  it("is null when no writable skill has a finding", () => {
-    expect(fixMessage([row({}), row({ native: true, findings: [f("error", "x")] })])).toBeNull();
+  it("is null when no skill is writable with something to fix", () => {
+    const hand = rows().filter((r) => ["n", "viaclaude", "g", "clean"].includes(r.skill.name));
+    expect(fixMessage(hand)).toBeNull();
+    expect(fixMessage([row({})])).toBeNull();
   });
 
   it("shows a differing .claude copy's findings in the second list", () => {

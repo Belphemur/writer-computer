@@ -10,10 +10,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: (p: string) => p }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}), emit: vi.fn() }));
 const navigateToFile = vi.fn();
-vi.mock("@/lib/link-activation", () => ({ openPath: (p: string) => navigateToFile(p) }));
+vi.mock("@/lib/link-activation", () => ({
+  openPath: (p: string, intent: string) => navigateToFile(p, intent),
+}));
 const confirmAction = vi.fn();
 vi.mock("@/lib/tauri", () => ({
-  revealInFileManager: vi.fn(),
   confirmAction: (...a: unknown[]) => confirmAction(...a),
 }));
 
@@ -25,6 +26,7 @@ const ipc = vi.hoisted(() => ({
   skillsDelete: vi.fn(),
   skillsMoveToAgents: vi.fn(),
   skillsRemoveClaudeCopy: vi.fn(),
+  skillsReveal: vi.fn(),
   skillsSecretNames: vi.fn(),
   skillsReviewGet: vi.fn(),
   skillsReviewAnswer: vi.fn(),
@@ -44,10 +46,12 @@ vi.mock("../web/lib/ask-agent", async (orig) => ({
 }));
 
 import { useSettingsStore } from "@/stores/settings-store";
+import { useWorkspaceStore } from "@/stores/workspace-store";
 import type { DiskSkill, SkillRow } from "../web/ipc";
 import { NewSkillForm } from "../web/components/new-skill-form";
 import { SkillToolCard } from "../web/components/skill-cards";
 import { SkillsSection } from "../web/components/skills-section";
+import linkedFixture from "./fixtures/linked-row.json";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -106,6 +110,10 @@ const type = async (el: HTMLInputElement | HTMLTextAreaElement, value: string) =
 
 beforeEach(() => {
   vi.clearAllMocks();
+  navigateToFile.mockResolvedValue(undefined);
+  chat.ask.mockResolvedValue(undefined);
+  ipc.skillsReveal.mockResolvedValue(undefined);
+  useWorkspaceStore.setState({ root: "/vault" });
   chat.available = true;
   useSettingsStore.setState({ settings: {} });
   ipc.skillsCheck.mockResolvedValue({ findings: [], limits: LIMITS });
@@ -231,6 +239,78 @@ describe("Settings > Agent > Skills", () => {
     expect(ipc.skillsMoveToAgents).toHaveBeenCalledWith(".claude/skills/book-notes");
   });
 
+  describe("a row's Open SKILL.md and Reveal", () => {
+    const pick = async (name: string, label: string) => {
+      await act(async () =>
+        (container.querySelector(`[aria-label="More for ${name}"]`) as HTMLButtonElement).click(),
+      );
+      const item = [...document.querySelectorAll('[role="menuitem"]')].find(
+        (b) => b.textContent === label,
+      ) as HTMLElement;
+      await act(async () => item.click());
+      await flush();
+    };
+    const mountOne = async (over: Partial<DiskSkill> = {}) => {
+      ipc.skillsInventory.mockResolvedValue({
+        projects: [],
+        rows: [
+          row({ name: "x", path: ".agents/skills/x/SKILL.md", dir: ".agents/skills/x", ...over }),
+        ],
+      });
+      await remount(<SkillsSection />);
+    };
+
+    it("Open uses the absolute path, beside Settings; Reveal asks Rust for the listed row", async () => {
+      await mountOne();
+      await pick("x", "Open SKILL.md");
+      expect(navigateToFile).toHaveBeenCalledWith(
+        "/vault/.agents/skills/x/SKILL.md",
+        "new-tab-active",
+      );
+      await pick("x", "Reveal");
+      expect(ipc.skillsReveal).toHaveBeenCalledWith("vault", ".agents/skills/x", false);
+    });
+
+    it("a linked row opens its real file (the path Rust sends)", async () => {
+      ipc.skillsInventory.mockResolvedValue({
+        projects: [],
+        rows: [row({ ...(linkedFixture.skill as Partial<DiskSkill>) })],
+      });
+      await remount(<SkillsSection />);
+      await pick("viaclaude", "Open SKILL.md");
+      expect(navigateToFile).toHaveBeenCalledWith(
+        "/vault/Store/skills/viaclaude/SKILL.md",
+        "new-tab-active",
+      );
+    });
+
+    it("a global skill is shown in the file manager through Rust, with no path from the page", async () => {
+      await mountOne({
+        scope: "global",
+        path: "/Users/a/.agents/skills/x/SKILL.md",
+        dir: "/Users/a/.agents/skills/x",
+      });
+      await pick("x", "Reveal");
+      expect(ipc.skillsReveal).toHaveBeenCalledWith("global", "/Users/a/.agents/skills/x", false);
+      await pick("x", "Open SKILL.md");
+      expect(ipc.skillsReveal).toHaveBeenCalledWith("global", "/Users/a/.agents/skills/x", true);
+      expect(navigateToFile).not.toHaveBeenCalled();
+    });
+
+    it("show a rejection on the page, and no vault is said, not skipped", async () => {
+      await mountOne();
+      navigateToFile.mockRejectedValue(new Error("it is gone"));
+      await pick("x", "Open SKILL.md");
+      expect(container.querySelector('[role="alert"]')!.textContent).toContain("it is gone");
+      ipc.skillsReveal.mockRejectedValue(new Error("not found"));
+      await pick("x", "Reveal");
+      expect(container.querySelector('[role="alert"]')!.textContent).toContain("not found");
+      useWorkspaceStore.setState({ root: null });
+      await pick("x", "Open SKILL.md");
+      expect(container.querySelector('[role="alert"]')!.textContent).toContain("No vault is open");
+    });
+  });
+
   it("the scope tabs and the search narrow the list", async () => {
     ipc.skillsInventory.mockResolvedValue(inventory);
     await mount(<SkillsSection />);
@@ -278,7 +358,7 @@ describe("Fix skills", () => {
       dir: ".agents/skills/Release_Notes",
       findings: [finding("error", "name-chars", "the name uses lowercase letters")],
     }),
-    // not writable: listed in the message as "move to .agents first", not counted
+    // not writable: never counted, listed for the user in the message
     row({
       name: "aws-cost",
       native: true,
@@ -287,8 +367,18 @@ describe("Fix skills", () => {
     }),
   ];
   const fix = () => container.querySelector("[data-fix-skills]") as HTMLButtonElement | null;
+  const yamlError = finding("error", "yaml", "The front matter is not valid YAML.");
+  // reached through a link, shaped as Rust sends it (`tests/fixtures/linked-row.json`)
+  const linked = row({ ...(linkedFixture.skill as Partial<DiskSkill>), findings: [yamlError] });
+  const global = row({
+    name: "g",
+    scope: "global",
+    dir: "/Users/someone/.agents/skills/g",
+    findings: [NO_SCRIPT],
+  });
+  const byHandLine = () => container.querySelector("[data-skills-by-hand]")?.textContent;
 
-  it("appears beside New skill only when a writable skill has findings, with the count", async () => {
+  it("counts only what skill_update can write, beside New skill", async () => {
     ipc.skillsInventory.mockResolvedValue({ projects: [], rows: rows() });
     await remount(<SkillsSection />);
     expect(fix()!.textContent).toBe("Fix 2 skills");
@@ -297,15 +387,32 @@ describe("Fix skills", () => {
     ipc.skillsInventory.mockResolvedValue({ projects: [], rows: [rows()[1]!] });
     await remount(<SkillsSection />);
     expect(fix()!.textContent).toBe("Fix 1 skill");
-    // only a .claude skill or a clean list: no button
-    ipc.skillsInventory.mockResolvedValue({ projects: [], rows: [rows()[0]!, rows()[3]!] });
-    await remount(<SkillsSection />);
-    expect(fix()).toBeNull();
+    // a clean list, only a global skill, a link or a .claude one: no button
+    for (const only of [[rows()[0]!, global], [linked], [rows()[3]!]]) {
+      ipc.skillsInventory.mockResolvedValue({ projects: [], rows: only });
+      await remount(<SkillsSection />);
+      expect(fix()).toBeNull();
+    }
     // and none while the agent is off, since there is nobody to ask
     chat.available = false;
     ipc.skillsInventory.mockResolvedValue({ projects: [], rows: rows() });
     await remount(<SkillsSection />);
     expect(fix()).toBeNull();
+  });
+
+  it("a vault whose skills are all behind a link or in .claude says so in one line, no button", async () => {
+    ipc.skillsInventory.mockResolvedValue({ projects: [], rows: [linked, rows()[3]!] });
+    await remount(<SkillsSection />);
+    expect(fix()).toBeNull();
+    expect(byHandLine()).toBe(
+      "2 skills can't be fixed by the agent: reached through a link or in .claude.",
+    );
+    ipc.skillsInventory.mockResolvedValue({ projects: [], rows: [linked] });
+    await remount(<SkillsSection />);
+    expect(byHandLine()).toContain("1 skill can't be fixed");
+    ipc.skillsInventory.mockResolvedValue({ projects: [], rows: [rows()[1]!] });
+    await remount(<SkillsSection />);
+    expect(byHandLine()).toBeUndefined();
   });
 
   it("opens a chat at the vault root whose first message lists the writable skills and their findings", async () => {
@@ -322,7 +429,10 @@ describe("Fix skills", () => {
     expect(writable).toContain("Release_Notes");
     expect(writable).not.toContain("aws-cost");
     expect(writable).not.toContain("- ok");
-    expect(message.split("\n\n").slice(3).join("\n\n")).toContain("aws-cost");
+    // the .claude skill is for the user: named after a heading that says not to edit it
+    const rest = message.split("\n\n").slice(3).join("\n\n");
+    expect(rest).toContain("do not edit them");
+    expect(rest).toContain("aws-cost");
   });
 
   it("a row's Ask the agent to add one starts the same flow for that skill alone", async () => {
@@ -729,7 +839,10 @@ describe("the New skill form", () => {
     expect(form.secrets).toEqual(["JIRA_TOKEN", "JIRA_SITE"]);
     await act(async () => void (await new Promise((r) => setTimeout(r, 260))));
     expect(ipc.skillsCheck.mock.calls.at(-1)![0].secrets).toEqual(["JIRA_TOKEN", "JIRA_SITE"]);
-    expect(navigateToFile).toHaveBeenCalledWith(".agents/skills/jira-sprint/SKILL.md");
+    expect(navigateToFile).toHaveBeenCalledWith(
+      "/vault/.agents/skills/jira-sprint/SKILL.md",
+      "new-tab-active",
+    );
     expect(done).toHaveBeenCalled();
   });
 
@@ -746,6 +859,35 @@ describe("the New skill form", () => {
     await flush();
     expect(done).not.toHaveBeenCalled();
     expect(container.querySelector('[role="alert"]')!.textContent).toContain("was not stored");
+  });
+
+  it("a created skill that cannot be opened keeps the form and says so", async () => {
+    ipc.skillsCreate.mockResolvedValue({ path: ".agents/skills/jira-sprint/SKILL.md" });
+    navigateToFile.mockRejectedValue(new Error("it is gone"));
+    const done = vi.fn();
+    await mount(<NewSkillForm projects={[]} onDone={done} />);
+    await fill();
+    const submit = () =>
+      act(async () =>
+        container
+          .querySelector("form")!
+          .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })),
+      );
+    await submit();
+    await flush();
+    expect(done).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="alert"]')!.textContent).toContain(
+      "created, but it could not be opened: Error: it is gone",
+    );
+    // a missing vault is the same refusal, not a silent skip
+    await act(async () => root.render(null));
+    useWorkspaceStore.setState({ root: null });
+    await mount(<NewSkillForm projects={[]} onDone={done} />);
+    await fill();
+    await submit();
+    await flush();
+    expect(done).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="alert"]')!.textContent).toContain("No vault is open");
   });
 });
 
@@ -956,8 +1098,19 @@ describe("the agent's cards", () => {
       [...created.querySelectorAll("button")].find((b) => b.textContent === t) as HTMLButtonElement;
     await act(async () => btn("Open").click());
     expect(navigateToFile).toHaveBeenCalledWith(
-      "Projects/Sprints/.agents/skills/jira-sprint/SKILL.md",
+      "/vault/Projects/Sprints/.agents/skills/jira-sprint/SKILL.md",
+      "new-tab-active",
     );
+    // a failure is said on the card, and a missing vault is not silent
+    navigateToFile.mockRejectedValue(new Error("it is gone"));
+    await act(async () => btn("Open").click());
+    await flush();
+    expect(created.querySelector('[role="alert"]')!.textContent).toContain("it is gone");
+    await act(async () => useWorkspaceStore.setState({ root: null }));
+    await act(async () => btn("Open").click());
+    await flush();
+    expect(created.querySelector('[role="alert"]')!.textContent).toContain("No vault is open");
+    await act(async () => useWorkspaceStore.setState({ root: "/vault" }));
     await act(async () => btn("Switch off").click());
     expect(ipc.skillsSetEnabled).toHaveBeenCalledWith(
       "project",

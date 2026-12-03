@@ -12,6 +12,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
         .disable_serde_phases()
         .commands(collect_commands![
             commands::skills_inventory::<Wry>,
+            commands::skills_reveal::<Wry>,
             commands::skills_check::<Wry>,
             commands::skills_create::<Wry>,
             commands::skills_set_enabled::<Wry>,

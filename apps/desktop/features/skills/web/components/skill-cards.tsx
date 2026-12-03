@@ -9,8 +9,10 @@
 // values".
 import { useEffect, useState } from "react";
 import { openPath } from "@/lib/link-activation";
+import { absoluteInVault } from "@/lib/paths";
 import { logger } from "@/lib/logger";
 import { onSecretEntryDone } from "@/stores/secrets-store";
+import { useWorkspaceStore } from "@/stores/workspace-store";
 import type { ToolCardProps } from "@/lib/features/agent-tool-cards";
 import {
   skillsDelete,
@@ -238,6 +240,8 @@ function ReviewCard({ reviewId, chatId }: { reviewId: string; chatId: string | n
 /** "Skill created", after the write: its name and place, with Open, Switch off and Delete. */
 function CreatedCard({ outcome }: { outcome: Outcome }) {
   const [done, setDone] = useState<string | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const root = useWorkspaceStore((s) => s.root);
   const folder = outcome.folder ?? "";
   return (
     <div
@@ -258,7 +262,19 @@ function CreatedCard({ outcome }: { outcome: Outcome }) {
           <button
             type="button"
             className="underline"
-            onClick={() => void openPath(`${folder}/SKILL.md`, "current")}
+            onClick={() => {
+              // the folder is vault-relative; the app opens absolute paths, beside the chat
+              setProblem(null);
+              Promise.resolve()
+                .then(() => {
+                  if (!root) throw new Error("No vault is open.");
+                  return openPath(absoluteInVault(`${folder}/SKILL.md`, root), "new-tab-active");
+                })
+                .catch((e) => {
+                  logger.warn("skills", `the skill could not be opened: ${String(e)}`);
+                  setProblem(`It could not be opened: ${String(e)}`);
+                });
+            }}
           >
             Open
           </button>
@@ -280,6 +296,11 @@ function CreatedCard({ outcome }: { outcome: Outcome }) {
           >
             Delete
           </button>
+        </span>
+      )}
+      {problem && (
+        <span role="alert" className="basis-full text-[var(--danger)]">
+          {problem}
         </span>
       )}
     </div>

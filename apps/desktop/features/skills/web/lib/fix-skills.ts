@@ -3,7 +3,6 @@
 // validator's own (`Finding.message`); nothing here parses them or knows a rule of the format. What
 // Writer can change is Rust's `writable` (the rule of `skill_update`), only read here.
 import type { Finding, SkillRow } from "../ipc";
-import { shownDir } from "./rows";
 
 type Skill = SkillRow["skill"];
 
@@ -28,16 +27,26 @@ function entry(label: string, where: string, findings: readonly Finding[]): stri
   return [`- ${label} (${where})`, ...lines(findings)].join("\n");
 }
 
-/** The writable skills with something to fix: what the button counts. */
+const withFindings = (r: SkillRow) => r.skill.scope !== "writer" && r.skill.findings.length > 0;
+
+/** What the button counts: the skills with something to fix that `skill_update` can write
+ *  (Rust's `writable`: no link in the path, not in .claude, not global). Each change shows the
+ *  user a review card, so this is the only route the agent is given. */
 export function fixable(rows: readonly SkillRow[]): SkillRow[] {
+  // a Writer skill is never `writable` (Rust's scan_bundle), so no scope check is needed
   return rows.filter((r) => r.skill.writable && r.skill.findings.length > 0);
 }
 
-const withFindings = (r: SkillRow) => r.skill.scope !== "writer" && r.skill.findings.length > 0;
+/** The skills of the vault or a project with something to fix that Writer does not write: reached
+ *  through a link, or in `.claude/skills`. Listed to the user, never counted, never an agent
+ *  route. Global skills are outside the vault and are left out. */
+export function byHand(rows: readonly SkillRow[]): SkillRow[] {
+  return rows.filter((r) => withFindings(r) && !r.skill.writable && r.skill.scope !== "global");
+}
 
-/** The request for these rows: the writable ones with findings, to fix with `skill_update`, then
- *  the ones Writer cannot change where they are, each with what to do first. `null` when no
- *  writable skill has a finding. */
+/** The request for these rows: the writable ones with findings, to fix with `skill_update` (every
+ *  write shows a review card), then, for the user's eyes, the ones Writer cannot change. `null`
+ *  when no writable skill has a finding. */
 export function fixMessage(rows: readonly SkillRow[]): string | null {
   const mine = fixable(rows);
   if (mine.length === 0) return null;
@@ -50,49 +59,32 @@ export function fixMessage(rows: readonly SkillRow[]): string | null {
       )
       .join("\n"),
   ];
-  const group = (heading: string, list: string[]) => {
-    if (list.length > 0) parts.push(heading, list.join("\n"));
-  };
-  // `.claude/skills`, and the `.claude` copy of a skill that differs from its `.agents` one
-  group(
-    "These are in .claude/skills, which Writer cannot change. Move each to .agents first (Settings > Agent > Skills), or remove the copy when .agents has the skill:",
-    [
-      ...rows
-        .filter((r) => withFindings(r) && r.skill.native && r.skill.scope !== "global")
-        .map((r) =>
-          entry(code(r.skill.name), `${code(r.skill.dir)}, in ${place(r.skill)}`, r.skill.findings),
-        ),
-      ...rows
-        .filter((r) => r.skill.alsoInClaude && r.skill.alsoInClaude.findings.length > 0)
-        .map((r) =>
-          entry(
-            `${code(r.skill.name)}, the .claude copy`,
-            code(r.skill.alsoInClaude!.dir),
-            r.skill.alsoInClaude!.findings,
-          ),
-        ),
-    ],
-  );
-  group(
-    "These are reached through a link, so Writer cannot change them there. Fix them in the folder the link points to:",
-    rows
-      .filter(
-        (r) =>
-          withFindings(r) && !r.skill.native && !r.skill.writable && r.skill.scope !== "global",
-      )
+  // what Writer does not write: a link, `.claude/skills`, and the `.claude` copy that differs
+  const theirs = [
+    ...byHand(rows).map((r) =>
+      entry(
+        code(r.skill.name),
+        r.skill.realDir
+          ? `${code(r.skill.dir)} is ${code(r.skill.realDir)}`
+          : `${code(r.skill.dir)}, in ${place(r.skill)}`,
+        r.skill.findings,
+      ),
+    ),
+    ...rows
+      .filter((r) => r.skill.alsoInClaude && r.skill.alsoInClaude.findings.length > 0)
       .map((r) =>
         entry(
-          code(r.skill.name),
-          `${code(r.skill.dir)} is ${code(r.skill.realDir ?? r.skill.dir)}`,
-          r.skill.findings,
+          `${code(r.skill.name)}, the .claude copy`,
+          code(r.skill.alsoInClaude!.dir),
+          r.skill.alsoInClaude!.findings,
         ),
       ),
-  );
-  group(
-    "These are outside the vault: fix them by hand.",
-    rows
-      .filter((r) => withFindings(r) && r.skill.scope === "global")
-      .map((r) => entry(code(r.skill.name), code(shownDir(r.skill)), r.skill.findings)),
-  );
+  ];
+  if (theirs.length > 0) {
+    parts.push(
+      "Writer cannot change these (a link, or .claude/skills), so do not edit them: tell me what is wrong and I will fix them by hand:",
+      theirs.join("\n"),
+    );
+  }
   return parts.join("\n\n");
 }

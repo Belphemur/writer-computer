@@ -221,6 +221,13 @@ export function relativeInVault(fullPath: string, root: string): string | null {
     : null;
 }
 
+/** The inverse of `relativeInVault`: the absolute path of the vault-relative `rel` under `root`,
+ *  one slash between them whatever either has at its edge. The app opens and reveals absolute
+ *  paths only (a relative one resolves against the process and is refused). */
+export function absoluteInVault(rel: string, root: string): string {
+  return `${root.replace(/[\\/]+$/, "")}/${rel.replace(/\\/g, "/").replace(/^\/+/, "")}`;
+}
+
 /** `relativeInVault`, falling back to the normalised `fullPath` when it is not inside `root`. */
 export function getRelativePath(fullPath: string, root: string): string {
   return relativeInVault(fullPath, root) ?? fullPath.replace(/\\/g, "/");

@@ -5,8 +5,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { Dropdown, DROPDOWN_SETTINGS_CLASS } from "@/components/dropdown/dropdown";
 import { openPath } from "@/lib/link-activation";
+import { absoluteInVault } from "@/lib/paths";
 import { logger } from "@/lib/logger";
 import { onSecretEntryDone } from "@/stores/secrets-store";
+import { useWorkspaceStore } from "@/stores/workspace-store";
 import {
   skillsCheck,
   skillsCreate,
@@ -46,6 +48,7 @@ export function NewSkillForm({
   projects: readonly string[];
   onDone: () => void;
 }) {
+  const root = useWorkspaceStore((s) => s.root);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [place, setPlace] = useState("vault");
@@ -141,13 +144,23 @@ export function NewSkillForm({
   async function create() {
     setBusy(true);
     setError(null);
+    let made;
     try {
-      const made = await skillsCreate(checkDraft);
-      void openPath(made.path, "current");
-      onDone();
+      made = await skillsCreate(checkDraft);
     } catch (e) {
       setError(String(e));
       setBusy(false);
+      return;
+    }
+    // `made.path` is vault-relative; the new file opens beside Settings. The skill exists now, so
+    // a failure to open it keeps the form (Create stays off: the name is taken) and says so.
+    try {
+      if (!root) throw new Error("No vault is open.");
+      await openPath(absoluteInVault(made.path, root), "new-tab-active");
+      onDone();
+    } catch (e) {
+      logger.warn("skills", `the new skill could not be opened: ${String(e)}`);
+      setError(`The skill was created, but it could not be opened: ${String(e)}`);
     }
   }
 
@@ -361,7 +374,7 @@ export function NewSkillForm({
             type="button"
             className={BTN}
             onClick={() => {
-              void askAgent(
+              askAgent(
                 askAgentPrompt({
                   name,
                   description,
@@ -370,8 +383,7 @@ export function NewSkillForm({
                   secrets: secrets.map((s) => s.name).filter(Boolean),
                 }),
                 place === "vault" ? null : place,
-              );
-              onDone();
+              ).then(onDone, (e) => setError(String(e)));
             }}
           >
             Ask the agent to write it
