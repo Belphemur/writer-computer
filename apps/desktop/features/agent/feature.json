@@ -42,6 +42,7 @@
       "agent_open_secret_entry",
       "agent_open_secret_entry_with_value",
       "agent_answer_secret_run",
+      "agent_revoke_chat_allow",
       "agent_permission",
       "agent_permission_rules",
       "agent_project_manifest",

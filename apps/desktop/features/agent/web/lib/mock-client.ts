@@ -223,6 +223,7 @@ export function createMockAgentClient(opts: MockOptions): AgentClient & {
     openSecretEntry: async () => {},
     openSecretEntryWithValue: async () => {},
     answerSecretRun: async () => {},
+    revokeChatAllow: async () => {},
     setPermissionMode: async () => {},
     setModel: async () => {},
     reload: async () => "started",

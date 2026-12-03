@@ -163,3 +163,103 @@ A review of the first implementation found a chat id with no authority behind it
 - [ ] The skills route hint is in the note only with Skills on, and `agent/tool_route.rs` names no feature command.
 - [ ] A note whose turn went out before `init` goes with the next message, once per chat.
 - [ ] A budget test renders the worst-case prompt with the real guidance of every feature, and it fits.
+
+## Addendum D7 (2026-12-03, decided with the maintainer): "Allow for this chat" for a `run_python` run that uses secrets
+
+**Trigger.** The maintainer: "For secret access we should be able to do allow once or with a dropdown on the button allow for this session … for the run python call." Every `run_python` run that names secrets asks on its own card (D4, point 3). An agent working against one API asks again for each script.
+
+**Decision.**
+
+1. **A split button on the run card for secrets.** The main action is **Allow once**, which issues the one-shot ticket it issues today. Its dropdown has **Allow for this chat**. **Deny** is unchanged. This applies only to a `run_python` run that names secrets. A skill's script keeps its per-skill, hash-bound "Always allow" (skills ADR), and a run without secrets keeps its project "Always allow".
+2. **What "Allow for this chat" allows:**
+   - **That exact set of secret names, for any code,** in that chat only. A run that adds a name it doesn't cover asks again.
+   - **Held in memory by the chat's session** (`runner.rs` `Inner`), never on disk or in the keychain.
+   - **It survives a process restart of the same chat** (a reload, a respawn).
+   - **It ends when the chat ends or Writer quits.** The `agent.chat-ended` hook, `finish_terminal` and app exit end it.
+   - **It also ends when the chat's project changes.** Secrets are granted per project.
+   - The project grant of each secret still applies: the per-project check that the secret is granted to Agent runs on every run, and the values are read at the moment of use.
+3. **On both routes, MCP and shell. This refines D4, point 3.** D4 said no standing approval covers the shell route, because every process in the agent's tree can read the shell's key. A chat allowance is offered there anyway, at the maintainer's choice. On the shell route, the card says so once, under the dropdown: "Programs the agent's shell starts in this chat can use these secrets too." The project-level "Always allow" stays refused on the shell route, as D4 says. Only this chat-bound allowance, which ends with the chat, is new.
+4. **Visible and revocable.** Each allowance shows as one quiet line in the chat: "`A`, `B` allowed for this chat". Its **Stop** action revokes it. A run covered by an allowance shows a compact row under its tool call naming the secrets used, so no use is silent.
+
+**Non-goals.**
+
+- An allowance across chats or across restarts of Writer.
+- Covering secret names the user didn't see on the card.
+- Changing skill runs or runs without secrets.
+
+**Implementation plan.**
+
+- `src-tauri/src/agent/runner.rs`: in `approve_run_at`, look up the chat allowance by the sorted set of names, after the ticket and before the card. Add the set when the user answers the card with "Allow for this chat", through the one card-answer path, then the `CardNote` builder (`card_note.rs`). Clear it in `finish_terminal`, on a project change, and on Stop.
+- `src-tauri/src/agent/events.rs`, with its TS twin in `features/agent/web/lib/events.ts`: an answer variant `SecretRunAnswer::ForChat`, and an event for the allowance line and its revocation.
+- `features/agent/web/components/secret-run-card.tsx`: the split button, one component with the dropdown, accessible by keyboard. Show the shell-route sentence only when the card's route is the shell.
+- The allowance line and Stop: the pinned stack, or a quiet row in the transcript, following the existing secret notes.
+- Specs: `SPECs/agent-python-sandbox-spec.md` and `SPECs/native-agent-spec.md` "Tool routes".
+- **Patterns to avoid:**
+  - persisting the allowance;
+  - a second approval store;
+  - honouring it for skill runs;
+  - widening it to a superset of names.
+
+**Verification.**
+
+- [ ] Allow once runs once. The next identical run asks again.
+- [ ] Allow for this chat runs later runs with the same names, and any code, in that chat with no card, on both routes. A run that adds a name asks again.
+- [ ] Another chat asks.
+- [ ] A reload of the same chat keeps the allowance. Ending the chat, quitting, Stop or a project change ends it.
+- [ ] A secret no longer granted to Agent for the project is refused even while the allowance holds.
+- [ ] On the shell route the card shows the extra sentence. On MCP it doesn't.
+- [ ] Each covered run shows its secrets row. The allowance line shows, and its Stop revokes it.
+- [ ] Skill runs and runs without secrets are unchanged.
+
+## Addendum D8 (2026-12-03, decided with the maintainer): a call that needs the user waits for the answer
+
+**Trigger.** The maintainer: "for the CLI usage of secret etc … is there a way for the CLI to block the agent until we get approval or refusal from the UI? Instead of returning failure directly?"
+
+Today a call that opens a Writer card returns at once. The card types are:
+
+- a `run_python` run with secrets;
+- a skill review: `skill_create`, `skill_update` or `skill_run`;
+- `ask_user_for_secret`.
+
+The call answers "waiting for the user; call again after they answer", and then the agent is told by a note (`card_note.rs`). The agent must make a second call, which can go wrong: it changes the arguments, or retries too early.
+
+**Decision.**
+
+1. **The call waits for the card, on every route.** This covers MCP, the shell (`writer …`) and OpenCode's plugin tool. The app holds the request open until the user answers, and the call then returns the real result.
+   - **Approved:** the run happens inside that call, and its output is the answer.
+   - **Denied:** "The user denied …; don't retry it, ask them what they want instead."
+   - **A secret request:** which names were added and which weren't.
+
+   There is one wait per card, signalled from the one card-answer path. It is a `Notify` or condvar owned by the session, never a polling loop.
+
+2. **A bound below the agent's own tool timeout.** The wait lasts at most **100 s**. Claude's shell commands default to 120 s, and Claude's and OpenCode's MCP tool calls have their own limits.
+   - When the bound passes, the call answers as today ("still waiting for the user; …"), and the card stays.
+   - When the user answers later, the existing `CardNote` tells the agent, as it does now.
+   - The bound is one constant, and a test checks it stays below the backend's limit for the shell.
+3. **No double telling.** If the user's answer reached a waiting call, that call's answer is what the agent learns, so no `CardNote` is sent for that card. A note goes out only when no call was waiting at the moment of the answer.
+4. **Stop and the chat ending release the wait.** "Stop" (cancel the turn), the chat ending, or Writer quitting all answer a waiting call with "Cancelled: the user stopped the turn" or "The chat ended". The card is resolved as it is today, through `drop_open_cards`.
+5. **Busy while waiting.** The turn is active, so reloads stay held back (already true through `cards_open`). A waiting call adds nothing new.
+6. **The CLI shows that it is waiting.** On the shell route, `writer` prints nothing until the answer, so the agent's tool row shows the call as running. The card says "The agent is waiting for your answer."
+
+**Non-goals.**
+
+- Waiting with no bound.
+- Changing what a card asks or allows.
+- Changing D7, which only removes cards.
+
+**Implementation plan.**
+
+- `src-tauri/src/agent/runner.rs`: `approve_run_at`, the secret request and the skills review route return a wait handle instead of "waiting". The IPC server (`ipc/server.rs`) runs the wait on the async side with a timeout of `CARD_WAIT` = 100 s, never on a blocking thread held for 100 s per call. The card-answer path (`card_note.rs`, `review_closed`) signals the handle and skips the note when a waiter took it.
+- `features/skills/rust/` (`write.rs`, `ipc.rs`): the review waits through the same handle, by the existing point or service, so agent core names no feature. On approval the write or run happens and its result is returned.
+- The CLI client (`cli/cmd_app.rs`): its socket read timeout must exceed `CARD_WAIT`.
+- Specs: `SPECs/native-agent-spec.md` "Tool routes", `SPECs/agent-python-sandbox-spec.md` and `SPECs/agent-skills-spec.md`.
+
+**Verification.**
+
+- [ ] A run with secrets on the shell route waits, and Approve returns the run's output in the same call. Deny returns the denial. Neither sends a note.
+- [ ] Past 100 s, the call answers "still waiting", the card stays, and answering later sends the note once.
+- [ ] Stop and the chat ending answer a waiting call, and the card resolves.
+- [ ] A skill review approved during the wait returns the write's or run's result.
+- [ ] `ask_user_for_secret` returns which names were added.
+- [ ] The same holds on the MCP route and OpenCode's plugin route (fakes).
+- [ ] No thread is held per waiting call (an async wait), shown by a test with many waiting calls.

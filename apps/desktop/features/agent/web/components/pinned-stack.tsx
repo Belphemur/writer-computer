@@ -10,6 +10,7 @@ import { backendOrDefault } from "@features/agent/web/lib/backends";
 import { PermissionCard } from "./permission-card";
 import { SecretCard } from "./secret-card";
 import { SecretRunCard } from "./secret-run-card";
+import { ChatAllowanceLine } from "./chat-allowance-line";
 
 /** Between the transcript and the composer: the permission card (first request, "+N more"),
  *  then the queued-message chip. Precedes the composer in DOM order (spec 3.7). */
@@ -17,6 +18,7 @@ export function PinnedStack({ chat, queued }: { chat: Chat; queued: QueuedMessag
   const [first, ...rest] = chat.pendingPermissions;
   const secret = chat.secretRequest;
   const secretRun = chat.secretRun;
+  const allowances = chat.secretAllowances ?? [];
   const answers = useCardAnswers((s) => s.answers);
   const answer = useCardAnswers((s) => s.answer);
   // like the permission card: once it is answered the focus is back in the composer
@@ -25,7 +27,8 @@ export function PinnedStack({ chat, queued }: { chat: Chat; queued: QueuedMessag
     useAgentStore.setState((s) => ({ focusComposerTick: s.focusComposerTick + 1 }));
   };
   const cards = useMemo(() => waitingCards(chat, answers), [chat, answers]);
-  if (!first && !queued && !secret && !secretRun && cards.length === 0) return null;
+  if (!first && !queued && !secret && !secretRun && cards.length === 0 && allowances.length === 0)
+    return null;
   return (
     <div data-agent-pinned className="flex max-h-[60%] flex-col gap-2 px-3 pt-2">
       {cards.length > 0 && (
@@ -58,6 +61,9 @@ export function PinnedStack({ chat, queued }: { chat: Chat; queued: QueuedMessag
           shellNote={backendOrDefault(chat.backendId).shellNote}
         />
       )}
+      {allowances.map((a) => (
+        <ChatAllowanceLine key={a.id} allowance={a} />
+      ))}
       {queued && (
         <div
           data-agent-queued

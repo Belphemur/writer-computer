@@ -614,6 +614,21 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
         ? { ...chat, secretRequest: null }
         : chat;
 
+    case "chat-secret-allowances":
+      return { ...chat, secretAllowances: event.allowances };
+
+    case "secret-run-covered": {
+      // under the call that ran: the newest tool call of the turn still working
+      const turn = chat.turns[chat.turns.length - 1];
+      const call = [...(turn?.blocks ?? [])]
+        .reverse()
+        .find(
+          (b): b is ToolBlock =>
+            b.kind === "tool" && (b.status === "running" || b.status === "waiting"),
+        );
+      return call ? patchTool(chat, call.id, (b) => ({ ...b, secretsUsed: event.secrets })) : chat;
+    }
+
     case "question-request": {
       let next = inTurn(active(chat), now, (t) => t);
       if (!event.toolCallId) return next;

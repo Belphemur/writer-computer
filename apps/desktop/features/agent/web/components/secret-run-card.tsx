@@ -3,6 +3,7 @@ import { Key01Icon } from "@hugeicons/core-free-icons";
 import { answerAgentSecretRun } from "@features/agent/web/hooks/agent-api";
 import type { SecretRunView } from "@features/agent/web/lib/transcript";
 import { NEVER_SEES } from "@/lib/secret-copy";
+import { SplitButton } from "@/components/split-button";
 import type { SecretRunAnswer } from "@features/agent/web/lib/events";
 import { inputJson } from "@features/agent/web/lib/tool-kinds";
 import { Ico } from "./agent-icon";
@@ -11,13 +12,19 @@ import { CodeBlock } from "./tool-row";
 const BUTTON =
   "rounded-md border border-[var(--line-subtle)] px-2.5 py-1 text-[12.5px] hover:bg-[var(--item-hover-bg)] disabled:opacity-50";
 
+/** Under "Allow for this chat" on the shell route only: what the allowance reaches there. */
+export const SHELL_CHAT_NOTE =
+  "Programs the agent's shell starts in this chat can use these secrets too.";
+
 /**
  * Writer's own approval of an online Python run, pinned above the composer: one that uses stored
  * secrets, or one that only uses the network. It is decided in the app, so no permission mode of
  * the agent skips it; the agent's call waits until this is answered and is then repeated. It shows
  * what will run, as the app observed it (the script, the dependencies, the files) and the secret
  * names, never a value. A run with no secret may be allowed for the project (Always allow), never
- * one with a secret or one that came by the shell.
+ * one with a secret or one that came by the shell. A run with secrets has a split button: Allow
+ * once, and in its dropdown Allow for this chat (this set of secrets, any code, until the chat
+ * ends; ADR 2026-12-02, addendum D7), on either route.
  */
 export function SecretRunCard({ run }: { run: SecretRunView }) {
   const [busy, setBusy] = useState(false);
@@ -85,14 +92,32 @@ export function SecretRunCard({ run }: { run: SecretRunView }) {
         </p>
       )}
       <div className="mt-2 flex flex-wrap items-center gap-1.5">
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => void answer("once")}
-          className={BUTTON}
-        >
-          Allow once
-        </button>
+        {withSecrets ? (
+          <SplitButton
+            data-agent-secret-run-split
+            label="Allow once"
+            onClick={() => void answer("once")}
+            menuLabel="More ways to allow"
+            disabled={busy}
+            className={BUTTON}
+            items={[
+              {
+                label: "Allow for this chat",
+                onSelect: () => void answer("for-chat"),
+                note: run.viaShell ? SHELL_CHAT_NOTE : undefined,
+              },
+            ]}
+          />
+        ) : (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void answer("once")}
+            className={BUTTON}
+          >
+            Allow once
+          </button>
+        )}
         {canAlways && (
           <button
             type="button"

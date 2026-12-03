@@ -100,6 +100,8 @@ export const openAgentSecretEntryWithValue = (
 ) => useAgentStore.getState().openSecretEntryWithValue(projectPath, suggestedName, value);
 export const answerAgentSecretRun = (requestId: string, answer: SecretRunAnswer) =>
   useAgentStore.getState().answerSecretRun(requestId, answer);
+export const revokeAgentChatAllow = (allowId: string) =>
+  useAgentStore.getState().revokeChatAllow(allowId);
 export const setAgentPermissionMode = (m: AgentPermissionMode) =>
   useAgentStore.getState().setPermissionMode(m);
 export const setAgentChatModel = (model: string | null, effort?: ChatModelChoice["effort"]) =>

@@ -117,6 +117,8 @@ export interface AgentCommands {
     "agent_answer_secret_run",
     { chatId: string; requestId: string; answer: SecretRunAnswer }
   >;
+  /** Stops one "allowed for this chat" of a run's secrets: the next run that names them asks again. */
+  agent_revoke_chat_allow: Command<"agent_revoke_chat_allow", { chatId: string; allowId: string }>;
   agent_set_permission_mode: Command<
     "agent_set_permission_mode",
     { chatId: string; mode: AgentSettings["permissionMode"] }

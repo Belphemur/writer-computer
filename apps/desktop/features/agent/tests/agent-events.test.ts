@@ -64,6 +64,8 @@ describe("agent event contract", () => {
       "secret-request", // the runner opens it for a request that came over the socket
       "secret-run-request", // the runner opens it when an online run asks for secrets
       "secret-resolved", // the runner closes it when the card is answered
+      "chat-secret-allowances", // the runner lists the chat's "Allow for this chat" (D7)
+      "secret-run-covered", // the runner notes a run an allowance covered (D7)
       "retrying", // a retry is not in the goldens (synthetic mapper tests cover it)
     ]);
     for (const t of AGENT_EVENT_TYPES) {
@@ -137,6 +139,10 @@ describe("agent event contract", () => {
           return e.secrets.join(",");
         case "secret-resolved":
           return e.outcome;
+        case "chat-secret-allowances":
+          return e.allowances.map((a) => a.id).join(",");
+        case "secret-run-covered":
+          return e.secrets.join(",");
         default: {
           const never: never = e;
           return never;

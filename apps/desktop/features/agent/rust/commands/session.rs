@@ -515,6 +515,24 @@ pub async fn agent_answer_secret_run<R: Runtime>(
     .await
 }
 
+/// Stops one "allowed for this chat" of a run's secrets: the next run that names them asks again.
+#[tauri::command]
+#[specta::specta]
+pub async fn agent_revoke_chat_allow<R: Runtime>(
+    chat_id: ChatId,
+    allow_id: String,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+) -> Result<(), AppError> {
+    let label = webview.label().to_string();
+    blocking(move || {
+        sessions(&app)?
+            .revoke_chat_allow(&label, &chat_id, &allow_id)
+            .map_err(rejected)
+    })
+    .await
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn agent_set_permission_mode<R: Runtime>(

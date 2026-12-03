@@ -43,6 +43,7 @@ export interface AgentClient {
   /** Opens the same window for a token the composer found, holding the value there. */
   openSecretEntryWithValue(args: Args<"agent_open_secret_entry_with_value">): Promise<void>;
   answerSecretRun(args: Args<"agent_answer_secret_run">): Promise<void>;
+  revokeChatAllow(args: Args<"agent_revoke_chat_allow">): Promise<void>;
   setPermissionMode(args: Args<"agent_set_permission_mode">): Promise<void>;
   setModel(args: Args<"agent_set_model">): Promise<void>;
   reload(args: Args<"agent_reload">): Promise<Result<"agent_reload">>;
@@ -74,6 +75,7 @@ export function createTauriAgentClient(): AgentClient {
     openSecretEntry: (a) => done(call("agent_open_secret_entry", a)),
     openSecretEntryWithValue: (a) => done(call("agent_open_secret_entry_with_value", a)),
     answerSecretRun: (a) => done(call("agent_answer_secret_run", a)),
+    revokeChatAllow: (a) => done(call("agent_revoke_chat_allow", a)),
     setPermissionMode: (a) => done(call("agent_set_permission_mode", a)),
     setModel: (a) => done(call("agent_set_model", a)),
     reload: (a) => call("agent_reload", a),

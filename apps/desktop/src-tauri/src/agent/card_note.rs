@@ -27,6 +27,11 @@ pub enum CardNote {
         with_secrets: bool,
         outcome: ReviewOutcome,
     },
+    /// "Allow for this chat" of a run's secrets (ADR 2026-12-02, addendum D7): the exact set, for
+    /// any code, until the chat ends.
+    RunForChat {
+        secrets: Vec<String>,
+    },
     /// A requested secret was stored.
     SecretAdded {
         name: String,
@@ -74,6 +79,17 @@ impl CardNote {
                     format!("The user denied {what}.")
                 }
             }
+            CardNote::RunForChat { secrets } => {
+                let names = secrets
+                    .iter()
+                    .map(|n| format!("`{n}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "The user allowed {names} for runs in this chat: call run_python again with the same arguments. \
+                     A later run that uses exactly these secrets needs no approval; one that adds another asks again."
+                )
+            }
             CardNote::SecretAdded { name } => format!("`{name}` was added."),
             CardNote::SecretDeclined { name } => format!("The user did not add `{name}`."),
             CardNote::SecretMuted { name } => format!(
@@ -118,6 +134,13 @@ mod tests {
         assert_eq!(run(true, no), "The user denied the secrets for the run.");
         assert!(run(true, yes)
             .starts_with("The user approved the secrets for the run: call run_python again"));
+        assert_eq!(
+            CardNote::RunForChat {
+                secrets: vec!["A".into(), "B".into()]
+            }
+            .text(),
+            "The user allowed `A`, `B` for runs in this chat: call run_python again with the same arguments. A later run that uses exactly these secrets needs no approval; one that adds another asks again."
+        );
         let n = || "K".to_string();
         assert_eq!(CardNote::SecretAdded { name: n() }.text(), "`K` was added.");
         assert_eq!(

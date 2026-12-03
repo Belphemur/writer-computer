@@ -11,12 +11,14 @@ const hoisted = vi.hoisted(() => ({
   openEntry: vi.fn(async (_id: string): Promise<string | null> => null),
   decide: vi.fn(async (..._a: unknown[]) => {}),
   answerRun: vi.fn(async (_id: string, _a: string): Promise<string | null> => null),
+  revoke: vi.fn(async (_id: string): Promise<string | null> => null),
 }));
 vi.mock("@features/agent/web/hooks/agent-api", () => ({
   answerAgentSecret: (id: string, a: string) => hoisted.answerSecret(id, a),
   openAgentSecretEntry: (id: string) => hoisted.openEntry(id),
   answerAgentSecretRun: (id: string, a: string) => hoisted.answerRun(id, a),
   decideAgentPermission: (...a: unknown[]) => hoisted.decide(...a),
+  revokeAgentChatAllow: (id: string) => hoisted.revoke(id),
 }));
 
 import {
@@ -26,6 +28,7 @@ import {
   WRITTEN_BY_AGENT,
 } from "@features/agent/web/components/secret-card";
 import { SecretRunCard } from "@features/agent/web/components/secret-run-card";
+import { ChatAllowanceLine } from "@features/agent/web/components/chat-allowance-line";
 import { createChat, reduceEvent } from "@features/agent/web/lib/reduce";
 import type { AgentEvent } from "@features/agent/web/lib/events";
 import type { SecretRequestView } from "@features/agent/web/lib/transcript";
@@ -206,7 +209,8 @@ describe("Writer's own approval of an online run", () => {
   it("offers Allow once and Deny, no Always allow, and says how to allow it every time", async () => {
     await mountRun();
     const labels = [...container.querySelectorAll("button")].map((b) => b.textContent);
-    expect(labels).toEqual(["Allow once", "Deny"]);
+    // the chevron has no text: it is the dropdown of the split button
+    expect(labels).toEqual(["Allow once", "", "Deny"]);
     expect(container.textContent).not.toMatch(/always allow/i);
     expect($("[data-agent-secret-run-skill]")?.textContent).toBe(
       "To allow this every time, make it a skill.",
@@ -253,8 +257,87 @@ describe("Writer's own approval of an online run", () => {
     await act(async () => root.render(<SecretRunCard run={{ ...RUN, viaShell: true }} />));
     expect([...container.querySelectorAll("button")].map((b) => b.textContent)).toEqual([
       "Allow once",
+      "",
       "Deny",
     ]);
+  });
+
+  const chevron = () => container.querySelector<HTMLButtonElement>("[aria-haspopup=menu]")!;
+  const menuItems = () =>
+    [...document.querySelectorAll("[role=menuitem]")].map((b) => b.textContent);
+
+  it("Allow for this chat is in the dropdown of Allow once, with no sentence on the agent's route", async () => {
+    await mountRun();
+    expect(menuItems()).toEqual([]);
+    await act(async () => chevron().click());
+    expect(menuItems()).toEqual(["Allow for this chat"]);
+    expect(document.querySelector("[data-split-button-note]")).toBeNull();
+    await act(async () => (document.querySelector("[role=menuitem]") as HTMLElement).click());
+    expect(hoisted.answerRun).toHaveBeenLastCalledWith("run1", "for-chat");
+    expect(menuItems()).toEqual([]);
+  });
+
+  it("says on the shell route, and only there, that the shell's programs can use the secrets", async () => {
+    await act(async () => root.render(<SecretRunCard run={{ ...RUN, viaShell: true }} />));
+    await act(async () => chevron().click());
+    expect(document.querySelector("[data-split-button-note]")?.textContent).toBe(
+      "Programs the agent's shell starts in this chat can use these secrets too.",
+    );
+  });
+
+  it("the dropdown opens and closes from the keyboard, Escape closing it without denying", async () => {
+    hoisted.answerRun.mockClear();
+    await mountRun();
+    await act(async () => chevron().click());
+    const item = document.querySelector<HTMLElement>("[role=menuitem]")!;
+    await act(async () => {
+      item.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(menuItems()).toEqual([]);
+    expect(hoisted.answerRun).not.toHaveBeenCalled();
+  });
+
+  it("a run without secrets has no dropdown", async () => {
+    const plain = { ...RUN, secrets: [], input: { code: "print(1)", online: true } };
+    await act(async () => root.render(<SecretRunCard run={plain} />));
+    expect(container.querySelector("[aria-haspopup=menu]")).toBeNull();
+  });
+
+  it("the allowance lines are the latest event, a covered run is a row under its call", () => {
+    const ev = (e: unknown) => e as AgentEvent;
+    let chat = createChat("c");
+    chat = reduceEvent(
+      chat,
+      ev({
+        type: "chat-secret-allowances",
+        allowances: [{ id: "a1", secrets: ["A", "B"] }],
+      }),
+    );
+    expect(chat.secretAllowances).toEqual([{ id: "a1", secrets: ["A", "B"] }]);
+    chat = reduceEvent(
+      chat,
+      ev({
+        type: "tool-call-started",
+        toolCallId: "t1",
+        messageId: "m1",
+        tool: "run_python",
+        parentToolCallId: null,
+      }),
+    );
+    chat = reduceEvent(chat, ev({ type: "secret-run-covered", secrets: ["A", "B"] }));
+    const block = chat.turns[chat.turns.length - 1]!.blocks.find((b) => b.id === "t1");
+    expect(block).toMatchObject({ kind: "tool", secretsUsed: ["A", "B"] });
+    chat = reduceEvent(chat, ev({ type: "chat-secret-allowances", allowances: [] }));
+    expect(chat.secretAllowances).toEqual([]);
+  });
+
+  it("the line names the secrets and Stop revokes by id", async () => {
+    await act(async () =>
+      root.render(<ChatAllowanceLine allowance={{ id: "a1", secrets: ["A", "B"] }} />),
+    );
+    expect($("[data-agent-chat-allowance]")?.textContent).toBe("A, B allowed for this chatStop");
+    await act(async () => button("Stop").click());
+    expect(hoisted.revoke).toHaveBeenCalledWith("a1");
   });
 
   it("shows a failed answer and stays open", async () => {

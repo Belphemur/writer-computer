@@ -263,3 +263,49 @@ Decisions made while implementing points 1 to 7 (details in `SPECs/agent-python-
 - [ ] Values shorter than 8 bytes are replaced in exact form only.
 - [ ] The cut handling still works.
 - [ ] No value reaches a log, an event or a note (sentinel).
+
+## Addendum (2026-12-03, decided with the maintainer): one request card can ask for several secrets
+
+**Trigger.** A chat needed two keys from the same Datadog org. The agent asked for them one call at a time. The user stored one, the agent asked again for the other, and the user had to say "Ask for it". The maintainer: "We should make that the agent can ask to create multiple secret in one go."
+
+**Decision.**
+
+1. **`ask_user_for_secret` takes a list.**
+   - `secrets` is a list of `{name, reason}`, at most 5 items. The names follow the same rules as today and appear at most once each.
+   - The one-secret form, `name` plus `reason`, keeps working as a list of one, so existing skills and the shell form keep working.
+   - The shell form is `writer ask_user_for_secret secrets=-` with a JSON heredoc. Both forms come from the registry, and the single form stays in the route note.
+2. **One card, one row per secret.**
+   - Each row shows the name, its reason in plain text with the destination host in bold, a status ("Not stored", "Stored"), and **Save…**, which opens Writer's own entry window, as today.
+   - The rows reuse the per-secret row the skill card already uses ("Secrets this skill declares"). There is one row component, not a second one.
+   - **Not now** declines the whole card, and **Mute** works as today.
+   - The card closes when every row is stored or the user dismisses it.
+3. **The limits count cards, not names.**
+   - A card of several secrets takes one slot of the per-turn limit (3) and one of the per-chat limit (10), as one card does today.
+   - Five names per card keeps one card from becoming a flood.
+   - Muting stops every pending row.
+4. **The agent is told once, when the card closes, through the one `CardNote` path.**
+   - The note names the secrets that were stored and the ones that weren't: "The user added `DD_API_KEY_PBSC`, `DD_APP_KEY_PBSC`." / "The user added `A`; `B` was not added."
+   - Nothing is sent while rows are still open, so the agent waits for the whole set instead of asking again.
+5. **Guidance.** The `ask_user_for_secret` description and the `writer-python` / `writer-skills` skills say: ask for every secret a task needs in one call, for example an API key and an app key from the same service.
+
+**Non-goals.**
+
+- A form that takes values in the chat: values are only ever typed in Writer's entry window.
+- Raising the per-chat limit.
+
+**Implementation plan.**
+
+- The command's spec in the registry, `cli/registry.rs` with the agent-only tool `ask_user_for_secret`: a `secrets` JSON parameter (verbatim, stdin), with `name` and `reason` kept as the one-item form. Validation is shared, through one parser.
+- `src-tauri/src/agent/runner.rs`: `secret_open` holds a list of rows. One `take_secret_prompt` call is made per card. The close and the note go through `card_note.rs`. `drop_open_cards` resolves every row.
+- `agent/events.rs` and `features/agent/web/lib/events.ts`: the event carries the rows.
+- `features/agent/web/components/secret-card.tsx`: rows, built from the shared row component of `features/skills/web/components/skill-cards.tsx`, moved to a core place both can import.
+- The bundled skills' text; bump `BUNDLE_VERSION`. Specs: `SPECs/agent-python-sandbox-spec.md` "Holding secrets".
+
+**Verification.**
+
+- [ ] One call with two names shows one card with two rows. Storing both sends one note naming both. Storing one and dismissing sends a note naming each one.
+- [ ] The one-name form still works, on the MCP and shell routes.
+- [ ] A card with several names takes one slot of each limit. Six names are refused with a clear message.
+- [ ] Duplicate or invalid names are refused before any card shows.
+- [ ] Mute and Not now close every row.
+- [ ] A value never appears in an event, note or log (sentinel test).

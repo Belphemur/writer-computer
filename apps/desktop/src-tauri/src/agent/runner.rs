@@ -275,6 +275,21 @@ fn take_ticket(tickets: &mut Vec<Ticket>, key: &str, now: Instant) -> bool {
     }
 }
 
+/// One "Allow for this chat": `names` sorted and without repeats, `id` what its Stop revokes by.
+struct ChatAllow {
+    id: String,
+    names: Vec<String>,
+}
+
+/// The sorted, de-duplicated names of a run: what an allowance is compared by (the same
+/// normalisation as [`run_key`]).
+fn sorted_names(names: &[String]) -> Vec<String> {
+    let mut sorted = names.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted
+}
+
 /// How many requests for a secret the agent may make: in one turn, and in one chat (ADR
 /// 2026-12-02, addendum 3). A card is a prompt to the user; an agent must not be able to nag.
 pub(crate) const MAX_SECRET_ASKS_PER_TURN: u32 = 3;
@@ -353,6 +368,12 @@ struct Inner {
     run_open: Option<OpenRun>,
     /// One-shot tickets minted by "Allow once", consumed by the retried call.
     tickets: Vec<Ticket>,
+    /// The "Allow for this chat" of runs' secrets (ADR 2026-12-02, addendum D7): each the exact
+    /// sorted set of names, for any code, in memory only. Kept across a respawn or reload (this
+    /// struct is the chat's, not the process's); ended with the chat (`finish_terminal`, which a
+    /// project move, the exit and Writer's quit all reach) or by the user's Stop. The session's
+    /// project never changes, so neither does the project each name was granted for.
+    chat_allows: Vec<ChatAllow>,
     /// What the user answered to requests since the last message: told to the agent, as short
     /// lines naming no value, with the next message.
     secret_notes: Vec<String>,
@@ -607,6 +628,7 @@ impl Session {
                 secrets_muted: false,
                 run_open: None,
                 tickets: Vec::new(),
+                chat_allows: Vec::new(),
                 secret_notes: Vec::new(),
                 turn_active: false,
                 turn_model: None,
@@ -1799,6 +1821,25 @@ impl Session {
                 outcome: SecretOutcome::Declined,
             });
         }
+        // the chat's allowances end with it (addendum D7), and the line says so
+        if !g.chat_allows.is_empty() {
+            g.chat_allows.clear();
+            self.push_allowances(g);
+        }
+    }
+
+    /// The chat's allowances as the one event the line shows (the whole list each time).
+    fn push_allowances(&self, g: &Inner) {
+        self.log.push(AgentEvent::ChatSecretAllowances {
+            allowances: g
+                .chat_allows
+                .iter()
+                .map(|a| ChatAllowance {
+                    id: a.id.clone(),
+                    secrets: a.names.clone(),
+                })
+                .collect(),
+        });
     }
 
     fn finish_terminal(
@@ -2644,6 +2685,14 @@ impl Session {
         if take_ticket(&mut g.tickets, &key, now) {
             return Ok(true);
         }
+        // "Allow for this chat" (addendum D7): exactly this set of secrets, any code, either route.
+        // The project's grants and the values were checked by the caller before this, every run.
+        let sorted = sorted_names(names);
+        if !sorted.is_empty() && g.chat_allows.iter().any(|a| a.names == sorted) {
+            self.log
+                .push(AgentEvent::SecretRunCovered { secrets: sorted });
+            return Ok(true);
+        }
         if g.run_open
             .as_ref()
             .is_some_and(|o| run_key(&o.names, &o.digest) == key)
@@ -2693,6 +2742,9 @@ impl Session {
         // "Always allow" is for a run that names no secret, on the agent's own route: the project's
         // approval goes to the secrets store, outside the session lock; a store that cannot be
         // written leaves the card open and remembers nothing
+        if answer == SecretRunAnswer::ForChat && names.is_empty() {
+            return Err("only a run that names secrets can be allowed for this chat".into());
+        }
         if answer == SecretRunAnswer::Always {
             if !names.is_empty() || via_shell {
                 return Err("this run cannot be allowed for good".into());
@@ -2715,15 +2767,32 @@ impl Session {
                 });
                 SecretOutcome::Approved
             }
+            SecretRunAnswer::ForChat => {
+                let sorted = sorted_names(&names);
+                if !g.chat_allows.iter().any(|a| a.names == sorted) {
+                    g.chat_allows.push(ChatAllow {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        names: sorted,
+                    });
+                    self.push_allowances(&g);
+                }
+                log::info!(target: "agent", "agent: allowed a run's {} secret(s) for this chat", names.len());
+                SecretOutcome::Approved
+            }
             SecretRunAnswer::Deny => SecretOutcome::Denied,
         };
         g.secret_notes.push(
-            CardNote::Run {
-                with_secrets: !names.is_empty(),
-                outcome: if outcome == SecretOutcome::Denied {
-                    ReviewOutcome::Denied
-                } else {
-                    ReviewOutcome::Approved
+            match answer {
+                SecretRunAnswer::ForChat => CardNote::RunForChat {
+                    secrets: sorted_names(&names),
+                },
+                _ => CardNote::Run {
+                    with_secrets: !names.is_empty(),
+                    outcome: if outcome == SecretOutcome::Denied {
+                        ReviewOutcome::Denied
+                    } else {
+                        ReviewOutcome::Approved
+                    },
                 },
             }
             .text(),
@@ -2732,6 +2801,19 @@ impl Session {
             request_id: request_id.to_string(),
             outcome,
         });
+        Ok(())
+    }
+
+    /// The user's Stop on an allowance line (addendum D7): the next run that names those secrets
+    /// asks again. An unknown id (already stopped, or the chat ended) is an error.
+    pub(crate) fn revoke_chat_allow(&self, allow_id: &str) -> Result<(), String> {
+        let mut g = self.inner.lock();
+        let before = g.chat_allows.len();
+        g.chat_allows.retain(|a| a.id != allow_id);
+        if g.chat_allows.len() == before {
+            return Err("unknown or already stopped allowance".into());
+        }
+        self.push_allowances(&g);
         Ok(())
     }
 

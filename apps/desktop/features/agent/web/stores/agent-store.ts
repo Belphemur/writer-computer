@@ -292,6 +292,8 @@ interface AgentState {
   ) => Promise<string | null>;
   /** The user's answer to the approval of an online run's secrets; an error text or null. */
   answerSecretRun: (requestId: string, answer: SecretRunAnswer) => Promise<string | null>;
+  /** The user's Stop on an "allowed for this chat" line; an error text or null. */
+  revokeChatAllow: (allowId: string) => Promise<string | null>;
   setPermissionMode: (mode: AgentPermissionMode) => Promise<void>;
   retry: () => Promise<void>;
   /** Detects a backend's program (the chat's not-found card reads it); resolves to what it found,
@@ -1705,6 +1707,17 @@ export const useAgentStore = create<AgentState>((set, get) => {
       try {
         const { client } = await ensureRuntime();
         await client.answerSecretRun({ chatId, requestId, answer });
+        return null;
+      } catch (e) {
+        return classifyStartError(e).message;
+      }
+    },
+    revokeChatAllow: async (allowId) => {
+      const chatId = get().activeChatId;
+      if (!chatId) return "No chat is open.";
+      try {
+        const { client } = await ensureRuntime();
+        await client.revokeChatAllow({ chatId, allowId });
         return null;
       } catch (e) {
         return classifyStartError(e).message;

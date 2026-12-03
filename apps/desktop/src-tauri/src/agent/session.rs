@@ -496,6 +496,18 @@ impl AgentSessions {
         Ok(())
     }
 
+    /// The user's Stop on a chat's "allowed for this chat" line (ADR 2026-12-02, addendum D7).
+    pub fn revoke_chat_allow(
+        &self,
+        label: &str,
+        chat_id: &str,
+        allow_id: &str,
+    ) -> Result<(), Rejected> {
+        self.get(label, chat_id)?
+            .revoke_chat_allow(allow_id)
+            .map_err(Rejected)
+    }
+
     /// Live agent processes of a window.
     pub fn live_count(&self, label: &str) -> usize {
         self.shared.live_in_window(label)

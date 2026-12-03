@@ -145,6 +145,11 @@ export function ToolRow({ block, nested }: { block: ToolBlock; nested?: boolean 
           )}
         </div>
       )}
+      {block.secretsUsed && block.secretsUsed.length > 0 && (
+        <p data-agent-secrets-used className="ml-8 mt-0.5 text-[12px] text-text-muted">
+          Used {block.secretsUsed.join(", ")}
+        </p>
+      )}
       {card && cardWaiting && (
         <p data-agent-card-waiting className="ml-8 mt-0.5 text-[12px] text-text-muted">
           {card.waitingLabel}

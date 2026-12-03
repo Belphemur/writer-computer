@@ -6,6 +6,7 @@ import type { SessionChangesState } from "./session-changes";
 import type {
   AgentErrorKind,
   AgentSessionState,
+  ChatAllowance,
   ChatId,
   ContextRef,
   McpServerStatus,
@@ -89,6 +90,9 @@ export type ToolBlock = {
   output: string | null;
   truncated: boolean;
   permission: ToolPermission | null;
+  /** The secrets this run used under an "allowed for this chat" (`secret-run-covered`): the compact
+   *  row under the call, names only. */
+  secretsUsed?: string[];
   /** Set when the call is a question to the user: it renders as a question card, not a tool row. */
   question?: QuestionState;
 };
@@ -283,6 +287,9 @@ export type Chat = {
   secretRequest?: SecretRequestView | null;
   /** The one open approval of an online run's secrets; null or absent: none. */
   secretRun?: SecretRunView | null;
+  /** The "allowed for this chat" lines (`chat-secret-allowances`): the latest event is the state.
+   *  In memory in the session, so never saved to the chat note. */
+  secretAllowances?: ChatAllowance[];
   error: ChatError | null;
   /** Shown as a banner row ("Connection lost, resuming"). */
   banner: string | null;

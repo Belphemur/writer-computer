@@ -62,7 +62,20 @@ pub enum SecretRunAnswer {
     /// A run that names no secret, from the agent's own route (never the shell's): every later
     /// such run of this project, remembered in the secrets store. Refused for any other run.
     Always,
+    /// A run that names secrets, on either route (ADR 2026-12-02, addendum D7): this exact set of
+    /// names, for any code, in this chat only, held in the session's memory until the chat ends
+    /// or the user stops it. Refused for a run that names no secret.
+    ForChat,
     Deny,
+}
+
+/// One "Allow for this chat" of a run's secrets, as the chat line shows it: the sorted names, and
+/// the id its Stop revokes by. Never a value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatAllowance {
+    pub id: String,
+    pub secrets: Vec<String>,
 }
 
 /// How a secret request ended.
@@ -371,6 +384,12 @@ pub enum AgentEvent {
         request_id: String,
         outcome: SecretOutcome,
     },
+    /// Every "Allow for this chat" the chat holds now (addendum D7), in the order they were given:
+    /// the whole list each time, so the latest event is the state (an empty list: none left).
+    ChatSecretAllowances { allowances: Vec<ChatAllowance> },
+    /// A run that names `secrets` went ahead under one of those allowances, with no card: the
+    /// compact row under its tool call, so no use is silent.
+    SecretRunCovered { secrets: Vec<String> },
     Usage {
         scope: UsageScope,
         input_tokens: u64,
@@ -1242,6 +1261,15 @@ mod tests {
                 secrets: vec!["JIRA_TOKEN".into()],
                 input: json!({"code":"print(1)","files":"a.csv"}),
                 via_shell: true,
+            },
+            AgentEvent::ChatSecretAllowances {
+                allowances: vec![ChatAllowance {
+                    id: "a".into(),
+                    secrets: vec!["JIRA_TOKEN".into()],
+                }],
+            },
+            AgentEvent::SecretRunCovered {
+                secrets: vec!["JIRA_TOKEN".into()],
             },
             AgentEvent::Usage {
                 scope: UsageScope::Turn,

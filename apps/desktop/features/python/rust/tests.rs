@@ -757,7 +757,10 @@ mod secrets {
     }
 
     /// ADR 2026-12-02, addendum 3, point 7: a secret a card granted for one project is refused in
-    /// another, in the list and in a run, until Settings widens it.
+    /// another, in the list and in a run, until Settings widens it. Also ADR 2026-12-02, addendum
+    /// D7: the grant and the value are checked before the chat's approval is asked (here it answers
+    /// yes to everything, as a standing "Allow for this chat" does), so an allowance never covers
+    /// a secret that is no longer granted to the agent for the project.
     #[test]
     fn a_secret_granted_for_another_project_is_not_listed_and_a_run_refuses_it() {
         let (h, _) = host();

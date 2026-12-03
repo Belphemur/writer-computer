@@ -4723,6 +4723,186 @@ fn always_allow_is_for_a_run_without_secrets_on_the_agents_own_route_only() {
     assert!(answer(&h, &id, SecretRunAnswer::Always).is_err());
 }
 
+fn allowances_event(e: &AgentEvent) -> bool {
+    matches!(e, AgentEvent::ChatSecretAllowances { .. })
+}
+
+fn covered_event(e: &AgentEvent) -> bool {
+    matches!(e, AgentEvent::SecretRunCovered { .. })
+}
+
+/// The chat's allowances as the next `chat-secret-allowances` event says them.
+fn next_allowances(h: &mut Harness) -> Vec<(String, Vec<String>)> {
+    match h.next(CHAT, "chat-secret-allowances", allowances_event) {
+        AgentEvent::ChatSecretAllowances { allowances } => {
+            allowances.into_iter().map(|a| (a.id, a.secrets)).collect()
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// A chat whose first turn is over (the answer's note then goes as a message of its own).
+fn idle_session(h: &mut Harness) -> Arc<super::runner::Session> {
+    let session = started_session(h);
+    h.turn_finished(CHAT);
+    session
+}
+
+/// Opens the run card for `n` and answers it "Allow for this chat"; the allowance's id, once the
+/// note's turn is over.
+fn allow_for_chat(
+    h: &mut Harness,
+    session: &Arc<super::runner::Session>,
+    n: &[&str],
+    route: crate::ipc::ToolRoute,
+) -> String {
+    assert_eq!(
+        session.approve_run_for(route, &names(n), "first-script", observed()),
+        Ok(false)
+    );
+    let (id, _) = run_request_id(h);
+    answer(h, &id, SecretRunAnswer::ForChat).unwrap();
+    let list = next_allowances(h);
+    h.turn_finished(CHAT);
+    list.last().unwrap().0.clone()
+}
+
+const FOUR_TURNS: [&str; 4] = ["ok-turn"; 4];
+
+/// ADR 2026-12-02, addendum D7: "Allow for this chat" is this exact set of names, any code, on
+/// either route, with no card and a compact row naming the secrets; a run that adds a name asks.
+#[test]
+fn allow_for_this_chat_covers_the_same_secret_set_for_any_code_on_both_routes() {
+    use crate::ipc::ToolRoute::{Agent, Shell};
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    allow_for_chat(&mut h, &session, &["B_TOKEN", "A_TOKEN"], Shell);
+    // another script, the other order, either route: no card, and its row names the secrets
+    for (route, set, digest) in [
+        (Agent, ["A_TOKEN", "B_TOKEN"], "other-code"),
+        (Shell, ["B_TOKEN", "A_TOKEN"], "third-code"),
+    ] {
+        assert_eq!(
+            session.approve_run_for(route, &names(&set), digest, observed()),
+            Ok(true)
+        );
+        match h.next(CHAT, "secret-run-covered", covered_event) {
+            AgentEvent::SecretRunCovered { secrets } => {
+                assert_eq!(secrets, ["A_TOKEN", "B_TOKEN"])
+            }
+            _ => unreachable!(),
+        }
+    }
+    // a run that adds a name, or drops one, asks again
+    for set in [&["A_TOKEN", "B_TOKEN", "C_TOKEN"][..], &["A_TOKEN"][..]] {
+        assert_eq!(
+            session.approve_run_for(Agent, &names(set), "any", observed()),
+            Ok(false)
+        );
+        let (id, asked) = run_request_id(&mut h);
+        assert_eq!(asked.len(), set.len());
+        answer(&h, &id, SecretRunAnswer::Deny).unwrap();
+    }
+}
+
+#[test]
+fn allow_for_this_chat_is_refused_for_a_run_without_secrets() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    assert_eq!(session.approve_run(&[], "d", observed()), Ok(false));
+    let (id, _) = run_request_id(&mut h);
+    assert!(answer(&h, &id, SecretRunAnswer::ForChat).is_err());
+    // the card stays open and can still be answered
+    answer(&h, &id, SecretRunAnswer::Deny).unwrap();
+}
+
+#[test]
+fn allow_for_this_chat_tells_the_agent_what_it_may_do() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    allow_for_chat(
+        &mut h,
+        &session,
+        &["JIRA_TOKEN"],
+        crate::ipc::ToolRoute::Agent,
+    );
+    let sent = h.log("stdin.log");
+    assert!(
+        sent.contains("The user allowed `JIRA_TOKEN` for runs in this chat"),
+        "{sent}"
+    );
+}
+
+#[test]
+fn allow_for_this_chat_is_this_chats_only() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    allow_for_chat(
+        &mut h,
+        &session,
+        &["JIRA_TOKEN"],
+        crate::ipc::ToolRoute::Agent,
+    );
+    h.start(OTHER_CHAT);
+    let other = h.sessions.by_chat(OTHER_CHAT).unwrap();
+    assert_eq!(
+        other.approve_run(&names(&["JIRA_TOKEN"]), "d", observed()),
+        Ok(false),
+        "another chat asks"
+    );
+}
+
+#[test]
+fn allow_for_this_chat_survives_a_reload_and_ends_with_stop_or_the_chat() {
+    use crate::ipc::ToolRoute::Agent;
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    let id = allow_for_chat(&mut h, &session, &["JIRA_TOKEN"], Agent);
+    let jira = names(&["JIRA_TOKEN"]);
+    // a reload (a new process of the same chat) keeps it
+    assert_eq!(
+        h.sessions.reload("w", CHAT).unwrap(),
+        ReloadOutcome::Started
+    );
+    h.next(CHAT, "session-reloaded", is_reloaded);
+    h.wait_until("the new process started", || h.lines("pids.log").len() == 2);
+    assert_eq!(session.approve_run(&jira, "d", observed()), Ok(true));
+    // Stop ends it: the next run asks, a second Stop is an error
+    assert!(h.sessions.revoke_chat_allow("w", CHAT, "nope").is_err());
+    h.sessions.revoke_chat_allow("w", CHAT, &id).unwrap();
+    assert!(next_allowances(&mut h).is_empty());
+    assert!(h.sessions.revoke_chat_allow("w", CHAT, &id).is_err());
+    assert_eq!(session.approve_run(&jira, "d", observed()), Ok(false));
+    let (card, _) = run_request_id(&mut h);
+    answer(&h, &card, SecretRunAnswer::ForChat).unwrap();
+    assert_eq!(next_allowances(&mut h).len(), 1);
+    // ending the chat ends it, and the line is told so before the session ends
+    h.sessions.close("w", CHAT).unwrap();
+    assert!(next_allowances(&mut h).is_empty());
+    assert!(session.approve_run(&jira, "d", observed()).is_err());
+}
+
+/// A project's folder move closes its chats (`stop_idle_in`), which ends their allowances; a
+/// session's project never changes while it lives, so the grant it was given for cannot change.
+#[test]
+fn allow_for_this_chat_ends_when_the_projects_chat_is_closed_by_a_move() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    std::fs::create_dir_all(h.root.join("Projects/Demo")).unwrap();
+    let folder = h.root.join("Projects/Demo");
+    project_chat(&h, CHAT);
+    h.send(CHAT, "x");
+    h.turn_finished(CHAT);
+    let session = h.sessions.by_chat(CHAT).unwrap();
+    allow_for_chat(
+        &mut h,
+        &session,
+        &["JIRA_TOKEN"],
+        crate::ipc::ToolRoute::Agent,
+    );
+    assert_eq!(h.sessions.stop_idle_in(&folder), Ok(1));
+    assert!(next_allowances(&mut h).is_empty());
+}
+
 #[test]
 fn allow_once_mints_a_one_shot_ticket_for_this_chat_secret_set_and_script() {
     let mut h = Harness::new(&["ok-turn"], "normal");
