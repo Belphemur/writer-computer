@@ -61,6 +61,12 @@ pub struct CommandSpec {
     /// Served by `writer mcp` only: run from a shell it is refused. A tool that opens a card in
     /// the chat that owns the server (`ask_user_for_secret`) must not be reachable from a shell.
     pub mcp_only: bool,
+    /// A write that does not change anything by itself: the call goes to the running app, which
+    /// shows the user a card and writes only when the user approves (`skill_create`, `skill_run`).
+    /// The backend therefore never asks, in any permission mode: Claude lists the tool in its
+    /// allowed tools, OpenCode answers it itself. It is still a write for read-only roles and for
+    /// Plan mode, which never get it.
+    pub approves_in_app: bool,
 }
 
 pub(crate) const fn p(name: &'static str, desc: &'static str) -> ParamSpec {
@@ -177,6 +183,7 @@ macro_rules! cmd {
             mcp_default_flags: &[],
             secret_param: None,
             mcp_only: false,
+            approves_in_app: false,
         }
     };
 }

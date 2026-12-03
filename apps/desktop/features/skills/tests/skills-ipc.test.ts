@@ -1,0 +1,62 @@
+// The skills IPC: every wrapper goes through the generated bindings (`describeFeatureIpc` pins the
+// route, the command set, the argument names and values).
+// @vitest-environment jsdom
+import { describeFeatureIpc } from "@tests/helpers/feature-ipc";
+import manifest from "../feature.json";
+import * as ipc from "../web/ipc";
+
+const FORM: ipc.FormDraft = {
+  name: "n1",
+  description: "d1",
+  place: "p1",
+  instructions: "i1",
+  scripts: true,
+  references: false,
+  assets: true,
+  secrets: [{ name: "S_ONE", value: null }],
+};
+// the live check is given names only
+const CHECK: ipc.CheckDraft = {
+  name: "n1",
+  description: "d1",
+  place: "p1",
+  instructions: "i1",
+  scripts: true,
+  references: false,
+  assets: true,
+  secrets: ["S_ONE"],
+};
+const ANSWER: ipc.ReviewAnswer = {
+  id: "review-1",
+  chat: null,
+  allow: true,
+  always: false,
+  secrets: [{ name: "S_TWO", value: "v2" }],
+};
+
+describeFeatureIpc({
+  id: manifest.id,
+  commands: manifest.rust.commands,
+  calls: {
+    skills_inventory: { call: () => ipc.skillsInventory(), args: {} },
+    skills_check: { call: () => ipc.skillsCheck(CHECK), args: { form: CHECK } },
+    skills_create: { call: () => ipc.skillsCreate(FORM), args: { form: FORM } },
+    skills_set_enabled: {
+      call: () => ipc.skillsSetEnabled("scope1", "dir1", "name1", true),
+      args: { scope: "scope1", dir: "dir1", name: "name1", on: true },
+    },
+    skills_delete: { call: () => ipc.skillsDelete("dir2"), args: { dir: "dir2" } },
+    skills_move_to_agents: { call: () => ipc.skillsMoveToAgents("dir3"), args: { dir: "dir3" } },
+    skills_secret_names: { call: () => ipc.skillsSecretNames(), args: {} },
+    skills_review_get: { call: () => ipc.skillsReviewGet("review-1"), args: { id: "review-1" } },
+    skills_allowances: { call: () => ipc.skillsAllowances(), args: {} },
+    skills_allowance_revoke: {
+      call: () => ipc.skillsAllowanceRevoke("k1"),
+      args: { key: "k1" },
+    },
+    skills_review_answer: {
+      call: () => ipc.skillsReviewAnswer(ANSWER),
+      args: { answer: ANSWER },
+    },
+  },
+});

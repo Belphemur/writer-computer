@@ -29,6 +29,7 @@ function definedIds(def: FeatureDefinition): Ids {
     fileTreeDecorations: ids(c.fileTreeDecorations),
     beforeSave: ids(c.beforeSave),
     agentBackends: ids(c.agentBackends),
+    agentToolCards: ids(c.agentToolCards),
     ...Object.fromEntries(Object.entries(c.menus ?? {}).map(([s, m]) => [`menus.${s}`, ids(m)])),
   };
 }
@@ -45,6 +46,7 @@ function declaredIds(manifest: FeatureManifest): Ids {
     fileTreeDecorations: list(c.fileTreeDecorations),
     beforeSave: list(c.beforeSave),
     agentBackends: list(c.agentBackends),
+    agentToolCards: list(c.agentToolCards),
     ...Object.fromEntries(Object.entries(c.menus ?? {}).map(([s, m]) => [`menus.${s}`, list(m)])),
   };
 }

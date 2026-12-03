@@ -21,6 +21,7 @@
 //! Nothing here installs a tool, writes outside Writer's own folder or logs a script, its output
 //! or a path.
 
+pub mod app_run;
 mod deps;
 mod engine;
 mod envs;
@@ -29,6 +30,9 @@ mod policy;
 mod run;
 pub mod secrets;
 mod stage;
+pub use stage::inputs_digest;
+#[cfg(test)]
+pub(crate) mod testkit;
 mod toolchain;
 
 pub use deps::parse_list as file_list;
@@ -112,6 +116,13 @@ pub struct Request {
     pub dependencies: String,
     /// Vault-relative files or folders the script may read.
     pub files: Vec<String>,
+    /// The script's command-line arguments (`python -I <script> <args...>`): a skill's run. Empty
+    /// for `run_python`.
+    pub args: Vec<String>,
+    /// The digest of the files this run reads that its caller approved (`inputs_digest`): the run
+    /// stages them itself and refuses to go on when what it staged is not that. `None` for a run
+    /// nobody approved by digest.
+    pub staged_digest: Option<String>,
     pub timeout: Duration,
     /// The names of the secrets this run asks for. The values are never part of a request: after
     /// the files are staged the context's [`secrets::Approver`] decides and reads them, they are

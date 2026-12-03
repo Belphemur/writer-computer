@@ -1,3 +1,4 @@
+import { ChatIdContext } from "@features/agent/web/lib/chat-id-context";
 import { backendOrDefault } from "@features/agent/web/lib/backends";
 import type { Chat } from "@features/agent/web/lib/transcript";
 import { segmentTurn } from "@features/agent/web/lib/timeline";
@@ -32,7 +33,7 @@ export function Transcript({ chat }: { chat: Chat }) {
   const windowed = chat.turns.length > WINDOW_AFTER_TURNS;
   const slots = useMarkerSlots(chat.chatId);
   return (
-    <>
+    <ChatIdContext.Provider value={chat.chatId}>
       {/* Announced once per finished assistant text, never per delta (spec 3.7). */}
       <div className="sr-only" aria-live="polite" data-agent-live>
         {lastFinalText(chat)}
@@ -99,6 +100,6 @@ export function Transcript({ chat }: { chat: Chat }) {
           <ErrorCard chat={chat} />
         </div>
       </div>
-    </>
+    </ChatIdContext.Provider>
   );
 }

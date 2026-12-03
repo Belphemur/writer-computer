@@ -156,6 +156,8 @@ pub(crate) mod opencode;
 pub(crate) mod pdf;
 #[path = "../../../features/python/rust/mod.rs"]
 mod python;
+#[path = "../../../features/skills/rust/mod.rs"]
+mod skills;
 #[path = "../../../features/spellcheck/rust/mod.rs"]
 mod spellcheck;
 #[path = "../../../features/tasks/rust/mod.rs"]
@@ -422,6 +424,7 @@ pub fn registry<R: Runtime>() -> Vec<&'static dyn Feature<R>> {
         &opencode::Opencode,
         &pdf::Pdf,
         &python::Python,
+        &skills::Skills,
         &spellcheck::Spellcheck,
         &tasks::Tasks,
     ]
@@ -1112,7 +1115,12 @@ fn install_booted<R: Runtime>(
                 // under the toggle lock, like every switch: the live set it reads is the one it
                 // writes, and a switch cannot slip in between and be overwritten by a stale set
                 lifecycle::under_toggle(&app, || {
-                    refresh_skills_bundle(&app, crate::managed_skills::Sweep::Startup)
+                    refresh_skills_bundle(&app, crate::managed_skills::Sweep::Startup);
+                    // no chat of this run exists yet: the folders of user skills left by earlier
+                    // runs go (ADR 2026-12-02)
+                    if let Some(home) = app.try_state::<SkillsBundleHome>() {
+                        crate::managed_skills::sweep_user_skills(&home.0);
+                    }
                 })
             });
         if let Err(e) = spawned {
@@ -1452,6 +1460,7 @@ mod tests {
                 "opencode",
                 "pdf",
                 "python",
+                "skills",
                 "spellcheck",
                 "tasks"
             ]
@@ -1505,8 +1514,8 @@ mod tests {
         let reloaded = Settings::new(dir.path().to_path_buf()).unwrap();
         assert_eq!(
             plan(registry::<Wry>(), &reloaded).len(),
-            16,
-            "the agent, bases, code-files, dataview, excalidraw, git, graph, heading-colors, icons, lint, obsidian-host, opencode, pdf, python, spellcheck and tasks still start"
+            17,
+            "the agent, bases, code-files, dataview, excalidraw, git, graph, heading-colors, icons, lint, obsidian-host, opencode, pdf, python, skills, spellcheck and tasks still start"
         );
         // an unrelated write keeps the line instead of tripping over it
         s.set_global(
@@ -2079,6 +2088,10 @@ mod tests {
                 "run_python_online",
                 "list_secrets",
                 "ask_user_for_secret",
+                "skill_list",
+                "skill_create",
+                "skill_update",
+                "skill_run",
                 "check",
                 "task:add",
                 "task:done",
@@ -2105,6 +2118,8 @@ mod tests {
                 || c.name == "ask_user_for_secret"
             {
                 "python"
+            } else if c.name.starts_with("skill_") {
+                "skills"
             } else if c.name == "check" {
                 "spellcheck"
             } else {
@@ -2119,7 +2134,8 @@ mod tests {
                 "writer-diagram",
                 "writer-git",
                 "writer-lint",
-                "writer-python"
+                "writer-python",
+                "writer-skills"
             ]
         );
         assert!(index_ddl().is_empty());
@@ -2129,11 +2145,11 @@ mod tests {
             .all(|c| c.is_ascii_digit()));
         assert_eq!(
             crate::cli::registry::commands().count(),
-            crate::cli::registry::COMMANDS.len() + 35
+            crate::cli::registry::COMMANDS.len() + 39
         );
         assert_eq!(
             crate::managed_skills::all_skills().count(),
-            crate::managed_skills::SKILLS.len() + 6
+            crate::managed_skills::SKILLS.len() + 7
         );
     }
 

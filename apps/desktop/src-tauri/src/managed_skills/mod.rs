@@ -34,6 +34,7 @@ mod bundle_dir;
 mod migrate;
 #[cfg(test)]
 mod tests;
+mod user_dir;
 
 pub use bundle::{all as all_skills, BundledFile, BundledSkill, BUNDLE_VERSION, SKILLS};
 pub use bundle_dir::{
@@ -43,6 +44,10 @@ pub use bundle_dir::{
 pub use migrate::{
     recorded as migration_recorded, remove_vault_copies, run_job, run_job_with, system_trash,
     Cleanup, Entry as MigrationEntry, Job, Migration, Outcome,
+};
+pub use user_dir::{
+    ensure as ensure_user_skills, sweep as sweep_user_skills, UserSkillLink, UserSkills,
+    USER_PLUGIN_NAME,
 };
 
 use crate::vault_ops::{self, VaultOpError};

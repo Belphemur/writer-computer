@@ -177,3 +177,13 @@ pub fn active(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
     }
     Ok(out)
 }
+
+/// `call` with the chat this server belongs to, given by Writer's wiring (`mcp chat=<id>`), when
+/// there is one. A shared server (OpenCode) has none: the app tells the asking chat by its
+/// running turn.
+pub fn with_chat(ctx: &Ctx, mut call: Map<String, Value>) -> Map<String, Value> {
+    if let Some(chat) = ctx.env.mcp.get().and_then(|m| m.chat.clone()) {
+        call.insert("chat".into(), json!(chat));
+    }
+    call
+}

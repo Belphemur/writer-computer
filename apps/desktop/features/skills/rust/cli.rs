@@ -1,0 +1,273 @@
+//! `writer skill_list`, `skill_create`, `skill_update` and `skill_run`: the agent's tools for
+//! skills, written once. The MCP server serves every registry command as a tool (`cli::mcp`), so
+//! they reach every backend with no wiring of their own. Tagged with the feature, so the CLI's one
+//! gate answers "turned off" while `features.skills.enabled` (or the Agent's) is false, and no
+//! tool is listed.
+//!
+//! The three that act do not act here. A skill is instructions every later chat follows, and a
+//! script runs with what the skill declares, so each call goes to the running app over the socket
+//! (`ipc.rs`, `write.rs`), which writes or runs only what the user approved on a card in the chat
+//! (`review.rs`): the commands are `approves_in_app`, so no backend asks first and none can be in
+//! a mode that skips the card. The agent cannot delete a skill or switch one off: there is no tool
+//! for it, Settings is the user's.
+//!
+//! A result names secrets, never a value: this process has none, and the tools take names only.
+//! What a call answers is an [`Outcome`] (`outcome.rs`): text for the model and one marker line
+//! the card reads.
+
+use super::ipc::{reply_of, Reply};
+use crate::agent::skills;
+use crate::cli::args::Args;
+use crate::cli::cmd_app::{call_app, with_chat};
+use crate::cli::registry::{
+    cmd, p, pj, reqv, CommandSpec, ParamSpec, NO_FLAGS, NO_FORMATS, NO_PARAMS,
+};
+use crate::cli::{CliError, Ctx};
+use crate::skills_spec::Severity;
+use crate::skills_state;
+use serde_json::{json, Map, Value};
+
+const FEATURE: Option<&str> = Some("skills");
+
+const PLACE: ParamSpec = p(
+    "place",
+    "where the skill lives: vault (the default) or the vault-relative folder of a project",
+);
+const FILES: ParamSpec = pj(
+    "files",
+    "JSON object of the other files: a path under scripts/, references/ or assets/ to its whole text",
+);
+const SECRETS: ParamSpec = p(
+    "secrets",
+    "names of the secrets the script needs, separated by spaces, like JIRA_TOKEN: names only, never a value (the user types the values in Writer)",
+);
+
+const CREATE_PARAMS: &[ParamSpec] = &[
+    reqv("name", "the skill's name: lowercase letters, digits and single hyphens; it is the folder name"),
+    reqv("description", "what the skill does and when to use it, at most 1024 characters: the line agents pick skills by"),
+    reqv("body", "the instructions (Markdown): when and how to run the script, short"),
+    PLACE,
+    FILES,
+    SECRETS,
+];
+
+const RUN_PARAMS: &[ParamSpec] = &[
+    reqv("skill", "the name of the skill (skill_list shows them)"),
+    reqv("script", "a Python file under that skill's scripts/, like scripts/run.py"),
+    pj("args", "JSON list of strings: the script's command-line arguments, like [\"--dry-run\"]"),
+    p("place", "vault, global or the project's folder, only when the skill's name is in more than one place"),
+    p("files", "vault-relative files or folders the script may read, one per line; they appear read-only under vault/ in its working directory"),
+];
+
+const UPDATE_PARAMS: &[ParamSpec] = &[
+    reqv("name", "the name of the skill to change"),
+    PLACE,
+    p(
+        "description",
+        "the new description; left as it is when absent",
+    ),
+    p("body", "the new instructions; left as they are when absent"),
+    FILES,
+    p(
+        "secrets",
+        "the new list of secret names, replacing the old; left as it is when absent",
+    ),
+];
+
+pub static COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        feature: FEATURE,
+        ..cmd!(
+            "skill_list",
+            "Skills",
+            "List the skills of the vault, its projects and the home: name, place, whether it is on, its secrets by name and what the validator found. Check it before making a skill, and prefer updating one to a near-duplicate",
+            NO_PARAMS,
+            NO_FLAGS,
+            NO_FORMATS,
+            None,
+            reads,
+            skill_list
+        )
+    },
+    CommandSpec {
+        feature: FEATURE,
+        approves_in_app: true,
+        // only the agent's MCP server serves them: a shell is refused (the approval is a card in
+        // the chat that owns the server)
+        mcp_only: true,
+        ..cmd!(
+            "skill_create",
+            "Skills",
+            "Create a skill in .agents/skills of the vault or a project: SKILL.md plus optional scripts/, references/ and assets/ files. Validates first and writes nothing on a finding. The first call shows the user the files in a card and answers that it is waiting; when they approve, call again with the same arguments and the skill is written. Put the work in a script and keep the instructions to when and how to run it. A call is at most 64 KiB in all: create the skill with its first files and add the rest with skill_update calls. Needs the Writer app",
+            CREATE_PARAMS,
+            NO_FLAGS,
+            NO_FORMATS,
+            None,
+            writes,
+            skill_create
+        )
+    },
+    CommandSpec {
+        feature: FEATURE,
+        approves_in_app: true,
+        // only the agent's MCP server serves them: a shell is refused (the approval is a card in
+        // the chat that owns the server)
+        mcp_only: true,
+        ..cmd!(
+            "skill_update",
+            "Skills",
+            "Change a skill that exists: its description, instructions, files or secret names. Everything else in its SKILL.md stays as it is. Validates first. The user sees the resulting files in a card and the call is repeated after they approve, like skill_create. A call is at most 64 KiB in all, so a large skill grows over several calls (files you leave out stay). You cannot delete a skill or switch it off",
+            UPDATE_PARAMS,
+            NO_FLAGS,
+            NO_FORMATS,
+            None,
+            writes,
+            skill_update
+        )
+    },
+    CommandSpec {
+        feature: FEATURE,
+        approves_in_app: true,
+        // only the agent's MCP server serves them: a shell is refused (the approval is a card in
+        // the chat that owns the server)
+        mcp_only: true,
+        ..cmd!(
+            "skill_run",
+            "Skills",
+            "Run a skill's Python script in Writer's sandbox: the one way to run a skill's scripts (the shell refuses them). The first call shows the user the script and its arguments in a card and answers that it is waiting; when they approve, call again with the same arguments. The skill's own declared secrets are used by name, never ones you name. Only Python runs",
+            RUN_PARAMS,
+            NO_FLAGS,
+            NO_FORMATS,
+            None,
+            writes,
+            skill_run
+        )
+    },
+];
+
+/// The arguments a call forwards to the app, as text (the socket's request is JSON of strings).
+fn forwarded(tool: Option<&str>, args: &Args, keys: &[&str]) -> Map<String, Value> {
+    let mut map = Map::new();
+    if let Some(tool) = tool {
+        map.insert("tool".into(), json!(tool));
+    }
+    for key in keys {
+        if let Some(v) = args.get(key) {
+            map.insert((*key).into(), json!(v));
+        }
+    }
+    map
+}
+
+fn from_app(ctx: &Ctx, cmd: &str, map: Map<String, Value>) -> Result<Reply, CliError> {
+    let root = ctx.root()?.canonicalize()?;
+    let v = call_app(ctx, cmd, Some(&root), with_chat(ctx, map)).map_err(|e| match e {
+        // a request over the socket's 64 KiB cannot be sent at all
+        CliError::Fail(m) if m.contains("too large") => CliError::fail(
+            "this call is over 64 KiB, the most Writer takes at once: send the skill's files over several skill_update calls (what a call leaves out stays)",
+        ),
+        other => other,
+    })?;
+    reply_of(&v).map_err(CliError::fail)
+}
+
+const WRITE_KEYS: &[&str] = &["name", "description", "body", "place", "files", "secrets"];
+
+fn write_tool(ctx: &Ctx, args: &Args, tool: &str) -> Result<String, CliError> {
+    match from_app(ctx, "skills:write", forwarded(Some(tool), args, WRITE_KEYS))? {
+        Reply::Outcome(o) => Ok(o.render(None)),
+        Reply::Ran { .. } => Err(CliError::fail("Writer answered a write with a run")),
+    }
+}
+
+fn skill_create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
+    write_tool(ctx, args, "skill_create")
+}
+
+fn skill_update(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
+    write_tool(ctx, args, "skill_update")
+}
+
+/// A run is the app's own (`skills:run`, in `ipc.rs`): it checks the approval, runs the script on
+/// the Python feature's scope with the skill's own secrets, and answers the scrubbed report. This
+/// side only forwards the call and renders the answer.
+fn skill_run(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
+    let map = forwarded(None, args, &["skill", "script", "args", "place", "files"]);
+    match from_app(ctx, "skills:run", map)? {
+        Reply::Outcome(o) => Ok(o.render(None)),
+        Reply::Ran { outcome, ok, text } => {
+            if ok {
+                Ok(outcome.render(Some(&text)))
+            } else {
+                // a failed script is a failed tool call: the whole report is the error text
+                Err(CliError::fail(text))
+            }
+        }
+    }
+}
+
+fn skill_list(ctx: &Ctx, _: &Args, _: &CommandSpec) -> Result<String, CliError> {
+    let root = ctx.root()?.canonicalize()?;
+    let data_dir = ctx.env.data_dir().ok();
+    let projects: Vec<String> = crate::agent::project::list(&root, false)
+        .map(|v| v.into_iter().map(|p| p.info.path).collect())
+        .unwrap_or_default();
+    let switches = skills_state::read_switches(&root, data_dir.as_deref());
+    let home = crate::plugin_env::home_dir();
+    let found = skills::inventory(&root, &projects, home.as_deref(), None, &switches)
+        .map_err(|e| CliError::fail(e.to_string()))?;
+    let rows: Vec<Value> = found
+        .iter()
+        .map(|s| {
+            let place = match (s.scope, &s.project) {
+                ("project", Some(p)) => format!("project:{p}"),
+                (scope, _) => scope.to_string(),
+            };
+            json!({
+                "name": s.name,
+                "place": place,
+                "folder": s.dir,
+                "on": s.enabled,
+                "native": s.native,
+                "agentMade": s.agent_made,
+                "hasScripts": s.has_scripts,
+                "secrets": s.secrets,
+                "findings": s.findings.iter().map(|f| json!({
+                    "severity": if f.severity == Severity::Error { "error" } else { "hint" },
+                    "message": f.message,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&rows).map_err(|e| CliError::fail(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_commands_name_the_feature_and_the_ones_that_act_are_approved_in_the_app() {
+        assert_eq!(COMMANDS.len(), 4);
+        for c in COMMANDS {
+            assert_eq!(c.feature, Some("skills"), "{}", c.name);
+        }
+        let by = |n: &str| COMMANDS.iter().find(|c| c.name == n).unwrap();
+        assert!(!by("skill_list").writes && !by("skill_list").approves_in_app);
+        for n in ["skill_create", "skill_update", "skill_run"] {
+            // a write for read-only roles and Plan mode, but no backend card: the app's card is it
+            assert!(by(n).writes && by(n).approves_in_app, "{n}");
+            assert!(by(n).mcp_only, "{n}: not from a shell");
+            assert!(!by(n).destructive, "{n}: the backend never asks");
+        }
+    }
+
+    #[test]
+    fn a_call_forwards_only_the_arguments_it_names() {
+        let a = Args::new(vec![("name", "x"), ("body", "b")], vec![]);
+        let m = forwarded(Some("skill_create"), &a, WRITE_KEYS);
+        assert_eq!(m["tool"], "skill_create");
+        assert_eq!(m["name"], "x");
+        assert!(!m.contains_key("description") && !m.contains_key("files"));
+    }
+}

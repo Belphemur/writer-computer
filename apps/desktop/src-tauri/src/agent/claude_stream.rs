@@ -1033,7 +1033,7 @@ pub struct ClaudeSpawn<'a> {
     pub mcp: Option<&'a McpWiring>,
     /// How the bundle of Writer's skills is handed over (`SkillsAdapter::launch`): the plugin
     /// directory. `None` when the app has no bundle (tests, a failed write).
-    pub skills: Option<&'a SkillsLaunch>,
+    pub skills: &'a [SkillsLaunch],
 }
 
 /// The `--settings` JSON that points the CLI's auto memory at `dir` (the `memory_directory`
@@ -1186,9 +1186,10 @@ pub fn build_args(spawn: &ClaudeSpawn) -> Result<Vec<String>, String> {
             }
         }
     }
-    if let Some(skills) = spawn.skills {
-        // Added to what the user's own settings load, for this session only (the bundle is
-        // Writer's, in the app data folder; no config of the user's is touched).
+    for skills in spawn.skills {
+        // Added to what the user's own settings load, for this session only (the bundle and the
+        // user skills' folder are Writer's, in the app data folder; no config of the user's is
+        // touched).
         match skills {
             Launch::Argv(args) => {
                 if args.iter().any(|v| v.is_empty() || v.contains('\0')) {
@@ -2823,7 +2824,7 @@ mod tests {
         let bundle =
             crate::managed_skills::Bundle::at("/app data/agent-skills/writer-0badc0de", &[]);
         let launch = ClaudeAdapter.launch_bundle(&bundle);
-        let argv = |skills: Option<&SkillsLaunch>| {
+        let argv = |skills: &[SkillsLaunch]| {
             build_args(&ClaudeSpawn {
                 session: SessionRef::New(UUID.into()),
                 settings: &s,
@@ -2835,17 +2836,38 @@ mod tests {
                 skills,
             })
         };
-        let with = argv(Some(&launch)).unwrap();
+        let with = argv(std::slice::from_ref(&launch)).unwrap();
         let at = with.iter().position(|a| a == "--plugin-dir").unwrap();
         assert_eq!(with[at + 1], "/app data/agent-skills/writer-0badc0de");
         assert_eq!(with.iter().filter(|a| *a == "--plugin-dir").count(), 1);
         // the one change over the argv without a bundle
-        let mut without = argv(None).unwrap();
+        let mut without = argv(&[]).unwrap();
         assert!(!without.contains(&"--plugin-dir".to_string()));
         without.splice(at..at, with[at..at + 2].iter().cloned());
         assert_eq!(without, with);
-        assert!(argv(Some(&Launch::Config("{}".into()))).is_err());
-        assert!(argv(Some(&Launch::Argv(vec!["--plugin-dir".into(), "".into()]))).is_err());
+        assert!(argv(&[Launch::Config("{}".into())]).is_err());
+        assert!(argv(&[Launch::Argv(vec!["--plugin-dir".into(), "".into()])]).is_err());
+        // the chat's user skills are a second plugin directory beside the bundle
+        let user =
+            crate::managed_skills::UserSkills::at("/app data/agent-skills/user-0123456789ab", &[]);
+        let both = argv(&[ClaudeAdapter.launch_user_skills(&user), launch.clone()]).unwrap();
+        let dirs: Vec<&String> = both
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| *a == "--plugin-dir")
+            .map(|(i, _)| &both[i + 1])
+            .collect();
+        assert_eq!(
+            dirs,
+            [
+                "/app data/agent-skills/user-0123456789ab",
+                "/app data/agent-skills/writer-0badc0de"
+            ]
+        );
+        assert_eq!(
+            ClaudeAdapter.user_skill_name("jira-sprint"),
+            "skills:jira-sprint"
+        );
         assert_eq!(
             ClaudeAdapter.skill_name("writer-python"),
             "writer:writer-python"
@@ -2863,7 +2885,7 @@ mod tests {
             agents: None,
             memory_dir: None,
             mcp: None,
-            skills: None,
+            skills: &[],
         })
         .unwrap();
         assert_eq!(&args[..3], ["-p", "--input-format", "stream-json"]);
@@ -2896,7 +2918,7 @@ mod tests {
             agents: None,
             memory_dir: None,
             mcp: None,
-            skills: None,
+            skills: &[],
         })
         .unwrap();
         assert!(resumed.contains(&"--resume".to_string()));
@@ -2924,7 +2946,7 @@ mod tests {
                 agents: None,
                 memory_dir: None,
                 mcp: None,
-                skills: None,
+                skills: &[],
             })
             .unwrap();
             let at = args.iter().position(|a| a == "--thinking-display");
@@ -2949,7 +2971,7 @@ mod tests {
             agents: None,
             memory_dir: None,
             mcp: None,
-            skills: None,
+            skills: &[],
         })
         .unwrap();
         let pos = |f: &str| args.iter().position(|a| a == f).unwrap();
@@ -2975,7 +2997,7 @@ mod tests {
                 agents: None,
                 memory_dir: None,
                 mcp: None,
-                skills: None,
+                skills: &[],
             })
         };
         assert!(bad(&|_| {}, SessionRef::New("not-a-uuid".into())).is_err());
@@ -3060,7 +3082,7 @@ mod tests {
                 agents,
                 memory_dir: None,
                 mcp: None,
-                skills: None,
+                skills: &[],
             })
             .unwrap()
         };
@@ -3099,7 +3121,7 @@ mod tests {
                 agents: None,
                 memory_dir: None,
                 mcp,
-                skills: None,
+                skills: &[],
             })
             .unwrap()
         };
@@ -3162,7 +3184,7 @@ mod tests {
             agents: None,
             memory_dir: None,
             mcp: Some(&bad),
-            skills: None,
+            skills: &[],
         })
         .is_err());
     }
@@ -3189,7 +3211,7 @@ mod tests {
                 agents: None,
                 memory_dir: None,
                 mcp,
-                skills: None,
+                skills: &[],
             })
             .unwrap()
         };
@@ -3241,7 +3263,7 @@ mod tests {
                 agents: None,
                 memory_dir,
                 mcp: None,
-                skills: None,
+                skills: &[],
             })
             .unwrap()
         };

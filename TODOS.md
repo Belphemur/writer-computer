@@ -70,6 +70,9 @@ Done in code and tested (Rust and jsdom). Not yet seen in a running app. One lin
 
 ## Up Next
 
+- [ ] Flaky under load: `process_run` and `pysandbox::tests::fake` process-group timing tests (wall-clock limits of 2–3 s) fail in most full `cargo test --lib` runs on a loaded machine and pass alone; make their limits load-tolerant.
+- [ ] Skills: an Always allow whose skill was moved or deleted outside Writer stays hidden in the keyring (`run_allow.rs` list filter): list it as Missing with Revoke, or drop it on read.
+
 - [ ] Shell gate: one Writer decision for every agent shell call (Claude PreToolUse hook over stdio, OpenCode shell always asks Writer, Writer-side Always allow), after secrets and Skills land. ADR [2026-12-02](docs/decisions/2026-12-02-gate-every-agent-shell-call-through-one-writer-decision-before-it-runs.md)
 
 - [ ] Skills feature under Agent: storage `.agents/skills`, switches in `.writer/skills.json`, every backend through the session plugin, New skill form, `skill_create`/`skill_update` with a card and secrets asked during creation, `writer-skills` skill (after nesting and secrets land). ADR [2026-12-02](docs/decisions/2026-12-02-manage-vault-and-project-skills-in-a-skills-feature-under-agent.md)

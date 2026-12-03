@@ -113,7 +113,7 @@ export function SkillsChip({ chat }: { chat: Chat }) {
               <p className="px-2 py-1.5 text-[12.5px] text-text-muted">
                 {disk?.status === "loading"
                   ? "Loading skills…"
-                  : "No skills found. Skills live in .claude/skills or .agents/skills."}
+                  : "No skills found. Skills live in .agents/skills."}
               </p>
             ) : (
               <ul>

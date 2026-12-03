@@ -561,6 +561,13 @@ impl Transport for StdioTransport {
         // unknown option and the chat could not start, so it only gets the default.
         let mut settings = launch.settings.clone();
         settings.show_thinking &= !is_older_than_verified(launch.cli_version.as_deref());
+        // the user skills first, Writer's bundle last, each a plugin directory
+        let skills: Vec<_> = launch
+            .user_skills
+            .iter()
+            .chain(&launch.skills)
+            .cloned()
+            .collect();
         let args = build_args(&ClaudeSpawn {
             session,
             settings: &settings,
@@ -569,7 +576,7 @@ impl Transport for StdioTransport {
             agents: launch.agents.as_deref(),
             memory_dir: launch.memory_dir.as_deref(),
             mcp: launch.mcp.as_ref(),
-            skills: launch.skills.as_ref(),
+            skills: &skills,
         })
         .map_err(SpawnError::Invalid)?;
         // may run the login shell: no lock is held

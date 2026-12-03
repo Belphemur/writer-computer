@@ -58,6 +58,51 @@ fn skills_bundle<R: Runtime>(app: &tauri::AppHandle<R>) -> Option<crate::managed
     crate::managed_skills::Bundle::open(&dir)
 }
 
+/// The chat's user skills (ADR 2026-12-02): what the Skills feature says is on, as the folder of
+/// links the backend is handed, and the global skills a backend must refuse. `None` while the feature is off (nothing answers the point), when
+/// no skill is on, and when the folder cannot be made (logged: the chat starts without them).
+/// Blocking: file IO.
+fn user_skills<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    root: &std::path::Path,
+    project: Option<&str>,
+) -> (Option<crate::managed_skills::UserSkills>, Vec<String>) {
+    let none = (None, Vec::new());
+    let Ok(sessions) = sessions(app) else {
+        return none;
+    };
+    let Some(switches) = sessions.points().ask(
+        &crate::agent::api::USER_SKILLS,
+        &crate::agent::api::UserSkillsAsk {
+            root: root.to_path_buf(),
+        },
+    ) else {
+        return none;
+    };
+    let (Ok(data_dir), Ok(root)) = (app.path().app_data_dir(), root.canonicalize()) else {
+        return none;
+    };
+    match crate::agent::skills::user_skills_folder(
+        &data_dir,
+        &root,
+        project,
+        crate::plugin_env::home_dir().as_deref(),
+        &switches,
+    ) {
+        Ok(set) => {
+            log::info!(
+                "user skills handed to a chat: {}",
+                set.folder.as_ref().map_or(0, |f| f.skills().len())
+            );
+            (set.folder, set.denied)
+        }
+        Err(e) => {
+            log::warn!("user skills: {e}");
+            none
+        }
+    }
+}
+
 /// `{ binaryOverride?: string | null }` -> where `claude` is and its version. Without an override
 /// the `agent.binary-path` setting is used.
 #[tauri::command]
@@ -89,6 +134,7 @@ pub async fn agent_start<R: Runtime>(
 ) -> Result<StartedIds, AppError> {
     let root = root_of(&app, &webview)?;
     let label = webview.label().to_string();
+    let project = project_path.clone();
     let params = StartParams {
         label: label.clone(),
         root: root.clone(),
@@ -103,12 +149,17 @@ pub async fn agent_start<R: Runtime>(
         inject_agents_md: inject_setting(&app, &label),
         cli_dir: None,
         skills_bundle: None,
+        user_skills: None,
+        denied_skills: Vec::new(),
         sink: sink_for(&app, &label),
     };
     blocking(move || {
+        let (user_skills, denied_skills) = user_skills(&app, &root, project.as_deref());
         let params = StartParams {
             cli_dir: launcher_dir(&app),
             skills_bundle: skills_bundle(&app),
+            user_skills,
+            denied_skills,
             ..params
         };
         sessions(&app)?.start(params).map_err(rejected)

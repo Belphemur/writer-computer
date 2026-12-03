@@ -29,4 +29,7 @@ export interface AgentChatsService {
   /** The same for a chat note's vault-relative path (a search hit); a path that is not a chat
    *  note rejects. `background`: a tab behind the one being read (a middle click). */
   openChatNote(path: string, opts?: { background?: boolean }): Promise<void>;
+  /** Starts a chat (in `projectPath`'s project, or none) and sends `request` as its first
+   *  message, then shows the pane: the Skills page's "Ask the agent to write it". */
+  startChat(request: string, projectPath: string | null): Promise<void>;
 }

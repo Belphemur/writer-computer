@@ -340,6 +340,8 @@ impl Harness {
             inject_agents_md: InjectAgentsMd::Auto,
             cli_dir: None,
             skills_bundle: None,
+            user_skills: None,
+            denied_skills: Vec::new(),
             sink: Arc::clone(&self.sink),
         }
     }

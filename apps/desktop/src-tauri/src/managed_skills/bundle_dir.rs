@@ -127,11 +127,11 @@ impl Bundle {
     }
 }
 
-fn parent(data_dir: &Path) -> PathBuf {
+pub(super) fn parent(data_dir: &Path) -> PathBuf {
     data_dir.join(PARENT)
 }
 
-fn is_real_dir(p: &Path) -> bool {
+pub(super) fn is_real_dir(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
 }
 

@@ -130,6 +130,19 @@ function tables(): Specs[] {
   ];
 }
 
+/** The command of Writer's own MCP server a tool call is (`skill_create` for Claude's
+ *  `mcp__writer__skill_create` and OpenCode's `writer_skill_create`), from each table's
+ *  `mcp.serverPrefix`; `undefined` for any other tool. */
+export function writerCommandOf(tool: string): string | undefined {
+  for (const t of tables()) {
+    const prefix = t.mcp?.prefix;
+    if (prefix && tool.startsWith(prefix) && tool.length > prefix.length) {
+      return tool.slice(prefix.length);
+    }
+  }
+  return undefined;
+}
+
 /** The spec of a Writer MCP tool by its command; undefined for the others. */
 function mcpToolSpec(table: Specs, tool: string): ToolSpec | undefined {
   const mcp = table.mcp;

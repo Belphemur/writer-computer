@@ -1,0 +1,181 @@
+//! A Python run the app itself makes for a socket call (ADR 2026-12-02 and its second addendum):
+//! the engine, the Python feature's scope as the owner of the run's processes, the network gate,
+//! and the one place secret values are looked up for a run ([`values`]: grants, the read-time
+//! rules, the Keychain). `python:run_online` (a call that names secrets, approved on a
+//! `SecretRunCard`) and `skills:run` (a skill's script, approved on the skill's card) both run
+//! here, so a run is built, owned, capped and scrubbed one way. No value leaves this module but
+//! inside the run: the answer is the scrubbed, capped report ([`answer`]).
+
+use super::secrets::{self as engine, Approver, Denied, SecretPairs};
+use super::{Engine, Report, Request};
+use crate::ipc::{ErrorCode, Host, IpcError};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// How long a socket call that runs a script waits for it: its install (180 s) and its script (300 s
+/// at most); a call that waits for the user's answer returns at once, so the wait is the run's own.
+/// The one constant for `python:run_online` and `skills:run`.
+pub const RUN_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Why `run_python_online` is not available, or `None` when it is: not on Linux (its sandbox
+/// cannot keep a script from localhost and the host's local sockets while the network is on, ADR
+/// 2026-11-30), and not while the person has not turned it on. Not available means not served as
+/// a tool at all. Also what the agent's guidance asks, so the instruction names the tool only
+/// while it is served.
+pub fn online_refusal(os: crate::platform::Os, network_on: bool) -> Option<String> {
+    if os == crate::platform::Os::Linux {
+        return Some("run_python_online is not available on Linux yet: its sandbox cannot keep a script from localhost and the host's local sockets while the network is on. Use run_python".into());
+    }
+    (!network_on).then(|| "run_python_online is off: the user can turn on Python online runs in Writer's settings (Agent). Use run_python for work that needs no network".into())
+}
+
+/// The refusal text of names the agent may not use: they are unknown or not granted to the Agent.
+pub fn refusal(refused: &[String], tool: &str) -> String {
+    format!(
+        "{tool} was not run: {} {} not a secret granted to the agent. The user adds a secret and turns on Agent for it in Settings > Secrets; call list_secrets for the names available",
+        refused.join(", "),
+        if refused.len() == 1 { "is" } else { "are" }
+    )
+}
+
+/// The answer when the store or the chat cannot be reached: nothing else is tried.
+pub fn unavailable(tool: &str) -> Denied {
+    Denied::Unavailable(format!(
+        "{tool} was not run: Writer could not read its secrets from the system keychain or the chat is gone"
+    ))
+}
+
+/// The values of `names` for a run: each must be granted to the Agent, and meet the rules again at
+/// read time (a value that changed since it was granted, or a name the sandbox sets itself, is
+/// never handed over). Reads the Keychain: blocking code only. The one lookup both callers use;
+/// the approval that comes before it is theirs.
+pub fn values(host: &dyn Host, names: &[String], tool: &str) -> Result<SecretPairs, Denied> {
+    let store = host.secrets().ok_or_else(|| unavailable(tool))?;
+    let lookup = store
+        .values_for(engine::CONSUMER.id, names)
+        .map_err(|_| unavailable(tool))?;
+    if !lookup.refused.is_empty() {
+        return Err(Denied::Refused(refusal(&lookup.refused, tool)));
+    }
+    let unusable: Vec<String> = lookup
+        .values
+        .0
+        .iter()
+        .filter(|(name, value)| engine::check_agent_secret(name, value).is_err())
+        .map(|(name, _)| name.clone())
+        .collect();
+    if !unusable.is_empty() {
+        return Err(Denied::Refused(format!(
+            "{tool} was not run: {} no longer meet{} the agent's rules for a secret (a name like JIRA_TOKEN that the sandbox does not set itself, and a value of at least {} bytes); the user can fix it in Settings > Secrets",
+            unusable.join(", "),
+            if unusable.len() == 1 { "s" } else { "" },
+            crate::secret_consumers::rules().agent_min_value_bytes
+        )));
+    }
+    Ok(SecretPairs(
+        lookup
+            .values
+            .0
+            .iter()
+            .map(|(n, v)| (n.clone(), v.clone()))
+            .collect(),
+    ))
+}
+
+/// The engine this call runs on: the host's own when it gives one (a test's fake), else this
+/// machine's.
+pub fn engine_of(host: &dyn Host) -> Result<Arc<Engine>, IpcError> {
+    if let Some(e) = host.python_engine() {
+        return Ok(e);
+    }
+    let dir = host
+        .data_dir()
+        .ok_or_else(|| IpcError::new(ErrorCode::Unavailable, "Writer has no data folder here"))?;
+    Engine::system(dir)
+        .map(Arc::new)
+        .map_err(|e| IpcError::new(ErrorCode::Unavailable, e.to_string()))
+}
+
+/// One run the app makes.
+pub struct AppRun {
+    /// The vault root (canonical).
+    pub vault: PathBuf,
+    pub request: Request,
+    /// The online tool's network; the offline run never has it.
+    pub network: bool,
+    /// Decides a request that names secrets (and hands their values); `None` for one that names
+    /// none.
+    pub approver: Option<Box<dyn Approver + Send>>,
+}
+
+/// Runs `run` off the async threads, owned by the Python feature's scope, and answers its report.
+/// Refused, never run unowned, while the feature is not started; an online run is refused the
+/// way the tool is not served ([`online_refusal`]).
+pub async fn run_in_app(host: &Arc<dyn Host>, run: AppRun) -> Result<Report, IpcError> {
+    let engine = engine_of(host.as_ref())?;
+    let spawner = host.python_spawner().ok_or_else(|| {
+        IpcError::new(ErrorCode::Unavailable, "the Python feature is not running")
+    })?;
+    if run.network {
+        if let Some(why) = online_refusal(engine.os, engine.settings.network) {
+            return Err(IpcError::new(ErrorCode::Unavailable, why));
+        }
+    }
+    tokio::task::spawn_blocking(move || {
+        engine.run(
+            run.vault,
+            &run.request,
+            run.network,
+            run.approver.as_deref().map(|a| a as &dyn Approver),
+            &spawner,
+        )
+    })
+    .await
+    .map_err(|_| IpcError::new(ErrorCode::Internal, "the run did not finish"))?
+    .map_err(|e| match e {
+        super::Error::Denied(Denied::Refused(m)) => IpcError::invalid_args(m),
+        other => IpcError::new(ErrorCode::Unavailable, other.to_string()),
+    })
+}
+
+/// The largest answer line the socket carries is 64 KiB (`protocol::MAX_MESSAGE_BYTES`); the
+/// run's text is capped well under it, after scrubbing, so a run that happened is never reported
+/// as "too large" once its approval was spent.
+const MAX_TEXT: usize = 40 * 1024;
+/// What the whole answer line may reach once JSON has escaped the text.
+const MAX_LINE: usize = 56 * 1024;
+
+pub fn answer(ok: bool, text: &str) -> serde_json::Value {
+    let mut budget = MAX_TEXT;
+    loop {
+        let value = serde_json::json!({ "ok": ok, "text": cap_ends(text, budget) });
+        if value.to_string().len() <= MAX_LINE || budget <= 1024 {
+            return value;
+        }
+        // escapes (`\n`, `\u00XX`) can make a text several times longer: try a smaller one
+        budget /= 2;
+    }
+}
+
+/// `text` cut to about `max` bytes in the middle, both ends kept the way `Keep::Ends` keeps a
+/// stream, with a visible marker for what was left out.
+fn cap_ends(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let half = max / 2;
+    let mut head = half;
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len() - half;
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!(
+        "{}\n[... {} bytes cut ...]\n{}",
+        &text[..head],
+        tail - head,
+        &text[tail..]
+    )
+}

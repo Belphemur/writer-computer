@@ -323,6 +323,54 @@ fn the_config_is_written_private_once_and_a_change_reloads_a_running_server_once
     h.server.shutdown();
 }
 
+/// One server is shared by the chats of a window: its `skills` paths are the union of the live
+/// chats' (two chats in two projects), the bundle last, and a chat that ends takes its own out.
+#[test]
+fn the_skills_of_two_live_chats_share_one_config_and_a_released_chat_leaves_it() {
+    use super::server::ChatSkills;
+    let h = harness("2.4.0");
+    let file = h.dir.path().join("opencode/opencode.json");
+    let bundle = "/data/agent-skills/writer/skills".to_string();
+    let chat = |user: &str| ChatSkills {
+        user: vec![user.into()],
+        bundle: vec![bundle.clone()],
+    };
+    let base = format!("{{\"skills\":[\"/v/.claude/skills\",\"{bundle}\"]}}");
+    let (a, b) = (
+        h.server.register(Arc::new(|_| {})),
+        h.server.register(Arc::new(|_| {})),
+    );
+    h.server.set_chat_skills(a, chat("/data/user-a/skills"));
+    h.server.apply_config(&base).unwrap();
+    assert_eq!(
+        written_doc(&file)["skills"],
+        json!(["/v/.claude/skills", "/data/user-a/skills", bundle])
+    );
+    // chat B, in another project, starts: A's project skills stay
+    h.server.set_chat_skills(b, chat("/data/user-b/skills"));
+    h.server.apply_config(&base).unwrap();
+    assert_eq!(
+        written_doc(&file)["skills"],
+        json!([
+            "/v/.claude/skills",
+            "/data/user-a/skills",
+            "/data/user-b/skills",
+            bundle
+        ])
+    );
+    // chat A ends: its paths go, B's stay, the bundle is last
+    h.server.release(a);
+    assert_eq!(
+        written_doc(&file)["skills"],
+        json!(["/v/.claude/skills", "/data/user-b/skills", bundle])
+    );
+    h.server.release(b);
+    assert_eq!(
+        written_doc(&file)["skills"],
+        json!(["/v/.claude/skills", bundle])
+    );
+}
+
 #[test]
 fn the_ready_line_and_the_versions_are_read_strictly() {
     assert_eq!(

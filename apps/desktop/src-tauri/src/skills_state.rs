@@ -1,0 +1,308 @@
+//! Which skills are switched off (ADR 2026-12-02, spec `SPECs/agent-skills-spec.md` "On and off").
+//! Tauri-free. SKILL.md is never edited for a switch.
+//!
+//! - A skill of the vault or of a project: `.writer/skills.json`,
+//!   `{"version":1,"off":["<vault-relative skill folder>"]}`, written atomically through
+//!   [`set_vault`], the one write path. It syncs with the vault. A missing file is "every skill
+//!   is on", and a new skill is on.
+//! - A global skill (the home's `.agents/skills`): `skills/global-off.json` in the app data folder,
+//!   same shape, entries are skill names, per device (the home is not in the vault).
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+const VERSION: u32 = 1;
+pub const VAULT_FILE: &str = ".writer/skills.json";
+const GLOBAL_DIR: &str = "skills";
+const GLOBAL_FILE: &str = "global-off.json";
+
+/// Every read-modify-write of a switch file holds this, process-wide: two switches flipped at
+/// once (the Settings list and an agent turn, two windows) must both land, never one lost to the
+/// other's older read. The files are small and the writes rare, so one lock for both is enough.
+static WRITE: Mutex<()> = Mutex::new(());
+
+fn locked() -> std::sync::MutexGuard<'static, ()> {
+    WRITE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct File {
+    version: u32,
+    off: Vec<String>,
+}
+
+/// The switched-off entries of one file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Off(BTreeSet<String>);
+
+impl Off {
+    pub fn contains(&self, key: &str) -> bool {
+        self.0.contains(key)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+
+    /// Switches `key` off or on; whether the set changed.
+    fn set(&mut self, key: &str, on: bool) -> bool {
+        if on {
+            self.0.remove(key)
+        } else {
+            self.0.insert(key.to_string())
+        }
+    }
+}
+
+/// What the loader reads to decide what a chat is handed: both switch files. The skills feature
+/// answers it from its point (`agent.user-skills`) while it is live.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Switches {
+    pub vault: Off,
+    pub global: Off,
+}
+
+fn read_file(path: &Path) -> Off {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Off::default();
+    };
+    match serde_json::from_str::<File>(&text) {
+        Ok(f) if f.version == VERSION => Off(f.off.into_iter().collect()),
+        // an unreadable file never switches anything off by guess; the next write replaces it
+        _ => {
+            log::warn!("skills: a switch file is not valid and is ignored");
+            Off::default()
+        }
+    }
+}
+
+fn write_file(dir: &Path, name: &str, off: &Off) -> Result<(), String> {
+    let body = serde_json::to_string_pretty(&File {
+        version: VERSION,
+        off: off.0.iter().cloned().collect(),
+    })
+    .map_err(|e| e.to_string())?;
+    crate::plugins::write_atomic(dir, name, (body + "\n").as_bytes())
+}
+
+/// A real folder (never a link) of `parent`, created when missing.
+fn ensure_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    let dir = parent.join(name);
+    match fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Ok(dir),
+        Ok(_) => Err(format!("{name} is not a plain folder")),
+        Err(_) => fs::create_dir(&dir)
+            .map(|()| dir)
+            .map_err(|e| format!("{name}: {e}")),
+    }
+}
+
+pub fn read_vault(root: &Path) -> Off {
+    read_file(&root.join(VAULT_FILE))
+}
+
+/// Switches the skill whose folder is `rel_dir` (vault-relative, forward slashes) on or off.
+pub fn set_vault(root: &Path, rel_dir: &str, on: bool) -> Result<(), String> {
+    let _guard = locked();
+    let mut off = read_vault(root);
+    if !off.set(rel_dir, on) {
+        return Ok(());
+    }
+    let dir = ensure_dir(root, ".writer")?;
+    write_file(&dir, "skills.json", &off)
+}
+
+pub fn read_global(data_dir: &Path) -> Off {
+    read_file(&data_dir.join(GLOBAL_DIR).join(GLOBAL_FILE))
+}
+
+/// Switches the global skill `name` on or off.
+pub fn set_global(data_dir: &Path, name: &str, on: bool) -> Result<(), String> {
+    let _guard = locked();
+    let mut off = read_global(data_dir);
+    if !off.set(name, on) {
+        return Ok(());
+    }
+    let dir = ensure_dir(data_dir, GLOBAL_DIR)?;
+    write_file(&dir, GLOBAL_FILE, &off)
+}
+
+/// A skill's folder (or a project that holds skills) moved from `from` to `to`, vault-relative:
+/// its entries follow, so a moved skill stays as switched and a moved project does not turn its
+/// switched-off skills back on. Called by `vault_events::moved`, the one place every per-path
+/// store is re-keyed from. Nothing is written when no entry is under `from`.
+pub fn on_move(root: &Path, from: &str, to: &str) -> Result<(), String> {
+    if from == to {
+        return Ok(());
+    }
+    let _guard = locked();
+    let mut off = read_vault(root);
+    let moving: Vec<(String, String)> = off
+        .iter()
+        .filter_map(|k| crate::vault_events::moved_key(k, from, to).map(|n| (k.to_string(), n)))
+        .collect();
+    if moving.is_empty() {
+        return Ok(());
+    }
+    for (old, new) in moving {
+        off.0.remove(&old);
+        off.0.insert(new);
+    }
+    let dir = ensure_dir(root, ".writer")?;
+    write_file(&dir, "skills.json", &off)
+}
+
+/// A file or folder at `rel` was deleted: its entries are dropped, so a later skill of the same
+/// path starts on.
+pub fn on_delete(root: &Path, rel: &str) -> Result<(), String> {
+    let _guard = locked();
+    let mut off = read_vault(root);
+    let gone: Vec<String> = off
+        .iter()
+        .filter(|k| crate::vault_events::moved_key(k, rel, rel).is_some())
+        .map(str::to_string)
+        .collect();
+    if gone.is_empty() {
+        return Ok(());
+    }
+    for k in gone {
+        off.0.remove(&k);
+    }
+    let dir = ensure_dir(root, ".writer")?;
+    write_file(&dir, "skills.json", &off)
+}
+
+/// Both files, for the loader.
+pub fn read_switches(root: &Path, data_dir: Option<&Path>) -> Switches {
+    Switches {
+        vault: read_vault(root),
+        global: data_dir.map(read_global).unwrap_or_default(),
+    }
+}
+
+/// Forgets a skill's entry when its folder is deleted or moved, so a later skill of the same path
+/// starts on.
+pub fn forget_vault(root: &Path, rel_dir: &str) -> Result<(), String> {
+    on_delete(root, rel_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_file_is_everything_on_and_a_switch_writes_only_the_vault_file() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        assert!(read_vault(root).is_empty());
+        set_vault(root, ".agents/skills/a", false).unwrap();
+        set_vault(root, "P/.agents/skills/b", false).unwrap();
+        let off = read_vault(root);
+        assert!(off.contains(".agents/skills/a") && off.contains("P/.agents/skills/b"));
+        assert_eq!(
+            fs::read_to_string(root.join(VAULT_FILE)).unwrap(),
+            "{\n  \"version\": 1,\n  \"off\": [\n    \".agents/skills/a\",\n    \"P/.agents/skills/b\"\n  ]\n}\n"
+        );
+        // nothing else was written: only the .writer folder with its one file
+        let mut all: Vec<_> = fs::read_dir(root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        all.sort();
+        assert_eq!(all, [".writer"]);
+        assert_eq!(fs::read_dir(root.join(".writer")).unwrap().count(), 1);
+        set_vault(root, ".agents/skills/a", true).unwrap();
+        assert!(!read_vault(root).contains(".agents/skills/a"));
+    }
+
+    #[test]
+    fn a_bad_file_switches_nothing_off_and_the_next_write_replaces_it() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir(t.path().join(".writer")).unwrap();
+        fs::write(t.path().join(VAULT_FILE), "not json").unwrap();
+        assert!(read_vault(t.path()).is_empty());
+        set_vault(t.path(), "x", false).unwrap();
+        assert!(read_vault(t.path()).contains("x"));
+    }
+
+    #[test]
+    fn global_switches_live_in_the_app_data_folder() {
+        let data = tempfile::tempdir().unwrap();
+        set_global(data.path(), "g", false).unwrap();
+        assert!(read_global(data.path()).contains("g"));
+        assert!(data.path().join("skills/global-off.json").is_file());
+        let both = read_switches(Path::new("/nowhere"), Some(data.path()));
+        assert!(both.global.contains("g") && both.vault.is_empty());
+    }
+
+    #[test]
+    fn sixteen_threads_switching_at_once_lose_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().to_path_buf();
+        let data = tempfile::tempdir().unwrap();
+        let handles: Vec<_> = (0..16)
+            .map(|i| {
+                let (root, data) = (root.clone(), data.path().to_path_buf());
+                std::thread::spawn(move || {
+                    set_vault(&root, &format!(".agents/skills/s{i}"), false).unwrap();
+                    set_global(&data, &format!("g{i}"), false).unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let (v, g) = (read_vault(&root), read_global(data.path()));
+        for i in 0..16 {
+            assert!(v.contains(&format!(".agents/skills/s{i}")), "vault {i}");
+            assert!(g.contains(&format!("g{i}")), "global {i}");
+        }
+    }
+
+    #[test]
+    fn a_moved_or_deleted_folder_takes_its_entries_along() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        set_vault(root, "Proj/.agents/skills/a", false).unwrap();
+        set_vault(root, "Proj2/.agents/skills/b", false).unwrap();
+        set_vault(root, ".agents/skills/c", false).unwrap();
+        // a project folder renamed: its skills stay off at the new path
+        on_move(root, "Proj", "Renamed/Proj").unwrap();
+        let off = read_vault(root);
+        assert!(off.contains("Renamed/Proj/.agents/skills/a"));
+        assert!(!off.contains("Proj/.agents/skills/a"));
+        // a name that only starts the same is not under it
+        assert!(off.contains("Proj2/.agents/skills/b") && off.contains(".agents/skills/c"));
+        // a skill folder renamed
+        on_move(root, ".agents/skills/c", ".agents/skills/d").unwrap();
+        assert!(read_vault(root).contains(".agents/skills/d"));
+        on_delete(root, "Renamed").unwrap();
+        let off = read_vault(root);
+        assert!(
+            !off.contains("Renamed/Proj/.agents/skills/a")
+                && off.contains("Proj2/.agents/skills/b")
+        );
+        // nothing under the path: nothing is written (no file appears)
+        let fresh = tempfile::tempdir().unwrap();
+        on_move(fresh.path(), "a", "b").unwrap();
+        on_delete(fresh.path(), "a").unwrap();
+        assert!(!fresh.path().join(".writer").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_writer_folder_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(out.path(), t.path().join(".writer")).unwrap();
+        assert!(set_vault(t.path(), "x", false).is_err());
+        assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0);
+    }
+}

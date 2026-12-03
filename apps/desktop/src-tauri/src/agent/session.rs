@@ -26,7 +26,7 @@ use super::writer_prompt::MemoryNote;
 use crate::features::guidance::Guidance;
 use crate::features::points::Points;
 use crate::features::scope::Spawner;
-use crate::managed_skills::Bundle;
+use crate::managed_skills::{Bundle, UserSkills};
 use crate::plugin_proc::ProcManager;
 use parking_lot::{Condvar, Mutex};
 use serde::Serialize;
@@ -342,6 +342,13 @@ pub struct StartParams {
     /// Writer's skill bundle as written for this run (`managed_skills::Bundle::open`), `None`
     /// when there is none: the backend's adapter says how it is handed over.
     pub skills_bundle: Option<Bundle>,
+    /// The chat's user skills, the folder of links the glue made from what the Skills feature
+    /// answered (ADR 2026-12-02); `None` when the feature is off or no skill is on. The chat keeps
+    /// it for its life.
+    pub user_skills: Option<UserSkills>,
+    /// The global skills a backend that loads them itself must refuse: switched off or invalid
+    /// ones Writer does not hand over (`skills::user_skills_folder`'s second answer).
+    pub denied_skills: Vec<String>,
     pub sink: Sink,
 }
 
@@ -556,10 +563,18 @@ impl AgentSessions {
             && (p.skills_bundle.is_some() || backend.writer_skills_installed(&p.root));
         let query_skills =
             crate::managed_skills::query_skills(p.skills_bundle.as_ref().map(|b| b.skills()));
-        let skills = p
+        // Writer's bundle and the chat's user skills, apart: each transport orders them (the user
+        // skills first, the bundle last: OpenCode keeps the last of two names)
+        let skills: Vec<_> = p
             .skills_bundle
             .as_ref()
-            .map(|bundle| backend.skills().launch_bundle(bundle));
+            .map(|bundle| backend.skills().launch_bundle(bundle))
+            .into_iter()
+            .collect();
+        let user_skills = p
+            .user_skills
+            .as_ref()
+            .map(|u| backend.skills().launch_user_skills(u));
         // The roles the backend's adapter produces for this session (Claude: the `--agents` JSON)
         // and, from the same output, the orchestration line of the system block.
         let rendered = settings.orchestrate.then(|| {
@@ -642,6 +657,8 @@ impl AgentSessions {
                 memory_dir,
                 mcp,
                 skills,
+                user_skills,
+                denied_skills: p.denied_skills.clone(),
                 settings,
                 restart_on_config_change: backend.roles().restart_on_config_change(),
             },
@@ -671,7 +688,9 @@ impl AgentSessions {
             cli_dir: None,
             memory_dir: None,
             mcp: None,
-            skills: None,
+            skills: Vec::new(),
+            user_skills: None,
+            denied_skills: Vec::new(),
             settings,
             restart_on_config_change: false,
         };
@@ -801,7 +820,9 @@ impl AgentSessions {
             cli_dir: None,
             memory_dir: None,
             mcp: None,
-            skills: None,
+            skills: Vec::new(),
+            user_skills: None,
+            denied_skills: Vec::new(),
             settings: req.settings.clone(),
             restart_on_config_change: false,
         });

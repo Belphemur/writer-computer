@@ -1,0 +1,594 @@
+//! The one validator of an agent skill (ADR 2026-12-02 "Manage vault and project skills in a
+//! Skills feature under Agent", spec `SPECs/agent-skills-spec.md`): the Agent Skills
+//! specification (<https://agentskills.io/specification>) as typed findings. The New skill form,
+//! the agent's `skill_create` / `skill_update` tools, the Settings list and the loader that
+//! decides what a chat is handed all call [`check`]; nothing else in the app, Rust or TypeScript,
+//! knows these rules (the web asks a command and shows the findings it gets).
+//!
+//! Tauri-free. An **error** means the skill is not loaded; a **hint** means it still loads. The
+//! rules are pinned by `shared/skills-spec-vectors.json`, read by this file's tests.
+
+use serde::Serialize;
+use std::collections::BTreeMap;
+use yaml_rust2::{yaml::Hash, Yaml, YamlLoader};
+
+pub const MAX_NAME_CHARS: usize = 64;
+pub const MAX_DESCRIPTION_CHARS: usize = 1024;
+pub const MAX_COMPATIBILITY_CHARS: usize = 500;
+/// A `SKILL.md` larger than this is not read whole (the cap `agent/skills.rs` always had).
+pub const MAX_SKILL_FILE_BYTES: usize = 64 * 1024;
+
+/// The metadata key that lists the secrets a skill's script needs, by name, separated by spaces.
+pub const SECRETS_KEY: &str = "writer-secrets";
+/// The metadata key (and its value) that marks a skill the agent wrote.
+pub const CREATED_BY_KEY: &str = "writer-created-by";
+pub const CREATED_BY_AGENT: &str = "agent";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum Severity {
+    /// The skill is not loaded.
+    Error,
+    /// The skill loads; the line says how it would be better.
+    Hint,
+}
+
+/// One thing the validator found. `code` is stable (the vectors and the web key on it); `message`
+/// is the text shown, with the fix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct Finding {
+    pub severity: Severity,
+    pub code: &'static str,
+    /// The front matter field it is about (`name`, `description`, ...), `None` for the file.
+    pub field: Option<&'static str>,
+    pub message: String,
+}
+
+impl Finding {
+    fn error(code: &'static str, field: Option<&'static str>, message: impl Into<String>) -> Self {
+        Finding {
+            severity: Severity::Error,
+            code,
+            field,
+            message: message.into(),
+        }
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.severity == Severity::Error
+    }
+}
+
+/// The front matter of a skill as far as the validator could read it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Parsed {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub compatibility: Option<String>,
+    /// String keys to string values; a value that is not a string is a finding, not an entry.
+    pub metadata: BTreeMap<String, String>,
+    /// The Markdown after the front matter.
+    pub body: String,
+}
+
+impl Parsed {
+    /// The secrets the skill declares (`metadata.writer-secrets`), in order, without repeats.
+    pub fn secrets(&self) -> Vec<String> {
+        parse_secrets(
+            self.metadata
+                .get(SECRETS_KEY)
+                .map(String::as_str)
+                .unwrap_or(""),
+        )
+    }
+
+    /// The agent wrote it (`metadata.writer-created-by: agent`).
+    pub fn created_by_agent(&self) -> bool {
+        self.metadata.get(CREATED_BY_KEY).map(String::as_str) == Some(CREATED_BY_AGENT)
+    }
+}
+
+/// Names separated by whitespace, each once, in order.
+pub fn parse_secrets(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for n in text.split_whitespace() {
+        if !out.iter().any(|o| o == n) {
+            out.push(n.to_string());
+        }
+    }
+    out
+}
+
+/// What [`check`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Report {
+    /// `None` when there is no readable front matter.
+    pub parsed: Option<Parsed>,
+    pub findings: Vec<Finding>,
+}
+
+impl Report {
+    pub fn has_errors(&self) -> bool {
+        self.findings.iter().any(Finding::is_error)
+    }
+
+    /// The error findings only, as text for a tool result.
+    pub fn error_text(&self) -> String {
+        self.findings
+            .iter()
+            .filter(|f| f.is_error())
+            .map(|f| f.message.as_str())
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+/// A name per the spec: 1 to 64 characters of `a-z`, `0-9` and single hyphens, none leading or
+/// trailing. Returns the first rule it breaks.
+pub fn name_problem(name: &str) -> Option<Finding> {
+    if name.is_empty() {
+        return Some(Finding::error(
+            "name-missing",
+            Some("name"),
+            "Name is required.",
+        ));
+    }
+    if name.chars().count() > MAX_NAME_CHARS {
+        return Some(Finding::error(
+            "name-length",
+            Some("name"),
+            format!("The name is at most {MAX_NAME_CHARS} characters."),
+        ));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Some(Finding::error(
+            "name-chars",
+            Some("name"),
+            "The name uses lowercase letters, digits and hyphens only.",
+        ));
+    }
+    if name.starts_with('-') || name.ends_with('-') || name.contains("--") {
+        return Some(Finding::error(
+            "name-hyphen",
+            Some("name"),
+            "The name has no leading, trailing or double hyphen.",
+        ));
+    }
+    None
+}
+
+fn clean_text(y: &Yaml) -> Option<String> {
+    match y {
+        Yaml::String(s) => Some(s.trim().to_string()),
+        _ => None,
+    }
+}
+
+/// Splits `SKILL.md` into its YAML front matter and the body. `None` without a closed block.
+fn split(text: &str) -> Option<(String, String)> {
+    let text = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .replace("\r\n", "\n");
+    let rest = text.strip_prefix("---\n")?.to_string();
+    if let Some(end) = rest.find("\n---\n") {
+        return Some((rest[..end].to_string(), rest[end + 5..].to_string()));
+    }
+    rest.strip_suffix("\n---")
+        .map(|y| (y.to_string(), String::new()))
+}
+
+fn metadata_of(map: &Hash, findings: &mut Vec<Finding>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Some(meta) = map.get(&Yaml::String("metadata".into())) else {
+        return out;
+    };
+    let Some(entries) = meta.as_hash() else {
+        findings.push(Finding::error(
+            "metadata-type",
+            Some("metadata"),
+            "metadata is a map of text keys to text values.",
+        ));
+        return out;
+    };
+    for (k, v) in entries {
+        match (k, v) {
+            (Yaml::String(k), Yaml::String(v)) => {
+                out.insert(k.clone(), v.clone());
+            }
+            _ => {
+                findings.push(Finding::error(
+                    "metadata-type",
+                    Some("metadata"),
+                    "Every metadata key and value is text: put numbers and booleans in quotes.",
+                ));
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Checks one `SKILL.md`. `folder` is the name of the skill's folder (the name must equal it),
+/// `has_scripts` says whether the skill has a `scripts/` folder (a hint when it has none).
+pub fn check(folder: &str, text: &str, has_scripts: bool) -> Report {
+    let mut findings = Vec::new();
+    if text.len() > MAX_SKILL_FILE_BYTES {
+        findings.push(Finding::error(
+            "too-large",
+            None,
+            format!(
+                "SKILL.md is over {} KB: move detail into references/.",
+                MAX_SKILL_FILE_BYTES / 1024
+            ),
+        ));
+    }
+    let Some((yaml, body)) = split(text) else {
+        findings.push(Finding::error(
+            "no-frontmatter",
+            None,
+            "SKILL.md starts with a --- block holding name and description.",
+        ));
+        return Report {
+            parsed: None,
+            findings,
+        };
+    };
+    let docs = match YamlLoader::load_from_str(&yaml) {
+        Ok(d) => d,
+        Err(_) => {
+            findings.push(Finding::error(
+                "frontmatter-yaml",
+                None,
+                "The front matter is not valid YAML.",
+            ));
+            return Report {
+                parsed: None,
+                findings,
+            };
+        }
+    };
+    let Some(map) = docs.first().and_then(Yaml::as_hash) else {
+        findings.push(Finding::error(
+            "frontmatter-yaml",
+            None,
+            "The front matter is a list of fields, name: value.",
+        ));
+        return Report {
+            parsed: None,
+            findings,
+        };
+    };
+    let get = |key: &str| map.get(&Yaml::String(key.into()));
+
+    let name = get("name").and_then(clean_text).filter(|n| !n.is_empty());
+    match &name {
+        None => findings.push(Finding::error(
+            "name-missing",
+            Some("name"),
+            "Name is required.",
+        )),
+        Some(n) => {
+            if let Some(f) = name_problem(n) {
+                findings.push(f);
+            } else if n != folder {
+                findings.push(Finding::error(
+                    "name-folder",
+                    Some("name"),
+                    format!("The name must equal its folder, {folder}."),
+                ));
+            }
+        }
+    }
+
+    let description = get("description")
+        .and_then(clean_text)
+        .filter(|d| !d.is_empty());
+    match &description {
+        None => findings.push(Finding::error(
+            "description-missing",
+            Some("description"),
+            "Description is required: what the skill does and when to use it.",
+        )),
+        Some(d) if d.chars().count() > MAX_DESCRIPTION_CHARS => findings.push(Finding::error(
+            "description-length",
+            Some("description"),
+            format!("The description is at most {MAX_DESCRIPTION_CHARS} characters."),
+        )),
+        Some(_) => {}
+    }
+
+    let compatibility = match get("compatibility") {
+        None => None,
+        Some(y) => match clean_text(y).filter(|c| !c.is_empty()) {
+            Some(c) if c.chars().count() <= MAX_COMPATIBILITY_CHARS => Some(c),
+            Some(_) => {
+                findings.push(Finding::error(
+                    "compatibility-length",
+                    Some("compatibility"),
+                    format!("compatibility is at most {MAX_COMPATIBILITY_CHARS} characters."),
+                ));
+                None
+            }
+            None => {
+                findings.push(Finding::error(
+                    "compatibility-length",
+                    Some("compatibility"),
+                    "compatibility is 1 to 500 characters when given.",
+                ));
+                None
+            }
+        },
+    };
+    for field in ["license", "allowed-tools"] {
+        if get(field).is_some_and(|y| !matches!(y, Yaml::String(_))) {
+            findings.push(Finding::error(
+                "field-type",
+                Some(if field == "license" {
+                    "license"
+                } else {
+                    "allowed-tools"
+                }),
+                format!("{field} is text."),
+            ));
+        }
+    }
+    let metadata = metadata_of(map, &mut findings);
+    let secrets = parse_secrets(metadata.get(SECRETS_KEY).map(String::as_str).unwrap_or(""));
+    // the one rule of a name an agent may use (`shared/secret-rules.json`)
+    if let Some(bad) = secrets.iter().find(|s| !is_secret_name(s)) {
+        findings.push(Finding::error(
+            "secret-name",
+            Some("metadata"),
+            format!(
+                "{bad} is not a secret name: capitals, digits and underscores, like JIRA_TOKEN, and not one the sandbox sets itself."
+            ),
+        ));
+    }
+    if !has_scripts && !findings.iter().any(Finding::is_error) {
+        findings.push(Finding {
+            severity: Severity::Hint,
+            code: "no-script",
+            field: None,
+            message: "Instructions only: a script would make it repeatable.".into(),
+        });
+    }
+    Report {
+        parsed: Some(Parsed {
+            name,
+            description,
+            compatibility,
+            metadata,
+            body,
+        }),
+        findings,
+    }
+}
+
+/// A name a skill may declare as a secret: what an agent may use (`secret_consumers`, the one
+/// rule), so a skill never declares what the Keychain would refuse to grant.
+pub fn is_secret_name(name: &str) -> bool {
+    crate::secret_consumers::is_env_name(name) && !crate::secret_consumers::is_reserved_name(name)
+}
+
+/// A YAML double-quoted scalar for `s` (a JSON string is one).
+fn quoted(s: &str) -> String {
+    serde_json::to_string(s).expect("a string is JSON")
+}
+
+/// The metadata of a skill Writer writes: `base` (what the file already had, for an update) with
+/// the two keys Writer owns set from `secrets` and `created_by_agent`.
+pub fn metadata_with(
+    base: &BTreeMap<String, String>,
+    secrets: &[String],
+    created_by_agent: bool,
+) -> BTreeMap<String, String> {
+    let mut meta = base.clone();
+    meta.remove(SECRETS_KEY);
+    if !secrets.is_empty() {
+        meta.insert(SECRETS_KEY.into(), secrets.join(" "));
+    }
+    if created_by_agent {
+        meta.insert(CREATED_BY_KEY.into(), CREATED_BY_AGENT.into());
+    }
+    meta
+}
+
+/// The text of a `SKILL.md`: the one writer, so what the form and the tools save is what
+/// [`check`] reads.
+pub fn render(
+    name: &str,
+    description: &str,
+    metadata: &BTreeMap<String, String>,
+    body: &str,
+) -> String {
+    let meta = if metadata.is_empty() {
+        String::new()
+    } else {
+        let rows: Vec<String> = metadata
+            .iter()
+            .map(|(k, v)| format!("  {}: {}", quoted(k), quoted(v)))
+            .collect();
+        format!("metadata:\n{}\n", rows.join("\n"))
+    };
+    format!(
+        "---\nname: {}\ndescription: {}\n{meta}---\n\n{}\n",
+        quoted(name),
+        quoted(description.trim()),
+        body.trim_matches('\n')
+    )
+}
+
+/// The text of an existing `SKILL.md` with only what changed rewritten (ADR 2026-12-02 point 8:
+/// an update keeps every other byte). The description and the secrets list are surgical front
+/// matter edits (`index::patch`, which keeps comments, key order, quoting, `allowed-tools`,
+/// `license` and every key Writer does not know); the body replaces what follows the closing
+/// fence. `None` leaves a part alone. An error is a front matter this cannot edit without
+/// altering other keys: the caller says to edit by hand.
+pub fn patch_text(
+    old: &str,
+    description: Option<&str>,
+    body: Option<&str>,
+    secrets: Option<&[String]>,
+) -> Result<String, String> {
+    use crate::index::patch;
+    use serde_json::Value;
+    let mut text = old.to_string();
+    if let Some(d) = description {
+        text = patch::set_property(&text, "description", &Value::String(d.trim().into()), None)
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(list) = secrets {
+        text = patch_secrets(&text, list)?;
+    }
+    if let Some(b) = body {
+        let span = crate::index::frontmatter::fm_span(&text)
+            .ok_or_else(|| "its SKILL.md has no front matter".to_string())?;
+        // the closing fence line stays as it is, the body is what follows it
+        let fence_end = text[span.fm_end..]
+            .find('\n')
+            .map(|i| span.fm_end + i + 1)
+            .unwrap_or(text.len());
+        let eol = if text[..fence_end].contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let mut out = text[..fence_end].to_string();
+        if !out.ends_with('\n') {
+            out.push_str(eol);
+        }
+        out.push_str(eol);
+        out.push_str(b.trim_matches('\n'));
+        out.push_str(eol);
+        text = out;
+    }
+    Ok(text)
+}
+
+/// Sets, replaces or removes `metadata.writer-secrets`, adding the `metadata:` block when the
+/// file has none.
+fn patch_secrets(text: &str, secrets: &[String]) -> Result<String, String> {
+    use crate::index::patch;
+    use serde_json::Value;
+    let has_metadata = patch::read_property(text, "metadata")
+        .map_err(|e| e.to_string())?
+        .is_some();
+    let key = format!("metadata.{SECRETS_KEY}");
+    let has_key = has_metadata
+        && patch::read_property(text, &key)
+            .map(|p| p.is_some())
+            .unwrap_or(false);
+    if secrets.is_empty() {
+        return if has_key {
+            patch::remove_property(text, &key).map_err(|e| e.to_string())
+        } else {
+            Ok(text.to_string())
+        };
+    }
+    let value = secrets.join(" ");
+    if has_metadata {
+        return patch::set_property(text, &key, &Value::String(value), None)
+            .map_err(|e| e.to_string());
+    }
+    let span = crate::index::frontmatter::fm_span(text)
+        .ok_or_else(|| "its SKILL.md has no front matter".to_string())?;
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = text[..span.fm_end].to_string();
+    out.push_str(&format!(
+        "metadata:{eol}  {}: {}{eol}",
+        quoted(SECRETS_KEY),
+        quoted(&value)
+    ));
+    out.push_str(&text[span.fm_end..]);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    const VECTORS: &str = include_str!("../../shared/skills-spec-vectors.json");
+
+    /// Every vector of the shared file: the skill text, its folder, whether it has scripts, and the
+    /// codes it must give (errors first, then hints), in order.
+    #[test]
+    fn the_vectors_hold() {
+        let v: Value = serde_json::from_str(VECTORS).unwrap();
+        let cases = v["cases"].as_array().unwrap();
+        assert!(cases.len() >= 20);
+        for c in cases {
+            let id = c["id"].as_str().unwrap();
+            let report = check(
+                c["folder"].as_str().unwrap(),
+                c["text"].as_str().unwrap(),
+                c["scripts"].as_bool().unwrap_or(true),
+            );
+            let got: Vec<&str> = report.findings.iter().map(|f| f.code).collect();
+            let want: Vec<&str> = c["codes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_str().unwrap())
+                .collect();
+            assert_eq!(got, want, "vector {id}");
+            for f in &report.findings {
+                let sev = if f.is_error() { "error" } else { "hint" };
+                assert_eq!(
+                    v["severities"][f.code].as_str(),
+                    Some(sev),
+                    "severity of {} in {id}",
+                    f.code
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn render_reads_back_clean() {
+        let meta = metadata_with(
+            &BTreeMap::new(),
+            &["JIRA_TOKEN".into(), "JIRA_SITE".into()],
+            true,
+        );
+        let t = render(
+            "jira-sprint",
+            "Moves tickets. Use when asked: \"plan a sprint\".",
+            &meta,
+            "## Steps\n1. Run it.",
+        );
+        let r = check("jira-sprint", &t, true);
+        assert!(r.findings.is_empty(), "{:?}", r.findings);
+        let p = r.parsed.unwrap();
+        assert_eq!(p.secrets(), ["JIRA_TOKEN", "JIRA_SITE"]);
+        assert!(p.created_by_agent());
+        assert_eq!(p.body.trim(), "## Steps\n1. Run it.");
+        assert!(p.description.unwrap().contains("\"plan a sprint\""));
+    }
+
+    #[test]
+    fn an_update_keeps_the_other_metadata_and_the_agent_mark() {
+        let t = "---\nname: a\ndescription: d\nmetadata:\n  author: me\n  writer-created-by: agent\n---\n\nbody\n";
+        let p = check("a", t, true).parsed.unwrap();
+        let meta = metadata_with(&p.metadata, &["X_KEY".to_string()], false);
+        let out = render("a", "d", &meta, &p.body);
+        let again = check("a", &out, true);
+        assert!(again.findings.is_empty(), "{:?} in {out}", again.findings);
+        let q = again.parsed.unwrap();
+        assert_eq!(q.metadata.get("author").map(String::as_str), Some("me"));
+        assert!(q.created_by_agent());
+        assert_eq!(q.secrets(), ["X_KEY"]);
+        assert_eq!(q.body.trim(), "body");
+    }
+
+    #[test]
+    fn secrets_parse_once_in_order() {
+        assert_eq!(parse_secrets(" A  B A\nC"), ["A", "B", "C"]);
+        assert!(is_secret_name("JIRA_TOKEN") && !is_secret_name("jira") && !is_secret_name("1A"));
+    }
+}

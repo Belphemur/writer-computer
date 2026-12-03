@@ -512,6 +512,8 @@ fn every_registered_backend_hands_over_the_bundle() {
     use crate::agent::skills_wiring::launch_text;
     use crate::managed_skills::Bundle;
     let bundle = Bundle::at("/synthetic/agent-skills/writer", &[]);
+    let user =
+        crate::managed_skills::UserSkills::at("/synthetic/agent-skills/user-0123456789ab", &[]);
     let mut backends = vec![crate::agent::backend::claude_shared()];
     for f in registry::<MockRuntime>() {
         let m = f.manifest().unwrap();
@@ -539,6 +541,21 @@ fn every_registered_backend_hands_over_the_bundle() {
         );
         assert!(
             b.skills().skill_name("writer-cli").ends_with("writer-cli"),
+            "{}",
+            b.id
+        );
+        // ADR 2026-12-02: and the chat's user skills, beside the bundle, never instead of it
+        let launch = launch_text(&b.skills().launch_user_skills(&user));
+        assert!(
+            launch.contains("/synthetic/agent-skills/user-0123456789ab")
+                && !launch.contains("/synthetic/agent-skills/writer"),
+            "{}: its launch carries the user skills: {launch}",
+            b.id
+        );
+        assert!(
+            b.skills()
+                .user_skill_name("jira-sprint")
+                .ends_with("jira-sprint"),
             "{}",
             b.id
         );

@@ -57,6 +57,9 @@ pub struct ToolSpec {
     pub needs_card: bool,
     /// The flag that makes one call destructive (`CommandSpec::destroys_when`).
     pub destroys_when: Option<&'static str>,
+    /// The app shows the card and writes only on approval (`CommandSpec::approves_in_app`): the
+    /// backend lets the call through in every mode.
+    pub approves_in_app: bool,
 }
 
 impl From<&CommandSpec> for ToolSpec {
@@ -66,6 +69,7 @@ impl From<&CommandSpec> for ToolSpec {
             writes: spec.writes,
             needs_card: spec.destructive || spec.open_world,
             destroys_when: spec.destroys_when,
+            approves_in_app: spec.approves_in_app,
         }
     }
 }
@@ -79,6 +83,7 @@ pub fn tool_of(command: &str) -> ToolSpec {
             writes: false,
             needs_card: false,
             destroys_when: None,
+            approves_in_app: false,
         })
 }
 
@@ -101,6 +106,18 @@ pub fn tools() -> Vec<ToolSpec> {
     registry::commands()
         .filter(|c| is_tool(c))
         .map(ToolSpec::from)
+        .collect()
+}
+
+/// The tools whose approval is the app's own card, as reads (`writes: false`) so an adapter's
+/// `read_rules` lists them for the main agent only: a read-only role never gets them.
+pub fn app_approved_tools() -> Vec<ToolSpec> {
+    registry::commands()
+        .filter(|c| is_tool(c) && c.approves_in_app)
+        .map(|c| ToolSpec {
+            writes: false,
+            ..ToolSpec::from(c)
+        })
         .collect()
 }
 

@@ -17,6 +17,7 @@ import { assertFeatureId, ownerOf } from "./id";
 import { recordFailure } from "./health";
 import { editorExtensionContributions } from "./editor-extensions";
 import { agentBackendContributions } from "./agent-backends";
+import { agentToolCardContributions } from "./agent-tool-cards";
 import { dockContributions } from "./docks";
 import { fileTreeDecorationContributions } from "./file-tree";
 import { menuContributions, menuKey } from "./menus";
@@ -67,6 +68,7 @@ export function defineFeature<T extends FeatureDefinition>(def: T): T {
     ...(c.ipcRequests ?? []),
     ...(c.services ?? []),
     ...(c.agentBackends ?? []),
+    ...(c.agentToolCards ?? []),
   ].map((x) => x.id);
   for (const id of ids) {
     if (!id.startsWith(`${def.id}.`)) {
@@ -197,6 +199,7 @@ export function createFeatureHost({
     ipcRequestHandlers.removeOwner(ownerOf(id));
     serviceContributions.removeOwner(ownerOf(id));
     agentBackendContributions.removeOwner(ownerOf(id));
+    agentToolCardContributions.removeOwner(ownerOf(id));
   }
 
   /** First use of a contribution: activate, then run it. A failure is logged, never thrown at a key press. */
@@ -304,6 +307,9 @@ export function createFeatureHost({
         }
         for (const x of def.contributes?.agentBackends ?? []) {
           agentBackendContributions.add(x.id, { ...x, owner: o });
+        }
+        for (const x of def.contributes?.agentToolCards ?? []) {
+          agentToolCardContributions.add(x.id, { ...x, owner: o });
         }
         const section = def.contributes?.settingsSection;
         if (section) settingsSectionContributions.add(section.id, { ...section, owner: o });

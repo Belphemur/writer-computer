@@ -175,10 +175,18 @@ pub struct LaunchConfig {
     pub memory_dir: Option<PathBuf>,
     /// Writer's own MCP server for the chat (`mcp_wiring`), `None` without a launcher.
     pub mcp: Option<McpWiring>,
-    /// How the bundle of Writer's skills is handed to the backend (`SkillsAdapter::launch`),
-    /// `None` while the app has no bundle. The path is the one given at this start: a running
-    /// process keeps it.
-    pub skills: Option<SkillsLaunch>,
+    /// How the bundle of Writer's skills is handed to the backend (`SkillsAdapter::launch_bundle`):
+    /// empty while the app has none. The paths are the ones given at this start: a running process
+    /// keeps them.
+    pub skills: Vec<SkillsLaunch>,
+    /// How the chat's user skills are handed over (`SkillsAdapter::launch_user_skills`); `None`
+    /// when the Skills feature is off or no skill is on. Kept apart from the bundle because a
+    /// backend that shares one server between chats (OpenCode) unions these across its chats and
+    /// keeps the bundle last, while Claude takes both as they are, this one first.
+    pub user_skills: Option<SkillsLaunch>,
+    /// Global skills the backend would load by itself and Writer does not hand over (switched off
+    /// or invalid): names, for a backend that can refuse them (OpenCode's `skill` deny rules).
+    pub denied_skills: Vec<String>,
     pub settings: AgentSettings,
     /// The backend's `RoleAdapter::restart_on_config_change`.
     pub restart_on_config_change: bool,

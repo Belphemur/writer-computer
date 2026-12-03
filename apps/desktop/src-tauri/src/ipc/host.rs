@@ -86,6 +86,9 @@ pub struct RunApproval<'a> {
 
 /// What the socket's commands may do to one chat: nothing that carries a value.
 pub trait ChatHandle: Send + Sync {
+    /// The chat's id, as the card in its pane knows it: what a ticket for a skill write or run is
+    /// bound to.
+    fn id(&self) -> String;
     /// The chat's working folder (canonical): the project its approvals are kept for.
     fn project(&self) -> PathBuf;
     /// The vault the chat belongs to (canonical): a request for another vault is refused.

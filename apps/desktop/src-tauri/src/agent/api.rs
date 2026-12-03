@@ -133,3 +133,18 @@ pub static TURN_BASELINE: Provider<TurnBaseline, Vec<Option<Baseline>>> =
 /// for, and with no answer a chat of that backend says it is not available (the feature is off).
 /// Asked from a blocking thread; an answer is cheap.
 pub static BACKENDS: Provider<String, Arc<Backend>> = Provider::new("agent.backends", "agent");
+
+/// "Which of the user's skills may this chat be handed" (ADR 2026-12-02): the question of
+/// [`USER_SKILLS`]. `root` is the vault root (canonical).
+#[derive(Debug, Clone)]
+pub struct UserSkillsAsk {
+    pub root: PathBuf,
+}
+
+/// The Skills feature answers with its switches (`skills_state::Switches`) while it is live. The
+/// agent asks when a chat starts and when the `/` menu is listed, and never names who answers:
+/// with no answer (the feature is off) no skill of Writer's storage (`.agents/skills`) is handed
+/// over or listed, and what Claude reads itself (`.claude/skills`) is as it always was. Asked
+/// from a blocking thread; the answer reads two small files.
+pub static USER_SKILLS: Provider<UserSkillsAsk, crate::skills_state::Switches> =
+    Provider::new("agent.user-skills", "agent");

@@ -37,6 +37,16 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         1,
         "the swap of the skill bundle in the app data dir (never a vault note)",
     ),
+    (
+        "managed_skills/user_dir.rs",
+        1,
+        "the swap of the user-skills folder in the app data dir (never a vault note)",
+    ),
+    (
+        "skills_store.rs",
+        1,
+        "Move to .agents: a skill folder between two dot folders; links resolve by file name and no note links into a skill",
+    ),
     ("plugins.rs", 1, "plugin install in the app's data dir"),
     (
         "plugin_home_files.rs",

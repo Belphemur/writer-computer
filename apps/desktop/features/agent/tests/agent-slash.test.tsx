@@ -41,6 +41,7 @@ import {
   useAgentStore,
 } from "@features/agent/web/stores/agent-store";
 import { AGENT_PANE_DEFAULT_WIDTH, usePaneStore } from "@features/agent/web/stores/pane-store";
+import { diskSkill } from "@features/agent/tests/helpers/disk-skill";
 import { goldens } from "@features/agent/tests/helpers/agent-goldens";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -78,16 +79,17 @@ const DISK: DiskSkill[] = [
     path: "/Users/me/.claude/skills/my-global/SKILL.md",
     shadows: [],
   },
-];
+].map(diskSkill);
 
-const bundled = (invoke: string): DiskSkill => ({
-  name: "writer-python",
-  invoke,
-  description: "Run python",
-  scope: "writer",
-  path: "/data/agent-skills/writer/skills/writer-python/SKILL.md",
-  shadows: [".claude/skills/writer-python/SKILL.md"],
-});
+const bundled = (invoke: string): DiskSkill =>
+  diskSkill({
+    name: "writer-python",
+    invoke,
+    description: "Run python",
+    scope: "writer",
+    path: "/data/agent-skills/writer/skills/writer-python/SKILL.md",
+    shadows: [".claude/skills/writer-python/SKILL.md"],
+  });
 
 describe("slash menu logic", () => {
   it("merges disk skills and the CLI's list by name: project, vault, global, then Claude-only", () => {
@@ -142,7 +144,7 @@ describe("slash menu logic", () => {
       invoke: "writer:writer-python",
       loaded: true,
     });
-    expect(SOURCE_LABEL.bundled).toBe("Writer skill");
+    expect(SOURCE_LABEL.bundled).toBe("Writer");
     expect(isOutsideVault("bundled")).toBe(true);
     expect(isOutsideVault("vault")).toBe(false);
     // not reported by the session: not loaded; before a session: unknown
@@ -170,15 +172,43 @@ describe("slash menu logic", () => {
     expect(dup.filter((i) => i.name === "writer-python")).toMatchObject([{ source: "bundled" }]);
   });
 
-  it("precedence project over vault over global for the same name", () => {
-    const mk = (scope: DiskSkill["scope"], d: string): DiskSkill => ({
-      name: "dup",
-      invoke: "dup",
-      description: d,
-      scope,
-      path: d,
+  it("lists a user skill once: the backend's row for it is the disk row, matched by its invoke name", () => {
+    // Claude names the skills Writer hands it `skills:<name>` (the plugin's namespace)
+    const user = diskSkill({
+      name: "jira-sprint",
+      invoke: "skills:jira-sprint",
+      description: "x",
+      scope: "vault",
+      path: ".agents/skills/jira-sprint/SKILL.md",
       shadows: [],
     });
+    const items = mergeSlashItems([user], {
+      slashCommands: ["skills:jira-sprint"],
+      skills: ["skills:jira-sprint"],
+    });
+    const rows = items.filter((i) => i.name.includes("jira-sprint"));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      source: "vault",
+      invoke: "skills:jira-sprint",
+      loaded: true,
+    });
+    // a different namespace is its own row and does not make the skill loaded
+    const other = mergeSlashItems([user], { slashCommands: [], skills: ["acme:jira-sprint"] });
+    expect(other.find((i) => i.name === "acme:jira-sprint")).toMatchObject({ source: "cli" });
+    expect(other.find((i) => i.name === "jira-sprint")?.loaded).toBe(false);
+  });
+
+  it("precedence project over vault over global for the same name", () => {
+    const mk = (scope: DiskSkill["scope"], d: string): DiskSkill =>
+      diskSkill({
+        name: "dup",
+        invoke: "dup",
+        description: d,
+        scope,
+        path: d,
+        shadows: [],
+      });
     const items = mergeSlashItems([mk("global", "g"), mk("vault", "v"), mk("project", "p")], null);
     expect(items.filter((i) => i.name === "dup")).toHaveLength(1);
     expect(items.find((i) => i.name === "dup")).toMatchObject({
@@ -225,14 +255,14 @@ describe("slash menu logic", () => {
 
   it("a skill or CLI command named like a Writer command is still listed, with its source, marked shadowed", () => {
     const disk: DiskSkill[] = [
-      {
+      diskSkill({
         name: "regenerate-title",
         invoke: "regenerate-title",
         description: "mine",
         scope: "vault",
         path: "v/SKILL.md",
         shadows: [],
-      },
+      }),
     ];
     const items = mergeSlashItems(disk, { slashCommands: ["Regenerate-Title"], skills: [] });
     const rows = items.filter((i) => i.name.toLowerCase() === "regenerate-title");
@@ -316,10 +346,10 @@ describe("the / menu in the composer", () => {
     expect(rows()).toEqual([
       "//regenerate-title[focus]Write a new title for this chatWriter",
       "//reloadRestart this chat's session to pick up new skills and MCP serversWriter",
-      "//release-notesDraft bullets for a releaseproject",
-      "//writer-cliUse the writer command linevault",
-      "//writer-searchSearch the vault from the shellvault",
-      "//my-globalMine, from the home folderglobal",
+      "//release-notesDraft bullets for a releaseProject",
+      "//writer-cliUse the writer command lineVault",
+      "//writer-searchSearch the vault from the shellVault",
+      "//my-globalMine, from the home folderGlobal",
     ]);
     expect(Object.values(useAgentStore.getState().skills)[0]!.status).toBe("ready");
   });
@@ -477,21 +507,21 @@ describe("the / menu in the composer", () => {
 
   it("a skill with a Writer name is listed next to the Writer row, with its source", async () => {
     disk = [
-      {
+      diskSkill({
         name: "regenerate-title",
         invoke: "regenerate-title",
         description: "mine",
         scope: "vault",
         path: "v",
         shadows: [],
-      },
+      }),
     ];
     act(() => useAgentStore.setState({ skills: {} }));
     type(ta(), "/regenerate");
     await flush(5);
     expect(rows()).toEqual([
       "//regenerate-title[focus]Write a new title for this chatWriter",
-      "//regenerate-titleHidden by the Writer command of the same namevault",
+      "//regenerate-titleHidden by the Writer command of the same nameVault",
     ]);
   });
 
@@ -500,9 +530,7 @@ describe("the / menu in the composer", () => {
     type(ta(), "/zzzz");
     await flush(5);
     expect($("[role=listbox]")!.textContent).toBe(SLASH_EMPTY_TEXT);
-    expect(SLASH_EMPTY_TEXT).toBe(
-      "No skills found. Skills live in .claude/skills or .agents/skills.",
-    );
+    expect(SLASH_EMPTY_TEXT).toBe("No skills found. Skills live in .agents/skills.");
   });
 
   it("a filter with no hit says so without the where-from text", async () => {

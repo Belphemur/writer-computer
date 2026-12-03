@@ -317,7 +317,8 @@ impl<R: Runtime> Servers<R> {
                 table: super::adapter::table(),
                 roles: None,
                 mcp: None,
-                skills: None,
+                skills: &[],
+                skills_denied: &[],
                 found: &config::discover(root),
             });
             server.apply_config(&text).map_err(|e| e.to_string())?;

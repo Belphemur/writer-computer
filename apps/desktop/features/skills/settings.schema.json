@@ -1,0 +1,14 @@
+{
+  "settings": [
+    {
+      "key": "agent.skills.auto-create",
+      "label": "New skills",
+      "description": "suggest: the agent offers a skill for repeated or complex work first. automatic: it creates one without offering. Either way you approve the files before they are written.",
+      "category": "Agent",
+      "type": "enum",
+      "options": ["suggest", "automatic"],
+      "scope": "global",
+      "default": "suggest"
+    }
+  ]
+}

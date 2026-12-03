@@ -1,0 +1,119 @@
+//! The Rust half of the built-in feature `skills`, nested under Agent (ADR 2026-12-02 "Manage
+//! vault and project skills in a Skills feature under Agent", spec `SPECs/agent-skills-spec.md`).
+//!
+//! The rules live in Tauri-free core modules: `skills_spec` (the one validator), `skills_state`
+//! (the switches), `skills_store` (the one write path), `agent::skills` (the scan) and
+//! `managed_skills::user_dir` (the folder of links a chat is handed). This folder is the glue:
+//!
+//! - `cli.rs`: `skill_list`, `skill_create`, `skill_update`, `skill_run`, the agent's tools through
+//!   the MCP server; the three that act forward to the app (`ipc.rs`), where `write.rs` writes or
+//!   runs only what the user approved on a card (`review.rs`), whatever the backend's mode;
+//! - `guidance.rs`: the system-prompt paragraph (a complex or repeated task belongs in a skill),
+//!   worded by `agent.skills.auto-create`;
+//! - `commands.rs` / `core.rs`: Settings > Agent > Skills and the New skill form;
+//! - `secrets.rs`: the one seam to the secrets store;
+//! - the `writer-skills` agent skill (`../skills/`);
+//! - `start`: answers the agent's `agent.user-skills` point with the switches while it is live.
+//!
+//! Switch off (`features.skills.enabled`, or the Agent's): the point has no answer, so no skill of
+//! Writer's storage is handed to a chat or listed in the `/` menu, the three tools are not served,
+//! the page goes; Writer's own bundled skills follow their own features.
+
+mod bindings;
+mod cli;
+mod commands;
+mod core;
+mod guidance;
+mod ipc;
+mod outcome;
+mod review;
+mod run_allow;
+mod secrets;
+mod write;
+
+use crate::agent::api::USER_SKILLS;
+use crate::cli::registry::CommandSpec;
+use crate::features::scope::FeatureScope;
+use crate::features::{points, Feature, InvokeHandler};
+use crate::managed_skills::{BundledFile, BundledSkill};
+use std::path::Path;
+use tauri::{AppHandle, Manager, Runtime};
+
+pub struct Skills;
+
+pub(crate) const ID: &str = "skills";
+
+static SKILLS: &[BundledSkill] = &[BundledSkill {
+    name: "writer-skills",
+    query: false,
+    files: &[BundledFile {
+        rel: "SKILL.md",
+        content: include_str!("../skills/writer-skills/SKILL.md"),
+    }],
+}];
+
+impl<R: Runtime> Feature<R> for Skills {
+    fn manifest_source(&self) -> &'static str {
+        include_str!("../feature.json")
+    }
+
+    fn settings_source(&self) -> Option<&'static str> {
+        Some(include_str!("../settings.schema.json"))
+    }
+
+    fn cli_commands(&self) -> &'static [CommandSpec] {
+        cli::COMMANDS
+    }
+
+    /// `skills:write` and `skills:run`: the agent's tools reach the app here, where the user's
+    /// card is the approval (`write.rs`).
+    fn ipc_commands(&self) -> &'static [crate::ipc::IpcCommand] {
+        ipc::COMMANDS
+    }
+
+    fn skills(&self) -> &'static [BundledSkill] {
+        SKILLS
+    }
+
+    /// The `plugin:skills|skills_*` commands; the list is `bindings::builder`.
+    fn invoke_handler(&self) -> Option<InvokeHandler<R>> {
+        Some(Box::new(bindings::builder::<R>().invoke_handler()))
+    }
+
+    fn agent_guidance(
+        &self,
+        data_dir: &Path,
+        _find: &crate::features::guidance::Finder<'_>,
+    ) -> Option<crate::features::guidance::Guidance> {
+        guidance::of(data_dir)
+    }
+
+    /// The agent asks "which of the user's skills may this chat be handed" when a chat starts and
+    /// when the `/` menu lists skills; the answer is the two switch files, read each time.
+    fn start(&self, app: &AppHandle<R>, _scope: &FeatureScope) -> Result<(), String> {
+        let data_dir = app.path().app_data_dir().ok();
+        // what the socket's handlers know of the app (`ipc.rs`): where the settings are, and the
+        // secrets seam
+        ipc::install(ipc::App {
+            data_dir: data_dir.clone(),
+            secrets: ipc::secrets_for(app),
+            allow: secrets::allowances_of(app),
+        });
+        // a skill's move or delete takes its "Always allow" along (the keychain document's typed
+        // field), through the one place every per-path store follows a change
+        crate::vault_events::follow(
+            "skills.allowances",
+            std::sync::Arc::new(secrets::AllowFollower(secrets::allowances_of(app))),
+        );
+        points::provide(app, &USER_SKILLS, ID, move |ask| {
+            Some(crate::skills_state::read_switches(
+                &ask.root,
+                data_dir.as_deref(),
+            ))
+        });
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

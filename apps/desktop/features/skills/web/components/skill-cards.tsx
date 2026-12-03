@@ -1,0 +1,269 @@
+// The cards under the agent's skill tool calls (ADR 2026-12-02 point 8 and the Addendum), mounted by
+// the agent pane through the `agentToolCards` point: the review of a write or a run the app is
+// waiting on, and "Skill created". The review shows everything the call would write or run, in
+// full, read from the app (`skillsReviewGet`); Approve sends the user's answer back, with the
+// values typed for the secrets the card names, and the agent's retried call goes through. The
+// facts come from the structured outcome the tool's result ends with (`lib/outcome.ts`), never
+// from its prose. "The agent never sees these values": a value goes from its field to the app's
+// store and nowhere else.
+import { useEffect, useState } from "react";
+import { openPath } from "@/lib/link-activation";
+import { logger } from "@/lib/logger";
+import type { ToolCardProps } from "@/lib/features/agent-tool-cards";
+import {
+  skillsDelete,
+  skillsReviewAnswer,
+  skillsReviewGet,
+  skillsSecretNames,
+  skillsSetEnabled,
+  type Preview,
+} from "../ipc";
+import { parseOutcome, scopeOf, type Outcome } from "../lib/outcome";
+
+const PRE =
+  "max-h-56 overflow-auto rounded-md bg-[var(--surface-subtle)] px-2 py-1.5 font-mono text-[11.5px] whitespace-pre-wrap break-words";
+
+const TITLE: Record<string, string> = {
+  create: "Create skill",
+  update: "Update skill",
+  run: "Run skill script",
+};
+
+export function SkillToolCard({ result, chatId }: ToolCardProps) {
+  const outcome = result ? parseOutcome(result) : null;
+  if (!outcome) return null;
+  if (outcome.status === "review" && outcome.reviewId) {
+    return <ReviewCard key={outcome.reviewId} reviewId={outcome.reviewId} chatId={chatId} />;
+  }
+  if (outcome.status === "written" && outcome.folder) return <CreatedCard outcome={outcome} />;
+  return null;
+}
+
+function ReviewCard({ reviewId, chatId }: { reviewId: string; chatId: string | null }) {
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [gone, setGone] = useState(false);
+  const [stored, setStored] = useState<ReadonlySet<string>>(new Set());
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [always, setAlways] = useState(false);
+  const [answered, setAnswered] = useState<"approved" | "once" | "denied" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    skillsReviewGet(reviewId)
+      .then((p) => live && setPreview(p))
+      .catch(() => live && setGone(true));
+    skillsSecretNames()
+      .then((n) => live && setStored(new Set(n)))
+      .catch(() => live && setStored(new Set()));
+    return () => {
+      live = false;
+    };
+  }, [reviewId]);
+
+  async function answer(allow: boolean) {
+    if (!preview) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const recorded = await skillsReviewAnswer({
+        id: reviewId,
+        chat: chatId,
+        allow,
+        always: allow && always,
+        secrets: preview.secrets
+          .filter((n) => !stored.has(n) && (values[n] ?? "") !== "")
+          .map((name) => ({ name, value: values[name] ?? null })),
+      });
+      // "Always allow" asked and not confirmed in the native dialog: the run is allowed this once
+      setAnswered(!allow ? "denied" : always && !recorded ? "once" : "approved");
+    } catch (e) {
+      logger.warn("skills", "the review answer was not taken");
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (answered) {
+    return (
+      <p data-skill-review-done className="ml-8 mt-1 text-[12px] text-[var(--text-muted)]">
+        {answered === "denied"
+          ? "Not approved. Nothing was written."
+          : `${answered === "once" ? "Allowed once. " : "Approved. "}Tell the agent to go on: it calls again and the change is made.`}
+      </p>
+    );
+  }
+  if (gone) {
+    return (
+      <p className="ml-8 mt-1 text-[12px] text-[var(--text-muted)]">
+        This review is gone. Ask the agent to call again.
+      </p>
+    );
+  }
+  if (!preview) return null;
+  const run = preview.kind === "run";
+  return (
+    <div
+      data-skill-card
+      role="group"
+      aria-label="Review"
+      className="ml-8 mt-1 space-y-2 rounded-xl border border-[var(--agent-warn)] bg-[var(--surface-card)] p-3 text-[12.5px]"
+    >
+      <div className="flex flex-wrap items-center gap-1.5">
+        <strong className="font-medium">
+          {TITLE[preview.kind] ?? "Skill"} <span className="font-mono">{preview.name}</span>
+        </strong>
+        <span className="rounded-full bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)]">
+          {preview.place === "vault" ? "Vault" : `Project · ${preview.place}`}
+        </span>
+        {run && preview.online && (
+          <span className="rounded-full bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)]">
+            Uses the network
+          </span>
+        )}
+        {preview.userWritten && (
+          <span className="rounded-full bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)]">
+            You wrote this skill
+          </span>
+        )}
+      </div>
+      {run && preview.args.length > 0 && (
+        <div>
+          <div className="mb-0.5 text-[11.5px] text-[var(--text-muted)]">Arguments</div>
+          <pre className={PRE}>{preview.args.join(" ")}</pre>
+        </div>
+      )}
+      {run && preview.reads.length > 0 && (
+        <div data-skill-reads>
+          <div className="mb-0.5 text-[11.5px] text-[var(--text-muted)]">Reads</div>
+          <pre className={PRE}>{preview.reads.join("\n")}</pre>
+        </div>
+      )}
+      {preview.files.map((f) => (
+        <div key={f.path}>
+          <div className="mb-0.5 font-mono text-[11.5px] text-[var(--text-muted)]">{f.path}</div>
+          <pre className={PRE}>{f.text}</pre>
+        </div>
+      ))}
+      {preview.hints.map((h) => (
+        <p key={h} className="text-[11.5px] text-[var(--text-muted)]">
+          {h}
+        </p>
+      ))}
+      {preview.secrets.length > 0 && (
+        <div data-skill-card-secrets>
+          <div className="mb-1 font-medium">
+            {run ? "Secrets this skill declares" : "Secrets the script needs"}
+          </div>
+          {preview.secrets.map((name) => (
+            <div key={name} className="mb-1 flex items-center gap-2">
+              <span className="w-40 shrink-0 font-mono text-[12px]">{name}</span>
+              {stored.has(name) ? (
+                <span className="text-[11.5px] text-[var(--text-muted)]">
+                  Already stored · granted to Agent
+                </span>
+              ) : run ? (
+                <span className="text-[11.5px] text-[var(--text-muted)]">Not stored</span>
+              ) : (
+                <input
+                  type="password"
+                  autoComplete="off"
+                  aria-label={`Value of ${name}`}
+                  placeholder="Not stored yet: paste the value"
+                  value={values[name] ?? ""}
+                  onChange={(e) => setValues((v) => ({ ...v, [name]: e.target.value }))}
+                  className="h-8 min-w-0 flex-1 rounded-md border border-transparent bg-[var(--surface-input)] px-2 text-[12.5px] outline-none focus:border-[var(--focus-border)]"
+                />
+              )}
+            </div>
+          ))}
+          <p className="text-[11.5px] text-[var(--text-muted)]">
+            The agent never sees these values. Only Writer stores them, in your system keychain.
+          </p>
+        </div>
+      )}
+      {run && (
+        <label className="flex items-center gap-2 text-[12px]">
+          <input type="checkbox" checked={always} onChange={(e) => setAlways(e.target.checked)} />
+          Always allow this skill, with any arguments, until it changes
+        </label>
+      )}
+      {error && (
+        <p role="alert" className="text-[12px] text-[var(--danger)]">
+          {error}
+        </p>
+      )}
+      <div className="flex gap-2">
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void answer(true)}
+          className="rounded-md bg-[var(--surface-subtle)] px-2.5 py-1 font-medium"
+        >
+          Approve
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void answer(false)}
+          className="rounded-md px-2.5 py-1 text-[var(--text-muted)]"
+        >
+          Deny
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** "Skill created", after the write: its name and place, with Open, Switch off and Delete. */
+function CreatedCard({ outcome }: { outcome: Outcome }) {
+  const [done, setDone] = useState<string | null>(null);
+  const folder = outcome.folder ?? "";
+  return (
+    <div
+      data-skill-created
+      className="ml-8 mt-1 flex flex-wrap items-center gap-2 rounded-lg border border-[var(--line-subtle)] px-2.5 py-1.5 text-[12.5px]"
+    >
+      <span>
+        Skill {outcome.update ? "updated" : "created"}:{" "}
+        <span className="font-mono">{outcome.name}</span>{" "}
+        <span className="text-[var(--text-muted)]">
+          {outcome.place === "vault" ? "in the vault" : `in ${outcome.place}`}
+        </span>
+      </span>
+      {done ? (
+        <span className="text-[var(--text-muted)]">{done}</span>
+      ) : (
+        <span className="ml-auto flex gap-2">
+          <button
+            type="button"
+            className="underline"
+            onClick={() => void openPath(`${folder}/SKILL.md`, "current")}
+          >
+            Open
+          </button>
+          <button
+            type="button"
+            className="underline"
+            onClick={() =>
+              void skillsSetEnabled(scopeOf(outcome.place), folder, outcome.name, false).then(() =>
+                setDone("Switched off"),
+              )
+            }
+          >
+            Switch off
+          </button>
+          <button
+            type="button"
+            className="text-[var(--danger)] underline"
+            onClick={() => void skillsDelete(folder).then(() => setDone("Moved to the trash"))}
+          >
+            Delete
+          </button>
+        </span>
+      )}
+    </div>
+  );
+}

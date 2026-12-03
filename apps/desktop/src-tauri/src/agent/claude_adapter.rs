@@ -15,7 +15,7 @@ use super::skills_wiring::{SkillsAdapter, SkillsLaunch};
 use super::subagents::role_model;
 use super::tool_table::{Role, ToolTable};
 use crate::cli::mcp::{self, ToolSpec};
-use crate::managed_skills::{Bundle, PLUGIN_NAME};
+use crate::managed_skills::{Bundle, UserSkills, PLUGIN_NAME, USER_PLUGIN_NAME};
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
@@ -123,6 +123,18 @@ impl SkillsAdapter for ClaudeAdapter {
     fn skill_name(&self, name: &str) -> String {
         format!("{PLUGIN_NAME}:{name}")
     }
+
+    /// The user skills are a second plugin of the session (ADR 2026-12-02), named `skills`.
+    fn launch_user_skills(&self, skills: &UserSkills) -> SkillsLaunch {
+        Launch::Argv(vec![
+            "--plugin-dir".into(),
+            skills.path().to_string_lossy().into_owned(),
+        ])
+    }
+
+    fn user_skill_name(&self, name: &str) -> String {
+        format!("{USER_PLUGIN_NAME}:{name}")
+    }
 }
 
 impl RoleAdapter for ClaudeAdapter {
@@ -186,6 +198,36 @@ impl RoleAdapter for ClaudeAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A real `claude` 2.1.333 run in a fresh HOME (no login, synthetic plugins, the file is scrubbed
+    /// of paths) loaded a skill whose folder is a symlink inside a plugin named `skills`, beside a
+    /// second `--plugin-dir` named `writer`, with no clash: the delivery of the user skills
+    /// (`launch_user_skills`, links in a plugin of that name) and the names the CLI gives them.
+    #[test]
+    fn the_user_skills_plugin_and_the_bundle_load_together_as_a_real_run_showed() {
+        let probe: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/claude-init-user-skills.json")).unwrap();
+        let plugins: Vec<&str> = probe["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(plugins, [USER_PLUGIN_NAME, PLUGIN_NAME]);
+        let skills: Vec<&str> = probe["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            skills,
+            [
+                ClaudeAdapter.user_skill_name("alpha-skill"),
+                ClaudeAdapter.skill_name("beta-skill")
+            ]
+        );
+    }
 
     /// The table's prefix is what the CLI makes of the server's name; the config key and the rule
     /// names must not drift apart.

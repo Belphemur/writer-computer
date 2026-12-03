@@ -455,6 +455,15 @@ impl Transport for OpencodeTransport {
                     message,
                     retryable: false,
                 })?;
+        // this chat's skills join the other live chats' in the file (one server, one config)
+        let key = self.inner.st.lock().key;
+        self.inner.server.set_chat_skills(
+            key,
+            super::server::ChatSkills {
+                user: super::config::launch_paths(req.launch.user_skills.as_slice()),
+                bundle: super::config::launch_paths(&req.launch.skills),
+            },
+        );
         if let Some(text) = config {
             self.inner.server.apply_config(&text).map_err(failed)?;
         }

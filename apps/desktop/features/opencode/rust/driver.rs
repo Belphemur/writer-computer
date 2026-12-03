@@ -115,7 +115,8 @@ impl<R: Runtime> BackendOps for Driver<R> {
     }
 
     /// The managed skills are installed in `.claude/skills` and `.agents/skills` alike; Writer's
-    /// config lists both folders for OpenCode (`skills`), so what is installed there is loaded.
+    /// config lists `.claude/skills` for OpenCode (`skills`), so what is installed there is loaded
+    /// (`.agents/skills` reaches a chat through its user skills, ADR 2026-12-02).
     fn skills_installed(&self, root: &Path) -> bool {
         crate::managed_skills::claude_skills_installed(root)
     }

@@ -45,6 +45,32 @@ impl Call {
             .ok_or_else(|| IpcError::new(ErrorCode::InvalidArgs, "this command needs a vault"))
     }
 
+    /// The chat a request is for, or why it cannot be told. With a `chat` (Claude: one server per chat)
+    /// it is that chat; without one (OpenCode: one server for every chat of the vault) it is the one chat
+    /// of the request's vault whose turn is running, and none or several is refused ("can't tell which
+    /// chat asked"). Either way the chat must have a live agent and belong to the request's vault: a
+    /// chat id from another vault, or from a session that ended, is refused before anything else is
+    /// looked at.
+    pub fn chat(&self) -> Result<Arc<dyn super::host::ChatHandle>, IpcError> {
+        let vault = self.vault()?.root.clone();
+        let chat = match self.str_arg("chat")?.filter(|c| !c.is_empty()) {
+            Some(id) => self.host.chat(id).ok_or_else(|| {
+                IpcError::new(ErrorCode::NotFound, "this chat has no running agent")
+            })?,
+            None => self
+                .host
+                .route_chat(&vault)
+                .map_err(|m| IpcError::new(ErrorCode::Unavailable, m))?,
+        };
+        if chat.root() != vault {
+            return Err(IpcError::new(
+                ErrorCode::NotFound,
+                "this chat belongs to another vault",
+            ));
+        }
+        Ok(chat)
+    }
+
     /// Refuse an argument the command does not take.
     pub fn only_args(&self, allowed: &[&str]) -> Result<(), IpcError> {
         match self.args.keys().find(|k| !allowed.contains(&k.as_str())) {

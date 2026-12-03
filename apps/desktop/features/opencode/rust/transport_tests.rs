@@ -47,7 +47,9 @@ pub(super) fn launch(mode: AgentPermissionMode) -> LaunchConfig {
         cli_dir: None,
         memory_dir: None,
         mcp: None,
-        skills: None,
+        skills: Vec::new(),
+        user_skills: None,
+        denied_skills: Vec::new(),
         settings: settings(mode),
         restart_on_config_change: false,
     }

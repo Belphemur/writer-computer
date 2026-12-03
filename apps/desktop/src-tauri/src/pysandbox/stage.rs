@@ -238,6 +238,24 @@ pub fn stage(
     Ok(staged)
 }
 
+/// The digest of what a run would stage from `inputs`, without running it: the files are copied
+/// to a scratch folder under the engine's `runs` (`<data dir>/python/runs`, removed after) with the
+/// one staging rules ([`stage`]) and hashed ([`content_digest`]). What an approval of a run that
+/// reads vault files is tied to, so the bytes it reads are the bytes the user approved. A listed
+/// file that cannot be staged is the same error a run would give.
+pub fn inputs_digest(
+    data_dir: &Path,
+    root: &Path,
+    inputs: &[String],
+    limits: &Limits,
+) -> Result<String, Error> {
+    let runs = data_dir.join("python").join("runs");
+    fs::create_dir_all(&runs).map_err(Error::from)?;
+    let work = Work::create(&runs.canonicalize().map_err(Error::from)?)?;
+    stage(root, &work.vault(), inputs, limits)?;
+    content_digest(&work.vault())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,6 +309,27 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o222, 0, "copies are read-only");
         }
+    }
+
+    #[test]
+    fn the_digest_of_inputs_follows_their_bytes_and_names() {
+        let (_v, root) = vault();
+        let data = tempfile::tempdir().unwrap();
+        let one = |files: &[&str]| {
+            let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+            inputs_digest(data.path(), &root, &files, &limits()).unwrap()
+        };
+        let a = one(&["note.md", "data"]);
+        assert_eq!(a, one(&["note.md", "data"]));
+        assert_ne!(a, one(&["note.md"]));
+        fs::write(root.join("note.md"), "# changed").unwrap();
+        assert_ne!(a, one(&["note.md", "data"]));
+        assert!(inputs_digest(data.path(), &root, &["../x".into()], &limits()).is_err());
+        // the scratch copy is gone
+        let left = fs::read_dir(data.path().join("python/runs"))
+            .unwrap()
+            .count();
+        assert_eq!(left, 0);
     }
 
     #[test]

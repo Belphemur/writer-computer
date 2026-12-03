@@ -1,12 +1,18 @@
-//! Skills on disk for the agent pane's `/` menu (spec `SPECs/native-agent-spec.md` section 3.2).
+//! Skills on disk for the agent pane's `/` menu, the Settings > Skills list and what a chat is
+//! handed (spec `SPECs/native-agent-spec.md` section 3.2, `SPECs/agent-skills-spec.md`).
 //!
 //! Tauri-free. Reads ONLY `<name>/SKILL.md` inside `.claude/skills` and `.agents/skills` of
 //! three places: the active project folder, the vault root (dot folders the index, the watcher
 //! and the sidebar never show) and, read-only, the user's home (`~/.claude/skills`,
 //! `~/.agents/skills`: the user asked to see their global skills). Nothing else under the home is
-//! opened (no settings, no credentials, no transcripts), only name and description are taken from
-//! a skill's frontmatter, and plugin-provided skills are never read (the CLI reports those in
-//! `system/init`).
+//! opened (no settings, no credentials, no transcripts), only the front matter is read (and the
+//! one validator, `skills_spec`, judges it), and plugin-provided skills are never read (the CLI
+//! reports those in `system/init`).
+//!
+//! Two kinds of skill folder (ADR 2026-12-02): `.agents/skills` is Writer's storage and is handed
+//! to a chat through its session plugin, so the switch (`skills_state`) and the validator decide
+//! whether it is; `.claude/skills` is read by Claude itself whatever Writer says, so it is
+//! **native**: always listed, its findings shown, never switched.
 //!
 //! Confinement: the project path goes through `vault_ops::confine`; for the vault's folders every
 //! skills folder, skill folder and `SKILL.md` is canonicalised and must stay inside the
@@ -16,19 +22,28 @@
 //! skills, bytes read per file, description length).
 
 use super::skills_wiring::SkillsAdapter;
+use crate::managed_skills::UserSkillLink;
+use crate::skills_spec::{self, Finding};
+use crate::skills_state::Switches;
 use crate::vault_ops::{self, VaultOpError};
 use serde::Serialize;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use yaml_rust2::{Yaml, YamlLoader};
 
-/// Folders read, relative to the vault root and to the project folder, in priority order: when a
-/// name exists in several, the first wins (project before vault, `.claude` before `.agents`).
-pub const SKILL_DIRS: [&str; 2] = [".claude/skills", ".agents/skills"];
+/// Where Writer keeps a skill, relative to the vault root, a project folder and the home.
+pub const AGENTS_DIR: &str = ".agents/skills";
+/// Where Claude looks by itself.
+pub const CLAUDE_DIR: &str = ".claude/skills";
+/// Folders read, in priority order: when a name exists in several, the first wins (project
+/// before vault, `.claude` before `.agents`).
+pub const SKILL_DIRS: [&str; 2] = [CLAUDE_DIR, AGENTS_DIR];
+/// The folders a backend reads on its own, whatever Writer hands over (OpenCode is given these by
+/// its config with the project config off, as Claude finds them itself).
+pub const NATIVE_SKILL_DIRS: [&str; 1] = [CLAUDE_DIR];
 pub const MAX_ENTRIES_PER_DIR: usize = 200;
 pub const MAX_SKILLS: usize = 300;
-pub const MAX_SKILL_FILE_BYTES: u64 = 64 * 1024;
+pub const MAX_SKILL_FILE_BYTES: u64 = skills_spec::MAX_SKILL_FILE_BYTES as u64;
 pub const MAX_DESCRIPTION_CHARS: usize = 300;
 const MAX_NAME_CHARS: usize = 64;
 
@@ -38,19 +53,51 @@ pub struct DiskSkill {
     pub name: String,
     /// One line, at most 300 characters; empty when the skill has none.
     pub description: String,
-    /// `writer` (Writer's own bundle, loaded in every chat), `project` (the active project's
-    /// folder), `vault` (the vault root) or `global` (the home).
+    /// `writer` (Writer's own bundle, loaded in every chat), `project` (a project's folder),
+    /// `vault` (the vault root) or `global` (the home).
     pub scope: &'static str,
     /// Vault-relative path of the `SKILL.md`; the absolute path for a `global` or `writer` skill.
     pub path: String,
     /// What the chat's backend takes after the `/` to run it: the skill's name, except for a
-    /// bundled one, which the backend names (`SkillsAdapter::skill_name`: Claude `writer:<name>`).
-    /// The pane inserts this, and matches the backend's own row for the skill by it.
+    /// bundled one, which the backend names (`SkillsAdapter::skill_name`: Claude `writer:<name>`)
+    /// and a user one it is handed (`SkillsAdapter::user_skill_name`). The pane inserts this, and
+    /// matches the backend's own row for the skill by it.
     pub invoke: String,
     /// The copies of this skill's name left out of the list because this bundled one stands for
     /// them (`writer` scope only, else empty): same paths as `path` of their scope. Settings says
     /// "shadowed by Writer's skill" for each.
     pub shadows: Vec<String>,
+    /// The skill's folder, the key of its switch: vault-relative for `vault` and `project`, the
+    /// absolute path otherwise.
+    pub dir: String,
+    /// The project folder a `project` skill belongs to (vault-relative), else `None`.
+    pub project: Option<String>,
+    /// Lives in `.claude/skills`: Claude loads it itself and the switch cannot stop it.
+    pub native: bool,
+    /// The switch: on unless `.writer/skills.json` (or the device's file for a global skill) says
+    /// off. Always true for a native or a bundled skill.
+    pub enabled: bool,
+    /// What the validator found (errors: not loaded; hints: loaded).
+    pub findings: Vec<Finding>,
+    /// The secrets it needs, by name (`metadata.writer-secrets`).
+    pub secrets: Vec<String>,
+    pub has_scripts: bool,
+    /// `metadata.writer-created-by: agent`.
+    pub agent_made: bool,
+    /// The folder as it is on disk once links are followed: what a chat is handed.
+    #[serde(skip)]
+    #[specta(skip)]
+    pub target: Option<PathBuf>,
+}
+
+impl DiskSkill {
+    /// Writer hands it to a chat: a skill of Writer's storage that is on and valid.
+    pub fn handed(&self) -> bool {
+        !self.native
+            && self.scope != "writer"
+            && self.enabled
+            && !self.findings.iter().any(Finding::is_error)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -66,7 +113,8 @@ impl From<VaultOpError> for SkillsError {
 }
 
 /// A skill name is a folder name the CLI could use as `/name`: ASCII letters, digits, `.`, `_`,
-/// `-`, not starting with `.` or `-`.
+/// `-`, not starting with `.` or `-`. (What a folder must look like to be read at all; whether
+/// the skill is valid is `skills_spec`'s.)
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.chars().count() <= MAX_NAME_CHARS
@@ -86,46 +134,22 @@ fn one_line(text: &str) -> String {
     }
 }
 
-/// `name` and `description` from a `SKILL.md`'s YAML frontmatter. Missing or broken frontmatter
-/// gives `(None, None)`; scalars of any YAML style (plain, quoted, `>`, `|`) are flattened to one
-/// line.
+/// `name` and `description` from a `SKILL.md`'s YAML frontmatter, through the one parser
+/// (`skills_spec::check`). Missing or broken frontmatter gives `(None, None)`; scalars of any YAML
+/// style (plain, quoted, `>`, `|`) are flattened to one line.
 pub fn parse_frontmatter(text: &str) -> (Option<String>, Option<String>) {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let text = text.replace("\r\n", "\n");
-    let Some(rest) = text.strip_prefix("---\n") else {
-        return (None, None);
-    };
-    let end = rest
-        .find("\n---\n")
-        .or_else(|| rest.strip_suffix("\n---").map(|r| r.len()));
-    let Some(end) = end else {
-        return (None, None);
-    };
-    let Ok(docs) = YamlLoader::load_from_str(&rest[..end]) else {
-        return (None, None);
-    };
-    let Some(map) = docs.first().and_then(Yaml::as_hash) else {
-        return (None, None);
-    };
-    let get = |key: &str| -> Option<String> {
-        match map.get(&Yaml::String(key.into()))? {
-            Yaml::String(s) => Some(s.clone()),
-            Yaml::Integer(i) => Some(i.to_string()),
-            Yaml::Real(r) => Some(r.clone()),
-            Yaml::Boolean(b) => Some(b.to_string()),
-            _ => None,
-        }
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    };
-    (get("name"), get("description").map(|d| one_line(&d)))
+    match skills_spec::check("", text, true).parsed {
+        Some(p) => (p.name, p.description.map(|d| one_line(&d))),
+        None => (None, None),
+    }
 }
 
+/// The text of a `SKILL.md`, up to one byte over the cap (so the validator can say "too large").
 fn read_capped(path: &Path) -> Option<String> {
     let mut buf = Vec::new();
     fs::File::open(path)
         .ok()?
-        .take(MAX_SKILL_FILE_BYTES)
+        .take(MAX_SKILL_FILE_BYTES + 1)
         .read_to_end(&mut buf)
         .ok()?;
     // A cut can land inside a UTF-8 sequence; the frontmatter is at the top and unaffected.
@@ -147,16 +171,30 @@ fn rel(root: &Path, abs: &Path) -> Option<String> {
     Some(parts?.join("/"))
 }
 
-/// Reads the skills of `<base>/.claude/skills` and `<base>/.agents/skills`. `limit` is the vault
-/// root for vault and project folders (everything must stay inside it) and `None` for the home.
-fn scan_dir(limit: Option<&Path>, base: &Path, scope: &'static str, out: &mut Vec<DiskSkill>) {
-    for sub in SKILL_DIRS {
-        scan_folder(limit, &base.join(sub), scope, out);
+/// What a scan is for: the places it reads and what it knows about switches.
+#[derive(Clone, Copy)]
+struct Scan<'a> {
+    /// The vault root for vault and project folders (everything must stay inside it); `None` for
+    /// the home.
+    limit: Option<&'a Path>,
+    scope: &'static str,
+    /// The project folder of a `project` scan.
+    project: Option<&'a str>,
+    /// The switches, `None` when `.agents/skills` is not read at all (Skills is off).
+    user: Option<&'a Switches>,
+}
+
+/// Reads the skills of `<base>/.claude/skills` and `<base>/.agents/skills`.
+fn scan_dir(scan: Scan<'_>, base: &Path, out: &mut Vec<DiskSkill>) {
+    scan_folder(scan, &base.join(CLAUDE_DIR), true, out);
+    if scan.user.is_some() {
+        scan_folder(scan, &base.join(AGENTS_DIR), false, out);
     }
 }
 
 /// Reads the skills of one folder of skill folders (`<dir>/<name>/SKILL.md`).
-fn scan_folder(limit: Option<&Path>, folder: &Path, scope: &'static str, out: &mut Vec<DiskSkill>) {
+fn scan_folder(scan: Scan<'_>, folder: &Path, native: bool, out: &mut Vec<DiskSkill>) {
+    let limit = scan.limit;
     let Some(dir) = resolve(limit, folder).filter(|d| d.is_dir()) else {
         return;
     };
@@ -186,22 +224,61 @@ fn scan_folder(limit: Option<&Path>, folder: &Path, scope: &'static str, out: &m
         let Some(text) = read_capped(&file) else {
             continue;
         };
-        let (name, description) = parse_frontmatter(&text);
-        let name = name.filter(|n| valid_name(n)).unwrap_or(dir_name);
-        let path = match limit {
-            Some(root) => match rel(root, &file) {
-                Some(p) => p,
-                None => continue,
-            },
-            None => file.to_string_lossy().into_owned(),
+        let has_scripts = skill_dir.join("scripts").is_dir();
+        let report = skills_spec::check(&dir_name, &text, has_scripts);
+        let (name, description) = match &report.parsed {
+            Some(p) => (p.name.clone(), p.description.as_deref().map(one_line)),
+            None => (None, None),
         };
+        // a skill of Writer's storage is its folder's name (the validator wants the two equal);
+        // a native one keeps the lenient reading it always had
+        let name = if native {
+            name.filter(|n| valid_name(n))
+                .unwrap_or_else(|| dir_name.clone())
+        } else {
+            dir_name.clone()
+        };
+        let (path, key) = match limit {
+            Some(root) => {
+                let Some(p) = rel(root, &file) else {
+                    continue;
+                };
+                // the key of a switch is the folder where the skill is listed, links not followed
+                let Some(k) = rel(root, &dir.join(&dir_name)) else {
+                    continue;
+                };
+                (p, k)
+            }
+            None => (
+                file.to_string_lossy().into_owned(),
+                dir.join(&dir_name).to_string_lossy().into_owned(),
+            ),
+        };
+        let enabled = native
+            || scan.user.is_none_or(|sw| {
+                !(if scan.scope == "global" {
+                    sw.global.contains(&name)
+                } else {
+                    sw.vault.contains(&key)
+                })
+            });
+        let parsed = report.parsed.unwrap_or_default();
         out.push(DiskSkill {
             invoke: name.clone(),
             name,
             description: description.unwrap_or_default(),
-            scope,
+            scope: scan.scope,
             path,
             shadows: Vec::new(),
+            dir: key,
+            project: scan.project.map(str::to_string),
+            native,
+            enabled,
+            findings: report.findings,
+            secrets: parsed.secrets(),
+            has_scripts,
+            agent_made: parsed.created_by_agent(),
+            target: Some(skill_dir),
         });
     }
 }
@@ -214,10 +291,20 @@ fn scan_bundle(bundle: &BundleSource<'_>, out: &mut Vec<DiskSkill>) {
         return;
     };
     let from = out.len();
-    scan_folder(Some(&real), &real.join("skills"), "writer", out);
+    let scan = Scan {
+        limit: Some(&real),
+        scope: "writer",
+        project: None,
+        user: None,
+    };
+    scan_folder(scan, &real.join("skills"), true, out);
     for s in &mut out[from..] {
         s.path = real.join(&s.path).to_string_lossy().into_owned();
-        s.invoke = bundle.names.skill_name(&s.name);
+        s.dir = real.join(&s.dir).to_string_lossy().into_owned();
+        if let Some(names) = bundle.names {
+            s.invoke = names.skill_name(&s.name);
+        }
+        s.target = None;
     }
 }
 
@@ -225,22 +312,38 @@ fn scan_bundle(bundle: &BundleSource<'_>, out: &mut Vec<DiskSkill>) {
 /// skills.
 pub struct BundleSource<'a> {
     pub path: &'a Path,
-    pub names: &'a dyn SkillsAdapter,
+    /// How the chat's backend names a bundled skill; `None` for a caller that has no chat (the
+    /// Settings list), where a skill is called by its name.
+    pub names: Option<&'a dyn SkillsAdapter>,
 }
 
 /// Skills visible to a chat whose cwd is `project_path` (vault-relative) or the vault root, plus
 /// the user's global ones when `home` is given and Writer's own when `bundle` is, de-duplicated
 /// by name (Writer's over project over vault over global, `.claude` over `.agents`), sorted by
-/// name. `root` must be canonical.
-///
-/// A skill of any other place with the name of a bundled one is left out (ADR 2026-12-01: the
-/// bundle is Writer's, a copy in a vault is ignored in Writer's chats, whether Writer wrote it or
-/// not): the bundled entry stands for it and lists its path in `shadows`.
+/// name. `root` must be canonical. Every user skill is on: [`list_skills_with`] takes the
+/// switches.
 pub fn list_skills(
     root: &Path,
     project_path: Option<&str>,
     home: Option<&Path>,
     bundle: Option<&BundleSource<'_>>,
+) -> Result<Vec<DiskSkill>, SkillsError> {
+    list_skills_with(root, project_path, home, bundle, Some(&Switches::default()))
+}
+
+/// [`list_skills`] with the switches of Writer's own storage: `Some` reads `.agents/skills` and
+/// leaves out a skill that is off or has an error (a `.claude/skills` one is always listed: Claude
+/// loads it itself); `None` is the Skills feature off, where only `.claude/skills` is read.
+///
+/// A skill of any other place with the name of a bundled one is left out (ADR 2026-12-01: the
+/// bundle is Writer's, a copy in a vault is ignored in Writer's chats, whether Writer wrote it or
+/// not): the bundled entry stands for it and lists its path in `shadows`.
+pub fn list_skills_with(
+    root: &Path,
+    project_path: Option<&str>,
+    home: Option<&Path>,
+    bundle: Option<&BundleSource<'_>>,
+    user: Option<&Switches>,
 ) -> Result<Vec<DiskSkill>, SkillsError> {
     let mut found = Vec::new();
     if let Some(bundle) = bundle {
@@ -249,13 +352,33 @@ pub fn list_skills(
     if let Some(p) = project_path.map(str::trim).filter(|p| !p.is_empty()) {
         let confined = vault_ops::confine(root, p)?;
         if confined.abs.is_dir() {
-            scan_dir(Some(root), &confined.abs, "project", &mut found);
+            let scan = Scan {
+                limit: Some(root),
+                scope: "project",
+                project: Some(p),
+                user,
+            };
+            scan_dir(scan, &confined.abs, &mut found);
         }
     }
-    scan_dir(Some(root), root, "vault", &mut found);
+    let vault = Scan {
+        limit: Some(root),
+        scope: "vault",
+        project: None,
+        user,
+    };
+    scan_dir(vault, root, &mut found);
     if let Some(home) = home {
-        scan_dir(None, home, "global", &mut found);
+        let global = Scan {
+            limit: None,
+            scope: "global",
+            project: None,
+            user,
+        };
+        scan_dir(global, home, &mut found);
     }
+    // a skill that is off or invalid never takes the place of another of its name
+    found.retain(|s| s.native || s.scope == "writer" || s.handed());
     let mut out: Vec<DiskSkill> = Vec::new();
     let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for s in found {
@@ -269,6 +392,128 @@ pub fn list_skills(
         }
     }
     out.sort_by_key(|a| a.name.to_lowercase());
+    Ok(out)
+}
+
+/// The skills of `list` (from [`list_skills_with`]) a chat is handed: the folders of Writer's
+/// storage that are on and valid, and whose name is not a bundled one (`bundled`: the names in
+/// Writer's bundle, which stand for any copy).
+pub fn user_links(list: &[DiskSkill], bundled: &[String]) -> Vec<UserSkillLink> {
+    list.iter()
+        .filter(|s| s.handed() && !bundled.contains(&s.name))
+        .filter_map(|s| {
+            Some(UserSkillLink {
+                name: s.name.clone(),
+                dir: s.target.clone()?,
+            })
+        })
+        .collect()
+}
+
+/// What a chat is handed of Writer's storage: the folder of links, and the global skills a
+/// backend that loads `~/.agents/skills` by itself must be told to refuse.
+#[derive(Debug, Default)]
+pub struct UserSkillSet {
+    /// `None` when no skill is on.
+    pub folder: Option<crate::managed_skills::UserSkills>,
+    /// Names of global skills of Writer's storage that are off or invalid, and that no handed
+    /// skill (of another place) or bundled skill carries the name of: refusing the name would
+    /// refuse that one too.
+    pub denied: Vec<String>,
+}
+
+/// The names to refuse: the global skills of `list` that Writer does not hand over, minus the
+/// names it does hand over (from any place) or bundles.
+pub fn denied_globals(list: &[DiskSkill], bundled: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = list
+        .iter()
+        .filter(|s| s.scope == "global" && !s.native && !s.handed())
+        .map(|s| s.name.clone())
+        .filter(|n| !bundled.contains(n) && !list.iter().any(|o| o.handed() && o.name == *n))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The folder of links a chat starting in `project` of the vault `root` is handed (ADR 2026-12-02):
+/// the skills of Writer's storage that are on and valid, in `data_dir`, with a name no bundled
+/// skill has, and the global skills to refuse. The one function `agent_start` and the tests share.
+pub fn user_skills_folder(
+    data_dir: &Path,
+    root: &Path,
+    project: Option<&str>,
+    home: Option<&Path>,
+    switches: &Switches,
+) -> Result<UserSkillSet, String> {
+    let bundled: Vec<String> = crate::managed_skills::Bundle::open(data_dir)
+        .map(|b| b.skills().to_vec())
+        .unwrap_or_default();
+    let listed =
+        list_skills_with(root, project, home, None, Some(switches)).map_err(|e| e.to_string())?;
+    // every skill with its switch and findings (the listing above leaves the off and invalid ones
+    // out), for the names to refuse
+    let projects: Vec<String> = project.map(String::from).into_iter().collect();
+    let all = inventory(root, &projects, home, None, switches).map_err(|e| e.to_string())?;
+    Ok(UserSkillSet {
+        folder: crate::managed_skills::ensure_user_skills(
+            data_dir,
+            &user_links(&listed, &bundled),
+        )?,
+        denied: denied_globals(&all, &bundled),
+    })
+}
+
+/// Gives the user skills of `list` the name their backend takes (`SkillsAdapter::user_skill_name`):
+/// what the `/` menu inserts and matches the backend's own row by.
+pub fn name_user_skills(list: &mut [DiskSkill], names: &dyn SkillsAdapter) {
+    for s in list.iter_mut().filter(|s| s.handed()) {
+        s.invoke = names.user_skill_name(&s.name);
+    }
+}
+
+/// Every skill of the vault, the given projects and the home, with its switch and findings, none
+/// left out and none de-duplicated: Settings > Skills (the bundled ones last). `root` must be
+/// canonical.
+pub fn inventory(
+    root: &Path,
+    projects: &[String],
+    home: Option<&Path>,
+    bundle: Option<&BundleSource<'_>>,
+    switches: &Switches,
+) -> Result<Vec<DiskSkill>, SkillsError> {
+    let mut out = Vec::new();
+    for p in projects {
+        let confined = vault_ops::confine(root, p)?;
+        if confined.abs.is_dir() {
+            let scan = Scan {
+                limit: Some(root),
+                scope: "project",
+                project: Some(p),
+                user: Some(switches),
+            };
+            scan_dir(scan, &confined.abs, &mut out);
+        }
+    }
+    let vault = Scan {
+        limit: Some(root),
+        scope: "vault",
+        project: None,
+        user: Some(switches),
+    };
+    scan_dir(vault, root, &mut out);
+    if let Some(home) = home {
+        let global = Scan {
+            limit: None,
+            scope: "global",
+            project: None,
+            user: Some(switches),
+        };
+        scan_dir(global, home, &mut out);
+    }
+    if let Some(bundle) = bundle {
+        scan_bundle(bundle, &mut out);
+    }
     Ok(out)
 }
 
@@ -513,7 +758,7 @@ mod tests {
             ),
             (
                 ".agents/skills/g-agents/SKILL.md",
-                "---\nname: g-agents\n---\n",
+                "---\nname: g-agents\ndescription: In .agents\n---\n",
             ),
             (
                 ".claude/skills/clash/SKILL.md",
@@ -610,7 +855,8 @@ mod tests {
         )
         .unwrap();
         let text = read_capped(&d.join("SKILL.md")).unwrap();
-        assert!(text.len() as u64 <= MAX_SKILL_FILE_BYTES);
+        // one byte over the cap is read, so the validator can say "too large"
+        assert!(text.len() as u64 <= MAX_SKILL_FILE_BYTES + 1);
         assert_eq!(parse_frontmatter(&text).0.as_deref(), Some("big"));
     }
     /// A backend that names a skill by its name (OpenCode's way).
@@ -626,10 +872,22 @@ mod tests {
         fn skill_name(&self, name: &str) -> String {
             name.to_string()
         }
+        fn launch_user_skills(
+            &self,
+            _: &crate::managed_skills::UserSkills,
+        ) -> super::super::skills_wiring::SkillsLaunch {
+            unreachable!("the list never launches")
+        }
+        fn user_skill_name(&self, name: &str) -> String {
+            name.to_string()
+        }
     }
 
     fn src<'a>(path: &'a Path, names: &'a dyn SkillsAdapter) -> BundleSource<'a> {
-        BundleSource { path, names }
+        BundleSource {
+            path,
+            names: Some(names),
+        }
     }
 
     /// A bundle folder as `managed_skills::ensure_bundle` writes it, with synthetic skills.
@@ -665,7 +923,7 @@ mod tests {
             &root,
             ".agents/skills",
             "writer-cli",
-            "name: writer-cli\nwriter-managed: true",
+            "name: writer-cli\ndescription: managed copy\nwriter-managed: true",
         );
         skill(
             &root,
@@ -735,5 +993,172 @@ mod tests {
             got.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
             ["writer-cli"]
         );
+    }
+
+    // ---- Writer's storage (ADR 2026-12-02): `.agents/skills`, the switches and the validator -------
+
+    fn good(root: &Path, base: &str, name: &str) {
+        skill(
+            root,
+            base,
+            name,
+            &format!("name: {name}\ndescription: Does a thing. Use when asked."),
+        );
+        fs::create_dir_all(root.join(base).join(name).join("scripts")).unwrap();
+    }
+
+    #[test]
+    fn writer_storage_is_listed_only_while_the_feature_answers_and_native_skills_always() {
+        let (_t, root) = vault();
+        good(&root, ".agents/skills", "mine");
+        good(&root, ".claude/skills", "native");
+        // Skills off (no switches): `.agents/skills` is not read at all, `.claude/skills` is as it was
+        let off = list_skills_with(&root, None, None, None, None).unwrap();
+        assert_eq!(
+            off.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["native"]
+        );
+        assert!(off[0].native && off[0].enabled);
+        let on = list_skills_with(&root, None, None, None, Some(&Switches::default())).unwrap();
+        assert_eq!(
+            on.iter()
+                .map(|s| (s.name.as_str(), s.native))
+                .collect::<Vec<_>>(),
+            [("mine", false), ("native", true)]
+        );
+    }
+
+    #[test]
+    fn a_skill_that_is_off_or_invalid_is_not_listed_or_handed_and_never_shadows_another() {
+        let (_t, root) = vault();
+        good(&root, ".agents/skills", "on");
+        good(&root, ".agents/skills", "off");
+        skill(&root, ".agents/skills", "bad", "name: Bad\ndescription: x");
+        skill(&root, ".agents/skills", "nodesc", "name: nodesc");
+        // an invalid project skill does not hide the vault skill of its name
+        good(&root, ".agents/skills", "dup");
+        fs::create_dir_all(root.join("P")).unwrap();
+        skill(&root, "P/.agents/skills", "dup", "name: dup");
+        let mut sw = Switches::default();
+        crate::skills_state::set_vault(&root, ".agents/skills/off", false).unwrap();
+        sw.vault = crate::skills_state::read_vault(&root);
+        let got = list_skills_with(&root, Some("P"), None, None, Some(&sw)).unwrap();
+        let names: Vec<_> = got.iter().map(|s| (s.name.as_str(), s.scope)).collect();
+        assert_eq!(names, [("dup", "vault"), ("on", "vault")]);
+        let links = user_links(&got, &["on".to_string()]);
+        assert_eq!(
+            links.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+            ["dup"]
+        );
+        // the inventory keeps every one, with its switch and what the validator found
+        let all = inventory(&root, &["P".to_string()], None, None, &sw).unwrap();
+        let by = |n: &str, scope: &str| {
+            all.iter()
+                .find(|s| s.name == n && s.scope == scope)
+                .unwrap()
+        };
+        assert!(!by("off", "vault").enabled && by("off", "vault").findings.is_empty());
+        assert!(by("bad", "vault")
+            .findings
+            .iter()
+            .any(|f| f.code == "name-chars"));
+        assert!(by("nodesc", "vault")
+            .findings
+            .iter()
+            .any(|f| f.code == "description-missing"));
+        assert!(by("dup", "project").findings.iter().any(|f| f.is_error()));
+        assert_eq!(by("dup", "project").project.as_deref(), Some("P"));
+        assert!(!by("off", "vault").handed() && by("on", "vault").handed());
+        assert_eq!(by("on", "vault").dir, ".agents/skills/on");
+        assert!(by("on", "vault").has_scripts);
+    }
+
+    #[test]
+    fn a_global_skill_is_switched_by_its_name_and_a_claude_one_cannot_be() {
+        let (_t, root) = vault();
+        let (_h, home) = home_with(&[
+            (
+                ".agents/skills/g/SKILL.md",
+                "---\nname: g\ndescription: global one\n---\n",
+            ),
+            (
+                ".claude/skills/n/SKILL.md",
+                "---\nname: n\ndescription: native one\n---\n",
+            ),
+        ]);
+        let mut sw = Switches::default();
+        let all = |sw: &Switches| inventory(&root, &[], Some(&home), None, sw).unwrap();
+        assert!(all(&sw).iter().all(|s| s.enabled));
+        let data = tempfile::tempdir().unwrap();
+        crate::skills_state::set_global(data.path(), "g", false).unwrap();
+        crate::skills_state::set_global(data.path(), "n", false).unwrap();
+        sw.global = crate::skills_state::read_global(data.path());
+        let rows = all(&sw);
+        let g = rows.iter().find(|s| s.name == "g").unwrap();
+        let n = rows.iter().find(|s| s.name == "n").unwrap();
+        assert!(!g.enabled && n.enabled && n.native);
+        assert!(g.dir.starts_with(home.to_str().unwrap()));
+    }
+
+    #[test]
+    fn user_skills_take_the_backends_name_for_them() {
+        let (_t, root) = vault();
+        good(&root, ".agents/skills", "mine");
+        good(&root, ".claude/skills", "native");
+        let mut got = list_skills(&root, None, None, None).unwrap();
+        name_user_skills(&mut got, &ClaudeAdapter);
+        let invoke =
+            |got: &[DiskSkill], n: &str| got.iter().find(|s| s.name == n).unwrap().invoke.clone();
+        // Claude reaches Writer's storage through a plugin named `skills`; its own folder by name
+        assert_eq!(invoke(&got, "mine"), "skills:mine");
+        assert_eq!(invoke(&got, "native"), "native");
+        name_user_skills(&mut got, &PlainNames);
+        assert_eq!(invoke(&got, "mine"), "mine");
+    }
+
+    #[test]
+    fn global_skills_that_are_off_or_invalid_are_denied_unless_a_handed_skill_has_the_name() {
+        let (_t, root) = vault();
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let ok = "name: n\ndescription: fine";
+        for n in ["off", "fine", "shared"] {
+            skill(
+                &home,
+                ".agents/skills",
+                n,
+                &ok.replace("n\n", &format!("{n}\n")),
+            );
+        }
+        skill(
+            &home,
+            ".agents/skills",
+            "broken",
+            "name: Broken\ndescription: x",
+        );
+        skill(
+            &home,
+            ".claude/skills",
+            "native",
+            "name: native\ndescription: x",
+        );
+        // a handed vault skill carries the name `shared`: refusing the name would refuse it too
+        skill(
+            &root,
+            ".agents/skills",
+            "shared",
+            "name: shared\ndescription: x",
+        );
+        let mut sw = Switches::default();
+        crate::skills_state::set_global(data.path(), "off", false).unwrap();
+        crate::skills_state::set_global(data.path(), "shared", false).unwrap();
+        sw.global = crate::skills_state::read_global(data.path());
+        let set = user_skills_folder(data.path(), &root, None, Some(&home), &sw).unwrap();
+        // off and invalid are refused by name; a native skill cannot be switched, so it is not
+        assert_eq!(set.denied, ["broken", "off"]);
+        // what is handed: the vault's `shared`, and the global `fine`
+        let handed = set.folder.unwrap();
+        assert_eq!(handed.skills(), ["fine", "shared"]);
     }
 }

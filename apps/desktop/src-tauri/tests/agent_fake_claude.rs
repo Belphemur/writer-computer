@@ -451,7 +451,7 @@ fn a_chat_searches_through_the_writer_mcp_server() {
         agents: None,
         memory_dir: None,
         mcp: Some(&wiring),
-        skills: None,
+        skills: &[],
     })
     .unwrap();
     assert!(

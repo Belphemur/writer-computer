@@ -31,7 +31,7 @@ use crate::agent::mcp_menu::{Applies, SwitchSpec};
 use crate::agent::mcp_wiring::{server_key, Launch, McpWiring, ToolsAdapter};
 use crate::agent::permission_update::rule_json;
 use crate::agent::project::{AGENTS_FILE, CLAUDE_FILE};
-use crate::agent::skills::SKILL_DIRS;
+use crate::agent::skills::NATIVE_SKILL_DIRS;
 use crate::agent::skills_wiring::SkillsLaunch;
 use crate::agent::tool_table::{Kind, Role, ToolTable};
 use crate::cli::mcp::SERVER_NAME;
@@ -118,6 +118,30 @@ fn deny_shell(agents: &mut Map<String, Value>, table: &ToolTable, patterns: &[St
             .any(|r| (r["action"] == "*" || r["action"] == shell) && r["effect"] != "deny");
         if reaches_shell {
             rules.extend(patterns.iter().map(|p| rule_json(shell, p, "deny")));
+        }
+    }
+}
+
+/// Appends a deny of the skill tool for each of `names` (`~/.agents/skills` is read by OpenCode
+/// itself: a global skill the user switched off, or that is invalid, would otherwise load) to
+/// every agent whose list allows or asks for the skill action, by name or through the wildcard.
+/// The denies come last (the last match wins), after the head of the list, so no allow out-ranks
+/// them; the resource is the skill's name. An agent that denies the tool already gets none.
+fn deny_skills(agents: &mut Map<String, Value>, table: &ToolTable, names: &[String]) {
+    if names.is_empty() {
+        return;
+    }
+    for action in table.names_of(Role::Skill) {
+        for def in agents.values_mut() {
+            let Some(rules) = def.get_mut("permissions").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            let reaches = rules
+                .iter()
+                .any(|r| (r["action"] == "*" || r["action"] == action) && r["effect"] != "deny");
+            if reaches {
+                rules.extend(names.iter().map(|n| rule_json(action, n, "deny")));
+            }
         }
     }
 }
@@ -226,7 +250,9 @@ pub fn discover(root: &Path) -> Discovered {
             .iter()
             .filter_map(|f| found(f, false))
             .collect(),
-        skills: SKILL_DIRS
+        // only the folders a backend reads on its own: Writer's storage (`.agents/skills`) reaches a
+        // chat through the user-skills folder of its start (ADR 2026-12-02), switched and validated
+        skills: NATIVE_SKILL_DIRS
             .iter()
             .filter_map(|d| found(d, true))
             .filter(|abs| {
@@ -270,6 +296,13 @@ pub struct Overrides {
     pub foreign_agents: Vec<String>,
     /// Provider ids switched off.
     pub providers_off: Vec<String>,
+    /// The `skills` paths of the user skills of every chat that is live on the server: one server
+    /// is shared by the chats of a window, so its paths are the union of theirs (the vault's and
+    /// the global skills that are on, and the project skills of each chat's project), rebuilt at
+    /// each chat's start and end. Placed before the bundle, which stays last.
+    pub user_skills: Vec<String>,
+    /// The paths of Writer's bundle of the live chats, kept last in `skills`.
+    pub bundle_skills: Vec<String>,
 }
 
 /// The one list of the agents [`overrides`] disables: the built-in ones, OpenCode's title agent
@@ -348,6 +381,27 @@ pub fn overrides(mut doc: Value, o: &Overrides) -> Value {
                 .entry(id)
                 .or_insert_with(|| json!({"disabled": true}));
         }
+    }
+    if !o.user_skills.is_empty() || !o.bundle_skills.is_empty() {
+        // what the document lists, minus the bundle: the vault's own folders; then every chat's
+        // user skills; the bundle last (of two names OpenCode keeps the last)
+        let mut paths: Vec<Value> = root
+            .get("skills")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| {
+                !p.as_str()
+                    .is_some_and(|s| o.bundle_skills.iter().any(|b| b == s))
+            })
+            .collect();
+        for p in o.user_skills.iter().chain(&o.bundle_skills) {
+            if !paths.iter().any(|x| x.as_str() == Some(p)) {
+                paths.push(json!(p));
+            }
+        }
+        root.insert("skills".into(), Value::Array(paths));
     }
     let on: BTreeSet<String> = o.mcp_on.iter().map(|n| server_key(n)).collect();
     let mcp = root.entry("mcp").or_insert_with(|| json!({}));
@@ -449,8 +503,13 @@ pub struct ConfigInput<'a> {
     pub roles: Option<&'a str>,
     /// Writer's MCP server (the adapter's fragment and its read tools); `None` without launcher.
     pub mcp: Option<&'a McpWiring>,
-    /// How Writer's skill bundle is handed over (`SkillsAdapter::launch`); `None` without one.
-    pub skills: Option<&'a SkillsLaunch>,
+    /// How Writer's skill bundle is handed over (`SkillsAdapter::launch_bundle`); empty without
+    /// one. The chat's user skills are not here: the server adds those of every live chat
+    /// ([`Overrides::user_skills`]).
+    pub skills: &'a [SkillsLaunch],
+    /// Global skills of Writer's storage that OpenCode would load by itself and Writer does not
+    /// hand over: each becomes a `skill` deny on every agent that can reach the skill tool.
+    pub skills_denied: &'a [String],
     pub found: &'a Discovered,
 }
 
@@ -469,6 +528,28 @@ fn merge(into: &mut Value, from: Value) {
         }
         (slot, v) => *slot = v,
     }
+}
+
+/// The `skills` paths a backend launch carries (OpenCode's launches are config fragments with a
+/// `skills` array; any other shape carries none).
+pub fn launch_paths(launches: &[SkillsLaunch]) -> Vec<String> {
+    launches
+        .iter()
+        .filter_map(|l| match l {
+            Launch::Config(fragment) => serde_json::from_str::<Value>(fragment).ok(),
+            _ => None,
+        })
+        .flat_map(|f| {
+            f.get("skills")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|p| p.as_str().map(String::from))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+        .collect()
 }
 
 /// The config document. Deterministic: the same input is the same text, so a rewrite that changes
@@ -514,6 +595,7 @@ pub fn build(input: &ConfigInput<'_>) -> Value {
         agents.extend(roles);
     }
     deny_shell(&mut agents, input.table, shell_denied);
+    deny_skills(&mut agents, input.table, input.skills_denied);
     let mut doc = json!({
         "permissions": [rule("*", "ask")],
         "default_agent": AGENT,
@@ -527,20 +609,12 @@ pub fn build(input: &ConfigInput<'_>) -> Value {
     if !input.found.instructions.is_empty() {
         doc["instructions"] = json!(input.found.instructions);
     }
-    // the vault's skill folders, then Writer's bundle. Of two skills with one name OpenCode keeps
-    // the LAST one (probed with 2.4.3, spec "Config"), so a vault copy of a bundled skill's name
-    // never stands in for Writer's own: the bundle goes after the vault folders.
+    // the vault's own skill folders, then Writer's bundle. Of two skills with one name OpenCode
+    // keeps the LAST one (probed with 2.4.3, spec "Config"), so a copy of a bundled skill's name
+    // never stands in for Writer's own: the bundle goes last. The chats' user skills go between
+    // the two, added by the server for every live chat ([`overrides`]).
     let mut skill_paths: Vec<Value> = input.found.skills.iter().map(|s| json!(s)).collect();
-    if let Some(Launch::Config(fragment)) = input.skills {
-        if let Ok(Value::Object(f)) = serde_json::from_str::<Value>(fragment) {
-            skill_paths.extend(
-                f.get("skills")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default(),
-            );
-        }
-    }
+    skill_paths.extend(launch_paths(input.skills).into_iter().map(|p| json!(p)));
     if !skill_paths.is_empty() {
         doc["skills"] = Value::Array(skill_paths);
     }
@@ -600,7 +674,8 @@ mod tests {
             table: table(),
             roles: roles.as_deref(),
             mcp: mcp.as_ref(),
-            skills: None,
+            skills: &[],
+            skills_denied: &[],
             found: &Discovered {
                 instructions: vec!["/vault/AGENTS.md".into(), "/vault/CLAUDE.md".into()],
                 skills: vec![
@@ -638,12 +713,13 @@ mod tests {
         use crate::agent::skills_wiring::SkillsAdapter;
         let bundle = crate::managed_skills::Bundle::at("/app data/agent-skills/writer", &[]);
         let launch = OpencodeAdapter.launch_bundle(&bundle);
-        let doc_of = |skills: Vec<String>, launch: Option<&SkillsLaunch>| {
+        let doc_of = |skills: Vec<String>, launch: &[SkillsLaunch]| {
             build(&ConfigInput {
                 table: table(),
                 roles: None,
                 mcp: None,
                 skills: launch,
+                skills_denied: &[],
                 found: &Discovered {
                     instructions: vec![],
                     skills,
@@ -654,7 +730,7 @@ mod tests {
             "/vault/.claude/skills".to_string(),
             "/vault/.agents/skills".to_string(),
         ];
-        let doc = doc_of(both.clone(), Some(&launch));
+        let doc = doc_of(both.clone(), std::slice::from_ref(&launch));
         assert_eq!(
             doc["skills"],
             json!([
@@ -664,16 +740,113 @@ mod tests {
             ])
         );
         assert_eq!(
-            doc_of(vec![], Some(&launch))["skills"],
+            doc_of(vec![], std::slice::from_ref(&launch))["skills"],
             json!(["/app data/agent-skills/writer/skills"])
         );
         // without a bundle the document is what it was
-        assert_eq!(doc_of(both.clone(), None)["skills"], json!(both));
-        assert!(doc_of(vec![], None).get("skills").is_none());
+        assert_eq!(doc_of(both.clone(), &[])["skills"], json!(both));
+        assert!(doc_of(vec![], &[]).get("skills").is_none());
         let mut plain = doc.clone();
         plain["skills"] = json!(both);
-        assert_eq!(plain, doc_of(both, None));
+        assert_eq!(plain, doc_of(both, &[]));
         assert_eq!(OpencodeAdapter.skill_name("writer-python"), "writer-python");
+    }
+
+    /// ADR 2026-12-02: the chats' user skills sit between the vault's own folders and Writer's
+    /// bundle (the last of two names wins), the vault's `.agents/skills` is not a path of its own,
+    /// and one server's paths are the union of its live chats' (two chats in two projects).
+    #[test]
+    fn the_user_skills_of_every_live_chat_come_before_the_bundle() {
+        use crate::agent::skills_wiring::SkillsAdapter;
+        let bundle = crate::managed_skills::Bundle::at("/app data/agent-skills/writer", &[]);
+        let launches = [OpencodeAdapter.launch_bundle(&bundle)];
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".agents/skills")).unwrap();
+        std::fs::create_dir_all(root.join(".claude/skills")).unwrap();
+        let doc = build(&ConfigInput {
+            table: table(),
+            roles: None,
+            mcp: None,
+            skills: &launches,
+            skills_denied: &[],
+            found: &discover(&root),
+        });
+        let native = root.join(".claude/skills").to_string_lossy().into_owned();
+        assert_eq!(
+            doc["skills"],
+            json!([native, "/app data/agent-skills/writer/skills"])
+        );
+        // chat A in project A and chat B in project B: both folders, the bundle still last
+        let with = |users: &[&str]| {
+            overrides(
+                doc.clone(),
+                &Overrides {
+                    user_skills: users.iter().map(|s| s.to_string()).collect(),
+                    bundle_skills: vec!["/app data/agent-skills/writer/skills".into()],
+                    ..Overrides::default()
+                },
+            )["skills"]
+                .clone()
+        };
+        assert_eq!(
+            with(&["/d/user-a/skills", "/d/user-b/skills"]),
+            json!([
+                native,
+                "/d/user-a/skills",
+                "/d/user-b/skills",
+                "/app data/agent-skills/writer/skills"
+            ])
+        );
+        // chat A ended: only B's remain
+        assert_eq!(
+            with(&["/d/user-b/skills"]),
+            json!([
+                native,
+                "/d/user-b/skills",
+                "/app data/agent-skills/writer/skills"
+            ])
+        );
+        assert_eq!(
+            OpencodeAdapter.user_skill_name("jira-sprint"),
+            "jira-sprint"
+        );
+    }
+
+    /// `~/.agents/skills` is read by OpenCode itself: a global skill that is off or invalid is
+    /// refused by name for every agent that can reach the skill tool, after the head of its list.
+    #[test]
+    fn a_global_skill_that_is_off_is_denied_to_every_agent_that_reaches_the_skill_tool() {
+        let doc = build(&ConfigInput {
+            table: table(),
+            roles: Some(
+                r#"{"worker":{"mode":"subagent","permissions":[{"action":"*","resource":"*","effect":"deny"}]}}"#,
+            ),
+            mcp: None,
+            skills: &[],
+            skills_denied: &["old-skill".to_string()],
+            found: &Discovered::default(),
+        });
+        let skill = table().names_of(Role::Skill)[0];
+        let deny = json!({"action": skill, "resource": "old-skill", "effect": "deny"});
+        let rules = doc["agents"][AGENT]["permissions"].as_array().unwrap();
+        // the head of the list is untouched and the deny is last (the last match wins)
+        assert_eq!(rules.last().unwrap(), &deny);
+        assert!(rules.len() > 2);
+        // an agent that denies everything already refuses it, and gets no rule of its own
+        let worker = doc["agents"]["worker"]["permissions"].as_array().unwrap();
+        assert!(!worker.contains(&deny));
+        // nothing denied: nothing added
+        let plain = build(&ConfigInput {
+            table: table(),
+            roles: None,
+            mcp: None,
+            skills: &[],
+            skills_denied: &[],
+            found: &Discovered::default(),
+        });
+        let rules = plain["agents"][AGENT]["permissions"].as_array().unwrap();
+        assert!(rules.iter().all(|r| r["resource"] != "old-skill"));
     }
 
     #[test]
@@ -766,7 +939,8 @@ mod tests {
             table: table(),
             roles: Some(&shelly),
             mcp: mcp.as_ref(),
-            skills: None,
+            skills: &[],
+            skills_denied: &[],
             found: &Discovered::default(),
         });
         let perms = |n: &str| doc["agents"][n]["permissions"].as_array().unwrap().clone();
@@ -788,7 +962,8 @@ mod tests {
             table: table(),
             roles: None,
             mcp: None,
-            skills: None,
+            skills: &[],
+            skills_denied: &[],
             found: &Discovered::default(),
         });
         assert!(plain["agents"][AGENT]["permissions"]
@@ -976,6 +1151,7 @@ mod tests {
             mcp_known: vec!["g-a".into(), "g-b".into(), "my.srv".into(), "writer".into()],
             foreign_agents: vec!["g-prim".into(), "build".into(), "writer".into()],
             providers_off: vec!["fake-b".into()],
+            ..Overrides::default()
         }
     }
 
@@ -1038,7 +1214,8 @@ mod tests {
             table: table(),
             roles: None,
             mcp: None,
-            skills: None,
+            skills: &[],
+            skills_denied: &[],
             found: &Discovered::default(),
         });
         let doc = overrides(bare, &known);
@@ -1361,10 +1538,12 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         assert_eq!(discover(&root), Discovered::default());
         std::fs::write(root.join("AGENTS.md"), "x").unwrap();
+        std::fs::create_dir_all(root.join(".claude/skills")).unwrap();
         std::fs::create_dir_all(root.join(".agents/skills")).unwrap();
         let d = discover(&root);
         assert_eq!(d.instructions, [root.join("AGENTS.md").to_string_lossy()]);
-        assert_eq!(d.skills, [root.join(".agents/skills").to_string_lossy()]);
+        // `.agents/skills` is not here: the user-skills folder of the chat carries it, switched
+        assert_eq!(d.skills, [root.join(".claude/skills").to_string_lossy()]);
         #[cfg(unix)]
         {
             let outside = tempfile::tempdir().unwrap();
@@ -1383,42 +1562,29 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(outside.path().join("evil")).unwrap();
         std::fs::write(outside.path().join("evil/SKILL.md"), "x").unwrap();
-        for dir in [".agents/skills", ".claude/skills"] {
-            std::fs::create_dir_all(root.join(dir).join("fine")).unwrap();
-            std::fs::write(root.join(dir).join("fine/SKILL.md"), "x").unwrap();
-        }
-        let both = [
-            root.join(".claude/skills").to_string_lossy().into_owned(),
-            root.join(".agents/skills").to_string_lossy().into_owned(),
-        ];
-        assert_eq!(discover(&root).skills, both);
+        let claude = root.join(".claude/skills");
+        std::fs::create_dir_all(claude.join("fine")).unwrap();
+        std::fs::write(claude.join("fine/SKILL.md"), "x").unwrap();
+        let only = [claude.to_string_lossy().into_owned()];
+        assert_eq!(discover(&root).skills, only);
         // a skill that is a link to a folder inside the vault is fine
         std::fs::create_dir_all(root.join("shared")).unwrap();
-        std::os::unix::fs::symlink(root.join("shared"), root.join(".claude/skills/inner")).unwrap();
-        assert_eq!(discover(&root).skills, both);
-        // a skill folder that is a link out: only that skill folder (here the whole of
-        // `.agents/skills`) goes, not the other one
-        std::os::unix::fs::symlink(
-            outside.path().join("evil"),
-            root.join(".agents/skills/evil"),
-        )
-        .unwrap();
-        assert_eq!(discover(&root).skills, [both[0].clone()]);
-        // a link out inside a skill's own folder counts too
+        std::os::unix::fs::symlink(root.join("shared"), claude.join("inner")).unwrap();
+        assert_eq!(discover(&root).skills, only);
+        // a link out inside a skill's own folder drops the folder
         std::os::unix::fs::symlink(
             outside.path().join("evil/SKILL.md"),
-            root.join(".claude/skills/fine/extra.md"),
+            claude.join("fine/extra.md"),
         )
         .unwrap();
         assert!(discover(&root).skills.is_empty());
-        std::fs::remove_file(root.join(".claude/skills/fine/extra.md")).unwrap();
-        std::fs::remove_file(root.join(".agents/skills/evil")).unwrap();
-        assert_eq!(discover(&root).skills, both);
+        std::fs::remove_file(claude.join("fine/extra.md")).unwrap();
+        assert_eq!(discover(&root).skills, only);
         // a link to a folder inside the vault is walked: a link out in it drops the folder
         std::os::unix::fs::symlink(outside.path().join("evil"), root.join("shared/out")).unwrap();
-        assert_eq!(discover(&root).skills, [both[1].clone()]);
+        assert!(discover(&root).skills.is_empty());
         std::fs::remove_file(root.join("shared/out")).unwrap();
-        assert_eq!(discover(&root).skills, both);
+        assert_eq!(discover(&root).skills, only);
     }
 
     /// Ordinary hidden files and odd entries never drop a skill folder.

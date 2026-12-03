@@ -15,7 +15,7 @@
 //! literal (a test scan of `agent/` says so, `boundary_tests.rs`).
 
 use super::mcp_wiring::Launch;
-use crate::managed_skills::Bundle;
+use crate::managed_skills::{Bundle, UserSkills};
 
 /// How a backend takes the bundle: what it adds to the process or the config it starts.
 pub type SkillsLaunch = Launch;
@@ -31,6 +31,16 @@ pub trait SkillsAdapter: std::fmt::Debug {
     /// How the backend names a bundled skill to the model and to the user (Claude:
     /// `writer:<name>`, the plugin's namespace; OpenCode: `<name>`).
     fn skill_name(&self, name: &str) -> String;
+
+    /// How the backend is handed the chat's user skills (ADR 2026-12-02): the folder of links to
+    /// the vault's, the project's and the home's skills that are on and valid
+    /// (`managed_skills::UserSkills`). Beside the bundle, never instead of it (Claude: a second
+    /// `--plugin-dir`; OpenCode: the folder's `skills` path in the config).
+    fn launch_user_skills(&self, skills: &UserSkills) -> SkillsLaunch;
+
+    /// How the backend names one of those skills to the model and the user (Claude:
+    /// `skills:<name>`, the plugin's namespace; OpenCode: `<name>`).
+    fn user_skill_name(&self, name: &str) -> String;
 }
 
 /// The paths a launch carries, whatever its shape: the argv values or the config text. For the

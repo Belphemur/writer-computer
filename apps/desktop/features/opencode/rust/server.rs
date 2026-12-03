@@ -436,6 +436,10 @@ struct Inner {
     base: Mutex<Option<Value>>,
     /// The switches, read at every write.
     switches: Mutex<Option<SwitchSource>>,
+    /// The skills each live chat was started with, by the chat's key: the config's `skills` paths
+    /// are the union of them (one server is shared by the chats of a window), so a chat of
+    /// another project never replaces the project skills of the first.
+    chat_skills: Mutex<std::collections::BTreeMap<u64, ChatSkills>>,
     /// What the server found of the user's config: server names and the agents that must go.
     learned: Mutex<Learned>,
     /// The text of the config file the process was launched with, then read again at: what it
@@ -505,6 +509,15 @@ enum Reload {
     WhenIdle,
 }
 
+/// The `skills` paths one chat was started with.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatSkills {
+    /// Its user skills folder (the vault's, the global and its project's skills that are on).
+    pub user: Vec<String>,
+    /// Writer's bundle, kept last.
+    pub bundle: Vec<String>,
+}
+
 pub struct OpencodeServer {
     inner: Arc<Inner>,
 }
@@ -533,6 +546,7 @@ impl OpencodeServer {
                 written: Mutex::new(None),
                 base: Mutex::new(None),
                 switches: Mutex::new(None),
+                chat_skills: Mutex::new(Default::default()),
                 learned: Mutex::new(Learned::default()),
                 loaded: Mutex::new(None),
                 expect: Mutex::new(Expectation::default()),
@@ -848,6 +862,12 @@ impl OpencodeServer {
         self.inner.untracked.lock().insert(session.to_string());
     }
 
+    /// The skills of chat `key`, before the config is written for its start. The paths of every
+    /// live chat are in the file; [`OpencodeServer::release`] takes them out again.
+    pub fn set_chat_skills(&self, key: u64, skills: ChatSkills) {
+        self.inner.chat_skills.lock().insert(key, skills);
+    }
+
     /// Where the user's switches come from (set once by the owner, before the first write).
     pub fn on_switches(&self, source: SwitchSource) {
         *self.inner.switches.lock() = Some(source);
@@ -888,6 +908,19 @@ impl OpencodeServer {
             .map(|f| f())
             .unwrap_or_default();
         let sw = Switches::new(&config::MCP_SWITCHES, stored.mcp_on);
+        let (mut user_skills, mut bundle_skills) = (Vec::new(), Vec::new());
+        for chat in self.inner.chat_skills.lock().values() {
+            for (list, paths) in [
+                (&mut user_skills, &chat.user),
+                (&mut bundle_skills, &chat.bundle),
+            ] {
+                for p in paths {
+                    if !list.contains(p) {
+                        list.push(p.clone());
+                    }
+                }
+            }
+        }
         let learned = self.inner.learned.lock();
         let known: Vec<String> = learned.mcp.iter().cloned().collect();
         // the known servers that are on, and the switched-on keys the server has not named (yet)
@@ -898,6 +931,8 @@ impl OpencodeServer {
             mcp_known: known,
             foreign_agents: learned.agents.iter().cloned().collect(),
             providers_off: stored.providers_off,
+            user_skills,
+            bundle_skills,
         }
     }
 
@@ -1044,6 +1079,13 @@ impl OpencodeServer {
 
     /// The chat is gone: its sink and every session it owned (children included).
     pub fn release(&self, key: u64) {
+        // its skills leave the config: written now, read at the next reload (the next chat's
+        // start or a switch), nothing is reloaded for it
+        if self.inner.chat_skills.lock().remove(&key).is_some() {
+            if let Err(e) = self.write_config(Reload::None) {
+                log::warn!(target: "opencode", "opencode: the skills of an ended chat stayed in the config: {e}");
+            }
+        }
         let ids: Vec<String> = {
             let mut r = self.inner.routes.lock();
             let ids = r

@@ -233,6 +233,10 @@ pub async fn ipc_reply(
 struct SessionChat(Arc<crate::agent::runner::Session>);
 
 impl crate::ipc::ChatHandle for SessionChat {
+    fn id(&self) -> String {
+        self.0.chat_id.clone()
+    }
+
     fn project(&self) -> PathBuf {
         self.0.project_dir().to_path_buf()
     }

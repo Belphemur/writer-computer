@@ -13,6 +13,7 @@ import type { FeatureSecrets } from "@/stores/feature-secrets-store";
 import type { LinkIntent } from "@/lib/link-activation";
 import type { PaletteCommandSource } from "./palette";
 import type { AgentBackendContribution } from "./agent-backends";
+import type { AgentToolCardContribution } from "./agent-tool-cards";
 import type { ServiceContribution } from "./services";
 import type { SlotContribution } from "./slots";
 import type { WorkspaceListenerContribution } from "./workspace-events";
@@ -28,7 +29,8 @@ export type ContributionIdPoint =
   | "overlays"
   | "fileTreeDecorations"
   | "beforeSave"
-  | "agentBackends";
+  | "agentBackends"
+  | "agentToolCards";
 
 /** The static facts in `src-tauri/src/features/<id>/feature.json` that the web side may read. */
 export interface FeatureManifest {
@@ -324,6 +326,9 @@ export interface Contributions {
   ipcRequests?: readonly IpcRequestContribution[];
   /** Agent backends the pane can chat with (`agent-backends.ts`, the `agent.backends` point). */
   agentBackends?: readonly AgentBackendContribution[];
+  /** Cards under the agent pane's rows for commands of Writer's own MCP server
+   *  (`agent-tool-cards.ts`). */
+  agentToolCards?: readonly AgentToolCardContribution[];
   /** Typed capabilities other code finds through `getService` (`services.ts`). */
   services?: readonly ServiceContribution[];
   // Declared by the spec, no host registry yet (lands with its first pilot).

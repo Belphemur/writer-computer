@@ -65,3 +65,4 @@ Writer asks the user to approve the run. The card shows them your script, its de
 - `run_python` has no network. For HTTP use `run_python_online` (see below), never shell `curl` or `wget`. A failed install (offline, unknown package, no wheel) is reported with uv's own message.
 - Shell Python is blocked by default: the shell's Python, pip and uv commands are denied, so use `run_python`. The user can allow them in Settings (Shell Python).
 - If the tool says uv or Python is missing, or that there is no sandbox, tell the user what it says; do not try to install anything yourself.
+- To keep a script you wrote and tested for later chats, make it a skill: see `writer-skills`. A skill's script runs with `skill_run`, not from the shell.

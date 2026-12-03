@@ -52,10 +52,10 @@ export const slashKey = (i: Pick<SlashItem, "name" | "source">) => `${i.source}:
 export const isOutsideVault = (source: SlashSource) => source === "global" || source === "bundled";
 
 export const SOURCE_LABEL: Record<SlashSource, string> = {
-  bundled: "Writer skill",
-  project: "project",
-  vault: "vault",
-  global: "global",
+  bundled: "Writer",
+  project: "Project",
+  vault: "Vault",
+  global: "Global",
   cli: "from Claude",
   writer: "Writer",
 };
@@ -66,7 +66,7 @@ export function loadedLabel(item: Pick<SlashItem, "kind" | "loaded">): string {
   return item.loaded ? "loaded" : "not loaded";
 }
 
-export const SLASH_EMPTY_TEXT = "No skills found. Skills live in .claude/skills or .agents/skills.";
+export const SLASH_EMPTY_TEXT = "No skills found. Skills live in .agents/skills.";
 
 export type CliLists = { slashCommands: readonly string[]; skills: readonly string[] };
 
@@ -88,11 +88,10 @@ export function mergeSlashItems(
   const reported = new Set(
     [...(lists?.skills ?? []), ...(lists?.slashCommands ?? [])].map((n) => n.toLowerCase()),
   );
-  // The backend lists a bundled skill under its `invoke` name (`writer:writer-cli` for Claude);
-  // that row is the bundled one, and an equal name elsewhere (`acme:writer-cli`) is not.
-  const bundledInvokes = new Set(
-    disk.filter((s) => s.scope === "writer").map((s) => s.invoke.toLowerCase()),
-  );
+  // The backend lists a skill Writer hands it under its `invoke` name (`writer:writer-cli` for a
+  // bundled one and `skills:jira-sprint` for a user one, with Claude); that row is the disk row,
+  // and an equal name elsewhere (`acme:writer-cli`) is not.
+  const diskInvokes = new Set(disk.map((s) => s.invoke.toLowerCase()));
   const loaded = (invoke: string): boolean | null =>
     own ? reported.has(invoke.toLowerCase()) : null;
   const add = (item: SlashItem) => {
@@ -139,11 +138,11 @@ export function mergeSlashItems(
       path: null,
       loaded: own ? true : null,
     });
-    // the backend's row of a bundled skill is the bundled row, listed once
-    const ofBundle = (n: string) => bundledInvokes.has(n.toLowerCase());
-    for (const n of lists.skills) if (!ofBundle(n)) add(cli(n, "skill"));
+    // the backend's row of a skill Writer hands it is the disk row, listed once
+    const ofDisk = (n: string) => diskInvokes.has(n.toLowerCase());
+    for (const n of lists.skills) if (!ofDisk(n)) add(cli(n, "skill"));
     for (const n of lists.slashCommands)
-      if (!ofBundle(n)) add(cli(n, skills.has(n.toLowerCase()) ? "skill" : "command"));
+      if (!ofDisk(n)) add(cli(n, skills.has(n.toLowerCase()) ? "skill" : "command"));
   }
   return out;
 }

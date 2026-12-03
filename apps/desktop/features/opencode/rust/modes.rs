@@ -385,7 +385,8 @@ impl Policy for ModePolicy {
             table: self.table,
             roles: launch.agents.as_deref(),
             mcp: launch.mcp.as_ref(),
-            skills: launch.skills.as_ref(),
+            skills: &launch.skills,
+            skills_denied: &launch.denied_skills,
             found: &config::discover(root),
         })))
     }
@@ -1290,6 +1291,47 @@ mod tests {
         }
     }
 
+    /// ADR 2026-12-02 Addendum: the skill tools carry no backend card in any mode. The call goes to
+    /// the app, whose own card is the approval (nothing is written without a ticket), so this
+    /// policy answers it `once` direct or inside a codemode script, in `auto` as in the others;
+    /// only Plan mode, which never writes, withholds it.
+    #[test]
+    fn the_skill_tools_reach_the_app_in_every_mode_but_plan() {
+        let p = ModePolicy::new(table());
+        let execute = table().name_of(Role::Codemode).unwrap();
+        for tool in [
+            "writer_skill_create",
+            "writer_skill_update",
+            "writer_skill_run",
+        ] {
+            for mode in [
+                AgentPermissionMode::Manual,
+                AgentPermissionMode::AcceptEdits,
+                AgentPermissionMode::Auto,
+                AgentPermissionMode::DontAsk,
+            ] {
+                for call in [Some(execute), None] {
+                    assert!(
+                        via(&p, mode, Asker::Own, tool, call),
+                        "{tool} {mode:?} via {call:?}"
+                    );
+                }
+            }
+            assert!(
+                !via(&p, AgentPermissionMode::Plan, Asker::Own, tool, None),
+                "{tool} in plan"
+            );
+            // a read-only role never gets it
+            assert!(!via(
+                &p,
+                AgentPermissionMode::Manual,
+                Asker::SubAgent(Some("writer-explorer")),
+                tool,
+                None
+            ));
+        }
+    }
+
     /// `create overwrite` replaces a note, so that call is a card outside `auto`, direct or in a
     /// script; unknown arguments are a card too (fail closed). A plain `create` is answered.
     #[test]
@@ -1505,16 +1547,16 @@ mod tests {
         use crate::agent::skills_wiring::SkillsAdapter;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        std::fs::create_dir_all(root.join(".agents/skills")).unwrap();
+        std::fs::create_dir_all(root.join(".claude/skills")).unwrap();
         let policy = ModePolicy::new(table()).for_vault(root.clone());
         let skills_of = |bundle: &str| {
             let mut launch = super::super::transport_tests::launch(AgentPermissionMode::Manual);
             let b = crate::managed_skills::Bundle::at(bundle, &["writer-cli"]);
-            launch.skills = Some(super::super::adapter::OpencodeAdapter.launch_bundle(&b));
+            launch.skills = vec![super::super::adapter::OpencodeAdapter.launch_bundle(&b)];
             let text = policy.config(&launch).unwrap().unwrap();
             serde_json::from_str::<Value>(&text).unwrap()["skills"].clone()
         };
-        let vault = root.join(".agents/skills").to_string_lossy().into_owned();
+        let vault = root.join(".claude/skills").to_string_lossy().into_owned();
         assert_eq!(
             skills_of("/data/agent-skills/writer-aaaaaaaa"),
             json!([vault, "/data/agent-skills/writer-aaaaaaaa/skills"])

@@ -80,7 +80,8 @@ export const commands = {
 	 */
 	agentRevertChanges: (chatId: string, turnId: string, paths: string[], options?: InvokeOptions) => __TAURI_INVOKE<RevertOutcome[] | null>("plugin:agent|agent_revert_changes", { chatId, turnId, paths }, options),
 	/**
-	 *  Skills in `.claude/skills` and `.agents/skills` of `project_path` (vault-relative), the vault
+	 *  Skills in `.claude/skills` and, while the Skills feature is on, `.agents/skills` (only those on
+	 *  and valid) of `project_path` (vault-relative), the vault
 	 *  root and, read-only, the user's home (`~/.claude/skills`, `~/.agents/skills`), de-duplicated by
 	 *  name, and Writer's own bundled skills (scope `writer`; a copy of one of their names elsewhere
 	 *  is left out and listed in the bundled entry's `shadows`). Plugin-provided skills are not here:
@@ -576,16 +577,17 @@ export type DiskSkill = {
 	/**  One line, at most 300 characters; empty when the skill has none. */
 	description: string,
 	/**
-	 *  `writer` (Writer's own bundle, loaded in every chat), `project` (the active project's
-	 *  folder), `vault` (the vault root) or `global` (the home).
+	 *  `writer` (Writer's own bundle, loaded in every chat), `project` (a project's folder),
+	 *  `vault` (the vault root) or `global` (the home).
 	 */
 	scope: string,
 	/**  Vault-relative path of the `SKILL.md`; the absolute path for a `global` or `writer` skill. */
 	path: string,
 	/**
 	 *  What the chat's backend takes after the `/` to run it: the skill's name, except for a
-	 *  bundled one, which the backend names (`SkillsAdapter::skill_name`: Claude `writer:<name>`).
-	 *  The pane inserts this, and matches the backend's own row for the skill by it.
+	 *  bundled one, which the backend names (`SkillsAdapter::skill_name`: Claude `writer:<name>`)
+	 *  and a user one it is handed (`SkillsAdapter::user_skill_name`). The pane inserts this, and
+	 *  matches the backend's own row for the skill by it.
 	 */
 	invoke: string,
 	/**
@@ -594,6 +596,27 @@ export type DiskSkill = {
 	 *  "shadowed by Writer's skill" for each.
 	 */
 	shadows: string[],
+	/**
+	 *  The skill's folder, the key of its switch: vault-relative for `vault` and `project`, the
+	 *  absolute path otherwise.
+	 */
+	dir: string,
+	/**  The project folder a `project` skill belongs to (vault-relative), else `None`. */
+	project: string | null,
+	/**  Lives in `.claude/skills`: Claude loads it itself and the switch cannot stop it. */
+	native: boolean,
+	/**
+	 *  The switch: on unless `.writer/skills.json` (or the device's file for a global skill) says
+	 *  off. Always true for a native or a bundled skill.
+	 */
+	enabled: boolean,
+	/**  What the validator found (errors: not loaded; hints: loaded). */
+	findings: Finding[],
+	/**  The secrets it needs, by name (`metadata.writer-secrets`). */
+	secrets: string[],
+	hasScripts: boolean,
+	/**  `metadata.writer-created-by: agent`. */
+	agentMade: boolean,
 };
 
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -655,6 +678,18 @@ export type FileChangeSummary = {
 	 *  card can link to it. Absent with `by`.
 	 */
 	byCall?: string | null,
+};
+
+/**
+ *  One thing the validator found. `code` is stable (the vectors and the web key on it); `message`
+ *  is the text shown, with the fix.
+ */
+export type Finding = {
+	severity: Severity,
+	code: string,
+	/**  The front matter field it is about (`name`, `description`, ...), `None` for the file. */
+	field: string | null,
+	message: string,
 };
 
 /**  What "Make project" would do to a folder, for the dialog's convert mode. */
@@ -984,6 +1019,12 @@ export type SessionFileChange = {
 	truncated?: boolean,
 	rendered?: NoteDiff | null,
 } & FileChangeSummary;
+
+export type Severity = 
+/**  The skill is not loaded. */
+"error" | 
+/**  The skill loads; the line says how it would be better. */
+"hint";
 
 export type SnapshotReply = {
 	state: AgentSessionState,

@@ -1,0 +1,18 @@
+{
+  "claude": "2.1.333",
+  "flags": "--plugin-dir <plugin 'skills' with a symlinked skill folder> --plugin-dir <plugin 'writer' with a copied skill folder>, a fresh HOME, no login",
+  "plugins": [
+    {
+      "name": "skills",
+      "source": "skills@inline"
+    },
+    {
+      "name": "writer",
+      "source": "writer@inline"
+    }
+  ],
+  "skills": [
+    "skills:alpha-skill",
+    "writer:beta-skill"
+  ]
+}

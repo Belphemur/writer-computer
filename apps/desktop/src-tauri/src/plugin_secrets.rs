@@ -83,6 +83,32 @@ type Secrets = BTreeMap<String, String>;
 /// `secret id -> consumers` (grants) or `secret id -> project paths` (approvals).
 type Lists = BTreeMap<String, Vec<String>>;
 
+/// A skill's "Always allow" (feature `skills`, ADR 2026-12-02 addendum): the skill's script may run
+/// without a card while the skill is exactly what was approved. Typed, not a secret: it has its own
+/// cap ([`MAX_SKILL_RUNS`]), is listed and revoked in Settings, follows a skill's move and delete,
+/// and goes when the agent is turned off for a secret the skill declares. No plugin API writes it;
+/// only [`PluginSecrets::skill_runs_edit`] does, through the document's one commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillRun {
+    /// What was approved (`skills_run::skill_hash`).
+    pub hash: String,
+    /// A hash of the vault's root, so the entries of one vault are told from another's without a
+    /// path in the document.
+    pub vault: String,
+    /// The project folder the skill is in (vault-relative), empty for the vault's own.
+    pub project: String,
+    /// The skill's folder, vault-relative.
+    pub folder: String,
+    /// The secrets the skill declared when it was approved (names only).
+    #[serde(default)]
+    pub secrets: Vec<String>,
+}
+
+pub type SkillRuns = BTreeMap<String, SkillRun>;
+
+/// The most "Always allow" entries kept, outside [`MAX_SECRETS`].
+pub const MAX_SKILL_RUNS: usize = 200;
+
 /// The document in memory: the values, who may read each one, and the runs the user approved.
 #[derive(Clone, Default)]
 struct State {
@@ -94,6 +120,8 @@ struct State {
     /// allow" for an online run that uses it. [`NO_SECRET_RUNS`] holds the projects approved for
     /// runs that use no secret. Only the user's own actions write it.
     approvals: Lists,
+    /// `skill_runs`: a skill's "Always allow", by key (see [`SkillRun`]).
+    skill_runs: SkillRuns,
 }
 
 /// The `approvals` key of the runs that use no secret. It can never be an agent secret's name (an
@@ -115,6 +143,8 @@ struct Doc {
     access: Lists,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     approvals: Lists,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    skill_runs: SkillRuns,
 }
 
 /// One secret as Settings shows it: the name and the consumers that may read it, never a value.
@@ -187,6 +217,7 @@ fn encode(state: &State) -> Result<String, String> {
         secrets: state.secrets.clone(),
         access: state.access.clone(),
         approvals: state.approvals.clone(),
+        skill_runs: state.skill_runs.clone(),
     })
     .map_err(|_| "EIO: could not encode the secrets".to_string())?;
     if raw.len() > MAX_DOC_BYTES {
@@ -213,10 +244,18 @@ impl State {
         }
     }
 
+    /// The allowances of the skills that declare secret `id`: gone with the secret or the agent's
+    /// access to it.
+    fn drop_skill_runs_declaring(&mut self, id: &str) {
+        self.skill_runs
+            .retain(|_, r| !r.secrets.iter().any(|s| s == id));
+    }
+
     /// Takes `id` out with its grants and approvals.
     fn forget(&mut self, id: &str) -> bool {
         self.access.remove(id);
         self.approvals.remove(id);
+        self.drop_skill_runs_declaring(id);
         self.secrets.remove(id).is_some()
     }
 }
@@ -251,6 +290,7 @@ impl PluginSecrets {
                         secrets: d.secrets,
                         access: d.access,
                         approvals: d.approvals,
+                        skill_runs: d.skill_runs,
                     },
                     Ok(_) => return Err("EIO: the secret store has an unsupported version".into()),
                     Err(e) => {
@@ -396,8 +436,10 @@ impl PluginSecrets {
             list.push(consumer.id.to_string());
             list.sort();
         } else if consumer.id == secret_consumers::AGENT {
-            // "Always allow" is for the agent's runs: only turning the agent off forgets it
+            // "Always allow" is for the agent's runs: only turning the agent off forgets it, and
+            // the allowances of the skills that declare this secret with it
             next.approvals.remove(id);
+            next.drop_skill_runs_declaring(id);
         }
         next.access.insert(id.to_string(), list);
         self.commit(&mut g, next)
@@ -502,6 +544,31 @@ impl PluginSecrets {
             .iter()
             .flat_map(|(s, ps)| ps.iter().map(move |p| (s.clone(), p.clone())))
             .collect())
+    }
+
+    /// Every skill "Always allow", by key.
+    pub fn skill_runs(&self) -> Result<SkillRuns, String> {
+        let mut g = self.cache.lock();
+        Ok(self.loaded(&mut g)?.skill_runs.clone())
+    }
+
+    /// The one write of the skill allowances: `f` edits the map, the result is checked against
+    /// [`MAX_SKILL_RUNS`] and committed with the whole document. Nothing is written when `f` leaves
+    /// the map as it was.
+    pub fn skill_runs_edit(&self, f: impl FnOnce(&mut SkillRuns)) -> Result<(), String> {
+        let mut g = self.cache.lock();
+        let mut next = self.loaded(&mut g)?.clone();
+        let before = next.skill_runs.clone();
+        f(&mut next.skill_runs);
+        if next.skill_runs == before {
+            return Ok(());
+        }
+        if next.skill_runs.len() > MAX_SKILL_RUNS {
+            return Err(format!(
+                "EINVAL: at most {MAX_SKILL_RUNS} skills can be allowed for good; revoke one in Settings"
+            ));
+        }
+        self.commit(&mut g, next)
     }
 
     /// The value of a feature secret (`key` is the full `features.<id>.<key>`), if set.

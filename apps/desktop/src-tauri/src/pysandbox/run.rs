@@ -431,6 +431,15 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     let work = Work::create(&runs)?;
     fs::write(work.script(), &req.code).map_err(Error::from)?;
     let staged = stage::stage(&ctx.vault_root, &work.vault(), &req.files, &ctx.limits)?;
+    // a run approved on the bytes of its files runs on exactly those bytes: a file that changed
+    // between the approval and this staging stops the run before anything executes
+    if let Some(approved) = &req.staged_digest {
+        if stage::content_digest(&work.vault())? != *approved {
+            return Err(Error::BadFile(
+                "the files this run reads changed after they were approved; ask again".into(),
+            ));
+        }
+    }
     // A run that names secrets is decided here, on what the app observed: after staging (so the
     // files' contents are in the digest) and before anything executes or installs. The values
     // exist from this point only, and only in this function's `values`.
@@ -481,6 +490,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         .iter()
         .map(OsString::from)
         .chain([work.script().into()])
+        .chain(req.args.iter().map(OsString::from))
         .collect();
     let wrapped = ctx
         .sandbox

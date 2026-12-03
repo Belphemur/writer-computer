@@ -15,7 +15,7 @@ use crate::agent::roles::{
 use crate::agent::skills_wiring::{SkillsAdapter, SkillsLaunch};
 use crate::agent::tool_table::{is_writer_read_tool, Kind, Role, ToolTable};
 use crate::cli::mcp::{self, ToolSpec};
-use crate::managed_skills::Bundle;
+use crate::managed_skills::{Bundle, UserSkills};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -129,6 +129,15 @@ impl SkillsAdapter for OpencodeAdapter {
     }
 
     fn skill_name(&self, name: &str) -> String {
+        name.to_string()
+    }
+
+    /// The chat's user skills (ADR 2026-12-02): the folder of links is one more skills path.
+    fn launch_user_skills(&self, skills: &UserSkills) -> SkillsLaunch {
+        Launch::Config(json!({"skills": [skills.skills_dir()]}).to_string())
+    }
+
+    fn user_skill_name(&self, name: &str) -> String {
         name.to_string()
     }
 }

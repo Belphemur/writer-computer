@@ -138,22 +138,7 @@ fn sandbox_gate(env: &Env) -> Option<String> {
     (!live).then(|| "the Python sandbox is not available, so there are no secrets tools".into())
 }
 
-/// The chat this server belongs to, given by Writer's wiring (`mcp chat=<id>`). A shared server
-/// (OpenCode) has none: the app tells the asking chat by its running turn.
-fn chat_of(ctx: &Ctx) -> Option<String> {
-    ctx.env.mcp.get().and_then(|m| m.chat.clone())
-}
-
-/// The arguments of a request of the secrets tools, with the chat when there is one.
-fn with_chat(
-    ctx: &Ctx,
-    mut call: serde_json::Map<String, serde_json::Value>,
-) -> serde_json::Map<String, serde_json::Value> {
-    if let Some(chat) = chat_of(ctx) {
-        call.insert("chat".into(), serde_json::json!(chat));
-    }
-    call
-}
+use crate::cli::cmd_app::with_chat;
 
 fn to_app(
     ctx: &Ctx,
@@ -214,16 +199,7 @@ fn ask_user_for_secret(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String
     ))
 }
 
-/// Why `run_python_online` is not available: not on Linux (its sandboxes cannot keep a script from
-/// localhost and the host's local sockets while the network is on, ADR 2026-11-30), and not while
-/// the person has not turned it on. Not available means not served as a tool at all. Also what the
-/// agent's guidance asks (`guidance.rs`), so the instruction names the tool only while it is served.
-pub(super) fn online_refusal(os: crate::platform::Os, network_on: bool) -> Option<String> {
-    if os == crate::platform::Os::Linux {
-        return Some("run_python_online is not available on Linux yet: its sandbox cannot keep a script from localhost and the host's local sockets while the network is on. Use run_python".into());
-    }
-    (!network_on).then(|| "run_python_online is off: the user can turn on Python online runs in Writer's settings (Agent). Use run_python for work that needs no network".into())
-}
+pub(super) use crate::pysandbox::app_run::online_refusal;
 
 fn online_gate(env: &Env) -> Option<String> {
     let on = env.data_dir().is_ok_and(|dir| settings(&dir).network);
@@ -255,6 +231,8 @@ fn run_python(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
             .get("files")
             .map(crate::pysandbox::file_list)
             .unwrap_or_default(),
+        args: Vec::new(),
+        staged_digest: None,
         timeout,
         secrets: Vec::new(),
     };

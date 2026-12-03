@@ -283,37 +283,15 @@ mod secrets {
     use super::*;
     use crate::cli::{execute_invocation, Env, McpSession};
     use crate::ipc::{BoxFuture, Call, ChatHandle, ErrorCode, Host, IpcError, RunApproval};
-    use crate::plugin_secrets::{PluginSecrets, SecretBackend};
-    use crate::pysandbox::{Engine, Policy, Sandbox, Settings, Wrapped};
+    use crate::plugin_secrets::PluginSecrets;
+    use crate::pysandbox::testkit::{fake_engine, Keychain};
+    use crate::pysandbox::Engine;
     use serde_json::{json, Map, Value};
-    use std::ffi::OsString;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
     const SENTINEL: &str = "sentinel-Zq93-VALUE";
     const SHARED_SERVER: &str = "can't tell which chat asked; ask in one chat at a time";
-
-    #[derive(Clone, Default)]
-    struct Keychain {
-        doc: Arc<Mutex<Option<String>>>,
-        fail: Arc<Mutex<bool>>,
-    }
-
-    impl SecretBackend for Keychain {
-        fn get(&self, _: &str) -> Result<Option<String>, String> {
-            if *self.fail.lock().unwrap() {
-                return Err("keychain locked".into());
-            }
-            Ok(self.doc.lock().unwrap().clone())
-        }
-        fn set(&self, _: &str, v: &str) -> Result<(), String> {
-            if *self.fail.lock().unwrap() {
-                return Err("keychain locked".into());
-            }
-            *self.doc.lock().unwrap() = Some(v.to_string());
-            Ok(())
-        }
-    }
 
     /// `(name, reason, hint, exists)` of each card a chat was asked to open.
     type Asked = (String, String, Option<String>, bool);
@@ -329,6 +307,9 @@ mod secrets {
     }
 
     impl ChatHandle for FakeChat {
+        fn id(&self) -> String {
+            "chat-1".into()
+        }
         fn project(&self) -> PathBuf {
             self.root.join("P")
         }
@@ -358,51 +339,6 @@ mod secrets {
             ));
             Ok("req".into())
         }
-    }
-
-    /// Runs the program as it is: the engine's own policy is tested in `pysandbox`.
-    struct Passthrough;
-
-    impl Sandbox for Passthrough {
-        fn name(&self) -> &'static str {
-            "passthrough"
-        }
-        fn check(&self) -> Result<(), String> {
-            Ok(())
-        }
-        fn wrap(&self, _: &Policy, program: &Path, args: &[OsString]) -> Result<Wrapped, String> {
-            Ok(Wrapped {
-                program: program.to_path_buf(),
-                args: args.to_vec(),
-                confine: None,
-            })
-        }
-    }
-
-    /// An engine over a "python" that runs its script with `sh`, so a test script is shell.
-    fn fake_engine(dir: &Path, network: bool) -> Arc<Engine> {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::create_dir_all(dir.join("tools/bin")).unwrap();
-        let py = dir.join("tools/bin/python3");
-        std::fs::write(
-            &py,
-            "#!/bin/sh\nfor a; do last=$a; done\nexec /bin/sh \"$last\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let data = dir.join("data");
-        std::fs::create_dir_all(&data).unwrap();
-        Arc::new(Engine {
-            os: crate::platform::Os::MacOs,
-            data_dir: data.canonicalize().unwrap(),
-            settings: Settings {
-                binary: None,
-                network,
-            },
-            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
-            find: Arc::new(move |n: &str| (n == "python3").then(|| py.clone())),
-            sandbox: Box::new(Passthrough),
-        })
     }
 
     struct FakeHost {

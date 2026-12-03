@@ -1,0 +1,910 @@
+//! Writing a skill (ADR 2026-12-02, spec `SPECs/agent-skills-spec.md` "Storage"): the one write
+//! path of the New skill form and of the agent's `skill_create` / `skill_update`. Tauri-free.
+//!
+//! A skill is a folder `<root>/.agents/skills/<name>/` of the vault or of a project, holding
+//! `SKILL.md` and the spec's optional `scripts/`, `references/` and `assets/`. Every write first
+//! builds a [`Plan`] and runs the one validator (`skills_spec::check`) over the `SKILL.md` it would
+//! write: an error writes nothing. The plan holds names of secrets, never a value; storing a value
+//! is not this module's business (`features/skills/rust/secrets.rs`).
+//!
+//! Confinement: a project folder goes through `vault_ops::confine`, `.agents` and `.agents/skills`
+//! must be plain folders (a link is refused, never followed), file paths of a skill are plain
+//! relative paths under the three folders, and nothing is written outside the skill's own folder.
+//! Nothing is ever written under `.claude/` or `.obsidian/`, and no link is created.
+
+use crate::fs_entry;
+use crate::skills_spec::{self, Finding};
+use crate::vault_ops;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const AGENTS_DIR: &str = crate::agent::skills::AGENTS_DIR;
+const FILE_FOLDERS: [&str; 3] = ["scripts/", "references/", "assets/"];
+pub const MAX_FILES: usize = 40;
+pub const MAX_FILE_BYTES: usize = 256 * 1024;
+pub const MAX_TOTAL_BYTES: usize = 1024 * 1024;
+
+/// Where a skill lives: the vault root or a project folder (vault-relative).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    Vault,
+    Project(String),
+}
+
+impl Place {
+    /// `""` and `vault` are the vault; anything else is a project folder.
+    pub fn parse(text: &str) -> Place {
+        let t = text.trim().trim_matches('/');
+        if t.is_empty() || t.eq_ignore_ascii_case("vault") {
+            Place::Vault
+        } else {
+            Place::Project(t.to_string())
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Place::Vault => "vault".into(),
+            Place::Project(p) => format!("project {p}"),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// The validator found errors: nothing was written.
+    #[error("{}", .0.iter().filter(|f| f.is_error()).map(|f| f.message.as_str()).collect::<Vec<_>>().join("; "))]
+    Findings(Vec<Finding>),
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    Io(String),
+}
+
+impl From<vault_ops::VaultOpError> for StoreError {
+    fn from(e: vault_ops::VaultOpError) -> Self {
+        StoreError::Invalid(e.to_string())
+    }
+}
+
+/// What a new skill is made of.
+#[derive(Debug, Clone)]
+pub struct Draft {
+    pub place: Place,
+    pub name: String,
+    pub description: String,
+    pub body: String,
+    /// `scripts/…`, `references/…`, `assets/…` and their text.
+    pub files: BTreeMap<String, String>,
+    pub secrets: Vec<String>,
+    /// The agent wrote it: the file says so (`metadata.writer-created-by`).
+    pub agent_made: bool,
+}
+
+/// A change to an existing skill: what is `None` stays as it is.
+#[derive(Debug, Clone)]
+pub struct Update {
+    pub place: Place,
+    pub name: String,
+    pub description: Option<String>,
+    pub body: Option<String>,
+    pub files: BTreeMap<String, String>,
+    pub secrets: Option<Vec<String>>,
+}
+
+/// What a write would do, checked and ready.
+#[derive(Debug, Clone)]
+pub struct Plan {
+    pub name: String,
+    pub update: bool,
+    /// The skill's folder, vault-relative.
+    pub dir_rel: String,
+    /// The text of `SKILL.md` to write.
+    pub skill_md: String,
+    /// The other files to write, relative to the skill's folder.
+    pub files: BTreeMap<String, String>,
+    /// The hints: the skill loads, and could be better.
+    pub hints: Vec<Finding>,
+    pub secrets: Vec<String>,
+    /// The existing skill was written by the user (an update to it always asks).
+    pub user_written: bool,
+    root: PathBuf,
+    base: PathBuf,
+}
+
+impl Plan {
+    /// What the user approves, as the app computes it: the folder, whether it is an update, the
+    /// text of every file the write would leave and the secret names. A card is bound to this
+    /// digest, never to arguments a client sent, so an approval covers exactly these files.
+    pub fn digest(&self) -> String {
+        let mut buf = format!("{}\0{}\0{}\0", self.dir_rel, self.update, self.skill_md);
+        for (rel, text) in &self.files {
+            buf.push_str(&format!("{rel}\0{}\0{text}\0", text.len()));
+        }
+        buf.push_str(&self.secrets.join(" "));
+        crate::plugin_store::sha256_hex(buf.as_bytes())
+    }
+
+    pub fn skill_md_rel(&self) -> String {
+        format!("{}/SKILL.md", self.dir_rel)
+    }
+
+    fn dir_abs(&self) -> PathBuf {
+        self.base.join(AGENTS_DIR).join(&self.name)
+    }
+}
+
+/// What a write did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    pub dir_rel: String,
+    pub skill_md_rel: String,
+    pub files: Vec<String>,
+}
+
+/// The folder a place names, and its vault-relative prefix. A project is a folder with a valid
+/// `project.md` (`agent::project::read`, the one rule that says what a project is): any other
+/// folder, `.claude`, `.writer` or a plain notes folder, is refused.
+fn base_of(root: &Path, place: &Place) -> Result<(PathBuf, String), StoreError> {
+    match place {
+        Place::Vault => Ok((root.to_path_buf(), String::new())),
+        Place::Project(p) => {
+            let c = vault_ops::confine(root, p)?;
+            let project = crate::agent::project::read(root, &c.rel)
+                .map_err(|_| StoreError::Invalid(format!("{p} is not a project of the vault")))?;
+            Ok((c.abs, format!("{}/", project.info.path.trim_matches('/'))))
+        }
+    }
+}
+
+fn check_file_path(rel: &str) -> Result<(), StoreError> {
+    let ok = FILE_FOLDERS.iter().any(|f| rel.starts_with(f))
+        && !rel.contains('\\')
+        && !rel.contains('\0')
+        && rel.len() <= 200
+        && rel.split('/').all(|c| !c.is_empty() && !c.starts_with('.'));
+    if ok {
+        Ok(())
+    } else {
+        Err(StoreError::Invalid(format!(
+            "{rel}: a file of a skill is a plain path under scripts/, references/ or assets/"
+        )))
+    }
+}
+
+fn check_files(files: &BTreeMap<String, String>) -> Result<(), StoreError> {
+    if files.len() > MAX_FILES {
+        return Err(StoreError::Invalid(format!(
+            "a skill has at most {MAX_FILES} files besides SKILL.md"
+        )));
+    }
+    let mut total = 0;
+    for (rel, text) in files {
+        check_file_path(rel)?;
+        if text.len() > MAX_FILE_BYTES {
+            return Err(StoreError::Invalid(format!(
+                "{rel} is over {} KB",
+                MAX_FILE_BYTES / 1024
+            )));
+        }
+        total += text.len();
+    }
+    if total > MAX_TOTAL_BYTES {
+        return Err(StoreError::Invalid(format!(
+            "the files of a skill are at most {} KB together",
+            MAX_TOTAL_BYTES / 1024
+        )));
+    }
+    Ok(())
+}
+
+/// What [`finish`] turns into a [`Plan`].
+struct Built<'a> {
+    root: &'a Path,
+    base: PathBuf,
+    prefix: &'a str,
+    name: &'a str,
+    update: bool,
+    text: String,
+    files: BTreeMap<String, String>,
+    has_scripts: bool,
+    secrets: Vec<String>,
+    user_written: bool,
+}
+
+/// The finished plan, or the findings that stop it.
+fn finish(b: Built<'_>) -> Result<Plan, StoreError> {
+    let report = skills_spec::check(b.name, &b.text, b.has_scripts);
+    if report.has_errors() {
+        return Err(StoreError::Findings(report.findings));
+    }
+    Ok(Plan {
+        name: b.name.to_string(),
+        update: b.update,
+        dir_rel: format!("{}{AGENTS_DIR}/{}", b.prefix, b.name),
+        skill_md: b.text,
+        files: b.files,
+        hints: report.findings,
+        secrets: b.secrets,
+        user_written: b.user_written,
+        root: b.root.to_path_buf(),
+        base: b.base,
+    })
+}
+
+/// Plans a new skill. Errors: a finding of the validator, a place or path that is not allowed, a
+/// skill of that name that exists already.
+pub fn plan_create(root: &Path, d: &Draft) -> Result<Plan, StoreError> {
+    check_files(&d.files)?;
+    let (base, prefix) = base_of(root, &d.place)?;
+    let meta = skills_spec::metadata_with(&BTreeMap::new(), &d.secrets, d.agent_made);
+    let text = skills_spec::render(&d.name, &d.description, &meta, &d.body);
+    // the name is judged before it touches a path
+    let has_scripts = d.files.keys().any(|k| k.starts_with("scripts/"));
+    let plan = finish(Built {
+        root,
+        base,
+        prefix: &prefix,
+        name: &d.name,
+        update: false,
+        text,
+        files: d.files.clone(),
+        has_scripts,
+        secrets: d.secrets.clone(),
+        user_written: false,
+    })?;
+    if fs::symlink_metadata(plan.dir_abs()).is_ok() {
+        return Err(StoreError::Invalid(format!(
+            "{} exists in {}: use skill_update to change it",
+            d.name,
+            d.place.label()
+        )));
+    }
+    Ok(plan)
+}
+
+/// Plans a change to an existing skill of Writer's storage.
+pub fn plan_update(root: &Path, u: &Update) -> Result<Plan, StoreError> {
+    check_files(&u.files)?;
+    let (base, prefix) = base_of(root, &u.place)?;
+    if let Some(e) = skills_spec::name_problem(&u.name) {
+        return Err(StoreError::Findings(vec![e]));
+    }
+    let dir = base.join(AGENTS_DIR).join(&u.name);
+    // the skill's folder is a plain folder and so is every folder above it: an update never
+    // writes through a link, whatever it points to
+    let dir_rel = format!("{prefix}{AGENTS_DIR}/{}", u.name);
+    if fs_entry::symlink_in_path(root, Path::new(&dir_rel)).is_some() {
+        return Err(StoreError::Invalid(format!(
+            "{} is reached through a link: Writer does not write through one",
+            u.name
+        )));
+    }
+    let file = dir.join("SKILL.md");
+    let meta = fs::symlink_metadata(&file)
+        .ok()
+        .filter(|m| m.is_file() && !m.file_type().is_symlink())
+        .ok_or_else(|| {
+            StoreError::Invalid(format!(
+                "{} does not exist in {}: use skill_create",
+                u.name,
+                u.place.label()
+            ))
+        })?;
+    if meta.len() as usize > skills_spec::MAX_SKILL_FILE_BYTES {
+        return Err(StoreError::Invalid(
+            "its SKILL.md is too large to update".into(),
+        ));
+    }
+    let old = fs::read_to_string(&file).map_err(|e| StoreError::Io(e.to_string()))?;
+    let report = skills_spec::check(&u.name, &old, true);
+    let Some(parsed) = report.parsed else {
+        return Err(StoreError::Invalid(
+            "its SKILL.md does not parse: fix it by hand first".into(),
+        ));
+    };
+    let secrets = u.secrets.clone().unwrap_or_else(|| parsed.secrets());
+    let agent_made = parsed.created_by_agent();
+    // only what changed is rewritten: `allowed-tools`, `license`, comments and every other key
+    // stay byte for byte
+    let text = skills_spec::patch_text(
+        &old,
+        u.description.as_deref(),
+        u.body.as_deref(),
+        u.secrets.as_deref(),
+    )
+    .map_err(StoreError::Invalid)?;
+    let has_scripts =
+        dir.join("scripts").is_dir() || u.files.keys().any(|k| k.starts_with("scripts/"));
+    finish(Built {
+        root,
+        base,
+        prefix: &prefix,
+        name: &u.name,
+        update: true,
+        text,
+        files: u.files.clone(),
+        has_scripts,
+        secrets,
+        user_written: !agent_made,
+    })
+}
+
+/// A plain folder (never a link) named `name` under `parent`, made when missing.
+fn plain_dir(parent: &Path, name: &str) -> Result<PathBuf, StoreError> {
+    let dir = parent.join(name);
+    match fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Ok(dir),
+        Ok(_) => Err(StoreError::Invalid(format!(
+            "{name} is not a plain folder: Writer does not write through a link"
+        ))),
+        Err(_) => fs::create_dir(&dir)
+            .map(|()| dir)
+            .map_err(|e| StoreError::Io(format!("{name}: {e}"))),
+    }
+}
+
+fn write_text(dir: &Path, rel: &str, text: &str) -> Result<(), StoreError> {
+    let target = dir.join(rel);
+    let parent = target.parent().unwrap_or(dir);
+    // each folder of the path is made one by one: none is a link
+    let mut cur = dir.to_path_buf();
+    for c in parent
+        .strip_prefix(dir)
+        .unwrap_or(Path::new(""))
+        .components()
+    {
+        cur = plain_dir(&cur, &c.as_os_str().to_string_lossy())?;
+    }
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| StoreError::Invalid(format!("{rel} has no file name")))?;
+    crate::plugins::write_atomic(parent, &name, text.as_bytes()).map_err(StoreError::Io)
+}
+
+/// Writes a plan: the files first, `SKILL.md` last (a folder without it is not a skill). A write
+/// that fails halfway puts everything back: a new skill is removed again, an update restores each
+/// file it touched.
+pub fn apply(plan: &Plan) -> Result<Applied, StoreError> {
+    if fs_entry::symlink_in_path(&plan.root, Path::new(&plan.dir_rel)).is_some() {
+        return Err(StoreError::Invalid(format!(
+            "{} is reached through a link: Writer does not write through one",
+            plan.name
+        )));
+    }
+    let skills = plain_dir(&plain_dir(&plan.base, ".agents")?, "skills")?;
+    let dir = skills.join(&plan.name);
+    if plan.update {
+        match fs::symlink_metadata(&dir) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+            _ => {
+                return Err(StoreError::Invalid(format!(
+                    "{} no longer exists as a folder",
+                    plan.name
+                )))
+            }
+        }
+    } else {
+        fs::create_dir(&dir).map_err(|e| StoreError::Io(format!("{}: {e}", plan.name)))?;
+    }
+    // what each file held before, so a failure puts it back (`None`: it did not exist)
+    let mut before: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+    let mut write = |rel: &str, text: &str| -> Result<(), StoreError> {
+        let path = dir.join(rel);
+        if plan.update {
+            before.push((path, fs::read(dir.join(rel)).ok()));
+        }
+        write_text(&dir, rel, text)
+    };
+    let result = (|| {
+        for (rel, text) in &plan.files {
+            write(rel, text)?;
+        }
+        write("SKILL.md", &plan.skill_md)
+    })();
+    if let Err(e) = result {
+        if plan.update {
+            for (path, old) in before.into_iter().rev() {
+                match old {
+                    Some(bytes) => {
+                        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                            let _ = crate::plugins::write_atomic(
+                                parent,
+                                &name.to_string_lossy(),
+                                &bytes,
+                            );
+                        }
+                    }
+                    None => {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        } else {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        return Err(e);
+    }
+    Ok(Applied {
+        dir_rel: plan.dir_rel.clone(),
+        skill_md_rel: plan.skill_md_rel(),
+        files: plan.files.keys().cloned().collect(),
+    })
+}
+
+/// The starter script of a new skill (the form's "scripts" folder): run through `run_python` or
+/// `run_python_online`, a dry run first where it changes things.
+pub fn starter_script(name: &str) -> String {
+    format!(
+        "\"\"\"{name}: the work of this skill. SKILL.md says when and how to run it.\n\n\
+Run with --dry-run first: it prints what would happen and changes nothing.\n\"\"\"\n\
+import argparse\n\n\n\
+def main() -> None:\n    \
+parser = argparse.ArgumentParser()\n    \
+parser.add_argument(\"--dry-run\", action=\"store_true\")\n    \
+args = parser.parse_args()\n    \
+print(\"dry run\" if args.dry_run else \"run\")\n\n\n\
+if __name__ == \"__main__\":\n    main()\n"
+    )
+}
+
+/// Moves a skill of `.claude/skills` to `.agents/skills` of the same place (the row's "Move to
+/// .agents"): a rename of the folder inside the vault, refused when the target exists or the
+/// folder is a link. `dir_rel` is the skill's folder as the listing gave it.
+pub fn move_to_agents(root: &Path, dir_rel: &str) -> Result<String, StoreError> {
+    let claude = crate::agent::skills::CLAUDE_DIR;
+    let (prefix, name) = dir_rel
+        .rsplit_once(&format!("{claude}/"))
+        .filter(|(_, n)| !n.is_empty() && !n.contains('/'))
+        .ok_or_else(|| StoreError::Invalid("only a skill of .claude/skills moves".into()))?;
+    let from = vault_ops::confine(root, dir_rel)?;
+    let meta = fs::symlink_metadata(&from.abs).map_err(|e| StoreError::Io(e.to_string()))?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(StoreError::Invalid(
+            "this skill is a link: move the folder it points to by hand".into(),
+        ));
+    }
+    let base = if prefix.is_empty() {
+        root.to_path_buf()
+    } else {
+        vault_ops::confine(root, prefix.trim_end_matches('/'))?.abs
+    };
+    let skills = plain_dir(&plain_dir(&base, ".agents")?, "skills")?;
+    let to = skills.join(name);
+    if fs::symlink_metadata(&to).is_ok() {
+        return Err(StoreError::Invalid(format!(
+            "{name} already exists in .agents/skills"
+        )));
+    }
+    fs::rename(&from.abs, &to).map_err(|e| StoreError::Io(e.to_string()))?;
+    Ok(format!("{prefix}{AGENTS_DIR}/{name}"))
+}
+
+/// Deletes a skill's folder as the listing gave it (the user's Delete, in Settings and in the
+/// card). `trash` is what moves a path to the trash (the app passes `trash::delete`). The path
+/// handed to it is the folder's own entry: when the skill is a link, the link is trashed and what
+/// it points to is not, so a skill that links to a folder outside the vault (or to another skill)
+/// never costs that folder. Only the folders above are resolved and confined.
+pub fn delete(
+    root: &Path,
+    dir_rel: &str,
+    trash: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), StoreError> {
+    let (parent_rel, name) = dir_rel
+        .rsplit_once('/')
+        .filter(|(_, n)| !n.is_empty() && *n != "." && *n != "..")
+        .ok_or_else(|| StoreError::Invalid("not a skill folder".into()))?;
+    let parent = vault_ops::confine(root, parent_rel)?;
+    let entry = parent.abs.join(name);
+    fs::symlink_metadata(&entry)
+        .map_err(|_| StoreError::Invalid(format!("{name} no longer exists")))?;
+    trash(&entry).map_err(StoreError::Io)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skills_spec::check;
+
+    fn vault() -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        (t, root)
+    }
+
+    fn draft(name: &str) -> Draft {
+        Draft {
+            place: Place::Vault,
+            name: name.into(),
+            description: "Does a thing. Use when asked.".into(),
+            body: "## Steps\n1. Run it.".into(),
+            files: BTreeMap::from([("scripts/run.py".to_string(), "print(1)\n".to_string())]),
+            secrets: vec!["JIRA_TOKEN".into()],
+            agent_made: true,
+        }
+    }
+
+    #[test]
+    fn create_writes_the_folder_and_the_validator_reads_it_back() {
+        let (_t, root) = vault();
+        let plan = plan_create(&root, &draft("jira-sprint")).unwrap();
+        assert!(plan.hints.is_empty());
+        let done = apply(&plan).unwrap();
+        assert_eq!(done.skill_md_rel, ".agents/skills/jira-sprint/SKILL.md");
+        let text = fs::read_to_string(root.join(&done.skill_md_rel)).unwrap();
+        let r = check("jira-sprint", &text, true);
+        assert!(r.findings.is_empty(), "{:?}", r.findings);
+        let p = r.parsed.unwrap();
+        assert_eq!(p.secrets(), ["JIRA_TOKEN"]);
+        assert!(p.created_by_agent());
+        assert_eq!(
+            fs::read_to_string(root.join(".agents/skills/jira-sprint/scripts/run.py")).unwrap(),
+            "print(1)\n"
+        );
+        // nothing outside .agents was written, and no link
+        let top: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(top, [".agents"]);
+        // creating it again is refused, and says to update
+        let again = plan_create(&root, &draft("jira-sprint")).unwrap_err();
+        assert!(again.to_string().contains("skill_update"));
+    }
+
+    #[test]
+    fn a_finding_writes_nothing() {
+        let (_t, root) = vault();
+        for bad in ["Jira_Sprint", "-x", "a--b", ""] {
+            let e = plan_create(&root, &draft(bad)).unwrap_err();
+            assert!(matches!(e, StoreError::Findings(_)), "{bad}: {e}");
+        }
+        let mut d = draft("ok");
+        d.description = String::new();
+        assert!(matches!(
+            plan_create(&root, &d),
+            Err(StoreError::Findings(_))
+        ));
+        let mut d = draft("ok");
+        d.secrets = vec!["not-a-name".into()];
+        assert!(matches!(
+            plan_create(&root, &d),
+            Err(StoreError::Findings(_))
+        ));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn files_stay_under_the_three_folders() {
+        let (_t, root) = vault();
+        for bad in [
+            "SKILL.md",
+            "../x",
+            "scripts/../../x",
+            "/etc/x",
+            "scripts//x",
+            "scripts/.hidden",
+            "other/x.py",
+            "scripts\\x",
+        ] {
+            let mut d = draft("ok");
+            d.files = BTreeMap::from([(bad.to_string(), "x".to_string())]);
+            assert!(
+                matches!(plan_create(&root, &d), Err(StoreError::Invalid(_))),
+                "{bad}"
+            );
+        }
+        let mut d = draft("ok");
+        d.files = BTreeMap::from([("scripts/big.py".to_string(), "x".repeat(MAX_FILE_BYTES + 1))]);
+        assert!(plan_create(&root, &d).is_err());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_project_skill_lives_in_the_projects_folder() {
+        let (_t, root) = vault();
+        fs::create_dir_all(root.join("Projects/Sprints")).unwrap();
+        crate::agent::project::make(&root, "Projects/Sprints", false, 1).unwrap();
+        let mut d = draft("sprint-notes");
+        d.place = Place::Project("Projects/Sprints".into());
+        let done = apply(&plan_create(&root, &d).unwrap()).unwrap();
+        assert_eq!(
+            done.skill_md_rel,
+            "Projects/Sprints/.agents/skills/sprint-notes/SKILL.md"
+        );
+        assert!(root.join(&done.skill_md_rel).is_file());
+        d.place = Place::Project("Nope".into());
+        assert!(plan_create(&root, &d).is_err());
+        d.place = Place::Project("../out".into());
+        assert!(plan_create(&root, &d).is_err());
+        d.place = Place::Project(".obsidian".into());
+        assert!(plan_create(&root, &d).is_err());
+    }
+
+    #[test]
+    fn a_place_must_be_a_project_not_any_folder() {
+        let (_t, root) = vault();
+        for folder in [".claude", ".writer", "Notes"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        fs::create_dir_all(root.join("Real")).unwrap();
+        crate::agent::project::make(&root, "Real", false, 1).unwrap();
+        let mut d = draft("x");
+        for bad in [".claude", ".writer", "Notes", "Real/nope"] {
+            d.place = Place::Project(bad.into());
+            let e = plan_create(&root, &d).unwrap_err();
+            assert!(e.to_string().contains("not a project"), "{bad}: {e}");
+        }
+        d.place = Place::Project("Real".into());
+        assert!(plan_create(&root, &d).is_ok());
+        assert!(!root.join(".claude/.agents").exists() && !root.join("Notes/.agents").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_update_never_writes_through_a_linked_skill_folder() {
+        let (_t, root) = vault();
+        let out = tempfile::tempdir().unwrap();
+        fs::write(
+            out.path().join("SKILL.md"),
+            "---\nname: linked\ndescription: outside\n---\n\nkeep\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join(".agents/skills")).unwrap();
+        std::os::unix::fs::symlink(out.path(), root.join(".agents/skills/linked")).unwrap();
+        let u = Update {
+            place: Place::Vault,
+            name: "linked".into(),
+            description: Some("changed".into()),
+            body: None,
+            files: BTreeMap::from([("scripts/x.py".to_string(), "x".to_string())]),
+            secrets: None,
+        };
+        assert!(plan_update(&root, &u)
+            .unwrap_err()
+            .to_string()
+            .contains("link"));
+        // a plan made before the folder was swapped for a link is refused when applied
+        apply(&plan_create(&root, &draft("later")).unwrap()).unwrap();
+        let mut ok = u.clone();
+        ok.name = "later".into();
+        let plan = plan_update(&root, &ok).unwrap();
+        fs::remove_dir_all(root.join(".agents/skills/later")).unwrap();
+        std::os::unix::fs::symlink(out.path(), root.join(".agents/skills/later")).unwrap();
+        assert!(apply(&plan).is_err());
+        let mut left: Vec<_> = fs::read_dir(out.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["SKILL.md"]);
+        assert!(fs::read_to_string(out.path().join("SKILL.md"))
+            .unwrap()
+            .contains("outside"));
+    }
+
+    #[test]
+    fn an_update_keeps_every_other_front_matter_byte() {
+        let (_t, root) = vault();
+        let dir = root.join(".agents/skills/rich");
+        fs::create_dir_all(&dir).unwrap();
+        let head = "---\nname: rich\n# a comment\ndescription: old\nlicense: MIT\nallowed-tools: Bash(git status:*) Read\ndisable-model-invocation: true\nmetadata:\n  author: me\n---\n";
+        fs::write(dir.join("SKILL.md"), format!("{head}\nold body\n")).unwrap();
+        let u = Update {
+            place: Place::Vault,
+            name: "rich".into(),
+            description: Some("new words".into()),
+            body: Some("new body".into()),
+            files: BTreeMap::new(),
+            secrets: Some(vec!["API_KEY".into()]),
+        };
+        let plan = plan_update(&root, &u).unwrap();
+        // the card shows this text: it is what will be on disk
+        assert!(plan.skill_md.contains("license: MIT\nallowed-tools: Bash(git status:*) Read\ndisable-model-invocation: true\n"));
+        assert!(plan.skill_md.contains("# a comment\n"));
+        apply(&plan).unwrap();
+        let text = fs::read_to_string(dir.join("SKILL.md")).unwrap();
+        assert_eq!(text, plan.skill_md);
+        assert!(text.contains("description: new words\n"));
+        assert!(text.contains("  author: me\n"));
+        assert!(text.ends_with("---\n\nnew body\n"));
+        let p = check("rich", &text, false).parsed.unwrap();
+        assert_eq!(p.secrets(), ["API_KEY"]);
+        // an update that changes nothing but a file leaves SKILL.md byte for byte
+        let before = fs::read_to_string(dir.join("SKILL.md")).unwrap();
+        let only_file = Update {
+            place: Place::Vault,
+            name: "rich".into(),
+            description: None,
+            body: None,
+            files: BTreeMap::from([("references/n.md".to_string(), "n".to_string())]),
+            secrets: None,
+        };
+        apply(&plan_update(&root, &only_file).unwrap()).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("SKILL.md")).unwrap(), before);
+        // removing every secret removes only that key
+        let none = Update {
+            secrets: Some(vec![]),
+            files: BTreeMap::new(),
+            ..only_file
+        };
+        let plan = plan_update(&root, &none).unwrap();
+        assert!(!plan.skill_md.contains("writer-secrets") && plan.skill_md.contains("author: me"));
+    }
+
+    #[test]
+    fn a_failed_update_puts_the_files_back() {
+        let (_t, root) = vault();
+        apply(&plan_create(&root, &draft("a-skill")).unwrap()).unwrap();
+        let dir = root.join(".agents/skills/a-skill");
+        let skill = fs::read_to_string(dir.join("SKILL.md")).unwrap();
+        let u = Update {
+            place: Place::Vault,
+            name: "a-skill".into(),
+            description: Some("changed".into()),
+            body: None,
+            files: BTreeMap::from([
+                ("scripts/run.py".to_string(), "print(2)\n".to_string()),
+                // a file where a folder must go: the second write fails
+                ("scripts/run.py/inner.py".to_string(), "x".to_string()),
+            ]),
+            secrets: None,
+        };
+        let plan = plan_update(&root, &u).unwrap();
+        assert!(apply(&plan).is_err());
+        assert_eq!(fs::read_to_string(dir.join("SKILL.md")).unwrap(), skill);
+        assert_eq!(
+            fs::read_to_string(dir.join("scripts/run.py")).unwrap(),
+            "print(1)\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_a_linked_skill_trashes_the_link_and_not_its_target() {
+        let (_t, root) = vault();
+        let out = tempfile::tempdir().unwrap();
+        fs::write(out.path().join("SKILL.md"), "x").unwrap();
+        fs::create_dir_all(root.join(".agents/skills")).unwrap();
+        let link = root.join(".agents/skills/linked");
+        std::os::unix::fs::symlink(out.path(), &link).unwrap();
+        let mut got = None;
+        delete(&root, ".agents/skills/linked", |p| {
+            got = Some(p.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        // the path trashed is the link itself, never the folder it resolves to
+        assert_eq!(got.unwrap(), link);
+        assert!(out.path().join("SKILL.md").is_file());
+        // a folder that is gone, and a path that is not a skill folder, are refused
+        assert!(delete(&root, ".agents/skills/none", |_| Ok(())).is_err());
+        assert!(delete(&root, "linked", |_| Ok(())).is_err());
+        assert!(delete(&root, "../x/.agents/skills/a", |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn the_digest_follows_the_files_and_nothing_else() {
+        let (_t, root) = vault();
+        let a = plan_create(&root, &draft("one")).unwrap().digest();
+        assert_eq!(a, plan_create(&root, &draft("one")).unwrap().digest());
+        let mut d = draft("one");
+        d.files.insert("scripts/run.py".into(), "print(2)\n".into());
+        assert_ne!(a, plan_create(&root, &d).unwrap().digest());
+        let mut d = draft("one");
+        d.secrets.push("OTHER_KEY".into());
+        assert_ne!(a, plan_create(&root, &d).unwrap().digest());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_agents_folder_is_not_written_through() {
+        let (_t, root) = vault();
+        let out = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(out.path(), root.join(".agents")).unwrap();
+        let plan = plan_create(&root, &draft("x")).unwrap();
+        assert!(matches!(apply(&plan), Err(StoreError::Invalid(_))));
+        assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn update_changes_what_is_given_and_keeps_the_rest_and_the_agent_mark() {
+        let (_t, root) = vault();
+        apply(&plan_create(&root, &draft("a-skill")).unwrap()).unwrap();
+        let u = Update {
+            place: Place::Vault,
+            name: "a-skill".into(),
+            description: None,
+            body: Some("New steps.".into()),
+            files: BTreeMap::from([("references/notes.md".to_string(), "n\n".to_string())]),
+            secrets: None,
+        };
+        let plan = plan_update(&root, &u).unwrap();
+        assert!(!plan.user_written);
+        apply(&plan).unwrap();
+        let text = fs::read_to_string(root.join(".agents/skills/a-skill/SKILL.md")).unwrap();
+        let p = check("a-skill", &text, true).parsed.unwrap();
+        assert_eq!(p.body.trim(), "New steps.");
+        assert_eq!(
+            p.description.as_deref(),
+            Some("Does a thing. Use when asked.")
+        );
+        assert_eq!(p.secrets(), ["JIRA_TOKEN"]);
+        assert!(p.created_by_agent());
+        assert!(root.join(".agents/skills/a-skill/scripts/run.py").is_file());
+        assert!(root
+            .join(".agents/skills/a-skill/references/notes.md")
+            .is_file());
+        // a skill that does not exist is not created by an update
+        let mut missing = u.clone();
+        missing.name = "nope".into();
+        assert!(plan_update(&root, &missing)
+            .unwrap_err()
+            .to_string()
+            .contains("skill_create"));
+    }
+
+    #[test]
+    fn an_update_to_a_skill_the_user_wrote_is_marked_so() {
+        let (_t, root) = vault();
+        let dir = root.join(".agents/skills/mine");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: mine\ndescription: by hand\nmetadata:\n  author: me\n---\n\nbody\n",
+        )
+        .unwrap();
+        let u = Update {
+            place: Place::Vault,
+            name: "mine".into(),
+            description: Some("changed".into()),
+            body: None,
+            files: BTreeMap::new(),
+            secrets: Some(vec!["X_KEY".into()]),
+        };
+        let plan = plan_update(&root, &u).unwrap();
+        assert!(plan.user_written);
+        apply(&plan).unwrap();
+        let p = check(
+            "mine",
+            &fs::read_to_string(dir.join("SKILL.md")).unwrap(),
+            true,
+        )
+        .parsed
+        .unwrap();
+        assert_eq!(p.description.as_deref(), Some("changed"));
+        assert_eq!(p.metadata.get("author").map(String::as_str), Some("me"));
+        assert!(!p.created_by_agent());
+        assert_eq!(p.secrets(), ["X_KEY"]);
+    }
+
+    #[test]
+    fn the_starter_script_is_valid_python_shaped_and_named() {
+        let s = starter_script("x");
+        assert!(s.contains("--dry-run") && s.contains("def main"));
+    }
+
+    #[test]
+    fn a_claude_skill_moves_to_agents_of_the_same_place() {
+        let (_t, root) = vault();
+        let d = root.join("P/.claude/skills/book-notes");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(
+            d.join("SKILL.md"),
+            "---\nname: book-notes\ndescription: x\n---\n",
+        )
+        .unwrap();
+        assert!(move_to_agents(&root, "P/.agents/skills/book-notes").is_err());
+        let to = move_to_agents(&root, "P/.claude/skills/book-notes").unwrap();
+        assert_eq!(to, "P/.agents/skills/book-notes");
+        assert!(root.join("P/.agents/skills/book-notes/SKILL.md").is_file());
+        assert!(!d.exists());
+        // an existing target is not overwritten
+        fs::create_dir_all(root.join(".claude/skills/a")).unwrap();
+        fs::create_dir_all(root.join(".agents/skills/a")).unwrap();
+        assert!(move_to_agents(&root, ".claude/skills/a").is_err());
+        assert!(root.join(".claude/skills/a").is_dir());
+    }
+}

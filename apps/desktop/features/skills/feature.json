@@ -1,0 +1,40 @@
+{
+  "id": "skills",
+  "name": "Skills",
+  "version": "1.0.0",
+  "description": "Create, check and switch the skills of your vault and projects, and hand the ones that are on to every agent: skills live in .agents/skills, follow the Agent Skills spec, and lean on scripts.",
+  "enabledByDefault": true,
+  "activation": ["onStartup"],
+  "parent": "agent",
+  "settingsNamespace": "agent.skills",
+  "memory": {
+    "level": "low",
+    "note": "Nothing runs in the background. A chat start reads two small switch files and links the skills that are on; the Settings page scans the skill folders when it opens."
+  },
+  "rust": {
+    "commands": [
+      "skills_allowance_revoke",
+      "skills_allowances",
+      "skills_check",
+      "skills_create",
+      "skills_delete",
+      "skills_inventory",
+      "skills_move_to_agents",
+      "skills_review_answer",
+      "skills_review_get",
+      "skills_secret_names",
+      "skills_set_enabled"
+    ],
+    "cliCommands": ["skill_list", "skill_create", "skill_update", "skill_run"],
+    "skills": ["writer-skills"],
+    "hooks": ["start"],
+    "ipcCommands": ["skills:write", "skills:run"]
+  },
+  "extends": ["agent.user-skills"],
+  "offNotes": {
+    "agent.user-skills": "Skills of your vault and projects are no longer given to chats; Claude still reads .claude/skills itself"
+  },
+  "contributes": {
+    "agentToolCards": ["skills.tool-cards"]
+  }
+}

@@ -109,6 +109,8 @@ fn request(code: &str) -> Request {
         code: code.into(),
         dependencies: String::new(),
         files: vec![],
+        args: Vec::new(),
+        staged_digest: None,
         timeout: Duration::from_secs(20),
         secrets: vec![],
     }
@@ -142,6 +144,58 @@ mod fake {
             .unwrap()
             .render()
             .contains("(no output)"));
+    }
+
+    #[test]
+    fn the_interpreter_gets_the_script_and_then_the_arguments_and_the_code_is_untouched() {
+        let rig = Rig::new();
+        fs::create_dir_all(rig.tools.path().join("bin")).unwrap();
+        // a "python" that prints how it was called and what script it was given
+        let py = executable(
+            &rig.tools.path().join("bin"),
+            "python3",
+            "for a; do last_script=$a; done\nprintf 'ARG %s\\n' \"$@\"",
+        );
+        let find = move |n: &str| (n == "python3").then(|| py.clone());
+        let sb = Recording::default();
+        let ctx = rig.context(&sb, &find, Settings::default());
+        let req = Request {
+            args: vec!["--dry-run".into(), "a b".into()],
+            ..request("from __future__ import annotations\nprint(1)\n")
+        };
+        let r = run(&ctx, &req).unwrap();
+        let args: Vec<&str> = r
+            .stdout
+            .lines()
+            .filter_map(|l| l.strip_prefix("ARG "))
+            .collect();
+        assert_eq!(&args[..5], ["-I", "-B", "-u", "-X", "utf8"]);
+        assert!(args[5].ends_with("script.py"), "{args:?}");
+        assert_eq!(&args[6..], ["--dry-run", "a b"]);
+    }
+
+    #[test]
+    fn a_run_approved_on_its_files_digest_refuses_other_bytes_before_it_executes() {
+        let rig = Rig::new();
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let ctx = rig.context(&sb, &find, Settings::default());
+        fs::write(rig.vault.join("a.txt"), "approved").unwrap();
+        let files = vec!["a.txt".to_string()];
+        let digest = inputs_digest(&rig.data, &rig.vault, &files, &Limits::default()).unwrap();
+        let req = |d: &str| Request {
+            files: files.clone(),
+            staged_digest: Some(d.to_string()),
+            ..request("cat vault/a.txt")
+        };
+        assert!(run(&ctx, &req(&digest))
+            .unwrap()
+            .stdout
+            .contains("approved"));
+        fs::write(rig.vault.join("a.txt"), "changed").unwrap();
+        let err = run(&ctx, &req(&digest)).unwrap_err().to_string();
+        assert!(err.contains("changed after they were approved"), "{err}");
+        // nothing ran: the sandbox was never asked to wrap a program for the refused run
+        assert_eq!(sb.policies.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -360,6 +414,8 @@ mod fake {
         let r = run(
             &ctx,
             &Request {
+                args: Vec::new(),
+                staged_digest: None,
                 timeout: Duration::from_secs(1),
                 ..request(&code)
             },
@@ -641,6 +697,35 @@ mod real {
     }
 
     #[test]
+    fn a_script_keeps_its_future_import_docstring_and_line_numbers_and_gets_its_arguments() {
+        let rig = Rig::new();
+        let code = "\"\"\"The doc.\"\"\"\nfrom __future__ import annotations\nimport sys\nprint(sys.argv[1:])\nprint(__doc__)\nraise SystemExit(7 if sys.argv[1:] == ['--dry-run', 'a b'] else 1)\n";
+        let (Some(sb), Some(py)) = (sandbox(), python()) else {
+            eprintln!("skipped: no sandbox or no python3 on this machine");
+            return;
+        };
+        let only_python = {
+            let py = py.clone();
+            move |n: &str| (n == "python3").then(|| py.clone())
+        };
+        let ctx = rig.context(
+            sb.as_ref(),
+            &only_python,
+            Settings {
+                binary: Some(py),
+                network: false,
+            },
+        );
+        let req = Request {
+            args: vec!["--dry-run".into(), "a b".into()],
+            ..request(code)
+        };
+        let r = run(&ctx, &req).unwrap();
+        assert_eq!(r.exit, Some(7), "{}", r.render());
+        assert!(r.stdout.contains("['--dry-run', 'a b']") && r.stdout.contains("The doc."));
+    }
+
+    #[test]
     fn real_sandbox_denies_writes_outside_the_folder_and_reads_of_the_rest() {
         let rig = Rig::new();
         let outside = tempfile::tempdir().unwrap();
@@ -728,6 +813,8 @@ attempt("list-outside", lambda: os.listdir({outdir:?}))
         let r = run(
             &ctx,
             &Request {
+                args: Vec::new(),
+                staged_digest: None,
                 timeout: Duration::from_secs(1),
                 ..request("while True:\n    pass")
             },

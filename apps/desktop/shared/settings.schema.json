@@ -548,6 +548,15 @@
       "scope": "global"
     },
     {
+      "key": "features.skills.enabled",
+      "label": "Skills",
+      "description": "Turns the Skills feature on or off.",
+      "category": "Features",
+      "type": "boolean",
+      "default": true,
+      "scope": "global"
+    },
+    {
       "key": "features.bases.enabled",
       "label": "Bases",
       "description": "Turns the Bases feature on or off.",

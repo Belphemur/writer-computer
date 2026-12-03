@@ -1,0 +1,82 @@
+{
+  "_comment": "What a skill tool answers: the text for the model and the marker line the card reads. Read by features/skills/rust/outcome.rs and features/skills/tests/skills-outcome.test.ts.",
+  "cases": [
+    {
+      "name": "a skill created in the vault",
+      "outcome": {
+        "status": "written",
+        "tool": "skill_create",
+        "name": "jira-sprint",
+        "place": "vault",
+        "folder": ".agents/skills/jira-sprint",
+        "files": ["scripts/run.py"],
+        "secrets": ["JIRA_TOKEN"]
+      },
+      "text": "Created skill jira-sprint in vault (.agents/skills/jira-sprint/).\nFiles: SKILL.md, scripts/run.py\nSecrets (names only; you never see a value): JIRA_TOKEN\nThe user stores the values in Writer. The skill is on for the next chat.\nwriter-skill {\"status\":\"written\",\"tool\":\"skill_create\",\"name\":\"jira-sprint\",\"place\":\"vault\",\"folder\":\".agents/skills/jira-sprint\",\"files\":[\"scripts/run.py\"],\"secrets\":[\"JIRA_TOKEN\"]}"
+    },
+    {
+      "name": "a project skill updated, with a hint",
+      "outcome": {
+        "status": "written",
+        "tool": "skill_update",
+        "name": "sprint-notes",
+        "place": "Projects/Sprints",
+        "folder": "Projects/Sprints/.agents/skills/sprint-notes",
+        "hints": ["Instructions only: a script would make it repeatable"],
+        "update": true
+      },
+      "text": "Updated skill sprint-notes in project Projects/Sprints (Projects/Sprints/.agents/skills/sprint-notes/).\nFiles: SKILL.md\nSecrets (names only; you never see a value): none\nThe user stores the values in Writer. The skill is on for the next chat.\nHint: Instructions only: a script would make it repeatable\nwriter-skill {\"status\":\"written\",\"tool\":\"skill_update\",\"name\":\"sprint-notes\",\"place\":\"Projects/Sprints\",\"folder\":\"Projects/Sprints/.agents/skills/sprint-notes\",\"hints\":[\"Instructions only: a script would make it repeatable\"],\"update\":true}"
+    },
+    {
+      "name": "a create waiting for the card",
+      "outcome": {
+        "status": "review",
+        "tool": "skill_create",
+        "name": "jira-sprint",
+        "place": "vault",
+        "folder": ".agents/skills/jira-sprint",
+        "reviewId": "review-1-abcd1234"
+      },
+      "text": "Waiting for the user to review the skill; call again with the same arguments after they answer.\nwriter-skill {\"status\":\"review\",\"tool\":\"skill_create\",\"name\":\"jira-sprint\",\"place\":\"vault\",\"folder\":\".agents/skills/jira-sprint\",\"reviewId\":\"review-1-abcd1234\"}"
+    },
+    {
+      "name": "a run waiting for the card",
+      "outcome": {
+        "status": "review",
+        "tool": "skill_run",
+        "name": "jira-sprint",
+        "place": "vault",
+        "folder": ".agents/skills/jira-sprint",
+        "reviewId": "review-2-0f0f0f0f"
+      },
+      "text": "Waiting for the user to review the run; call again with the same arguments after they answer.\nwriter-skill {\"status\":\"review\",\"tool\":\"skill_run\",\"name\":\"jira-sprint\",\"place\":\"vault\",\"folder\":\".agents/skills/jira-sprint\",\"reviewId\":\"review-2-0f0f0f0f\"}"
+    },
+    {
+      "name": "a run that printed",
+      "outcome": {
+        "status": "ran",
+        "tool": "skill_run",
+        "name": "jira-sprint",
+        "place": "vault",
+        "folder": ".agents/skills/jira-sprint"
+      },
+      "output": "exit 0\nhello\n",
+      "text": "exit 0\nhello\nwriter-skill {\"status\":\"ran\",\"tool\":\"skill_run\",\"name\":\"jira-sprint\",\"place\":\"vault\",\"folder\":\".agents/skills/jira-sprint\"}"
+    },
+    {
+      "name": "a run waiting for the card, with the files it may read",
+      "outcome": {
+        "status": "review",
+        "tool": "skill_run",
+        "name": "jira-sprint",
+        "place": "vault",
+        "folder": ".agents/skills/jira-sprint",
+        "files": ["scripts/run.py"],
+        "reads": ["data/a.csv", "notes"],
+        "reviewId": "review-2-0f0f0f0f"
+      },
+      "output": null,
+      "text": "Waiting for the user to review the run; call again with the same arguments after they answer.\nwriter-skill {\"status\":\"review\",\"tool\":\"skill_run\",\"name\":\"jira-sprint\",\"place\":\"vault\",\"folder\":\".agents/skills/jira-sprint\",\"files\":[\"scripts/run.py\"],\"reads\":[\"data/a.csv\",\"notes\"],\"reviewId\":\"review-2-0f0f0f0f\"}"
+    }
+  ]
+}

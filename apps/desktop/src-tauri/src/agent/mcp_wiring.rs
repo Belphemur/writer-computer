@@ -164,7 +164,13 @@ pub fn wiring_for_chat(
         WriterServer::for_chat(launcher, root, chat.filter(|_| adapter.server_per_chat()))?;
     Some(McpWiring {
         launch: adapter.launch(&server),
-        allowed: adapter.read_rules(&mcp::tools()),
+        // the reads, and the writes whose approval is the app's own card (a call reaches the app
+        // in every permission mode and nothing is written without the user's click)
+        allowed: adapter
+            .read_rules(&mcp::tools())
+            .into_iter()
+            .chain(adapter.read_rules(&mcp::app_approved_tools()))
+            .collect(),
         shell_denied: Vec::new(),
     })
 }
@@ -213,6 +219,17 @@ impl crate::agent::skills_wiring::SkillsAdapter for FakeAdapter {
 
     fn skill_name(&self, name: &str) -> String {
         format!("fake/{name}")
+    }
+
+    fn launch_user_skills(&self, skills: &crate::managed_skills::UserSkills) -> Launch {
+        Launch::Env(vec![(
+            "WRITER_USER_SKILLS".into(),
+            skills.path().to_string_lossy().into_owned(),
+        )])
+    }
+
+    fn user_skill_name(&self, name: &str) -> String {
+        format!("fake-user/{name}")
     }
 }
 
@@ -288,6 +305,30 @@ mod tests {
         assert!(w.allowed.contains(&"writer.search".to_string()));
         assert!(!w.allowed.contains(&"writer.create".to_string()));
         assert!(FakeAdapter.capability("read") != FakeAdapter.capability("edit"));
+    }
+
+    /// ADR 2026-12-02 Addendum: a tool whose approval is the app's own card is in the main agent's
+    /// allowed tools (no backend card in any mode, Claude's auto and the user's own allow rules
+    /// included, because there is nothing left for them to decide), and in nobody else's: a
+    /// read-only role's rules are the reads only.
+    #[test]
+    fn a_tool_the_app_approves_is_allowed_for_the_main_agent_only() {
+        use crate::agent::claude_adapter::ClaudeAdapter;
+        let claude = wiring(&ClaudeAdapter, Path::new("/bin/writer"), Path::new("/v")).unwrap();
+        let fake = wiring(&FakeAdapter, Path::new("/bin/writer"), Path::new("/v")).unwrap();
+        for tool in ["skill_create", "skill_update", "skill_run"] {
+            assert!(
+                claude.allowed.contains(&format!("mcp__writer__{tool}")),
+                "{tool}"
+            );
+            assert!(fake.allowed.contains(&format!("writer.{tool}")), "{tool}");
+            assert!(!ClaudeAdapter
+                .read_rules(&mcp::tools())
+                .contains(&format!("mcp__writer__{tool}")));
+        }
+        // a write that needs no app card is still not allowed
+        assert!(!claude.allowed.contains(&"mcp__writer__create".to_string()));
+        assert!(!claude.allowed.contains(&"mcp__writer__delete".to_string()));
     }
 
     #[test]

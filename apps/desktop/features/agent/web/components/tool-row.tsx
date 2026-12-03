@@ -13,7 +13,15 @@ import {
   ArtificialIntelligence01Icon,
 } from "@hugeicons/core-free-icons";
 import type { ToolBlock, ToolStatus } from "@features/agent/web/lib/transcript";
-import { inputJson, toolKind, toolLabel, type ToolKind } from "@features/agent/web/lib/tool-kinds";
+import {
+  inputJson,
+  toolKind,
+  toolLabel,
+  writerCommandOf,
+  type ToolKind,
+} from "@features/agent/web/lib/tool-kinds";
+import { toolCardFor } from "@/lib/features/agent-tool-cards";
+import { useChatId } from "@features/agent/web/lib/chat-id-context";
 import { Ico } from "./agent-icon";
 import { Spinner } from "@/components/spinner";
 
@@ -88,9 +96,13 @@ export function CodeBlock({ text, label }: { text: string; label: string }) {
 export function ToolRow({ block, nested }: { block: ToolBlock; nested?: boolean }) {
   const [open, setOpen] = useState(false);
   const bodyId = useId();
+  const chatId = useChatId();
   const running = block.status === "running" || block.status === "waiting";
   const input = inputJson(block.input, block.inputText);
   const label = toolLabel(block.tool, block.input, running);
+  // a feature's card for a command of Writer's own server (`agentToolCards`), if one is on
+  const command = writerCommandOf(block.tool);
+  const Card = command ? toolCardFor(command) : undefined;
   return (
     <div data-agent-tool data-status={block.status} className={nested ? "pl-4" : undefined}>
       <button
@@ -121,6 +133,9 @@ export function ToolRow({ block, nested }: { block: ToolBlock; nested?: boolean 
             </>
           )}
         </div>
+      )}
+      {Card && command && (
+        <Card command={command} input={block.input} result={block.output} chatId={chatId} />
       )}
     </div>
   );

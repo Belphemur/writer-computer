@@ -81,6 +81,7 @@ Every `graph:*` command takes `format=` (text, json or tsv; default text, use js
 
 - `skills:sync` — Install or update the Writer-managed agent skills in this vault. Flags: `check` (report what would change, write nothing).
 - `skills:bundle` — Print the folder and stamp of the skill bundle Writer hands to every agent chat.
+- `skill_list` — List the skills of the vault, its projects and the home: name, place, whether it is on, its secrets by name and what the validator found. Check it before making a skill, and prefer updating one to a near-duplicate.
 
 ## Meta
 

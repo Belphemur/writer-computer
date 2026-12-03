@@ -41,6 +41,7 @@ import {
 import { AGENT_PANE_DEFAULT_WIDTH, usePaneStore } from "@features/agent/web/stores/pane-store";
 import { useEditorStore } from "@/stores/editor-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
+import { diskSkill } from "@features/agent/tests/helpers/disk-skill";
 import { goldens } from "@features/agent/tests/helpers/agent-goldens";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -62,7 +63,7 @@ const DISK: DiskSkill[] = [
     path: "/Users/me/.claude/skills/my-global/SKILL.md",
     shadows: [],
   },
-];
+].map(diskSkill);
 
 describe("@activenote and the Skills chip", () => {
   let container: HTMLElement;
@@ -267,9 +268,9 @@ describe("@activenote and the Skills chip", () => {
     act(() => chip.click());
     const rows = $$("[data-agent-skill-row]").map((r) => r.textContent!);
     expect(rows[0]).toContain("/writer-cli");
-    expect(rows[0]).toContain("vault");
+    expect(rows[0]).toContain("Vault");
     expect(rows[1]).toContain("/my-global");
-    expect(rows[1]).toContain("global");
+    expect(rows[1]).toContain("Global");
     const reveal = $$("[data-agent-skill-row] button").find(
       (b) => b.textContent === revealLabelForPlatform(detectPlatform()),
     )!;

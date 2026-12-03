@@ -1,0 +1,6 @@
+{
+  "identifier": "feature-skills",
+  "description": "Grants the skills feature's commands to every Writer window.",
+  "windows": ["main", "w-*"],
+  "permissions": ["skills:default"]
+}

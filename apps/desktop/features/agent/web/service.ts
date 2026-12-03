@@ -15,6 +15,11 @@ export const agentContextService: AgentContextService = {
 };
 
 export const agentChatsService: AgentChatsService = {
+  async startChat(request, projectPath) {
+    const api = await import("@features/agent/web/hooks/agent-api");
+    api.startNewAgentChat(projectPath);
+    await api.sendAgentMessage(request);
+  },
   async openChat(chatId, opts) {
     const { useAgentStore } = await import("@features/agent/web/stores/agent-store");
     await useAgentStore.getState().openSavedChat(chatId, opts);
