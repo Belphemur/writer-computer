@@ -29,14 +29,17 @@ impl Sandbox for Passthrough {
     }
 }
 
-/// An engine over a "python" that runs its script with `sh`, so a test script is shell.
+/// An engine over a "python" that runs its script with `sh`, with the script's arguments, so a
+/// test script is shell.
 pub fn fake_engine(dir: &Path, network: bool) -> Arc<Engine> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir.join("tools/bin")).unwrap();
     let py = dir.join("tools/bin/python3");
     std::fs::write(
         &py,
-        "#!/bin/sh\nfor a; do last=$a; done\nexec /bin/sh \"$last\"\n",
+        // python's own flags, then the script, then its arguments (`run.rs`): run the script
+        // with `sh` and hand it the arguments, so a test sees what a real run gets
+        "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in -X) shift 2;; -*) shift;; *) break;; esac; done\ns=$1; shift\nexec /bin/sh \"$s\" \"$@\"\n",
     )
     .unwrap();
     std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();

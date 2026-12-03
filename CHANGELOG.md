@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Skills: a skill's script gets the arguments shown on its card. Before, every run of a skill dropped them, so scripts that need options failed after approval.
 - Agent: the agent is told to run a skill's script only with skill_run, even when the skill's own text says `uv run` or `python`, so a trusted skill keeps its Always allow. Where Writer's tools are blocked, the note in the chat lists commands that work, and skill updates through the shell keep their text exactly (backslashes, quotes and a body on standard input were mangled before).
 - Skills: the agent can now fix a skill whose SKILL.md is over 64 KB by shortening it in the same update; an update whose result is still too large says so with every other problem, and a SKILL.md that isn't UTF-8 is refused instead of having characters replaced.
 - Skills: a skill create or update the agent runs through the shell now shows its review card under the call, so it can be approved; a pending review shows again after the chat pane reloads.

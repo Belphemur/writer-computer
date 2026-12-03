@@ -275,7 +275,7 @@ async fn execute(
         code: approved.code.clone(),
         dependencies: String::new(),
         files: approved.files.clone(),
-        args: Vec::new(),
+        args: approved.args.clone(),
         staged_digest: Some(approved.staged.clone()),
         timeout: Duration::from_secs(crate::pysandbox::DEFAULT_TIMEOUT_SECS),
         secrets: approved.secrets.clone(),
@@ -512,6 +512,18 @@ mod tests {
             let host: Arc<dyn Host> = h.clone();
             let root = h.vault.clone();
             tauri::async_runtime::block_on(execute(&host, root, PathBuf::from("/vault"), a))
+        }
+
+        #[test]
+        fn the_approved_arguments_reach_the_script() {
+            let h = host(false, true);
+            let mut a = approved("echo \"argv: $*\"", &[], false);
+            a.args = vec!["--start".into(), "2026-10".into(), "--end".into(), "a b".into()];
+            let v = go(&h, a).unwrap();
+            let Reply::Ran { ok, text, .. } = reply_of(&v).unwrap() else {
+                panic!("a run");
+            };
+            assert!(ok && text.contains("argv: --start 2026-10 --end a b"), "{text}");
         }
 
         #[test]
