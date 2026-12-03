@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent::api::{UserSkillsAsk, USER_SKILLS};
+use crate::agent::api::{UserSkillsAsk, SKILL_SCRIPT, USER_SKILLS};
 use crate::agent::claude_adapter::ClaudeAdapter;
 use crate::agent::skills::user_skills_folder;
 use crate::agent::skills_wiring::{launch_text, SkillsAdapter};
@@ -88,6 +88,42 @@ fn user_skills_are_asked_of_the_feature_and_nothing_answers_while_it_is_off() {
     let (off, _d) = app_with(&["features.skills.enabled"]);
     assert_eq!(off.state::<Points>().contributors(USER_SKILLS.id), 0);
     assert!(off.state::<Points>().ask(&USER_SKILLS, &ask).is_none());
+}
+
+/// A `run_python` call that is a skill's script is asked of the feature through the agent's point;
+/// the answer goes when the feature stops and is never there while it is off, so `run_python` runs
+/// as it always did.
+#[test]
+fn a_skill_script_is_asked_of_the_feature_and_nothing_answers_while_it_is_off() {
+    use super::script::tests::{ask, skill};
+    use crate::ipc::ToolRoute;
+    assert!(manifest().extends.iter().any(|p| p == SKILL_SCRIPT.id));
+    assert_eq!(SKILL_SCRIPT.owner, "agent");
+    let (app, _dir) = app_with(&[]);
+    let points = app.state::<Points>();
+    assert!(points.extended_by(SKILL_SCRIPT.id, "skills"));
+    let h = super::ipc::tests::run_in_app::host(false, false);
+    skill(&h.vault, "", "echo hello\n");
+    let by_file = ask(
+        &h,
+        ToolRoute::Agent,
+        "exec(open('.agents/skills/echoer/scripts/run.py').read())",
+        &[],
+        &[],
+    );
+    let answer = points
+        .ask(&SKILL_SCRIPT, &by_file)
+        .expect("the feature answers");
+    assert!(!answer.ok && answer.text.contains("call skill_run skill=`echoer`"));
+    // a call that is no skill's script has no answer, and neither has one while the feature is off
+    let plain = ask(&h, ToolRoute::Agent, "print(1)", &[], &[]);
+    assert!(points.ask(&SKILL_SCRIPT, &plain).is_none());
+    crate::features::lifecycle::stop_feature(app.handle(), "skills", true);
+    assert_eq!(points.contributors(SKILL_SCRIPT.id), 0);
+    assert!(points.ask(&SKILL_SCRIPT, &by_file).is_none());
+    let (off, _d) = app_with(&["features.skills.enabled"]);
+    assert_eq!(off.state::<Points>().contributors(SKILL_SCRIPT.id), 0);
+    assert!(off.state::<Points>().ask(&SKILL_SCRIPT, &by_file).is_none());
 }
 
 /// Skills off holds the three tools, the paragraph and only its own bundled skill; Python's stays.

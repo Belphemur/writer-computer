@@ -15,6 +15,8 @@
 //! - `claude_folder.rs`: with `workspace.claude-skills-folder` on, `.claude/skills` as links to the
 //!   skills that are on (for Claude Code outside Writer), kept at the switches by the file watcher;
 //! - the `writer-skills` agent skill (`../skills/`);
+//! - `script.rs`: answers the agent's `agent.skill-script` point (a `run_python` call that is a skill's
+//!   script goes through `skill_run`);
 //! - `start`: answers the agent's `agent.user-skills` point with the switches while it is live.
 //!
 //! Switch off (`features.skills.enabled`, or the Agent's): the point has no answer, so no skill of
@@ -27,14 +29,21 @@ mod cli;
 mod commands;
 mod core;
 mod guidance;
+#[cfg(test)]
+pub(crate) mod ipc;
+#[cfg(not(test))]
 mod ipc;
 mod outcome;
 mod review;
 mod run_allow;
+#[cfg(test)]
+pub(crate) mod script;
+#[cfg(not(test))]
+mod script;
 mod secrets;
 mod write;
 
-use crate::agent::api::{CARDS_OPEN, CHAT_ENDED, USER_SKILLS};
+use crate::agent::api::{CARDS_OPEN, CHAT_ENDED, SKILL_SCRIPT, USER_SKILLS};
 use crate::cli::registry::CommandSpec;
 use crate::features::scope::FeatureScope;
 use crate::features::{points, Feature, InvokeHandler};
@@ -112,6 +121,7 @@ impl<R: Runtime> Feature<R> for Skills {
             std::sync::Arc::new(secrets::AllowFollower(secrets::allowances_of(app))),
         );
         start_claude_folder(app, scope)?;
+        let for_script = data_dir.clone();
         points::provide(app, &USER_SKILLS, ID, move |ask| {
             Some(crate::skills_state::read_switches(
                 &ask.root,
@@ -128,6 +138,10 @@ impl<R: Runtime> Feature<R> for Skills {
         // a chat that ended can never answer its cards
         points::extend(app, &CHAT_ENDED, ID, |ended| {
             review::global().close_chat(&ended.root, &ended.chat_id)
+        });
+        // a `run_python` call that is a skill's script goes through `skill_run` (`script.rs`)
+        points::provide(app, &SKILL_SCRIPT, ID, move |ask| {
+            script::answer(for_script.as_deref(), ask)
         });
         Ok(())
     }

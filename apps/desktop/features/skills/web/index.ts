@@ -47,6 +47,8 @@ export default defineFeature({
         Card: lazyCard(),
         // a shell call that is not a bare `writer` call still ends with the outcome marker; only a
         // review is taken from it, since its card reads everything it shows from the app by id
+        // `run_python` hands a skill's script to `skill_run`: its review answers in that result
+        resultCommands: ["run_python"],
         commandOfResult: (result) => {
           const o = parseOutcome(result);
           return o?.status === "review" ? o.tool : undefined;

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 /// How often `--launch` looks for the socket of the app it started.
 const LAUNCH_POLL: Duration = Duration::from_millis(200);
 
-fn map_error(e: ClientError) -> CliError {
+pub(crate) fn map_error(e: ClientError) -> CliError {
     match e {
         ClientError::NotRunning => CliError::NotRunning,
         ClientError::Timeout => CliError::fail("Writer did not answer in time"),
@@ -26,7 +26,7 @@ fn map_error(e: ClientError) -> CliError {
 
 /// One request to the app for `cmd`. The vault is the one the CLI resolved (`vault=` or the working
 /// directory); `None` for a command that works without one.
-fn send(
+pub(crate) fn send(
     ctx: &Ctx,
     cmd: &str,
     vault: Option<&Path>,

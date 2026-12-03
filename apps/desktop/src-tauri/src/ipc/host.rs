@@ -56,6 +56,11 @@ pub trait Host: Send + Sync + 'static {
     fn python_spawner(&self) -> Option<crate::features::scope::Spawner> {
         None
     }
+    /// The app's points (`features::points`): what a command asks of the features that extend
+    /// one, without naming them. `None` where the host has none (a test host).
+    fn points(&self) -> Option<crate::features::points::Points> {
+        None
+    }
     /// The live chat `chat_id`, for a request that comes from the chat's own MCP server (a request
     /// for a secret). `None` when there is no such chat or it has no live session.
     fn chat(&self, _chat_id: &str) -> Option<std::sync::Arc<dyn ChatHandle>> {

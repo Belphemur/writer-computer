@@ -1,0 +1,287 @@
+{
+  "note": "Cases of `skills_run::references`: the skill folders are `skillDirs`, the vault is `vault`; `expect` is the folder and script it names, null for no match. One table for the Rust test and the shell gate.",
+  "vault": "/v",
+  "skillDirs": ["/v/.agents/skills/x", "/h/.agents/skills/y"],
+  "vectors": [
+    {
+      "name": "exec of open().read()",
+      "code": "exec(open(\".agents/skills/x/scripts/run.py\").read())",
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": "scripts/run.py"
+      }
+    },
+    {
+      "name": "exec of a compiled read, single quotes",
+      "code": "exec(compile(open('.agents/skills/x/scripts/run.py').read(), 'run.py', 'exec'))",
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": "scripts/run.py"
+      }
+    },
+    {
+      "name": "the path as the sandbox shows it (vault/)",
+      "code": "exec(open(\"vault/.agents/skills/x/scripts/run.py\").read())",
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": "scripts/run.py"
+      }
+    },
+    {
+      "name": "an absolute path",
+      "code": "exec(open(\"/v/.agents/skills/x/scripts/run.py\").read())",
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": "scripts/run.py"
+      }
+    },
+    {
+      "name": "a global skill by its absolute path",
+      "code": "import runpy\nrunpy.run_path(\"/h/.agents/skills/y/scripts/job.py\")",
+      "expect": {
+        "dir": "/h/.agents/skills/y",
+        "script": "scripts/job.py"
+      }
+    },
+    {
+      "name": "runpy.run_path, relative",
+      "code": "import runpy\nrunpy.run_path(\"./.agents/skills/x/scripts/run.py\", run_name=\"__main__\")",
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": "scripts/run.py"
+      }
+    },
+    {
+      "name": "runpy.run_module after sys.path.insert of the folder",
+      "code": "import sys, runpy\nsys.path.insert(0, \".agents/skills/x/scripts\")\nrunpy.run_module(\"run\", run_name=\"__main__\")",
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": null
+      }
+    },
+    {
+      "name": "subprocess with a list",
+      "code": "import subprocess\nsubprocess.run([\"python3\", \".agents/skills/x/scripts/run.py\", \"--n\", \"3\"])",
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": "scripts/run.py"
+      }
+    },
+    {
+      "name": "os.system with a command line",
+      "code": "import os\nos.system(\"python .agents/skills/x/scripts/run.py --n 3\")",
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": "scripts/run.py"
+      }
+    },
+    {
+      "name": "os.execv",
+      "code": "import os\nos.execv(\"/usr/bin/python3\", [\"python3\", \"vault/.agents/skills/x/scripts/run.py\"])",
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": "scripts/run.py"
+      }
+    },
+    {
+      "name": "uv run on the file",
+      "code": "import subprocess\nsubprocess.run(\"uv run .agents/skills/x/scripts/run.py\", shell=True)",
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": "scripts/run.py"
+      }
+    },
+    {
+      "name": "importlib.util.spec_from_file_location",
+      "code": "import importlib.util as u\nspec = u.spec_from_file_location(\"m\", \".agents/skills/x/scripts/run.py\")\nm = u.module_from_spec(spec)\nspec.loader.exec_module(m)",
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": "scripts/run.py"
+      }
+    },
+    {
+      "name": "an import after sys.path.append",
+      "code": "import sys\nsys.path.append(\".agents/skills/x/scripts\")\nimport run",
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": null
+      }
+    },
+    {
+      "name": "an import after sys.path.insert with a trailing slash",
+      "code": "import sys\nsys.path.insert(0, \"vault/.agents/skills/x/scripts/\")\nimport run",
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": null
+      }
+    },
+    {
+      "name": "importlib.import_module after sys.path.insert",
+      "code": "import sys, importlib\nsys.path.insert(0, \"/v/.agents/skills/x/scripts\")\nimportlib.import_module(\"run\")",
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": null
+      }
+    },
+    {
+      "name": "__import__ after sys.path.insert",
+      "code": "import sys\nsys.path.insert(0, \".agents/skills/x/scripts\")\n__import__(\"run\")",
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": null
+      }
+    },
+    {
+      "name": "Path built with /",
+      "code": "from pathlib import Path\np = Path(\".agents\") / \"skills\" / \"x\" / \"scripts\" / \"run.py\"\nexec(p.read_text())",
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": "scripts/run.py"
+      }
+    },
+    {
+      "name": "Path built with commas",
+      "code": "from pathlib import Path\nexec(Path(\".agents\", \"skills\", \"x\", \"scripts\", \"run.py\").read_text())",
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": "scripts/run.py"
+      }
+    },
+    {
+      "name": "os.path.join",
+      "code": "import os\nexec(open(os.path.join(\".agents/skills\", \"x\", \"scripts\", \"run.py\")).read())",
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": "scripts/run.py"
+      }
+    },
+    {
+      "name": "os.path.join under vault",
+      "code": "import os\nexec(open(os.path.join(\"vault\", \".agents\", \"skills\", \"x\", \"scripts\", \"run.py\")).read())",
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": "scripts/run.py"
+      }
+    },
+    {
+      "name": "literals joined with +",
+      "code": "exec(open(\".agents/skills/x/\" + \"scripts/\" + \"run.py\").read())",
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": "scripts/run.py"
+      }
+    },
+    {
+      "name": "a path with .. that comes back into the skill",
+      "code": "exec(open(\".agents/skills/x/references/../scripts/run.py\").read())",
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": "scripts/run.py"
+      }
+    },
+    {
+      "name": "a triple-quoted command",
+      "code": "import os\nos.system(\"\"\"python .agents/skills/x/scripts/run.py\"\"\")",
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": "scripts/run.py"
+      }
+    },
+    {
+      "name": "a raw string",
+      "code": "exec(open(r\".agents/skills/x/scripts/run.py\").read())",
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": "scripts/run.py"
+      }
+    },
+    {
+      "name": "a script in files",
+      "code": "print(1)",
+      "files": [".agents/skills/x/scripts/run.py"],
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": "scripts/run.py"
+      }
+    },
+    {
+      "name": "a script in files as the sandbox shows it",
+      "code": "print(1)",
+      "files": ["vault/.agents/skills/x/scripts/run.py"],
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": "scripts/run.py"
+      }
+    },
+    {
+      "name": "the scripts folder in files",
+      "code": "print(1)",
+      "files": [".agents/skills/x/scripts"],
+      "expect": {
+        "dir": "/v/.agents/skills/x",
+        "script": null
+      }
+    },
+    {
+      "name": "a data file of the skill is no script (references/)",
+      "code": "print(open(\".agents/skills/x/references/doc.md\").read())",
+      "files": [".agents/skills/x/references/doc.md"],
+      "expect": null
+    },
+    {
+      "name": "SKILL.md is no script",
+      "code": "print(open(\".agents/skills/x/SKILL.md\").read())",
+      "expect": null
+    },
+    {
+      "name": "a file of scripts/ that is not Python is not run",
+      "code": "print(open(\".agents/skills/x/scripts/data.json\").read())",
+      "expect": null
+    },
+    {
+      "name": "a dotted file is not a script",
+      "code": "exec(open(\".agents/skills/x/scripts/.hidden.py\").read())",
+      "expect": null
+    },
+    {
+      "name": "a path that leaves the skill by ..",
+      "code": "print(open(\".agents/skills/x/scripts/../SKILL.md\").read())",
+      "expect": null
+    },
+    {
+      "name": "a folder named like the skill is not it",
+      "code": "exec(open(\".agents/skills/xy/scripts/run.py\").read())",
+      "expect": null
+    },
+    {
+      "name": "a note of the vault",
+      "code": "print(open(\"notes/scripts/run.py\").read())",
+      "expect": null
+    },
+    {
+      "name": "a comment is not a reference",
+      "code": "# .agents/skills/x/scripts/run.py\nprint(1)",
+      "expect": null
+    },
+    {
+      "name": "a path built at run time is no match",
+      "code": "import os\nbase = os.environ[\"B\"]\nexec(open(base + \"/scripts/run.py\").read())",
+      "expect": null
+    },
+    {
+      "name": "an f-string with a field is no match",
+      "code": "name = \"x\"\nexec(open(f\".agents/skills/{name}/scripts/run.py\").read())",
+      "expect": null
+    },
+    {
+      "name": "a joined path with a name in it is no match",
+      "code": "import os\nexec(open(os.path.join(root, \"scripts\", \"run.py\")).read())",
+      "expect": null
+    },
+    {
+      "name": "plain code",
+      "code": "print(\"hello\")\nprint(2 + 2)",
+      "expect": null
+    }
+  ]
+}

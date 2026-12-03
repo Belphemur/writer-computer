@@ -24,15 +24,16 @@ const cache = new WeakMap<
 >();
 
 /** The card of a tool row, if a feature's is on: by the command the call is known to be (an MCP
- *  call, a bare shell call), else, for a plain shell row, by what its result answered (another
- *  tool's output is not Writer's). One resolution for the row and the pinned stack. */
+ *  call, a bare shell call), else, for a plain shell row or a command a card names in
+ *  `resultCommands`, by what its result answered (`resolveToolCard` decides; another tool's output
+ *  is not Writer's). One resolution for the row and the pinned stack. */
 export function blockCard(block: ToolBlock): BlockCard | undefined {
   const hit = cache.get(block);
   if (hit && hit.output === block.output && hit.version === registryVersion) return hit.value;
   const known = writerCommandOf(block.tool) ?? block.writerCommand?.command;
   const card = resolveToolCard(
     known,
-    known === undefined && toolKind(block.tool) === "execute" ? block.output : null,
+    known !== undefined || toolKind(block.tool) === "execute" ? block.output : null,
   );
   const value = card && { card, waitKey: card.waitKey(block.output) };
   cache.set(block, { output: block.output, version: registryVersion, value });

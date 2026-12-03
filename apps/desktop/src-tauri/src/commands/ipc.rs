@@ -62,6 +62,12 @@ impl Host for TauriHost {
         self.app.path().app_data_dir().ok()
     }
 
+    fn points(&self) -> Option<features::points::Points> {
+        self.app
+            .try_state::<features::points::Points>()
+            .map(|p| p.inner().clone())
+    }
+
     fn python_spawner(&self) -> Option<crate::features::scope::Spawner> {
         features::scope_of::<tauri::Wry>(&self.app, "python").map(|s| s.spawner())
     }

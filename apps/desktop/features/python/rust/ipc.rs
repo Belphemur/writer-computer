@@ -7,6 +7,7 @@
 //! its caller, whoever holds the socket's token: the values exist only inside the run. Logs and
 //! errors carry names and counts, never a value.
 
+use crate::agent::api::{SkillScriptAnswer, SkillScriptAsk, SKILL_SCRIPT};
 use crate::ipc::{
     boxed, identity, Call, ErrorCode, IpcCommand, IpcError, RunApproval, ToolBinding, VaultRule,
 };
@@ -21,6 +22,17 @@ pub const RUN_ONLINE: &str = "python:run_online";
 pub const LIST: &str = "python:list_secrets";
 pub const ASK: &str = "python:ask_user_for_secret";
 
+/// The arguments of the tool `run_python` that its socket command forwards: what
+/// the app recomputes a plugin call's digest from.
+const RUN_KEYS: &[&str] = &["code", "dependencies", "files", "timeout", "secrets"];
+
+/// The request argument that makes the call only a question to the point: is it a skill's script?
+/// The app answers `{ "found": true, "ok", "text" }` (the result the agent reads) or
+/// `{ "found": false }`, and in neither case runs the code as plain Python. How an agent's offline
+/// call, which runs in the `writer` process, asks before it runs; it sends the arguments of
+/// [`RUN_KEYS`] and the chat, so the plugin route's digest and one-use call are this command's.
+pub(super) const SKILLS_ONLY: &str = "skills_only";
+
 pub static COMMANDS: &[IpcCommand] = &[
     IpcCommand {
         feature: Some("python"),
@@ -28,7 +40,7 @@ pub static COMMANDS: &[IpcCommand] = &[
         tools: &[ToolBinding {
             tool: "run_python",
             selector: None,
-            keys: &["code", "dependencies", "files", "timeout", "secrets"],
+            keys: RUN_KEYS,
             normalize: run_text,
         }],
         ..IpcCommand::core(RUN_ONLINE, VaultRule::MustBeOpen, |c| boxed(run_online(c)))
@@ -220,32 +232,38 @@ impl Approver for AppApprover {
 /// ticket for exactly this script, requirements, secrets and file contents) it opens a card in the chat and answers at
 /// once with [`engine::WAITING`]: nothing was read and nothing ran.
 async fn run_online(call: Call) -> Result<Value, IpcError> {
-    call.only_args(&[
-        "code",
-        "dependencies",
-        "files",
-        "timeout",
-        "secrets",
-        "chat",
-    ])?;
+    call.only_args(&[RUN_KEYS, &["chat", SKILLS_ONLY]].concat())?;
     let vault = call.vault()?.root.clone();
     let code = call.require_str("code")?.to_string();
     if code.trim().is_empty() {
         return Err(IpcError::invalid_args("code= is empty"));
     }
+    let skills_only = call.bool_arg(SKILLS_ONLY)?;
     // no secret is fine: an online run is the app's to approve with or without one
     let names = engine::parse_names(call.str_arg("secrets")?.unwrap_or(""))
         .map_err(IpcError::invalid_args)?;
     let timeout = crate::pysandbox::parse_timeout(call.str_arg("timeout")?)
         .map_err(IpcError::invalid_args)?;
     let (chat, route) = call.chat_routed()?;
+    let files = call
+        .str_arg("files")?
+        .map(crate::pysandbox::file_list)
+        .unwrap_or_default();
+    // a skill's script is `skill_run`'s, whatever route the call came by
+    if let Some(a) =
+        ask_skill_script(&call.host, &vault, &chat, route, &code, &files, &names).await?
+    {
+        let mut line = answer(a.ok, &a.text);
+        line["found"] = json!(true);
+        return Ok(line);
+    }
+    if skills_only {
+        return Ok(json!({ "found": false }));
+    }
     let request = crate::pysandbox::Request {
         code,
         dependencies: call.str_arg("dependencies")?.unwrap_or("").to_string(),
-        files: call
-            .str_arg("files")?
-            .map(crate::pysandbox::file_list)
-            .unwrap_or_default(),
+        files,
         args: Vec::new(),
         staged_digest: None,
         timeout,
@@ -271,6 +289,35 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
     .await?;
     log::info!("python run with secrets finished: count={count}");
     Ok(answer(report.succeeded(), &report.render()))
+}
+
+/// Asks the point whether the call is a skill's script; `None` when nothing answers (the Skills
+/// feature is off, or the call is not one) and the call runs as asked. The question may include
+/// the skill's whole run, so it is asked off the async threads.
+async fn ask_skill_script(
+    host: &Arc<dyn crate::ipc::Host>,
+    vault: &std::path::Path,
+    chat: &Arc<dyn crate::ipc::ChatHandle>,
+    route: crate::ipc::ToolRoute,
+    code: &str,
+    files: &[String],
+    names: &[String],
+) -> Result<Option<SkillScriptAnswer>, IpcError> {
+    let Some(points) = host.points() else {
+        return Ok(None);
+    };
+    let ask = SkillScriptAsk {
+        host: host.clone(),
+        root: vault.to_path_buf(),
+        chat: chat.clone(),
+        route,
+        code: code.to_string(),
+        files: files.to_vec(),
+        secrets: names.to_vec(),
+    };
+    tokio::task::spawn_blocking(move || points.ask(&SKILL_SCRIPT, &ask))
+        .await
+        .map_err(|_| IpcError::new(ErrorCode::Internal, "the check did not finish"))
 }
 
 pub(super) use app_run::answer;

@@ -16,6 +16,8 @@
 use crate::cli::args::Args;
 use crate::cli::registry::{cmd, p, req, reqs, CommandSpec, NO_FLAGS, NO_FORMATS, NO_PARAMS};
 use crate::cli::{CliError, Ctx, Env};
+use crate::ipc::client::ClientError;
+use crate::ipc::ErrorCode;
 use crate::pysandbox::{self, Request, Settings};
 use std::path::Path;
 
@@ -232,6 +234,13 @@ fn run_python(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
     if !names.is_empty() || (online && ctx.env.mcp.get().is_some()) {
         return run_in_app(ctx, args, &names);
     }
+    // a call of an agent that is a skill's script is `skill_run`'s, on every route (ADR
+    // 2026-12-02, addendum 2026-12-03); the app decides, here nothing is known of skills
+    if ctx.env.mcp.get().is_some() {
+        if let Some((ok, text)) = ask_skill_script(ctx, args)? {
+            return render(ok, text);
+        }
+    }
     let request = Request {
         code: code.to_string(),
         dependencies: args.get("dependencies").unwrap_or("").to_string(),
@@ -279,12 +288,13 @@ fn secret_names(args: &Args, spec: &CommandSpec) -> Result<Vec<String>, CliError
     }
 }
 
-/// An online call of an agent runs in the running Writer app, never here: this process cannot read
-/// the Keychain and is never handed a value. It sends the call (script, dependencies, files, timeout,
-/// secret names) and gets back the scrubbed report. The app grants, shows the user what will run,
-/// reads the Keychain and runs the sandbox; without the user's approval of this exact call it
-/// answers at once that it is waiting, and nothing runs.
-fn run_in_app(ctx: &Ctx, args: &Args, names: &[String]) -> Result<String, CliError> {
+/// The call as the app takes it (`python:run_online`, to run it or only to look): the
+/// script, dependencies, files, timeout and secret names, for the chat that asked.
+fn app_call(
+    ctx: &Ctx,
+    args: &Args,
+    names: &[String],
+) -> serde_json::Map<String, serde_json::Value> {
     let mut call = with_agent_call(ctx, serde_json::Map::new());
     for key in ["code", "dependencies", "files", "timeout"] {
         if let Some(v) = args.get(key) {
@@ -294,6 +304,91 @@ fn run_in_app(ctx: &Ctx, args: &Args, names: &[String]) -> Result<String, CliErr
     if !names.is_empty() {
         call.insert("secrets".into(), serde_json::json!(names.join("\n")));
     }
+    call
+}
+
+/// Asks the app whether the call is a skill's script (it asks the Skills feature, which this side
+/// never names): `Some((ok, text))` is the result to give back, nothing ran here; `None` runs the
+/// call as asked. No app is not looked at. A call too large for the socket (by the error's code)
+/// is asked again as the literals the app reads a reference from ([`LITERALS_MAX`]), so a
+/// reference in a large script is still refused; its same text is not (the whole script is the
+/// text).
+fn ask_skill_script(ctx: &Ctx, args: &Args) -> Result<Option<(bool, String)>, CliError> {
+    let root = ctx.root()?;
+    let send = |call| crate::cli::cmd_app::send(ctx, super::ipc::RUN_ONLINE, Some(root), call);
+    look_for_skill_script(
+        app_call(ctx, args, &[]),
+        args.get("code").unwrap_or(""),
+        send,
+    )
+}
+
+/// Does the request carry a plugin session and call (`writer tool`, OpenCode's plugin)?
+fn is_plugin_call(call: &serde_json::Map<String, serde_json::Value>) -> bool {
+    call.contains_key(crate::ipc::SESSION_ARG) && call.contains_key(crate::ipc::CALL_ARG)
+}
+
+/// The most bytes of literals a large call is reduced to (well under the socket's 64 KiB).
+const LITERALS_MAX: usize = 32 * 1024;
+
+/// [`ask_skill_script`] over `send`, the one request of a call to the app.
+pub(super) fn look_for_skill_script(
+    mut call: serde_json::Map<String, serde_json::Value>,
+    code: &str,
+    send: impl Fn(serde_json::Map<String, serde_json::Value>) -> Result<serde_json::Value, ClientError>,
+) -> Result<Option<(bool, String)>, CliError> {
+    use crate::cli::cmd_app::map_error;
+    let too_large = |e: &ClientError| matches!(e, ClientError::Remote(r) if r.code == ErrorCode::TooLarge.as_str());
+    call.insert(super::ipc::SKILLS_ONLY.into(), serde_json::json!(true));
+    match send(call.clone()) {
+        Ok(a) => Ok(found_of(&a)),
+        Err(ClientError::NotRunning) => Ok(None),
+        // a plugin call (a session and its call id) is bound to the digest of what it sent: a
+        // reduced request would be refused as another call, so the run goes on unlooked-at (a gap
+        // of the OpenCode route for a call over the socket's size, named in the spec)
+        Err(e) if too_large(&e) && is_plugin_call(&call) => {
+            let _ = e;
+            Ok(None)
+        }
+        Err(e) if too_large(&e) => {
+            call.insert(
+                "code".into(),
+                serde_json::json!(crate::agent::api::literals_of_call(code, LITERALS_MAX)),
+            );
+            match send(call) {
+                Ok(a) => Ok(found_of(&a)),
+                Err(ClientError::NotRunning) => Ok(None),
+                Err(e) if too_large(&e) => Ok(None),
+                Err(e) => Err(map_error(e)),
+            }
+        }
+        Err(e) => Err(map_error(e)),
+    }
+}
+
+/// The result an answer of the app carries when it found a skill's script (`{ "found": true, "ok",
+/// "text" }`), `None` for any other answer.
+pub(super) fn found_of(answer: &serde_json::Value) -> Option<(bool, String)> {
+    if answer.get("found").and_then(serde_json::Value::as_bool) != Some(true) {
+        return None;
+    }
+    Some((
+        answer.get("ok").and_then(serde_json::Value::as_bool) == Some(true),
+        answer
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+    ))
+}
+
+/// An online call of an agent runs in the running Writer app, never here: this process cannot read
+/// the Keychain and is never handed a value. It sends the call (script, dependencies, files, timeout,
+/// secret names) and gets back the scrubbed report. The app grants, shows the user what will run,
+/// reads the Keychain and runs the sandbox; without the user's approval of this exact call it
+/// answers at once that it is waiting, and nothing runs.
+fn run_in_app(ctx: &Ctx, args: &Args, names: &[String]) -> Result<String, CliError> {
+    let call = app_call(ctx, args, names);
     let answer = match crate::cli::cmd_app::call_app(ctx, super::ipc::RUN_ONLINE, Some(ctx.root()?), call) {
         Ok(a) => a,
         Err(CliError::NotRunning) => {

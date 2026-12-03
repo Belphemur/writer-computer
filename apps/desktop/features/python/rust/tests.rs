@@ -386,6 +386,8 @@ mod secrets {
         engine: Arc<Engine>,
         /// The Python feature's owning scope: it owns an in-app run's processes.
         scope: crate::features::scope::FeatureScope,
+        /// What features contribute to the agent's points: empty unless a test provides.
+        points: crate::features::points::Points,
     }
 
     impl Host for FakeHost {
@@ -426,6 +428,9 @@ mod secrets {
         fn python_spawner(&self) -> Option<crate::features::scope::Spawner> {
             Some(self.scope.spawner())
         }
+        fn points(&self) -> Option<crate::features::points::Points> {
+            Some(self.points.clone())
+        }
         fn chat(&self, id: &str) -> Option<Arc<dyn ChatHandle>> {
             (id == self.known_chat).then(|| Arc::clone(&self.chat) as Arc<dyn ChatHandle>)
         }
@@ -456,6 +461,7 @@ mod secrets {
             known_chat: "chat-1",
             engine,
             scope: crate::features::scope::FeatureScope::new("python", None),
+            points: Default::default(),
             _dir: dir,
         })
     }
@@ -699,6 +705,7 @@ mod secrets {
             engine: Arc::clone(&h.engine),
             scope: crate::features::scope::FeatureScope::new("python", None),
             vault: h.vault.clone(),
+            points: Default::default(),
             _dir: tempfile::tempdir().unwrap(),
         });
         *kc.fail.lock() = Some("keychain locked".into());
@@ -986,6 +993,385 @@ mod secrets {
                     !text.contains(SENTINEL) && !text.contains("another-87654321"),
                     "{name} returned a value for {shape}"
                 );
+            }
+        }
+    }
+
+    // -- a call that is a skill's script (ADR 2026-12-02, addendum 2026-12-03) --------------------
+
+    /// What a probe of the point was asked: the code, the files and the secret names.
+    type SkillAsks = Arc<Mutex<Vec<(String, Vec<String>, Vec<String>)>>>;
+
+    /// A probe on the point: answers every call, and records what it was asked.
+    fn probe(h: &Arc<FakeHost>, ok: bool) -> SkillAsks {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        h.points
+            .provide_raw(&crate::agent::api::SKILL_SCRIPT, "probe", move |ask| {
+                seen.lock().unwrap().push((
+                    ask.code.clone(),
+                    ask.files.clone(),
+                    ask.secrets.clone(),
+                ));
+                Some(crate::agent::api::SkillScriptAnswer {
+                    ok,
+                    text: format!("answered {}", ask.code),
+                })
+            });
+        asked
+    }
+
+    /// With nothing on the point (Skills off, or a call that is no skill's), a look answers "not
+    /// found" and runs nothing, and a run is the run it always was.
+    #[test]
+    fn with_no_answer_a_look_finds_nothing_and_a_run_goes_on_as_asked() {
+        let (h, _) = host();
+        let look = json!({"code": "echo hi", "chat": "chat-1", "skills_only": true});
+        assert_eq!(
+            call(&h, ipc::RUN_ONLINE, look).unwrap(),
+            json!({"found": false})
+        );
+        assert!(h.chat.runs.lock().unwrap().is_empty(), "no card, no run");
+        // the run asks the chat's card as it did: the point changed nothing
+        let e = call(
+            &h,
+            ipc::RUN_ONLINE,
+            json!({"code": "echo hi", "chat": "chat-1"}),
+        )
+        .unwrap_err();
+        assert_eq!(e.message, crate::pysandbox::secrets::WAITING);
+        assert_eq!(h.chat.runs.lock().unwrap().len(), 1);
+    }
+
+    /// An answer of the point is the result of the call, for a look and for a run, whatever it
+    /// names; nothing of Python's own runs or asks.
+    #[test]
+    fn an_answer_of_the_point_is_the_result_and_the_call_runs_nothing_else() {
+        let (h, _) = host();
+        let asked = probe(&h, true);
+        let args =
+            json!({"code": "echo hi", "files": "a.txt", "secrets": "JIRA_TOKEN", "chat": "chat-1"});
+        let run = call(&h, ipc::RUN_ONLINE, args.clone()).unwrap();
+        assert_eq!(
+            run,
+            json!({"found": true, "ok": true, "text": "answered echo hi"})
+        );
+        let mut look = args;
+        look["skills_only"] = json!(true);
+        assert_eq!(call(&h, ipc::RUN_ONLINE, look).unwrap(), run);
+        assert!(
+            h.chat.runs.lock().unwrap().is_empty(),
+            "no card of Python's"
+        );
+        // it was asked the call's own text, files and secret names
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 2);
+        assert_eq!(
+            asked[0],
+            (
+                "echo hi".into(),
+                vec!["a.txt".into()],
+                vec!["JIRA_TOKEN".into()]
+            )
+        );
+    }
+
+    #[test]
+    fn a_refusal_of_the_point_is_a_failed_result() {
+        let (h, _) = host();
+        probe(&h, false);
+        let out = call(
+            &h,
+            ipc::RUN_ONLINE,
+            json!({"code": "x", "chat": "chat-1", "skills_only": true}),
+        )
+        .unwrap();
+        assert_eq!(out["ok"], json!(false));
+        assert_eq!(out["found"], json!(true));
+    }
+
+    /// The question is asked after the chat is proven (a stale chat is refused first), so a call
+    /// that is not the chat's reaches nobody.
+    #[test]
+    fn a_look_of_a_chat_that_is_not_live_is_refused_before_the_point_is_asked() {
+        let (h, _) = host();
+        let asked = probe(&h, true);
+        let e = call(
+            &h,
+            ipc::RUN_ONLINE,
+            json!({"code": "x", "chat": "chat-9", "skills_only": true}),
+        )
+        .unwrap_err();
+        assert_ne!(e.message, "");
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
+    /// What the `writer` process takes from the app's answer to a look: only a found script is a
+    /// result; anything else runs the call as asked.
+    #[test]
+    fn the_cli_takes_a_result_only_from_a_found_answer() {
+        assert_eq!(
+            cli::found_of(&json!({"found": true, "ok": false, "text": "no"})),
+            Some((false, "no".to_string()))
+        );
+        assert_eq!(
+            cli::found_of(&json!({"found": true, "ok": true, "text": "yes"})),
+            Some((true, "yes".to_string()))
+        );
+        for other in [
+            json!({"found": false}),
+            json!({"ok": true, "text": "a run"}),
+            json!({"found": "yes", "ok": true}),
+        ] {
+            assert_eq!(cli::found_of(&other), None, "{other}");
+        }
+    }
+
+    /// The whole path of the ADR through the real Skills answer: the same text waits on the skill's
+    /// card (Python opens none of its own), runs once approved with the first line saying so, a
+    /// reference is refused with the redirect, an edited copy is the plain run. Both entries of the
+    /// command (a look and a run) end in the same answer.
+    #[test]
+    fn a_skills_script_runs_through_the_real_skills_answer_from_run_online() {
+        use crate::features::skills::script::{answer, tests as skills};
+        let (h, _) = host();
+        let data = skills::wire();
+        h.points
+            .provide_raw(&crate::agent::api::SKILL_SCRIPT, "skills", move |ask| {
+                answer(Some(&data), ask)
+            });
+        skills::skill(&h.vault, "", "echo hello\n");
+        let run = json!({"code": "echo hello", "chat": "chat-1"});
+        let waiting = call(&h, ipc::RUN_ONLINE, run.clone()).unwrap();
+        assert_eq!(waiting["found"], json!(true));
+        let text = waiting["text"].as_str().unwrap();
+        assert!(
+            text.starts_with("This is `echoer`'s script (`scripts/run.py`): it runs as skill_run once the user approves"),
+            "{text}"
+        );
+        assert!(
+            h.chat.runs.lock().unwrap().is_empty(),
+            "Python opened no card"
+        );
+        skills::approve_pending(&h.vault, text);
+        let ran = call(&h, ipc::RUN_ONLINE, run).unwrap();
+        let text = ran["text"].as_str().unwrap();
+        assert_eq!(ran["ok"], json!(true), "{text}");
+        assert!(
+            text.starts_with(
+                "Ran as skill_run of `echoer` (`scripts/run.py`); call skill_run next time.\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("hello"), "{text}");
+        // a reference, by a look: the redirect, and nothing ran or opened
+        let by_ref = call(
+            &h,
+            ipc::RUN_ONLINE,
+            json!({"code": "exec(open('.agents/skills/echoer/scripts/run.py').read())", "chat": "chat-1", "skills_only": true}),
+        )
+        .unwrap();
+        assert_eq!(by_ref["ok"], json!(false));
+        assert!(by_ref["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("This runs `echoer`'s script"));
+        // an edited copy is nobody's: a look finds nothing
+        let edited = call(
+            &h,
+            ipc::RUN_ONLINE,
+            json!({"code": "echo hello there", "chat": "chat-1", "skills_only": true}),
+        )
+        .unwrap();
+        assert_eq!(edited, json!({"found": false}));
+    }
+
+    // -- the writer process asks a running app (a real socket, a fake command) -----------------
+
+    /// What the fake app's `python:run_online` was asked: the code of each request.
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// An app that answers like the real command would: a request whose code is over 4 KiB is too
+    /// large for its socket; a code that names `FOUND` is a skill's script, refused; another is no
+    /// skill's.
+    fn fake_run_online(call: Call) -> BoxFuture<'static, Result<Value, IpcError>> {
+        Box::pin(async move {
+            let code = call.args["code"].as_str().unwrap_or("").to_string();
+            SEEN.lock().unwrap().push(code.clone());
+            if code.len() > 4096 {
+                return Err(IpcError::new(
+                    ErrorCode::TooLarge,
+                    "the request is too large",
+                ));
+            }
+            if code.contains("FOUND") {
+                return Ok(json!({"found": true, "ok": false, "text": "the app refused it"}));
+            }
+            Ok(json!({"found": false}))
+        })
+    }
+
+    static FAKE_RUN_ONLINE: crate::ipc::IpcCommand = crate::ipc::IpcCommand::core(
+        ipc::RUN_ONLINE,
+        crate::ipc::VaultRule::MustBeOpen,
+        fake_run_online,
+    );
+
+    /// An agent's offline `run_python` against a running fake app: the result, and whether the
+    /// script ran in this process (it writes a marker).
+    fn agent_run_against_app(code_of: impl Fn(&Path) -> String) -> (crate::cli::Outcome, bool) {
+        let (h, _) = host();
+        let data = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let _server = crate::ipc::server::start(
+            rt.handle(),
+            data.path(),
+            crate::ipc::Registry::new([&FAKE_RUN_ONLINE]),
+            h.clone(),
+        )
+        .unwrap();
+        let marker = h.vault.join("ran-here");
+        let env = Env {
+            app_data_dir: Some(data.path().to_path_buf()),
+            clipboard: Box::new(crate::cli::SystemClipboard),
+            utc_offset_minutes: 0,
+            launcher: Box::new(crate::writer_cli::SystemLauncher),
+            launch_wait: std::time::Duration::ZERO,
+            read_stdin: || Ok(String::new()),
+            mcp: std::sync::OnceLock::new(),
+        };
+        env.mcp
+            .set(AgentCall {
+                chat: Some("chat-1".into()),
+                session: None,
+                call: None,
+                key: Some(TEST_KEY.into()),
+                native_chat_bound: false,
+            })
+            .unwrap();
+        let argv = vec![
+            format!("vault={}", h.vault.display()),
+            "run_python".to_string(),
+            format!("code={}", code_of(&marker)),
+        ];
+        let inv = crate::cli::args::parse(&argv).unwrap();
+        let out = execute_invocation(&inv, &h.vault, &env);
+        (out, marker.exists())
+    }
+
+    /// An agent's offline run asks the app first and returns its answer when the app found a
+    /// skill's script; nothing runs here.
+    #[test]
+    fn an_offline_agent_run_asks_the_app_and_returns_its_found_answer() {
+        let (out, ran) = agent_run_against_app(|m| {
+            format!("open('{}', 'w')  # FOUND offline-asks", m.display())
+        });
+        assert_ne!(out.code, crate::cli::EXIT_OK);
+        assert!(out.stderr.contains("the app refused it"), "{}", out.stderr);
+        assert!(!ran, "the app's answer is the result: nothing ran here");
+        assert!(SEEN
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.contains("offline-asks")));
+    }
+
+    /// A request too large for the socket (by its code, not its text) is asked again as the
+    /// literals the app reads a reference from, so a reference in a large script is still refused.
+    #[test]
+    fn a_request_too_large_for_the_socket_is_asked_again_as_its_literals() {
+        let (out, ran) = agent_run_against_app(|m| {
+            // over 4 KiB of comment (the fake's limit), then a reference; the reduced request
+            // keeps the literal the fake answers on
+            format!(
+                "open('{}', 'w'); exec(open('FOUND/scripts/run.py').read())\n{}",
+                m.display(),
+                "# padding\n".repeat(600)
+            )
+        });
+        assert_ne!(out.code, crate::cli::EXIT_OK);
+        assert!(out.stderr.contains("the app refused it"), "{}", out.stderr);
+        assert!(!ran);
+        let seen = SEEN.lock().unwrap();
+        let big = seen
+            .iter()
+            .position(|c| c.len() > 4096)
+            .expect("asked whole first");
+        let small = seen[big + 1..]
+            .iter()
+            .find(|c| c.contains("FOUND/scripts/run.py") && !c.contains("padding"))
+            .expect("then asked as its literals");
+        assert!(small.len() < 4096);
+    }
+
+    /// A plugin call (a session and its call id) is bound to the digest of what it sent: a request
+    /// too large for the socket is not asked again with other code (the app would refuse it as
+    /// another call), the run goes on; a chat's call is asked again as its literals.
+    #[test]
+    fn a_too_large_plugin_call_is_not_asked_again_with_other_code() {
+        let ask = |extra: &[(&str, &str)]| {
+            let mut call = serde_json::Map::new();
+            call.insert(
+                "code".into(),
+                json!("exec(open('a/scripts/run.py').read())"),
+            );
+            for (k, v) in extra {
+                call.insert((*k).into(), json!(v));
+            }
+            let first = call["code"].clone();
+            let sent = Mutex::new(0);
+            let out = cli::look_for_skill_script(call, "x = 'y'", |c| {
+                *sent.lock().unwrap() += 1;
+                // like the chat proof: a changed request is another call
+                if *sent.lock().unwrap() > 1 && c["code"] != first {
+                    return Err(crate::ipc::client::ClientError::Remote(
+                        crate::ipc::protocol::RemoteError {
+                            code: "unavailable".into(),
+                            message: "plugin call unmatched".into(),
+                        },
+                    ));
+                }
+                Err(crate::ipc::client::ClientError::Remote(
+                    crate::ipc::protocol::RemoteError {
+                        code: "too_large".into(),
+                        message: "the request is too large".into(),
+                    },
+                ))
+            });
+            let count = *sent.lock().unwrap();
+            (out, count)
+        };
+        let (out, sent) = ask(&[("session", "ses_1"), ("call", "call_1"), ("chat_key", "k")]);
+        assert_eq!(out.unwrap(), None, "the run goes on");
+        assert_eq!(sent, 1, "no second request with other code");
+        // a chat's call is asked again as its literals (here the app still refuses: the error shows)
+        let (out, sent) = ask(&[("chat", "c1"), ("chat_key", "k")]);
+        assert!(out.is_err());
+        assert_eq!(sent, 2);
+    }
+
+    /// The Python feature never names the Skills feature or its rules: it asks the point.
+    #[test]
+    fn python_does_not_import_skills() {
+        for (file, text) in [
+            ("cli.rs", include_str!("cli.rs")),
+            ("guidance.rs", include_str!("guidance.rs")),
+            ("ipc.rs", include_str!("ipc.rs")),
+            ("mod.rs", include_str!("mod.rs")),
+        ] {
+            for banned in [
+                "features::skills",
+                "skills_run",
+                "skills_state",
+                "skills_store",
+                "skills_spec",
+                "agent::skills",
+            ] {
+                assert!(!text.contains(banned), "{file} names {banned}");
             }
         }
     }

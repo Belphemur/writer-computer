@@ -328,3 +328,162 @@ A user's `skill_update` was refused on every call because its `SKILL.md` was 66 
 
 - **The limits stay**: `SKILL.md` and the socket message at 64 KiB, a file of a skill at 256 KB.
 - **An update is judged on its result.** The current `SKILL.md` is read up to 1 MiB, only to plan the update, so a call that replaces an oversized `SKILL.md` with one that fits is accepted. A call that leaves it oversized (it only adds files, say) is refused with "SKILL.md is over 64 KB: shorten it in this update (move detail into references/)". A current `SKILL.md` over 1 MiB can only be replaced (the call must carry `body`).
+
+## Addendum (2026-12-03, decided with the maintainer): `run_python` recognises a skill's script and hands it to `skill_run`
+
+**Trigger.** The agent sometimes runs a skill's script through `run_python`. It pastes the script's text, or it loads the file from the skill folder (`exec(open(".agents/skills/x/scripts/run.py").read())`, `runpy.run_path(...)`, an import from that folder). The run then bypasses the skill's checks: whether the skill is switched on, its own declared secrets and network, and its hash-bound "Always allow". The maintainer: "run python can find if it's part of a skill because of folder structure and rely then on skill_run, it can verify if the skill is enabled", with "DRY > SOLID > KISS respected".
+
+**Decision.**
+
+1. **One recogniser, next to `within`.** It lives in `skills_run.rs` (Tauri-free, pure over the skill folders Writer lists) and answers which skill's script a `run_python` call runs. It recognises exactly two shapes:
+   - **The same text.** The call's `code` equals a skill script's bytes, after normalising line endings and trailing whitespace. Any other difference is not a match: an edited copy is the agent's own code.
+   - **A reference to the file.** A path in the call's `files`, or a string literal in `code` that resolves to a file under a skill's `scripts/`. It is resolved against the vault and checked with `within`, so it is the same rule as the shell catch.
+
+   The reference shape covers every way Python can run that file. The maintainer, 2026-12-03: "covering better all cases for python script in skill and have the same validation etc ... as the skill". The cases:
+   - `exec(open(p).read())`;
+   - `runpy.run_path` and `run_module`;
+   - `subprocess`, `os.system` or `os.exec*` running `python`, `uv` or the file at `p`;
+   - an import through `importlib` or `__import__`, or after adding a skill's `scripts/` folder to `sys.path`;
+   - a `Path(...)` or `os.path.join` built from literals;
+   - a `files` entry under a skill folder.
+
+   Each case is one row of a single data table of test vectors, which the shell gate reuses. The matching reads literals only and never evaluates the code: a path it can't read is not a match.
+
+   The planned shell gate uses this same function. There is no second list of skill folders, no second path rule and no fuzzy matching.
+
+2. **The run goes through `skill_run`'s one path, never a copy.** The Python feature does not name the Skills feature. It asks a provider point, `agent.skill-script` (registry `features/points.rs`, declared in `agent/api.rs` like `agent.user-skills`), which the Skills feature answers.
+   - With Skills off, the point has no answer and `run_python` behaves as today.
+   - A match is decided by the Skills feature, with the same checks as `skill_run`:
+     - **A skill that is switched off** is refused: "`<name>` is switched off in Settings > Agent > Skills".
+     - **A skill that is invalid** is refused with its findings.
+     - **A script that isn't Python** is refused with the existing finding.
+   - Otherwise the call runs as `skill_run` of that skill and script. That brings the skill's card and its hash-bound "Always allow", only the skill's own declared secrets, and its declared network.
+3. **Same text: run it as `skill_run`, without the agent having to retry** (the same rule as the Python interception in the shell). The run takes no arguments, because none can be read from pasted code. The result begins with one line: "Ran as skill_run of `<name>` (`<script>`); call skill_run next time." Secret names that the call passes and the skill does not declare are refused, never added.
+
+   The first line says what happened (refined after review, 2026-12-03):
+   - **Ran:** "Ran as skill_run of `<name>` (`<script>`); call skill_run next time."
+   - **Waiting on the skill's card:** "This is `<name>`'s script (`<script>`): it runs as skill_run once the user approves the card. After they answer, call skill_run skill=`<name>` script=`<script>`."
+   - **Refused:** "Not run: `<name>`'s script (`<script>`) goes through skill_run, which refused it: <reason>".
+
+4. **A reference to the file: refuse with the exact redirect.** The code around the reference may pass arguments or change state, and Writer can't read those reliably. So the answer is "This runs `<name>`'s script: call skill_run skill=`<name>` script=`<script>` args=[…]". Nothing runs.
+
+**Why this split (DRY > SOLID > KISS).**
+
+- **DRY:** one recogniser for `run_python` and the shell gate, one `skill_run` path and one approval store.
+- **SOLID:** Python asks a point and doesn't depend on Skills; Skills owns its checks; off degrades to today's behaviour.
+- **KISS:** two exact shapes, no heuristics about what the code "means".
+
+**Non-goals.**
+
+- Catching code the agent wrote itself that does what a skill does. The `/jira-api` case was this: the agent wrote new Python against Jira. That case is covered by guidance (the tool-routes ADR addendum of 2026-12-03) and by "Migrate N skills".
+- Passing arguments into pasted code.
+
+**Implementation plan.**
+
+- **Affected paths:**
+  - `src-tauri/src/skills_run.rs`: `recognise`, with shared test vectors in `shared/skill-script-vectors.json` if the shell gate's TypeScript twin needs them, otherwise Rust tests;
+  - `src-tauri/src/agent/api.rs` and `features/points.rs`: the `agent.skill-script` point;
+  - `features/python/rust/ipc.rs`: ask the point before running;
+  - `features/skills/rust/`: answer it through the existing `skill_run` handler;
+  - specs: `SPECs/agent-skills-spec.md` "Running a skill's script" and `SPECs/agent-python-sandbox-spec.md`.
+- **Avoid:**
+  - a second skill-folder walk;
+  - the Python feature importing Skills;
+  - running a match through any path other than `skill_run`'s.
+
+**Verification.**
+
+- [ ] The same text as an enabled skill's script runs as `skill_run`: the skill card shows, its Always allow applies, only its declared secrets are used, and the result's first line says so.
+- [ ] An edited copy runs as plain `run_python`.
+- [ ] A reference to a skill script, through `exec(open(...))`, `runpy.run_path`, `files` or an import path, is refused with the redirect, and nothing runs.
+- [ ] A switched-off or invalid skill is refused with its reason.
+- [ ] With Skills off, `run_python` is unchanged.
+- [ ] Secret names the skill doesn't declare are refused.
+- [ ] No import of `features/skills` from `features/python`, checked by the boundary test.
+
+## Addendum (2026-12-03, decided with the maintainer): an enabled skill without secrets runs without a card
+
+**Trigger.** The maintainer: "If a skill is made to be run and enabled, do we need to go as far as asking for approval if there is no secret involved? If no secret is linked, it should be auto approved since the user did have the skill loaded in the settings and that for all args. Now for skills that required secret, we should be clear we're asking for approval because of secret usage, and still let the user keep it fully approved for the skill if they desire for all args as today."
+
+**Decision.**
+
+1. **No secrets: no card, for any arguments and any `files`**, as long as three things hold:
+   - the skill is switched on in Settings > Agent > Skills;
+   - it is valid;
+   - **its files are exactly what the user last approved.**
+
+   The skill's declared network still applies. Python Online in Settings still gates a networked skill.
+
+2. **What the user approved** is a recorded skill hash (`skills_run::skill_hash`, the same hash an "Always allow" binds to), kept per skill and project in the keychain document beside the allowances (`run_allow.rs`). It is never a file the agent's shell can write. It is recorded:
+   - **when a write lands through an approved review card** (`skill_create` or `skill_update`);
+   - **when the user saves a skill file in Writer's editor**, through Writer's one save path, which counts as the user's own edit;
+   - **once, when this ships**, for every skill that is switched on at that moment. The maintainer curated the current skills by hand.
+
+   Any other change gives a different hash: an edit by the agent's file tools or shell, or an edit from another program. The next run then shows one card, "`<name>` changed since you approved it", with "Always allow this skill, any arguments, until it changes". Approving it records the new hash.
+
+3. **With secrets: the card stays, and says why.** Its heading reads "`<name>` uses your secrets `<A>`, `<B>`: approve this run". "Always allow this skill, any arguments, until it changes" stays exactly as it is today: per skill and project, bound to the hash, never on the shell route (tool-routes ADR D4).
+4. **Turning a skill off revokes its trust.** Its recorded hash is dropped, and turning it back on records the hash at that moment. A user who switches a skill on in Settings is approving what they see.
+5. **One decision function**, in the Skills feature, answers "card or not" for `skill_run` and for a `run_python` call recognised as a skill's script. Both routes ask it, so the rule is one rule.
+
+**Non-goals.**
+
+- Auto-approving a run that uses secrets.
+- Auto-approving a run whose skill changed outside a review or Writer's editor.
+
+**Refined after the security review (2026-12-03, decided by the lead).** These points override the plan below where the two differ.
+
+- **Trust is what a card showed, fixed when the card is made.**
+  - A run card's grant carries the skill's content hash at the moment the card was made. A write card's grant carries the hash after the planned write.
+  - The grant is applied when the user approves. The folder is never hashed again afterwards.
+  - The run's digest includes that hash, so any change between the card and the retry makes a new card.
+  - A card asking to trust a skill lists every file the hash covers: `SKILL.md` and all of `scripts/`.
+- **A save re-trusts only what Writer wrote.**
+  - The grant keeps a list of each covered file and its digest.
+  - A save from Writer's editor re-trusts the skill only if two things hold: every other covered file still matches that list, and the saved file's bytes are the bytes Writer wrote.
+  - Otherwise nothing is recorded. A folder that isn't trusted becomes trusted only through a card or the switch.
+- **Two reasons, two texts.** A skill that was never approved says "`<name>` isn't approved yet". "`<name>` changed since you approved it" is only for a skill whose approved files changed.
+- **The one-time seed runs only over an existing keychain document that has no marker.** A missing document is a fresh install: the marker is set and nothing is trusted.
+- **Turning a skill off also drops a secrets skill's Always allow.** For a global skill, its grants are dropped in every vault.
+- **Trust is bound to the content hash** (`SKILL.md` and `scripts/`), not to `skill_hash`, which also covers the files a run stages. So "any `files`" holds.
+
+**Options considered** (asked with the maintainer, 2026-12-03).
+
+- **Trust what the user approved (chosen).** There is no card while the skill's hash is one the user approved. This keeps the maintainer's "no prompt for an enabled skill without secrets" and closes the one real hole: the agent's own file tools (Edit, Write, the shell) change a skill without any card, and a networked script edited that way would otherwise run with no prompt. Cost: one card after any change made outside a review or Writer's editor.
+- **Trust every enabled skill.** This is the simplest, but an agent edit to a networked skill's script runs unprompted. That is arbitrary network code with no person in the loop. Rejected.
+- **Trust enabled skills offline only.** This is safe, but a networked skill without secrets still asks on its first run, against the maintainer's intent. Rejected.
+
+**Consequences.**
+
+- Good: the maintainer's enabled skills without secrets (a note renderer, a local report) run straight away, with any arguments.
+- Good: a skill with secrets asks for a reason the card states, and "Always allow" keeps that card away for that skill.
+- Bad: an edit made in another editor, or a `git pull` that changes a skill, shows one card on the next run. That is accepted: the change was not approved in Writer.
+- Risk, accepted: a community plugin runs in Writer's webview and can call Writer's save command (ADR 2026-11-13), so it could save a skill file and have it trusted. Plugins already run with the app's full command access in a vault the user trusts. Restricted mode is the guard, and this adds no new reach.
+- Follow-up: the Settings > Agent > Skills list shows "Trusted" or "Changed: asks on next run" on each skill row, through the same store.
+
+**Implementation plan.**
+
+- **One store, no new one.** The trust record is the existing run allowance (`features/skills/rust/run_allow.rs`, `Grant` over `plugin_secrets::SkillRun`, in the keychain document, keyed by vault and skill folder, bound to `skills_run::skill_hash`). A no-secret skill's trust is a grant with no secrets, recorded automatically at the three moments in point 2. "Always allow" for a skill with secrets is the same grant, recorded by the user's tick. There is no second file or table.
+- **One decision.** `features/skills/rust/core.rs` (or the module `skill_run`'s approval lives in) gets one function, `needs_card(skill, hash, secrets, route) -> Option<CardReason>`. It returns `None` for a no-secret skill whose current hash has a grant; `Changed` when a no-secret skill's hash has no grant; `Secrets(names)` for a skill with secrets that has no grant, or on the shell route. `skill_run` and the `agent.skill-script` answer (`features/skills/rust/script.rs`) both call it.
+- **Recording points:**
+  - the approval of a `skill_create` or `skill_update` review (`review.rs` / `write.rs` apply): record the grant for the hash just written, when the skill declares no secrets;
+  - Writer's editor save: the watcher observer the Skills feature already has (`vault_events`) records a grant when a save of a file inside a skill folder came from the app's own write path (`commands/fs.rs` `write_file`). Self-write detection (`watcher.rs`) is what tells an app save from an outside one. A change the watcher did not attribute to the app records nothing;
+  - the switch in Settings: turning a skill on records a grant, and turning it off drops it (`skills_state.rs`, `skills_store.rs`);
+  - the first start after this ships: a marker in the keychain document (`skill_trust_seeded`), set once, records a grant for each skill that is switched on.
+- **The card** (`features/skills/web/components/skill-cards.tsx`) shows the reason: "`<name>` uses your secrets `A`, `B`: approve this run" or "`<name>` changed since you approved it". The checkbox "Always allow this skill, any arguments, until it changes" is unchanged and is never offered on the shell route.
+- **Patterns to avoid:**
+  - trust read from any file in the vault or the app data folder;
+  - a second hash or allowance store;
+  - deciding trust in the Python feature (it asks the point);
+  - recording trust for a change the watcher cannot attribute to the app.
+- **Specs:** `SPECs/agent-skills-spec.md` "Running a skill's script" and the Settings section.
+- **Order:** after the `run_python` recognition lane and the chat-bound reviews lane land. This lane edits the same files.
+
+**Verification.**
+
+- [ ] An enabled, unchanged skill without secrets runs with no card, whatever its arguments and `files`.
+- [ ] After the agent edits its script with a file tool, the next run shows the "changed since you approved it" card. Approving it records the new hash and runs.
+- [ ] A save in Writer's editor re-trusts the skill.
+- [ ] A skill with secrets always shows the card with the secrets heading, unless it has the hash-bound Always allow. On the shell route, Always allow is never offered.
+- [ ] Switching a skill off and on again re-records its hash.
+- [ ] The first start after this ships trusts the skills that are switched on, once.
+- [ ] Nothing the agent's shell can write decides trust (sentinel test: a forged file in the app data folder changes nothing).

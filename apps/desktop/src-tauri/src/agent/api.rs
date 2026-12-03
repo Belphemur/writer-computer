@@ -180,3 +180,42 @@ pub struct CardsAsk {
 /// only the agent's own cards (permissions, questions, secret requests, run approvals) count. Asked
 /// under the session's lock: an answer is a memory lookup, never IO.
 pub static CARDS_OPEN: Provider<CardsAsk, bool> = Provider::new("agent.cards-open", "agent");
+
+/// "Is this `run_python` call a skill's script" (ADR 2026-12-02, addendum 2026-12-03): the
+/// question of [`SKILL_SCRIPT`]. The Python feature asks before it runs a call of an agent, with
+/// the call's own text, `files` and secret names, and the chat the request came from (already
+/// resolved by the socket, so the route and the plugin call's one use are the call's own).
+#[derive(Clone)]
+pub struct SkillScriptAsk {
+    pub host: Arc<dyn crate::ipc::Host>,
+    /// The vault root (canonical).
+    pub root: PathBuf,
+    pub chat: Arc<dyn crate::ipc::ChatHandle>,
+    pub route: crate::ipc::ToolRoute,
+    pub code: String,
+    pub files: Vec<String>,
+    /// The secret names the call passes, sorted.
+    pub secrets: Vec<String>,
+}
+
+/// What the Skills feature decided about a call that is a skill's script: `text` is the whole
+/// result the agent reads (a refusal, a card that waits, or the run), `ok` whether it succeeded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillScriptAnswer {
+    pub ok: bool,
+    pub text: String,
+}
+
+/// The Skills feature answers while it is live, from its own listing of the skill folders and
+/// its own `skill_run` path; "no answer" is both the feature being off and a call that is not a
+/// skill's script, so `run_python` goes on as it always did. Asked from a blocking thread: the
+/// answer may include the run, which waits for the user's card or the script.
+pub static SKILL_SCRIPT: Provider<SkillScriptAsk, SkillScriptAnswer> =
+    Provider::new("agent.skill-script", "agent");
+
+/// A call reduced to what the question of [`SKILL_SCRIPT`] can still read when the whole call is
+/// too large for the socket: the literals that may name a file, at most `max` bytes. The seam for
+/// the Python feature, which asks the point and names nothing of skills.
+pub fn literals_of_call(code: &str, max: usize) -> String {
+    crate::skills_run::literals_only(code, max)
+}

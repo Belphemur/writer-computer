@@ -197,16 +197,12 @@ fn skill_update(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliEr
 /// side only forwards the call and renders the answer.
 fn skill_run(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     let map = forwarded(None, args, RUN_KEYS);
-    match from_app(ctx, "skills:run", map)? {
-        Reply::Outcome(o) => Ok(o.render(None)),
-        Reply::Ran { outcome, ok, text } => {
-            if ok {
-                Ok(outcome.render(Some(&text)))
-            } else {
-                // a failed script is a failed tool call: the whole report is the error text
-                Err(CliError::fail(text))
-            }
-        }
+    let (ok, text) = from_app(ctx, "skills:run", map)?.rendered();
+    // a failed script is a failed tool call: the whole report is the error text
+    if ok {
+        Ok(text)
+    } else {
+        Err(CliError::fail(text))
     }
 }
 

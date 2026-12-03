@@ -311,18 +311,32 @@ fn place_matches(s: &DiskSkill, wanted: &str) -> bool {
     }
 }
 
+/// The skills Writer lists for `root` (its projects', the vault's and the home's), with their
+/// switches: the one listing `skill_run` finds its skill in and the `run_python` recogniser reads
+/// the folders of.
+pub fn listed(
+    root: &Path,
+    data_dir: Option<&Path>,
+    home: Option<&Path>,
+) -> Result<Vec<DiskSkill>, String> {
+    let projects: Vec<String> = crate::agent::project::list(root, false)
+        .map(|v| v.into_iter().map(|p| p.info.path).collect())
+        .unwrap_or_default();
+    let switches = skills_state::read_switches(root, data_dir);
+    skills::inventory(root, &projects, home, None, &switches).map_err(|e| e.to_string())
+}
+
+/// The `place` that names `s` to `skill_run`: `vault`, `global` or its project's folder.
+pub fn place_of(s: &DiskSkill) -> String {
+    s.project.clone().unwrap_or_else(|| s.scope.to_string())
+}
+
 fn find_skill(
     env: &Env<'_>,
     root: &Path,
     run: &RunArgs,
 ) -> Result<(DiskSkill, std::path::PathBuf), String> {
-    let projects: Vec<String> = crate::agent::project::list(root, false)
-        .map(|v| v.into_iter().map(|p| p.info.path).collect())
-        .unwrap_or_default();
-    let switches = skills_state::read_switches(root, env.data_dir);
-    let all =
-        skills::inventory(root, &projects, env.home, None, &switches).map_err(|e| e.to_string())?;
-    let mut found: Vec<DiskSkill> = all
+    let mut found: Vec<DiskSkill> = listed(root, env.data_dir, env.home)?
         .into_iter()
         .filter(|s| s.name == run.skill && s.handed())
         .filter(|s| run.place.as_deref().is_none_or(|p| place_matches(s, p)))
@@ -368,10 +382,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     let online = skills_spec::check(&skill.name, &md, true)
         .parsed
         .is_some_and(|p| skills_run::declares_online(&p.metadata));
-    let place = skill
-        .project
-        .clone()
-        .unwrap_or_else(|| skill.scope.to_string());
+    let place = place_of(&skill);
     let outcome = |status, review_id| Outcome {
         status,
         tool: "skill_run".into(),

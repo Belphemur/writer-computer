@@ -36,11 +36,18 @@
     "hooks": ["start", "stop", "onWorkspaceOpen"],
     "ipcCommands": ["skills:write", "skills:run"]
   },
-  "extends": ["agent.cards-open", "agent.chat-ended", "agent.user-skills", "git.ignore-lines"],
+  "extends": [
+    "agent.cards-open",
+    "agent.chat-ended",
+    "agent.skill-script",
+    "agent.user-skills",
+    "git.ignore-lines"
+  ],
   "offNotes": {
     "agent.chat-ended": "A skill review of a chat that ended is no longer dropped with it (it expires on its own)",
     "agent.cards-open": "A waiting skill review no longer holds back an automatic reload of its chat",
     "agent.user-skills": "Skills of your vault and projects are no longer given to chats; Claude still reads .claude/skills itself",
+    "agent.skill-script": "A skill's script run through run_python is no longer held to the skill's switch, secrets and approval",
     "git.ignore-lines": "The .claude/skills links Writer made are no longer kept out of version history"
   },
   "contributes": {

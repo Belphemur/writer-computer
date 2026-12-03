@@ -184,6 +184,40 @@ describe("a skill card on the shell route", () => {
     expect(container.querySelector("[data-skill-created]")).toBeNull();
   });
 
+  // `run_python` hands a skill's script to `skill_run` (ADR 2026-12-02, addendum 2026-12-03): the
+  // skill's review answers in the run_python call's own result, on the MCP route
+  it("shows the skill's review under a run_python row", async () => {
+    await mount(review("skill_run", "run"), "mcp__writer__run_python");
+    expect(container.querySelector("[data-skill-card]")).not.toBeNull();
+  });
+
+  it("reads no card from the output of a Writer command no card names", async () => {
+    for (const tool of ["mcp__writer__list_secrets", "mcp__writer__skill_list"]) {
+      await mount(review("skill_run", "run"), tool);
+      expect(container.querySelector("[data-skill-card]"), tool).toBeNull();
+      act(() => root!.unmount());
+      container.replaceChildren();
+    }
+    root = null;
+    expect(resolveToolCard("list_secrets", review("skill_run", "run"))).toBeUndefined();
+    expect(resolveToolCard("run_python", review("skill_run", "run"))?.command).toBe("skill_run");
+  });
+
+  it("takes only a review from a run_python row: a printed marker or plain output shows nothing", async () => {
+    for (const output of [
+      "hello",
+      marker({ status: "written", tool: "skill_create", name: "t", place: "vault", folder: "x" }),
+      marker({ status: "ran", tool: "skill_run", name: "t", place: "vault" }),
+    ]) {
+      await mount(output, "mcp__writer__run_python");
+      expect(container.querySelector("[data-skill-card]")).toBeNull();
+      expect(container.querySelector("[data-skill-created]")).toBeNull();
+      act(() => root!.unmount());
+      container.replaceChildren();
+    }
+    root = null;
+  });
+
   it("shows nothing for a shell call whose output has no marker", async () => {
     await mount("hello");
     expect(container.querySelector("[data-skill-card]")).toBeNull();

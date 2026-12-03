@@ -31,12 +31,31 @@ pub(crate) struct App {
 
 static APP: RwLock<Option<Arc<App>>> = RwLock::new(None);
 
+/// Wires the handlers to the running app. In a test, [`tests::wire_for_tests`] may have set
+/// `TEST_APP`, which `app()` reads before this: a test that needs the handlers to work wires it
+/// first, and what `install` stores (a mock app's store, which panics when asked) is then never
+/// read.
 pub(crate) fn install(app: App) {
     *APP.write().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(app));
 }
 
 fn app() -> Option<Arc<App>> {
+    #[cfg(test)]
+    if let Some(mine) = tests::TEST_APP.get() {
+        return Some(mine.clone());
+    }
     APP.read().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// The app these handlers are wired to, or why they cannot be: read once by the call, on its own
+/// thread, and handed down.
+fn running() -> Result<Arc<App>, IpcError> {
+    app().ok_or_else(|| {
+        IpcError::new(
+            crate::ipc::ErrorCode::Unavailable,
+            "the Skills feature is not running",
+        )
+    })
 }
 
 const fn command(
@@ -138,18 +157,13 @@ impl Allowances for NoStanding<'_> {
 }
 
 fn with_env<T>(
+    app: &App,
     chat: &str,
     route: crate::ipc::ToolRoute,
     project: &Path,
     prompt: &dyn Fn() -> Result<(), String>,
     f: impl FnOnce(&Env<'_>) -> T,
 ) -> Result<T, IpcError> {
-    let app = app().ok_or_else(|| {
-        IpcError::new(
-            crate::ipc::ErrorCode::Unavailable,
-            "the Skills feature is not running",
-        )
-    })?;
     let auto = app
         .data_dir
         .as_deref()
@@ -206,7 +220,9 @@ fn write(call: Call) -> Result<Value, IpcError> {
     let (handle, route) = call.chat_routed()?;
     let chat = handle.id();
     let project = handle.project();
+    let app = running()?;
     let outcome = with_env(
+        &app,
         &chat,
         route,
         &project,
@@ -228,15 +244,31 @@ async fn run(call: Call) -> Result<Value, IpcError> {
     let root = call.vault()?.root.clone();
     let host = call.host.clone();
     let (handle, route) = call.chat_routed()?;
+    run_checked(&host, root, handle, route, run).await
+}
+
+/// `skill_run` for a chat the socket already resolved: what `skills:run` does after it has read
+/// its request, and what a `run_python` call that is a skill's script goes through
+/// (`script.rs`), so the two are one path: the same card, "Always allow" bound to the skill's
+/// hash (never on the shell route), its own secrets only and its own network.
+pub(crate) async fn run_checked(
+    host: &Arc<dyn crate::ipc::Host>,
+    root: PathBuf,
+    handle: Arc<dyn crate::ipc::ChatHandle>,
+    route: crate::ipc::ToolRoute,
+    run: RunArgs,
+) -> Result<Value, IpcError> {
     let chat = handle.id();
     // the project the run is in: a secret limited to other projects is refused here
     let project = handle.project();
+    let app = running()?;
     let decided = {
         let root = root.clone();
         let project = project.clone();
         off_thread(move || {
             Ok(
                 match with_env(
+                    &app,
                     &chat,
                     route,
                     &project,
@@ -261,7 +293,7 @@ async fn run(call: Call) -> Result<Value, IpcError> {
             "the run was not understood",
         )
     })?;
-    execute(&host, root, project, approved).await
+    execute(host, root, project, approved).await
 }
 
 /// The run of an approved skill script (see [`run`]).
@@ -335,6 +367,19 @@ pub(crate) enum Reply {
     },
 }
 
+impl Reply {
+    /// What the agent reads, and whether the call succeeded: a run that failed is a failed tool
+    /// call whose text is the whole report. The one rendering of `skill_run`'s answer, for the
+    /// tool and for a `run_python` call it takes over.
+    pub(crate) fn rendered(&self) -> (bool, String) {
+        match self {
+            Reply::Outcome(o) => (true, o.render(None)),
+            Reply::Ran { outcome, ok, text } if *ok => (true, outcome.render(Some(text))),
+            Reply::Ran { text, .. } => (false, text.clone()),
+        }
+    }
+}
+
 pub(crate) fn reply_of(v: &Value) -> Result<Reply, String> {
     if let Some(r) = v.get("ran") {
         let unknown = || "Writer answered a run in a shape this version does not know".to_string();
@@ -362,8 +407,18 @@ pub(crate) fn secrets_for<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Arc<d
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The app the handlers are wired to in tests that need them to work: one process-wide value,
+    /// set once (`wire_for_tests`) and read before the real one, which every test that starts the
+    /// feature replaces with a store of its own mock app.
+    pub(super) static TEST_APP: std::sync::OnceLock<Arc<App>> = std::sync::OnceLock::new();
+
+    /// Wires the handlers to `app`, unless a test already did (the first wiring stays).
+    pub(crate) fn wire_for_tests(app: App) {
+        TEST_APP.get_or_init(|| Arc::new(app));
+    }
 
     #[test]
     fn the_commands_are_named_for_the_feature_and_need_an_open_vault() {
@@ -392,7 +447,7 @@ mod tests {
 
     // ---- a skill's run in the app, with the sentinel ----------------------------------------
 
-    mod run_in_app {
+    pub(crate) mod run_in_app {
         use super::*;
         use crate::ipc::{BoxFuture, Host};
         use crate::plugin_secrets::PluginSecrets;
@@ -402,9 +457,9 @@ mod tests {
 
         const SENTINEL: &str = "sentinel-Zq93-VALUE";
 
-        struct SkillHost {
+        pub(crate) struct SkillHost {
             _dir: tempfile::TempDir,
-            vault: PathBuf,
+            pub(crate) vault: PathBuf,
             store: PluginSecrets,
             engine: Arc<Engine>,
             scope: Option<crate::features::scope::FeatureScope>,
@@ -450,7 +505,7 @@ mod tests {
             }
         }
 
-        fn host(network: bool, running: bool) -> Arc<SkillHost> {
+        pub(crate) fn host(network: bool, running: bool) -> Arc<SkillHost> {
             let dir = tempfile::tempdir().unwrap();
             let vault = dir.path().join("vault");
             std::fs::create_dir_all(&vault).unwrap();

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Skills: when the agent runs a skill's script through `run_python` (pasting its text, or loading the file), Writer runs it as that skill instead, with the skill's own checks, card, secrets and Always allow; code that loads a skill's file is refused with the exact skill_run call to make. A switched-off skill's script is refused.
 - Agent: a card that waits for your answer (a skill review) stays pinned at the bottom of the chat until you answer it, instead of folding away with its step; once answered it shows under its call. A request the agent repeats keeps one card.
 - Agent: a chat no longer reloads by itself (a config change, an MCP server coming back, a model or effort change) while a Writer card waits for you; the reload runs after you answer. When you answer a card, the agent is told what you decided and carries on by itself, and the card says whether it was told. Skill reviews belong to the chat that raised them.
 - Skills: a skill's script gets the arguments shown on its card. Before, every run of a skill dropped them, so scripts that need options failed after approval.

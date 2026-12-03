@@ -46,6 +46,11 @@ export interface AgentToolCardContribution {
   waiting?: (result: string) => string | null;
   /** The line under a row whose card is pinned (a short noun phrase, shown as is). */
   waitingLabel?: string;
+  /** The commands of Writer's server whose call may end with another command's answer, so this
+   *  card is found under their rows too (`run_python` hands a skill's script to `skill_run`).
+   *  Declared here, by the card that answers, because it is the one that knows which commands
+   *  can carry it; a command no card names never gets a card from its output. */
+  resultCommands?: readonly string[];
 }
 
 export type OwnedAgentToolCard = AgentToolCardContribution & { owner: string };
@@ -61,20 +66,22 @@ export function toolCardFor(command: string): ComponentType<ToolCardProps> | und
   return contributionFor(command)?.Card;
 }
 
-/** The card of a row: by the command it is known to be (an MCP call, a bare shell call), else by
- *  what its result says it answered (`commandOfResult`). The caller passes a result only for a
- *  plain shell row, whose output anything can print: a card found that way must show only what
- *  the app holds (a review read by its id), never act on facts taken from the text. */
+/** The card of a row: by the command it is known to be (an MCP call, a bare shell call); else, for
+ *  a row the pane could not tie to a command (a plain shell row) or whose command a card names in
+ *  `resultCommands`, by what its result says it answered (`commandOfResult`). Output is text
+ *  anything can print: a card found that way must show only what the app holds (a review read by
+ *  its id), never act on facts taken from the text. */
 export function resolveToolCard(
   command: string | undefined,
   result: string | null,
 ): ResolvedToolCard | undefined {
   if (command) {
     const c = contributionFor(command);
-    return c && resolved(command, c);
+    if (c) return resolved(command, c);
   }
   if (result === null) return undefined;
   for (const c of agentToolCardContributions.list()) {
+    if (command !== undefined && !c.resultCommands?.includes(command)) continue;
     const found = c.commandOfResult?.(result);
     if (found && c.commands.includes(found)) return resolved(found, c);
   }
