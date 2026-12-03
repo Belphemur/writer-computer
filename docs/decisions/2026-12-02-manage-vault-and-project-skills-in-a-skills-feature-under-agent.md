@@ -241,3 +241,37 @@ Verification:
 - [ ] Fix skills appears only with findings, opens a chat whose first message lists exactly the writable skills with their findings, and each fix goes through the card.
 - [ ] A linked pair shows one row with no move. A copied pair shows one row with the same/differs note and Remove the .claude copy (to the trash).
 - [ ] `.claude` rows show "Loaded by Claude" and no switch.
+
+## Addendum, 2026-12-02 (3): Writer owns how `.claude/skills` reaches Claude
+
+The maintainer, 2026-12-02: "How do we deal with .claude being a symlink to .agents ? we should surely take full ownership of this and clean things up", then, after a gap analysis covering both backends: "yes addendum and implement. No need to pin opencode though". The lead decided in auto mode; the maintainer can review.
+
+A common setup links `.claude/skills` to `.agents/skills` (or links each skill), so that Claude Code in a terminal sees the `.agents` skills. In a Writer chat, Claude then loads each skill twice: natively as `<name>`, and from Writer as `skills:<name>`. Writer's switch controls only the second.
+
+1. **In Writer's Claude chats, Writer is the only source of vault, project and home skills.** At launch, Writer adds `Skill(<name>)` to `--disallowedTools` for every skill Claude would load natively from a project or user `.claude/skills` that Writer hands itself or that is switched off or invalid.
+   - That ends the double load, and every switch holds, `.claude` rows included.
+   - The rows' "Loaded by Claude" label is replaced by the ordinary switch.
+   - Writer's bundle (`writer:`) and the user-skills plugin (`skills:`) are never denied.
+   - **Probe first:** run the real `claude` in a fresh temp HOME with synthetic skills. It must show that a `Skill(<name>)` deny stops a native project skill and a native user skill, and that a plugin skill with the same base name is unaffected. If it fails, keep the "Loaded by Claude" label and record why. Don't drop the `project` settings source.
+2. **The cleanup code never works through a link.** Every removal or move under `.claude/` and `.agents/` refuses to act through a link: `managed_skills/migrate.rs` (removing Writer's old marked copies), the skill store, and the sync. A test covers a `.claude/skills` link to `.agents/skills` with a marked Writer copy inside it: nothing in `.agents/skills` is touched.
+3. **Outside Writer, the user can opt in to Claude respecting the switches.** The setting is `workspace.claude-skills-folder`, labelled "Make vault skills available to Claude Code outside Writer", off by default, in Settings > Agent > Skills. When it's on:
+   - Writer owns `<vault or project>/.claude/skills` as a folder of per-skill links, one for each switched-on, valid `.agents` skill. It's marked by `.claude/skills/.writer-managed`, and Writer rebuilds it on every switch change, create, delete or move.
+   - An existing whole-folder link from `.claude/skills` to `.agents/skills` is replaced by the managed folder, after one confirmation. The link goes; no file is lost.
+   - Writer never removes or changes a real file or folder there that it didn't create. A copy keeps "Move to .agents" and "Remove the .claude copy".
+   - The managed links are added to Writer's managed `.gitignore` block, so devices that can't follow links don't sync them.
+   - Turned off, Writer removes only what its marker says it created.
+   - This is the one exception to "never write in another tool's folders". It is opt-in, under a marker, and limited to links Writer can rebuild.
+4. **OpenCode needs no change for Writer's chats.**
+   - The vault's folders are not loaded natively (project config off).
+   - Home skills that are switched off or invalid are denied (`permission.skill`).
+   - A skill seen twice is one skill there, because OpenCode identifies skills by bare name.
+   - OpenCode run in a terminal reads `.agents/skills` itself, and Writer does not write OpenCode's config, so there every valid skill loads.
+5. **The page says where switches apply,** in one line under the scope tabs: "Switches apply to agents Writer starts; with Claude Code outside Writer on, also to Claude Code in a terminal."
+
+Verification:
+
+- [ ] Probe: `Skill(<name>)` stops native project and user skills, and plugin skills are unaffected. The fixture is scrubbed.
+- [ ] In a Writer Claude chat with `.claude/skills` linked to `.agents/skills`, each skill loads once (as `skills:<name>`) and a switched-off one not at all. Tested with a fake CLI checking the argv denies.
+- [ ] `migrate.rs`, the store and the sync never remove or move through a link (the linked-folder test).
+- [ ] With the setting on, `.claude/skills` holds links to exactly the switched-on valid skills and follows changes. An existing whole-folder link is replaced after confirmation, real files are never touched, the links are git-ignored, and turning the setting off removes only marked items.
+- [ ] The scope line shows on the page.
