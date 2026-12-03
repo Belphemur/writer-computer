@@ -25,6 +25,9 @@ const CLAUDE_DIR: &str = crate::agent::skills::CLAUDE_DIR;
 const FILE_FOLDERS: [&str; 3] = ["scripts/", "references/", "assets/"];
 pub const MAX_FILES: usize = 40;
 pub const MAX_FILE_BYTES: usize = 256 * 1024;
+/// How much of the current `SKILL.md` an update reads to plan itself: more than a `SKILL.md` may
+/// be, so a skill that grew past its limit can still be shortened by the update.
+const PLAN_READ_BYTES: u64 = 1024 * 1024;
 pub const MAX_TOTAL_BYTES: usize = 1024 * 1024;
 
 /// Where a skill lives: the vault root or a project folder (vault-relative).
@@ -296,7 +299,7 @@ pub fn plan_update(root: &Path, u: &Update) -> Result<Plan, StoreError> {
         )));
     }
     let file = dir.join("SKILL.md");
-    let meta = fs::symlink_metadata(&file)
+    fs::symlink_metadata(&file)
         .ok()
         .filter(|m| m.is_file() && !m.file_type().is_symlink())
         .ok_or_else(|| {
@@ -306,12 +309,17 @@ pub fn plan_update(root: &Path, u: &Update) -> Result<Plan, StoreError> {
                 u.place.label()
             ))
         })?;
-    if meta.len() as usize > skills_spec::MAX_SKILL_FILE_BYTES {
-        return Err(StoreError::Invalid(
-            "its SKILL.md is too large to update".into(),
-        ));
+    // An update is judged on its result, not on the file it starts from: the current SKILL.md is
+    // read up to PLAN_READ_BYTES so that one over the limit can be shortened by this call. A
+    // file over even that cannot be patched (its edits would act on a cut text): the call must
+    // carry the new body.
+    let buf =
+        fs_entry::read_capped(&file, PLAN_READ_BYTES).map_err(|e| StoreError::Io(e.to_string()))?;
+    let cut = buf.len() as u64 > PLAN_READ_BYTES;
+    if cut && u.body.is_none() {
+        return Err(StoreError::Invalid(too_large_update(false)));
     }
-    let old = fs::read_to_string(&file).map_err(|e| StoreError::Io(e.to_string()))?;
+    let old = decode_current(buf, cut)?;
     let report = skills_spec::check(&u.name, &old, true);
     let Some(parsed) = report.parsed else {
         return Err(StoreError::Invalid(
@@ -331,6 +339,9 @@ pub fn plan_update(root: &Path, u: &Update) -> Result<Plan, StoreError> {
     .map_err(StoreError::Invalid)?;
     let has_scripts =
         dir.join("scripts").is_dir() || u.files.keys().any(|k| k.starts_with("scripts/"));
+    // the front matter alone over the limit is not something a new body can fix
+    let front_matter_over = crate::index::frontmatter::fm_span(&text)
+        .is_some_and(|s| s.fm_end > skills_spec::MAX_SKILL_FILE_BYTES);
     finish(Built {
         root,
         base,
@@ -343,6 +354,45 @@ pub fn plan_update(root: &Path, u: &Update) -> Result<Plan, StoreError> {
         secrets,
         user_written: !agent_made,
     })
+    .map_err(|e| match e {
+        // the same finding with the update's wording; the other findings come back as they are
+        StoreError::Findings(mut f) => {
+            for x in f.iter_mut().filter(|x| x.code == "too-large") {
+                x.message = too_large_update(front_matter_over);
+            }
+            StoreError::Findings(f)
+        }
+        other => other,
+    })
+}
+
+fn too_large_update(front_matter: bool) -> String {
+    let kb = skills_spec::MAX_SKILL_FILE_BYTES / 1024;
+    if front_matter {
+        format!("SKILL.md's front matter is over {kb} KB: shorten the description or metadata in this update")
+    } else {
+        format!(
+            "SKILL.md is over {kb} KB: shorten it in this update (move detail into references/)"
+        )
+    }
+}
+
+/// The current `SKILL.md` as text, strictly: an update rewrites the file, so a byte that is not
+/// UTF-8 must never be turned into U+FFFD and written back. When the read was cut (only a call
+/// with a new body gets here) a character cut in two at the end is dropped; any other invalid
+/// byte refuses.
+fn decode_current(buf: Vec<u8>, cut: bool) -> Result<String, StoreError> {
+    let not_utf8 = || StoreError::Invalid("its SKILL.md is not UTF-8: fix it by hand first".into());
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(s),
+        Err(e) if cut && e.utf8_error().error_len().is_none() => {
+            let valid = e.utf8_error().valid_up_to();
+            let mut bytes = e.into_bytes();
+            bytes.truncate(valid);
+            String::from_utf8(bytes).map_err(|_| not_utf8())
+        }
+        Err(_) => Err(not_utf8()),
+    }
 }
 
 /// A plain folder (never a link) named `name` under `parent`, made when missing.
@@ -1028,6 +1078,134 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("skill_create"));
+    }
+
+    /// A skill whose SKILL.md is `len` bytes, written by hand into a vault.
+    fn skill_of_size(root: &Path, len: usize) {
+        let dir = root.join(".agents/skills/fat");
+        fs::create_dir_all(&dir).unwrap();
+        let head = "---\nname: fat\ndescription: Does a thing. Use when asked.\n---\n";
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("{head}{}", "x".repeat(len - head.len())),
+        )
+        .unwrap();
+    }
+
+    fn update_of(body: Option<String>, files: &[(&str, String)]) -> Update {
+        Update {
+            place: Place::Vault,
+            name: "fat".into(),
+            description: None,
+            body,
+            files: files
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+            secrets: None,
+        }
+    }
+
+    fn message_of(e: StoreError) -> String {
+        assert!(matches!(e, StoreError::Findings(_)), "{e:?}");
+        e.to_string()
+    }
+
+    #[test]
+    fn an_update_is_judged_on_its_result_not_on_the_size_it_starts_from() {
+        let (_t, root) = vault();
+        skill_of_size(&root, 66 * 1024);
+        // replacing the oversized SKILL.md with a short body: accepted
+        let plan = plan_update(&root, &update_of(Some("Short.".into()), &[])).unwrap();
+        assert!(plan.skill_md.len() < 1000);
+        // adding a reference, changing the description or the secrets leaves it oversized: refused
+        let fix = "shorten it in this update";
+        let add = update_of(None, &[("references/a.md", "y".repeat(10 * 1024))]);
+        assert!(message_of(plan_update(&root, &add).unwrap_err()).contains(fix));
+        let mut desc = update_of(None, &[]);
+        desc.description = Some("Changed. Use when asked.".into());
+        assert!(message_of(plan_update(&root, &desc).unwrap_err()).contains(fix));
+        let mut sec = update_of(None, &[]);
+        sec.secrets = Some(vec!["JIRA_TOKEN".into()]);
+        assert!(message_of(plan_update(&root, &sec).unwrap_err()).contains(fix));
+        // a result over the limit is refused, with the same wording
+        let huge = update_of(Some("z".repeat(skills_spec::MAX_SKILL_FILE_BYTES)), &[]);
+        assert!(message_of(plan_update(&root, &huge).unwrap_err()).contains(fix));
+        // a small skill pushed over 64 KiB gets it too
+        let (_t2, root2) = vault();
+        skill_of_size(&root2, 1000);
+        let push = update_of(Some("z".repeat(70 * 1024)), &[]);
+        assert!(message_of(plan_update(&root2, &push).unwrap_err()).contains(fix));
+        // and a small skill still takes a plain update
+        assert!(plan_update(&root2, &add).is_ok());
+    }
+
+    #[test]
+    fn the_other_findings_still_come_back_with_the_reworded_one() {
+        let (_t, root) = vault();
+        skill_of_size(&root, 1000);
+        let mut u = update_of(Some("z".repeat(70 * 1024)), &[]);
+        u.secrets = Some(vec!["not a secret".into()]);
+        let Err(StoreError::Findings(f)) = plan_update(&root, &u) else {
+            panic!("findings expected")
+        };
+        assert!(f
+            .iter()
+            .any(|x| x.code == "too-large" && x.message.contains("shorten it in this update")));
+        assert!(f.iter().any(|x| x.code == "secret-name"));
+    }
+
+    #[test]
+    fn a_front_matter_over_the_limit_says_so() {
+        let (_t, root) = vault();
+        skill_of_size(&root, 1000);
+        let mut u = update_of(Some("Short.".into()), &[]);
+        u.description = Some("d".repeat(70 * 1024));
+        let e = plan_update(&root, &u).unwrap_err().to_string();
+        assert!(e.contains("front matter is over"), "{e}");
+    }
+
+    #[test]
+    fn an_update_never_rewrites_a_skill_md_that_is_not_utf8() {
+        let (_t, root) = vault();
+        let dir = root.join(".agents/skills/fat");
+        fs::create_dir_all(&dir).unwrap();
+        let mut bytes =
+            b"---\nname: fat\ndescription: Does a thing. Use when asked.\n---\n\ncaf".to_vec();
+        bytes.push(0xE9);
+        bytes.extend_from_slice(b"\n");
+        fs::write(dir.join("SKILL.md"), &bytes).unwrap();
+        let mut u = update_of(None, &[]);
+        u.description = Some("New. Use when asked.".into());
+        let e = plan_update(&root, &u).unwrap_err().to_string();
+        assert!(e.contains("not UTF-8"), "{e}");
+        assert_eq!(fs::read(dir.join("SKILL.md")).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_current_skill_md_over_the_read_cap_can_only_be_replaced() {
+        let (_t, root) = vault();
+        skill_of_size(&root, PLAN_READ_BYTES as usize + 5000);
+        let patch = update_of(None, &[("references/a.md", "y".into())]);
+        assert!(plan_update(&root, &patch)
+            .unwrap_err()
+            .to_string()
+            .contains("shorten it in this update"));
+        let replace = update_of(Some("Short.".into()), &[]);
+        let plan = plan_update(&root, &replace).unwrap();
+        assert!(plan.skill_md.len() < 1000);
+        // a multi-byte character cut in two by the read cap is dropped, not refused
+        let (_t2, root2) = vault();
+        let dir = root2.join(".agents/skills/fat");
+        fs::create_dir_all(&dir).unwrap();
+        let head = "---\nname: fat\ndescription: Does a thing. Use when asked.\n---\n";
+        let pad = PLAN_READ_BYTES as usize - head.len() - 1;
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("{head}{}\u{e9}{}", "x".repeat(pad), "x".repeat(100)),
+        )
+        .unwrap();
+        assert!(plan_update(&root2, &replace).is_ok());
     }
 
     #[test]

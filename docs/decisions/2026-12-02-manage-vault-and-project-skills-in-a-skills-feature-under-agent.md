@@ -321,3 +321,10 @@ Many existing skills were written to run outside Writer. They use a shell `uv ru
   5. rewrite the body's run instructions to `skill_run` (`writer skill_run …` when the tools are missing), keeping the outside-Writer form in a short "Outside Writer" note.
 
   The recipe never moves a secret's value. It never reads the old file itself, and never asks the user to paste it.
+
+## Addendum, 2026-12-03: the limits stay at 64 KiB; an update is judged on its result (decided with the maintainer)
+
+A user's `skill_update` was refused on every call because its `SKILL.md` was 66 KB, over the 64 KiB cap, even for a call that would have shrunk it. Raising the limit to 1 MiB was considered and dropped: "keep 64kb as before, it makes sense."
+
+- **The limits stay**: `SKILL.md` and the socket message at 64 KiB, a file of a skill at 256 KB.
+- **An update is judged on its result.** The current `SKILL.md` is read up to 1 MiB, only to plan the update, so a call that replaces an oversized `SKILL.md` with one that fits is accepted. A call that leaves it oversized (it only adds files, say) is refused with "SKILL.md is over 64 KB: shorten it in this update (move detail into references/)". A current `SKILL.md` over 1 MiB can only be replaced (the call must carry `body`).

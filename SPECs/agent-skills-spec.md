@@ -17,6 +17,7 @@ The one validator; the form, the tools, the list and the loader call it (the web
 
 - name: 1-64 characters, `a-z0-9` and single hyphens, no leading or trailing hyphen, equal to the folder name;
 - description 1-1024; `compatibility` at most 500; `metadata` strings to strings.
+- A `SKILL.md` over 64 KiB is the error `too-large`. An update is judged on its result (the current `SKILL.md` is read up to 1 MiB only to plan it): one that replaces an oversized `SKILL.md` with one that fits is accepted, one that leaves it oversized is refused with "SKILL.md is over 64 KB: shorten it in this update (move detail into references/)".
 - An error means the skill is not loaded. The hint `no-script` ("Instructions only: a script would make it repeatable") is added only when there is no error and no `scripts/`.
 
 ## On and off

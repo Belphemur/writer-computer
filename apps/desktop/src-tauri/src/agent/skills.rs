@@ -29,7 +29,6 @@ use crate::skills_state::Switches;
 use crate::vault_ops::{self, VaultOpError};
 use serde::Serialize;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Where Writer keeps a skill, relative to the vault root, a project folder and the home.
@@ -213,12 +212,7 @@ pub fn parse_frontmatter(text: &str) -> (Option<String>, Option<String>) {
 
 /// The text of a `SKILL.md`, up to one byte over the cap (so the validator can say "too large").
 fn read_capped(path: &Path) -> Option<String> {
-    let mut buf = Vec::new();
-    fs::File::open(path)
-        .ok()?
-        .take(MAX_SKILL_FILE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .ok()?;
+    let buf = crate::fs_entry::read_capped(path, MAX_SKILL_FILE_BYTES).ok()?;
     // A cut can land inside a UTF-8 sequence; the frontmatter is at the top and unaffected.
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
@@ -1228,6 +1222,22 @@ mod tests {
         // one byte over the cap is read, so the validator can say "too large"
         assert!(text.len() as u64 <= MAX_SKILL_FILE_BYTES + 1);
         assert_eq!(parse_frontmatter(&text).0.as_deref(), Some("big"));
+        // a 66 KB SKILL.md is still reported as too large by the inventory
+        let d = root.join(".agents/skills/mid");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(
+            d.join("SKILL.md"),
+            format!(
+                "---\nname: mid\ndescription: ok\n---\n{}",
+                "y".repeat(66 * 1024)
+            ),
+        )
+        .unwrap();
+        let text = read_capped(&d.join("SKILL.md")).unwrap();
+        assert!(skills_spec::check("mid", &text, true)
+            .findings
+            .iter()
+            .any(|f| f.code == "too-large"));
     }
     /// A backend that names a skill by its name (OpenCode's way).
     #[derive(Debug)]

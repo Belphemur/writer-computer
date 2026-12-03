@@ -15,7 +15,7 @@ use yaml_rust2::{yaml::Hash, Yaml, YamlLoader};
 pub const MAX_NAME_CHARS: usize = 64;
 pub const MAX_DESCRIPTION_CHARS: usize = 1024;
 pub const MAX_COMPATIBILITY_CHARS: usize = 500;
-/// A `SKILL.md` larger than this is not read whole (the cap `agent/skills.rs` always had).
+/// A `SKILL.md` larger than this is an error and is not read whole (the cap `agent/skills.rs` always had).
 pub const MAX_SKILL_FILE_BYTES: usize = 64 * 1024;
 
 /// The metadata key that lists the secrets a skill's script needs, by name, separated by spaces.
