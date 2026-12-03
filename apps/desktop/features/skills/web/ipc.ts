@@ -18,6 +18,8 @@ export type Allowance = wire.Allowance;
 export type DiskSkill = wire.DiskSkill;
 export type SkillRow = wire.SkillRow;
 export type Inventory = wire.Inventory;
+export type ClaudeTwin = wire.ClaudeTwin;
+export type TwinRelation = wire.TwinRelation;
 
 /** Every skill Settings lists. */
 export function skillsInventory(): Promise<Inventory> {
@@ -52,6 +54,12 @@ export async function skillsDelete(dir: string): Promise<void> {
 /** A `.claude/skills` skill to `.agents/skills`; answers the new folder. */
 export function skillsMoveToAgents(dir: string): Promise<string> {
   return commands.skillsMoveToAgents(dir);
+}
+
+/** The `.claude/skills` copy of a skill of `.agents/skills` to the trash, while the two are
+ *  separate folders; answers how they related (`same` or `differs`). */
+export function skillsRemoveClaudeCopy(dir: string): Promise<wire.TwinRelation> {
+  return commands.skillsRemoveClaudeCopy(dir);
 }
 
 /** The names of the secrets stored and granted to Agent. */

@@ -5,7 +5,31 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+// the commands the Agent page asks for, each answering the shape its binding declares (the
+// component is not made to tolerate anything else)
+const AGENT_ANSWERS: Record<string, unknown> = {
+  "plugin:agent|agent_detect_binary": {
+    found: false,
+    path: null,
+    version: null,
+    source: null,
+    searched: [],
+    authenticated: null,
+  },
+  "plugin:agent|agent_mcp_servers": null,
+  "plugin:agent|agent_list_skills": [],
+  "plugin:agent|agent_memory_list": {
+    vault: { scope: "vault", path: "/synthetic-vault/.writer/memory", exists: false, files: [] },
+    project: null,
+  },
+  skills_migration: null,
+};
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn(async (command: string) => {
+    if (!(command in AGENT_ANSWERS)) throw new Error(`unexpected command ${command}`);
+    return AGENT_ANSWERS[command];
+  }),
+}));
 vi.mock("../src/lib/preferences", () => ({
   getPreference: vi.fn(async (_k: string, fallback: unknown) => fallback),
   setPreference: vi.fn(async () => {}),

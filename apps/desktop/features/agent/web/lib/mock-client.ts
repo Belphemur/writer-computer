@@ -240,6 +240,10 @@ export function createMockAgentClient(opts: MockOptions): AgentClient & {
         secrets: [],
         hasScripts: false,
         agentMade: false,
+        alsoInClaude: null,
+        writable: false,
+        linked: null,
+        realDir: null,
       },
     ],
     close: async ({ chatId }) => {

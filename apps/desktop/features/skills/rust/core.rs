@@ -47,8 +47,11 @@ pub fn inventory(
         path: b.path(),
         names: None,
     });
-    let found = skills::inventory(root, &projects, home, source.as_ref(), &switches)
-        .map_err(|e| e.to_string())?;
+    // Settings shows one row per skill: a `.agents` skill takes its `.claude` twin's place
+    let found = skills::pair_claude(
+        skills::inventory(root, &projects, home, source.as_ref(), &switches)
+            .map_err(|e| e.to_string())?,
+    );
     let rows = found
         .into_iter()
         .map(|skill| SkillRow {

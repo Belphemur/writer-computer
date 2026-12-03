@@ -213,6 +213,20 @@ fn metadata_of(map: &Hash, findings: &mut Vec<Finding>) -> BTreeMap<String, Stri
     out
 }
 
+/// A token of a vault file shown in a message: whole when it is at most 40 characters of
+/// `[A-Za-z0-9_]`, otherwise not at all. The message is read by people and by an agent, so a long
+/// or odd token (zero-width joiners, a sentence) never travels in it.
+fn echoed_token(token: &str) -> String {
+    let plain = !token.is_empty()
+        && token.chars().count() <= 40
+        && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if plain {
+        token.to_string()
+    } else {
+        "A secret name in metadata".to_string()
+    }
+}
+
 /// Checks one `SKILL.md`. `folder` is the name of the skill's folder (the name must equal it),
 /// `has_scripts` says whether the skill has a `scripts/` folder (a hint when it has none).
 pub fn check(folder: &str, text: &str, has_scripts: bool) -> Report {
@@ -345,7 +359,8 @@ pub fn check(folder: &str, text: &str, has_scripts: bool) -> Report {
             "secret-name",
             Some("metadata"),
             format!(
-                "{bad} is not a secret name: capitals, digits and underscores, like JIRA_TOKEN, and not one the sandbox sets itself."
+                "{} is not a secret name: capitals, digits and underscores, like JIRA_TOKEN, and not one the sandbox sets itself.",
+                echoed_token(bad)
             ),
         ));
     }
@@ -590,5 +605,40 @@ mod tests {
     fn secrets_parse_once_in_order() {
         assert_eq!(parse_secrets(" A  B A\nC"), ["A", "B", "C"]);
         assert!(is_secret_name("JIRA_TOKEN") && !is_secret_name("jira") && !is_secret_name("1A"));
+    }
+
+    #[test]
+    fn a_long_or_odd_secret_token_never_travels_in_the_message() {
+        let token = "A\u{200d}".repeat(250);
+        let text = format!(
+            "---\nname: x\ndescription: d\nmetadata:\n  writer-secrets: \"{token}\"\n---\n"
+        );
+        let report = check("x", &text, true);
+        let f = report
+            .findings
+            .iter()
+            .find(|f| f.code == "secret-name")
+            .unwrap();
+        assert!(
+            f.message.is_ascii() && f.message.len() < 200,
+            "{}",
+            f.message
+        );
+        assert!(f.message.starts_with("A secret name in metadata is not"));
+        // a plain short token is still named
+        let ok = text.replace(&token, "9JIRA_TOKEN");
+        let f = check("x", &ok, true)
+            .findings
+            .into_iter()
+            .find(|f| f.code == "secret-name")
+            .unwrap();
+        assert!(f.message.starts_with("9JIRA_TOKEN is not a secret name"));
+        let long = text.replace(&token, &"a".repeat(41));
+        let f = check("x", &long, true)
+            .findings
+            .into_iter()
+            .find(|f| f.code == "secret-name")
+            .unwrap();
+        assert!(f.message.starts_with("A secret name in metadata"));
     }
 }

@@ -30,6 +30,12 @@ export const commands = {
 	 *  folder.
 	 */
 	skillsMoveToAgents: (dir: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("plugin:skills|skills_move_to_agents", { dir }, options),
+	/**
+	 *  The row's "Remove the .claude copy": the `.claude/skills` copy of a skill of `.agents/skills`
+	 *  to the trash, only while the two are separate folders (a linked pair is refused, so its target
+	 *  is never trashed). Answers whether the copies differed.
+	 */
+	skillsRemoveClaudeCopy: (dir: string, options?: InvokeOptions) => __TAURI_INVOKE<TwinRelation>("plugin:skills|skills_remove_claude_copy", { dir }, options),
 	/**  The names of the secrets stored and granted to Agent, for the form's "Already stored". */
 	skillsSecretNames: (options?: InvokeOptions) => __TAURI_INVOKE<string[]>("plugin:skills|skills_secret_names", undefined, options),
 	/**  What the card of review `id` shows: every file the call would write or run, in full. */
@@ -84,6 +90,19 @@ export type Checked = {
 	limits: Limits,
 };
 
+export type ClaudeTwin = {
+	/**  The `.claude/skills` entry, as listed (vault-relative, or absolute in the home). */
+	dir: string,
+	relation: TwinRelation,
+	/**  How a link sits in the `.claude` entry's path: its own folder, or `.claude/skills`. */
+	linked: LinkKind | null,
+	/**
+	 *  What the validator found in the copy, filled when it differs (the other relations hold the
+	 *  same files, so the row's own findings are its findings).
+	 */
+	findings: Finding[],
+};
+
 /**  What Create did. */
 export type Created = {
 	/**  Vault-relative path of the new `SKILL.md`, which the form opens. */
@@ -136,6 +155,21 @@ export type DiskSkill = {
 	hasScripts: boolean,
 	/**  `metadata.writer-created-by: agent`. */
 	agentMade: boolean,
+	/**
+	 *  The `.claude/skills` entry of the same name in the same place, when this is a skill of
+	 *  `.agents/skills` that has one ([`pair_claude`]; Settings shows one row for the two).
+	 */
+	alsoInClaude: ClaudeTwin | null,
+	/**
+	 *  Writer can change it with `skill_update`: a skill of `.agents/skills` in the vault or a
+	 *  project, with no link anywhere in its path. The one rule of `skills_store::plan_update`;
+	 *  the page only reads it.
+	 */
+	writable: boolean,
+	/**  How a link sits in the path of its folder, `None` for a plain folder. */
+	linked: LinkKind | null,
+	/**  The folder once links are followed (vault-relative), set when `linked` is. */
+	realDir: string | null,
 };
 
 /**
@@ -176,6 +210,13 @@ export type Limits = {
 	name: number,
 	description: number,
 };
+
+/**  Where the link in a skill folder's path is. */
+export type LinkKind = 
+/**  The skill's own folder is a link. */
+"entry" | 
+/**  A folder above it (`.agents/skills`) is a link. */
+"folder";
 
 /**  What the card shows: everything the call would write or run. */
 export type Preview = {
@@ -245,3 +286,15 @@ export type SkillRow = {
 	/**  The name of the feature a bundled skill follows (`Python sandbox`); `None` for the core's. */
 	owner: string | null,
 };
+
+/**  How a skill of `.agents/skills` relates to the `.claude/skills` entry of its name. */
+export type TwinRelation = 
+/**
+ *  Both entries resolve to the same folder (one links to the other, or a whole `skills`
+ *  folder is a link): one skill, so nothing to move or remove.
+ */
+"linked" | 
+/**  Two folders with the same files. */
+"same" | 
+/**  Two folders that differ. */
+"differs";

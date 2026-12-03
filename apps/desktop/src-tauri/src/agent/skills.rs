@@ -84,10 +84,66 @@ pub struct DiskSkill {
     pub has_scripts: bool,
     /// `metadata.writer-created-by: agent`.
     pub agent_made: bool,
+    /// The `.claude/skills` entry of the same name in the same place, when this is a skill of
+    /// `.agents/skills` that has one ([`pair_claude`]; Settings shows one row for the two).
+    pub also_in_claude: Option<ClaudeTwin>,
+    /// Writer can change it with `skill_update`: a skill of `.agents/skills` in the vault or a
+    /// project, with no link anywhere in its path. The one rule of `skills_store::plan_update`;
+    /// the page only reads it.
+    pub writable: bool,
+    /// How a link sits in the path of its folder, `None` for a plain folder.
+    pub linked: Option<LinkKind>,
+    /// The folder once links are followed (vault-relative), set when `linked` is.
+    pub real_dir: Option<String>,
     /// The folder as it is on disk once links are followed: what a chat is handed.
     #[serde(skip)]
     #[specta(skip)]
     pub target: Option<PathBuf>,
+}
+
+/// How a skill of `.agents/skills` relates to the `.claude/skills` entry of its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum TwinRelation {
+    /// Both entries resolve to the same folder (one links to the other, or a whole `skills`
+    /// folder is a link): one skill, so nothing to move or remove.
+    Linked,
+    /// Two folders with the same files.
+    Same,
+    /// Two folders that differ.
+    Differs,
+}
+
+/// Where the link in a skill folder's path is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum LinkKind {
+    /// The skill's own folder is a link.
+    Entry,
+    /// A folder above it (`.agents/skills`) is a link.
+    Folder,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeTwin {
+    /// The `.claude/skills` entry, as listed (vault-relative, or absolute in the home).
+    pub dir: String,
+    pub relation: TwinRelation,
+    /// How a link sits in the `.claude` entry's path: its own folder, or `.claude/skills`.
+    pub linked: Option<LinkKind>,
+    /// What the validator found in the copy, filled when it differs (the other relations hold the
+    /// same files, so the row's own findings are its findings).
+    pub findings: Vec<Finding>,
+}
+
+/// The `.claude/skills` entry of the same name beside the `.agents/skills` folder `agents_dir`
+/// (as listed: vault-relative or absolute): the one place that spells the pairing.
+pub fn claude_twin_dir(agents_dir: &str) -> Option<String> {
+    let (prefix, name) = agents_dir
+        .rsplit_once(&format!("{AGENTS_DIR}/"))
+        .filter(|(_, n)| !n.is_empty() && !n.contains('/'))?;
+    Some(format!("{prefix}{CLAUDE_DIR}/{name}"))
 }
 
 impl DiskSkill {
@@ -243,17 +299,34 @@ fn scan_folder(scan: Scan<'_>, folder: &Path, native: bool, out: &mut Vec<DiskSk
                 let Some(p) = rel(root, &file) else {
                     continue;
                 };
-                // the key of a switch is the folder where the skill is listed, links not followed
-                let Some(k) = rel(root, &dir.join(&dir_name)) else {
+                // the key of a switch is the folder where the skill is listed, links not followed:
+                // a `.agents/skills` that is itself a link still keys its skills `.agents/skills/x`
+                let Some(k) = rel(root, &folder.join(&dir_name)) else {
                     continue;
                 };
                 (p, k)
             }
             None => (
                 file.to_string_lossy().into_owned(),
-                dir.join(&dir_name).to_string_lossy().into_owned(),
+                folder.join(&dir_name).to_string_lossy().into_owned(),
             ),
         };
+        // links in the path of the folder as listed (the rule of `skills_store::plan_update`)
+        let linked = limit.and_then(|root| {
+            let k = Path::new(&key);
+            crate::skills_store::link_in_dir(root, &key).map(|l| {
+                if l == k {
+                    LinkKind::Entry
+                } else {
+                    LinkKind::Folder
+                }
+            })
+        });
+        let real_dir = limit
+            .filter(|_| linked.is_some())
+            .and_then(|root| rel(root, &skill_dir));
+        let writable =
+            !native && limit.is_some_and(|root| crate::skills_store::writable_dir(root, &key));
         let enabled = native
             || scan.user.is_none_or(|sw| {
                 !(if scan.scope == "global" {
@@ -278,6 +351,10 @@ fn scan_folder(scan: Scan<'_>, folder: &Path, native: bool, out: &mut Vec<DiskSk
             secrets: parsed.secrets(),
             has_scripts,
             agent_made: parsed.created_by_agent(),
+            also_in_claude: None,
+            writable,
+            linked,
+            real_dir,
             target: Some(skill_dir),
         });
     }
@@ -358,7 +435,8 @@ pub fn list_skills_with(
                 project: Some(p),
                 user,
             };
-            scan_dir(scan, &confined.abs, &mut found);
+            // the project as registered, not its resolved folder: a link in it is a link in the path
+            scan_dir(scan, &root.join(p), &mut found);
         }
     }
     let vault = Scan {
@@ -492,7 +570,7 @@ pub fn inventory(
                 project: Some(p),
                 user: Some(switches),
             };
-            scan_dir(scan, &confined.abs, &mut out);
+            scan_dir(scan, &root.join(p), &mut out);
         }
     }
     let vault = Scan {
@@ -515,6 +593,118 @@ pub fn inventory(
         scan_bundle(bundle, &mut out);
     }
     Ok(out)
+}
+
+/// What the comparison of copies reads at most per tree: a skill is small, and a bigger one is
+/// called different. Folders count as entries, so a tree of empty folders stops early.
+const TWIN_MAX_ENTRIES: usize = 200;
+const TWIN_MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// The bytes one inventory reads in all for comparing copies; past it a pair is `Differs`.
+pub const TWIN_BUDGET: u64 = 16 * 1024 * 1024;
+
+/// A tree's entries (relative path, is a folder, size), from metadata only. `None` for a link, a
+/// special file, a tree over the caps or one that cannot be read.
+fn list_tree(
+    base: &Path,
+    dir: &Path,
+    out: &mut std::collections::BTreeMap<String, (bool, u64)>,
+) -> Option<()> {
+    for entry in fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let meta = fs::symlink_metadata(entry.path()).ok()?;
+        let is_dir = meta.is_dir();
+        if !is_dir && !meta.is_file() {
+            // a link inside a skill is never followed: such a skill is not called the same
+            return None;
+        }
+        if out.len() >= TWIN_MAX_ENTRIES {
+            return None;
+        }
+        let size = if is_dir { 0 } else { meta.len() };
+        out.insert(rel(base, &entry.path())?, (is_dir, size));
+        if is_dir {
+            list_tree(base, &entry.path(), out)?;
+        }
+    }
+    Some(())
+}
+
+/// Whether two skill folders hold the same entries with the same bytes. Sizes and names are
+/// compared first, from metadata; bytes are read only when those match, out of `budget` (one per
+/// inventory). `false` for anything it cannot read in full or afford, so "same" is never a guess.
+pub fn same_tree(a: &Path, b: &Path, budget: &mut u64) -> bool {
+    let list = |p: &Path| {
+        let mut m = std::collections::BTreeMap::new();
+        list_tree(p, p, &mut m).map(|()| m)
+    };
+    let (Some(la), Some(lb)) = (list(a), list(b)) else {
+        return false;
+    };
+    let total: u64 = la.values().map(|(_, n)| n).sum();
+    if la != lb || total > TWIN_MAX_BYTES || total * 2 > *budget {
+        return false;
+    }
+    *budget -= total * 2;
+    la.iter()
+        .filter(|(_, (dir, _))| !dir)
+        .all(|(name, _)| matches!((fs::read(a.join(name)), fs::read(b.join(name))), (Ok(x), Ok(y)) if x == y))
+}
+
+/// How the skill folder `agents` relates to the `.claude/skills` entry `claude` (canonical
+/// folders, links followed): the one folder, or two copies, the same or not.
+pub fn relation(agents: &Path, claude: &Path, budget: &mut u64) -> TwinRelation {
+    if agents == claude {
+        TwinRelation::Linked
+    } else if same_tree(agents, claude, budget) {
+        TwinRelation::Same
+    } else {
+        TwinRelation::Differs
+    }
+}
+
+/// Settings' one row per skill: a skill of `.agents/skills` that has a `.claude/skills` entry of
+/// its name in the same place takes the entry's place, in `also_in_claude`, and the `.claude` row
+/// leaves the list. The match is [`claude_twin_dir`] in the same place and project (a `.claude`
+/// skill is read by its folder, whatever name its front matter gives). Links are judged on the
+/// canonical folders the scan resolved inside the vault (`target`), so a link out of the vault
+/// never got this far.
+pub fn pair_claude(rows: Vec<DiskSkill>) -> Vec<DiskSkill> {
+    let mut hidden = std::collections::HashSet::new();
+    let mut paired = rows.clone();
+    let mut budget = TWIN_BUDGET;
+    for (i, own) in rows.iter().enumerate() {
+        if own.native || own.scope == "writer" {
+            continue;
+        }
+        let Some(want) = claude_twin_dir(&own.dir) else {
+            continue;
+        };
+        let twin = rows.iter().enumerate().find(|(_, c)| {
+            c.native && c.scope == own.scope && c.project == own.project && c.dir == want
+        });
+        if let Some((j, c)) = twin {
+            if let (Some(a), Some(b)) = (&own.target, &c.target) {
+                let relation = relation(a, b, &mut budget);
+                paired[i].also_in_claude = Some(ClaudeTwin {
+                    dir: c.dir.clone(),
+                    linked: c.linked,
+                    findings: if relation == TwinRelation::Differs {
+                        c.findings.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    relation,
+                });
+                hidden.insert(j);
+            }
+        }
+    }
+    paired
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !hidden.contains(i))
+        .map(|(_, s)| s)
+        .collect()
 }
 
 #[cfg(test)]
@@ -1160,5 +1350,299 @@ mod tests {
         // what is handed: the vault's `shared`, and the global `fine`
         let handed = set.folder.unwrap();
         assert_eq!(handed.skills(), ["fine", "shared"]);
+    }
+
+    // ---- one row per skill: `.agents` over its `.claude` twin (ADR 2026-12-02, addendum 2) ----
+
+    fn paired(root: &Path) -> Vec<DiskSkill> {
+        pair_claude(inventory(root, &[], None, None, &Switches::default()).unwrap())
+    }
+
+    fn row<'a>(rows: &'a [DiskSkill], name: &str) -> &'a DiskSkill {
+        rows.iter().find(|s| s.name == name).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_skills_folder_linked_to_the_other_is_one_row_keyed_where_it_is_listed() {
+        use std::os::unix::fs::symlink;
+        for claude_is_link in [false, true] {
+            let (_t, root) = vault();
+            let (real, link) = if claude_is_link {
+                (".agents/skills", ".claude/skills")
+            } else {
+                (".claude/skills", ".agents/skills")
+            };
+            good(&root, real, "one");
+            good(&root, real, "two");
+            fs::create_dir_all(root.join(link).parent().unwrap()).unwrap();
+            symlink(root.join(real), root.join(link)).unwrap();
+            // unpaired, the scan still keys each entry by the folder it was listed in
+            let raw = inventory(&root, &[], None, None, &Switches::default()).unwrap();
+            assert_eq!(raw.len(), 4);
+            assert!(raw
+                .iter()
+                .any(|s| s.dir == ".agents/skills/one" && !s.native));
+            assert!(raw
+                .iter()
+                .any(|s| s.dir == ".claude/skills/one" && s.native));
+            let rows = paired(&root);
+            assert_eq!(rows.len(), 2, "one row per skill");
+            for name in ["one", "two"] {
+                let r = row(&rows, name);
+                assert!(!r.native, "the .agents row stays");
+                assert_eq!(r.dir, format!(".agents/skills/{name}"));
+                let twin = r.also_in_claude.as_ref().unwrap();
+                assert_eq!(twin.relation, TwinRelation::Linked);
+                assert_eq!(twin.dir, format!(".claude/skills/{name}"));
+                // where the link is: `.claude/skills` itself, or the `.agents` side
+                assert_eq!(
+                    twin.linked,
+                    claude_is_link.then_some(LinkKind::Folder),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_per_skill_link_either_way_is_one_row_and_a_link_out_of_the_vault_is_not_followed() {
+        use std::os::unix::fs::symlink;
+        let (_t, root) = vault();
+        good(&root, ".claude/skills", "real-claude");
+        good(&root, ".agents/skills", "real-agents");
+        fs::create_dir_all(root.join(".agents/skills")).unwrap();
+        symlink(
+            root.join(".claude/skills/real-claude"),
+            root.join(".agents/skills/real-claude"),
+        )
+        .unwrap();
+        symlink(
+            root.join(".agents/skills/real-agents"),
+            root.join(".claude/skills/real-agents"),
+        )
+        .unwrap();
+        // a `.agents` link that leaves the vault is skipped, so its `.claude` copy stays a row
+        let out = tempfile::tempdir().unwrap();
+        skill(out.path(), "", "far", "name: far\ndescription: x");
+        symlink(out.path().join("far"), root.join(".agents/skills/far")).unwrap();
+        good(&root, ".claude/skills", "far");
+        let rows = paired(&root);
+        for n in ["real-claude", "real-agents"] {
+            assert_eq!(
+                row(&rows, n).also_in_claude.as_ref().unwrap().relation,
+                TwinRelation::Linked
+            );
+        }
+        assert_eq!(rows.iter().filter(|s| s.name == "real-claude").count(), 1);
+        let far = row(&rows, "far");
+        assert!(far.native && far.also_in_claude.is_none());
+    }
+
+    #[test]
+    fn two_copies_are_one_row_saying_same_or_differs() {
+        let (_t, root) = vault();
+        for base in [".agents/skills", ".claude/skills"] {
+            good(&root, base, "same");
+            good(&root, base, "diff");
+            fs::write(root.join(base).join("same/scripts/run.py"), "print(1)\n").unwrap();
+        }
+        fs::write(
+            root.join(".claude/skills/diff/scripts/run.py"),
+            "print(2)\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(".agents/skills/diff/scripts/run.py"),
+            "print(1)\n",
+        )
+        .unwrap();
+        // an extra file also makes them differ
+        good(&root, ".agents/skills", "extra");
+        good(&root, ".claude/skills", "extra");
+        fs::write(root.join(".claude/skills/extra/notes.md"), "x").unwrap();
+        // a `.claude` copy that differs and is broken keeps its findings on the one row
+        good(&root, ".agents/skills", "broken");
+        skill(
+            &root,
+            ".claude/skills",
+            "broken",
+            "name: Broken\ndescription: x",
+        );
+        // a `.claude` skill with no twin stays a row of its own
+        good(&root, ".claude/skills", "alone");
+        let rows = paired(&root);
+        assert_eq!(rows.len(), 5);
+        let twin = |n: &str| row(&rows, n).also_in_claude.clone().unwrap();
+        assert!(twin("broken").findings.iter().any(|f| f.is_error()));
+        assert_eq!(twin("broken").relation, TwinRelation::Differs);
+        // the same copies carry no findings of their own twin
+        assert!(twin("same").findings.is_empty() && twin("diff").findings.is_empty());
+        let rel = |n: &str| row(&rows, n).also_in_claude.as_ref().map(|t| t.relation);
+        assert_eq!(rel("same"), Some(TwinRelation::Same));
+        assert_eq!(rel("diff"), Some(TwinRelation::Differs));
+        assert_eq!(rel("extra"), Some(TwinRelation::Differs));
+        assert!(row(&rows, "alone").native && rel("alone").is_none());
+        // the survivors are the `.agents` rows, with their own switch key
+        for n in ["same", "diff", "extra"] {
+            assert_eq!(row(&rows, n).dir, format!(".agents/skills/{n}"));
+            assert!(!row(&rows, n).native);
+        }
+    }
+
+    #[test]
+    fn a_project_pairs_with_its_own_claude_folder_only() {
+        let (_t, root) = vault();
+        good(&root, "P/.agents/skills", "x");
+        good(&root, ".claude/skills", "x");
+        fs::create_dir_all(root.join("P")).unwrap();
+        let rows =
+            pair_claude(inventory(&root, &["P".into()], None, None, &Switches::default()).unwrap());
+        // the vault's `.claude` x is not the project's twin
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|s| s.also_in_claude.is_none()));
+        good(&root, "P/.claude/skills", "x");
+        let rows =
+            pair_claude(inventory(&root, &["P".into()], None, None, &Switches::default()).unwrap());
+        assert_eq!(rows.len(), 2);
+        let p = rows.iter().find(|s| s.scope == "project").unwrap();
+        assert_eq!(p.also_in_claude.as_ref().unwrap().dir, "P/.claude/skills/x");
+    }
+
+    #[test]
+    fn the_switch_state_is_read_from_the_listed_folder() {
+        let (_t, root) = vault();
+        good(&root, ".agents/skills", "s");
+        crate::skills_state::set_vault(&root, ".agents/skills/s", false).unwrap();
+        let sw = Switches {
+            vault: crate::skills_state::read_vault(&root),
+            ..Default::default()
+        };
+        let rows = pair_claude(inventory(&root, &[], None, None, &sw).unwrap());
+        assert!(!row(&rows, "s").enabled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_skill_is_writable_only_with_no_link_in_its_path_and_plan_update_agrees() {
+        use crate::skills_store::{plan_update, Place, Update};
+        use std::os::unix::fs::symlink;
+        let update = |name: &str| Update {
+            place: Place::Vault,
+            name: name.into(),
+            description: Some("new".into()),
+            body: None,
+            files: Default::default(),
+            secrets: None,
+        };
+        // a whole linked `.agents/skills`
+        let (_t, root) = vault();
+        good(&root, ".claude/skills", "x");
+        fs::create_dir_all(root.join(".agents")).unwrap();
+        symlink(root.join(".claude/skills"), root.join(".agents/skills")).unwrap();
+        let rows = inventory(&root, &[], None, None, &Switches::default()).unwrap();
+        let agents = rows.iter().find(|s| !s.native).unwrap();
+        assert!(!agents.writable);
+        assert_eq!(agents.linked, Some(LinkKind::Folder));
+        assert_eq!(agents.real_dir.as_deref(), Some(".claude/skills/x"));
+        assert!(plan_update(&root, &update("x")).is_err());
+        // a per-skill link
+        let (_t, root) = vault();
+        good(&root, ".claude/skills", "y");
+        fs::create_dir_all(root.join(".agents/skills")).unwrap();
+        symlink(root.join(".claude/skills/y"), root.join(".agents/skills/y")).unwrap();
+        let rows = inventory(&root, &[], None, None, &Switches::default()).unwrap();
+        let y = rows.iter().find(|s| !s.native).unwrap();
+        assert!(!y.writable && y.linked == Some(LinkKind::Entry));
+        assert!(plan_update(&root, &update("y")).is_err());
+        // a plain one is writable, a `.claude` one and a global one never are
+        let (_t, root) = vault();
+        good(&root, ".agents/skills", "z");
+        good(&root, ".claude/skills", "c");
+        let (_h, home) = home_with(&[(
+            ".agents/skills/g/SKILL.md",
+            "---\nname: g\ndescription: x\n---\n",
+        )]);
+        let rows = inventory(&root, &[], Some(&home), None, &Switches::default()).unwrap();
+        let w = |n: &str| row(&rows, n).writable;
+        assert!(w("z") && !w("c") && !w("g"));
+        assert!(row(&rows, "z").linked.is_none() && row(&rows, "z").real_dir.is_none());
+        assert!(plan_update(&root, &update("z")).is_ok());
+    }
+
+    #[test]
+    fn a_tree_of_empty_folders_is_called_different_without_reading_anything() {
+        let (_t, root) = vault();
+        for base in [".agents/skills", ".claude/skills"] {
+            good(&root, base, "deep");
+            for i in 0..5000 {
+                fs::create_dir_all(root.join(base).join("deep/d").join(i.to_string())).unwrap();
+            }
+        }
+        let start = std::time::Instant::now();
+        let rows = paired(&root);
+        assert_eq!(
+            row(&rows, "deep").also_in_claude.as_ref().unwrap().relation,
+            TwinRelation::Differs
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        // the byte budget of an inventory: once spent, equal copies are called different
+        let mut plenty = TWIN_BUDGET;
+        let mut tiny = 1;
+        let x = root.join(".claude/skills/x");
+        fs::create_dir_all(&x).unwrap();
+        fs::write(x.join("f"), "abc").unwrap();
+        let y = root.join(".agents/skills/x");
+        fs::create_dir_all(&y).unwrap();
+        fs::write(y.join("f"), "abc").unwrap();
+        assert!(!same_tree(&x, &y, &mut tiny));
+        assert!(same_tree(&x, &y, &mut plenty));
+    }
+
+    #[test]
+    fn the_claude_twin_is_spelled_in_one_place() {
+        assert_eq!(
+            claude_twin_dir(".agents/skills/x").as_deref(),
+            Some(".claude/skills/x")
+        );
+        assert_eq!(
+            claude_twin_dir("P/.agents/skills/x").as_deref(),
+            Some("P/.claude/skills/x")
+        );
+        assert_eq!(
+            claude_twin_dir("/h/.agents/skills/x").as_deref(),
+            Some("/h/.claude/skills/x")
+        );
+        assert_eq!(claude_twin_dir(".claude/skills/x"), None);
+        assert_eq!(claude_twin_dir(".agents/skills/x/y"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_that_is_a_link_gives_writable_false_by_the_one_rule() {
+        use std::os::unix::fs::symlink;
+        let (_t, root) = vault();
+        good(&root, "Real/.agents/skills", "x");
+        symlink(root.join("Real"), root.join("P")).unwrap();
+        good(&root, "Plain/.agents/skills", "y");
+        let rows = inventory(
+            &root,
+            &["P".to_string(), "Plain".to_string()],
+            None,
+            None,
+            &Switches::default(),
+        )
+        .unwrap();
+        let x = rows
+            .iter()
+            .find(|s| s.name == "x" && s.scope == "project")
+            .unwrap();
+        // listed under the project as registered, where a link is in the path
+        assert_eq!(x.dir, "P/.agents/skills/x");
+        assert!(!x.writable && x.linked == Some(LinkKind::Folder));
+        assert!(!crate::skills_store::writable_dir(&root, &x.dir));
+        let y = rows.iter().find(|s| s.name == "y").unwrap();
+        assert!(y.writable && crate::skills_store::writable_dir(&root, &y.dir));
     }
 }

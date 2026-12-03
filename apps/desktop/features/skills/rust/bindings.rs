@@ -17,6 +17,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             commands::skills_set_enabled::<Wry>,
             commands::skills_delete::<Wry>,
             commands::skills_move_to_agents::<Wry>,
+            commands::skills_remove_claude_copy::<Wry>,
             commands::skills_secret_names::<Wry>,
             commands::skills_review_get::<Wry>,
             commands::skills_review_answer::<Wry>,

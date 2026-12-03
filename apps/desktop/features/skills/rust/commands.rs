@@ -8,7 +8,7 @@ use super::core::{self, CheckDraft, Checked, Created, FormDraft, Inventory, Revi
 use super::review::{self, Preview};
 use super::run_allow::Allowance;
 use super::secrets;
-use crate::agent::skills::{AGENTS_DIR, CLAUDE_DIR};
+use crate::agent::skills::{TwinRelation, AGENTS_DIR, CLAUDE_DIR};
 use crate::commands::blocking;
 use crate::error::AppError;
 use crate::skills_state;
@@ -156,6 +156,27 @@ pub async fn skills_delete<R: Runtime>(
         skills_store::delete(&root, &dir, |p| trash::delete(p).map_err(|e| e.to_string()))
             .map_err(|e| invalid(e.to_string()))?;
         skills_state::forget_vault(&root, &dir).map_err(AppError::Io)
+    })
+    .await
+}
+
+/// The row's "Remove the .claude copy": the `.claude/skills` copy of a skill of `.agents/skills`
+/// to the trash, only while the two are separate folders (a linked pair is refused, so its target
+/// is never trashed). Answers whether the copies differed.
+#[tauri::command]
+#[specta::specta]
+pub async fn skills_remove_claude_copy<R: Runtime>(
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+    dir: String,
+) -> Result<TwinRelation, AppError> {
+    let root = root_of(&app, &webview)?;
+    skill_folder(&dir)?;
+    blocking(move || {
+        skills_store::remove_claude_copy(&root, &dir, |p| {
+            trash::delete(p).map_err(|e| e.to_string())
+        })
+        .map_err(|e| invalid(e.to_string()))
     })
     .await
 }

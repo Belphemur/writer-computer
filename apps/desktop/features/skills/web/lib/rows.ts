@@ -66,30 +66,80 @@ export interface Issue {
   tone: Tone;
   text: string;
   /** What the link in the line does. */
-  action?: "move" | "ask-script";
+  action?: "ask-script" | "remove-claude";
 }
 
-/** The lines under a row: its findings (errors first, in the danger colour; hints in grey), and
- *  for a `.claude/skills` skill the line that its switch cannot stop Claude. */
+/** The line under a paired row. A switch here does not stop Claude loading its own `.claude`
+ *  copy, and the line says so. The only place this wording lives. */
+export const TWIN_LINES = {
+  linked: "linked in .claude, Claude loads it",
+  same: "also in .claude: same, Claude loads that copy",
+  differs: "also in .claude: differs, Claude loads that copy",
+} as const;
+
+/** A skill folder as shown: a global one by its place under `~`, never an absolute home path. */
+export function shownDir(s: SkillRow["skill"]): string {
+  if (s.scope !== "global") return s.dir;
+  return `~/${s.dir.split("/").slice(-3).join("/")}`;
+}
+
+/** What a confirmation before Delete says, for a skill that is a link, in a linked folder or has a
+ *  `.claude` twin; `null` for a plain skill (Delete asks nothing there). */
+export function deleteNote(row: SkillRow): string | null {
+  const s = row.skill;
+  const real = s.realDir ?? s.dir;
+  if (s.linked === "folder") {
+    return `${s.dir} is in a linked folder. Delete moves ${real} to the trash.`;
+  }
+  if (s.linked === "entry") {
+    return `${s.dir} is a link to ${real}. Delete moves the link to the trash; ${real} stays.`;
+  }
+  const twin = s.alsoInClaude;
+  if (!twin) return null;
+  if (twin.relation !== "linked") {
+    return `Delete moves ${s.dir} to the trash. The copy in .claude, ${twin.dir}, stays.`;
+  }
+  // one folder: where the link is says what else goes
+  return twin.linked === "folder"
+    ? `${s.dir} is also linked in .claude: .claude/skills is a link to this folder. Delete moves it to the trash, and the skill leaves .claude too.`
+    : `${s.dir} is also linked in .claude. Delete moves it to the trash and removes the link ${twin.dir}.`;
+}
+
+/** The lines under a row: its findings (errors first, in the danger colour; hints in grey) and,
+ *  for a skill that is also in `.claude/skills`, how the two relate. A `.claude` skill is read by
+ *  Claude whatever the validator says, so its errors are not "not loaded". */
 export function issues(row: SkillRow): Issue[] {
   const s = row.skill;
   const out: Issue[] = [];
-  const errors = s.findings.filter((f) => f.severity === "error");
-  for (const f of errors) {
-    out.push({ tone: "error", text: `Not loaded: ${f.message}` });
-  }
-  if (s.native && s.scope !== "writer") {
+  const mine = s.writable;
+  for (const f of s.findings.filter((f) => f.severity === "error")) {
     out.push({
-      tone: "warn",
-      text: "Claude loads .claude/skills itself, so the switch cannot stop it.",
-      action: "move",
+      tone: "error",
+      text: !s.native ? `Not loaded: ${f.message}` : f.message,
     });
+  }
+  const twin = s.alsoInClaude;
+  if (twin) {
+    out.push({
+      tone: twin.relation === "differs" ? "warn" : "hint",
+      text: TWIN_LINES[twin.relation],
+      action: twin.relation !== "linked" && s.scope !== "global" ? "remove-claude" : undefined,
+    });
+    // what is wrong in a copy that differs (the same copies have the row's own findings)
+    for (const f of [...twin.findings].sort((a, b) =>
+      a.severity === b.severity ? 0 : a.severity === "error" ? -1 : 1,
+    )) {
+      out.push({
+        tone: f.severity === "error" ? "error" : "hint",
+        text: `In .claude: ${f.message}`,
+      });
+    }
   }
   for (const f of s.findings.filter((f) => f.severity === "hint")) {
     out.push({
       tone: "hint",
       text: f.message,
-      action: f.code === "no-script" ? "ask-script" : undefined,
+      action: f.code === "no-script" && mine ? "ask-script" : undefined,
     });
   }
   return out;
@@ -111,8 +161,18 @@ export function badges(row: SkillRow): { text: string; accent?: boolean }[] {
   return out;
 }
 
-/** A switch is live for a skill of Writer's storage that has no error; a native skill has none. */
+/** A switch is live for a skill of Writer's storage that has no error. */
 export function switchState(row: SkillRow): { on: boolean; disabled: boolean } {
   const s = row.skill;
-  return { on: s.enabled && !hasError(s.findings), disabled: s.native || hasError(s.findings) };
+  return { on: s.enabled && !hasError(s.findings), disabled: hasError(s.findings) };
+}
+
+/** A `.claude/skills` skill is loaded by Claude itself: it has a label, not a switch. */
+export function loadedByClaude(row: SkillRow): boolean {
+  return row.skill.native && row.skill.scope !== "writer";
+}
+
+/** Moving a `.claude` skill to `.agents` is offered unless it is global (outside the vault). */
+export function canMove(row: SkillRow): boolean {
+  return loadedByClaude(row) && row.skill.scope !== "global";
 }

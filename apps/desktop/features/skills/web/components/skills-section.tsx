@@ -11,6 +11,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { BooleanControl } from "@/components/settings-panel/setting-control";
 import { SettingRows } from "@/components/settings-panel/setting-rows";
+import { ConfirmDialog } from "@/components/confirm-dialog";
 import { RowMenu, type RowMenuItem } from "@/components/row-menu";
 import { openPath } from "@/lib/link-activation";
 import { FEATURE_SETTINGS, type SettingDef } from "@/lib/settings-schema";
@@ -24,13 +25,26 @@ import {
   skillsDelete,
   skillsInventory,
   skillsMoveToAgents,
+  skillsRemoveClaudeCopy,
   skillsSetEnabled,
   type Allowance,
   type Inventory,
   type SkillRow,
 } from "../ipc";
 import { askAgent, canAskAgent } from "../lib/ask-agent";
-import { badges, groups, hasAny, issues, switchState, type Issue, type Scope } from "../lib/rows";
+import { fixable, fixMessage } from "../lib/fix-skills";
+import {
+  badges,
+  canMove,
+  deleteNote,
+  groups,
+  hasAny,
+  issues,
+  loadedByClaude,
+  switchState,
+  type Issue,
+  type Scope,
+} from "../lib/rows";
 import { NewSkillForm } from "./new-skill-form";
 
 const CARD =
@@ -72,6 +86,7 @@ function RowActions({
   onError: (m: string) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [confirming, setConfirming] = useState<string | null>(null);
   const anchor = useRef<HTMLButtonElement>(null);
   const s = row.skill;
   const outside = s.scope === "global" || s.scope === "writer";
@@ -97,7 +112,7 @@ function RowActions({
       },
     },
   ];
-  if (s.native && !outside) {
+  if (canMove(row)) {
     items.push({
       id: "move",
       label: "Move to .agents",
@@ -111,7 +126,12 @@ function RowActions({
       label: "Delete to trash",
       icon: Delete02Icon,
       destructive: true,
-      onSelect: run(() => skillsDelete(s.dir)),
+      // a link, a linked folder or a `.claude` twin: say what goes to the trash first
+      onSelect: () => {
+        const note = deleteNote(row);
+        if (note) setConfirming(note);
+        else run(() => skillsDelete(s.dir))();
+      },
     });
   }
   return (
@@ -127,6 +147,17 @@ function RowActions({
       >
         <HugeiconsIcon icon={MoreHorizontalIcon} size={16} />
       </button>
+      {confirming && (
+        <ConfirmDialog
+          title={`Delete ${s.name}?`}
+          confirmLabel="Move to trash"
+          destructive
+          onConfirm={() => skillsDelete(s.dir).then(onChanged)}
+          onClose={() => setConfirming(null)}
+        >
+          {confirming}
+        </ConfirmDialog>
+      )}
       {open && (
         <RowMenu
           items={items}
@@ -156,6 +187,7 @@ function Row({
   const writer = s.scope === "writer";
   const sw = switchState(row);
   const lines = issues(row);
+  const [removing, setRemoving] = useState(false);
   return (
     <div
       data-skill={s.name}
@@ -178,23 +210,23 @@ function Row({
             </div>
           )}
         </div>
-        {writer ? (
-          <span className="shrink-0 text-[12px] text-[var(--text-muted)]">Follows its feature</span>
+        {writer || loadedByClaude(row) ? (
+          <span className="shrink-0 text-[12px] text-[var(--text-muted)]">
+            {writer ? "Follows its feature" : "Loaded by Claude"}
+          </span>
         ) : (
-          <>
-            <BooleanControl
-              value={sw.on}
-              disabled={sw.disabled}
-              label={s.name}
-              onChange={(on) =>
-                void skillsSetEnabled(s.scope, s.dir, s.name, on)
-                  .then(onChanged)
-                  .catch((e) => onError(String(e)))
-              }
-            />
-            <RowActions row={row} root={root} onChanged={onChanged} onError={onError} />
-          </>
+          <BooleanControl
+            value={sw.on}
+            disabled={sw.disabled}
+            label={s.name}
+            onChange={(on) =>
+              void skillsSetEnabled(s.scope, s.dir, s.name, on)
+                .then(onChanged)
+                .catch((e) => onError(String(e)))
+            }
+          />
         )}
+        {!writer && <RowActions row={row} root={root} onChanged={onChanged} onError={onError} />}
       </div>
       {lines.map((i) => (
         <div
@@ -203,35 +235,38 @@ function Row({
           className={`mt-1.5 text-[12px] ${TONE[i.tone]}`}
         >
           {i.text}{" "}
-          {i.action === "move" && (
-            <button
-              type="button"
-              className="underline"
-              onClick={() =>
-                void skillsMoveToAgents(s.dir)
-                  .then(onChanged)
-                  .catch((e) => onError(String(e)))
-              }
-            >
-              Move to .agents
+          {i.action === "remove-claude" && (
+            <button type="button" className="underline" onClick={() => setRemoving(true)}>
+              Remove the .claude copy
             </button>
           )}
           {i.action === "ask-script" && canAskAgent() && (
             <button
               type="button"
               className="underline"
-              onClick={() =>
-                void askAgent(
-                  `Add a script to the skill ${s.name} so it gives the same result every time. Test it, then update the skill.`,
-                  s.project,
-                )
-              }
+              onClick={() => {
+                const request = fixMessage([row]);
+                if (request) void askAgent(request, null);
+              }}
             >
               Ask the agent to add one
             </button>
           )}
         </div>
       ))}
+      {removing && s.alsoInClaude && (
+        <ConfirmDialog
+          title="Remove the .claude copy?"
+          confirmLabel="Move to trash"
+          destructive
+          onConfirm={() => skillsRemoveClaudeCopy(s.dir).then(onChanged)}
+          onClose={() => setRemoving(false)}
+        >
+          {s.alsoInClaude.relation === "differs"
+            ? `${s.alsoInClaude.dir} differs from ${s.dir}: its changes are lost. It goes to the trash.`
+            : `${s.alsoInClaude.dir} has the same files as ${s.dir}. It goes to the trash.`}
+        </ConfirmDialog>
+      )}
     </div>
   );
 }
@@ -325,6 +360,7 @@ export function SkillsSection() {
     );
   }
   const shown = inv ? groups(inv, scope, query) : [];
+  const toFix = inv ? fixable(inv.rows).length : 0;
   return (
     <div className="space-y-4" data-skills-section>
       <div className="flex items-center justify-between gap-3">
@@ -352,13 +388,28 @@ export function SkillsSection() {
           onChange={(e) => setQuery(e.target.value)}
           className="h-8 w-56 rounded-lg border border-transparent bg-[var(--surface-input)] px-3 text-[13px] text-[var(--text-secondary)] outline-none focus:border-[var(--focus-border)]"
         />
-        <button
-          type="button"
-          onClick={() => setView("new")}
-          className="h-8 rounded-lg bg-[var(--link-color)] px-3 text-[13px] text-white"
-        >
-          New skill
-        </button>
+        <div className="flex items-center gap-2">
+          {inv && toFix > 0 && canAskAgent() && (
+            <button
+              type="button"
+              data-fix-skills
+              onClick={() => {
+                const request = fixMessage(inv.rows);
+                if (request) void askAgent(request, null);
+              }}
+              className="h-8 rounded-lg bg-[var(--surface-subtle)] px-3 text-[13px] text-[var(--text-primary)] hover:bg-[var(--item-hover-bg)]"
+            >
+              {`Fix ${toFix} ${toFix === 1 ? "skill" : "skills"}`}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setView("new")}
+            className="h-8 rounded-lg bg-[var(--link-color)] px-3 text-[13px] text-white"
+          >
+            New skill
+          </button>
+        </div>
       </div>
 
       {error && (

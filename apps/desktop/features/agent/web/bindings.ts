@@ -508,6 +508,19 @@ export type ChatSummary = {
 	branchedAt?: number | null,
 };
 
+export type ClaudeTwin = {
+	/**  The `.claude/skills` entry, as listed (vault-relative, or absolute in the home). */
+	dir: string,
+	relation: TwinRelation,
+	/**  How a link sits in the `.claude` entry's path: its own folder, or `.claude/skills`. */
+	linked: LinkKind | null,
+	/**
+	 *  What the validator found in the copy, filled when it differs (the other relations hold the
+	 *  same files, so the row's own findings are its findings).
+	 */
+	findings: Finding[],
+};
+
 /**
  *  Data types (`ContextRef`, `ProjectSource`) use `kind` as their discriminant; events and
  *  commands use `type`.
@@ -617,6 +630,21 @@ export type DiskSkill = {
 	hasScripts: boolean,
 	/**  `metadata.writer-created-by: agent`. */
 	agentMade: boolean,
+	/**
+	 *  The `.claude/skills` entry of the same name in the same place, when this is a skill of
+	 *  `.agents/skills` that has one ([`pair_claude`]; Settings shows one row for the two).
+	 */
+	alsoInClaude: ClaudeTwin | null,
+	/**
+	 *  Writer can change it with `skill_update`: a skill of `.agents/skills` in the vault or a
+	 *  project, with no link anywhere in its path. The one rule of `skills_store::plan_update`;
+	 *  the page only reads it.
+	 */
+	writable: boolean,
+	/**  How a link sits in the path of its folder, `None` for a plain folder. */
+	linked: LinkKind | null,
+	/**  The folder once links are followed (vault-relative), set when `linked` is. */
+	realDir: string | null,
 };
 
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -709,6 +737,13 @@ export type ImportReport = {
 	/**  Already there (same name and text) or not importable (too large, not text, link). */
 	skipped: number,
 };
+
+/**  Where the link in a skill folder's path is. */
+export type LinkKind = 
+/**  The skill's own folder is a link. */
+"entry" | 
+/**  A folder above it (`.agents/skills`) is a link. */
+"folder";
 
 export type LoadedChat = {
 	summary: ChatSummary,
@@ -1075,6 +1110,18 @@ export type TurnChangesSummary = {
 };
 
 export type TurnFinishReason = "completed" | "interrupted" | "error" | "max-turns" | "budget";
+
+/**  How a skill of `.agents/skills` relates to the `.claude/skills` entry of its name. */
+export type TwinRelation = 
+/**
+ *  Both entries resolve to the same folder (one links to the other, or a whole `skills`
+ *  folder is a link): one skill, so nothing to move or remove.
+ */
+"linked" | 
+/**  Two folders with the same files. */
+"same" | 
+/**  Two folders that differ. */
+"differs";
 
 /**  Whether "Undo" can run now. */
 export type UndoState = "available" | 

@@ -307,3 +307,41 @@ fn the_tools_write_only_through_the_validator_and_have_no_delete_or_switch() {
     }
     assert!(!params("skill_run").iter().any(|p| p.contains("secret")));
 }
+
+#[test]
+fn settings_lists_one_row_per_skill_with_the_claude_twin_beside_it() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    for (base, name) in [
+        (".agents/skills", "pair"),
+        (".claude/skills", "pair"),
+        (".claude/skills", "solo"),
+    ] {
+        let d = root.join(base).join(name);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(
+            d.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: x\n---\nbody\n"),
+        )
+        .unwrap();
+    }
+    let inv = core::inventory(&root, None, None, None, &|_| None).unwrap();
+    let mut names: Vec<(&str, bool)> = inv
+        .rows
+        .iter()
+        .map(|r| (r.skill.name.as_str(), r.skill.native))
+        .collect();
+    names.sort();
+    assert_eq!(names, [("pair", false), ("solo", true)]);
+    let pair = &inv
+        .rows
+        .iter()
+        .find(|r| r.skill.name == "pair")
+        .unwrap()
+        .skill;
+    assert_eq!(pair.dir, ".agents/skills/pair");
+    assert_eq!(
+        pair.also_in_claude.as_ref().map(|t| t.relation),
+        Some(crate::agent::skills::TwinRelation::Same)
+    );
+}

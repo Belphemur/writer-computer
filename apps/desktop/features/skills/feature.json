@@ -20,6 +20,7 @@
       "skills_delete",
       "skills_inventory",
       "skills_move_to_agents",
+      "skills_remove_claude_copy",
       "skills_review_answer",
       "skills_review_get",
       "skills_secret_names",

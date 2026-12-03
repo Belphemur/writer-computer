@@ -12,6 +12,7 @@
 //! relative paths under the three folders, and nothing is written outside the skill's own folder.
 //! Nothing is ever written under `.claude/` or `.obsidian/`, and no link is created.
 
+use crate::agent::skills::TwinRelation;
 use crate::fs_entry;
 use crate::skills_spec::{self, Finding};
 use crate::vault_ops;
@@ -20,6 +21,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const AGENTS_DIR: &str = crate::agent::skills::AGENTS_DIR;
+const CLAUDE_DIR: &str = crate::agent::skills::CLAUDE_DIR;
 const FILE_FOLDERS: [&str; 3] = ["scripts/", "references/", "assets/"];
 pub const MAX_FILES: usize = 40;
 pub const MAX_FILE_BYTES: usize = 256 * 1024;
@@ -146,6 +148,18 @@ pub struct Applied {
 /// The folder a place names, and its vault-relative prefix. A project is a folder with a valid
 /// `project.md` (`agent::project::read`, the one rule that says what a project is): any other
 /// folder, `.claude`, `.writer` or a plain notes folder, is refused.
+/// The first link in the path of a skill folder (`<place>/.agents/skills/<name>`, the place as the
+/// project is registered), as a vault-relative path.
+pub fn link_in_dir(root: &Path, dir_rel: &str) -> Option<PathBuf> {
+    fs_entry::symlink_in_path(root, Path::new(dir_rel))
+}
+
+/// Whether Writer may write the skill folder `dir_rel`: no link anywhere in its path. The one rule
+/// of `skill_update` (`plan_update`, `apply`) and of the Settings row's `writable`.
+pub fn writable_dir(root: &Path, dir_rel: &str) -> bool {
+    link_in_dir(root, dir_rel).is_none()
+}
+
 fn base_of(root: &Path, place: &Place) -> Result<(PathBuf, String), StoreError> {
     match place {
         Place::Vault => Ok((root.to_path_buf(), String::new())),
@@ -275,7 +289,7 @@ pub fn plan_update(root: &Path, u: &Update) -> Result<Plan, StoreError> {
     // the skill's folder is a plain folder and so is every folder above it: an update never
     // writes through a link, whatever it points to
     let dir_rel = format!("{prefix}{AGENTS_DIR}/{}", u.name);
-    if fs_entry::symlink_in_path(root, Path::new(&dir_rel)).is_some() {
+    if !writable_dir(root, &dir_rel) {
         return Err(StoreError::Invalid(format!(
             "{} is reached through a link: Writer does not write through one",
             u.name
@@ -368,7 +382,7 @@ fn write_text(dir: &Path, rel: &str, text: &str) -> Result<(), StoreError> {
 /// that fails halfway puts everything back: a new skill is removed again, an update restores each
 /// file it touched.
 pub fn apply(plan: &Plan) -> Result<Applied, StoreError> {
-    if fs_entry::symlink_in_path(&plan.root, Path::new(&plan.dir_rel)).is_some() {
+    if !writable_dir(&plan.root, &plan.dir_rel) {
         return Err(StoreError::Invalid(format!(
             "{} is reached through a link: Writer does not write through one",
             plan.name
@@ -450,6 +464,19 @@ if __name__ == \"__main__\":\n    main()\n"
     )
 }
 
+/// The folders above a skill's own entry must be real: when `.agents/skills` or `.claude/skills`
+/// (or a folder above them) is a link, a rename or a trash there would land on what the link points
+/// to, a folder Writer did not list. The entry itself may be a link (it is handled as one).
+fn refuse_linked_parent(root: &Path, parent_rel: &str) -> Result<(), StoreError> {
+    match crate::fs_entry::symlink_in_path(root, Path::new(parent_rel)) {
+        Some(link) => Err(StoreError::Invalid(format!(
+            "{} is a link: change the skill in the folder it points to",
+            link.display()
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Moves a skill of `.claude/skills` to `.agents/skills` of the same place (the row's "Move to
 /// .agents"): a rename of the folder inside the vault, refused when the target exists or the
 /// folder is a link. `dir_rel` is the skill's folder as the listing gave it.
@@ -459,6 +486,7 @@ pub fn move_to_agents(root: &Path, dir_rel: &str) -> Result<String, StoreError> 
         .rsplit_once(&format!("{claude}/"))
         .filter(|(_, n)| !n.is_empty() && !n.contains('/'))
         .ok_or_else(|| StoreError::Invalid("only a skill of .claude/skills moves".into()))?;
+    refuse_linked_parent(root, dir_rel.rsplit_once('/').map_or("", |(p, _)| p))?;
     let from = vault_ops::confine(root, dir_rel)?;
     let meta = fs::symlink_metadata(&from.abs).map_err(|e| StoreError::Io(e.to_string()))?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
@@ -482,16 +510,30 @@ pub fn move_to_agents(root: &Path, dir_rel: &str) -> Result<String, StoreError> 
     Ok(format!("{prefix}{AGENTS_DIR}/{name}"))
 }
 
+/// What a delete moved to the trash, and the dangling `.claude` link it cleaned up.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Deleted {
+    pub trashed: PathBuf,
+    pub claude_link_removed: bool,
+}
+
 /// Deletes a skill's folder as the listing gave it (the user's Delete, in Settings and in the
-/// card). `trash` is what moves a path to the trash (the app passes `trash::delete`). The path
-/// handed to it is the folder's own entry: when the skill is a link, the link is trashed and what
-/// it points to is not, so a skill that links to a folder outside the vault (or to another skill)
-/// never costs that folder. Only the folders above are resolved and confined.
+/// card). `trash` is what moves a path to the trash (the app passes `trash::delete`).
+///
+/// - A plain folder, or a skill that is itself a link: the folder's own entry is trashed, so a
+///   link costs the link only and what it points to stays.
+/// - A folder above the skill is a link (`.agents/skills` links to another folder): the skill's
+///   canonical folder is trashed, and only when it is a skill folder inside the vault, outside
+///   `.obsidian` and `.git` (`vault_ops::confine` on the resolved path). The page asks first and
+///   names both paths.
+///
+/// Afterwards the `.claude/skills` entry of the same name is removed when it is a link that now
+/// dangles on exactly the folder just trashed, and its own folder is plain.
 pub fn delete(
     root: &Path,
     dir_rel: &str,
     trash: impl FnOnce(&Path) -> Result<(), String>,
-) -> Result<(), StoreError> {
+) -> Result<Deleted, StoreError> {
     let (parent_rel, name) = dir_rel
         .rsplit_once('/')
         .filter(|(_, n)| !n.is_empty() && *n != "." && *n != "..")
@@ -500,7 +542,114 @@ pub fn delete(
     let entry = parent.abs.join(name);
     fs::symlink_metadata(&entry)
         .map_err(|_| StoreError::Invalid(format!("{name} no longer exists")))?;
-    trash(&entry).map_err(StoreError::Io)
+    // `parent.abs` is the canonical folder: when the listed parent is a link this is the real one
+    let linked_parent = fs_entry::symlink_in_path(root, Path::new(parent_rel)).is_some();
+    if linked_parent {
+        let real = vault_ops::confine(root, dir_rel)?;
+        let meta = fs::symlink_metadata(&real.abs).map_err(|e| StoreError::Io(e.to_string()))?;
+        // the canonical folder is a skill folder of one of the two places, not any folder a link
+        // happens to lead to (`.writer/`, a notes folder)
+        let in_skills_folder = [AGENTS_DIR, CLAUDE_DIR].iter().any(|f| {
+            real.rel
+                .rsplit_once(&format!("{f}/"))
+                .is_some_and(|(pre, n)| {
+                    (pre.is_empty() || pre.ends_with('/')) && !n.is_empty() && !n.contains('/')
+                })
+        });
+        if !in_skills_folder
+            || !meta.is_dir()
+            || meta.file_type().is_symlink()
+            || !real.abs.join("SKILL.md").is_file()
+        {
+            return Err(StoreError::Invalid(format!(
+                "{name} is not a skill folder inside the vault"
+            )));
+        }
+    }
+    trash(&entry).map_err(StoreError::Io)?;
+    let claude_link_removed = remove_dangling_claude_link(root, dir_rel, &entry);
+    Ok(Deleted {
+        trashed: entry,
+        claude_link_removed,
+    })
+}
+
+/// `a/b/../c` as `a/c`, no disk access (the target of a link that dangles cannot be resolved).
+fn normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Removes `.claude/skills/<name>` beside the deleted `.agents/skills/<name>` when it is a link, it
+/// now dangles, its target is the path just trashed, and nothing above it is a link.
+fn remove_dangling_claude_link(root: &Path, deleted_rel: &str, trashed: &Path) -> bool {
+    let Some(claude_rel) = crate::agent::skills::claude_twin_dir(deleted_rel) else {
+        return false;
+    };
+    let Some((parent_rel, name)) = claude_rel.rsplit_once('/') else {
+        return false;
+    };
+    if refuse_linked_parent(root, parent_rel).is_err() {
+        return false;
+    }
+    let Ok(parent) = vault_ops::confine(root, parent_rel) else {
+        return false;
+    };
+    let link = parent.abs.join(name);
+    let Ok(meta) = fs::symlink_metadata(&link) else {
+        return false;
+    };
+    if !meta.file_type().is_symlink() || fs::metadata(&link).is_ok() {
+        return false;
+    }
+    let Ok(target) = fs::read_link(&link) else {
+        return false;
+    };
+    let resolved = normalize(&parent.abs.join(target));
+    resolved == trashed && fs::remove_file(&link).is_ok()
+}
+
+/// The row's "Remove the .claude copy": trashes the `.claude/skills` entry of the skill whose
+/// `.agents/skills` folder is `agents_dir`, only while the two are separate folders. When they
+/// are one folder (a link either way, the whole `skills` folder included) it is refused, so the
+/// pair's target is never trashed. The relation is judged again here, on disk, never taken from the
+/// page. Answers whether the copies differed (what the confirmation said).
+pub fn remove_claude_copy(
+    root: &Path,
+    agents_dir: &str,
+    trash: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<TwinRelation, StoreError> {
+    let claude_dir = crate::agent::skills::claude_twin_dir(agents_dir)
+        .ok_or_else(|| StoreError::Invalid("only a skill of .agents/skills has a copy".into()))?;
+    let name = agents_dir.rsplit('/').next().unwrap_or(agents_dir);
+    let a = vault_ops::confine(root, agents_dir)?;
+    let c = vault_ops::confine(root, &claude_dir)?;
+    if fs::symlink_metadata(&c.abs).is_err() {
+        return Err(StoreError::Invalid(format!(
+            "{name} has no copy in .claude"
+        )));
+    }
+    let (Ok(a_real), Ok(c_real)) = (a.abs.canonicalize(), c.abs.canonicalize()) else {
+        return Err(StoreError::Invalid("a skill folder cannot be read".into()));
+    };
+    let mut budget = crate::agent::skills::TWIN_BUDGET;
+    let relation = crate::agent::skills::relation(&a_real, &c_real, &mut budget);
+    if relation == TwinRelation::Linked {
+        return Err(StoreError::Invalid(format!(
+            "{name} is one folder linked in .claude: nothing to remove"
+        )));
+    }
+    delete(root, &claude_dir, trash)?;
+    Ok(relation)
 }
 
 #[cfg(test)]
@@ -906,5 +1055,211 @@ mod tests {
         fs::create_dir_all(root.join(".agents/skills/a")).unwrap();
         assert!(move_to_agents(&root, ".claude/skills/a").is_err());
         assert!(root.join(".claude/skills/a").is_dir());
+    }
+
+    fn skill_at(root: &Path, base: &str, name: &str, body: &str) {
+        let d = root.join(base).join(name);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(
+            d.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: x\n---\n{body}"),
+        )
+        .unwrap();
+    }
+
+    fn trashed(root: &Path, dir: &str) -> Result<(TwinRelation, Option<PathBuf>), StoreError> {
+        let mut got = None;
+        let r = remove_claude_copy(root, dir, |p| {
+            got = Some(p.to_path_buf());
+            Ok(())
+        })?;
+        Ok((r, got))
+    }
+
+    #[test]
+    fn removing_the_claude_copy_trashes_that_entry_and_says_whether_they_differed() {
+        let (_t, root) = vault();
+        skill_at(&root, ".agents/skills", "a", "same");
+        skill_at(&root, ".claude/skills", "a", "same");
+        skill_at(&root, ".agents/skills", "b", "one");
+        skill_at(&root, ".claude/skills", "b", "two");
+        let (r, got) = trashed(&root, ".agents/skills/a").unwrap();
+        assert_eq!(
+            (r, got),
+            (TwinRelation::Same, Some(root.join(".claude/skills/a")))
+        );
+        let (r, got) = trashed(&root, ".agents/skills/b").unwrap();
+        assert_eq!(
+            (r, got),
+            (TwinRelation::Differs, Some(root.join(".claude/skills/b")))
+        );
+        // a project's copy is its own
+        skill_at(&root, "P/.agents/skills", "c", "x");
+        skill_at(&root, "P/.claude/skills", "c", "y");
+        assert_eq!(
+            trashed(&root, "P/.agents/skills/c").unwrap().1,
+            Some(root.join("P/.claude/skills/c"))
+        );
+        // no copy, a `.claude` folder, a path that is not a skill: refused
+        skill_at(&root, ".agents/skills", "solo", "x");
+        assert!(trashed(&root, ".agents/skills/solo").is_err());
+        assert!(trashed(&root, ".claude/skills/a").is_err());
+        assert!(trashed(&root, "x").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_pair_never_has_its_target_trashed_in_any_layout() {
+        use std::os::unix::fs::symlink;
+        // per-skill links, either way
+        for claude_links in [true, false] {
+            let (_t, root) = vault();
+            let (real, link) = if claude_links {
+                (".agents/skills", ".claude/skills")
+            } else {
+                (".claude/skills", ".agents/skills")
+            };
+            skill_at(&root, real, "x", "body");
+            fs::create_dir_all(root.join(link)).unwrap();
+            symlink(root.join(real).join("x"), root.join(link).join("x")).unwrap();
+            assert!(trashed(&root, ".agents/skills/x").is_err());
+            assert!(root.join(real).join("x/SKILL.md").is_file());
+            // Delete on the `.agents` row trashes the link when `.agents` holds the link, and
+            // never anything else
+            if !claude_links {
+                let mut got = None;
+                delete(&root, ".agents/skills/x", |p| {
+                    got = Some(p.to_path_buf());
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(got.unwrap(), root.join(".agents/skills/x"));
+                assert!(root.join(".claude/skills/x/SKILL.md").is_file());
+            }
+        }
+        // the whole skills folder is a link, either way: nothing is removed or moved; Delete
+        // trashes the canonical skill folder, which is inside the vault
+        for claude_links in [true, false] {
+            let (_t, root) = vault();
+            let (real, link) = if claude_links {
+                (".agents/skills", ".claude/skills")
+            } else {
+                (".claude/skills", ".agents/skills")
+            };
+            skill_at(&root, real, "x", "body");
+            fs::create_dir_all(root.join(link).parent().unwrap()).unwrap();
+            symlink(root.join(real), root.join(link)).unwrap();
+            assert!(trashed(&root, ".agents/skills/x").is_err());
+            assert!(move_to_agents(&root, ".claude/skills/x").is_err());
+            let want = root.join(real).join("x");
+            for via in [".agents/skills/x", ".claude/skills/x"] {
+                let mut got = None;
+                let done = delete(&root, via, |p| {
+                    got = Some(p.to_path_buf());
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(got.unwrap(), want, "{via}");
+                assert_eq!(done.trashed, want);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_folder_is_trashed_only_inside_the_vault_and_never_in_dot_git_or_obsidian() {
+        use std::os::unix::fs::symlink;
+        let (_t, root) = vault();
+        let out = tempfile::tempdir().unwrap();
+        skill_at(out.path(), "", "x", "body");
+        fs::create_dir_all(root.join(".agents")).unwrap();
+        symlink(out.path(), root.join(".agents/skills")).unwrap();
+        let called = std::cell::Cell::new(false);
+        let try_delete = |root: &Path| {
+            delete(root, ".agents/skills/x", |_| {
+                called.set(true);
+                Ok(())
+            })
+        };
+        assert!(try_delete(&root).is_err());
+        for hidden in [".obsidian/skills", ".git/skills"] {
+            let (_t2, r2) = vault();
+            skill_at(&r2, hidden, "x", "body");
+            fs::create_dir_all(r2.join(".agents")).unwrap();
+            symlink(r2.join(hidden), r2.join(".agents/skills")).unwrap();
+            assert!(try_delete(&r2).is_err(), "{hidden}");
+        }
+        assert!(!called.get());
+        assert!(out.path().join("x/SKILL.md").is_file());
+        // `.writer/x/SKILL.md` behind a link: a skill file in a folder that is no skills folder
+        let (_t4, r4) = vault();
+        skill_at(&r4, ".writer", "x", "body");
+        fs::create_dir_all(r4.join(".agents")).unwrap();
+        symlink(r4.join(".writer"), r4.join(".agents/skills")).unwrap();
+        assert!(try_delete(&r4).is_err());
+        assert!(r4.join(".writer/x/SKILL.md").is_file());
+        assert!(!called.get());
+        // a link to a folder that is no skill (here the vault's own notes) is refused too
+        let (_t3, r3) = vault();
+        fs::create_dir_all(r3.join("Notes/x")).unwrap();
+        fs::create_dir_all(r3.join(".agents")).unwrap();
+        symlink(r3.join("Notes"), r3.join(".agents/skills")).unwrap();
+        assert!(try_delete(&r3).is_err());
+        assert!(!called.get());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn after_a_delete_only_a_claude_link_that_dangles_on_that_folder_is_removed() {
+        use std::os::unix::fs::symlink;
+        let (_t, root) = vault();
+        let gone = |p: &Path| fs::remove_dir_all(p).map_err(|e| e.to_string());
+        // relative and absolute links to the deleted folder go; one to another place stays
+        for (name, absolute) in [("rel", false), ("abs", true)] {
+            skill_at(&root, ".agents/skills", name, "x");
+            fs::create_dir_all(root.join(".claude/skills")).unwrap();
+            let target = if absolute {
+                root.join(".agents/skills").join(name)
+            } else {
+                PathBuf::from(format!("../../.agents/skills/{name}"))
+            };
+            symlink(target, root.join(".claude/skills").join(name)).unwrap();
+            let done = delete(&root, &format!(".agents/skills/{name}"), gone).unwrap();
+            assert!(done.claude_link_removed, "{name}");
+            assert!(fs::symlink_metadata(root.join(".claude/skills").join(name)).is_err());
+        }
+        // pointing elsewhere (it exists): stays
+        skill_at(&root, ".agents/skills", "other", "x");
+        skill_at(&root, "Elsewhere", "other", "x");
+        symlink(
+            root.join("Elsewhere/other"),
+            root.join(".claude/skills/other"),
+        )
+        .unwrap();
+        assert!(
+            !delete(&root, ".agents/skills/other", gone)
+                .unwrap()
+                .claude_link_removed
+        );
+        assert!(root.join(".claude/skills/other/SKILL.md").is_file());
+        // already dangling on something else: stays
+        skill_at(&root, ".agents/skills", "lost", "x");
+        symlink("../../nowhere/lost", root.join(".claude/skills/lost")).unwrap();
+        assert!(
+            !delete(&root, ".agents/skills/lost", gone)
+                .unwrap()
+                .claude_link_removed
+        );
+        assert!(fs::symlink_metadata(root.join(".claude/skills/lost")).is_ok());
+        // a `.claude/skills` that is itself a link is never touched
+        let (_t2, r2) = vault();
+        skill_at(&r2, ".agents/skills", "x", "x");
+        fs::create_dir_all(r2.join(".claude")).unwrap();
+        symlink(r2.join(".agents/skills"), r2.join(".claude/skills")).unwrap();
+        assert!(
+            !delete(&r2, ".agents/skills/x", gone)
+                .unwrap()
+                .claude_link_removed
+        );
     }
 }

@@ -20,6 +20,7 @@ const ipc = vi.hoisted(() => ({
   skillsSetEnabled: vi.fn(),
   skillsDelete: vi.fn(),
   skillsMoveToAgents: vi.fn(),
+  skillsRemoveClaudeCopy: vi.fn(),
   skillsSecretNames: vi.fn(),
   skillsReviewGet: vi.fn(),
   skillsReviewAnswer: vi.fn(),
@@ -27,6 +28,12 @@ const ipc = vi.hoisted(() => ({
   skillsAllowanceRevoke: vi.fn(),
 }));
 vi.mock("../web/ipc", () => ipc);
+const chat = vi.hoisted(() => ({ ask: vi.fn(), available: true }));
+vi.mock("../web/lib/ask-agent", async (orig) => ({
+  ...(await orig<typeof import("../web/lib/ask-agent")>()),
+  canAskAgent: () => chat.available,
+  askAgent: chat.ask,
+}));
 
 import { useSettingsStore } from "@/stores/settings-store";
 import type { DiskSkill, SkillRow } from "../web/ipc";
@@ -56,6 +63,14 @@ const skill = (over: Partial<DiskSkill>): DiskSkill => ({
   secrets: [],
   hasScripts: true,
   agentMade: false,
+  alsoInClaude: null,
+  writable:
+    !over.native &&
+    (over.scope ?? "vault") !== "global" &&
+    (over.scope ?? "vault") !== "writer" &&
+    !over.linked,
+  linked: null,
+  realDir: null,
   ...over,
 });
 const row = (over: Partial<DiskSkill>, owner: string | null = null): SkillRow => ({
@@ -68,6 +83,11 @@ async function mount(node: React.ReactNode) {
   await act(async () => root.render(node));
   await flush();
 }
+// a fresh page: the same element type would keep the first one's state
+async function remount(node: React.ReactNode) {
+  await act(async () => root.render(null));
+  await mount(node);
+}
 const type = async (el: HTMLInputElement | HTMLTextAreaElement, value: string) => {
   const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement : HTMLInputElement;
   await act(async () => {
@@ -78,6 +98,7 @@ const type = async (el: HTMLInputElement | HTMLTextAreaElement, value: string) =
 
 beforeEach(() => {
   vi.clearAllMocks();
+  chat.available = true;
   useSettingsStore.setState({ settings: {} });
   ipc.skillsCheck.mockResolvedValue({ findings: [], limits: LIMITS });
   ipc.skillsSecretNames.mockResolvedValue(["JIRA_SITE"]);
@@ -163,7 +184,9 @@ describe("Settings > Agent > Skills", () => {
     ) as HTMLButtonElement;
     expect(bad.disabled).toBe(true);
     const native = container.querySelector('[data-skill="book-notes"]')!;
-    expect((native.querySelector('[role="switch"]') as HTMLButtonElement).disabled).toBe(true);
+    // no switch at all, a label instead
+    expect(native.querySelector('[role="switch"]')).toBeNull();
+    expect(native.textContent).toContain("Loaded by Claude");
     expect(native.textContent).toContain(".claude");
     // Writer's own: read-only, no switch
     const writer = container.querySelector('[data-skill="writer-python"]')!;
@@ -187,13 +210,16 @@ describe("Settings > Agent > Skills", () => {
     expect(ipc.skillsInventory).toHaveBeenCalledTimes(2);
   });
 
-  it("the warning of a .claude skill moves it to .agents", async () => {
+  it("the menu of a .claude skill keeps Move to .agents", async () => {
     ipc.skillsInventory.mockResolvedValue(inventory);
     await mount(<SkillsSection />);
-    const link = [...container.querySelectorAll('[data-skill="book-notes"] button')].find(
-      (b) => b.textContent === "Move to .agents",
-    )!;
-    await act(async () => (link as HTMLButtonElement).click());
+    await act(async () =>
+      (container.querySelector('[aria-label="More for book-notes"]') as HTMLButtonElement).click(),
+    );
+    const item = [...document.querySelectorAll('[role="menuitem"]')].find((b) =>
+      b.textContent?.includes("Move to .agents"),
+    ) as HTMLElement;
+    await act(async () => item.click());
     expect(ipc.skillsMoveToAgents).toHaveBeenCalledWith(".claude/skills/book-notes");
   });
 
@@ -219,6 +245,237 @@ describe("Settings > Agent > Skills", () => {
   });
 });
 
+const finding = (severity: "error" | "hint", code: string, message: string) => ({
+  severity,
+  code,
+  field: null,
+  message,
+});
+const NO_SCRIPT = finding(
+  "hint",
+  "no-script",
+  "Instructions only: a script would make it repeatable",
+);
+
+describe("Fix skills", () => {
+  const rows = () => [
+    row({ name: "ok" }),
+    row({
+      name: "standup",
+      hasScripts: false,
+      findings: [NO_SCRIPT],
+    }),
+    row({
+      name: "Release_Notes",
+      dir: ".agents/skills/Release_Notes",
+      findings: [finding("error", "name-chars", "the name uses lowercase letters")],
+    }),
+    // not writable: listed in the message as "move to .agents first", not counted
+    row({
+      name: "aws-cost",
+      native: true,
+      dir: ".claude/skills/aws-cost",
+      findings: [finding("error", "yaml", "The front matter is not valid YAML.")],
+    }),
+  ];
+  const fix = () => container.querySelector("[data-fix-skills]") as HTMLButtonElement | null;
+
+  it("appears beside New skill only when a writable skill has findings, with the count", async () => {
+    ipc.skillsInventory.mockResolvedValue({ projects: [], rows: rows() });
+    await remount(<SkillsSection />);
+    expect(fix()!.textContent).toBe("Fix 2 skills");
+    expect(fix()!.nextElementSibling?.textContent).toBe("New skill");
+    // one skill: singular
+    ipc.skillsInventory.mockResolvedValue({ projects: [], rows: [rows()[1]!] });
+    await remount(<SkillsSection />);
+    expect(fix()!.textContent).toBe("Fix 1 skill");
+    // only a .claude skill or a clean list: no button
+    ipc.skillsInventory.mockResolvedValue({ projects: [], rows: [rows()[0]!, rows()[3]!] });
+    await remount(<SkillsSection />);
+    expect(fix()).toBeNull();
+    // and none while the agent is off, since there is nobody to ask
+    chat.available = false;
+    ipc.skillsInventory.mockResolvedValue({ projects: [], rows: rows() });
+    await remount(<SkillsSection />);
+    expect(fix()).toBeNull();
+  });
+
+  it("opens a chat at the vault root whose first message lists the writable skills and their findings", async () => {
+    ipc.skillsInventory.mockResolvedValue({ projects: [], rows: rows() });
+    await remount(<SkillsSection />);
+    await act(async () => fix()!.click());
+    expect(chat.ask).toHaveBeenCalledTimes(1);
+    const [message, project] = chat.ask.mock.calls[0]!;
+    expect(project).toBeNull();
+    expect(message).toContain("skill_update");
+    expect(message).toContain("writer-skills");
+    const writable = message.split("\n\n")[2]!;
+    expect(writable).toContain("standup");
+    expect(writable).toContain("Release_Notes");
+    expect(writable).not.toContain("aws-cost");
+    expect(writable).not.toContain("- ok");
+    expect(message.split("\n\n").slice(3).join("\n\n")).toContain("aws-cost");
+  });
+
+  it("a row's Ask the agent to add one starts the same flow for that skill alone", async () => {
+    ipc.skillsInventory.mockResolvedValue({ projects: [], rows: rows() });
+    await remount(<SkillsSection />);
+    const link = [...container.querySelectorAll('[data-skill="standup"] button')].find(
+      (b) => b.textContent === "Ask the agent to add one",
+    ) as HTMLButtonElement;
+    await act(async () => link.click());
+    const [message, project] = chat.ask.mock.calls[0]!;
+    expect(project).toBeNull();
+    expect(message).toContain("standup");
+    expect(message).toContain(NO_SCRIPT.message);
+    expect(message).not.toContain("Release_Notes");
+    // a .claude skill has the hint without the link: it moves first
+    const native = row({ native: true, dir: ".claude/skills/n", findings: [NO_SCRIPT] });
+    ipc.skillsInventory.mockResolvedValue({ projects: [], rows: [native] });
+    await remount(<SkillsSection />);
+    expect(container.querySelector("[data-skill] button[class*='underline']")).toBeNull();
+  });
+});
+
+describe("One row per skill", () => {
+  const twin = (relation: "linked" | "same" | "differs", over: Partial<DiskSkill> = {}) =>
+    row({
+      name: "pair",
+      dir: ".agents/skills/pair",
+      alsoInClaude: { dir: ".claude/skills/pair", relation, linked: null, findings: [] },
+      ...over,
+    });
+  const link = (text: string) =>
+    [...container.querySelectorAll('[data-skill="pair"] button')].find(
+      (b) => b.textContent === text,
+    ) as HTMLButtonElement | undefined;
+  const menu = async () => {
+    await act(async () =>
+      (container.querySelector('[aria-label="More for pair"]') as HTMLButtonElement).click(),
+    );
+    return [...document.querySelectorAll('[role="menuitem"]')].map((i) => i.textContent);
+  };
+
+  it("a linked pair says so, with no move and no remove", async () => {
+    ipc.skillsInventory.mockResolvedValue({ projects: [], rows: [twin("linked")] });
+    await remount(<SkillsSection />);
+    const card = container.querySelector('[data-skill="pair"]')!;
+    expect(container.querySelectorAll("[data-skill]")).toHaveLength(1);
+    expect(card.textContent).toContain("linked in .claude");
+    expect(link("Remove the .claude copy")).toBeUndefined();
+    expect((await menu()).join()).not.toContain("Move to .agents");
+    // its own switch stays, on the .agents folder
+    await act(async () => (card.querySelector('[role="switch"]') as HTMLButtonElement).click());
+    expect(ipc.skillsSetEnabled).toHaveBeenCalledWith(
+      "vault",
+      ".agents/skills/pair",
+      "pair",
+      false,
+    );
+  });
+
+  it("two copies say same or differs; removing asks first and says when they differ", async () => {
+    for (const [relation, words] of [
+      ["same", "the same files"],
+      ["differs", "its changes are lost"],
+    ] as const) {
+      ipc.skillsRemoveClaudeCopy.mockResolvedValue(relation);
+      ipc.skillsInventory.mockResolvedValue({ projects: [], rows: [twin(relation)] });
+      await remount(<SkillsSection />);
+      expect(container.querySelector('[data-skill="pair"]')!.textContent).toContain(
+        `also in .claude: ${relation}`,
+      );
+      await act(async () => link("Remove the .claude copy")!.click());
+      const dialog = document.querySelector('[role="alertdialog"]')!;
+      expect(dialog.textContent).toContain(words);
+      // nothing is trashed until the dialog is confirmed
+      expect(ipc.skillsRemoveClaudeCopy).not.toHaveBeenCalled();
+      const confirm = [...dialog.querySelectorAll("button")].find(
+        (b) => b.textContent === "Move to trash",
+      )!;
+      await act(async () => confirm.click());
+      await flush();
+      expect(ipc.skillsRemoveClaudeCopy).toHaveBeenCalledWith(".agents/skills/pair");
+      ipc.skillsRemoveClaudeCopy.mockClear();
+    }
+  });
+
+  const deleteItem = () =>
+    [...document.querySelectorAll('[role="menuitem"]')].find((i) =>
+      i.textContent?.includes("Delete to trash"),
+    ) as HTMLElement;
+  const confirmDelete = async () => {
+    const dialog = document.querySelector('[role="alertdialog"]')!;
+    const ok = [...dialog.querySelectorAll("button")].find(
+      (b) => b.textContent === "Move to trash",
+    )!;
+    await act(async () => ok.click());
+    await flush();
+  };
+
+  it("Delete of a paired row asks first, names the paths, and acts on the .agents entry", async () => {
+    ipc.skillsDelete.mockResolvedValue(undefined);
+    ipc.skillsInventory.mockResolvedValue({ projects: [], rows: [twin("same")] });
+    await remount(<SkillsSection />);
+    await menu();
+    await act(async () => deleteItem().click());
+    const text = document.querySelector('[role="alertdialog"]')!.textContent!;
+    expect(text).toContain(".agents/skills/pair");
+    expect(text).toContain(".claude/skills/pair");
+    expect(ipc.skillsDelete).not.toHaveBeenCalled();
+    await confirmDelete();
+    expect(ipc.skillsDelete).toHaveBeenCalledWith(".agents/skills/pair");
+  });
+
+  it("Delete of a linked row names both the listed folder and the one that goes to the trash", async () => {
+    ipc.skillsDelete.mockResolvedValue(undefined);
+    ipc.skillsInventory.mockResolvedValue({
+      projects: [],
+      rows: [twin("linked", { linked: "folder", realDir: ".claude/skills/pair", writable: false })],
+    });
+    await remount(<SkillsSection />);
+    await menu();
+    await act(async () => deleteItem().click());
+    const text = document.querySelector('[role="alertdialog"]')!.textContent!;
+    expect(text).toContain("`.agents/skills/pair`".replace(/`/g, ""));
+    expect(text).toContain("moves .claude/skills/pair to the trash");
+    await confirmDelete();
+    expect(ipc.skillsDelete).toHaveBeenCalledWith(".agents/skills/pair");
+    // an own-entry link says the target stays
+    ipc.skillsInventory.mockResolvedValue({
+      projects: [],
+      rows: [
+        row({
+          name: "pair",
+          dir: ".agents/skills/pair",
+          linked: "entry",
+          realDir: ".claude/skills/pair",
+          writable: false,
+        }),
+      ],
+    });
+    await remount(<SkillsSection />);
+    await menu();
+    await act(async () => deleteItem().click());
+    expect(document.querySelector('[role="alertdialog"]')!.textContent).toContain(
+      ".claude/skills/pair stays",
+    );
+  });
+
+  it("Delete of a plain row asks nothing", async () => {
+    ipc.skillsDelete.mockResolvedValue(undefined);
+    ipc.skillsInventory.mockResolvedValue({
+      projects: [],
+      rows: [row({ name: "pair", dir: ".agents/skills/pair" })],
+    });
+    await remount(<SkillsSection />);
+    await menu();
+    await act(async () => deleteItem().click());
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(ipc.skillsDelete).toHaveBeenCalledWith(".agents/skills/pair");
+  });
+});
+
 describe("Settings > Agent > Skills, allowed to run", () => {
   const allowed = [
     { key: "k1", skill: "jira-sprint", project: "Projects/Sprints", folder: "x" },
@@ -228,7 +485,7 @@ describe("Settings > Agent > Skills, allowed to run", () => {
   it("lists each skill with its project and revokes one", async () => {
     ipc.skillsInventory.mockResolvedValue({ projects: [], rows: [] });
     ipc.skillsAllowances.mockResolvedValueOnce(allowed).mockResolvedValueOnce([allowed[1]!]);
-    await mount(<SkillsSection />);
+    await remount(<SkillsSection />);
     const rows = [...container.querySelectorAll("[data-skill-allowance]")];
     expect(rows.map((r) => r.textContent)).toEqual([
       expect.stringContaining("jira-sprint in Projects/Sprints"),
@@ -243,7 +500,7 @@ describe("Settings > Agent > Skills, allowed to run", () => {
 
   it("shows nothing while no skill is allowed", async () => {
     ipc.skillsInventory.mockResolvedValue({ projects: [], rows: [] });
-    await mount(<SkillsSection />);
+    await remount(<SkillsSection />);
     expect(container.querySelector("[data-skills-allowances]")).toBeNull();
   });
 });

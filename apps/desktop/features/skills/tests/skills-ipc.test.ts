@@ -47,6 +47,10 @@ describeFeatureIpc({
     },
     skills_delete: { call: () => ipc.skillsDelete("dir2"), args: { dir: "dir2" } },
     skills_move_to_agents: { call: () => ipc.skillsMoveToAgents("dir3"), args: { dir: "dir3" } },
+    skills_remove_claude_copy: {
+      call: () => ipc.skillsRemoveClaudeCopy("dir4"),
+      args: { dir: "dir4" },
+    },
     skills_secret_names: { call: () => ipc.skillsSecretNames(), args: {} },
     skills_review_get: { call: () => ipc.skillsReviewGet("review-1"), args: { id: "review-1" } },
     skills_allowances: { call: () => ipc.skillsAllowances(), args: {} },
