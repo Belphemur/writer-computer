@@ -518,12 +518,20 @@ mod tests {
         fn the_approved_arguments_reach_the_script() {
             let h = host(false, true);
             let mut a = approved("echo \"argv: $*\"", &[], false);
-            a.args = vec!["--start".into(), "2026-10".into(), "--end".into(), "a b".into()];
+            a.args = vec![
+                "--start".into(),
+                "2026-10".into(),
+                "--end".into(),
+                "a b".into(),
+            ];
             let v = go(&h, a).unwrap();
             let Reply::Ran { ok, text, .. } = reply_of(&v).unwrap() else {
                 panic!("a run");
             };
-            assert!(ok && text.contains("argv: --start 2026-10 --end a b"), "{text}");
+            assert!(
+                ok && text.contains("argv: --start 2026-10 --end a b"),
+                "{text}"
+            );
         }
 
         #[test]
