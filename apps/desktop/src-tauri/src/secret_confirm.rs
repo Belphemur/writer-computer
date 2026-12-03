@@ -155,23 +155,8 @@ pub fn approve_always(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugin_secrets::SecretBackend;
+    use crate::plugin_secrets::MemoryBackend;
     use parking_lot::Mutex;
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
-
-    #[derive(Default, Clone)]
-    struct Keychain(Arc<Mutex<BTreeMap<String, String>>>);
-
-    impl SecretBackend for Keychain {
-        fn get(&self, a: &str) -> Result<Option<String>, String> {
-            Ok(self.0.lock().get(a).cloned())
-        }
-        fn set(&self, a: &str, v: &str) -> Result<(), String> {
-            self.0.lock().insert(a.into(), v.into());
-            Ok(())
-        }
-    }
 
     /// Answers every dialog the same way and remembers what it was asked.
     struct Fake {
@@ -199,16 +184,16 @@ mod tests {
         &crate::pysandbox::secrets::CONSUMER
     }
 
-    fn store() -> (PluginSecrets, Keychain) {
-        let kc = Keychain::default();
+    fn store() -> (PluginSecrets, MemoryBackend) {
+        let kc = MemoryBackend::default();
         let s = PluginSecrets::new(Box::new(kc.clone()));
         s.user_set("JIRA_TOKEN", "first-value-1234").unwrap();
         (s, kc)
     }
 
     /// The whole document in the keychain, to prove a declined dialog wrote nothing.
-    fn doc(kc: &Keychain) -> String {
-        kc.0.lock().values().cloned().collect()
+    fn doc(kc: &MemoryBackend) -> String {
+        kc.documents().concat()
     }
 
     #[test]

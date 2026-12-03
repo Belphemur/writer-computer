@@ -39,6 +39,10 @@ and then runs every spec (`pnpm run test:smoke` runs the smoke spec alone). On L
 much faster than a release build with LTO. The first build is slow; incremental rebuilds
 are fast.
 
+> The e2e build keeps secrets in memory (`plugin_secrets::MemoryBackend`), never the OS keychain:
+> no access prompt on macOS, no Secret Service needed on Linux CI; they reset on every launch, so no
+> spec may rely on a secret surviving a restart.
+
 > The e2e build uses an isolated bundle identifier (`com.writer-computer.e2e`)
 > so it does NOT collide with `tauri-plugin-single-instance` from a Writer
 > dev or release instance running in another worktree. You can leave your

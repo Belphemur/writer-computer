@@ -623,8 +623,8 @@ fn headless_sync(ctx: &Ctx, root: &std::path::Path) -> Result<String, CliError> 
     let service =
         crate::plugin_secrets::PluginSecrets::service_name(crate::index::paths::RELEASE_IDENTIFIER);
     // only whether the token is set, never its value
-    let token_saved = crate::plugin_secrets::PluginSecrets::new(Box::new(
-        crate::plugin_secrets::KeyringBackend::new(service.clone()),
+    let token_saved = crate::plugin_secrets::PluginSecrets::new(crate::plugin_secrets::os_backend(
+        service.clone(),
     ))
     .feature_keys_set(&[super::sync::TOKEN_KEY.to_string()])
     .is_ok_and(|k| !k.is_empty());

@@ -30,6 +30,8 @@ Gotchas:
 
 ## Launch state
 
+The e2e build keeps secrets in memory, never the OS keychain (no prompt; they reset per launch).
+
 The e2e app uses its own data dir:
 `~/Library/Application Support/com.writer-computer.e2e`. Fresh dir → welcome
 screen (workspace opens need a native dialog you cannot drive). To land in a

@@ -131,13 +131,10 @@ pub fn login_path() -> String {
         app_path,
     );
     #[cfg(feature = "e2e")]
-    {
-        return prepend_extra_path(
-            &base,
-            std::env::var("WRITER_E2E_EXTRA_PATH").ok().as_deref(),
-        );
-    }
-    #[cfg(not(feature = "e2e"))]
+    let base = prepend_extra_path(
+        &base,
+        std::env::var("WRITER_E2E_EXTRA_PATH").ok().as_deref(),
+    );
     base
 }
 

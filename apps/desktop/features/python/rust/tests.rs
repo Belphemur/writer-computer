@@ -672,7 +672,7 @@ mod secrets {
             vault: h.vault.clone(),
             _dir: tempfile::tempdir().unwrap(),
         });
-        *kc.fail.lock().unwrap() = true;
+        *kc.fail.lock() = Some("keychain locked".into());
         let marker = fresh.vault.join("ran");
         let e = call(
             &fresh,

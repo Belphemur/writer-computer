@@ -120,11 +120,11 @@ pub fn service_of(args: &[String]) -> Option<&str> {
 /// Entry of the real helper process (`main.rs`): the keychain is the secret store of the build
 /// named by `--service`, the forge CLIs run detached from any feature scope (this process has none).
 pub fn run_process(args: &[String]) -> u8 {
-    use crate::plugin_secrets::{KeyringBackend, PluginSecrets};
+    use crate::plugin_secrets::{os_backend, PluginSecrets};
     let service = service_of(args)
         .map(str::to_string)
         .unwrap_or_else(|| PluginSecrets::service_name(crate::index::paths::RELEASE_IDENTIFIER));
-    let store = PluginSecrets::new(Box::new(KeyringBackend::new(service)));
+    let store = PluginSecrets::new(os_backend(service));
     let exec = Exec::new(crate::features::scope::Spawner::detached());
     let token = || {
         crate::features::secrets::secret_with(&store, "git", "features.git.token")

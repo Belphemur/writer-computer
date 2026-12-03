@@ -175,27 +175,12 @@ pub fn secret_keys_set<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<Vec<S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugin_secrets::SecretBackend;
-    use parking_lot::Mutex;
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
+    use crate::plugin_secrets::MemoryBackend;
 
     pub(crate) const FIXTURE: &str =
         include_str!("../../tests/fixtures/features/fixture-secrets/feature.json");
     const KEY: &str = "features.fixture-secrets.api-token";
     const VALUE: &str = "synthetic-feature-secret-XYZ-12345";
-
-    #[derive(Default, Clone)]
-    struct Memory(Arc<Mutex<BTreeMap<String, String>>>);
-    impl SecretBackend for Memory {
-        fn get(&self, a: &str) -> Result<Option<String>, String> {
-            Ok(self.0.lock().get(a).cloned())
-        }
-        fn set(&self, a: &str, v: &str) -> Result<(), String> {
-            self.0.lock().insert(a.into(), v.into());
-            Ok(())
-        }
-    }
 
     /// The fixture plus a second feature that declares its own secret.
     fn manifests() -> Vec<Manifest> {
@@ -207,8 +192,8 @@ mod tests {
             .collect()
     }
 
-    fn store() -> (PluginSecrets, Memory) {
-        let m = Memory::default();
+    fn store() -> (PluginSecrets, MemoryBackend) {
+        let m = MemoryBackend::default();
         (PluginSecrets::new(Box::new(m.clone())), m)
     }
 
@@ -277,7 +262,7 @@ mod tests {
         let ms = manifests();
         set_in(&s, &ms, "fixture-secrets", KEY, VALUE).unwrap();
         // one item, the existing document
-        assert_eq!(mem.0.lock().len(), 1);
+        assert_eq!(mem.accounts().len(), 1);
         // no setting entry exists for a secret key, so no settings file can hold it
         let schema_keys: Vec<String> = crate::config::settings_schema()
             .into_iter()
@@ -285,7 +270,7 @@ mod tests {
             .collect();
         assert!(!schema_keys.iter().any(|k| k == KEY));
         // the only place the value is stored is that one document
-        assert!(mem.0.lock().values().all(|doc| doc.contains(VALUE)));
+        assert!(mem.documents().iter().all(|doc| doc.contains(VALUE)));
     }
 
     #[test]

@@ -48,13 +48,98 @@ pub trait SecretBackend: Send + Sync {
     fn set(&self, account: &str, value: &str) -> Result<(), String>;
 }
 
+/// Secrets kept in memory for the life of the process: the e2e build's store (a run never
+/// touches the OS credential store, so no keychain prompt and no Secret Service on CI) and the
+/// tests' one fake. Clones share the map.
+#[cfg(any(test, feature = "e2e"))]
+#[derive(Default, Clone)]
+pub struct MemoryBackend {
+    map: std::sync::Arc<Mutex<BTreeMap<String, String>>>,
+}
+
+#[cfg(any(test, feature = "e2e"))]
+impl SecretBackend for MemoryBackend {
+    fn get(&self, account: &str) -> Result<Option<String>, String> {
+        Ok(self.map.lock().get(account).cloned())
+    }
+    fn set(&self, account: &str, value: &str) -> Result<(), String> {
+        self.map.lock().insert(account.into(), value.into());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl MemoryBackend {
+    pub(crate) fn accounts(&self) -> Vec<String> {
+        self.map.lock().keys().cloned().collect()
+    }
+    /// Every stored value, in account order.
+    pub(crate) fn documents(&self) -> Vec<String> {
+        self.map.lock().values().cloned().collect()
+    }
+}
+
+/// A [`MemoryBackend`] that can fail (a denied or locked keychain) and counts reads.
+#[cfg(test)]
+#[derive(Default, Clone)]
+pub(crate) struct Flaky {
+    pub inner: MemoryBackend,
+    /// Fails get/set with this message while set.
+    pub fail: std::sync::Arc<Mutex<Option<String>>>,
+    pub gets: std::sync::Arc<Mutex<usize>>,
+}
+
+#[cfg(test)]
+impl SecretBackend for Flaky {
+    fn get(&self, a: &str) -> Result<Option<String>, String> {
+        *self.gets.lock() += 1;
+        match self.fail.lock().clone() {
+            Some(m) => Err(m),
+            None => self.inner.get(a),
+        }
+    }
+    fn set(&self, a: &str, v: &str) -> Result<(), String> {
+        match self.fail.lock().clone() {
+            Some(m) => Err(m),
+            None => self.inner.set(a, v),
+        }
+    }
+}
+
+/// The one owner of which store this build uses: the OS credential store through `keyring`, or
+/// memory in the e2e build (a run never reaches the keychain). Every construction goes through
+/// here; `boundary_tests` says so.
+pub fn os_backend(service: String) -> Box<dyn SecretBackend> {
+    #[cfg(feature = "e2e")]
+    {
+        let _ = service;
+        Box::new(MemoryBackend::default())
+    }
+    #[cfg(not(feature = "e2e"))]
+    Box::new(KeyringBackend::new(service))
+}
+
+/// The e2e build must not run as the release app (it would share its data and identity).
+#[cfg(any(test, feature = "e2e"))]
+pub fn check_e2e_identifier(identifier: &str) -> Result<(), String> {
+    if identifier == crate::index::paths::RELEASE_IDENTIFIER {
+        return Err(format!(
+            "the e2e build refuses to run as the release app ({identifier})"
+        ));
+    }
+    Ok(())
+}
+
 /// The OS credential store through `keyring`.
-pub struct KeyringBackend {
+// compiled in the e2e build too (never built there: `os_backend` hands out memory)
+#[cfg_attr(feature = "e2e", allow(dead_code))]
+struct KeyringBackend {
     service: String,
 }
 
+#[cfg_attr(feature = "e2e", allow(dead_code))]
 impl KeyringBackend {
-    pub fn new(service: String) -> Self {
+    fn new(service: String) -> Self {
         Self { service }
     }
 
@@ -781,35 +866,62 @@ enum Who {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
-    #[derive(Default, Clone)]
-    struct Fake {
-        map: Arc<Mutex<BTreeMap<String, String>>>,
-        /// Fails get/set with this message while set (a denied or locked keychain).
-        fail: Arc<Mutex<Option<String>>>,
-        gets: Arc<Mutex<usize>>,
+    #[test]
+    fn the_e2e_check_refuses_only_the_release_identifier() {
+        assert!(check_e2e_identifier(crate::index::paths::RELEASE_IDENTIFIER).is_err());
+        assert!(check_e2e_identifier("com.writer-computer.e2e").is_ok());
     }
 
-    impl SecretBackend for Fake {
-        fn get(&self, a: &str) -> Result<Option<String>, String> {
-            *self.gets.lock() += 1;
-            if let Some(m) = self.fail.lock().clone() {
-                return Err(m);
-            }
-            Ok(self.map.lock().get(a).cloned())
-        }
-        fn set(&self, a: &str, v: &str) -> Result<(), String> {
-            if let Some(m) = self.fail.lock().clone() {
-                return Err(m);
-            }
-            self.map.lock().insert(a.into(), v.into());
-            Ok(())
-        }
+    #[cfg(feature = "e2e")]
+    #[test]
+    fn os_backend_is_memory_in_the_e2e_build() {
+        let a = os_backend("svc".into());
+        assert_eq!(a.get("x").unwrap(), None);
+        a.set("x", "1").unwrap();
+        assert_eq!(a.get("x").unwrap().as_deref(), Some("1"));
+        // a second backend is a fresh store, never a shared OS one
+        assert_eq!(os_backend("svc".into()).get("x").unwrap(), None);
     }
 
-    fn secrets() -> (PluginSecrets, Fake) {
-        let f = Fake::default();
+    /// The OS store is built in one place, `os_backend` (the e2e build swaps it for memory
+    /// there); no other file names the keyring backend's constructor.
+    #[test]
+    fn the_keyring_backend_is_built_only_in_this_file() {
+        fn walk(dir: &std::path::Path, hits: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, hits);
+                } else if p.extension().is_some_and(|x| x == "rs")
+                    && p.file_name().is_some_and(|n| n != "plugin_secrets.rs")
+                    && std::fs::read_to_string(&p)
+                        .unwrap()
+                        .contains(&["KeyringBackend", "::new"].concat())
+                {
+                    hits.push(p.display().to_string());
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut hits = Vec::new();
+        walk(&root.join("src"), &mut hits);
+        walk(&root.join("../features"), &mut hits);
+        assert!(hits.is_empty(), "use os_backend instead: {hits:?}");
+    }
+
+    #[test]
+    fn the_memory_backend_round_trips_and_clones_share_one_map() {
+        let a = MemoryBackend::default();
+        let b = a.clone();
+        assert_eq!(a.get("x").unwrap(), None);
+        b.set("x", "1").unwrap();
+        assert_eq!(a.get("x").unwrap().as_deref(), Some("1"));
+        assert_eq!(a.accounts(), ["x"]);
+    }
+
+    fn secrets() -> (PluginSecrets, Flaky) {
+        let f = Flaky::default();
         (PluginSecrets::new(Box::new(f.clone())), f)
     }
 
@@ -818,7 +930,7 @@ mod tests {
         let (s, f) = secrets();
         assert!(s.load_granted("plugins").unwrap().is_empty());
         assert!(s.list_ids().unwrap().is_empty());
-        assert!(f.map.lock().is_empty());
+        assert!(f.inner.accounts().is_empty());
     }
 
     #[test]
@@ -833,7 +945,7 @@ mod tests {
         s.delete("openai").unwrap();
         assert_eq!(s.list_ids().unwrap(), ["anthropic"]);
         // exactly one keychain item, whatever the number of secrets
-        assert_eq!(f.map.lock().keys().collect::<Vec<_>>(), [DOC_ACCOUNT]);
+        assert_eq!(f.inner.accounts(), [DOC_ACCOUNT]);
     }
 
     #[test]
@@ -998,7 +1110,7 @@ mod tests {
         s.feature_delete("features.x.token").unwrap();
         assert_eq!(s.feature_get("features.x.token").unwrap(), None);
         // still exactly one keychain item
-        assert_eq!(f.map.lock().keys().collect::<Vec<_>>(), [DOC_ACCOUNT]);
+        assert_eq!(f.inner.accounts(), [DOC_ACCOUNT]);
     }
 
     const PLUGINS: secret_consumers::Consumer = secret_consumers::Consumer {
@@ -1020,7 +1132,7 @@ mod tests {
         scoped_by_project: true,
     };
 
-    fn doc(f: &Fake) -> serde_json::Value {
+    fn doc(f: &Flaky) -> serde_json::Value {
         serde_json::from_str(&f.get(DOC_ACCOUNT).unwrap().unwrap()).unwrap()
     }
 

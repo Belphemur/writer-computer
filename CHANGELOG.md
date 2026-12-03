@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Tests: the end-to-end test build keeps secrets in memory and never touches the system keychain, so it no longer pops keychain prompts, and it refuses to start as the real app.
 - Agent: Writer's tools work even where an organization's policy blocks Writer's MCP server. Claude chats notice the block and use the `writer` command in the shell instead, with one quiet line in the chat, and those calls show as "Writer (via shell)" rows. OpenCode chats get secrets and skills as OpenCode's own tools, each tied to its chat. Every chat-bound call must come from that chat's own agent process. Settings > Agent shows the exact server entry to send to an admin, with Copy.
 - Skills: skills in `.claude/skills` show in Settings > Agent > Skills with their own switch, load once per chat, and stay off in Claude and OpenCode chats when switched off; a skill in both `.claude/skills` and `.agents/skills` follows one switch. A new opt-in setting keeps `.claude/skills` as links to `.agents/skills` for Claude Code outside Writer, asking before it replaces a link.
 - Secrets: you type a secret's value only in its own small window, never in the main one. An agent's request is plain text with the real destination host in bold, at most 3 per turn and 10 per chat, with Mute; a grant on the card covers only the chat's project. Agents can no longer read secrets through the keychain or Git credential commands.

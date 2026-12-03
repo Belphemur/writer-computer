@@ -3,32 +3,12 @@
 //! and the Skills feature's `skill_run` tests, so a run is faked one way.
 
 use super::{Engine, Policy, Sandbox, Settings, Wrapped};
-use crate::plugin_secrets::SecretBackend;
 use std::ffi::OsString;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-#[derive(Clone, Default)]
-pub struct Keychain {
-    pub doc: Arc<Mutex<Option<String>>>,
-    pub fail: Arc<Mutex<bool>>,
-}
-
-impl SecretBackend for Keychain {
-    fn get(&self, _: &str) -> Result<Option<String>, String> {
-        if *self.fail.lock().unwrap() {
-            return Err("keychain locked".into());
-        }
-        Ok(self.doc.lock().unwrap().clone())
-    }
-    fn set(&self, _: &str, v: &str) -> Result<(), String> {
-        if *self.fail.lock().unwrap() {
-            return Err("keychain locked".into());
-        }
-        *self.doc.lock().unwrap() = Some(v.to_string());
-        Ok(())
-    }
-}
+// the Python tests' keychain: in memory, with a switch that fails it
+pub(crate) use crate::plugin_secrets::Flaky as Keychain;
 
 /// Runs the program as it is: the engine's own policy is tested in `pysandbox`.
 pub struct Passthrough;

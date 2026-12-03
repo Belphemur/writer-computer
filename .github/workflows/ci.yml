@@ -49,6 +49,12 @@ jobs:
       - name: cargo clippy
         working-directory: apps/desktop/src-tauri
         run: cargo clippy --all-targets -- -D warnings
+      - name: cargo clippy (e2e build)
+        working-directory: apps/desktop/src-tauri
+        run: cargo clippy --all-targets --features e2e -- -D warnings
+      - name: cargo test (e2e secrets)
+        working-directory: apps/desktop/src-tauri
+        run: cargo test --lib --features e2e plugin_secrets
       - name: cargo fmt
         working-directory: apps/desktop/src-tauri
         run: cargo fmt --check

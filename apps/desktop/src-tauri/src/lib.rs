@@ -393,13 +393,13 @@ fn install_app_menu(
     let menu_items = updater::UpdaterMenuItems { check: check_item };
     app.manage(updater::UpdaterManager::new(menu_items, app_data_dir));
 
-    // Plugin secrets (`app.secretStorage`) live in the OS credential store; the service name
-    // derives from the app identifier so the e2e build never touches the real keychain.
-    app.manage(plugin_secrets::PluginSecrets::new(Box::new(
-        plugin_secrets::KeyringBackend::new(plugin_secrets::PluginSecrets::service_name(
+    // Plugin secrets (`app.secretStorage`) live in the OS credential store (memory in the e2e
+    // build); `os_backend` owns that choice.
+    app.manage(plugin_secrets::PluginSecrets::new(
+        plugin_secrets::os_backend(plugin_secrets::PluginSecrets::service_name(
             &app.config().identifier,
         )),
-    )));
+    ));
     // the native dialog every grant, replace and "Always allow" goes through
     app.manage(commands::confirm::ConfirmPort::native(app.clone()));
 
@@ -651,6 +651,10 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            // first, before anything uses the identifier: the e2e build refuses to run as the
+            // release app (its data dir, sockets, telemetry and keychain service)
+            #[cfg(feature = "e2e")]
+            plugin_secrets::check_e2e_identifier(&app.config().identifier)?;
             // Initialize the main window's per-window state (settings layer,
             // pending-open queue). `get_or_create` lazily builds the
             // `WorkspaceState` for the `"main"` label.

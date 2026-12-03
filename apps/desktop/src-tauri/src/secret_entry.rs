@@ -278,7 +278,7 @@ mod tests {
     }
 
     fn doc(kc: &Keychain) -> String {
-        kc.doc.lock().unwrap().clone().unwrap_or_default()
+        kc.inner.documents().concat()
     }
 
     /// A request whose `done` records what the opener was told.
@@ -454,7 +454,7 @@ mod tests {
         assert!(doc(&kc).is_empty() && told.lock().is_empty());
         assert!(entries.is_open("secret-entry-a"));
         // a locked keychain: the error is the store's, without the value
-        *kc.fail.lock().unwrap() = true;
+        *kc.fail.lock() = Some("keychain locked".into());
         let yes = dialog(true);
         let e = entries
             .submit(
