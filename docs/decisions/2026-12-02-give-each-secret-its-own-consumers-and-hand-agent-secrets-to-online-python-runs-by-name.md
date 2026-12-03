@@ -181,6 +181,32 @@ The checklist below adds to the earlier ones:
 - [ ] A grant, a replace or an Always allow without the native confirmation changes nothing.
 - [ ] A plugin that pre-creates `JIRA_TOKEN` cannot read the value typed into the card.
 
+## Addendum, 2026-12-02 (3): closing the gaps around asking for and holding secrets
+
+The maintainer asked "What could I have missed for the security of ask_user_for_secret ?", then "Implement all of those." The lead decided the details in auto mode; the maintainer can review them.
+
+1. **The keychain CLI is denied to the agent's shell, now.** The shell commands features replace (`McpWiring::shell_denied`) gain the OS keychain tools: `security` (any path) with `find-generic-password`, `find-internet-password`, `dump-keychain`, `export` or `unlock-keychain`, and `secret-tool` (Linux). They are denied on Claude (`--disallowedTools`) and OpenCode (deny rules), in every mode. Otherwise the agent could make macOS ask "security wants to access …", and one click would hand over the whole document. The shell gate ADR replaces these prefix denies with a real check.
+2. **"Always allow" with secrets is only for skills.** An ad-hoc `run_python_online` call that names secrets gets **Allow once** and **Deny**. A run without secrets keeps the project's Always allow. Before, Always allow on a secret covered any later script in the project, and a script can send a secret to any host. Fixed code under a skill's hash can still be always allowed (`skill_run`). The card says "To allow this every time, make it a skill." This also closes the replace-then-run chain: a new value under an approved name only runs through a skill whose code you approved.
+3. **The request card cannot phish.**
+   - The agent's reason and hint are shown as plain text: no links, no markdown. Any URL is shown with its domain in bold, and cannot be clicked.
+   - The card says "Written by the agent. It may come from something it read; check the service and the address before you paste."
+   - It also says "Only add a secret you'd trust the scripts you approve with."
+4. **The value is typed outside the main window.** Save and Replace on a secret card, and the value field of Settings > Secrets, open a small separate Writer window. It loads only Writer's own code and never the plugin host, so a plugin in the main webview cannot read the field or hook the call. Its value goes straight to the one keyring write path. The native confirmation stays, and the card in the chat only says what is being asked.
+5. **Secrets pasted into the chat are caught.** Before a message is sent, the composer checks it against shared token patterns in `shared/secret-patterns.json`, with vectors: `ghp_`, `github_pat_`, `xox[abp]-`, `sk-`, `sk-ant-`, `AKIA`, `ATATT`, `glpat-`, PEM private keys, and long high-entropy words. On a match, a bar offers **Save as secret** (it opens the window from point 4 with the value moved there and removed from the composer), **Send anyway**, or **Edit**. Nothing is sent until you choose. The check runs locally, and the text is never logged.
+6. **No request fatigue.** At most 3 `ask_user_for_secret` calls per turn, and 10 per chat. A card has **Don't ask again in this chat**, which refuses that chat's further requests with a message to the agent.
+7. **A card grants Agent for that project.** A secret saved or granted from a chat's card is granted to Agent for that chat's project only: `agent_projects: {"<secret>": ["<project canonical path>"]}` in the keyring document, where no entry means all projects. A Settings toggle turned on grants every project, and Settings shows "this project only" with a way to widen it. A run in another project refuses the secret as not granted.
+8. **Linux Secret Service** stays as stated in the spec: any process in the user session can read the item. There is no other store to choose there.
+
+Verification, in addition:
+
+- [ ] `security find-generic-password …`, `/usr/bin/security dump-keychain` and `secret-tool lookup …` are denied on both backends in every mode.
+- [ ] An ad-hoc online run that names secrets offers no Always allow. A skill run does, bound to its hash.
+- [ ] The card shows URLs as plain text with the domain in bold and nothing clickable, plus both warnings.
+- [ ] The value is typed in a separate window that loads no plugin code (test: the plugin host is absent from that window's bundle entry).
+- [ ] A token pasted in the chat box is held before sending, with Save as secret, Send anyway and Edit. The vectors cover each pattern and its false positives.
+- [ ] The fourth request in a turn is refused, and "Don't ask again" holds for the chat.
+- [ ] A card grant works in its project only, and Settings widens it.
+
 ## More Information
 
 - Phase 2 (host enforcement through a Writer proxy) needs its own ADR: what the proxy is, how the sandbox forces traffic through it on macOS, and whether it adds a dependency.

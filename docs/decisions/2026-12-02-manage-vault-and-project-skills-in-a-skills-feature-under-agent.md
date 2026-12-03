@@ -220,3 +220,24 @@ Verification, in addition to the list above:
 - [ ] The card shows the script text and arguments. Always allow stops asking for that skill and project until a file of the skill changes.
 - [ ] Shell calls are refused with the redirect, with test vectors for `python3 .agents/skills/x/scripts/run.py`, `cd .agents/skills/x && ./scripts/run.py`, `uv run …/scripts/run.py` and a `.claude/skills` script. This holds in auto mode for Claude (hook) and OpenCode.
 - [ ] No hook config is written to a file in the vault or in `~/.claude`.
+
+## Addendum, 2026-12-02 (2): Fix skills, duplicates and the `.claude` row
+
+The maintainer, 2026-12-02, with a screenshot of the Skills page: "since we can see the skill that aren't following convention and needs to be fixed, we should have a button at the top, fix skill that aren't following proper structuture next to new skill so the agent could take care of fixing what's wrong". The screenshot also showed every skill twice (`.claude/skills` and `.agents/skills`) and greyed half-on switches on the `.claude` rows. The lead decided the details in auto mode; the maintainer can review them.
+
+1. **A Fix skills button** sits beside New skill, shown only when a skill Writer can write has an error or a hint. Its label carries the count ("Fix 3 skills").
+   - It opens a new agent chat at the vault root, with a first message Writer writes. The message lists each skill (place and name) with its findings, quoting the validator's messages, and asks the agent to fix them with `skill_update` following `writer-skills`. Errors come first, then hints: a script for an instructions-only skill.
+   - Every write still shows the review card.
+   - Skills Writer cannot write are listed in the message as "move to .agents first": the `.claude` ones and the global ones.
+   - The row's own "Ask the agent to add one" link becomes the same flow for that one skill.
+2. **One row per skill, even when it is in two folders.**
+   - If `.agents/skills/<name>` and `.claude/skills/<name>` are the same folder (one links to the other, or the whole `skills` folder is a link), the row shows once with a "linked in .claude" note. **Move to .agents** is not offered, since moving one would break the other.
+   - If they are two copies, one row shows the `.agents` copy and notes "also in .claude: same" or "also in .claude: differs". It offers **Remove the .claude copy**, to the trash, with a confirmation that says so when the copies differ.
+   - The check uses the canonical path and `fs_entry`. Writer never follows a link out of the vault.
+3. **The `.claude` row has no fake switch.** Where Claude loads the skill itself, the switch is replaced by a "Loaded by Claude" label, and the row keeps Move to .agents. A disabled switch that looks half on is not used.
+
+Verification:
+
+- [ ] Fix skills appears only with findings, opens a chat whose first message lists exactly the writable skills with their findings, and each fix goes through the card.
+- [ ] A linked pair shows one row with no move. A copied pair shows one row with the same/differs note and Remove the .claude copy (to the trash).
+- [ ] `.claude` rows show "Loaded by Claude" and no switch.
