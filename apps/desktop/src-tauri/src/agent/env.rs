@@ -10,6 +10,7 @@
 
 use super::events::AgentMemory;
 use crate::cli::vault::VAULT_ENV;
+use crate::cli::{CHAT_ENV, CHAT_KEY_ENV};
 use crate::platform::Os;
 use crate::plugin_env::secret_looking;
 use std::collections::HashSet;
@@ -121,6 +122,24 @@ pub fn with_vault(mut env: Vec<(String, String)>, root: &Path) -> Vec<(String, S
     env.retain(|(k, _)| k != VAULT_ENV);
     if let Some(root) = root.to_str().filter(|r| !r.contains('\0')) {
         env.push((VAULT_ENV.into(), root.into()));
+        env.sort();
+    }
+    env
+}
+
+/// `env` with the Writer chat the child is started for and its key, as [`CHAT_ENV`] and
+/// [`CHAT_KEY_ENV`]: the agent's shell inherits them, so `writer` there is the chat's own call (the
+/// shell route of the tools Writer's MCP server would serve, ADR 2026-12-02). `chat` is an id as
+/// Writer makes them and `key` is not empty, or neither is set. The key is never logged.
+pub fn with_chat_vars(
+    mut env: Vec<(String, String)>,
+    chat: &str,
+    key: &str,
+) -> Vec<(String, String)> {
+    env.retain(|(k, _)| k != CHAT_ENV && k != CHAT_KEY_ENV);
+    if crate::cli::is_chat_id(chat) && !key.is_empty() {
+        env.push((CHAT_ENV.into(), chat.into()));
+        env.push((CHAT_KEY_ENV.into(), key.into()));
         env.sort();
     }
     env
@@ -300,6 +319,35 @@ mod tests {
             [&("WRITER_VAULT".to_string(), "/v/notes".to_string())]
         );
         assert!(e.windows(2).all(|w| w[0].0 <= w[1].0), "stays sorted");
+    }
+
+    /// ADR 2026-12-02: the chat the child is started for is a second `WRITER_*` variable, set
+    /// only for an id Writer makes and never inherited from the app's own environment.
+    #[test]
+    fn the_child_gets_its_chat_and_key_for_the_shell_route_and_only_a_chat_id() {
+        let chat = "0b6f3c1e-2a4d-4f7a-9c1e-3d5b7a9c1e2f";
+        let e = child_env(
+            [
+                ("WRITER_CHAT".to_string(), "stale".to_string()),
+                ("WRITER_CHAT_KEY".to_string(), "stale".to_string()),
+            ]
+            .into_iter(),
+            "/login/bin",
+            None,
+        );
+        assert!(
+            !e.iter().any(|(k, _)| k.starts_with("WRITER_CHAT")),
+            "dropped"
+        );
+        let e = with_chat_vars(e, chat, "k1");
+        assert!(e.contains(&("WRITER_CHAT".to_string(), chat.to_string())));
+        assert!(e.contains(&("WRITER_CHAT_KEY".to_string(), "k1".to_string())));
+        assert!(e.windows(2).all(|w| w[0].0 <= w[1].0), "stays sorted");
+        // not an id, or no key: neither is set, and a stale one is gone
+        for (c, k) in [("a b; rm -rf", "k"), (chat, "")] {
+            let e = with_chat_vars(e.clone(), c, k);
+            assert!(!e.iter().any(|(k, _)| k.starts_with("WRITER_CHAT")), "{c}");
+        }
     }
 
     #[test]

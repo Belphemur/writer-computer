@@ -1,0 +1,25 @@
+{
+  "_": "Probe of the generated writer-tools plugin against the real OpenCode, 2026-12-02. Isolated launcher: synthetic HOME and XDG_*, a free port (never 4096), its own process group, a free model of the built-in provider, a fake `writer` script in place of the launcher. Nothing of the user's config or auth was touched. Scrubbed of paths and ids.",
+  "opencode": "2.4.3",
+  "contract": "2.4.0",
+  "config": {
+    "plugins": [{ "package": "<plugin folder>", "options": { "hash": "x" } }],
+    "note": "a configured local plugin must be a directory; a path to a file is skipped (log: configured plugin path must be a directory); the key is `plugins`; the object form {package, options} loads a directory too"
+  },
+  "plugin": { "id": "writer-tools", "state": { "status": "active" }, "source": "local" },
+  "tool": {
+    "name": "writer_skill_run",
+    "note": "the plugin's namespace `writer` plus the tool's name: the name the MCP route gave it",
+    "codemode": false
+  },
+  "execute": {
+    "context_keys": ["sessionID", "agent", "messageID", "id", "progress", "tool", "signal"],
+    "launcher_arguments": ["vault=/vault", "tool", "name=skill_run", "session=ses_SCRUBBED", "arguments=-"],
+    "stdin": "{\"skill\":\"demo\"}",
+    "result": { "status": "completed", "content": [{ "type": "text", "text": "ran skill for ses_SCRUBBED" }] }
+  },
+  "permission": {
+    "note": "a plugin tool is run unasked by the host: it asks only through ctx.permission.assert; with `*: ask` the request below arrives and the call waits, with an allow rule for the tool's name it runs",
+    "request": { "action": "writer_skill_run", "resources": ["*"], "source": { "type": "tool" } }
+  }
+}

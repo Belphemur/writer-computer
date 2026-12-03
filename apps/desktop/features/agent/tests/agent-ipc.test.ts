@@ -64,6 +64,7 @@ const FULL: { [K in keyof AgentCommands]: AgentArgs<K> } = {
   agent_list_skills: { projectPath: null, backend: null },
   agent_mcp_servers: { backend: null, refresh: false },
   agent_mcp_apply: { backend: null },
+  agent_writer_server_entry: { backend: null },
   agent_memory_list: { projectPath: null },
   agent_memory_delete: { scope: "vault", projectPath: null, name: "n" },
   agent_memory_forget_all: { scope: "vault", projectPath: null },

@@ -46,12 +46,15 @@ mod runner_tests;
 pub mod secret_approval;
 pub mod session;
 pub mod shell_readonly;
+pub mod shell_writer;
 pub mod skills;
 pub mod skills_wiring;
 pub mod stdio_transport;
 pub mod sub_tracker;
 pub mod subagents;
 pub mod title;
+pub mod tool_keys;
+pub mod tool_route;
 pub mod tool_table;
 pub mod transport;
 #[cfg(test)]

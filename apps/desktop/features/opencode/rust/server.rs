@@ -34,10 +34,11 @@ use super::client::{Client, Endpoint, Io, LONG, SHORT};
 use super::config::{self, Overrides};
 use super::in_force::Expectation;
 use super::opencode_api::{self as api, Info, SseParser, WireEvent, MIN_VERSION};
+use super::plugin_tools;
 use crate::agent::mcp_menu::Switches;
 use crate::features::scope::Spawner;
 use parking_lot::Mutex;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -115,6 +116,10 @@ pub trait Process: Send + Sync {
     fn endpoint(&self) -> &Endpoint;
     /// `Some` once the process is gone.
     fn exited(&self) -> Option<ExitInfo>;
+    /// The operating system's id of the process (the root of the tree its tool calls come from).
+    fn pid(&self) -> Option<u32> {
+        None
+    }
     /// SIGTERM to its group, SIGKILL after 15 s. Blocks until it is gone.
     fn stop(&self);
 }
@@ -227,6 +232,11 @@ const SERVER_VARS: [&str; 5] = [
 /// Also unset by the wrapper: the name OpenCode reads before `OPENCODE_SERVER_PASSWORD`, which
 /// Writer never sets.
 const EXTRA_PASSWORD_VAR: &str = "OPENCODE_PASSWORD";
+/// The key of the plugin's route (ADR 2026-12-02, D1 and D4) is NOT in the server's environment: it
+/// is handed to the plugin alone, through a file in the plugin's folder (`plugin_tools::write_key`)
+/// the plugin reads when it loads, so neither the server's process nor any command it runs holds it.
+/// A key the app inherited is dropped from what the server inherits.
+const INHERITED_KEY_VAR: &str = crate::cli::CHAT_KEY_ENV;
 /// Where [`isolated_env`] keeps what the wrapper gives back to the shell.
 const USER_SHELL_VAR: &str = "WRITER_USER_SHELL";
 const USER_XDG_VAR: &str = "WRITER_USER_XDG_CONFIG_HOME";
@@ -264,6 +274,8 @@ pub fn isolated_env(
                 user_xdg = Some(v.clone());
                 false
             }
+            // one start's key is set by `start_in`; never one the app inherited
+            INHERITED_KEY_VAR => false,
             k => !k.starts_with("OPENCODE_") && !k.starts_with("WRITER_USER_"),
         })
         .collect();
@@ -422,6 +434,12 @@ struct Inner {
     inherited: Box<dyn Fn() -> Vec<(String, String)> + Send + Sync>,
     start_lock: Mutex<()>,
     live: Mutex<Option<Live>>,
+    /// The key the plugin's tool calls carry (this start's, in memory only): what the socket
+    /// compares a chat-bound call of a session of this server against.
+    tool_key: Mutex<Option<String>>,
+    /// The plugin tool calls the event stream showed running (ADR D6): what a plugin call of a
+    /// session is served against, once.
+    plugin_calls: super::plugin_calls::PluginCalls,
     routes: Mutex<Routes>,
     epoch: AtomicU64,
     dropped: AtomicU64,
@@ -431,6 +449,10 @@ struct Inner {
     closed: AtomicBool,
     /// The text of the config file as last written and (for a live server) loaded.
     written: Mutex<Option<String>>,
+    /// The text of the plugin's `server.js` the last config write decided (Writer's chat-bound
+    /// tools, `plugin_tools`); `None` while the config has no Writer MCP server to pair it with.
+    /// What the check right before a start puts back.
+    plugin: Mutex<Option<String>>,
     /// The document the callers built (the config of the adapter and the vault): the overrides
     /// go on top of it at every write, so a switch can be put in force without rebuilding it.
     base: Mutex<Option<Value>>,
@@ -537,6 +559,8 @@ impl OpencodeServer {
                 inherited,
                 start_lock: Mutex::new(()),
                 live: Mutex::new(None),
+                tool_key: Mutex::new(None),
+                plugin_calls: Default::default(),
                 routes: Mutex::new(Routes::default()),
                 epoch: AtomicU64::new(0),
                 dropped: AtomicU64::new(0),
@@ -544,6 +568,7 @@ impl OpencodeServer {
                 starts: AtomicU64::new(0),
                 closed: AtomicBool::new(false),
                 written: Mutex::new(None),
+                plugin: Mutex::new(None),
                 base: Mutex::new(None),
                 switches: Mutex::new(None),
                 chat_skills: Mutex::new(Default::default()),
@@ -638,11 +663,8 @@ impl OpencodeServer {
     /// server's own or Writer's empty home stands in for it.
     fn start_in(&self, mode: GlobalConfig) -> Result<Connection, ServerError> {
         let inner = &self.inner;
-        let password = format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
+        let password = crate::agent::tool_keys::random_key();
+        let tool_key = crate::agent::tool_keys::random_key();
         // the config home is Writer's, empty, for the fallback alone; any other start removes it
         // (the first version kept one for every start). Never a folder that is not Writer's own
         if !inner.settings.config_home_is_ours() {
@@ -660,6 +682,16 @@ impl OpencodeServer {
         // the deny-all policies are on disk before the first call that boots the location, which
         // is what starts the user's servers (capture C1)
         self.write_config(Reload::None)?;
+        // and the plugin is checked again: a file the agent's shell changed is put right here
+        self.verify_plugin()?;
+        // this start's key goes to the plugin alone, as a file it reads at load; the app keeps it
+        // in memory to check the plugin's calls against (never in the server's environment)
+        if inner.plugin.lock().is_some() {
+            let dir = plugin_tools::dir_of(&inner.settings.config_file);
+            plugin_tools::write_key(&dir, &tool_key)
+                .map_err(|e| ServerError::Failed(format!("OpenCode's {e}")))?;
+        }
+        *inner.tool_key.lock() = Some(tool_key);
         *inner.loaded.lock() = inner.written.lock().clone();
         let spec = LaunchSpec {
             program: inner.settings.program.clone(),
@@ -701,6 +733,22 @@ impl OpencodeServer {
         };
         if !version_ok(&info.version) {
             return Err(refuse(ServerError::Unsupported(info.version), &process));
+        }
+        // the plugin is read at the first location-scoped call, a moment from now: the folder is
+        // looked at once more (a local read), and a start whose plugin changed since the check
+        // before the launch is refused. A swap in the instant between this look and the read stays
+        // possible for a process of the same user (spec: Plugin tools, residual risk)
+        match self.plugin_put_right() {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(refuse(
+                    ServerError::Failed(
+                        "the plugin of Writer's tools changed while the server started".into(),
+                    ),
+                    &process,
+                ))
+            }
+            Err(e) => return Err(refuse(e, &process)),
         }
         log::info!(
             target: "opencode",
@@ -946,11 +994,15 @@ impl OpencodeServer {
             .lock()
             .clone()
             .unwrap_or_else(|| Value::Object(Default::default()));
-        let doc = config::overrides(base, &self.overrides());
+        let mut doc = config::overrides(base, &self.overrides());
+        let plugin = self.declare_plugin(&mut doc);
         let text = serde_json::to_string_pretty(&doc).expect("a JSON value is text") + "\n";
         if written.as_deref() == Some(text.as_str()) {
             return Ok(false);
         }
+        // the plugin is on disk before the config that names it
+        *inner.plugin.lock() = plugin;
+        self.verify_plugin()?;
         let settings = &inner.settings;
         let file = &settings.config_file;
         let (true, Some(dir), Some(name)) = (
@@ -982,6 +1034,107 @@ impl OpencodeServer {
         }
         *written = Some(text);
         Ok(true)
+    }
+
+    /// Serves (and spends) the plugin tool call `call` of `session` when the event stream showed
+    /// it running (ADR D6), waiting a moment for a part the stream has not delivered yet.
+    pub fn serve_plugin_call(&self, session: &str, call: &str, tool: &str, digest: &str) -> bool {
+        let served = self.inner.plugin_calls.serve(session, call, tool, digest);
+        if !served {
+            // no ids, no names: only that it happened (F2)
+            log::warn!(
+                target: "opencode",
+                "opencode: a plugin call matched no running tool call and was refused"
+            );
+        }
+        served
+    }
+
+    /// Waits for the event stream to show the plugin call, without holding a thread.
+    pub async fn plugin_call_ready(&self, session: &str, call: &str) {
+        self.inner
+            .plugin_calls
+            .ready(session, call, super::plugin_calls::WAIT)
+            .await;
+    }
+
+    /// The pid of this server's current process: the tree a plugin tool call must come from.
+    pub fn pid(&self) -> Option<u32> {
+        self.inner.live.lock().as_ref()?.process.pid()
+    }
+
+    /// Does `key` open the tool route of the plugin of this server's current start? Constant time.
+    pub fn owns_tool_key(&self, key: &str) -> bool {
+        self.inner
+            .tool_key
+            .lock()
+            .as_deref()
+            .is_some_and(|k| crate::agent::tool_keys::constant_time_eq(k, key))
+    }
+
+    /// Names Writer's plugin in `doc` (`plugins`), with a reload key from its text so a change of the tools
+    /// in force changes the config and the server reads it again; returns that text. The plugin goes
+    /// with Writer's MCP server (it is that server's other half: the chat-bound tools it leaves
+    /// out); a config without one has neither. The launcher and the vault are the ones the server
+    /// entry starts.
+    fn declare_plugin(&self, doc: &mut Value) -> Option<String> {
+        let entry = &doc["mcp"]["servers"][crate::cli::mcp::SERVER_NAME];
+        let launcher = entry["command"].as_array()?.first()?.as_str()?;
+        // the launcher and its `vault=<root>`: what every `writer` command of the plugin starts with
+        // (the server entry's own arguments are the same for every vault; its vault is in its
+        // environment)
+        let root = entry["environment"][crate::cli::vault::VAULT_ENV].as_str()?;
+        let prefix = [
+            launcher.to_string(),
+            crate::agent::mcp_wiring::vault_arg(root),
+        ];
+        let prefix = &prefix[..];
+        let settings = &self.inner.settings;
+        let mut env = crate::cli::Env::system();
+        env.app_data_dir = Some(settings.app_data.clone());
+        let key_file = plugin_tools::dir_of(&settings.config_file).join(plugin_tools::KEY_FILE);
+        let text = plugin_tools::render(prefix, &plugin_tools::entries(&env), &key_file);
+        let entry = json!({
+            "package": plugin_tools::dir_of(&settings.config_file),
+            "options": {"reloadKey": plugin_tools::reload_key(&text)},
+        });
+        let list = doc
+            .as_object_mut()?
+            .entry("plugins")
+            .or_insert_with(|| json!([]));
+        if let Some(list) = list.as_array_mut() {
+            list.push(entry);
+        }
+        Some(text)
+    }
+
+    /// Puts the plugin folder right: its one file is what the last config write decided, and nothing
+    /// else is there. Run at every write and again right before a start, because the agent's shell
+    /// can write to the app data folder (ADR 2026-12-02).
+    fn verify_plugin(&self) -> Result<(), ServerError> {
+        if self.plugin_put_right()? {
+            log::info!(target: "opencode", "opencode: the plugin of Writer's tools was written");
+        }
+        Ok(())
+    }
+
+    /// [`OpencodeServer::verify_plugin`]'s check: `true` when the folder had to be put right.
+    fn plugin_put_right(&self) -> Result<bool, ServerError> {
+        let settings = &self.inner.settings;
+        let Some(text) = self.inner.plugin.lock().clone() else {
+            return Ok(false);
+        };
+        let dir = plugin_tools::dir_of(&settings.config_file);
+        let fixed = plugin_tools::ensure(&dir, &settings.app_data, &text)
+            .map_err(|e| ServerError::Failed(format!("OpenCode's {e}")))?;
+        // a folder put right was emptied: a running server's key goes back in
+        if fixed {
+            if let Some(key) = self.inner.tool_key.lock().clone() {
+                plugin_tools::write_key(&dir, &key)
+                    .map_err(|e| ServerError::Failed(format!("OpenCode's {e}")))?;
+            }
+        }
+        Ok(fixed)
     }
 
     /// Server names the config documents or the server's own list gave (raw): placeholders and
@@ -1382,6 +1535,7 @@ async fn stream_task(
                                 let _ = tx.send(());
                             }
                         }
+                        inner_arc.plugin_calls.observe(&ev.kind, &ev.data);
                         let due = inner_arc.track(&ev);
                         inner_arc.dispatch(ev);
                         if due {
@@ -1448,6 +1602,10 @@ struct ChildProcess {
 }
 
 impl Process for ChildProcess {
+    fn pid(&self) -> Option<u32> {
+        Some(self.pid)
+    }
+
     fn endpoint(&self) -> &Endpoint {
         self.endpoint
             .get()

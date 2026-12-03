@@ -34,6 +34,8 @@ mod skill_doc;
 pub mod vault;
 
 #[cfg(test)]
+mod route_tests;
+#[cfg(test)]
 mod tests;
 
 pub use clipboard::{Clipboard, SystemClipboard};
@@ -120,16 +122,86 @@ pub struct Env {
     pub launch_wait: std::time::Duration,
     /// Standard input as text, for a verbatim parameter written `-`.
     pub read_stdin: fn() -> std::io::Result<String>,
-    /// Set by `writer mcp` for the life of the server: what a tool that only the server serves
-    /// (`CommandSpec::mcp_only`) needs to know about it. Empty in a shell.
-    pub mcp: std::sync::OnceLock<McpSession>,
+    /// Who a call on behalf of an agent comes from, set once per process: by `writer mcp` for the
+    /// life of the server, by [`run_main`] for a shell Writer started for a chat, by `writer tool`
+    /// for a call of OpenCode's plugin. What an agent-only command (`CommandSpec::agent_only`) needs;
+    /// empty in any other shell.
+    pub mcp: std::sync::OnceLock<AgentCall>,
 }
 
-/// The MCP server a tool call runs in.
-#[derive(Debug, Clone, Default)]
-pub struct McpSession {
-    /// The Writer chat that started the server (`mcp chat=<id>`); `None` when it was started by hand.
+/// The agent a call is made for (ADR 2026-12-02): which chat, and the key that proves it.
+#[derive(Clone, Default)]
+pub struct AgentCall {
+    /// The Writer chat the process was started for (`WRITER_CHAT`); `None` for a call tied to a
+    /// backend session instead.
     pub chat: Option<String>,
+    /// The backend's own session id of a call of OpenCode's plugin (`writer tool session=<id>`):
+    /// the app maps it to the chat. Never both this and `chat`.
+    pub session: Option<String>,
+    /// The id of the plugin tool call this process was started for (`writer tool call=<id>`, ADR
+    /// 2026-12-02 D6): the app serves a session's call only while its own event stream shows that
+    /// call running, once. `None` for every other caller.
+    pub call: Option<String>,
+    /// The key of the chat's capability (`WRITER_CHAT_KEY`, ADR 2026-12-02 D1): sent with the chat
+    /// or session; the app refuses a chat-bound call whose key is not the chat's.
+    pub key: Option<String>,
+    /// The server is OpenCode's: the chat-bound commands are the plugin's tools, not served here.
+    pub native_chat_bound: bool,
+}
+
+// the key is a secret: never printed
+impl std::fmt::Debug for AgentCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentCall")
+            .field("chat", &self.chat)
+            .field("session", &self.session)
+            .field("call", &self.call)
+            .field("key", &self.key.as_ref().map(|_| "<set>"))
+            .field("native_chat_bound", &self.native_chat_bound)
+            .finish()
+    }
+}
+
+/// The variable Writer sets in the environment of the agent it starts (Claude) and of its MCP
+/// server, with the chat's id: the agent's shell inherits it, so `writer` there reads it as the
+/// call's chat. With [`CHAT_KEY_ENV`] it is the chat's capability.
+pub const CHAT_ENV: &str = "WRITER_CHAT";
+/// The key of the chat's capability (never logged, written to disk or put in the vault): one key
+/// for the MCP server, another for the agent's shell, so the app tells the route from the key.
+pub const CHAT_KEY_ENV: &str = "WRITER_CHAT_KEY";
+
+/// Is `id` a chat id as Writer makes them (a UUID)? The one check: the server's wiring, the
+/// environment and the CLI's own reading of `WRITER_CHAT` all use it.
+pub fn is_chat_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+impl AgentCall {
+    /// The call a process makes from the variables it was given: the chat and its key (both, or no
+    /// chat) and, for `writer mcp`, whether the backend serves the chat-bound tools itself. `vars`
+    /// is the environment (`std::env::var` outside tests).
+    pub fn from_vars(vars: impl Fn(&str) -> Option<String>, session: Option<String>) -> AgentCall {
+        let key = vars(CHAT_KEY_ENV).filter(|k| !k.is_empty());
+        let chat = vars(CHAT_ENV).filter(|c| is_chat_id(c));
+        AgentCall {
+            chat: chat.filter(|_| key.is_some() && session.is_none()),
+            session: session.filter(|s| !s.is_empty()),
+            call: None,
+            key,
+            native_chat_bound: vars(mcp::NATIVE_ENV).as_deref() == Some(mcp::NATIVE_CHAT_BOUND),
+        }
+    }
+
+    /// This call, made for the plugin tool call `call` (an empty id is none).
+    pub fn with_call(mut self, call: &str) -> AgentCall {
+        self.call = Some(call.to_string()).filter(|c| !c.is_empty());
+        self
+    }
+
+    /// [`AgentCall::from_vars`] over the process's environment.
+    pub fn from_process(session: Option<String>) -> AgentCall {
+        Self::from_vars(|k| std::env::var(k).ok(), session)
+    }
 }
 
 fn system_stdin() -> std::io::Result<String> {
@@ -400,10 +472,10 @@ pub fn execute_invocation(inv: &args::Invocation, cwd: &Path, env: &Env) -> Outc
             stderr: String::new(),
         };
     }
-    if spec.mcp_only && env.mcp.get().is_none() {
+    if spec.agent_only && env.mcp.get().is_none() {
         return usage_outcome(
             &format!(
-                "{} is a tool of Writer's agent server, not a shell command",
+                "{} is a tool of Writer's agent, not a command for a person: it works in the shell of a Writer chat, where WRITER_CHAT and WRITER_CHAT_KEY are set",
                 spec.name
             ),
             None,
@@ -505,10 +577,38 @@ fn resolve_verbatim_inputs(
     Ok(args)
 }
 
+/// What a failed run logs: the command name and the exit code, and for any other command the first
+/// of its error text. One rule: a command whose error line can quote what the agent passed (a
+/// script, a secret's name, a reason) logs no text: `tool`, `mcp`, every chat-bound command and
+/// every command with a verbatim parameter (program text or JSON, like `run_python`).
+fn failure_line(command: Option<&str>, out: &Outcome) -> String {
+    let command = command.unwrap_or("");
+    let quiet = matches!(command, "tool" | "mcp")
+        || registry::find(command)
+            .is_some_and(|spec| spec.chat_bound() || spec.params.iter().any(|p| p.verbatim));
+    if quiet {
+        format!("writer {command} failed (exit {})", out.code)
+    } else {
+        format!(
+            "writer {command} failed: {}",
+            crate::logging::truncated(out.stderr.trim(), 500)
+        )
+    }
+}
+
 /// Binary entry: run, write stdout/stderr, return the exit code.
 pub fn run_main(argv: &[String], cwd: &Path) -> u8 {
     use std::io::Write;
     let env = Env::system();
+    // A shell Writer started for a chat names it, with its key: the agent-only commands reach that
+    // chat (`writer mcp` and `writer tool` read the same variables themselves, in `cli::mcp`)
+    let command_name = argv.iter().find(|a| !a.contains('=')).map(String::as_str);
+    if command_name != Some("mcp") && command_name != Some("tool") {
+        let call = AgentCall::from_process(None);
+        if call.chat.is_some() {
+            let _ = env.mcp.set(call);
+        }
+    }
     // The CLI process has no settings layer: the code-files switch comes from the config file.
     if let Ok(dir) = env.data_dir() {
         crate::features::code_files::apply_for_cli(&dir);
@@ -516,17 +616,12 @@ pub fn run_main(argv: &[String], cwd: &Path) -> u8 {
     }
     let out = execute(argv, cwd, &env);
     if out.code != 0 {
-        // The command name only: the arguments can carry note text.
-        let command = argv
-            .iter()
-            .find(|a| !a.contains('='))
-            .map_or("", |s| s.as_str());
         tracing::error!(
             target: "cli",
-            command,
+            command = command_name.unwrap_or(""),
             exit_code = out.code,
-            "writer {command} failed: {}",
-            crate::logging::truncated(out.stderr.trim(), 500)
+            "{}",
+            failure_line(command_name, &out)
         );
     }
     let _ = std::io::stdout().write_all(out.stdout.as_bytes());

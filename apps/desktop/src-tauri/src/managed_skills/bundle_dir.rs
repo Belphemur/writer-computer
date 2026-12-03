@@ -451,6 +451,36 @@ mod tests {
         assert_eq!(Bundle::open(data.path()), Some(b));
     }
 
+    /// ADR 2026-12-02: the session bundle is skills, never a server. It holds no `.mcp.json` and its
+    /// manifest names no MCP server, so Writer's server is never registered under another name, or
+    /// in a plugin, to get past a policy that blocks it.
+    #[test]
+    fn the_bundle_carries_no_mcp_server_of_its_own() {
+        let data = tempfile::tempdir().unwrap();
+        let (b, _) = ensure(data.path(), &[&A, &B], Sweep::Startup).unwrap();
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for e in fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else {
+                    out.push(p);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(b.path(), &mut files);
+        assert!(files.len() >= 3);
+        for f in &files {
+            assert_ne!(f.file_name().unwrap(), ".mcp.json", "{}", f.display());
+        }
+        let manifest = fs::read_to_string(b.path().join(".claude-plugin/plugin.json")).unwrap();
+        assert!(
+            !manifest.contains("mcpServers") && !manifest.contains("mcp"),
+            "{manifest}"
+        );
+    }
+
     #[test]
     fn nothing_is_rewritten_while_the_content_matches() {
         let data = tempfile::tempdir().unwrap();

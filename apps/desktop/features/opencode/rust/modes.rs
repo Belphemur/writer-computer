@@ -1332,6 +1332,32 @@ mod tests {
         }
     }
 
+    /// ADR 2026-12-02: the chat-bound tools reach OpenCode as the plugin's tools (`plugin_tools`),
+    /// which ask the host by the name the MCP route gave them, so the answers above apply to them by
+    /// that name and no tool falls into "another tool: ask". The app's own approval and the
+    /// registry's cards are unchanged: the ones that keep a card (an online run) still ask.
+    #[test]
+    fn the_chat_bound_plugin_tools_are_answered_by_the_names_the_mcp_route_gave_them() {
+        let p = ModePolicy::new(table());
+        let mut seen = 0;
+        for spec in crate::cli::registry::commands().filter(|c| mcp::is_tool(c) && c.chat_bound()) {
+            let tool = mcp::ToolSpec::from(spec);
+            let action = OpencodeAdapter.tool_name(&tool);
+            seen += 1;
+            assert_eq!(
+                via(&p, AgentPermissionMode::Manual, Asker::Own, &action, None),
+                !tool.needs_card,
+                "{action}"
+            );
+            // Plan never writes, and a read-only role is not the main agent
+            assert!(
+                !via(&p, AgentPermissionMode::Plan, Asker::Own, &action, None),
+                "{action} in plan"
+            );
+        }
+        assert_eq!(seen, 6, "the chat-bound tools");
+    }
+
     /// `create overwrite` replaces a note, so that call is a card outside `auto`, direct or in a
     /// script; unknown arguments are a card too (fail closed). A plain `create` is answered.
     #[test]

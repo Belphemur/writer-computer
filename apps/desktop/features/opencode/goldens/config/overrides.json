@@ -801,9 +801,12 @@
         "type": "local",
         "command": [
           "/app/bin/writer",
-          "vault=/vault",
           "mcp"
-        ]
+        ],
+        "environment": {
+          "WRITER_MCP_NATIVE": "chat-bound",
+          "WRITER_VAULT": "/vault"
+        }
       },
       "g-b": {
         "type": "local",

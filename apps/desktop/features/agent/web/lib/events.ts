@@ -68,6 +68,7 @@ export type {
   TurnChangesSummary,
   TurnFinishReason,
   UndoState,
+  WriterShellCall,
   UsageScope,
 } from "@features/agent/web/ipc";
 

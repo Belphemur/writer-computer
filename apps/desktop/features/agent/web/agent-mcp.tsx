@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { copyText } from "@/lib/copy-text";
 import { matchesQuery, stringList } from "@/lib/features/agent-backends";
 import { formatRelativeTime } from "@/lib/relative-time";
 import { mcpCoveredBy, mcpSwitchedAfter } from "@/lib/switches";
@@ -6,7 +7,13 @@ import { useSettingsStore } from "@/stores/settings-store";
 import { BooleanControl } from "@/components/settings-panel/setting-control";
 import { SearchField } from "@/components/settings-panel/search-field";
 import { mcpStatusLabel } from "@features/agent/web/lib/mcp-status";
-import { callAgent, type Applies, type McpMenu, type McpServer } from "./ipc";
+import {
+  callAgent,
+  type Applies,
+  type McpMenu,
+  type McpServer,
+  type WriterServerEntry,
+} from "./ipc";
 
 // Settings > Agent > MCP servers (ADR 2026-11-24, spec native-agent-spec 7.1): one menu for every
 // backend, drawn from what `agent_mcp_servers` answers. Writer's own server first, always on and
@@ -73,6 +80,54 @@ function useMcpMenu(backendId: string) {
     };
   }, [backendId, load]);
   return { menu, busy, failure, setFailure, absent, load };
+}
+
+/** The text an administrator adds to an MCP allowlist: the entry as JSON. */
+export const serverEntryText = (entry: WriterServerEntry): string =>
+  JSON.stringify({ name: entry.name, command: entry.command, args: entry.args }, null, 2);
+
+/** Writer's server as an organization's policy sees it, with Copy: for the administrator of a
+ *  policy that keeps it out (the agent then reaches Writer's tools through its `writer` command).
+ *  Nothing before the answer, and nothing for a backend whose server is shared. */
+function ServerEntry({ backendId }: { backendId: string }) {
+  const [entry, setEntry] = useState<WriterServerEntry | null>(null);
+  useEffect(() => {
+    let live = true;
+    setEntry(null);
+    void (async () => {
+      try {
+        const e = await callAgent("agent_writer_server_entry", { backend: backendId });
+        if (live) setEntry(e ?? null);
+      } catch {
+        if (live) setEntry(null);
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, [backendId]);
+  if (!entry) return null;
+  return (
+    <div data-agent-mcp-entry className="mt-2 border-t border-[var(--line-subtler)] pt-2">
+      <div className="flex items-center gap-2">
+        <span className="text-[13px] text-[var(--text-primary)]">Server entry</span>
+        <button
+          type="button"
+          data-agent-mcp-entry-copy
+          onClick={() => void copyText(serverEntryText(entry))}
+          className="ml-auto rounded-md px-1.5 text-[12px] text-[var(--text-muted)] hover:bg-[var(--item-hover-bg)] hover:text-[var(--text-primary)]"
+        >
+          Copy
+        </button>
+      </div>
+      <pre className="mt-1 max-h-32 overflow-auto rounded-md bg-[var(--surface-subtle)] p-2 font-[var(--mono-font)] text-[12px] leading-snug whitespace-pre-wrap break-all text-[var(--text-secondary)]">
+        {serverEntryText(entry)}
+      </pre>
+      <p className="mt-1 text-[12px] text-[var(--text-muted)]">
+        For an organization's MCP allowlist.
+      </p>
+    </div>
+  );
 }
 
 function Row({
@@ -199,6 +254,7 @@ export function AgentMcp({ backendId }: { backendId: string }) {
           {problem}
         </p>
       )}
+      <ServerEntry backendId={backendId} />
       {menu && (
         <p data-agent-mcp-applies className="mt-1 text-[12px] text-[var(--text-muted)]">
           {APPLIES[menu.applies]}

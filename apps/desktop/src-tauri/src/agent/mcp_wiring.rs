@@ -3,7 +3,7 @@
 //! be handed it. Tauri-free; the tools come from the command registry (`cli::mcp`), never from a
 //! list here, and nothing in this module is one backend's format.
 //!
-//! - [`WriterServer`]: the `writer` launcher on the chat's vault (`vault=<root> mcp`).
+//! - [`WriterServer`]: the `writer` launcher and `mcp`, with the vault, chat and key in its environment.
 //! - [`ToolsAdapter`]: how a backend names the tools, takes the server and lets the read tools
 //!   run without a prompt. One implementation per backend, next to its `RoleAdapter` (Claude:
 //!   `claude_adapter::ClaudeAdapter`).
@@ -11,6 +11,7 @@
 //! The server is one more for the backend to start, added next to whatever the user's own
 //! settings define; no config file of the user is read or written.
 
+use super::tool_keys::ToolKeys;
 use super::tool_table::ToolTable;
 use crate::cli::mcp::{self, ToolSpec};
 use std::path::Path;
@@ -31,30 +32,49 @@ pub fn server_key(name: &str) -> String {
         .collect()
 }
 
-/// The server a chat is given: the launcher and its arguments, with no backend's config format.
+/// The server a chat is given: the launcher, its arguments and its environment, with no backend's
+/// config format. The arguments are always `["mcp"]` (ADR 2026-12-02, decision D2): the vault, the
+/// chat, the chat's key and the backend's native tools go through the environment, so the entry
+/// an administrator puts in an allowlist is the same for every vault and chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriterServer {
     pub command: String,
     pub args: Vec<String>,
+    /// `WRITER_VAULT`, and for a per-chat server `WRITER_CHAT` and `WRITER_CHAT_KEY` (the key of
+    /// the server's own route), and `WRITER_MCP_NATIVE` for a backend with plugin tools. Debug of
+    /// the server never prints a value.
+    pub env: Vec<(String, String)>,
 }
 
 /// `vault=<root>` as the CLI grammar reads it: `\` is an escape there, so a backslash in the
-/// path is doubled (it only occurs in Windows paths).
-fn vault_arg(root: &str) -> String {
+/// path is doubled (it only occurs in Windows paths). For a plugin's own `writer` commands: the
+/// server itself gets the vault in its environment.
+pub(crate) fn vault_arg(root: &str) -> String {
     format!("vault={}", root.replace('\\', "\\\\"))
 }
+
+/// The arguments of every Writer server: the command, nothing else.
+const SERVER_ARGS: [&str; 1] = ["mcp"];
 
 impl WriterServer {
     /// The server for the `writer` launcher (`cli_launcher`, the app binary under its CLI name)
     /// and the vault root. `None` when either path is not plain text the CLI can be given.
     pub fn new(launcher: &Path, root: &Path) -> Option<Self> {
-        Self::for_chat(launcher, root, None)
+        Self::build(launcher, root, None, false)
     }
 
-    /// The server of one chat: `mcp chat=<id>` ties the requests the server makes of the app (a
-    /// request for a secret) to that chat's card. The id is a UUID; anything else gives no server.
-    pub fn for_chat(launcher: &Path, root: &Path, chat: Option<&str>) -> Option<Self> {
-        if chat.is_some_and(|c| !c.chars().all(|c| c.is_ascii_hexdigit() || c == '-')) {
+    /// The one builder: [`WriterServer::new`], a chat's server (`chat` ties the requests the server
+    /// makes of the app to that chat's card; the id is a UUID, anything else gives no server) and
+    /// the server of a backend that serves the chat-bound tools itself, as its plugin's
+    /// (`ToolsAdapter::native_chat_bound`: `native` leaves them out of the server's list, so each
+    /// tool has one route, ADR 2026-12-02).
+    pub(crate) fn build(
+        launcher: &Path,
+        root: &Path,
+        chat: Option<&WiredChat>,
+        native: bool,
+    ) -> Option<Self> {
+        if chat.is_some_and(|c| !crate::cli::is_chat_id(&c.id)) {
             return None;
         }
         let (command, root) = (launcher.to_str()?, root.to_str()?);
@@ -64,14 +84,53 @@ impl WriterServer {
         {
             return None;
         }
+        let mut env = vec![(crate::cli::vault::VAULT_ENV.to_string(), root.to_string())];
+        if let Some(c) = chat {
+            env.push((crate::cli::CHAT_ENV.to_string(), c.id.clone()));
+            env.push((crate::cli::CHAT_KEY_ENV.to_string(), c.keys.agent.clone()));
+        }
+        if native {
+            env.push((
+                crate::cli::mcp::NATIVE_ENV.to_string(),
+                mcp::NATIVE_CHAT_BOUND.to_string(),
+            ));
+        }
         Some(WriterServer {
             command: command.to_string(),
-            // `vault=` has to come first, then the command (the CLI's grammar)
-            args: [vault_arg(root), "mcp".to_string()]
-                .into_iter()
-                .chain(chat.map(|c| format!("chat={c}")))
-                .collect(),
+            args: SERVER_ARGS.map(String::from).to_vec(),
+            env,
         })
+    }
+
+    /// The value of one environment variable of the server.
+    pub fn env_value(&self, name: &str) -> Option<&str> {
+        self.env
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// The entry of Writer's server as an administrator would put it in an MCP allowlist (ADR
+/// 2026-12-02): the name every policy knows it by, the launcher (the stable path Writer keeps in
+/// its app data folder, `cli_launcher`) and its arguments, the same for every vault and chat. A
+/// server is named `writer` only; no other name or wrapper is ever used.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct WriterServerEntry {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+impl WriterServer {
+    /// [`WriterServerEntry`] of this server: its launcher and arguments, never its environment.
+    pub fn entry(&self) -> WriterServerEntry {
+        WriterServerEntry {
+            name: mcp::SERVER_NAME.to_string(),
+            command: self.command.clone(),
+            args: self.args.clone(),
+        }
     }
 }
 
@@ -85,6 +144,11 @@ pub enum Launch {
     Env(Vec<(String, String)>),
     /// A fragment for the backend's own config, merged by the spawner.
     Config(String),
+    /// A flag whose value is the PATH of a file holding `content`: for a config that carries keys
+    /// (Claude's `--mcp-config`), which never sit in an argument list where any process of the user
+    /// can read them (ADR 2026-12-02, D4). The spawner writes the file (`McpWiring::materialize`)
+    /// and the argv gets the path; an argv built from this launch as it is refuses.
+    ArgvFile { flag: String, content: String },
 }
 
 /// One backend's translation of Writer's server. Pure: no IO, no Tauri. Small on purpose: a
@@ -114,11 +178,17 @@ pub trait ToolsAdapter: std::fmt::Debug {
         format!("{}*", self.server_prefix(server))
     }
     /// Does the backend start its own copy of Writer's server for each chat (Claude: one process per
-    /// chat)? Only then can the server carry its chat's id (`mcp chat=<id>`). A backend whose one
+    /// chat)? Only then can the server carry its chat's id and key (`WRITER_CHAT`, `WRITER_CHAT_KEY` in its environment). A backend whose one
     /// server serves every chat of a vault (OpenCode) says no: a chat id baked into it would send
     /// a request to whichever chat started it first, so its requests name no chat and a card is
     /// never opened for them.
     fn server_per_chat(&self) -> bool {
+        false
+    }
+    /// Does the backend serve the chat-bound tools (`CommandSpec::chat_bound`) as tools of its own
+    /// plugin, the ones the shared server cannot tie to a chat (OpenCode)? Then Writer's MCP
+    /// server leaves them out. Claude's server is one per chat: it serves them all.
+    fn native_chat_bound(&self) -> bool {
         false
     }
     /// How the backend is handed the server.
@@ -138,9 +208,93 @@ pub struct McpWiring {
     /// its own rule syntax, with the shell tool its table names; empty when the person lets the
     /// shell keep them or no feature asks (ADR 2026-12-01).
     pub shell_denied: Vec<String>,
+    /// The chat this start is for, with the keys of its processes: only where the backend starts a
+    /// process per chat (Claude), the same condition as the server's own `WRITER_CHAT`. `None` for a
+    /// backend whose one server serves every chat (its key is the server's).
+    pub chat: Option<WiredChat>,
+    /// The tools that matter without the server, as the shell takes them (`tool_route::shell_forms`):
+    /// what the note says when Claude's `init` reports the server is not connected. Filled by the
+    /// session start, which may read settings; empty when the route is never the shell.
+    pub shell_forms: Vec<String>,
+}
+
+/// A chat's id with the keys of the processes of this start (`tool_keys`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WiredChat {
+    pub id: String,
+    pub keys: ToolKeys,
+}
+
+/// The folder of the files that carry keys, inside the app data folder: owner only (0700).
+const RUN_DIR: &str = "agent-run";
+
+/// Start of a launch: the run folder is emptied by removing it and made again, owner only (0700).
+/// Nothing in it survives a start (a file a crash left included), and nothing is LISTED to find
+/// out: `remove_dir_all` does not follow a link (a link in its place is removed itself, never its
+/// target), so a link planted in the app data folder cannot make Writer delete what it points at.
+/// Writer deletes only the paths it recorded (`McpWiring::materialize`, `stdio_transport`).
+pub fn reset_private_dir(app_data: &Path) -> std::io::Result<()> {
+    let dir = app_data.join(RUN_DIR);
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    make_private_dir(&dir)
+}
+
+fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(dir)
+    }
+}
+
+/// `<app data>/agent-run` as a plain folder: made (0700) when it is not there, refused when a link
+/// or a file is in its place. Never chmod: a folder that is there is the one [`reset_private_dir`]
+/// made at the start.
+pub fn private_dir(app_data: &Path) -> Result<std::path::PathBuf, String> {
+    let dir = app_data.join(RUN_DIR);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Err("the run folder is not a plain folder".into()),
+        Err(_) => {
+            make_private_dir(&dir).map_err(|_| "the run folder could not be made".to_string())?;
+        }
+    }
+    Ok(dir)
 }
 
 impl McpWiring {
+    /// This wiring with its file launch written: the content goes to a 0600 file in the run folder
+    /// of `app_data` and the launch becomes the flag and its path. Returns the file so the spawner
+    /// can delete it once the process has read it. A wiring with no file launch is returned as it is.
+    pub fn materialize(
+        &self,
+        app_data: &Path,
+    ) -> Result<(McpWiring, Option<std::path::PathBuf>), String> {
+        let Launch::ArgvFile { flag, content } = &self.launch else {
+            return Ok((self.clone(), None));
+        };
+        let dir = private_dir(app_data)?;
+        let name = format!("mcp-{}.json", uuid::Uuid::new_v4().simple());
+        crate::plugins::write_atomic_private(&dir, &name, content.as_bytes(), 0o600)?;
+        let path = dir.join(name);
+        let mut wired = self.clone();
+        wired.launch = Launch::Argv(vec![flag.clone(), path.to_string_lossy().into_owned()]);
+        Ok((wired, Some(path)))
+    }
+
+    pub fn with_shell_forms(mut self, forms: Vec<String>) -> Self {
+        self.shell_forms = forms;
+        self
+    }
+
     pub fn with_shell_denied(mut self, patterns: Vec<String>) -> Self {
         self.shell_denied = patterns;
         self
@@ -219,8 +373,13 @@ pub fn wiring_for_chat(
     root: &Path,
     chat: Option<&str>,
 ) -> Option<McpWiring> {
-    let server =
-        WriterServer::for_chat(launcher, root, chat.filter(|_| adapter.server_per_chat()))?;
+    let chat = chat
+        .filter(|_| adapter.server_per_chat())
+        .map(|id| WiredChat {
+            id: id.to_string(),
+            keys: ToolKeys::random(),
+        });
+    let server = WriterServer::build(launcher, root, chat.as_ref(), adapter.native_chat_bound())?;
     Some(McpWiring {
         launch: adapter.launch(&server),
         // the reads, and the writes whose approval is the app's own card (a call reaches the app
@@ -231,6 +390,8 @@ pub fn wiring_for_chat(
             .chain(adapter.read_rules(&mcp::app_approved_tools()))
             .collect(),
         shell_denied: Vec::new(),
+        chat,
+        shell_forms: Vec::new(),
     })
 }
 
@@ -238,7 +399,17 @@ pub fn wiring_for_chat(
 /// the environment. It proves the seam: nothing but this implementation knows its formats.
 #[cfg(test)]
 #[derive(Debug)]
-pub(crate) struct FakeAdapter;
+pub(crate) struct FakeAdapter {
+    /// One server per chat (Claude's shape), or ONE server for every chat of a vault, whose
+    /// requests name the backend's session instead (OpenCode's shape).
+    pub per_chat: bool,
+}
+
+#[cfg(test)]
+impl FakeAdapter {
+    pub(crate) const PER_CHAT: FakeAdapter = FakeAdapter { per_chat: true };
+    pub(crate) const SHARED: FakeAdapter = FakeAdapter { per_chat: false };
+}
 
 #[cfg(test)]
 impl ToolsAdapter for FakeAdapter {
@@ -251,11 +422,11 @@ impl ToolsAdapter for FakeAdapter {
     }
 
     fn server_per_chat(&self) -> bool {
-        true
+        self.per_chat
     }
 
     fn launch(&self, server: &WriterServer) -> Launch {
-        Launch::Env(vec![("WRITER_MCP".into(), server.args.join(" "))])
+        Launch::Env(server.env.clone())
     }
 
     fn read_rules(&self, tools: &[ToolSpec]) -> Vec<String> {
@@ -435,6 +606,8 @@ mod tests {
             launch: Launch::Env(vec![]),
             allowed: vec![],
             shell_denied: vec!["python".into(), "python *".into()],
+            chat: None,
+            shell_forms: Vec::new(),
         };
         let with = shell_deny_patterns(Some(&wiring));
         assert_eq!(&with[..2], ["python", "python *"]);
@@ -455,6 +628,70 @@ mod tests {
     use super::*;
     use crate::agent::roles::RoleAdapter;
     use std::path::PathBuf;
+
+    /// T1: the run folder is reset at a start without listing it, and a link in its place is
+    /// removed itself: what it pointed at keeps every file, old or new.
+    #[cfg(unix)]
+    #[test]
+    fn resetting_the_run_folder_never_touches_what_a_planted_link_points_at() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let old = target.path().join("old.json");
+        std::fs::write(&old, "precious").unwrap();
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        std::os::unix::fs::symlink(target.path(), data.path().join("agent-run")).unwrap();
+        // a materialize through the link is refused, and writes nothing there
+        let w = wiring_for_chat(
+            &crate::agent::claude_adapter::ClaudeAdapter,
+            Path::new("/bin/writer"),
+            Path::new("/v"),
+            Some("0b6f3c1e-2a4d-4f7a-9c1e-3d5b7a9c1e2f"),
+        )
+        .unwrap();
+        assert!(w.materialize(data.path()).is_err());
+        assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 1);
+        // the reset removes the link, not the target, and leaves a plain 0700 folder
+        reset_private_dir(data.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "precious");
+        assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 1);
+        let meta = std::fs::symlink_metadata(data.path().join("agent-run")).unwrap();
+        assert!(meta.is_dir() && !meta.file_type().is_symlink());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        // a folder with files in it (a crash's) is emptied; a later materialize makes its own file
+        let stale = data.path().join("agent-run/mcp-stale.json");
+        std::fs::write(&stale, "{}").unwrap();
+        reset_private_dir(data.path()).unwrap();
+        assert!(!stale.exists());
+        let (_, file) = w.materialize(data.path()).unwrap();
+        let file = file.expect("a file");
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // another file already there is never listed or removed by a materialize
+        let other = data.path().join("agent-run/not-ours.txt");
+        std::fs::write(&other, "x").unwrap();
+        w.materialize(data.path()).unwrap();
+        assert!(other.exists());
+    }
+
+    /// A chat with a known key for the server (the shell's key is another one).
+    fn wired(id: &str, agent_key: &str) -> WiredChat {
+        WiredChat {
+            id: id.into(),
+            keys: ToolKeys {
+                agent: agent_key.into(),
+                shell: format!("{agent_key}-shell"),
+            },
+        }
+    }
 
     /// The Rust files that are not tests, with the text before their test module.
     fn production_sources(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
@@ -495,14 +732,21 @@ mod tests {
 
     #[test]
     fn a_wiring_is_what_its_adapter_makes_of_the_server() {
-        let w = wiring(&FakeAdapter, Path::new("/bin/writer"), Path::new("/v")).unwrap();
+        let w = wiring(
+            &FakeAdapter::PER_CHAT,
+            Path::new("/bin/writer"),
+            Path::new("/v"),
+        )
+        .unwrap();
         assert_eq!(
             w.launch,
-            Launch::Env(vec![("WRITER_MCP".into(), "vault=/v mcp".into())])
+            Launch::Env(vec![("WRITER_VAULT".into(), "/v".into())])
         );
         assert!(w.allowed.contains(&"writer.search".to_string()));
         assert!(!w.allowed.contains(&"writer.create".to_string()));
-        assert!(FakeAdapter.capability("read") != FakeAdapter.capability("edit"));
+        assert!(
+            FakeAdapter::PER_CHAT.capability("read") != FakeAdapter::PER_CHAT.capability("edit")
+        );
     }
 
     /// ADR 2026-12-02 Addendum: a tool whose approval is the app's own card is in the main agent's
@@ -513,7 +757,12 @@ mod tests {
     fn a_tool_the_app_approves_is_allowed_for_the_main_agent_only() {
         use crate::agent::claude_adapter::ClaudeAdapter;
         let claude = wiring(&ClaudeAdapter, Path::new("/bin/writer"), Path::new("/v")).unwrap();
-        let fake = wiring(&FakeAdapter, Path::new("/bin/writer"), Path::new("/v")).unwrap();
+        let fake = wiring(
+            &FakeAdapter::PER_CHAT,
+            Path::new("/bin/writer"),
+            Path::new("/v"),
+        )
+        .unwrap();
         for tool in ["skill_create", "skill_update", "skill_run"] {
             assert!(
                 claude.allowed.contains(&format!("mcp__writer__{tool}")),
@@ -530,46 +779,151 @@ mod tests {
     }
 
     #[test]
-    fn the_server_runs_the_launcher_on_the_vault() {
+    fn the_server_runs_the_launcher_with_the_vault_in_its_environment() {
         let s =
             WriterServer::new(Path::new("/data/bin/writer"), Path::new("/Users/me/Notes")).unwrap();
         assert_eq!(s.command, "/data/bin/writer");
-        assert_eq!(s.args, ["vault=/Users/me/Notes", "mcp"]);
+        assert_eq!(s.args, ["mcp"]);
+        assert_eq!(s.env_value("WRITER_VAULT"), Some("/Users/me/Notes"));
+        assert_eq!(s.env_value("WRITER_CHAT"), None);
     }
 
+    /// The vault is a value of the environment (a path with spaces, quotes or `=` is just text
+    /// there), and the CLI reads it as the default vault of `writer mcp`.
     #[test]
-    fn the_vault_argument_survives_the_cli_grammar() {
-        use crate::cli::args::parse;
-        for root in ["/a b/c=d", "C:\\Users\\n\\Notes", "/we\"ird"] {
-            let s = WriterServer::new(Path::new("/bin/writer"), Path::new(root)).unwrap();
-            let inv = parse(&s.args).unwrap();
-            assert_eq!(inv.vault.as_deref(), Some(root), "{root}");
-            assert_eq!(inv.command, "mcp");
+    fn the_vault_variable_is_the_one_the_cli_reads() {
+        let base = tempfile::tempdir().unwrap();
+        for name in ["a b=c", "we\"ird"] {
+            let root = base.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            let s = WriterServer::new(Path::new("/bin/writer"), &root).unwrap();
+            let got = crate::cli::vault::default_vault(
+                s.env_value(crate::cli::vault::VAULT_ENV)
+                    .map(std::ffi::OsStr::new),
+                Path::new("/"),
+            );
+            assert_eq!(got.as_deref().ok(), Some(root.as_path()), "{name}: {got:?}");
         }
     }
 
     #[test]
-    fn a_chats_server_carries_its_chat_id_for_every_backend() {
+    fn a_chats_server_carries_its_chat_and_key_in_its_environment_for_every_backend() {
         let chat = "0b6f3c1e-2a4d-4f7a-9c1e-3d5b7a9c1e2f";
-        let s =
-            WriterServer::for_chat(Path::new("/bin/writer"), Path::new("/v"), Some(chat)).unwrap();
-        assert_eq!(s.args, ["vault=/v", "mcp", &format!("chat={chat}")]);
+        let tie = wired(chat, "the-key");
+        let s = WriterServer::build(Path::new("/bin/writer"), Path::new("/v"), Some(&tie), false)
+            .unwrap();
+        assert_eq!(s.args, ["mcp"]);
+        assert_eq!(s.env_value("WRITER_CHAT"), Some(chat));
+        assert_eq!(s.env_value("WRITER_CHAT_KEY"), Some("the-key"));
         let w = wiring_for_chat(
-            &FakeAdapter,
+            &FakeAdapter::PER_CHAT,
             Path::new("/bin/writer"),
             Path::new("/v"),
             Some(chat),
         )
         .unwrap();
-        assert_eq!(
-            w.launch,
-            Launch::Env(vec![(
-                "WRITER_MCP".into(),
-                format!("vault=/v mcp chat={chat}")
-            )])
+        let Launch::Env(env) = &w.launch else {
+            panic!("env")
+        };
+        let chat_env: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(chat_env, ["WRITER_VAULT", "WRITER_CHAT", "WRITER_CHAT_KEY"]);
+        // the key of the server is the wiring's `agent` key, and the shell's is another one
+        let live = w.chat.as_ref().unwrap();
+        assert!(env.contains(&("WRITER_CHAT_KEY".into(), live.keys.agent.clone())));
+        assert_ne!(live.keys.agent, live.keys.shell);
+        // a chat id the CLI could misread gives no server
+        let bad = wired("a b", "k");
+        assert!(WriterServer::build(Path::new("/b"), Path::new("/v"), Some(&bad), false).is_none());
+        // the keys are new for every start
+        let again = wiring_for_chat(
+            &FakeAdapter::PER_CHAT,
+            Path::new("/bin/writer"),
+            Path::new("/v"),
+            Some(chat),
+        )
+        .unwrap();
+        assert_ne!(again.chat.unwrap().keys, live.keys.clone());
+    }
+
+    /// Debug output of a wiring never shows a key.
+    #[test]
+    fn a_wirings_debug_output_has_no_key() {
+        let w = wiring_for_chat(
+            &FakeAdapter::PER_CHAT,
+            Path::new("/bin/writer"),
+            Path::new("/v"),
+            Some("0b6f3c1e-2a4d-4f7a-9c1e-3d5b7a9c1e2f"),
+        )
+        .unwrap();
+        let keys = w.chat.as_ref().unwrap().keys.clone();
+        let shown = format!("{:?}", w.chat);
+        assert!(
+            !shown.contains(&keys.agent) && !shown.contains(&keys.shell),
+            "{shown}"
         );
-        // a chat id the CLI grammar could misread gives no server
-        assert!(WriterServer::for_chat(Path::new("/b"), Path::new("/v"), Some("a b")).is_none());
+    }
+
+    /// ADR 2026-12-02: the one name is `writer`, and no code path hands the server over under
+    /// another name or inside a plugin's `.mcp.json` to get past a policy that blocks it. The
+    /// wiring holds one server, named by the one `SERVER_NAME` (OpenCode's twin is in its
+    /// adapter's tests; the session bundle is held to the same by `managed_skills::bundle_dir`).
+    #[test]
+    fn the_server_is_handed_over_as_writer_and_never_under_another_name() {
+        use crate::agent::claude_adapter::ClaudeAdapter;
+        let w = wiring_for_chat(
+            &ClaudeAdapter,
+            Path::new("/bin/writer"),
+            Path::new("/v"),
+            Some("0b6f3c1e-2a4d-4f7a-9c1e-3d5b7a9c1e2f"),
+        )
+        .unwrap();
+        let Launch::ArgvFile { content, .. } = &w.launch else {
+            panic!("a config file")
+        };
+        let v: serde_json::Value = serde_json::from_str(content).unwrap();
+        let names: Vec<&String> = v["mcpServers"].as_object().unwrap().keys().collect();
+        assert_eq!(names, [mcp::SERVER_NAME]);
+    }
+
+    /// ADR 2026-12-02, D2: the entry an administrator allowlists is the launcher and `["mcp"]`,
+    /// identical for every vault and chat; nothing of a vault, chat or key is in it.
+    #[test]
+    fn the_entry_for_an_administrator_is_the_same_for_every_chat_and_vault() {
+        let launcher = Path::new("/data/bin/writer");
+        let chat = wired;
+        let entries: Vec<WriterServerEntry> = [
+            (
+                "/Users/me/Notes",
+                Some(chat("0b6f3c1e-2a4d-4f7a-9c1e-3d5b7a9c1e2f", "k1")),
+            ),
+            (
+                "/Users/me/Notes",
+                Some(chat("1c7a4d2f-3b5e-4a8b-8d2f-4e6c8b0d2f3a", "k2")),
+            ),
+            (
+                "/Users/me/Other Vault",
+                Some(chat("1c7a4d2f-3b5e-4a8b-8d2f-4e6c8b0d2f3a", "k3")),
+            ),
+            ("/elsewhere", None),
+        ]
+        .into_iter()
+        .map(|(root, tie)| {
+            WriterServer::build(launcher, Path::new(root), tie.as_ref(), false)
+                .unwrap()
+                .entry()
+        })
+        .collect();
+        let expected = WriterServerEntry {
+            name: "writer".into(),
+            command: "/data/bin/writer".into(),
+            args: vec!["mcp".into()],
+        };
+        assert!(entries.iter().all(|e| *e == expected), "{entries:?}");
+        // the native switch is the environment's too: the entry of OpenCode's server is the same
+        let native = WriterServer::build(launcher, Path::new("/v"), None, true).unwrap();
+        assert_eq!(native.entry(), expected);
+        assert_eq!(native.env_value("WRITER_MCP_NATIVE"), Some("chat-bound"));
     }
 
     #[test]

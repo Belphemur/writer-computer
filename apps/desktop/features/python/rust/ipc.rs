@@ -6,7 +6,9 @@
 //! its caller, whoever holds the socket's token: the values exist only inside the run. Logs and
 //! errors carry names and counts, never a value.
 
-use crate::ipc::{boxed, Call, ErrorCode, IpcCommand, IpcError, RunApproval, VaultRule};
+use crate::ipc::{
+    boxed, identity, Call, ErrorCode, IpcCommand, IpcError, RunApproval, ToolBinding, VaultRule,
+};
 use crate::pysandbox::app_run;
 use crate::pysandbox::secrets::{self as engine, Approver, Denied, RunCall, SecretPairs};
 use serde_json::{json, Value};
@@ -22,17 +24,57 @@ pub static COMMANDS: &[IpcCommand] = &[
     IpcCommand {
         feature: Some("python"),
         timeout: app_run::RUN_WAIT,
+        tools: &[ToolBinding {
+            tool: "run_python_online",
+            selector: None,
+            keys: &["code", "dependencies", "files", "timeout", "secrets"],
+            normalize: run_text,
+        }],
         ..IpcCommand::core(RUN_ONLINE, VaultRule::MustBeOpen, |c| boxed(run_online(c)))
     },
     IpcCommand {
         feature: Some("python"),
+        tools: &[ToolBinding {
+            tool: "list_secrets",
+            selector: None,
+            keys: &[],
+            normalize: identity,
+        }],
         ..IpcCommand::core(LIST, VaultRule::MustBeOpen, |c| boxed(list(c)))
     },
     IpcCommand {
         feature: Some("python"),
+        tools: &[ToolBinding {
+            tool: "ask_user_for_secret",
+            selector: None,
+            keys: &["name", "reason", "hint"],
+            normalize: ask_text,
+        }],
         ..IpcCommand::core(ASK, VaultRule::MustBeOpen, |c| boxed(ask(c)))
     },
 ];
+
+/// What the online run does to its arguments before using them: the secret names are split, put in
+/// order and de-duplicated (the CLI hands the app the parsed set), so the model's text and the
+/// request compare alike.
+fn run_text(key: &str, text: String) -> String {
+    if key != "secrets" {
+        return text;
+    }
+    let mut names = crate::secret_consumers::split_names(&text);
+    names.sort();
+    names.dedup();
+    names.join("\n")
+}
+
+/// The CLI trims the name it asks the user for.
+fn ask_text(key: &str, text: String) -> String {
+    if key == "name" {
+        text.trim().to_string()
+    } else {
+        text
+    }
+}
 
 /// Longest reason and hint a card shows: they are the agent's words, read by the user.
 const MAX_REASON: usize = 400;
@@ -69,25 +111,18 @@ fn store_error(_: String) -> IpcError {
     )
 }
 
-/// `chat`. The names the agent may use in this chat's project. Names only, never a value.
+/// `chat` or `session`. The names the agent may use in this chat's project. Names only, never a
+/// value. A tool of the agent: the chat is always told (a chat or a session that is not live, or a
+/// key that is not the chat's, is refused), never guessed from a running turn.
 async fn list(call: Call) -> Result<Value, IpcError> {
     call.only_args(&["chat"])?;
-    // no chat to tell (a shared server with none or several turns running): the project is
-    // unknown, so a secret limited to some projects is not listed
-    let named = call.str_arg("chat")?.is_some_and(|c| !c.is_empty());
-    let project = match call.chat() {
-        Ok(c) => Some(c.project().to_string_lossy().into_owned()),
-        Err(e) if named => return Err(e),
-        Err(_) => None,
-    };
+    let project = call.chat()?.project().to_string_lossy().into_owned();
     let host = call.host.clone();
     let rows = tokio::task::spawn_blocking(move || {
         let store = host.secrets().ok_or_else(|| "no store".to_string())?;
-        // without a chat to tell, the project is unknown: a secret limited to some projects is
-        // not listed (the run would refuse it)
         Ok::<_, String>(
             store
-                .names_granted_in(&engine::CONSUMER, project.as_deref())?
+                .names_granted_in(&engine::CONSUMER, Some(project.as_str()))?
                 .into_iter()
                 .map(|name| json!({ "name": name }))
                 .collect::<Vec<_>>(),
@@ -141,6 +176,7 @@ async fn ask(call: Call) -> Result<Value, IpcError> {
 struct AppApprover {
     host: Arc<dyn crate::ipc::Host>,
     chat: Arc<dyn crate::ipc::ChatHandle>,
+    route: crate::ipc::ToolRoute,
 }
 
 impl Approver for AppApprover {
@@ -164,6 +200,7 @@ impl Approver for AppApprover {
             names: call.names,
             digest: call.digest,
             input,
+            route: self.route,
         }) {
             Ok(true) => Ok(values),
             Ok(false) => Err(Denied::Waiting),
@@ -198,7 +235,7 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
     }
     let timeout = crate::pysandbox::parse_timeout(call.str_arg("timeout")?)
         .map_err(IpcError::invalid_args)?;
-    let chat = call.chat()?;
+    let (chat, route) = call.chat_routed()?;
     let request = crate::pysandbox::Request {
         code,
         dependencies: call.str_arg("dependencies")?.unwrap_or("").to_string(),
@@ -223,6 +260,7 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
             approver: Some(Box::new(AppApprover {
                 host: call.host.clone(),
                 chat,
+                route,
             })),
         },
     )

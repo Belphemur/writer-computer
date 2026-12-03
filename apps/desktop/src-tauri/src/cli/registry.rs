@@ -58,15 +58,27 @@ pub struct CommandSpec {
     /// `secrets`). The agent's permission card reads it from the registry, so it names the secrets
     /// a call uses and remembers "Always allow" per secret without knowing any one tool.
     pub secret_param: Option<&'static str>,
-    /// Served by `writer mcp` only: run from a shell it is refused. A tool that opens a card in
-    /// the chat that owns the server (`ask_user_for_secret`) must not be reachable from a shell.
-    pub mcp_only: bool,
+    /// A tool of the agent, not a command for a person: it needs the Writer chat that runs the
+    /// agent (a card opens in that chat). Served on any route that carries the chat (the MCP
+    /// server, OpenCode's plugin tool, the `writer` command in a shell Writer started for a chat:
+    /// `WRITER_CHAT`), refused from any other shell (ADR 2026-12-02 "Deliver Writer's tools as
+    /// each backend's own plugin").
+    pub agent_only: bool,
     /// A write that does not change anything by itself: the call goes to the running app, which
     /// shows the user a card and writes only when the user approves (`skill_create`, `skill_run`).
     /// The backend therefore never asks, in any permission mode: Claude lists the tool in its
     /// allowed tools, OpenCode answers it itself. It is still a write for read-only roles and for
     /// Plan mode, which never get it.
     pub approves_in_app: bool,
+}
+
+impl CommandSpec {
+    /// Does a call need the chat that makes it (a card in that chat, a secret named by a run)?
+    /// What OpenCode serves as its plugin's tools instead of through the shared MCP server, whose
+    /// requests do not name a chat (ADR 2026-12-02).
+    pub fn chat_bound(&self) -> bool {
+        self.agent_only || self.secret_param.is_some()
+    }
 }
 
 pub(crate) const fn p(name: &'static str, desc: &'static str) -> ParamSpec {
@@ -182,7 +194,7 @@ macro_rules! cmd {
             gate: None,
             mcp_default_flags: &[],
             secret_param: None,
-            mcp_only: false,
+            agent_only: false,
             approves_in_app: false,
         }
     };
@@ -839,13 +851,29 @@ pub static COMMANDS: &[CommandSpec] = &[
     cmd!(
         "mcp",
         "Meta",
-        "Serve the commands as MCP tools on stdin and stdout, for an agent (one vault; not a tool itself)",
-        &[p("chat", "the Writer chat this server belongs to (set by Writer; ties a request for a secret to that chat)")],
+        "Serve the commands as MCP tools on stdin and stdout, for an agent (one vault, from WRITER_VAULT or vault=; not a tool itself)",
+        NO_PARAMS,
         NO_FLAGS,
         NO_FORMATS,
         None,
         reads,
         mcp::run
+    ),
+    cmd!(
+        "tool",
+        "Meta",
+        "Run one tool of the agent with its arguments as a JSON object, for a backend plugin that serves it (one vault; not a tool itself)",
+        &[
+            req("name", "the tool's name, like skill_run"),
+            req("session", "the backend's session id the call is made in (set by Writer's plugin; the app maps it to the chat)"),
+            req("call", "the id of the tool call the plugin is running (set by Writer's plugin; the app serves it once, while it runs)"),
+            reqj("arguments", "the tool's arguments as one JSON object, or - for standard input"),
+        ],
+        NO_FLAGS,
+        NO_FORMATS,
+        None,
+        reads,
+        mcp::run_tool
     ),
     cmd!(
         "help",
@@ -874,10 +902,10 @@ pub static COMMANDS: &[CommandSpec] = &[
 /// Every command: the core table followed by the ones features contribute
 /// (`features::Feature::cli_commands`). This, not `COMMANDS`, is what `find`, `help` and dispatch
 /// read.
-/// The commands a shell can run: [`commands`] without the tools only `writer mcp` serves
-/// (`CommandSpec::mcp_only`). What the CLI skill and its reference list.
+/// The commands a person can run in a shell: [`commands`] without the tools of the agent
+/// (`CommandSpec::agent_only`, refused outside a chat). What `help` and the CLI skill's reference list.
 pub fn shell_commands() -> impl Iterator<Item = &'static CommandSpec> {
-    commands().filter(|c| !c.mcp_only)
+    commands().filter(|c| !c.agent_only)
 }
 
 pub fn commands() -> impl Iterator<Item = &'static CommandSpec> {

@@ -12,13 +12,16 @@
 //! * `server.rs` — the accept loop and the guards a request meets
 //! * `client.rs` — the blocking client of the `writer` CLI
 //! * `host.rs` — the port to the running app
+//! * `peer.rs` — who is on the other end: the process tree a chat-bound call must come from
 //! * `bridge.rs` — asking a window's web half and waiting for its answer
 
 pub mod bridge;
+pub mod call_digest;
 pub mod client;
 pub mod commands;
 pub mod endpoint;
 pub mod host;
+pub mod peer;
 pub mod protocol;
 pub mod registry;
 pub mod server;
@@ -26,8 +29,20 @@ pub mod server;
 mod windows;
 
 #[cfg(test)]
+mod route_tests;
+#[cfg(test)]
 mod tests;
 
-pub use host::{BoxFuture, ChatHandle, Host, RunApproval};
+/// The reserved argument with the backend's session id (OpenCode's plugin tool), in place of `chat`.
+pub const SESSION_ARG: &str = "session";
+/// The reserved argument with the chat's capability key (ADR 2026-12-02, decision D1): the secret
+/// Writer gave the process it started for that chat. [`Call::chat`] serves a chat-bound call only
+/// when the chat and the key match, so a chat id read from the vault's files is no authority.
+pub const CHAT_KEY_ARG: &str = "chat_key";
+/// The reserved argument with the id of the plugin tool call that makes the request (ADR
+/// 2026-12-02 D6): with `session` it must name a `writer_<tool>` part the app's own OpenCode event
+/// stream shows running for that session, and it is served once.
+pub const CALL_ARG: &str = "call";
+pub use host::{BoxFuture, ChatHandle, Host, RunApproval, ToolRoute};
 pub use protocol::{ErrorCode, IpcError};
-pub use registry::{boxed, Call, IpcCommand, Registry, VaultRule};
+pub use registry::{boxed, identity, Call, IpcCommand, Registry, ToolBinding, VaultRule};

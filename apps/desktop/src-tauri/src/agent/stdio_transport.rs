@@ -24,6 +24,7 @@ use super::claude_stream::{
 use super::env;
 use super::events::*;
 use super::permission_update::updated_permissions;
+use super::tool_keys::ToolKeys;
 use super::transport::{
     Close, Delivery, Ended, Inbound, LaunchConfig, LiveChange, Mapped, Message, ModelChange,
     Outbound, PermissionReply, Phrases, Receipt, SpawnError, StartRequest, Transport,
@@ -35,6 +36,7 @@ use base64::Engine as _;
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Weak};
@@ -116,6 +118,14 @@ static PHRASES: Phrases = Phrases {
     no_answer: "the CLI did not answer",
 };
 
+/// Deletes the file that held a start's key. A failure is no one's business: the folder is the
+/// app's own and the next start tries again.
+fn discard(path: Option<&Path>) {
+    if let Some(p) = path {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 /// What the mapper and the control requests keep between lines of one process.
 struct State {
     /// The generation of the process this state belongs to.
@@ -130,6 +140,12 @@ struct State {
     stderr: Vec<u8>,
     /// Reads the process's stderr for the policy warning, once per process.
     policy: PolicyWatch,
+    /// The keys of the process this state belongs to (ADR 2026-12-02): what the socket checks a
+    /// chat-bound call against. Replaced at every start, never logged.
+    keys: Option<ToolKeys>,
+    /// The MCP config file of this process (it holds the server's key), until `init` shows the
+    /// CLI has read it.
+    mcp_file: Option<PathBuf>,
     /// Numbers the control requests (`req_<kind>_<n>`).
     counter: u64,
     /// `cancel_async_message` requests waiting for their answer, by request id.
@@ -195,6 +211,8 @@ pub fn connect(init: TransportInit) -> Result<Arc<dyn Transport>, String> {
             mapper: ClaudeStreamMapper::new(),
             stderr: Vec::new(),
             policy: PolicyWatch::default(),
+            keys: None,
+            mcp_file: None,
             counter: 0,
             cancel_waits: HashMap::new(),
             model_request: None,
@@ -432,7 +450,16 @@ impl StdioTransport {
             if line.contains("\"control_response\"") {
                 self.on_control_response(&mut st, gen, line, &mut events);
             }
-            st.mapper.map_line(line)
+            let out = st.mapper.map_line(line);
+            // `init`: the CLI has read its config, the file with the key is not needed any more
+            if out
+                .events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::SessionStarted { .. }))
+            {
+                discard(st.mcp_file.take().as_deref());
+            }
+            out
         };
         if let Some(id) = out.unsupported_control_request {
             // never leave the CLI waiting
@@ -568,6 +595,20 @@ impl Transport for StdioTransport {
             .chain(&launch.skills)
             .cloned()
             .collect();
+        // the MCP config carries the server's key: a 0600 file in the app's run folder, passed by
+        // path and deleted once the CLI has read it (at `init`), never an argument (ADR 2026-12-02, D4)
+        let (mcp, mcp_file) = match launch.mcp.as_ref() {
+            Some(w) => {
+                let app_data = launch
+                    .cli_dir
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .ok_or_else(|| SpawnError::Invalid("no app data folder".into()))?;
+                let (w, file) = w.materialize(app_data).map_err(SpawnError::Invalid)?;
+                (Some(w), file)
+            }
+            None => (None, None),
+        };
         let args = build_args(&ClaudeSpawn {
             session,
             settings: &settings,
@@ -575,11 +616,14 @@ impl Transport for StdioTransport {
             add_dirs: &launch.add_dirs,
             agents: launch.agents.as_deref(),
             memory_dir: launch.memory_dir.as_deref(),
-            mcp: launch.mcp.as_ref(),
+            mcp: mcp.as_ref(),
             skills: &skills,
             denied_skills: &launch.denied_skills,
         })
-        .map_err(SpawnError::Invalid)?;
+        .map_err(|e| {
+            discard(mcp_file.as_deref());
+            SpawnError::Invalid(e)
+        })?;
         // may run the login shell: no lock is held
         let mut env = env::with_memory_mode(
             env::current(launch.cli_dir.as_deref()),
@@ -588,6 +632,11 @@ impl Transport for StdioTransport {
         if launch.cli_dir.is_some() {
             // `writer` is on the PATH: it reaches this chat's vault from any folder
             env = env::with_vault(env, &self.root);
+            // and this chat: the shell route of Writer's tools (ADR 2026-12-02) when its MCP server
+            // is not connected
+            if let Some(chat) = launch.mcp.as_ref().and_then(|m| m.chat.as_ref()) {
+                env = env::with_chat_vars(env, &chat.id, &chat.keys.shell);
+            }
         }
         let display = redact_prompt(&args);
         {
@@ -599,6 +648,14 @@ impl Transport for StdioTransport {
             st.mapper = ClaudeStreamMapper::new();
             st.stderr.clear();
             st.policy = PolicyWatch::default();
+            // a file the last process never got to delete goes with it
+            discard(st.mcp_file.take().as_deref());
+            st.mcp_file = mcp_file.clone();
+            st.keys = launch
+                .mcp
+                .as_ref()
+                .and_then(|m| m.chat.as_ref())
+                .map(|c| c.keys.clone());
             st.cancel_waits.clear();
             st.model_request = None;
             st.mode_request = None;
@@ -740,6 +797,18 @@ impl Transport for StdioTransport {
         let id = st.next_id("mode");
         st.mode_request = Some(id.clone());
         self.write(encode_set_permission_mode(&id, mode));
+    }
+
+    fn tool_route(&self, key: &str) -> Option<crate::ipc::ToolRoute> {
+        self.state.lock().keys.as_ref()?.route_of(key)
+    }
+
+    fn writer_server_blocked(&self) -> bool {
+        self.state
+            .lock()
+            .policy
+            .logged
+            .contains(&PolicyBlock::WriterServer)
     }
 
     fn close(&self, how: Close) {

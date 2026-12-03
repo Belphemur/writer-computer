@@ -261,6 +261,7 @@ fn timing() -> Timing {
         mcp_probe_timeout: Duration::from_secs(5),
         steer_ack: Duration::from_millis(400),
         unqueue_ack: Duration::from_millis(1500),
+        route_grace: Duration::from_secs(300),
     }
 }
 
@@ -284,6 +285,11 @@ fn settings() -> AgentSettings {
 
 impl Rig {
     fn new() -> Rig {
+        Self::with_backend(super::backend::claude_shared(), CHAT)
+    }
+
+    /// A rig on another backend, whose own session id is `session_id`.
+    fn with_backend(backend: Arc<super::backend::Backend>, session_id: &str) -> Rig {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let sessions = AgentSessions::with_timing(timing());
@@ -295,10 +301,12 @@ impl Rig {
         let slot: Arc<Mutex<Option<Arc<Fake>>>> = Arc::default();
         let keep = Arc::clone(&slot);
         let session = sessions
-            .open_on(
+            .open_on_backend(
+                backend,
+                CHAT,
                 "w",
                 &root,
-                CHAT,
+                session_id,
                 sink,
                 settings(),
                 move |init: TransportInit| {
@@ -917,4 +925,51 @@ fn a_backend_that_is_gone_ends_the_session_for_good_with_one_error() {
         .iter()
         .any(|e| matches!(e, AgentEvent::SessionEnded { .. })));
     assert_eq!(r.fake.count(|c| matches!(c, Call::Send { .. })), 0);
+}
+
+/// ADR 2026-12-02: a backend session id is a way to a chat only for a backend whose ONE server
+/// serves every chat of a vault (the plugin's call names the session). A Claude chat is never
+/// reached by its session id or its chat id, an unknown id is nothing, and a chat that ended is
+/// gone (the app's glue then also asks `is_live`).
+#[test]
+fn a_backend_session_id_resolves_only_a_live_chat_on_a_shared_server() {
+    use super::backend::Backend;
+    use super::mcp_wiring::FakeAdapter;
+    // OpenCode's shape: one server for every chat
+    let shared = Rig::with_backend(
+        Arc::new(Backend::new(
+            "shared",
+            &FakeAdapter::SHARED,
+            Arc::new(super::runner_tests::FakeBackendOps),
+        )),
+        "ses_shared_1",
+    );
+    let found = shared._sessions.by_backend_session("ses_shared_1");
+    assert!(
+        found.is_some_and(|s| Arc::ptr_eq(&s, &shared.session)),
+        "the shared-server session resolves"
+    );
+    // not by the chat's id, not an unknown id, not an empty one
+    for wrong in [CHAT, "ses_unknown", ""] {
+        assert!(
+            shared._sessions.by_backend_session(wrong).is_none(),
+            "{wrong:?}"
+        );
+    }
+    // a chat that ended no longer resolves
+    shared.session.close();
+    shared.until("the chat ended", |s, _| s == AgentSessionState::Ended);
+    assert!(shared
+        ._sessions
+        .by_backend_session("ses_shared_1")
+        .is_none());
+
+    // a Claude chat (one server per chat) is reached by neither id, whatever session it has
+    let claude = Rig::with_backend(super::backend::claude_shared(), "ses_claude_1");
+    for id in ["ses_claude_1", CHAT] {
+        assert!(
+            claude._sessions.by_backend_session(id).is_none(),
+            "a Claude chat is not a shared-server session: {id}"
+        );
+    }
 }

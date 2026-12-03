@@ -411,16 +411,18 @@ mod tests {
             Path::new("/Users/me/Notes"),
         )
         .unwrap();
-        let Launch::Argv(argv) = &w.launch else {
-            panic!("claude takes the server as argv")
+        // the config carries the server's key: a file the spawner writes, never an argument
+        let Launch::ArgvFile { flag, content } = &w.launch else {
+            panic!("claude takes the server as a config file")
         };
-        assert_eq!(argv[0], "--mcp-config");
-        assert_eq!(argv.len(), 2);
-        let v: Value = serde_json::from_str(&argv[1]).unwrap();
+        assert_eq!(flag, "--mcp-config");
+        let v: Value = serde_json::from_str(content).unwrap();
         let server = &v["mcpServers"]["writer"];
         assert_eq!(server["type"], "stdio");
         assert_eq!(server["command"], "/data/bin/writer");
-        assert_eq!(server["args"], json!(["vault=/Users/me/Notes", "mcp"]));
+        // the same arguments for every vault and chat: the vault is in the environment (ADR 2026-12-02)
+        assert_eq!(server["args"], json!(["mcp"]));
+        assert_eq!(server["env"], json!({"WRITER_VAULT": "/Users/me/Notes"}));
         // the only server named: the user's own are the CLI's to merge, never ours to replace
         assert_eq!(v["mcpServers"].as_object().unwrap().len(), 1);
     }
@@ -449,7 +451,7 @@ mod tests {
         let tools = mcp::tools();
         let reads: Vec<&ToolSpec> = tools.iter().filter(|t| !t.writes).collect();
         assert!(!reads.is_empty() && reads.len() < tools.len());
-        for adapter in [&ClaudeAdapter as &dyn ToolsAdapter, &FakeAdapter] {
+        for adapter in [&ClaudeAdapter as &dyn ToolsAdapter, &FakeAdapter::PER_CHAT] {
             let expected: Vec<String> = reads.iter().map(|t| adapter.tool_name(t)).collect();
             assert_eq!(adapter.read_rules(&tools), expected, "{adapter:?}");
         }
@@ -473,15 +475,15 @@ mod tests {
             .iter()
             .find(|r| r.id == "explorer")
             .unwrap();
-        let tools = role_tools(&FakeAdapter, explorer, true);
+        let tools = role_tools(&FakeAdapter::PER_CHAT, explorer, true);
         let mut expected = vec!["Read".to_string()];
-        expected.extend(FakeAdapter.read_rules(&mcp::tools()));
+        expected.extend(FakeAdapter::PER_CHAT.read_rules(&mcp::tools()));
         assert_eq!(tools, expected);
         assert!(tools.contains(&"writer.search"));
         assert!(!tools.iter().any(|t| t.starts_with("mcp__")));
 
-        let prompt = role_prompt(&FakeAdapter, explorer, true);
-        let line = crate::agent::writer_prompt::search_line(&FakeAdapter);
+        let prompt = role_prompt(&FakeAdapter::PER_CHAT, explorer, true);
+        let line = crate::agent::writer_prompt::search_line(&FakeAdapter::PER_CHAT);
         assert!(prompt.contains(&line) && line.contains("`writer.search` first"));
         assert!(!prompt.contains("mcp__") && !prompt.contains("{search-line}"));
         // Claude's text is untouched by the other adapter existing

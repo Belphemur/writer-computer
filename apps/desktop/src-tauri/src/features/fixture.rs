@@ -41,6 +41,7 @@ pub static IPC_COMMANDS: &[IpcCommand] = &[IpcCommand {
     vault: VaultRule::Optional,
     timeout: Duration::from_secs(5),
     feature: Some("fixture-hello"),
+    tools: &[],
     run: ipc_greet,
 }];
 

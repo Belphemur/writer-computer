@@ -196,6 +196,22 @@ mod guidance_tests {
         }
     }
 
+    /// ADR 2026-12-02: the instruction names the shell form for a session whose MCP server is not
+    /// connected, and the worst case (the online tool too) still fits the features' guidance budget.
+    #[test]
+    fn the_instruction_names_the_shell_form_and_fits_the_budget() {
+        assert!(
+            RUN.contains("`writer run_python code=- <<'EOF' … EOF`"),
+            "{RUN}"
+        );
+        let g = guidance(&facts(true, true, false)).unwrap();
+        assert!(
+            g.text().unwrap().chars().count() <= crate::agent::writer_prompt::GUIDANCE_MAX_CHARS,
+            "{}",
+            g.text().unwrap().chars().count()
+        );
+    }
+
     /// The CLI route (`writer run_python ...`) is what the agent falls back to when Writer's MCP
     /// server is blocked (ADR 2026-12-01, addendum). Every denied command is one of the feature's
     /// own shell commands and none starts with the launcher's name, so no rule can match it.
@@ -281,7 +297,7 @@ mod guidance_tests {
 
 mod secrets {
     use super::*;
-    use crate::cli::{execute_invocation, Env, McpSession};
+    use crate::cli::{execute_invocation, AgentCall, Env};
     use crate::ipc::{BoxFuture, Call, ChatHandle, ErrorCode, Host, IpcError, RunApproval};
     use crate::plugin_secrets::PluginSecrets;
     use crate::pysandbox::testkit::{fake_engine, Keychain};
@@ -291,7 +307,8 @@ mod secrets {
     use std::sync::{Arc, Mutex};
 
     const SENTINEL: &str = "sentinel-Zq93-VALUE";
-    const SHARED_SERVER: &str = "can't tell which chat asked; ask in one chat at a time";
+    /// The key the fake chat gives its processes (the socket compares it in constant time).
+    const TEST_KEY: &str = "test-chat-key-0123456789";
 
     /// `(name, reason, hint, exists)` of each card a chat was asked to open.
     type Asked = (String, String, Option<String>, bool);
@@ -315,6 +332,12 @@ mod secrets {
         }
         fn root(&self) -> PathBuf {
             self.root.clone()
+        }
+        fn route_of_key(&self, key: &str) -> Option<crate::ipc::ToolRoute> {
+            (key == TEST_KEY).then_some(crate::ipc::ToolRoute::Agent)
+        }
+        fn backend_pid(&self) -> Option<u32> {
+            Some(crate::ipc::peer::testkit::BACKEND_PID)
         }
         fn approve_run(&self, run: &RunApproval) -> Result<bool, String> {
             self.runs.lock().unwrap().push((
@@ -353,8 +376,6 @@ mod secrets {
         engine: Arc<Engine>,
         /// The Python feature's owning scope: it owns an in-app run's processes.
         scope: crate::features::scope::FeatureScope,
-        /// What the route of a shared server answers: a chat, or the words of its refusal.
-        routed: Mutex<Result<(), &'static str>>,
     }
 
     impl Host for FakeHost {
@@ -398,12 +419,6 @@ mod secrets {
         fn chat(&self, id: &str) -> Option<Arc<dyn ChatHandle>> {
             (id == self.known_chat).then(|| Arc::clone(&self.chat) as Arc<dyn ChatHandle>)
         }
-        fn route_chat(&self, _: &Path) -> Result<Arc<dyn ChatHandle>, String> {
-            match *self.routed.lock().unwrap() {
-                Ok(()) => Ok(Arc::clone(&self.chat) as Arc<dyn ChatHandle>),
-                Err(m) => Err(m.to_string()),
-            }
-        }
     }
 
     fn host_over(kc: &Keychain, network: bool) -> Arc<FakeHost> {
@@ -431,7 +446,6 @@ mod secrets {
             known_chat: "chat-1",
             engine,
             scope: crate::features::scope::FeatureScope::new("python", None),
-            routed: Mutex::new(Err(SHARED_SERVER)),
             _dir: dir,
         })
     }
@@ -447,7 +461,10 @@ mod secrets {
         vault: &Path,
         args: Value,
     ) -> Result<Value, IpcError> {
-        let args: Map<String, Value> = args.as_object().unwrap().clone();
+        let mut args: Map<String, Value> = args.as_object().unwrap().clone();
+        // the key of the chat's own process, unless the test sends another
+        args.entry(crate::ipc::CHAT_KEY_ARG)
+            .or_insert(json!(TEST_KEY));
         let host: Arc<dyn Host> = h.clone();
         let c = Call {
             host,
@@ -456,6 +473,8 @@ mod secrets {
                 open: true,
             }),
             args,
+            command: cmd,
+            peer: crate::ipc::peer::testkit::agent_peer(),
         };
         tauri::async_runtime::block_on((cmd.run)(c))
     }
@@ -583,24 +602,32 @@ mod secrets {
         assert!(h.chat.runs.lock().unwrap().is_empty());
     }
 
+    /// There is no routing by the running turn: a call that names no chat, or whose key is not the
+    /// chat's, is refused with no value and no card, whatever else it says.
     #[test]
-    fn a_shared_server_without_a_chat_is_routed_to_the_running_chat_or_refused() {
+    fn a_call_without_its_chats_key_or_naming_no_chat_is_refused() {
         let (h, _) = host();
         *h.chat.approved.lock().unwrap() = true;
         let no_chat = json!({"code": "echo hi", "secrets": "JIRA_TOKEN"});
-        // none or several running: refused with the words the agent reads, no value
-        let e = call(&h, ipc::RUN_ONLINE, no_chat.clone()).unwrap_err();
-        assert_eq!(e.code, ErrorCode::Unavailable);
-        assert_eq!(e.message, SHARED_SERVER);
-        // exactly one running: that chat answers
-        *h.routed.lock().unwrap() = Ok(());
-        assert!(call(&h, ipc::RUN_ONLINE, no_chat).is_ok());
-        // the request card goes to that chat only
-        call(&h, ipc::ASK, json!({"name": "NEW_KEY", "reason": "r"})).unwrap();
+        let e = call(&h, ipc::RUN_ONLINE, no_chat).unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotFound);
+        let ask = json!({"name": "NEW_KEY", "reason": "r"});
+        assert!(call(&h, ipc::ASK, ask).is_err());
+        // the right chat with a key that is not its own
+        for args in [
+            json!({"chat": "chat-1", "name": "NEW_KEY", "reason": "r", "chat_key": "guess"}),
+            json!({"chat": "chat-1", "name": "NEW_KEY", "reason": "r", "chat_key": ""}),
+        ] {
+            assert_eq!(
+                call(&h, ipc::ASK, args).unwrap_err().code,
+                ErrorCode::NotFound
+            );
+        }
+        assert!(h.chat.asked.lock().unwrap().is_empty(), "nothing opened");
+        assert!(h.chat.runs.lock().unwrap().is_empty());
+        let ok = json!({"chat": "chat-1", "name": "NEW_KEY", "reason": "r"});
+        call(&h, ipc::ASK, ok).unwrap();
         assert_eq!(h.chat.asked.lock().unwrap().len(), 1);
-        *h.routed.lock().unwrap() = Err(SHARED_SERVER);
-        assert!(call(&h, ipc::ASK, json!({"name": "NEW_KEY", "reason": "r"})).is_err());
-        assert_eq!(h.chat.asked.lock().unwrap().len(), 1, "nothing opened");
     }
 
     /// A chat of another vault is refused before any approval is looked at, whether it was named
@@ -617,12 +644,6 @@ mod secrets {
             .unwrap();
         let e = call_in(&h, cmd, &other, run_args("echo hi")).unwrap_err();
         assert_eq!(e.code, ErrorCode::NotFound);
-        *h.routed.lock().unwrap() = Ok(());
-        let routed = json!({"code": "echo hi", "secrets": "JIRA_TOKEN"});
-        assert_eq!(
-            call_in(&h, cmd, &other, routed).unwrap_err().code,
-            ErrorCode::NotFound
-        );
         assert!(h.chat.runs.lock().unwrap().is_empty());
         let ask = ipc::COMMANDS.iter().find(|c| c.name == ipc::ASK).unwrap();
         let e = call_in(
@@ -649,7 +670,6 @@ mod secrets {
             engine: Arc::clone(&h.engine),
             scope: crate::features::scope::FeatureScope::new("python", None),
             vault: h.vault.clone(),
-            routed: Mutex::new(Ok(())),
             _dir: tempfile::tempdir().unwrap(),
         });
         *kc.fail.lock().unwrap() = true;
@@ -685,15 +705,19 @@ mod secrets {
         let out = call(&h, ipc::LIST, json!({"chat": "chat-1"})).unwrap();
         assert_eq!(out, json!({"secrets": [{"name": "JIRA_TOKEN"}]}));
         assert!(!out.to_string().contains(SENTINEL));
-        // a chat that is gone is refused; with no chat the names are still listed
-        assert_eq!(
-            call(&h, ipc::LIST, json!({"chat": "gone"}))
-                .unwrap_err()
-                .code,
-            ErrorCode::NotFound
-        );
-        let out = call(&h, ipc::LIST, json!({})).unwrap();
-        assert_eq!(out["secrets"][0]["name"], "JIRA_TOKEN");
+        // a chat that is gone, a session that is unknown (a named session is a named chat) and a
+        // call that names nothing are all refused: the names are never listed to a guess
+        for args in [
+            json!({"chat": "gone"}),
+            json!({"session": "ses_unknown"}),
+            json!({}),
+        ] {
+            assert_eq!(
+                call(&h, ipc::LIST, args.clone()).unwrap_err().code,
+                ErrorCode::NotFound,
+                "{args}"
+            );
+        }
     }
 
     /// ADR 2026-12-02, addendum 3, point 7: a secret a card granted for one project is refused in
@@ -709,11 +733,6 @@ mod secrets {
             .unwrap();
         let out = call(&h, ipc::LIST, json!({"chat": "chat-1"})).unwrap();
         assert_eq!(out, json!({"secrets": []}));
-        // no chat to tell the project: a scoped secret is not listed either
-        assert_eq!(
-            call(&h, ipc::LIST, json!({})).unwrap(),
-            json!({"secrets": []})
-        );
         let e = call(&h, ipc::RUN_ONLINE, run_args("echo hi")).unwrap_err();
         assert_eq!(e.code, ErrorCode::InvalidArgs);
         assert!(
@@ -891,7 +910,6 @@ mod secrets {
     fn no_ipc_command_ever_returns_a_secret_value() {
         let (h, _) = host();
         *h.chat.approved.lock().unwrap() = true;
-        *h.routed.lock().unwrap() = Ok(());
         let registry = crate::ipc::Registry::new(crate::features::ipc_commands());
         let names = registry.names();
         assert!(
@@ -922,6 +940,8 @@ mod secrets {
                         open: true,
                     }),
                     args: shape.as_object().unwrap().clone(),
+                    command: cmd,
+                    peer: crate::ipc::peer::testkit::agent_peer(),
                 };
                 let answer = tauri::async_runtime::block_on(async {
                     tokio::time::timeout(timeout, (cmd.run)(c)).await
@@ -949,7 +969,7 @@ mod secrets {
 
     // -- the tools ---------------------------------------------------------------------------
 
-    fn run_cli(argv: &[&str], mcp: Option<McpSession>) -> crate::cli::Outcome {
+    fn run_cli(argv: &[&str], mcp: Option<AgentCall>) -> crate::cli::Outcome {
         let data = tempfile::tempdir().unwrap();
         let vault = tempfile::tempdir().unwrap();
         let env = Env {
@@ -978,7 +998,7 @@ mod secrets {
         ] {
             let out = run_cli(argv, None);
             assert_ne!(out.code, crate::cli::EXIT_OK, "{argv:?}");
-            assert!(out.stderr.contains("not a shell command"), "{}", out.stderr);
+            assert!(out.stderr.contains("WRITER_CHAT"), "{}", out.stderr);
         }
     }
 
@@ -1057,9 +1077,9 @@ mod secrets {
         assert!(find("ask_user_for_secret")
             .summary
             .contains("only Writer stores it and puts it in the environment of approved run_python_online runs"));
-        // both are served by the MCP server only
-        assert!(find("ask_user_for_secret").mcp_only && find("list_secrets").mcp_only);
-        assert!(!find("run_python_online").mcp_only);
+        // both are agent-only: MCP, OpenCode's plugin tool, or the chat's own shell
+        assert!(find("ask_user_for_secret").agent_only && find("list_secrets").agent_only);
+        assert!(!find("run_python_online").agent_only);
     }
 
     #[test]

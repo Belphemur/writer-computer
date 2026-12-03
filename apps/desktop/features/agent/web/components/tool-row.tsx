@@ -17,9 +17,11 @@ import {
   inputJson,
   toolKind,
   toolLabel,
+  writerCommandKind,
   writerCommandOf,
   type ToolKind,
 } from "@features/agent/web/lib/tool-kinds";
+import { viaShellLabel } from "@features/agent/web/lib/shell-writer";
 import { toolCardFor } from "@/lib/features/agent-tool-cards";
 import { useChatId } from "@features/agent/web/lib/chat-id-context";
 import { Ico } from "./agent-icon";
@@ -99,10 +101,17 @@ export function ToolRow({ block, nested }: { block: ToolBlock; nested?: boolean 
   const chatId = useChatId();
   const running = block.status === "running" || block.status === "waiting";
   const input = inputJson(block.input, block.inputText);
-  const label = toolLabel(block.tool, block.input, running);
+  // a bare `writer <command>` in the shell is a call of Writer's tool by the other route (the MCP
+  // server is not connected), as the backend read it: shown as that command, with its cards
+  const viaShell = block.writerCommand;
+  const label = viaShell
+    ? viaShellLabel(viaShell, running)
+    : toolLabel(block.tool, block.input, running);
   // a feature's card for a command of Writer's own server (`agentToolCards`), if one is on
-  const command = writerCommandOf(block.tool);
+  const command = writerCommandOf(block.tool) ?? viaShell?.command;
+  const cardInput = viaShell ? viaShell.input : block.input;
   const Card = command ? toolCardFor(command) : undefined;
+  const kind = viaShell ? writerCommandKind(viaShell.command) : toolKind(block.tool);
   return (
     <div data-agent-tool data-status={block.status} className={nested ? "pl-4" : undefined}>
       <button
@@ -112,7 +121,7 @@ export function ToolRow({ block, nested }: { block: ToolBlock; nested?: boolean 
         onClick={() => setOpen((v) => !v)}
         className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-[12.5px] text-text-secondary hover:bg-[var(--item-hover-bg)]"
       >
-        <Ico icon={KIND_ICON[toolKind(block.tool)]} className="shrink-0 text-text-icon-muted" />
+        <Ico icon={KIND_ICON[kind]} className="shrink-0 text-text-icon-muted" />
         <span className="min-w-0 flex-1 truncate font-[var(--mono-font)]" title={label}>
           {label}
         </span>
@@ -135,7 +144,7 @@ export function ToolRow({ block, nested }: { block: ToolBlock; nested?: boolean 
         </div>
       )}
       {Card && command && (
-        <Card command={command} input={block.input} result={block.output} chatId={chatId} />
+        <Card command={command} input={cardInput} result={block.output} chatId={chatId} />
       )}
     </div>
   );

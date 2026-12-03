@@ -35,6 +35,7 @@
       "agent_adopt_chat",
       "agent_mcp_apply",
       "agent_mcp_servers",
+      "agent_writer_server_entry",
       "agent_make_project",
       "agent_answer_question",
       "agent_answer_secret",

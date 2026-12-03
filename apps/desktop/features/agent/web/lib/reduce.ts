@@ -462,6 +462,7 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
         input: event.input,
         hasInput: true,
         inputText: "",
+        ...(event.writerCommand ? { writerCommand: event.writerCommand } : {}),
       }));
 
     case "tool-call-finished": {
@@ -599,7 +600,12 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
     case "secret-run-request":
       return {
         ...chat,
-        secretRun: { requestId: event.requestId, secrets: event.secrets, input: event.input },
+        secretRun: {
+          requestId: event.requestId,
+          secrets: event.secrets,
+          input: event.input,
+          viaShell: event.viaShell,
+        },
       };
 
     case "secret-resolved":

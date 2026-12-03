@@ -296,6 +296,51 @@ pub trait Transport: Send + Sync {
     }
 
     fn close(&self, how: Close);
+
+    /// Which route the key a process of this chat was given opens (`tool_keys::ToolKeys`), or `None`
+    /// for any other string: what the socket checks a chat-bound call against (ADR 2026-12-02). The
+    /// keys live in the transport because they are the ones of its current process or server.
+    fn tool_route(&self, _key: &str) -> Option<crate::ipc::ToolRoute> {
+        None
+    }
+
+    /// The pid of a process this transport owns for every chat it serves (OpenCode's one server);
+    /// `None` for a transport whose process is the chat's own, which the session knows from the
+    /// spawn (`Session::backend_pid`). The root of the process tree a chat-bound call must come
+    /// from (`ipc::peer`).
+    /// Serves (and spends) the plugin tool call `call` of the backend session `session` when this
+    /// backend's own event stream showed it running (ADR 2026-12-02 D6); `false` for a backend
+    /// without a plugin of its own.
+    fn serve_plugin_call(&self, _session: &str, _call: &str, _tool: &str, _digest: &str) -> bool {
+        false
+    }
+
+    /// Waits, without blocking a thread, for this backend's stream to show the plugin call.
+    fn plugin_call_ready<'a>(
+        &'a self,
+        _session: &'a str,
+        _call: &'a str,
+    ) -> crate::ipc::BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// How many levels below `backend_pid` the process that calls Writer's tools may sit: 1, a
+    /// direct child (Claude's MCP server, observed on 2.1.334); a backend whose plugin host adds
+    /// levels says more. The process tree only gates the call: the key and the call id decide.
+    fn agent_levels(&self) -> usize {
+        1
+    }
+
+    fn shared_backend_pid(&self) -> Option<u32> {
+        None
+    }
+
+    /// Did the backend say a managed policy keeps Writer's own MCP server out (Claude: the stderr
+    /// line, printed at spawn)? Only picks the words of the notice when the route changes to the
+    /// shell (`tool_route::Reason`); it never decides that alone.
+    fn writer_server_blocked(&self) -> bool {
+        false
+    }
 }
 
 /// What a transport is built from.

@@ -782,6 +782,7 @@ mod tests {
             mcp_probe_timeout: Duration::from_secs(5),
             steer_ack: Duration::from_millis(400),
             unqueue_ack: Duration::from_millis(1500),
+            route_grace: Duration::from_secs(300),
         }
     }
 

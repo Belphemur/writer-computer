@@ -46,6 +46,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             skills::agent_list_skills::<Wry>,
             mcp::agent_mcp_servers::<Wry>,
             mcp::agent_mcp_apply::<Wry>,
+            mcp::agent_writer_server_entry::<Wry>,
             memory::agent_memory_list::<Wry>,
             memory::agent_memory_delete::<Wry>,
             memory::agent_memory_forget_all::<Wry>,

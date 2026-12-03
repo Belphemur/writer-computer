@@ -783,7 +783,7 @@ Vault: Notes. Working at the vault root.
             orchestration: None,
             memory: None,
             place: PLACE,
-            tools: &FakeAdapter,
+            tools: &FakeAdapter::PER_CHAT,
             guidance: None,
         });
         assert!(text.contains("`writer.search` first, also `files`, `graph_backlinks`"));

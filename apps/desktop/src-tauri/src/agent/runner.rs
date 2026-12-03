@@ -26,6 +26,7 @@ use super::secret_approval;
 use super::session::{EventLog, Shared, Sink, Timing};
 use super::sub_tracker::{Author, Decided, SubTracker};
 use super::subagents::resolve_launch;
+use super::tool_route;
 use super::transport::{
     Close, Delivery, Ended, Inbound, LaunchConfig, LiveChange, Mapped, Message, ModelChange,
     Outbound, PermissionReply, Phrases, SpawnError, StartRequest, Transport, TransportInit,
@@ -381,6 +382,20 @@ struct Inner {
     /// The first turn ended while a message was unacknowledged: `turn_active` is held for it.
     echo_hold: bool,
     seed: Option<String>,
+    /// Why the shell is the route of Writer's tools in this chat: Claude's `init` said Writer's
+    /// MCP server is not connected (`tool_route`, ADR 2026-12-02). `None` while MCP is the route,
+    /// and the one answer to "may a `writer <tool>` command be served from the shell" (the app
+    /// refuses it while this is `None`).
+    shell_route: Option<tool_route::Reason>,
+    /// What the agent is told about the shell route, held until the next message goes out (the
+    /// system prompt is fixed at spawn, before `init`).
+    route_note: Option<String>,
+    /// The chat was told once: a respawn does not tell it, or the person, again.
+    route_told: bool,
+    /// When a Writer server that `init` listed as still connecting stops being given the benefit
+    /// of the doubt (`Timing::route_grace`). Cleared by Writer's own evidence: a call of a Writer
+    /// MCP tool, or any later status.
+    route_pending_until: Option<Instant>,
     respawns: u8,
     fallback_used: bool,
     cancel_token: u64,
@@ -604,6 +619,10 @@ impl Session {
                 unechoed: Vec::new(),
                 echo_hold: false,
                 seed: None,
+                shell_route: None,
+                route_note: None,
+                route_told: false,
+                route_pending_until: None,
                 respawns: 0,
                 fallback_used: false,
                 cancel_token: 0,
@@ -987,6 +1006,10 @@ impl Session {
                         tool_call_id, tool, ..
                     } => {
                         g.tool_names.insert(tool_call_id.clone(), tool.clone());
+                        // a call of Writer's MCP tool: the server is up, so MCP stays the route
+                        if tool_route::is_writer_server_tool(self.backend.tools(), tool) {
+                            g.route_pending_until = None;
+                        }
                         // the permission request can come first: then it waits for the user
                         let waiting = g
                             .pending
@@ -1005,6 +1028,7 @@ impl Session {
                     AgentEvent::ToolCallInput {
                         tool_call_id,
                         input,
+                        ..
                     } => {
                         if g.tool_names
                             .get(tool_call_id)
@@ -1241,7 +1265,30 @@ impl Session {
     }
 
     /// Fold one mapped event into the state machine, then publish it.
-    fn apply(&self, g: &mut Inner, ev: AgentEvent, started: &mut Option<ChatSessionInfo>) {
+    fn apply(&self, g: &mut Inner, mut ev: AgentEvent, started: &mut Option<ChatSessionInfo>) {
+        // a shell call that is a bare `writer <command> ...` carries that command (the one reading
+        // of the command text, `shell_writer`; the web side only renders it)
+        if let AgentEvent::ToolCallInput {
+            tool_call_id,
+            input,
+            writer_command,
+        } = &mut ev
+        {
+            let tools = self.backend.tools();
+            let launcher = g
+                .launch
+                .cli_dir
+                .as_ref()
+                .map(|d| d.join(super::cli_launcher::LAUNCHER_NAME));
+            *writer_command = g
+                .tool_names
+                .get(tool_call_id)
+                .filter(|t| tools.is_shell(t))
+                .and_then(|t| tools.primary_arg(t, input))
+                .and_then(|text| super::shell_writer::classify(text, launcher.as_deref()));
+        }
+        // the line that tells the person the shell is the route, pushed right after `init`'s own
+        let mut route_notice: Option<AgentEvent> = None;
         match &ev {
             AgentEvent::SessionStarted {
                 session_id,
@@ -1250,6 +1297,7 @@ impl Session {
                 mcp_servers,
                 ..
             } => {
+                route_notice = self.settle_route(g, mcp_servers, true);
                 g.mcp_failing = config_sync::failing(mcp_servers);
                 // watch a failing server only when a recovery could restart this chat
                 let watch = !g.mcp_failing.is_empty() && self.restarts_on_config(g);
@@ -1373,6 +1421,149 @@ impl Session {
             _ => {}
         }
         self.log.push(ev);
+        let route_notice = route_notice.or_else(|| self.expire_pending_route(g, Instant::now()));
+        if let Some(notice) = route_notice {
+            self.log.push(notice);
+        }
+    }
+
+    /// A server that was still connecting at `init` and has shown no sign of life (no MCP tool
+    /// call, no status) for `Timing::route_grace` is not coming: the shell becomes the route, once,
+    /// with the same line and note as a failure. Checked where the route is read or the chat moves
+    /// (an event, a message going out, a shell call asking), so no timer thread is needed.
+    fn expire_pending_route(&self, g: &mut Inner, now: Instant) -> Option<AgentEvent> {
+        if !g.route_pending_until.is_some_and(|t| now >= t) {
+            return None;
+        }
+        g.route_pending_until = None;
+        self.open_shell_route(g)
+    }
+
+    /// Settles the route of Writer's tools from a list of server statuses (ADR 2026-12-02): MCP
+    /// while Writer's server is connected, the shell command once it is not, whatever the cause (a
+    /// status of the server, never the stderr text alone, which only picks the words). `pending`
+    /// (and an entry missing from a partial list) is undecided: nothing changes and nobody is told
+    /// until a later status, a re-check (`mcp_checked`) or the next `init`, settles it; a server
+    /// that comes up after a failure closes the shell route again. Only where Writer handed the
+    /// server over and runs the agent's shell with its chat (`McpWiring::chat`). The first time the
+    /// shell becomes the route, the person gets one quiet line and the agent a note with its next
+    /// message.
+    fn settle_route(
+        &self,
+        g: &mut Inner,
+        servers: &[McpServerStatus],
+        complete: bool,
+    ) -> Option<AgentEvent> {
+        if !g.launch.mcp.as_ref().is_some_and(|w| w.chat.is_some()) {
+            return None;
+        }
+        match tool_route::settle(servers, complete) {
+            tool_route::Settled::Undecided => {
+                // `init`'s own list says it is still connecting: give it its startup time
+                if complete {
+                    g.route_pending_until = Some(Instant::now() + self.timing.route_grace);
+                }
+                return None;
+            }
+            tool_route::Settled::Mcp => {
+                g.route_pending_until = None;
+                g.shell_route = None;
+                g.route_note = None;
+                return None;
+            }
+            tool_route::Settled::Shell => {}
+        }
+        g.route_pending_until = None;
+        self.open_shell_route(g)
+    }
+
+    /// Makes the shell the route (see [`Self::settle_route`]); the line and the note, once.
+    fn open_shell_route(&self, g: &mut Inner) -> Option<AgentEvent> {
+        let wiring = g.launch.mcp.as_ref().filter(|w| w.chat.is_some())?;
+        let reason = if self.transport.writer_server_blocked() {
+            tool_route::Reason::Policy
+        } else {
+            tool_route::Reason::Failed
+        };
+        g.shell_route = Some(reason);
+        if std::mem::replace(&mut g.route_told, true) {
+            return None;
+        }
+        g.route_note = Some(tool_route::note(reason, &wiring.shell_forms));
+        log::info!(
+            target: "agent",
+            "agent: Writer's tools run through the shell command (server {})",
+            if reason == tool_route::Reason::Policy { "blocked by policy" } else { "not connected" }
+        );
+        Some(AgentEvent::Notice {
+            text: tool_route::notice(reason),
+            lasting: true,
+        })
+    }
+
+    /// The route a key opens, from the transport (`Transport::tool_route`).
+    pub(crate) fn tool_route(&self, key: &str) -> Option<crate::ipc::ToolRoute> {
+        self.transport.tool_route(key)
+    }
+
+    /// The pid of the chat's backend process: the root of the process tree its tool calls must come
+    /// from (`ipc::peer`, ADR 2026-12-02 D5). Claude: its own process, from the spawn. OpenCode:
+    /// the one server of the window and vault. `None` while there is no live process.
+    pub(crate) fn backend_pid(&self) -> Option<u32> {
+        let g = self.inner.lock();
+        g.live_gen?;
+        self.transport.shared_backend_pid().or(g.pid)
+    }
+
+    /// How deep below the backend process its tool process may sit (`Transport::agent_levels`).
+    pub(crate) fn agent_levels(&self) -> usize {
+        self.transport.agent_levels()
+    }
+
+    /// May this plugin tool call be served (see `ChatHandle::serve_plugin_call`)? The transport
+    /// holds what its backend's event stream showed.
+    pub(crate) fn serve_plugin_call(
+        &self,
+        session: &str,
+        call: &str,
+        tool: &str,
+        digest: &str,
+    ) -> bool {
+        self.transport
+            .serve_plugin_call(session, call, tool, digest)
+    }
+
+    /// Waits for the backend's stream to show the plugin call (`Transport::plugin_call_ready`).
+    pub(crate) fn plugin_call_ready<'a>(
+        &'a self,
+        session: &'a str,
+        call: &'a str,
+    ) -> crate::ipc::BoxFuture<'a, ()> {
+        self.transport.plugin_call_ready(session, call)
+    }
+
+    /// Is the Writer server still given the benefit of the doubt (`init` said pending)? A shell
+    /// call is then told to wait, not to call a tool that is about to appear.
+    pub(crate) fn tools_starting(&self) -> bool {
+        let mut g = self.inner.lock();
+        if let Some(notice) = self.expire_pending_route(&mut g, Instant::now()) {
+            self.log.push(notice);
+        }
+        g.route_pending_until.is_some()
+    }
+
+    /// May a `writer <tool>` command typed in this chat's shell be served? Only while Writer's MCP
+    /// server is not connected: a tool has one route at a time.
+    pub(crate) fn shell_route_open(&self) -> bool {
+        self.shell_route_open_at(Instant::now())
+    }
+
+    pub(crate) fn shell_route_open_at(&self, now: Instant) -> bool {
+        let mut g = self.inner.lock();
+        if let Some(notice) = self.expire_pending_route(&mut g, now) {
+            self.log.push(notice);
+        }
+        g.shell_route.is_some()
     }
 
     fn mark_running(&self, g: &mut Inner) {
@@ -1693,10 +1884,16 @@ impl Session {
                 .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
         }
         g.inflight.push(out.clone());
-        let sent = match g.seed.take() {
-            Some(seed) => format!("{seed}\n\n{}", out.text),
-            None => out.text.clone(),
-        };
+        // what the agent must know first: a restart's replayed history, the shell route's note
+        if let Some(notice) = self.expire_pending_route(g, Instant::now()) {
+            self.log.push(notice);
+        }
+        let sent = [g.seed.take(), g.route_note.take()]
+            .into_iter()
+            .flatten()
+            .chain(std::iter::once(out.text.clone()))
+            .collect::<Vec<_>>()
+            .join("\n\n");
         g.turn_active = true;
         g.secret_asks_turn = 0;
         g.turn_seq += 1;
@@ -2175,6 +2372,11 @@ impl Session {
         if let Some(shared) = self.shared.upgrade() {
             shared.mcp.observe(self.backend.id, &self.root, probed);
         }
+        // a re-check that lists Writer's server settles the route, as `init` did (a pending server
+        // that came up closes the shell route; one that failed after all opens it)
+        if let Some(notice) = self.settle_route(&mut g, probed, false) {
+            self.log.push(notice);
+        }
         let check = config_sync::check(&g.mcp_failing, probed);
         g.mcp_failing = check.still_failing;
         let fresh = check
@@ -2399,22 +2601,37 @@ impl Session {
     }
 
     /// Writer's own approval of an online run that uses `names`, for the call whose script and
-    /// arguments hash to `digest`. `Ok(true)`: the call may have the values now (the user's
-    /// "Always allow" covers every secret for this project, or a one-shot ticket for exactly this
-    /// call was consumed). `Ok(false)`: a card is open (or was just opened) and the call must wait;
+    /// arguments hash to `digest`. `Ok(true)`: the call may have the values now (a one-shot ticket
+    /// for exactly this call was consumed; no standing approval covers a run that names a secret). `Ok(false)`: a card is open (or was just opened) and the call must wait;
     /// no value is handed over. Decided here, in the app: the backend's permission mode is never
     /// consulted, so no mode can skip it. Refused when the chat has no live agent.
+    #[cfg(test)]
     pub(crate) fn approve_run(
         &self,
         names: &[String],
         digest: &str,
         input: Value,
     ) -> Result<bool, String> {
-        self.approve_run_at(names, digest, input, Instant::now())
+        self.approve_run_for(crate::ipc::ToolRoute::Agent, names, digest, input)
+    }
+
+    /// [`Session::approve_run`] for a call that came by `route`. No standing approval covers a run
+    /// that names a secret, on any route; `route` is a second guard (ADR 2026-12-02, D4: the
+    /// shell's key is readable by every process of the agent) and tells the card where the call
+    /// came from. A one-shot ticket for this exact call still counts.
+    pub(crate) fn approve_run_for(
+        &self,
+        route: crate::ipc::ToolRoute,
+        names: &[String],
+        digest: &str,
+        input: Value,
+    ) -> Result<bool, String> {
+        self.approve_run_at(route, names, digest, input, Instant::now())
     }
 
     pub(crate) fn approve_run_at(
         &self,
+        route: crate::ipc::ToolRoute,
         names: &[String],
         digest: &str,
         input: Value,
@@ -2427,8 +2644,11 @@ impl Session {
         }
         // A run that names a secret is allowed once at a time: no "Always allow" covers it (only a
         // skill's script, bound to its hash, is allowed for good: `skill_run`), whatever the store
-        // holds. The store itself refuses to say yes for a name.
-        if names.is_empty() && self.ports.approvals().approved(&self.cwd, names) {
+        // holds, and none covers the shell route. The store itself refuses to say yes for a name.
+        if route == crate::ipc::ToolRoute::Agent
+            && names.is_empty()
+            && self.ports.approvals().approved(&self.cwd, names)
+        {
             return Ok(true);
         }
         let key = run_key(names, digest);
@@ -2462,6 +2682,7 @@ impl Session {
             request_id,
             secrets: names.to_vec(),
             input,
+            via_shell: route == crate::ipc::ToolRoute::Shell,
         });
         Ok(false)
     }

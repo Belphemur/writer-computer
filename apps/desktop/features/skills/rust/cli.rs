@@ -18,7 +18,7 @@
 use super::ipc::{reply_of, Reply};
 use crate::agent::skills;
 use crate::cli::args::Args;
-use crate::cli::cmd_app::{call_app, with_chat};
+use crate::cli::cmd_app::{call_app, with_agent_call};
 use crate::cli::registry::{
     cmd, p, pj, reqv, CommandSpec, ParamSpec, NO_FLAGS, NO_FORMATS, NO_PARAMS,
 };
@@ -94,7 +94,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         approves_in_app: true,
         // only the agent's MCP server serves them: a shell is refused (the approval is a card in
         // the chat that owns the server)
-        mcp_only: true,
+        agent_only: true,
         ..cmd!(
             "skill_create",
             "Skills",
@@ -112,7 +112,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         approves_in_app: true,
         // only the agent's MCP server serves them: a shell is refused (the approval is a card in
         // the chat that owns the server)
-        mcp_only: true,
+        agent_only: true,
         ..cmd!(
             "skill_update",
             "Skills",
@@ -130,7 +130,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         approves_in_app: true,
         // only the agent's MCP server serves them: a shell is refused (the approval is a card in
         // the chat that owns the server)
-        mcp_only: true,
+        agent_only: true,
         ..cmd!(
             "skill_run",
             "Skills",
@@ -161,7 +161,7 @@ fn forwarded(tool: Option<&str>, args: &Args, keys: &[&str]) -> Map<String, Valu
 
 fn from_app(ctx: &Ctx, cmd: &str, map: Map<String, Value>) -> Result<Reply, CliError> {
     let root = ctx.root()?.canonicalize()?;
-    let v = call_app(ctx, cmd, Some(&root), with_chat(ctx, map)).map_err(|e| match e {
+    let v = call_app(ctx, cmd, Some(&root), with_agent_call(ctx, map)).map_err(|e| match e {
         // a request over the socket's 64 KiB cannot be sent at all
         CliError::Fail(m) if m.contains("too large") => CliError::fail(
             "this call is over 64 KiB, the most Writer takes at once: send the skill's files over several skill_update calls (what a call leaves out stays)",
@@ -171,7 +171,11 @@ fn from_app(ctx: &Ctx, cmd: &str, map: Map<String, Value>) -> Result<Reply, CliE
     reply_of(&v).map_err(CliError::fail)
 }
 
-const WRITE_KEYS: &[&str] = &["name", "description", "body", "place", "files", "secrets"];
+/// The arguments `skills:write` and `skills:run` forward (the socket commands' bindings in `ipc.rs`
+/// read the same lists, so the digest the app recomputes follows what the CLI sends).
+pub(super) const WRITE_KEYS: &[&str] =
+    &["name", "description", "body", "place", "files", "secrets"];
+pub(super) const RUN_KEYS: &[&str] = &["skill", "script", "args", "place", "files"];
 
 fn write_tool(ctx: &Ctx, args: &Args, tool: &str) -> Result<String, CliError> {
     match from_app(ctx, "skills:write", forwarded(Some(tool), args, WRITE_KEYS))? {
@@ -192,7 +196,7 @@ fn skill_update(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliEr
 /// the Python feature's scope with the skill's own secrets, and answers the scrubbed report. This
 /// side only forwards the call and renders the answer.
 fn skill_run(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
-    let map = forwarded(None, args, &["skill", "script", "args", "place", "files"]);
+    let map = forwarded(None, args, RUN_KEYS);
     match from_app(ctx, "skills:run", map)? {
         Reply::Outcome(o) => Ok(o.render(None)),
         Reply::Ran { outcome, ok, text } => {
@@ -257,7 +261,7 @@ mod tests {
         for n in ["skill_create", "skill_update", "skill_run"] {
             // a write for read-only roles and Plan mode, but no backend card: the app's card is it
             assert!(by(n).writes && by(n).approves_in_app, "{n}");
-            assert!(by(n).mcp_only, "{n}: not from a shell");
+            assert!(by(n).agent_only, "{n}: not from a shell");
             assert!(!by(n).destructive, "{n}: the backend never asks");
         }
     }

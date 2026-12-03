@@ -685,6 +685,8 @@ fn run_ipc(
             open: true,
         }),
         args: args.as_object().unwrap().clone(),
+        command: ipc::COMMANDS.iter().find(|c| c.name == name).unwrap(),
+        peer: crate::ipc::peer::testkit::agent_peer(),
     };
     let run = ipc::COMMANDS.iter().find(|c| c.name == name).unwrap().run;
     let rt = tokio::runtime::Builder::new_current_thread()

@@ -27,6 +27,7 @@ const fn command(name: &'static str, run: crate::ipc::registry::Handler) -> IpcC
         vault: VaultRule::MustBeOpen,
         timeout: RENDER_TIMEOUT,
         feature: Some("excalidraw"),
+        tools: &[],
         run,
     }
 }

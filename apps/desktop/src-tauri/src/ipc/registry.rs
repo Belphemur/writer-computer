@@ -12,6 +12,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// What a shell call is told while the agent's MCP server is still connecting (the route is not
+/// decided yet; the tool will be there in a moment).
+pub const TOOLS_STARTING: &str = "Writer's tools are still starting; try again in a moment.";
+
+/// What a plugin call is told when it matches no running tool call of its session (D6): not a
+/// wrong key, so the model can try again.
+pub const PLUGIN_CALL_UNMATCHED: &str =
+    "Writer could not match this call to a running tool call; try again";
+
 /// How a command relates to the `vault` field of the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VaultRule {
@@ -35,6 +44,10 @@ pub struct Call {
     pub host: Arc<dyn Host>,
     pub vault: Option<Vault>,
     pub args: Map<String, Value>,
+    /// The socket command being run (the registry's own entry, never the client's string).
+    pub command: &'static IpcCommand,
+    /// Who made the call: the process on the socket (`super::peer`).
+    pub peer: super::peer::Peer,
 }
 
 impl Call {
@@ -45,35 +58,93 @@ impl Call {
             .ok_or_else(|| IpcError::new(ErrorCode::InvalidArgs, "this command needs a vault"))
     }
 
-    /// The chat a request is for, or why it cannot be told. With a `chat` (Claude: one server per chat)
-    /// it is that chat; without one (OpenCode: one server for every chat of the vault) it is the one chat
-    /// of the request's vault whose turn is running, and none or several is refused ("can't tell which
-    /// chat asked"). Either way the chat must have a live agent and belong to the request's vault: a
-    /// chat id from another vault, or from a session that ended, is refused before anything else is
-    /// looked at.
+    /// The chat a request is for, or why it cannot be told. The request names the chat (`chat`:
+    /// Claude's MCP server and shell) or its backend session (`session`: OpenCode's plugin tool) and
+    /// carries the chat's key (`chat_key`): a request with neither, an id that has no live agent, an
+    /// id of another vault or a key that is not that chat's is refused the same way, so a chat id
+    /// read from the vault's files opens nothing (ADR 2026-12-02, D1). The route is told from the
+    /// key, never from a flag of the client: the shell's key opens the chat only while its MCP
+    /// server is not connected. The key is also only a second factor (D5): the call must come
+    /// from the process tree of the chat's own backend, by the process the route belongs to
+    /// (`super::peer`), so a key that was read from a file or an environment is no use elsewhere.
     pub fn chat(&self) -> Result<Arc<dyn super::host::ChatHandle>, IpcError> {
+        self.chat_routed().map(|(chat, _)| chat)
+    }
+
+    /// [`Call::chat`] with the route the call's key opened, for a command whose approval depends on
+    /// it (a standing "Always allow" never covers the shell route).
+    pub fn chat_routed(
+        &self,
+    ) -> Result<(Arc<dyn super::host::ChatHandle>, super::ToolRoute), IpcError> {
         let vault = self.vault()?.root.clone();
-        let chat = match self.str_arg("chat")?.filter(|c| !c.is_empty()) {
-            Some(id) => self.host.chat(id).ok_or_else(|| {
-                IpcError::new(ErrorCode::NotFound, "this chat has no running agent")
-            })?,
-            None => self
-                .host
-                .route_chat(&vault)
-                .map_err(|m| IpcError::new(ErrorCode::Unavailable, m))?,
-        };
+        let refused = || IpcError::new(ErrorCode::NotFound, "this chat has no running agent");
+        let key = self
+            .str_arg(super::CHAT_KEY_ARG)?
+            .filter(|k| !k.is_empty())
+            .ok_or_else(refused)?;
+        let session = self.str_arg(super::SESSION_ARG)?.filter(|s| !s.is_empty());
+        let chat = match (self.str_arg("chat")?.filter(|c| !c.is_empty()), session) {
+            (Some(id), None) => self.host.chat(id),
+            (None, Some(session)) => self.host.chat_for_session(session),
+            _ => None,
+        }
+        .ok_or_else(refused)?;
+        let route = chat.route_of_key(key).ok_or_else(refused)?;
+        // the process: the same words as a wrong key, so nothing says which check failed
+        if !self
+            .peer
+            .allowed(chat.backend_pid(), chat.agent_levels())
+            .permits(route)
+        {
+            return Err(refused());
+        }
         if chat.root() != vault {
             return Err(IpcError::new(
                 ErrorCode::NotFound,
                 "this chat belongs to another vault",
             ));
         }
-        Ok(chat)
+        // one route at a time: a command typed in the shell while the agent has Writer's tools
+        if route == super::ToolRoute::Shell && !chat.shell_route_open() {
+            if chat.tools_starting() {
+                return Err(IpcError::new(ErrorCode::Unavailable, TOOLS_STARTING));
+            }
+            return Err(IpcError::new(
+                ErrorCode::Unavailable,
+                "Writer's tools are available to you as tools in this chat: call the tool, not the writer command",
+            ));
+        }
+        // a plugin call (the shared server of a backend: one process runs every chat, and its own
+        // shell is a launcher child of it too) is also bound to a tool call the app SAW running
+        // for that session, and spent: the last check, so a refused call spends nothing (D6)
+        if let Some(session) = session {
+            let call = self
+                .str_arg(super::CALL_ARG)?
+                .filter(|c| !c.is_empty())
+                .ok_or_else(refused)?;
+            // what the call IS, recomputed here from the request's own command and arguments (a
+            // client's claim decides nothing): the part's tool and input must give the same
+            let matched = super::call_digest::digest_of_request(self.command, &self.args);
+            let served = matched
+                .is_some_and(|(tool, digest)| chat.serve_plugin_call(session, call, tool, &digest));
+            if !served {
+                // its own words: the plugin's tool fails with them and the model may try again
+                // (a call the stream did not show, or not yet; the backend logs it)
+                return Err(IpcError::new(ErrorCode::Unavailable, PLUGIN_CALL_UNMATCHED));
+            }
+        }
+        Ok((chat, route))
     }
 
     /// Refuse an argument the command does not take.
     pub fn only_args(&self, allowed: &[&str]) -> Result<(), IpcError> {
-        match self.args.keys().find(|k| !allowed.contains(&k.as_str())) {
+        // the reserved arguments belong to every command (`Call::chat` reads them)
+        let reserved = [super::CHAT_KEY_ARG, super::SESSION_ARG, super::CALL_ARG];
+        match self
+            .args
+            .keys()
+            .find(|k| !allowed.contains(&k.as_str()) && !reserved.contains(&k.as_str()))
+        {
             Some(k) => Err(IpcError::invalid_args(format!("unknown argument {k}"))),
             None => Ok(()),
         }
@@ -155,7 +226,30 @@ pub struct IpcCommand {
     /// The built-in feature that contributes it (`Feature::ipc_commands`); while that feature is
     /// off or failed the command answers `feature_off`. `None` for the core commands.
     pub feature: Option<&'static str>,
+    /// The chat-bound tools of the agent that end in this command, each with the arguments it
+    /// forwards: what the app recomputes a plugin call's digest from (ADR 2026-12-02 D6, G1). The
+    /// feature that declares the command declares this; core only reads it. Empty for any other.
+    pub tools: &'static [ToolBinding],
     pub run: Handler,
+}
+
+/// What one chat-bound tool is, as the socket command it ends in sees it.
+#[derive(Debug)]
+pub struct ToolBinding {
+    /// The tool's name without the plugin's namespace.
+    pub tool: &'static str,
+    /// For a command shared by several tools: the value of the request's `tool` argument.
+    pub selector: Option<&'static str>,
+    /// The tool's arguments the command forwards, in a fixed order.
+    pub keys: &'static [&'static str],
+    /// What the command does to an argument's text before using it (trimming a name, ordering a
+    /// list of names), applied to both sides of the comparison: `identity` when nothing.
+    pub normalize: fn(&str, String) -> String,
+}
+
+/// [`ToolBinding::normalize`] for a command that uses its arguments as they are.
+pub fn identity(_key: &str, text: String) -> String {
+    text
 }
 
 impl IpcCommand {
@@ -165,6 +259,7 @@ impl IpcCommand {
             vault,
             timeout: DEFAULT_COMMAND_TIMEOUT,
             feature: None,
+            tools: &[],
             run,
         }
     }
@@ -199,6 +294,11 @@ impl Registry {
             }
         }
         Self { commands }
+    }
+
+    /// Every command, core first.
+    pub fn commands(&self) -> impl Iterator<Item = &'static IpcCommand> + '_ {
+        self.commands.iter().copied()
     }
 
     pub fn find(&self, name: &str) -> Option<&'static IpcCommand> {

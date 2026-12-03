@@ -106,6 +106,7 @@ static TEST_COMMANDS: &[IpcCommand] = &[
         vault: VaultRule::Optional,
         timeout: Duration::from_millis(100),
         feature: None,
+        tools: &[],
         run: |_| boxed(std::future::pending()),
     },
     IpcCommand {
@@ -113,6 +114,7 @@ static TEST_COMMANDS: &[IpcCommand] = &[
         vault: VaultRule::Optional,
         timeout: Duration::from_secs(5),
         feature: Some("fixture-hello"),
+        tools: &[],
         run: |_| boxed(async { panic!("boom") }),
     },
 ];
@@ -137,7 +139,7 @@ fn rt() -> tokio::runtime::Runtime {
 /// Send `bytes` as one connection and return the answer line, parsed, and the bytes after it.
 async fn exchange_bytes(shared: &Arc<Shared>, bytes: &[u8]) -> (Value, Vec<u8>) {
     let (mut client, server) = tokio::io::duplex(1 << 20);
-    let task = tokio::spawn(handle_connection(server, shared.clone()));
+    let task = tokio::spawn(handle_connection(server, shared.clone(), None));
     client.write_all(bytes).await.unwrap();
     client.shutdown().await.unwrap(); // the end of what the client has to say
     let mut out = Vec::new();
@@ -334,7 +336,7 @@ fn a_request_that_does_not_arrive_in_time_times_out() {
     rt().block_on(async {
         let s = shared(Arc::new(FakeHost::default()));
         let (mut client, server) = tokio::io::duplex(1024);
-        let task = tokio::spawn(handle_connection(server, s));
+        let task = tokio::spawn(handle_connection(server, s, None));
         // the client holds the connection open and sends nothing
         let mut out = Vec::new();
         client.read_to_end(&mut out).await.unwrap();
@@ -599,6 +601,7 @@ fn a_contributed_command_cannot_replace_a_core_one() {
         vault: VaultRule::Optional,
         timeout: Duration::from_secs(5),
         feature: Some("fixture-hello"),
+        tools: &[],
         run: greet,
     }];
     let registry = Registry::new(CLASH.iter());

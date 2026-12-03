@@ -1134,9 +1134,12 @@ mod tests {
         let doc = fixture_doc();
         let server = &doc["mcp"]["servers"]["writer"];
         assert_eq!(server["type"], "local");
+        assert_eq!(server["command"], json!(["/app/bin/writer", "mcp"]));
+        // the vault and the native switch are the environment's, so the command is the same for
+        // every vault (ADR 2026-12-02, D2)
         assert_eq!(
-            server["command"],
-            json!(["/app/bin/writer", "vault=/vault", "mcp"])
+            server["environment"],
+            json!({"WRITER_MCP_NATIVE": "chat-bound", "WRITER_VAULT": "/vault"})
         );
         assert!(server.get("codemode").is_none());
         for path in doc["instructions"]

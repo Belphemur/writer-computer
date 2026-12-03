@@ -149,6 +149,9 @@ export interface AgentCommands {
   agent_mcp_servers: Command<"agent_mcp_servers", { backend: string | null; refresh: boolean }>;
   /** A switch of the backend's setting changed: puts it in force and marks the chats stale. */
   agent_mcp_apply: Command<"agent_mcp_apply", { backend: string | null }>;
+  /** The entry of Writer's MCP server (name, the stable launcher, a chat's arguments) to send to an
+   *  administrator whose policy keeps it out; null for a backend with one shared server. */
+  agent_writer_server_entry: Command<"agent_writer_server_entry", { backend: string | null }>;
   /** The vault memory and, with a project, that project's (`.writer/memory/`, `<project>/.memory/`). */
   agent_memory_list: Command<"agent_memory_list", { projectPath: string | null }>;
   agent_memory_delete: Command<

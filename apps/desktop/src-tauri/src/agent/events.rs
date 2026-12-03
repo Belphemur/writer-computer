@@ -285,6 +285,11 @@ pub enum AgentEvent {
         tool_call_id: ToolCallId,
         #[specta(type = specta_typescript::Unknown)]
         input: Value,
+        /// The Writer command a shell call runs when it is a bare `writer <command> ...` call (ADR
+        /// 2026-12-02, D3): set by the session, which reads the command text once; the mappers
+        /// leave it out and the web side only renders it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        writer_command: Option<super::shell_writer::WriterShellCall>,
     },
     ToolCallFinished {
         tool_call_id: ToolCallId,
@@ -355,6 +360,9 @@ pub enum AgentEvent {
         /// `secrets`, in the tool's own shape): what the card shows, never taken from the client.
         #[specta(type = specta_typescript::Unknown)]
         input: Value,
+        /// The call came by the agent's shell (the `writer` command), not its own tool: "Always
+        /// allow" is not offered and is refused (ADR 2026-12-02, D4/D5).
+        via_shell: bool,
     },
     SecretResolved {
         request_id: String,
@@ -1169,6 +1177,7 @@ mod tests {
             AgentEvent::ToolCallInput {
                 tool_call_id: "t".into(),
                 input: json!({"command":"ls"}),
+                writer_command: None,
             },
             AgentEvent::ToolCallFinished {
                 tool_call_id: "t".into(),
@@ -1229,6 +1238,7 @@ mod tests {
                 request_id: "r".into(),
                 secrets: vec!["JIRA_TOKEN".into()],
                 input: json!({"code":"print(1)","files":"a.csv"}),
+                via_shell: true,
             },
             AgentEvent::Usage {
                 scope: UsageScope::Turn,

@@ -87,10 +87,15 @@ impl ToolsAdapter for ClaudeAdapter {
                     "type": "stdio",
                     "command": server.command,
                     "args": server.args,
+                    "env": server.env.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
                 }
             }
         });
-        Launch::Argv(vec!["--mcp-config".into(), config.to_string()])
+        // the config holds the server's key: a file the spawner writes, never an argument
+        Launch::ArgvFile {
+            flag: "--mcp-config".into(),
+            content: config.to_string(),
+        }
     }
 
     fn read_rules(&self, tools: &[ToolSpec]) -> Vec<String> {

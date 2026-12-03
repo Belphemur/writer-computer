@@ -20,6 +20,7 @@ import type {
   ToolCallId,
   TurnChangesSummary,
   TurnFinishReason,
+  WriterShellCall,
 } from "./events";
 
 /** `waiting`: the CLI asked for permission and the card is pending. `interrupted`: the turn
@@ -81,6 +82,9 @@ export type ToolBlock = {
   /** The parsed input, once `tool-call-input` arrived. */
   input: unknown;
   hasInput: boolean;
+  /** The Writer command of a shell call that is a bare `writer <command> ...` (the backend read it
+   *  from the command text, `agent/shell_writer.rs`): the row renders it as that command. */
+  writerCommand?: WriterShellCall;
   status: ToolStatus;
   output: string | null;
   truncated: boolean;
@@ -218,6 +222,8 @@ export type SecretRunView = {
   /** The call as the app observed it (`code`, `dependencies`, `files`, `timeout`, `secrets`): what
    *  the card shows, as the permission card shows a tool input. */
   input: unknown;
+  /** The call came by the agent's shell: no "Always allow" (a standing approval never covers it). */
+  viaShell: boolean;
 };
 
 export type ChatError = {

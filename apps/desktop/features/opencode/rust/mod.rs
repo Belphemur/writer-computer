@@ -38,6 +38,8 @@ pub mod models;
 pub mod modes;
 pub mod opencode_api;
 pub mod opencode_events;
+pub mod plugin_calls;
+pub mod plugin_tools;
 pub mod server;
 pub mod servers;
 pub mod transport;

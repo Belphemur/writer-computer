@@ -366,6 +366,7 @@ impl MapState {
                 out.events.push(AgentEvent::ToolCallInput {
                     tool_call_id: t.id,
                     input: t.input,
+                    writer_command: None,
                 });
             }
             Event::ToolProgress(p) => self.on_progress(session, p, out),
@@ -661,6 +662,7 @@ impl MapState {
                 out.events.push(AgentEvent::ToolCallInput {
                     tool_call_id: id.clone(),
                     input: entry.get("input").cloned().unwrap_or_else(|| json!({})),
+                    writer_command: None,
                 });
                 rows.push(Row {
                     id,
@@ -1017,6 +1019,7 @@ impl MapState {
                 out.events.push(AgentEvent::ToolCallInput {
                     tool_call_id: id.to_string(),
                     input: input.clone(),
+                    writer_command: None,
                 });
             }
         }

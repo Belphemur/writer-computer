@@ -12,6 +12,7 @@
 
 use super::endpoint;
 use super::host::Host;
+use super::peer::{Peer, PeerId, Processes, SystemProcesses};
 use super::protocol::{
     parse_request, response_line, token_matches, ErrorCode, IpcError, Request, MAX_MESSAGE_BYTES,
     READ_TIMEOUT, VERSION,
@@ -34,6 +35,10 @@ pub struct Shared {
     pub token: String,
     /// How long a request line may take to arrive ([`READ_TIMEOUT`]; shorter in tests).
     pub read_timeout: Duration,
+    /// The machine's process table, for the peer of a chat-bound call (`super::peer`).
+    pub procs: Arc<dyn Processes>,
+    /// Writer's own `writer` command, which the agent's MCP server must be (`<app data>/bin`).
+    pub launcher: Option<PathBuf>,
 }
 
 impl Shared {
@@ -43,6 +48,17 @@ impl Shared {
             host,
             token,
             read_timeout: READ_TIMEOUT,
+            procs: Arc::new(SystemProcesses),
+            launcher: None,
+        }
+    }
+
+    /// The peer of a connection whose process id the socket read (`None`: it could not).
+    fn peer(&self, id: Option<PeerId>) -> Peer {
+        Peer {
+            id,
+            procs: self.procs.clone(),
+            launcher: self.launcher.clone(),
         }
     }
 }
@@ -137,13 +153,23 @@ async fn resolve_vault(
 /// Run an admitted request. The command runs in its own task under its deadline: a panic in it
 /// (a feature's code) is reported to the host as that feature's failure instead of tearing the
 /// connection down silently, and a deadline overrun aborts the task.
-async fn run(shared: &Shared, admitted: Admitted) -> Result<Value, IpcError> {
+async fn run(shared: &Shared, admitted: Admitted, peer: Option<PeerId>) -> Result<Value, IpcError> {
     let Admitted { request, command } = admitted;
     let vault = resolve_vault(&shared.host, command.vault, request.vault).await?;
+    // a plugin call: give the backend's event stream a moment to show the tool call, off any
+    // thread (the check itself, `Call::chat_routed`, never waits)
+    if let (Some(session), Some(call)) = (
+        request.args.get(super::SESSION_ARG).and_then(Value::as_str),
+        request.args.get(super::CALL_ARG).and_then(Value::as_str),
+    ) {
+        shared.host.wait_plugin_call(session, call).await;
+    }
     let call = Call {
         host: shared.host.clone(),
         vault,
         args: request.args,
+        command,
+        peer: shared.peer(peer),
     };
     let run = command.run;
     let mut task = tokio::spawn(async move { run(call).await });
@@ -206,7 +232,11 @@ struct Finished {
     outcome: Result<Value, IpcError>,
 }
 
-async fn serve_one<R: AsyncBufRead + Unpin>(shared: &Shared, reader: &mut R) -> Finished {
+async fn serve_one<R: AsyncBufRead + Unpin>(
+    shared: &Shared,
+    reader: &mut R,
+    peer: Option<PeerId>,
+) -> Finished {
     let line = match tokio::time::timeout(shared.read_timeout, read_line(reader)).await {
         Err(_) => Err(IpcError::new(
             ErrorCode::Timeout,
@@ -231,7 +261,7 @@ async fn serve_one<R: AsyncBufRead + Unpin>(shared: &Shared, reader: &mut R) -> 
             Finished {
                 id,
                 command,
-                outcome: run(shared, admitted).await,
+                outcome: run(shared, admitted, peer).await,
             }
         }
     }
@@ -239,14 +269,14 @@ async fn serve_one<R: AsyncBufRead + Unpin>(shared: &Shared, reader: &mut R) -> 
 
 /// Serve one connection: read, answer, close. Logs the command name, outcome and duration, and
 /// nothing else (SPECs/local-logging-spec.md "IPC").
-pub async fn handle_connection<S>(stream: S, shared: Arc<Shared>)
+pub async fn handle_connection<S>(stream: S, shared: Arc<Shared>, peer: Option<PeerId>)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let started = Instant::now();
     let (read, mut write) = tokio::io::split(stream);
     let mut reader = BufReader::new(read);
-    let done = serve_one(&shared, &mut reader).await;
+    let done = serve_one(&shared, &mut reader, peer).await;
     let _ = write
         .write_all(&response_line(&done.id, &done.outcome))
         .await;
@@ -301,7 +331,12 @@ pub fn start(
         let _guard = rt.enter();
         tokio::net::UnixListener::from_std(std_listener)?
     };
-    let shared = Arc::new(Shared::new(registry, host, token));
+    let mut shared = Shared::new(registry, host, token);
+    shared.launcher = Some(
+        dir.join("bin")
+            .join(crate::agent::cli_launcher::LAUNCHER_NAME),
+    );
+    let shared = Arc::new(shared);
     let shutdown = Arc::new(Notify::new());
     rt.spawn(accept_unix(listener, shared, shutdown.clone()));
     Ok(ServerHandle {
@@ -330,16 +365,25 @@ async fn accept_unix(
                 }
             },
         };
-        // Defence in depth beside the 0700 directory: only the same user.
-        if stream.peer_cred().map_or(true, |c| c.uid() != me) {
+        // Defence in depth beside the 0700 directory: only the same user. The pid is read from the
+        // same credentials (LOCAL_PEERPID on macOS, SO_PEERCRED on Linux) for `super::peer`.
+        let Ok(cred) = stream.peer_cred() else {
+            continue;
+        };
+        if cred.uid() != me {
             continue;
         }
+        // the process and when it started, read now: a pid reused later is not this peer
+        let peer = cred
+            .pid()
+            .and_then(|p| u32::try_from(p).ok())
+            .map(|pid| PeerId::read(shared.procs.as_ref(), pid));
         let Ok(permit) = limit.clone().try_acquire_owned() else {
             continue;
         };
         let shared = shared.clone();
         tokio::spawn(async move {
-            handle_connection(stream, shared).await;
+            handle_connection(stream, shared, peer).await;
             drop(permit);
         });
     }
@@ -405,7 +449,7 @@ async fn accept_pipe(
         };
         let shared = shared.clone();
         tokio::spawn(async move {
-            handle_connection(stream, shared).await;
+            handle_connection(stream, shared, None).await;
             drop(permit);
         });
     }

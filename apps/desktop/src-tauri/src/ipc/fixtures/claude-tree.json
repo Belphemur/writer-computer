@@ -1,0 +1,39 @@
+{
+  "_": "Process trees recorded with the real Claude Code 2.1.334 on macOS (fresh temp HOME, local fake Messages API, synthetic key, --mcp-config with a script as the server, two Bash calls: a plain command and one run with exec), 2026-12-03. Pids are renumbered; executables are basenames; the peers' own executable (a python script here) stands for Writer's launcher in the test.",
+  "claude": 110,
+  "processes": {
+    "50": {
+      "ppid": 1,
+      "exe": "python"
+    },
+    "110": {
+      "ppid": 50,
+      "exe": "claude"
+    },
+    "120": {
+      "ppid": 110,
+      "exe": "python"
+    },
+    "130": {
+      "ppid": 120,
+      "exe": "python"
+    },
+    "160": {
+      "ppid": 110,
+      "exe": "python"
+    },
+    "140": {
+      "ppid": 110,
+      "exe": "zsh"
+    },
+    "150": {
+      "ppid": 140,
+      "exe": "python"
+    }
+  },
+  "peers": {
+    "mcp-server": 120,
+    "bash-plain": 150,
+    "bash-exec": 160
+  }
+}

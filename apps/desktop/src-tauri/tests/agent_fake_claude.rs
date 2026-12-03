@@ -430,6 +430,8 @@ fn a_chat_searches_through_the_writer_mcp_server() {
         &vault_root,
     )
     .unwrap();
+    // the config is a file the spawner writes (it holds the server's key), passed by path
+    let (wiring, _config_file) = wiring.materialize(data.path()).unwrap();
     let settings = AgentSettings {
         binary_path: None,
         model: None,

@@ -21,6 +21,7 @@ use super::memory;
 use super::ports::{AgentPorts, InjectAgentsMd, SpawnContext};
 use super::roles::{Flags, RenderInput};
 use super::runner::{Session, SessionInit};
+use super::tool_route;
 use super::transport::{LaunchConfig, SpawnError};
 use super::writer_prompt::MemoryNote;
 use crate::features::guidance::Guidance;
@@ -64,6 +65,9 @@ pub struct Timing {
     pub steer_ack: Duration,
     /// The CLI answers a cancel of a waiting line (`Session::unqueue`) within this long.
     pub unqueue_ack: Duration,
+    /// How long a Writer server still `pending` after `init` is given before the shell becomes the
+    /// route (`tool_route::startup_grace`: Claude's `MCP_TIMEOUT`, else its 30 s default).
+    pub route_grace: Duration,
 }
 
 impl Default for Timing {
@@ -83,6 +87,7 @@ impl Default for Timing {
             mcp_probe_timeout: config_sync::MCP_LIST_TIMEOUT,
             steer_ack: Duration::from_secs(30),
             unqueue_ack: Duration::from_secs(5),
+            route_grace: tool_route::startup_grace(std::env::var("MCP_TIMEOUT").ok().as_deref()),
         }
     }
 }
@@ -276,37 +281,6 @@ pub struct StartedIds {
     pub session_id: String,
 }
 
-/// Why a request from a shared server could not be tied to one chat.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Route {
-    /// No turn is running: nothing could have asked.
-    NoneRunning,
-    /// More than one is: the asker cannot be told apart.
-    SeveralRunning,
-}
-
-impl Route {
-    /// What the agent reads.
-    pub fn message(self) -> &'static str {
-        match self {
-            Route::NoneRunning => {
-                "can't tell which chat asked: no chat of this vault has a turn running"
-            }
-            Route::SeveralRunning => "can't tell which chat asked; ask in one chat at a time",
-        }
-    }
-}
-
-/// The one item whose flag says its turn is running; none or several is a [`Route`] error.
-pub(crate) fn pick_running<T>(items: Vec<(T, bool)>) -> Result<T, Route> {
-    let mut running = items.into_iter().filter(|(_, r)| *r).map(|(t, _)| t);
-    match (running.next(), running.next()) {
-        (Some(one), None) => Ok(one),
-        (None, _) => Err(Route::NoneRunning),
-        _ => Err(Route::SeveralRunning),
-    }
-}
-
 /// A rejected call (bad input), as opposed to a spawn failure, which is an `error` event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rejected(pub String);
@@ -493,20 +467,18 @@ impl AgentSessions {
         self.shared.sessions.lock().get(chat_id).cloned()
     }
 
-    /// The chat a request from a SHARED server belongs to (OpenCode: one server for every chat of a
-    /// vault, so the request names no chat): the one chat of that vault, on a backend that shares
-    /// its server, whose turn is running right now. A tool call can only come from a running turn.
-    /// None or several running: refused, because the asker cannot be told apart.
-    pub fn route_shared(&self, root: &Path) -> Result<Arc<Session>, Route> {
-        let candidates: Vec<(Arc<Session>, bool)> = self
-            .shared
+    /// The chat whose backend session is `session` (OpenCode's own id, which its plugin tool's
+    /// context carries): the one with that id, on a backend that shares one server between its
+    /// chats (the only one whose tools arrive that way: a chat of a per-chat backend is named by
+    /// its id, and its shell never reaches another route by guessing a session). `None` when no
+    /// chat has it.
+    pub fn by_backend_session(&self, session: &str) -> Option<Arc<Session>> {
+        self.shared
             .sessions
             .lock()
             .values()
-            .filter(|s| s.shares_server() && s.root_dir() == root)
-            .map(|s| (Arc::clone(s), s.turn_running()))
-            .collect();
-        pick_running(candidates)
+            .find(|s| s.shares_server() && s.session_id() == session)
+            .cloned()
     }
 
     pub fn answer_secret_run(
@@ -626,7 +598,17 @@ impl AgentSessions {
         } else {
             Guidance::default()
         };
-        let mcp = mcp.map(|w| w.with_shell_denied(guidance.shell_patterns()));
+        let mcp = mcp.map(|w| {
+            // the shell is the route when Claude's `init` says Writer's server is not connected:
+            // the forms its note names are the tools in force now, read off any lock
+            let forms = if w.chat.is_some() {
+                tool_route::shell_forms(&crate::cli::Env::system())
+            } else {
+                Vec::new()
+            };
+            w.with_shell_denied(guidance.shell_patterns())
+                .with_shell_forms(forms)
+        });
         let guidance_text = guidance.text();
         let system_prompt = project.append_system_prompt(&SpawnContext {
             root: &p.root,
@@ -666,13 +648,17 @@ impl AgentSessions {
         ))
     }
 
-    /// A chat on a transport the caller builds, to test the state machine without a process.
+    /// A chat on a transport the caller builds, to test the state machine without a process: on
+    /// the backend given and with the backend's own session id.
     #[cfg(test)]
-    pub(crate) fn open_on(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_on_backend(
         &self,
+        backend: Arc<Backend>,
+        chat_id: &str,
         label: &str,
         root: &Path,
-        chat_id: &str,
+        session_id: &str,
         sink: Sink,
         settings: AgentSettings,
         make: impl FnOnce(
@@ -701,11 +687,11 @@ impl AgentSessions {
                 root: root.to_path_buf(),
                 cwd: root.to_path_buf(),
                 project_path: None,
-                session_id: chat_id.into(),
+                session_id: session_id.into(),
                 resume: false,
                 shared: Arc::downgrade(&self.shared),
                 sink,
-                backend: backend::claude_shared(),
+                backend,
             },
             config,
             make,
@@ -1228,27 +1214,6 @@ pub fn validate_context(root: &Path, refs: &[ContextRef]) -> Result<(), String> 
 mod tests {
     use super::*;
     use std::sync::mpsc;
-
-    #[test]
-    fn a_shared_server_routes_to_the_one_running_turn_and_refuses_none_or_several() {
-        assert_eq!(
-            pick_running(vec![("a", false), ("b", false)]),
-            Err(Route::NoneRunning)
-        );
-        assert_eq!(pick_running::<&str>(vec![]), Err(Route::NoneRunning));
-        assert_eq!(pick_running(vec![("a", false), ("b", true)]), Ok("b"));
-        assert_eq!(
-            pick_running(vec![("a", true), ("b", true), ("c", false)]),
-            Err(Route::SeveralRunning)
-        );
-        assert_eq!(
-            Route::SeveralRunning.message(),
-            "can't tell which chat asked; ask in one chat at a time"
-        );
-        assert!(Route::NoneRunning
-            .message()
-            .starts_with("can't tell which chat asked"));
-    }
 
     fn collect_log() -> (Arc<EventLog>, mpsc::Receiver<AgentEventEnvelope>) {
         let (tx, rx) = mpsc::channel();

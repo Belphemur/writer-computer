@@ -429,6 +429,42 @@ impl Transport for OpencodeTransport {
         &PHRASES
     }
 
+    /// The server's key opens the plugin's route; the shell never has it (the wrapper unsets it), so
+    /// there is no shell route for OpenCode.
+    fn serve_plugin_call(&self, session: &str, call: &str, tool: &str, digest: &str) -> bool {
+        self.inner
+            .server
+            .serve_plugin_call(session, call, tool, digest)
+    }
+
+    fn plugin_call_ready<'a>(
+        &'a self,
+        session: &'a str,
+        call: &'a str,
+    ) -> crate::ipc::BoxFuture<'a, ()> {
+        Box::pin(self.inner.server.plugin_call_ready(session, call))
+    }
+
+    /// UNMEASURED (the probe of the real server has not been run): the plugin's `writer tool` may
+    /// sit under an extra plugin-host level, so a few are allowed. For OpenCode the process tree is
+    /// only a coarse filter: the one server runs every chat and its shell can run Writer's binary
+    /// too, so what really decides is the call bound to a running tool part, its tool and its
+    /// input (`plugin_calls`, ADR note D6).
+    fn agent_levels(&self) -> usize {
+        3
+    }
+
+    fn shared_backend_pid(&self) -> Option<u32> {
+        self.inner.server.pid()
+    }
+
+    fn tool_route(&self, key: &str) -> Option<crate::ipc::ToolRoute> {
+        self.inner
+            .server
+            .owns_tool_key(key)
+            .then_some(crate::ipc::ToolRoute::Agent)
+    }
+
     fn start(&self, req: &StartRequest<'_>) -> Result<(), SpawnError> {
         let failed = |e: ServerError| match e {
             ServerError::NotFound => SpawnError::NotFound,

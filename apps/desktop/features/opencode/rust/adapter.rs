@@ -79,13 +79,23 @@ impl ToolsAdapter for OpencodeAdapter {
         table()
     }
 
+    /// The chat-bound tools are the plugin's (`plugin_tools`): the one server serves every chat of
+    /// the vault, so a call through it names none.
+    fn native_chat_bound(&self) -> bool {
+        true
+    }
+
     fn launch(&self, server: &WriterServer) -> Launch {
         let command: Vec<&String> = std::iter::once(&server.command)
             .chain(&server.args)
             .collect();
         Launch::Config(
             json!({
-                "mcp": {"servers": {mcp::SERVER_NAME: {"type": "local", "command": command}}}
+                "mcp": {"servers": {mcp::SERVER_NAME: {
+                    "type": "local",
+                    "command": command,
+                    "environment": server.env.iter().cloned().collect::<BTreeMap<_, _>>(),
+                }}}
             })
             .to_string(),
         )
@@ -290,8 +300,15 @@ mod tests {
         let v: Value = serde_json::from_str(f).unwrap();
         assert_eq!(
             v["mcp"]["servers"]["writer"]["command"],
-            json!(["/b/writer", "vault=/v", "mcp"])
+            json!(["/b/writer", "mcp"])
         );
+        assert_eq!(
+            v["mcp"]["servers"]["writer"]["environment"],
+            json!({"WRITER_MCP_NATIVE": "chat-bound", "WRITER_VAULT": "/v"})
+        );
+        // ADR 2026-12-02: one server, under the one name, never another to get past a policy
+        let names: Vec<&String> = v["mcp"]["servers"].as_object().unwrap().keys().collect();
+        assert_eq!(names, [mcp::SERVER_NAME]);
         assert!(w.allowed.contains(&"writer_search".to_string()));
         assert!(!w.allowed.iter().any(|n| n == "writer_create"));
     }

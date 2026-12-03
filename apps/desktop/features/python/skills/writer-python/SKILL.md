@@ -66,3 +66,7 @@ Writer asks the user to approve the run. The card shows them your script, its de
 - Shell Python is blocked by default: the shell's Python, pip and uv commands are denied, so use `run_python`. The user can allow them in Settings (Shell Python).
 - If the tool says uv or Python is missing, or that there is no sandbox, tell the user what it says; do not try to install anything yourself.
 - To keep a script you wrote and tested for later chats, make it a skill: see `writer-skills`. A skill's script runs with `skill_run`, not from the shell.
+
+## When the tool is missing
+
+If `run_python` is not offered as a tool (an organization's policy can keep Writer's MCP server out; Writer says so in the chat), run the same call in the shell, which Writer started for this chat: `writer run_python code=- <<'EOF' … EOF`, with `dependencies=`, `files=` and `timeout=` as `key=value`. For the other tools: `writer run_python_online …`, `writer list_secrets`, `writer ask_user_for_secret name=… reason=…`. A call that names `secrets` still runs inside the Writer app and only its output comes back. While the tools are offered, use them: the `writer` command for `list_secrets` and `ask_user_for_secret` refuses and says so.

@@ -19,7 +19,20 @@ use std::path::Path;
 pub const SERVER_NAME: &str = "writer";
 /// Commands that are not tools: meta commands, the server itself, the one that rewrites the
 /// agent's own skill files and the one that prints where Writer keeps its skill bundle.
-const EXCLUDED: &[&str] = &["help", "version", "mcp", "skills:sync", "skills:bundle"];
+const EXCLUDED: &[&str] = &[
+    "help",
+    "version",
+    "mcp",
+    "tool",
+    "skills:sync",
+    "skills:bundle",
+];
+/// The `native=` value that leaves the chat-bound tools out of the server (OpenCode serves them as
+/// its plugin's tools, `writer tool`).
+pub const NATIVE_CHAT_BOUND: &str = "chat-bound";
+/// The variable that says the backend serves the chat-bound tools itself (set by Writer in the
+/// server's environment for OpenCode; the server's arguments are the same for every backend).
+pub const NATIVE_ENV: &str = "WRITER_MCP_NATIVE";
 /// The largest message the loop accepts, in bytes (a tool call carrying a whole note fits).
 pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 /// The most bytes of a tool's text one result carries; the rest is cut with a note.
@@ -95,9 +108,25 @@ pub fn is_tool(spec: &CommandSpec) -> bool {
 /// The commands served as tools right now: the registry minus [`EXCLUDED`] and minus the commands
 /// of a feature whose switch is off.
 pub fn tool_specs(env: &Env) -> Vec<&'static CommandSpec> {
+    // a server whose backend serves the chat-bound tools itself leaves them out
+    let native = env.mcp.get().is_some_and(|m| m.native_chat_bound);
     registry::commands()
-        .filter(|c| is_tool(c) && feature_off(c, env).is_none())
+        .filter(|c| is_tool(c) && feature_off(c, env).is_none() && !(native && c.chat_bound()))
         .collect()
+}
+
+/// The tools a plugin of the backend serves in place of the server (`CommandSpec::chat_bound`),
+/// the ones in force: what OpenCode's `writer-tools` plugin is generated from.
+pub fn chat_bound_tool_specs(env: &Env) -> Vec<&'static CommandSpec> {
+    registry::commands()
+        .filter(|c| is_tool(c) && c.chat_bound() && feature_off(c, env).is_none())
+        .collect()
+}
+
+/// The JSON Schema of a tool's arguments (the `inputSchema` the server lists), for a plugin that
+/// declares the tool to its own host: one definition for the server and the plugin.
+pub fn input_schema(spec: &CommandSpec) -> Value {
+    tool_json(spec)["inputSchema"].clone()
 }
 
 /// Every tool the server can serve, read and write, from the registry (feature switches aside,
@@ -460,15 +489,60 @@ pub fn serve(
     }
 }
 
+/// `writer tool name=<tool> session=<id> call=<id> arguments=-`: one call of a tool of the agent, with the
+/// arguments as a JSON object (on standard input), for a backend's plugin that serves the tool
+/// itself (OpenCode: its context names the session, the app maps it to the chat). The same
+/// validation, feature gate and handler as the server's `tools/call`; the output is the tool's
+/// text, a failure is the tool's error line and a failing exit.
+pub fn run_tool(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
+    // the session is required: a call that names none cannot be tied to a chat (the app refuses it
+    // too, there is no "the chat whose turn is running")
+    let session = args.require("session")?;
+    if session.is_empty() {
+        return Err(CliError::Usage("session must not be empty".into()));
+    }
+    // the id of the tool call the plugin is running: the app serves this one only while its own
+    // event stream shows it running (a shell, which has no such call, has none to give)
+    let call = args.require("call")?;
+    if call.is_empty() {
+        return Err(CliError::Usage("call must not be empty".into()));
+    }
+    let name = args.require("name")?;
+    let spec = chat_bound_tool_specs(ctx.env)
+        .into_iter()
+        .find(|c| tool_name(c) == name)
+        .ok_or_else(|| CliError::fail(format!("{name} is not a tool of the agent's plugin")))?;
+    let arguments = match args.get("arguments").map(serde_json::from_str::<Value>) {
+        None => Map::new(),
+        Some(Ok(Value::Object(m))) => m,
+        Some(_) => return Err(CliError::Usage("arguments must be a JSON object".into())),
+    };
+    // the app recomputes what this call is from the request itself (D6): it sends only the id
+    let _ = ctx
+        .env
+        .mcp
+        .set(super::AgentCall::from_process(Some(session.to_string())).with_call(call));
+    let vault = ctx.root()?.to_string_lossy().into_owned();
+    let result = call_result(spec, &arguments, ctx.cwd(), ctx.env, &vault);
+    let text = result["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if result["isError"] == true {
+        Err(CliError::fail(text))
+    } else {
+        Ok(text)
+    }
+}
+
 /// `writer mcp`: serve this vault on stdin and stdout until the client closes the pipe.
-pub fn run(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
-    // the chat this server belongs to: given by Writer's wiring, never by a tool call
-    let _ = ctx.env.mcp.set(super::McpSession {
-        chat: args
-            .get("chat")
-            .map(str::to_string)
-            .filter(|c| !c.is_empty()),
-    });
+pub fn run(ctx: &Ctx, _: &Args, _: &CommandSpec) -> Result<String, CliError> {
+    // the chat this server belongs to and its key: given by Writer's wiring in the environment
+    // (`WRITER_CHAT`, `WRITER_CHAT_KEY`), never by a tool call; and the vault by `WRITER_VAULT`
+    let _ = ctx.env.mcp.set(super::AgentCall::from_process(None));
     // Fail at start, with the usual message, when there is no vault to serve.
     let vault = ctx.root()?.to_string_lossy().into_owned();
     let stdin = std::io::stdin();

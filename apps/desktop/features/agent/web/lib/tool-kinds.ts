@@ -151,6 +151,16 @@ function mcpToolSpec(table: Specs, tool: string): ToolSpec | undefined {
   return mcp.classes.find((c) => c.match.test(command))?.spec;
 }
 
+/** The kind of a command of Writer's registry, by the shared classes (`writer-mcp.json`), whatever
+ *  route the call took; `other` for a command no class names. */
+export function writerCommandKind(command: string): ToolKind {
+  for (const t of tables()) {
+    const hit = t.mcp?.classes.find((c) => c.match.test(command));
+    if (hit) return hit.spec.kind;
+  }
+  return "other";
+}
+
 export const toolSpec = (tool: string): ToolSpec => {
   for (const t of tables()) {
     const spec = t.specs.get(tool) ?? mcpToolSpec(t, tool);

@@ -76,15 +76,13 @@ impl Host for TauriHost {
         Some(Arc::new(SessionChat(session)))
     }
 
-    fn route_chat(&self, root: &Path) -> Result<Arc<dyn crate::ipc::ChatHandle>, String> {
-        let sessions = features::state_of::<tauri::Wry, crate::agent::session::AgentSessions>(
+    fn chat_for_session(&self, session: &str) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
+        let session = features::state_of::<tauri::Wry, crate::agent::session::AgentSessions>(
             &self.app, "agent",
-        )
-        .ok_or_else(|| "the agent is not running".to_string())?;
-        sessions
-            .route_shared(root)
-            .map(|s| Arc::new(SessionChat(s)) as Arc<dyn crate::ipc::ChatHandle>)
-            .map_err(|r| r.message().to_string())
+        )?
+        .by_backend_session(session)
+        .filter(|s| s.is_live())?;
+        Some(Arc::new(SessionChat(session)))
     }
 
     fn command_panicked(&self, feature: Option<&'static str>) {
@@ -238,7 +236,8 @@ impl crate::ipc::ChatHandle for SessionChat {
     }
 
     fn approve_run(&self, run: &crate::ipc::RunApproval) -> Result<bool, String> {
-        self.0.approve_run(run.names, run.digest, run.input.clone())
+        self.0
+            .approve_run_for(run.route, run.names, run.digest, run.input.clone())
     }
 
     fn ask_secret(
@@ -253,5 +252,37 @@ impl crate::ipc::ChatHandle for SessionChat {
 
     fn count_secret_prompt(&self) -> Result<(), String> {
         self.0.take_entry_prompt()
+    }
+
+    fn route_of_key(&self, key: &str) -> Option<crate::ipc::ToolRoute> {
+        self.0.tool_route(key)
+    }
+
+    fn shell_route_open(&self) -> bool {
+        self.0.shell_route_open()
+    }
+
+    fn backend_pid(&self) -> Option<u32> {
+        self.0.backend_pid()
+    }
+
+    fn agent_levels(&self) -> usize {
+        self.0.agent_levels()
+    }
+
+    fn serve_plugin_call(&self, session: &str, call: &str, tool: &str, digest: &str) -> bool {
+        self.0.serve_plugin_call(session, call, tool, digest)
+    }
+
+    fn plugin_call_ready<'a>(
+        &'a self,
+        session: &'a str,
+        call: &'a str,
+    ) -> crate::ipc::BoxFuture<'a, ()> {
+        self.0.plugin_call_ready(session, call)
+    }
+
+    fn tools_starting(&self) -> bool {
+        self.0.tools_starting()
     }
 }

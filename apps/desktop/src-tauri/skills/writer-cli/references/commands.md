@@ -85,7 +85,8 @@ Every `graph:*` command takes `format=` (text, json or tsv; default text, use js
 
 ## Meta
 
-- `mcp` — Serve the commands as MCP tools on stdin and stdout, for an agent (one vault; not a tool itself). Params: `chat=` (the Writer chat this server belongs to (set by Writer; ties a request for a secret to that chat)).
+- `mcp` — Serve the commands as MCP tools on stdin and stdout, for an agent (one vault, from WRITER_VAULT or vault=; not a tool itself).
+- `tool` — Run one tool of the agent with its arguments as a JSON object, for a backend plugin that serves it (one vault; not a tool itself). Params: `name=` (required; the tool's name, like skill_run), `session=` (required; the backend's session id the call is made in (set by Writer's plugin; the app maps it to the chat)), `call=` (required; the id of the tool call the plugin is running (set by Writer's plugin; the app serves it once, while it runs)), `arguments=` (required; the tool's arguments as one JSON object, or - for standard input).
 - `help` — List commands, or show help for one.
 - `version` — Show the Writer version.
 

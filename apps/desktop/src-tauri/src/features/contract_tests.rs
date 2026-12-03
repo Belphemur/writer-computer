@@ -836,6 +836,7 @@ fn a_socket_command_that_is_not_namespaced_or_names_another_feature_fails_the_co
             vault: VaultRule::Optional,
             timeout: Duration::from_secs(5),
             feature,
+            tools: &[],
             run: |_| boxed(async { Ok(Value::Null) }),
         }
     }

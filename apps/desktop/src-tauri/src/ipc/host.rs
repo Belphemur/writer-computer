@@ -61,14 +61,19 @@ pub trait Host: Send + Sync + 'static {
     fn chat(&self, _chat_id: &str) -> Option<std::sync::Arc<dyn ChatHandle>> {
         None
     }
-    /// The chat a request from a SHARED server (one server for every chat of the vault `root`)
-    /// belongs to: the one chat whose turn is running. Refused, with the words the agent reads,
-    /// when none or several are.
-    fn route_chat(&self, _root: &Path) -> Result<std::sync::Arc<dyn ChatHandle>, String> {
-        Err(
-            "this tool needs the Writer chat that started the agent; it is not available here"
-                .into(),
-        )
+    /// Waits for the plugin call `call` of `session` to show in its backend's stream (see
+    /// [`ChatHandle::plugin_call_ready`]); nothing for a session of no live chat.
+    fn wait_plugin_call<'a>(&'a self, session: &'a str, call: &'a str) -> BoxFuture<'a, ()> {
+        match self.chat_for_session(session) {
+            Some(chat) => Box::pin(async move { chat.plugin_call_ready(session, call).await }),
+            None => Box::pin(async {}),
+        }
+    }
+    /// The live chat whose backend session is `session` (OpenCode's own id, which the plugin tool
+    /// of that server sends: its context carries the session, not the chat). `None` when no live
+    /// chat has it.
+    fn chat_for_session(&self, _session: &str) -> Option<std::sync::Arc<dyn ChatHandle>> {
+        None
     }
 }
 
@@ -82,6 +87,18 @@ pub struct RunApproval<'a> {
     /// The call as the card shows it, in the tool's own argument shape (`code`, `dependencies`,
     /// `files`, `timeout`, `secrets`).
     pub input: Value,
+    /// How the call reached the socket (the card says when it came by the shell). No standing
+    /// approval covers a run that names a secret, on any route; the route is a second guard.
+    pub route: ToolRoute,
+}
+
+/// How a chat-bound call reached the socket, told by which of the chat's keys it carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolRoute {
+    /// The agent's own tool: Writer's MCP server, or the backend's plugin.
+    Agent,
+    /// A `writer` command typed in the shell the agent runs.
+    Shell,
 }
 
 /// What the socket's commands may do to one chat: nothing that carries a value.
@@ -113,4 +130,44 @@ pub trait ChatHandle: Send + Sync {
     /// 10 a chat), and is refused with the words the agent reads once the chat is muted or over
     /// them. Counted when the card is created, not at each "Save…" the user presses.
     fn count_secret_prompt(&self) -> Result<(), String>;
+    /// Which route the key given to a process of this chat opens, or `None` for a key that is not
+    /// the chat's (compared in constant time). The default, for a chat with no key, opens none.
+    fn route_of_key(&self, _key: &str) -> Option<ToolRoute> {
+        None
+    }
+    /// The pid of the chat's backend process (the `claude` process, or OpenCode's server): the root
+    /// of the process tree a chat-bound call must come from (`peer`, ADR 2026-12-02 D5). `None`
+    /// refuses every call: a chat that cannot say who its processes are is not reachable.
+    fn backend_pid(&self) -> Option<u32> {
+        None
+    }
+    /// May the plugin tool call `call` of the backend session `session` be served now? Only when
+    /// the app's own event stream of that backend shows a running Writer tool part with exactly
+    /// that call id in that session that was not served yet; it is spent by answering `true`
+    /// (ADR 2026-12-02 D6). The default, for a chat whose backend has no plugin, serves none.
+    fn serve_plugin_call(&self, _session: &str, _call: &str, _tool: &str, _digest: &str) -> bool {
+        false
+    }
+    /// Waits, without blocking a thread, for the backend's event stream to show the plugin call
+    /// (its part, its input, its permission answered), for at most a moment. Decides nothing:
+    /// [`ChatHandle::serve_plugin_call`] does. The default has nothing to wait for.
+    fn plugin_call_ready<'a>(&'a self, _session: &'a str, _call: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+    /// How many levels below the backend process the agent's own tool process may sit: 1 (a direct
+    /// child), unless the backend's plugin host adds levels (`ipc::peer::allowed`).
+    fn agent_levels(&self) -> usize {
+        1
+    }
+    /// Is the agent's MCP server still starting (`init` said pending, inside its grace)? Then a
+    /// shell call is told to try again, not told to call the tool.
+    fn tools_starting(&self) -> bool {
+        false
+    }
+    /// Is the shell the route of this chat's tools? Only while the agent has no MCP server of
+    /// Writer's connected (ADR 2026-12-02): with it, a tool has one route, and a command typed in
+    /// the shell is told to use the tool. The default, for a chat that has only the shell.
+    fn shell_route_open(&self) -> bool {
+        true
+    }
 }

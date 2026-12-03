@@ -22,6 +22,7 @@ pub static COMMANDS: &[IpcCommand] = &[
         vault: VaultRule::Optional,
         timeout: SYNC_TIMEOUT,
         feature: Some(super::runtime::ID),
+        tools: &[],
         run: sync_handler,
     },
     IpcCommand {
@@ -29,6 +30,7 @@ pub static COMMANDS: &[IpcCommand] = &[
         vault: VaultRule::Optional,
         timeout: RESOLVE_TIMEOUT,
         feature: Some(super::runtime::ID),
+        tools: &[],
         run: resolve_handler,
     },
 ];

@@ -4,6 +4,7 @@
 use super::client::{Endpoint, Io};
 use super::fake_server_tests::*;
 use super::opencode_api as api;
+use super::plugin_tools;
 use super::server::*;
 use crate::features::scope::Spawner;
 use parking_lot::Mutex;
@@ -104,6 +105,7 @@ fn the_environment_drops_every_inherited_opencode_variable_and_keeps_the_home() 
             ("XDG_CONFIG_HOME", "/home/fake/.config"),
             ("SHELL", "/bin/fish"),
             ("WRITER_USER_SHELL", "/tmp/spoofed"),
+            ("WRITER_CHAT_KEY", "inherited-key"),
         ]
         .map(|(k, v)| (k.to_string(), v.to_string())),
         "pw",
@@ -119,6 +121,9 @@ fn the_environment_drops_every_inherited_opencode_variable_and_keeps_the_home() 
     assert_eq!(get("HOME"), ["/home/fake"]);
     assert_eq!(get("PATH"), ["/usr/bin"]);
     assert!(get("OPENCODE_CONFIG_CONTENT").is_empty());
+    // a key the app inherited is never the server's: the plugin's key is a file only the plugin
+    // reads, and in no process's environment
+    assert!(get("WRITER_CHAT_KEY").is_empty());
     assert_eq!(get("OPENCODE_SERVER_PASSWORD"), ["pw"]);
     assert_eq!(get("OPENCODE_CONFIG"), ["/w/opencode.json"]);
     assert_eq!(get("OPENCODE_DISABLE_PROJECT_CONFIG"), ["1"]);
@@ -265,6 +270,51 @@ fn a_start_writes_the_wrapper_executable_and_hands_it_to_the_server_as_its_shell
         .env
         .iter()
         .any(|(k, v)| k == "SHELL" && *v == wrapper.to_string_lossy()));
+    h.server.shutdown();
+}
+
+/// ADR 2026-12-02 (D1, D4): each start makes a key for the plugin's route and hands it to the plugin
+/// ALONE, as a 0600 file in the plugin's folder it reads at load. It is in no process's environment
+/// (the server's, the commands its shell runs, the probes), the server answers for exactly that key,
+/// and a start that replaces the process replaces the key.
+#[test]
+fn the_plugins_key_is_a_private_file_and_in_no_environment() {
+    let h = harness("2.4.0");
+    h.server
+        .apply_config(
+            r#"{"mcp":{"servers":{"writer":{"type":"local","command":["/b/writer","mcp"],"environment":{"WRITER_VAULT":"/v"}}}}}"#,
+        )
+        .unwrap();
+    assert!(!h.server.owns_tool_key("anything"), "no key before a start");
+    h.server.ensure_started().unwrap();
+    let key_file = plugin_tools::dir_of(&h.dir.path().join("opencode/opencode.json"))
+        .join(plugin_tools::KEY_FILE);
+    let first = std::fs::read_to_string(&key_file).expect("the plugin's key file");
+    assert_eq!(first.len(), 64);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    assert!(h.server.owns_tool_key(&first));
+    for wrong in ["", "anything", &first[..63]] {
+        assert!(!h.server.owns_tool_key(wrong), "{wrong:?}");
+    }
+    // nowhere in the server's environment, by name or by value, and not the password either
+    let spec = h.launcher.specs.lock()[0].clone();
+    assert!(!spec
+        .env
+        .iter()
+        .any(|(k, v)| k == "WRITER_CHAT_KEY" || *v == first));
+    assert_ne!(spec.password, first);
+    // the plugin reads the file named in its text
+    let text = std::fs::read_to_string(key_file.with_file_name(plugin_tools::FILE_NAME)).unwrap();
+    assert!(text.contains(&key_file.to_string_lossy().into_owned()));
+    assert!(
+        !text.contains(&first),
+        "the key is not in the plugin's text"
+    );
     h.server.shutdown();
 }
 

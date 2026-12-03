@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// The setting's value that lets the shell keep its Python (default: blocked).
 const SHELL_ALLOWED: &str = "allowed";
 
-pub(super) const RUN: &str = "Use the `run_python` tool (Writer's sandbox) for Python, calculations and data work, not python, pip, uv or uvx in the shell.";
+pub(super) const RUN: &str = "Use the `run_python` tool (Writer's sandbox) for Python, calculations and data work, not python, pip, uv or uvx in the shell; if it is missing, `writer run_python code=- <<'EOF' … EOF`.";
 pub(super) const ONLINE: &str = "For HTTP requests use `run_python_online`, not curl or wget.";
 
 /// The shell commands `run_python` replaces.

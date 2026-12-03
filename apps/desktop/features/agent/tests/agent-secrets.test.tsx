@@ -201,7 +201,12 @@ describe("Writer's own approval of an online run", () => {
     timeout: 30,
     secrets: "JIRA_TOKEN\nOTHER_TOKEN",
   };
-  const RUN = { requestId: "run1", secrets: ["JIRA_TOKEN", "OTHER_TOKEN"], input: INPUT };
+  const RUN = {
+    requestId: "run1",
+    secrets: ["JIRA_TOKEN", "OTHER_TOKEN"],
+    input: INPUT,
+    viaShell: false,
+  };
   const mountRun = () => act(async () => root.render(<SecretRunCard run={RUN} />));
 
   it("names the secrets, says the agent never sees them and warns the script can send them anywhere", async () => {
@@ -248,6 +253,14 @@ describe("Writer's own approval of an online run", () => {
     expect(hoisted.answerRun).toHaveBeenLastCalledWith("run1", "deny");
   });
 
+  it("offers no Always allow for a run that came by the shell", async () => {
+    await act(async () => root.render(<SecretRunCard run={{ ...RUN, viaShell: true }} />));
+    expect([...container.querySelectorAll("button")].map((b) => b.textContent)).toEqual([
+      "Allow once",
+      "Deny",
+    ]);
+  });
+
   it("shows a failed answer and stays open", async () => {
     hoisted.answerRun.mockResolvedValueOnce("Writer could not save the approval");
     await mountRun();
@@ -266,12 +279,14 @@ describe("Writer's own approval of an online run", () => {
         requestId: "run1",
         secrets: ["JIRA_TOKEN"],
         input: { code: "print(1)" },
+        viaShell: true,
       }),
     );
     expect(chat.secretRun).toEqual({
       requestId: "run1",
       secrets: ["JIRA_TOKEN"],
       input: { code: "print(1)" },
+      viaShell: true,
     });
     chat = reduceEvent(chat, ev({ type: "secret-resolved", requestId: "x", outcome: "denied" }));
     expect(chat.secretRun).not.toBeNull();

@@ -178,12 +178,25 @@ pub fn active(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
     Ok(out)
 }
 
-/// `call` with the chat this server belongs to, given by Writer's wiring (`mcp chat=<id>`), when
-/// there is one. A shared server (OpenCode) has none: the app tells the asking chat by its
-/// running turn.
-pub fn with_chat(ctx: &Ctx, mut call: Map<String, Value>) -> Map<String, Value> {
-    if let Some(chat) = ctx.env.mcp.get().and_then(|m| m.chat.clone()) {
-        call.insert("chat".into(), json!(chat));
+/// `call` with who it is made for, when the process knows (`AgentCall`): the chat from Writer's
+/// environment (`WRITER_CHAT`: the MCP server, or the shell of a Writer chat) or the backend's
+/// session id of OpenCode's plugin tool (`writer tool session=<id>`, which the app maps to the
+/// chat), and the key that proves it (`chat_key`). The route is not named: the app tells it from
+/// the key, so a client cannot claim one.
+pub fn with_agent_call(ctx: &Ctx, mut call: Map<String, Value>) -> Map<String, Value> {
+    if let Some(m) = ctx.env.mcp.get() {
+        if let Some(chat) = &m.chat {
+            call.insert("chat".into(), json!(chat));
+        }
+        if let Some(session) = &m.session {
+            call.insert(crate::ipc::SESSION_ARG.into(), json!(session));
+        }
+        if let Some(id) = &m.call {
+            call.insert(crate::ipc::CALL_ARG.into(), json!(id));
+        }
+        if let Some(key) = &m.key {
+            call.insert(crate::ipc::CHAT_KEY_ARG.into(), json!(key));
+        }
     }
     call
 }

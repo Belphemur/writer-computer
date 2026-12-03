@@ -163,6 +163,7 @@ impl SubTracker {
             AgentEvent::ToolCallInput {
                 tool_call_id,
                 input,
+                ..
             } => {
                 if let Some(launch) = self.launches.get_mut(tool_call_id) {
                     launch.label = launch_label(self.tools, input);
@@ -488,6 +489,7 @@ mod tests {
         t.observe(&AgentEvent::ToolCallInput {
             tool_call_id: call.into(),
             input,
+            writer_command: None,
         });
     }
 

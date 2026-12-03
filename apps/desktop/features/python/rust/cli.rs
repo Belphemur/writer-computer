@@ -84,10 +84,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         )
     },
     // Tools only `writer mcp` serves, and only while the Python sandbox can run: a shell cannot
-    // call them (`mcp_only`), and they open nothing but a card in the chat that owns the server.
+    // call them (`agent_only`), and they open nothing but a card in the chat that owns the server.
     CommandSpec {
         feature: FEATURE,
-        mcp_only: true,
+        agent_only: true,
         gate: Some(sandbox_gate),
         ..cmd!(
             "list_secrets",
@@ -103,7 +103,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
-        mcp_only: true,
+        agent_only: true,
         gate: Some(sandbox_gate),
         ..cmd!(
             "ask_user_for_secret",
@@ -138,7 +138,7 @@ fn sandbox_gate(env: &Env) -> Option<String> {
     (!live).then(|| "the Python sandbox is not available, so there are no secrets tools".into())
 }
 
-use crate::cli::cmd_app::with_chat;
+use crate::cli::cmd_app::with_agent_call;
 
 fn to_app(
     ctx: &Ctx,
@@ -155,7 +155,7 @@ fn list_secrets(ctx: &Ctx, _: &Args, _: &CommandSpec) -> Result<String, CliError
     let answer = to_app(
         ctx,
         super::ipc::LIST,
-        with_chat(ctx, serde_json::Map::new()),
+        with_agent_call(ctx, serde_json::Map::new()),
     )?;
     let rows = answer
         .get("secrets")
@@ -181,7 +181,7 @@ fn list_secrets(ctx: &Ctx, _: &Args, _: &CommandSpec) -> Result<String, CliError
 
 fn ask_user_for_secret(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     let name = args.require("name")?.trim().to_string();
-    let mut call = with_chat(ctx, serde_json::Map::new());
+    let mut call = with_agent_call(ctx, serde_json::Map::new());
     call.insert("name".into(), serde_json::json!(name));
     call.insert("reason".into(), serde_json::json!(args.require("reason")?));
     if let Some(h) = args.get("hint") {
@@ -271,7 +271,7 @@ fn secret_names(args: &Args, spec: &CommandSpec) -> Result<Vec<String>, CliError
 /// reads the Keychain and runs the sandbox; without the user's approval of this exact call it
 /// answers at once that it is waiting, and nothing runs.
 fn run_in_app(ctx: &Ctx, args: &Args, names: &[String]) -> Result<String, CliError> {
-    let mut call = with_chat(ctx, serde_json::Map::new());
+    let mut call = with_agent_call(ctx, serde_json::Map::new());
     for key in ["code", "dependencies", "files", "timeout"] {
         if let Some(v) = args.get(key) {
             call.insert(key.into(), serde_json::json!(v));

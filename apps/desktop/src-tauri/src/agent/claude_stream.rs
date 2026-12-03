@@ -599,6 +599,7 @@ impl ClaudeStreamMapper {
                     out.events.push(AgentEvent::ToolCallInput {
                         tool_call_id: tool_id,
                         input: block.get("input").cloned().unwrap_or_else(|| json!({})),
+                        writer_command: None,
                     });
                 }
                 _ => {}
@@ -1184,6 +1185,9 @@ pub fn build_args(spawn: &ClaudeSpawn) -> Result<Vec<String>, String> {
                 }
                 a.extend(args.iter().cloned());
             }
+            Launch::ArgvFile { .. } => {
+                return Err("the config file was not written".into());
+            }
             Launch::Env(_) | Launch::Config(_) => {
                 return Err("this launch is not implemented for claude".into());
             }
@@ -1199,6 +1203,9 @@ pub fn build_args(spawn: &ClaudeSpawn) -> Result<Vec<String>, String> {
                     return Err("invalid skills bundle".into());
                 }
                 a.extend(args.iter().cloned());
+            }
+            Launch::ArgvFile { .. } => {
+                return Err("the config file was not written".into());
             }
             Launch::Env(_) | Launch::Config(_) => {
                 return Err("this launch is not implemented for claude".into());
@@ -1462,6 +1469,8 @@ mod tests {
             "subagent-resume" => include_str!("fixtures/subagent-resume.jsonl"),
             "question-answered" => include_str!("fixtures/question-answered.jsonl"),
             "question-skipped" => include_str!("fixtures/question-skipped.jsonl"),
+            "writer-connected-turn" => include_str!("fixtures/writer-connected-turn.jsonl"),
+            "writer-failed-turn" => include_str!("fixtures/writer-failed-turn.jsonl"),
             other => panic!("unknown fixture {other}"),
         }
     }
@@ -1577,6 +1586,10 @@ mod tests {
             "subagent-resume",
             "question-answered",
             "question-skipped",
+            // ADR 2026-12-02: the `init` that decides the route of Writer's tools, a recorded real
+            // one with `writer` connected and one with it failed (`tool_route`)
+            "writer-connected-turn",
+            "writer-failed-turn",
         ] {
             let (events, _) = run(name);
             let actual = serde_json::to_string_pretty(&events).unwrap() + "\n";
@@ -3109,6 +3122,82 @@ mod tests {
             .contains(&"--agents".to_string()));
     }
 
+    /// ADR 2026-12-02, D4: a chat's keys never sit in an argument list, where any process of the user
+    /// can read them. The config that holds the server's key is a 0600 file in a 0700 folder, passed
+    /// by path; an argv built from the unwritten launch is refused.
+    #[test]
+    fn no_argument_holds_a_key_and_the_config_is_a_private_file() {
+        let chat = "0b6f3c1e-2a4d-4f7a-9c1e-3d5b7a9c1e2f";
+        let wiring = crate::agent::mcp_wiring::wiring_for_chat(
+            &crate::agent::claude_adapter::ClaudeAdapter,
+            Path::new("/data/bin/writer"),
+            Path::new("/Users/me/Notes"),
+            Some(chat),
+        )
+        .unwrap();
+        let keys = wiring.chat.as_ref().unwrap().keys.clone();
+        let s = settings();
+        let build = |mcp: &McpWiring| {
+            build_args(&ClaudeSpawn {
+                session: SessionRef::New(UUID.into()),
+                settings: &s,
+                append_system_prompt: None,
+                add_dirs: &[],
+                agents: None,
+                memory_dir: None,
+                mcp: Some(mcp),
+                skills: &[],
+                denied_skills: &[],
+            })
+        };
+        // the launch as the adapter made it is never turned into an argv
+        assert!(build(&wiring).is_err());
+        let data = tempfile::tempdir().unwrap();
+        let (wired, file) = wiring.materialize(data.path()).unwrap();
+        let argv = build(&wired).unwrap();
+        for a in &argv {
+            for key in [&keys.agent, &keys.shell] {
+                assert!(
+                    !a.contains(key.as_str()),
+                    "a key is in an argument: {a:.40}"
+                );
+            }
+            assert!(!a.contains("WRITER_CHAT_KEY"), "{a:.40}");
+        }
+        // the file holds the server's key (and not the shell's), owner only, in an owner-only folder
+        let file = file.unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains(&keys.agent) && !text.contains(&keys.shell));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&file), 0o600);
+            assert_eq!(mode(file.parent().unwrap()), 0o700);
+        }
+        // a link in place of the folder is refused, not followed
+        #[cfg(unix)]
+        {
+            let other = tempfile::tempdir().unwrap();
+            let app = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(other.path(), app.path().join("agent-run")).unwrap();
+            assert!(wired_again(&wiring_for(chat), app.path()).is_err());
+            assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 0);
+        }
+        fn wiring_for(chat: &str) -> McpWiring {
+            crate::agent::mcp_wiring::wiring_for_chat(
+                &crate::agent::claude_adapter::ClaudeAdapter,
+                Path::new("/b/writer"),
+                Path::new("/v"),
+                Some(chat),
+            )
+            .unwrap()
+        }
+        fn wired_again(w: &McpWiring, dir: &Path) -> Result<(), String> {
+            w.materialize(dir).map(|_| ())
+        }
+    }
+
     /// Writer's MCP server: `--mcp-config` carries the server and `--allowedTools` the rules of
     /// the read-only tools next to the user's own; never `--strict-mcp-config` (the user's servers
     /// stay), and without a wiring the argv is exactly what it was.
@@ -3122,10 +3211,17 @@ mod tests {
             Path::new("/Users/me/Notes"),
         )
         .unwrap();
+        // the config is a file the spawner writes (it holds the server's key); an argv built from the
+        // unwritten launch is refused, so the content can never land in an argument
+        assert!(matches!(&wiring.launch, Launch::ArgvFile { flag, .. } if flag == "--mcp-config"));
+        let data = tempfile::tempdir().unwrap();
+        let (wiring, file) = wiring.materialize(data.path()).unwrap();
+        let file = file.expect("the config was written");
         let Launch::Argv(launch) = &wiring.launch else {
-            panic!("claude takes the server as argv")
+            panic!("claude takes the written file as argv")
         };
         assert_eq!(launch[0], "--mcp-config");
+        assert_eq!(launch[1], file.to_string_lossy());
         let argv = |mcp: Option<&McpWiring>| {
             build_args(&ClaudeSpawn {
                 session: SessionRef::New(UUID.into()),
@@ -3151,7 +3247,10 @@ mod tests {
         let on = argv(Some(&wiring));
         let pos = |f: &str| on.iter().position(|a| a == f).unwrap();
         assert_eq!(on[pos("--mcp-config") + 1], launch[1]);
-        assert!(on[pos("--mcp-config") + 1].starts_with('{'));
+        assert!(
+            !on[pos("--mcp-config") + 1].starts_with('{'),
+            "a path, not the config"
+        );
         assert!(!on.contains(&"--strict-mcp-config".to_string()));
         // the user's rule first, then every read tool, in one flag
         let allowed = &on[pos("--allowedTools") + 1..];
@@ -3190,6 +3289,8 @@ mod tests {
             launch: Launch::Argv(vec!["--mcp-config".into(), "{\0}".into()]),
             allowed: vec![],
             shell_denied: vec![],
+            chat: None,
+            shell_forms: Vec::new(),
         };
         assert!(build_args(&ClaudeSpawn {
             session: SessionRef::New(UUID.into()),
@@ -3218,7 +3319,10 @@ mod tests {
             Path::new("/Users/me/Notes"),
         )
         .unwrap();
+        let data = tempfile::tempdir().unwrap();
         let argv = |s: &AgentSettings, mcp: Option<&McpWiring>| {
+            // the config goes to a private file first (no key in an argv, `McpWiring::materialize`)
+            let wired = mcp.map(|m| m.materialize(data.path()).unwrap().0);
             build_args(&ClaudeSpawn {
                 session: SessionRef::New(UUID.into()),
                 settings: s,
@@ -3226,7 +3330,7 @@ mod tests {
                 add_dirs: &[],
                 agents: None,
                 memory_dir: None,
-                mcp,
+                mcp: wired.as_ref(),
                 skills: &[],
                 denied_skills: &[],
             })

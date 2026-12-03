@@ -47,3 +47,7 @@ When the target (which sprint, which folder, which account) or a choice is uncle
 ## After creating one
 
 Tell the user the skill's name and where it lives (the vault or the project folder). It is on for the next chat. If you change a skill the user wrote, say what changed.
+
+## When the tools are missing
+
+If `skill_create`, `skill_update` or `skill_run` are not offered as tools (an organization's policy can keep Writer's MCP server out; Writer says so in the chat), run the same call in the shell Writer started for this chat: `writer skill_run skill=<name> script=<file> args=…`, `writer skill_create …` and `writer skill_update …` with the same `key=value` parameters (`writer help <command>` lists them). The card and the approval are the same. While the tools are offered, use them: the shell command refuses and says so.

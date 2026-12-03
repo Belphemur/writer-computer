@@ -161,7 +161,9 @@ describe("Settings > Agent > MCP servers", () => {
     await mount();
     await click(q("[data-agent-mcp-server=web] [role=switch]"));
     await flush();
-    const order = calls.map(([c, a]) => [c, a.key ?? a.backend, a.value ?? a.refresh]);
+    const order = calls
+      .filter(([c]) => c !== "plugin:agent|agent_writer_server_entry")
+      .map(([c, a]) => [c, a.key ?? a.backend, a.value ?? a.refresh]);
     // the menu is on unless listed: switching `web` off lists it next to `notes`
     expect(order.slice(1)).toEqual([
       ["set_setting", "agent.test.mcp", ["notes", "web"]],

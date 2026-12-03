@@ -7,6 +7,7 @@ use super::super::sessions;
 use super::root_of;
 use crate::agent::backend::{Backend, HelperCtx};
 use crate::agent::mcp_menu::{McpMenu, Snapshot, Switches};
+use crate::agent::mcp_wiring::{WriterServer, WriterServerEntry};
 use crate::agent::session::{AgentSessions, Rejected};
 use crate::commands::blocking;
 use crate::config;
@@ -102,6 +103,36 @@ pub async fn agent_mcp_apply<R: Runtime>(
         }
         sessions.mcp_switched(backend.id);
         Ok(())
+    })
+    .await
+}
+
+/// The server entry to send to an administrator whose managed policy keeps Writer's MCP server out
+/// (ADR 2026-12-02): name, the stable launcher and the arguments of a chat's server, for this
+/// window's vault. `None` for a backend whose one server is shared by every chat, which no
+/// allowlist of the user's organization meets, and where there is no launcher.
+#[tauri::command]
+#[specta::specta]
+pub async fn agent_writer_server_entry<R: Runtime>(
+    backend: Option<String>,
+    webview: Webview<R>,
+    app: tauri::AppHandle<R>,
+) -> Result<Option<WriterServerEntry>, AppError> {
+    let root = root_of(&app, &webview)?;
+    blocking(move || {
+        let sessions = sessions(&app)?;
+        let backend = sessions.backend_for(backend.as_deref()).map_err(rejected)?;
+        if !backend.mcp().server_per_chat() {
+            return Ok(None);
+        }
+        let launcher = tauri::Manager::path(&app)
+            .app_data_dir()
+            .ok()
+            .and_then(|dir| crate::agent::cli_launcher::shared_dir(&dir))
+            .map(|dir| dir.join(crate::agent::cli_launcher::LAUNCHER_NAME));
+        Ok(launcher
+            .and_then(|l| WriterServer::new(&l, &root))
+            .map(|s| s.entry()))
     })
     .await
 }

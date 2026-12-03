@@ -158,7 +158,9 @@ const MCP_TOOL = "mcp__writer__search";
 function mcpServer() {
   const raw = flag("mcp-config");
   if (!raw) throw new Error("fake claude: scenario mcp-search needs --mcp-config");
-  const servers = JSON.parse(raw).mcpServers || {};
+  // Writer passes a PATH to a private file (the config holds the server's key), not the JSON itself
+  const text = raw.trimStart().startsWith("{") ? raw : require("node:fs").readFileSync(raw, "utf8");
+  const servers = JSON.parse(text).mcpServers || {};
   const server = servers.writer;
   if (!server) throw new Error("fake claude: no `writer` server in --mcp-config");
   return server;
