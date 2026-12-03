@@ -107,8 +107,13 @@ export function ToolRow({ block, nested }: { block: ToolBlock; nested?: boolean 
   const label = viaShell
     ? viaShellLabel(viaShell, running)
     : toolLabel(block.tool, block.input, running);
-  // a feature's card for a command of Writer's own server (`agentToolCards`), if one is on
-  const card = resolveToolCard(writerCommandOf(block.tool) ?? viaShell?.command, block.output);
+  // a feature's card for a command of Writer's own server (`agentToolCards`), if one is on; a
+  // result is read for a card only on a plain shell row (another tool's output is not Writer's)
+  const known = writerCommandOf(block.tool) ?? viaShell?.command;
+  const card = resolveToolCard(
+    known,
+    known === undefined && toolKind(block.tool) === "execute" ? block.output : null,
+  );
   const cardInput = viaShell ? viaShell.input : block.input;
   const kind = viaShell ? writerCommandKind(viaShell.command) : toolKind(block.tool);
   return (

@@ -2,7 +2,8 @@
 // the New skill form, and the cards under the agent's skill tool calls (the `agentToolCards`
 // point: the agent pane mounts the card of a command of Writer's server, never this feature by
 // name). The rules and the writes are the Rust half (`../rust/`); this file is loaded at startup,
-// so it imports only `defineFeature`, the manifest and `import()` thunks.
+// so it imports only `defineFeature`, the manifest, `import()` thunks and the dependency-free
+// marker parser `lib/outcome.ts`.
 import { createElement, useEffect, useState, type ComponentType } from "react";
 import { defineFeature } from "@/lib/features/registry";
 import type { ToolCardProps } from "@/lib/features/agent-tool-cards";
@@ -44,8 +45,12 @@ export default defineFeature({
         id: "skills.tool-cards",
         commands: CARD_COMMANDS,
         Card: lazyCard(),
-        // a shell call that is not a bare `writer` call still ends with the outcome marker
-        commandOfResult: (result) => parseOutcome(result)?.tool,
+        // a shell call that is not a bare `writer` call still ends with the outcome marker; only a
+        // review is taken from it, since its card reads everything it shows from the app by id
+        commandOfResult: (result) => {
+          const o = parseOutcome(result);
+          return o?.status === "review" ? o.tool : undefined;
+        },
       },
     ],
   },

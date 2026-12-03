@@ -41,8 +41,9 @@ export function toolCardFor(command: string): ComponentType<ToolCardProps> | und
 }
 
 /** The card of a row: by the command it is known to be (an MCP call, a bare shell call), else by
- *  what its result says it answered (`commandOfResult`). One rule for every card a feature
- *  contributes, whatever route the call took. */
+ *  what its result says it answered (`commandOfResult`). The caller passes a result only for a
+ *  plain shell row, whose output anything can print: a card found that way must show only what
+ *  the app holds (a review read by its id), never act on facts taken from the text. */
 export function resolveToolCard(
   command: string | undefined,
   result: string | null,

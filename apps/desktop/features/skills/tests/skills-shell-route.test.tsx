@@ -81,12 +81,12 @@ afterEach(async () => {
   vi.clearAllMocks();
 });
 
-async function mount(output: string | null) {
+async function mount(output: string | null, tool = "Bash") {
   root = createRoot(container);
   await act(async () => {
     root!.render(
       <ChatIdContext.Provider value="chat-1">
-        <ToolRow block={shellBlock(output)} />
+        <ToolRow block={{ ...shellBlock(output), tool }} />
       </ChatIdContext.Provider>,
     );
   });
@@ -106,6 +106,13 @@ describe("a skill card on the shell route", () => {
     expect(resolveToolCard(undefined, null)).toBeUndefined();
     // a marker of a tool the feature has no card for stays invisible rather than guessed
     expect(resolveToolCard(undefined, review("skill_list", "update"))).toBeUndefined();
+    // a 'written' marker acts on its folder, so it is believed only from a classified call
+    expect(
+      resolveToolCard(
+        undefined,
+        marker({ status: "written", tool: "skill_create", name: "x", place: "vault" }),
+      ),
+    ).toBeUndefined();
   });
 
   it("shows the review under the shell row and takes the answer", async () => {
@@ -138,6 +145,31 @@ describe("a skill card on the shell route", () => {
     await mount(review("skill_update", "update"));
     expect(ipc.skillsReviewGet).toHaveBeenCalledWith("review-1");
     expect(container.querySelector("[data-skill-card]")).not.toBeNull();
+  });
+
+  it("reads no card from the output of a tool that is not the shell", async () => {
+    for (const tool of ["WebFetch", "Task", "mcp__other__tool"]) {
+      await mount(review("skill_update", "update"), tool);
+      expect(container.querySelector("[data-skill-card]")).toBeNull();
+      act(() => root!.unmount());
+      container.replaceChildren();
+    }
+    root = null;
+    expect(ipc.skillsReviewGet).not.toHaveBeenCalled();
+  });
+
+  it("takes only a review from a shell row: a printed 'written' marker shows nothing", async () => {
+    await mount(
+      marker({
+        status: "written",
+        tool: "skill_create",
+        name: "temp",
+        place: "vault",
+        folder: ".agents/skills/real",
+      }),
+    );
+    expect(container.querySelector("[data-skill-card]")).toBeNull();
+    expect(container.querySelector("[data-skill-created]")).toBeNull();
   });
 
   it("shows nothing for a shell call whose output has no marker", async () => {
