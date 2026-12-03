@@ -652,6 +652,7 @@ mod tests {
         crate::features::guidance::Guidance {
             instructions: vec![],
             shell_denied: vec!["python".into(), "uv run".into(), "curl".into()],
+            ..Default::default()
         }
         .shell_patterns()
     }

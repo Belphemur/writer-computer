@@ -608,6 +608,7 @@ impl AgentSessions {
             };
             w.with_shell_denied(guidance.shell_patterns())
                 .with_shell_forms(forms)
+                .with_shell_hint(guidance.shell_route_text())
         });
         let guidance_text = guidance.text();
         let system_prompt = project.append_system_prompt(&SpawnContext {

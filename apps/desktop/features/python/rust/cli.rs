@@ -14,7 +14,7 @@
 //! This is the glue (parameters, settings, environment); the run is `crate::pysandbox`.
 
 use crate::cli::args::Args;
-use crate::cli::registry::{cmd, p, req, reqv, CommandSpec, NO_FLAGS, NO_FORMATS, NO_PARAMS};
+use crate::cli::registry::{cmd, p, req, reqs, CommandSpec, NO_FLAGS, NO_FORMATS, NO_PARAMS};
 use crate::cli::{CliError, Ctx, Env};
 use crate::pysandbox::{self, Request, Settings};
 use std::path::Path;
@@ -23,7 +23,7 @@ const FEATURE: Option<&str> = Some("python");
 
 type Param = crate::cli::registry::ParamSpec;
 
-const CODE: Param = reqv(
+const CODE: Param = reqs(
     "code",
     "the script: a whole program, print what you need to see",
 );

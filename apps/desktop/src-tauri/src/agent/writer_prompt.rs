@@ -17,14 +17,21 @@ use crate::cli::mcp;
 /// The block's size budget in characters (about 875 tokens at 4 characters per token; it was 2000
 /// before the soul and the context line, which add about 900 and make the worst case 3026, and 3100
 /// before the [`GUIDANCE_MAX_CHARS`] reserve of the features' guidance; the reserve went from 400 to
-/// 250 (python's worst case is about 190) to make room for the one `writer` shell-fallback line).
-/// A test fails above it: grow the block only by replacing text.
-pub const MAX_CHARS: usize = 3500;
+/// 250 (python's worst case is about 190) to make room for the one `writer` shell-fallback line,
+/// then to 960 and the block to 4200 when the skills feature's paragraph (about 700 characters,
+/// the longest, Python's about 250 beside it) was counted: the worst case rendered without
+/// guidance is 3217). A test fails above it: grow the block only by replacing text.
+pub const MAX_CHARS: usize = 4200;
 
 /// The share of [`MAX_CHARS`] the features' joined guidance may take (`PromptInput::guidance`,
 /// about 100 tokens); the budget tests render the worst case with a text of this length, and each
 /// feature that contributes one holds its own text to it.
-pub const GUIDANCE_MAX_CHARS: usize = 250;
+pub const GUIDANCE_MAX_CHARS: usize = 960;
+
+/// Each contributing feature's share of the reserve; its own test holds its text to it, and the
+/// shares add up to at most [`GUIDANCE_MAX_CHARS`] (a test says so; a new feature adds its share).
+pub const PYTHON_GUIDANCE_CHARS: usize = 250;
+pub const SKILLS_GUIDANCE_CHARS: usize = 710;
 
 const HEADER: &str = "## Writer environment";
 
@@ -582,6 +589,11 @@ Vault: Notes. Working at the vault root.
             None
         )
         .contains("Vault: vault."));
+    }
+
+    #[test]
+    fn the_features_shares_fit_the_guidance_reserve() {
+        const { assert!(PYTHON_GUIDANCE_CHARS + SKILLS_GUIDANCE_CHARS <= GUIDANCE_MAX_CHARS) };
     }
 
     #[test]

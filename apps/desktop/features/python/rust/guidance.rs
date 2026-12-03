@@ -15,7 +15,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// The setting's value that lets the shell keep its Python (default: blocked).
 const SHELL_ALLOWED: &str = "allowed";
 
-pub(super) const RUN: &str = "Use the `run_python` tool (Writer's sandbox) for Python, calculations and data work, not python, pip, uv or uvx in the shell; if it is missing, `writer run_python code=- <<'EOF' … EOF`.";
+pub(super) const RUN: &str = "Use the `run_python` tool (Writer's sandbox) for Python, calculations and data work, not python, pip, uv or uvx in the shell.";
+/// For the shell route (`Guidance::shell_route`): the tool as the shell takes it, its form coming
+/// from the registry through the route note.
+pub(super) const SHELL_ROUTE: &str = "If `run_python` is not offered as a tool, call it as `writer run_python`, never python, pip, uv or uvx.";
 pub(super) const ONLINE: &str = "For HTTP use `run_python` with `online=true`, not curl or wget.";
 
 /// The shell commands `run_python` replaces.
@@ -50,6 +53,7 @@ pub(super) fn guidance(f: &Facts) -> Option<Guidance> {
         } else {
             replaced.into_iter().map(str::to_string).collect()
         },
+        shell_route: vec![SHELL_ROUTE.to_string()],
     })
 }
 

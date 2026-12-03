@@ -1432,7 +1432,11 @@ impl Session {
         if std::mem::replace(&mut g.route_told, true) {
             return None;
         }
-        g.route_note = Some(tool_route::note(reason, &wiring.shell_forms));
+        g.route_note = Some(tool_route::note(
+            reason,
+            &wiring.shell_forms,
+            &wiring.shell_hint,
+        ));
         log::info!(
             target: "agent",
             "agent: Writer's tools run through the shell command (server {})",

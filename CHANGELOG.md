@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Agent: the agent is told to run a skill's script only with skill_run, even when the skill's own text says `uv run` or `python`, so a trusted skill keeps its Always allow. Where Writer's tools are blocked, the note in the chat lists commands that work, and skill updates through the shell keep their text exactly (backslashes, quotes and a body on standard input were mangled before).
 - Skills: the agent can now fix a skill whose SKILL.md is over 64 KB by shortening it in the same update; an update whose result is still too large says so with every other problem, and a SKILL.md that isn't UTF-8 is refused instead of having characters replaced.
 - Skills: a skill create or update the agent runs through the shell now shows its review card under the call, so it can be approved; a pending review shows again after the chat pane reloads.
 - Agent: Python has one tool, `run_python`, with an `online` flag (secrets imply it). With Network off for Python, an online run is refused with a message saying where to turn it on. An online run asks on a card in the app whatever the chat's mode; Always allow is offered only for runs that use no secrets.

@@ -3250,6 +3250,7 @@ fn python_says(denied: &[&str]) -> Arc<Says> {
     Arc::new(Says(crate::features::guidance::Guidance {
         instructions: vec!["Use the `run_python` tool.".into()],
         shell_denied: denied.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
     }))
 }
 

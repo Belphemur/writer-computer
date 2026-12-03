@@ -704,6 +704,7 @@ mod tests {
             Some(crate::features::guidance::Guidance {
                 instructions: vec!["Use the tool.".into()],
                 shell_denied: vec![],
+                ..Default::default()
             })
         }
     }

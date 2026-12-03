@@ -3291,6 +3291,7 @@ mod tests {
             shell_denied: vec![],
             chat: None,
             shell_forms: Vec::new(),
+            shell_hint: String::new(),
         };
         assert!(build_args(&ClaudeSpawn {
             session: SessionRef::New(UUID.into()),

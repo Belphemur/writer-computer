@@ -20,7 +20,7 @@ use crate::agent::skills;
 use crate::cli::args::Args;
 use crate::cli::cmd_app::{call_app, with_agent_call};
 use crate::cli::registry::{
-    cmd, p, pj, reqv, CommandSpec, ParamSpec, NO_FLAGS, NO_FORMATS, NO_PARAMS,
+    cmd, p, pj, pv, pvs, reqs, reqv, CommandSpec, ParamSpec, NO_FLAGS, NO_FORMATS, NO_PARAMS,
 };
 use crate::cli::{CliError, Ctx};
 use crate::skills_spec::Severity;
@@ -45,7 +45,7 @@ const SECRETS: ParamSpec = p(
 const CREATE_PARAMS: &[ParamSpec] = &[
     reqv("name", "the skill's name: lowercase letters, digits and single hyphens; it is the folder name"),
     reqv("description", "what the skill does and when to use it, at most 1024 characters: the line agents pick skills by"),
-    reqv("body", "the instructions (Markdown): when and how to run the script, short"),
+    reqs("body", "the instructions (Markdown): when and how to run the script, short"),
     PLACE,
     FILES,
     SECRETS,
@@ -62,11 +62,11 @@ const RUN_PARAMS: &[ParamSpec] = &[
 const UPDATE_PARAMS: &[ParamSpec] = &[
     reqv("name", "the name of the skill to change"),
     PLACE,
-    p(
+    pv(
         "description",
         "the new description; left as it is when absent",
     ),
-    p("body", "the new instructions; left as they are when absent"),
+    pvs("body", "the new instructions; left as they are when absent"),
     FILES,
     p(
         "secrets",

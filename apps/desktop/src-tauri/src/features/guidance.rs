@@ -27,11 +27,20 @@ pub struct Guidance {
     /// Shell commands the tools replace, as the program and any leading subcommand words
     /// (`python`, `uv run`). Empty when the person lets the shell keep them.
     pub shell_denied: Vec<String>,
+    /// What the agent must know when Writer's tools reach it through the shell instead of MCP
+    /// (`agent::tool_route::note`): one short sentence a feature adds about its own tool. Joined
+    /// and gated like the instructions, so it is there only while the feature's tools are.
+    pub shell_route: Vec<String>,
 }
 
 impl Guidance {
     pub fn is_empty(&self) -> bool {
-        self.instructions.is_empty() && self.shell_denied.is_empty()
+        self.instructions.is_empty() && self.shell_denied.is_empty() && self.shell_route.is_empty()
+    }
+
+    /// The shell-route sentences as one text, empty without any.
+    pub fn shell_route_text(&self) -> String {
+        self.shell_route.join(" ")
     }
 
     /// The instructions as one text, `None` without any.
@@ -66,6 +75,7 @@ pub fn collect<R: Runtime>(
             continue;
         };
         all.instructions.extend(g.instructions);
+        all.shell_route.extend(g.shell_route);
         for c in g.shell_denied {
             if !all.shell_denied.contains(&c) {
                 all.shell_denied.push(c);
@@ -119,6 +129,7 @@ mod tests {
         Guidance {
             instructions: vec![text.into()],
             shell_denied: denied.iter().map(|s| s.to_string()).collect(),
+            ..Guidance::default()
         }
     }
 

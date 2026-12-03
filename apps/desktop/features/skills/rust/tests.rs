@@ -99,12 +99,17 @@ fn the_switch_takes_the_tools_the_guidance_and_the_skill_and_leaves_the_other_fe
     let on = crate::features::guidance::collect(&features, dir.path(), &find);
     assert!(on.text().unwrap().contains("skill_list"));
     assert!(on.shell_denied.is_empty());
+    assert!(
+        on.shell_route_text().contains("skill_run"),
+        "the hint is there while it is on"
+    );
     fs::write(
         dir.path().join("config"),
         "features.skills.enabled = false\n",
     )
     .unwrap();
-    assert!(crate::features::guidance::collect(&features, dir.path(), &find).is_empty());
+    let off = crate::features::guidance::collect(&features, dir.path(), &find);
+    assert!(off.is_empty() && off.shell_route_text().is_empty());
     assert!(!crate::features::cli_enabled(dir.path(), "skills"));
     let held = crate::features::held_skills(|m| m.id != "skills");
     assert_eq!(held, ["writer-skills"]);

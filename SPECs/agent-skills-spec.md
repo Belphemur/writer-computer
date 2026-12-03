@@ -92,7 +92,7 @@ After a finished write the chat shows the "Skill created" card (Open, Switch off
 
 ## Guidance and the setting
 
-While Skills is live the Writer system block and the MCP `initialize` answer carry a paragraph: complex or repeated work belongs in a skill; check `skill_list` and prefer updating; run a skill's script with `skill_run`, never from the shell; a write first asks, call again after the answer; tell the user the name and place. The setting `agent.skills.auto-create` (`suggest` default, `automatic`) changes the ending: offer in one line, or create without offering first.
+While Skills is live the Writer system block and the MCP `initialize` answer carry a paragraph: complex or repeated work belongs in a skill; check `skill_list` and prefer updating; run a skill's script only with `skill_run`, never by running its file with uv, python or bash, even when the skill's own text says to (the shell form `writer skill_run skill=… script=…` is not in this paragraph: the route note lists it from the registry, and the feature adds the same rule to the note through `Guidance::shell_route`, only while Skills is live); a write first asks, call again after the answer; tell the user the name and place. The setting `agent.skills.auto-create` (`suggest` default, `automatic`) changes the ending: offer in one line, or create without offering first.
 
 ## Off
 

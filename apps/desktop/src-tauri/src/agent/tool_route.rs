@@ -93,7 +93,7 @@ pub fn notice(reason: Reason) -> String {
 fn shell_form(spec: &CommandSpec) -> String {
     let mut line = format!("writer {}", spec.name);
     for p in spec.params.iter().filter(|p| p.required) {
-        if p.verbatim {
+        if p.stdin {
             line.push_str(&format!(" {}=- <<'EOF' … EOF", p.name));
         } else {
             line.push_str(&format!(" {}=…", p.name));
@@ -106,7 +106,7 @@ fn shell_form(spec: &CommandSpec) -> String {
 /// call (they need the chat) and the ones that take a program to run (`code=`); every other tool
 /// is `writer <tool> key=value` the same way (`writer help` lists them).
 fn needs_the_note(spec: &CommandSpec) -> bool {
-    spec.chat_bound() || spec.params.iter().any(|p| p.required && p.verbatim)
+    spec.chat_bound() || spec.params.iter().any(|p| p.required && p.stdin)
 }
 
 /// The shell forms of the tools in force now: the same list and gates the server answers
@@ -121,15 +121,21 @@ pub fn shell_forms(env: &Env) -> Vec<String> {
 
 /// The note the agent reads (the next turn's message carries it; the system prompt is fixed at
 /// spawn, before `init` says anything).
-pub fn note(reason: Reason, forms: &[String]) -> String {
+pub fn note(reason: Reason, forms: &[String], hint: &str) -> String {
     let list: Vec<String> = forms.iter().map(|f| format!("`{f}`")).collect();
     let examples = if list.is_empty() {
         String::new()
     } else {
         format!(": {}", list.join(", "))
     };
+    // what the features on add about their own tools (`Guidance::shell_route`)
+    let hint = if hint.is_empty() {
+        String::new()
+    } else {
+        format!(" {hint}")
+    };
     format!(
-        "Writer's tools are not available as tools in this session ({}). Use the same commands in the shell{examples}. Every other tool is `writer <tool> key=value`; `writer help` lists them.",
+        "Writer's tools are not available as tools in this session ({}). Use the same commands in the shell{examples}. Every other tool is `writer <tool> key=value`; `writer help` lists them.{hint}",
         reason.words()
     )
 }
@@ -256,16 +262,43 @@ mod tests {
     #[test]
     fn the_note_says_why_and_names_the_shell_forms_and_the_notice_is_one_line() {
         let forms = vec!["writer list_secrets".to_string()];
-        let n = note(Reason::Policy, &forms);
+        let n = note(Reason::Policy, &forms, "");
         assert!(n.contains("not available as tools"));
         assert!(n.contains("blocked by your organization's policy"));
         assert!(n.contains("`writer list_secrets`"));
-        assert!(note(Reason::Failed, &[]).contains("failed to start"));
+        assert!(note(Reason::Failed, &[], "").contains("failed to start"));
+        // a feature's hint is appended as given, and nothing is added without one
+        assert!(note(Reason::Policy, &forms, "Use the tool.").ends_with(" Use the tool."));
+        assert!(!n.ends_with(' ') && !n.contains("skill"));
         let line = notice(Reason::Failed);
         assert!(
             !line.contains('\n')
                 && line.contains("`writer` command")
                 && line.contains("failed to start")
+        );
+    }
+
+    /// At most one parameter of a command goes on standard input, so no shell form has two
+    /// heredocs; the skills' forms come out as the registry declares them.
+    #[test]
+    fn no_shell_form_takes_two_parameters_on_standard_input() {
+        for spec in crate::cli::registry::commands() {
+            assert!(
+                spec.params.iter().filter(|p| p.stdin).count() <= 1,
+                "{}",
+                spec.name
+            );
+        }
+        let forms = shell_forms(&Env::system());
+        assert!(
+            forms.iter().all(|f| f.matches("=-").count() <= 1),
+            "{forms:?}"
+        );
+        let has = |f: &str| forms.iter().any(|x| x == f);
+        assert!(has("writer skill_run skill=… script=…"), "{forms:?}");
+        assert!(
+            has("writer skill_create name=… description=… body=- <<'EOF' … EOF"),
+            "{forms:?}"
         );
     }
 }

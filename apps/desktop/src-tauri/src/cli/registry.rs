@@ -16,6 +16,10 @@ pub struct ParamSpec {
     /// (stdin) stand for its text (`cli/mod.rs`, `resolve_verbatim_inputs`). A JSON document is
     /// this plus a parser in the command; a script (`run_python`'s `code`) is this alone.
     pub verbatim: bool,
+    /// The one parameter of a command that carries program or long text: the shell route writes
+    /// it on standard input (`key=- <<'EOF'`), every other parameter as `key=…`
+    /// (`agent::tool_route::shell_form`). At most one per command (a test says so).
+    pub stdin: bool,
 }
 
 pub struct CommandSpec {
@@ -127,6 +131,7 @@ pub(crate) const fn p(name: &'static str, desc: &'static str) -> ParamSpec {
         required: false,
         desc,
         verbatim: false,
+        stdin: false,
     }
 }
 
@@ -138,6 +143,23 @@ pub(crate) const fn pj(name: &'static str, desc: &'static str) -> ParamSpec {
     }
 }
 
+/// An optional parameter taken verbatim, not JSON: text the shell must not unescape or unquote.
+pub(crate) const fn pv(name: &'static str, desc: &'static str) -> ParamSpec {
+    ParamSpec {
+        verbatim: true,
+        ..p(name, desc)
+    }
+}
+
+/// An optional verbatim parameter that carries program or long text: standard input in the shell
+/// route (see [`ParamSpec::stdin`]), `-` for it.
+pub(crate) const fn pvs(name: &'static str, desc: &'static str) -> ParamSpec {
+    ParamSpec {
+        stdin: true,
+        ..pv(name, desc)
+    }
+}
+
 /// A required JSON-valued parameter.
 pub(crate) const fn reqj(name: &'static str, desc: &'static str) -> ParamSpec {
     ParamSpec {
@@ -146,11 +168,20 @@ pub(crate) const fn reqj(name: &'static str, desc: &'static str) -> ParamSpec {
     }
 }
 
-/// A required parameter taken verbatim, not JSON: program text such as a script.
+/// A required parameter taken verbatim, not JSON: a name, a path, a line of text.
 pub(crate) const fn reqv(name: &'static str, desc: &'static str) -> ParamSpec {
     ParamSpec {
         verbatim: true,
         ..req(name, desc)
+    }
+}
+
+/// A required verbatim parameter that carries program or long text (a script, a skill's body): the
+/// shell route gives it on standard input (see [`ParamSpec::stdin`]).
+pub(crate) const fn reqs(name: &'static str, desc: &'static str) -> ParamSpec {
+    ParamSpec {
+        stdin: true,
+        ..reqv(name, desc)
     }
 }
 
@@ -160,6 +191,7 @@ pub(crate) const fn req(name: &'static str, desc: &'static str) -> ParamSpec {
         required: true,
         desc,
         verbatim: false,
+        stdin: false,
     }
 }
 

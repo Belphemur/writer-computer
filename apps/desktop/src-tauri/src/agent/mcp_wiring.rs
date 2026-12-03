@@ -216,6 +216,8 @@ pub struct McpWiring {
     /// what the note says when Claude's `init` reports the server is not connected. Filled by the
     /// session start, which may read settings; empty when the route is never the shell.
     pub shell_forms: Vec<String>,
+    /// What the features on add to that note about their tools (`Guidance::shell_route_text`).
+    pub shell_hint: String,
 }
 
 /// A chat's id with the keys of the processes of this start (`tool_keys`).
@@ -292,6 +294,11 @@ impl McpWiring {
 
     pub fn with_shell_forms(mut self, forms: Vec<String>) -> Self {
         self.shell_forms = forms;
+        self
+    }
+
+    pub fn with_shell_hint(mut self, hint: String) -> Self {
+        self.shell_hint = hint;
         self
     }
 
@@ -397,6 +404,7 @@ pub fn wiring_for_chat(
         shell_denied: Vec::new(),
         chat,
         shell_forms: Vec::new(),
+        shell_hint: String::new(),
     })
 }
 
@@ -613,6 +621,7 @@ mod tests {
             shell_denied: vec!["python".into(), "python *".into()],
             chat: None,
             shell_forms: Vec::new(),
+            shell_hint: String::new(),
         };
         let with = shell_deny_patterns(Some(&wiring));
         assert_eq!(&with[..2], ["python", "python *"]);

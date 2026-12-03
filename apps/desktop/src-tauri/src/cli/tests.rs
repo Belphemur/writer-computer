@@ -2242,3 +2242,40 @@ fn a_verbatim_script_on_stdin_arrives_byte_for_byte() {
     let resolved = resolve_verbatim_inputs(&ctx, true, spec, parsed).unwrap();
     assert_eq!(resolved.get("code"), Some("@d\ndef f(): pass"));
 }
+
+/// `skill_update` takes its description and body as verbatim text, like `skill_create`: on the
+/// shell route `body=-` is standard input byte for byte and an inline value keeps its backslashes
+/// and quotes, so the digest of the call is the same bytes as over MCP (`identity` normalisation).
+#[test]
+fn skill_update_text_arrives_unchanged_on_the_shell_route() {
+    const BODY: &str = "a\\b \"q\"\n";
+    let data = TempDir::new().unwrap();
+    let env = Env {
+        app_data_dir: Some(data.path().to_path_buf()),
+        clipboard: Box::new(FakeClipboard(Rc::new(RefCell::new(None)), false)),
+        utc_offset_minutes: 0,
+        launcher: Box::new(NoLauncher),
+        launch_wait: std::time::Duration::ZERO,
+        read_stdin: || Ok(BODY.to_string()),
+        mcp: std::sync::OnceLock::new(),
+    };
+    let spec = registry::find("skill_update").unwrap();
+    let ctx = Ctx::new(&env, data.path(), None);
+    let resolve = |line: &[&str]| {
+        let argv: Vec<String> = line.iter().map(|s| s.to_string()).collect();
+        let inv = args::parse(&argv).unwrap();
+        let parsed = args::validate(&inv, spec).unwrap();
+        resolve_verbatim_inputs(&ctx, inv.stdin_allowed, spec, parsed).unwrap()
+    };
+    let from_stdin = resolve(&["skill_update", "name=x", "body=-"]);
+    assert_eq!(from_stdin.get("body"), Some(BODY));
+    let inline_body = format!("body={BODY}");
+    let inline = resolve(&[
+        "skill_update",
+        "name=x",
+        &inline_body,
+        &format!("description={BODY}"),
+    ]);
+    assert_eq!(inline.get("body"), Some(BODY));
+    assert_eq!(inline.get("description"), Some(BODY));
+}

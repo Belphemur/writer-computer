@@ -210,22 +210,6 @@ mod guidance_tests {
         }
     }
 
-    /// ADR 2026-12-02: the instruction names the shell form for a session whose MCP server is not
-    /// connected, and the worst case (the online tool too) still fits the features' guidance budget.
-    #[test]
-    fn the_instruction_names_the_shell_form_and_fits_the_budget() {
-        assert!(
-            RUN.contains("`writer run_python code=- <<'EOF' … EOF`"),
-            "{RUN}"
-        );
-        let g = guidance(&facts(true, true, false)).unwrap();
-        assert!(
-            g.text().unwrap().chars().count() <= crate::agent::writer_prompt::GUIDANCE_MAX_CHARS,
-            "{}",
-            g.text().unwrap().chars().count()
-        );
-    }
-
     /// The CLI route (`writer run_python ...`) is what the agent falls back to when Writer's MCP
     /// server is blocked (ADR 2026-12-01, addendum). Every denied command is one of the feature's
     /// own shell commands and none starts with the launcher's name, so no rule can match it.
@@ -266,7 +250,19 @@ mod guidance_tests {
             .unwrap()
             .chars()
             .count();
-        assert!(n <= crate::agent::writer_prompt::GUIDANCE_MAX_CHARS, "{n}");
+        assert!(
+            n <= crate::agent::writer_prompt::PYTHON_GUIDANCE_CHARS,
+            "{n}"
+        );
+    }
+
+    #[test]
+    fn the_shell_form_is_the_route_hints_not_the_instruction() {
+        let g = guidance(&facts(true, true, false)).unwrap();
+        assert!(
+            !RUN.contains("writer run_python") && !g.text().unwrap().contains("writer run_python")
+        );
+        assert!(g.shell_route_text().contains("`writer run_python`"));
     }
 
     #[test]
