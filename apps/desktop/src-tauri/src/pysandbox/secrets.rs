@@ -135,72 +135,462 @@ pub fn placeholder(name: &str) -> String {
     format!("[{name}]")
 }
 
-fn replace_all(hay: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
-    if needle.is_empty() {
-        return hay.to_vec();
+/// A value shorter than this is scrubbed in its exact form only: its encodings are short and
+/// common enough to erase ordinary output (the agent's own rule makes real secrets longer).
+const DERIVED_MIN_BYTES: usize = 8;
+
+/// Exact bytes of the value, or a shape derived from them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Exact,
+    Derived,
+}
+
+impl Kind {
+    /// The shortest piece of a form a stream cut may leave at the seam before it is replaced:
+    /// 2 bytes of the exact form (1 byte is all that may remain); 4 of a derived one, where a
+    /// piece that short is as likely to be an ordinary hash or id as a secret.
+    fn min_piece(self) -> usize {
+        match self {
+            Kind::Exact => 2,
+            Kind::Derived => 4,
+        }
     }
-    let mut out = Vec::with_capacity(hay.len());
-    let mut i = 0;
-    while i < hay.len() {
-        if hay[i..].starts_with(needle) {
-            out.extend_from_slice(with);
-            i += needle.len();
+}
+
+/// One printed shape of one value.
+struct Form {
+    /// Names the form in the test table.
+    #[cfg_attr(not(test), allow(dead_code))]
+    label: String,
+    needle: Vec<u8>,
+    kind: Kind,
+    /// Base64 only: line breaks (MIME wraps at 76 characters) may sit between its characters.
+    wrapped: bool,
+    /// Base64 inner run only: the characters of the group that mixes the value with its
+    /// neighbours, on each side, are part of the match (the value's bytes live in them too).
+    mixed_before: usize,
+    mixed_after: usize,
+    /// `[NAME]`, filled in by [`Scrubber::new`].
+    with: Vec<u8>,
+}
+
+impl Form {
+    fn new(label: impl Into<String>, needle: Vec<u8>, kind: Kind) -> Self {
+        Form {
+            label: label.into(),
+            needle,
+            kind,
+            wrapped: false,
+            mixed_before: 0,
+            mixed_after: 0,
+            with: Vec::new(),
+        }
+    }
+
+    /// Where a match of this form that starts at `at` ends, or `None`.
+    fn match_at(&self, hay: &[u8], at: usize) -> Option<usize> {
+        if !self.wrapped {
+            return hay[at..]
+                .starts_with(&self.needle)
+                .then(|| at + self.needle.len());
+        }
+        let mut j = at;
+        for (k, &c) in self.needle.iter().enumerate() {
+            if k > 0 {
+                while matches!(hay.get(j), Some(b'\n' | b'\r')) {
+                    j += 1;
+                }
+            }
+            if hay.get(j) != Some(&c) {
+                return None;
+            }
+            j += 1;
+        }
+        Some(j)
+    }
+}
+
+/// `at` moved back over up to `n` base64 characters, line breaks between them skipped (a MIME
+/// break may fall anywhere); a break before the first of them is not part of the move.
+fn skip_back(hay: &[u8], at: usize, n: usize) -> usize {
+    let (mut i, mut taken, mut to) = (at, 0, at);
+    while taken < n && i > 0 {
+        let b = hay[i - 1];
+        i -= 1;
+        if is_base64_char(b) {
+            taken += 1;
+            to = i;
+        } else if !matches!(b, b'\n' | b'\r') {
+            break;
+        }
+    }
+    to
+}
+
+/// `at` moved forward over up to `n` base64 characters (`=` padding included), line breaks
+/// between them skipped.
+fn skip_forward(hay: &[u8], at: usize, n: usize) -> usize {
+    let (mut i, mut taken, mut to) = (at, 0, at);
+    while taken < n && i < hay.len() {
+        let b = hay[i];
+        i += 1;
+        if is_base64_char(b) || b == b'=' {
+            taken += 1;
+            to = i;
+        } else if !matches!(b, b'\n' | b'\r') {
+            break;
+        }
+    }
+    to
+}
+
+fn is_base64_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_')
+}
+
+/// Takes the values of a run out of every text the run returns (ADR 2026-12-02, addendum
+/// 2026-12-03). Built once per run from its `(NAME, value)` pairs; every channel (stdout, stderr,
+/// the error text) goes through the one value, so no channel has its own rule. It finds every
+/// occurrence of every form a script prints by accident (see [`forms`]), overlaps included, and
+/// each run of overlapping occurrences becomes one `[NAME]` (the names of the values it holds, in
+/// order). A safety net, not a sandbox: a script that wants to leak a value can reverse it, split
+/// it or send it away. The approval and the network setting are the guard.
+pub struct Scrubber {
+    forms: Vec<Form>,
+    /// Indexes of `forms` by the first byte of the needle.
+    by_first: Vec<Vec<usize>>,
+}
+
+impl std::fmt::Debug for Scrubber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Scrubber(<{} forms redacted>)", self.forms.len())
+    }
+}
+
+/// The exact value, then the shapes a script is likely to print by accident. A value of fewer
+/// than [`DERIVED_MIN_BYTES`] bytes has its exact form only. Encodings equal to one already
+/// listed (the percent form of a plain token) are left out. Not caught: a base64 wrapped with
+/// anything but `\n` or `\r\n`, a non-ASCII character that Python's repr writes as an escape
+/// (`\x80`-`\xa0`, `\xad`), and every transformation of a script's own.
+fn forms(value: &str) -> Vec<Form> {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    use base64::Engine as _;
+    let bytes = value.as_bytes();
+    let mut out = vec![Form::new("exact", bytes.to_vec(), Kind::Exact)];
+    if bytes.len() < DERIVED_MIN_BYTES {
+        return out;
+    }
+    let mut add = |form: Form| {
+        if !form.needle.is_empty() && !out.iter().any(|f| f.needle == form.needle) {
+            out.push(form);
+        }
+    };
+    let derived =
+        |label: String, needle: String| Form::new(label, needle.into_bytes(), Kind::Derived);
+    for upper in [false, true] {
+        for keep_slash in [false, true] {
+            for plus in [false, true] {
+                add(derived(
+                    format!(
+                        "percent-{}{}{}",
+                        if upper { "upper" } else { "lower" },
+                        if keep_slash { "-slash" } else { "" },
+                        if plus { "-plus" } else { "" }
+                    ),
+                    percent(bytes, keep_slash, plus, upper),
+                ));
+            }
+        }
+    }
+    for slash in [false, true] {
+        for ascii in [false, true] {
+            add(derived(
+                format!(
+                    "json{}{}",
+                    if slash { "-slash" } else { "" },
+                    if ascii { "-ascii" } else { "" }
+                ),
+                json_escape(value, slash, ascii),
+            ));
+        }
+    }
+    add(derived("python-repr".into(), python_repr(value, true)));
+    add(derived("python-repr-dq".into(), python_repr(value, false)));
+    add(derived("hex-lower".into(), hex(bytes, false)));
+    add(derived("hex-upper".into(), hex(bytes, true)));
+    let base64 = |label: String, text: String, before: usize, after: usize| Form {
+        wrapped: true,
+        mixed_before: before,
+        mixed_after: after,
+        ..derived(label, text)
+    };
+    add(base64("base64-std".into(), STANDARD.encode(bytes), 0, 0));
+    add(base64(
+        "base64-std-nopad".into(),
+        STANDARD_NO_PAD.encode(bytes),
+        0,
+        0,
+    ));
+    add(base64("base64-url".into(), URL_SAFE.encode(bytes), 0, 0));
+    add(base64(
+        "base64-url-nopad".into(),
+        URL_SAFE_NO_PAD.encode(bytes),
+        0,
+        0,
+    ));
+    // Inside a longer base64 string the value starts at byte 0, 1 or 2 of a group: the run of
+    // whole groups that lies inside the value is the same wherever the string starts. The group
+    // on each side that mixes the value's bytes with a neighbour's is swallowed with it, or up to
+    // 2 bytes of the value would be recoverable from those characters.
+    for skip in [0usize, 2, 1] {
+        let groups = (bytes.len() - skip) / 3;
+        let run = &bytes[skip..skip + groups * 3];
+        let before = if skip > 0 { 4 } else { 0 };
+        let after = if !(bytes.len() - skip).is_multiple_of(3) {
+            4
         } else {
-            out.push(hay[i]);
-            i += 1;
+            0
+        };
+        add(base64(
+            format!("base64-std-inner-{skip}"),
+            STANDARD.encode(run),
+            before,
+            after,
+        ));
+        add(base64(
+            format!("base64-url-inner-{skip}"),
+            URL_SAFE.encode(run),
+            before,
+            after,
+        ));
+    }
+    out
+}
+
+fn percent(bytes: &[u8], keep_slash: bool, plus: bool, upper: bool) -> String {
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for &b in bytes {
+        if b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~')
+            || (keep_slash && b == b'/')
+        {
+            out.push(b as char);
+        } else if plus && b == b' ' {
+            out.push('+');
+        } else if upper {
+            out.push_str(&format!("%{b:02X}"));
+        } else {
+            out.push_str(&format!("%{b:02x}"));
         }
     }
     out
 }
 
-/// One stream with every value replaced by `[NAME]`, longest first so a value that holds another
-/// is not left half-replaced. Works on the kept bytes, before they are decoded, at the true join:
-/// when the stream was cut (`kept.cut > 0`), a value the cut split is left as a piece at the end
-/// of the head and a piece at the start of the tail, and a piece of at least 2 bytes there is
-/// replaced too (a piece of 1 byte is all that may remain). A stream that was not cut is not
-/// seam-scrubbed: nothing was split. Catches exact values only: a script that encodes the value
-/// first is not caught (the approval is the guard for that).
-pub fn scrub_stream(kept: &crate::process_run::Kept, values: &[(String, String)]) -> String {
-    let mut ordered: Vec<&(String, String)> =
-        values.iter().filter(|(_, v)| !v.is_empty()).collect();
-    ordered.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
-    let (mut head, mut tail) = (kept.head.clone(), kept.tail.clone());
-    if kept.cut == 0 {
-        // not cut: one contiguous buffer, whatever way it was held
-        head.append(&mut tail);
-    } else {
-        for (name, value) in &ordered {
-            let v = value.as_bytes();
-            for k in (2..v.len()).rev() {
-                if head.ends_with(&v[..k]) {
-                    head.truncate(head.len() - k);
-                    head.extend_from_slice(placeholder(name).as_bytes());
-                    break;
+fn hex(bytes: &[u8], upper: bool) -> String {
+    bytes
+        .iter()
+        .map(|b| {
+            if upper {
+                format!("{b:02X}")
+            } else {
+                format!("{b:02x}")
+            }
+        })
+        .collect()
+}
+
+/// A JSON string body (no quotes): `\"`, `\\` and control characters always; `/` as `\/` when
+/// `slash`; every character above `~` (0x7f included, as CPython's `json.dumps` does) as `\uXXXX` (a
+/// surrogate pair above the BMP) when `ascii` (its default).
+fn json_escape(text: &str, slash: bool, ascii: bool) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '/' if slash => out.push_str("\\/"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 || (ascii && (c as u32) > 0x7e) => {
+                let mut units = [0u16; 2];
+                for u in c.encode_utf16(&mut units) {
+                    out.push_str(&format!("\\u{u:04x}"));
                 }
             }
-            for k in (2..v.len()).rev() {
-                if tail.starts_with(&v[v.len() - k..]) {
-                    let mut next = placeholder(name).into_bytes();
-                    next.extend_from_slice(&tail[k..]);
-                    tail = next;
-                    break;
-                }
-            }
+            c => out.push(c),
         }
     }
-    for (name, value) in &ordered {
-        let with = placeholder(name).into_bytes();
-        head = replace_all(&head, value.as_bytes(), &with);
-        tail = replace_all(&tail, value.as_bytes(), &with);
+    out
+}
+
+/// The body of a Python `repr` of the string: `\\`, `\n`, `\r`, `\t`, `\xNN` for the other
+/// control characters and 0x7f, and `\'` when `escape_single` (the repr in single quotes; the
+/// double-quoted repr leaves `'` alone).
+fn python_repr(text: &str, escape_single: bool) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' if escape_single => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32))
+            }
+            c => out.push(c),
+        }
     }
-    head.extend_from_slice(&tail);
-    String::from_utf8_lossy(&head).into_owned()
+    out
+}
+
+/// A piece of the text to replace: `[start, end)` and the names that hold it.
+struct Hit {
+    start: usize,
+    end: usize,
+    names: Vec<usize>,
+}
+
+impl Scrubber {
+    /// An empty value is never scrubbed (it would match everywhere).
+    pub fn new(values: &[(String, String)]) -> Self {
+        let mut forms_all: Vec<Form> = Vec::new();
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        for (name, value) in values.iter().filter(|(_, v)| !v.is_empty()) {
+            names.push(placeholder(name).into_bytes());
+            for mut f in forms(value) {
+                f.with = names.last().cloned().unwrap_or_default();
+                forms_all.push(f);
+            }
+        }
+        let mut by_first = vec![Vec::new(); 256];
+        for (i, f) in forms_all.iter().enumerate() {
+            by_first[f.needle[0] as usize].push(i);
+        }
+        Scrubber {
+            forms: forms_all,
+            by_first,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.forms.is_empty()
+    }
+
+    /// `text` with every form replaced by `[NAME]`. For a channel that is not a cut stream (an
+    /// error, a file's text, a rendered table).
+    pub fn text(&self, text: &str) -> String {
+        if self.forms.is_empty() {
+            return text.to_string();
+        }
+        String::from_utf8_lossy(&self.replace(text.as_bytes())).into_owned()
+    }
+
+    /// Every occurrence of every form (overlaps allowed), merged into runs; one placeholder per
+    /// run. A value that overlaps another, or sits inside a longer match, never half-survives.
+    fn replace(&self, hay: &[u8]) -> Vec<u8> {
+        let mut hits: Vec<Hit> = Vec::new();
+        for at in 0..hay.len() {
+            for &i in &self.by_first[hay[at] as usize] {
+                let f = &self.forms[i];
+                let Some(end) = f.match_at(hay, at) else {
+                    continue;
+                };
+                let start = skip_back(hay, at, f.mixed_before);
+                let end = skip_forward(hay, end, f.mixed_after);
+                hits.push(Hit {
+                    start,
+                    end,
+                    names: vec![i],
+                });
+            }
+        }
+        hits.sort_by_key(|h| h.start);
+        let mut merged: Vec<Hit> = Vec::new();
+        for h in hits {
+            match merged.last_mut() {
+                Some(last) if h.start < last.end => {
+                    last.end = last.end.max(h.end);
+                    last.names.extend(h.names);
+                }
+                _ => merged.push(h),
+            }
+        }
+        let mut out = Vec::with_capacity(hay.len());
+        let mut pos = 0;
+        for h in merged {
+            out.extend_from_slice(&hay[pos..h.start]);
+            let mut said: Vec<&[u8]> = Vec::new();
+            for &i in &h.names {
+                let with = self.forms[i].with.as_slice();
+                if !said.contains(&with) {
+                    said.push(with);
+                    out.extend_from_slice(with);
+                }
+            }
+            pos = h.end;
+        }
+        out.extend_from_slice(&hay[pos..]);
+        out
+    }
+
+    /// The form with the longest piece (at least its `min_piece`) satisfying `fits`, the exact
+    /// form first on a tie: what the seam of a cut stream replaces.
+    fn longest_piece(&self, fits: impl Fn(&[u8], usize) -> bool) -> Option<(usize, &Form)> {
+        self.forms
+            .iter()
+            .filter_map(|f| {
+                (f.kind.min_piece()..f.needle.len())
+                    .rev()
+                    .find(|&k| fits(&f.needle, k))
+                    .map(|k| (k, f))
+            })
+            .max_by_key(|(k, f)| (*k, f.kind == Kind::Exact))
+    }
+
+    /// One stream as kept, with every form replaced. Works on the kept bytes, before they are
+    /// decoded, at the true join: when the stream was cut (`kept.cut > 0`), a form the cut split
+    /// is left as a piece at the end of the head and a piece at the start of the tail, and the
+    /// longest piece of any form there (at least 2 bytes of the exact form, 4 of a derived one)
+    /// is replaced too. A stream that was not cut is not seam-scrubbed: nothing was split.
+    pub fn stream(&self, kept: &crate::process_run::Kept) -> String {
+        let (mut head, mut tail) = (kept.head.clone(), kept.tail.clone());
+        if kept.cut == 0 {
+            // not cut: one contiguous buffer, whatever way it was held
+            head.append(&mut tail);
+        } else {
+            if let Some((k, f)) = self.longest_piece(|needle, k| head.ends_with(&needle[..k])) {
+                // the group before the piece mixes the value's bytes with a neighbour's
+                let at = skip_back(&head, head.len() - k, f.mixed_before);
+                head.truncate(at);
+                head.extend_from_slice(&f.with);
+            }
+            if let Some((k, f)) =
+                self.longest_piece(|needle, k| tail.starts_with(&needle[needle.len() - k..]))
+            {
+                let mut next = f.with.clone();
+                next.extend_from_slice(&tail[skip_forward(&tail, k, f.mixed_after)..]);
+                tail = next;
+            }
+        }
+        let mut out = self.replace(&head);
+        out.extend_from_slice(&self.replace(&tail));
+        String::from_utf8_lossy(&out).into_owned()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::process_run::Kept;
+
+    fn scrub_stream(kept: &Kept, values: &[(String, String)]) -> String {
+        Scrubber::new(values).stream(kept)
+    }
 
     fn v(n: &str, s: &str) -> (String, String) {
         (n.into(), s.into())
@@ -231,9 +621,13 @@ mod tests {
     }
 
     #[test]
-    fn the_longer_value_goes_first() {
+    fn a_value_inside_another_is_not_left_half_replaced() {
         let vals = [v("A_KEY", "abcdefgh"), v("B_KEY", "abcdefgh-and-more")];
-        assert_eq!(scrub_stream(&whole("abcdefgh-and-more"), &vals), "[B_KEY]");
+        // one merged run: both names, nothing of either
+        assert_eq!(
+            scrub_stream(&whole("abcdefgh-and-more"), &vals),
+            "[A_KEY][B_KEY]"
+        );
     }
 
     #[test]
@@ -379,5 +773,432 @@ mod tests {
     fn secret_pairs_and_denials_carry_no_value_in_debug() {
         let p = SecretPairs(vec![v("A_KEY", "sentinel-12345678")]);
         assert!(!format!("{p:?}").contains("sentinel"));
+    }
+
+    // ---- the forms (ADR 2026-12-02, addendum 2026-12-03) ----
+
+    /// Fixed values and their forms as an independent tool (Python's `urllib`, `json`, `repr`,
+    /// `hex`, `base64`) wrote them: the table the Scrubber must match, form by form, keyed by the
+    /// form's label. `SPECIAL` has the characters that change under percent, JSON and repr; `B64`
+    /// has the bytes that make standard and URL-safe base64 differ (`>>>???~~` is `Pj4+Pz8/fn4`).
+    const SPECIAL: &str = "SENTINEL/p w+\"q\"\\'é-9";
+    const B64: &str = "SENTINEL>>>???~~x";
+
+    const SPECIAL_FORMS: &[(&str, &str)] = &[
+        ("exact", "SENTINEL/p w+\"q\"\\'é-9"),
+        ("percent-lower", "SENTINEL%2fp%20w%2b%22q%22%5c%27%c3%a9-9"),
+        (
+            "percent-lower-plus",
+            "SENTINEL%2fp+w%2b%22q%22%5c%27%c3%a9-9",
+        ),
+        (
+            "percent-lower-slash",
+            "SENTINEL/p%20w%2b%22q%22%5c%27%c3%a9-9",
+        ),
+        (
+            "percent-lower-slash-plus",
+            "SENTINEL/p+w%2b%22q%22%5c%27%c3%a9-9",
+        ),
+        ("percent-upper", "SENTINEL%2Fp%20w%2B%22q%22%5C%27%C3%A9-9"),
+        (
+            "percent-upper-plus",
+            "SENTINEL%2Fp+w%2B%22q%22%5C%27%C3%A9-9",
+        ),
+        (
+            "percent-upper-slash",
+            "SENTINEL/p%20w%2B%22q%22%5C%27%C3%A9-9",
+        ),
+        (
+            "percent-upper-slash-plus",
+            "SENTINEL/p+w%2B%22q%22%5C%27%C3%A9-9",
+        ),
+        ("json", "SENTINEL/p w+\\\"q\\\"\\\\'é-9"),
+        ("json-ascii", "SENTINEL/p w+\\\"q\\\"\\\\'\\u00e9-9"),
+        ("json-slash", "SENTINEL\\/p w+\\\"q\\\"\\\\'é-9"),
+        ("json-slash-ascii", "SENTINEL\\/p w+\\\"q\\\"\\\\'\\u00e9-9"),
+        ("python-repr", "SENTINEL/p w+\"q\"\\\\\\'é-9"),
+        ("python-repr-dq", "SENTINEL/p w+\"q\"\\\\'é-9"),
+        ("hex-lower", "53454e54494e454c2f7020772b2271225c27c3a92d39"),
+        ("hex-upper", "53454E54494E454C2F7020772B2271225C27C3A92D39"),
+        ("base64-std", "U0VOVElORUwvcCB3KyJxIlwnw6ktOQ=="),
+        ("base64-std-nopad", "U0VOVElORUwvcCB3KyJxIlwnw6ktOQ"),
+        ("base64-std-inner-0", "U0VOVElORUwvcCB3KyJxIlwnw6kt"),
+        ("base64-std-inner-2", "TlRJTkVML3AgdysicSJcJ8Op"),
+        ("base64-std-inner-1", "RU5USU5FTC9wIHcrInEiXCfDqS05"),
+    ];
+
+    /// Has 0x7f, which CPython's `json.dumps` escapes (`\u007f`) and `repr` writes as `\x7f`.
+    const DEL: &str = "SENTINEL\x7fdel-key-9";
+
+    const DEL_FORMS: &[(&str, &str)] = &[
+        ("exact", "SENTINEL\x7fdel-key-9"),
+        ("percent-lower", "SENTINEL%7fdel-key-9"),
+        ("percent-upper", "SENTINEL%7Fdel-key-9"),
+        ("json-ascii", "SENTINEL\\u007fdel-key-9"),
+        ("python-repr", "SENTINEL\\x7fdel-key-9"),
+        ("hex-lower", "53454e54494e454c7f64656c2d6b65792d39"),
+        ("hex-upper", "53454E54494E454C7F64656C2D6B65792D39"),
+        ("base64-std", "U0VOVElORUx/ZGVsLWtleS05"),
+        ("base64-url", "U0VOVElORUx_ZGVsLWtleS05"),
+        ("base64-std-inner-2", "TlRJTkVMf2RlbC1rZXkt"),
+        ("base64-std-inner-1", "RU5USU5FTH9kZWwta2V5"),
+    ];
+
+    const B64_FORMS: &[(&str, &str)] = &[
+        ("exact", "SENTINEL>>>???~~x"),
+        ("percent-lower", "SENTINEL%3e%3e%3e%3f%3f%3f~~x"),
+        ("percent-upper", "SENTINEL%3E%3E%3E%3F%3F%3F~~x"),
+        ("hex-lower", "53454e54494e454c3e3e3e3f3f3f7e7e78"),
+        ("hex-upper", "53454E54494E454C3E3E3E3F3F3F7E7E78"),
+        ("base64-std", "U0VOVElORUw+Pj4/Pz9+fng="),
+        ("base64-std-nopad", "U0VOVElORUw+Pj4/Pz9+fng"),
+        ("base64-url", "U0VOVElORUw-Pj4_Pz9-fng="),
+        ("base64-url-nopad", "U0VOVElORUw-Pj4_Pz9-fng"),
+        ("base64-std-inner-0", "U0VOVElORUw+Pj4/Pz9+"),
+        ("base64-url-inner-0", "U0VOVElORUw-Pj4_Pz9-"),
+        ("base64-std-inner-2", "TlRJTkVMPj4+Pz8/fn54"),
+        ("base64-url-inner-2", "TlRJTkVMPj4-Pz8_fn54"),
+        ("base64-std-inner-1", "RU5USU5FTD4+Pj8/P35+"),
+        ("base64-url-inner-1", "RU5USU5FTD4-Pj8_P35-"),
+    ];
+
+    #[test]
+    fn every_form_in_the_table_is_replaced_by_the_name_and_the_table_is_the_whole_list() {
+        for (value, table) in [(SPECIAL, SPECIAL_FORMS), (B64, B64_FORMS), (DEL, DEL_FORMS)] {
+            let vals = [v("K_KEY", value)];
+            for (label, printed) in table {
+                let out = scrub_stream(&whole(&format!("a {printed} b")), &vals);
+                assert_eq!(out, "a [K_KEY] b", "{label}");
+            }
+            // the same labels, the same bytes: a form added without a row, or a row without a
+            // form, fails here
+            let listed: std::collections::BTreeMap<String, Vec<u8>> = forms(value)
+                .into_iter()
+                .map(|f| (f.label, f.needle))
+                .collect();
+            let rows: std::collections::BTreeMap<String, Vec<u8>> = table
+                .iter()
+                .map(|(l, p)| (l.to_string(), p.as_bytes().to_vec()))
+                .collect();
+            assert_eq!(listed, rows);
+        }
+    }
+
+    /// Standard and URL-safe, padded and not, in whole and inside a longer string at each of the
+    /// three alignments (`base64("user:" + token)` is the common case: a Basic credential). What
+    /// is left around the placeholder decodes to the neighbours' bytes only: not one byte of the
+    /// value is recoverable.
+    #[test]
+    fn base64_inside_a_longer_string_leaves_no_byte_of_the_value_at_any_alignment() {
+        use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+        use base64::Engine as _;
+        // (prefix, suffix, standard padded, URL-safe unpadded), from Python's `base64`
+        let cases: [(&str, &str, &str, &str); 12] = [
+            (
+                "",
+                "",
+                "U0VOVElORUw+Pj4/Pz9+fng=",
+                "U0VOVElORUw-Pj4_Pz9-fng",
+            ),
+            (
+                "",
+                "!",
+                "U0VOVElORUw+Pj4/Pz9+fngh",
+                "U0VOVElORUw-Pj4_Pz9-fngh",
+            ),
+            (
+                "",
+                "!!",
+                "U0VOVElORUw+Pj4/Pz9+fnghIQ==",
+                "U0VOVElORUw-Pj4_Pz9-fnghIQ",
+            ),
+            (
+                "a",
+                "",
+                "YVNFTlRJTkVMPj4+Pz8/fn54",
+                "YVNFTlRJTkVMPj4-Pz8_fn54",
+            ),
+            (
+                "a",
+                "!",
+                "YVNFTlRJTkVMPj4+Pz8/fn54IQ==",
+                "YVNFTlRJTkVMPj4-Pz8_fn54IQ",
+            ),
+            (
+                "a",
+                "!!",
+                "YVNFTlRJTkVMPj4+Pz8/fn54ISE=",
+                "YVNFTlRJTkVMPj4-Pz8_fn54ISE",
+            ),
+            (
+                "ab",
+                "",
+                "YWJTRU5USU5FTD4+Pj8/P35+eA==",
+                "YWJTRU5USU5FTD4-Pj8_P35-eA",
+            ),
+            (
+                "ab",
+                "!",
+                "YWJTRU5USU5FTD4+Pj8/P35+eCE=",
+                "YWJTRU5USU5FTD4-Pj8_P35-eCE",
+            ),
+            (
+                "ab",
+                "!!",
+                "YWJTRU5USU5FTD4+Pj8/P35+eCEh",
+                "YWJTRU5USU5FTD4-Pj8_P35-eCEh",
+            ),
+            (
+                "user:",
+                "",
+                "dXNlcjpTRU5USU5FTD4+Pj8/P35+eA==",
+                "dXNlcjpTRU5USU5FTD4-Pj8_P35-eA",
+            ),
+            (
+                "user:",
+                "!",
+                "dXNlcjpTRU5USU5FTD4+Pj8/P35+eCE=",
+                "dXNlcjpTRU5USU5FTD4-Pj8_P35-eCE",
+            ),
+            (
+                "user:",
+                "!!",
+                "dXNlcjpTRU5USU5FTD4+Pj8/P35+eCEh",
+                "dXNlcjpTRU5USU5FTD4-Pj8_P35-eCEh",
+            ),
+        ];
+        let vals = [v("K_KEY", B64)];
+        for (prefix, suffix, std, url) in cases {
+            for (printed, url_safe) in [(std, false), (url, true)] {
+                let out = scrub_stream(&whole(printed), &vals);
+                let (left, right) = out.split_once("[K_KEY]").expect(&out);
+                let decode = |text: &str| {
+                    let text = text.trim_end_matches('=');
+                    if url_safe {
+                        URL_SAFE_NO_PAD.decode(text)
+                    } else {
+                        STANDARD_NO_PAD.decode(text)
+                    }
+                    .unwrap_or_else(|e| panic!("{prefix:?}+{suffix:?} {text:?}: {e}"))
+                };
+                // what stays on the left is whole groups of the prefix; on the right, of the suffix
+                let (left, right) = (decode(left), decode(right));
+                assert!(
+                    prefix.as_bytes().starts_with(&left),
+                    "{prefix:?}+{suffix:?}: {out}"
+                );
+                assert!(
+                    right.iter().all(|b| suffix.as_bytes().contains(b)),
+                    "{prefix:?}+{suffix:?}: {out}"
+                );
+                assert!(!out.contains("[K_KEY][K_KEY]"), "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn base64_wrapped_by_a_mime_encoder_is_caught_across_its_line_breaks() {
+        let vals = [v("K_KEY", B64)];
+        for text in [
+            "U0VOVElO\nRUw+Pj4/\nPz9+fng=\n",
+            "U0VOVElO\r\nRUw+Pj4/\r\nPz9+fng=\r\n",
+            "dXNlcjpTRU5U\nSU5FTD4+Pj8/\nP35+eA==\n",
+        ] {
+            let out = scrub_stream(&whole(text), &vals);
+            assert!(
+                out.contains("[K_KEY]") && !out.contains("RUw") && !out.contains("Pj8"),
+                "{out:?}"
+            );
+        }
+        // a break is not skipped before or after a match
+        assert_eq!(
+            scrub_stream(&whole("\nU0VOVElORUw+Pj4/Pz9+fng=\n"), &vals),
+            "\n[K_KEY]\n"
+        );
+    }
+
+    /// Decodes the base64 characters of `text` (line breaks and `=` dropped).
+    fn decode_b64(text: &str) -> Vec<u8> {
+        use base64::engine::general_purpose::STANDARD_NO_PAD;
+        use base64::Engine as _;
+        let clean: String = text
+            .chars()
+            .filter(|c| !matches!(c, '\n' | '\r' | '='))
+            .collect();
+        STANDARD_NO_PAD
+            .decode(&clean)
+            .unwrap_or_else(|e| panic!("{clean:?}: {e}"))
+    }
+
+    /// A MIME break falls exactly between the group that mixes the prefix with the value and the
+    /// run of whole groups: the group is still swallowed.
+    #[test]
+    fn a_line_break_between_the_mixed_group_and_the_run_does_not_save_the_group() {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+        // 56 prefix bytes: 18 whole groups (72 characters), then the group of 2 prefix bytes and
+        // the value's first byte (characters 72..76); the run starts at character 76
+        let prefix = "p".repeat(56);
+        let suffix = "!!";
+        let plain = STANDARD.encode(format!("{prefix}{B64}{suffix}"));
+        let wrapped: String = plain
+            .as_bytes()
+            .chunks(76)
+            .map(|c| format!("{}\n", std::str::from_utf8(c).unwrap()))
+            .collect();
+        assert_eq!(
+            &wrapped[76..78],
+            "\nR",
+            "the break sits right before the run"
+        );
+        let out = scrub_stream(&whole(&wrapped), &[v("K_KEY", B64)]);
+        let (left, right) = out.split_once("[K_KEY]").expect(&out);
+        assert!(decode_b64(left).iter().all(|b| *b == b'p'), "{out}");
+        assert!(decode_b64(right).iter().all(|b| *b == b'!'), "{out}");
+    }
+
+    /// The cut falls inside the run: what the seam leaves next to the piece decodes to the
+    /// neighbours only. (A piece of under 4 characters is the derived form's allowance, so a cut
+    /// leaving fewer on a side is not asked to be clean.)
+    #[test]
+    fn a_cut_inside_a_base64_run_leaves_no_byte_of_the_value_next_to_the_piece() {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+        let enc = STANDARD.encode(format!("user:{B64}"));
+        let text = format!("Basic {enc}\n");
+        let (from, to) = (6, 6 + enc.len());
+        let vals = [v("K_KEY", B64)];
+        // the repro: `Basic dXNlcjpT<piece>` must not keep `cjpT`, which decodes to `r:S`
+        let mut checked = 0;
+        for i in from..=to {
+            for j in i..=to {
+                let kept = cut(&text.as_bytes()[..i], &text.as_bytes()[j..]);
+                let out = scrub_stream(&kept, &vals);
+                if i - from >= 12 {
+                    let left = out[6..].split('[').next().unwrap();
+                    assert!(
+                        b"user:".starts_with(&decode_b64(&left[..left.len() / 4 * 4])),
+                        "{i}..{j}: {out:?}"
+                    );
+                    checked += 1;
+                }
+                if to - j >= 8 {
+                    let right = out.rsplit(']').next().unwrap();
+                    assert!(decode_b64(right).is_empty(), "{i}..{j}: {out:?}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 50);
+        let repro = scrub_stream(
+            &cut(format!("Basic {}", &enc[..12]).as_bytes(), b"x"),
+            &vals,
+        );
+        assert_eq!(repro, "Basic dXNl[K_KEY]x");
+    }
+
+    #[test]
+    fn overlapping_values_both_vanish_one_placeholder_each() {
+        let vals = [v("A_KEY", "abcdefgh12"), v("B_KEY", "12QWERTYUIOP")];
+        assert_eq!(
+            scrub_stream(&whole("x abcdefgh12QWERTYUIOP y"), &vals),
+            "x [A_KEY][B_KEY] y"
+        );
+        // one inside the other
+        let vals = [v("A_KEY", "abcdefgh12"), v("B_KEY", "cdefgh12")];
+        let out = scrub_stream(&whole("abcdefgh12"), &vals);
+        assert!(!out.contains("cdef") && !out.contains("abcd"), "{out}");
+        // the forms of two values overlap (hex of one, the exact of the other)
+        let vals = [v("A_KEY", "abcdefgh"), v("B_KEY", "6768696a6b6c6d6e")];
+        let out = scrub_stream(&whole("6162636465666768696a6b6c6d6e"), &vals);
+        assert!(!out.contains("6768") && !out.contains("6162"), "{out}");
+    }
+
+    #[test]
+    fn the_seam_takes_the_longest_piece_of_any_form_and_the_exact_one_on_a_tie() {
+        // two values end the head: the longer piece (B's, 6 bytes) wins over A's (2 bytes)
+        let vals = [v("A_KEY", "zzabcdefgh"), v("B_KEY", "wxyz-abcdefgh")];
+        // "...abcd" ends the head: it is A's "abcd..."? no: A is "zz" + "abcdefgh"; B's piece is "wxyz-a"
+        let out = scrub_stream(&cut(b"head wxyz-a", b"efgh tail"), &vals);
+        assert!(out.starts_with("head [B_KEY]"), "{out}");
+        // a derived form's longer piece beats the exact form's 2 bytes: hex "73656e74" and "se"
+        let vals = [v("K_KEY", "sentinel-abc")];
+        let out = scrub_stream(&cut(b"head 73656e74", b"x"), &vals);
+        assert_eq!(out, "head [K_KEY]x");
+        // a tie goes to the exact form: the same placeholder either way, and no piece survives
+        let out = scrub_stream(&cut(b"head sentin", b"el-abc tail"), &vals);
+        assert_eq!(out, "head [K_KEY][K_KEY] tail");
+    }
+
+    #[test]
+    fn the_longest_form_wins_and_each_value_gets_its_own_placeholder() {
+        let vals = [v("A_KEY", SPECIAL), v("B_KEY", B64)];
+        let text = format!(
+            "{SPECIAL}|53454e54494e454c2f7020772b2271225c27c3a92d39|U0VOVElORUw-Pj4_Pz9-fng"
+        );
+        assert_eq!(
+            scrub_stream(&whole(&text), &vals),
+            "[A_KEY]|[A_KEY]|[B_KEY]"
+        );
+        assert_eq!(
+            scrub_stream(&whole("U0VOVElORUw+Pj4/Pz9+fng="), &[v("B_KEY", B64)]),
+            "[B_KEY]"
+        );
+    }
+
+    #[test]
+    fn a_value_shorter_than_8_bytes_is_scrubbed_in_its_exact_form_only() {
+        let vals = [v("S_KEY", "abc123")];
+        assert_eq!(forms("abc123").len(), 1);
+        assert_eq!(scrub_stream(&whole("pw=abc123"), &vals), "pw=[S_KEY]");
+        // its hex, its base64 and its percent form are ordinary output
+        for other in ["616263313233", "YWJjMTIz", "abc%31%32%33"] {
+            assert_eq!(scrub_stream(&whole(other), &vals), other);
+        }
+        assert!(forms("abc12345").len() > 1);
+        assert_eq!(forms("").len(), 1);
+    }
+
+    #[test]
+    fn a_form_split_by_the_cut_leaves_at_most_a_small_piece_for_every_form() {
+        let vals = [v("K_KEY", B64)];
+        for f in forms(B64) {
+            let piece = f.kind.min_piece();
+            // the middle of the form was cut away: `piece` bytes stay at each side
+            let kept = cut(
+                &[b"head ".as_slice(), &f.needle[..piece]].concat(),
+                &[&f.needle[f.needle.len() - piece..], b" tail"].concat(),
+            );
+            let out = scrub_stream(&kept, &vals);
+            assert!(
+                out.starts_with("head [K_KEY]") && out.ends_with("[K_KEY] tail"),
+                "{}: {out}",
+                f.label
+            );
+            // the whole of it on one side of the cut is caught too
+            let out = scrub_stream(&cut(&[b"h ".as_slice(), &f.needle].concat(), b"t"), &vals);
+            assert!(
+                out.starts_with("h [K_KEY]") && out.ends_with("t") && !out.contains("SENT"),
+                "{}: {out}",
+                f.label
+            );
+        }
+    }
+
+    #[test]
+    fn a_stream_of_hex_that_ends_like_a_form_but_is_not_one_keeps_its_text_when_the_piece_is_short()
+    {
+        // 3 characters of a hex form (under 4) at the end of a cut head: a hash, not a secret
+        let vals = [v("K_KEY", B64)];
+        assert_eq!(scrub_stream(&cut(b"sha 534", b"x"), &vals), "sha 534x");
+    }
+
+    #[test]
+    fn the_scrubber_and_the_pairs_carry_no_value_in_debug() {
+        let s = Scrubber::new(&[v("K_KEY", SPECIAL)]);
+        let d = format!("{s:?}");
+        assert!(!d.contains("SENTINEL") && !d.contains("53454e"), "{d}");
+        assert!(Scrubber::new(&[v("E_KEY", "")]).is_empty());
+        assert_eq!(Scrubber::new(&[]).text("x"), "x");
     }
 }

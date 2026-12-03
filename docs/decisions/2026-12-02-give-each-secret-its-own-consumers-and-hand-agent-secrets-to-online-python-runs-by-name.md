@@ -219,3 +219,47 @@ Decisions made while implementing points 1 to 7 (details in `SPECs/agent-python-
 
 - Phase 2 (host enforcement through a Writer proxy) needs its own ADR: what the proxy is, how the sandbox forces traffic through it on macOS, and whether it adds a dependency.
 - Linux has no `run_python_online` yet. This decision applies there once it does.
+
+## Addendum (2026-12-03, decided with the maintainer): scrub encoded forms of a secret, and every channel a run returns
+
+**Trigger.** The maintainer: "we need to be sure we scan the output for any secret value and remove them if not already done." Today `pysandbox::secrets::scrub_stream` replaces each value's exact bytes with `[NAME]`, including across the cut between the head and tail of long output. A value printed in another form passes through, and a common case is an HTTP header the script logs. The other forms are:
+
+- base64, standard or URL-safe, padded or not, including inside `user:token` Basic credentials;
+- percent-encoding;
+- JSON or Python string escapes;
+- hex.
+
+**Decision.**
+
+1. **One scrubber, more forms.** For each value, scrub the forms a script is likely to print by accident:
+   - the exact bytes;
+   - URL percent-encoding, upper and lower case hex;
+   - a JSON-escaped form (`\"`, `\\`, `\/`, `\uXXXX`);
+   - lower and upper hex of the bytes;
+   - base64, standard and URL-safe, with and without padding. The value is encoded at each of the 3 byte alignments and the stable inner run of each is matched, so a value inside a longer base64 string (`base64("user:" + token)`) is also caught.
+
+   Each form gets the same `[NAME]` placeholder. The longest match wins. Values shorter than 8 bytes are scrubbed in exact form only, so that short strings don't erase ordinary output.
+
+2. **Every channel a run returns is scrubbed by the same function**, before anything leaves the app:
+   - stdout and stderr, including the head and tail cut;
+   - the error and refusal text;
+   - any file content or file preview a run hands back (output files, images' alt text, a rendered table);
+   - the result of `skill_run` and of a `run_python` recognised as a skill.
+
+   Logs already carry names only, and a test says so.
+
+3. **This is a safety net, not the guard.** A script that wants to leak a value can always transform it (reverse it, split it, send it over the network). The guard remains the approval card and the network setting. The spec says this plainly, so nobody reads scrubbing as a sandbox.
+
+**Implementation plan.**
+
+- `src-tauri/src/pysandbox/secrets.rs`: one `Scrubber` built once per run from the values. It precomputes every form, matches by longest form first, and keeps the head and tail cut handling. `scrub_stream` and every other output path use it. The table of forms is the test vectors.
+- Find every channel a run's result leaves the app by (`app_run.rs`, `run.rs` reports, `features/skills/rust/ipc.rs` `execute`, the Python feature's `ipc.rs`), and route each through the scrubber.
+- Tests: a sentinel value printed in each form, in stdout, in stderr, in an error, in a returned file, and across the cut, never appears in the result. A short value is not over-scrubbed.
+- Spec: `SPECs/agent-python-sandbox-spec.md` "Holding secrets": the forms, the channels, and "a safety net, not a sandbox".
+
+**Verification.**
+
+- [ ] Every form in the table is replaced, in every channel.
+- [ ] Values shorter than 8 bytes are replaced in exact form only.
+- [ ] The cut handling still works.
+- [ ] No value reaches a log, an event or a note (sentinel).

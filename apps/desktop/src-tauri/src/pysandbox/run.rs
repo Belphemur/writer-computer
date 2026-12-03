@@ -476,60 +476,63 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             .map_err(Error::Denied)?
     };
 
-    let (python, mut roots, installed) = match &chosen {
-        Toolchain::Uv(uv) => {
-            let (dir, took) = ensure_env(ctx, uv, &requirements, &base, &work)?;
-            let root = interpreter_root(ctx, &envs::python(&dir))?;
-            (envs::python(&dir), vec![root, dir], took)
+    // Built once: every text this run returns, a report or an error, goes through it.
+    let scrub = super::secrets::Scrubber::new(&values.0);
+    let launch = || -> Result<Report, Error> {
+        let (python, mut roots, installed) = match &chosen {
+            Toolchain::Uv(uv) => {
+                let (dir, took) = ensure_env(ctx, uv, &requirements, &base, &work)?;
+                let root = interpreter_root(ctx, &envs::python(&dir))?;
+                (envs::python(&dir), vec![root, dir], took)
+            }
+            Toolchain::Python(py) => (py.clone(), vec![interpreter_root(ctx, py)?], None),
+        };
+        roots.dedup();
+
+        let policy = Policy {
+            reads: Reads::Only(roots),
+            writes: vec![work.dir.clone()],
+            network: ctx.settings.network,
+            cwd: work.dir.clone(),
+        };
+        let args: Vec<OsString> = ["-I", "-B", "-u", "-X", "utf8"]
+            .iter()
+            .map(OsString::from)
+            .chain([work.script().into()])
+            .chain(req.args.iter().map(OsString::from))
+            .collect();
+        let wrapped = ctx
+            .sandbox
+            .wrap(&policy, &python, &args)
+            .map_err(Error::NoSandbox)?;
+        let mut env = narrow(&ctx.env);
+        env.extend(home_vars(&work));
+        env.push(pair("MPLBACKEND", "Agg"));
+        env.push(pair("PYTHONUNBUFFERED", "1"));
+        // the one place a secret enters a run: the script's own environment, after the install phase
+        env.extend(values.0.iter().cloned());
+        let bin = match &chosen {
+            Toolchain::Uv(_) => format!("{}:", lossy(python.parent().unwrap_or(Path::new("/")))),
+            Toolchain::Python(_) => String::new(),
+        };
+        env.push(pair("PATH", format!("{bin}/usr/bin:/bin")));
+        // the system tool stubs (`xcrun`) look here instead of asking where the tools are
+        if Path::new("/Library/Developer/CommandLineTools").is_dir() {
+            env.push(pair("DEVELOPER_DIR", "/Library/Developer/CommandLineTools"));
         }
-        Toolchain::Python(py) => (py.clone(), vec![interpreter_root(ctx, py)?], None),
-    };
-    roots.dedup();
 
-    let policy = Policy {
-        reads: Reads::Only(roots),
-        writes: vec![work.dir.clone()],
-        network: ctx.settings.network,
-        cwd: work.dir.clone(),
-    };
-    let args: Vec<OsString> = ["-I", "-B", "-u", "-X", "utf8"]
-        .iter()
-        .map(OsString::from)
-        .chain([work.script().into()])
-        .chain(req.args.iter().map(OsString::from))
-        .collect();
-    let wrapped = ctx
-        .sandbox
-        .wrap(&policy, &python, &args)
-        .map_err(Error::NoSandbox)?;
-    let mut env = narrow(&ctx.env);
-    env.extend(home_vars(&work));
-    env.push(pair("MPLBACKEND", "Agg"));
-    env.push(pair("PYTHONUNBUFFERED", "1"));
-    // the one place a secret enters a run: the script's own environment, after the install phase
-    env.extend(values.0.iter().cloned());
-    let bin = match &chosen {
-        Toolchain::Uv(_) => format!("{}:", lossy(python.parent().unwrap_or(Path::new("/")))),
-        Toolchain::Python(_) => String::new(),
-    };
-    env.push(pair("PATH", format!("{bin}/usr/bin:/bin")));
-    // the system tool stubs (`xcrun`) look here instead of asking where the tools are
-    if Path::new("/Library/Developer/CommandLineTools").is_dir() {
-        env.push(pair("DEVELOPER_DIR", "/Library/Developer/CommandLineTools"));
-    }
-
-    let started = Instant::now();
-    let done = exec(
-        ctx.spawner,
-        wrapped,
-        &work.dir,
-        env,
-        req.timeout,
-        ctx.limits.max_out,
-        Some(&ctx.limits),
-    )?;
-    let duration = started.elapsed();
-    log::info!(
+        let started = Instant::now();
+        let done = exec(
+            ctx.spawner,
+            wrapped,
+            &work.dir,
+            env,
+            req.timeout,
+            ctx.limits.max_out,
+            Some(&ctx.limits),
+        )?;
+        let duration = started.elapsed();
+        log::info!(
         "python run: sandbox={} toolchain={} deps={} files={} secrets={} exit={:?} timed_out={} ms={}",
         ctx.sandbox.name(),
         match chosen {
@@ -543,23 +546,22 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         done.timed_out,
         duration.as_millis()
     );
-    let [out, err] = &done.raw;
-    let (stdout, stderr) = if values.0.is_empty() {
-        (done.output.stdout.clone(), done.output.stderr.clone())
-    } else {
-        (
-            super::secrets::scrub_stream(out, &values.0),
-            super::secrets::scrub_stream(err, &values.0),
-        )
+        let [out, err] = &done.raw;
+        let (stdout, stderr) = if scrub.is_empty() {
+            (done.output.stdout.clone(), done.output.stderr.clone())
+        } else {
+            (scrub.stream(out), scrub.stream(err))
+        };
+        Ok(Report {
+            exit: done.output.code,
+            timed_out: done.timed_out,
+            timeout: req.timeout,
+            duration,
+            stdout,
+            stderr,
+            cut: done.cut,
+            installed,
+        })
     };
-    Ok(Report {
-        exit: done.output.code,
-        timed_out: done.timed_out,
-        timeout: req.timeout,
-        duration,
-        stdout,
-        stderr,
-        cut: done.cut,
-        installed,
-    })
+    launch().map_err(|e| e.scrubbed(&scrub))
 }

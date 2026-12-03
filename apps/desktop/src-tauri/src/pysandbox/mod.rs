@@ -155,6 +155,30 @@ pub enum Error {
     Denied(secrets::Denied),
 }
 
+impl Error {
+    /// The same error with every secret form taken out of its text: a failure after the values
+    /// were read (a sandbox or an install message) is a channel too.
+    pub(crate) fn scrubbed(self, scrub: &secrets::Scrubber) -> Self {
+        match self {
+            Error::BadBinary(m) => Error::BadBinary(scrub.text(&m)),
+            Error::BadDependency(m) => Error::BadDependency(scrub.text(&m)),
+            Error::BadFile(m) => Error::BadFile(scrub.text(&m)),
+            Error::NoSandbox(m) => Error::NoSandbox(scrub.text(&m)),
+            Error::Install(m) => Error::Install(scrub.text(&m)),
+            Error::Io(m) => Error::Io(scrub.text(&m)),
+            Error::Denied(secrets::Denied::Refused(m)) => {
+                Error::Denied(secrets::Denied::Refused(scrub.text(&m)))
+            }
+            Error::Denied(secrets::Denied::Unavailable(m)) => {
+                Error::Denied(secrets::Denied::Unavailable(scrub.text(&m)))
+            }
+            other @ (Error::NoRuntime
+            | Error::NeedsUv
+            | Error::Denied(secrets::Denied::Waiting)) => other,
+        }
+    }
+}
+
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Error::Io(e.kind().to_string())

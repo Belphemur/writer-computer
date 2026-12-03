@@ -376,6 +376,174 @@ mod fake {
         assert!(r.stdout.contains("[JIRA_TOKEN]"));
     }
 
+    /// An approver that hands over the pairs it was built with.
+    struct Gives(Vec<(String, String)>);
+
+    impl Approver for Gives {
+        fn approve(&self, _: &RunCall) -> Result<SecretPairs, Denied> {
+            Ok(SecretPairs(self.0.clone()))
+        }
+    }
+
+    fn sentinel_pair() -> Gives {
+        Gives(vec![("JIRA_TOKEN".into(), SENTINEL.into())])
+    }
+
+    /// A sandbox that cannot confine, and says why with the value in the message (a worst case: a
+    /// message the run never has a reason to build from a value).
+    struct Refuses;
+
+    impl Sandbox for Refuses {
+        fn name(&self) -> &'static str {
+            "refuses"
+        }
+        fn check(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn wrap(&self, _: &Policy, _: &Path, _: &[OsString]) -> Result<Wrapped, String> {
+            Err(format!(
+                "cannot confine {SENTINEL} nor c2VudGluZWwtWnE5My1WQUxVRQ=="
+            ))
+        }
+    }
+
+    #[test]
+    fn a_failure_after_the_values_were_read_comes_back_without_them_through_run() {
+        let rig = Rig::new();
+        let find = python_only(&rig);
+        let approver = sentinel_pair();
+        let mut ctx = rig.context(&Refuses, &find, Settings::default());
+        ctx.secrets = Some(&approver);
+        let e = run(&ctx, &with_secret("echo hi")).unwrap_err();
+        let text = e.to_string();
+        assert!(matches!(e, Error::NoSandbox(_)), "{text}");
+        assert!(
+            !text.contains(SENTINEL) && !text.contains("c2VudGluZWw"),
+            "{text}"
+        );
+        assert!(text.contains("[JIRA_TOKEN]"), "{text}");
+    }
+
+    /// The forms in the ADR, printed by the script itself (so no encoder of ours is trusted), on
+    /// both streams: standard base64, a Basic credential, hex lower and upper.
+    const PRINT_FORMS: &str = "T=\"$JIRA_TOKEN\"; \
+        for fd in 1 2; do { \
+        printf 'b64 %s\\n' \"$(printf %s \"$T\" | base64)\"; \
+        printf 'basic %s\\n' \"$(printf 'user:%s' \"$T\" | base64 | tr -d '\\n')\"; \
+        printf 'hex %s\\n' \"$(printf %s \"$T\" | od -An -tx1 | tr -d ' \\n')\"; \
+        printf 'HEX %s\\n' \"$(printf %s \"$T\" | od -An -tx1 | tr -d ' \\n' | tr a-f A-F)\"; \
+        } >&$fd; done";
+
+    #[test]
+    fn encoded_forms_are_scrubbed_from_both_streams_and_nothing_reaches_the_log() {
+        crate::logging::test_logger();
+        let rig = Rig::new();
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let approver = sentinel_pair();
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.secrets = Some(&approver);
+        let r = run(&ctx, &with_secret(PRINT_FORMS)).unwrap();
+        assert!(r.succeeded());
+        let lower = "73656e74696e656c2d5a713933".to_string() + "2d56414c5545";
+        for (name, text) in [("stdout", &r.stdout), ("stderr", &r.stderr)] {
+            assert!(text.contains("b64 [JIRA_TOKEN]\n"), "{name}: {text}");
+            assert!(text.contains("hex [JIRA_TOKEN]\n"), "{name}: {text}");
+            assert!(text.contains("HEX [JIRA_TOKEN]\n"), "{name}: {text}");
+            // the Basic credential: the groups that mix in "user:" are all that remain
+            let basic = text.lines().find(|l| l.starts_with("basic ")).unwrap();
+            assert!(
+                basic.contains("[JIRA_TOKEN]") && basic.len() < 40,
+                "{name}: {basic}"
+            );
+        }
+        let all = format!("{}{}{}", r.stdout, r.stderr, r.render());
+        for leak in [SENTINEL, lower.as_str(), "c2VudGluZWwtWnE5My1WQUxVRQ"] {
+            assert!(!all.contains(leak), "{leak} leaked");
+        }
+        // nothing reached a log or an event: names and counts only
+        for rec in crate::logging::test_records() {
+            assert!(
+                !rec.contains(SENTINEL) && !rec.contains(&lower) && !rec.contains("c2VudGluZWw"),
+                "{rec}"
+            );
+        }
+    }
+
+    /// An encoded form split by the cut: the start of the printed hex ends the head, the rest is
+    /// in the cut-away middle.
+    #[test]
+    fn an_encoded_form_across_the_cut_leaves_no_piece_of_four_characters_or_more() {
+        let rig = Rig::new();
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let approver = sentinel_pair();
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.secrets = Some(&approver);
+        let half = Limits::default().max_out / 2;
+        let code = format!(
+            "H=$(printf %s \"$JIRA_TOKEN\" | od -An -tx1 | tr -d ' \\n'); yes x | head -c {}; printf %s \"$(printf %s \"$H\" | head -c 10)\"; yes y | head -c 200000; echo END",
+            half - 10
+        );
+        let r = run(&ctx, &with_secret(&code)).unwrap();
+        assert!(r.cut > 0, "the output was cut");
+        let hex = "73656e74696e656c2d5a713933";
+        for k in 4..=10 {
+            for from in 0..=10 - k {
+                assert!(
+                    !r.stdout.contains(&hex[from..from + k]),
+                    "{} leaked",
+                    &hex[from..from + k]
+                );
+            }
+        }
+        assert!(r.stdout.contains("[JIRA_TOKEN]"));
+    }
+
+    #[test]
+    fn a_short_secret_is_scrubbed_in_its_exact_form_only() {
+        let rig = Rig::new();
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let approver = Gives(vec![("JIRA_TOKEN".into(), "abc123".into())]);
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.secrets = Some(&approver);
+        let r = run(
+            &ctx,
+            &with_secret("echo \"$JIRA_TOKEN 616263313233 YWJjMTIz abc%31%32%33\""),
+        )
+        .unwrap();
+        assert_eq!(
+            r.stdout,
+            "[JIRA_TOKEN] 616263313233 YWJjMTIz abc%31%32%33\n"
+        );
+    }
+
+    /// The text of a failure after the values were read is a channel too.
+    #[test]
+    fn an_error_after_the_values_were_read_carries_no_value_in_any_form() {
+        let s = super::secrets::Scrubber::new(&[("JIRA_TOKEN".into(), SENTINEL.into())]);
+        let b64 = "c2VudGluZWwtWnE5My1WQUxVRQ==";
+        for e in [
+            Error::Install(format!("uv: {SENTINEL} / {b64}")),
+            Error::Io(format!("x {SENTINEL}")),
+            Error::BadFile(SENTINEL.to_string()),
+            Error::NoSandbox(b64.to_string()),
+            Error::BadDependency(SENTINEL.to_string()),
+            Error::BadBinary(SENTINEL.to_string()),
+            Error::Denied(Denied::Refused(SENTINEL.to_string())),
+            Error::Denied(Denied::Unavailable(SENTINEL.to_string())),
+        ] {
+            let text = e.scrubbed(&s).to_string();
+            assert!(
+                !text.contains(SENTINEL) && !text.contains("c2VudGluZWw"),
+                "{text}"
+            );
+            assert!(text.contains("[JIRA_TOKEN]"), "{text}");
+        }
+        assert_eq!(
+            Error::NoRuntime.scrubbed(&s).to_string(),
+            Error::NoRuntime.to_string()
+        );
+    }
+
     /// The approver is shown what the app observed after staging, and a changed file is a
     /// different call.
     #[test]
