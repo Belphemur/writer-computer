@@ -159,3 +159,24 @@ The maintainer, 2026-12-03, on skills written to run outside Writer: "This kind 
 - Everything else under a skill folder stays denied with the redirect to `skill_run`, as before: a pipe, a compound command, an unknown script, or a script outside `scripts/`.
 - **The note line** is the one of the Python rewrite, naming the skill: "Ran <skill>'s <script> with skill_run (Writer's Python sandbox; …)".
 - **The vectors** gain the skill cases: `uv run` with and without `--with`, `cd … &&`, an absolute path to the skill folder, and a path through a link.
+
+## Addendum (2026-12-03, decided with the maintainer): every shell Python is redirected, online by default
+
+The maintainer, 2026-12-03, after a `python3 - <<'EOF' 2>&1 || echo PYFAIL` call was refused: "We need to redirect any python running to our own command with the hook / plugin for Claude and Opencode. Basically not blocking python call but defaulting to say it ask online and use our sandbox", then "update existing ADR about that".
+
+This replaces two points of the first 2026-12-03 addendum ("Python in the shell runs in the sandbox"): the rewrite is now online, and it covers compound commands. Its other points stand: the `Rewrite { command, note }` outcome, the Claude hook (`updatedInput`), the OpenCode plugin (`tool.execute.before`) and the vectors.
+
+- **Online by default.** The rewrite is `writer run_python online=true …`. Every rewritten run goes through the app's card for an online run (Python sandbox ADR addendum 2026-12-03): Allow once, Always allow when no secret is used, Deny. Offline is never the default for the shell. When the network setting is off (Settings > Agent > Python), the run is offline and the note says so; it is not refused.
+- **The rewrite replaces only the Python part.** In a list or pipeline (`&&`, `||`, `;`, `|`) or with redirections (`2>&1`, `> out.txt`), each plain Python command becomes its `writer run_python` call. Everything around it stays as the agent wrote it, and the gate judges the rest as usual: read-only allowed, everything else asked. `python3 - <<'EOF' 2>&1 || echo PYFAIL` becomes the `run_python` call with the same here-doc, `2>&1 || echo PYFAIL` kept.
+  - "Plain" means `python`, `python3` or `python3.N` by any path or behind `env`, with `-c '…'`, a file, or `-` with a here-doc. The usual flags (`-u`, `-B`, `-I`, `-X …`) are accepted and dropped, since the sandbox sets its own.
+  - `uv run [--with pkg]… <file.py | python …>` is rewritten too, with each `--with` package handed to `run_python` as a declared package.
+  - A skill's script keeps its own rule (the `skill_run` addendum). It is checked first.
+- **Still refused, with the redirect reason:**
+  - Python reached through text the gate can't read: `$(…)`, `eval`, `bash -c` with an inner text that doesn't parse, or a variable as the program;
+  - `pip`, `pip3`, `python -m pip`, `uv pip` and `uvx`: "Declare packages in run_python";
+  - `python -m venv` or any other module the sandbox can't host. The reason names the module.
+- **The note line** that starts the output is now "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>).". With the network setting off, it is "Ran in Writer's Python sandbox (offline: network is off in Settings > Agent > Python; writes go to <run folder>).".
+- **Waiting for the answer.** On the shell route the rewritten call waits for the card's answer as any CLI call does (secrets ADR, D8). A refusal or the timeout gives exit code 1 with "Not run: the user refused it in Writer" or "Not run: no answer in Writer".
+- **`--disallowedTools` keeps its Python patterns only as a backstop when the hook can't run.** If the CLI can't be gated (no hook), shell Python stays denied with the redirect to `run_python`, as before. Writer never runs the agent's Python with no card.
+- **Vectors** (`shared/shell-gate-vectors.json`) gain: the compound case above, a pipe into `head`, `> out.txt`, `env python3 -u x.py`, `uv run --with requests x.py`, the `$(…)` and `eval` refusals, `pip install`, and the offline note.
+- **Order:** after the D8 lane (calls that wait for the card) lands, so a rewritten call never fails at once for lack of an answer.
