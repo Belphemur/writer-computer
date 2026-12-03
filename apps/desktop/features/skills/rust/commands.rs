@@ -8,6 +8,7 @@ use super::core::{self, CheckDraft, Checked, Created, Inventory, ReviewAnswer};
 use super::review::{self, Preview};
 use super::run_allow::Allowance;
 use super::secrets;
+use super::trust;
 use crate::agent::skills::{TwinRelation, AGENTS_DIR, CLAUDE_DIR};
 use crate::commands::blocking;
 use crate::error::AppError;
@@ -81,7 +82,10 @@ pub async fn skills_inventory<R: Runtime>(
     let root = root_of(&app, &webview)?;
     let data = data_dir(&app).ok();
     let backend = default_backend(&app, data.as_deref());
+    let allow = secrets::allowances_of(&app);
     blocking(move || {
+        // one read of the allowances for every row
+        let runs = allow.runs().unwrap_or_default();
         let bundle = data
             .as_deref()
             .and_then(crate::managed_skills::Bundle::open);
@@ -92,6 +96,7 @@ pub async fn skills_inventory<R: Runtime>(
             bundle.as_ref(),
             &owner_of::<R>,
             &|all, bundled| backend.skills().refusals(all, bundled),
+            &|skill| trust::status(&runs, &root, skill),
         )
         .map_err(AppError::Io)
     })
@@ -168,17 +173,60 @@ pub async fn skills_set_enabled<R: Runtime>(
     name: String,
     on: bool,
 ) -> Result<(), AppError> {
+    let allow = secrets::allowances_of(&app);
+    // the vault this window has open: what is trusted is per vault, so a global skill's switch
+    // records it here
+    let root = root_of(&app, &webview);
     if scope == "global" {
         let data = data_dir(&app)?;
-        return blocking(move || skills_state::set_global(&data, &name, on).map_err(AppError::Io))
-            .await;
+        let root = root.ok();
+        return blocking(move || {
+            skills_state::set_global(&data, &name, on).map_err(AppError::Io)?;
+            if let Some(root) = root {
+                let home = crate::plugin_env::home_dir();
+                trust::switched(
+                    allow.as_ref(),
+                    &root,
+                    Some(&data),
+                    home.as_deref(),
+                    &dir,
+                    true,
+                    on,
+                );
+            } else if !on {
+                // no vault is open here, yet a global skill's entries in the others still go
+                trust::switched(
+                    allow.as_ref(),
+                    std::path::Path::new(""),
+                    Some(&data),
+                    None,
+                    &dir,
+                    true,
+                    false,
+                );
+            }
+            Ok(())
+        })
+        .await;
     }
-    let root = root_of(&app, &webview)?;
+    let root = root?;
+    let data = data_dir(&app).ok();
     // a `.claude/skills` skill has one too: Writer's Claude launch refuses it by name when off
     skill_folder(&dir)?;
     blocking(move || {
         vault_ops::confine(&root, &dir).map_err(|e| invalid(e.to_string()))?;
-        skills_state::set_vault(&root, &dir, on).map_err(AppError::Io)
+        skills_state::set_vault(&root, &dir, on).map_err(AppError::Io)?;
+        let home = crate::plugin_env::home_dir();
+        trust::switched(
+            allow.as_ref(),
+            &root,
+            data.as_deref(),
+            home.as_deref(),
+            &dir,
+            false,
+            on,
+        );
+        Ok(())
     })
     .await
 }
@@ -368,7 +416,14 @@ pub async fn skills_allowances<R: Runtime>(
 ) -> Result<Vec<Allowance>, AppError> {
     let root = root_of(&app, &webview)?;
     let allow = secrets::allowances_of(&app);
-    blocking(move || allow.list(&root).map_err(AppError::Io)).await
+    // a skill trusted because it uses no secret (`trust.rs`) is no "Always allow": its row says so
+    blocking(move || {
+        allow
+            .list(&root)
+            .map(|rows| rows.into_iter().filter(|r| !r.secrets.is_empty()).collect())
+            .map_err(AppError::Io)
+    })
+    .await
 }
 
 /// Revokes one "Always allow": the skill asks on its next run, through the same write path as the

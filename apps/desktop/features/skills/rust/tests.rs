@@ -366,9 +366,15 @@ fn settings_lists_one_row_per_skill_with_the_claude_twin_beside_it() {
         )
         .unwrap();
     }
-    let inv = core::inventory(&root, None, None, None, &|_| None, &|all, bundled| {
-        crate::agent::skills::native_refusals(all, bundled)
-    })
+    let inv = core::inventory(
+        &root,
+        None,
+        None,
+        None,
+        &|_| None,
+        &|all, bundled| crate::agent::skills::native_refusals(all, bundled),
+        &|_| None,
+    )
     .unwrap();
     let mut names: Vec<(&str, bool)> = inv
         .rows
@@ -412,7 +418,7 @@ fn the_held_back_line_follows_the_active_backends_refusals() {
         &[crate::agent::skills::DiskSkill],
         &[String],
     ) -> crate::agent::skills::Refusals| {
-        let inv = core::inventory(&root, None, None, None, &|_| None, refusals).unwrap();
+        let inv = core::inventory(&root, None, None, None, &|_| None, refusals, &|_| None).unwrap();
         inv.rows
             .iter()
             .find(|r| !r.skill.native)

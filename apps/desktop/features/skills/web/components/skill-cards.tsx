@@ -21,6 +21,7 @@ import {
   skillsReviewGet,
   skillsSecretNames,
   skillsSetEnabled,
+  type CardReason,
   type Preview,
 } from "../ipc";
 import { parseOutcome, scopeOf, type Outcome } from "../lib/outcome";
@@ -60,6 +61,30 @@ export function SkillToolCard({
   }
   if (outcome.status === "written" && outcome.folder) return <CreatedCard outcome={outcome} />;
   return null;
+}
+
+/** Why a run's card is there, as its heading: the skill's name, then the reason. */
+function Reason({ name, reason }: { name: string; reason: CardReason }) {
+  const skill = <span className="font-mono">{name}</span>;
+  if (reason.kind === "secrets") {
+    return (
+      <>
+        {skill} uses your secrets{" "}
+        {reason.names.map((n, i) => (
+          <span key={n}>
+            {i > 0 && ", "}
+            <span className="font-mono">{n}</span>
+          </span>
+        ))}
+        : approve this run
+      </>
+    );
+  }
+  return (
+    <>
+      {skill} {reason.kind === "changed" ? "changed since you approved it" : "isn't approved yet"}
+    </>
+  );
 }
 
 /** The answer as the pane keeps it (one opaque word per wait): what the user chose and whether the
@@ -214,6 +239,7 @@ function PendingReview({
   }
   if (!preview) return null;
   const run = preview.kind === "run";
+  const card = preview.run;
   return (
     <div
       data-skill-card
@@ -222,9 +248,15 @@ function PendingReview({
       className={`${pinned ? "" : "ml-8 "}mt-1 space-y-2 rounded-xl border border-[var(--agent-warn)] bg-[var(--surface-card)] p-3 text-[12.5px]`}
     >
       <div className="flex flex-wrap items-center gap-1.5">
-        <strong className="font-medium">
-          {TITLE[preview.kind] ?? "Skill"} <span className="font-mono">{preview.name}</span>
-        </strong>
+        {card ? (
+          <strong data-skill-card-reason className="font-medium">
+            <Reason name={preview.name} reason={card.reason} />
+          </strong>
+        ) : (
+          <strong className="font-medium">
+            {TITLE[preview.kind] ?? "Skill"} <span className="font-mono">{preview.name}</span>
+          </strong>
+        )}
         <span className="rounded-full bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)]">
           {preview.place === "vault" ? "Vault" : `Project · ${preview.place}`}
         </span>
@@ -294,7 +326,7 @@ function PendingReview({
           </p>
         </div>
       )}
-      {run && (
+      {card?.always && (
         <label className="flex items-center gap-2 text-[12px]">
           <input type="checkbox" checked={always} onChange={(e) => setAlways(e.target.checked)} />
           Always allow this skill, with any arguments, until it changes

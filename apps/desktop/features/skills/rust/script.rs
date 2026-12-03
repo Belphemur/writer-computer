@@ -328,9 +328,18 @@ pub(crate) mod tests {
         assert!(done.ok, "{}", done.text);
         assert_eq!(first_line(&done.text), RAN_AS);
         assert!(done.text.contains("hello"), "{}", done.text);
-        // the approval was spent: the same call opens the card again
+        // approving the card trusted the skill as it is: no card for the same call again
         let again = asked(&a).unwrap();
-        assert!(review_id(&again.text).is_some(), "{}", again.text);
+        assert!(review_id(&again.text).is_none(), "{}", again.text);
+        assert!(again.text.contains("hello"), "{}", again.text);
+        // the agent edits the script and pastes the new text: it changed, so the card is back
+        fs::write(
+            h.vault.join(".agents/skills/echoer/scripts/run.py"),
+            "echo changed\n",
+        )
+        .unwrap();
+        let edited = ask(&h, ToolRoute::Agent, "echo changed", &[], &[]);
+        assert!(review_id(&asked(&edited).unwrap().text).is_some());
     }
 
     /// The first line says what happened: a run that failed is still "Ran", a call that
@@ -412,38 +421,43 @@ pub(crate) mod tests {
     #[test]
     fn the_skills_always_allow_applies_to_the_agents_route_and_never_to_the_shells() {
         shared();
-        let h = host(false, true);
-        skill(&h.vault, "", SCRIPT);
-        let shell = ask(&h, ToolRoute::Shell, "echo hello", &[], &[]);
+        let h = host(true, true);
+        skill(
+            &h.vault,
+            "metadata:\n  writer-secrets: JIRA_TOKEN\n",
+            "echo \"t=$JIRA_TOKEN\"\n",
+        );
+        let code = "echo \"t=$JIRA_TOKEN\"";
+        // the shell's card never offers the tick: nothing to record, one ticket
+        let shell = ask(&h, ToolRoute::Shell, code, &[], &[]);
         let id = review_id(&asked(&shell).unwrap().text).unwrap();
         approve(&h, &id, true);
-        // the one-shot ticket the answer minted runs the shell's retry once
         let done = asked(&shell).unwrap();
-        assert!(
-            review_id(&done.text).is_none() && done.text.contains("hello"),
-            "{}",
-            done.text
-        );
-        // the standing approval is stored, yet the shell's key is readable by every process of the
-        // agent: its card opens again
+        assert!(review_id(&done.text).is_none(), "{}", done.text);
         assert!(review_id(&asked(&shell).unwrap().text).is_some());
-        // the agent's own route runs on the standing approval, with no card, every time
-        let a = ask(&h, ToolRoute::Agent, "echo hello", &[], &[]);
+        // the agent's own route offers it; ticked, it runs with no card every time
+        let a = ask(&h, ToolRoute::Agent, code, &[], &[]);
+        let id = review_id(&asked(&a).unwrap().text).unwrap();
+        approve(&h, &id, true);
         for _ in 0..2 {
             let done = asked(&a).unwrap();
-            assert!(
-                review_id(&done.text).is_none() && done.text.contains("hello"),
-                "{}",
-                done.text
-            );
+            assert!(review_id(&done.text).is_none(), "{}", done.text);
         }
+        // the shell's key is readable by every process of the agent: its card opens again
+        assert!(review_id(&asked(&shell).unwrap().text).is_some());
         // an edited script is another hash: the standing approval no longer covers it
         fs::write(
             h.vault.join(".agents/skills/echoer/scripts/run.py"),
-            "echo changed\n",
+            "echo \"changed $JIRA_TOKEN\"\n",
         )
         .unwrap();
-        let edited = ask(&h, ToolRoute::Agent, "echo changed", &[], &[]);
+        let edited = ask(
+            &h,
+            ToolRoute::Agent,
+            "echo \"changed $JIRA_TOKEN\"",
+            &[],
+            &[],
+        );
         assert!(review_id(&asked(&edited).unwrap().text).is_some());
     }
 

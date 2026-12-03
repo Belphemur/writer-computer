@@ -133,6 +133,7 @@ const skill = (over: Partial<DiskSkill>): DiskSkill => ({
 const row = (over: Partial<DiskSkill>, owner: string | null = null): SkillRow => ({
   skill: skill(over),
   owner,
+  trust: null,
 });
 
 const flush = () => act(async () => void (await new Promise((r) => setTimeout(r, 0))));
@@ -967,6 +968,7 @@ describe("the agent's cards", () => {
     reads: [],
     online: false,
     userWritten: false,
+    run: null,
   };
   const card = (result: string | null) => (
     <PaneCard command="skill_create" input={{}} result={result} chatId="chat-1" />
@@ -1097,6 +1099,7 @@ describe("the agent's cards", () => {
     ipc.skillsReviewGet.mockResolvedValue({
       ...preview,
       kind: "run",
+      run: { reason: { kind: "secrets", names: ["JIRA_TOKEN", "API_KEY"] }, always: true },
       files: [{ path: "scripts/run.py", text: "print('go')" }],
       args: ["--dry-run"],
       reads: ["data/a.csv"],
@@ -1112,11 +1115,14 @@ describe("the agent's cards", () => {
       />,
     );
     const text = container.textContent!;
-    expect(text).toContain("Run skill script");
+    expect(text).toContain("uses your secrets");
     expect(text).toContain("--dry-run");
     expect(container.querySelector("[data-skill-reads]")!.textContent).toContain("data/a.csv");
     expect(text).toContain("print('go')");
     expect(text).toContain("Uses the network");
+    expect(container.querySelector("[data-skill-card-reason]")!.textContent).toBe(
+      "jira-sprint uses your secrets JIRA_TOKEN, API_KEY: approve this run",
+    );
     expect(container.querySelector('input[type="password"]')).toBeNull();
     const always = container.querySelector('input[type="checkbox"]') as HTMLInputElement;
     await act(async () => always.click());
@@ -1131,8 +1137,42 @@ describe("the agent's cards", () => {
     expect(container.querySelector("[data-skill-review-done]")!.textContent).toContain("Approved");
   });
 
+  it("a changed skill's card says so and has no Always allow; a shell secrets card has none either", async () => {
+    const mountRun = async (run: unknown) => {
+      ipc.skillsReviewGet.mockResolvedValue({ ...preview, kind: "run", run, args: [] });
+      await remount(
+        <SkillToolCard
+          command="skill_run"
+          input={{}}
+          result={review({ tool: "skill_run" })}
+          chatId={null}
+        />,
+      );
+    };
+    await mountRun({ reason: { kind: "changed" }, always: false });
+    expect(container.querySelector("[data-skill-card-reason]")!.textContent).toBe(
+      "jira-sprint changed since you approved it",
+    );
+    expect(container.querySelector('input[type="checkbox"]')).toBeNull();
+    await mountRun({ reason: { kind: "unapproved" }, always: false });
+    expect(container.querySelector("[data-skill-card-reason]")!.textContent).toBe(
+      "jira-sprint isn't approved yet",
+    );
+    await mountRun({ reason: { kind: "secrets", names: ["A"] }, always: false });
+    expect(container.querySelector("[data-skill-card-reason]")!.textContent).toContain(
+      "uses your secrets A",
+    );
+    expect(container.querySelector('input[type="checkbox"]')).toBeNull();
+  });
+
   it("says Allowed once when the native dialog did not confirm Always allow", async () => {
-    ipc.skillsReviewGet.mockResolvedValue({ ...preview, kind: "run", args: [], online: false });
+    ipc.skillsReviewGet.mockResolvedValue({
+      ...preview,
+      kind: "run",
+      run: { reason: { kind: "secrets", names: ["A"] }, always: true },
+      args: [],
+      online: false,
+    });
     ipc.skillsReviewAnswer.mockResolvedValue({ recorded: false, told: true });
     await mount(
       <PaneCard command="skill_run" input={{}} result={review({ tool: "skill_run" })} chatId="c" />,

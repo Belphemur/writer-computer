@@ -68,6 +68,16 @@ impl<R: Runtime> Allowances for AppAllow<R> {
         self.store()?.list(root)
     }
 
+    fn runs(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, crate::plugin_secrets::SkillRun>, String> {
+        self.store()?.runs()
+    }
+
+    fn revoke_folder(&self, folder: &str) -> Result<(), String> {
+        self.store()?.revoke_folder(folder)
+    }
+
     fn revoke_allowance(&self, key: &str) -> Result<(), String> {
         self.store()?.revoke_allowance(key)
     }
@@ -78,6 +88,14 @@ impl<R: Runtime> Allowances for AppAllow<R> {
 
     fn follow_delete(&self, root: &std::path::Path, rel: &str) -> Result<(), String> {
         self.store()?.follow_delete(root, rel)
+    }
+
+    fn trust_seeded(&self) -> bool {
+        self.store().is_ok_and(|s| s.trust_seeded())
+    }
+
+    fn mark_trust_seeded(&self) -> Result<(), String> {
+        self.store()?.mark_trust_seeded()
     }
 }
 
@@ -99,7 +117,11 @@ impl crate::vault_events::Follower for AllowFollower {
 }
 
 pub fn allowances_of<R: Runtime>(app: &AppHandle<R>) -> Arc<dyn Allowances> {
-    Arc::new(AppAllow(app.clone()))
+    // the manifests beside the keychain entries (`manifests.rs`)
+    Arc::new(super::manifests::WithManifests::new(
+        AppAllow(app.clone()),
+        app.path().app_data_dir().ok(),
+    ))
 }
 
 /// The store the commands use.

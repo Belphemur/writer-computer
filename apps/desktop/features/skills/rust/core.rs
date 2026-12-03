@@ -3,6 +3,7 @@
 //! secrets. The glue (window, vault root, `blocking`) is `commands.rs`.
 
 use super::run_allow::Allowances;
+use super::trust::Trust;
 use crate::agent::skills::{self, BundleSource, DiskSkill};
 use crate::managed_skills::Bundle;
 use crate::secret_confirm::Confirm;
@@ -20,6 +21,9 @@ pub struct SkillRow {
     pub skill: DiskSkill,
     /// The name of the feature a bundled skill follows (`Python sandbox`); `None` for the core's.
     pub owner: Option<String>,
+    /// A skill that can run a script and uses no secret: whether its files are what the user
+    /// approved (`trust.rs`); `None` for any other row.
+    pub trust: Option<Trust>,
 }
 
 #[derive(Debug, Clone, Serialize, specta::Type)]
@@ -97,6 +101,7 @@ pub fn inventory(
     bundle: Option<&Bundle>,
     owners: &dyn Fn(&str) -> Option<String>,
     refusals: &dyn Fn(&[DiskSkill], &[String]) -> skills::Refusals,
+    trust: &dyn Fn(&DiskSkill) -> Option<Trust>,
 ) -> Result<Inventory, String> {
     let projects = project_folders(root);
     // Settings shows one row per skill: a `.agents` skill takes its `.claude` twin's place
@@ -112,6 +117,7 @@ pub fn inventory(
             owner: (skill.scope == "writer")
                 .then(|| owners(&skill.name))
                 .flatten(),
+            trust: trust(&skill),
             skill,
         })
         .collect();
@@ -337,6 +343,14 @@ pub fn answer_review(
     let recorded = reviews.answer(&a.id, root, a.chat.clone(), a.allow, always, now)?;
     // whether "Always allow" was recorded, for the card to say "Allowed once" when it was not
     let recorded = match recorded {
+        // the trust an approval records is no choice of the user's: if it cannot be kept (the
+        // store is full), the run was still approved and the skill asks once more
+        Some(grant) if grant.on_approval => {
+            if allow.allow(&grant).is_err() {
+                log::warn!("skills: the approval of a skill could not be remembered");
+            }
+            false
+        }
         Some(grant) => {
             allow.allow(&grant).map_err(AnswerError::Other)?;
             true
@@ -452,9 +466,15 @@ mod tests {
         write_skill(&root.join("Store/skills/viaclaude"));
         fs::create_dir(root.join(".agents")).unwrap();
         std::os::unix::fs::symlink("../Store/skills", root.join(".agents/skills")).unwrap();
-        let inv = inventory(&root, None, None, None, &|_| None, &|_, _| {
-            crate::agent::skills::Refusals::default()
-        })
+        let inv = inventory(
+            &root,
+            None,
+            None,
+            None,
+            &|_| None,
+            &|_, _| crate::agent::skills::Refusals::default(),
+            &|_| None,
+        )
         .unwrap();
         let rows: Vec<_> = inv
             .rows
@@ -586,6 +606,7 @@ mod tests {
             reads: vec![],
             online: false,
             user_written: false,
+            run: None,
         };
         let answer = |id: &str, allow: bool| ReviewAnswer {
             id: id.into(),
@@ -671,6 +692,7 @@ mod tests {
             reads: vec![],
             online: false,
             user_written: false,
+            run: None,
         };
         let id = reviews.submit(&root, "c1", "aaaa0000", preview, None, now);
         assert_eq!(
@@ -719,6 +741,7 @@ mod tests {
                 reads: vec![],
                 online: false,
                 user_written: false,
+                run: None,
             };
             let id = reviews.submit(&root, "c1", tool, preview, None, now);
             let a = ReviewAnswer {
@@ -771,6 +794,7 @@ mod tests {
                 reads: vec![],
                 online: true,
                 user_written: false,
+                run: None,
             };
             let always = Some(super::super::run_allow::grant(
                 &root,
@@ -835,6 +859,7 @@ mod tests {
             reads: vec![],
             online: false,
             user_written: false,
+            run: None,
         };
         let id = reviews.submit(&root, "c1", "aaaa0000", preview, None, now);
         let name = review_secret(&reviews, &root, &id, "JIRA_TOKEN", Some("c1"), now).unwrap();

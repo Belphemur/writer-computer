@@ -71,6 +71,7 @@ beforeEach(() => {
     reads: [],
     online: false,
     userWritten: false,
+    run: null,
   });
   ipc.skillsSecretNames.mockResolvedValue([]);
   ipc.skillsReviewAnswer.mockResolvedValue({ recorded: true, told: true });

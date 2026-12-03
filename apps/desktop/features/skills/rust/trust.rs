@@ -1,0 +1,822 @@
+//! Which skill runs need a card (ADR 2026-12-02, addendum "an enabled skill without secrets runs
+//! without a card"). Tauri-free.
+//!
+//! A skill that uses no secret runs with no card, whatever its arguments and files, while its files
+//! are exactly what the user last approved. What the user approved is a **grant with no secrets**
+//! in the one store of allowances (`run_allow.rs`, the keychain document): the [`Manifest`] of the
+//! files the user was shown (`SKILL.md` and `scripts/`, by path and digest) and the digest of it
+//! ([`skills_run::content_hash`]), never the arguments or the files a run reads. There is no second
+//! store, and nothing the agent's shell can write decides trust.
+//!
+//! [`needs_card`] is the one decision, asked by `skill_run` and, through it, by a `run_python` call
+//! that is a skill's script (`script.rs` hands that call to the same `run_checked`). Trust is
+//! recorded:
+//!
+//! - **by a card's approval**, from what the card showed: a run's card lists every covered file,
+//!   and its grant is minted when the card is made, from those bytes (`write::handle_run`); a write's
+//!   card mints the manifest the skill will have after the write (`write::handle_write`). Nothing is
+//!   hashed again from the disk after the fact;
+//! - when the user saves a file of a skill in Writer ([`resave`]): only when the skill was trusted,
+//!   every other file is still what was trusted and the saved file is the bytes the editor wrote;
+//! - when the skill is switched on in Settings ([`switched`], which also drops it on off);
+//! - once ([`seed_once`]).
+//!
+//! A skill that declares secrets is never trusted this way: its card names them every time, and
+//! only the user's tick of "Always allow" (bound to the whole run's hash, never honoured on the
+//! shell route) keeps it away.
+
+use super::run_allow::{self, Allowances};
+use super::write::listed;
+use crate::agent::skills::{DiskSkill, AGENTS_DIR};
+use crate::ipc::ToolRoute;
+use crate::plugin_secrets::SkillRun;
+use crate::skills_run::{self, Manifest};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Why a run shows a card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum CardReason {
+    /// The skill uses no secret and the user never approved it.
+    Unapproved,
+    /// The skill uses no secret and its files are not what the user last approved.
+    Changed,
+    /// The skill uses these secrets: the user approves the run (or "Always allow"s the skill).
+    Secrets { names: Vec<String> },
+}
+
+/// What a run's card says about itself: why it is there and whether "Always allow" is offered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct RunCard {
+    pub reason: CardReason,
+    pub always: bool,
+}
+
+impl RunCard {
+    /// "Always allow" is offered for a skill that uses secrets, whose whole run can be hashed, and
+    /// never on the shell route (ADR 2026-12-02, D4: its key is readable by every process of the
+    /// agent). An unapproved or changed no-secret skill has no tick: approving the card is what
+    /// trusts it.
+    pub fn new(reason: CardReason, route: ToolRoute, run_hash: Option<&str>) -> RunCard {
+        let always = matches!(reason, CardReason::Secrets { .. })
+            && route != ToolRoute::Shell
+            && run_hash.is_some();
+        RunCard { reason, always }
+    }
+}
+
+/// Does a run of the skill at `key` need the user's card, and why. `content` is
+/// [`skills_run::content_hash`] of the skill, `run` its [`skills_run::skill_hash`] for this run
+/// (`None`: the folder cannot be read whole, so nothing is trusted).
+pub fn needs_card(
+    allow: &dyn Allowances,
+    key: &str,
+    secrets: &[String],
+    content: Option<&str>,
+    run: Option<&str>,
+    route: ToolRoute,
+) -> Option<CardReason> {
+    let allowed = |hash: Option<&str>| hash.is_some_and(|h| allow.allowed(key, h));
+    if secrets.is_empty() {
+        // nothing secret to guard, so the route does not matter
+        if allowed(content) {
+            return None;
+        }
+        let approved_before = allow.runs().is_ok_and(|r| r.contains_key(key));
+        return Some(if approved_before {
+            CardReason::Changed
+        } else {
+            CardReason::Unapproved
+        });
+    }
+    (route == ToolRoute::Shell || !allowed(run)).then(|| CardReason::Secrets {
+        names: secrets.to_vec(),
+    })
+}
+
+/// A skill row's trust in Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum Trust {
+    Trusted,
+    /// Its files differ from what the user approved: the next run asks.
+    Changed,
+    /// The user never approved it: the next run asks.
+    Unapproved,
+}
+
+/// The trust of a skill that can run a script and uses no secret, `None` for any other row. `runs`
+/// is one read of the store for the whole page.
+pub fn status(runs: &BTreeMap<String, SkillRun>, root: &Path, skill: &DiskSkill) -> Option<Trust> {
+    if !skill.handed() || !skill.secrets.is_empty() {
+        return None;
+    }
+    let target = skill.target.as_deref()?;
+    if !target.join("scripts").is_dir() {
+        return None;
+    }
+    let now = skills_run::covered_files(target)
+        .map(|c| skills_run::content_hash(&skills_run::manifest_of(&c)));
+    Some(match runs.get(&run_allow::key(root, &skill.dir)) {
+        None => Trust::Unapproved,
+        Some(e) if now.as_deref() == Some(e.hash.as_str()) => Trust::Trusted,
+        Some(_) => Trust::Changed,
+    })
+}
+
+/// Trusts the skill as it is on disk now: the switch in Settings and the one-time seed, where the
+/// user approves what they see. Nothing for a skill that is off, invalid, uses secrets or cannot be
+/// read whole.
+fn record(allow: &dyn Allowances, root: &Path, skill: &DiskSkill) -> Result<(), String> {
+    if !skill.handed() || !skill.secrets.is_empty() {
+        return Ok(());
+    }
+    let Some(files) = skill.target.as_deref().and_then(skills_run::covered_files) else {
+        return Ok(());
+    };
+    allow.allow(&run_allow::trust_grant(
+        root,
+        &skill.dir,
+        &skills_run::manifest_of(&files),
+    ))
+}
+
+/// [`record`] for the skills of `skills` in `folders` (`None`: every one), the one place the
+/// switch and the seed trust a skill. A failure is a warning without a path; the skill then asks.
+pub fn record_folders(
+    allow: &dyn Allowances,
+    root: &Path,
+    skills: &[DiskSkill],
+    folders: Option<&[String]>,
+) {
+    for skill in skills
+        .iter()
+        .filter(|s| folders.is_none_or(|f| f.contains(&s.dir)))
+    {
+        if let Err(e) = record(allow, root, skill) {
+            log::warn!("skills: a skill could not be trusted: {e}");
+        }
+    }
+}
+
+/// A skill was switched, in Settings: on, the user approves what they see; off, its trust goes,
+/// an "Always allow" of a skill with secrets with it. A global skill is the same folder in every
+/// vault, so its entries go from all of them; a skill of the vault goes from this one.
+pub fn switched(
+    allow: &dyn Allowances,
+    root: &Path,
+    data_dir: Option<&Path>,
+    home: Option<&Path>,
+    dir: &str,
+    global: bool,
+    on: bool,
+) {
+    if on {
+        if let Ok(all) = listed(root, data_dir, home) {
+            record_folders(allow, root, &all, Some(&[dir.to_string()]));
+        }
+        return;
+    }
+    let dropped = if global {
+        allow.revoke_folder(dir)
+    } else {
+        allow.revoke_allowance(&run_allow::key(root, dir))
+    };
+    if dropped.is_err() {
+        log::warn!("skills: a skill's trust could not be dropped");
+    }
+}
+
+/// The one-time trust of the skills that are on: when the keychain document existed before no-secret
+/// trust shipped without its marker (a missing document is a fresh install and carries the marker,
+/// `PluginSecrets`), the skills of the first vault opened afterwards are trusted and the marker is
+/// set. A vault opened later is not seeded: its skills ask.
+pub fn seed_once(allow: &dyn Allowances, root: &Path, skills: &[DiskSkill]) {
+    if allow.trust_seeded() {
+        return;
+    }
+    record_folders(allow, root, skills, None);
+    if allow.mark_trust_seeded().is_err() {
+        log::warn!("skills: the one-time trust could not be marked done");
+    }
+}
+
+/// A file Writer's own save wrote in a skill folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Save {
+    /// The skill's folder, vault-relative.
+    pub folder: String,
+    /// The file under the folder.
+    pub rel: String,
+    /// What the editor recorded of the save (`watcher::own_write`), if it did: the digest of the
+    /// bytes it wrote and the digest of the file it replaced (`None`: there was none).
+    pub write: Option<OwnWrite>,
+}
+
+pub use crate::watcher::OwnWrite;
+
+/// The folder (vault-relative) of the Writer-stored skill that the vault-relative file `rel` is in,
+/// and the file's path under it; `None` for any other path.
+pub fn skill_folder_of(rel: &str) -> Option<(String, String)> {
+    let (head, rest) = match rel.strip_prefix(&format!("{AGENTS_DIR}/")) {
+        Some(rest) => ("", rest),
+        None => {
+            let marker = format!("/{AGENTS_DIR}/");
+            let at = rel.find(&marker)?;
+            (&rel[..=at], &rel[at + marker.len()..])
+        }
+    };
+    let (name, tail) = rest.split_once('/')?;
+    (!name.is_empty() && !tail.is_empty())
+        .then(|| (format!("{head}{AGENTS_DIR}/{name}"), tail.to_string()))
+}
+
+/// The skill files that Writer's own saves wrote: `own` is the part of a watcher batch that Writer
+/// wrote itself a moment ago (`watcher::observe_paths`), `digest_of` what the editor recorded of
+/// each (`watcher::own_write`).
+pub fn own_saves(
+    root: &Path,
+    own: &[PathBuf],
+    written: impl Fn(&Path) -> Option<OwnWrite>,
+) -> Vec<Save> {
+    own.iter()
+        .filter_map(|p| {
+            let (folder, rel) = skill_folder_of(&crate::vault_events::rel_of(root, p)?)?;
+            Some(Save {
+                folder,
+                rel,
+                write: written(p),
+            })
+        })
+        .collect()
+}
+
+/// What the user's saves in one skill folder trust. Only a skill that was trusted can be re-trusted
+/// by a save, and only when what Writer wrote is all that changed: every covered file Writer did not
+/// write is still what was trusted, and each it wrote is on disk as the editor wrote it, so an
+/// outside change (the agent's tools, the shell, another program, a plugin's edit) before, between
+/// or racing the save leaves the skill as it was. A skill that was never trusted becomes trusted by
+/// a card or the switch only.
+fn resave(
+    allow: &dyn Allowances,
+    root: &Path,
+    skill: &DiskSkill,
+    saves: &[&Save],
+) -> Result<(), String> {
+    if !skill.handed() || !skill.secrets.is_empty() {
+        return Ok(());
+    }
+    // the manifest narrows: it is the one the keychain's hash stands for, or none
+    let entry = allow.runs()?.remove(&run_allow::key(root, &skill.dir));
+    let trusted = entry
+        .and_then(|e| allow.manifest(&run_allow::key(root, &skill.dir), &e.hash))
+        .unwrap_or_default();
+    let Some(files) = skill.target.as_deref().and_then(skills_run::covered_files) else {
+        return Ok(());
+    };
+    let disk = skills_run::manifest_of(&files);
+    let wrote: Vec<&Save> = saves
+        .iter()
+        .copied()
+        .filter(|s| skills_run::is_covered(&s.rel))
+        .collect();
+    if trusted.is_empty() || wrote.is_empty() {
+        return Ok(());
+    }
+    // each file Writer wrote is on disk as the editor wrote it, and replaced the file that was
+    // trusted (or none, for a file the trusted skill did not have): an outside change before the
+    // save, or racing it, is not Writer's
+    if wrote.iter().any(|s| match &s.write {
+        None => true,
+        Some(w) => disk.get(&s.rel) != Some(&w.written) || w.before.as_ref() != trusted.get(&s.rel),
+    }) {
+        return Ok(());
+    }
+    let others = |m: &Manifest| -> Manifest {
+        m.iter()
+            .filter(|(k, _)| !wrote.iter().any(|s| &s.rel == *k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
+    if others(&disk) != others(&trusted) {
+        return Ok(());
+    }
+    allow.allow(&run_allow::trust_grant(root, &skill.dir, &disk))
+}
+
+/// What the trust thread does.
+pub enum Job {
+    /// Writer saved these skill files.
+    Resave { root: PathBuf, saves: Vec<Save> },
+    /// A vault opened: the one-time trust of what is on, if it has not been done.
+    Seed { root: PathBuf },
+}
+
+/// One job, on the trust thread (a plain function so it is tested without one).
+pub fn run_job(allow: &dyn Allowances, data_dir: Option<&Path>, home: Option<&Path>, job: &Job) {
+    let (root, saves) = match job {
+        Job::Resave { root, saves } => (root, Some(saves)),
+        Job::Seed { root } => (root, None),
+    };
+    let Ok(skills) = listed(root, data_dir, home) else {
+        return;
+    };
+    let Some(saves) = saves else {
+        return seed_once(allow, root, &skills);
+    };
+    for skill in &skills {
+        let mine: Vec<&Save> = saves.iter().filter(|s| s.folder == skill.dir).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        if let Err(e) = resave(allow, root, skill, &mine) {
+            log::warn!("skills: a save could not be trusted: {e}");
+        }
+    }
+}
+
+/// The queue to the trust thread, managed state of the app: the watcher's observer must only hand
+/// off, and the keychain and the folders are read on the thread.
+#[derive(Default)]
+pub struct Jobs(std::sync::Mutex<Option<std::sync::mpsc::Sender<Job>>>);
+
+impl Jobs {
+    pub fn start(&self, tx: std::sync::mpsc::Sender<Job>) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+    }
+
+    pub fn send(&self, job: Job) {
+        if let Some(tx) = self.0.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            let _ = tx.send(job);
+        }
+    }
+}
+
+/// The body of the trust thread: runs each job until every sender is dropped or `cancelled`.
+pub fn work(rx: std::sync::mpsc::Receiver<Job>, cancelled: impl Fn() -> bool, run: impl Fn(Job)) {
+    use std::sync::mpsc::RecvTimeoutError;
+    while !cancelled() {
+        match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok(job) => run(job),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::manifests::WithManifests;
+    use super::*;
+    use crate::plugin_secrets::{MemoryBackend, PluginSecrets, SecretBackend};
+    use crate::plugin_store::digest32;
+    use crate::pysandbox::testkit::Keychain;
+    use std::fs;
+
+    type Store = WithManifests<PluginSecrets>;
+
+    /// The allowances, with the manifests kept in a folder that lives for the process.
+    fn store() -> Store {
+        WithManifests::new(
+            PluginSecrets::new(Box::new(Keychain::default())),
+            Some(tempfile::tempdir().unwrap().keep()),
+        )
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    const SKILL_MD: &str =
+        "---\nname: tool\ndescription: Does a thing. Use when asked.\n---\n\nbody\n";
+
+    /// A vault with the skill `tool` (a script and a second one), and its folder's name.
+    fn vault() -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let d = root.join(".agents/skills/tool/scripts");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("../SKILL.md"), SKILL_MD).unwrap();
+        fs::write(d.join("run.py"), "print(1)\n").unwrap();
+        fs::write(d.join("b.py"), "print(2)\n").unwrap();
+        (t, root)
+    }
+
+    const DIR: &str = ".agents/skills/tool";
+
+    fn skills(root: &Path) -> Vec<DiskSkill> {
+        listed(root, None, None).unwrap()
+    }
+
+    fn status_of(s: &dyn Allowances, root: &Path) -> Option<Trust> {
+        let runs = s.runs().unwrap();
+        status(&runs, root, &skills(root)[0])
+    }
+
+    fn trust_now(s: &dyn Allowances, root: &Path) {
+        record_folders(s, root, &skills(root), None);
+    }
+
+    /// Writer's save of `rel`, which replaced `before` (`None`: there was no such file).
+    fn save_over(rel: &str, before: Option<&str>, written: &str) -> Save {
+        Save {
+            folder: DIR.into(),
+            rel: rel.into(),
+            write: Some(OwnWrite {
+                written: digest32(written.as_bytes()),
+                before: before.map(|b| digest32(b.as_bytes())),
+            }),
+        }
+    }
+
+    fn job(s: &dyn Allowances, root: &Path, saves: Vec<Save>) {
+        run_job(
+            s,
+            None,
+            None,
+            &Job::Resave {
+                root: root.to_path_buf(),
+                saves,
+            },
+        );
+    }
+
+    #[test]
+    fn a_skill_without_secrets_asks_unapproved_then_changed_and_never_after_its_approval() {
+        let s = store();
+        let root = Path::new("/v");
+        let key = run_allow::key(root, DIR);
+        for route in [ToolRoute::Agent, ToolRoute::Shell] {
+            assert_eq!(
+                needs_card(&s, &key, &[], Some("c1"), Some("r1"), route),
+                Some(CardReason::Unapproved)
+            );
+        }
+        let m: Manifest = [("SKILL.md".to_string(), "d".to_string())].into();
+        let g = run_allow::trust_grant(root, DIR, &m);
+        s.allow(&g).unwrap();
+        let ok = skills_run::content_hash(&m);
+        for route in [ToolRoute::Agent, ToolRoute::Shell] {
+            assert_eq!(
+                needs_card(&s, &key, &[], Some(&ok), Some("r1"), route),
+                None
+            );
+            // edited, or a folder that cannot be read whole
+            for now in [Some("c2"), None] {
+                assert_eq!(
+                    needs_card(&s, &key, &[], now, Some("r2"), route),
+                    Some(CardReason::Changed)
+                );
+            }
+        }
+        // an "Always allow" of the whole run is not a trust of the files: one card, then trusted
+        let t = store();
+        t.allow(&run_allow::grant(root, DIR, "r1", &[])).unwrap();
+        assert_eq!(
+            needs_card(&t, &key, &[], Some("c1"), Some("r1"), ToolRoute::Agent),
+            Some(CardReason::Changed)
+        );
+    }
+
+    #[test]
+    fn a_skill_with_secrets_asks_with_its_secrets_unless_always_allowed_and_never_on_the_shell() {
+        let s = store();
+        let root = Path::new("/v");
+        let key = run_allow::key(root, DIR);
+        let secrets = names(&["A", "B"]);
+        let reason = || {
+            Some(CardReason::Secrets {
+                names: secrets.clone(),
+            })
+        };
+        let ask = |s: &Store, run: &str, route| {
+            needs_card(s, &key, &secrets, Some("c1"), Some(run), route)
+        };
+        assert_eq!(ask(&s, "r1", ToolRoute::Agent), reason());
+        // the trust of its files is not an approval of its secrets
+        s.allow(&run_allow::trust_grant(
+            root,
+            DIR,
+            &[("SKILL.md".to_string(), "d".to_string())].into(),
+        ))
+        .unwrap();
+        assert_eq!(ask(&s, "r1", ToolRoute::Agent), reason());
+        // the user's tick: the whole run's hash
+        s.allow(&run_allow::grant(root, DIR, "r1", &secrets))
+            .unwrap();
+        assert_eq!(ask(&s, "r1", ToolRoute::Agent), None);
+        assert_eq!(ask(&s, "r1", ToolRoute::Shell), reason());
+        assert_eq!(ask(&s, "r2", ToolRoute::Agent), reason());
+    }
+
+    #[test]
+    fn always_allow_is_offered_for_secrets_off_the_shell_only() {
+        let secrets = CardReason::Secrets {
+            names: names(&["A"]),
+        };
+        assert!(RunCard::new(secrets.clone(), ToolRoute::Agent, Some("h")).always);
+        assert!(!RunCard::new(secrets.clone(), ToolRoute::Shell, Some("h")).always);
+        assert!(!RunCard::new(secrets, ToolRoute::Agent, None).always);
+        for r in [CardReason::Changed, CardReason::Unapproved] {
+            assert!(!RunCard::new(r, ToolRoute::Agent, Some("h")).always);
+        }
+    }
+
+    #[test]
+    fn a_save_is_found_in_the_skill_folder_it_is_in() {
+        let f = |p: &str| skill_folder_of(p).map(|(a, b)| format!("{a}|{b}"));
+        assert_eq!(
+            f(".agents/skills/x/scripts/run.py").as_deref(),
+            Some(".agents/skills/x|scripts/run.py")
+        );
+        assert_eq!(
+            f("P/Q/.agents/skills/x/SKILL.md").as_deref(),
+            Some("P/Q/.agents/skills/x|SKILL.md")
+        );
+        for none in [
+            ".agents/skills/x",
+            ".agents/skills/x/",
+            ".agents/skills",
+            "notes/a.md",
+            ".claude/skills/x/SKILL.md",
+            "P/.agents/other/x/SKILL.md",
+        ] {
+            assert_eq!(f(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn only_the_apps_own_saves_name_a_skill_file_with_the_digest_the_editor_recorded() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let own = [
+            root.join(".agents/skills/a/SKILL.md"),
+            root.join(".agents/skills/a/scripts/run.py"),
+            root.join("notes/n.md"),
+            PathBuf::from("/elsewhere/.agents/skills/z/SKILL.md"),
+        ];
+        let w = OwnWrite {
+            written: "d1".into(),
+            before: None,
+        };
+        let saves = own_saves(&root, &own, |p| p.ends_with("SKILL.md").then(|| w.clone()));
+        assert_eq!(
+            saves,
+            [
+                Save {
+                    folder: ".agents/skills/a".into(),
+                    rel: "SKILL.md".into(),
+                    write: Some(w)
+                },
+                Save {
+                    folder: ".agents/skills/a".into(),
+                    rel: "scripts/run.py".into(),
+                    write: None
+                },
+            ]
+        );
+        assert!(own_saves(&root, &[], |_| None).is_empty());
+    }
+
+    #[test]
+    fn the_switch_trusts_what_is_shown_and_off_drops_it() {
+        let (_t, root) = vault();
+        let s = store();
+        assert_eq!(status_of(&s, &root), Some(Trust::Unapproved));
+        switched(&s, &root, None, None, DIR, false, true);
+        assert_eq!(status_of(&s, &root), Some(Trust::Trusted));
+        fs::write(root.join(DIR).join("scripts/run.py"), "print(9)\n").unwrap();
+        assert_eq!(status_of(&s, &root), Some(Trust::Changed));
+        switched(&s, &root, None, None, DIR, false, false);
+        assert_eq!(status_of(&s, &root), Some(Trust::Unapproved));
+        // on again records what is on disk now
+        switched(&s, &root, None, None, DIR, false, true);
+        assert_eq!(status_of(&s, &root), Some(Trust::Trusted));
+        // a vault skill goes from this vault only; a global skill's folder goes from every vault
+        let other = Path::new("/another");
+        s.allow(&run_allow::grant(other, DIR, "h", &[])).unwrap();
+        switched(&s, &root, None, None, DIR, false, false);
+        assert!(s.allowed(&run_allow::key(other, DIR), "h"));
+        s.allow(&run_allow::grant(&root, "/h/.agents/skills/g", "h", &[]))
+            .unwrap();
+        s.allow(&run_allow::grant(other, "/h/.agents/skills/g", "h", &[]))
+            .unwrap();
+        switched(&s, &root, None, None, "/h/.agents/skills/g", true, false);
+        assert!(!s.allowed(&run_allow::key(&root, "/h/.agents/skills/g"), "h"));
+        assert!(!s.allowed(&run_allow::key(other, "/h/.agents/skills/g"), "h"));
+        assert!(s.allowed(&run_allow::key(other, DIR), "h"));
+    }
+
+    #[test]
+    fn a_skill_with_secrets_is_never_trusted_by_the_switch() {
+        let (_t, root) = vault();
+        fs::write(
+            root.join(DIR).join("SKILL.md"),
+            "---\nname: tool\ndescription: Does a thing. Use when asked.\nmetadata:\n  writer-secrets: API_KEY\n---\n",
+        )
+        .unwrap();
+        let s = store();
+        switched(&s, &root, None, None, DIR, false, true);
+        assert!(s.runs().unwrap().is_empty());
+        assert_eq!(status_of(&s, &root), None);
+    }
+
+    #[test]
+    fn a_save_re_trusts_only_what_writer_wrote_and_only_a_trusted_skill() {
+        let (_t, root) = vault();
+        let md = root.join(DIR).join("SKILL.md");
+        let run = root.join(DIR).join("scripts/run.py");
+        let s = store();
+        // never trusted: a save trusts nothing (a card or the switch does)
+        let edited = format!("{SKILL_MD}more\n");
+        fs::write(&md, &edited).unwrap();
+        job(
+            &s,
+            &root,
+            vec![save_over("SKILL.md", Some(SKILL_MD), &edited)],
+        );
+        assert_eq!(status_of(&s, &root), Some(Trust::Unapproved));
+        // trusted, then the user saves SKILL.md in Writer: still trusted
+        trust_now(&s, &root);
+        let edited2 = format!("{edited}and more\n");
+        fs::write(&md, &edited2).unwrap();
+        assert_eq!(status_of(&s, &root), Some(Trust::Changed));
+        job(
+            &s,
+            &root,
+            vec![save_over("SKILL.md", Some(&edited), &edited2)],
+        );
+        assert_eq!(status_of(&s, &root), Some(Trust::Trusted));
+        // an outside change to run.py, then an own-save of SKILL.md: still changed
+        fs::write(&run, "print('outside')\n").unwrap();
+        let edited3 = format!("{edited2}x\n");
+        fs::write(&md, &edited3).unwrap();
+        job(
+            &s,
+            &root,
+            vec![save_over("SKILL.md", Some(&edited2), &edited3)],
+        );
+        assert_eq!(status_of(&s, &root), Some(Trust::Changed));
+    }
+
+    #[test]
+    fn an_outside_write_racing_a_save_or_a_save_nobody_recorded_trusts_nothing() {
+        let (_t, root) = vault();
+        let md = root.join(DIR).join("SKILL.md");
+        let s = store();
+        trust_now(&s, &root);
+        // Writer wrote one text, an outside program replaced it inside the window
+        fs::write(&md, format!("{SKILL_MD}by writer\n")).unwrap();
+        let wrote = save_over(
+            "SKILL.md",
+            Some(SKILL_MD),
+            &format!("{SKILL_MD}by writer\n"),
+        );
+        fs::write(&md, format!("{SKILL_MD}by an outsider\n")).unwrap();
+        job(&s, &root, vec![wrote]);
+        assert_eq!(status_of(&s, &root), Some(Trust::Changed));
+        // a write with no digest (a plugin's vault edit, any unattributed change)
+        let mut unrecorded = save_over(
+            "SKILL.md",
+            Some(SKILL_MD),
+            &format!("{SKILL_MD}by an outsider\n"),
+        );
+        unrecorded.write = None;
+        job(&s, &root, vec![unrecorded]);
+        assert_eq!(status_of(&s, &root), Some(Trust::Changed));
+    }
+
+    #[test]
+    fn an_own_write_of_a_file_that_is_no_script_next_to_an_untrusted_script_trusts_nothing() {
+        let (_t, root) = vault();
+        let s = store();
+        trust_now(&s, &root);
+        // the agent edits the script; Writer then saves a drawing in the skill folder
+        fs::write(root.join(DIR).join("scripts/run.py"), "print('agent')\n").unwrap();
+        fs::create_dir_all(root.join(DIR).join("references")).unwrap();
+        fs::write(root.join(DIR).join("references/d.excalidraw.md"), "drawing").unwrap();
+        job(
+            &s,
+            &root,
+            vec![save_over("references/d.excalidraw.md", None, "drawing")],
+        );
+        assert_eq!(status_of(&s, &root), Some(Trust::Changed));
+        // and in a folder never trusted
+        let (_t2, root2) = vault();
+        let s2 = store();
+        fs::create_dir_all(root2.join(DIR).join("references")).unwrap();
+        job(&s2, &root2, vec![save_over("references/d.md", None, "x")]);
+        assert_eq!(status_of(&s2, &root2), Some(Trust::Unapproved));
+    }
+
+    /// The save has to replace the file that was trusted: an outside write to the file Writer then
+    /// saves is no Writer change, even when the bytes the editor wrote are what is on disk.
+    #[test]
+    fn a_save_over_an_outside_write_of_the_same_file_trusts_nothing() {
+        let (_t, root) = vault();
+        let run = root.join(DIR).join("scripts/run.py");
+        let s = store();
+        trust_now(&s, &root);
+        fs::write(&run, "print('outside')\n").unwrap();
+        // the editor, open on its own copy, saves run.py: it replaced the outsider's bytes
+        fs::write(&run, "print('mine')\n").unwrap();
+        job(
+            &s,
+            &root,
+            vec![save_over(
+                "scripts/run.py",
+                Some("print('outside')\n"),
+                "print('mine')\n",
+            )],
+        );
+        assert_eq!(status_of(&s, &root), Some(Trust::Changed));
+        // the same save over the trusted bytes is the user's own edit
+        let (_t2, root2) = vault();
+        let s2 = store();
+        trust_now(&s2, &root2);
+        fs::write(root2.join(DIR).join("scripts/run.py"), "print('mine')\n").unwrap();
+        job(
+            &s2,
+            &root2,
+            vec![save_over(
+                "scripts/run.py",
+                Some("print(1)\n"),
+                "print('mine')\n",
+            )],
+        );
+        assert_eq!(status_of(&s2, &root2), Some(Trust::Trusted));
+        // a new script the user creates in Writer: it replaced nothing, and the trusted skill had none
+        fs::write(root2.join(DIR).join("scripts/new.py"), "x\n").unwrap();
+        job(&s2, &root2, vec![save_over("scripts/new.py", None, "x\n")]);
+        assert_eq!(status_of(&s2, &root2), Some(Trust::Trusted));
+    }
+
+    /// A manifest file the shell wrote cannot widen what a save re-trusts.
+    #[test]
+    fn a_forged_manifest_file_never_lets_a_save_trust_more() {
+        let (_t, root) = vault();
+        let data = tempfile::tempdir().unwrap();
+        let s = WithManifests::new(
+            PluginSecrets::new(Box::new(Keychain::default())),
+            Some(data.path().to_path_buf()),
+        );
+        trust_now(&s, &root);
+        let dir = root.join(DIR);
+        fs::write(dir.join("scripts/run.py"), "print('agent')\n").unwrap();
+        // forge the trusted manifest so that it names the agent's script, whatever the hash
+        let key = run_allow::key(&root, DIR);
+        let forged = skills_run::manifest_of(&skills_run::covered_files(&dir).unwrap());
+        let doc = serde_json::json!({"version":1,"entries":{key.clone():{
+            "hash": s.runs().unwrap()[&key].hash, "files": forged}}});
+        let path = data.path().join("skills/trust-manifests.json");
+        fs::write(&path, doc.to_string()).unwrap();
+        let md = format!("{SKILL_MD}edit\n");
+        fs::write(dir.join("SKILL.md"), &md).unwrap();
+        job(&s, &root, vec![save_over("SKILL.md", Some(SKILL_MD), &md)]);
+        assert_eq!(status_of(&s, &root), Some(Trust::Changed));
+        // a deleted manifest: no re-trust either, and the skill is still not trusted
+        fs::remove_file(&path).unwrap();
+        job(&s, &root, vec![save_over("SKILL.md", Some(SKILL_MD), &md)]);
+        assert_eq!(status_of(&s, &root), Some(Trust::Changed));
+    }
+
+    #[test]
+    fn the_one_time_trust_needs_a_document_that_had_no_marker() {
+        let (_t, root) = vault();
+        // a fresh install has no document: the marker is set, nothing is trusted
+        let fresh = store();
+        assert!(fresh.trust_seeded());
+        seed_once(&fresh, &root, &skills(&root));
+        assert_eq!(status_of(&fresh, &root), Some(Trust::Unapproved));
+        // a document written before this shipped has none: the skills that are on are trusted, once
+        let backend = MemoryBackend::default();
+        backend
+            .set("secrets:v2", r#"{"version":2,"secrets":{}}"#)
+            .unwrap();
+        let old = PluginSecrets::new(Box::new(backend));
+        assert!(!old.trust_seeded());
+        seed_once(&old, &root, &skills(&root));
+        assert_eq!(status_of(&old, &root), Some(Trust::Trusted));
+        assert!(old.trust_seeded());
+        // a skill that arrives later is not covered
+        let d = root.join(".agents/skills/later");
+        fs::create_dir_all(d.join("scripts")).unwrap();
+        fs::write(
+            d.join("SKILL.md"),
+            "---\nname: later\ndescription: Does a thing. Use when asked.\n---\n",
+        )
+        .unwrap();
+        seed_once(&old, &root, &skills(&root));
+        let later = skills(&root)
+            .into_iter()
+            .find(|s| s.name == "later")
+            .unwrap();
+        assert_eq!(
+            status(&old.runs().unwrap(), &root, &later),
+            Some(Trust::Unapproved)
+        );
+    }
+}

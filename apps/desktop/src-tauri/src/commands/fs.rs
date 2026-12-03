@@ -523,9 +523,29 @@ pub async fn write_file(
     let state = authorized_state(&app, &webview, &[&path])?;
     let label = webview.label().to_string();
     crate::watcher::record_write(&state, &PathBuf::from(&path));
-
     let write_path = PathBuf::from(&path);
-    let result = blocking(move || write_file_impl(&path, &content)).await?;
+    let digest_state = state.clone();
+    let result = blocking(move || {
+        // what the save replaces and what it writes, for what may be trusted of a skill file
+        // (`features/skills`): read here, just before the write, and only inside a skills folder
+        if path.contains("/.agents/skills/") {
+            let before = match std::fs::read(&path) {
+                Ok(b) => Some(Some(b)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+                Err(_) => None,
+            };
+            if let Some(before) = before {
+                crate::watcher::record_write_digest(
+                    &digest_state,
+                    &PathBuf::from(&path),
+                    before.as_deref(),
+                    content.as_bytes(),
+                );
+            }
+        }
+        write_file_impl(&path, &content)
+    })
+    .await?;
     state.update_index_modified_at(&write_path, result.modified_at);
     let _ = app.emit_to(label, "sidebar:metadata-changed", &result);
     Ok(result)

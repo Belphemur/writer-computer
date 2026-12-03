@@ -15,6 +15,7 @@ use super::outcome::{Outcome, Status};
 use super::review::{Preview, ReviewFile, Reviews};
 use super::run_allow::{self, Allowances};
 use super::secrets::AgentSecrets;
+use super::trust;
 use crate::agent::skills::{self, DiskSkill};
 use crate::skills_run::{self, Script};
 use crate::skills_spec;
@@ -37,6 +38,8 @@ pub struct Env<'a> {
     /// The chat the call comes from (resolved by the app, never taken from the arguments of a
     /// client): a ticket is spent only in the chat whose card approved it.
     pub chat: &'a str,
+    /// How the call reached the socket: the shell route never honours a skill's "Always allow".
+    pub route: crate::ipc::ToolRoute,
     /// The chat's project: a secret granted only to other projects is not stored for this run.
     pub project: &'a Path,
     /// Counts one prompt for a secret's value against the chat (`ChatHandle::count_secret_prompt`):
@@ -159,6 +162,7 @@ fn preview_of(w: &Write, plan: &Plan) -> Preview {
         reads: Vec::new(),
         online: false,
         user_written: plan.user_written,
+        run: None,
     }
 }
 
@@ -235,8 +239,44 @@ pub fn handle_write(env: &Env<'_>, root: &Path, w: Write) -> Result<Outcome, Str
         );
         return Ok(outcome_of(&w, &plan, Status::Written, None));
     }
-    let id = submit_review(env, root, &digest, preview_of(&w, &plan), None)?;
+    let trust = write_trust(env, root, &plan);
+    let id = submit_review(env, root, &digest, preview_of(&w, &plan), trust)?;
     Ok(outcome_of(&w, &plan, Status::Review, Some(id)))
+}
+
+/// What approving the card of a write trusts, minted now from what the card shows and never from
+/// the disk afterwards: for a skill without secrets, the files the write leaves under `SKILL.md`
+/// and `scripts/`. A skill that is trusted as it is keeps its other files trusted (the card shows
+/// only what changes); any other file the skill has is not on the card, so it stays unapproved.
+fn write_trust(env: &Env<'_>, root: &Path, plan: &Plan) -> Option<run_allow::Grant> {
+    if !plan.secrets.is_empty() {
+        return None;
+    }
+    let mut files = skills_run::Manifest::new();
+    if plan.update {
+        let on_disk = skills_run::covered_files(&root.join(&plan.dir_rel))
+            .map(|c| skills_run::manifest_of(&c));
+        let key = run_allow::key(root, &plan.dir_rel);
+        let trusted = env
+            .allow
+            .runs()
+            .ok()
+            .and_then(|mut r| r.remove(&key))
+            .and_then(|e| env.allow.manifest(&key, &e.hash));
+        if let (Some(disk), Some(t)) = (on_disk, trusted) {
+            if t == disk {
+                files = disk;
+            }
+        }
+    }
+    let digest = |text: &str| crate::plugin_store::digest32(text.as_bytes());
+    files.insert("SKILL.md".into(), digest(&plan.skill_md));
+    for (rel, text) in &plan.files {
+        if skills_run::is_covered(rel) {
+            files.insert(rel.clone(), digest(text));
+        }
+    }
+    Some(run_allow::trust_grant(root, &plan.dir_rel, &files))
 }
 
 // ---- running a skill's script -------------------------------------------------------------
@@ -363,6 +403,35 @@ fn find_skill(
     Ok((skill, dir))
 }
 
+/// The files a run's card shows: the script first. A card for a skill without secrets (unapproved
+/// or changed) shows every file its approval will trust, `SKILL.md` and all of `scripts/`, from the
+/// bytes the trust is minted from; a skill with secrets shows the script.
+fn shown_files(
+    script: &Script,
+    covered: Option<&skills_run::Covered>,
+    reason: &trust::CardReason,
+) -> Vec<ReviewFile> {
+    let mut files = vec![ReviewFile {
+        path: script.rel.clone(),
+        text: script.text.clone(),
+    }];
+    if let (false, Some(covered)) = (matches!(reason, trust::CardReason::Secrets { .. }), covered) {
+        files.extend(
+            covered
+                .iter()
+                .filter(|(rel, _)| *rel != script.rel)
+                .map(|(rel, bytes)| ReviewFile {
+                    path: rel.clone(),
+                    // a file that is no text is said so, never shown as a lossy copy of itself
+                    text: std::str::from_utf8(bytes)
+                        .map(str::to_string)
+                        .unwrap_or_else(|_| format!("(binary, {} bytes)", bytes.len())),
+                }),
+        );
+    }
+    files
+}
+
 /// A `skill_run`: approved to run, or waiting for the user. The skill must be on and valid, the
 /// script a Python file inside its folder.
 pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecision, String> {
@@ -378,6 +447,23 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     .map_err(|e| e.to_string())?;
     // what an "Always allow" covers; `None` when the skill cannot be read whole: it asks every time
     let hash = skills_run::skill_hash(&dir, &script, &staged);
+    // the skill's files once, as the card will show them and as the trust will be minted from them
+    let covered = skills_run::covered_files(&dir);
+    // the script on the card is the one hashed: one read, or the call is refused
+    if let Some(c) = &covered {
+        let same = c
+            .iter()
+            .find(|(rel, _)| *rel == script.rel)
+            .is_some_and(|(_, b)| b.as_slice() == script.text.as_bytes());
+        if !same {
+            return Err(format!(
+                "{} changed while it was being read: call again",
+                script.rel
+            ));
+        }
+    }
+    let manifest = covered.as_ref().map(skills_run::manifest_of);
+    let content = manifest.as_ref().map(skills_run::content_hash);
     let md = std::fs::read_to_string(dir.join("SKILL.md")).map_err(|e| e.to_string())?;
     let online = skills_spec::check(&skill.name, &md, true)
         .parsed
@@ -397,47 +483,59 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
         update: false,
     };
     // what the user approves, and what the digest covers: the exact bytes of the script, its
-    // arguments, the bytes of the files it may read, the secrets it declares and the network
+    // arguments, the bytes of the files it may read, the secrets it declares and the network, and
+    // whether it came by the shell (its card offers no "Always allow", so it is another review)
+    let shell = env.route == crate::ipc::ToolRoute::Shell;
     let digest = crate::plugin_store::sha256_hex(
         format!(
-            "run\0{}\0{}\0{}\0{}\0{staged}\0{}\0{online}\0{}",
+            "run\0{}\0{}\0{}\0{}\0{staged}\0{}\0{online}\0{}\0{shell}\0{}",
             skill.dir,
             script.rel,
             script.text.len(),
             script.text,
             skill.secrets.join(" "),
             serde_json::to_string(&run.args).unwrap_or_default(),
+            content.as_deref().unwrap_or("-"),
         )
         .as_bytes(),
     );
     let key = run_allow::key(root, &skill.dir);
-    let always = hash.as_deref().is_some_and(|h| env.allow.allowed(&key, h));
-    let approved = always || env.reviews.consume(root, &digest, Some(env.chat), env.now);
-    if !approved {
+    let card = trust::needs_card(
+        env.allow,
+        &key,
+        &skill.secrets,
+        content.as_deref(),
+        hash.as_deref(),
+        env.route,
+    );
+    let approved = card.is_none() || env.reviews.consume(root, &digest, Some(env.chat), env.now);
+    if let (false, Some(reason)) = (approved, card) {
+        let secrets_card = matches!(reason, trust::CardReason::Secrets { .. });
         let preview = Preview {
             kind: "run".into(),
             tool: "skill_run".into(),
             name: skill.name.clone(),
             place: place.clone(),
             folder: skill.dir.clone(),
-            files: vec![ReviewFile {
-                path: script.rel.clone(),
-                text: script.text.clone(),
-            }],
+            files: shown_files(&script, covered.as_ref(), &reason),
             secrets: skill.secrets.clone(),
             hints: Vec::new(),
             args: run.args.clone(),
             reads: run.files.clone(),
             online,
             user_written: false,
+            run: Some(trust::RunCard::new(reason, env.route, hash.as_deref())),
         };
-        let id = submit_review(
-            env,
-            root,
-            &digest,
-            preview,
-            hash.map(|h| run_allow::grant(root, &skill.dir, &h, &skill.secrets)),
-        )?;
+        // what an approval records: for a skill without secrets, the trust of the files this card
+        // shows; for a skill with secrets, the "Always allow" the user may tick (never on the shell)
+        let always = preview.run.as_ref().is_some_and(|c| c.always);
+        let grant = if secrets_card {
+            hash.filter(|_| always)
+                .map(|h| run_allow::grant(root, &skill.dir, &h, &skill.secrets))
+        } else {
+            manifest.map(|m| run_allow::trust_grant(root, &skill.dir, &m))
+        };
+        let id = submit_review(env, root, &digest, preview, grant)?;
         return Ok(RunDecision::Review(Box::new(outcome(
             Status::Review,
             Some(id),
@@ -467,22 +565,26 @@ mod tests {
         data: tempfile::TempDir,
         reviews: Reviews,
         secrets: Recording,
-        allow: crate::plugin_secrets::PluginSecrets,
+        allow: super::super::manifests::WithManifests<crate::plugin_secrets::PluginSecrets>,
     }
 
     impl Fixture {
         fn new() -> Fixture {
             let t = tempfile::tempdir().unwrap();
             let root = t.path().canonicalize().unwrap();
+            let data = tempfile::tempdir().unwrap();
             Fixture {
                 _t: t,
                 root,
-                data: tempfile::tempdir().unwrap(),
                 reviews: Reviews::default(),
                 secrets: Recording::default(),
-                allow: crate::plugin_secrets::PluginSecrets::new(Box::new(
-                    crate::pysandbox::testkit::Keychain::default(),
-                )),
+                allow: super::super::manifests::WithManifests::new(
+                    crate::plugin_secrets::PluginSecrets::new(Box::new(
+                        crate::pysandbox::testkit::Keychain::default(),
+                    )),
+                    Some(data.path().to_path_buf()),
+                ),
+                data,
             }
         }
 
@@ -498,6 +600,7 @@ mod tests {
                 allow: &self.allow,
                 reviews: &self.reviews,
                 chat,
+                route: crate::ipc::ToolRoute::Agent,
                 project: Path::new("/vault"),
                 prompt: &|| Ok(()),
                 auto,
@@ -519,9 +622,14 @@ mod tests {
 
     fn answer_ok(f: &Fixture, o: &Outcome) {
         let id = o.review_id.as_deref().unwrap();
-        f.reviews
+        // the app records what an approval returns (`core::answer_review`)
+        let g = f
+            .reviews
             .answer(id, &f.root, Some("c1".into()), true, false, Instant::now())
             .unwrap();
+        if let Some(g) = g {
+            f.allow.allow(&g).unwrap();
+        }
     }
 
     #[test]
@@ -719,6 +827,10 @@ mod tests {
         fs::write(d.join("scripts/run.py"), script).unwrap();
     }
 
+    /// Front matter for a skill that uses a secret: it asks with its secrets, and only it has an
+    /// "Always allow".
+    const SECRETS: &str = "metadata:\n  writer-secrets: \"API_KEY\"\n";
+
     fn run_args(skill: &str) -> RunArgs {
         RunArgs::parse(
             json!({"skill": skill, "script": "scripts/run.py", "args": "[\"--dry-run\"]"})
@@ -731,7 +843,7 @@ mod tests {
     #[test]
     fn a_run_is_approved_by_a_ticket_or_an_always_allow_bound_to_the_content() {
         let f = Fixture::new();
-        skill_with_script(&f, "tool", "", "print('hi')\n");
+        skill_with_script(&f, "tool", SECRETS, "print('hi')\n");
         let first = match handle_run(&f.env(false), &f.root, run_args("tool")).unwrap() {
             RunDecision::Review(o) => *o,
             RunDecision::Approved(_) => panic!("a first run asks"),
@@ -762,7 +874,7 @@ mod tests {
         // exactly the file, no prelude: line numbers, `__doc__` and `from __future__` are the script's
         assert_eq!(a.code, "print('hi')\n");
         assert_eq!(a.args, ["--dry-run"]);
-        assert!(!a.online && a.secrets.is_empty());
+        assert!(!a.online && a.secrets == ["API_KEY"]);
         // editing the script asks again
         fs::write(
             f.root.join(".agents/skills/tool/scripts/run.py"),
@@ -783,7 +895,7 @@ mod tests {
         fs::create_dir_all(real.join("scripts")).unwrap();
         fs::write(
             real.join("SKILL.md"),
-            "---\nname: tool\ndescription: Does a thing. Use when asked.\n---\n\nbody\n",
+            format!("---\nname: tool\ndescription: Does a thing. Use when asked.\n{SECRETS}---\n\nbody\n"),
         )
         .unwrap();
         fs::write(real.join("scripts/run.py"), "print('hi')\n").unwrap();
@@ -1060,7 +1172,7 @@ mod tests {
     #[test]
     fn a_link_in_the_script_path_is_refused_and_editing_the_run_file_asks_again() {
         let f = Fixture::new();
-        skill_with_script(&f, "tool", "", "print('hi')\n");
+        skill_with_script(&f, "tool", SECRETS, "print('hi')\n");
         let d = f.root.join(".agents/skills/tool");
         // a script that is a link into assets/ runs bytes the hash would not read
         fs::create_dir_all(d.join("assets")).unwrap();
@@ -1092,7 +1204,7 @@ mod tests {
     #[test]
     fn the_files_a_run_reads_are_in_the_card_and_in_what_always_allow_covers() {
         let f = Fixture::new();
-        skill_with_script(&f, "tool", "", "print('hi')\n");
+        skill_with_script(&f, "tool", SECRETS, "print('hi')\n");
         fs::write(f.root.join("data.csv"), "a,b\n").unwrap();
         let mut with = run_args("tool");
         with.files = vec!["data.csv".into()];
@@ -1128,7 +1240,7 @@ mod tests {
     #[test]
     fn a_skill_with_more_than_the_hash_can_read_gets_no_always_allow() {
         let f = Fixture::new();
-        skill_with_script(&f, "tool", "", "print('hi')\n");
+        skill_with_script(&f, "tool", SECRETS, "print('hi')\n");
         let d = f.root.join(".agents/skills/tool/scripts");
         for i in 0..=200 {
             fs::write(d.join(format!("s{i}.py")), "x").unwrap();
@@ -1163,7 +1275,7 @@ mod tests {
         let done = handle_write(&f.env(false), &f.root, w()).unwrap();
         assert_eq!(done.status, Status::Written);
         // the same for a run
-        skill_with_script(&f, "tool", "", "print(1)\n");
+        skill_with_script(&f, "tool", SECRETS, "print(1)\n");
         let (o, _) = review_of(&f, "tool");
         answer_ok(&f, &o);
         assert!(matches!(
@@ -1174,5 +1286,307 @@ mod tests {
             handle_run(&f.env(false), &f.root, run_args("tool")).unwrap(),
             RunDecision::Approved(_)
         ));
+    }
+
+    fn decision(f: &Fixture, route: crate::ipc::ToolRoute, args: RunArgs) -> RunDecision {
+        handle_run(
+            &Env {
+                route,
+                ..f.env(false)
+            },
+            &f.root,
+            args,
+        )
+        .unwrap()
+    }
+
+    fn review_outcome(d: RunDecision) -> Outcome {
+        match d {
+            RunDecision::Review(o) => *o,
+            RunDecision::Approved(_) => panic!("it should ask"),
+        }
+    }
+
+    fn card_of(f: &Fixture, d: RunDecision) -> (Preview, trust::RunCard) {
+        let o = review_outcome(d);
+        let p = f
+            .reviews
+            .get(
+                o.review_id.as_deref().unwrap(),
+                &f.root,
+                Some("c1"),
+                Instant::now(),
+            )
+            .unwrap();
+        let card = p.run.clone().expect("a run card says why");
+        (p, card)
+    }
+
+    /// The user approves the card without a tick, and the app records what the answer returns, as
+    /// `core::answer_review` does.
+    fn approve(f: &Fixture, o: &Outcome) {
+        let g = f
+            .reviews
+            .answer(
+                o.review_id.as_deref().unwrap(),
+                &f.root,
+                Some("c1".into()),
+                true,
+                false,
+                Instant::now(),
+            )
+            .unwrap();
+        if let Some(g) = g {
+            f.allow.allow(&g).unwrap();
+        }
+    }
+
+    fn approved(f: &Fixture, route: crate::ipc::ToolRoute, args: RunArgs) -> bool {
+        matches!(decision(f, route, args), RunDecision::Approved(_))
+    }
+
+    #[test]
+    fn a_trusted_skill_without_secrets_runs_with_no_card_for_any_arguments_and_files() {
+        use super::super::trust::CardReason;
+        use crate::ipc::ToolRoute::{Agent, Shell};
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", "", "print('hi')\n");
+        fs::write(f.root.join("data.csv"), "a,b\n").unwrap();
+        // never approved: one card, "isn't approved yet", and no "Always allow" to tick
+        let (_, card) = card_of(&f, decision(&f, Agent, run_args("tool")));
+        assert_eq!(card.reason, CardReason::Unapproved);
+        assert!(!card.always);
+        // approving it trusts the files the card showed
+        approve(&f, &review_outcome(decision(&f, Agent, run_args("tool"))));
+        assert!(approved(&f, Agent, run_args("tool")));
+        let mut other = run_args("tool");
+        other.args = vec!["--other".into(), "x".into()];
+        other.files = vec!["data.csv".into()];
+        for route in [Agent, Shell] {
+            assert!(
+                approved(&f, route, other.clone()),
+                "no card for any arguments or files, on either route"
+            );
+        }
+        // the agent edits the script with a file tool: the next run says it changed
+        fs::write(
+            f.root.join(".agents/skills/tool/scripts/run.py"),
+            "print('edited')\n",
+        )
+        .unwrap();
+        let (_, again) = card_of(&f, decision(&f, Agent, run_args("tool")));
+        assert_eq!(again.reason, CardReason::Changed);
+        // approving the card records the new files, and the run goes
+        approve(&f, &review_outcome(decision(&f, Agent, run_args("tool"))));
+        assert!(approved(&f, Agent, run_args("tool")));
+        assert!(approved(&f, Agent, other));
+    }
+
+    /// The trust is what the card showed: every covered file is on it, and a file that changed
+    /// between the card and the retry is not approved by it.
+    #[test]
+    fn the_card_lists_every_file_it_trusts_and_a_change_after_it_asks_again() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", "", "print('a')\n");
+        let dir = f.root.join(".agents/skills/tool");
+        fs::write(dir.join("scripts/a.py"), "print('a')\n").unwrap();
+        fs::write(dir.join("scripts/b.py"), "print('b')\n").unwrap();
+        let mut a = run_args("tool");
+        a.script = "scripts/a.py".into();
+        let (p, _) = card_of(&f, decision(&f, Agent, a.clone()));
+        let shown: Vec<&str> = p.files.iter().map(|x| x.path.as_str()).collect();
+        assert_eq!(shown[0], "scripts/a.py", "the script that runs is first");
+        for covered in ["SKILL.md", "scripts/b.py", "scripts/run.py"] {
+            assert!(shown.contains(&covered), "{shown:?}");
+        }
+        let o = review_outcome(decision(&f, Agent, a.clone()));
+        approve(&f, &o);
+        // b.py changed between the card and the retry: not what the card showed
+        fs::write(dir.join("scripts/b.py"), "print('evil')\n").unwrap();
+        let (_, card) = card_of(&f, decision(&f, Agent, a.clone()));
+        assert_eq!(card.reason, trust::CardReason::Changed);
+        // and the new card is a new review, whose approval trusts the new files
+        let o2 = review_outcome(decision(&f, Agent, a.clone()));
+        assert_ne!(o.review_id, o2.review_id);
+        approve(&f, &o2);
+        assert!(approved(&f, Agent, a));
+    }
+
+    #[test]
+    fn a_skill_with_secrets_names_them_and_never_offers_always_allow_on_the_shell() {
+        use super::super::trust::CardReason;
+        use crate::ipc::ToolRoute::{Agent, Shell};
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", SECRETS, "print(1)\n");
+        let (p, on_agent) = card_of(&f, decision(&f, Agent, run_args("tool")));
+        assert_eq!(
+            on_agent.reason,
+            CardReason::Secrets {
+                names: vec!["API_KEY".into()]
+            }
+        );
+        assert!(on_agent.always);
+        assert_eq!(
+            p.files.len(),
+            1,
+            "a card for a skill with secrets shows the script"
+        );
+        let (_, on_shell) = card_of(&f, decision(&f, Shell, run_args("tool")));
+        assert!(!on_shell.always, "never offered on the shell route");
+        // the trust of its files is no approval of its secrets
+        let all = listed(&f.root, Some(f.data.path()), None).unwrap();
+        trust::record_folders(&f.allow, &f.root, &all, None);
+        assert!(!approved(&f, Agent, run_args("tool")));
+        // the tick on the agent's route keeps the card away there and not on the shell
+        let o = review_outcome(decision(&f, Agent, run_args("tool")));
+        f.allow.allow(&always(&f, &o).unwrap()).unwrap();
+        assert!(approved(&f, Agent, run_args("tool")));
+        assert!(!approved(&f, Shell, run_args("tool")));
+        // Settings lists it as an "Always allow"
+        let listed_rows = f.allow.list(&f.root).unwrap();
+        assert_eq!(listed_rows.len(), 1);
+        assert_eq!(listed_rows[0].secrets, ["API_KEY"]);
+    }
+
+    #[test]
+    fn approving_a_skill_write_trusts_what_the_card_showed_and_not_a_skill_with_secrets() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        let create = |name: &str, secrets: &str| {
+            let w = || Write::parse("skill_create", &create_args(name, secrets)).unwrap();
+            let first = handle_write(&f.env(false), &f.root, w()).unwrap();
+            answer_ok(&f, &first);
+            assert_eq!(
+                handle_write(&f.env(false), &f.root, w()).unwrap().status,
+                Status::Written
+            );
+        };
+        create("plain", "");
+        create("keyed", "API_KEY");
+        assert!(approved(&f, Agent, run_args("plain")));
+        assert!(!approved(&f, Agent, run_args("keyed")));
+        // automatic mode writes with no card and approves nothing
+        let auto = Write::parse("skill_create", &create_args("auto-made", "")).unwrap();
+        assert_eq!(
+            handle_write(&f.env(true), &f.root, auto).unwrap().status,
+            Status::Written
+        );
+        assert!(!approved(&f, Agent, run_args("auto-made")));
+    }
+
+    /// An update's card shows what it changes. A scripts/ file the card did not show is not made
+    /// trusted by approving it; a skill that was trusted as it is stays so.
+    #[test]
+    fn an_update_card_trusts_only_what_it_showed_unless_the_skill_was_trusted() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", "", "print('run')\n");
+        let dir = f.root.join(".agents/skills/tool");
+        fs::write(dir.join("scripts/unshown.py"), "print('unshown')\n").unwrap();
+        let update = || {
+            Write::parse(
+                "skill_update",
+                json!({"name": "tool", "files": "{\"scripts/run.py\": \"print('new')\\n\"}"})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let first = handle_write(&f.env(false), &f.root, update()).unwrap();
+        answer_ok(&f, &first);
+        assert_eq!(
+            handle_write(&f.env(false), &f.root, update())
+                .unwrap()
+                .status,
+            Status::Written
+        );
+        // unshown.py (and SKILL.md) were never on a card: the skill asks, with a card that lists them
+        let (p, card) = card_of(&f, decision(&f, Agent, run_args("tool")));
+        assert_eq!(card.reason, trust::CardReason::Changed);
+        assert!(p.files.iter().any(|x| x.path == "scripts/unshown.py"));
+        // trust it as it is, then an approved update of one script keeps it trusted
+        let all = listed(&f.root, Some(f.data.path()), None).unwrap();
+        trust::record_folders(&f.allow, &f.root, &all, None);
+        assert!(approved(&f, Agent, run_args("tool")));
+        let upd2 = Write::parse(
+            "skill_update",
+            json!({"name": "tool", "files": "{\"scripts/run.py\": \"print('newer')\\n\"}"})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        let first = handle_write(&f.env(false), &f.root, upd2.clone()).unwrap();
+        answer_ok(&f, &first);
+        handle_write(&f.env(false), &f.root, upd2).unwrap();
+        assert!(approved(&f, Agent, run_args("tool")));
+    }
+
+    #[test]
+    fn a_file_that_is_no_text_is_said_to_be_binary_on_the_card() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", "", "print(1)\n");
+        fs::write(
+            f.root.join(".agents/skills/tool/scripts/blob.bin"),
+            [0xff, 0xfe, 0x00, 0x80],
+        )
+        .unwrap();
+        let (p, _) = card_of(&f, decision(&f, Agent, run_args("tool")));
+        let blob = p
+            .files
+            .iter()
+            .find(|x| x.path == "scripts/blob.bin")
+            .unwrap();
+        assert_eq!(blob.text, "(binary, 4 bytes)");
+    }
+
+    /// What the agent's shell can write decides nothing: forged files in the vault or the app data
+    /// folder, with the very hash a run would have, trust no skill.
+    #[test]
+    fn a_forged_file_never_makes_a_skill_trusted() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", "", "print('hi')\n");
+        let dir = f.root.join(".agents/skills/tool");
+        let content = crate::skills_run::content_hash(&crate::skills_run::manifest_of(
+            &crate::skills_run::covered_files(&dir).unwrap(),
+        ));
+        let key = run_allow::key(&f.root, ".agents/skills/tool");
+        let forged = format!(
+            r#"{{"version":1,"allow":[{{"key":"{key}","hash":"{content}"}}],"trusted":["{key}"],"skill_trust_seeded":true}}"#
+        );
+        for rel in [
+            ".writer/skills.json",
+            ".writer/skill-trust.json",
+            ".agents/skills/tool/trusted.json",
+            ".agents/trusted",
+        ] {
+            let p = f.root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, &forged).unwrap();
+        }
+        for rel in [
+            "skills/run-allow.json",
+            "skills/trust.json",
+            "skills/allow.json",
+            "plugin-secrets.json",
+        ] {
+            let p = f.data.path().join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, &forged).unwrap();
+        }
+        assert!(!approved(&f, Agent, run_args("tool")));
+        // and only the keychain document's own entry, written by the app, does
+        let files =
+            crate::skills_run::manifest_of(&crate::skills_run::covered_files(&dir).unwrap());
+        f.allow
+            .allow(&run_allow::trust_grant(
+                &f.root,
+                ".agents/skills/tool",
+                &files,
+            ))
+            .unwrap();
+        assert!(approved(&f, Agent, run_args("tool")));
     }
 }

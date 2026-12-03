@@ -217,6 +217,10 @@ struct State {
     agent_projects: Lists,
     /// `skill_runs`: a skill's "Always allow", by key (see [`SkillRun`]).
     skill_runs: SkillRuns,
+    /// `skill_trust_seeded`: the skills that were switched on when no-secret trust shipped were
+    /// trusted, once (ADR 2026-12-02, addendum "an enabled skill without secrets runs without a
+    /// card"). In the document so that no file the agent's shell can write sets or clears it.
+    skill_trust_seeded: bool,
 }
 
 /// The `approvals` key of the runs that use no secret. It can never be an agent secret's name (an
@@ -246,6 +250,8 @@ struct Doc {
     agent_projects: Lists,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     skill_runs: SkillRuns,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    skill_trust_seeded: bool,
 }
 
 /// One secret as Settings shows it: the name and the consumers that may read it, never a value.
@@ -323,6 +329,7 @@ fn encode(state: &State) -> Result<String, String> {
         approvals: state.approvals.clone(),
         agent_projects: state.agent_projects.clone(),
         skill_runs: state.skill_runs.clone(),
+        skill_trust_seeded: state.skill_trust_seeded,
     })
     .map_err(|_| "EIO: could not encode the secrets".to_string())?;
     if raw.len() > MAX_DOC_BYTES {
@@ -410,7 +417,13 @@ impl PluginSecrets {
     fn loaded<'a>(&self, guard: &'a mut Option<State>) -> Result<&'a mut State, String> {
         if guard.is_none() {
             let state = match self.backend.get(DOC_ACCOUNT)? {
-                None => State::default(),
+                // no document at all is a fresh install: nothing of it was there to be trusted when
+                // no-secret trust shipped (ADR 2026-12-02, addendum), so the one-time trust of the
+                // skills that were on is already behind it
+                None => State {
+                    skill_trust_seeded: true,
+                    ..State::default()
+                },
                 // Corrupt = error, never empty: writing over it would destroy the user's keys.
                 // The parse error is not echoed: it can quote document content.
                 Some(raw) => match serde_json::from_str::<Doc>(&raw) {
@@ -420,6 +433,7 @@ impl PluginSecrets {
                         approvals: d.approvals,
                         agent_projects: d.agent_projects,
                         skill_runs: d.skill_runs,
+                        skill_trust_seeded: d.skill_trust_seeded,
                     },
                     Ok(_) => return Err("EIO: the secret store has an unsupported version".into()),
                     Err(e) => {
@@ -771,6 +785,23 @@ impl PluginSecrets {
         self.commit(&mut g, next)
     }
 
+    /// Has the one-time trust of the skills that were on been done?
+    pub fn skill_trust_seeded(&self) -> Result<bool, String> {
+        let mut g = self.cache.lock();
+        Ok(self.loaded(&mut g)?.skill_trust_seeded)
+    }
+
+    /// Records that it has (committed with the whole document).
+    pub fn set_skill_trust_seeded(&self) -> Result<(), String> {
+        let mut g = self.cache.lock();
+        let mut next = self.loaded(&mut g)?.clone();
+        if next.skill_trust_seeded {
+            return Ok(());
+        }
+        next.skill_trust_seeded = true;
+        self.commit(&mut g, next)
+    }
+
     /// The value of a feature secret (`key` is the full `features.<id>.<key>`), if set.
     pub fn feature_get(&self, key: &str) -> Result<Option<String>, String> {
         check_feature_key(key)?;
@@ -953,7 +984,11 @@ mod tests {
         let (s, f) = secrets();
         s.set("a", "1").unwrap();
         let raw = f.get(DOC_ACCOUNT).unwrap().unwrap();
-        assert_eq!(raw, r#"{"version":2,"secrets":{"a":"1"}}"#);
+        // a document Writer starts carries the marker that no old skills are left to trust
+        assert_eq!(
+            raw,
+            r#"{"version":2,"secrets":{"a":"1"},"skill_trust_seeded":true}"#
+        );
     }
 
     #[test]
@@ -1426,10 +1461,10 @@ mod tests {
     fn the_new_keys_are_optional_and_an_unknown_document_shape_stays_an_error() {
         let (s, f) = secrets();
         s.set("a", "1").unwrap();
-        // no access, no approvals: the documented v2 shape is unchanged
+        // no access, no approvals: the documented v2 shape is unchanged, bar the seeded marker
         assert_eq!(
             f.get(DOC_ACCOUNT).unwrap().unwrap(),
-            r#"{"version":2,"secrets":{"a":"1"}}"#
+            r#"{"version":2,"secrets":{"a":"1"},"skill_trust_seeded":true}"#
         );
         s.user_set("B_TOKEN", SENTINEL).unwrap();
         let raw = f.get(DOC_ACCOUNT).unwrap().unwrap();

@@ -10,6 +10,7 @@ export type Finding = wire.Finding;
 export type CheckDraft = wire.CheckDraft;
 export type Checked = wire.Checked;
 export type Preview = wire.Preview;
+export type CardReason = wire.CardReason;
 export type ReviewAnswer = wire.ReviewAnswer;
 export type ReviewAnswered = wire.ReviewAnswered;
 export type Created = wire.Created;

@@ -19,6 +19,7 @@
 //! without a chat mints nothing ([`ReviewError::NoChat`]) and a call without one spends nothing.
 
 use super::run_allow::Grant;
+use super::trust::RunCard;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -65,6 +66,8 @@ pub struct Preview {
     pub online: bool,
     /// An update to a skill the user wrote: it always asks, in every mode.
     pub user_written: bool,
+    /// A run: why the card is there and whether it offers "Always allow".
+    pub run: Option<RunCard>,
 }
 
 struct Pending {
@@ -73,7 +76,8 @@ struct Pending {
     chat: String,
     digest: String,
     preview: Preview,
-    /// A run: what "Always allow" records (`run_allow`'s key and the skill's hash).
+    /// A run: what "Always allow" records (`run_allow`'s key and the skill's hash), or the trust
+    /// of a skill without secrets that an approval records (`Grant::on_approval`).
     always: Option<Grant>,
     at: Instant,
 }
@@ -255,7 +259,12 @@ impl Reviews {
         Self::expire(&mut st, now);
         Self::owned(&st, id, vault, chat.as_deref())?;
         let p = st.pending.remove(id).expect("it was just found");
-        let recorded = p.always.clone().filter(|_| allow && always);
+        // an "Always allow" needs the user's tick; the trust of a skill without secrets (minted from
+        // what the card showed) is recorded by the approval itself
+        let recorded = p
+            .always
+            .clone()
+            .filter(|g| allow && (always || g.on_approval));
         if allow {
             st.tickets
                 .retain(|t| !(t.vault == p.vault && t.digest == p.digest));
@@ -323,6 +332,7 @@ mod tests {
             reads: vec![],
             online: false,
             user_written: false,
+            run: None,
         }
     }
 

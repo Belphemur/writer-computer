@@ -28,6 +28,8 @@ pub struct WorkspaceState {
     /// Tracks recently written paths to avoid echo from file watcher.
     /// Maps path -> time of write. Entries older than 2s are stale.
     pub recent_writes: RwLock<HashMap<PathBuf, Instant>>,
+    /// What the editor's save did at each path (`watcher::record_write_digest`), for the same two seconds: what a skill's trust may rest on, never the file on disk later.
+    pub recent_digests: RwLock<HashMap<PathBuf, (crate::watcher::OwnWrite, Instant)>>,
     /// Gitignore matcher for the current workspace. Rebuilt when any
     /// `.gitignore` file changes. `None` until the first workspace is opened.
     pub workspace_ignore: RwLock<Option<Arc<WorkspaceIgnore>>>,
@@ -88,6 +90,7 @@ impl Default for WorkspaceState {
             names: NameCache::default(),
             watcher_handle: RwLock::new(None),
             recent_writes: RwLock::new(HashMap::new()),
+            recent_digests: RwLock::new(HashMap::new()),
             workspace_ignore: RwLock::new(None),
             workspace_epoch: AtomicU64::new(0),
             cancel_index: RwLock::new(Arc::new(AtomicBool::new(false))),

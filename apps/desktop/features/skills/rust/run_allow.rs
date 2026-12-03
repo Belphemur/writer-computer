@@ -18,6 +18,13 @@ use std::path::Path;
 pub struct Grant {
     pub key: String,
     pub run: SkillRun,
+    /// Recorded by any approval of the card it was made for, with no tick and no dialog: the trust
+    /// of a skill without secrets, minted from what the card showed (`trust_grant`). An "Always
+    /// allow" is only recorded when the user ticks it.
+    pub on_approval: bool,
+    /// The files the trust covers, by path and digest, for `manifests.rs` (never in the keychain:
+    /// the entry keeps only their hash).
+    pub manifest: Option<crate::skills_run::Manifest>,
 }
 
 /// One entry as Settings lists it: the skill and its project, never a hash.
@@ -30,6 +37,9 @@ pub struct Allowance {
     /// The project's folder, empty for the vault's own skills.
     pub project: String,
     pub folder: String,
+    /// The secrets the skill declared when it was approved: empty for a skill that is trusted
+    /// because it uses none (`trust.rs`), which Settings does not list as an "Always allow".
+    pub secrets: Vec<String>,
 }
 
 /// What the callers know of the allowances: the keychain's (`PluginSecrets`), or a fake.
@@ -41,12 +51,25 @@ pub trait Allowances: Send + Sync {
     fn allow(&self, grant: &Grant) -> Result<(), String>;
     /// The entries of the vault at `root`, whose skill folder still exists.
     fn list(&self, root: &Path) -> Result<Vec<Allowance>, String>;
+    /// The files the trust of `key` covers, when they are the ones `hash` stands for (`manifests.rs`):
+    /// `None` for a store that keeps none, a missing or unreadable record, or one that does not match.
+    fn manifest(&self, _key: &str, _hash: &str) -> Option<crate::skills_run::Manifest> {
+        None
+    }
+    /// Every entry, by key: one read for a caller that asks about many skills (a Settings page).
+    fn runs(&self) -> Result<std::collections::BTreeMap<String, SkillRun>, String>;
     /// Forgets one entry (Settings' Revoke).
     fn revoke_allowance(&self, key: &str) -> Result<(), String>;
     /// A file or folder of the vault moved: the entries of skills under it follow.
     fn follow_move(&self, root: &Path, from: &str, to: &str) -> Result<(), String>;
     /// A file or folder of the vault was deleted: the entries of skills under it go.
     fn follow_delete(&self, root: &Path, rel: &str) -> Result<(), String>;
+    /// Forgets the entries of every vault for a skill folder (a global skill is the same folder in
+    /// each: switching it off drops them all).
+    fn revoke_folder(&self, folder: &str) -> Result<(), String>;
+    /// Has the one-time trust of the skills that were on been done (`trust::seed_once`)?
+    fn trust_seeded(&self) -> bool;
+    fn mark_trust_seeded(&self) -> Result<(), String>;
 }
 
 fn digest(text: &str) -> String {
@@ -82,7 +105,18 @@ pub fn grant(vault: &Path, folder: &str, hash: &str, secrets: &[String]) -> Gran
             folder: folder.to_string(),
             secrets: secrets.to_vec(),
         },
+        on_approval: false,
+        manifest: None,
     }
+}
+
+/// The trust of a skill without secrets: the files the user was shown (`skills_run::Manifest`),
+/// with their digest as the hash. `on_approval`: the card's approval records it.
+pub fn trust_grant(vault: &Path, folder: &str, files: &crate::skills_run::Manifest) -> Grant {
+    let mut g = grant(vault, folder, &crate::skills_run::content_hash(files), &[]);
+    g.manifest = Some(files.clone());
+    g.on_approval = true;
+    g
 }
 
 impl Allowances for PluginSecrets {
@@ -116,8 +150,18 @@ impl Allowances for PluginSecrets {
                 skill: r.folder.rsplit('/').next().unwrap_or("").to_string(),
                 project: r.project,
                 folder: r.folder,
+                secrets: r.secrets,
             })
             .collect())
+    }
+
+    fn runs(&self) -> Result<std::collections::BTreeMap<String, SkillRun>, String> {
+        self.skill_runs()
+    }
+
+    fn revoke_folder(&self, folder: &str) -> Result<(), String> {
+        let folder = folder.to_string();
+        self.skill_runs_edit(move |m| m.retain(|_, r| r.folder != folder))
     }
 
     fn revoke_allowance(&self, key: &str) -> Result<(), String> {
@@ -155,6 +199,15 @@ impl Allowances for PluginSecrets {
                 r.vault != vault || crate::vault_events::moved_key(&r.folder, rel, rel).is_none()
             });
         })
+    }
+
+    fn trust_seeded(&self) -> bool {
+        // a store that cannot be read says "done": nothing is trusted on a guess
+        self.skill_trust_seeded().unwrap_or(true)
+    }
+
+    fn mark_trust_seeded(&self) -> Result<(), String> {
+        self.set_skill_trust_seeded()
     }
 }
 

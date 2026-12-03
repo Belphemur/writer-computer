@@ -168,6 +168,48 @@ fn event_kind_str(kind: &EventKind) -> Option<&'static str> {
     }
 }
 
+/// What the editor's save of one path did: the digest of the bytes it wrote and of the file it
+/// replaced (`None`: there was no file), as `plugin_store::digest32`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnWrite {
+    pub written: String,
+    pub before: Option<String>,
+}
+
+/// The editor's save of `path` replaced the bytes `before` (`None`: no file) with `bytes`, remembered
+/// with the same time-to-live as [`record_write`]. Only `write_file` records it, so a write nobody
+/// attributed to Writer's own save (an outside program, the agent's tools, a plugin's vault edit)
+/// has none.
+pub fn record_write_digest(
+    state: &WorkspaceState,
+    path: &Path,
+    before: Option<&[u8]>,
+    bytes: &[u8],
+) {
+    let mut digests = state.recent_digests.write();
+    digests.insert(
+        path.to_path_buf(),
+        (
+            OwnWrite {
+                written: crate::plugin_store::digest32(bytes),
+                before: before.map(crate::plugin_store::digest32),
+            },
+            Instant::now(),
+        ),
+    );
+    digests.retain(|_, (_, t)| t.elapsed() < SELF_WRITE_TTL);
+}
+
+/// What the editor's save of `path` did within the window, if it did one.
+pub fn own_write(state: &WorkspaceState, path: &Path) -> Option<OwnWrite> {
+    state
+        .recent_digests
+        .read()
+        .get(path)
+        .filter(|(_, t)| t.elapsed() < SELF_WRITE_TTL)
+        .map(|(w, _)| w.clone())
+}
+
 /// Sees the changed paths of every watched workspace: `(window label, vault root, paths, own)`.
 /// `own` is the part of `paths` that Writer wrote itself a moment ago (the editor's saves, see
 /// [`is_self_write`]).

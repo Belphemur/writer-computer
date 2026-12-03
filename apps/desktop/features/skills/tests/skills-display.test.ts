@@ -45,9 +45,14 @@ const skill = (over: Partial<DiskSkill>): DiskSkill => ({
   realDir: null,
   ...over,
 });
-const row = (over: Partial<DiskSkill>, owner: string | null = null): SkillRow => ({
+const row = (
+  over: Partial<DiskSkill>,
+  owner: string | null = null,
+  trust: SkillRow["trust"] = null,
+): SkillRow => ({
   skill: skill(over),
   owner,
+  trust,
 });
 
 describe("findings", () => {
@@ -173,6 +178,16 @@ describe("groups", () => {
       badges(row({ native: true, hasScripts: false, agentMade: true })).map((b) => b.text),
     ).toEqual([".claude", "by agent"]);
     expect(badges(inv.rows[3]!).map((b) => b.text)).toEqual(["scripts", "Python sandbox"]);
+    // the same store the run reads says whether its files are what the user approved
+    expect(badges(row({}, null, "trusted")).map((b) => b.text)).toEqual(["scripts", "Trusted"]);
+    expect(badges(row({}, null, "unapproved")).map((b) => b.text)).toEqual([
+      "scripts",
+      "Not approved: asks on next run",
+    ]);
+    expect(badges(row({}, null, "changed")).map((b) => b.text)).toEqual([
+      "scripts",
+      "Changed: asks on next run",
+    ]);
   });
 });
 

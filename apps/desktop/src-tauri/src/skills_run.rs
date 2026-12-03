@@ -123,17 +123,23 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Option<()> {
     Some(())
 }
 
-/// What an "Always allow" is bound to, and so what covers what runs: `SKILL.md`, every file of
-/// `scripts/`, the exact bytes of the script being run, and the digest of every file the run
-/// stages (`staged`, `pysandbox::stage::inputs_digest`), by name and content. Editing any of them
-/// asks again. `None` when the folder cannot be read whole (a link, more than
-/// [`MAX_HASHED_FILES`] files, more than [`MAX_HASHED_BYTES`] bytes): such a skill gets no
-/// "Always allow", never a hash of part of it.
-pub fn skill_hash(skill_dir: &Path, script: &Script, staged: &str) -> Option<String> {
+/// The files of a skill that a trust covers, as the user was shown them: path under the skill's
+/// folder and the bytes read.
+pub type Covered = Vec<(String, Vec<u8>)>;
+
+/// Is `rel` a file a trust covers: `SKILL.md` or anything under `scripts/`.
+pub fn is_covered(rel: &str) -> bool {
+    rel == "SKILL.md" || rel.starts_with("scripts/")
+}
+
+/// Every covered file of the skill at `skill_dir` with its bytes, `SKILL.md` first then `scripts/`
+/// in name order. `None` as for [`skill_hash`]: a link, too many files or bytes, an unreadable
+/// file. One read, so what the card shows and what is hashed are the same bytes.
+pub fn covered_files(skill_dir: &Path) -> Option<Covered> {
     let mut files = vec![skill_dir.join("SKILL.md")];
     walk(&skill_dir.join("scripts"), &mut files)?;
-    let mut buf: Vec<u8> = Vec::new();
     let mut total = 0u64;
+    let mut out = Vec::new();
     for f in &files {
         let rel = f
             .strip_prefix(skill_dir)
@@ -145,10 +151,52 @@ pub fn skill_hash(skill_dir: &Path, script: &Script, staged: &str) -> Option<Str
         if total > MAX_HASHED_BYTES {
             return None;
         }
+        out.push((rel, bytes));
+    }
+    Some(out)
+}
+
+/// A skill's covered files by path and digest (`plugin_store::digest32`): what the user approved,
+/// kept per file so that one file's change can be told from another's.
+pub type Manifest = std::collections::BTreeMap<String, String>;
+
+/// The manifest of the bytes [`covered_files`] read.
+pub fn manifest_of(files: &Covered) -> Manifest {
+    files
+        .iter()
+        .map(|(rel, bytes)| (rel.clone(), crate::plugin_store::digest32(bytes)))
+        .collect()
+}
+
+/// What the user trusts of a skill that uses no secret (ADR 2026-12-02, addendum "an enabled skill
+/// without secrets runs without a card"): the digest of its [`Manifest`], whatever the arguments
+/// and the files a run reads. Editing `SKILL.md` or anything in `scripts/` changes it.
+pub fn content_hash(manifest: &Manifest) -> String {
+    let mut buf = String::new();
+    for (rel, digest) in manifest {
+        buf.push_str(&format!("{rel}\0{digest}\n"));
+    }
+    crate::plugin_store::sha256_hex(buf.as_bytes())
+}
+
+/// The covered files as one buffer, by name and length: what [`skill_hash`] starts from.
+fn folder_bytes(skill_dir: &Path) -> Option<Vec<u8>> {
+    let mut buf: Vec<u8> = Vec::new();
+    for (rel, bytes) in covered_files(skill_dir)? {
         buf.extend_from_slice(format!("{rel}\0{}\0", bytes.len()).as_bytes());
         buf.extend_from_slice(&bytes);
         buf.push(0);
     }
+    Some(buf)
+}
+
+/// What an "Always allow" is bound to, and so what covers what runs: the skill's files
+/// ([`content_hash`]'s bytes), the exact bytes of the script being run, and the digest of every
+/// file the run stages (`staged`, `pysandbox::stage::inputs_digest`), by name and content. Editing
+/// any of them asks again. `None` when the folder cannot be read whole: such a skill gets no
+/// "Always allow", never a hash of part of it.
+pub fn skill_hash(skill_dir: &Path, script: &Script, staged: &str) -> Option<String> {
+    let mut buf = folder_bytes(skill_dir)?;
     buf.extend_from_slice(format!("run\0{}\0{}\0", script.rel, script.text.len()).as_bytes());
     buf.extend_from_slice(script.text.as_bytes());
     buf.extend_from_slice(format!("\0staged\0{staged}").as_bytes());
@@ -714,6 +762,33 @@ mod tests {
         fs::create_dir_all(d.join("references")).unwrap();
         fs::write(d.join("references/n.md"), "n").unwrap();
         assert_eq!(h4, skill_hash(&d, &run(&d), "s1").unwrap());
+    }
+
+    #[test]
+    fn the_content_hash_is_the_skills_files_and_nothing_a_run_adds() {
+        let t = tempfile::tempdir().unwrap();
+        let d = skill(t.path());
+        let hash = |d: &Path| content_hash(&manifest_of(&covered_files(d).unwrap()));
+        let c = hash(&d);
+        assert_eq!(c, hash(&d));
+        // a file outside SKILL.md and scripts/ is not part of it; either of those is
+        fs::create_dir_all(d.join("references")).unwrap();
+        fs::write(d.join("references/n.md"), "n").unwrap();
+        assert_eq!(c, hash(&d));
+        fs::write(d.join("scripts/run.py"), "print(2)\n").unwrap();
+        assert_ne!(c, hash(&d));
+        // the manifest tells which file changed
+        let m = manifest_of(&covered_files(&d).unwrap());
+        fs::write(d.join("scripts/other.py"), "x\n").unwrap();
+        let m2 = manifest_of(&covered_files(&d).unwrap());
+        assert_eq!(m2.len(), m.len() + 1);
+        assert!(m2.keys().all(|k| is_covered(k)));
+        assert_eq!(m2["SKILL.md"], m["SKILL.md"]);
+        // too big to read whole: no manifest
+        for i in 0..=MAX_HASHED_FILES {
+            fs::write(d.join(format!("scripts/s{i}.py")), "x").unwrap();
+        }
+        assert_eq!(covered_files(&d), None);
     }
 
     #[test]

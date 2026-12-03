@@ -130,32 +130,6 @@ fn refused(e: String) -> IpcError {
     IpcError::invalid_args(e)
 }
 
-/// A skill's standing "Always allow" never covers a run that came by the agent's shell (ADR
-/// 2026-12-02, D4: the shell's key is readable by every process of the agent): the store answers
-/// "not allowed" so the skill's card opens every time. Every other call is the store's.
-struct NoStanding<'a>(&'a dyn Allowances);
-
-impl Allowances for NoStanding<'_> {
-    fn allowed(&self, _: &str, _: &str) -> bool {
-        false
-    }
-    fn allow(&self, grant: &super::run_allow::Grant) -> Result<(), String> {
-        self.0.allow(grant)
-    }
-    fn list(&self, root: &std::path::Path) -> Result<Vec<super::run_allow::Allowance>, String> {
-        self.0.list(root)
-    }
-    fn revoke_allowance(&self, key: &str) -> Result<(), String> {
-        self.0.revoke_allowance(key)
-    }
-    fn follow_move(&self, root: &std::path::Path, from: &str, to: &str) -> Result<(), String> {
-        self.0.follow_move(root, from, to)
-    }
-    fn follow_delete(&self, root: &std::path::Path, rel: &str) -> Result<(), String> {
-        self.0.follow_delete(root, rel)
-    }
-}
-
 fn with_env<T>(
     app: &App,
     chat: &str,
@@ -170,18 +144,14 @@ fn with_env<T>(
         .and_then(|d| crate::config::read_global_string(d, "agent.skills.auto-create"))
         .is_some_and(|v| v.trim() == "automatic");
     let home = crate::plugin_env::home_dir();
-    let no_standing = NoStanding(app.allow.as_ref());
     let env = Env {
         data_dir: app.data_dir.as_deref(),
         home: home.as_deref(),
         secrets: app.secrets.as_ref(),
-        allow: if route == crate::ipc::ToolRoute::Shell {
-            &no_standing
-        } else {
-            app.allow.as_ref()
-        },
+        allow: app.allow.as_ref(),
         reviews: review::global(),
         chat,
+        route,
         project,
         prompt,
         auto,

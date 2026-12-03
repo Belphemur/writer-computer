@@ -110,7 +110,21 @@ export type Allowance = {
 	/**  The project's folder, empty for the vault's own skills. */
 	project: string,
 	folder: string,
+	/**
+	 *  The secrets the skill declared when it was approved: empty for a skill that is trusted
+	 *  because it uses none (`trust.rs`), which Settings does not list as an "Always allow".
+	 */
+	secrets: string[],
 };
+
+/**  Why a run shows a card. */
+export type CardReason = 
+/**  The skill uses no secret and the user never approved it. */
+{ kind: "unapproved" } | 
+/**  The skill uses no secret and its files are not what the user last approved. */
+{ kind: "changed" } | 
+/**  The skill uses these secrets: the user approves the run (or "Always allow"s the skill). */
+{ kind: "secrets"; names: string[] };
 
 /**
  *  What the New skill form holds, for the live check and for Create: a secret is a name here,
@@ -305,6 +319,8 @@ export type Preview = {
 	online: boolean,
 	/**  An update to a skill the user wrote: it always asks, in every mode. */
 	userWritten: boolean,
+	/**  A run: why the card is there and whether it offers "Always allow". */
+	run: RunCard | null,
 };
 
 /**  The user's answer on a card. */
@@ -337,6 +353,12 @@ export type ReviewFile = {
 	text: string,
 };
 
+/**  What a run's card says about itself: why it is there and whether "Always allow" is offered. */
+export type RunCard = {
+	reason: CardReason,
+	always: boolean,
+};
+
 export type Severity = 
 /**  The skill is not loaded. */
 "error" | 
@@ -348,7 +370,19 @@ export type SkillRow = {
 	skill: DiskSkill,
 	/**  The name of the feature a bundled skill follows (`Python sandbox`); `None` for the core's. */
 	owner: string | null,
+	/**
+	 *  A skill that can run a script and uses no secret: whether its files are what the user
+	 *  approved (`trust.rs`); `None` for any other row.
+	 */
+	trust: Trust | null,
 };
+
+/**  A skill row's trust in Settings. */
+export type Trust = "trusted" | 
+/**  Its files differ from what the user approved: the next run asks. */
+"changed" | 
+/**  The user never approved it: the next run asks. */
+"unapproved";
 
 /**  How a skill of `.agents/skills` relates to the `.claude/skills` entry of its name. */
 export type TwinRelation = 

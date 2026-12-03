@@ -33,6 +33,7 @@ mod guidance;
 pub(crate) mod ipc;
 #[cfg(not(test))]
 mod ipc;
+mod manifests;
 mod outcome;
 mod review;
 mod run_allow;
@@ -41,6 +42,7 @@ pub(crate) mod script;
 #[cfg(not(test))]
 mod script;
 mod secrets;
+mod trust;
 mod write;
 
 use crate::agent::api::{CARDS_OPEN, CHAT_ENDED, SKILL_SCRIPT, USER_SKILLS};
@@ -121,6 +123,7 @@ impl<R: Runtime> Feature<R> for Skills {
             std::sync::Arc::new(secrets::AllowFollower(secrets::allowances_of(app))),
         );
         start_claude_folder(app, scope)?;
+        start_trust(app, scope, data_dir.clone())?;
         let for_script = data_dir.clone();
         points::provide(app, &USER_SKILLS, ID, move |ask| {
             Some(crate::skills_state::read_switches(
@@ -152,6 +155,12 @@ impl<R: Runtime> Feature<R> for Skills {
         if let (Some(root), Some(q)) = (window.root, app.try_state::<claude_folder::Queue>()) {
             q.ask(root);
         }
+        // the skills that are on the first time a vault opens after no-secret trust shipped
+        if let (Some(root), Some(jobs)) = (window.root, app.try_state::<trust::Jobs>()) {
+            jobs.send(trust::Job::Seed {
+                root: root.to_path_buf(),
+            });
+        }
     }
 
     /// The feature switches off: what Writer made in `.claude/skills` goes, whatever the setting
@@ -170,6 +179,56 @@ impl<R: Runtime> Feature<R> for Skills {
             .unwrap_or_default();
         q.stop(&roots, &data_dir);
     }
+}
+
+/// Starts the thread that trusts a skill the user saved in Writer, and the observer that feeds it
+/// (ADR 2026-12-02, addendum "an enabled skill without secrets runs without a card"). The watcher
+/// says which changed paths Writer wrote itself (`own`); a change nobody attributed to the app
+/// reaches the thread as nothing, so an edit by the agent's tools or by another program is never
+/// trusted.
+fn start_trust<R: Runtime>(
+    app: &AppHandle<R>,
+    scope: &FeatureScope,
+    data_dir: Option<std::path::PathBuf>,
+) -> Result<(), String> {
+    if app.try_state::<trust::Jobs>().is_none() {
+        app.manage(trust::Jobs::default());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.state::<trust::Jobs>().start(tx);
+    let allow = secrets::allowances_of(app);
+    scope
+        .spawn("skills-trust", move |token| {
+            trust::work(
+                rx,
+                || token.is_cancelled(),
+                |job| {
+                    let home = crate::plugin_env::home_dir();
+                    trust::run_job(allow.as_ref(), data_dir.as_deref(), home.as_deref(), &job);
+                },
+            )
+        })
+        .map_err(|e| e.to_string())?;
+    let handle = app.clone();
+    scope
+        .observe(Box::new(move |label, root, _paths, own| {
+            // what the editor wrote at each path is read now, inside the time it is remembered
+            let state = handle
+                .state::<crate::state::AppState>()
+                .get_or_create(label);
+            let saves = trust::own_saves(root, &own, |p| crate::watcher::own_write(&state, p));
+            if saves.is_empty() {
+                return;
+            }
+            if let Some(jobs) = handle.try_state::<trust::Jobs>() {
+                jobs.send(trust::Job::Resave {
+                    root: root.to_path_buf(),
+                    saves,
+                });
+            }
+        }))
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Starts what keeps `.claude/skills` at the switches: one thread that refreshes the vaults asked

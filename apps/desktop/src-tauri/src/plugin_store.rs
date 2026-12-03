@@ -419,6 +419,13 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     crate::hash::sha256_hex(bytes)
 }
 
+/// The first 128 bits of the SHA-256 of `bytes`, in hex: one file's entry in a skill's manifest
+/// (`skills_run::manifest`) and the digest the editor's save records (`watcher::record_write_digest`),
+/// so the two are compared as the same thing.
+pub fn digest32(bytes: &[u8]) -> String {
+    sha256_hex(bytes)[..32].to_string()
+}
+
 /* ------------------------------------------------- install / uninstall */
 
 fn installed_manifest(root: &Path, id: &str) -> Option<Value> {

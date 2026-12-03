@@ -158,11 +158,20 @@ export function hasError(findings: readonly Finding[]): boolean {
   return findings.some((f) => f.severity === "error");
 }
 
-/** The pills after a name: scripts, each secret by name, `.claude`, agent-made. */
+/** What a script-running skill without secrets says of itself: its files are what the user
+ *  approved, or the next run asks (`trust` comes from the same store the run reads). */
+const TRUST_BADGE = {
+  trusted: { text: "Trusted" },
+  changed: { text: "Changed: asks on next run", accent: true },
+  unapproved: { text: "Not approved: asks on next run", accent: true },
+} as const;
+
+/** The pills after a name: scripts, trust, each secret by name, `.claude`, agent-made. */
 export function badges(row: SkillRow): { text: string; accent?: boolean }[] {
   const s = row.skill;
   const out: { text: string; accent?: boolean }[] = [];
   if (s.hasScripts) out.push({ text: "scripts", accent: true });
+  if (row.trust) out.push(TRUST_BADGE[row.trust]);
   for (const secret of s.secrets) out.push({ text: secret });
   if (s.native && s.scope !== "writer") out.push({ text: ".claude" });
   if (s.agentMade) out.push({ text: "by agent" });
