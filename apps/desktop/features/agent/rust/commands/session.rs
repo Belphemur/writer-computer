@@ -66,9 +66,13 @@ fn user_skills<R: Runtime>(
     app: &tauri::AppHandle<R>,
     root: &std::path::Path,
     project: Option<&str>,
+    backend: Option<&str>,
 ) -> (Option<crate::managed_skills::UserSkills>, Vec<String>) {
     let none = (None, Vec::new());
     let Ok(sessions) = sessions(app) else {
+        return none;
+    };
+    let Ok(backend) = sessions.backend_for(backend) else {
         return none;
     };
     let Some(switches) = sessions.points().ask(
@@ -88,6 +92,7 @@ fn user_skills<R: Runtime>(
         project,
         crate::plugin_env::home_dir().as_deref(),
         &switches,
+        backend.skills(),
     ) {
         Ok(set) => {
             log::info!(
@@ -135,6 +140,7 @@ pub async fn agent_start<R: Runtime>(
     let root = root_of(&app, &webview)?;
     let label = webview.label().to_string();
     let project = project_path.clone();
+    let backend_id = backend.clone();
     let params = StartParams {
         label: label.clone(),
         root: root.clone(),
@@ -154,7 +160,8 @@ pub async fn agent_start<R: Runtime>(
         sink: sink_for(&app, &label),
     };
     blocking(move || {
-        let (user_skills, denied_skills) = user_skills(&app, &root, project.as_deref());
+        let (user_skills, denied_skills) =
+            user_skills(&app, &root, project.as_deref(), backend_id.as_deref());
         let params = StartParams {
             cli_dir: launcher_dir(&app),
             skills_bundle: skills_bundle(&app),

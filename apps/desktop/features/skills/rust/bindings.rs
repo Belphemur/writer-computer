@@ -25,6 +25,8 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             commands::skills_allowance_revoke::<Wry>,
             commands::skills_open_secret_entry::<Wry>,
             commands::skills_form_secret_entry::<Wry>,
+            commands::skills_claude_folder_plan::<Wry>,
+            commands::skills_claude_folder_apply::<Wry>,
         ])
 }
 

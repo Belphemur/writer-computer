@@ -9,13 +9,15 @@
   "settingsNamespace": "agent.skills",
   "memory": {
     "level": "low",
-    "note": "Nothing runs in the background. A chat start reads two small switch files and links the skills that are on; the Settings page scans the skill folders when it opens."
+    "note": "A chat start reads two small switch files and links the skills that are on; the Settings page scans the skill folders when it opens. One thread waits for changes under .agents/skills and works only while the Claude Code folder setting is on."
   },
   "rust": {
     "commands": [
       "skills_allowance_revoke",
       "skills_allowances",
       "skills_check",
+      "skills_claude_folder_apply",
+      "skills_claude_folder_plan",
       "skills_create",
       "skills_delete",
       "skills_form_secret_entry",
@@ -30,12 +32,13 @@
     ],
     "cliCommands": ["skill_list", "skill_create", "skill_update", "skill_run"],
     "skills": ["writer-skills"],
-    "hooks": ["start"],
+    "hooks": ["start", "stop", "onWorkspaceOpen"],
     "ipcCommands": ["skills:write", "skills:run"]
   },
-  "extends": ["agent.user-skills"],
+  "extends": ["agent.user-skills", "git.ignore-lines"],
   "offNotes": {
-    "agent.user-skills": "Skills of your vault and projects are no longer given to chats; Claude still reads .claude/skills itself"
+    "agent.user-skills": "Skills of your vault and projects are no longer given to chats; Claude still reads .claude/skills itself",
+    "git.ignore-lines": "The .claude/skills links Writer made are no longer kept out of version history"
   },
   "contributes": {
     "agentToolCards": ["skills.tool-cards"]

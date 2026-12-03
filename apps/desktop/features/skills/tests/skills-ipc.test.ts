@@ -58,6 +58,11 @@ describeFeatureIpc({
       call: () => ipc.skillsFormSecretEntry("S_ONE"),
       args: { name: "S_ONE" },
     },
+    skills_claude_folder_plan: { call: () => ipc.skillsClaudeFolderPlan(), args: {} },
+    skills_claude_folder_apply: {
+      call: () => ipc.skillsClaudeFolderApply([".claude/skills"]),
+      args: { confirmed: [".claude/skills"] },
+    },
     skills_review_answer: {
       call: () => ipc.skillsReviewAnswer(ANSWER),
       args: { answer: ANSWER },

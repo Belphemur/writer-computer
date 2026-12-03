@@ -507,7 +507,10 @@ pub fn move_to_agents(root: &Path, dir_rel: &str) -> Result<String, StoreError> 
         )));
     }
     fs::rename(&from.abs, &to).map_err(|e| StoreError::Io(e.to_string()))?;
-    Ok(format!("{prefix}{AGENTS_DIR}/{name}"))
+    // a rename Writer does itself is not seen as a move: its switch follows the folder here
+    let moved_to = format!("{prefix}{AGENTS_DIR}/{name}");
+    crate::skills_state::on_move(root, dir_rel, &moved_to).map_err(StoreError::Io)?;
+    Ok(moved_to)
 }
 
 /// What a delete moved to the trash, and the dangling `.claude` link it cleaned up.
@@ -932,6 +935,38 @@ mod tests {
         assert!(delete(&root, ".agents/skills/none", |_| Ok(())).is_err());
         assert!(delete(&root, "linked", |_| Ok(())).is_err());
         assert!(delete(&root, "../x/.agents/skills/a", |_| Ok(())).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_move_refuses_to_go_through_a_linked_skills_folder() {
+        let (_t, root) = vault();
+        let d = root.join(".agents/skills/mine");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("SKILL.md"), "---\nname: mine\ndescription: x\n---\n").unwrap();
+        fs::create_dir_all(root.join(".claude")).unwrap();
+        std::os::unix::fs::symlink("../.agents/skills", root.join(".claude/skills")).unwrap();
+        let err = move_to_agents(&root, ".claude/skills/mine").unwrap_err();
+        assert!(err.to_string().contains("link"), "{err}");
+        assert!(d.join("SKILL.md").is_file());
+        // a link above the folder, in the middle of a path
+        fs::create_dir_all(root.join("P")).unwrap();
+        std::os::unix::fs::symlink("../.agents", root.join("P/.claude")).unwrap();
+        assert!(move_to_agents(&root, "P/.claude/skills/mine").is_err());
+        assert!(d.join("SKILL.md").is_file());
+    }
+
+    #[test]
+    fn a_moved_skill_stays_as_switched() {
+        let (_t, root) = vault();
+        let d = root.join(".claude/skills/mine");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("SKILL.md"), "---\nname: mine\ndescription: x\n---\n").unwrap();
+        crate::skills_state::set_vault(&root, ".claude/skills/mine", false).unwrap();
+        let to = move_to_agents(&root, ".claude/skills/mine").unwrap();
+        assert_eq!(to, ".agents/skills/mine");
+        let off = crate::skills_state::read_vault(&root);
+        assert!(off.contains(".agents/skills/mine") && !off.contains(".claude/skills/mine"));
     }
 
     #[test]

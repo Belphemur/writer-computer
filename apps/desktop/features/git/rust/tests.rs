@@ -1802,3 +1802,154 @@ fn while_commits_are_held_a_turn_start_commits_nothing_calls_no_signer_and_recor
     runtime::tick(app.handle(), later(3600));
     assert_eq!(subjects(&root).len(), 2, "committed, signed");
 }
+
+// ---- the links other features keep out of sync (`git.ignore-lines`) -----------------------------------
+
+use crate::git::api::{IgnoreAnswer, IgnoreLines, IGNORE_LINES};
+
+fn answer_ignore_lines(app: &tauri::App<MockRuntime>, answer: Option<IgnoreAnswer>) {
+    let points = app.state::<crate::features::points::Points>();
+    match answer {
+        Some(a) => points.provide_raw(&IGNORE_LINES, "probe-skills", move |_: &IgnoreLines| {
+            Some(a.clone())
+        }),
+        None => points.retract("probe-skills"),
+    }
+}
+
+fn lines(generation: u64, paths: &[&str]) -> Option<IgnoreAnswer> {
+    Some(IgnoreAnswer::Lines {
+        lines: paths.iter().map(|p| p.to_string()).collect(),
+        generation,
+    })
+}
+
+fn ignore_text(root: &Path) -> String {
+    std::fs::read_to_string(root.join(".gitignore")).unwrap()
+}
+
+/// The links are lines of git's own block, written on git's pass, only for a vault it has set up
+/// and the user has not stopped; with no contributor the block keeps none; nobody else writes them.
+#[test]
+fn git_writes_the_ignore_lines_it_is_asked_for_only_while_the_vault_is_set_up() {
+    let app = app_with(vec![&Git], &[]);
+    let (_dir, root) = baseline_vault(&app);
+    let vaults = runtime::vaults(app.handle()).unwrap();
+    let before = ignore_text(&root);
+    // no contributor: not a byte changes
+    runtime::sync_ignore_lines(app.handle(), &vaults, "main");
+    assert_eq!(ignore_text(&root), before);
+    // lines are written on the next pass, with no change on disk to say so
+    answer_ignore_lines(
+        &app,
+        lines(1, &[".claude/skills/a", ".claude/skills/.writer-managed"]),
+    );
+    runtime::sync_ignore_lines(app.handle(), &vaults, "main");
+    let text = ignore_text(&root);
+    assert!(
+        text.contains(".claude/skills/a\n") && text.contains(".claude/skills/.writer-managed\n")
+    );
+    assert!(
+        text.starts_with("ignored.md\n"),
+        "the user's lines are untouched"
+    );
+    // a new generation is written again; the same one is not asked to be
+    answer_ignore_lines(&app, lines(2, &[".claude/skills/b"]));
+    runtime::sync_ignore_lines(app.handle(), &vaults, "main");
+    let text = ignore_text(&root);
+    assert!(text.contains(".claude/skills/b\n") && !text.contains(".claude/skills/a\n"));
+    // the contributor stopped: the lines go with it
+    answer_ignore_lines(&app, None);
+    runtime::sync_ignore_lines(app.handle(), &vaults, "main");
+    assert!(!ignore_text(&root).contains(".claude/skills"));
+    // stopped by the user: git writes nothing, whatever it is asked
+    answer_ignore_lines(&app, lines(3, &[".claude/skills/a"]));
+    crate::git::stop(&root).unwrap();
+    let stopped = ignore_text(&root);
+    runtime::sync_ignore_lines(app.handle(), &vaults, "main");
+    assert_eq!(ignore_text(&root), stopped);
+}
+
+/// At vault open the contributor has not refreshed yet: git keeps the lines it has and takes the
+/// new ones when they come, with nothing changing on disk to prompt it.
+#[test]
+fn a_contributor_that_is_not_ready_leaves_the_lines_and_the_next_answer_replaces_them() {
+    let app = app_with(vec![&Git], &[]);
+    let (_dir, root) = baseline_vault(&app);
+    let vaults = runtime::vaults(app.handle()).unwrap();
+    answer_ignore_lines(&app, lines(1, &[".claude/skills/a"]));
+    runtime::sync_ignore_lines(app.handle(), &vaults, "main");
+    assert!(ignore_text(&root).contains(".claude/skills/a\n"));
+    // a reopen: the contributor is not ready, however often git asks
+    answer_ignore_lines(&app, Some(IgnoreAnswer::NotYet));
+    for _ in 0..3 {
+        runtime::sync_ignore_lines(app.handle(), &vaults, "main");
+    }
+    assert!(ignore_text(&root).contains(".claude/skills/a\n"), "kept");
+    // it refreshed: the new lines, with no write on disk in between
+    answer_ignore_lines(&app, lines(2, &[".claude/skills/b"]));
+    runtime::sync_ignore_lines(app.handle(), &vaults, "main");
+    let text = ignore_text(&root);
+    assert!(text.contains(".claude/skills/b\n") && !text.contains(".claude/skills/a\n"));
+}
+
+/// Git trusts the generation: the same one is not written twice, so a contributor must never
+/// repeat a generation with other lines (the skills queue keeps its counter across a restart).
+#[test]
+fn git_writes_an_answer_once_per_generation() {
+    let app = app_with(vec![&Git], &[]);
+    let (_dir, root) = baseline_vault(&app);
+    let vaults = runtime::vaults(app.handle()).unwrap();
+    answer_ignore_lines(&app, lines(1, &[".claude/skills/a"]));
+    runtime::sync_ignore_lines(app.handle(), &vaults, "main");
+    answer_ignore_lines(&app, lines(1, &[".claude/skills/b"]));
+    runtime::sync_ignore_lines(app.handle(), &vaults, "main");
+    let text = ignore_text(&root);
+    assert!(text.contains(".claude/skills/a\n") && !text.contains(".claude/skills/b\n"));
+}
+
+/// A line that could not mean exactly its path is never written: git, the owner of the file, says.
+#[test]
+fn git_writes_only_lines_that_mean_their_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    crate::git::ignore::ensure(root).unwrap();
+    // a leading `#` or `!` is a comment or a negation; the rest is bad anywhere in the line
+    let first = ["#x", "!x", " "];
+    let anywhere = ["x*y", "x?", "x[1]", "a\\b", "a\nb", "a\tb"];
+    let mut asked: Vec<String> = first.iter().map(|b| b.to_string()).collect();
+    asked.extend(anywhere.iter().map(|b| format!(".claude/skills/{b}")));
+    asked.push(".claude/skills/My Notes/s".into());
+    crate::git::ignore::set_skill_links(root, &asked).unwrap();
+    let text = std::fs::read_to_string(root.join(".gitignore")).unwrap();
+    for b in anywhere {
+        assert!(!text.contains(&format!("skills/{b}\n")), "{b:?}");
+    }
+    for b in ["#x", "!x"] {
+        assert!(!text.lines().any(|l| l == b), "{b:?}");
+    }
+    assert!(text.contains(".claude/skills/My Notes/s\n"));
+    assert!(
+        crate::git::ignore::is_literal_line("a b") && !crate::git::ignore::is_literal_line("a ")
+    );
+}
+
+/// A vault git has not set up has no block: the lines never create one.
+#[test]
+fn git_creates_no_ignore_block_for_a_vault_it_has_not_set_up() {
+    let app = app_with(vec![&Git], &[]);
+    let dir = vault();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, ".gitignore", "mine\n");
+    let vaults = runtime::vaults(app.handle()).unwrap();
+    vaults.open("main", &root);
+    answer_ignore_lines(&app, lines(1, &[".claude/skills/a"]));
+    vaults.written(
+        "main",
+        &root,
+        &[root.join(".claude/skills/a")],
+        Instant::now(),
+    );
+    runtime::sync_ignore_lines(app.handle(), &vaults, "main");
+    assert_eq!(ignore_text(&root), "mine\n");
+}

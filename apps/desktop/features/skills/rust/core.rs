@@ -30,13 +30,15 @@ pub struct Inventory {
     pub projects: Vec<String>,
 }
 
-/// Everything Settings lists. `owners` maps a bundled skill's name to its feature's name.
+/// Everything Settings lists. `owners` maps a bundled skill's name to its feature's name;
+/// `refusals` is the active backend's (`SkillsAdapter::refusals`), whose held-back names the rows say.
 pub fn inventory(
     root: &Path,
     data_dir: Option<&Path>,
     home: Option<&Path>,
     bundle: Option<&Bundle>,
     owners: &dyn Fn(&str) -> Option<String>,
+    refusals: &dyn Fn(&[DiskSkill], &[String]) -> skills::Refusals,
 ) -> Result<Inventory, String> {
     let projects: Vec<String> = crate::agent::project::list(root, false)
         .map(|v| v.into_iter().map(|p| p.info.path).collect())
@@ -47,10 +49,13 @@ pub fn inventory(
         names: None,
     });
     // Settings shows one row per skill: a `.agents` skill takes its `.claude` twin's place
-    let found = skills::pair_claude(
-        skills::inventory(root, &projects, home, source.as_ref(), &switches)
-            .map_err(|e| e.to_string())?,
-    );
+    let mut all = skills::inventory(root, &projects, home, source.as_ref(), &switches)
+        .map_err(|e| e.to_string())?;
+    // what a launch refuses by name because of a native copy, said on the rows it holds back
+    let bundled: Vec<String> = bundle.map(|b| b.skills().to_vec()).unwrap_or_default();
+    let refused = refusals(&all, &bundled);
+    skills::fill_held_back(&mut all, &refused);
+    let found = skills::pair_claude(all);
     let rows = found
         .into_iter()
         .map(|skill| SkillRow {

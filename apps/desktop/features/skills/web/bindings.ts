@@ -76,6 +76,19 @@ export const commands = {
 	 *  of a secret name; the window asks the person and nobody else can answer it.
 	 */
 	skillsFormSecretEntry: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:skills|skills_form_secret_entry", { name }, options),
+	/**
+	 *  What waits for the user in `.claude/skills` of this vault: the links to `.agents/skills`
+	 *  turning on would replace (the confirmation), the folders Writer may not change and the skills
+	 *  it did not link.
+	 */
+	skillsClaudeFolderPlan: (options?: InvokeOptions) => __TAURI_INVOKE<Pending>("plugin:skills|skills_claude_folder_plan", undefined, options),
+	/**
+	 *  Brings `.claude/skills` to what the setting says, now, in every open vault (the page calls it
+	 *  right after writing the setting, a global one). `confirmed` are the folders of this vault the
+	 *  user agreed to replace (labels as the plan gave them); any other link stays. Answers this
+	 *  vault's pending.
+	 */
+	skillsClaudeFolderApply: (confirmed: string[], options?: InvokeOptions) => __TAURI_INVOKE<Pending>("plugin:skills|skills_claude_folder_apply", { confirmed }, options),
 };
 
 /* Types */
@@ -163,15 +176,24 @@ export type DiskSkill = {
 	dir: string,
 	/**  The project folder a `project` skill belongs to (vault-relative), else `None`. */
 	project: string | null,
-	/**  Lives in `.claude/skills`: Claude loads it itself and the switch cannot stop it. */
+	/**
+	 *  Lives in `.claude/skills`: Claude loads it itself, so Writer refuses it by name at launch
+	 *  when it is off or invalid (`native_refusals`), and does not hand a skill of the same name.
+	 */
 	native: boolean,
 	/**
 	 *  The switch: on unless `.writer/skills.json` (or the device's file for a global skill) says
-	 *  off. Always true for a native or a bundled skill.
+	 *  off. Always true for a bundled skill.
 	 */
 	enabled: boolean,
 	/**  What the validator found (errors: not loaded; hints: loaded). */
 	findings: Finding[],
+	/**
+	 *  Why a skill that is on and valid is still not loaded in Writer's chats: the backend's own
+	 *  copy of its name (a `.claude/skills` one) is off or invalid, and the name is refused
+	 *  ([`fill_held_back`], from the same [`Refusals`] a launch uses). `None` otherwise.
+	 */
+	heldBack: string | null,
 	/**  The secrets it needs, by name (`metadata.writer-secrets`). */
 	secrets: string[],
 	hasScripts: boolean,
@@ -227,6 +249,22 @@ export type LinkKind =
 "entry" | 
 /**  A folder above it (`.agents/skills`) is a link. */
 "folder";
+
+/**  What a refresh found that needs the user. */
+export type Pending = {
+	/**
+	 *  Folders (`.claude/skills`, `Project/.claude/skills`) that are a link to `.agents/skills`
+	 *  and wait for the user to confirm replacing them.
+	 */
+	replace: string[],
+	/**
+	 *  Folders left as they are because Writer may not change them (a link elsewhere, a
+	 *  `.claude` that is a link).
+	 */
+	refused: string[],
+	/**  Skills not linked because something else is already at their name. */
+	skipped: number,
+};
 
 /**  What the card shows: everything the call would write or run. */
 export type Preview = {

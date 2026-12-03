@@ -22,12 +22,19 @@ pub const LINES: &[&str] = &[
     "Thumbs.db",
 ];
 
-/// The "Never sync this plugin" lines inside the block (`.obsidian/plugins/<id>/data.json`): kept
-/// when the block is rewritten; any other line in it is Writer's and is replaced.
+/// A line of the managed links of `.claude/skills` (`managed_skills::claude_folder`): a path
+/// below a `.claude/skills/` folder, the vault's or a project's.
+pub fn is_skill_link(line: &str) -> bool {
+    line.contains(".claude/skills/")
+}
+
+/// The lines inside the block that are not the fixed ones and survive a rewrite: the "Never sync
+/// this plugin" lines (`.obsidian/plugins/<id>/data.json`) and the managed skill links
+/// ([`set_skill_links`]); any other line in the block is Writer's and is replaced.
 fn extras(existing: &str) -> Vec<String> {
     block_lines(existing)
         .into_iter()
-        .filter(|t| super::plugin_scan::plugin_of(t).is_some())
+        .filter(|t| super::plugin_scan::plugin_of(t).is_some() || is_skill_link(t))
         .map(String::from)
         .collect()
 }
@@ -135,6 +142,59 @@ pub fn add_line(root: &Path, line: &str) -> io::Result<()> {
     out.push('\n');
     out.push_str(&lines[end..].concat());
     std::fs::write(path, out)
+}
+
+/// Can `line` be a `.gitignore` line that means exactly this path? A control character, a leading
+/// `#` or `!`, a glob character, a backslash or a trailing space would mean something else (or
+/// nothing), so the line is not written. The one rule: the owner of the file applies it to what
+/// any contributor asks for.
+pub fn is_literal_line(line: &str) -> bool {
+    !line.is_empty()
+        && !line.starts_with(['#', '!'])
+        && !line.ends_with(' ')
+        && !line.chars().any(|c| c.is_control() || "*?[]\\".contains(c))
+}
+
+/// Makes the skill-link lines of the managed block exactly `lines` (vault-relative paths of the
+/// links Writer made under `.claude/skills`, so devices that cannot follow links never sync
+/// them), keeping every other line. Git's own write, for a vault it has set up
+/// ([`crate::git::api::IGNORE_LINES`]); it never creates the block, and writes nothing when there
+/// are no lines and none of ours to drop. Returns whether the file changed.
+pub fn set_skill_links(root: &Path, lines: &[String]) -> io::Result<bool> {
+    let path = root.join(".gitignore");
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    // never creates the block: with nothing to add and no line of ours to drop, the file is
+    // not touched, and without a block there is nothing to extend
+    if !has_block(&existing)
+        || (!lines.iter().any(|l| is_literal_line(l))
+            && !block_lines(&existing).iter().any(|l| is_skill_link(l)))
+    {
+        return Ok(false);
+    }
+    let kept: Vec<String> = extras(&existing)
+        .into_iter()
+        .filter(|l| !is_skill_link(l))
+        .collect();
+    let mut all: Vec<&str> = LINES.to_vec();
+    all.extend(kept.iter().map(String::as_str));
+    let mut links: Vec<&str> = lines
+        .iter()
+        .map(String::as_str)
+        .filter(|l| is_literal_line(l))
+        .collect();
+    links.sort_unstable();
+    links.dedup();
+    all.extend(links);
+    let updated = replace_block(&existing, &block_of(all));
+    if updated == existing {
+        return Ok(false);
+    }
+    std::fs::write(&path, updated)?;
+    Ok(true)
 }
 
 /// Does the file hold the block, whatever its lines?

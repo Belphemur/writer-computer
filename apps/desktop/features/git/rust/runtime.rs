@@ -144,6 +144,13 @@ struct Vault {
     record: SyncRecord,
     /// The automatic setup of this open vault has been tried (once per open).
     auto_done: bool,
+    /// Something may have changed the links other features keep out of sync (a path under a
+    /// `.claude/skills` was written): the next pass asks `git.ignore-lines` again.
+    ignore_dirty: bool,
+    /// What the block was last written from: `None` before the first answer, `Some(None)` for "no
+    /// contributor", `Some(Some(generation))` for a contributor's lines. A pass writes when the
+    /// answer is not this, or `ignore_dirty`.
+    ignore_seen: Option<Option<u64>>,
     /// The last failure (never a path or text of the vault).
     error: Option<VaultError>,
 }
@@ -308,6 +315,8 @@ impl Vaults {
                 },
                 record: SyncRecord::default(),
                 auto_done: false,
+                ignore_dirty: true,
+                ignore_seen: None,
                 error: None,
             },
         );
@@ -430,6 +439,12 @@ impl Vaults {
         });
         if counts {
             vault.cadence.on_write(now);
+        }
+        if paths.iter().any(|p| {
+            p.to_str()
+                .is_some_and(|s| ignore::is_skill_link(&s.replace('\\', "/")))
+        }) {
+            vault.ignore_dirty = true;
         }
     }
 
@@ -733,11 +748,51 @@ fn auto_setup_once<R: Runtime>(app: &AppHandle<R>, v: &Vaults, label: &str) {
     }
 }
 
+/// Writes the lines other features ask to keep out of sync (`git.ignore-lines`) into the managed
+/// block. Asked on every pass of a vault git has set up and the user has not stopped (`active`),
+/// in memory and cheap; written under the repository's write lock when the answer is not the one
+/// last written, or something under `.claude/skills` changed. A contributor that is not ready
+/// (`NotYet`) leaves the block as it is and the next pass asks again; no contributor clears the
+/// lines. The one write of those lines.
+pub fn sync_ignore_lines<R: Runtime>(app: &AppHandle<R>, v: &Vaults, label: &str) {
+    let Some((root, dirty, seen)) = v
+        .with(label, |vault| {
+            active(&vault.root).then(|| (vault.root.clone(), vault.ignore_dirty, vault.ignore_seen))
+        })
+        .flatten()
+    else {
+        return;
+    };
+    let answer = app.state::<crate::features::points::Points>().ask(
+        &git::api::IGNORE_LINES,
+        &git::api::IgnoreLines { root: root.clone() },
+    );
+    let (lines, now) = match answer {
+        Some(git::api::IgnoreAnswer::NotYet) => return,
+        Some(git::api::IgnoreAnswer::Lines { lines, generation }) => (lines, Some(generation)),
+        None => (Vec::new(), None),
+    };
+    if !dirty && seen == Some(now) {
+        return;
+    }
+    let lock = v.write_lock(&root);
+    let _write = lock.lock();
+    // one try per answer: a failure is logged once, not every second
+    v.with(label, |vault| {
+        vault.ignore_dirty = false;
+        vault.ignore_seen = Some(now);
+    });
+    if let Err(e) = ignore::set_skill_links(&root, &lines) {
+        log::warn!(target: "git", "git: could not update the ignored links: {}", e.kind());
+    }
+}
+
 /// One pass of the ticker over every window.
 pub fn tick<R: Runtime>(app: &AppHandle<R>, now: Instant) {
     let Some(v) = vaults(app) else { return };
     for label in v.labels() {
         auto_setup_once(app, &v, &label);
+        sync_ignore_lines(app, &v, &label);
         let cfg = config_of(app, &label);
         let action = v.with(&label, |vault| {
             let paused = !active(&vault.root);

@@ -10,9 +10,9 @@ import {
   deleteNote,
   groups,
   issues,
-  loadedByClaude,
   shownDir,
   switchState,
+  CLAUDE_RUNS_COPY,
   TWIN_LINES,
 } from "../web/lib/rows";
 import { askAgentPrompt } from "../web/lib/ask-agent";
@@ -30,6 +30,7 @@ const skill = (over: Partial<DiskSkill>): DiskSkill => ({
   native: false,
   enabled: true,
   findings: [],
+  heldBack: null,
   secrets: [],
   hasScripts: true,
   agentMade: false,
@@ -65,7 +66,7 @@ describe("findings", () => {
     }
   });
 
-  it("an invalid skill's switch is off and cannot be turned on; a native one has a label, not a switch", () => {
+  it("an invalid skill's switch is off and cannot be turned on; a native one is switched like any other", () => {
     const bad = row({
       findings: [{ severity: "error", code: "name-chars", field: "name", message: "x" }],
     });
@@ -73,12 +74,13 @@ describe("findings", () => {
     expect(switchState(row({}))).toEqual({ on: true, disabled: false });
     expect(switchState(row({ enabled: false }))).toEqual({ on: false, disabled: false });
     const native = row({ native: true, dir: ".claude/skills/a" });
-    expect(loadedByClaude(native) && canMove(native)).toBe(true);
-    expect(loadedByClaude(row({}))).toBe(false);
-    // Writer's own and global ones: no switch to hide, and a global skill cannot be moved
-    expect(loadedByClaude(row({ native: true, scope: "writer" }))).toBe(false);
+    expect(switchState(native)).toEqual({ on: true, disabled: false });
+    expect(switchState(row({ native: true, enabled: false })).on).toBe(false);
+    expect(canMove(native)).toBe(true);
+    // Writer's own and global ones cannot be moved
+    expect(canMove(row({ native: true, scope: "writer" }))).toBe(false);
     expect(canMove(row({ native: true, scope: "global" }))).toBe(false);
-    // no fake warning line for a native skill; its error is shown as it is (Claude may still load it)
+    // no extra line for a native skill; an invalid one is refused at launch, so it is not loaded
     expect(issues(native)).toEqual([]);
     const broken = issues(
       row({
@@ -93,7 +95,9 @@ describe("findings", () => {
         ],
       }),
     );
-    expect(broken).toEqual([{ tone: "error", text: "The front matter is not valid YAML." }]);
+    expect(broken).toEqual([
+      { tone: "error", text: "Not loaded: The front matter is not valid YAML." },
+    ]);
   });
 
   it("a skill without a script gets the grey hint with its action", () => {
@@ -287,15 +291,36 @@ describe("the Fix skills message", () => {
 });
 
 describe("paired and linked rows", () => {
-  it("the twin line says Claude still loads its copy, from one table", () => {
+  it("two different copies with a valid .claude one say Claude runs that copy", () => {
+    const twin = (relation: "same" | "differs", findings: DiskSkill["findings"] = []) =>
+      issues(
+        row({ alsoInClaude: { dir: ".claude/skills/a", relation, linked: null, findings } }),
+      ).map((i) => i.text);
+    expect(twin("differs")).toContain(CLAUDE_RUNS_COPY);
+    expect(twin("same")).not.toContain(CLAUDE_RUNS_COPY);
+    // an invalid .claude copy is refused, so it runs nothing
+    const bad = [{ severity: "error" as const, code: "x", field: null, message: "bad" }];
+    expect(twin("differs", bad)).not.toContain(CLAUDE_RUNS_COPY);
+  });
+
+  it("a skill a native copy holds back says why, as not loaded", () => {
+    const held = issues(row({ heldBack: "the .claude copy is off" }));
+    expect(held).toEqual([{ tone: "error", text: "Not loaded: the .claude copy is off" }]);
+    expect(issues(row({}))).toEqual([]);
+  });
+
+  it("the twin line says where the other copy is, from one table", () => {
     const line = (relation: "linked" | "same" | "differs") =>
       issues(
         row({ alsoInClaude: { dir: ".claude/skills/a", relation, linked: null, findings: [] } }),
       )[0]!.text;
     expect(line("linked")).toBe(TWIN_LINES.linked);
-    expect(line("linked")).toContain("Claude loads it");
-    expect(line("same")).toContain("same, Claude loads that copy");
-    expect(line("differs")).toContain("differs, Claude loads that copy");
+    expect(line("same")).toBe(TWIN_LINES.same);
+    expect(line("differs")).toBe(TWIN_LINES.differs);
+    // the switch holds for the pair, so no line says Claude loads a copy the switch cannot stop
+    for (const k of ["linked", "same", "differs"] as const) {
+      expect(TWIN_LINES[k]).not.toContain("Claude loads");
+    }
   });
 
   it("a global skill is shown by its place under ~", () => {

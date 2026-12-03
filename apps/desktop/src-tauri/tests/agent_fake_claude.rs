@@ -452,6 +452,7 @@ fn a_chat_searches_through_the_writer_mcp_server() {
         memory_dir: None,
         mcp: Some(&wiring),
         skills: &[],
+        denied_skills: &[],
     })
     .unwrap();
     assert!(
@@ -502,4 +503,194 @@ fn a_chat_searches_through_the_writer_mcp_server() {
         _ => unreachable!(),
     }
     assert_eq!(f.finished(), TurnFinishReason::Completed);
+}
+
+/// The page writes one switch, on the `.agents/skills` entry; the `.claude` twin (a link or a copy)
+/// follows it, so a pair switched off is in the launch argv as `Skill(<name>)`.
+#[cfg(unix)]
+#[test]
+fn a_pair_switched_off_in_agents_skills_is_refused_in_the_launch_argv_link_or_copy() {
+    use desktop_lib::agent::claude_adapter::ClaudeAdapter;
+    use desktop_lib::agent::skills::user_skills_folder;
+    for as_link in [true, false] {
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        let write = |dir: &str| {
+            let d = root.join(dir).join("alpha");
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(
+                d.join("SKILL.md"),
+                "---\nname: alpha\ndescription: does a thing\n---\nbody\n",
+            )
+            .unwrap();
+        };
+        write(".agents/skills");
+        if as_link {
+            std::fs::create_dir_all(root.join(".claude/skills")).unwrap();
+            std::os::unix::fs::symlink(
+                "../../.agents/skills/alpha",
+                root.join(".claude/skills/alpha"),
+            )
+            .unwrap();
+        } else {
+            write(".claude/skills");
+        }
+        let data = tempfile::tempdir().unwrap();
+        let spawn = |root: &Path| {
+            let switches = desktop_lib::skills_state::read_switches(root, Some(data.path()));
+            let set = user_skills_folder(data.path(), root, None, None, &switches, &ClaudeAdapter)
+                .unwrap();
+            let settings = AgentSettings {
+                binary_path: None,
+                model: None,
+                effort: None,
+                permission_mode: AgentPermissionMode::Manual,
+                allowed_tools: vec![],
+                disallowed_tools: vec![],
+                orchestrate: false,
+                show_thinking: false,
+                memory: AgentMemory::Off,
+                auto_reload: true,
+                tier_models: Default::default(),
+            };
+            let args = build_args(&ClaudeSpawn {
+                session: SessionRef::New(SESSION.into()),
+                settings: &settings,
+                append_system_prompt: None,
+                add_dirs: &[],
+                agents: None,
+                memory_dir: None,
+                mcp: None,
+                skills: &[],
+                denied_skills: &set.denied,
+            })
+            .unwrap();
+            (args, set)
+        };
+        let (args, set) = spawn(&root);
+        assert!(!args.iter().any(|a| a == "Skill(alpha)"), "on: not refused");
+        assert!(set.folder.is_none(), "on: the native entry loads it, once");
+        desktop_lib::skills_state::set_vault(&root, ".agents/skills/alpha", false).unwrap();
+        let (args, set) = spawn(&root);
+        assert!(
+            args.iter().any(|a| a == "Skill(alpha)"),
+            "off, link={as_link}: {args:?}"
+        );
+        assert!(set.folder.is_none(), "nothing of that name is handed");
+    }
+}
+
+/// ADR 2026-12-02 Addendum (3), decided in auto mode: with `.claude/skills` linked to the skills of
+/// `.agents/skills`, a skill Claude loads natively is not handed a second time, and a native skill
+/// that is off or invalid is refused by name at launch. What the CLI is started with, read from
+/// the fake's own log of its argv.
+#[cfg(unix)]
+#[test]
+fn a_native_skill_is_loaded_once_and_an_off_or_invalid_one_is_refused_in_the_launch_argv() {
+    need_node!();
+    use desktop_lib::agent::claude_adapter::ClaudeAdapter;
+    use desktop_lib::agent::skills::user_skills_folder;
+    use desktop_lib::agent::skills_wiring::SkillsAdapter;
+    let write = |root: &Path, dir: &str, name: &str, description: &str| {
+        let d = root.join(dir).join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\nbody\n"),
+        )
+        .unwrap();
+    };
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    // `alpha` is linked in `.claude` (Writer's own links, the user's, or a twin look the same)
+    write(&root, ".agents/skills", "alpha", "does a thing");
+    write(&root, ".agents/skills", "beta", "does a thing");
+    std::fs::create_dir_all(root.join(".claude/skills")).unwrap();
+    std::os::unix::fs::symlink(
+        "../../.agents/skills/alpha",
+        root.join(".claude/skills/alpha"),
+    )
+    .unwrap();
+    write(&root, ".claude/skills", "off-one", "does a thing");
+    write(&root, ".claude/skills", "bad-one", "");
+    desktop_lib::skills_state::set_vault(&root, ".claude/skills/off-one", false).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let switches = desktop_lib::skills_state::read_switches(&root, Some(data.path()));
+    let set =
+        user_skills_folder(data.path(), &root, None, None, &switches, &ClaudeAdapter).unwrap();
+    assert_eq!(set.denied, ["bad-one", "off-one"]);
+    let folder = set.folder.expect("beta is handed");
+    assert_eq!(folder.skills(), ["beta"], "alpha is loaded natively, once");
+
+    let settings = AgentSettings {
+        binary_path: None,
+        model: None,
+        effort: None,
+        permission_mode: AgentPermissionMode::Manual,
+        allowed_tools: vec![],
+        disallowed_tools: vec!["WebFetch".into()],
+        orchestrate: false,
+        show_thinking: false,
+        memory: AgentMemory::Off,
+        auto_reload: true,
+        tier_models: Default::default(),
+    };
+    let user = ClaudeAdapter.launch_user_skills(&folder);
+    let args = build_args(&ClaudeSpawn {
+        session: SessionRef::New(SESSION.into()),
+        settings: &settings,
+        append_system_prompt: None,
+        add_dirs: &[],
+        agents: None,
+        memory_dir: None,
+        mcp: None,
+        skills: std::slice::from_ref(&user),
+        denied_skills: &set.denied,
+    })
+    .unwrap();
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (home, cwd) = dirs();
+    let log = home.path().join("argv.log");
+    let mut f = Fake::spawn_env(
+        home.path(),
+        cwd.path(),
+        &argv,
+        &[("FAKE_CLAUDE_LOG", log.as_path())],
+    );
+    f.prompt("hello");
+    f.until(|e| matches!(e, AgentEvent::SessionStarted { .. }));
+    let spawned: Vec<Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["ev"] == "spawn")
+        .collect();
+    let got: Vec<&str> = spawned[0]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let at = got.iter().position(|a| *a == "--disallowedTools").unwrap();
+    assert_eq!(
+        got.iter().filter(|a| **a == "--disallowedTools").count(),
+        1,
+        "one flag, the user's rule and the skills' together"
+    );
+    let denies: Vec<&str> = got[at + 1..]
+        .iter()
+        .take_while(|a| !a.starts_with("--"))
+        .copied()
+        .collect();
+    assert_eq!(denies, ["WebFetch", "Skill(bad-one)", "Skill(off-one)"]);
+    assert!(!got.contains(&"Skill(alpha)") && !got.contains(&"Skill(beta)"));
+    // the plugin folder holds `beta` and not `alpha`
+    let plugin = got[got.iter().position(|a| *a == "--plugin-dir").unwrap() + 1];
+    let mut links: Vec<String> = std::fs::read_dir(Path::new(plugin).join("skills"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    links.sort();
+    assert_eq!(links, ["beta"]);
+    drop(f);
 }

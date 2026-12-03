@@ -59,6 +59,18 @@ fn owner_of<R: Runtime>(skill: &str) -> Option<String> {
         .map(|m| m.name)
 }
 
+/// The backend whose refusals the rows say (`agent.default-backend`, as `agent_start` resolves a
+/// chat's: through the sessions, so an agent that is off falls back to Claude's).
+fn default_backend<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    data_dir: Option<&std::path::Path>,
+) -> std::sync::Arc<crate::agent::backend::Backend> {
+    let id = data_dir.and_then(|d| crate::config::read_global_string(d, "agent.default-backend"));
+    crate::features::state_of::<R, crate::agent::session::AgentSessions>(app, "agent")
+        .and_then(|sessions| sessions.backend_for(id.as_deref()).ok())
+        .unwrap_or_else(crate::agent::backend::claude_shared)
+}
+
 /// Every skill Settings lists: the vault, each project, the home and Writer's own.
 #[tauri::command]
 #[specta::specta]
@@ -68,6 +80,7 @@ pub async fn skills_inventory<R: Runtime>(
 ) -> Result<Inventory, AppError> {
     let root = root_of(&app, &webview)?;
     let data = data_dir(&app).ok();
+    let backend = default_backend(&app, data.as_deref());
     blocking(move || {
         let bundle = data
             .as_deref()
@@ -78,6 +91,7 @@ pub async fn skills_inventory<R: Runtime>(
             crate::plugin_env::home_dir().as_deref(),
             bundle.as_ref(),
             &owner_of::<R>,
+            &|all, bundled| backend.skills().refusals(all, bundled),
         )
         .map_err(AppError::Io)
     })
@@ -127,10 +141,7 @@ pub async fn skills_set_enabled<R: Runtime>(
             .await;
     }
     let root = root_of(&app, &webview)?;
-    // only Writer's storage has a switch
-    if !dir.contains(&format!("{AGENTS_DIR}/")) {
-        return Err(invalid("only a skill of .agents/skills has a switch"));
-    }
+    // a `.claude/skills` skill has one too: Writer's Claude launch refuses it by name when off
     skill_folder(&dir)?;
     blocking(move || {
         vault_ops::confine(&root, &dir).map_err(|e| invalid(e.to_string()))?;
@@ -347,6 +358,27 @@ pub async fn skills_open_secret_entry<R: Runtime>(
     .await
 }
 
+const NOT_RUNNING: &str = "the skills feature is not running";
+
+/// What waits for the user in `.claude/skills` of this vault: the links to `.agents/skills`
+/// turning on would replace (the confirmation), the folders Writer may not change and the skills
+/// it did not link.
+#[tauri::command]
+#[specta::specta]
+pub async fn skills_claude_folder_plan<R: Runtime>(
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+) -> Result<super::ClaudeFolderPending, AppError> {
+    let root = root_of(&app, &webview)?;
+    blocking(move || {
+        let q = app
+            .try_state::<super::claude_folder::Queue>()
+            .ok_or_else(|| AppError::Io(NOT_RUNNING.into()))?;
+        Ok(q.status(&root))
+    })
+    .await
+}
+
 /// "Save…" in the New skill form: the same window for a secret the user's own skill names,
 /// granted to the agent in every project (the user wrote the skill). The name must be the shape
 /// of a secret name; the window asks the person and nobody else can answer it.
@@ -373,6 +405,42 @@ pub async fn skills_form_secret_entry<R: Runtime>(
                 prefill: None,
             },
         )
+    })
+    .await
+}
+
+/// Brings `.claude/skills` to what the setting says, now, in every open vault (the page calls it
+/// right after writing the setting, a global one). `confirmed` are the folders of this vault the
+/// user agreed to replace (labels as the plan gave them); any other link stays. Answers this
+/// vault's pending.
+#[tauri::command]
+#[specta::specta]
+pub async fn skills_claude_folder_apply<R: Runtime>(
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+    confirmed: Vec<String>,
+) -> Result<super::ClaudeFolderPending, AppError> {
+    let root = root_of(&app, &webview)?;
+    let data = data_dir(&app)?;
+    let mut roots = app.state::<AppState>().open_roots();
+    if !roots.contains(&root) {
+        roots.push(root.clone());
+    }
+    blocking(move || {
+        let q = app
+            .try_state::<super::claude_folder::Queue>()
+            .ok_or_else(|| AppError::Io(NOT_RUNNING.into()))?;
+        let mut mine = super::ClaudeFolderPending::default();
+        for r in &roots {
+            let own = *r == root;
+            let given: &[String] = if own { &confirmed } else { &[] };
+            if let Some(p) = q.refresh(r, &data, given, true) {
+                if own {
+                    mine = p;
+                }
+            }
+        }
+        Ok(mine)
     })
     .await
 }

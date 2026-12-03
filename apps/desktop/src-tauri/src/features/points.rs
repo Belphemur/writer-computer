@@ -24,7 +24,8 @@
 //!   is not live, or whose handler panics (it fails, as for a hook), has no answer; with no
 //!   contributor, or none with an answer, `ask` is `None` at once and the owner does what it
 //!   always did. An answer is data the owner can trust only as far as its contract says: the first
-//!   user is `agent.turn-baseline` (`agent/api.rs`).
+//!   user is `agent.turn-baseline` (`agent/api.rs`); the second is `git.ignore-lines`
+//!   (`git/api.rs`), answered by Skills.
 //!
 //! Transforms and services of the ADR are not built yet: they land with their first user, in this
 //! file, without changing this API.

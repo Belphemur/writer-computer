@@ -11,8 +11,9 @@
 //!
 //! Two kinds of skill folder (ADR 2026-12-02): `.agents/skills` is Writer's storage and is handed
 //! to a chat through its session plugin, so the switch (`skills_state`) and the validator decide
-//! whether it is; `.claude/skills` is read by Claude itself whatever Writer says, so it is
-//! **native**: always listed, its findings shown, never switched.
+//! whether it is; `.claude/skills` is read by Claude itself, so it is **native**: it has its
+//! switch and its findings too, but Writer cannot stop Claude loading it, so a launch refuses an
+//! off or invalid one by name (`native_refusals`) and hands nothing of a name Claude loads itself.
 //!
 //! Confinement: the project path goes through `vault_ops::confine`; for the vault's folders every
 //! skills folder, skill folder and `SKILL.md` is canonicalised and must stay inside the
@@ -72,13 +73,18 @@ pub struct DiskSkill {
     pub dir: String,
     /// The project folder a `project` skill belongs to (vault-relative), else `None`.
     pub project: Option<String>,
-    /// Lives in `.claude/skills`: Claude loads it itself and the switch cannot stop it.
+    /// Lives in `.claude/skills`: Claude loads it itself, so Writer refuses it by name at launch
+    /// when it is off or invalid (`native_refusals`), and does not hand a skill of the same name.
     pub native: bool,
     /// The switch: on unless `.writer/skills.json` (or the device's file for a global skill) says
-    /// off. Always true for a native or a bundled skill.
+    /// off. Always true for a bundled skill.
     pub enabled: bool,
     /// What the validator found (errors: not loaded; hints: loaded).
     pub findings: Vec<Finding>,
+    /// Why a skill that is on and valid is still not loaded in Writer's chats: the backend's own
+    /// copy of its name (a `.claude/skills` one) is off or invalid, and the name is refused
+    /// ([`fill_held_back`], from the same [`Refusals`] a launch uses). `None` otherwise.
+    pub held_back: Option<String>,
     /// The secrets it needs, by name (`metadata.writer-secrets`).
     pub secrets: Vec<String>,
     pub has_scripts: bool,
@@ -147,6 +153,11 @@ pub fn claude_twin_dir(agents_dir: &str) -> Option<String> {
 }
 
 impl DiskSkill {
+    /// On and valid: what a chat may use of it (a native skill is loaded by the backend itself).
+    pub fn loaded(&self) -> bool {
+        self.enabled && !self.findings.iter().any(Finding::is_error)
+    }
+
     /// Writer hands it to a chat: a skill of Writer's storage that is on and valid.
     pub fn handed(&self) -> bool {
         !self.native
@@ -242,9 +253,27 @@ struct Scan<'a> {
 
 /// Reads the skills of `<base>/.claude/skills` and `<base>/.agents/skills`.
 fn scan_dir(scan: Scan<'_>, base: &Path, out: &mut Vec<DiskSkill>) {
+    let from = out.len();
     scan_folder(scan, &base.join(CLAUDE_DIR), true, out);
     if scan.user.is_some() {
         scan_folder(scan, &base.join(AGENTS_DIR), false, out);
+        inherit_twin_switch(&mut out[from..]);
+    }
+}
+
+/// One switch per pair: a `.claude/skills` skill whose same-place twin of `.agents/skills` exists
+/// takes the twin's switch (the page writes the `.agents` key only, [`claude_twin_dir`] is the one
+/// place that spells the pairing), so a pair that is off is refused at launch as one skill.
+fn inherit_twin_switch(rows: &mut [DiskSkill]) {
+    let twins: std::collections::HashMap<String, bool> = rows
+        .iter()
+        .filter(|s| !s.native)
+        .filter_map(|s| Some((claude_twin_dir(&s.dir)?, s.enabled)))
+        .collect();
+    for s in rows.iter_mut().filter(|s| s.native) {
+        if let Some(&on) = twins.get(&s.dir) {
+            s.enabled = on;
+        }
     }
 }
 
@@ -327,14 +356,15 @@ fn scan_folder(scan: Scan<'_>, folder: &Path, native: bool, out: &mut Vec<DiskSk
             .and_then(|root| rel(root, &skill_dir));
         let writable =
             !native && limit.is_some_and(|root| crate::skills_store::writable_dir(root, &key));
-        let enabled = native
-            || scan.user.is_none_or(|sw| {
-                !(if scan.scope == "global" {
-                    sw.global.contains(&name)
-                } else {
-                    sw.vault.contains(&key)
-                })
-            });
+        // a `.claude/skills` skill has its switch too: Writer's Claude launch refuses it by name
+        // when it is off (`native_refusals`); the bundle (`user: None`) is always on
+        let enabled = scan.user.is_none_or(|sw| {
+            !(if scan.scope == "global" {
+                sw.global.contains(&name)
+            } else {
+                sw.vault.contains(&key)
+            })
+        });
         let parsed = report.parsed.unwrap_or_default();
         out.push(DiskSkill {
             invoke: name.clone(),
@@ -348,6 +378,7 @@ fn scan_folder(scan: Scan<'_>, folder: &Path, native: bool, out: &mut Vec<DiskSk
             native,
             enabled,
             findings: report.findings,
+            held_back: None,
             secrets: parsed.secrets(),
             has_scripts,
             agent_made: parsed.created_by_agent(),
@@ -455,8 +486,17 @@ pub fn list_skills_with(
         };
         scan_dir(global, home, &mut found);
     }
-    // a skill that is off or invalid never takes the place of another of its name
-    found.retain(|s| s.native || s.scope == "writer" || s.handed());
+    // a skill that is off or invalid never takes the place of another of its name; with Skills off
+    // (`user: None`) `.claude/skills` is read as it always was
+    let switched = user.is_some();
+    found.retain(|s| {
+        s.scope == "writer"
+            || if s.native {
+                !switched || s.loaded()
+            } else {
+                s.handed()
+            }
+    });
     let mut out: Vec<DiskSkill> = Vec::new();
     let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for s in found {
@@ -514,6 +554,115 @@ pub fn denied_globals(list: &[DiskSkill], bundled: &[String]) -> Vec<String> {
     names
 }
 
+/// What a backend that loads `.claude/skills` itself is told (ADR 2026-12-02 Addendum (3)).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Refusals {
+    /// Names Writer does not hand over: the backend already loads a skill of the name (or refuses
+    /// it), and a second copy would load twice or undo the refusal.
+    pub unhanded: Vec<String>,
+    /// Names the backend must refuse, as its launch says.
+    pub denied: Vec<String>,
+    /// For each refused name a native copy caused, what Settings says of a skill of Writer's
+    /// storage with that name ([`fill_held_back`]).
+    pub held_back: std::collections::BTreeMap<String, &'static str>,
+}
+
+const HELD_OFF: &str = "the .claude copy is off";
+const HELD_INVALID: &str = "the .claude copy is invalid";
+const HELD_NAME: &str = "its name cannot be refused";
+
+fn sorted(mut v: Vec<String>) -> Vec<String> {
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// The native skills (`.claude/skills` of the vault, a project or the home) a launch refuses: off
+/// or invalid, not a bundled name (the refusal would stop the bundle's skill too) and a name the
+/// refusal can spell ([`valid_name`]: any other gets no refusal, and is not handed either).
+fn refused_natives<'a>(
+    all: &'a [DiskSkill],
+    bundled: &'a [String],
+) -> impl Iterator<Item = &'a DiskSkill> {
+    all.iter()
+        .filter(|s| s.native && s.scope != "writer" && !s.loaded() && !bundled.contains(&s.name))
+}
+
+/// For a backend that loads the vault's and the project's `.claude/skills` by itself and whose
+/// refusal of a name stops every skill of that name (Claude, probed:
+/// `agent/fixtures/claude-skill-deny-probe.json`). A native skill that is off or invalid is
+/// refused by name, and no skill of that name is handed; a native one that is on is loaded once, by
+/// the backend, so a skill of Writer's storage with its name is not handed. A bundled name is never
+/// refused (the refusal would stop the bundle's skill too).
+pub fn native_refusals(all: &[DiskSkill], bundled: &[String]) -> Refusals {
+    let refused: Vec<&DiskSkill> = refused_natives(all, bundled).collect();
+    let denied = sorted(
+        refused
+            .iter()
+            .map(|s| s.name.clone())
+            .filter(|n| valid_name(n))
+            .collect(),
+    );
+    let held_back = refused
+        .iter()
+        .map(|s| {
+            let why = if !valid_name(&s.name) {
+                HELD_NAME
+            } else if !s.enabled {
+                HELD_OFF
+            } else {
+                HELD_INVALID
+            };
+            (s.name.clone(), why)
+        })
+        .collect();
+    let loaded_here = all
+        .iter()
+        .filter(|s| s.native && s.scope != "writer" && s.loaded() && s.scope != "global")
+        .map(|s| s.name.clone());
+    Refusals {
+        unhanded: sorted(
+            loaded_here
+                .chain(refused.iter().map(|s| s.name.clone()))
+                .collect(),
+        ),
+        denied,
+        held_back,
+    }
+}
+
+/// For a backend that identifies skills by bare name (OpenCode): it hands everything and refuses
+/// by permission rule, so only the names no handed or bundled skill carries are refused: the
+/// global skills of Writer's storage it would load by itself ([`denied_globals`]) and the native
+/// skills that are off or invalid.
+pub fn name_keyed_refusals(all: &[DiskSkill], bundled: &[String]) -> Refusals {
+    let natives = refused_natives(all, bundled)
+        .map(|s| s.name.clone())
+        .filter(|n| valid_name(n) && !all.iter().any(|o| o.handed() && o.name == *n));
+    Refusals {
+        unhanded: Vec::new(),
+        denied: sorted(
+            denied_globals(all, bundled)
+                .into_iter()
+                .chain(natives)
+                .collect(),
+        ),
+        held_back: Default::default(),
+    }
+}
+
+/// Marks what Settings says of a row a native copy holds back: a skill of Writer's storage that
+/// is on and valid, whose name is refused ([`Refusals::held_back`]); and a native skill whose
+/// name cannot be refused.
+pub fn fill_held_back(rows: &mut [DiskSkill], refusals: &Refusals) {
+    for s in rows.iter_mut().filter(|s| s.scope != "writer") {
+        let counts = if s.native { !s.loaded() } else { s.handed() };
+        if counts {
+            s.held_back = refusals.held_back.get(&s.name).map(|w| (*w).to_string());
+        }
+    }
+}
+
 /// The folder of links a chat starting in `project` of the vault `root` is handed (ADR 2026-12-02):
 /// the skills of Writer's storage that are on and valid, in `data_dir`, with a name no bundled
 /// skill has, and the global skills to refuse. The one function `agent_start` and the tests share.
@@ -523,6 +672,7 @@ pub fn user_skills_folder(
     project: Option<&str>,
     home: Option<&Path>,
     switches: &Switches,
+    backend: &dyn SkillsAdapter,
 ) -> Result<UserSkillSet, String> {
     let bundled: Vec<String> = crate::managed_skills::Bundle::open(data_dir)
         .map(|b| b.skills().to_vec())
@@ -533,12 +683,14 @@ pub fn user_skills_folder(
     // out), for the names to refuse
     let projects: Vec<String> = project.map(String::from).into_iter().collect();
     let all = inventory(root, &projects, home, None, switches).map_err(|e| e.to_string())?;
+    let refusals = backend.refusals(&all, &bundled);
+    let links: Vec<UserSkillLink> = user_links(&listed, &bundled)
+        .into_iter()
+        .filter(|l| !refusals.unhanded.contains(&l.name))
+        .collect();
     Ok(UserSkillSet {
-        folder: crate::managed_skills::ensure_user_skills(
-            data_dir,
-            &user_links(&listed, &bundled),
-        )?,
-        denied: denied_globals(&all, &bundled),
+        folder: crate::managed_skills::ensure_user_skills(data_dir, &links)?,
+        denied: refusals.denied,
     })
 }
 
@@ -707,6 +859,33 @@ pub fn pair_claude(rows: Vec<DiskSkill>) -> Vec<DiskSkill> {
         .collect()
 }
 
+/// A native skill of the vault, on and valid, for the tests of the places that read refusals.
+#[cfg(test)]
+pub(crate) fn test_native(name: &str) -> DiskSkill {
+    DiskSkill {
+        name: name.into(),
+        description: String::new(),
+        scope: "vault",
+        path: String::new(),
+        invoke: name.into(),
+        shadows: Vec::new(),
+        dir: String::new(),
+        project: None,
+        native: true,
+        enabled: true,
+        findings: Vec::new(),
+        held_back: None,
+        secrets: Vec::new(),
+        has_scripts: false,
+        agent_made: false,
+        also_in_claude: None,
+        writable: false,
+        linked: None,
+        real_dir: None,
+        target: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -848,7 +1027,8 @@ mod tests {
             "also-dir",
             "name: not valid!\ndescription: bad name",
         );
-        let got = list_skills(&root, None, None, None).unwrap();
+        // with Skills off `.claude/skills` is read leniently, as it always was
+        let got = list_skills_with(&root, None, None, None, None).unwrap();
         assert_eq!(
             got.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
             vec!["also-dir", "from-dir"]
@@ -1071,6 +1251,9 @@ mod tests {
         fn user_skill_name(&self, name: &str) -> String {
             name.to_string()
         }
+        fn refusals(&self, all: &[DiskSkill], bundled: &[String]) -> Refusals {
+            name_keyed_refusals(all, bundled)
+        }
     }
 
     fn src<'a>(path: &'a Path, names: &'a dyn SkillsAdapter) -> BundleSource<'a> {
@@ -1119,9 +1302,14 @@ mod tests {
             &root,
             "P/.claude/skills",
             "writer-python",
-            "name: writer-python",
+            "name: writer-python\ndescription: project copy",
         );
-        skill(&root, ".claude/skills", "mine", "name: mine");
+        skill(
+            &root,
+            ".claude/skills",
+            "mine",
+            "name: mine\ndescription: mine",
+        );
         let got = list_skills(&root, Some("P"), None, Some(&src(&bundle, &ClaudeAdapter))).unwrap();
         let rows: Vec<_> = got.iter().map(|s| (s.name.as_str(), s.scope)).collect();
         assert_eq!(
@@ -1264,7 +1452,7 @@ mod tests {
     }
 
     #[test]
-    fn a_global_skill_is_switched_by_its_name_and_a_claude_one_cannot_be() {
+    fn a_global_skill_is_switched_by_its_name_and_so_is_a_claude_one() {
         let (_t, root) = vault();
         let (_h, home) = home_with(&[
             (
@@ -1286,7 +1474,7 @@ mod tests {
         let rows = all(&sw);
         let g = rows.iter().find(|s| s.name == "g").unwrap();
         let n = rows.iter().find(|s| s.name == "n").unwrap();
-        assert!(!g.enabled && n.enabled && n.native);
+        assert!(!g.enabled && !n.enabled && n.native);
         assert!(g.dir.starts_with(home.to_str().unwrap()));
     }
 
@@ -1344,7 +1532,8 @@ mod tests {
         crate::skills_state::set_global(data.path(), "off", false).unwrap();
         crate::skills_state::set_global(data.path(), "shared", false).unwrap();
         sw.global = crate::skills_state::read_global(data.path());
-        let set = user_skills_folder(data.path(), &root, None, Some(&home), &sw).unwrap();
+        let set =
+            user_skills_folder(data.path(), &root, None, Some(&home), &sw, &PlainNames).unwrap();
         // off and invalid are refused by name; a native skill cannot be switched, so it is not
         assert_eq!(set.denied, ["broken", "off"]);
         // what is handed: the vault's `shared`, and the global `fine`
@@ -1644,5 +1833,121 @@ mod tests {
         assert!(!crate::skills_store::writable_dir(&root, &x.dir));
         let y = rows.iter().find(|s| s.name == "y").unwrap();
         assert!(y.writable && crate::skills_store::writable_dir(&root, &y.dir));
+    }
+
+    fn native_on(name: &str) -> DiskSkill {
+        test_native(name)
+    }
+
+    #[test]
+    fn native_refusals_refuse_the_off_and_invalid_and_hand_nothing_a_native_one_already_loads() {
+        let on = native_on("on");
+        let mut off = native_on("off");
+        off.enabled = false;
+        let mut bad = native_on("bad");
+        bad.findings = vec![Finding {
+            severity: skills_spec::Severity::Error,
+            code: "no-description",
+            field: None,
+            message: "needs a description".into(),
+        }];
+        let mut global_off = native_on("g-off");
+        global_off.scope = "global";
+        global_off.enabled = false;
+        let mut global_on = native_on("g-on");
+        global_on.scope = "global";
+        let mut bundled_off = native_on("writer-cli");
+        bundled_off.enabled = false;
+        let mut handed = native_on("handed");
+        handed.native = false;
+        let all = [on, off, bad, global_off, global_on, bundled_off, handed];
+        let r = native_refusals(&all, &["writer-cli".to_string()]);
+        // refused by name, any place; a bundled name never (it would stop the bundle's skill too)
+        assert_eq!(r.denied, ["bad", "g-off", "off"]);
+        // not handed: what the vault's or the project's native folder loads, and what is refused;
+        // a global native one does not stop a vault skill of its name from being handed
+        assert_eq!(r.unhanded, ["bad", "g-off", "off", "on"]);
+        // a backend that keys skills by bare name only refuses the globals it loads itself
+        let g = name_keyed_refusals(&all, &["writer-cli".to_string()]);
+        assert!(g.unhanded.is_empty());
+    }
+
+    fn off_switches(root: &Path, keys: &[&str]) -> Switches {
+        for k in keys {
+            crate::skills_state::set_vault(root, k, false).unwrap();
+        }
+        Switches {
+            vault: crate::skills_state::read_vault(root),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_native_entry_takes_the_switch_of_its_agents_twin_and_a_lone_one_has_its_own() {
+        let (_t, root) = vault();
+        for n in ["x", "solo"] {
+            good(&root, ".claude/skills", n);
+        }
+        good(&root, ".agents/skills", "x");
+        // the page writes the `.agents` key only
+        let sw = off_switches(&root, &[".agents/skills/x"]);
+        let rows = inventory(&root, &[], None, None, &sw).unwrap();
+        let native = |n: &str| rows.iter().find(|s| s.native && s.name == n).unwrap();
+        assert!(!native("x").enabled, "the pair is off as one");
+        assert!(native("solo").enabled);
+        assert_eq!(native_refusals(&rows, &[]).denied, ["x"]);
+        // the lone native one has its own key
+        let sw = off_switches(&root, &[".claude/skills/solo"]);
+        let rows = inventory(&root, &[], None, None, &sw).unwrap();
+        assert_eq!(native_refusals(&rows, &[]).denied, ["solo", "x"]);
+        // and the listing leaves the off pair out whole
+        let listed = list_skills_with(&root, None, None, None, Some(&sw)).unwrap();
+        assert!(listed.iter().all(|s| s.name != "x" && s.name != "solo"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_twin_is_switched_with_its_agents_skill() {
+        let (_t, root) = vault();
+        good(&root, ".agents/skills", "x");
+        fs::create_dir_all(root.join(".claude")).unwrap();
+        std::os::unix::fs::symlink("../.agents/skills", root.join(".claude/skills")).unwrap();
+        let sw = off_switches(&root, &[".agents/skills/x"]);
+        let rows = inventory(&root, &[], None, None, &sw).unwrap();
+        assert_eq!(native_refusals(&rows, &[]).denied, ["x"]);
+    }
+
+    #[test]
+    fn a_handed_skill_a_native_copy_refuses_says_why_and_an_unspellable_name_is_never_denied() {
+        let (_t, root) = vault();
+        good(&root, ".agents/skills", "x");
+        // a `.claude` copy that is invalid (no description) refuses the name
+        skill(&root, ".claude/skills", "x", "name: x");
+        good(&root, ".agents/skills", "fine");
+        let mut rows = inventory(&root, &[], None, None, &Switches::default()).unwrap();
+        let r = native_refusals(&rows, &[]);
+        assert_eq!(r.denied, ["x"]);
+        fill_held_back(&mut rows, &r);
+        let held = |n: &str, native: bool| {
+            rows.iter()
+                .find(|s| s.name == n && s.native == native)
+                .unwrap()
+                .held_back
+                .clone()
+        };
+        assert_eq!(
+            held("x", false).as_deref(),
+            Some("the .claude copy is invalid")
+        );
+        assert_eq!(held("fine", false), None);
+        // a native name the refusal cannot spell: no deny, not handed, its row says so
+        let mut odd = test_native("a b)");
+        odd.enabled = false;
+        let r = native_refusals(&[odd.clone()], &[]);
+        assert!(r.denied.is_empty());
+        assert_eq!(r.unhanded, ["a b)"]);
+        let mut rows = [odd];
+        fill_held_back(&mut rows, &r);
+        assert!(rows[0].held_back.is_some());
     }
 }

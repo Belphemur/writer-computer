@@ -19,6 +19,7 @@
 //!
 //! [`setup`] and [`commit_user`] are the two operations the app and the CLI share.
 
+pub mod api;
 pub mod baseline;
 pub mod config_write;
 #[cfg(test)]

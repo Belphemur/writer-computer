@@ -475,6 +475,19 @@ impl AppState {
     pub fn labels(&self) -> Vec<String> {
         self.windows.read().keys().cloned().collect()
     }
+
+    /// The roots of the vaults open in any window, sorted, each once.
+    pub fn open_roots(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = self
+            .labels()
+            .iter()
+            .filter_map(|label| self.get(label))
+            .filter_map(|window| window.workspace_root.read().clone())
+            .collect();
+        roots.sort();
+        roots.dedup();
+        roots
+    }
 }
 
 impl Default for AppState {

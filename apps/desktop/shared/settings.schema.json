@@ -400,6 +400,15 @@
       "default": false
     },
     {
+      "key": "workspace.claude-skills-folder",
+      "label": "Make vault skills available to Claude Code outside Writer",
+      "description": "Keeps .claude/skills as links to the skills that are on in .agents/skills, so Claude Code in a terminal follows the switches. Writer only adds and removes its own links; an existing link from .claude/skills to .agents/skills is replaced after you confirm.",
+      "category": "Agent",
+      "type": "boolean",
+      "scope": "global",
+      "default": false
+    },
+    {
       "key": "workspace.sync-open-tabs",
       "label": "Share Open Tabs",
       "description": "List this device's open tabs in .writer/sessions in the vault so your other devices can open them. The list syncs with the vault, so a Git remote sees it. Turning this off deletes this device's list.",

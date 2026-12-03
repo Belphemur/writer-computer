@@ -14,6 +14,7 @@ export const diskSkill = (s: SkillFixture): DiskSkill => ({
   native: s.path.includes(".claude/"),
   enabled: true,
   findings: [],
+  heldBack: null,
   secrets: [],
   hasScripts: true,
   agentMade: false,

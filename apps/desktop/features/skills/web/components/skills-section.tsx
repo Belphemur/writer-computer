@@ -10,24 +10,28 @@ import {
 } from "@hugeicons/core-free-icons";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { BooleanControl } from "@/components/settings-panel/setting-control";
-import { SettingRows } from "@/components/settings-panel/setting-rows";
+import { SettingRows, type SettingAction } from "@/components/settings-panel/setting-rows";
 import { ConfirmDialog } from "@/components/confirm-dialog";
+import { useBooleanSetting } from "@/hooks/use-settings";
 import { RowMenu, type RowMenuItem } from "@/components/row-menu";
 import { openPath } from "@/lib/link-activation";
-import { FEATURE_SETTINGS, type SettingDef } from "@/lib/settings-schema";
-import { revealInFileManager } from "@/lib/tauri";
+import { FEATURE_SETTINGS, SETTINGS_SCHEMA, type SettingDef } from "@/lib/settings-schema";
+import { confirmAction, revealInFileManager } from "@/lib/tauri";
 import { logger } from "@/lib/logger";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
   skillsAllowanceRevoke,
   skillsAllowances,
+  skillsClaudeFolderApply,
+  skillsClaudeFolderPlan,
   skillsDelete,
   skillsInventory,
   skillsMoveToAgents,
   skillsRemoveClaudeCopy,
   skillsSetEnabled,
   type Allowance,
+  type ClaudeFolderPending,
   type Inventory,
   type SkillRow,
 } from "../ipc";
@@ -40,7 +44,6 @@ import {
   groups,
   hasAny,
   issues,
-  loadedByClaude,
   switchState,
   type Issue,
   type Scope,
@@ -210,10 +213,8 @@ function Row({
             </div>
           )}
         </div>
-        {writer || loadedByClaude(row) ? (
-          <span className="shrink-0 text-[12px] text-[var(--text-muted)]">
-            {writer ? "Follows its feature" : "Loaded by Claude"}
-          </span>
+        {writer ? (
+          <span className="shrink-0 text-[12px] text-[var(--text-muted)]">Follows its feature</span>
         ) : (
           <BooleanControl
             value={sw.on}
@@ -326,6 +327,97 @@ function AllowedToRun() {
   );
 }
 
+const CLAUDE_FOLDER_KEY = "workspace.claude-skills-folder";
+
+/** "a links" / "a, b link": the verb agrees with how many folders are named. */
+function linkSentence(labels: readonly string[]): string {
+  return `${labels.join(", ")} ${labels.length === 1 ? "links" : "link"} to .agents/skills.`;
+}
+
+/** Asks before a `.claude/skills` link to `.agents/skills` is replaced; the labels it agreed to. */
+async function confirmReplace(labels: readonly string[]): Promise<string[] | null> {
+  if (labels.length === 0) return [];
+  const yes = await confirmAction(
+    `${linkSentence(labels)} Writer replaces ${labels.length === 1 ? "that link" : "those links"} with links to the skills that are on. No skill is deleted.`,
+    "Replace .claude/skills",
+  );
+  return yes ? [...labels] : null;
+}
+
+/** "Make vault skills available to Claude Code outside Writer": the generic row, with the steps the
+ *  setting needs around its write. Turning it on asks first when a `.claude/skills` link to
+ *  `.agents/skills` would be replaced (nothing is lost: the link goes, the skills stay); every
+ *  way the folders are then brought to the setting, in every open vault. Under it, one line says
+ *  what is waiting or was left. */
+function ClaudeFolderRow({ onError }: { onError: (m: string) => void }) {
+  const def = SETTINGS_SCHEMA.find((d) => d.key === CLAUDE_FOLDER_KEY);
+  const on = useBooleanSetting(CLAUDE_FOLDER_KEY, false);
+  const [status, setStatus] = useState<ClaudeFolderPending | null>(null);
+  const load = useCallback(() => {
+    skillsClaudeFolderPlan()
+      .then(setStatus)
+      .catch(() => setStatus(null));
+  }, []);
+  useEffect(load, [load, on]);
+  if (!def) return null;
+  const apply = async (confirmed: string[]) => {
+    setStatus(await skillsClaudeFolderApply(confirmed));
+  };
+  const around = async (
+    _def: SettingDef,
+    action: SettingAction,
+    run: () => Promise<void> | void,
+  ) => {
+    try {
+      let confirmed: string[] = [];
+      if (!action.reset && action.value === true) {
+        const asked = await confirmReplace((await skillsClaudeFolderPlan()).replace);
+        if (asked === null) return;
+        confirmed = asked;
+      }
+      await run();
+      await apply(confirmed);
+    } catch (e) {
+      logger.warn("skills", `the Claude Code folder could not be updated: ${String(e)}`);
+      onError(String(e));
+    }
+  };
+  const parts: string[] = [];
+  if (status && on) {
+    if (status.refused.length > 0) parts.push(`Left as it is: ${status.refused.join(", ")}.`);
+    if (status.skipped > 0) {
+      parts.push(
+        `${status.skipped} skill${status.skipped === 1 ? "" : "s"} not linked: something else is there.`,
+      );
+    }
+  }
+  const replace = status && on ? status.replace : [];
+  return (
+    <div data-skills-claude-folder className="space-y-1.5">
+      <SettingRows defs={[def]} around={around} />
+      {(parts.length > 0 || replace.length > 0) && (
+        <p data-skills-claude-folder-status className="px-1 text-[12px] text-[var(--text-muted)]">
+          {parts.join(" ")}
+          {replace.length > 0 && `${parts.length > 0 ? " " : ""}${linkSentence(replace)} `}
+          {replace.length > 0 && (
+            <button
+              type="button"
+              className="underline"
+              onClick={() =>
+                void confirmReplace(replace)
+                  .then((asked) => (asked ? apply(asked) : undefined))
+                  .catch((e) => onError(String(e)))
+              }
+            >
+              Replace
+            </button>
+          )}
+        </p>
+      )}
+    </div>
+  );
+}
+
 export function SkillsSection() {
   const [inv, setInv] = useState<Inventory | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -342,7 +434,7 @@ export function SkillsSection() {
         setError(null);
       })
       .catch((e) => {
-        logger.warn("skills: the list could not be read", e);
+        logger.warn("skills", `the list could not be read: ${String(e)}`);
         setError(String(e));
       });
   }, []);
@@ -412,6 +504,11 @@ export function SkillsSection() {
         </div>
       </div>
 
+      <p data-skills-scope-line className="px-1 text-[12px] text-[var(--text-muted)]">
+        Switches apply to agents Writer starts; with Claude Code outside Writer on, also to Claude
+        Code in a terminal.
+      </p>
+
       {error && (
         <p role="alert" className="text-[12.5px] text-[var(--danger)]">
           {error}
@@ -447,6 +544,7 @@ export function SkillsSection() {
         Changes apply to the next chat; an open chat keeps the skills it started with.
       </p>
       {defs.length > 0 && <SettingRows defs={defs} />}
+      <ClaudeFolderRow onError={setError} />
     </div>
   );
 }

@@ -15,6 +15,7 @@
 //! literal (a test scan of `agent/` says so, `boundary_tests.rs`).
 
 use super::mcp_wiring::Launch;
+use super::skills::{DiskSkill, Refusals};
 use crate::managed_skills::{Bundle, UserSkills};
 
 /// How a backend takes the bundle: what it adds to the process or the config it starts.
@@ -41,6 +42,13 @@ pub trait SkillsAdapter: std::fmt::Debug {
     /// How the backend names one of those skills to the model and the user (Claude:
     /// `skills:<name>`, the plugin's namespace; OpenCode: `<name>`).
     fn user_skill_name(&self, name: &str) -> String;
+
+    /// What this backend must be told about the skills it loads by itself from `.claude/skills`
+    /// (ADR 2026-12-02 Addendum (3)): the names Writer does not hand over, and the names it must
+    /// refuse. `all` is the inventory of the chat's places, `bundled` Writer's bundled names.
+    /// Claude: `skills::native_refusals`; a backend that keys skills by bare name:
+    /// `skills::name_keyed_refusals`.
+    fn refusals(&self, all: &[DiskSkill], bundled: &[String]) -> Refusals;
 }
 
 /// The paths a launch carries, whatever its shape: the argv values or the config text. For the

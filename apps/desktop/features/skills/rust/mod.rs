@@ -12,6 +12,8 @@
 //!   worded by `agent.skills.auto-create`;
 //! - `commands.rs` / `core.rs`: Settings > Agent > Skills and the New skill form;
 //! - `secrets.rs`: the one seam to the secrets store;
+//! - `claude_folder.rs`: with `workspace.claude-skills-folder` on, `.claude/skills` as links to the
+//!   skills that are on (for Claude Code outside Writer), kept at the switches by the file watcher;
 //! - the `writer-skills` agent skill (`../skills/`);
 //! - `start`: answers the agent's `agent.user-skills` point with the switches while it is live.
 //!
@@ -20,6 +22,7 @@
 //! the page goes; Writer's own bundled skills follow their own features.
 
 mod bindings;
+mod claude_folder;
 mod cli;
 mod commands;
 mod core;
@@ -35,9 +38,12 @@ use crate::agent::api::USER_SKILLS;
 use crate::cli::registry::CommandSpec;
 use crate::features::scope::FeatureScope;
 use crate::features::{points, Feature, InvokeHandler};
+use crate::git::api::{IgnoreAnswer, IGNORE_LINES};
 use crate::managed_skills::{BundledFile, BundledSkill};
 use std::path::Path;
 use tauri::{AppHandle, Manager, Runtime};
+
+pub(crate) use claude_folder::Pending as ClaudeFolderPending;
 
 pub struct Skills;
 
@@ -90,7 +96,7 @@ impl<R: Runtime> Feature<R> for Skills {
 
     /// The agent asks "which of the user's skills may this chat be handed" when a chat starts and
     /// when the `/` menu lists skills; the answer is the two switch files, read each time.
-    fn start(&self, app: &AppHandle<R>, _scope: &FeatureScope) -> Result<(), String> {
+    fn start(&self, app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), String> {
         let data_dir = app.path().app_data_dir().ok();
         // what the socket's handlers know of the app (`ipc.rs`): where the settings are, and the
         // secrets seam
@@ -105,6 +111,7 @@ impl<R: Runtime> Feature<R> for Skills {
             "skills.allowances",
             std::sync::Arc::new(secrets::AllowFollower(secrets::allowances_of(app))),
         );
+        start_claude_folder(app, scope)?;
         points::provide(app, &USER_SKILLS, ID, move |ask| {
             Some(crate::skills_state::read_switches(
                 &ask.root,
@@ -113,6 +120,90 @@ impl<R: Runtime> Feature<R> for Skills {
         });
         Ok(())
     }
+
+    /// A vault was opened (or the feature started with it open): its `.claude/skills` follows the
+    /// setting.
+    fn on_workspace_open(&self, app: &AppHandle<R>, window: &crate::features::WindowCtx<'_>) {
+        if let (Some(root), Some(q)) = (window.root, app.try_state::<claude_folder::Queue>()) {
+            q.ask(root);
+        }
+    }
+
+    /// The feature switches off: what Writer made in `.claude/skills` goes, whatever the setting
+    /// says (nothing hands skills over while Skills is off), and no queued refresh runs after.
+    /// Not called at app exit.
+    fn stop(&self, app: &AppHandle<R>) {
+        let (Ok(data_dir), Some(q)) = (
+            app.path().app_data_dir(),
+            app.try_state::<claude_folder::Queue>(),
+        ) else {
+            return;
+        };
+        let roots = app
+            .try_state::<crate::state::AppState>()
+            .map(|s| s.open_roots())
+            .unwrap_or_default();
+        q.stop(&roots, &data_dir);
+    }
+}
+
+/// Starts what keeps `.claude/skills` at the switches: one thread that refreshes the vaults asked
+/// for once a burst of changes is quiet, fed by the watcher's paths and by the vault-open hook, and
+/// the answer to git's `git.ignore-lines`.
+fn start_claude_folder<R: Runtime>(app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), String> {
+    let Ok(data_dir) = app.path().app_data_dir() else {
+        return Ok(()); // a runtime with no app data folder (tests) has nothing to keep
+    };
+    if app.try_state::<claude_folder::Queue>().is_none() {
+        app.manage(claude_folder::Queue::default());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.state::<claude_folder::Queue>().start(tx.clone());
+    {
+        let handle = app.clone();
+        scope
+            .spawn("skills-claude-folder", move |token| {
+                claude_folder::work(
+                    rx,
+                    || token.is_cancelled(),
+                    |root| {
+                        if let Some(q) = handle.try_state::<claude_folder::Queue>() {
+                            q.refresh(root, &data_dir, &[], false);
+                        }
+                    },
+                )
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    let handle = app.clone();
+    scope
+        .observe(Box::new(move |_label, root, paths, _own| {
+            // only a change that can change what is wanted, and only while the setting is on:
+            // turning it off is its own refresh (the page's apply)
+            let Ok(dir) = handle.path().app_data_dir() else {
+                return;
+            };
+            let Some(q) = handle.try_state::<claude_folder::Queue>() else {
+                return;
+            };
+            if paths.iter().any(|p| q.relevant(root, p))
+                && crate::managed_skills::claude_folder::setting_on(&dir)
+            {
+                q.ask(root);
+            }
+        }))
+        .map_err(|e| e.to_string())?;
+    // the links git keeps out of sync, asked for by git on its own pass
+    let handle = app.clone();
+    points::provide(app, &IGNORE_LINES, ID, move |ask| {
+        let q = handle.try_state::<claude_folder::Queue>()?;
+        Some(match q.ignore_lines(&ask.root) {
+            Some((lines, generation)) => IgnoreAnswer::Lines { lines, generation },
+            // no refresh has looked at this vault yet: git keeps what it has
+            None => IgnoreAnswer::NotYet,
+        })
+    });
+    Ok(())
 }
 
 #[cfg(test)]

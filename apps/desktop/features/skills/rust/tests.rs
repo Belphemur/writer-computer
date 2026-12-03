@@ -169,7 +169,7 @@ fn reach(
     data: &std::path::Path,
     switches: &Switches,
 ) -> (Vec<String>, String, String) {
-    let folder = user_skills_folder(data, root, None, None, switches)
+    let folder = user_skills_folder(data, root, None, None, switches, &ClaudeAdapter)
         .unwrap()
         .folder;
     let Some(f) = folder else {
@@ -325,7 +325,10 @@ fn settings_lists_one_row_per_skill_with_the_claude_twin_beside_it() {
         )
         .unwrap();
     }
-    let inv = core::inventory(&root, None, None, None, &|_| None).unwrap();
+    let inv = core::inventory(&root, None, None, None, &|_| None, &|all, bundled| {
+        crate::agent::skills::native_refusals(all, bundled)
+    })
+    .unwrap();
     let mut names: Vec<(&str, bool)> = inv
         .rows
         .iter()
@@ -343,5 +346,47 @@ fn settings_lists_one_row_per_skill_with_the_claude_twin_beside_it() {
     assert_eq!(
         pair.also_in_claude.as_ref().map(|t| t.relation),
         Some(crate::agent::skills::TwinRelation::Same)
+    );
+}
+
+/// The rows say what the active backend refuses: a pair whose `.claude` copy is invalid holds the
+/// handed skill back for Claude (it refuses the name), not for a backend that hands everything.
+#[test]
+fn the_held_back_line_follows_the_active_backends_refusals() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let write = |base: &str, description: &str| {
+        let d = root.join(base).join("x");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(
+            d.join("SKILL.md"),
+            format!("---\nname: x\ndescription: {description}\n---\nbody\n"),
+        )
+        .unwrap();
+    };
+    write(".agents/skills", "does a thing");
+    // the `.claude` copy differs and has no description: invalid
+    write(".claude/skills", "");
+    let held = |refusals: &dyn Fn(
+        &[crate::agent::skills::DiskSkill],
+        &[String],
+    ) -> crate::agent::skills::Refusals| {
+        let inv = core::inventory(&root, None, None, None, &|_| None, refusals).unwrap();
+        inv.rows
+            .iter()
+            .find(|r| !r.skill.native)
+            .unwrap()
+            .skill
+            .held_back
+            .clone()
+    };
+    assert_eq!(
+        held(&|all, b| crate::agent::skills::native_refusals(all, b)).as_deref(),
+        Some("the .claude copy is invalid")
+    );
+    // a backend that hands everything and refuses by rule: the handed twin is not held back
+    assert_eq!(
+        held(&|all, b| crate::agent::skills::name_keyed_refusals(all, b)),
+        None
     );
 }

@@ -31,6 +31,7 @@
 
 mod bundle;
 mod bundle_dir;
+pub mod claude_folder;
 mod migrate;
 #[cfg(test)]
 mod tests;

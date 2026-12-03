@@ -2390,3 +2390,50 @@ fn a_held_commit_is_reported_until_the_retry_time() {
     assert!(c.held(t0 + Duration::from_secs(1)));
     assert!(!c.held(t0 + SIGN_RETRY));
 }
+
+#[test]
+fn skill_links_are_exactly_the_lines_given_and_everything_else_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join(".gitignore");
+    // no block: nothing is created, whatever the lines
+    assert!(!ignore::set_skill_links(root, &[".claude/skills/a".into()]).unwrap());
+    assert!(!path.exists());
+    std::fs::write(&path, "mine\n").unwrap();
+    assert!(!ignore::set_skill_links(root, &[".claude/skills/a".into()]).unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine\n");
+    // git's own setup writes the block
+    ignore::ensure(root).unwrap();
+    let set_up = std::fs::read_to_string(&path).unwrap();
+    // nothing to add and nothing of ours to drop: the file is not touched
+    assert!(!ignore::set_skill_links(root, &[]).unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), set_up);
+    let links = vec![
+        ".claude/skills/b".to_string(),
+        ".claude/skills/a".to_string(),
+        "P/.claude/skills/.writer-managed".to_string(),
+    ];
+    assert!(ignore::set_skill_links(root, &links).unwrap());
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("mine\n"));
+    let block = ignore::block_lines(&text);
+    assert!(
+        block.contains(&".claude/skills/a") && block.contains(&"P/.claude/skills/.writer-managed")
+    );
+    // idempotent, and the normal ensure keeps them
+    assert!(!ignore::set_skill_links(root, &links).unwrap());
+    assert!(!ignore::ensure(root).unwrap());
+    // a plugin line survives; a removed link goes; the user's lines are untouched
+    ignore::add_line(root, ".obsidian/plugins/x/data.json").unwrap();
+    assert!(ignore::set_skill_links(root, &[".claude/skills/a".into()]).unwrap());
+    let text = std::fs::read_to_string(&path).unwrap();
+    let block = ignore::block_lines(&text);
+    assert!(block.contains(&".obsidian/plugins/x/data.json"));
+    assert!(block.contains(&".claude/skills/a") && !block.contains(&".claude/skills/b"));
+    assert!(text.starts_with("mine\n"));
+    // no links left: the lines go
+    assert!(ignore::set_skill_links(root, &[]).unwrap());
+    assert!(!std::fs::read_to_string(&path)
+        .unwrap()
+        .contains(".claude/skills"));
+}

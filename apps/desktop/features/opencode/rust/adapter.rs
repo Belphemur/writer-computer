@@ -140,6 +140,17 @@ impl SkillsAdapter for OpencodeAdapter {
     fn user_skill_name(&self, name: &str) -> String {
         name.to_string()
     }
+
+    /// OpenCode keys skills by bare name, so a skill seen twice is one skill; it is refused by a
+    /// `permission.skill` rule: the global skills it would load by itself and the `.claude`
+    /// skills that are off or invalid (the same rule the vault's skills already use).
+    fn refusals(
+        &self,
+        all: &[crate::agent::skills::DiskSkill],
+        bundled: &[String],
+    ) -> crate::agent::skills::Refusals {
+        crate::agent::skills::name_keyed_refusals(all, bundled)
+    }
 }
 
 impl RoleAdapter for OpencodeAdapter {
@@ -342,6 +353,21 @@ mod tests {
         }
         // the search line names OpenCode's spelling of Writer's tools
         assert!(text.contains("writer_search"));
+    }
+
+    #[test]
+    fn an_off_or_invalid_native_skill_is_denied_by_name_like_a_global_one() {
+        use crate::agent::skills::test_native;
+        let on = test_native("on");
+        let mut off = test_native("off");
+        off.enabled = false;
+        let mut global_off = test_native("g");
+        global_off.scope = "global";
+        global_off.native = false;
+        global_off.enabled = false;
+        let r = OpencodeAdapter.refusals(&[on, off, global_off], &[]);
+        assert_eq!(r.denied, ["g", "off"]);
+        assert!(r.unhanded.is_empty());
     }
 
     #[test]

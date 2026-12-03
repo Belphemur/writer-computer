@@ -1034,6 +1034,9 @@ pub struct ClaudeSpawn<'a> {
     /// How the bundle of Writer's skills is handed over (`SkillsAdapter::launch`): the plugin
     /// directory. `None` when the app has no bundle (tests, a failed write).
     pub skills: &'a [SkillsLaunch],
+    /// Skills to refuse by name (`SkillsAdapter::refusals`): `--disallowedTools Skill(<name>)`,
+    /// with the other deny rules.
+    pub denied_skills: &'a [String],
 }
 
 /// The `--settings` JSON that points the CLI's auto memory at `dir` (the `memory_directory`
@@ -1222,6 +1225,12 @@ pub fn build_args(spawn: &ClaudeSpawn) -> Result<Vec<String>, String> {
             crate::agent::mcp_wiring::shell_deny_patterns(spawn.mcp)
                 .iter()
                 .filter_map(|p| shell.map(|s| format!("{s}({p})"))),
+        )
+        .chain(
+            spawn
+                .denied_skills
+                .iter()
+                .map(|n| ClaudeAdapter::deny_skill(n)),
         )
         .collect();
     for (flag, rules) in [("--allowedTools", &allowed), ("--disallowedTools", &denied)] {
@@ -2832,6 +2841,7 @@ mod tests {
                 memory_dir: None,
                 mcp: None,
                 skills,
+                denied_skills: &[],
             })
         };
         let with = argv(std::slice::from_ref(&launch)).unwrap();
@@ -2884,6 +2894,7 @@ mod tests {
             memory_dir: None,
             mcp: None,
             skills: &[],
+            denied_skills: &[],
         })
         .unwrap();
         assert_eq!(&args[..3], ["-p", "--input-format", "stream-json"]);
@@ -2917,6 +2928,7 @@ mod tests {
             memory_dir: None,
             mcp: None,
             skills: &[],
+            denied_skills: &[],
         })
         .unwrap();
         assert!(resumed.contains(&"--resume".to_string()));
@@ -2945,6 +2957,7 @@ mod tests {
                 memory_dir: None,
                 mcp: None,
                 skills: &[],
+                denied_skills: &[],
             })
             .unwrap();
             let at = args.iter().position(|a| a == "--thinking-display");
@@ -2970,6 +2983,7 @@ mod tests {
             memory_dir: None,
             mcp: None,
             skills: &[],
+            denied_skills: &[],
         })
         .unwrap();
         let pos = |f: &str| args.iter().position(|a| a == f).unwrap();
@@ -2996,6 +3010,7 @@ mod tests {
                 memory_dir: None,
                 mcp: None,
                 skills: &[],
+                denied_skills: &[],
             })
         };
         assert!(bad(&|_| {}, SessionRef::New("not-a-uuid".into())).is_err());
@@ -3081,6 +3096,7 @@ mod tests {
                 memory_dir: None,
                 mcp: None,
                 skills: &[],
+                denied_skills: &[],
             })
             .unwrap()
         };
@@ -3120,6 +3136,7 @@ mod tests {
                 memory_dir: None,
                 mcp,
                 skills: &[],
+                denied_skills: &[],
             })
             .unwrap()
         };
@@ -3183,6 +3200,7 @@ mod tests {
             memory_dir: None,
             mcp: Some(&bad),
             skills: &[],
+            denied_skills: &[],
         })
         .is_err());
     }
@@ -3210,6 +3228,7 @@ mod tests {
                 memory_dir: None,
                 mcp,
                 skills: &[],
+                denied_skills: &[],
             })
             .unwrap()
         };
@@ -3286,6 +3305,7 @@ mod tests {
                 memory_dir,
                 mcp: None,
                 skills: &[],
+                denied_skills: &[],
             })
             .unwrap()
         };

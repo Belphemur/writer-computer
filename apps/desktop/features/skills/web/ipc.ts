@@ -18,6 +18,7 @@ export type SkillRow = wire.SkillRow;
 export type Inventory = wire.Inventory;
 export type ClaudeTwin = wire.ClaudeTwin;
 export type TwinRelation = wire.TwinRelation;
+export type ClaudeFolderPending = wire.Pending;
 
 /** Every skill Settings lists. */
 export function skillsInventory(): Promise<Inventory> {
@@ -100,4 +101,17 @@ export function skillsAllowances(): Promise<Allowance[]> {
 /** Revokes one: the skill asks again on its next run. */
 export async function skillsAllowanceRevoke(key: string): Promise<void> {
   await commands.skillsAllowanceRevoke(key);
+}
+
+/** What waits for the user in `.claude/skills`: the links turning on would replace, the folders
+ *  left as they are, and the skills not linked. */
+export function skillsClaudeFolderPlan(): Promise<ClaudeFolderPending> {
+  return commands.skillsClaudeFolderPlan();
+}
+
+/** Brings `.claude/skills` to what the setting says (call it right after writing the setting).
+ *  `confirmed`: the folders (labels as the plan gave them) the user agreed to replace; any other
+ *  link stays and is named. Reaches every open vault. */
+export function skillsClaudeFolderApply(confirmed: string[]): Promise<ClaudeFolderPending> {
+  return commands.skillsClaudeFolderApply(confirmed);
 }

@@ -69,12 +69,14 @@ export interface Issue {
   action?: "ask-script" | "remove-claude";
 }
 
-/** The line under a paired row. A switch here does not stop Claude loading its own `.claude`
- *  copy, and the line says so. The only place this wording lives. */
+/** The line under a paired row. Writer's chats hand the pair once and refuse it by name when the
+ *  switch is off, so the line only says where the other copy is. The only place this wording lives. */
+export const CLAUDE_RUNS_COPY = "Claude runs the .claude copy";
+
 export const TWIN_LINES = {
-  linked: "linked in .claude, Claude loads it",
-  same: "also in .claude: same, Claude loads that copy",
-  differs: "also in .claude: differs, Claude loads that copy",
+  linked: "linked in .claude",
+  same: "also in .claude: same",
+  differs: "also in .claude: differs",
 } as const;
 
 /** A skill folder as shown: a global one by its place under `~`, never an absolute home path. */
@@ -106,18 +108,17 @@ export function deleteNote(row: SkillRow): string | null {
 }
 
 /** The lines under a row: its findings (errors first, in the danger colour; hints in grey) and,
- *  for a skill that is also in `.claude/skills`, how the two relate. A `.claude` skill is read by
- *  Claude whatever the validator says, so its errors are not "not loaded". */
+ *  for a skill that is also in `.claude/skills`, how the two relate. An invalid skill is not
+ *  loaded, a `.claude` one included: Writer's chats refuse it by name. */
 export function issues(row: SkillRow): Issue[] {
   const s = row.skill;
   const out: Issue[] = [];
   const mine = s.writable;
   for (const f of s.findings.filter((f) => f.severity === "error")) {
-    out.push({
-      tone: "error",
-      text: !s.native ? `Not loaded: ${f.message}` : f.message,
-    });
+    out.push({ tone: "error", text: `Not loaded: ${f.message}` });
   }
+  // a native copy of its name is refused at launch, and the name with it
+  if (s.heldBack) out.push({ tone: "error", text: `Not loaded: ${s.heldBack}` });
   const twin = s.alsoInClaude;
   if (twin) {
     out.push({
@@ -125,6 +126,14 @@ export function issues(row: SkillRow): Issue[] {
       text: TWIN_LINES[twin.relation],
       action: twin.relation !== "linked" && s.scope !== "global" ? "remove-claude" : undefined,
     });
+    // two different copies, the `.claude` one valid: Claude loads that one, not this one
+    if (
+      twin.relation === "differs" &&
+      s.enabled &&
+      !twin.findings.some((f) => f.severity === "error")
+    ) {
+      out.push({ tone: "hint", text: CLAUDE_RUNS_COPY });
+    }
     // what is wrong in a copy that differs (the same copies have the row's own findings)
     for (const f of [...twin.findings].sort((a, b) =>
       a.severity === b.severity ? 0 : a.severity === "error" ? -1 : 1,
@@ -161,18 +170,14 @@ export function badges(row: SkillRow): { text: string; accent?: boolean }[] {
   return out;
 }
 
-/** A switch is live for a skill of Writer's storage that has no error. */
+/** A switch is live for any skill of the vault, a project or the home that has no error: Writer's
+ *  chats refuse a `.claude/skills` one by name when it is off. */
 export function switchState(row: SkillRow): { on: boolean; disabled: boolean } {
   const s = row.skill;
   return { on: s.enabled && !hasError(s.findings), disabled: hasError(s.findings) };
 }
 
-/** A `.claude/skills` skill is loaded by Claude itself: it has a label, not a switch. */
-export function loadedByClaude(row: SkillRow): boolean {
-  return row.skill.native && row.skill.scope !== "writer";
-}
-
 /** Moving a `.claude` skill to `.agents` is offered unless it is global (outside the vault). */
 export function canMove(row: SkillRow): boolean {
-  return loadedByClaude(row) && row.skill.scope !== "global";
+  return row.skill.native && row.skill.scope !== "writer" && row.skill.scope !== "global";
 }

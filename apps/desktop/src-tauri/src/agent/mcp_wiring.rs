@@ -290,6 +290,14 @@ impl crate::agent::skills_wiring::SkillsAdapter for FakeAdapter {
     fn user_skill_name(&self, name: &str) -> String {
         format!("fake-user/{name}")
     }
+
+    fn refusals(
+        &self,
+        _: &[crate::agent::skills::DiskSkill],
+        _: &[String],
+    ) -> crate::agent::skills::Refusals {
+        crate::agent::skills::Refusals::default()
+    }
 }
 
 #[cfg(test)]

@@ -45,16 +45,7 @@ impl Host for TauriHost {
     }
 
     fn open_vaults(&self) -> Vec<PathBuf> {
-        let state = self.app.state::<AppState>();
-        let mut roots: Vec<PathBuf> = state
-            .labels()
-            .iter()
-            .filter_map(|label| state.get(label))
-            .filter_map(|window| window.workspace_root.read().clone())
-            .collect();
-        roots.sort();
-        roots.dedup();
-        roots
+        self.app.state::<AppState>().open_roots()
     }
 
     fn feature_live(&self, id: &str) -> bool {

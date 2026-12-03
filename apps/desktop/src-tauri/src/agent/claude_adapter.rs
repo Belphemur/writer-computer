@@ -11,6 +11,7 @@ use super::roles::{
     backend_name, delegation_sentence, leak_read_tools, offered_roles, role_prompt, role_tools,
     CapabilitySupport, RenderInput, Rendered, RenderedRole, RoleAdapter,
 };
+use super::skills::{native_refusals, DiskSkill, Refusals};
 use super::skills_wiring::{SkillsAdapter, SkillsLaunch};
 use super::subagents::role_model;
 use super::tool_table::{Role, ToolTable};
@@ -135,6 +136,20 @@ impl SkillsAdapter for ClaudeAdapter {
     fn user_skill_name(&self, name: &str) -> String {
         format!("{USER_PLUGIN_NAME}:{name}")
     }
+
+    /// Claude loads the vault's and the project's `.claude/skills` itself, and `Skill(<name>)`
+    /// stops every skill of that name (probed), so an off or invalid native skill is refused and
+    /// nothing of its name is handed.
+    fn refusals(&self, all: &[DiskSkill], bundled: &[String]) -> Refusals {
+        native_refusals(all, bundled)
+    }
+}
+
+impl ClaudeAdapter {
+    /// The `--disallowedTools` rule that refuses the skill `name`.
+    pub fn deny_skill(name: &str) -> String {
+        format!("Skill({name})")
+    }
 }
 
 impl RoleAdapter for ClaudeAdapter {
@@ -226,6 +241,38 @@ mod tests {
                 ClaudeAdapter.user_skill_name("alpha-skill"),
                 ClaudeAdapter.skill_name("beta-skill")
             ]
+        );
+    }
+
+    /// The probe of ADR 2026-12-02 Addendum (3) point 1, a real `claude` 2.1.333 in a fresh HOME
+    /// against a fake Messages API (the fixture is scrubbed): a bare `Skill(<name>)` deny stops
+    /// the native skill and also the plugin skill `skills:<name>` of the same base name. That is
+    /// why Writer refuses a native skill that is off or invalid by name and hands nothing of that
+    /// name (the refusal would stop it), and does not hand a skill a native folder already loads
+    /// (it would load twice). This pins the fixture's facts and that the adapter acts on them.
+    #[test]
+    fn the_probe_shows_a_skill_deny_stops_every_skill_of_the_name_so_none_of_a_refused_name_is_handed(
+    ) {
+        let probe: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/claude-skill-deny-probe.json")).unwrap();
+        let calls = probe["calls"].as_object().unwrap();
+        let outcome = |k: &str| calls[k]["deny"].as_str().unwrap();
+        assert_eq!(outcome("proj-skill (project native)"), "blocked");
+        assert_eq!(
+            outcome("skills:proj-skill (plugin skill, same base name as a denied native)"),
+            "blocked",
+            "the probe no longer shows what the decision rests on"
+        );
+        assert_eq!(ClaudeAdapter::deny_skill("proj-skill"), "Skill(proj-skill)");
+        // the adapter never hands a name it refuses, and refuses only natives that are off
+        let mut off = crate::agent::skills::test_native("proj-skill");
+        off.enabled = false;
+        let on = crate::agent::skills::test_native("kept");
+        let r = ClaudeAdapter.refusals(&[off, on], &[]);
+        assert_eq!(r.denied, ["proj-skill"]);
+        assert!(
+            r.unhanded.contains(&"proj-skill".to_string())
+                && r.unhanded.contains(&"kept".to_string())
         );
     }
 

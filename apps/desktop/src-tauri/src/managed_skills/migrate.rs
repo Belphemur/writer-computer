@@ -11,8 +11,11 @@
 //! installs is deleted; an edited one, or one of an older version, goes to the Trash (and stays when
 //! the Trash fails). Unmarked folders, adopted skills (marker removed), unlisted files and anything
 //! behind a link that leaves the vault are never touched.
-//! A link into the vault is followed to the real folder (the marker code's `managed_folders`,
-//! `fs_entry`'s rule); nothing is removed through a link inside a skill folder. Tauri-free.
+//! Nothing is removed or moved through a link (ADR 2026-12-02 (3) point 2): a folder is acted on
+//! only by a path with no link in it, so a `.claude/skills` linked to `.agents/skills` never
+//! reaches into the folder it points to, and a folder reachable only through a link stays (kept).
+//! The one exception to leaving links alone is a dangling link entry to a folder just removed,
+//! which goes itself (`remove_file` on a link never touches its target). Tauri-free.
 //!
 //! The record of the vaults already migrated is Writer's own file in the app data
 //! (`agent-skills/migrated.json`, keyed by the vault's canonical path), never in the vault.
@@ -66,17 +69,33 @@ pub fn remove_vault_copies(root: &Path, trash: Trash<'_>) -> Result<Cleanup, Str
 
 /// [`remove_vault_copies`] with `SYNC_LOCK` held by the caller.
 fn cleanup_locked(root: std::path::PathBuf, trash: Trash<'_>) -> Cleanup {
-    // by real folder: `.claude/skills` linked to `.agents/skills` lists one folder twice
+    // Only a folder reached by a path with no link in it is acted on (ADR 2026-12-02 (3) point 2):
+    // `.claude/skills` linked to `.agents/skills` lists one folder twice, and the copy reached
+    // through the link is never the one that is removed. A folder reachable only through a link
+    // (a linked skills folder, a per-skill link) stays, counted as kept.
     let mut by_real: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut via_link: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for d in managed_folders(&root) {
-        by_real.entry(d.real).or_default().push(d.listed);
+        let direct = d.listed == d.real
+            && crate::fs_entry::symlink_in_path(&root, Path::new(&d.listed)).is_none();
+        if direct {
+            by_real.entry(d.real).or_default();
+        } else {
+            via_link.entry(d.real).or_default().push(d.listed);
+        }
+    }
+    let mut out = Cleanup::default();
+    for (real, listed) in via_link {
+        match by_real.get_mut(&real) {
+            Some(links) => links.extend(listed),
+            None => out.kept += 1,
+        }
     }
     let v = Vault {
         root,
         mode: Mode::Apply,
     };
     let disposal = Disposal::TrashUnlessCurrent(trash);
-    let mut out = Cleanup::default();
     for (real, listed) in by_real {
         let step = v
             .confine(&real)
@@ -94,10 +113,14 @@ fn cleanup_locked(root: std::path::PathBuf, trash: Trash<'_>) -> Cleanup {
         match step {
             Ok(abs) if std::fs::symlink_metadata(&abs).is_err() => {
                 out.removed += 1;
-                // links to the folder now dangle: the link itself goes, never anything behind it
-                for l in listed.iter().filter(|l| **l != real) {
+                // a link to the folder now dangles: the link entry itself goes (only one whose
+                // own folder has no link in its path), never anything behind it
+                for l in &listed {
                     let at = v.root.join(l);
-                    if std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
+                    let parent_rel = Path::new(l).parent().unwrap_or(Path::new(""));
+                    if crate::fs_entry::symlink_in_path(&v.root, parent_rel).is_none()
+                        && std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink())
+                    {
                         let _ = std::fs::remove_file(at);
                     }
                 }

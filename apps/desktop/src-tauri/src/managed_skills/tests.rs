@@ -1242,7 +1242,7 @@ fn a_trash_that_refuses_keeps_the_file_and_counts_it_kept_not_failed() {
 
 #[cfg(unix)]
 #[test]
-fn cleanup_goes_through_an_in_vault_link_and_drops_the_link_it_emptied() {
+fn cleanup_never_goes_through_a_link_and_keeps_what_only_a_link_reaches() {
     let (_t, root) = vault();
     sync(&root, Mode::Apply).unwrap();
     // `.claude/skills` is a link to `.agents/skills`, and one skill is linked by name
@@ -1260,14 +1260,96 @@ fn cleanup_goes_through_an_in_vault_link_and_drops_the_link_it_emptied() {
     .unwrap();
     let n = all_skills().count();
     let c = cleanup(&root, &FakeTrash::new());
-    assert_eq!((c.removed, c.failed), (n + 1, 0), "{c:?}");
-    assert!(skill_dirs(&root, ".agents/skills").is_empty());
-    assert!(!root.join("Shared/writer-extra").exists());
+    // the bundled copies are `.agents/skills` folders reached by their own path, once each; the
+    // marked folder behind the per-skill link is only reachable through a link: kept
+    assert_eq!(
+        c,
+        Cleanup {
+            removed: n,
+            kept: 1,
+            failed: 0
+        },
+        "{c:?}"
+    );
+    assert!(root.join("Shared/writer-extra/SKILL.md").is_file());
     assert!(
-        fs::symlink_metadata(root.join(".agents/skills/writer-extra")).is_err(),
-        "the dangling link went"
+        fs::symlink_metadata(root.join(".agents/skills/writer-extra"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
     );
     // the linked skills folder itself is the user's: it stays
+    assert!(fs::symlink_metadata(root.join(".claude/skills"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}
+
+/// The data-loss guard of ADR 2026-12-02 (3) point 2: with the skills folder itself a link, a
+/// marked Writer copy inside the folder it points to is not Writer's to remove, and the user's
+/// own skills beside it are never touched.
+#[cfg(unix)]
+#[test]
+fn a_linked_skills_folder_with_a_marked_copy_inside_is_left_whole() {
+    let (_t, root) = vault();
+    fs::create_dir_all(root.join(".claude")).unwrap();
+    let name = all_skills().next().unwrap().name;
+    touch(
+        &root,
+        "LLM-Agents/skills/mine/SKILL.md",
+        "---\nname: mine\n---\nmine\n",
+    );
+    touch(
+        &root,
+        &format!("LLM-Agents/skills/{name}/SKILL.md"),
+        &marked(name, BUNDLE_VERSION, &[]),
+    );
+    link("../LLM-Agents/skills", &root.join(".agents/skills"));
+    link("../LLM-Agents/skills", &root.join(".claude/skills"));
+    let before = snapshot(&root.join("LLM-Agents"));
+    let trash = FakeTrash::new();
+    let c = cleanup(&root, &trash);
+    assert_eq!((c.removed, c.failed), (0, 0), "{c:?}");
+    assert_eq!(
+        snapshot(&root.join("LLM-Agents")),
+        before,
+        "touched through a link"
+    );
+    assert!(trash.taken().is_empty());
+    for base in [".agents", ".claude"] {
+        assert!(fs::symlink_metadata(root.join(base).join("skills"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+}
+
+/// `.claude/skills` linked to a real `.agents/skills`: Writer's marked copy is removed by its own
+/// `.agents` path; the user's skills and both folders stay.
+#[cfg(unix)]
+#[test]
+fn a_claude_link_to_agents_skills_removes_the_marked_copy_by_its_own_path_only() {
+    let (_t, root) = vault();
+    let name = all_skills().next().unwrap().name;
+    touch(
+        &root,
+        ".agents/skills/mine/SKILL.md",
+        "---\nname: mine\n---\nmine\n",
+    );
+    touch(
+        &root,
+        &format!(".agents/skills/{name}/SKILL.md"),
+        &marked(name, BUNDLE_VERSION, &[]),
+    );
+    link("../.agents/skills", &root.join(".claude/skills"));
+    let trash = FakeTrash::new();
+    let c = cleanup(&root, &trash);
+    assert_eq!((c.removed, c.kept, c.failed), (1, 0, 0), "{c:?}");
+    assert_eq!(
+        read(&root, ".agents/skills/mine/SKILL.md"),
+        "---\nname: mine\n---\nmine\n"
+    );
+    assert!(!root.join(format!(".agents/skills/{name}")).exists());
     assert!(fs::symlink_metadata(root.join(".claude/skills"))
         .unwrap()
         .file_type()

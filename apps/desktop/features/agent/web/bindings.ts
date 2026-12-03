@@ -631,15 +631,24 @@ export type DiskSkill = {
 	dir: string,
 	/**  The project folder a `project` skill belongs to (vault-relative), else `None`. */
 	project: string | null,
-	/**  Lives in `.claude/skills`: Claude loads it itself and the switch cannot stop it. */
+	/**
+	 *  Lives in `.claude/skills`: Claude loads it itself, so Writer refuses it by name at launch
+	 *  when it is off or invalid (`native_refusals`), and does not hand a skill of the same name.
+	 */
 	native: boolean,
 	/**
 	 *  The switch: on unless `.writer/skills.json` (or the device's file for a global skill) says
-	 *  off. Always true for a native or a bundled skill.
+	 *  off. Always true for a bundled skill.
 	 */
 	enabled: boolean,
 	/**  What the validator found (errors: not loaded; hints: loaded). */
 	findings: Finding[],
+	/**
+	 *  Why a skill that is on and valid is still not loaded in Writer's chats: the backend's own
+	 *  copy of its name (a `.claude/skills` one) is off or invalid, and the name is refused
+	 *  ([`fill_held_back`], from the same [`Refusals`] a launch uses). `None` otherwise.
+	 */
+	heldBack: string | null,
 	/**  The secrets it needs, by name (`metadata.writer-secrets`). */
 	secrets: string[],
 	hasScripts: boolean,

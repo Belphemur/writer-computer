@@ -1,0 +1,39 @@
+{
+  "claude": "2.1.333",
+  "method": "A real `claude -p` in a fresh HOME (no login: ANTHROPIC_BASE_URL is a local fake Messages API that answers one Skill tool call per run and records the tool_result; no network), cwd a synthetic project, synthetic skills only: user-native `user-skill` and `shared-name` in ~/.claude/skills, project-native `proj-skill` and `keep-skill` in .claude/skills, and a second --plugin-dir named `skills` holding `proj-skill` and `shared-name`. One run per (skill called, deny list). The deny list was `--disallowedTools Skill(proj-skill) Skill(user-skill) Skill(shared-name)` unless the case says otherwise. The files and paths of the run are not kept.",
+  "init_lists_denied_skills": true,
+  "calls": {
+    "proj-skill (project native)": {
+      "no_deny": "launched",
+      "deny": "blocked"
+    },
+    "user-skill (user native)": {
+      "no_deny": "launched",
+      "deny": "blocked"
+    },
+    "keep-skill (project native, not denied)": {
+      "no_deny": "launched",
+      "deny": "launched"
+    },
+    "shared-name (user native, plugin skill has the same base name)": {
+      "no_deny": "launched",
+      "deny": "blocked"
+    },
+    "skills:proj-skill (plugin skill, same base name as a denied native)": {
+      "no_deny": "launched",
+      "deny": "blocked"
+    },
+    "skills:shared-name (plugin skill, same base name as a denied native)": {
+      "no_deny": "launched",
+      "deny": "blocked"
+    }
+  },
+  "qualified_deny": {
+    "deny Skill(skills:shared-name), call shared-name": "launched",
+    "deny Skill(skills:shared-name), call skills:shared-name": "blocked",
+    "deny Skill(proj-skill) with --allowedTools Skill, call skills:proj-skill": "blocked",
+    "deny Skill(proj-skill*), call proj-skill": "launched",
+    "deny Skill(proj-skill*), call skills:proj-skill": "launched"
+  },
+  "result": "A bare Skill(<name>) deny stops the native project and user skill, as hoped, but it also stops the plugin skill `skills:<name>` of the same base name. So no deny can stop the native copy and keep the handed one. Writer refuses a native skill by name only when it is off or invalid, and then hands no skill of that name; a skill a native folder already loads is not handed."
+}

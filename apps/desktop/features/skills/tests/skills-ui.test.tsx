@@ -11,7 +11,11 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: (p: st
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}), emit: vi.fn() }));
 const navigateToFile = vi.fn();
 vi.mock("@/lib/link-activation", () => ({ openPath: (p: string) => navigateToFile(p) }));
-vi.mock("@/lib/tauri", () => ({ revealInFileManager: vi.fn() }));
+const confirmAction = vi.fn();
+vi.mock("@/lib/tauri", () => ({
+  revealInFileManager: vi.fn(),
+  confirmAction: (...a: unknown[]) => confirmAction(...a),
+}));
 
 const ipc = vi.hoisted(() => ({
   skillsInventory: vi.fn(),
@@ -28,6 +32,8 @@ const ipc = vi.hoisted(() => ({
   skillsFormSecretEntry: vi.fn(),
   skillsAllowances: vi.fn(),
   skillsAllowanceRevoke: vi.fn(),
+  skillsClaudeFolderPlan: vi.fn(),
+  skillsClaudeFolderApply: vi.fn(),
 }));
 vi.mock("../web/ipc", () => ipc);
 const chat = vi.hoisted(() => ({ ask: vi.fn(), available: true }));
@@ -61,6 +67,7 @@ const skill = (over: Partial<DiskSkill>): DiskSkill => ({
   native: false,
   enabled: true,
   findings: [],
+  heldBack: null,
   secrets: [],
   hasScripts: true,
   agentMade: false,
@@ -105,6 +112,8 @@ beforeEach(() => {
   ipc.skillsSecretNames.mockResolvedValue(["JIRA_SITE"]);
   ipc.skillsSetEnabled.mockResolvedValue(undefined);
   ipc.skillsAllowances.mockResolvedValue([]);
+  ipc.skillsClaudeFolderPlan.mockResolvedValue({ replace: [], refused: [], skipped: 0 });
+  ipc.skillsClaudeFolderApply.mockResolvedValue({ replace: [], refused: [], skipped: 0 });
   ipc.skillsAllowanceRevoke.mockResolvedValue(undefined);
   ipc.skillsMoveToAgents.mockResolvedValue(".agents/skills/b");
   container = document.createElement("div");
@@ -185,9 +194,7 @@ describe("Settings > Agent > Skills", () => {
     ) as HTMLButtonElement;
     expect(bad.disabled).toBe(true);
     const native = container.querySelector('[data-skill="book-notes"]')!;
-    // no switch at all, a label instead
-    expect(native.querySelector('[role="switch"]')).toBeNull();
-    expect(native.textContent).toContain("Loaded by Claude");
+    expect((native.querySelector('[role="switch"]') as HTMLButtonElement).disabled).toBe(false);
     expect(native.textContent).toContain(".claude");
     // Writer's own: read-only, no switch
     const writer = container.querySelector('[data-skill="writer-python"]')!;
@@ -474,6 +481,134 @@ describe("One row per skill", () => {
     await act(async () => deleteItem().click());
     expect(document.querySelector('[role="alertdialog"]')).toBeNull();
     expect(ipc.skillsDelete).toHaveBeenCalledWith(".agents/skills/pair");
+  });
+});
+
+describe("Settings > Agent > Skills, switches and Claude Code outside Writer", () => {
+  const FOLDER = "workspace.claude-skills-folder";
+  const setSetting = vi.fn(async () => {});
+  const none = { replace: [], refused: [], skipped: 0 };
+  const toggle = () =>
+    container.querySelector("[data-skills-claude-folder] [role='switch']") as HTMLButtonElement;
+  const status = () => container.querySelector("[data-skills-claude-folder-status]");
+
+  beforeEach(() => {
+    setSetting.mockClear();
+    useSettingsStore.setState({ settings: { [FOLDER]: false }, setSetting });
+    ipc.skillsInventory.mockResolvedValue({ projects: [], rows: [] });
+    ipc.skillsClaudeFolderPlan.mockResolvedValue(none);
+    ipc.skillsClaudeFolderApply.mockResolvedValue(none);
+    confirmAction.mockResolvedValue(true);
+  });
+
+  it("says in one line where the switches apply", async () => {
+    await mount(<SkillsSection />);
+    const line = container.querySelector("[data-skills-scope-line]")!;
+    expect(line.textContent).toBe(
+      "Switches apply to agents Writer starts; with Claude Code outside Writer on, also to Claude Code in a terminal.",
+    );
+  });
+
+  it("a .claude skill has an ordinary switch and no line that says it cannot be stopped", async () => {
+    ipc.skillsInventory.mockResolvedValue({
+      projects: [],
+      rows: [
+        row({
+          name: "book-notes",
+          native: true,
+          dir: ".claude/skills/book-notes",
+          path: ".claude/skills/book-notes/SKILL.md",
+        }),
+      ],
+    });
+    await mount(<SkillsSection />);
+    const native = container.querySelector('[data-skill="book-notes"]')!;
+    expect((native.querySelector('[role="switch"]') as HTMLButtonElement).disabled).toBe(false);
+    expect(native.textContent).not.toContain("cannot stop");
+    await act(async () => (native.querySelector('[role="switch"]') as HTMLButtonElement).click());
+    expect(ipc.skillsSetEnabled).toHaveBeenCalledWith(
+      "vault",
+      ".claude/skills/book-notes",
+      "book-notes",
+      false,
+    );
+  });
+
+  it("turning it on writes the setting, then brings the folders to it, with no question when nothing is in the way", async () => {
+    await mount(<SkillsSection />);
+    await act(async () => toggle().click());
+    await flush();
+    expect(confirmAction).not.toHaveBeenCalled();
+    expect(setSetting).toHaveBeenCalledWith(FOLDER, true);
+    expect(ipc.skillsClaudeFolderApply).toHaveBeenCalledWith([]);
+  });
+
+  it("an existing link to .agents/skills is replaced only after the user confirms it, folder by folder", async () => {
+    ipc.skillsClaudeFolderPlan.mockResolvedValue({ ...none, replace: [".claude/skills"] });
+    confirmAction.mockResolvedValue(false);
+    await mount(<SkillsSection />);
+    await act(async () => toggle().click());
+    await flush();
+    expect(confirmAction).toHaveBeenCalledTimes(1);
+    expect(confirmAction.mock.calls[0]![0]).toContain(".claude/skills links to .agents/skills.");
+    expect(setSetting).not.toHaveBeenCalled();
+    expect(ipc.skillsClaudeFolderApply).not.toHaveBeenCalled();
+    confirmAction.mockResolvedValue(true);
+    await act(async () => toggle().click());
+    await flush();
+    expect(setSetting).toHaveBeenCalledWith(FOLDER, true);
+    expect(ipc.skillsClaudeFolderApply).toHaveBeenCalledWith([".claude/skills"]);
+  });
+
+  it("several links read in the plural", async () => {
+    ipc.skillsClaudeFolderPlan.mockResolvedValue({
+      ...none,
+      replace: [".claude/skills", "P/.claude/skills"],
+    });
+    await mount(<SkillsSection />);
+    await act(async () => toggle().click());
+    await flush();
+    expect(confirmAction.mock.calls[0]![0]).toContain(
+      ".claude/skills, P/.claude/skills link to .agents/skills.",
+    );
+  });
+
+  it("turning it off writes the setting and removes what Writer made, asking nothing", async () => {
+    useSettingsStore.setState({ settings: { [FOLDER]: true }, setSetting });
+    await mount(<SkillsSection />);
+    ipc.skillsClaudeFolderPlan.mockClear();
+    await act(async () => toggle().click());
+    await flush();
+    expect(ipc.skillsClaudeFolderPlan).not.toHaveBeenCalled();
+    expect(setSetting).toHaveBeenCalledWith(FOLDER, false);
+    expect(ipc.skillsClaudeFolderApply).toHaveBeenCalledWith([]);
+  });
+
+  it("one line says what was left, what was not linked and what waits, and Replace asks then applies", async () => {
+    useSettingsStore.setState({ settings: { [FOLDER]: true }, setSetting });
+    ipc.skillsClaudeFolderPlan.mockResolvedValue({
+      replace: ["P/.claude/skills"],
+      refused: [".claude/skills"],
+      skipped: 2,
+    });
+    await mount(<SkillsSection />);
+    const line = status()!;
+    expect(line.textContent).toContain("Left as it is: .claude/skills.");
+    expect(line.textContent).toContain("2 skills not linked: something else is there.");
+    expect(line.textContent).toContain("P/.claude/skills links to .agents/skills.");
+    const replace = [...line.querySelectorAll("button")].find((b) => b.textContent === "Replace")!;
+    await act(async () => (replace as HTMLButtonElement).click());
+    await flush();
+    expect(ipc.skillsClaudeFolderApply).toHaveBeenCalledWith(["P/.claude/skills"]);
+  });
+
+  it("shows no line when everything is as asked, or the setting is off", async () => {
+    await mount(<SkillsSection />);
+    expect(status()).toBeNull();
+    useSettingsStore.setState({ settings: { [FOLDER]: false }, setSetting });
+    ipc.skillsClaudeFolderPlan.mockResolvedValue({ ...none, refused: ["x"] });
+    await mount(<SkillsSection />);
+    expect(status()).toBeNull();
   });
 });
 

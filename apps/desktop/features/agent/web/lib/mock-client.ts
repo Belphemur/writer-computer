@@ -239,6 +239,7 @@ export function createMockAgentClient(opts: MockOptions): AgentClient & {
         native: true,
         enabled: true,
         findings: [],
+        heldBack: null,
         secrets: [],
         hasScripts: false,
         agentMade: false,
