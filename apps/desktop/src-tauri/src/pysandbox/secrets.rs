@@ -10,6 +10,7 @@ pub const CONSUMER: Consumer = Consumer {
     id: crate::secret_consumers::AGENT,
     label: "Agent",
     check: check_agent_secret,
+    scoped_by_project: true,
 };
 
 /// The agent's rule for a secret (`shared/secret-rules.json`): an env-shaped name the sandbox does

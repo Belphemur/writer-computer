@@ -24,6 +24,8 @@ const ipc = vi.hoisted(() => ({
   skillsSecretNames: vi.fn(),
   skillsReviewGet: vi.fn(),
   skillsReviewAnswer: vi.fn(),
+  skillsOpenSecretEntry: vi.fn(),
+  skillsFormSecretEntry: vi.fn(),
   skillsAllowances: vi.fn(),
   skillsAllowanceRevoke: vi.fn(),
 }));
@@ -43,7 +45,6 @@ import { SkillsSection } from "../web/components/skills-section";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const SENTINEL = "s3cr3t-SENTINEL-value";
 const LIMITS = { name: 64, description: 1024 };
 let container: HTMLElement;
 let root: Root;
@@ -551,11 +552,12 @@ describe("the New skill form", () => {
     expect(container.textContent).toContain("3/1024");
   });
 
-  it("Create sends the typed value of a secret that is not stored, none for one that is, then opens SKILL.md", async () => {
+  it("Create sends the names of the secrets, never a value, and the row's Save… opens the entry window", async () => {
     ipc.skillsCreate.mockResolvedValue({
       path: ".agents/skills/jira-sprint/SKILL.md",
       dir: ".agents/skills/jira-sprint",
     });
+    ipc.skillsFormSecretEntry.mockResolvedValue(undefined);
     const done = vi.fn();
     await mount(<NewSkillForm projects={[]} onDone={done} />);
     await fill();
@@ -567,17 +569,20 @@ describe("the New skill form", () => {
       container.querySelector('[aria-label="Secret name"]') as HTMLInputElement,
       "jira_token",
     );
-    await type(
-      container.querySelector('[aria-label="Value of JIRA_TOKEN"]') as HTMLInputElement,
-      SENTINEL,
+    // no field for a value anywhere in the form: a button opens the window for the name
+    expect(container.querySelector('input[type="password"]')).toBeNull();
+    await act(async () =>
+      (container.querySelector('[aria-label="Save JIRA_TOKEN"]') as HTMLButtonElement).click(),
     );
+    expect(ipc.skillsFormSecretEntry).toHaveBeenCalledWith("JIRA_TOKEN");
     await act(async () => (add as HTMLButtonElement).click());
     await type(
       container.querySelectorAll('[aria-label="Secret name"]')[1] as HTMLInputElement,
       "jira_site",
     );
-    // JIRA_SITE is already stored: its row says so and has no field
+    // JIRA_SITE is already stored: its row says so and has no button
     expect(container.textContent).toContain("Already stored · granted to Agent");
+    expect(container.querySelector('[aria-label="Save JIRA_SITE"]')).toBeNull();
     await act(async () =>
       container
         .querySelector("form")!
@@ -586,12 +591,7 @@ describe("the New skill form", () => {
     await flush();
     expect(ipc.skillsCreate).toHaveBeenCalledTimes(1);
     const form = ipc.skillsCreate.mock.calls[0]![0];
-    expect(form.secrets).toEqual([
-      { name: "JIRA_TOKEN", value: SENTINEL },
-      { name: "JIRA_SITE", value: null },
-    ]);
-    // the value is in no check request (those run on every keystroke): the check takes names only
-    expect(JSON.stringify(ipc.skillsCheck.mock.calls)).not.toContain(SENTINEL);
+    expect(form.secrets).toEqual(["JIRA_TOKEN", "JIRA_SITE"]);
     await act(async () => void (await new Promise((r) => setTimeout(r, 260))));
     expect(ipc.skillsCheck.mock.calls.at(-1)![0].secrets).toEqual(["JIRA_TOKEN", "JIRA_SITE"]);
     expect(navigateToFile).toHaveBeenCalledWith(".agents/skills/jira-sprint/SKILL.md");
@@ -647,7 +647,7 @@ describe("the agent's cards", () => {
     <SkillToolCard command="skill_create" input={{}} result={result} chatId="chat-1" />
   );
 
-  it("a review shows the place, every file in full, and a field only for a secret not stored", async () => {
+  it("a review shows the place, every file in full, and a Save… only for a secret not stored", async () => {
     ipc.skillsReviewGet.mockResolvedValue(preview);
     await mount(card(review()));
     expect(ipc.skillsReviewGet).toHaveBeenCalledWith("review-1");
@@ -657,19 +657,51 @@ describe("the agent's cards", () => {
     expect(text).toContain("## Steps");
     expect(text).toContain("scripts/run.py");
     expect(text).toContain("print('hello')");
-    expect(container.querySelector('[aria-label="Value of JIRA_TOKEN"]')).not.toBeNull();
-    expect(container.querySelector('[aria-label="Value of JIRA_SITE"]')).toBeNull();
+    expect(container.querySelector('[aria-label="Save JIRA_TOKEN"]')).not.toBeNull();
+    expect(container.querySelector('[aria-label="Save JIRA_SITE"]')).toBeNull();
+    // the card has no field for a value at all
+    expect(container.querySelector("input[type=password], input[type=text]")).toBeNull();
     expect(text).toContain("The agent never sees these values");
   });
 
-  it("Approve sends the typed value with the answer and nothing else carries it", async () => {
+  it("asks for the stored names of the card's own chat: a secret granted only to another project shows Save…", async () => {
+    // the app answers per project: JIRA_SITE is granted for chat P's project only
+    ipc.skillsSecretNames.mockImplementation(async (chat: string | null) =>
+      chat === "chat-P" ? ["JIRA_SITE"] : [],
+    );
+    ipc.skillsReviewGet.mockResolvedValue(preview);
+    const inChat = (chat: string) => (
+      <SkillToolCard command="skill_create" input={{}} result={review()} chatId={chat} />
+    );
+    await mount(inChat("chat-P"));
+    expect(ipc.skillsSecretNames).toHaveBeenCalledWith("chat-P");
+    expect(container.textContent).toContain("Already stored");
+    expect(container.querySelector('[aria-label="Save JIRA_SITE"]')).toBeNull();
+    await remount(inChat("chat-Q"));
+    expect(ipc.skillsSecretNames).toHaveBeenCalledWith("chat-Q");
+    expect(container.querySelector('[aria-label="Save JIRA_SITE"]')).not.toBeNull();
+    expect(container.querySelector('[aria-label="Save JIRA_TOKEN"]')).not.toBeNull();
+  });
+
+  it("Save… opens the entry window for this chat, and says why when the chat refuses", async () => {
+    ipc.skillsReviewGet.mockResolvedValue(preview);
+    ipc.skillsOpenSecretEntry.mockResolvedValueOnce(undefined);
+    await mount(card(review()));
+    const save = () =>
+      container.querySelector('[aria-label="Save JIRA_TOKEN"]') as HTMLButtonElement;
+    await act(async () => save().click());
+    expect(ipc.skillsOpenSecretEntry).toHaveBeenCalledWith("review-1", "JIRA_TOKEN", "chat-1");
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    ipc.skillsOpenSecretEntry.mockRejectedValueOnce("You already asked the user for 3 secrets");
+    await act(async () => save().click());
+    expect(container.querySelector('[role="alert"]')!.textContent).toContain("already asked");
+    expect(container.querySelector("[data-skill-card]")).not.toBeNull();
+  });
+
+  it("Approve sends the answer with no value", async () => {
     ipc.skillsReviewGet.mockResolvedValue(preview);
     ipc.skillsReviewAnswer.mockResolvedValue(undefined);
     await mount(card(review()));
-    await type(
-      container.querySelector('[aria-label="Value of JIRA_TOKEN"]') as HTMLInputElement,
-      SENTINEL,
-    );
     const btn = (t: string) =>
       [...container.querySelectorAll("button")].find(
         (b) => b.textContent === t,
@@ -680,26 +712,19 @@ describe("the agent's cards", () => {
       chat: "chat-1",
       allow: true,
       always: false,
-      secrets: [{ name: "JIRA_TOKEN", value: SENTINEL }],
     });
-    expect(container.textContent).not.toContain(SENTINEL);
     expect(container.querySelector("[data-skill-review-done]")!.textContent).toContain("Approved");
   });
 
-  it("a failed answer keeps the card open and names the secret, not the value", async () => {
+  it("a failed answer keeps the card open and says why", async () => {
     ipc.skillsReviewGet.mockResolvedValue(preview);
-    ipc.skillsReviewAnswer.mockRejectedValue("JIRA_TOKEN was not stored");
+    ipc.skillsReviewAnswer.mockRejectedValue("the review is gone");
     await mount(card(review()));
-    await type(
-      container.querySelector('[aria-label="Value of JIRA_TOKEN"]') as HTMLInputElement,
-      SENTINEL,
-    );
     const approve = [...container.querySelectorAll("button")].find(
       (b) => b.textContent === "Approve",
     ) as HTMLButtonElement;
     await act(async () => approve.click());
-    expect(container.querySelector('[role="alert"]')!.textContent).toContain("was not stored");
-    expect(container.textContent).not.toContain(SENTINEL);
+    expect(container.querySelector('[role="alert"]')!.textContent).toContain("gone");
     expect(container.querySelector("[data-skill-card]")).not.toBeNull();
   });
 
@@ -707,10 +732,6 @@ describe("the agent's cards", () => {
     ipc.skillsReviewGet.mockResolvedValue(preview);
     ipc.skillsReviewAnswer.mockResolvedValue(undefined);
     await mount(card(review()));
-    await type(
-      container.querySelector('[aria-label="Value of JIRA_TOKEN"]') as HTMLInputElement,
-      SENTINEL,
-    );
     const deny = [...container.querySelectorAll("button")].find(
       (b) => b.textContent === "Deny",
     ) as HTMLButtonElement;
@@ -755,7 +776,6 @@ describe("the agent's cards", () => {
     expect(ipc.skillsReviewAnswer.mock.calls.at(-1)![0]).toMatchObject({
       allow: true,
       always: true,
-      secrets: [],
     });
     expect(container.querySelector("[data-skill-review-done]")!.textContent).toContain("Approved");
   });

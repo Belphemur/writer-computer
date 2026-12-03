@@ -321,24 +321,53 @@ pub async fn secrets_list_ids(app: tauri::AppHandle) -> Result<Vec<String>, AppE
     blocking(move || app.state::<PluginSecrets>().list_ids().map_err(io)).await
 }
 
-/// Sets or replaces a secret from Settings > Secrets. The name follows Obsidian's rule
-/// (lowercase letters, digits and dashes) or an environment-variable name (`JIRA_TOKEN`); the one
-/// rule is `shared/secret-rules.json`, mirrored by `isValidSettingsSecretName` in the frontend.
+/// Opens the secret-entry window for a secret of Settings > Secrets (a new one or a replaced
+/// value): the value is typed THERE, in a Writer window that never loads the plugin host, and goes
+/// to the store from that window. This command takes a name and returns nothing; the main window
+/// hears `secret-entry:done` (a name and a flag) when the value is stored. The name follows
+/// Obsidian's rule (lowercase letters, digits and dashes) or an environment-variable name
+/// (`JIRA_TOKEN`); the one rule is `shared/secret-rules.json`, mirrored by
+/// `isValidSettingsSecretName` in the frontend.
 #[tauri::command]
-pub async fn secrets_set(
+pub async fn secrets_entry_open(
+    webview: tauri::Webview,
     app: tauri::AppHandle,
     id: String,
-    secret: String,
 ) -> Result<(), AppError> {
     if !is_valid_secret_name(&id) {
         return Err(io(
             "EINVAL: a secret name uses capitals, digits and underscores (JIRA_TOKEN), or lowercase letters, digits and dashes".to_string(),
         ));
     }
+    let opener = webview.label().to_string();
     blocking(move || {
-        app.state::<PluginSecrets>()
-            .user_set(&id, &secret)
-            .map_err(io)
+        let told = crate::commands::secret_entry::tell_opener(app.clone(), opener.clone());
+        crate::commands::secret_entry::open(
+            &app,
+            crate::secret_entry::Request {
+                name: Some(id),
+                suggested: None,
+                purpose: crate::secret_entry::Purpose::Settings,
+                opener,
+                prefill: None,
+                done: told,
+            },
+        )
+    })
+    .await
+}
+
+/// Settings' "all projects" on a secret the agent may use in some projects only. Asks in a native
+/// dialog first: it widens a grant, and a plugin could call this command itself.
+#[tauri::command]
+pub async fn secrets_widen_agent(app: tauri::AppHandle, id: String) -> Result<(), AppError> {
+    blocking(move || {
+        crate::secret_confirm::widen_agent(
+            &app.state::<PluginSecrets>(),
+            &*app.state::<crate::commands::confirm::ConfirmPort>().0,
+            &id,
+        )
+        .map_err(io)
     })
     .await
 }

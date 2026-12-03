@@ -7,10 +7,8 @@ import type * as wire from "./bindings";
 import { commands } from "./bindings";
 
 export type Finding = wire.Finding;
-export type FormDraft = wire.FormDraft;
 export type CheckDraft = wire.CheckDraft;
 export type Checked = wire.Checked;
-export type SecretInput = wire.SecretInput;
 export type Preview = wire.Preview;
 export type ReviewAnswer = wire.ReviewAnswer;
 export type Created = wire.Created;
@@ -32,8 +30,8 @@ export function skillsCheck(form: CheckDraft): Promise<Checked> {
   return commands.skillsCheck(form);
 }
 
-/** Writes the skill and stores the typed secrets; answers the `SKILL.md` to open. */
-export function skillsCreate(form: FormDraft): Promise<Created> {
+/** Writes the skill (its secrets are names); answers the `SKILL.md` to open. */
+export function skillsCreate(form: CheckDraft): Promise<Created> {
   return commands.skillsCreate(form);
 }
 
@@ -63,8 +61,8 @@ export function skillsRemoveClaudeCopy(dir: string): Promise<wire.TwinRelation> 
 }
 
 /** The names of the secrets stored and granted to Agent. */
-export function skillsSecretNames(): Promise<string[]> {
-  return commands.skillsSecretNames();
+export function skillsSecretNames(chatId: string | null = null): Promise<string[]> {
+  return commands.skillsSecretNames(chatId);
 }
 
 /** What the card of a pending skill write or run shows, in full. */
@@ -72,11 +70,26 @@ export function skillsReviewGet(id: string): Promise<Preview> {
   return commands.skillsReviewGet(id);
 }
 
-/** The user's answer on a card: Approve stores the typed values for the secrets the card named
- *  (to the store and nowhere else) and lets the agent's retried call through. */
-/** `true` when "Always allow" was recorded (the native dialog confirmed it). */
+/** The user's answer on a card: Approve lets the agent's retried call through. It carries no
+ *  value: a secret the card names is typed in the entry window (`skillsOpenSecretEntry`).
+ *  `true` when "Always allow" was recorded (the native dialog confirmed it). */
 export async function skillsReviewAnswer(answer: ReviewAnswer): Promise<boolean> {
   return await commands.skillsReviewAnswer(answer);
+}
+
+/** "Save…" on a secret a review card names: opens the entry window for the chat's project. Each
+ *  prompt counts against the chat's limits; the value is typed in that window, never here. */
+export async function skillsOpenSecretEntry(
+  reviewId: string,
+  name: string,
+  chatId: string | null,
+): Promise<void> {
+  await commands.skillsOpenSecretEntry(reviewId, name, chatId);
+}
+
+/** "Save…" in the New skill form: the same window, granted to the agent in every project. */
+export async function skillsFormSecretEntry(name: string): Promise<void> {
+  await commands.skillsFormSecretEntry(name);
 }
 
 /** The skills allowed to run their scripts without a card ("Always allow"), for this vault. */

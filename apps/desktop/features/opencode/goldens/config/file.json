@@ -256,6 +256,71 @@
           "action": "shell",
           "resource": "curl *",
           "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "*security *find-generic-password*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "*security *find-internet-password*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "*security *dump-keychain*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "*security *export*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "*security *unlock-keychain*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "*security -i*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "*security -qi*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "*security -vi*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "*security -q -i*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "*security -v -i*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "*secret-tool *",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "*git-credential*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "*git credential *",
+          "effect": "deny"
         }
       ]
     },

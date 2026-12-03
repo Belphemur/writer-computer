@@ -220,6 +220,8 @@ export function createMockAgentClient(opts: MockOptions): AgentClient & {
     },
     answerQuestion: async () => {},
     answerSecret: async () => {},
+    openSecretEntry: async () => {},
+    openSecretEntryWithValue: async () => {},
     answerSecretRun: async () => {},
     setPermissionMode: async () => {},
     setModel: async () => {},

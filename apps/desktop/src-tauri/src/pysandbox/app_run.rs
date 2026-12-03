@@ -32,7 +32,7 @@ pub fn online_refusal(os: crate::platform::Os, network_on: bool) -> Option<Strin
 /// The refusal text of names the agent may not use: they are unknown or not granted to the Agent.
 pub fn refusal(refused: &[String], tool: &str) -> String {
     format!(
-        "{tool} was not run: {} {} not a secret granted to the agent. The user adds a secret and turns on Agent for it in Settings > Secrets; call list_secrets for the names available",
+        "{tool} was not run: {} {} not a secret granted to the agent for this project. The user adds a secret and turns on Agent for it in Settings > Secrets, or saves it from a card in this chat; call list_secrets for the names available",
         refused.join(", "),
         if refused.len() == 1 { "is" } else { "are" }
     )
@@ -47,12 +47,19 @@ pub fn unavailable(tool: &str) -> Denied {
 
 /// The values of `names` for a run: each must be granted to the Agent, and meet the rules again at
 /// read time (a value that changed since it was granted, or a name the sandbox sets itself, is
-/// never handed over). Reads the Keychain: blocking code only. The one lookup both callers use;
-/// the approval that comes before it is theirs.
-pub fn values(host: &dyn Host, names: &[String], tool: &str) -> Result<SecretPairs, Denied> {
+/// never handed over). A secret the user granted to Agent for some projects only is refused in any
+/// other: `project` is the run's own (the chat's). Reads the Keychain: blocking code only. The one
+/// lookup both callers use; the approval that comes before it is theirs.
+pub fn values(
+    host: &dyn Host,
+    project: &std::path::Path,
+    names: &[String],
+    tool: &str,
+) -> Result<SecretPairs, Denied> {
     let store = host.secrets().ok_or_else(|| unavailable(tool))?;
+    let project = project.to_string_lossy();
     let lookup = store
-        .values_for(engine::CONSUMER.id, names)
+        .values_for(&engine::CONSUMER, Some(&project), names)
         .map_err(|_| unavailable(tool))?;
     if !lookup.refused.is_empty() {
         return Err(Denied::Refused(refusal(&lookup.refused, tool)));

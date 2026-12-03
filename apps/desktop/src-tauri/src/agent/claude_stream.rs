@@ -1219,9 +1219,7 @@ pub fn build_args(spawn: &ClaudeSpawn) -> Result<Vec<String>, String> {
         .iter()
         .cloned()
         .chain(
-            spawn
-                .mcp
-                .map_or(&[][..], |m| m.shell_denied.as_slice())
+            crate::agent::mcp_wiring::shell_deny_patterns(spawn.mcp)
                 .iter()
                 .filter_map(|p| shell.map(|s| format!("{s}({p})"))),
         )
@@ -3223,8 +3221,22 @@ mod tests {
                 .cloned()
                 .collect()
         };
-        // no patterns: only the user's rule
-        assert_eq!(deny_of(&argv(&s, Some(&wiring))), ["WebFetch"]);
+        // the keychain tools are always denied, with or without a wiring (ADR 2026-12-02, addendum 3)
+        let keychain: Vec<String> = crate::agent::mcp_wiring::KEYCHAIN_CLI_DENIED
+            .iter()
+            .map(|p| format!("Bash({p})"))
+            .collect();
+        let with_keychain = |head: &[&str]| -> Vec<String> {
+            head.iter()
+                .map(|s| s.to_string())
+                .chain(keychain.clone())
+                .collect()
+        };
+        // no patterns: the user's rule, then the keychain tools
+        assert_eq!(
+            deny_of(&argv(&s, Some(&wiring))),
+            with_keychain(&["WebFetch"])
+        );
         let denied = wiring.clone().with_shell_denied(vec![
             "python".into(),
             "python *".into(),
@@ -3233,19 +3245,29 @@ mod tests {
         let on = argv(&s, Some(&denied));
         assert_eq!(
             deny_of(&on),
-            [
+            with_keychain(&[
                 "WebFetch",
                 "Bash(python)",
                 "Bash(python *)",
                 "Bash(uv run *)"
-            ]
+            ])
         );
         assert_eq!(on.iter().filter(|a| *a == "--disallowedTools").count(), 1);
         // no user rules: the flag is only ours; no wiring: no flag when the user has none
         s.disallowed_tools = vec![];
         assert_eq!(deny_of(&argv(&s, Some(&denied)))[0], "Bash(python)");
-        assert!(!argv(&s, None).contains(&"--disallowedTools".to_string()));
-        assert!(!argv(&s, Some(&wiring)).contains(&"--disallowedTools".to_string()));
+        assert_eq!(deny_of(&argv(&s, None)), keychain);
+        assert_eq!(deny_of(&argv(&s, Some(&wiring))), keychain);
+        // in every permission mode: a deny rule is not a permission prompt
+        for mode in [
+            AgentPermissionMode::Manual,
+            AgentPermissionMode::AcceptEdits,
+            AgentPermissionMode::Auto,
+            AgentPermissionMode::DontAsk,
+        ] {
+            s.permission_mode = mode;
+            assert_eq!(deny_of(&argv(&s, None)), keychain, "{mode:?}");
+        }
     }
 
     /// The memory flag: `--settings` carries `autoMemoryDirectory` only when a memory folder is

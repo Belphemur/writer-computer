@@ -1,7 +1,7 @@
 // The remote part of Settings > Git (spec "Setup" and "Credentials"): the Remote row, "Add a
 // remote" (paste an SSH or HTTPS URL), "Sign in with GitHub" / "Sign in with Forgejo" (the forge
-// CLIs of the Rust table), the token for HTTPS remotes (the secret `features.git.token`, write-only
-// here) and where HTTPS passwords come from.
+// CLIs of the Rust table), the token for HTTPS remotes (the secret `features.git.token`, typed in
+// the secret-entry window, never here) and where HTTPS passwords come from.
 // A missing `git` says so with "Install Command Line Tools" on macOS. Terse: no prose.
 import { useEffect, useState } from "react";
 import { SettingRows } from "@/components/settings-panel/setting-rows";
@@ -9,6 +9,7 @@ import { installGitLabelForPlatform } from "@/lib/platform-labels";
 import { describeError, logger } from "@/lib/logger";
 import { detectPlatform } from "@/lib/platform";
 import { useFeatureSecretsStore } from "@/stores/feature-secrets-store";
+import { onSecretEntryDone } from "@/stores/secrets-store";
 import {
   installGit,
   removeRemote,
@@ -45,7 +46,6 @@ export function RemoteRows({ status, syncDefs }: { status: GitStatus; syncDefs: 
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const [url, setUrl] = useState("");
-  const [token, setToken] = useState("");
   const [editing, setEditing] = useState(false);
   const [machine, setMachine] = useState<Tools | null>(null);
   const [signedIn, setSignedIn] = useState<{
@@ -58,6 +58,17 @@ export function RemoteRows({ status, syncDefs }: { status: GitStatus; syncDefs: 
   useEffect(() => {
     void useFeatureSecretsStore.getState().refresh("git");
     tools().then(setMachine, () => logger.warn("git", "could not look for git and the forge CLIs"));
+    // the entry window stored the token: read which keys are set again
+    let off: (() => void) | null = null;
+    let gone = false;
+    onSecretEntryDone(() => void useFeatureSecretsStore.getState().refresh("git")).then(
+      (un) => (gone ? un() : (off = un)),
+      () => {},
+    );
+    return () => {
+      gone = true;
+      off?.();
+    };
   }, []);
 
   const run = async (action: () => Promise<GitStatus>) => {
@@ -96,14 +107,12 @@ export function RemoteRows({ status, syncDefs }: { status: GitStatus; syncDefs: 
     }
   };
 
-  const saveToken = async () => {
-    if (!token.trim()) return;
-    setBusy(true);
-    const ok = await useFeatureSecretsStore.getState().save("git", TOKEN_KEY, token.trim());
-    setToken("");
-    setBusy(false);
-    if (ok) void run(() => setCredentials("token"));
-    else setFailure("Could not save the token");
+  /** Opens the secret-entry window for the token: it is typed and stored there. */
+  const enterToken = async () => {
+    setFailure(null);
+    if (!(await useFeatureSecretsStore.getState().enter("git", TOKEN_KEY))) {
+      setFailure("Could not open the token window");
+    }
   };
 
   const showForm = !linked || editing;
@@ -209,24 +218,15 @@ export function RemoteRows({ status, syncDefs }: { status: GitStatus; syncDefs: 
             </div>
             {status.credentials === "token" && (
               <div className={`${ROW} ${DIVIDER}`}>
-                <input
-                  aria-label="Access token"
-                  type="password"
-                  autoComplete="off"
-                  className={INPUT}
-                  placeholder={
-                    tokenSet ? "Token saved (paste to replace)" : "Personal access token"
-                  }
-                  value={token}
-                  onChange={(e) => setToken(e.target.value)}
-                />
+                <span className={MUTED}>{tokenSet ? "Access token saved" : "No access token"}</span>
                 <button
                   type="button"
                   className={BUTTON}
-                  disabled={busy || !token.trim()}
-                  onClick={() => void saveToken()}
+                  aria-label={tokenSet ? "Replace access token" : "Set access token"}
+                  disabled={busy}
+                  onClick={() => void enterToken()}
                 >
-                  Save
+                  {tokenSet ? "Replace…" : "Set…"}
                 </button>
               </div>
             )}

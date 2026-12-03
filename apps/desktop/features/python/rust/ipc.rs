@@ -38,9 +38,24 @@ pub static COMMANDS: &[IpcCommand] = &[
 const MAX_REASON: usize = 400;
 const MAX_HINT: usize = 200;
 
+/// Characters that change how text reads without showing: zero-width spaces and joiners, the
+/// left-to-right and right-to-left marks, the embeddings and overrides, the isolates and the byte
+/// order mark. An agent's words on a card must read as they are written (a bidi override can make
+/// one address look like another).
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 fn plain(text: &str, max: usize) -> String {
     text.chars()
-        .filter(|c| !c.is_control() || *c == '\n')
+        .filter(|c| (!c.is_control() || *c == '\n') && !is_invisible(*c))
         .take(max)
         .collect::<String>()
         .trim()
@@ -54,11 +69,11 @@ fn store_error(_: String) -> IpcError {
     )
 }
 
-/// `chat`. The names the agent may use, each with whether the user already approved it for this
-/// chat's project. Names and a flag, never a value.
+/// `chat`. The names the agent may use in this chat's project. Names only, never a value.
 async fn list(call: Call) -> Result<Value, IpcError> {
     call.only_args(&["chat"])?;
-    // no chat to tell (a shared server with none or several turns running): the names, none marked
+    // no chat to tell (a shared server with none or several turns running): the project is
+    // unknown, so a secret limited to some projects is not listed
     let named = call.str_arg("chat")?.is_some_and(|c| !c.is_empty());
     let project = match call.chat() {
         Ok(c) => Some(c.project().to_string_lossy().into_owned()),
@@ -68,15 +83,15 @@ async fn list(call: Call) -> Result<Value, IpcError> {
     let host = call.host.clone();
     let rows = tokio::task::spawn_blocking(move || {
         let store = host.secrets().ok_or_else(|| "no store".to_string())?;
-        let mut rows = Vec::new();
-        for name in store.names_granted(engine::CONSUMER.id)? {
-            let approved = match &project {
-                Some(p) => store.approved(p, std::slice::from_ref(&name))?,
-                None => false,
-            };
-            rows.push(json!({ "name": name, "approved": approved }));
-        }
-        Ok::<_, String>(rows)
+        // without a chat to tell, the project is unknown: a secret limited to some projects is
+        // not listed (the run would refuse it)
+        Ok::<_, String>(
+            store
+                .names_granted_in(&engine::CONSUMER, project.as_deref())?
+                .into_iter()
+                .map(|name| json!({ "name": name }))
+                .collect::<Vec<_>>(),
+        )
     })
     .await
     .map_err(|_| IpcError::new(ErrorCode::Internal, "the lookup did not finish"))?
@@ -132,7 +147,12 @@ impl Approver for AppApprover {
     fn approve(&self, call: &RunCall) -> Result<SecretPairs, Denied> {
         // grants, the read-time rules and the Keychain read (`app_run::values`, shared with the
         // skills' runs), then Writer's own approval of this exact call on the chat's card
-        let values = app_run::values(self.host.as_ref(), call.names, "run_python_online")?;
+        let values = app_run::values(
+            self.host.as_ref(),
+            &self.chat.project(),
+            call.names,
+            "run_python_online",
+        )?;
         let input = json!({
             "code": call.code,
             "dependencies": call.requirements.join("\n"),
@@ -154,8 +174,8 @@ impl Approver for AppApprover {
 
 /// `code`, `dependencies`, `files`, `timeout`, `secrets`, `chat`. Runs the call in the app and
 /// answers `{ "ok", "text" }`: the scrubbed report, never a value. Without Writer's approval of
-/// this exact call (the project's "Always allow" for every name, or a one-shot ticket for exactly
-/// this script, requirements, secrets and file contents) it opens a card in the chat and answers at
+/// this exact call (the project's "Always allow" for a run that names no secret, or a one-shot
+/// ticket for exactly this script, requirements, secrets and file contents) it opens a card in the chat and answers at
 /// once with [`engine::WAITING`]: nothing was read and nothing ran.
 async fn run_online(call: Call) -> Result<Value, IpcError> {
     call.only_args(&[

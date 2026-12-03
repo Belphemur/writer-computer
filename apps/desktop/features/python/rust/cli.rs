@@ -92,7 +92,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         ..cmd!(
             "list_secrets",
             "Python",
-            concat!("List the names of the secrets the user stored in Writer and granted to the agent, with the ones already approved for this project marked. ", crate::never_sees!(), " (secrets=NAME)"),
+            concat!("List the names of the secrets the user stored in Writer and granted to the agent, the ones you may use in this project. ", crate::never_sees!(), " (secrets=NAME)"),
             NO_PARAMS,
             NO_FLAGS,
             NO_FORMATS,
@@ -169,17 +169,11 @@ fn list_secrets(ctx: &Ctx, _: &Args, _: &CommandSpec) -> Result<String, CliError
     }
     let mut out = format!("{NEVER_SEES}\n");
     for r in rows {
-        let approved = r.get("approved").and_then(serde_json::Value::as_bool) == Some(true);
         out.push_str(&format!(
-            "{}{}\n",
+            "{}\n",
             r.get("name")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or(""),
-            if approved {
-                " (approved for this project)"
-            } else {
-                ""
-            }
+                .unwrap_or("")
         ));
     }
     Ok(out)

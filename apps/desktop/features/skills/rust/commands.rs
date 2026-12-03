@@ -1,10 +1,10 @@
 //! Tauri wrappers for the Settings page and the New skill form. All logic is Tauri-free
 //! (`core.rs`, `skills_store`, `skills_state`); this file owns the per-window plumbing: the
 //! window's vault root, the app data folder and `commands::blocking`. A path from the page is a
-//! vault-relative skill folder, confined here; a secret value goes to the seam
-//! (`secrets::AgentSecrets`) and is never logged.
+//! vault-relative skill folder, confined here. No command here takes a secret's value: it is
+//! typed in the secret-entry window (`skills_open_secret_entry`, `skills_form_secret_entry`).
 
-use super::core::{self, CheckDraft, Checked, Created, FormDraft, Inventory, ReviewAnswer};
+use super::core::{self, CheckDraft, Checked, Created, Inventory, ReviewAnswer};
 use super::review::{self, Preview};
 use super::run_allow::Allowance;
 use super::secrets;
@@ -97,18 +97,16 @@ pub async fn skills_check<R: Runtime>(
     blocking(move || Ok(core::check(&root, &form))).await
 }
 
-/// Create: writes the files, stores the typed secrets, and answers the `SKILL.md` to open.
+/// Create: writes the files and answers the `SKILL.md` to open. The secrets are names.
 #[tauri::command]
 #[specta::specta]
 pub async fn skills_create<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
-    form: FormDraft,
+    form: CheckDraft,
 ) -> Result<Created, AppError> {
     let root = root_of(&app, &webview)?;
-    let store = secrets::of(&app);
-    blocking(move || core::create(&root, store.as_ref(), &form).map_err(AppError::InvalidPath))
-        .await
+    blocking(move || core::create(&root, &form).map_err(AppError::InvalidPath)).await
 }
 
 /// Switches a skill on or off. `scope` is `global` (then `name` is the key, in the app data
@@ -196,14 +194,32 @@ pub async fn skills_move_to_agents<R: Runtime>(
         .await
 }
 
-/// The names of the secrets stored and granted to Agent, for the form's "Already stored".
+/// The names of the secrets stored and granted to Agent, for "Already stored". Without a chat (the
+/// New skill form) they are the ones granted in any project; for a review card in `chat_id` they
+/// are the ones the agent may use in that chat's project, the same check the card's prompt count
+/// uses (`write::names_unstored`): a secret granted only to another project is not stored here.
 #[tauri::command]
 #[specta::specta]
 pub async fn skills_secret_names<R: Runtime>(
+    webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
+    chat_id: Option<String>,
 ) -> Result<Vec<String>, AppError> {
     let store = secrets::of(&app);
-    blocking(move || store.names().map_err(AppError::Io)).await
+    let label = webview.label().to_string();
+    blocking(move || {
+        let Some(chat_id) = chat_id else {
+            return store.names().map_err(AppError::Io);
+        };
+        let sessions =
+            crate::features::state_of::<R, crate::agent::session::AgentSessions>(&app, "agent")
+                .ok_or_else(|| AppError::FeatureUnavailable("agent".into()))?;
+        let project = sessions
+            .project_of(&label, &chat_id)
+            .map_err(|e| invalid(e.0))?;
+        store.names_in(&project).map_err(AppError::Io)
+    })
+    .await
 }
 
 /// What the card of review `id` shows: every file the call would write or run, in full.
@@ -223,8 +239,8 @@ pub async fn skills_review_get<R: Runtime>(
     .await
 }
 
-/// The user's answer on a card. Approve stores the values typed for the secrets the card named
-/// (to the store and nowhere else), then mints the ticket the agent's retried call consumes.
+/// The user's answer on a card. Approve mints the ticket the agent's retried call consumes. The
+/// answer has no value: a secret the card names is entered in the entry window.
 #[tauri::command]
 #[specta::specta]
 pub async fn skills_review_answer<R: Runtime>(
@@ -233,7 +249,6 @@ pub async fn skills_review_answer<R: Runtime>(
     answer: ReviewAnswer,
 ) -> Result<bool, AppError> {
     let root = root_of(&app, &webview)?;
-    let store = secrets::of(&app);
     let allow = secrets::allowances_of(&app);
     let confirm = app
         .state::<crate::commands::confirm::ConfirmPort>()
@@ -242,7 +257,6 @@ pub async fn skills_review_answer<R: Runtime>(
     blocking(move || {
         core::answer_review(
             review::global(),
-            store.as_ref(),
             confirm.as_ref(),
             allow.as_ref(),
             &root,
@@ -277,4 +291,88 @@ pub async fn skills_allowance_revoke<R: Runtime>(
 ) -> Result<(), AppError> {
     let allow = secrets::allowances_of(&app);
     blocking(move || allow.revoke_allowance(&key).map_err(AppError::Io)).await
+}
+
+/// "Save…" on a secret a skill's review card names: opens the secret-entry window for that name,
+/// for the project of the chat the card is in. Only a name the card shows (`core::review_secret`).
+/// The card itself was counted against the chat's limits (3 a turn, 10 a chat, none once the user
+/// chose "Don't ask again in this chat") when the agent's call made it (`write::handle_write`), so
+/// a skill tool cannot open cards past them; pressing Save… is the user's own act and is not
+/// counted. The value is typed in that window, granted to the agent for this chat's project only,
+/// after the native dialog.
+#[tauri::command]
+#[specta::specta]
+pub async fn skills_open_secret_entry<R: Runtime>(
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+    review_id: String,
+    name: String,
+    chat_id: Option<String>,
+) -> Result<(), AppError> {
+    let root = root_of(&app, &webview)?;
+    let opener = webview.label().to_string();
+    blocking(move || {
+        let name = core::review_secret(
+            review::global(),
+            &root,
+            &review_id,
+            &name,
+            std::time::Instant::now(),
+        )
+        .map_err(invalid)?;
+        let chat_id =
+            chat_id.ok_or_else(|| invalid("Save the secret from the chat that asked for it"))?;
+        let sessions =
+            crate::features::state_of::<R, crate::agent::session::AgentSessions>(&app, "agent")
+                .ok_or_else(|| AppError::FeatureUnavailable("agent".into()))?;
+        let project = sessions
+            .project_of(&opener, &chat_id)
+            .map_err(|e| invalid(e.0))?
+            .to_string_lossy()
+            .into_owned();
+        crate::commands::secret_entry::open(
+            &app,
+            crate::secret_entry::Request {
+                name: Some(name),
+                suggested: None,
+                purpose: crate::secret_entry::Purpose::Agent {
+                    project: Some(project),
+                },
+                done: crate::commands::secret_entry::tell_opener(app.clone(), opener.clone()),
+                opener,
+                prefill: None,
+            },
+        )
+    })
+    .await
+}
+
+/// "Save…" in the New skill form: the same window for a secret the user's own skill names,
+/// granted to the agent in every project (the user wrote the skill). The name must be the shape
+/// of a secret name; the window asks the person and nobody else can answer it.
+#[tauri::command]
+#[specta::specta]
+pub async fn skills_form_secret_entry<R: Runtime>(
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+    name: String,
+) -> Result<(), AppError> {
+    if !crate::skills_spec::is_secret_name(&name) {
+        return Err(invalid(format!("{name} is not a secret name")));
+    }
+    let opener = webview.label().to_string();
+    blocking(move || {
+        crate::commands::secret_entry::open(
+            &app,
+            crate::secret_entry::Request {
+                name: Some(name),
+                suggested: None,
+                purpose: crate::secret_entry::Purpose::Agent { project: None },
+                done: crate::commands::secret_entry::tell_opener(app.clone(), opener.clone()),
+                opener,
+                prefill: None,
+            },
+        )
+    })
+    .await
 }

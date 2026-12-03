@@ -39,70 +39,115 @@ pub fn set_access(
     on: bool,
 ) -> Result<(), String> {
     if on {
+        // the toggle grants every project of a consumer that is scoped by project, and says so
+        // (and an all-projects grant that is already on has nothing left to ask)
+        let entry = store.list_entries()?.into_iter().find(|e| e.id == id);
+        let already = entry
+            .as_ref()
+            .is_some_and(|e| e.consumers.iter().any(|c| c == consumer.id));
+        let scoped = entry.is_some_and(|e| e.agent_projects.is_some());
+        if already && !scoped {
+            return Ok(());
+        }
+        let every = if consumer.scoped_by_project {
+            " in every project"
+        } else {
+            ""
+        };
         ask(
             confirm,
-            format!("Let {} use the secret \"{id}\"?", consumer.label),
+            format!("Let {} use the secret \"{id}\"{every}?", consumer.label),
         )?;
     }
     store.set_access(id, consumer, on)
 }
 
-/// The "Save" or "Replace" of a request card: the value goes to the store, granted to `consumer`
-/// only. `true` when a stored value was replaced.
+/// The folder name of a project path: what a dialog and the entry window say, never the whole
+/// path.
+pub(crate) fn folder_of(project: &str) -> String {
+    std::path::Path::new(project)
+        .file_name()
+        .map_or_else(|| project.to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// " in \"<folder>\"" for a grant limited to a project, else nothing: every project.
+fn in_project(project: Option<&str>) -> String {
+    project.map_or_else(String::new, |p| format!(" in \"{}\"", folder_of(p)))
+}
+
+/// The "Save" or "Replace" of a request card or the entry window: the value goes to the store,
+/// granted to `consumer` only, for `project` when it is a chat's. `true` when a stored value was
+/// replaced.
 pub fn save_from_card(
     store: &PluginSecrets,
     confirm: &dyn Confirm,
     id: &str,
     value: &str,
     consumer: &Consumer,
+    project: Option<&str>,
 ) -> Result<bool, String> {
     let existed = store.list_ids()?.iter().any(|i| i == id);
+    let scope = in_project(project);
     ask(
         confirm,
         if existed {
             format!(
-                "Replace the stored value of \"{id}\" and let {} use it? Other readers of it lose access.",
+                "Replace the stored value of \"{id}\" and let {} use it{scope}? Other readers of it lose access.",
                 consumer.label
             )
         } else {
-            format!("Save \"{id}\" and let {} use it?", consumer.label)
+            format!("Save \"{id}\" and let {} use it{scope}?", consumer.label)
         },
     )?;
-    store.user_save_granted(id, value, consumer)?;
+    store.user_save_granted(id, value, consumer, project)?;
     Ok(existed)
 }
 
-/// The "Grant" of a request card for a secret that already exists.
+/// The "Grant" of a request card for a secret that already exists, for the chat's `project`.
 pub fn grant_from_card(
     store: &PluginSecrets,
     confirm: &dyn Confirm,
     id: &str,
     consumer: &Consumer,
+    project: Option<&str>,
 ) -> Result<(), String> {
-    set_access(store, confirm, id, consumer, true)
+    ask(
+        confirm,
+        format!(
+            "Let {} use the secret \"{id}\"{}?",
+            consumer.label,
+            in_project(project)
+        ),
+    )?;
+    store.grant_existing(id, consumer, project)
 }
 
-/// "Always allow" of online runs for `project` (a folder), for each of `names` (none: the project's
-/// runs that use no secret).
+/// Settings' "all projects": widens Agent's use of `id` from some projects to every one.
+pub fn widen_agent(store: &PluginSecrets, confirm: &dyn Confirm, id: &str) -> Result<(), String> {
+    ask(
+        confirm,
+        format!("Let the agent use the secret \"{id}\" in every project?"),
+    )?;
+    store.widen_agent(id)
+}
+
+/// "Always allow" of online runs that use no secret in `project` (a folder). A run that uses a
+/// secret has no such choice (`NEEDS_SKILL`): refused before any dialog.
 pub fn approve_always(
     store: &PluginSecrets,
     confirm: &dyn Confirm,
     project: &str,
     names: &[String],
 ) -> Result<(), String> {
-    let folder = std::path::Path::new(project)
-        .file_name()
-        .map_or_else(|| project.to_string(), |n| n.to_string_lossy().into_owned());
+    if !names.is_empty() {
+        return Err(crate::plugin_secrets::NEEDS_SKILL.into());
+    }
     ask(
         confirm,
-        if names.is_empty() {
-            format!("Always allow online Python runs without secrets in \"{folder}\"?")
-        } else {
-            format!(
-                "Always allow online Python runs that use {} in \"{folder}\"? A script can send them to any host.",
-                names.join(", ")
-            )
-        },
+        format!(
+            "Always allow online Python runs without secrets in \"{}\"?",
+            folder_of(project)
+        ),
     )?;
     store.approve(project, names)
 }
@@ -177,29 +222,26 @@ mod tests {
             DECLINED
         );
         assert_eq!(
-            grant_from_card(&s, &no, "JIRA_TOKEN", agent()).unwrap_err(),
+            grant_from_card(&s, &no, "JIRA_TOKEN", agent(), Some("/vault/P")).unwrap_err(),
             DECLINED
         );
         // a replace (and a new save) from a card
         assert_eq!(
-            save_from_card(&s, &no, "JIRA_TOKEN", VALUE, agent()).unwrap_err(),
+            save_from_card(&s, &no, "JIRA_TOKEN", VALUE, agent(), Some("/vault/P")).unwrap_err(),
             DECLINED
         );
         assert_eq!(
-            save_from_card(&s, &no, "NEW_TOKEN", VALUE, agent()).unwrap_err(),
+            save_from_card(&s, &no, "NEW_TOKEN", VALUE, agent(), Some("/vault/P")).unwrap_err(),
             DECLINED
         );
         // an Always allow
         assert_eq!(
-            approve_always(&s, &no, "/vault/P", &["JIRA_TOKEN".into()]).unwrap_err(),
-            DECLINED
-        );
-        assert_eq!(
             approve_always(&s, &no, "/vault/P", &[]).unwrap_err(),
             DECLINED
         );
+        assert_eq!(widen_agent(&s, &no, "JIRA_TOKEN").unwrap_err(), DECLINED);
         assert_eq!(doc(&kc), before, "nothing was written");
-        assert!(!s.approved("/vault/P", &["JIRA_TOKEN".into()]).unwrap());
+        assert!(!s.approved("/vault/P", &[]).unwrap());
         assert!(s.names_granted("agent").unwrap().is_empty());
         assert_eq!(no.asked.lock().len(), 6, "each one asked");
     }
@@ -210,10 +252,10 @@ mod tests {
         let yes = fake(true);
         set_access(&s, &yes, "JIRA_TOKEN", agent(), true).unwrap();
         assert_eq!(s.names_granted("agent").unwrap(), ["JIRA_TOKEN"]);
-        assert!(save_from_card(&s, &yes, "JIRA_TOKEN", VALUE, agent()).unwrap());
-        assert!(!save_from_card(&s, &yes, "NEW_TOKEN", VALUE, agent()).unwrap());
-        approve_always(&s, &yes, "/vault/P", &["JIRA_TOKEN".into()]).unwrap();
-        assert!(s.approved("/vault/P", &["JIRA_TOKEN".into()]).unwrap());
+        assert!(save_from_card(&s, &yes, "JIRA_TOKEN", VALUE, agent(), Some("/vault/P")).unwrap());
+        assert!(!save_from_card(&s, &yes, "NEW_TOKEN", VALUE, agent(), Some("/vault/P")).unwrap());
+        approve_always(&s, &yes, "/vault/P", &[]).unwrap();
+        assert!(s.approved("/vault/P", &[]).unwrap());
         let asked = yes.asked.lock().join("\n");
         assert!(asked.contains("Agent") && asked.contains("JIRA_TOKEN") && asked.contains("\"P\""));
         assert!(
@@ -238,6 +280,7 @@ mod tests {
                 id: crate::secret_consumers::PLUGINS,
                 label: "Plugins",
                 check: crate::secret_consumers::any_secret,
+                scoped_by_project: false,
             },
             true,
         )
@@ -246,11 +289,84 @@ mod tests {
             .load_granted("plugins")
             .unwrap()
             .contains_key("JIRA_TOKEN"));
-        save_from_card(&s, &fake(true), "JIRA_TOKEN", VALUE, agent()).unwrap();
+        save_from_card(&s, &fake(true), "JIRA_TOKEN", VALUE, agent(), None).unwrap();
         assert!(!s
             .load_granted("plugins")
             .unwrap()
             .contains_key("JIRA_TOKEN"));
         assert_eq!(s.load_granted("agent").unwrap()["JIRA_TOKEN"], VALUE);
+    }
+
+    /// ADR 2026-12-02, addendum 3, point 2: a run that uses a secret has no "Always allow": no
+    /// dialog is shown and nothing is written.
+    #[test]
+    fn always_allow_for_a_secret_is_refused_before_any_dialog() {
+        let (s, kc) = store();
+        let before = doc(&kc);
+        let yes = fake(true);
+        assert_eq!(
+            approve_always(&s, &yes, "/vault/P", &["JIRA_TOKEN".into()]).unwrap_err(),
+            crate::plugin_secrets::NEEDS_SKILL
+        );
+        assert!(yes.asked.lock().is_empty());
+        assert_eq!(doc(&kc), before);
+    }
+
+    /// Point 7: the dialogs of a card say the project, and what they write is for it only.
+    #[test]
+    fn a_card_dialog_names_the_project_and_the_grant_is_for_it_only() {
+        let (s, _) = store();
+        let yes = fake(true);
+        grant_from_card(&s, &yes, "JIRA_TOKEN", agent(), Some("/vault/Work")).unwrap();
+        assert!(yes.asked.lock()[0].contains("\"Work\""));
+        let names = ["JIRA_TOKEN".to_string()];
+        assert!(s
+            .values_for(agent(), Some("/vault/Work"), &names)
+            .unwrap()
+            .refused
+            .is_empty());
+        assert_eq!(
+            s.values_for(agent(), Some("/vault/Home"), &names)
+                .unwrap()
+                .refused,
+            ["JIRA_TOKEN"]
+        );
+        // widening asks, and then covers every project
+        widen_agent(&s, &yes, "JIRA_TOKEN").unwrap();
+        assert!(yes.asked.lock()[1].contains("every project"));
+        assert!(s
+            .values_for(agent(), Some("/vault/Home"), &names)
+            .unwrap()
+            .refused
+            .is_empty());
+    }
+
+    /// Settings' toggle on a grant limited to a project widens it to every project, so the dialog
+    /// says so; an all-projects grant that is already on is a no-op without a dialog.
+    #[test]
+    fn the_toggle_on_a_scoped_grant_says_every_project_and_an_unscoped_one_is_a_no_op() {
+        let (s, _) = store();
+        s.grant_existing("JIRA_TOKEN", agent(), Some("/vault/Work"))
+            .unwrap();
+        let d = fake(true);
+        set_access(&s, &d, "JIRA_TOKEN", agent(), true).unwrap();
+        assert_eq!(
+            *d.asked.lock(),
+            ["Let Agent use the secret \"JIRA_TOKEN\" in every project?"]
+        );
+        assert_eq!(s.list_entries().unwrap()[0].agent_projects, None);
+        // on again for every project: nothing to ask, nothing changes
+        let d = fake(false);
+        set_access(&s, &d, "JIRA_TOKEN", agent(), true).unwrap();
+        assert!(d.asked.lock().is_empty());
+        // declined, the scope stays
+        let (s, _) = store();
+        s.grant_existing("JIRA_TOKEN", agent(), Some("/vault/Work"))
+            .unwrap();
+        assert!(set_access(&s, &fake(false), "JIRA_TOKEN", agent(), true).is_err());
+        assert_eq!(
+            s.list_entries().unwrap()[0].agent_projects,
+            Some(vec!["/vault/Work".to_string()])
+        );
     }
 }

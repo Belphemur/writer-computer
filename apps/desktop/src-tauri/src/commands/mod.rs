@@ -11,6 +11,8 @@ pub mod logs;
 pub mod plugins;
 pub mod recents;
 pub mod search;
+pub mod secret_entry;
+pub mod secret_entry_manifest;
 pub mod settings;
 #[cfg(unix)]
 pub mod shell_install;

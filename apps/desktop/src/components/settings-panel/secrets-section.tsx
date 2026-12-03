@@ -2,21 +2,95 @@ import { useEffect, useState } from "react";
 import { detectPlatform } from "@/lib/platform";
 import { confirmAction } from "@/lib/tauri";
 import { secretStoreLabelForPlatform } from "@/lib/platform-labels";
-import { useSecretsStore } from "@/stores/secrets-store";
-import { BUTTON, ROW, SecretForm } from "./secret-form";
+import { onSecretEntryDone, useSecretsStore } from "@/stores/secrets-store";
+import { isValidSettingsSecretName } from "@/lib/secrets-client";
+import { BUTTON, ROW, INPUT } from "./secret-form";
+
+/** The folder name of a project path: what the label and a title say, never the whole path. */
+const folderOf = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+
+/** "Work only" or "3 projects only": where the agent may use a secret a chat granted. */
+function scopeLabel(projects: readonly string[]): string {
+  return projects.length === 1
+    ? `${folderOf(projects[0]!)} only`
+    : `${projects.length} projects only`;
+}
+
+/** The name of a new secret. Its value is typed in the secret-entry window, which opens from here:
+ *  nothing in this page ever holds a value. */
+function AddSecret({
+  busy,
+  onEnter,
+}: {
+  busy: boolean;
+  onEnter: (name: string) => Promise<boolean>;
+}) {
+  const [name, setName] = useState("");
+  const [problem, setProblem] = useState<string | null>(null);
+  async function go() {
+    if (!isValidSettingsSecretName(name)) {
+      setProblem("Use lowercase letters, digits and dashes, or a name like JIRA_TOKEN.");
+      return;
+    }
+    setProblem(null);
+    if (await onEnter(name)) setName("");
+  }
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <input
+          type="text"
+          value={name}
+          placeholder="secret-name"
+          aria-label="Secret name"
+          spellCheck={false}
+          autoComplete="off"
+          onChange={(e) => setName(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") void go();
+          }}
+          className={`${INPUT} w-48`}
+        />
+        <button type="button" className={BUTTON} disabled={busy} onClick={() => void go()}>
+          Enter value…
+        </button>
+      </div>
+      {problem && (
+        <div role="alert" className="text-[13px] text-red-500">
+          {problem}
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function SecretsSection() {
   const { entries, consumers, status, error, actionError, busy } = useSecretsStore();
   const setAccess = useSecretsStore((s) => s.setAccess);
   const refresh = useSecretsStore((s) => s.refresh);
-  const save = useSecretsStore((s) => s.save);
+  const enter = useSecretsStore((s) => s.enter);
+  const entered = useSecretsStore((s) => s.entered);
+  const widenAgent = useSecretsStore((s) => s.widenAgent);
   const remove = useSecretsStore((s) => s.remove);
-  const [editing, setEditing] = useState<string | null>(null);
   const store = secretStoreLabelForPlatform(detectPlatform());
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // the entry window stored a value: read the list again (the window told only a name and a flag)
+  useEffect(() => {
+    let off: (() => void) | null = null;
+    let gone = false;
+    onSecretEntryDone(() => void entered()).then(
+      (un) => (gone ? un() : (off = un)),
+      () => {},
+    );
+    return () => {
+      gone = true;
+      off?.();
+    };
+  }, [entered]);
 
   async function onDelete(id: string) {
     const ok = await confirmAction(
@@ -58,7 +132,7 @@ export function SecretsSection() {
               No secrets yet.
             </div>
           ) : (
-            entries.map(({ id, consumers: granted }, i) => (
+            entries.map(({ id, consumers: granted, agentProjects }, i) => (
               <div
                 key={id}
                 data-secret={id}
@@ -83,13 +157,33 @@ export function SecretsSection() {
                           onChange={(e) => void setAccess(id, c.id, e.target.checked)}
                         />
                         {c.label}
+                        {c.id === "agent" && granted.includes("agent") && agentProjects && (
+                          <span
+                            data-secret-agent-scope
+                            title={agentProjects.map(folderOf).join(", ")}
+                            className="text-[var(--text-muted)]"
+                          >
+                            ({scopeLabel(agentProjects)})
+                          </span>
+                        )}
                       </label>
                     ))}
+                    {granted.includes("agent") && agentProjects && (
+                      <button
+                        type="button"
+                        className={BUTTON}
+                        disabled={busy}
+                        aria-label={`Let the agent use ${id} in every project`}
+                        onClick={() => void widenAgent(id)}
+                      >
+                        All projects
+                      </button>
+                    )}
                     <button
                       type="button"
                       className={BUTTON}
                       aria-label={`Replace value of ${id}`}
-                      onClick={() => setEditing(editing === id ? null : id)}
+                      onClick={() => void enter(id)}
                     >
                       Replace
                     </button>
@@ -104,28 +198,13 @@ export function SecretsSection() {
                     </button>
                   </div>
                 </div>
-                {editing === id && (
-                  <div className="px-4 pb-3">
-                    <SecretForm
-                      busy={busy}
-                      fixedName={id}
-                      submitLabel="Save"
-                      onCancel={() => setEditing(null)}
-                      onSubmit={async (name, value) => {
-                        const ok = await save(name, value);
-                        if (ok) setEditing(null);
-                        return ok;
-                      }}
-                    />
-                  </div>
-                )}
               </div>
             ))
           )}
         </div>
       )}
       <h2 className="mb-3 text-[13px] font-medium text-[var(--text-muted)]">Add a secret</h2>
-      <SecretForm busy={busy} submitLabel="Add" onSubmit={save} />
+      <AddSecret busy={busy} onEnter={enter} />
     </section>
   );
 }

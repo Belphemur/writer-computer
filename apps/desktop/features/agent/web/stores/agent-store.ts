@@ -276,9 +276,19 @@ interface AgentState {
   ) => Promise<void>;
   /** Answers the open question card; `answers` null skips it. */
   answerQuestion: (requestId: string, answers: QuestionAnswer[] | null) => Promise<void>;
-  /** Answers the open secret request card. Resolves to an error message (the card shows it and
-   *  stays open), null when it is answered. The value is passed on and never kept here. */
-  answerSecret: (requestId: string, answer: SecretAnswer, value?: string) => Promise<string | null>;
+  /** Answers the open secret request card without a value (Grant, Not now, Don't ask again).
+   *  Resolves to an error message (the card shows it and stays open), null when it is answered. */
+  answerSecret: (requestId: string, answer: SecretAnswer) => Promise<string | null>;
+  /** Opens the secret-entry window for the open request card: the value is typed there, in a
+   *  window of its own, and this store never holds one. An error message or null. */
+  openSecretEntry: (requestId: string) => Promise<string | null>;
+  /** "Save as secret" on a token found in the composer: the one time a value passes through here,
+   *  on its way into the entry window; it is not kept. An error message or null. */
+  openSecretEntryWithValue: (
+    projectPath: string | null,
+    suggestedName: string | null,
+    value: string,
+  ) => Promise<string | null>;
   /** The user's answer to the approval of an online run's secrets; an error text or null. */
   answerSecretRun: (requestId: string, answer: SecretRunAnswer) => Promise<string | null>;
   setPermissionMode: (mode: AgentPermissionMode) => Promise<void>;
@@ -1656,12 +1666,32 @@ export const useAgentStore = create<AgentState>((set, get) => {
         client.permission({ chatId, requestId, decision, persist, message, rules }),
       );
     },
-    answerSecret: async (requestId, answer, value) => {
+    answerSecret: async (requestId, answer) => {
       const chatId = get().activeChatId;
       if (!chatId) return "No chat is open.";
       try {
         const { client } = await ensureRuntime();
-        await client.answerSecret({ chatId, requestId, answer, value: value ?? null });
+        await client.answerSecret({ chatId, requestId, answer });
+        return null;
+      } catch (e) {
+        return classifyStartError(e).message;
+      }
+    },
+    openSecretEntry: async (requestId) => {
+      const chatId = get().activeChatId;
+      if (!chatId) return "No chat is open.";
+      try {
+        const { client } = await ensureRuntime();
+        await client.openSecretEntry({ chatId, requestId });
+        return null;
+      } catch (e) {
+        return classifyStartError(e).message;
+      }
+    },
+    openSecretEntryWithValue: async (projectPath, suggestedName, value) => {
+      try {
+        const { client } = await ensureRuntime();
+        await client.openSecretEntryWithValue({ projectPath, suggestedName, value });
         return null;
       } catch (e) {
         return classifyStartError(e).message;

@@ -16,8 +16,8 @@ export const commands = {
 	 *  nothing, and is given names only, never a typed value.
 	 */
 	skillsCheck: (form: CheckDraft, options?: InvokeOptions) => __TAURI_INVOKE<Checked>("plugin:skills|skills_check", { form }, options),
-	/**  Create: writes the files, stores the typed secrets, and answers the `SKILL.md` to open. */
-	skillsCreate: (form: FormDraft, options?: InvokeOptions) => __TAURI_INVOKE<Created>("plugin:skills|skills_create", { form }, options),
+	/**  Create: writes the files and answers the `SKILL.md` to open. The secrets are names. */
+	skillsCreate: (form: CheckDraft, options?: InvokeOptions) => __TAURI_INVOKE<Created>("plugin:skills|skills_create", { form }, options),
 	/**
 	 *  Switches a skill on or off. `scope` is `global` (then `name` is the key, in the app data
 	 *  folder) or anything else (then `dir` is the skill's folder, in `.writer/skills.json`).
@@ -36,13 +36,18 @@ export const commands = {
 	 *  is never trashed). Answers whether the copies differed.
 	 */
 	skillsRemoveClaudeCopy: (dir: string, options?: InvokeOptions) => __TAURI_INVOKE<TwinRelation>("plugin:skills|skills_remove_claude_copy", { dir }, options),
-	/**  The names of the secrets stored and granted to Agent, for the form's "Already stored". */
-	skillsSecretNames: (options?: InvokeOptions) => __TAURI_INVOKE<string[]>("plugin:skills|skills_secret_names", undefined, options),
+	/**
+	 *  The names of the secrets stored and granted to Agent, for "Already stored". Without a chat (the
+	 *  New skill form) they are the ones granted in any project; for a review card in `chat_id` they
+	 *  are the ones the agent may use in that chat's project, the same check the card's prompt count
+	 *  uses (`write::names_unstored`): a secret granted only to another project is not stored here.
+	 */
+	skillsSecretNames: (chatId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<string[]>("plugin:skills|skills_secret_names", { chatId }, options),
 	/**  What the card of review `id` shows: every file the call would write or run, in full. */
 	skillsReviewGet: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<Preview>("plugin:skills|skills_review_get", { id }, options),
 	/**
-	 *  The user's answer on a card. Approve stores the values typed for the secrets the card named
-	 *  (to the store and nowhere else), then mints the ticket the agent's retried call consumes.
+	 *  The user's answer on a card. Approve mints the ticket the agent's retried call consumes. The
+	 *  answer has no value: a secret the card names is entered in the entry window.
 	 */
 	skillsReviewAnswer: (answer: ReviewAnswer, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:skills|skills_review_answer", { answer }, options),
 	/**
@@ -55,6 +60,22 @@ export const commands = {
 	 *  grant.
 	 */
 	skillsAllowanceRevoke: (key: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:skills|skills_allowance_revoke", { key }, options),
+	/**
+	 *  "Save…" on a secret a skill's review card names: opens the secret-entry window for that name,
+	 *  for the project of the chat the card is in. Only a name the card shows (`core::review_secret`).
+	 *  The card itself was counted against the chat's limits (3 a turn, 10 a chat, none once the user
+	 *  chose "Don't ask again in this chat") when the agent's call made it (`write::handle_write`), so
+	 *  a skill tool cannot open cards past them; pressing Save… is the user's own act and is not
+	 *  counted. The value is typed in that window, granted to the agent for this chat's project only,
+	 *  after the native dialog.
+	 */
+	skillsOpenSecretEntry: (reviewId: string, name: string, chatId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:skills|skills_open_secret_entry", { reviewId, name, chatId }, options),
+	/**
+	 *  "Save…" in the New skill form: the same window for a secret the user's own skill names,
+	 *  granted to the agent in every project (the user wrote the skill). The name must be the shape
+	 *  of a secret name; the window asks the person and nobody else can answer it.
+	 */
+	skillsFormSecretEntry: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:skills|skills_form_secret_entry", { name }, options),
 };
 
 /* Types */
@@ -69,8 +90,9 @@ export type Allowance = {
 };
 
 /**
- *  What the live check of the form is given: the form without any value. A secret is a name
- *  here, so what the page sends on every keystroke can never carry one (`skills_check`).
+ *  What the New skill form holds, for the live check and for Create: a secret is a name here,
+ *  never a value. A value is typed in the secret-entry window and goes from there to the keyring
+ *  (`secret_entry`), so nothing this form sends can carry one.
  */
 export type CheckDraft = {
 	name: string,
@@ -184,18 +206,6 @@ export type Finding = {
 	message: string,
 };
 
-/**  What the New skill form holds: the check's fields, and a secret's typed value beside its name. */
-export type FormDraft = {
-	name: string,
-	description: string,
-	place: string,
-	instructions: string,
-	scripts: boolean,
-	references: boolean,
-	assets: boolean,
-	secrets: SecretInput[],
-};
-
 export type Inventory = {
 	rows: SkillRow[],
 	/**  The vault-relative folders of the projects, for the form's "Where" and the groups. */
@@ -255,23 +265,12 @@ export type ReviewAnswer = {
 	allow: boolean,
 	/**  A run's "Always allow" for the skill's current content. */
 	always: boolean,
-	/**  A secret the card names and the user typed a value for. */
-	secrets: SecretInput[],
 };
 
 /**  One file the card shows in full. */
 export type ReviewFile = {
 	path: string,
 	text: string,
-};
-
-/**
- *  A secret the script needs: its name, and the value typed when it is not stored yet. The value
- *  goes to [`AgentSecrets::store`] and nowhere else.
- */
-export type SecretInput = {
-	name: string,
-	value: string | null,
 };
 
 export type Severity = 

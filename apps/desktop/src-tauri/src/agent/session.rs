@@ -972,6 +972,24 @@ impl AgentSessions {
             .map_err(Rejected)
     }
 
+    /// The project folder (canonical) a chat works in: what a secret granted from its card is
+    /// limited to.
+    pub fn project_of(&self, label: &str, chat_id: &str) -> Result<PathBuf, Rejected> {
+        Ok(self.get(label, chat_id)?.project_dir().to_path_buf())
+    }
+
+    /// "Don't ask again in this chat" on an open request.
+    pub fn mute_secret_asks(
+        &self,
+        label: &str,
+        chat_id: &str,
+        request_id: &str,
+    ) -> Result<(), Rejected> {
+        self.get(label, chat_id)?.mute_secret_asks(request_id);
+        self.resume_if_idle(label, chat_id);
+        Ok(())
+    }
+
     pub fn finish_secret(
         &self,
         label: &str,

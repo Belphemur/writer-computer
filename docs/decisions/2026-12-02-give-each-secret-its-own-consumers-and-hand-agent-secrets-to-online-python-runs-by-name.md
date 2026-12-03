@@ -207,6 +207,14 @@ Verification, in addition:
 - [ ] The fourth request in a turn is refused, and "Don't ask again" holds for the chat.
 - [ ] A card grant works in its project only, and Settings widens it.
 
+Decisions made while implementing points 1 to 7 (details in `SPECs/agent-python-sandbox-spec.md`, "Holding secrets"):
+
+- **Point 1.** The patterns start with a wildcard before the program name (`*security*find-generic-password*`), so they match any path, a wrapper (`sudo`, `env`, `xargs`, `bash -c`) and the options `security` takes before its command; a prefix rule matches none of those. They are applied with or without Writer's MCP server. Not caught by any pattern: a program name that is not written out (a variable, a glob such as `/usr/bin/sec?rity`), a copy run under another name, and a script that calls the Security framework itself.
+- **Point 2.** The store refuses to write an approval for a secret and never says yes to one an earlier Writer left in the document (inert, not listed, forgotten with the secret). The "Always allow" answer no longer exists for a run's secrets (neither in the card nor in the event type).
+- **Point 4.** The entry window's commands are a plugin of their own, so only its capability grants them; app commands are not ACL-gated in Writer, so what keeps the window clean is that its page loads only Writer's own code (an import-graph test) and each command checks the calling window's label. The Skills feature's New skill form and run card, and a feature's own keys in Settings > Features, still type a value in the main window: a follow-up (a test lists every password field).
+- **Point 5.** Code blocks: a token with a known prefix counts everywhere, code included; the generic high-entropy rule skips fenced and inline code, hashes, UUIDs and ids right after a slash.
+- **Point 7.** A card's Grant never narrows what Settings granted to every project; Settings' toggle on grants every project.
+
 ## More Information
 
 - Phase 2 (host enforcement through a Writer proxy) needs its own ADR: what the proxy is, how the sandbox forces traffic through it on macOS, and whether it adds a dependency.

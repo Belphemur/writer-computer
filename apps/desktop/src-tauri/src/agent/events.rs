@@ -51,14 +51,14 @@ pub enum QuestionResolution {
     Cancelled,
 }
 
-/// The user's answer to Writer's approval of an online run's secrets.
+/// The user's answer to Writer's approval of an online run's secrets. There is no "always":
+/// an ad-hoc run that uses a secret is allowed once at a time, and only a skill's script, bound to
+/// its hash, is allowed for good (ADR 2026-12-02, addendum 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "kebab-case")]
 pub enum SecretRunAnswer {
     /// This call only: a one-shot ticket.
     Once,
-    /// Every later run in this project that uses only these secrets.
-    Always,
     Deny,
 }
 
@@ -76,8 +76,6 @@ pub enum SecretOutcome {
     Declined,
     /// The user allowed one online run that uses secrets (a one-shot ticket).
     Approved,
-    /// The user chose "Always allow" for the run's secrets in this project.
-    ApprovedAlways,
     /// The user denied the run's secrets.
     Denied,
 }

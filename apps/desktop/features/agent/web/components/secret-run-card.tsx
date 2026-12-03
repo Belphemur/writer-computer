@@ -2,10 +2,10 @@ import { useState } from "react";
 import { Key01Icon } from "@hugeicons/core-free-icons";
 import { answerAgentSecretRun } from "@features/agent/web/hooks/agent-api";
 import type { SecretRunView } from "@features/agent/web/lib/transcript";
+import { NEVER_SEES } from "@/lib/secret-copy";
 import type { SecretRunAnswer } from "@features/agent/web/lib/events";
 import { inputJson } from "@features/agent/web/lib/tool-kinds";
 import { Ico } from "./agent-icon";
-import { NEVER_SEES } from "./secret-card";
 import { CodeBlock } from "./tool-row";
 
 const BUTTON =
@@ -64,6 +64,9 @@ export function SecretRunCard({ run }: { run: SecretRunView }) {
       <p className="mt-1 text-[12px] text-text-muted" data-agent-secret-run-warning>
         The script can send it to any host.
       </p>
+      <p className="mt-0.5 text-[12px] text-text-muted" data-agent-secret-run-skill>
+        To allow this every time, make it a skill.
+      </p>
       <div className="mt-2 flex flex-wrap items-center gap-1.5">
         <button
           type="button"
@@ -72,14 +75,6 @@ export function SecretRunCard({ run }: { run: SecretRunView }) {
           className={BUTTON}
         >
           Allow once
-        </button>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => void answer("always")}
-          className={BUTTON}
-        >
-          Always allow
         </button>
         <button
           type="button"

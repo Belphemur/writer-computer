@@ -167,6 +167,9 @@ const UNREAD = new Set([
   "src/lib/features/ipc.ts",
   "features/agent/web/ipc.ts",
   "features/obsidian-host/web/host/node/misc.ts",
+  // the secret-entry window calls its own plugin's three commands (pinned by
+  // `tests/secret-entry-window.test.tsx` and the Rust capability tests)
+  "src/secret-entry/client.ts",
 ]);
 
 /** Every call of the core web code and of the features' web code. */

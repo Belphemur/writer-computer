@@ -246,6 +246,9 @@ struct Ticket {
 fn approval_error(e: String) -> String {
     if e == crate::secret_confirm::DECLINED {
         "Not confirmed in the dialog; nothing was saved".to_string()
+    } else if e == crate::plugin_secrets::NEEDS_SKILL {
+        "A run that uses a secret is allowed once at a time; make it a skill to allow it every time"
+            .to_string()
     } else {
         "Writer could not save the approval in the system keychain".to_string()
     }
@@ -271,6 +274,14 @@ fn take_ticket(tickets: &mut Vec<Ticket>, key: &str, now: Instant) -> bool {
         None => false,
     }
 }
+
+/// How many requests for a secret the agent may make: in one turn, and in one chat (ADR
+/// 2026-12-02, addendum 3). A card is a prompt to the user; an agent must not be able to nag.
+pub(crate) const MAX_SECRET_ASKS_PER_TURN: u32 = 3;
+pub(crate) const MAX_SECRET_ASKS_PER_CHAT: u32 = 10;
+
+/// What the agent reads when the user chose "Don't ask again in this chat".
+pub(crate) const MUTED_MESSAGE: &str = "The user chose not to be asked for secrets in this chat. Do not ask again: tell them which secret you need and that they can add it in Settings > Secrets";
 
 /// A request for a secret that waits for the user's answer.
 struct OpenSecret {
@@ -333,6 +344,11 @@ struct Inner {
     /// The one open request for a secret of this chat (`ask_user_for_secret`): in memory only, a
     /// name, a reason and a hint, never a value.
     secret_open: Option<OpenSecret>,
+    /// Requests for a secret made in this turn and in this chat (counted when one is accepted), and
+    /// whether the user chose "Don't ask again in this chat". In memory only.
+    secret_asks_turn: u32,
+    secret_asks_chat: u32,
+    secrets_muted: bool,
     /// The one open approval of an online run's secrets (Writer's own card): in memory only.
     run_open: Option<OpenRun>,
     /// One-shot tickets minted by "Allow once", consumed by the retried call.
@@ -373,6 +389,27 @@ struct Inner {
     /// message waits, then reports `session-reloaded`.
     reload_pending: Option<ReloadWhy>,
     last_activity: Instant,
+}
+
+impl Inner {
+    /// One prompt for a secret's value counts against the chat: every request card and every
+    /// entry window a skill's review card opens takes one slot, and a muted chat takes none
+    /// ("Don't ask again in this chat"). The same three limits for both, so the agent cannot get
+    /// around them through a tool whose card opens a window instead of a request.
+    fn take_secret_prompt(&mut self) -> Result<(), String> {
+        if self.secrets_muted {
+            return Err(MUTED_MESSAGE.into());
+        }
+        if self.secret_asks_turn >= MAX_SECRET_ASKS_PER_TURN {
+            return Err(format!("You already asked the user for {MAX_SECRET_ASKS_PER_TURN} secrets in this turn. Wait for their answer before asking again"));
+        }
+        if self.secret_asks_chat >= MAX_SECRET_ASKS_PER_CHAT {
+            return Err(format!("You already asked the user for {MAX_SECRET_ASKS_PER_CHAT} secrets in this chat; do not ask again. Tell them which secret you need and that they can add it in Settings > Secrets"));
+        }
+        self.secret_asks_turn += 1;
+        self.secret_asks_chat += 1;
+        Ok(())
+    }
 }
 
 /// The chat's state lock. Test builds also count, per thread, the guards the thread holds
@@ -551,6 +588,9 @@ impl Session {
                 last_session: None,
                 pending: HashMap::new(),
                 secret_open: None,
+                secret_asks_turn: 0,
+                secret_asks_chat: 0,
+                secrets_muted: false,
                 run_open: None,
                 tickets: Vec::new(),
                 secret_notes: Vec::new(),
@@ -1658,6 +1698,7 @@ impl Session {
             None => out.text.clone(),
         };
         g.turn_active = true;
+        g.secret_asks_turn = 0;
         g.turn_seq += 1;
         self.changes.begin_turn(&self.chat_id);
         g.last_activity = Instant::now();
@@ -2333,6 +2374,8 @@ impl Session {
         if g.terminal || g.live_gen.is_none() {
             return Err("this chat has no running agent".into());
         }
+        // limits first: a refused request opens nothing and replaces nothing
+        g.take_secret_prompt()?;
         if let Some(old) = g.secret_open.take() {
             self.log.push(AgentEvent::SecretResolved {
                 request_id: old.request_id,
@@ -2382,8 +2425,10 @@ impl Session {
         if !self.is_live() {
             return Err("this chat has no running agent".into());
         }
-        // the store is the Keychain: asked before the session lock is taken
-        if self.ports.approvals().approved(&self.cwd, names) {
+        // A run that names a secret is allowed once at a time: no "Always allow" covers it (only a
+        // skill's script, bound to its hash, is allowed for good: `skill_run`), whatever the store
+        // holds. The store itself refuses to say yes for a name.
+        if names.is_empty() && self.ports.approvals().approved(&self.cwd, names) {
             return Ok(true);
         }
         let key = run_key(names, digest);
@@ -2422,9 +2467,8 @@ impl Session {
     }
 
     /// The user's answer to the open run approval. "Allow once" mints the one-shot ticket (this
-    /// chat, this secret set, this call's digest, ten minutes); "Always allow" records the
-    /// approvals in the keyring (a store that cannot be written keeps the card open); "Deny" mints
-    /// nothing. The agent hears the answer as a short line with its next message.
+    /// chat, this secret set, this call's digest, ten minutes); "Deny" mints nothing. The agent
+    /// hears the answer as a short line with its next message.
     pub(crate) fn answer_secret_run(
         &self,
         request_id: &str,
@@ -2439,12 +2483,6 @@ impl Session {
                 .ok_or_else(|| "unknown or already answered request".to_string())?;
             (open.names.clone(), open.digest.clone())
         };
-        if answer == SecretRunAnswer::Always {
-            self.ports
-                .approvals()
-                .approve(&self.cwd, &names)
-                .map_err(approval_error)?;
-        }
         let mut g = self.inner.lock();
         if g.run_open.take_if(|o| o.request_id == request_id).is_none() {
             return Err("unknown or already answered request".into());
@@ -2457,7 +2495,6 @@ impl Session {
                 });
                 SecretOutcome::Approved
             }
-            SecretRunAnswer::Always => SecretOutcome::ApprovedAlways,
             SecretRunAnswer::Deny => SecretOutcome::Denied,
         };
         g.secret_notes.push(match outcome {
@@ -2497,6 +2534,30 @@ impl Session {
             .ok_or_else(|| "unknown or already answered request".to_string())
     }
 
+    /// A prompt for a secret's value that is not a request card (the entry window a skill's review
+    /// card opens): refused like a request when the chat is muted or over its limits.
+    pub(crate) fn take_entry_prompt(&self) -> Result<(), String> {
+        self.inner.lock().take_secret_prompt()
+    }
+
+    /// "Don't ask again in this chat": the open request is declined, and every later request of
+    /// this chat is refused with a message to the agent. In memory: a restarted app asks again.
+    pub(crate) fn mute_secret_asks(&self, request_id: &str) {
+        let mut g = self.inner.lock();
+        let Some(open) = g.secret_open.take_if(|o| o.request_id == request_id) else {
+            return;
+        };
+        g.secrets_muted = true;
+        g.secret_notes.push(format!(
+            "The user did not add `{}` and asked not to be asked for secrets in this chat.",
+            open.name
+        ));
+        self.log.push(AgentEvent::SecretResolved {
+            request_id: request_id.to_string(),
+            outcome: SecretOutcome::Declined,
+        });
+    }
+
     /// The request is answered (the value, if any, is already in the store): closes it, tells the
     /// card, and keeps one short line for the agent's next message.
     pub(crate) fn finish_secret(&self, request_id: &str, outcome: SecretOutcome) {
@@ -2525,6 +2586,16 @@ impl Session {
         let mut g = self.inner.lock();
         notes.append(&mut g.secret_notes);
         g.secret_notes = notes;
+    }
+
+    /// The id of the open secret request, if any (a test reads that a refusal replaced nothing).
+    #[cfg(test)]
+    pub(crate) fn open_secret_name_any(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .secret_open
+            .as_ref()
+            .map(|o| o.request_id.clone())
     }
 
     #[cfg(test)]

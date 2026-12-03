@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // A feature's secrets: the set / not set rows (the "Secrets" group of its Settings page) and the
-// scoped `ctx.secrets`. The IPC is faked with the same scope rule Rust enforces.
+// scoped `ctx.secrets` (keys, the entry window and delete; never a value). The IPC is faked with the same scope rule Rust enforces.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -43,16 +43,15 @@ beforeEach(async () => {
   calls.length = 0;
   setFeatureSecretsClient({
     keysSet: async (id: string) => [...stored.keys()].filter((k) => declares(id, k)),
-    get: async (id: string, key: string) => (guard(id, key), stored.get(key) ?? null),
-    set: async (id: string, key: string, v: string) => {
-      guard(id, key);
-      calls.push(`set ${key}`);
-      stored.set(key, v);
-    },
     delete: async (id: string, key: string) => {
       guard(id, key);
       calls.push(`delete ${key}`);
       stored.delete(key);
+    },
+    // the entry window: Rust opens it for a declared key and refuses any other
+    openEntry: async (id: string, key: string) => {
+      guard(id, key);
+      calls.push(`open ${key}`);
     },
   });
   useFeatureSecretsStore.setState({ keysSet: {}, errors: {}, busy: false });
@@ -76,35 +75,32 @@ const button = (label: string) =>
   container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
 const status = () => container.querySelector("[data-secret-status]")!.textContent;
 
-async function type(el: HTMLInputElement, value: string) {
-  await act(async () => {
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
-    setter.call(el, value);
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-}
-
 describe("a secret row", () => {
-  it("shows not set, then set after saving, and never shows the value", async () => {
+  it("Set opens the entry window for the key and has no field; the row reads set once the window stored it", async () => {
     expect(status()).toBe("Not set");
     expect(button("Clear API token")).toBeNull();
 
     await act(async () => button("Set API token")!.click());
-    const field = container.querySelector<HTMLInputElement>(
-      'input[aria-label="New value for API token"]',
-    )!;
-    expect(field.type).toBe("password");
-    await type(field, VALUE);
-    await act(async () =>
-      [...container.querySelectorAll("button")].find((b) => b.textContent === "Save")!.click(),
-    );
-
-    expect(stored.get(KEY)).toBe(VALUE);
-    expect(status()).toBe("Set");
-    // the value is nowhere in the page, and the typed field was closed and cleared
-    expect(container.innerHTML).not.toContain(VALUE);
+    expect(calls).toEqual([`open ${KEY}`]);
+    // nothing to type here: the page has no field and never holds a value
     expect(container.querySelector("input")).toBeNull();
+
+    // the entry window stored it (Rust), told this window, and the row reads the keys again
+    stored.set(KEY, VALUE);
+    await refresh();
+    expect(status()).toBe("Set");
+    expect(container.innerHTML).not.toContain(VALUE);
     expect(button("Replace API token")).toBeTruthy();
+  });
+
+  it("says why when the window could not be opened", async () => {
+    await act(async () =>
+      useFeatureSecretsStore
+        .getState()
+        .enter("other-feature", "features.x.y")
+        .then(() => {}),
+    );
+    expect(useFeatureSecretsStore.getState().errors["other-feature"]).toMatch(/declares no secret/);
   });
 
   it("clears a set secret after confirming", async () => {
@@ -129,31 +125,32 @@ describe("a secret row", () => {
 });
 
 describe("ctx.secrets", () => {
-  it("reads, writes and deletes the feature's own key", async () => {
+  it("lists the set keys, opens the entry window and deletes the feature's own key, and has no read or write of a value", async () => {
     const secrets = featureSecrets(WITH_SECRET.id);
-    expect(await secrets.get(KEY)).toBeNull();
-    await secrets.set(KEY, VALUE);
-    expect(await secrets.get(KEY)).toBe(VALUE);
-    expect(useFeatureSecretsStore.getState().keysSet[WITH_SECRET.id]).toEqual([KEY]);
+    expect(Object.keys(secrets).sort()).toEqual(["delete", "keysSet", "openEntry"]);
+    expect(await secrets.keysSet()).toEqual([]);
+    await secrets.openEntry(KEY);
+    expect(calls).toEqual([`open ${KEY}`]);
+    stored.set(KEY, VALUE);
+    expect(await secrets.keysSet()).toEqual([KEY]);
     await secrets.delete(KEY);
-    expect(await secrets.get(KEY)).toBeNull();
+    expect(await secrets.keysSet()).toEqual([]);
   });
 
   it("rejects another feature's key and an undeclared one", async () => {
     stored.set(KEY, VALUE);
     const other = featureSecrets("other-feature");
-    await expect(other.get(KEY)).rejects.toThrow(/declares no secret/);
-    await expect(other.set(KEY, "x")).rejects.toThrow(/declares no secret/);
+    await expect(other.openEntry(KEY)).rejects.toThrow(/declares no secret/);
     await expect(other.delete(KEY)).rejects.toThrow(/declares no secret/);
     const own = featureSecrets(WITH_SECRET.id);
-    await expect(own.get("features.fixture-secrets.undeclared")).rejects.toThrow();
-    await expect(own.set("features.fixture-secrets.undeclared", "x")).rejects.toThrow();
+    await expect(own.openEntry("features.fixture-secrets.undeclared")).rejects.toThrow();
+    await expect(own.delete("features.fixture-secrets.undeclared")).rejects.toThrow();
     expect(stored.get(KEY)).toBe(VALUE);
   });
 
   it("is on the context the host hands a feature, scoped to its id", async () => {
     const host = createFeatureHost({ onError: () => {}, onFailure: () => {} });
-    let seen: { secrets: { get(key: string): Promise<string | null> } } | undefined;
+    let seen: { secrets: { keysSet(): Promise<string[]> } } | undefined;
     host.register({
       id: WITH_SECRET.id,
       activate: (ctx) => {
@@ -162,6 +159,6 @@ describe("ctx.secrets", () => {
     });
     await host.activate(WITH_SECRET.id);
     stored.set(KEY, VALUE);
-    expect(await seen!.secrets.get(KEY)).toBe(VALUE);
+    expect(await seen!.secrets.keysSet()).toEqual([KEY]);
   });
 });

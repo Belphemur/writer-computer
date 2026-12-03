@@ -1,17 +1,20 @@
 // The cards under the agent's skill tool calls (ADR 2026-12-02 point 8 and the Addendum), mounted by
 // the agent pane through the `agentToolCards` point: the review of a write or a run the app is
 // waiting on, and "Skill created". The review shows everything the call would write or run, in
-// full, read from the app (`skillsReviewGet`); Approve sends the user's answer back, with the
-// values typed for the secrets the card names, and the agent's retried call goes through. The
-// facts come from the structured outcome the tool's result ends with (`lib/outcome.ts`), never
-// from its prose. "The agent never sees these values": a value goes from its field to the app's
-// store and nowhere else.
+// full, read from the app (`skillsReviewGet`); Approve sends the user's answer back and the
+// agent's retried call goes through. The facts come from the structured outcome the tool's result
+// ends with (`lib/outcome.ts`), never from its prose. The card has no field for a value: "Save…"
+// on a secret the card names opens the secret-entry window for this chat's project
+// (`skillsOpenSecretEntry`, counted against the chat's limits), and "The agent never sees these
+// values".
 import { useEffect, useState } from "react";
 import { openPath } from "@/lib/link-activation";
 import { logger } from "@/lib/logger";
+import { onSecretEntryDone } from "@/stores/secrets-store";
 import type { ToolCardProps } from "@/lib/features/agent-tool-cards";
 import {
   skillsDelete,
+  skillsOpenSecretEntry,
   skillsReviewAnswer,
   skillsReviewGet,
   skillsSecretNames,
@@ -43,7 +46,6 @@ function ReviewCard({ reviewId, chatId }: { reviewId: string; chatId: string | n
   const [preview, setPreview] = useState<Preview | null>(null);
   const [gone, setGone] = useState(false);
   const [stored, setStored] = useState<ReadonlySet<string>>(new Set());
-  const [values, setValues] = useState<Record<string, string>>({});
   const [always, setAlways] = useState(false);
   const [answered, setAnswered] = useState<"approved" | "once" | "denied" | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -51,16 +53,35 @@ function ReviewCard({ reviewId, chatId }: { reviewId: string; chatId: string | n
 
   useEffect(() => {
     let live = true;
+    const refreshStored = () =>
+      skillsSecretNames(chatId)
+        .then((n) => live && setStored(new Set(n)))
+        .catch(() => live && setStored(new Set()));
     skillsReviewGet(reviewId)
       .then((p) => live && setPreview(p))
       .catch(() => live && setGone(true));
-    skillsSecretNames()
-      .then((n) => live && setStored(new Set(n)))
-      .catch(() => live && setStored(new Set()));
+    void refreshStored();
+    // the entry window stored a value: the row says "Already stored"
+    let off: (() => void) | null = null;
+    onSecretEntryDone(() => void refreshStored()).then(
+      (un) => (live ? (off = un) : un()),
+      () => {},
+    );
     return () => {
       live = false;
+      off?.();
     };
-  }, [reviewId]);
+  }, [reviewId, chatId]);
+
+  async function saveSecret(name: string) {
+    setError(null);
+    try {
+      await skillsOpenSecretEntry(reviewId, name, chatId);
+    } catch (e) {
+      // the chat's limit, a muted chat or a name the card does not show: said, nothing opened
+      setError(String(e));
+    }
+  }
 
   async function answer(allow: boolean) {
     if (!preview) return;
@@ -72,9 +93,6 @@ function ReviewCard({ reviewId, chatId }: { reviewId: string; chatId: string | n
         chat: chatId,
         allow,
         always: allow && always,
-        secrets: preview.secrets
-          .filter((n) => !stored.has(n) && (values[n] ?? "") !== "")
-          .map((name) => ({ name, value: values[name] ?? null })),
       });
       // "Always allow" asked and not confirmed in the native dialog: the run is allowed this once
       setAnswered(!allow ? "denied" : always && !recorded ? "once" : "approved");
@@ -164,18 +182,18 @@ function ReviewCard({ reviewId, chatId }: { reviewId: string; chatId: string | n
                 <span className="text-[11.5px] text-[var(--text-muted)]">
                   Already stored · granted to Agent
                 </span>
-              ) : run ? (
-                <span className="text-[11.5px] text-[var(--text-muted)]">Not stored</span>
               ) : (
-                <input
-                  type="password"
-                  autoComplete="off"
-                  aria-label={`Value of ${name}`}
-                  placeholder="Not stored yet: paste the value"
-                  value={values[name] ?? ""}
-                  onChange={(e) => setValues((v) => ({ ...v, [name]: e.target.value }))}
-                  className="h-8 min-w-0 flex-1 rounded-md border border-transparent bg-[var(--surface-input)] px-2 text-[12.5px] outline-none focus:border-[var(--focus-border)]"
-                />
+                <span className="flex items-center gap-2 text-[11.5px] text-[var(--text-muted)]">
+                  Not stored
+                  <button
+                    type="button"
+                    aria-label={`Save ${name}`}
+                    onClick={() => void saveSecret(name)}
+                    className="rounded-md bg-[var(--surface-subtle)] px-2 py-0.5 font-medium text-[var(--text-primary)]"
+                  >
+                    Save…
+                  </button>
+                </span>
               )}
             </div>
           ))}

@@ -23,6 +23,8 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             commands::skills_review_answer::<Wry>,
             commands::skills_allowances::<Wry>,
             commands::skills_allowance_revoke::<Wry>,
+            commands::skills_open_secret_entry::<Wry>,
+            commands::skills_form_secret_entry::<Wry>,
         ])
 }
 

@@ -556,7 +556,8 @@ pub fn launch_paths(launches: &[SkillsLaunch]) -> Vec<String> {
 /// nothing reloads nothing.
 pub fn build(input: &ConfigInput<'_>) -> Value {
     let mcp_reads: &[String] = input.mcp.map_or(&[], |m| m.allowed.as_slice());
-    let shell_denied: &[String] = input.mcp.map_or(&[], |m| m.shell_denied.as_slice());
+    // the features' shell denies and the keychain tools (always, with or without the MCP server)
+    let shell_denied = crate::agent::mcp_wiring::shell_deny_patterns(input.mcp);
     let mut agents = Map::new();
     for name in BUILT_IN_AGENTS.iter().chain([&TITLE_AGENT]) {
         agents.insert((*name).to_string(), json!({"disabled": true}));
@@ -594,7 +595,7 @@ pub fn build(input: &ConfigInput<'_>) -> Value {
     if let Some(Value::Object(roles)) = input.roles.and_then(|r| serde_json::from_str(r).ok()) {
         agents.extend(roles);
     }
-    deny_shell(&mut agents, input.table, shell_denied);
+    deny_shell(&mut agents, input.table, &shell_denied);
     deny_skills(&mut agents, input.table, input.skills_denied);
     let mut doc = json!({
         "permissions": [rule("*", "ask")],
@@ -906,9 +907,16 @@ mod tests {
     /// patterns get none.
     #[test]
     fn the_shell_denies_reach_every_agent_that_can_use_the_shell() {
+        // the features' patterns, then the keychain tools (always denied, ADR 2026-12-02 add. 3)
         let patterns = shell_patterns();
         let expected: Vec<Value> = patterns
             .iter()
+            .map(String::as_str)
+            .chain(
+                crate::agent::mcp_wiring::KEYCHAIN_CLI_DENIED
+                    .iter()
+                    .copied(),
+            )
             .map(|p| rule_json("shell", p, "deny"))
             .collect();
         let doc = fixture_doc();
@@ -957,7 +965,7 @@ mod tests {
         assert_eq!(perms("writer-quiet").len(), 2);
         // the title agents deny everything: nothing to add
         assert_eq!(perms(TITLE_WRITER_AGENT), vec![rule("*", "deny")]);
-        // no patterns, no rule at all
+        // no features' patterns, no server: only the keychain tools are denied
         let plain = build(&ConfigInput {
             table: table(),
             roles: None,
@@ -966,11 +974,18 @@ mod tests {
             skills_denied: &[],
             found: &Discovered::default(),
         });
-        assert!(plain["agents"][AGENT]["permissions"]
+        let plain_shell: Vec<String> = plain["agents"][AGENT]["permissions"]
             .as_array()
             .unwrap()
             .iter()
-            .all(|r| r["action"] != "shell"));
+            .filter(|r| r["action"] == "shell")
+            .map(|r| r["resource"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            plain_shell,
+            crate::agent::mcp_wiring::KEYCHAIN_CLI_DENIED,
+            "denied for the primary agent, with no server and no feature pattern"
+        );
     }
 
     #[test]
@@ -1136,9 +1151,14 @@ mod tests {
 
     #[test]
     fn nothing_the_user_must_keep_secret_is_in_the_document() {
-        let text = serde_json::to_string(&fixture_doc())
+        // the keychain tools the shell may not run are named in the deny rules (`secret-tool`,
+        // `find-generic-password`): a command's name is not a secret, so those rules are set aside
+        let mut text = serde_json::to_string(&fixture_doc())
             .unwrap()
             .to_lowercase();
+        for p in crate::agent::mcp_wiring::KEYCHAIN_CLI_DENIED {
+            text = text.replace(*p, "");
+        }
         for word in ["password", "token", "secret", "apikey", "api_key"] {
             assert!(!text.contains(word), "{word}");
         }

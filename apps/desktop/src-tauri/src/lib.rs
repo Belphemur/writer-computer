@@ -50,6 +50,7 @@ pub mod pysandbox;
 pub mod relocate;
 mod secret_confirm;
 mod secret_consumers;
+mod secret_entry;
 pub mod skills_run;
 pub mod skills_spec;
 pub mod skills_state;
@@ -614,6 +615,7 @@ pub fn run() {
                 .open_js_links_on_click(false)
                 .build(),
         )
+        .plugin(commands::secret_entry::plugin())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_store::Builder::default().build());
@@ -763,8 +765,7 @@ pub fn run() {
             commands::logs::log_unwatch,
             commands::features::features_status,
             commands::features::features_restart_normally,
-            commands::features::feature_secret_get,
-            commands::features::feature_secret_set,
+            commands::features::feature_secret_entry_open,
             commands::features::feature_secret_delete,
             commands::features::feature_secret_keys_set,
             commands::fs::read_directory,
@@ -851,7 +852,8 @@ pub fn run() {
             commands::plugins::secrets_set_access,
             commands::plugins::secrets_approvals,
             commands::plugins::secrets_revoke_approval,
-            commands::plugins::secrets_set,
+            commands::plugins::secrets_entry_open,
+            commands::plugins::secrets_widen_agent,
             commands::plugins::secrets_delete,
             commands::plugins::plugin_store_list,
             commands::plugins::plugin_store_detail,

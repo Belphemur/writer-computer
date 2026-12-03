@@ -55,7 +55,7 @@ Required: `id`, `name`, `version`, `description`, `enabledByDefault`, `memory: {
 | `searchHitOpeners`    | none                                                    | `searchHitOpeners: [{ id, kind, open(path, intent) }]` (how the search palette opens a hit of a file kind the editor does not own; the agent's `chat`) |
 | `menus`               | `{ "<surface>": [ids] }`                                | `menus: { "<surface>": [{ id, items(...target) }] }`; surfaces `editor-body`, `sidebar-file`, `sidebar-folder`, `sidebar-bulk`                         |
 | `settingsSection`     | none (a page)                                           | `settingsSection: { id, label, order, load }`                                                                                                          |
-| `secrets`             | `[{ key: "features.<id>.<name>", label, description }]` | `ctx.secrets.get/set/delete(key)`                                                                                                                      |
+| `secrets`             | `[{ key: "features.<id>.<name>", label, description }]` | `ctx.secrets.keysSet/openEntry/delete(key)`                                                                                                            |
 | editor extensions     | none                                                    | `editorExtensions: [{ id, when?, load }]`                                                                                                              |
 | `slots`               | none                                                    | `slots: [{ id, slot, load }]` (`sidebar-ribbon`, `editor-status`, `note-bar`, `page-view:<kind>`; `lib/features/slots.ts`)                             |
 | palette sources       | none                                                    | `commandSources: [{ id, list(ctx) }]` (commands computed when the palette opens)                                                                       |
@@ -88,7 +88,7 @@ Icons come from `@hugeicons/core-free-icons`. `load` thunks are dynamic imports.
 
 Settings: a fragment in `features/<id>/settings.schema.json` is merged into the schema on both sides (`config::load_schema`, `lib/settings-schema.ts`); never copy keys into `shared/settings.schema.json` (only the kill switch lives there). Replace hand counts in tests with the fragment contract.
 
-Secrets: declare in `contributes.secrets`; read and write only through `ctx.secrets` (web) or `features::secrets::{secret, set_secret, delete_secret}` (Rust, call through `commands::blocking`). One Keychain item, scope rule enforced once in `features/secrets.rs` (a feature reaches only keys its own manifest declares). Never put a secret in a setting, a log line, an event or a bindings snapshot; `SecretValue` has no `Display`/`Serialize`. Spec section 17.
+Secrets: declare in `contributes.secrets`; the web half only lists which keys are set, opens the secret-entry window and deletes (`ctx.secrets.keysSet/openEntry/delete`), never reads or writes a value; the Rust half reads with `features::secrets::secret_with` (from a store it holds) and deletes with `delete_secret` (call through `commands::blocking`). One Keychain item, scope rule enforced once in `features/secrets.rs` (a feature reaches only keys its own manifest declares). Never put a secret in a setting, a log line, an event or a bindings snapshot; `SecretValue` has no `Display`/`Serialize`. Spec section 17.
 
 ## 7. Crash containment (spec section 16): non-negotiable
 

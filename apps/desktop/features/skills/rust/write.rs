@@ -37,6 +37,12 @@ pub struct Env<'a> {
     /// The chat the call comes from (resolved by the app, never taken from the arguments of a
     /// client): a ticket is spent only in the chat whose card approved it.
     pub chat: &'a str,
+    /// The chat's project: a secret granted only to other projects is not stored for this run.
+    pub project: &'a Path,
+    /// Counts one prompt for a secret's value against the chat (`ChatHandle::count_secret_prompt`):
+    /// asked once when a review card that names secrets not stored yet is created, so a skill tool
+    /// cannot open cards past the limits of a request card or into a muted chat.
+    pub prompt: &'a dyn Fn() -> Result<(), String>,
     /// `agent.skills.auto-create` is `automatic`.
     pub auto: bool,
     pub now: Instant,
@@ -177,10 +183,33 @@ fn skips_the_card(env: &Env<'_>, plan: &Plan) -> bool {
     if !env.auto || plan.user_written {
         return false;
     }
-    match env.secrets.names() {
-        Ok(stored) => plan.secrets.iter().all(|s| stored.contains(s)),
-        Err(_) => false,
+    !names_unstored(env, &plan.secrets)
+}
+
+/// Is a secret of `names` not stored (granted to Agent for this chat's project) yet?
+fn names_unstored(env: &Env<'_>, names: &[String]) -> bool {
+    match env.secrets.names_in(env.project) {
+        Ok(stored) => names.iter().any(|s| !stored.contains(s)),
+        Err(_) => !names.is_empty(),
     }
+}
+
+/// The one place a review card is made, for every kind (a create, an update, a run): a card that
+/// names a secret not stored yet is one prompt for a value, counted against the chat when the card
+/// is made. The same review asked again is the same card and costs nothing, a card with nothing to
+/// enter costs nothing, and a refusal (the chat is muted or over its limits) makes no card and is
+/// the text the agent reads. Pressing Save… on a card is the user's own act and is not counted.
+fn submit_review(
+    env: &Env<'_>,
+    root: &Path,
+    digest: &str,
+    preview: Preview,
+    always: Option<run_allow::Grant>,
+) -> Result<String, String> {
+    if !env.reviews.is_pending(root, digest, env.now) && names_unstored(env, &preview.secrets) {
+        (env.prompt)()?;
+    }
+    Ok(env.reviews.submit(root, digest, preview, always, env.now))
 }
 
 /// A `skill_create` or `skill_update`: written, or waiting for the user. A finding or a place that
@@ -201,9 +230,7 @@ pub fn handle_write(env: &Env<'_>, root: &Path, w: Write) -> Result<Outcome, Str
         );
         return Ok(outcome_of(&w, &plan, Status::Written, None));
     }
-    let id = env
-        .reviews
-        .submit(root, &digest, preview_of(&w, &plan), None, env.now);
+    let id = submit_review(env, root, &digest, preview_of(&w, &plan), None)?;
     Ok(outcome_of(&w, &plan, Status::Review, Some(id)))
 }
 
@@ -387,13 +414,13 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
             online,
             user_written: false,
         };
-        let id = env.reviews.submit(
+        let id = submit_review(
+            env,
             root,
             &digest,
             preview,
             hash.map(|h| run_allow::grant(root, &skill.dir, &h, &skill.secrets)),
-            env.now,
-        );
+        )?;
         return Ok(RunDecision::Review(Box::new(outcome(
             Status::Review,
             Some(id),
@@ -454,6 +481,8 @@ mod tests {
                 allow: &self.allow,
                 reviews: &self.reviews,
                 chat,
+                project: Path::new("/vault"),
+                prompt: &|| Ok(()),
                 auto,
                 now: Instant::now(),
             }
@@ -529,6 +558,58 @@ mod tests {
         assert!(!f.root.join(".agents").exists());
     }
 
+    /// N5: a review card that names a secret not stored yet is one prompt for a value, counted
+    /// when the card is made (a repeat of the same call is the same card and is not counted), a
+    /// card with nothing to enter costs nothing, and a refusal (muted, over the limit) makes no
+    /// card and says why to the agent.
+    #[test]
+    fn a_card_naming_an_unstored_secret_is_one_counted_prompt_made_once() {
+        let f = Fixture::new();
+        let counted = std::cell::Cell::new(0);
+        let refuse = std::cell::Cell::new(false);
+        let prompt = || {
+            if refuse.get() {
+                return Err("The user chose not to be asked for secrets in this chat".to_string());
+            }
+            counted.set(counted.get() + 1);
+            Ok(())
+        };
+        let env = || Env {
+            prompt: &prompt,
+            ..f.env(false)
+        };
+        let call = |name: &str, secrets: &str| {
+            handle_write(
+                &env(),
+                &f.root,
+                Write::parse("skill_create", &create_args(name, secrets)).unwrap(),
+            )
+        };
+        // no secret: a card, no prompt
+        assert_eq!(call("plain-one", "").unwrap().status, Status::Review);
+        assert_eq!(counted.get(), 0);
+        // an unstored secret: a card, one prompt; the same call again is the same card
+        assert_eq!(call("needs-key", "API_KEY").unwrap().status, Status::Review);
+        assert_eq!(counted.get(), 1);
+        assert_eq!(call("needs-key", "API_KEY").unwrap().status, Status::Review);
+        assert_eq!(counted.get(), 1);
+        // the secret stored: a card (not automatic), nothing to enter, no prompt
+        f.secrets.stored.lock().unwrap().push("API_KEY".to_string());
+        assert_eq!(call("has-key", "API_KEY").unwrap().status, Status::Review);
+        assert_eq!(counted.get(), 1);
+        // a refusal: the agent reads why, and no card was made
+        refuse.set(true);
+        let e = call("other-key", "OTHER_KEY").unwrap_err();
+        assert!(e.contains("chose not to be asked"), "{e}");
+        // no card was left behind: once allowed again the same call is a new card and counts
+        refuse.set(false);
+        assert_eq!(
+            call("other-key", "OTHER_KEY").unwrap().status,
+            Status::Review
+        );
+        assert_eq!(counted.get(), 2);
+    }
+
     #[test]
     fn automatic_mode_skips_the_card_only_where_the_adr_allows() {
         let f = Fixture::new();
@@ -549,7 +630,7 @@ mod tests {
         .unwrap();
         assert_eq!(missing.status, Status::Review);
         // the secret is stored: no card
-        f.secrets.store("API_KEY", "a-stored-value-1").unwrap();
+        f.secrets.stored.lock().unwrap().push("API_KEY".to_string());
         let stored = handle_write(
             &f.env(true),
             &f.root,
@@ -669,6 +750,106 @@ mod tests {
         )
         .unwrap();
         assert!(approved(&f).is_none());
+    }
+
+    /// N5-b: a `skill_run` card counts like any other review card, through the one place cards are
+    /// made: in a muted chat a run of a skill with an unstored secret is refused and makes no card.
+    #[test]
+    fn a_skill_run_card_with_an_unstored_secret_is_counted_and_refused_in_a_muted_chat() {
+        let f = Fixture::new();
+        skill_with_script(
+            &f,
+            "tool",
+            "metadata:\n  writer-secrets: \"API_KEY\"\n",
+            "print(1)\n",
+        );
+        let muted = |m: bool| {
+            move || -> Result<(), String> {
+                if m {
+                    Err("The user chose not to be asked for secrets in this chat".into())
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        let (off, on) = (muted(false), muted(true));
+        let run = |prompt: &dyn Fn() -> Result<(), String>| {
+            handle_run(
+                &Env {
+                    prompt,
+                    ..f.env(false)
+                },
+                &f.root,
+                run_args("tool"),
+            )
+        };
+        let e = run(&on).err().unwrap();
+        assert!(e.contains("chose not to be asked"), "{e}");
+        // no card was left behind: once allowed, the same call makes it (and counts)
+        assert!(matches!(run(&off).unwrap(), RunDecision::Review(_)));
+        // a skill run with a stored secret is not a prompt: muted or not, the card is made
+        f.secrets.stored.lock().unwrap().push("API_KEY".into());
+        assert!(matches!(run(&on).unwrap(), RunDecision::Review(_)));
+    }
+
+    /// N5-c: "stored" means stored for this chat's project: a secret a card granted for another
+    /// project only counts as not stored here, so the card is a prompt.
+    #[test]
+    fn a_secret_granted_only_to_another_project_counts_as_not_stored_here() {
+        use crate::plugin_secrets::PluginSecrets;
+        use crate::pysandbox::secrets::CONSUMER;
+        use crate::pysandbox::testkit::Keychain;
+        let f = Fixture::new();
+        let store = PluginSecrets::new(Box::new(Keychain::default()));
+        store
+            .user_save_granted(
+                "API_KEY",
+                "a-stored-value-1",
+                &CONSUMER,
+                Some("/vault/Other"),
+            )
+            .unwrap();
+        let counted = std::cell::Cell::new(0);
+        let prompt = || {
+            counted.set(counted.get() + 1);
+            Ok(())
+        };
+        let env = |project: &'static str| Env {
+            secrets: &store,
+            project: Path::new(project),
+            prompt: &prompt,
+            ..f.env(false)
+        };
+        let call = |env: &Env<'_>, name: &str| {
+            handle_write(
+                env,
+                &f.root,
+                Write::parse("skill_create", &create_args(name, "API_KEY")).unwrap(),
+            )
+        };
+        // the chat of the project it was granted for: stored, no prompt
+        assert_eq!(
+            call(&env("/vault/Other"), "one").unwrap().status,
+            Status::Review
+        );
+        assert_eq!(counted.get(), 0);
+        // another project's chat: not stored here, one prompt
+        assert_eq!(
+            call(&env("/vault/Work"), "two").unwrap().status,
+            Status::Review
+        );
+        assert_eq!(counted.get(), 1);
+        // and automatic mode does not skip the card for it either
+        let auto = Env {
+            auto: true,
+            ..env("/vault/Work")
+        };
+        assert_eq!(call(&auto, "three").unwrap().status, Status::Review);
+        let auto_ok = Env {
+            auto: true,
+            ..env("/vault/Other")
+        };
+        assert_eq!(call(&auto_ok, "four").unwrap().status, Status::Written);
     }
 
     #[test]

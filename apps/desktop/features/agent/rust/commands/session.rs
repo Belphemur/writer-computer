@@ -314,27 +314,29 @@ pub async fn agent_answer_question<R: Runtime>(
     .await
 }
 
-/// The user's answer to a secret request card (ADR 2026-12-02 addendum).
+/// The user's answer to a secret request card (ADR 2026-12-02 addendum). There is no "save" here:
+/// the value is typed in the secret-entry window (`agent_open_secret_entry`), never in the main
+/// window, so no command of this card carries one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "kebab-case")]
 pub enum SecretAnswer {
-    /// Store `value` under the requested name and grant it to the agent.
-    Save,
-    /// Grant the existing secret of that name to the agent; no value.
+    /// Grant the existing secret of that name to the agent for this chat's project; no value.
     Grant,
     NotNow,
+    /// "Don't ask again in this chat": this request is declined and the chat's later ones are
+    /// refused.
+    Mute,
 }
 
-/// Answers an open secret request. The name is the request's own (never the card's), the value goes
-/// from here straight to the secrets store (the Keychain) and nowhere else: not an event, not the
-/// agent's next message, not a log line. A store that cannot be written leaves the request open.
+/// Answers an open secret request without a value. The name is the request's own (never the
+/// card's). Granting asks in a native dialog first (a plugin can call this command too) and is for
+/// this chat's project only.
 #[tauri::command]
 #[specta::specta]
 pub async fn agent_answer_secret<R: Runtime>(
     chat_id: ChatId,
     request_id: String,
     answer: SecretAnswer,
-    value: Option<String>,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
 ) -> Result<(), AppError> {
@@ -345,47 +347,142 @@ pub async fn agent_answer_secret<R: Runtime>(
         let name = sessions
             .open_secret_name(&label, &chat_id, &request_id)
             .map_err(rejected)?;
-        let outcome = match answer {
-            SecretAnswer::NotNow => SecretOutcome::Declined,
-            _ => {
+        match answer {
+            SecretAnswer::NotNow => sessions
+                .finish_secret(&label, &chat_id, &request_id, SecretOutcome::Declined)
+                .map_err(rejected),
+            SecretAnswer::Mute => sessions
+                .mute_secret_asks(&label, &chat_id, &request_id)
+                .map_err(rejected),
+            SecretAnswer::Grant => {
                 let consumer = consumers
                     .iter()
                     .find(|c| c.id == crate::secret_consumers::AGENT)
                     .ok_or_else(|| AppError::Io("the agent cannot use secrets right now".into()))?;
                 let store = app.state::<crate::plugin_secrets::PluginSecrets>();
-                // a plugin can invoke this command too: whatever it would store or grant is
-                // confirmed in a native dialog first (`secret_confirm`)
                 let confirm = &*app.state::<crate::commands::confirm::ConfirmPort>().0;
                 let io = |e: String| AppError::Io(e);
-                match answer {
-                    SecretAnswer::Save => {
-                        let value = value
-                            .filter(|v| !v.is_empty())
-                            .ok_or_else(|| AppError::Io("enter a value".into()))?;
-                        let replaced = crate::secret_confirm::save_from_card(
-                            &store, confirm, &name, &value, consumer,
-                        )
-                        .map_err(io)?;
-                        if replaced {
-                            SecretOutcome::Replaced
-                        } else {
-                            SecretOutcome::Saved
-                        }
-                    }
-                    _ => {
-                        if !store.list_ids().map_err(io)?.contains(&name) {
-                            return Err(AppError::Io("no such secret".into()));
-                        }
-                        crate::secret_confirm::grant_from_card(&store, confirm, &name, consumer)
-                            .map_err(io)?;
-                        SecretOutcome::Granted
-                    }
+                if !store.list_ids().map_err(io)?.contains(&name) {
+                    return Err(AppError::Io("no such secret".into()));
                 }
+                let project = sessions
+                    .project_of(&label, &chat_id)
+                    .map_err(rejected)?
+                    .to_string_lossy()
+                    .into_owned();
+                crate::secret_confirm::grant_from_card(
+                    &store,
+                    confirm,
+                    &name,
+                    consumer,
+                    Some(&project),
+                )
+                .map_err(io)?;
+                sessions
+                    .finish_secret(&label, &chat_id, &request_id, SecretOutcome::Granted)
+                    .map_err(rejected)
             }
+        }
+    })
+    .await
+}
+
+/// Opens the secret-entry window for an open request card ("Save" or "Replace"): the value is
+/// typed there and stored for the agent in this chat's project, after the native confirmation. The
+/// card is told only by the request's own resolution (`secret-resolved`). Nothing about a value
+/// passes through this command.
+#[tauri::command]
+#[specta::specta]
+pub async fn agent_open_secret_entry<R: Runtime>(
+    chat_id: ChatId,
+    request_id: String,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+) -> Result<(), AppError> {
+    let label = webview.label().to_string();
+    blocking(move || {
+        let agents = sessions(&app)?;
+        let name = agents
+            .open_secret_name(&label, &chat_id, &request_id)
+            .map_err(rejected)?;
+        let project = agents
+            .project_of(&label, &chat_id)
+            .map_err(rejected)?
+            .to_string_lossy()
+            .into_owned();
+        let done: Box<dyn FnOnce(&crate::secret_entry::Saved) + Send> = {
+            let (app, label, chat_id, request_id) = (
+                app.clone(),
+                label.clone(),
+                chat_id.clone(),
+                request_id.clone(),
+            );
+            Box::new(move |saved| {
+                let outcome = if saved.replaced {
+                    SecretOutcome::Replaced
+                } else {
+                    SecretOutcome::Saved
+                };
+                if let Ok(sessions) = sessions(&app) {
+                    let _ = sessions.finish_secret(&label, &chat_id, &request_id, outcome);
+                }
+            })
         };
-        sessions
-            .finish_secret(&label, &chat_id, &request_id, outcome)
-            .map_err(rejected)
+        crate::commands::secret_entry::open(
+            &app,
+            crate::secret_entry::Request {
+                name: Some(name),
+                suggested: None,
+                purpose: crate::secret_entry::Purpose::Agent {
+                    project: Some(project),
+                },
+                opener: label,
+                prefill: None,
+                done,
+            },
+        )
+    })
+    .await
+}
+
+/// Opens the secret-entry window for a token the composer found in a message the user is about to
+/// send ("Save as secret"): the window asks for the name and holds the value. The value comes from
+/// the composer once, here, and is held by the window's request alone. It is saved for the agent in
+/// the chat's project only. `project_path` is the chat's project (vault-relative), checked like
+/// the one a chat starts with.
+#[tauri::command]
+#[specta::specta]
+pub async fn agent_open_secret_entry_with_value<R: Runtime>(
+    project_path: Option<String>,
+    suggested_name: Option<String>,
+    value: String,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+) -> Result<(), AppError> {
+    let label = webview.label().to_string();
+    let root = root_of(&app, &webview)?;
+    blocking(move || {
+        if value.is_empty() {
+            return Err(AppError::Refused("nothing to save".into()));
+        }
+        let project = crate::agent::project::resolve_cwd(&root, project_path.as_deref())
+            .map_err(|e| AppError::InvalidPath(e.to_string()))?
+            .to_string_lossy()
+            .into_owned();
+        let suggested = suggested_name.filter(|n| crate::secret_consumers::is_env_name(n));
+        crate::commands::secret_entry::open(
+            &app,
+            crate::secret_entry::Request {
+                name: None,
+                suggested,
+                purpose: crate::secret_entry::Purpose::Agent {
+                    project: Some(project),
+                },
+                opener: label.clone(),
+                prefill: Some(crate::secret_entry::Prefill::new(value)),
+                done: crate::commands::secret_entry::tell_opener(app.clone(), label),
+            },
+        )
     })
     .await
 }

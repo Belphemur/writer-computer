@@ -1,73 +1,45 @@
 //! The one narrow seam to the secrets store (ADR 2026-12-02 "Give each secret its own consumers"):
-//! "store a secret value for Agent, and say which names exist". The skills feature needs nothing
-//! more of the Keychain document, and it never reads a value back: the form and the card type a
-//! value, [`AgentSecrets::store`] takes it, and every answer after that names the secret only.
-//!
-//! The real implementation is the secrets lane's write path (`plugin_secrets.rs`, the Agent
-//! consumer and its grant, `secret_confirm.rs` the native confirmation; names follow
-//! `shared/secret-rules.json`).
+//! "which secret names are stored and granted to Agent". The skills feature needs nothing more of
+//! the Keychain document, and it never reads a value back and never writes one: a secret's value is
+//! typed in the secret-entry window (`secret_entry`), from a review card (`skills_open_secret_entry`)
+//! or from the New skill form, and goes from there to the one keyring write path.
 
 use super::run_allow::Allowances;
-use crate::commands::confirm::ConfirmPort;
 use crate::plugin_secrets::PluginSecrets;
 use crate::pysandbox::secrets::CONSUMER;
-use crate::secret_confirm::Confirm;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime};
 
 pub trait AgentSecrets: Send + Sync {
-    /// The names of the secrets that are stored and granted to Agent.
+    /// The names of the secrets that are stored and granted to Agent, in any project (what
+    /// Settings and the New skill form show).
     fn names(&self) -> Result<Vec<String>, String>;
 
-    /// Stores `value` under `name` through the one Keychain write path, granted to Agent only,
-    /// after the native confirmation. The error never carries the value.
-    fn store(&self, name: &str, value: &str) -> Result<(), String>;
+    /// The names Agent may use in a run in `project`: one a card granted for other projects only is
+    /// not in it, because a run here would refuse it.
+    fn names_in(&self, project: &std::path::Path) -> Result<Vec<String>, String>;
 }
 
-/// The landed write path (`secret_confirm::save_from_card`) over a store and a confirmation: the
-/// value goes to the Keychain document granted to exactly `[agent]`, and the person confirms in a
-/// native dialog a plugin cannot press. Blocking (the dialog waits): callers run it off the main
-/// thread.
-struct Writes<'a> {
-    store: &'a PluginSecrets,
-    confirm: &'a dyn Confirm,
-}
-
-impl AgentSecrets for Writes<'_> {
+impl AgentSecrets for PluginSecrets {
     fn names(&self) -> Result<Vec<String>, String> {
-        self.store.names_granted(CONSUMER.id)
+        self.names_granted(CONSUMER.id)
     }
 
-    fn store(&self, name: &str, value: &str) -> Result<(), String> {
-        // the agent's rule (a name like JIRA_TOKEN, a value of enough bytes) is checked before the
-        // dialog, so the person is never asked about a save that would be refused
-        (CONSUMER.check)(name, value)?;
-        crate::secret_confirm::save_from_card(self.store, self.confirm, name, value, &CONSUMER)
-            .map(|_| ())
+    fn names_in(&self, project: &std::path::Path) -> Result<Vec<String>, String> {
+        self.names_granted_in(&CONSUMER, Some(&project.to_string_lossy()))
     }
 }
 
-/// The app's store and dialog, looked up when used.
+/// The app's store, looked up when used.
 struct AppSecrets<R: Runtime>(AppHandle<R>);
-
-impl<R: Runtime> AppSecrets<R> {
-    fn with<T>(&self, f: impl FnOnce(&Writes<'_>) -> T) -> T {
-        let store = self.0.state::<PluginSecrets>();
-        let confirm = self.0.state::<ConfirmPort>();
-        f(&Writes {
-            store: &store,
-            confirm: &*confirm.0,
-        })
-    }
-}
 
 impl<R: Runtime> AgentSecrets for AppSecrets<R> {
     fn names(&self) -> Result<Vec<String>, String> {
-        self.with(|w| w.names())
+        self.0.state::<PluginSecrets>().names()
     }
 
-    fn store(&self, name: &str, value: &str) -> Result<(), String> {
-        self.with(|w| w.store(name, value))
+    fn names_in(&self, project: &std::path::Path) -> Result<Vec<String>, String> {
+        self.0.state::<PluginSecrets>().names_in(project)
     }
 }
 
@@ -135,54 +107,24 @@ pub fn of<R: Runtime>(app: &AppHandle<R>) -> Arc<dyn AgentSecrets> {
     Arc::new(AppSecrets(app.clone()))
 }
 
-/// A store that refuses everything: for a test of a path that must not reach one.
-#[cfg(test)]
-pub struct Unwired;
-
-#[cfg(test)]
-impl AgentSecrets for Unwired {
-    fn names(&self) -> Result<Vec<String>, String> {
-        Ok(Vec::new())
-    }
-
-    fn store(&self, name: &str, _value: &str) -> Result<(), String> {
-        Err(format!("{name} was not stored"))
-    }
-}
-
+/// A store in memory that lists the names it is given: for the tests of what a path reaches.
 #[cfg(test)]
 pub(crate) mod fake {
     use super::AgentSecrets;
     use std::sync::Mutex;
 
-    /// A store in memory that remembers every call, for the tests of what reaches it and what
-    /// never does.
     #[derive(Default)]
     pub struct Recording {
-        pub stored: Mutex<Vec<(String, String)>>,
-        pub fail: bool,
+        pub stored: Mutex<Vec<String>>,
     }
 
     impl AgentSecrets for Recording {
         fn names(&self) -> Result<Vec<String>, String> {
-            Ok(self
-                .stored
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(n, _)| n.clone())
-                .collect())
+            Ok(self.stored.lock().unwrap().clone())
         }
 
-        fn store(&self, name: &str, value: &str) -> Result<(), String> {
-            if self.fail {
-                return Err(format!("{name} was not stored"));
-            }
-            self.stored
-                .lock()
-                .unwrap()
-                .push((name.to_string(), value.to_string()));
-            Ok(())
+        fn names_in(&self, _: &std::path::Path) -> Result<Vec<String>, String> {
+            self.names()
         }
     }
 }
@@ -191,89 +133,37 @@ pub(crate) mod fake {
 mod tests {
     use super::*;
     use crate::pysandbox::testkit::Keychain;
-    use std::sync::Mutex;
 
-    const SENTINEL: &str = "sentinel-Zq93-VALUE";
-
-    struct Dialog {
-        yes: bool,
-        asked: Mutex<Vec<String>>,
-    }
-
-    impl Confirm for Dialog {
-        fn confirm(&self, _: &str, message: &str) -> bool {
-            self.asked.lock().unwrap().push(message.to_string());
-            self.yes
-        }
-    }
-
-    fn dialog(yes: bool) -> Dialog {
-        Dialog {
-            yes,
-            asked: Mutex::default(),
-        }
-    }
-
-    fn store() -> PluginSecrets {
-        PluginSecrets::new(Box::new(Keychain::default()))
-    }
-
+    /// L1: a secret granted for project P only is stored for a card in P and not for one in Q (the
+    /// card's "Already stored" and its prompt count both ask `names_in`), while the New skill form,
+    /// which has no project, still lists it.
     #[test]
-    fn a_confirmed_save_is_granted_to_agent_only_and_the_dialog_never_shows_the_value() {
-        let (s, d) = (store(), dialog(true));
-        let w = Writes {
-            store: &s,
-            confirm: &d,
-        };
-        w.store("JIRA_TOKEN", SENTINEL).unwrap();
-        assert_eq!(w.names().unwrap(), ["JIRA_TOKEN"]);
-        // exactly [agent]: the list says who may read it
-        let entry = s.list_entries().unwrap();
-        assert_eq!(entry[0].consumers, ["agent"]);
-        assert!(d.asked.lock().unwrap()[0].contains("JIRA_TOKEN"));
-        assert!(!d.asked.lock().unwrap()[0].contains(SENTINEL));
-    }
-
-    #[test]
-    fn a_declined_dialog_or_a_value_the_agent_may_not_use_stores_nothing() {
-        let s = store();
-        let no = dialog(false);
-        let w = Writes {
-            store: &s,
-            confirm: &no,
-        };
-        let e = w.store("JIRA_TOKEN", SENTINEL).unwrap_err();
-        assert!(!e.contains(SENTINEL));
-        assert!(w.names().unwrap().is_empty());
-        assert!(s.list_ids().unwrap().is_empty());
-        // too short, a name the sandbox sets, a name that is not env-shaped: refused before any dialog
-        let yes = dialog(true);
-        let w = Writes {
-            store: &s,
-            confirm: &yes,
-        };
-        for (name, value) in [
-            ("JIRA_TOKEN", "short"),
-            ("HOME", SENTINEL),
-            ("jira", SENTINEL),
-        ] {
-            let e = w.store(name, value).unwrap_err();
-            assert!(!e.contains(SENTINEL), "{name}: {e}");
-        }
-        assert!(yes.asked.lock().unwrap().is_empty());
-        assert!(s.list_ids().unwrap().is_empty());
+    fn a_secret_granted_for_one_project_is_not_stored_in_another() {
+        let s = PluginSecrets::new(Box::new(Keychain::default()));
+        s.user_save_granted(
+            "JIRA_TOKEN",
+            "sentinel-Zq93-VALUE",
+            &CONSUMER,
+            Some("/vault/P"),
+        )
+        .unwrap();
+        assert_eq!(
+            s.names_in(std::path::Path::new("/vault/P")).unwrap(),
+            ["JIRA_TOKEN"]
+        );
+        assert!(s
+            .names_in(std::path::Path::new("/vault/Q"))
+            .unwrap()
+            .is_empty());
+        assert_eq!(AgentSecrets::names(&s).unwrap(), ["JIRA_TOKEN"]);
     }
 
     #[test]
     fn only_the_names_granted_to_agent_are_listed() {
-        let s = store();
+        let s = PluginSecrets::new(Box::new(Keychain::default()));
         s.user_set("OTHER_KEY", "another-87654321").unwrap();
-        let yes = dialog(true);
-        let w = Writes {
-            store: &s,
-            confirm: &yes,
-        };
-        w.store("JIRA_TOKEN", SENTINEL).unwrap();
-        assert_eq!(w.names().unwrap(), ["JIRA_TOKEN"]);
+        s.user_save_granted("JIRA_TOKEN", "sentinel-Zq93-VALUE", &CONSUMER, None)
+            .unwrap();
+        assert_eq!(s.names_granted(CONSUMER.id).unwrap(), ["JIRA_TOKEN"]);
     }
 }

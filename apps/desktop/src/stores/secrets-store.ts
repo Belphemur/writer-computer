@@ -29,8 +29,13 @@ interface SecretsState {
   busy: boolean;
 
   refresh: () => Promise<void>;
-  /** Creates or replaces a secret. Resolves true on success. */
-  save: (id: string, value: string) => Promise<boolean>;
+  /** Opens the secret-entry window for `id` (new or replaced): the value is typed there and never
+   *  passes through this store. Resolves true when the window opened. */
+  enter: (id: string) => Promise<boolean>;
+  /** The window stored a value: the plugin host and this list read it again. */
+  entered: () => Promise<void>;
+  /** The agent's use of `id` now covers every project. Resolves true on success. */
+  widenAgent: (id: string) => Promise<boolean>;
   remove: (id: string) => Promise<boolean>;
   /** A toggle: takes effect at once (the write is the grant). Resolves true on success. */
   setAccess: (id: string, consumer: string, on: boolean) => Promise<boolean>;
@@ -41,6 +46,9 @@ let client: SecretsClient = tauriSecretsClient;
 export function setSecretsClient(next: SecretsClient): void {
   client = next;
 }
+
+/** Hears that the secret-entry window stored a value; returns the unsubscribe. */
+export const onSecretEntryDone = (cb: () => void) => client.onEntryDone(cb);
 
 export const useSecretsStore = create<SecretsState>((set, get) => {
   let seq = 0;
@@ -83,7 +91,21 @@ export const useSecretsStore = create<SecretsState>((set, get) => {
         if (mine === seq) set({ status: "error", error: messageOf(e) });
       }
     },
-    save: (id, value) => write(() => client.set(id, value)),
+    enter: async (id) => {
+      set({ actionError: null });
+      try {
+        await client.openEntry(id);
+        return true;
+      } catch (e) {
+        set({ actionError: messageOf(e) });
+        return false;
+      }
+    },
+    entered: async () => {
+      await emitSecretsChanged();
+      await get().refresh();
+    },
+    widenAgent: (id) => write(() => client.widenAgent(id)),
     setAccess: (id, consumer, on) => write(() => client.setAccess(id, consumer, on)),
     remove: (id) => write(() => client.delete(id)),
   };

@@ -36,6 +36,9 @@ pub struct Consumer {
     /// Can this secret be granted to the consumer? (the agent needs an env-shaped name and a
     /// value long enough to be scrubbed). Turning a consumer off never calls it.
     pub check: Check,
+    /// A grant of this consumer may be limited to some projects (the agent's: a card's grant is
+    /// for its chat's project). The store keeps the list; no code names the consumer for it.
+    pub scoped_by_project: bool,
 }
 
 /// A consumer that takes any secret.

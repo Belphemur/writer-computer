@@ -3,7 +3,6 @@
 //! secrets. The glue (window, vault root, `blocking`) is `commands.rs`.
 
 use super::run_allow::Allowances;
-use super::secrets::AgentSecrets;
 use crate::agent::skills::{self, BundleSource, DiskSkill};
 use crate::managed_skills::Bundle;
 use crate::secret_confirm::Confirm;
@@ -64,8 +63,9 @@ pub fn inventory(
     Ok(Inventory { rows, projects })
 }
 
-/// What the live check of the form is given: the form without any value. A secret is a name
-/// here, so what the page sends on every keystroke can never carry one (`skills_check`).
+/// What the New skill form holds, for the live check and for Create: a secret is a name here,
+/// never a value. A value is typed in the secret-entry window and goes from there to the keyring
+/// (`secret_entry`), so nothing this form sends can carry one.
 #[derive(Debug, Clone, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckDraft {
@@ -78,55 +78,6 @@ pub struct CheckDraft {
     pub references: bool,
     pub assets: bool,
     pub secrets: Vec<String>,
-}
-
-/// What the New skill form holds: the check's fields, and a secret's typed value beside its name.
-#[derive(Debug, Clone, Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
-pub struct FormDraft {
-    pub name: String,
-    pub description: String,
-    pub place: String,
-    pub instructions: String,
-    pub scripts: bool,
-    pub references: bool,
-    pub assets: bool,
-    pub secrets: Vec<SecretInput>,
-}
-
-/// A secret the script needs: its name, and the value typed when it is not stored yet. The value
-/// goes to [`AgentSecrets::store`] and nowhere else.
-#[derive(Clone, Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
-pub struct SecretInput {
-    pub name: String,
-    pub value: Option<String>,
-}
-
-// a value never reaches a log line by accident
-impl std::fmt::Debug for SecretInput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SecretInput")
-            .field("name", &self.name)
-            .field("value", &self.value.as_ref().map(|_| "<hidden>"))
-            .finish()
-    }
-}
-
-impl FormDraft {
-    /// The same form without its values.
-    pub fn without_values(&self) -> CheckDraft {
-        CheckDraft {
-            name: self.name.clone(),
-            description: self.description.clone(),
-            place: self.place.clone(),
-            instructions: self.instructions.clone(),
-            scripts: self.scripts,
-            references: self.references,
-            assets: self.assets,
-            secrets: self.secrets.iter().map(|s| s.name.clone()).collect(),
-        }
-    }
 }
 
 impl CheckDraft {
@@ -213,23 +164,11 @@ pub struct Created {
     pub dir: String,
 }
 
-/// Create: validates, stores the typed secret values, then writes the files. A finding or a
-/// failed store writes no skill. The skill is on (a new skill has no switch entry).
-pub fn create(
-    root: &Path,
-    secrets: &dyn AgentSecrets,
-    form: &FormDraft,
-) -> Result<Created, String> {
-    let plan = skills_store::plan_create(root, &form.without_values().draft())
-        .map_err(|e| e.to_string())?;
-    for s in &form.secrets {
-        if let Some(value) = s.value.as_deref().filter(|v| !v.is_empty()) {
-            if !skills_spec::is_secret_name(&s.name) {
-                return Err(format!("{} is not a secret name", s.name));
-            }
-            secrets.store(&s.name, value)?;
-        }
-    }
+/// Create: validates, then writes the files. A finding writes no skill. The skill is on (a new
+/// skill has no switch entry). The secrets it names are names only: their values are entered in
+/// the entry window, before or after.
+pub fn create(root: &Path, form: &CheckDraft) -> Result<Created, String> {
+    let plan = skills_store::plan_create(root, &form.draft()).map_err(|e| e.to_string())?;
     let done = skills_store::apply(&plan).map_err(|e| e.to_string())?;
     log::info!(
         "skill created from the form: {} secret(s) named",
@@ -252,16 +191,13 @@ pub struct ReviewAnswer {
     pub allow: bool,
     /// A run's "Always allow" for the skill's current content.
     pub always: bool,
-    /// A secret the card names and the user typed a value for.
-    pub secrets: Vec<SecretInput>,
 }
 
-/// Answers a card: on Approve the typed values go to the store (only for names the card showed),
-/// then the one-shot ticket is minted; "Always allow" is recorded for a run and answers `true` when it was (declined in the dialog: approved once, `false`). A value that could
-/// not be stored leaves the card open and says which name, never the value.
+/// Answers a card: on Approve the one-shot ticket is minted; "Always allow" is recorded for a run
+/// and answers `true` when it was (declined in the dialog: approved once, `false`). The answer
+/// carries no value: a secret the card names is entered in the entry window.
 pub fn answer_review(
     reviews: &super::review::Reviews,
-    secrets: &dyn AgentSecrets,
     confirm: &dyn Confirm,
     allow: &dyn Allowances,
     root: &Path,
@@ -269,17 +205,6 @@ pub fn answer_review(
     now: std::time::Instant,
 ) -> Result<bool, String> {
     let shown = reviews.get(&a.id, root, now).map_err(|e| e.to_string())?;
-    if a.allow {
-        for s in &a.secrets {
-            let Some(value) = s.value.as_deref().filter(|v| !v.is_empty()) else {
-                continue;
-            };
-            if !shown.secrets.contains(&s.name) || !skills_spec::is_secret_name(&s.name) {
-                return Err(format!("{} is not a secret of this skill", s.name));
-            }
-            secrets.store(&s.name, value)?;
-        }
-    }
     // "Always allow" outlives the card, and a plugin in the same webview can call this command, so
     // it is confirmed in the native dialog a plugin cannot press (`secret_confirm`); declined, the
     // run is still approved this once
@@ -311,9 +236,27 @@ pub fn answer_review(
     }
 }
 
+/// The secret a review card may open the entry window for: a name the card itself shows (a
+/// declared secret of the skill under review), in the shape of a secret name. Nothing else can be
+/// asked for through a card, so a card cannot be used to prompt for an arbitrary name.
+pub fn review_secret(
+    reviews: &super::review::Reviews,
+    root: &Path,
+    review_id: &str,
+    name: &str,
+    now: std::time::Instant,
+) -> Result<String, String> {
+    let shown = reviews
+        .get(review_id, root, now)
+        .map_err(|e| e.to_string())?;
+    if !shown.secrets.iter().any(|s| s == name) || !skills_spec::is_secret_name(name) {
+        return Err(format!("{name} is not a secret of this skill"));
+    }
+    Ok(name.to_string())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::secrets::fake::Recording;
     use super::*;
     use std::fs;
 
@@ -330,8 +273,8 @@ mod tests {
 
     const SENTINEL: &str = "s3cr3t-SENTINEL-value";
 
-    fn form(name: &str) -> FormDraft {
-        FormDraft {
+    fn form(name: &str) -> CheckDraft {
+        CheckDraft {
             name: name.into(),
             description: "Moves tickets. Use when asked.".into(),
             place: String::new(),
@@ -339,16 +282,7 @@ mod tests {
             scripts: true,
             references: false,
             assets: false,
-            secrets: vec![
-                SecretInput {
-                    name: "JIRA_TOKEN".into(),
-                    value: Some(SENTINEL.into()),
-                },
-                SecretInput {
-                    name: "JIRA_SITE".into(),
-                    value: None,
-                },
-            ],
+            secrets: vec!["JIRA_TOKEN".into(), "JIRA_SITE".into()],
         }
     }
 
@@ -367,65 +301,37 @@ mod tests {
     }
 
     #[test]
-    fn a_typed_value_reaches_the_store_and_nothing_else() {
+    fn create_writes_the_names_and_the_form_has_no_place_for_a_value() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().canonicalize().unwrap();
-        let store = Recording::default();
-        let made = create(&root, &store, &form("jira-sprint")).unwrap();
+        let made = create(&root, &form("jira-sprint")).unwrap();
         assert_eq!(made.path, ".agents/skills/jira-sprint/SKILL.md");
-        // only the typed one was stored, under its name
-        assert_eq!(
-            *store.stored.lock().unwrap(),
-            [("JIRA_TOKEN".to_string(), SENTINEL.to_string())]
-        );
-        // both names are in the skill, no value is in any file of the vault
+        // both names are in the skill and nothing else about them is
         let md = fs::read_to_string(root.join(&made.path)).unwrap();
         assert!(md.contains("JIRA_TOKEN JIRA_SITE"));
         assert!(!all_text(&root).contains(SENTINEL));
-        // the value is not in the Debug text of the input either
-        assert!(!format!("{:?}", form("x")).contains(SENTINEL));
+        // the wire type has only names: a value sent in the secrets list is refused, not dropped
+        let with_value = serde_json::json!({
+            "name": "x", "description": "d", "place": "", "instructions": "i",
+            "scripts": true, "references": false, "assets": false,
+            "secrets": [{"name": "JIRA_TOKEN", "value": SENTINEL}],
+        });
+        assert!(serde_json::from_value::<CheckDraft>(with_value).is_err());
     }
 
     #[test]
-    fn a_finding_or_a_failed_store_leaves_no_skill() {
+    fn a_finding_leaves_no_skill() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().canonicalize().unwrap();
-        let store = Recording::default();
-        assert!(create(&root, &store, &form("Bad_Name")).is_err());
-        assert!(store.stored.lock().unwrap().is_empty());
-        let failing = Recording {
-            fail: true,
-            ..Default::default()
-        };
-        let err = create(&root, &failing, &form("ok-name")).unwrap_err();
-        assert!(!err.contains(SENTINEL));
+        assert!(create(&root, &form("Bad_Name")).is_err());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
-        // the unwired seam refuses a typed value rather than dropping it
-        let err = create(&root, &super::super::secrets::Unwired, &form("ok-name")).unwrap_err();
-        assert!(err.contains("JIRA_TOKEN") && !err.contains(SENTINEL));
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn the_check_draft_has_no_place_for_a_value() {
-        // what the page sends on every keystroke is the form without values: names only
-        let with_value = form("fine");
-        let sent = serde_json::to_string(
-            &serde_json::json!({"name": with_value.without_values().name, "secrets": with_value.without_values().secrets}),
-        )
-        .unwrap();
-        assert!(!sent.contains(SENTINEL));
-        assert_eq!(
-            with_value.without_values().secrets,
-            ["JIRA_TOKEN", "JIRA_SITE"]
-        );
     }
 
     #[test]
     fn the_live_check_says_what_the_validator_says_and_writes_nothing() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().canonicalize().unwrap();
-        let run = |f: &FormDraft| check(&root, &f.without_values());
+        let run = |f: &CheckDraft| check(&root, f);
         let ok = run(&form("fine"));
         assert!(ok.findings.is_empty(), "{:?}", ok.findings);
         assert_eq!((ok.limits.name, ok.limits.description), (64, 1024));
@@ -441,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_stores_only_what_the_card_named_and_only_on_approve() {
+    fn an_answer_carries_no_value_and_only_approve_mints_the_ticket() {
         use super::super::review::{Preview, Reviews};
         let t = tempfile::tempdir().unwrap();
         let root = t.path().canonicalize().unwrap();
@@ -449,7 +355,6 @@ mod tests {
             crate::pysandbox::testkit::Keychain::default(),
         ));
         let reviews = Reviews::default();
-        let store = Recording::default();
         let now = std::time::Instant::now();
         let preview = Preview {
             kind: "create".into(),
@@ -464,98 +369,87 @@ mod tests {
             online: false,
             user_written: false,
         };
-        let base = preview.clone();
-        let typed = |name: &str| SecretInput {
-            name: name.into(),
-            value: Some(SENTINEL.into()),
-        };
-        let answer = |id: &str, allow: bool, secrets: Vec<SecretInput>| ReviewAnswer {
+        let answer = |id: &str, allow: bool| ReviewAnswer {
             id: id.into(),
             chat: Some("c1".into()),
             allow,
             always: false,
-            secrets,
         };
-        // a name the card did not show is refused, nothing stored, the card stays open
+        // the answer type has no place for a value
+        assert!(serde_json::from_value::<ReviewAnswer>(serde_json::json!({
+            "id": "i", "chat": null, "allow": true, "always": false,
+            "secrets": [{"name": "JIRA_TOKEN", "value": SENTINEL}],
+        }))
+        .is_ok_and(|a| !format!("{a:?}").contains(SENTINEL)));
+        // Deny mints nothing
         let id = reviews.submit(&root, "aaaa0000", preview.clone(), None, now);
-        let e = answer_review(
-            &reviews,
-            &store,
-            &dialog(true),
-            &allow,
-            &root,
-            &answer(&id, true, vec![typed("OTHER_KEY")]),
-            now,
-        )
-        .unwrap_err();
-        assert!(e.contains("OTHER_KEY") && !e.contains(SENTINEL));
-        assert!(store.stored.lock().unwrap().is_empty());
-        // a failing store leaves it open too
-        let failing = Recording {
-            fail: true,
-            ..Default::default()
-        };
-        let e = answer_review(
-            &reviews,
-            &failing,
-            &dialog(true),
-            &allow,
-            &root,
-            &answer(&id, true, vec![typed("JIRA_TOKEN")]),
-            now,
-        )
-        .unwrap_err();
-        assert!(!e.contains(SENTINEL));
-        assert!(reviews.get(&id, &root, now).is_ok());
-        // Deny stores nothing, even a typed value
         answer_review(
             &reviews,
-            &store,
             &dialog(true),
             &allow,
             &root,
-            &answer(&id, false, vec![typed("JIRA_TOKEN")]),
+            &answer(&id, false),
             now,
         )
         .unwrap();
-        assert!(store.stored.lock().unwrap().is_empty());
         assert!(!reviews.consume(&root, "aaaa0000", None, now));
-        // Approve stores the named value and mints the ticket
-        let id = reviews.submit(&root, "bbbb0000", preview, None, now);
+        // Approve mints the ticket
+        let id = reviews.submit(&root, "bbbb0000", preview.clone(), None, now);
         answer_review(
             &reviews,
-            &store,
             &dialog(true),
             &allow,
             &root,
-            &answer(&id, true, vec![typed("JIRA_TOKEN")]),
+            &answer(&id, true),
             now,
         )
         .unwrap();
-        assert_eq!(store.stored.lock().unwrap().len(), 1);
         assert!(reviews.consume(&root, "bbbb0000", Some("c1"), now));
         // another window's vault cannot answer it
-        let id = reviews.submit(
-            &root,
-            "cccc0000",
-            Preview {
-                secrets: vec![],
-                ..base
-            },
-            None,
-            now,
-        );
+        let id = reviews.submit(&root, "cccc0000", preview, None, now);
         let other = tempfile::tempdir().unwrap();
         assert!(answer_review(
             &reviews,
-            &store,
             &dialog(true),
             &allow,
             other.path(),
-            &answer(&id, true, vec![]),
+            &answer(&id, true),
             now
         )
         .is_err());
+    }
+
+    /// A review card can open the entry window only for a name the card itself shows.
+    #[test]
+    fn a_review_card_opens_the_entry_window_only_for_a_secret_it_shows() {
+        use super::super::review::{Preview, Reviews};
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let reviews = Reviews::default();
+        let now = std::time::Instant::now();
+        let preview = Preview {
+            kind: "create".into(),
+            name: "x".into(),
+            place: "vault".into(),
+            folder: ".agents/skills/x".into(),
+            files: vec![],
+            secrets: vec!["JIRA_TOKEN".into()],
+            hints: vec![],
+            args: vec![],
+            reads: vec![],
+            online: false,
+            user_written: false,
+        };
+        let id = reviews.submit(&root, "aaaa0000", preview, None, now);
+        assert_eq!(
+            review_secret(&reviews, &root, &id, "JIRA_TOKEN", now).unwrap(),
+            "JIRA_TOKEN"
+        );
+        let e = review_secret(&reviews, &root, &id, "OTHER_KEY", now).unwrap_err();
+        assert!(e.contains("OTHER_KEY"));
+        assert!(review_secret(&reviews, &root, "no-such-review", "JIRA_TOKEN", now).is_err());
+        let other = tempfile::tempdir().unwrap();
+        assert!(review_secret(&reviews, other.path(), &id, "JIRA_TOKEN", now).is_err());
     }
 
     #[test]
@@ -566,7 +460,6 @@ mod tests {
             crate::pysandbox::testkit::Keychain::default(),
         ));
         let reviews = super::super::review::Reviews::default();
-        let store = Recording::default();
         let now = std::time::Instant::now();
         let key = super::super::run_allow::key(&root, ".agents/skills/jira-sprint");
         let run = |digest: &str| {
@@ -596,19 +489,96 @@ mod tests {
             chat: Some("c1".into()),
             allow: true,
             always: true,
-            secrets: vec![],
         };
         // declined: the run is approved this once, nothing is remembered
         let no = dialog(false);
         let id = run("aaaa1111");
-        assert!(!answer_review(&reviews, &store, &no, &allow, &root, &answer(&id), now).unwrap());
+        assert!(!answer_review(&reviews, &no, &allow, &root, &answer(&id), now).unwrap());
         assert!(reviews.consume(&root, "aaaa1111", Some("c1"), now));
         assert!(!allow.allowed(&key, "hash-1"));
         // confirmed: remembered, and the dialog said the skill uses the network
         let yes = dialog(true);
         let id = run("bbbb2222");
-        assert!(answer_review(&reviews, &store, &yes, &allow, &root, &answer(&id), now).unwrap());
+        assert!(answer_review(&reviews, &yes, &allow, &root, &answer(&id), now).unwrap());
         assert!(allow.allowed(&key, "hash-1"));
         assert!(yes.1.lock().unwrap()[0].contains("network"));
+    }
+
+    /// The whole path of a secret a skill's review card names: the card opens the window for a
+    /// name it shows, the value is saved for the chat's project P, and a run in another project Q
+    /// (or one with no known project) is refused it, by the same lookup the runs use.
+    #[test]
+    fn a_secret_saved_from_a_skill_review_in_chat_p_is_refused_in_project_q() {
+        use super::super::review::{Preview, Reviews};
+        use crate::plugin_secrets::PluginSecrets;
+        use crate::pysandbox::secrets::CONSUMER;
+        use crate::pysandbox::testkit::Keychain;
+        use crate::secret_entry::{Ctx, Entries, Purpose, Request};
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let reviews = Reviews::default();
+        let now = std::time::Instant::now();
+        let preview = Preview {
+            kind: "create".into(),
+            name: "x".into(),
+            place: "vault".into(),
+            folder: ".agents/skills/x".into(),
+            files: vec![],
+            secrets: vec!["JIRA_TOKEN".into()],
+            hints: vec![],
+            args: vec![],
+            reads: vec![],
+            online: false,
+            user_written: false,
+        };
+        let id = reviews.submit(&root, "aaaa0000", preview, None, now);
+        let name = review_secret(&reviews, &root, &id, "JIRA_TOKEN", now).unwrap();
+        // what `skills_open_secret_entry` registers: the chat's project, not every project
+        let (p, q) = ("/vault/P", "/vault/Q");
+        let entries = Entries::default();
+        entries.register(
+            "secret-entry-1".into(),
+            Request {
+                name: Some(name),
+                suggested: None,
+                purpose: Purpose::Agent {
+                    project: Some(p.into()),
+                },
+                opener: "main".into(),
+                prefill: None,
+                done: Box::new(|_| {}),
+            },
+        );
+        let store = PluginSecrets::new(Box::new(Keychain::default()));
+        let yes = dialog(true);
+        let ctx = Ctx {
+            store: &store,
+            confirm: &yes,
+            agent: Some(&CONSUMER),
+            feature_set: &|_, _, _| Err("not a feature".into()),
+        };
+        entries
+            .submit("secret-entry-1", None, Some(SENTINEL.into()), &ctx)
+            .unwrap();
+        let names = vec!["JIRA_TOKEN".to_string()];
+        let refused = |project: Option<&str>| {
+            store
+                .values_for(&CONSUMER, project, &names)
+                .unwrap()
+                .refused
+        };
+        assert!(refused(Some(p)).is_empty());
+        assert_eq!(refused(Some(q)), names, "another project is refused");
+        assert_eq!(refused(None), names, "an unknown project is refused");
+        assert_eq!(
+            store.names_granted_in(&CONSUMER, Some(q)).unwrap(),
+            Vec::<String>::new()
+        );
+        // the dialog named the project's folder and no value
+        let asked = yes.1.lock().unwrap()[0].clone();
+        assert!(
+            asked.contains("in \"P\"") && !asked.contains(SENTINEL),
+            "{asked}"
+        );
     }
 }

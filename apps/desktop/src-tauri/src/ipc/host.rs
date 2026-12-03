@@ -108,4 +108,9 @@ pub trait ChatHandle: Send + Sync {
         hint: Option<&str>,
         exists: bool,
     ) -> Result<String, String>;
+    /// One prompt for a secret's value that is not a request card: a skill's review card that
+    /// names secrets not stored yet. Takes a slot of the same counters a request does (3 a turn,
+    /// 10 a chat), and is refused with the words the agent reads once the chat is muted or over
+    /// them. Counted when the card is created, not at each "Save…" the user presses.
+    fn count_secret_prompt(&self) -> Result<(), String>;
 }

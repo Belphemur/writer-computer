@@ -4,6 +4,10 @@ use std::{fs, path::Path};
 #[path = "src/features/nesting.rs"]
 mod nesting;
 
+// the secret-entry window's plugin and commands, shared with `commands::secret_entry`
+#[path = "src/commands/secret_entry_manifest.rs"]
+mod secret_entry_manifest;
+
 /// Built-in features (SPECs/builtin-plugins-spec.md): `apps/desktop/features/<id>/feature.json` names the
 /// feature and its `rust.commands`; each becomes an inlined Tauri plugin so its commands get
 /// `<id>:allow-<command>` permissions and are called as `plugin:<id>|<command>`. The capability
@@ -98,5 +102,13 @@ fn main() {
 
     check_nesting();
     write_manifest_list();
-    tauri_build::try_build(features(tauri_build::Attributes::new())).unwrap();
+    // The secret-entry window's commands are a plugin of their own, so that only its capability
+    // (`capabilities/secret-entry.json`) grants them: the main windows' capabilities do not.
+    let attrs = features(tauri_build::Attributes::new()).plugin(
+        secret_entry_manifest::PLUGIN,
+        tauri_build::InlinedPlugin::new()
+            .commands(secret_entry_manifest::COMMANDS)
+            .default_permission(tauri_build::DefaultPermissionRule::AllowAllCommands),
+    );
+    tauri_build::try_build(attrs).unwrap();
 }

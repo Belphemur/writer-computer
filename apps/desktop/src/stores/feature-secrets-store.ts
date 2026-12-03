@@ -1,7 +1,6 @@
-// Feature secrets store: the single write path for a built-in feature's secrets, shared by
-// Settings > Features and `ctx.secrets`. It holds which declared keys are set, never a value:
-// values go in through `save` (write-only) and come out only through `featureSecrets(id).get`
-// to the owning feature.
+// Feature secrets store, shared by Settings > Features and `ctx.secrets`. It holds which declared
+// keys are set, never a value, and it neither reads nor writes one: a value is typed in the
+// secret-entry window (`enter`) and read in Rust by the feature's own native code.
 import { create } from "zustand";
 import { tauriFeatureSecretsClient, type FeatureSecretsClient } from "@/lib/feature-secrets-client";
 
@@ -16,8 +15,9 @@ interface FeatureSecretsState {
   busy: boolean;
 
   refresh: (id: string) => Promise<void>;
-  /** Creates or replaces a secret. Resolves true on success. */
-  save: (id: string, key: string, value: string) => Promise<boolean>;
+  /** Opens the secret-entry window for a declared key (Settings > Features, the Git token row).
+   *  The value is typed and stored there; the opener hears `secret-entry:done` and refreshes. */
+  enter: (id: string, key: string) => Promise<boolean>;
   remove: (id: string, key: string) => Promise<boolean>;
 }
 
@@ -61,27 +61,40 @@ export const useFeatureSecretsStore = create<FeatureSecretsState>((set, get) => 
         setError(id, messageOf(e));
       }
     },
-    save: (id, key, value) => write(id, () => client.set(id, key, value)),
+    enter: async (id, key) => {
+      setError(id, null);
+      try {
+        await client.openEntry(id, key);
+        return true;
+      } catch (e) {
+        setError(id, messageOf(e));
+        return false;
+      }
+    },
     remove: (id, key) => write(id, () => client.delete(id, key)),
   };
 });
 
-/** What `ctx.secrets` is: the feature's own secrets, by declared key. Rust refuses any other key. */
+/** What `ctx.secrets` is: the feature's own secrets, by declared key, and no value either way
+ *  (a feature's web half cannot read its secret; its Rust half does, `features::secrets`). Rust
+ *  refuses any key the manifest does not declare. */
 export interface FeatureSecrets {
-  get(key: string): Promise<string | null>;
-  /** Rejects when the write failed (a key the manifest does not declare, a locked keychain or keyring). */
-  set(key: string, value: string): Promise<void>;
+  /** The declared keys that hold a value. */
+  keysSet(): Promise<string[]>;
+  /** Opens the secret-entry window for a declared key; the value is typed and stored there. */
+  openEntry(key: string): Promise<void>;
+  /** Rejects when the delete failed (a key the manifest does not declare, a locked keychain). */
   delete(key: string): Promise<void>;
 }
 
 export function featureSecrets(id: string): FeatureSecrets {
   const store = useFeatureSecretsStore.getState;
   const orThrow = async (ok: Promise<boolean>) => {
-    if (!(await ok)) throw new Error(store().errors[id] ?? `feature ${id}: secret write failed`);
+    if (!(await ok)) throw new Error(store().errors[id] ?? `feature ${id}: secret delete failed`);
   };
   return {
-    get: (key) => client.get(id, key),
-    set: (key, value) => orThrow(store().save(id, key, value)),
+    keysSet: () => client.keysSet(id),
+    openEntry: (key) => client.openEntry(id, key),
     delete: (key) => orThrow(store().remove(id, key)),
   };
 }

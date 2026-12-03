@@ -1,12 +1,14 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { confirmAction } from "@/lib/tauri";
 import type { FeatureSecretDecl } from "@/lib/features/types";
 import { useFeatureSecretsStore } from "@/stores/feature-secrets-store";
-import { BUTTON, ROW, SecretForm } from "./secret-form";
+import { onSecretEntryDone } from "@/stores/secrets-store";
+import { BUTTON, ROW } from "./secret-form";
 
 /** The "Secrets" group of a feature in Settings > Features: one row per declared secret with a
  *  set / not set status, Replace (or Set) and Clear. The stored value is never shown: the store
- *  only knows which keys are set, and the field is write-only (`SecretForm`). */
+ *  only knows which keys are set, and there is no field here: Set and Replace open the
+ *  secret-entry window, where the value is typed. */
 export function FeatureSecretRows({
   featureId,
   secrets,
@@ -18,12 +20,22 @@ export function FeatureSecretRows({
   const error = useFeatureSecretsStore((s) => s.errors[featureId]);
   const busy = useFeatureSecretsStore((s) => s.busy);
   const refresh = useFeatureSecretsStore((s) => s.refresh);
-  const save = useFeatureSecretsStore((s) => s.save);
+  const enter = useFeatureSecretsStore((s) => s.enter);
   const remove = useFeatureSecretsStore((s) => s.remove);
-  const [editing, setEditing] = useState<string | null>(null);
 
   useEffect(() => {
     void refresh(featureId);
+    // the entry window stored a value: read which keys are set again
+    let off: (() => void) | null = null;
+    let gone = false;
+    onSecretEntryDone(() => void refresh(featureId)).then(
+      (un) => (gone ? un() : (off = un)),
+      () => {},
+    );
+    return () => {
+      gone = true;
+      off?.();
+    };
   }, [refresh, featureId]);
 
   async function clear(secret: FeatureSecretDecl) {
@@ -70,9 +82,10 @@ export function FeatureSecretRows({
                     type="button"
                     className={BUTTON}
                     aria-label={`${isSet ? "Replace" : "Set"} ${secret.label}`}
-                    onClick={() => setEditing(editing === secret.key ? null : secret.key)}
+                    disabled={busy}
+                    onClick={() => void enter(featureId, secret.key)}
                   >
-                    {isSet ? "Replace" : "Set"}
+                    {isSet ? "Replace…" : "Set…"}
                   </button>
                   {isSet && (
                     <button
@@ -87,22 +100,6 @@ export function FeatureSecretRows({
                   )}
                 </div>
               </div>
-              {editing === secret.key && (
-                <div className="px-4 pb-3">
-                  <SecretForm
-                    busy={busy}
-                    fixedName={secret.key}
-                    label={`New value for ${secret.label}`}
-                    submitLabel="Save"
-                    onCancel={() => setEditing(null)}
-                    onSubmit={async (key, value) => {
-                      const ok = await save(featureId, key, value);
-                      if (ok) setEditing(null);
-                      return ok;
-                    }}
-                  />
-                </div>
-              )}
             </div>
           );
         })}

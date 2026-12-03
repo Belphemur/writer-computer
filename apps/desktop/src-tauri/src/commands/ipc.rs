@@ -259,4 +259,8 @@ impl crate::ipc::ChatHandle for SessionChat {
     ) -> Result<String, String> {
         self.0.ask_secret(name, reason, hint, exists)
     }
+
+    fn count_secret_prompt(&self) -> Result<(), String> {
+        self.0.take_entry_prompt()
+    }
 }

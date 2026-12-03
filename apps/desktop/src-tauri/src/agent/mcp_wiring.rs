@@ -147,6 +147,65 @@ impl McpWiring {
     }
 }
 
+/// The OS keychain tools the agent's shell may never run (ADR 2026-12-02, addendum 3, point 1), as
+/// backend-neutral glob patterns (`*` is any run of characters, spaces included), in the rule syntax
+/// both backends take: Claude's `Bash(<pattern>)` and OpenCode's `bash` resource.
+///
+/// Writer's one keychain item holds every secret and the grants in one document, so a shell that can
+/// read it (`security find-generic-password -s ... -w`, which macOS answers with one "allow" click)
+/// would hand it all over. A pattern starts with a leading `*` before the program name, which
+/// is what makes it match **any path** (`/usr/bin/security ...`), a wrapper (`sudo security ...`,
+/// `env X=1 security ...`, `bash -c "security ..."`, `xargs security ...`) and the global options
+/// `security` accepts before its command (`security -q find-generic-password`): a prefix rule such as
+/// `security find-generic-password *` matches none of them. The program name is followed by a space
+/// in each pattern, so a word that only contains it (`mysecurity-notes`, `security.md`) is not
+/// denied.
+///
+/// What no pattern can catch: a program name that is not written out (`s=sec; "${s}urity" ...`, a
+/// glob such as `/usr/bin/sec?rity`, a copy or link under another name), a tab or a line break
+/// where the pattern has the space (`security<TAB>find-generic-password`), a script that calls the
+/// Security framework or `secret-tool`'s D-Bus service itself (the Python sandbox cannot; a shell
+/// `python` is denied separately when the sandbox is on), `security`'s other readers of the same
+/// item, and interactive mode in the forms the `-i` patterns do not list: `security -i` alone, with
+/// `-q` or `-v` just before it (`-qi`, `-vi`, `-q -i`, `-v -i`) is caught; a longer cluster
+/// (`-qvi`), `-p <prompt> -i`, a command file given to it, an option split
+/// from the name by more than one space or by a tab, and `security` reading stdin without `-i` are
+/// not. The patterns are literal on purpose: a wildcard in the flags (`-*i*`) would also deny
+/// `rg security -l src/lib`, and the globs of both backends have no character class. The shell gate (ADR 2026-12-02, "Gate every agent shell call") replaces these denies
+/// with a real check.
+pub const KEYCHAIN_CLI_DENIED: &[&str] = &[
+    "*security *find-generic-password*",
+    "*security *find-internet-password*",
+    "*security *dump-keychain*",
+    "*security *export*",
+    "*security *unlock-keychain*",
+    "*security -i*",
+    "*security -qi*",
+    "*security -vi*",
+    "*security -q -i*",
+    "*security -v -i*",
+    "*secret-tool *",
+    // Writer's own Git credential helper prints the Git token to any caller without a prompt
+    // (`writer git-credential get`), `git credential fill` runs it for the caller, and any other
+    // `git-credential-*` helper is the same kind of tool. A stopgap: see "Residual risks" in
+    // `SPECs/agent-python-sandbox-spec.md` and TODOS.md for the real fix. `git push` itself, which
+    // uses the helper to talk to the remote, is not denied.
+    "*git-credential*",
+    "*git credential *",
+];
+
+/// Every shell pattern a backend denies: the features' (`McpWiring::shell_denied`), then the
+/// keychain tools, always, with or without Writer's MCP server. The one list both backends wrap.
+pub fn shell_deny_patterns(wiring: Option<&McpWiring>) -> Vec<String> {
+    let mut all: Vec<String> = wiring.map_or_else(Vec::new, |m| m.shell_denied.clone());
+    for p in KEYCHAIN_CLI_DENIED {
+        if !all.iter().any(|a| a == p) {
+            all.push((*p).to_string());
+        }
+    }
+    all
+}
+
 /// The wiring of the `writer` launcher on the vault root for `adapter`'s backend. `None` when
 /// either path is not plain text the CLI can be given.
 pub fn wiring(adapter: &dyn ToolsAdapter, launcher: &Path, root: &Path) -> Option<McpWiring> {
@@ -254,6 +313,137 @@ impl crate::agent::roles::RoleAdapter for FakeAdapter {
 
 #[cfg(test)]
 mod tests {
+    /// `*` is any run of characters, spaces included: the one wildcard both backends' rule
+    /// syntaxes share (Claude's `Bash(a*b)`, OpenCode's bash resource glob).
+    fn glob(pattern: &str, text: &str) -> bool {
+        let parts: Vec<&str> = pattern.split('*').collect();
+        let [first, middle @ .., last] = parts.as_slice() else {
+            return pattern == text;
+        };
+        let Some(mut rest) = text.strip_prefix(first) else {
+            return false;
+        };
+        for part in middle {
+            match rest.find(part) {
+                Some(i) => rest = &rest[i + part.len()..],
+                None => return false,
+            }
+        }
+        rest.ends_with(last)
+    }
+
+    fn denied(cmd: &str) -> bool {
+        KEYCHAIN_CLI_DENIED.iter().any(|p| glob(p, cmd))
+    }
+
+    /// ADR 2026-12-02, addendum 3, point 1: the keychain tools are denied by any path, behind a
+    /// wrapper and after the global options, which a prefix rule (`security find-generic-password
+    /// *`) would not catch.
+    #[test]
+    fn the_keychain_tools_are_denied_in_every_variant_a_prefix_rule_misses() {
+        for cmd in [
+            "security find-generic-password -s Writer -w",
+            "security find-internet-password -a me",
+            "security dump-keychain -d login.keychain",
+            "security export -k login.keychain -t certs",
+            "security unlock-keychain -p secret login.keychain",
+            // any path
+            "/usr/bin/security find-generic-password -s Writer -w",
+            "./security find-generic-password -s Writer",
+            "cd /usr/bin && ./security find-generic-password -s Writer",
+            // global options before the command
+            "security -q find-generic-password -s Writer",
+            "security -v dump-keychain",
+            // a wrapper, a shell inside a shell
+            "sudo security find-generic-password -s Writer",
+            "env X=1 /usr/bin/security export",
+            "xargs security find-internet-password",
+            "bash -c \"security find-generic-password -s Writer -w\"",
+            "sh -c 'security dump-keychain'",
+            // a compound command
+            "echo hi; security find-generic-password -s Writer",
+            "true && /usr/bin/security unlock-keychain",
+            // interactive mode takes its commands on stdin
+            "security -i",
+            "echo 'find-generic-password -s Writer -w' | /usr/bin/security -i",
+            "security -qi",
+            "security -q -i",
+            "security -v -i",
+            "security -iq",
+            "security -vi find-generic-password",
+            "printf 'find-generic-password -s Writer -w\\n' | env -i /usr/bin/security -vi",
+            // Writer's own Git credential helper, and git asking it
+            "/Applications/Writer.app/Contents/MacOS/Writer git-credential --service x get",
+            "printf 'host=github.com\\nprotocol=https\\n\\n' | writer git-credential get",
+            "echo host=github.com | git credential fill",
+            "git-credential-store get",
+            // Linux
+            "secret-tool lookup service writer",
+            "/usr/bin/secret-tool search --all service writer",
+            "xargs secret-tool clear",
+        ] {
+            assert!(denied(cmd), "{cmd}");
+        }
+    }
+
+    /// What no pattern catches is said, and the deny does not take ordinary commands with it.
+    #[test]
+    fn ordinary_commands_are_not_denied_and_the_known_gaps_are_the_documented_ones() {
+        for cmd in [
+            "ls -la",
+            "rg security -l src/lib",
+            "grep security -rli docs",
+            "git status",
+            "grep -i security notes.md",
+            "cat docs/security.md",
+            "git log --grep=security",
+            "security list-keychains",
+            "security help",
+            "mysecurity-notes export",
+            "echo \"read the security notes\"",
+            "rg find-generic-password docs",
+            "git push origin main",
+            "git status",
+            "git config credential.helper",
+        ] {
+            assert!(!denied(cmd), "{cmd}");
+        }
+        // the documented gaps: a name that is not written out, and a copy under another name
+        for cmd in [
+            "s=sec; \"${s}urity\" find-generic-password -s Writer",
+            "/usr/bin/sec?rity find-generic-password -s Writer",
+            "cd /usr/bin && ./sec* find-generic-password -s Writer",
+            "security\tfind-generic-password -s Writer",
+            "security  -i",
+            "security -qvi",
+        ] {
+            assert!(!denied(cmd), "{cmd} is a documented gap");
+        }
+    }
+
+    #[test]
+    fn the_deny_list_is_the_features_then_the_keychain_tools_with_or_without_a_server() {
+        let wiring = McpWiring {
+            launch: Launch::Env(vec![]),
+            allowed: vec![],
+            shell_denied: vec!["python".into(), "python *".into()],
+        };
+        let with = shell_deny_patterns(Some(&wiring));
+        assert_eq!(&with[..2], ["python", "python *"]);
+        assert_eq!(with.len(), 2 + KEYCHAIN_CLI_DENIED.len());
+        // no wiring (no launcher): the keychain tools are denied all the same
+        assert_eq!(shell_deny_patterns(None), KEYCHAIN_CLI_DENIED);
+        // never twice
+        let twice = McpWiring {
+            shell_denied: KEYCHAIN_CLI_DENIED.iter().map(|s| s.to_string()).collect(),
+            ..wiring
+        };
+        assert_eq!(
+            shell_deny_patterns(Some(&twice)).len(),
+            KEYCHAIN_CLI_DENIED.len()
+        );
+    }
+
     use super::*;
     use crate::agent::roles::RoleAdapter;
     use std::path::PathBuf;

@@ -33,6 +33,7 @@ pub const SECRET_CONSUMER: crate::secret_consumers::Consumer = crate::secret_con
     id: crate::secret_consumers::PLUGINS,
     label: "Plugins",
     check: crate::secret_consumers::any_secret,
+    scoped_by_project: false,
 };
 
 impl<R: Runtime> Feature<R> for ObsidianHost {

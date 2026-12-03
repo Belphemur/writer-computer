@@ -17,7 +17,7 @@ use crate::ipc::{boxed, BoxFuture, Call, IpcCommand, IpcError, VaultRule};
 use crate::pysandbox::app_run;
 use crate::pysandbox::secrets::{Approver, Denied, RunCall, SecretPairs};
 use serde_json::{json, Map, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -80,7 +80,12 @@ fn refused(e: String) -> IpcError {
     IpcError::invalid_args(e)
 }
 
-fn with_env<T>(chat: &str, f: impl FnOnce(&Env<'_>) -> T) -> Result<T, IpcError> {
+fn with_env<T>(
+    chat: &str,
+    project: &Path,
+    prompt: &dyn Fn() -> Result<(), String>,
+    f: impl FnOnce(&Env<'_>) -> T,
+) -> Result<T, IpcError> {
     let app = app().ok_or_else(|| {
         IpcError::new(
             crate::ipc::ErrorCode::Unavailable,
@@ -100,6 +105,8 @@ fn with_env<T>(chat: &str, f: impl FnOnce(&Env<'_>) -> T) -> Result<T, IpcError>
         allow: app.allow.as_ref(),
         reviews: review::global(),
         chat,
+        project,
+        prompt,
         auto,
         now: Instant::now(),
     };
@@ -133,8 +140,13 @@ fn write(call: Call) -> Result<Value, IpcError> {
     let w = Write::parse(&tool, &args).map_err(refused)?;
     let root = call.vault()?.root.clone();
     // the chat the call comes from: a ticket is spent only there
-    let chat = call.chat()?.id();
-    let outcome = with_env(&chat, |env| write::handle_write(env, &root, w))?.map_err(refused)?;
+    let handle = call.chat()?;
+    let chat = handle.id();
+    let project = handle.project();
+    let outcome = with_env(&chat, &project, &|| handle.count_secret_prompt(), |env| {
+        write::handle_write(env, &root, w)
+    })?
+    .map_err(refused)?;
     Ok(json!({ "outcome": outcome }))
 }
 
@@ -148,12 +160,20 @@ async fn run(call: Call) -> Result<Value, IpcError> {
     let run = RunArgs::parse(&call.args).map_err(refused)?;
     let root = call.vault()?.root.clone();
     let host = call.host.clone();
-    let chat = call.chat()?.id();
+    let handle = call.chat()?;
+    let chat = handle.id();
+    // the project the run is in: a secret limited to other projects is refused here
+    let project = handle.project();
     let decided = {
         let root = root.clone();
+        let project = project.clone();
         off_thread(move || {
             Ok(
-                match with_env(&chat, |env| write::handle_run(env, &root, run))?.map_err(refused)? {
+                match with_env(&chat, &project, &|| handle.count_secret_prompt(), |env| {
+                    write::handle_run(env, &root, run)
+                })?
+                .map_err(refused)?
+                {
                     RunDecision::Review(o) => json!({ "outcome": *o }),
                     RunDecision::Approved(a) => json!({ "approved": *a }),
                 },
@@ -170,13 +190,14 @@ async fn run(call: Call) -> Result<Value, IpcError> {
             "the run was not understood",
         )
     })?;
-    execute(&host, root, approved).await
+    execute(&host, root, project, approved).await
 }
 
 /// The run of an approved skill script (see [`run`]).
 async fn execute(
     host: &Arc<dyn crate::ipc::Host>,
     root: PathBuf,
+    project: PathBuf,
     approved: Approved,
 ) -> Result<Value, IpcError> {
     let request = crate::pysandbox::Request {
@@ -188,8 +209,12 @@ async fn execute(
         timeout: Duration::from_secs(crate::pysandbox::DEFAULT_TIMEOUT_SECS),
         secrets: approved.secrets.clone(),
     };
-    let approver: Option<Box<dyn Approver + Send>> = (!approved.secrets.is_empty())
-        .then(|| Box::new(SkillApprover { host: host.clone() }) as Box<dyn Approver + Send>);
+    let approver: Option<Box<dyn Approver + Send>> = (!approved.secrets.is_empty()).then(|| {
+        Box::new(SkillApprover {
+            host: host.clone(),
+            project,
+        }) as Box<dyn Approver + Send>
+    });
     let report = app_run::run_in_app(
         host,
         app_run::AppRun {
@@ -217,11 +242,13 @@ async fn execute(
 /// card; `skill_run` is the tool the messages name.
 struct SkillApprover {
     host: Arc<dyn crate::ipc::Host>,
+    /// The chat's project: where a secret limited to some projects may be used.
+    project: PathBuf,
 }
 
 impl Approver for SkillApprover {
     fn approve(&self, call: &RunCall) -> Result<SecretPairs, Denied> {
-        app_run::values(self.host.as_ref(), call.names, "skill_run")
+        app_run::values(self.host.as_ref(), &self.project, call.names, "skill_run")
     }
 }
 
@@ -412,7 +439,7 @@ mod tests {
             }
             let host: Arc<dyn Host> = h.clone();
             let root = h.vault.clone();
-            tauri::async_runtime::block_on(execute(&host, root, a))
+            tauri::async_runtime::block_on(execute(&host, root, PathBuf::from("/vault"), a))
         }
 
         #[test]
@@ -449,7 +476,7 @@ mod tests {
             let v = tauri::async_runtime::block_on(async {
                 tokio::time::timeout(
                     run.timeout,
-                    execute(&host, root, {
+                    execute(&host, root, PathBuf::from("/vault"), {
                         let mut a = approved("sleep 11; echo late", &[], false);
                         a.staged = digest_of(&h, &[]);
                         a

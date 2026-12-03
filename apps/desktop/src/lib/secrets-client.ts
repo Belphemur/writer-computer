@@ -1,8 +1,13 @@
 // Client for Settings > Secrets. Names only: no command returns a value to the UI, and the UI
 // has no way to read one. Tests fake `SecretsClient`; the default uses Tauri's `invoke`.
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 import rules from "@shared/secret-rules.json";
+
+/** The event the secret-entry window's opener hears when a value was stored (`secret_entry.rs`
+ *  `DONE_EVENT`): a name and a flag. */
+export const SECRET_ENTRY_DONE = "secret-entry:done";
 
 /** The rules for a secret's name and value are one shared file, `shared/secret-rules.json`, read
  *  by Rust (`secret_consumers.rs`) and here; its cases pin both. */
@@ -30,8 +35,18 @@ export const isReservedSecretName = (id: string): boolean =>
 /** The agent's rule for a secret it may use (Rust `check_agent_secret`): the reason it cannot be
  *  granted, or null. Never quotes the value. */
 export function agentSecretProblem(id: string, value: string): string | null {
+  return agentSecretNameProblem(id) ?? agentSecretValueProblem(value);
+}
+
+/** The name half of the agent's rule. */
+export function agentSecretNameProblem(id: string): string | null {
   if (!isEnvSecretName(id)) return "The name must look like JIRA_TOKEN.";
   if (isReservedSecretName(id)) return "The sandbox sets this variable itself.";
+  return null;
+}
+
+/** The value half of the agent's rule. */
+export function agentSecretValueProblem(value: string): string | null {
   if (new TextEncoder().encode(value).length < rules.agentMinValueBytes)
     return `The value needs at least ${rules.agentMinValueBytes} characters.`;
   return null;
@@ -41,6 +56,9 @@ export interface SecretEntry {
   id: string;
   /** The ids of the consumers this secret is granted to. */
   consumers: string[];
+  /** The projects (canonical folder paths) the agent may use it in; null or absent: every
+   *  project. A secret a chat's card saved or granted starts limited to that chat's project. */
+  agentProjects?: string[] | null;
 }
 
 /** A reader of secrets whose feature is on: one toggle each. */
@@ -62,7 +80,14 @@ export interface SecretsClient {
   setAccess(id: string, consumer: string, on: boolean): Promise<void>;
   approvals(): Promise<SecretApproval[]>;
   revokeApproval(secret: string, project: string): Promise<void>;
-  set(id: string, value: string): Promise<void>;
+  /** Opens the secret-entry window for `id` (a new secret or a replaced value): the value is
+   *  typed there, in a window that loads no plugin code, and this client never sees one. */
+  openEntry(id: string): Promise<void>;
+  /** Makes the agent's use of `id` cover every project (asks in a native dialog). */
+  widenAgent(id: string): Promise<void>;
+  /** Hears that the window stored a value (a name and a flag, never the value); returns the
+   *  unsubscribe. */
+  onEntryDone(cb: () => void): Promise<() => void>;
   delete(id: string): Promise<void>;
 }
 
@@ -72,6 +97,8 @@ export const tauriSecretsClient: SecretsClient = {
   setAccess: (id, consumer, on) => invoke("secrets_set_access", { id, consumer, on }),
   approvals: () => invoke("secrets_approvals"),
   revokeApproval: (secret, project) => invoke("secrets_revoke_approval", { secret, project }),
-  set: (id, secret) => invoke("secrets_set", { id, secret }),
+  openEntry: (id) => invoke("secrets_entry_open", { id }),
+  widenAgent: (id) => invoke("secrets_widen_agent", { id }),
+  onEntryDone: (cb) => listen(SECRET_ENTRY_DONE, () => cb()),
   delete: (id) => invoke("secrets_delete", { id }),
 };

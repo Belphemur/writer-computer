@@ -9,6 +9,7 @@ import {
   hasPendingAgentPermission,
   addAgentDraftImages,
   loadAgentSkills,
+  openAgentSecretEntryWithValue,
   removeQueuedMessage,
   sendAgentMessage,
   sendAgentNow,
@@ -47,6 +48,7 @@ import { pdfPagesIo } from "@features/agent/web/lib/pdf-pages";
 import { registerChatImageTarget } from "@features/agent/web/lib/chat-image-target";
 import { registerComposerHandle } from "@features/agent/web/lib/composer-handle";
 import { stripQuotes } from "@features/agent/web/lib/inline-quote";
+import { findSecrets, removeMatch, type SecretMatch } from "@features/agent/web/lib/secret-scan";
 import { chatHistoryClient } from "@features/agent/web/lib/chat-history-client";
 import { isBusy, isComposerDisabled } from "@features/agent/web/lib/reduce";
 import {
@@ -64,6 +66,7 @@ import { fuzzySearch } from "@/lib/tauri";
 import { ComposerActions } from "./composer-actions";
 import { insertQuotesInView } from "./composer-quotes";
 import { ContextChips } from "./context-chips";
+import { SecretHoldBar } from "./secret-hold-bar";
 import { SuggestionMenu, type Suggestion } from "./suggestion-menu";
 import { pillRanges, type PillContext } from "@features/agent/web/lib/pill";
 import { useShowsBranchCard } from "./branch-summary-card";
@@ -119,6 +122,11 @@ export function Composer({
   /** Tokens whose "not attached" hint the user closed (the hint never blocks sending). */
   const [hintClosed, setHintClosed] = useState<ReadonlySet<string>>(new Set());
   const focusTick = useFocusComposerTick();
+  /** A message held back because it holds a token (`findSecrets`): nothing is sent until the
+   *  person chooses. It is dropped when the text changes, and the check runs again on the next send. */
+  const [held, setHeld] = useState<{ matches: SecretMatch[]; now: boolean; text: string } | null>(
+    null,
+  );
 
   const activeNote = useActiveNoteRelative();
   const attachByDefault = useAttachActiveNoteSetting();
@@ -367,10 +375,42 @@ export function Composer({
       ? []
       : unattachedMentions(stripQuotes(text), draft.mentions).filter((t) => !hintClosed.has(t));
 
+  /** Sends the message, or holds it when it holds a token (checked here, locally, and never
+   *  logged). `anyway` is the person's "Send anyway". */
+  function dispatch(now: boolean, anyway = false) {
+    if (!anyway) {
+      const matches = findSecrets(text);
+      if (matches.length > 0) {
+        setMenu(null);
+        setHeld({ matches, now, text });
+        return;
+      }
+    }
+    setMenu(null);
+    setHeld(null);
+    void (now ? sendAgentNow(text) : sendAgentMessage(text));
+  }
+
   function send() {
     if (!text.trim() || disabled || waitingForSummary) return;
-    setMenu(null);
-    void sendAgentMessage(text);
+    dispatch(false);
+  }
+
+  /** "Save as secret": the first token moves into the secret-entry window and out of the message. */
+  async function saveHeldAsSecret() {
+    const match = held?.matches.find((m) => m.savable);
+    if (!match) return;
+    const error = await openAgentSecretEntryWithValue(
+      chat.projectPath ?? null,
+      match.suggestedName,
+      match.value,
+    );
+    if (error) {
+      showEditorNotice(error);
+      return;
+    }
+    setHeld(null);
+    setAgentDraft(chatId, { text: removeMatch(text, match) });
   }
 
   /** Composer keys; true when consumed. Everything else reaches the editor's own keymap
@@ -418,9 +458,13 @@ export function Composer({
     }
 
     if (e.key === "Escape") {
-      // In order: close an open menu, clear a queued chip, stop the turn, return to the editor.
+      // In order: close an open menu, drop the token bar, clear a queued chip, stop the turn,
+      // return to the editor.
       e.preventDefault();
-      if (menu) {
+      if (held) {
+        e.stopPropagation();
+        setHeld(null);
+      } else if (menu) {
         e.stopPropagation();
         closeMenu();
       } else if (hasQueued) {
@@ -445,8 +489,7 @@ export function Composer({
     if (e.key === "Enter" && mod && !e.shiftKey) {
       e.preventDefault();
       if (disabled || waitingForSummary) return true;
-      setMenu(null);
-      void sendAgentNow(text);
+      dispatch(true);
       return true;
     }
 
@@ -582,6 +625,17 @@ export function Composer({
           onSend={send}
         />
       </div>
+      {held && held.text === text && (
+        <SecretHoldBar
+          matches={held.matches}
+          onSave={() => void saveHeldAsSecret()}
+          onSendAnyway={() => dispatch(held.now, true)}
+          onEdit={() => {
+            setHeld(null);
+            view.current?.focus();
+          }}
+        />
+      )}
       {unattached.length > 0 && (
         <p
           role="status"

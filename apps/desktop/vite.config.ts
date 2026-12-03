@@ -17,6 +17,16 @@ export default defineConfig(async () => ({
     staticAssets(excalidrawAssets()),
     staticAssets(pdfjsAssets()),
   ],
+  build: {
+    // Two pages: the app, and the secret-entry window (`secret-entry.html`), a page of its own that
+    // loads no plugin host (ADR 2026-12-02, addendum 3).
+    rollupOptions: {
+      input: {
+        index: new URL("./index.html", import.meta.url).pathname,
+        "secret-entry": new URL("./secret-entry.html", import.meta.url).pathname,
+      },
+    },
+  },
   // Workers are ES modules, matching `new Worker(url, { type: "module" })` and pdf.js's worker (the
   // default is a classic IIFE wrapper). A tidy-up, not a fix: the two formats differ only by the
   // wrapper. The safety net for a webview that refuses the worker is the inline layout fallback.

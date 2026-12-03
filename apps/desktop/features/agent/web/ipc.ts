@@ -97,12 +97,22 @@ export interface AgentCommands {
     "agent_answer_question",
     { chatId: string; requestId: string; answers?: Opt<QuestionAnswer[]> }
   >;
-  /** Answers an open secret request card. The value goes to the secrets store and nowhere else. */
+  /** Answers an open secret request card without a value (grant, not now, don't ask again). */
   agent_answer_secret: Command<
     "agent_answer_secret",
-    { chatId: string; requestId: string; answer: SecretAnswer; value?: Opt<string> }
+    { chatId: string; requestId: string; answer: SecretAnswer }
   >;
-  /** Answers the approval of an online run's secrets: once (a one-shot ticket), always or deny. */
+  /** Opens the secret-entry window for the open request card: the value is typed there. */
+  agent_open_secret_entry: Command<
+    "agent_open_secret_entry",
+    { chatId: string; requestId: string }
+  >;
+  /** Opens the same window for a token the composer found; the value is held there. */
+  agent_open_secret_entry_with_value: Command<
+    "agent_open_secret_entry_with_value",
+    { projectPath: Opt<string>; suggestedName: Opt<string>; value: string }
+  >;
+  /** Answers the approval of an online run's secrets: once (a one-shot ticket) or deny. */
   agent_answer_secret_run: Command<
     "agent_answer_secret_run",
     { chatId: string; requestId: string; answer: SecretRunAnswer }

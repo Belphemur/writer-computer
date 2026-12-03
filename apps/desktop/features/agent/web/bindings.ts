@@ -38,11 +38,26 @@ export const commands = {
 	/**  Answers an open question card; `answers` `None` declines it. */
 	agentAnswerQuestion: (chatId: string, requestId: string, answers: QuestionAnswer[] | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:agent|agent_answer_question", { chatId, requestId, answers }, options),
 	/**
-	 *  Answers an open secret request. The name is the request's own (never the card's), the value goes
-	 *  from here straight to the secrets store (the Keychain) and nowhere else: not an event, not the
-	 *  agent's next message, not a log line. A store that cannot be written leaves the request open.
+	 *  Answers an open secret request without a value. The name is the request's own (never the
+	 *  card's). Granting asks in a native dialog first (a plugin can call this command too) and is for
+	 *  this chat's project only.
 	 */
-	agentAnswerSecret: (chatId: string, requestId: string, answer: SecretAnswer, value: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:agent|agent_answer_secret", { chatId, requestId, answer, value }, options),
+	agentAnswerSecret: (chatId: string, requestId: string, answer: SecretAnswer, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:agent|agent_answer_secret", { chatId, requestId, answer }, options),
+	/**
+	 *  Opens the secret-entry window for an open request card ("Save" or "Replace"): the value is
+	 *  typed there and stored for the agent in this chat's project, after the native confirmation. The
+	 *  card is told only by the request's own resolution (`secret-resolved`). Nothing about a value
+	 *  passes through this command.
+	 */
+	agentOpenSecretEntry: (chatId: string, requestId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:agent|agent_open_secret_entry", { chatId, requestId }, options),
+	/**
+	 *  Opens the secret-entry window for a token the composer found in a message the user is about to
+	 *  send ("Save as secret"): the window asks for the name and holds the value. The value comes from
+	 *  the composer once, here, and is held by the window's request alone. It is saved for the agent in
+	 *  the chat's project only. `project_path` is the chat's project (vault-relative), checked like
+	 *  the one a chat starts with.
+	 */
+	agentOpenSecretEntryWithValue: (projectPath: string | null, suggestedName: string | null, value: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:agent|agent_open_secret_entry_with_value", { projectPath, suggestedName, value }, options),
 	/**
 	 *  Answers Writer's own approval of an online run's secrets (Allow once, Always allow, Deny). The
 	 *  decision is the app's: a one-shot ticket for exactly the call that asked, or the project's
@@ -1002,12 +1017,19 @@ export type RevertOutcome = {
 
 export type RevertResult = "reverted" | "changed-since" | "unavailable" | "failed";
 
-/**  The user's answer to a secret request card (ADR 2026-12-02 addendum). */
+/**
+ *  The user's answer to a secret request card (ADR 2026-12-02 addendum). There is no "save" here:
+ *  the value is typed in the secret-entry window (`agent_open_secret_entry`), never in the main
+ *  window, so no command of this card carries one.
+ */
 export type SecretAnswer = 
-/**  Store `value` under the requested name and grant it to the agent. */
-"save" | 
-/**  Grant the existing secret of that name to the agent; no value. */
-"grant" | "not-now";
+/**  Grant the existing secret of that name to the agent for this chat's project; no value. */
+"grant" | "not-now" | 
+/**
+ *  "Don't ask again in this chat": this request is declined and the chat's later ones are
+ *  refused.
+ */
+"mute";
 
 /**  How a secret request ended. */
 export type SecretOutcome = 
@@ -1021,17 +1043,17 @@ export type SecretOutcome =
 "declined" | 
 /**  The user allowed one online run that uses secrets (a one-shot ticket). */
 "approved" | 
-/**  The user chose "Always allow" for the run's secrets in this project. */
-"approved-always" | 
 /**  The user denied the run's secrets. */
 "denied";
 
-/**  The user's answer to Writer's approval of an online run's secrets. */
+/**
+ *  The user's answer to Writer's approval of an online run's secrets. There is no "always":
+ *  an ad-hoc run that uses a secret is allowed once at a time, and only a skill's script, bound to
+ *  its hash, is allowed for good (ADR 2026-12-02, addendum 3).
+ */
 export type SecretRunAnswer = 
 /**  This call only: a one-shot ticket. */
-"once" | 
-/**  Every later run in this project that uses only these secrets. */
-"always" | "deny";
+"once" | "deny";
 
 /**  Reply of `agent_session_changes`. */
 export type SessionChanges = {

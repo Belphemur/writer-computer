@@ -5,8 +5,10 @@ import { appliesHere, FEATURE_SETTINGS } from "@/lib/settings-schema";
 import { type SecretApproval, tauriSecretsClient } from "@/lib/secrets-client";
 import manifest from "../feature.json";
 
-/** The runs of a secret the user chose "Always allow" for, per project: each can be revoked, and
- *  the next run asks again. `*` is the approval of online runs that use no secret. */
+/** The projects the user chose "Always allow" for, each revocable (the next run asks again). Only
+ *  online runs that use no secret can be allowed this way (`*`): a run that uses a secret is
+ *  allowed once at a time, and a skill's own "Always allow" is on the Skills page (ADR 2026-12-02,
+ *  addendum 3). */
 function Approvals() {
   const [rows, setRows] = useState<SecretApproval[] | null>(null);
   const [error, setError] = useState<string | null>(null);

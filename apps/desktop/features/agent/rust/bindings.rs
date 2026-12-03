@@ -31,6 +31,8 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             session::agent_permission::<Wry>,
             session::agent_answer_question::<Wry>,
             session::agent_answer_secret::<Wry>,
+            session::agent_open_secret_entry::<Wry>,
+            session::agent_open_secret_entry_with_value::<Wry>,
             session::agent_answer_secret_run::<Wry>,
             session::agent_set_permission_mode::<Wry>,
             session::agent_set_model::<Wry>,

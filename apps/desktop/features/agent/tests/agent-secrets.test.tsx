@@ -7,18 +7,25 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const hoisted = vi.hoisted(() => ({
-  answerSecret: vi.fn(async (_id: string, _a: string, _v?: string): Promise<string | null> => null),
+  answerSecret: vi.fn(async (_id: string, _a: string): Promise<string | null> => null),
+  openEntry: vi.fn(async (_id: string): Promise<string | null> => null),
   decide: vi.fn(async (..._a: unknown[]) => {}),
   answerRun: vi.fn(async (_id: string, _a: string): Promise<string | null> => null),
 }));
 vi.mock("@features/agent/web/hooks/agent-api", () => ({
-  answerAgentSecret: (id: string, a: string, v?: string) => hoisted.answerSecret(id, a, v),
+  answerAgentSecret: (id: string, a: string) => hoisted.answerSecret(id, a),
+  openAgentSecretEntry: (id: string) => hoisted.openEntry(id),
   answerAgentSecretRun: (id: string, a: string) => hoisted.answerRun(id, a),
   decideAgentPermission: (...a: unknown[]) => hoisted.decide(...a),
 }));
 
 import { PermissionCard } from "@features/agent/web/components/permission-card";
-import { NEVER_SEES, SecretCard } from "@features/agent/web/components/secret-card";
+import {
+  NEVER_SEES,
+  SecretCard,
+  TRUST_THE_SCRIPTS,
+  WRITTEN_BY_AGENT,
+} from "@features/agent/web/components/secret-card";
 import { SecretRunCard } from "@features/agent/web/components/secret-run-card";
 import { createChat, reduceEvent } from "@features/agent/web/lib/reduce";
 import { permissionChoices } from "@features/agent/web/lib/tool-kinds";
@@ -32,6 +39,7 @@ let container: HTMLElement;
 let root: Root;
 beforeEach(() => {
   hoisted.answerSecret.mockClear();
+  hoisted.openEntry.mockClear();
   hoisted.decide.mockClear();
   hoisted.answerRun.mockClear();
   container = document.createElement("div");
@@ -46,14 +54,6 @@ afterEach(async () => {
 const $ = (sel: string) => container.querySelector<HTMLElement>(sel);
 const button = (label: string) =>
   [...container.querySelectorAll("button")].find((b) => b.textContent === label)!;
-async function type(el: HTMLInputElement, value: string) {
-  await act(async () => {
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
-    setter.call(el, value);
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-}
-
 const REQUEST: SecretRequestView = {
   requestId: "r1",
   name: "JIRA_TOKEN",
@@ -77,48 +77,95 @@ describe("the request card", () => {
       "The agent never sees this value. Only Writer stores it.",
     );
     expect(NEVER_SEES).toBe("The agent never sees this value. Only Writer stores it.");
-    expect(container.textContent).toContain("Stored in your system keychain");
-    const field = $("input")! as HTMLInputElement;
-    expect(field.type).toBe("password");
+    expect($("[data-agent-secret-where]")?.textContent).toContain("system keychain");
+    expect($("[data-agent-secret-where]")?.textContent).toContain("this project only");
     expect(button("Save")).toBeDefined();
     expect(button("Not now")).toBeDefined();
     expect(container.textContent).not.toContain("Grant");
   });
 
-  it("sends the value to the store through the answer and clears it, echoing nothing", async () => {
+  /** ADR 2026-12-02, addendum 3, point 4: the card only says what is asked. The value is typed in
+   *  the secret-entry window, so the card has no field at all. */
+  it("has no value field: Save opens the entry window, and no value passes through the card", async () => {
     await mount();
-    const field = $("input") as HTMLInputElement;
-    await type(field, SENTINEL);
+    expect(container.querySelector("input")).toBeNull();
+    expect(container.querySelector("textarea")).toBeNull();
     await act(async () => button("Save").click());
-    expect(hoisted.answerSecret).toHaveBeenCalledWith("r1", "save", SENTINEL);
-    expect(field.value).toBe("");
+    expect(hoisted.openEntry).toHaveBeenCalledWith("r1");
+    expect(hoisted.answerSecret).not.toHaveBeenCalled();
     expect(container.innerHTML).not.toContain(SENTINEL);
   });
 
-  it("needs a value to save, and Not now sends none", async () => {
+  it("Not now answers without a value", async () => {
     await mount();
-    await act(async () => button("Save").click());
-    expect(hoisted.answerSecret).not.toHaveBeenCalled();
-    expect($("[data-agent-secret-problem]")).not.toBeNull();
     await act(async () => button("Not now").click());
-    expect(hoisted.answerSecret).toHaveBeenCalledWith("r1", "not-now", undefined);
+    expect(hoisted.answerSecret).toHaveBeenCalledWith("r1", "not-now");
   });
 
   it("offers to grant or replace a secret that already exists", async () => {
     await mount({ ...REQUEST, exists: true });
     expect(button("Replace")).toBeDefined();
     await act(async () => button("Grant").click());
-    expect(hoisted.answerSecret).toHaveBeenCalledWith("r1", "grant", undefined);
+    expect(hoisted.answerSecret).toHaveBeenCalledWith("r1", "grant");
+    await act(async () => button("Replace").click());
+    expect(hoisted.openEntry).toHaveBeenCalledWith("r1");
   });
 
-  it("shows a failed save and stays open", async () => {
-    hoisted.answerSecret.mockResolvedValueOnce("Writer could not read its secrets");
+  it("has Don't ask again in this chat, which answers mute", async () => {
     await mount();
-    await type($("input") as HTMLInputElement, SENTINEL);
+    await act(async () => button("Don't ask again in this chat").click());
+    expect(hoisted.answerSecret).toHaveBeenCalledWith("r1", "mute");
+  });
+
+  it("Escape is Not now", async () => {
+    await mount();
+    await act(async () => {
+      $("[data-agent-secret]")!.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+      );
+    });
+    expect(hoisted.answerSecret).toHaveBeenCalledWith("r1", "not-now");
+  });
+
+  it("shows a failed answer and stays open", async () => {
+    hoisted.openEntry.mockResolvedValueOnce("Writer could not open the window");
+    await mount();
     await act(async () => button("Save").click());
-    expect($("[data-agent-secret-problem]")?.textContent).toContain("could not read");
+    expect($("[data-agent-secret-problem]")?.textContent).toContain("could not open");
     expect($("[data-agent-secret]")).not.toBeNull();
-    expect(container.innerHTML).not.toContain(SENTINEL);
+  });
+
+  /** Point 3: the agent's reason and hint are plain text, URLs are not links and their domain is
+   *  bold, and both warnings are there. */
+  it("shows the agent's words as plain text: no links, no markdown, the domain of a URL in bold", async () => {
+    await mount({
+      ...REQUEST,
+      reason:
+        "Open [your account](https://evil.example.com/login) and **paste** it. See <a href='https://x.test'>x</a>",
+      hint: "Get it at https://id.atlassian.com/manage/api-tokens, or www.example.org.",
+    });
+    const words = $("[data-agent-secret-reason]")!;
+    // nothing is clickable or rendered: no anchor, no emphasis, no HTML from the text
+    expect(words.querySelector("a")).toBeNull();
+    expect(words.querySelector("em")).toBeNull();
+    expect(words.querySelector("[href]")).toBeNull();
+    expect(words.querySelectorAll("button, [role='link'], [tabindex]").length).toBe(0);
+    expect(words.textContent).toContain("[your account](https://evil.example.com/login)");
+    expect(words.textContent).toContain("**paste**");
+    expect(words.textContent).toContain("<a href='https://x.test'>x</a>");
+    const bold = [...words.querySelectorAll("[data-plain-domain]")].map((n) => n.textContent);
+    expect(bold).toEqual(["evil.example.com", "x.test", "id.atlassian.com", "www.example.org"]);
+    expect(words.textContent).toContain("https://id.atlassian.com/manage/api-tokens,");
+  });
+
+  it("carries both warnings, in these words", async () => {
+    await mount();
+    expect($('[data-agent-secret-warning="agent"]')?.textContent).toBe(WRITTEN_BY_AGENT);
+    expect($('[data-agent-secret-warning="scripts"]')?.textContent).toBe(TRUST_THE_SCRIPTS);
+    expect(WRITTEN_BY_AGENT).toBe(
+      "Written by the agent. It may come from something it read; check the service and the address before you paste.",
+    );
+    expect(TRUST_THE_SCRIPTS).toBe("Only add a secret you'd trust the scripts you approve with.");
   });
 });
 
@@ -176,12 +223,21 @@ describe("Writer's own approval of an online run", () => {
     expect(shown).toContain("Notes/a.csv");
   });
 
-  it("answers once, always or deny, and Escape denies", async () => {
+  /** ADR 2026-12-02, addendum 3, point 2: an ad-hoc run that names a secret has no Always allow. */
+  it("offers Allow once and Deny, no Always allow, and says how to allow it every time", async () => {
+    await mountRun();
+    const labels = [...container.querySelectorAll("button")].map((b) => b.textContent);
+    expect(labels).toEqual(["Allow once", "Deny"]);
+    expect(container.textContent).not.toMatch(/always allow/i);
+    expect($("[data-agent-secret-run-skill]")?.textContent).toBe(
+      "To allow this every time, make it a skill.",
+    );
+  });
+
+  it("answers once or deny, and Escape denies", async () => {
     await mountRun();
     await act(async () => button("Allow once").click());
     expect(hoisted.answerRun).toHaveBeenLastCalledWith("run1", "once");
-    await act(async () => button("Always allow").click());
-    expect(hoisted.answerRun).toHaveBeenLastCalledWith("run1", "always");
     await act(async () => button("Deny").click());
     expect(hoisted.answerRun).toHaveBeenLastCalledWith("run1", "deny");
     await act(async () => {
@@ -195,7 +251,7 @@ describe("Writer's own approval of an online run", () => {
   it("shows a failed answer and stays open", async () => {
     hoisted.answerRun.mockResolvedValueOnce("Writer could not save the approval");
     await mountRun();
-    await act(async () => button("Always allow").click());
+    await act(async () => button("Allow once").click());
     expect($("[data-agent-secret-problem]")?.textContent).toContain("could not save");
     expect($("[data-agent-secret-run]")).not.toBeNull();
   });

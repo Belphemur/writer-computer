@@ -101,9 +101,8 @@ beforeEach(() => {
   })) as unknown as typeof window.matchMedia;
   setFeatureSecretsClient({
     keysSet: async () => [],
-    get: async () => null,
-    set: async () => {},
     delete: async () => {},
+    openEntry: async () => {},
   });
   setSettings({});
   useFeatureHealth.setState({ safeMode: false, sessionOff: {} } as never);

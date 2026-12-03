@@ -339,6 +339,9 @@ mod secrets {
             ));
             Ok("req".into())
         }
+        fn count_secret_prompt(&self) -> Result<(), String> {
+            Ok(())
+        }
     }
 
     struct FakeHost {
@@ -677,24 +680,12 @@ mod secrets {
     }
 
     #[test]
-    fn list_secrets_gives_names_and_the_approved_mark_never_a_value() {
+    fn list_secrets_gives_names_never_a_value() {
         let (h, _) = host();
         let out = call(&h, ipc::LIST, json!({"chat": "chat-1"})).unwrap();
-        assert_eq!(
-            out,
-            json!({"secrets": [{"name": "JIRA_TOKEN", "approved": false}]})
-        );
-        h.store
-            .approve(
-                &h.chat.project().to_string_lossy(),
-                &["JIRA_TOKEN".to_string()],
-            )
-            .unwrap();
-        let out = call(&h, ipc::LIST, json!({"chat": "chat-1"})).unwrap();
-        assert_eq!(out["secrets"][0]["approved"], true);
+        assert_eq!(out, json!({"secrets": [{"name": "JIRA_TOKEN"}]}));
         assert!(!out.to_string().contains(SENTINEL));
-        // a chat that is gone is refused; with no chat the names are still listed (the running
-        // chat's project marks them, none running marks nothing)
+        // a chat that is gone is refused; with no chat the names are still listed
         assert_eq!(
             call(&h, ipc::LIST, json!({"chat": "gone"}))
                 .unwrap_err()
@@ -703,7 +694,85 @@ mod secrets {
         );
         let out = call(&h, ipc::LIST, json!({})).unwrap();
         assert_eq!(out["secrets"][0]["name"], "JIRA_TOKEN");
-        assert_eq!(out["secrets"][0]["approved"], false);
+    }
+
+    /// ADR 2026-12-02, addendum 3, point 7: a secret a card granted for one project is refused in
+    /// another, in the list and in a run, until Settings widens it.
+    #[test]
+    fn a_secret_granted_for_another_project_is_not_listed_and_a_run_refuses_it() {
+        let (h, _) = host();
+        *h.chat.approved.lock().unwrap() = true;
+        let agent = &crate::pysandbox::secrets::CONSUMER;
+        // saved from a card in a project that is not this chat's
+        h.store
+            .user_save_granted("JIRA_TOKEN", SENTINEL, agent, Some("/elsewhere/Q"))
+            .unwrap();
+        let out = call(&h, ipc::LIST, json!({"chat": "chat-1"})).unwrap();
+        assert_eq!(out, json!({"secrets": []}));
+        // no chat to tell the project: a scoped secret is not listed either
+        assert_eq!(
+            call(&h, ipc::LIST, json!({})).unwrap(),
+            json!({"secrets": []})
+        );
+        let e = call(&h, ipc::RUN_ONLINE, run_args("echo hi")).unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidArgs);
+        assert!(
+            e.message.contains("JIRA_TOKEN") && e.message.contains("for this project"),
+            "{e}"
+        );
+        assert!(!e.to_string().contains(SENTINEL));
+        assert!(
+            h.chat.runs.lock().unwrap().is_empty(),
+            "refused before any approval"
+        );
+        // this chat's project is added by its own card: the run goes
+        h.store
+            .grant_existing(
+                "JIRA_TOKEN",
+                agent,
+                Some(&h.chat.project().to_string_lossy()),
+            )
+            .unwrap();
+        let out = call(&h, ipc::RUN_ONLINE, run_args("echo hi")).unwrap();
+        assert_eq!(out["ok"], true);
+        // and Settings' "all projects" covers every other one
+        h.store
+            .user_save_granted("JIRA_TOKEN", SENTINEL, agent, Some("/elsewhere/Q"))
+            .unwrap();
+        h.store.widen_agent("JIRA_TOKEN").unwrap();
+        assert_eq!(
+            call(&h, ipc::LIST, json!({"chat": "chat-1"})).unwrap(),
+            json!({"secrets": [{"name": "JIRA_TOKEN"}]})
+        );
+    }
+
+    /// ADR 2026-12-02, addendum 3, point 3: the agent's reason and hint reach the card as plain
+    /// text: control, zero-width and bidirectional-override characters are dropped, and the length
+    /// is capped.
+    #[test]
+    fn a_requests_reason_and_hint_lose_invisible_characters_and_are_capped() {
+        let (h, _) = host();
+        let reason = format!(
+            "open https://a\u{202E}moc.evil\u{200B}.test\u{0007} now{}",
+            "x".repeat(600)
+        );
+        call(
+            &h,
+            ipc::ASK,
+            json!({"chat": "chat-1", "name": "JIRA_TOKEN", "reason": reason, "hint": "go\u{2066}here\u{FEFF}"}),
+        )
+        .unwrap();
+        let asked = h.chat.asked.lock().unwrap();
+        let (_, reason, hint, _) = &asked[0];
+        assert!(
+            reason.starts_with("open https://amoc.evil.test now"),
+            "{reason}"
+        );
+        assert_eq!(reason.chars().count(), 400);
+        assert_eq!(hint.as_deref(), Some("gohere"));
+        for c in ['\u{202E}', '\u{200B}', '\u{0007}', '\u{2066}', '\u{FEFF}'] {
+            assert!(!reason.contains(c) && !hint.as_deref().unwrap().contains(c));
+        }
     }
 
     #[test]

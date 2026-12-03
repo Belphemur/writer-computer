@@ -23,6 +23,11 @@ const VALUE = "synthetic-value-12345";
 let store: Map<string, string>;
 let access: Map<string, string[]>;
 let failList: string | null;
+/** The ids the page asked the secret-entry window to open for, and what the window "stored". */
+let opened: string[];
+let scope: Map<string, string[]>;
+let widened: string[];
+let doneCb: (() => void) | null;
 const CONSUMERS = [
   { id: "plugins", label: "Plugins" },
   { id: "agent", label: "Agent" },
@@ -39,13 +44,23 @@ function fakeClient(): SecretsClient {
         entries: [...store.keys()].sort().map((id) => ({
           id,
           consumers: access.get(id) ?? ["plugins"],
+          agentProjects: scope.get(id) ?? null,
         })),
         consumers: CONSUMERS,
       };
     },
-    set: async (id: string, v: string) => {
-      if (!store.has(id)) access.set(id, []);
-      store.set(id, v);
+    openEntry: async (id: string) => {
+      opened.push(id);
+    },
+    widenAgent: async (id: string) => {
+      widened.push(id);
+      scope.delete(id);
+    },
+    onEntryDone: async (cb: () => void) => {
+      doneCb = cb;
+      return () => {
+        doneCb = null;
+      };
     },
     delete: async (id: string) => {
       store.delete(id);
@@ -68,6 +83,10 @@ beforeEach(() => {
   store = new Map([["alpha-key", VALUE]]);
   access = new Map();
   failList = null;
+  opened = [];
+  scope = new Map();
+  widened = [];
+  doneCb = null;
   setSecretsClient(fakeClient());
   useSecretsStore.setState({
     ids: [],
@@ -92,6 +111,15 @@ afterEach(async () => {
 async function mount() {
   await act(async () => root.render(<SecretsSection />));
 }
+/** What the secret-entry window does in Rust (`Entries::submit`): stores the value; a new secret
+ *  starts with every consumer off. The page is told only that something was stored. */
+async function typedInTheWindow(id: string, value: string) {
+  if (!store.has(id)) access.set(id, []);
+  store.set(id, value);
+  await act(async () => {
+    await useSecretsStore.getState().entered();
+  });
+}
 async function type(el: HTMLInputElement, value: string) {
   await act(async () => {
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
@@ -110,7 +138,8 @@ describe("Settings > Secrets", () => {
     expect(container.querySelector('[data-secret="alpha-key"]')).not.toBeNull();
     expect(container.innerHTML).not.toContain(VALUE);
     expect(container.textContent).not.toMatch(/reveal|show value|copy/i);
-    expect(container.querySelectorAll('input[type="password"]').length).toBe(1);
+    // no value is typed on this page: the value goes in the secret-entry window
+    expect(container.querySelectorAll('input[type="password"]').length).toBe(0);
   });
 
   it("says where secrets live, and offers one toggle per live consumer", async () => {
@@ -126,9 +155,7 @@ describe("Settings > Secrets", () => {
 
   it("a hand-added secret starts with every consumer off and a toggle applies at once", async () => {
     await mount();
-    await act(async () => {
-      await useSecretsStore.getState().save("NEW_TOKEN", "value-12345678");
-    });
+    await typedInTheWindow("NEW_TOKEN", "value-12345678");
     const box = (id: string, consumer: string) =>
       container.querySelector<HTMLInputElement>(
         `[data-secret="${id}"] [data-secret-consumer="${consumer}"] input`,
@@ -163,44 +190,47 @@ describe("Settings > Secrets", () => {
     expect(container.querySelector('[data-secret="alpha-key"]')).not.toBeNull();
   });
 
-  it("adds a secret write-only, validates the name, and clears the value field", async () => {
+  it("adds a secret by name: the value is typed in the entry window, never on this page", async () => {
     await mount();
-    const [name, value] = [
-      container.querySelector<HTMLInputElement>('input[aria-label="Secret name"]')!,
-      container.querySelector<HTMLInputElement>('input[aria-label="Secret value"]')!,
-    ];
+    const name = container.querySelector<HTMLInputElement>('input[aria-label="Secret name"]')!;
+    expect(container.querySelector('input[aria-label="Secret value"]')).toBeNull();
     await type(name, "Bad Name");
-    await type(value, "v1");
-    await act(async () => button("Add").click());
+    await act(async () => button("Enter value…").click());
     expect(container.textContent).toContain("lowercase letters, digits and dashes");
-    expect(store.has("Bad Name")).toBe(false);
+    expect(opened).toEqual([]);
     // an environment-variable name is accepted too: the shape an agent secret needs
     await type(name, "JIRA_TOKEN");
-    await act(async () => button("Add").click());
-    expect(store.get("JIRA_TOKEN")).toBe("v1");
-    await type(value, "v1");
-
+    await act(async () => button("Enter value…").click());
     await type(name, "beta-2");
-    await act(async () => button("Add").click());
-    expect(store.get("beta-2")).toBe("v1");
+    await act(async () => button("Enter value…").click());
+    expect(opened).toEqual(["JIRA_TOKEN", "beta-2"]);
+    expect(name.value).toBe("");
+    expect(container.querySelectorAll('input[type="password"]').length).toBe(0);
+    // the window stored one: the list reads again, and the page was told no value
+    await typedInTheWindow("beta-2", "v1");
     expect(container.querySelector('[data-secret="beta-2"]')).not.toBeNull();
-    expect(
-      container.querySelector<HTMLInputElement>('input[aria-label="Secret value"]')!.value,
-    ).toBe("");
     expect(container.innerHTML).not.toContain(">v1<");
   });
 
-  it("replaces a value without showing the old one", async () => {
+  it("reads the list again when the entry window says a value was stored", async () => {
+    await mount();
+    expect(doneCb).not.toBeNull();
+    store.set("gamma", "g1");
+    access.set("gamma", []);
+    await act(async () => {
+      doneCb!();
+    });
+    await vi.waitFor(() => expect(container.querySelector('[data-secret="gamma"]')).not.toBeNull());
+  });
+
+  it("replaces a value in the entry window and shows no field for it", async () => {
     await mount();
     await act(async () => button("Replace value of alpha-key").click());
-    const field = container.querySelector<HTMLInputElement>(
-      'input[aria-label="New value for alpha-key"]',
-    )!;
-    expect(field.value).toBe("");
-    await type(field, "rotated");
-    await act(async () => button("Save").click());
+    expect(opened).toEqual(["alpha-key"]);
+    expect(container.querySelector('input[type="password"]')).toBeNull();
+    await typedInTheWindow("alpha-key", "rotated");
     expect(store.get("alpha-key")).toBe("rotated");
-    expect(container.querySelector('input[aria-label="New value for alpha-key"]')).toBeNull();
+    expect(container.innerHTML).not.toContain("rotated");
   });
 
   it("deletes only after confirmation", async () => {
@@ -213,21 +243,46 @@ describe("Settings > Secrets", () => {
     expect(container.querySelector("[data-secrets-empty]")).not.toBeNull();
   });
 
-  it("shows a failed write and keeps the list", async () => {
+  it("shows a window that could not open and keeps the list", async () => {
     setSecretsClient({
       ...fakeClient(),
-      set: async () => {
+      openEntry: async () => {
         throw new Error("IO error: denied");
       },
     });
     await mount();
     await act(async () => button("Replace value of alpha-key").click());
-    await type(
-      container.querySelector<HTMLInputElement>('input[aria-label="New value for alpha-key"]')!,
-      "x",
-    );
-    await act(async () => button("Save").click());
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("denied");
+    expect(container.querySelector('[data-secret="alpha-key"]')).not.toBeNull();
+  });
+
+  /** ADR 2026-12-02, addendum 3, point 7. */
+  it("shows a secret the agent may use in some projects only, and widens it", async () => {
+    access.set("alpha-key", ["agent"]);
+    scope.set("alpha-key", ["/vault/Work"]);
+    await mount();
+    const row = container.querySelector('[data-secret="alpha-key"]')!;
+    expect(row.querySelector("[data-secret-agent-scope]")?.textContent).toBe("(Work only)");
+    expect(row.querySelector("[data-secret-agent-scope]")?.getAttribute("title")).toBe("Work");
+    await act(async () => button("Let the agent use alpha-key in every project").click());
+    expect(widened).toEqual(["alpha-key"]);
+    expect(container.querySelector("[data-secret-agent-scope]")).toBeNull();
+    expect(container.textContent).not.toContain("All projects");
+  });
+
+  it("says how many projects when the agent has more than one, and not when it is off", async () => {
+    access.set("alpha-key", ["agent"]);
+    scope.set("alpha-key", ["/vault/Work", "/vault/Home"]);
+    await mount();
+    expect(container.querySelector("[data-secret-agent-scope]")?.textContent).toBe(
+      "(2 projects only)",
+    );
+    // a secret the agent may not use shows no scope, even if a stale one came with it
+    access.set("alpha-key", []);
+    await act(async () => {
+      await useSecretsStore.getState().refresh();
+    });
+    expect(container.querySelector("[data-secret-agent-scope]")).toBeNull();
   });
 });
 
@@ -254,13 +309,13 @@ describe("one store for the section and plugins' SecretComponent", () => {
     });
     try {
       // added by hand: granted to no consumer, so a plugin does not get the value
-      await useSecretsStore.getState().save("gamma", "g1");
+      await typedInTheWindow("gamma", "g1");
       expect(storage.getSecret("gamma")).toBeNull();
       // turned on for Plugins, the plugin host reads it again
       await useSecretsStore.getState().setAccess("gamma", "plugins", true);
       expect(access.get("gamma")).toEqual(["plugins"]);
       expect(storage.getSecret("gamma")).toBe("g1");
-      await useSecretsStore.getState().save("alpha-key", "rotated");
+      await typedInTheWindow("alpha-key", "rotated");
       expect(storage.getSecret("alpha-key")).toBe("rotated");
       await useSecretsStore.getState().remove("alpha-key");
       expect(storage.getSecret("alpha-key")).toBeNull();

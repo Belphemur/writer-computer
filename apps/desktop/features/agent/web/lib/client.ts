@@ -37,6 +37,11 @@ export interface AgentClient {
   permission(args: Args<"agent_permission">): Promise<void>;
   answerQuestion(args: Args<"agent_answer_question">): Promise<void>;
   answerSecret(args: Args<"agent_answer_secret">): Promise<void>;
+  /** Opens the secret-entry window for the open request card (Save or Replace): the value is
+   *  typed there, never in the pane. */
+  openSecretEntry(args: Args<"agent_open_secret_entry">): Promise<void>;
+  /** Opens the same window for a token the composer found, holding the value there. */
+  openSecretEntryWithValue(args: Args<"agent_open_secret_entry_with_value">): Promise<void>;
   answerSecretRun(args: Args<"agent_answer_secret_run">): Promise<void>;
   setPermissionMode(args: Args<"agent_set_permission_mode">): Promise<void>;
   setModel(args: Args<"agent_set_model">): Promise<void>;
@@ -66,6 +71,8 @@ export function createTauriAgentClient(): AgentClient {
     permission: (a) => done(call("agent_permission", a)),
     answerQuestion: (a) => done(call("agent_answer_question", a)),
     answerSecret: (a) => done(call("agent_answer_secret", a)),
+    openSecretEntry: (a) => done(call("agent_open_secret_entry", a)),
+    openSecretEntryWithValue: (a) => done(call("agent_open_secret_entry_with_value", a)),
     answerSecretRun: (a) => done(call("agent_answer_secret_run", a)),
     setPermissionMode: (a) => done(call("agent_set_permission_mode", a)),
     setModel: (a) => done(call("agent_set_model", a)),

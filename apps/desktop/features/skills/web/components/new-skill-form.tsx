@@ -1,19 +1,20 @@
 // The New skill form (ADR 2026-12-02, mockup step 2): the same rules the agent's tool uses, checked
-// as you type by the one validator (Rust, through `skillsCheck`). Create writes the files, stores
-// the typed secrets, turns the skill on and opens SKILL.md. A secret's value goes to Create and to
-// nothing else; "The agent never sees these values".
+// as you type by the one validator (Rust, through `skillsCheck`). Create writes the files, turns
+// the skill on and opens SKILL.md. The form never holds a secret's value: "Save…" opens the
+// secret-entry window, where it is typed and stored; "The agent never sees these values".
 import { useEffect, useMemo, useState } from "react";
 import { Dropdown, DROPDOWN_SETTINGS_CLASS } from "@/components/dropdown/dropdown";
 import { openPath } from "@/lib/link-activation";
 import { logger } from "@/lib/logger";
+import { onSecretEntryDone } from "@/stores/secrets-store";
 import {
   skillsCheck,
   skillsCreate,
+  skillsFormSecretEntry,
   skillsSecretNames,
   type CheckDraft,
   type Checked,
   type Finding,
-  type FormDraft,
 } from "../ipc";
 import { askAgent, askAgentPrompt, canAskAgent } from "../lib/ask-agent";
 import { hasError } from "../lib/rows";
@@ -36,7 +37,6 @@ const chars = (text: string): number => [...text].length;
 
 interface SecretRow {
   name: string;
-  value: string;
 }
 
 export function NewSkillForm({
@@ -61,33 +61,27 @@ export function NewSkillForm({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
+  const refreshStored = () =>
     skillsSecretNames()
       .then((n) => setStored(new Set(n)))
       .catch(() => setStored(new Set()));
+  useEffect(() => {
+    void refreshStored();
+    // the entry window stored a value: the row says "Already stored"
+    let off: (() => void) | null = null;
+    let gone = false;
+    onSecretEntryDone(() => void refreshStored()).then(
+      (un) => (gone ? un() : (off = un)),
+      () => {},
+    );
+    return () => {
+      gone = true;
+      off?.();
+    };
   }, []);
 
-  const draft = useMemo<FormDraft>(
-    () => ({
-      name,
-      description,
-      place,
-      instructions,
-      scripts,
-      references,
-      assets,
-      secrets: secrets
-        .filter((s) => s.name.trim() !== "")
-        .map((s) => ({
-          name: s.name.trim(),
-          value: stored.has(s.name.trim()) || s.value === "" ? null : s.value,
-        })),
-    }),
-    [name, description, place, instructions, scripts, references, assets, secrets, stored],
-  );
-
-  // What the live check is given: the form without its values (names only), so typing a value
-  // neither sends it nor asks again.
+  // What the check and Create are given: the form with its secrets as names. A value is never in
+  // it: it is typed in the entry window.
   const checkDraft = useMemo<CheckDraft>(
     () => ({
       name,
@@ -125,9 +119,16 @@ export function NewSkillForm({
   const forName = findings.filter((f) => f.field === "name");
   const forDescription = findings.filter((f) => f.field === "description");
   const others = findings.filter((f) => f.field !== "name" && f.field !== "description");
-  const missing = secrets.filter(
-    (s) => s.name.trim() !== "" && !stored.has(s.name.trim()) && s.value === "",
-  );
+  const missing = secrets.filter((s) => s.name.trim() !== "" && !stored.has(s.name.trim()));
+  const [entryError, setEntryError] = useState<string | null>(null);
+  async function saveSecret(secret: string) {
+    setEntryError(null);
+    try {
+      await skillsFormSecretEntry(secret);
+    } catch (e) {
+      setEntryError(String(e));
+    }
+  }
 
   const tree = [
     `${place === "vault" ? "" : `${place}/`}.agents/skills/${name || "name"}/`,
@@ -141,7 +142,7 @@ export function NewSkillForm({
     setBusy(true);
     setError(null);
     try {
-      const made = await skillsCreate(draft);
+      const made = await skillsCreate(checkDraft);
       void openPath(made.path, "current");
       onDone();
     } catch (e) {
@@ -282,19 +283,18 @@ export function NewSkillForm({
                   Already stored · granted to Agent
                 </span>
               ) : (
-                <input
-                  type="password"
-                  aria-label={`Value of ${s.name || "the secret"}`}
-                  autoComplete="off"
-                  className={`${INPUT} flex-1`}
-                  placeholder="Not stored yet: paste the value"
-                  value={s.value}
-                  onChange={(e) =>
-                    setSecrets((all) =>
-                      all.map((x, j) => (j === i ? { ...x, value: e.target.value } : x)),
-                    )
-                  }
-                />
+                <span className="flex flex-1 items-center gap-2 text-[12px] text-[var(--text-muted)]">
+                  Not stored yet
+                  <button
+                    type="button"
+                    className={BTN}
+                    disabled={s.name.trim() === ""}
+                    aria-label={`Save ${s.name || "the secret"}`}
+                    onClick={() => void saveSecret(s.name.trim())}
+                  >
+                    Save…
+                  </button>
+                </span>
               )}
               <button
                 type="button"
@@ -310,7 +310,7 @@ export function NewSkillForm({
           <button
             type="button"
             className={BTN}
-            onClick={() => setSecrets((all) => [...all, { name: "", value: "" }])}
+            onClick={() => setSecrets((all) => [...all, { name: "" }])}
           >
             + Add secret
           </button>
@@ -320,8 +320,12 @@ export function NewSkillForm({
         </div>
         {missing.length > 0 && (
           <p className="mt-1 text-[11.5px] text-[var(--text-muted)]">
-            Not stored yet: {missing.map((m) => m.name).join(", ")}. Create without a value and add
-            it in Settings &gt; Secrets.
+            Not stored yet: {missing.map((m) => m.name).join(", ")}. Create now and save them later.
+          </p>
+        )}
+        {entryError && (
+          <p role="alert" className="mt-1 text-[11.5px] text-[var(--danger)]">
+            {entryError}
           </p>
         )}
       </div>

@@ -118,6 +118,15 @@ impl Reviews {
         st.tickets.retain(|t| now.duration_since(t.at) < TICKET_TTL);
     }
 
+    /// Is a review of exactly this already waiting (the agent called again before an answer)?
+    pub fn is_pending(&self, vault: &Path, digest: &str, now: Instant) -> bool {
+        let mut st = self.lock();
+        Self::expire(&mut st, now);
+        st.pending
+            .values()
+            .any(|p| p.vault == vault && p.digest == digest)
+    }
+
     /// Records what the user is to review and answers its id. The same files asked for again
     /// (the agent called again before an answer) are the same review.
     pub fn submit(

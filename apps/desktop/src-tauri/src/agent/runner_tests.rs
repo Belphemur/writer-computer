@@ -3296,13 +3296,19 @@ fn the_guidance_is_in_the_system_prompt_and_the_shell_deny_only_with_the_server(
         )));
         h.sessions.start(p).unwrap();
         let argv = &spawns(3, "no-server process")[2];
+        // no server: no instruction and no Python rule, but the keychain tools stay denied (they
+        // never depend on the server)
         assert!(
-            !argv.contains("run_python") && !argv.contains("--disallowedTools"),
+            !argv.contains("run_python") && !argv.contains("Bash(python"),
+            "{argv}"
+        );
+        assert!(
+            argv.contains("--disallowedTools Bash(*security *find-generic-password*)"),
             "{argv}"
         );
         assert!(!argv.contains("--mcp-config"), "{argv}");
     }
-    // shell allowed: the instruction, no rule
+    // shell allowed: the instruction, no Python rule (the keychain tools are denied still)
     h.sessions.ports().set_guidance(python_says(&[]));
     h.sessions
         .start(launcher("7b3f52b3-ac8d-4e63-9d47-3a2d5ff1b222"))
@@ -3310,7 +3316,11 @@ fn the_guidance_is_in_the_system_prompt_and_the_shell_deny_only_with_the_server(
     let n = h.log("argv.log").matches("--session-id").count() + 1;
     let argv = &spawns(n, "last process")[n - 1];
     assert!(argv.contains("- Use the `run_python` tool.\n"), "{argv}");
-    assert!(!argv.contains("--disallowedTools"), "{argv}");
+    assert!(!argv.contains("Bash(python"), "{argv}");
+    assert!(
+        argv.contains("Bash(*security *find-generic-password*)"),
+        "{argv}"
+    );
 }
 
 /// The MCP servers switched off: a `SettingsPort` whose one list a test changes between spawns.
@@ -3332,8 +3342,8 @@ fn switched_off_mcp_servers_are_denied_at_each_spawn_and_an_empty_list_changes_n
     h.start(CHAT);
     h.send(CHAT, "x");
     h.turn_finished(CHAT);
-    // nothing switched off: no deny flag at all (the argv of every golden)
-    assert!(!h.lines("argv.log")[0].contains("--disallowedTools"));
+    // nothing switched off: no MCP server is denied (only the keychain tools are, always)
+    assert!(!h.lines("argv.log")[0].contains("mcp__"));
     // switched off now (raw names, Writer's own server never denied): the restart reads it again
     *port.0.lock() = vec![
         "claude.ai Atlassian".into(),
@@ -4552,8 +4562,8 @@ fn a_ticket_expires_after_ten_minutes() {
     );
 }
 
-/// A chat that is not live is refused before any approval is looked at: a remembered "Always allow"
-/// never lets a dead session's call through.
+/// A chat that is not live is refused before any approval is looked at. A stored approval never
+/// covers a call that names a secret (point 2 of addendum 3), live or not.
 #[test]
 fn a_session_that_ended_is_refused_before_an_approval_is_looked_at() {
     let mut h = Harness::new(&["ok-turn"], "normal");
@@ -4565,7 +4575,11 @@ fn a_session_that_ended_is_refused_before_an_approval_is_looked_at() {
     let session = started_session(&mut h);
     h.turn_finished(CHAT);
     let jira = names(&["JIRA_TOKEN"]);
-    assert_eq!(session.approve_run(&jira, "d", observed()), Ok(true));
+    assert_eq!(
+        session.approve_run(&jira, "d", observed()),
+        Ok(false),
+        "an old Always allow does not cover a secret: the card opens"
+    );
     h.sessions.close("w", CHAT).unwrap();
     let end = Instant::now() + Duration::from_secs(10);
     while session.is_live() && Instant::now() < end {
@@ -4670,62 +4684,38 @@ fn a_note_is_kept_when_the_message_fails_and_dropped_once_one_goes() {
     assert!(h.log("stdin.log").contains("The user did not add `N_KEY`"));
 }
 
+/// ADR 2026-12-02, addendum 3, point 2: a run that names a secret is allowed once at a time. A
+/// deny mints nothing, an "Allow once" is one ticket, and a stored approval (one an earlier Writer
+/// made) never covers a call that names a secret.
 #[test]
-fn deny_mints_nothing_and_always_allow_is_recorded_in_the_keyring() {
+fn deny_mints_nothing_and_a_secret_run_has_no_always_allow() {
     let mut h = Harness::new(&["ok-turn"], "normal");
     let port = Arc::new(FakeApprovals::default());
+    port.approved
+        .lock()
+        .push((h.root.clone(), names(&["JIRA_TOKEN"])));
     h.sessions.ports().set_approvals(port.clone());
     let session = started_session(&mut h);
     let jira = names(&["JIRA_TOKEN"]);
     assert_eq!(session.approve_run(&jira, "d", observed()), Ok(false));
     let (id, _) = run_request_id(&mut h);
     answer(&h, &id, SecretRunAnswer::Deny).unwrap();
-    assert!(port.approved.lock().is_empty());
     assert_eq!(
         session.approve_run(&jira, "d", observed()),
         Ok(false),
         "no ticket from a deny"
     );
-
+    // Allow once is one ticket for this script, and the next call asks again
     let (id, _) = run_request_id(&mut h);
-    answer(&h, &id, SecretRunAnswer::Always).unwrap();
-    assert_eq!(
-        port.approved.lock().as_slice(),
-        [(h.root.clone(), jira.clone())]
-    );
-    // approved for the project: any later call with these secrets, any script, goes straight through
-    assert_eq!(
-        session.approve_run(&jira, "another script", observed()),
-        Ok(true)
-    );
-    assert_eq!(session.approve_run(&jira, "d", observed()), Ok(true));
-    // another secret is not covered
-    assert_eq!(
-        session.approve_run(&names(&["OTHER_TOKEN"]), "d", observed()),
-        Ok(false)
-    );
-}
-
-#[test]
-fn a_store_that_cannot_be_written_keeps_the_card_open_and_remembers_nothing() {
-    let mut h = Harness::new(&["ok-turn"], "normal");
-    let port = Arc::new(FakeApprovals::default());
-    port.fail_write
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    h.sessions.ports().set_approvals(port.clone());
-    let session = started_session(&mut h);
-    let jira = names(&["JIRA_TOKEN"]);
-    assert_eq!(session.approve_run(&jira, "d", observed()), Ok(false));
-    let (id, _) = run_request_id(&mut h);
-    let err = answer(&h, &id, SecretRunAnswer::Always).unwrap_err();
-    assert!(
-        err.0.contains("keychain") && !err.0.contains("locked"),
-        "{err:?}"
-    );
-    assert!(port.approved.lock().is_empty());
-    // the request is still open: Allow once works
     answer(&h, &id, SecretRunAnswer::Once).unwrap();
     assert_eq!(session.approve_run(&jira, "d", observed()), Ok(true));
+    assert_eq!(session.approve_run(&jira, "d", observed()), Ok(false));
+    // nothing was written to the store by any answer
+    assert_eq!(
+        port.approved.lock().len(),
+        1,
+        "only the one it started with"
+    );
 }
 
 #[test]
@@ -4848,6 +4838,115 @@ fn a_request_for_a_secret_opens_one_card_and_the_answer_reaches_the_agent_withou
         .finish_secret("w", CHAT, &second, SecretOutcome::Declined)
         .is_ok());
     h.send(CHAT, "again");
+}
+
+/// ADR 2026-12-02, addendum 3, point 6: at most 3 requests for a secret per turn and 10 per chat.
+/// A refused request opens no card and replaces none; the agent reads why.
+#[test]
+fn at_most_three_requests_per_turn_and_ten_per_chat() {
+    let mut h = Harness::new(
+        &["ok-turn", "ok-turn", "ok-turn", "ok-turn", "ok-turn"],
+        "normal",
+    );
+    let session = started_session(&mut h);
+    let ask = |n: usize| session.ask_secret(&format!("K{n}_TOKEN"), "why", None, false);
+    for n in 0..3 {
+        ask(n).unwrap();
+    }
+    let open = session.open_secret_name_any();
+    let e = ask(3).unwrap_err();
+    assert!(e.contains("3 secrets in this turn"), "{e}");
+    assert_eq!(
+        session.open_secret_name_any(),
+        open,
+        "a refusal replaced nothing"
+    );
+    h.turn_finished(CHAT);
+    // the turn's count starts over with the next turn; the chat's does not
+    let mut asked = 3;
+    for _ in 0..2 {
+        h.send(CHAT, "again");
+        for _ in 0..3 {
+            ask(asked).unwrap();
+            asked += 1;
+        }
+        assert!(ask(99).unwrap_err().contains("in this turn"));
+        h.turn_finished(CHAT);
+    }
+    assert_eq!(asked, 9);
+    h.send(CHAT, "again");
+    ask(9).unwrap();
+    let e = ask(10).unwrap_err();
+    assert!(e.contains("10 secrets in this chat"), "{e}");
+    assert!(e.contains("Settings > Secrets"), "{e}");
+}
+
+/// A skill's review card that names an unstored secret is one prompt (`take_entry_prompt`, through
+/// `ChatHandle::count_secret_prompt`, when the card is made): it takes a slot of the same counters
+/// a request card does (3 a turn, 10 a chat, none once muted), and the two kinds share them, so the
+/// agent cannot get around the limits through a skill tool.
+#[test]
+fn an_entry_prompt_from_a_skill_card_counts_against_the_same_limits_and_the_mute() {
+    let mut h = Harness::new(&["ok-turn", "ok-turn"], "normal");
+    let session = started_session(&mut h);
+    // two request cards and one skill card fill the turn
+    session.ask_secret("A_TOKEN", "why", None, false).unwrap();
+    session.ask_secret("B_TOKEN", "why", None, false).unwrap();
+    assert!(session.take_entry_prompt().is_ok());
+    let e = session.take_entry_prompt().unwrap_err();
+    assert!(e.contains("3 secrets in this turn"), "{e}");
+    assert!(session
+        .ask_secret("C_TOKEN", "why", None, false)
+        .unwrap_err()
+        .contains("in this turn"));
+    // the next turn starts over
+    h.turn_finished(CHAT);
+    h.send(CHAT, "again");
+    assert!(session.take_entry_prompt().is_ok());
+    // muting the chat refuses a skill card's prompt too
+    let id = session.ask_secret("D_TOKEN", "why", None, false).unwrap();
+    h.sessions.mute_secret_asks("w", CHAT, &id).unwrap();
+    assert!(session
+        .take_entry_prompt()
+        .unwrap_err()
+        .contains("chose not to be asked"));
+}
+
+/// "Don't ask again in this chat" declines the open request and refuses every later one with a
+/// message to the agent, who is also told with its next message.
+#[test]
+fn dont_ask_again_in_this_chat_refuses_the_chats_later_requests() {
+    let mut h = Harness::new(&["ok-turn", "ok-turn"], "normal");
+    let session = started_session(&mut h);
+    let id = session
+        .ask_secret("JIRA_TOKEN", "why", None, false)
+        .unwrap();
+    h.sessions.mute_secret_asks("w", CHAT, &id).unwrap();
+    assert_eq!(
+        h.next(CHAT, "declined", |e| matches!(
+            e,
+            AgentEvent::SecretResolved { .. }
+        )),
+        AgentEvent::SecretResolved {
+            request_id: id.clone(),
+            outcome: SecretOutcome::Declined
+        }
+    );
+    let e = session
+        .ask_secret("OTHER_TOKEN", "why", None, false)
+        .unwrap_err();
+    assert_eq!(e, super::runner::MUTED_MESSAGE);
+    assert!(e.contains("Do not ask again"), "{e}");
+    // still refused in a later turn
+    h.turn_finished(CHAT);
+    h.send(CHAT, "again");
+    assert!(session
+        .ask_secret("OTHER_TOKEN", "why", None, false)
+        .is_err());
+    h.wait_until("the agent heard it", || {
+        h.log("stdin.log")
+            .contains("asked not to be asked for secrets in this chat")
+    });
 }
 
 #[test]

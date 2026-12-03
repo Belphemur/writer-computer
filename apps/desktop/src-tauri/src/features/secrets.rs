@@ -85,6 +85,11 @@ fn declared<'a>(
         .ok_or_else(|| refuse(format!("feature {id} declares no secret {key}")))
 }
 
+/// Does feature `id` declare secret `key`? What the entry window checks before it opens.
+pub(crate) fn declares(id: &str, key: &str) -> bool {
+    declared(all_manifests(), id, key).is_ok()
+}
+
 fn io(e: String) -> AppError {
     AppError::Io(e)
 }
@@ -148,15 +153,6 @@ pub fn secret_with(
     key: &str,
 ) -> Result<Option<SecretValue>, AppError> {
     get_in(store, all_manifests(), id, key)
-}
-
-/// The value of feature `id`'s secret `key`, `None` when it is not set.
-pub fn secret<R: Runtime>(
-    app: &AppHandle<R>,
-    id: &str,
-    key: &str,
-) -> Result<Option<SecretValue>, AppError> {
-    get_in(&*store(app)?, all_manifests(), id, key)
 }
 
 pub fn set_secret<R: Runtime>(

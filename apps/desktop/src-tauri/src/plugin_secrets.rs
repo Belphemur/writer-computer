@@ -120,6 +120,16 @@ struct State {
     /// allow" for an online run that uses it. [`NO_SECRET_RUNS`] holds the projects approved for
     /// runs that use no secret. Only the user's own actions write it.
     approvals: Lists,
+    /// `agent_projects`: per secret, the projects (canonical paths) where Agent may use it, for a
+    /// secret a chat's card saved or granted (ADR 2026-12-02, addendum 3). No entry: every
+    /// project, which is what Settings' toggle grants. Only a consumer that is `scoped_by_project`
+    /// (the agent's) is limited by it; no code branches on the consumer's id for that.
+    ///
+    /// The key keeps the name the ADR fixed. It is not generic on purpose: with one scoped
+    /// consumer it is a plain map by secret, and a second one would need the consumer in the key
+    /// (`{"<consumer>": {"<secret>": [..]}}`), so renaming it now to `projects` would still be the
+    /// wrong shape then and would only cost a migration for documents already written.
+    agent_projects: Lists,
     /// `skill_runs`: a skill's "Always allow", by key (see [`SkillRun`]).
     skill_runs: SkillRuns,
 }
@@ -127,6 +137,10 @@ struct State {
 /// The `approvals` key of the runs that use no secret. It can never be an agent secret's name (an
 /// env-shaped name starts with a letter), so it cannot collide with one.
 pub const NO_SECRET_RUNS: &str = "*";
+
+/// Why a secret can never be "always allowed" for an ad-hoc run.
+pub const NEEDS_SKILL: &str =
+    "EPERM: a run that uses a secret is allowed once at a time; make it a skill to allow it every time";
 
 pub struct PluginSecrets {
     backend: Box<dyn SecretBackend>,
@@ -144,14 +158,19 @@ struct Doc {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     approvals: Lists,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    agent_projects: Lists,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     skill_runs: SkillRuns,
 }
 
 /// One secret as Settings shows it: the name and the consumers that may read it, never a value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SecretEntry {
     pub id: String,
     pub consumers: Vec<String>,
+    /// The projects (canonical paths) Agent is limited to; `None`: every project.
+    pub agent_projects: Option<Vec<String>>,
 }
 
 /// Values handed to one consumer; no `Display` and a redacted `Debug`, so a log line or an error
@@ -217,6 +236,7 @@ fn encode(state: &State) -> Result<String, String> {
         secrets: state.secrets.clone(),
         access: state.access.clone(),
         approvals: state.approvals.clone(),
+        agent_projects: state.agent_projects.clone(),
         skill_runs: state.skill_runs.clone(),
     })
     .map_err(|_| "EIO: could not encode the secrets".to_string())?;
@@ -244,6 +264,28 @@ impl State {
         }
     }
 
+    /// Is `id` granted to `consumer` for a run in `project`? A grant of a consumer that is
+    /// `scoped_by_project` (the agent's) can be limited to some projects
+    /// ([`State::agent_projects`]): then the run's project must be one of them, and a run whose
+    /// project is unknown is refused (closed).
+    fn granted_in(
+        &self,
+        id: &str,
+        consumer: &secret_consumers::Consumer,
+        project: Option<&str>,
+    ) -> bool {
+        if !self.granted(id, consumer.id) {
+            return false;
+        }
+        if !consumer.scoped_by_project {
+            return true;
+        }
+        match self.agent_projects.get(id) {
+            None => true,
+            Some(list) => project.is_some_and(|p| list.iter().any(|q| q == p)),
+        }
+    }
+
     /// The allowances of the skills that declare secret `id`: gone with the secret or the agent's
     /// access to it.
     fn drop_skill_runs_declaring(&mut self, id: &str) {
@@ -255,6 +297,7 @@ impl State {
     fn forget(&mut self, id: &str) -> bool {
         self.access.remove(id);
         self.approvals.remove(id);
+        self.agent_projects.remove(id);
         self.drop_skill_runs_declaring(id);
         self.secrets.remove(id).is_some()
     }
@@ -290,6 +333,7 @@ impl PluginSecrets {
                         secrets: d.secrets,
                         access: d.access,
                         approvals: d.approvals,
+                        agent_projects: d.agent_projects,
                         skill_runs: d.skill_runs,
                     },
                     Ok(_) => return Err("EIO: the secret store has an unsupported version".into()),
@@ -344,19 +388,26 @@ impl PluginSecrets {
             .map(|id| SecretEntry {
                 id: id.clone(),
                 consumers: st.grants(id),
+                agent_projects: st.agent_projects.get(id).cloned(),
             })
             .collect())
     }
 
-    /// The values of `names` for `consumer`: those it may read, and the names it may not (unknown,
-    /// or not granted). The one read an agent run uses, so one rule decides both.
-    pub fn values_for(&self, consumer: &str, names: &[String]) -> Result<Lookup, String> {
+    /// The values of `names` for `consumer` in a run of `project`: those it may read, and the names
+    /// it may not (unknown, not granted, or granted to Agent for other projects only). The one
+    /// read an agent run uses, so one rule decides both.
+    pub fn values_for(
+        &self,
+        consumer: &secret_consumers::Consumer,
+        project: Option<&str>,
+        names: &[String],
+    ) -> Result<Lookup, String> {
         let mut g = self.cache.lock();
         let st = self.loaded(&mut g)?;
         let mut out = Lookup::default();
         for name in names {
             match st.secrets.get(name) {
-                Some(v) if plugin_visible(name) && st.granted(name, consumer) => {
+                Some(v) if plugin_visible(name) && st.granted_in(name, consumer, project) => {
                     out.values.0.insert(name.clone(), v.clone());
                 }
                 _ => out.refused.push(name.clone()),
@@ -373,6 +424,22 @@ impl PluginSecrets {
             .secrets
             .keys()
             .filter(|id| plugin_visible(id) && st.granted(id, consumer))
+            .cloned()
+            .collect())
+    }
+
+    /// The names granted to `consumer` for a run in `project`, sorted.
+    pub fn names_granted_in(
+        &self,
+        consumer: &secret_consumers::Consumer,
+        project: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let mut g = self.cache.lock();
+        let st = self.loaded(&mut g)?;
+        Ok(st
+            .secrets
+            .keys()
+            .filter(|id| plugin_visible(id) && st.granted_in(id, consumer, project))
             .cloned()
             .collect())
     }
@@ -432,10 +499,14 @@ impl PluginSecrets {
         }
         let mut list = next.grants(id);
         list.retain(|c| c != consumer.id);
+        if consumer.scoped_by_project {
+            // Settings' toggle grants every project, and off forgets the scope with the grant
+            next.agent_projects.remove(id);
+        }
         if on {
             list.push(consumer.id.to_string());
             list.sort();
-        } else if consumer.id == secret_consumers::AGENT {
+        } else if consumer.scoped_by_project {
             // "Always allow" is for the agent's runs: only turning the agent off forgets it, and
             // the allowances of the skills that declare this secret with it
             next.approvals.remove(id);
@@ -449,11 +520,15 @@ impl PluginSecrets {
     /// ONLY, in one write: the secret's access becomes exactly that consumer, so a plugin that
     /// created the name first, or a consumer the user had turned on, can no longer read the value
     /// the user just typed. Nothing is approved for any run.
+    ///
+    /// A grant of Agent made for a chat is for that chat's `project` only (`agent_projects`); no
+    /// project: every project.
     pub fn user_save_granted(
         &self,
         id: &str,
         value: &str,
         consumer: &secret_consumers::Consumer,
+        project: Option<&str>,
     ) -> Result<(), String> {
         check_plugin_id(id)?;
         check_id(id)?;
@@ -461,58 +536,95 @@ impl PluginSecrets {
         self.put_with(id, value, Who::User, |st| {
             st.access
                 .insert(id.to_string(), vec![consumer.id.to_string()]);
+            st.agent_projects.remove(id);
+            if let (true, Some(p)) = (consumer.scoped_by_project, project) {
+                st.agent_projects
+                    .insert(id.to_string(), vec![p.to_string()]);
+            }
         })
     }
 
-    /// Grants an existing secret to `consumer` (the "grant it" answer of a request).
+    /// Grants an existing secret to `consumer` (the "grant it" answer of a request card), for
+    /// `project` when it is Agent: a secret not yet granted starts limited to that project, one
+    /// limited to others gains it, and one granted to every project stays so.
     pub fn grant_existing(
         &self,
         id: &str,
         consumer: &secret_consumers::Consumer,
+        project: Option<&str>,
     ) -> Result<(), String> {
-        self.set_access(id, consumer, true)
+        let scoped = consumer.scoped_by_project && project.is_some();
+        if !scoped {
+            return self.set_access(id, consumer, true);
+        }
+        let project = project.expect("scoped");
+        let mut g = self.cache.lock();
+        let mut next = self.loaded(&mut g)?.clone();
+        let Some(value) = next.secrets.get(id).cloned() else {
+            return Err("ENOENT: no such secret".into());
+        };
+        (consumer.check)(id, &value)?;
+        let mut list = next.grants(id);
+        let was_on = list.iter().any(|c| c == consumer.id);
+        if !was_on {
+            list.push(consumer.id.to_string());
+            list.sort();
+            next.access.insert(id.to_string(), list);
+            next.agent_projects
+                .insert(id.to_string(), vec![project.to_string()]);
+        } else if let Some(ps) = next.agent_projects.get_mut(id) {
+            if !ps.iter().any(|p| p == project) {
+                ps.push(project.to_string());
+                ps.sort();
+            }
+        } else {
+            return Ok(());
+        }
+        self.commit(&mut g, next)
     }
 
-    /// Is every secret in `names` approved for `project` (a run with none: the project's
-    /// no-secret approval)?
+    /// Makes Agent's use of `id` cover every project (Settings' "all projects"). Nothing changes
+    /// when it already does.
+    pub fn widen_agent(&self, id: &str) -> Result<(), String> {
+        check_plugin_id(id)?;
+        let mut g = self.cache.lock();
+        let mut next = self.loaded(&mut g)?.clone();
+        if next.agent_projects.remove(id).is_none() {
+            return Ok(());
+        }
+        self.commit(&mut g, next)
+    }
+
+    /// Is `project` approved ("Always allow") for runs? Only a run that names no secret can be: an
+    /// ad-hoc run that uses a secret is allowed once at a time, and only a skill's script, bound
+    /// to its hash, is allowed for good (ADR 2026-12-02, addendum 3). So any `names` is never
+    /// approved, whatever an older Writer left in the document.
     pub fn approved(&self, project: &str, names: &[String]) -> Result<bool, String> {
         let mut g = self.cache.lock();
         let st = self.loaded(&mut g)?;
-        let has = |key: &str| {
-            st.approvals
-                .get(key)
-                .is_some_and(|ps| ps.iter().any(|p| p == project))
-        };
-        Ok(if names.is_empty() {
-            has(NO_SECRET_RUNS)
-        } else {
-            names.iter().all(|n| has(n))
-        })
+        Ok(names.is_empty()
+            && st
+                .approvals
+                .get(NO_SECRET_RUNS)
+                .is_some_and(|ps| ps.iter().any(|p| p == project)))
     }
 
-    /// "Always allow" for a run: remembers `project` for each of `names` (the no-secret key when
-    /// there are none). A name that is not a stored secret is refused, so a card cannot approve
-    /// what does not exist.
+    /// "Always allow" for runs that use no secret in `project`. A secret is refused ([`NEEDS_SKILL`]):
+    /// there is no such approval, and the store never writes one.
     pub fn approve(&self, project: &str, names: &[String]) -> Result<(), String> {
         check_id(project)?;
+        if !names.is_empty() {
+            return Err(NEEDS_SKILL.into());
+        }
         let mut g = self.cache.lock();
         let mut next = self.loaded(&mut g)?.clone();
-        let keys: Vec<String> = if names.is_empty() {
-            vec![NO_SECRET_RUNS.to_string()]
-        } else {
-            for n in names {
-                if !next.secrets.contains_key(n) {
-                    return Err("ENOENT: no such secret".into());
-                }
-            }
-            names.to_vec()
-        };
-        for k in keys {
-            let list = next.approvals.entry(k).or_default();
-            if !list.iter().any(|p| p == project) {
-                list.push(project.to_string());
-                list.sort();
-            }
+        let list = next
+            .approvals
+            .entry(NO_SECRET_RUNS.to_string())
+            .or_default();
+        if !list.iter().any(|p| p == project) {
+            list.push(project.to_string());
+            list.sort();
         }
         self.commit(&mut g, next)
     }
@@ -535,13 +647,16 @@ impl PluginSecrets {
         self.commit(&mut g, next)
     }
 
-    /// Every approval as `(secret, project)`, for the revoke list.
+    /// Every approval as `(secret, project)`, for the revoke list: the projects approved for runs
+    /// that use no secret. An entry for a named secret (an older Writer's "Always allow") is
+    /// inert and is not listed; it goes with the secret.
     pub fn approval_list(&self) -> Result<Vec<(String, String)>, String> {
         let mut g = self.cache.lock();
         Ok(self
             .loaded(&mut g)?
             .approvals
             .iter()
+            .filter(|(s, _)| s.as_str() == NO_SECRET_RUNS)
             .flat_map(|(s, ps)| ps.iter().map(move |p| (s.clone(), p.clone())))
             .collect())
     }
@@ -890,6 +1005,7 @@ mod tests {
         id: "plugins",
         label: "Plugins",
         check: secret_consumers::any_secret,
+        scoped_by_project: false,
     };
     const AGENT: secret_consumers::Consumer = secret_consumers::Consumer {
         id: "agent",
@@ -901,6 +1017,7 @@ mod tests {
                 Err("EINVAL: not usable by the agent".into())
             }
         },
+        scoped_by_project: true,
     };
 
     fn doc(f: &Fake) -> serde_json::Value {
@@ -998,7 +1115,7 @@ mod tests {
         s.set("plug", "plug-value-1").unwrap();
         s.set_access("JIRA_TOKEN", &AGENT, true).unwrap();
         let names = ["JIRA_TOKEN", "OTHER_TOKEN", "plug", "MISSING"].map(String::from);
-        let got = s.values_for("agent", &names).unwrap();
+        let got = s.values_for(&AGENT, None, &names).unwrap();
         assert_eq!(got.values.0.len(), 1);
         assert_eq!(got.values.0["JIRA_TOKEN"], SENTINEL);
         assert_eq!(got.refused, ["OTHER_TOKEN", "plug", "MISSING"]);
@@ -1007,7 +1124,7 @@ mod tests {
         // a feature's reserved secret is never an agent secret
         s.feature_set("features.x.k", "feature-secret-1").unwrap();
         let r = s
-            .values_for("agent", &["features.x.k".to_string()])
+            .values_for(&AGENT, None, &["features.x.k".to_string()])
             .unwrap();
         assert!(r.values.0.is_empty());
     }
@@ -1024,58 +1141,139 @@ mod tests {
         assert!(s.set_access("MISSING", &AGENT, true).is_err());
     }
 
+    /// ADR 2026-12-02, addendum 3: "Always allow" is for runs that use no secret. A run that uses
+    /// a secret has none, so the store refuses to write one and never says yes for a name.
     #[test]
-    fn approvals_are_per_secret_and_per_project_and_revocable() {
+    fn always_allow_is_per_project_for_runs_without_a_secret_only_and_revocable() {
         let (s, f) = secrets();
-        for n in ["JIRA_TOKEN", "OTHER_TOKEN"] {
-            s.user_set(n, SENTINEL).unwrap();
-            s.set_access(n, &AGENT, true).unwrap();
-        }
+        s.user_set("JIRA_TOKEN", SENTINEL).unwrap();
+        s.set_access("JIRA_TOKEN", &AGENT, true).unwrap();
         let one = ["JIRA_TOKEN".to_string()];
-        let both = ["JIRA_TOKEN".to_string(), "OTHER_TOKEN".to_string()];
+        // a secret cannot be approved: refused, nothing written
+        assert_eq!(s.approve("/v/P", &one).unwrap_err(), NEEDS_SKILL);
         assert!(!s.approved("/v/P", &one).unwrap());
-        s.approve("/v/P", &one).unwrap();
-        assert!(s.approved("/v/P", &one).unwrap());
-        assert!(!s.approved("/v/Q", &one).unwrap(), "per project");
-        assert!(
-            !s.approved("/v/P", &both).unwrap(),
-            "a new secret asks again"
-        );
-        // a run with no secrets: its own approval, apart from any secret's
+        assert!(doc(&f).get("approvals").is_none());
+        // a run with no secrets: per project
         assert!(!s.approved("/v/P", &[]).unwrap());
         s.approve("/v/P", &[]).unwrap();
         assert!(s.approved("/v/P", &[]).unwrap());
+        assert!(!s.approved("/v/Q", &[]).unwrap(), "per project");
+        assert_eq!(doc(&f)["approvals"]["*"], serde_json::json!(["/v/P"]));
+        // revoking makes it ask again
+        s.revoke("*", "/v/P").unwrap();
+        assert!(!s.approved("/v/P", &[]).unwrap());
+        assert!(s.approval_list().unwrap().is_empty());
+    }
+
+    /// A document an earlier Writer wrote can hold a per-secret "Always allow". It covers nothing
+    /// now, is not listed, and goes with the secret or the agent's access to it.
+    #[test]
+    fn an_earlier_per_secret_approval_is_inert_unlisted_and_cleaned_up() {
+        let (s, f) = secrets();
+        s.user_set("JIRA_TOKEN", SENTINEL).unwrap();
+        s.set_access("JIRA_TOKEN", &AGENT, true).unwrap();
+        let mut d = doc(&f);
+        d["approvals"] = serde_json::json!({"JIRA_TOKEN": ["/v/P"], "*": ["/v/P"]});
+        f.set(DOC_ACCOUNT, &d.to_string()).unwrap();
+        let s = PluginSecrets::new(Box::new(f.clone()));
+        let one = ["JIRA_TOKEN".to_string()];
+        assert!(!s.approved("/v/P", &one).unwrap(), "inert");
+        assert!(s.approved("/v/P", &[]).unwrap());
         assert_eq!(
-            doc(&f)["approvals"]["JIRA_TOKEN"],
+            s.approval_list().unwrap(),
+            [("*".to_string(), "/v/P".to_string())],
+            "only the no-secret approval is listed"
+        );
+        s.set_access("JIRA_TOKEN", &AGENT, false).unwrap();
+        assert!(doc(&f)["approvals"].get("JIRA_TOKEN").is_none());
+    }
+
+    /// ADR 2026-12-02, addendum 3, point 7: a grant a chat's card makes is for its project.
+    #[test]
+    fn a_card_grant_is_for_its_project_only_and_settings_widens_it() {
+        let (s, f) = secrets();
+        let names = ["JIRA_TOKEN".to_string()];
+        let refused =
+            |s: &PluginSecrets, p: Option<&str>| s.values_for(&AGENT, p, &names).unwrap().refused;
+        // saved from a card in /v/P
+        s.user_save_granted("JIRA_TOKEN", SENTINEL, &AGENT, Some("/v/P"))
+            .unwrap();
+        assert_eq!(
+            doc(&f)["agent_projects"]["JIRA_TOKEN"],
             serde_json::json!(["/v/P"])
         );
-        // revoking makes it ask again
-        s.revoke("JIRA_TOKEN", "/v/P").unwrap();
-        assert!(!s.approved("/v/P", &one).unwrap());
+        assert!(refused(&s, Some("/v/P")).is_empty());
+        assert_eq!(refused(&s, Some("/v/Q")), ["JIRA_TOKEN"], "another project");
+        assert_eq!(refused(&s, None), ["JIRA_TOKEN"], "no project: closed");
         assert_eq!(
-            s.approval_list().unwrap(),
-            [("*".to_string(), "/v/P".to_string())]
+            s.names_granted_in(&AGENT, Some("/v/P")).unwrap(),
+            ["JIRA_TOKEN"]
         );
-        // a card cannot approve what does not exist
-        assert!(s.approve("/v/P", &["NOPE_NOPE".to_string()]).is_err());
-        // turning the agent off, or deleting the secret, forgets its approvals
-        s.approve("/v/P", &both).unwrap();
-        s.set_access("OTHER_TOKEN", &AGENT, false).unwrap();
+        assert!(s.names_granted_in(&AGENT, Some("/v/Q")).unwrap().is_empty());
+        // Settings lists the scope
+        assert_eq!(
+            s.list_entries().unwrap()[0].agent_projects,
+            Some(vec!["/v/P".to_string()])
+        );
+        // another chat grants it for its own project too
+        s.grant_existing("JIRA_TOKEN", &AGENT, Some("/v/Q"))
+            .unwrap();
+        assert!(refused(&s, Some("/v/Q")).is_empty() && refused(&s, Some("/v/R")).len() == 1);
+        // Settings widens it to every project
+        s.widen_agent("JIRA_TOKEN").unwrap();
+        assert!(refused(&s, Some("/v/R")).is_empty() && refused(&s, None).is_empty());
+        assert!(doc(&f).get("agent_projects").is_none());
+        // narrowing again is a new card; the Settings toggle off then on is every project
+        s.user_save_granted("JIRA_TOKEN", SENTINEL, &AGENT, Some("/v/P"))
+            .unwrap();
+        s.set_access("JIRA_TOKEN", &AGENT, false).unwrap();
+        assert!(
+            doc(&f).get("agent_projects").is_none(),
+            "off forgets the scope"
+        );
+        s.set_access("JIRA_TOKEN", &AGENT, true).unwrap();
+        assert!(refused(&s, Some("/v/anywhere")).is_empty());
+    }
+
+    #[test]
+    fn granting_an_existing_secret_from_a_card_never_narrows_what_settings_gave() {
+        let (s, f) = secrets();
+        s.user_set("JIRA_TOKEN", SENTINEL).unwrap();
+        // not granted yet: the card grants it for its project only
+        s.grant_existing("JIRA_TOKEN", &AGENT, Some("/v/P"))
+            .unwrap();
+        assert_eq!(grants_of(&s, "JIRA_TOKEN"), ["agent"]);
+        assert_eq!(
+            doc(&f)["agent_projects"]["JIRA_TOKEN"],
+            serde_json::json!(["/v/P"])
+        );
+        // granted to every project in Settings: a card changes nothing
+        s.widen_agent("JIRA_TOKEN").unwrap();
+        s.grant_existing("JIRA_TOKEN", &AGENT, Some("/v/Q"))
+            .unwrap();
+        assert!(doc(&f).get("agent_projects").is_none());
+        // a missing secret, or one the agent may not use, is refused
+        assert!(s.grant_existing("NOPE_NOPE", &AGENT, Some("/v/P")).is_err());
+        s.user_set("short-one", "x").unwrap();
+        assert!(s.grant_existing("short-one", &AGENT, Some("/v/P")).is_err());
+        // deleting the secret takes its scope with it
+        s.user_save_granted("JIRA_TOKEN", SENTINEL, &AGENT, Some("/v/P"))
+            .unwrap();
         s.user_delete("JIRA_TOKEN").unwrap();
-        assert_eq!(
-            s.approval_list().unwrap(),
-            [("*".to_string(), "/v/P".to_string())]
-        );
+        assert!(doc(&f).get("agent_projects").is_none());
     }
 
     #[test]
     fn saving_for_the_agent_grants_it_in_the_same_write_and_approves_no_run() {
         let (s, f) = secrets();
-        s.user_save_granted("JIRA_TOKEN", SENTINEL, &AGENT).unwrap();
+        s.user_save_granted("JIRA_TOKEN", SENTINEL, &AGENT, None)
+            .unwrap();
         assert_eq!(grants_of(&s, "JIRA_TOKEN"), ["agent"]);
         assert!(doc(&f).get("approvals").is_none());
-        assert!(s.user_save_granted("jira", SENTINEL, &AGENT).is_err());
-        assert!(s.user_save_granted("NEW_TOKEN", "short", &AGENT).is_err());
+        assert!(s.user_save_granted("jira", SENTINEL, &AGENT, None).is_err());
+        assert!(s
+            .user_save_granted("NEW_TOKEN", "short", &AGENT, None)
+            .is_err());
         assert_eq!(
             s.list_ids().unwrap(),
             ["JIRA_TOKEN"],
@@ -1093,11 +1291,15 @@ mod tests {
         s.user_set("JIRA_TOKEN", SENTINEL).unwrap();
         let s = PluginSecrets::new(Box::new(f.clone()));
         *f.fail.lock() = Some("keychain locked".into());
-        assert!(s.values_for("agent", &["JIRA_TOKEN".to_string()]).is_err());
+        assert!(s
+            .values_for(&AGENT, None, &["JIRA_TOKEN".to_string()])
+            .is_err());
         assert!(s.set_access("JIRA_TOKEN", &AGENT, true).is_err());
-        assert!(s.approve("/v/P", &["JIRA_TOKEN".to_string()]).is_err());
+        assert!(s.approve("/v/P", &[]).is_err());
         assert!(s.approved("/v/P", &[]).is_err());
-        assert!(s.user_save_granted("NEW_TOKEN", SENTINEL, &AGENT).is_err());
+        assert!(s
+            .user_save_granted("NEW_TOKEN", SENTINEL, &AGENT, None)
+            .is_err());
         assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
         assert_eq!(std::env::current_dir().unwrap(), before);
         *f.fail.lock() = None;
@@ -1158,7 +1360,8 @@ mod tests {
             .load_granted("plugins")
             .unwrap()
             .contains_key("JIRA_TOKEN"));
-        s.user_save_granted("JIRA_TOKEN", SENTINEL, &AGENT).unwrap();
+        s.user_save_granted("JIRA_TOKEN", SENTINEL, &AGENT, None)
+            .unwrap();
         assert_eq!(grants_of(&s, "JIRA_TOKEN"), ["agent"]);
         assert!(!s
             .load_granted("plugins")
@@ -1167,18 +1370,25 @@ mod tests {
         assert_eq!(s.load_granted("agent").unwrap()["JIRA_TOKEN"], SENTINEL);
     }
 
-    /// "Always allow" belongs to the agent: turning Plugins off must not forget it.
+    /// Turning Plugins off leaves the agent's scope alone; only the agent's own toggle moves it.
     #[test]
-    fn only_turning_the_agent_off_forgets_its_approvals() {
+    fn turning_plugins_off_keeps_the_agents_project_scope() {
         let (s, _) = secrets();
-        s.user_set("JIRA_TOKEN", SENTINEL).unwrap();
-        s.set_access("JIRA_TOKEN", &AGENT, true).unwrap();
+        s.user_save_granted("JIRA_TOKEN", SENTINEL, &AGENT, Some("/v/P"))
+            .unwrap();
         s.set_access("JIRA_TOKEN", &PLUGINS, true).unwrap();
-        s.approve("/vault/P", &["JIRA_TOKEN".to_string()]).unwrap();
         s.set_access("JIRA_TOKEN", &PLUGINS, false).unwrap();
-        assert!(s.approved("/vault/P", &["JIRA_TOKEN".to_string()]).unwrap());
-        s.set_access("JIRA_TOKEN", &AGENT, false).unwrap();
-        assert!(!s.approved("/vault/P", &["JIRA_TOKEN".to_string()]).unwrap());
+        let names = ["JIRA_TOKEN".to_string()];
+        assert!(s
+            .values_for(&AGENT, Some("/v/Q"), &names)
+            .unwrap()
+            .values
+            .0
+            .is_empty());
+        assert_eq!(
+            s.values_for(&AGENT, Some("/v/P"), &names).unwrap().values.0["JIRA_TOKEN"],
+            SENTINEL
+        );
     }
 
     #[test]
@@ -1187,5 +1397,54 @@ mod tests {
             PluginSecrets::service_name("com.writer-computer.e2e"),
             PluginSecrets::service_name("com.writer-computer.app")
         );
+    }
+
+    /// The project scope belongs to the consumer's declaration, not to its id: a consumer a
+    /// feature declares `scoped_by_project` gets the same per-project grant the agent has, and the
+    /// agent's id without the flag gets none.
+    #[test]
+    fn the_scope_follows_the_consumers_flag_never_its_id() {
+        const REPORTS: secret_consumers::Consumer = secret_consumers::Consumer {
+            id: "reports",
+            label: "Reports",
+            check: secret_consumers::any_secret,
+            scoped_by_project: true,
+        };
+        const AGENT_UNSCOPED: secret_consumers::Consumer = secret_consumers::Consumer {
+            id: "agent",
+            label: "Agent",
+            check: secret_consumers::any_secret,
+            scoped_by_project: false,
+        };
+        let (s, _) = secrets();
+        let names = vec!["JIRA_TOKEN".to_string()];
+        s.user_save_granted("JIRA_TOKEN", SENTINEL, &REPORTS, Some("/v/P"))
+            .unwrap();
+        assert!(s
+            .values_for(&REPORTS, Some("/v/P"), &names)
+            .unwrap()
+            .refused
+            .is_empty());
+        assert_eq!(
+            s.values_for(&REPORTS, Some("/v/Q"), &names)
+                .unwrap()
+                .refused,
+            names
+        );
+        assert_eq!(
+            s.values_for(&REPORTS, None, &names).unwrap().refused,
+            names,
+            "an unknown project fails closed"
+        );
+        // another consumer under the id "agent" that is not scoped has no per-project grant
+        let (t, _) = secrets();
+        t.user_save_granted("JIRA_TOKEN", SENTINEL, &AGENT_UNSCOPED, Some("/v/P"))
+            .unwrap();
+        assert!(t
+            .values_for(&AGENT_UNSCOPED, Some("/v/Q"), &names)
+            .unwrap()
+            .refused
+            .is_empty());
+        assert_eq!(t.list_entries().unwrap()[0].agent_projects, None);
     }
 }
