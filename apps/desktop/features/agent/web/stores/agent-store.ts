@@ -3,6 +3,7 @@ import { RELOAD_NOT_STARTED_TEXT, reloadNoticeFor } from "@features/agent/web/li
 import { parseWriterCommand } from "@features/agent/web/lib/writer-commands";
 import { create } from "zustand";
 import { getPreference, setPreference } from "@/lib/preferences";
+import { useCardAnswers } from "@features/agent/web/stores/card-answers-store";
 import { useProjectsStore } from "@features/agent/web/stores/projects-store";
 import {
   createEventPump,
@@ -1456,6 +1457,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
           .then((r) => r.client.close({ chatId }))
           .catch(() => {});
       runtime?.pump.forget(chatId);
+      useCardAnswers.getState().forgetChat(chatId);
       void persistence.saver().flush(chatId);
       set((s) => {
         const order = s.order.filter((id) => id !== chatId);

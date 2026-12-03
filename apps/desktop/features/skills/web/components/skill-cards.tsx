@@ -7,7 +7,7 @@
 // on a secret the card names opens the secret-entry window for this chat's project
 // (`skillsOpenSecretEntry`, counted against the chat's limits), and "The agent never sees these
 // values".
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { openPath } from "@/lib/link-activation";
 import { absoluteInVault } from "@/lib/paths";
 import { logger } from "@/lib/logger";
@@ -24,6 +24,7 @@ import {
   type Preview,
 } from "../ipc";
 import { parseOutcome, scopeOf, type Outcome } from "../lib/outcome";
+import { isReviewGone } from "../lib/review-errors";
 
 const PRE =
   "max-h-56 overflow-auto rounded-md bg-[var(--surface-subtle)] px-2 py-1.5 font-mono text-[11.5px] whitespace-pre-wrap break-words";
@@ -34,25 +35,101 @@ const TITLE: Record<string, string> = {
   run: "Run skill script",
 };
 
-export function SkillToolCard({ result, chatId }: ToolCardProps) {
+const noop = () => {};
+
+export function SkillToolCard({
+  result,
+  chatId,
+  pinned = false,
+  answer = null,
+  onAnswer = noop,
+}: ToolCardProps) {
   const outcome = result ? parseOutcome(result) : null;
   if (!outcome) return null;
   if (outcome.status === "review" && outcome.reviewId) {
-    return <ReviewCard key={outcome.reviewId} reviewId={outcome.reviewId} chatId={chatId} />;
+    return (
+      <ReviewCard
+        key={outcome.reviewId}
+        reviewId={outcome.reviewId}
+        chatId={chatId}
+        pinned={pinned}
+        answer={answer}
+        onAnswer={onAnswer}
+      />
+    );
   }
   if (outcome.status === "written" && outcome.folder) return <CreatedCard outcome={outcome} />;
   return null;
 }
 
-function ReviewCard({ reviewId, chatId }: { reviewId: string; chatId: string | null }) {
+/** The answer as the pane keeps it (one opaque word per wait): what the user chose and whether the
+ *  app told the agent. */
+type AnswerKind = "approved" | "once" | "denied";
+const encodeAnswer = (kind: AnswerKind, told: boolean) => (told ? `${kind}:told` : kind);
+function decodeAnswer(answer: string): { kind: AnswerKind; told: boolean } {
+  const [kind = "approved", told] = answer.split(":");
+  return { kind: kind as AnswerKind, told: told === "told" };
+}
+
+/** Waiting: the form, pinned at the bottom of the chat. Answered (or gone): one line under the row,
+ *  with no read of the app. */
+function ReviewCard({
+  reviewId,
+  chatId,
+  pinned,
+  answer,
+  onAnswer,
+}: {
+  reviewId: string;
+  chatId: string | null;
+  pinned: boolean;
+  answer: string | null;
+  onAnswer: (answer: string) => void;
+}) {
+  if (answer === "gone") {
+    return (
+      <p className="ml-8 mt-1 text-[12px] text-[var(--text-muted)]">
+        This review is gone. Ask the agent to call again.
+      </p>
+    );
+  }
+  if (answer) {
+    const { kind, told } = decodeAnswer(answer);
+    return (
+      <p data-skill-review-done className="ml-8 mt-1 text-[12px] text-[var(--text-muted)]">
+        {kind === "denied" ? "Not approved." : kind === "once" ? "Allowed once." : "Approved."}{" "}
+        {told
+          ? "The agent was told."
+          : kind === "denied"
+            ? "Nothing was written."
+            : "Tell the agent to go on: it calls again and the change is made."}
+      </p>
+    );
+  }
+  return <PendingReview reviewId={reviewId} chatId={chatId} pinned={pinned} onAnswer={onAnswer} />;
+}
+
+function PendingReview({
+  reviewId,
+  chatId,
+  pinned,
+  onAnswer,
+}: {
+  reviewId: string;
+  chatId: string | null;
+  pinned: boolean;
+  onAnswer: (answer: string) => void;
+}) {
   const [preview, setPreview] = useState<Preview | null>(null);
-  const [gone, setGone] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  // the pane hands a new callback every render; the load must not run again for it
+  const answerRef = useRef(onAnswer);
+  useEffect(() => {
+    answerRef.current = onAnswer;
+  });
   const [stored, setStored] = useState<ReadonlySet<string>>(new Set());
   const [always, setAlways] = useState(false);
-  const [answered, setAnswered] = useState<{
-    kind: "approved" | "once" | "denied";
-    told: boolean;
-  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -64,7 +141,12 @@ function ReviewCard({ reviewId, chatId }: { reviewId: string; chatId: string | n
         .catch(() => live && setStored(new Set()));
     skillsReviewGet(reviewId, chatId)
       .then((p) => live && setPreview(p))
-      .catch(() => live && setGone(true));
+      .catch((e) => {
+        if (!live) return;
+        // only the app's own "gone" settles the card; any other failure is shown, with a Retry
+        if (isReviewGone(e)) answerRef.current("gone");
+        else setLoadError(String(e));
+      });
     void refreshStored();
     // the entry window stored a value: the row says "Already stored"
     let off: (() => void) | null = null;
@@ -76,7 +158,7 @@ function ReviewCard({ reviewId, chatId }: { reviewId: string; chatId: string | n
       live = false;
       off?.();
     };
-  }, [reviewId, chatId]);
+  }, [reviewId, chatId, attempt]);
 
   async function saveSecret(name: string) {
     setError(null);
@@ -100,11 +182,12 @@ function ReviewCard({ reviewId, chatId }: { reviewId: string; chatId: string | n
         always: allow && always,
       });
       // "Always allow" asked and not confirmed in the native dialog: the run is allowed this once
-      setAnswered({
-        kind: !allow ? "denied" : always && !recorded ? "once" : "approved",
-        told,
-      });
+      onAnswer(encodeAnswer(!allow ? "denied" : always && !recorded ? "once" : "approved", told));
     } catch (e) {
+      if (isReviewGone(e)) {
+        onAnswer("gone");
+        return;
+      }
       logger.warn("skills", "the review answer was not taken");
       setError(String(e));
     } finally {
@@ -112,27 +195,21 @@ function ReviewCard({ reviewId, chatId }: { reviewId: string; chatId: string | n
     }
   }
 
-  if (answered) {
+  if (loadError) {
     return (
-      <p data-skill-review-done className="ml-8 mt-1 text-[12px] text-[var(--text-muted)]">
-        {answered.kind === "denied"
-          ? "Not approved."
-          : answered.kind === "once"
-            ? "Allowed once."
-            : "Approved."}{" "}
-        {answered.told
-          ? "The agent was told."
-          : answered.kind === "denied"
-            ? "Nothing was written."
-            : "Tell the agent to go on: it calls again and the change is made."}
-      </p>
-    );
-  }
-  if (gone) {
-    return (
-      <p className="ml-8 mt-1 text-[12px] text-[var(--text-muted)]">
-        This review is gone. Ask the agent to call again.
-      </p>
+      <div role="alert" className="mt-1 space-y-1 text-[12px] text-[var(--danger)]">
+        <p>{loadError}</p>
+        <button
+          type="button"
+          className="underline"
+          onClick={() => {
+            setLoadError(null);
+            setAttempt((n) => n + 1);
+          }}
+        >
+          Retry
+        </button>
+      </div>
     );
   }
   if (!preview) return null;
@@ -142,7 +219,7 @@ function ReviewCard({ reviewId, chatId }: { reviewId: string; chatId: string | n
       data-skill-card
       role="group"
       aria-label="Review"
-      className="ml-8 mt-1 space-y-2 rounded-xl border border-[var(--agent-warn)] bg-[var(--surface-card)] p-3 text-[12.5px]"
+      className={`${pinned ? "" : "ml-8 "}mt-1 space-y-2 rounded-xl border border-[var(--agent-warn)] bg-[var(--surface-card)] p-3 text-[12.5px]`}
     >
       <div className="flex flex-wrap items-center gap-1.5">
         <strong className="font-medium">

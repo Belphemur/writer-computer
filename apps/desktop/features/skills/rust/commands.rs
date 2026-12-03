@@ -266,6 +266,37 @@ pub async fn skills_secret_names<R: Runtime>(
     .await
 }
 
+/// What the web reads in an error to tell "this review is gone" (answered, expired, another
+/// vault's or chat's) from any other failure: the one word of `shared/skill-review-gone.json`,
+/// which `web/lib/review-errors.ts` reads too.
+pub static REVIEW_GONE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    #[derive(serde::Deserialize)]
+    struct Word {
+        word: String,
+    }
+    serde_json::from_str::<Word>(include_str!("../../../shared/skill-review-gone.json"))
+        .expect("shared/skill-review-gone.json")
+        .word
+});
+
+/// A review error as the card needs it: gone (`NotFound`, carrying the word) or the message. A
+/// review of another vault or chat is gone for this card: nothing it can do answers it.
+fn review_error(e: review::ReviewError) -> AppError {
+    use review::ReviewError::*;
+    match e {
+        Gone | OtherVault | OtherChat => AppError::NotFound(REVIEW_GONE.clone()),
+        other => invalid(other.to_string()),
+    }
+}
+
+/// An answer's error as the card needs it (`review_error` for a review's, the message else).
+fn answer_error(e: core::AnswerError) -> AppError {
+    match e {
+        core::AnswerError::Review(r) => review_error(r),
+        core::AnswerError::Other(m) => invalid(m),
+    }
+}
+
 /// What the card of review `id` shows: every file the call would write or run, in full. Only for
 /// the chat the card is in.
 #[tauri::command]
@@ -280,7 +311,7 @@ pub async fn skills_review_get<R: Runtime>(
     blocking(move || {
         review::global()
             .get(&id, &root, chat_id.as_deref(), std::time::Instant::now())
-            .map_err(|e| invalid(e.to_string()))
+            .map_err(review_error)
     })
     .await
 }
@@ -312,7 +343,7 @@ pub async fn skills_review_answer<R: Runtime>(
             &answer,
             std::time::Instant::now(),
         )
-        .map_err(AppError::InvalidPath)?;
+        .map_err(answer_error)?;
         // the card is closed: the agent is told what the user chose, and an automatic reload that
         // waited for the card runs before that message is written (with the agent off, nobody to
         // tell)
@@ -492,4 +523,31 @@ pub async fn skills_claude_folder_apply<R: Runtime>(
         Ok(mine)
     })
     .await
+}
+
+#[cfg(test)]
+mod review_error_tests {
+    use super::*;
+    use review::ReviewError::*;
+
+    #[test]
+    fn a_review_that_is_gone_carries_the_word_the_web_reads() {
+        for e in [Gone, OtherVault, OtherChat] {
+            assert!(review_error(e).to_string().contains(REVIEW_GONE.as_str()));
+        }
+        assert!(!review_error(NoChat)
+            .to_string()
+            .contains(REVIEW_GONE.as_str()));
+        assert!(answer_error(core::AnswerError::Review(Gone))
+            .to_string()
+            .contains(REVIEW_GONE.as_str()));
+        assert!(!answer_error(core::AnswerError::Other("keychain".into()))
+            .to_string()
+            .contains(REVIEW_GONE.as_str()));
+    }
+
+    #[test]
+    fn the_word_is_the_shared_one() {
+        assert_eq!(REVIEW_GONE.as_str(), "skill-review-gone");
+    }
 }

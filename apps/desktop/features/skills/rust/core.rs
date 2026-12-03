@@ -282,6 +282,29 @@ pub struct Answered {
     pub note: crate::agent::card_note::CardNote,
 }
 
+/// Why a card could not be answered: the review itself (gone, another vault's or chat's), told
+/// apart so the card settles only on that, or any other failure (the allowance write).
+#[derive(Debug, PartialEq, Eq)]
+pub enum AnswerError {
+    Review(super::review::ReviewError),
+    Other(String),
+}
+
+impl From<super::review::ReviewError> for AnswerError {
+    fn from(e: super::review::ReviewError) -> Self {
+        AnswerError::Review(e)
+    }
+}
+
+impl std::fmt::Display for AnswerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AnswerError::Review(e) => e.fmt(f),
+            AnswerError::Other(m) => f.write_str(m),
+        }
+    }
+}
+
 /// Answers a card: on Approve the one-shot ticket is minted; "Always allow" is recorded for a run.
 /// The answer carries no value: a secret the card names is entered in the entry window.
 pub fn answer_review(
@@ -291,10 +314,8 @@ pub fn answer_review(
     root: &Path,
     a: &ReviewAnswer,
     now: std::time::Instant,
-) -> Result<Answered, String> {
-    let shown = reviews
-        .get(&a.id, root, a.chat.as_deref(), now)
-        .map_err(|e| e.to_string())?;
+) -> Result<Answered, AnswerError> {
+    let shown = reviews.get(&a.id, root, a.chat.as_deref(), now)?;
     // "Always allow" outlives the card, and a plugin in the same webview can call this command, so
     // it is confirmed in the native dialog a plugin cannot press (`secret_confirm`); declined, the
     // run is still approved this once
@@ -313,13 +334,11 @@ pub fn answer_review(
                 }
             ),
         );
-    let recorded = reviews
-        .answer(&a.id, root, a.chat.clone(), a.allow, always, now)
-        .map_err(|e| e.to_string())?;
+    let recorded = reviews.answer(&a.id, root, a.chat.clone(), a.allow, always, now)?;
     // whether "Always allow" was recorded, for the card to say "Allowed once" when it was not
     let recorded = match recorded {
         Some(grant) => {
-            allow.allow(&grant)?;
+            allow.allow(&grant).map_err(AnswerError::Other)?;
             true
         }
         None => false,
@@ -616,6 +635,19 @@ mod tests {
             now
         )
         .is_err());
+        // an id nobody holds (answered, expired, never made) is the typed "gone", not a message
+        let gone = answer_review(
+            &reviews,
+            &dialog(true),
+            &allow,
+            &root,
+            &answer("nosuchid", true),
+            now,
+        );
+        assert_eq!(
+            gone.err(),
+            Some(AnswerError::Review(super::super::review::ReviewError::Gone))
+        );
     }
 
     /// A review card can open the entry window only for a name the card itself shows.

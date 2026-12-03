@@ -23,6 +23,9 @@ vi.mock("../web/ipc", () => ipc);
 import { createFeatureHost } from "@/lib/features/registry";
 import { resolveToolCard } from "@/lib/features/agent-tool-cards";
 import { ToolRow } from "@features/agent/web/components/tool-row";
+import { PinnedStack } from "@features/agent/web/components/pinned-stack";
+import { useCardAnswers } from "@features/agent/web/stores/card-answers-store";
+import type { Chat } from "@features/agent/web/lib/transcript";
 import { ChatIdContext } from "@features/agent/web/lib/chat-id-context";
 import type { ToolBlock } from "@features/agent/web/lib/transcript";
 import skills from "../web/index";
@@ -54,6 +57,7 @@ const shellBlock = (output: string | null): ToolBlock => ({
 });
 
 beforeEach(() => {
+  useCardAnswers.setState({ answers: {} });
   host.register(skills);
   ipc.skillsReviewGet.mockResolvedValue({
     id: "review-1",
@@ -81,12 +85,20 @@ afterEach(async () => {
   vi.clearAllMocks();
 });
 
+const chatOf = (block: ToolBlock) =>
+  ({
+    chatId: "chat-1",
+    pendingPermissions: [],
+    turns: [{ id: "u1", blocks: [block] }],
+  }) as unknown as Chat;
+
 async function mount(output: string | null, tool = "Bash") {
   root = createRoot(container);
   await act(async () => {
     root!.render(
       <ChatIdContext.Provider value="chat-1">
         <ToolRow block={{ ...shellBlock(output), tool }} />
+        <PinnedStack chat={chatOf({ ...shellBlock(output), tool })} queued={undefined} />
       </ChatIdContext.Provider>,
     );
   });

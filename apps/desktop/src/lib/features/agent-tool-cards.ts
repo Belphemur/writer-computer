@@ -15,6 +15,16 @@ export interface ToolCardProps {
   result: string | null;
   /** The chat the call is in, when the row knows it. */
   chatId: string | null;
+  /** The card waits for the user and is shown pinned at the bottom of the chat (one instance: the
+   *  row shows the contribution's `waitingLabel` instead). Absent: under its row. */
+  pinned?: boolean;
+  /** How the user answered, once they did (an opaque word of the card's own, kept by the pane per
+   *  chat and wait key): the card then shows its answered form under its row. `null` or absent
+   *  while waiting, and for a card that never waits. */
+  answer?: string | null;
+  /** The card reports the user's answer, or that there is nothing left to answer: it leaves the
+   *  pinned stack and every row of the same wait shows the answered form. */
+  onAnswer?: (answer: string) => void;
 }
 
 export interface AgentToolCardContribution {
@@ -28,16 +38,27 @@ export interface AgentToolCardContribution {
    *  command (a shell call that is not a bare `writer <command>`: a multi-line value, a pipe) still
    *  gets its card: the card is never invisible for the route the call took. */
   commandOfResult?: (result: string) => string | undefined;
+  /** What a result waits on the user for, as a key, or `null` when it waits for nothing (a review:
+   *  its id). Read from the result alone. While a key waits and the user has not answered it, the
+   *  pane pins one card for it at the bottom of the chat and leaves `waitingLabel` under each row
+   *  that carries it; after the answer the card is under every such row. Two rows with one key are
+   *  one wait. */
+  waiting?: (result: string) => string | null;
+  /** The line under a row whose card is pinned (a short noun phrase, shown as is). */
+  waitingLabel?: string;
 }
 
 export type OwnedAgentToolCard = AgentToolCardContribution & { owner: string };
 
 export const agentToolCardContributions = new OwnedRegistry<OwnedAgentToolCard>();
 
+const contributionFor = (command: string): OwnedAgentToolCard | undefined =>
+  agentToolCardContributions.list().find((c) => c.commands.includes(command));
+
 /** The card for a command of Writer's server, `undefined` when no feature has one (or its feature
  *  is off). */
 export function toolCardFor(command: string): ComponentType<ToolCardProps> | undefined {
-  return agentToolCardContributions.list().find((c) => c.commands.includes(command))?.Card;
+  return contributionFor(command)?.Card;
 }
 
 /** The card of a row: by the command it is known to be (an MCP call, a bare shell call), else by
@@ -47,15 +68,33 @@ export function toolCardFor(command: string): ComponentType<ToolCardProps> | und
 export function resolveToolCard(
   command: string | undefined,
   result: string | null,
-): { command: string; Card: ComponentType<ToolCardProps> } | undefined {
+): ResolvedToolCard | undefined {
   if (command) {
-    const Card = toolCardFor(command);
-    return Card && { command, Card };
+    const c = contributionFor(command);
+    return c && resolved(command, c);
   }
   if (result === null) return undefined;
   for (const c of agentToolCardContributions.list()) {
     const found = c.commandOfResult?.(result);
-    if (found && c.commands.includes(found)) return { command: found, Card: c.Card };
+    if (found && c.commands.includes(found)) return resolved(found, c);
   }
   return undefined;
+}
+
+export interface ResolvedToolCard {
+  command: string;
+  Card: ComponentType<ToolCardProps>;
+  /** What this result waits on the user for (`null`: nothing, and for no result). */
+  waitKey: (result: string | null) => string | null;
+  /** The line a row shows while its card is pinned. */
+  waitingLabel: string;
+}
+
+function resolved(command: string, c: AgentToolCardContribution): ResolvedToolCard {
+  return {
+    command,
+    Card: c.Card,
+    waitKey: (result) => (result === null ? null : (c.waiting?.(result) ?? null)),
+    waitingLabel: c.waitingLabel ?? "Waiting for you",
+  };
 }

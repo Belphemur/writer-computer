@@ -3,7 +3,7 @@
 // why, the form shows the validator's findings and only Create sends a typed value, the card shows
 // every file in full and a secret value goes to the answer command and to nothing else.
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -50,6 +50,51 @@ import { useWorkspaceStore } from "@/stores/workspace-store";
 import type { DiskSkill, SkillRow } from "../web/ipc";
 import { NewSkillForm } from "../web/components/new-skill-form";
 import { SkillToolCard } from "../web/components/skill-cards";
+import { createFeatureHost } from "@/lib/features/registry";
+import skillsFeature from "../web/index";
+import type { ToolCardProps } from "@/lib/features/agent-tool-cards";
+import { ToolRow } from "@features/agent/web/components/tool-row";
+import { PinnedStack } from "@features/agent/web/components/pinned-stack";
+import { ChatIdContext } from "@features/agent/web/lib/chat-id-context";
+import { useCardAnswers } from "@features/agent/web/stores/card-answers-store";
+import type { Chat, ToolBlock } from "@features/agent/web/lib/transcript";
+
+const cardHost = createFeatureHost({ onError: () => {} });
+
+/** The pane around a card: the transcript row and the real pinned stack, over a one-block chat
+ *  (the call a shell row carries the result of; the card is found from its marker). */
+function PaneCard(
+  p: Omit<ToolCardProps, "pinned" | "answer" | "onAnswer" | "chatId"> & { chatId: string },
+) {
+  // only a review waits for the user and lives in the pane's stack; the other cards are under
+  // their row on their own
+  if (!p.result?.includes('"status":"review"')) return <SkillToolCard {...p} />;
+  const block = {
+    kind: "tool",
+    id: "t1",
+    messageId: "m1",
+    tool: "Bash",
+    parentToolCallId: null,
+    inputText: "",
+    input: { command: "writer skill_update" },
+    hasInput: true,
+    status: "ok",
+    output: p.result,
+    truncated: false,
+    permission: null,
+  } as ToolBlock;
+  const chat = {
+    chatId: p.chatId,
+    pendingPermissions: [],
+    turns: [{ id: "u1", blocks: [block] }],
+  } as unknown as Chat;
+  return (
+    <ChatIdContext.Provider value={p.chatId}>
+      <ToolRow block={block} />
+      <PinnedStack chat={chat} queued={undefined} />
+    </ChatIdContext.Provider>
+  );
+}
 import { SkillsSection } from "../web/components/skills-section";
 import linkedFixture from "./fixtures/linked-row.json";
 
@@ -109,6 +154,8 @@ const type = async (el: HTMLInputElement | HTMLTextAreaElement, value: string) =
 };
 
 beforeEach(() => {
+  useCardAnswers.setState({ answers: {} });
+  cardHost.register(skillsFeature);
   vi.clearAllMocks();
   navigateToFile.mockResolvedValue(undefined);
   chat.ask.mockResolvedValue(undefined);
@@ -129,6 +176,7 @@ beforeEach(() => {
   root = createRoot(container);
 });
 afterEach(async () => {
+  for (const id of cardHost.list()) await cardHost.unregister(id);
   await act(async () => root.unmount());
   container.remove();
 });
@@ -921,7 +969,7 @@ describe("the agent's cards", () => {
     userWritten: false,
   };
   const card = (result: string | null) => (
-    <SkillToolCard command="skill_create" input={{}} result={result} chatId="chat-1" />
+    <PaneCard command="skill_create" input={{}} result={result} chatId="chat-1" />
   );
 
   it("a review shows the place, every file in full, and a Save… only for a secret not stored", async () => {
@@ -948,7 +996,7 @@ describe("the agent's cards", () => {
     );
     ipc.skillsReviewGet.mockResolvedValue(preview);
     const inChat = (chat: string) => (
-      <SkillToolCard command="skill_create" input={{}} result={review()} chatId={chat} />
+      <PaneCard command="skill_create" input={{}} result={review()} chatId={chat} />
     );
     await mount(inChat("chat-P"));
     expect(ipc.skillsSecretNames).toHaveBeenCalledWith("chat-P");
@@ -1005,13 +1053,16 @@ describe("the agent's cards", () => {
     ipc.skillsReviewAnswer.mockResolvedValue({ recorded: false, told: true });
     await mount(card(review()));
     expect(await press("Approve")).toBe("Approved. The agent was told.");
+    useCardAnswers.setState({ answers: {} });
     await remount(card(review()));
     expect(await press("Deny")).toBe("Not approved. The agent was told.");
     ipc.skillsReviewAnswer.mockResolvedValue({ recorded: false, told: false });
+    useCardAnswers.setState({ answers: {} });
     await remount(card(review()));
     expect(await press("Approve")).toBe(
       "Approved. Tell the agent to go on: it calls again and the change is made.",
     );
+    useCardAnswers.setState({ answers: {} });
     await remount(card(review()));
     expect(await press("Deny")).toBe("Not approved. Nothing was written.");
   });
@@ -1037,8 +1088,8 @@ describe("the agent's cards", () => {
     ) as HTMLButtonElement;
     await act(async () => deny.click());
     expect(ipc.skillsReviewAnswer.mock.calls[0]![0]).toMatchObject({ allow: false, always: false });
-    ipc.skillsReviewGet.mockRejectedValue("gone");
-    await mount(card(review({ reviewId: "review-2" })));
+    ipc.skillsReviewGet.mockRejectedValue("Not found: skill-review-gone");
+    await remount(card(review({ reviewId: "review-2" })));
     expect(container.textContent).toContain("This review is gone");
   });
 
@@ -1053,11 +1104,11 @@ describe("the agent's cards", () => {
     });
     ipc.skillsReviewAnswer.mockResolvedValue({ recorded: true, told: true });
     await mount(
-      <SkillToolCard
+      <PaneCard
         command="skill_run"
         input={{}}
         result={review({ tool: "skill_run" })}
-        chatId={null}
+        chatId="chat-1"
       />,
     );
     const text = container.textContent!;
@@ -1084,12 +1135,7 @@ describe("the agent's cards", () => {
     ipc.skillsReviewGet.mockResolvedValue({ ...preview, kind: "run", args: [], online: false });
     ipc.skillsReviewAnswer.mockResolvedValue({ recorded: false, told: true });
     await mount(
-      <SkillToolCard
-        command="skill_run"
-        input={{}}
-        result={review({ tool: "skill_run" })}
-        chatId="c"
-      />,
+      <PaneCard command="skill_run" input={{}} result={review({ tool: "skill_run" })} chatId="c" />,
     );
     await act(async () =>
       (container.querySelector('input[type="checkbox"]') as HTMLInputElement).click(),

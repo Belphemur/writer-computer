@@ -1,4 +1,8 @@
+import { useMemo } from "react";
 import { Cancel01Icon } from "@hugeicons/core-free-icons";
+import { useAgentStore } from "@features/agent/web/stores/agent-store";
+import { cardInputOf } from "@features/agent/web/lib/block-card";
+import { useCardAnswers, waitingCards } from "@features/agent/web/stores/card-answers-store";
 import { removeQueuedMessage, sendAgentNow } from "@features/agent/web/hooks/agent-api";
 import type { Chat, QueuedMessage } from "@features/agent/web/hooks/use-agent";
 import { Ico } from "./agent-icon";
@@ -13,9 +17,37 @@ export function PinnedStack({ chat, queued }: { chat: Chat; queued: QueuedMessag
   const [first, ...rest] = chat.pendingPermissions;
   const secret = chat.secretRequest;
   const secretRun = chat.secretRun;
-  if (!first && !queued && !secret && !secretRun) return null;
+  const answers = useCardAnswers((s) => s.answers);
+  const answer = useCardAnswers((s) => s.answer);
+  // like the permission card: once it is answered the focus is back in the composer
+  const answered = (chatId: string, waitKey: string, a: string) => {
+    answer(chatId, waitKey, a);
+    useAgentStore.setState((s) => ({ focusComposerTick: s.focusComposerTick + 1 }));
+  };
+  const cards = useMemo(() => waitingCards(chat, answers), [chat, answers]);
+  if (!first && !queued && !secret && !secretRun && cards.length === 0) return null;
   return (
-    <div data-agent-pinned className="space-y-2 px-3 pt-2">
+    <div data-agent-pinned className="flex max-h-[60%] flex-col gap-2 px-3 pt-2">
+      {cards.length > 0 && (
+        // the cards that wait for the user (`agentToolCards`), one per wait, oldest first, above
+        // the permission card (which blocks the turn and stays nearest the composer); own scroll,
+        // the stack itself capped at a share of the pane, so a long review never pushes the
+        // composer out
+        <div data-agent-pinned-cards className="min-h-0 space-y-2 overflow-y-auto">
+          {cards.map(({ block, card, waitKey }) => (
+            <card.Card
+              key={waitKey}
+              command={card.command}
+              input={cardInputOf(block)}
+              result={block.output}
+              chatId={chat.chatId}
+              pinned
+              answer={null}
+              onAnswer={(a) => answered(chat.chatId, waitKey, a)}
+            />
+          ))}
+        </div>
+      )}
       {secret && <SecretCard key={secret.requestId} request={secret} />}
       {secretRun && <SecretRunCard key={secretRun.requestId} run={secretRun} />}
       {first && (

@@ -51,6 +51,13 @@ export default defineFeature({
           const o = parseOutcome(result);
           return o?.status === "review" ? o.tool : undefined;
         },
+        // a review waits on its id (a marker without one waits for nothing: its card could not
+        // read it); the pane pins one card per id until it is answered
+        waiting: (result) => {
+          const o = parseOutcome(result);
+          return o?.status === "review" ? (o.reviewId ?? null) : null;
+        },
+        waitingLabel: "Waiting for your review",
       },
     ],
   },

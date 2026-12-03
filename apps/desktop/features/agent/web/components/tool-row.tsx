@@ -18,11 +18,11 @@ import {
   toolKind,
   toolLabel,
   writerCommandKind,
-  writerCommandOf,
   type ToolKind,
 } from "@features/agent/web/lib/tool-kinds";
 import { viaShellLabel } from "@features/agent/web/lib/shell-writer";
-import { resolveToolCard } from "@/lib/features/agent-tool-cards";
+import { blockCard, cardInputOf } from "@features/agent/web/lib/block-card";
+import { selectCardAnswer, useCardAnswers } from "@features/agent/web/stores/card-answers-store";
 import { useChatId } from "@features/agent/web/lib/chat-id-context";
 import { Ico } from "./agent-icon";
 import { Spinner } from "@/components/spinner";
@@ -107,14 +107,12 @@ export function ToolRow({ block, nested }: { block: ToolBlock; nested?: boolean 
   const label = viaShell
     ? viaShellLabel(viaShell, running)
     : toolLabel(block.tool, block.input, running);
-  // a feature's card for a command of Writer's own server (`agentToolCards`), if one is on; a
-  // result is read for a card only on a plain shell row (another tool's output is not Writer's)
-  const known = writerCommandOf(block.tool) ?? viaShell?.command;
-  const card = resolveToolCard(
-    known,
-    known === undefined && toolKind(block.tool) === "execute" ? block.output : null,
-  );
-  const cardInput = viaShell ? viaShell.input : block.input;
+  // a feature's card for a command of Writer's own server (`agentToolCards`), if one is on
+  const found = blockCard(block);
+  const card = found?.card;
+  const answer = useCardAnswers(selectCardAnswer(chatId, found?.waitKey ?? null));
+  const cardWaiting = found?.waitKey != null && answer === null;
+  const cardInput = cardInputOf(block);
   const kind = viaShell ? writerCommandKind(viaShell.command) : toolKind(block.tool);
   return (
     <div data-agent-tool data-status={block.status} className={nested ? "pl-4" : undefined}>
@@ -147,8 +145,19 @@ export function ToolRow({ block, nested }: { block: ToolBlock; nested?: boolean 
           )}
         </div>
       )}
-      {card && (
-        <card.Card command={card.command} input={cardInput} result={block.output} chatId={chatId} />
+      {card && cardWaiting && (
+        <p data-agent-card-waiting className="ml-8 mt-0.5 text-[12px] text-text-muted">
+          {card.waitingLabel}
+        </p>
+      )}
+      {card && !cardWaiting && (
+        <card.Card
+          command={card.command}
+          input={cardInput}
+          result={block.output}
+          chatId={chatId}
+          answer={answer}
+        />
       )}
     </div>
   );

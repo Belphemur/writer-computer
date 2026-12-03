@@ -527,7 +527,7 @@ describe("PermissionCard", () => {
     const unregister = registerFixtureBackend({ shellNote: "It reaches the fixture server." });
     try {
       const chat = (backendId: string) =>
-        ({ pendingPermissions: [REQ], backendId }) as unknown as Chat;
+        ({ chatId: "c1", turns: [], pendingPermissions: [REQ], backendId }) as unknown as Chat;
       const warning = () => $("[data-agent-permission-shell-warning]")?.textContent;
       await act(async () =>
         root.render(<PinnedStack chat={chat(FIXTURE_ID)} queued={undefined} />),
