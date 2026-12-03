@@ -266,40 +266,45 @@ pub async fn skills_secret_names<R: Runtime>(
     .await
 }
 
-/// What the card of review `id` shows: every file the call would write or run, in full.
+/// What the card of review `id` shows: every file the call would write or run, in full. Only for
+/// the chat the card is in.
 #[tauri::command]
 #[specta::specta]
 pub async fn skills_review_get<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
     id: String,
+    chat_id: Option<String>,
 ) -> Result<Preview, AppError> {
     let root = root_of(&app, &webview)?;
     blocking(move || {
         review::global()
-            .get(&id, &root, std::time::Instant::now())
+            .get(&id, &root, chat_id.as_deref(), std::time::Instant::now())
             .map_err(|e| invalid(e.to_string()))
     })
     .await
 }
 
 /// The user's answer on a card. Approve mints the ticket the agent's retried call consumes. The
-/// answer has no value: a secret the card names is entered in the entry window.
+/// answer has no value: a secret the card names is entered in the entry window. Answers whether
+/// "Always allow" was recorded and whether the agent was told.
 #[tauri::command]
 #[specta::specta]
 pub async fn skills_review_answer<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
     answer: ReviewAnswer,
-) -> Result<bool, AppError> {
+) -> Result<core::ReviewAnswered, AppError> {
     let root = root_of(&app, &webview)?;
     let allow = secrets::allowances_of(&app);
     let confirm = app
         .state::<crate::commands::confirm::ConfirmPort>()
         .0
         .clone();
+    let label = webview.label().to_string();
     blocking(move || {
-        core::answer_review(
+        let chat = answer.chat.clone();
+        let answered = core::answer_review(
             review::global(),
             confirm.as_ref(),
             allow.as_ref(),
@@ -307,7 +312,17 @@ pub async fn skills_review_answer<R: Runtime>(
             &answer,
             std::time::Instant::now(),
         )
-        .map_err(AppError::InvalidPath)
+        .map_err(AppError::InvalidPath)?;
+        // the card is closed: the agent is told what the user chose, and an automatic reload that
+        // waited for the card runs before that message is written (with the agent off, nobody to
+        // tell)
+        let sessions =
+            crate::features::state_of::<R, crate::agent::session::AgentSessions>(&app, "agent");
+        let told = core::tell_agent(sessions.as_deref(), &label, chat.as_deref(), &answered.note);
+        Ok(core::ReviewAnswered {
+            recorded: answered.recorded,
+            told,
+        })
     })
     .await
 }
@@ -361,6 +376,7 @@ pub async fn skills_open_secret_entry<R: Runtime>(
             &root,
             &review_id,
             &name,
+            chat_id.as_deref(),
             std::time::Instant::now(),
         )
         .map_err(invalid)?;

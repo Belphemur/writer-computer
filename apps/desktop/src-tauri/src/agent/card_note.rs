@@ -1,0 +1,131 @@
+//! The one short line the agent hears when the user answers a card it waits on (a request for a
+//! secret, the approval of an online run, a feature's review such as a skill write). Built here,
+//! from a typed outcome, and nowhere else: the runner keeps the line in its notes (`secret_notes`)
+//! and delivers it as a message of its own on an idle chat, or with the next message of a running
+//! turn (`Session::resume_with_notes`, `AgentSessions::outgoing`). A line names the tool and the
+//! skill or secret by name, never a value, a path or a text the user typed.
+
+/// What the user did with a feature's review of a tool call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewOutcome {
+    /// Approved (once or for good): the agent's retried call goes through.
+    Approved,
+    Denied,
+}
+
+/// A card closed, and how.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CardNote {
+    /// A feature's review of `tool` for `name` (the Skills feature's `skill_update` of `jira-api`).
+    Review {
+        tool: String,
+        name: String,
+        outcome: ReviewOutcome,
+    },
+    /// The approval of an online run (`with_secrets`: it names secrets).
+    Run {
+        with_secrets: bool,
+        outcome: ReviewOutcome,
+    },
+    /// A requested secret was stored.
+    SecretAdded {
+        name: String,
+    },
+    SecretDeclined {
+        name: String,
+    },
+    /// Declined, and no more requests in this chat.
+    SecretMuted {
+        name: String,
+    },
+}
+
+impl CardNote {
+    pub fn text(&self) -> String {
+        match self {
+            CardNote::Review {
+                tool,
+                name,
+                outcome: ReviewOutcome::Approved,
+            } => format!(
+                "The user approved {tool} of `{name}`: call it again with the same arguments now."
+            ),
+            CardNote::Review {
+                tool,
+                name,
+                outcome: ReviewOutcome::Denied,
+            } => format!(
+                "The user denied {tool} of `{name}`; don't retry it, ask them what they want instead."
+            ),
+            CardNote::Run {
+                with_secrets,
+                outcome,
+            } => {
+                let what = if *with_secrets {
+                    "the secrets for the run"
+                } else {
+                    "the run"
+                };
+                if *outcome == ReviewOutcome::Approved {
+                    format!(
+                        "The user approved {what}: call run_python again with the same arguments."
+                    )
+                } else {
+                    format!("The user denied {what}.")
+                }
+            }
+            CardNote::SecretAdded { name } => format!("`{name}` was added."),
+            CardNote::SecretDeclined { name } => format!("The user did not add `{name}`."),
+            CardNote::SecretMuted { name } => format!(
+                "The user did not add `{name}` and asked not to be asked for secrets in this chat."
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn review(outcome: ReviewOutcome) -> String {
+        CardNote::Review {
+            tool: "skill_update".into(),
+            name: "jira-api".into(),
+            outcome,
+        }
+        .text()
+    }
+
+    #[test]
+    fn every_card_says_what_happened_and_what_to_do_without_a_value() {
+        assert_eq!(
+            review(ReviewOutcome::Approved),
+            "The user approved skill_update of `jira-api`: call it again with the same arguments now."
+        );
+        assert_eq!(
+            review(ReviewOutcome::Denied),
+            "The user denied skill_update of `jira-api`; don't retry it, ask them what they want instead."
+        );
+        let (yes, no) = (ReviewOutcome::Approved, ReviewOutcome::Denied);
+        let run = |with_secrets, outcome| {
+            CardNote::Run {
+                with_secrets,
+                outcome,
+            }
+            .text()
+        };
+        assert_eq!(run(false, no), "The user denied the run.");
+        assert_eq!(run(true, no), "The user denied the secrets for the run.");
+        assert!(run(true, yes)
+            .starts_with("The user approved the secrets for the run: call run_python again"));
+        let n = || "K".to_string();
+        assert_eq!(CardNote::SecretAdded { name: n() }.text(), "`K` was added.");
+        assert_eq!(
+            CardNote::SecretDeclined { name: n() }.text(),
+            "The user did not add `K`."
+        );
+        assert!(CardNote::SecretMuted { name: n() }
+            .text()
+            .contains("asked not to be asked"));
+    }
+}

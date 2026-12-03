@@ -69,7 +69,7 @@ beforeEach(() => {
     userWritten: false,
   });
   ipc.skillsSecretNames.mockResolvedValue([]);
-  ipc.skillsReviewAnswer.mockResolvedValue(true);
+  ipc.skillsReviewAnswer.mockResolvedValue({ recorded: true, told: true });
   container = document.createElement("div");
   document.body.appendChild(container);
   root = null;
@@ -117,7 +117,7 @@ describe("a skill card on the shell route", () => {
 
   it("shows the review under the shell row and takes the answer", async () => {
     await mount(review("skill_update", "update"));
-    expect(ipc.skillsReviewGet).toHaveBeenCalledWith("review-1");
+    expect(ipc.skillsReviewGet).toHaveBeenCalledWith("review-1", "chat-1");
     expect(container.querySelector("[data-skill-card]")).not.toBeNull();
     const approve = [...container.querySelectorAll("button")].find((b) =>
       /^Approve/.test(b.textContent ?? ""),
@@ -143,7 +143,7 @@ describe("a skill card on the shell route", () => {
     container.replaceChildren();
     ipc.skillsReviewGet.mockClear();
     await mount(review("skill_update", "update"));
-    expect(ipc.skillsReviewGet).toHaveBeenCalledWith("review-1");
+    expect(ipc.skillsReviewGet).toHaveBeenCalledWith("review-1", "chat-1");
     expect(container.querySelector("[data-skill-card]")).not.toBeNull();
   });
 

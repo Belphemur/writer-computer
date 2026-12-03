@@ -3683,6 +3683,237 @@ fn a_send_while_stale_restarts_first_then_sends() {
     assert!(h.lines("argv.log")[1].contains("--resume"));
 }
 
+/// A card of any kind that waits for the user holds the automatic reload back, even though the turn
+/// that raised it is over; the answer is followed by a message to the agent, and the reload runs
+/// first (`send` restarts a stale idle chat before it writes), so the card is never dismissed.
+fn held_by_a_card(
+    open: impl FnOnce(&mut Harness, &Arc<super::runner::Session>),
+    close: impl FnOnce(&mut Harness, &Arc<super::runner::Session>),
+    said: &str,
+) {
+    let mut t = test_timing();
+    t.config_debounce = Duration::from_millis(100);
+    let mut h = Harness::with_timing(&["ok-turn", "ok-turn"], "normal", t);
+    first_turn(&mut h);
+    let session = h.sessions.by_chat(CHAT).unwrap();
+    open(&mut h, &session);
+    skill_change(&h);
+    h.wait_until("the chat is stale", || session.stale_reason().is_some());
+    std::thread::sleep(Duration::from_millis(500)); // well past the debounce
+    assert_eq!(h.lines("pids.log").len(), 1, "no reload under a card");
+    assert_eq!(h.sessions.reload("w", CHAT).unwrap(), ReloadOutcome::Busy);
+    assert!(reloads(&h).is_empty());
+    close(&mut h, &session);
+    assert_eq!(reason(&mut h).as_deref(), Some("skill new changed"));
+    h.wait_until("new process", || h.lines("argv.log").len() == 2);
+    h.turn_finished(CHAT);
+    let sent = h.log("stdin.log");
+    assert_eq!(sent.matches(said).count(), 1, "told once: {sent}");
+    assert_eq!(session.secret_note_count(), 0);
+}
+
+#[test]
+fn an_online_run_card_defers_the_reload_until_it_is_answered() {
+    held_by_a_card(
+        |_, s| {
+            assert_eq!(
+                s.approve_run(&names(&["JIRA_TOKEN"]), "d", observed()),
+                Ok(false)
+            );
+        },
+        |h, _| {
+            let (id, _) = run_request_id(h);
+            answer(h, &id, SecretRunAnswer::Once).unwrap();
+        },
+        "The user approved the secrets for the run",
+    );
+}
+
+#[test]
+fn a_secret_request_defers_the_reload_until_it_is_answered() {
+    held_by_a_card(
+        |_, s| {
+            s.ask_secret("N_KEY", "why", None, false).unwrap();
+        },
+        |h, s| {
+            let id = s.open_secret_name_any().unwrap();
+            h.sessions
+                .finish_secret("w", CHAT, &id, SecretOutcome::Declined)
+                .unwrap();
+        },
+        "The user did not add `N_KEY`",
+    );
+}
+
+/// The Skills feature's review, through the `agent.cards-open` point; the agent is told by
+/// `review_closed`, in the one wording of `CardNote`.
+#[test]
+fn a_feature_review_defers_the_reload_and_the_answer_tells_the_agent_once() {
+    use crate::agent::api;
+    use crate::agent::card_note::{CardNote, ReviewOutcome};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let open = Arc::new(AtomicBool::new(true));
+    let flag = Arc::clone(&open);
+    held_by_a_card(
+        move |h, _| {
+            let (flag, root) = (Arc::clone(&flag), h.root.clone());
+            h.sessions
+                .points()
+                .provide_raw(&api::CARDS_OPEN, "probe-skills", move |q| {
+                    (q.root == root && q.chat_id == CHAT && flag.load(Ordering::SeqCst))
+                        .then_some(true)
+                });
+        },
+        move |h, _| {
+            open.store(false, Ordering::SeqCst);
+            let note = CardNote::Review {
+                tool: "skill_update".into(),
+                name: "jira-api".into(),
+                outcome: ReviewOutcome::Approved,
+            };
+            h.sessions.review_closed("w", CHAT, &note);
+        },
+        "The user approved skill_update of `jira-api`: call it again with the same arguments now.",
+    );
+}
+
+/// A review in another chat is not this chat's card, and with no contributor (Skills off) nothing
+/// is asked: the chat reloads as it always did.
+#[test]
+fn another_chats_review_does_not_hold_this_chat_back() {
+    use crate::agent::api;
+    let mut h = Harness::new(&["ok-turn", "ok-turn"], "normal");
+    first_turn(&mut h);
+    let root = h.root.clone();
+    h.sessions
+        .points()
+        .provide_raw(&api::CARDS_OPEN, "probe-skills", move |q| {
+            (q.root == root && q.chat_id == OTHER_CHAT).then_some(true)
+        });
+    skill_change(&h);
+    assert_eq!(reason(&mut h).as_deref(), Some("skill new changed"));
+}
+
+/// While a turn runs the note waits and goes with the turn's end, once.
+#[test]
+fn a_review_answered_during_a_turn_reaches_the_agent_when_it_ends_once() {
+    use crate::agent::card_note::{CardNote, ReviewOutcome};
+    let mut h = Harness::new(&["ok-turn", "ok-turn", "ok-turn"], "normal");
+    let session = started_session(&mut h);
+    h.turn_finished(CHAT);
+    h.send(CHAT, "second");
+    let note = CardNote::Review {
+        tool: "skill_run".into(),
+        name: "aws-cost-investigation".into(),
+        outcome: ReviewOutcome::Denied,
+    };
+    h.sessions.review_closed("w", CHAT, &note);
+    h.turn_finished(CHAT);
+    let end = Instant::now() + Duration::from_secs(10);
+    while session.secret_note_count() > 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let sent = h.log("stdin.log");
+    assert_eq!(
+        sent.matches("The user denied skill_run of `aws-cost-investigation`; don't retry it")
+            .count(),
+        1,
+        "{sent}"
+    );
+}
+
+/// A chat that ends with a request for a secret or an approval open resolves both as declined.
+#[test]
+fn ending_a_chat_resolves_its_open_cards() {
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    first_turn(&mut h);
+    let session = h.sessions.by_chat(CHAT).unwrap();
+    session.ask_secret("N_KEY", "why", None, false).unwrap();
+    assert_eq!(
+        session.approve_run(&names(&["JIRA_TOKEN"]), "d", observed()),
+        Ok(false)
+    );
+    h.sessions.close("w", CHAT).unwrap();
+    for _ in 0..2 {
+        let got = h.next(CHAT, "secret-resolved", |e| {
+            matches!(e, AgentEvent::SecretResolved { .. })
+        });
+        assert!(
+            matches!(
+                got,
+                AgentEvent::SecretResolved {
+                    outcome: SecretOutcome::Declined,
+                    ..
+                }
+            ),
+            "{got:?}"
+        );
+    }
+}
+
+/// A model, effort or mode change that needs a restart waits for a card like a reload does, and
+/// the answer's message runs it first (`send` honours `restart_after_turn`).
+#[test]
+fn an_effort_change_waits_for_an_open_card_and_the_answer_restarts_first() {
+    let mut h = Harness::new(&["ok-turn", "ok-turn"], "normal");
+    first_turn(&mut h);
+    let session = h.sessions.by_chat(CHAT).unwrap();
+    let id = session.ask_secret("N_KEY", "why", None, false).unwrap();
+    let pid: i32 = h.lines("pids.log")[0].parse().unwrap();
+    h.sessions
+        .set_model("w", CHAT, None, Some(Effort::High))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(alive(pid), "not while a card waits");
+    assert_eq!(h.lines("pids.log").len(), 1);
+    h.sessions
+        .finish_secret("w", CHAT, &id, SecretOutcome::Declined)
+        .unwrap();
+    h.wait_until("old process restarted away", || !alive(pid));
+    h.turn_finished(CHAT);
+    assert_eq!(h.lines("pids.log").len(), 2);
+    assert!(h.lines("argv.log")[1].contains("--effort high"));
+    let sent = h.log("stdin.log");
+    assert_eq!(
+        sent.matches("The user did not add `N_KEY`").count(),
+        1,
+        "{sent}"
+    );
+}
+
+/// A review answered for a chat that has ended is told to nobody, and the chat's end is announced
+/// once to the features that kept cards for it.
+#[test]
+fn a_chat_that_ended_hears_no_review_and_announces_its_end_once() {
+    use crate::agent::api;
+    use crate::agent::card_note::{CardNote, ReviewOutcome};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let ended = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&ended);
+    h.sessions
+        .points()
+        .extend_raw(&api::CHAT_ENDED, "probe-skills", move |e| {
+            assert_eq!(e.chat_id, CHAT);
+            seen.fetch_add(1, Ordering::SeqCst);
+        });
+    first_turn(&mut h);
+    let note = CardNote::Review {
+        tool: "skill_update".into(),
+        name: "jira-api".into(),
+        outcome: ReviewOutcome::Approved,
+    };
+    assert!(h.sessions.review_closed("w", CHAT, &note), "live chat");
+    h.turn_finished(CHAT);
+    h.sessions.close("w", CHAT).unwrap();
+    h.wait_until("the chat ended", || ended.load(Ordering::SeqCst) == 1);
+    assert!(!h.sessions.review_closed("w", CHAT, &note), "ended chat");
+    assert!(!h.sessions.review_closed("w", "no-such-chat", &note));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(ended.load(Ordering::SeqCst), 1);
+}
+
 /// The first turn waits at a `fake_pause` (released by `Harness::go`) so a test can queue
 /// messages and change things while it runs; `then` more plain turns follow.
 fn paused_first_turn(h: &Harness, then: usize) {

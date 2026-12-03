@@ -11,6 +11,7 @@ export type CheckDraft = wire.CheckDraft;
 export type Checked = wire.Checked;
 export type Preview = wire.Preview;
 export type ReviewAnswer = wire.ReviewAnswer;
+export type ReviewAnswered = wire.ReviewAnswered;
 export type Created = wire.Created;
 export type Allowance = wire.Allowance;
 export type DiskSkill = wire.DiskSkill;
@@ -72,15 +73,16 @@ export function skillsSecretNames(chatId: string | null = null): Promise<string[
   return commands.skillsSecretNames(chatId);
 }
 
-/** What the card of a pending skill write or run shows, in full. */
-export function skillsReviewGet(id: string): Promise<Preview> {
-  return commands.skillsReviewGet(id);
+/** What the card of a pending skill write or run shows, in full; only for the chat it is in. */
+export function skillsReviewGet(id: string, chatId: string | null): Promise<Preview> {
+  return commands.skillsReviewGet(id, chatId);
 }
 
 /** The user's answer on a card: Approve lets the agent's retried call through. It carries no
  *  value: a secret the card names is typed in the entry window (`skillsOpenSecretEntry`).
- *  `true` when "Always allow" was recorded (the native dialog confirmed it). */
-export async function skillsReviewAnswer(answer: ReviewAnswer): Promise<boolean> {
+ *  `recorded`: "Always allow" was recorded (the native dialog confirmed it); `told`: the chat's
+ *  agent heard the answer. */
+export async function skillsReviewAnswer(answer: ReviewAnswer): Promise<ReviewAnswered> {
   return await commands.skillsReviewAnswer(answer);
 }
 

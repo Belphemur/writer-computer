@@ -10,6 +10,10 @@
 //!   turn's own changes stay separate.
 //! - [`TURN_FINISHED`]: a turn is over (also with no change, and when the process died under it),
 //!   with the files it changed. Fires once per turn.
+//! - [`CARDS_OPEN`] (provider): "does a card of a feature wait for the user in this chat", asked by
+//!   the one busy fact of the session (`Session::is_busy`), so that no planned restart (an
+//!   automatic reload of a changed file or a recovered MCP server, the manual reload, a project
+//!   move) dismisses it.
 //! - [`TURN_BASELINE`] (provider): "these files as they were when the turn started", asked when a
 //!   shell command changed files (ADR 2026-11-23 "diff shell-command changes against the
 //!   turn-start commit"). An answer is trusted as the file's pre-image (diff and Undo), so a
@@ -92,8 +96,19 @@ pub fn chat_note(text: &str) -> Option<ChatNote> {
     })
 }
 
+/// A chat ended for good (closed, vault switched, trust revoked): the cards a feature kept for it
+/// can never be answered, so the feature drops them ([`CHAT_ENDED`], the Skills reviews).
+#[derive(Debug, Clone)]
+pub struct ChatEnded {
+    pub root: PathBuf,
+    pub chat_id: String,
+}
+
 pub static TURN_STARTED: Point<TurnStarted> = Point::new("agent.turn-started", "agent");
 pub static TURN_FINISHED: Point<TurnFinished> = Point::new("agent.turn-finished", "agent");
+/// Emitted once when a chat ends, under the session's lock: a contributor only drops what it
+/// kept for the chat (a memory lookup, never IO or a call back into the agent).
+pub static CHAT_ENDED: Point<ChatEnded> = Point::new("agent.chat-ended", "agent");
 
 /// The question of [`TURN_BASELINE`]: the files `paths` (vault-relative, forward slashes) of the
 /// vault `root`, as they were when turn number `turn` of chat `chat_id` started. One question per
@@ -148,3 +163,20 @@ pub struct UserSkillsAsk {
 /// from a blocking thread; the answer reads two small files.
 pub static USER_SKILLS: Provider<UserSkillsAsk, crate::skills_state::Switches> =
     Provider::new("agent.user-skills", "agent");
+
+/// The question of [`CARDS_OPEN`]: does a card wait for the user in chat `chat_id` of the vault
+/// `root` (canonical)?
+#[derive(Debug, Clone)]
+pub struct CardsAsk {
+    pub root: PathBuf,
+    pub chat_id: String,
+}
+
+/// A feature that raises cards of its own (the Skills feature's reviews of a skill write or run)
+/// answers `true` while one waits for the user in this chat, and has no answer otherwise, so the
+/// question goes on to the next contributor. The agent counts the answer as work in progress
+/// (`Session::is_busy`): it never replaces the chat's process under a waiting card, and asks again
+/// after the card is closed (the answer's message runs the deferred restart first, `Session::send`). With no contributor (the feature is off)
+/// only the agent's own cards (permissions, questions, secret requests, run approvals) count. Asked
+/// under the session's lock: an answer is a memory lookup, never IO.
+pub static CARDS_OPEN: Provider<CardsAsk, bool> = Provider::new("agent.cards-open", "agent");

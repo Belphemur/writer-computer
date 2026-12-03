@@ -49,13 +49,17 @@ export const commands = {
 	 *  uses (`write::names_unstored`): a secret granted only to another project is not stored here.
 	 */
 	skillsSecretNames: (chatId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<string[]>("plugin:skills|skills_secret_names", { chatId }, options),
-	/**  What the card of review `id` shows: every file the call would write or run, in full. */
-	skillsReviewGet: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<Preview>("plugin:skills|skills_review_get", { id }, options),
+	/**
+	 *  What the card of review `id` shows: every file the call would write or run, in full. Only for
+	 *  the chat the card is in.
+	 */
+	skillsReviewGet: (id: string, chatId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<Preview>("plugin:skills|skills_review_get", { id, chatId }, options),
 	/**
 	 *  The user's answer on a card. Approve mints the ticket the agent's retried call consumes. The
-	 *  answer has no value: a secret the card names is entered in the entry window.
+	 *  answer has no value: a secret the card names is entered in the entry window. Answers whether
+	 *  "Always allow" was recorded and whether the agent was told.
 	 */
-	skillsReviewAnswer: (answer: ReviewAnswer, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:skills|skills_review_answer", { answer }, options),
+	skillsReviewAnswer: (answer: ReviewAnswer, options?: InvokeOptions) => __TAURI_INVOKE<ReviewAnswered>("plugin:skills|skills_review_answer", { answer }, options),
 	/**
 	 *  The skills allowed to run their scripts without a card ("Always allow"), for this vault, with
 	 *  the project each is in. The skill and its project, never a hash.
@@ -276,6 +280,11 @@ export type Pending = {
 export type Preview = {
 	/**  `create`, `update` or `run`. */
 	kind: string,
+	/**
+	 *  The tool the call came through (`skill_create`, `skill_update`, `skill_run`): what the
+	 *  agent is told the answer is for.
+	 */
+	tool: string,
 	name: string,
 	/**  `vault` or the project's folder. */
 	place: string,
@@ -309,6 +318,17 @@ export type ReviewAnswer = {
 	allow: boolean,
 	/**  A run's "Always allow" for the skill's current content. */
 	always: boolean,
+};
+
+/**  What `skills_review_answer` tells the card. */
+export type ReviewAnswered = {
+	/**  "Always allow" was recorded (declined in the dialog: approved once). */
+	recorded: boolean,
+	/**
+	 *  The agent of the chat was told what the user chose; `false` when the chat is gone (or the
+	 *  answer named none), and the user then tells the agent themselves.
+	 */
+	told: boolean,
 };
 
 /**  One file the card shows in full. */

@@ -11,6 +11,7 @@
 
 use super::api::BACKENDS;
 use super::backend::{self, is_uuid, Backend};
+use super::card_note::CardNote;
 use super::changes::ChangeStore;
 use super::config_sync::{self, CliMcpProbe, McpProbe, Msg, Worker};
 use super::events::*;
@@ -945,6 +946,23 @@ impl AgentSessions {
                 s.resume_with_notes();
             }
         }
+    }
+
+    /// A feature's review in this chat was answered (the Skills review card): the agent is told,
+    /// by the one path of the other cards' answers (`CardNote`, `resume_if_idle`): a message of
+    /// its own on an idle chat, with the next message while a turn runs. `true` when the chat is live
+    /// and the note was queued for it, `false` when nobody will hear it (the chat ended). The message also lets
+    /// the deferred automatic reload run, first (`Session::send` restarts a stale idle chat
+    /// before it writes). Nothing for an unknown chat.
+    pub fn review_closed(&self, label: &str, chat_id: &str, note: &CardNote) -> bool {
+        let Ok(s) = self.get(label, chat_id) else {
+            return false;
+        };
+        if !s.note_card(note) {
+            return false;
+        }
+        self.resume_if_idle(label, chat_id);
+        true
     }
 
     /// The name an open secret request is for, checked against the window the card is in.

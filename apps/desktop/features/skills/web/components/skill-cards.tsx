@@ -49,7 +49,10 @@ function ReviewCard({ reviewId, chatId }: { reviewId: string; chatId: string | n
   const [gone, setGone] = useState(false);
   const [stored, setStored] = useState<ReadonlySet<string>>(new Set());
   const [always, setAlways] = useState(false);
-  const [answered, setAnswered] = useState<"approved" | "once" | "denied" | null>(null);
+  const [answered, setAnswered] = useState<{
+    kind: "approved" | "once" | "denied";
+    told: boolean;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -59,7 +62,7 @@ function ReviewCard({ reviewId, chatId }: { reviewId: string; chatId: string | n
       skillsSecretNames(chatId)
         .then((n) => live && setStored(new Set(n)))
         .catch(() => live && setStored(new Set()));
-    skillsReviewGet(reviewId)
+    skillsReviewGet(reviewId, chatId)
       .then((p) => live && setPreview(p))
       .catch(() => live && setGone(true));
     void refreshStored();
@@ -90,14 +93,17 @@ function ReviewCard({ reviewId, chatId }: { reviewId: string; chatId: string | n
     setBusy(true);
     setError(null);
     try {
-      const recorded = await skillsReviewAnswer({
+      const { recorded, told } = await skillsReviewAnswer({
         id: reviewId,
         chat: chatId,
         allow,
         always: allow && always,
       });
       // "Always allow" asked and not confirmed in the native dialog: the run is allowed this once
-      setAnswered(!allow ? "denied" : always && !recorded ? "once" : "approved");
+      setAnswered({
+        kind: !allow ? "denied" : always && !recorded ? "once" : "approved",
+        told,
+      });
     } catch (e) {
       logger.warn("skills", "the review answer was not taken");
       setError(String(e));
@@ -109,9 +115,16 @@ function ReviewCard({ reviewId, chatId }: { reviewId: string; chatId: string | n
   if (answered) {
     return (
       <p data-skill-review-done className="ml-8 mt-1 text-[12px] text-[var(--text-muted)]">
-        {answered === "denied"
-          ? "Not approved. Nothing was written."
-          : `${answered === "once" ? "Allowed once. " : "Approved. "}Tell the agent to go on: it calls again and the change is made.`}
+        {answered.kind === "denied"
+          ? "Not approved."
+          : answered.kind === "once"
+            ? "Allowed once."
+            : "Approved."}{" "}
+        {answered.told
+          ? "The agent was told."
+          : answered.kind === "denied"
+            ? "Nothing was written."
+            : "Tell the agent to go on: it calls again and the change is made."}
       </p>
     );
   }

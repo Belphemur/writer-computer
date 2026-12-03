@@ -927,7 +927,7 @@ describe("the agent's cards", () => {
   it("a review shows the place, every file in full, and a Save… only for a secret not stored", async () => {
     ipc.skillsReviewGet.mockResolvedValue(preview);
     await mount(card(review()));
-    expect(ipc.skillsReviewGet).toHaveBeenCalledWith("review-1");
+    expect(ipc.skillsReviewGet).toHaveBeenCalledWith("review-1", "chat-1");
     const text = container.textContent!;
     expect(text).toContain("Create skill");
     expect(text).toContain("Project · Projects/Sprints");
@@ -977,7 +977,7 @@ describe("the agent's cards", () => {
 
   it("Approve sends the answer with no value", async () => {
     ipc.skillsReviewGet.mockResolvedValue(preview);
-    ipc.skillsReviewAnswer.mockResolvedValue(undefined);
+    ipc.skillsReviewAnswer.mockResolvedValue({ recorded: false, told: true });
     await mount(card(review()));
     const btn = (t: string) =>
       [...container.querySelectorAll("button")].find(
@@ -991,6 +991,29 @@ describe("the agent's cards", () => {
       always: false,
     });
     expect(container.querySelector("[data-skill-review-done]")!.textContent).toContain("Approved");
+  });
+
+  it("says the agent was told, or that the user must tell it when the chat is gone", async () => {
+    ipc.skillsReviewGet.mockResolvedValue(preview);
+    const press = async (label: string) => {
+      const b = [...container.querySelectorAll("button")].find(
+        (x) => x.textContent === label,
+      ) as HTMLButtonElement;
+      await act(async () => b.click());
+      return container.querySelector("[data-skill-review-done]")!.textContent;
+    };
+    ipc.skillsReviewAnswer.mockResolvedValue({ recorded: false, told: true });
+    await mount(card(review()));
+    expect(await press("Approve")).toBe("Approved. The agent was told.");
+    await remount(card(review()));
+    expect(await press("Deny")).toBe("Not approved. The agent was told.");
+    ipc.skillsReviewAnswer.mockResolvedValue({ recorded: false, told: false });
+    await remount(card(review()));
+    expect(await press("Approve")).toBe(
+      "Approved. Tell the agent to go on: it calls again and the change is made.",
+    );
+    await remount(card(review()));
+    expect(await press("Deny")).toBe("Not approved. Nothing was written.");
   });
 
   it("a failed answer keeps the card open and says why", async () => {
@@ -1007,7 +1030,7 @@ describe("the agent's cards", () => {
 
   it("Deny answers without a value and a review that is gone says so", async () => {
     ipc.skillsReviewGet.mockResolvedValue(preview);
-    ipc.skillsReviewAnswer.mockResolvedValue(undefined);
+    ipc.skillsReviewAnswer.mockResolvedValue({ recorded: false, told: true });
     await mount(card(review()));
     const deny = [...container.querySelectorAll("button")].find(
       (b) => b.textContent === "Deny",
@@ -1028,7 +1051,7 @@ describe("the agent's cards", () => {
       reads: ["data/a.csv"],
       online: true,
     });
-    ipc.skillsReviewAnswer.mockResolvedValue(true);
+    ipc.skillsReviewAnswer.mockResolvedValue({ recorded: true, told: true });
     await mount(
       <SkillToolCard
         command="skill_run"
@@ -1059,7 +1082,7 @@ describe("the agent's cards", () => {
 
   it("says Allowed once when the native dialog did not confirm Always allow", async () => {
     ipc.skillsReviewGet.mockResolvedValue({ ...preview, kind: "run", args: [], online: false });
-    ipc.skillsReviewAnswer.mockResolvedValue(false);
+    ipc.skillsReviewAnswer.mockResolvedValue({ recorded: false, told: true });
     await mount(
       <SkillToolCard
         command="skill_run"

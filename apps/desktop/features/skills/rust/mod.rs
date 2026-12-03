@@ -34,7 +34,7 @@ mod run_allow;
 mod secrets;
 mod write;
 
-use crate::agent::api::USER_SKILLS;
+use crate::agent::api::{CARDS_OPEN, CHAT_ENDED, USER_SKILLS};
 use crate::cli::registry::CommandSpec;
 use crate::features::scope::FeatureScope;
 use crate::features::{points, Feature, InvokeHandler};
@@ -117,6 +117,17 @@ impl<R: Runtime> Feature<R> for Skills {
                 &ask.root,
                 data_dir.as_deref(),
             ))
+        });
+        // "does a card of this chat wait": answered (`true`) only when one does, so the question
+        // goes on to whoever else may hold a card
+        points::provide(app, &CARDS_OPEN, ID, |ask| {
+            review::global()
+                .has_open(&ask.root, &ask.chat_id, std::time::Instant::now())
+                .then_some(true)
+        });
+        // a chat that ended can never answer its cards
+        points::extend(app, &CHAT_ENDED, ID, |ended| {
+            review::global().close_chat(&ended.root, &ended.chat_id)
         });
         Ok(())
     }

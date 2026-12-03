@@ -48,7 +48,10 @@ describeFeatureIpc({
       call: () => ipc.skillsReveal("global", "dir9", true),
       args: { scope: "global", dir: "dir9", file: true },
     },
-    skills_review_get: { call: () => ipc.skillsReviewGet("review-1"), args: { id: "review-1" } },
+    skills_review_get: {
+      call: () => ipc.skillsReviewGet("review-1", "chat-1"),
+      args: { id: "review-1", chatId: "chat-1" },
+    },
     skills_allowances: { call: () => ipc.skillsAllowances(), args: {} },
     skills_allowance_revoke: {
       call: () => ipc.skillsAllowanceRevoke("k1"),

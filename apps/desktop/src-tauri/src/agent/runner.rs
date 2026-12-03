@@ -14,6 +14,7 @@
 
 use super::api;
 use super::backend::Backend;
+use super::card_note::{CardNote, ReviewOutcome};
 use super::changes::{ChangeStore, ClosedTurn};
 use super::chat_store;
 use super::config_sync::{self, Decision, McpWatch, Msg, Reason, StaleView};
@@ -1525,9 +1526,10 @@ impl Session {
     }
 
     /// Restart with `--resume` now, or once the running turn (and any background sub-agent and
-    /// the turn that reports it) has finished.
+    /// the turn that reports it) has finished and no card waits (the next message, which the
+    /// card's answer always sends, runs it first: `send`).
     fn restart_when_idle(&self, g: &mut Inner) {
-        if g.turn_active || g.background_open {
+        if g.turn_active || g.background_open || self.cards_open(g) {
             g.restart_after_turn = true;
         } else {
             g.closing = Some(Closing::Restart);
@@ -1784,6 +1786,21 @@ impl Session {
         }
     }
 
+    /// The chat ended with a request for a secret or an approval of a run still open: both
+    /// resolve as declined, so the card says why it is closed instead of waiting for ever.
+    fn drop_open_cards(&self, g: &mut Inner) {
+        let ids = [
+            g.secret_open.take().map(|o| o.request_id),
+            g.run_open.take().map(|o| o.request_id),
+        ];
+        for request_id in ids.into_iter().flatten() {
+            self.log.push(AgentEvent::SecretResolved {
+                request_id,
+                outcome: SecretOutcome::Declined,
+            });
+        }
+    }
+
     fn finish_terminal(
         &self,
         g: &mut Inner,
@@ -1796,6 +1813,14 @@ impl Session {
         g.queue.clear();
         g.state = AgentSessionState::Ended;
         self.drop_pending(g);
+        self.drop_open_cards(g);
+        self.points.emit(
+            &api::CHAT_ENDED,
+            &api::ChatEnded {
+                root: self.root.clone(),
+                chat_id: self.chat_id.clone(),
+            },
+        );
         // Leave the shared map before saying so: whoever acts on `SessionEnded` (a second stop,
         // a new start) must not find this session still listed.
         if let Some(shared) = self.shared.upgrade() {
@@ -1889,7 +1914,7 @@ impl Session {
         // idle chat exactly one announces the turn.
         let (starts_turn, turn) = {
             let mut g = self.inner.lock();
-            let idle = !g.terminal && !self.is_busy(&g) && !g.turn_starting;
+            let idle = !g.terminal && !self.in_motion(&g) && !g.turn_starting;
             g.turn_starting |= idle;
             // the number the turn takes when its message is flushed
             (idle, g.turn_seq + 1)
@@ -1917,16 +1942,23 @@ impl Session {
                 return Err(SpawnError::Ended);
             }
             g.respawns = 0;
-            // stale and idle: restart first, then send (the respawn writes the queue)
+            // stale (or a model, effort or mode change waiting for its restart) and idle: restart
+            // first, then send (the respawn writes the queue)
+            let idle_now = !self.is_busy(&g);
             let restart_first = g.stale.is_some()
-                && config_sync::decide(self.stale_view(&g, self.is_busy(&g)))
-                    == Decision::RestartNow;
+                && config_sync::decide(self.stale_view(&g, !idle_now)) == Decision::RestartNow;
+            let planned_first = g.restart_after_turn && idle_now;
             g.queue.push_back(out);
             if g.live_gen.is_none() && !g.spawning {
                 true
             } else if restart_first {
                 let why = self.config_why(&g);
                 self.begin_reload(&mut g, why);
+                false
+            } else if planned_first {
+                g.restart_after_turn = false;
+                g.closing = Some(Closing::Restart);
+                self.terminate(&g);
                 false
             } else {
                 self.flush_queue(&mut g);
@@ -2160,13 +2192,15 @@ impl Session {
         }
         // stale: restart right after the turn (a waiting message is sent after it)
         // (not while a background sub-agent runs or its report turn is still to come)
+        // (nor while a card waits: a turn can end with one open, and the reload would dismiss it)
         let stale_restart = g.stale.is_some()
-            && config_sync::decide(self.stale_view(g, g.background_open)) == Decision::RestartNow;
+            && config_sync::decide(self.stale_view(g, g.background_open || self.cards_open(g)))
+                == Decision::RestartNow;
         if stale_restart {
             g.restart_after_turn = false;
             let why = self.config_why(g);
             self.begin_reload(g, why);
-        } else if g.restart_after_turn && !g.background_open {
+        } else if g.restart_after_turn && !g.background_open && !self.cards_open(g) {
             g.restart_after_turn = false;
             g.closing = Some(Closing::Restart);
             self.terminate(g);
@@ -2202,10 +2236,18 @@ impl Session {
     // ----------------------------------------------------------- config change (config_sync)
 
     /// A turn runs, a background sub-agent still works (or the turn that reports it is to come),
-    /// a permission card is open, a process is starting or being replaced, or a message waits: a
-    /// restart must not cut into it. The one fact behind the manual reload, the config sync and
-    /// the project move.
+    /// a card waits for the user (see [`Self::cards_open`]), a process is starting or being
+    /// replaced, or a message waits: a restart must not cut into it. The one fact behind the
+    /// manual reload, the config sync and the project move.
     fn is_busy(&self, g: &Inner) -> bool {
+        self.in_motion(g) || self.cards_open(g)
+    }
+
+    /// What [`Self::is_busy`] holds but Writer's own and features' cards (`cards_open`): a turn, a
+    /// sub-agent, a permission card, a start or replacement, a queued message. A new message
+    /// starts a turn exactly when this is false: a card of those does not make the chat busy for
+    /// it.
+    fn in_motion(&self, g: &Inner) -> bool {
         g.turn_active
             || g.background_open
             || !g.pending.is_empty()
@@ -2218,6 +2260,25 @@ impl Session {
                     | AgentSessionState::Reconnecting
                     | AgentSessionState::Cancelling
             )
+    }
+
+    /// A card of Writer's own waits for the user (a request for a secret, the approval of an online
+    /// run) or one a feature raised (`agent.cards-open`, the Skills reviews); a permission card
+    /// is `pending`, counted by [`Self::in_motion`]. A turn may be over while one waits, so this
+    /// is not implied by `turn_active`. Closing the last one lets a deferred restart run.
+    fn cards_open(&self, g: &Inner) -> bool {
+        g.secret_open.is_some()
+            || g.run_open.is_some()
+            || self
+                .points
+                .ask(
+                    &api::CARDS_OPEN,
+                    &api::CardsAsk {
+                        root: self.root.clone(),
+                        chat_id: self.chat_id.clone(),
+                    },
+                )
+                .unwrap_or(false)
     }
 
     /// The setting is on and the backend needs the restart (`RoleAdapter::restart_on_config_change`).
@@ -2272,8 +2333,10 @@ impl Session {
         self.inner.lock().stale.clone()
     }
 
-    /// The change burst is over: apply [`config_sync::decide`]. Busy chats are left stale; the
-    /// end of the turn restarts them (`apply`, `TurnFinished`).
+    /// The change burst is over: apply [`config_sync::decide`]. Busy chats (a turn, a waiting
+    /// card) are left stale; the end of the turn restarts them (`end_turn`), and the answer of a
+    /// card on an idle chat is followed by a message (`resume_with_notes`) that restarts first
+    /// (`send`).
     pub(crate) fn settle(&self) {
         let mut g = self.inner.lock();
         if g.stale.is_none() || g.terminal {
@@ -2654,17 +2717,17 @@ impl Session {
             }
             SecretRunAnswer::Deny => SecretOutcome::Denied,
         };
-        let what = if names.is_empty() {
-            "the run"
-        } else {
-            "the secrets for the run"
-        };
-        g.secret_notes.push(match outcome {
-            SecretOutcome::Denied => format!("The user denied {what}."),
-            _ => {
-                format!("The user approved {what}: call run_python again with the same arguments.")
+        g.secret_notes.push(
+            CardNote::Run {
+                with_secrets: !names.is_empty(),
+                outcome: if outcome == SecretOutcome::Denied {
+                    ReviewOutcome::Denied
+                } else {
+                    ReviewOutcome::Approved
+                },
             }
-        });
+            .text(),
+        );
         self.log.push(AgentEvent::SecretResolved {
             request_id: request_id.to_string(),
             outcome,
@@ -2712,10 +2775,8 @@ impl Session {
             return;
         };
         g.secrets_muted = true;
-        g.secret_notes.push(format!(
-            "The user did not add `{}` and asked not to be asked for secrets in this chat.",
-            open.name
-        ));
+        g.secret_notes
+            .push(CardNote::SecretMuted { name: open.name }.text());
         self.log.push(AgentEvent::SecretResolved {
             request_id: request_id.to_string(),
             outcome: SecretOutcome::Declined,
@@ -2729,10 +2790,13 @@ impl Session {
         let Some(open) = g.secret_open.take_if(|o| o.request_id == request_id) else {
             return;
         };
-        g.secret_notes.push(match outcome {
-            SecretOutcome::Declined => format!("The user did not add `{}`.", open.name),
-            _ => format!("`{}` was added.", open.name),
-        });
+        g.secret_notes.push(
+            match outcome {
+                SecretOutcome::Declined => CardNote::SecretDeclined { name: open.name },
+                _ => CardNote::SecretAdded { name: open.name },
+            }
+            .text(),
+        );
         self.log.push(AgentEvent::SecretResolved {
             request_id: request_id.to_string(),
             outcome,
@@ -2765,6 +2829,18 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn secret_note_count(&self) -> usize {
         self.inner.lock().secret_notes.len()
+    }
+
+    /// A feature's review was answered in this chat: the agent hears it with its next message, or
+    /// as a message of its own on an idle chat (the caller then calls [`Self::resume_with_notes`]).
+    /// `false` for a chat that has ended: nobody will hear it, so nothing is kept.
+    pub(crate) fn note_card(&self, note: &CardNote) -> bool {
+        let mut g = self.inner.lock();
+        if g.terminal {
+            return false;
+        }
+        g.secret_notes.push(note.text());
+        true
     }
 
     /// The agent hears what the user answered (a card) as a message of its own, so it retries the

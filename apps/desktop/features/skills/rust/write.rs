@@ -148,6 +148,7 @@ fn preview_of(w: &Write, plan: &Plan) -> Preview {
     }));
     Preview {
         kind: if plan.update { "update" } else { "create" }.into(),
+        tool: w.tool().into(),
         name: plan.name.clone(),
         place: place_text(w.place()),
         folder: plan.dir_rel.clone(),
@@ -206,10 +207,14 @@ fn submit_review(
     preview: Preview,
     always: Option<run_allow::Grant>,
 ) -> Result<String, String> {
-    if !env.reviews.is_pending(root, digest, env.now) && names_unstored(env, &preview.secrets) {
+    if !env.reviews.is_pending(root, env.chat, digest, env.now)
+        && names_unstored(env, &preview.secrets)
+    {
         (env.prompt)()?;
     }
-    Ok(env.reviews.submit(root, digest, preview, always, env.now))
+    Ok(env
+        .reviews
+        .submit(root, env.chat, digest, preview, always, env.now))
 }
 
 /// A `skill_create` or `skill_update`: written, or waiting for the user. A finding or a place that
@@ -400,6 +405,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     if !approved {
         let preview = Preview {
             kind: "run".into(),
+            tool: "skill_run".into(),
             name: skill.name.clone(),
             place: place.clone(),
             folder: skill.dir.clone(),
@@ -722,7 +728,10 @@ mod tests {
         assert_eq!(first.tool, "skill_run");
         let id = first.review_id.clone().unwrap();
         // the card shows the script in full and the arguments
-        let p = f.reviews.get(&id, &f.root, Instant::now()).unwrap();
+        let p = f
+            .reviews
+            .get(&id, &f.root, Some("c1"), Instant::now())
+            .unwrap();
         assert_eq!(p.kind, "run");
         assert_eq!(p.files[0].text, "print('hi')\n");
         assert_eq!(p.args, ["--dry-run"]);
@@ -921,6 +930,7 @@ mod tests {
             .get(
                 review.review_id.as_deref().unwrap(),
                 &f.root,
+                Some("c1"),
                 Instant::now(),
             )
             .unwrap();
@@ -991,7 +1001,12 @@ mod tests {
             RunDecision::Review(o) => {
                 let p = f
                     .reviews
-                    .get(o.review_id.as_deref().unwrap(), &f.root, Instant::now())
+                    .get(
+                        o.review_id.as_deref().unwrap(),
+                        &f.root,
+                        Some("c1"),
+                        Instant::now(),
+                    )
                     .unwrap();
                 (*o, p)
             }
@@ -1076,7 +1091,12 @@ mod tests {
         };
         let p = f
             .reviews
-            .get(o.review_id.as_deref().unwrap(), &f.root, Instant::now())
+            .get(
+                o.review_id.as_deref().unwrap(),
+                &f.root,
+                Some("c1"),
+                Instant::now(),
+            )
             .unwrap();
         assert_eq!(p.reads, ["data.csv"]);
         assert_eq!(o.reads, ["data.csv"]);

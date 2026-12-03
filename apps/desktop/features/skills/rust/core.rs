@@ -248,9 +248,42 @@ pub struct ReviewAnswer {
     pub always: bool,
 }
 
-/// Answers a card: on Approve the one-shot ticket is minted; "Always allow" is recorded for a run
-/// and answers `true` when it was (declined in the dialog: approved once, `false`). The answer
-/// carries no value: a secret the card names is entered in the entry window.
+/// What `skills_review_answer` tells the card.
+#[derive(Debug, Clone, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewAnswered {
+    /// "Always allow" was recorded (declined in the dialog: approved once).
+    pub recorded: bool,
+    /// The agent of the chat was told what the user chose; `false` when the chat is gone (or the
+    /// answer named none), and the user then tells the agent themselves.
+    pub told: bool,
+}
+
+/// Tells the chat's agent what the user chose on a card (`AgentSessions::review_closed`). `false`
+/// with the agent feature off, an answer that names no chat, or a chat that ended.
+pub fn tell_agent(
+    sessions: Option<&crate::agent::session::AgentSessions>,
+    label: &str,
+    chat: Option<&str>,
+    note: &crate::agent::card_note::CardNote,
+) -> bool {
+    match (sessions, chat) {
+        (Some(s), Some(chat)) => s.review_closed(label, chat, note),
+        _ => false,
+    }
+}
+
+/// What answering a card did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answered {
+    /// "Always allow" was recorded (declined in the dialog: approved once, `false`).
+    pub recorded: bool,
+    /// What the agent is told: the tool (`skill_update`) and the skill's name, with the outcome.
+    pub note: crate::agent::card_note::CardNote,
+}
+
+/// Answers a card: on Approve the one-shot ticket is minted; "Always allow" is recorded for a run.
+/// The answer carries no value: a secret the card names is entered in the entry window.
 pub fn answer_review(
     reviews: &super::review::Reviews,
     confirm: &dyn Confirm,
@@ -258,8 +291,10 @@ pub fn answer_review(
     root: &Path,
     a: &ReviewAnswer,
     now: std::time::Instant,
-) -> Result<bool, String> {
-    let shown = reviews.get(&a.id, root, now).map_err(|e| e.to_string())?;
+) -> Result<Answered, String> {
+    let shown = reviews
+        .get(&a.id, root, a.chat.as_deref(), now)
+        .map_err(|e| e.to_string())?;
     // "Always allow" outlives the card, and a plugin in the same webview can call this command, so
     // it is confirmed in the native dialog a plugin cannot press (`secret_confirm`); declined, the
     // run is still approved this once
@@ -282,13 +317,25 @@ pub fn answer_review(
         .answer(&a.id, root, a.chat.clone(), a.allow, always, now)
         .map_err(|e| e.to_string())?;
     // whether "Always allow" was recorded, for the card to say "Allowed once" when it was not
-    match recorded {
+    let recorded = match recorded {
         Some(grant) => {
             allow.allow(&grant)?;
-            Ok(true)
+            true
         }
-        None => Ok(false),
-    }
+        None => false,
+    };
+    Ok(Answered {
+        recorded,
+        note: crate::agent::card_note::CardNote::Review {
+            tool: shown.tool,
+            name: shown.name,
+            outcome: if a.allow {
+                crate::agent::card_note::ReviewOutcome::Approved
+            } else {
+                crate::agent::card_note::ReviewOutcome::Denied
+            },
+        },
+    })
 }
 
 /// The secret a review card may open the entry window for: a name the card itself shows (a
@@ -299,10 +346,11 @@ pub fn review_secret(
     root: &Path,
     review_id: &str,
     name: &str,
+    chat: Option<&str>,
     now: std::time::Instant,
 ) -> Result<String, String> {
     let shown = reviews
-        .get(review_id, root, now)
+        .get(review_id, root, chat, now)
         .map_err(|e| e.to_string())?;
     if !shown.secrets.iter().any(|s| s == name) || !skills_spec::is_secret_name(name) {
         return Err(format!("{name} is not a secret of this skill"));
@@ -508,6 +556,7 @@ mod tests {
         let now = std::time::Instant::now();
         let preview = Preview {
             kind: "create".into(),
+            tool: "skill_create".into(),
             name: "x".into(),
             place: "vault".into(),
             folder: ".agents/skills/x".into(),
@@ -532,7 +581,7 @@ mod tests {
         }))
         .is_ok_and(|a| !format!("{a:?}").contains(SENTINEL)));
         // Deny mints nothing
-        let id = reviews.submit(&root, "aaaa0000", preview.clone(), None, now);
+        let id = reviews.submit(&root, "c1", "aaaa0000", preview.clone(), None, now);
         answer_review(
             &reviews,
             &dialog(true),
@@ -544,7 +593,7 @@ mod tests {
         .unwrap();
         assert!(!reviews.consume(&root, "aaaa0000", None, now));
         // Approve mints the ticket
-        let id = reviews.submit(&root, "bbbb0000", preview.clone(), None, now);
+        let id = reviews.submit(&root, "c1", "bbbb0000", preview.clone(), None, now);
         answer_review(
             &reviews,
             &dialog(true),
@@ -556,7 +605,7 @@ mod tests {
         .unwrap();
         assert!(reviews.consume(&root, "bbbb0000", Some("c1"), now));
         // another window's vault cannot answer it
-        let id = reviews.submit(&root, "cccc0000", preview, None, now);
+        let id = reviews.submit(&root, "c1", "cccc0000", preview, None, now);
         let other = tempfile::tempdir().unwrap();
         assert!(answer_review(
             &reviews,
@@ -579,6 +628,7 @@ mod tests {
         let now = std::time::Instant::now();
         let preview = Preview {
             kind: "create".into(),
+            tool: "skill_create".into(),
             name: "x".into(),
             place: "vault".into(),
             folder: ".agents/skills/x".into(),
@@ -590,16 +640,79 @@ mod tests {
             online: false,
             user_written: false,
         };
-        let id = reviews.submit(&root, "aaaa0000", preview, None, now);
+        let id = reviews.submit(&root, "c1", "aaaa0000", preview, None, now);
         assert_eq!(
-            review_secret(&reviews, &root, &id, "JIRA_TOKEN", now).unwrap(),
+            review_secret(&reviews, &root, &id, "JIRA_TOKEN", Some("c1"), now).unwrap(),
             "JIRA_TOKEN"
         );
-        let e = review_secret(&reviews, &root, &id, "OTHER_KEY", now).unwrap_err();
+        let e = review_secret(&reviews, &root, &id, "OTHER_KEY", Some("c1"), now).unwrap_err();
         assert!(e.contains("OTHER_KEY"));
-        assert!(review_secret(&reviews, &root, "no-such-review", "JIRA_TOKEN", now).is_err());
+        assert!(review_secret(
+            &reviews,
+            &root,
+            "no-such-review",
+            "JIRA_TOKEN",
+            Some("c1"),
+            now
+        )
+        .is_err());
         let other = tempfile::tempdir().unwrap();
-        assert!(review_secret(&reviews, other.path(), &id, "JIRA_TOKEN", now).is_err());
+        assert!(review_secret(&reviews, other.path(), &id, "JIRA_TOKEN", Some("c1"), now).is_err());
+    }
+
+    #[test]
+    fn an_answer_names_the_tool_the_skill_and_what_the_user_chose() {
+        use crate::agent::card_note::{CardNote, ReviewOutcome};
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let allow = crate::plugin_secrets::PluginSecrets::new(Box::new(
+            crate::pysandbox::testkit::Keychain::default(),
+        ));
+        let reviews = super::super::review::Reviews::default();
+        let now = std::time::Instant::now();
+        for (tool, allow_it, want) in [
+            ("skill_update", true, ReviewOutcome::Approved),
+            ("skill_run", false, ReviewOutcome::Denied),
+        ] {
+            let preview = super::super::review::Preview {
+                kind: tool.trim_start_matches("skill_").into(),
+                tool: tool.into(),
+                name: "jira-api".into(),
+                place: "vault".into(),
+                folder: ".agents/skills/jira-api".into(),
+                files: vec![],
+                secrets: vec![],
+                hints: vec![],
+                args: vec![],
+                reads: vec![],
+                online: false,
+                user_written: false,
+            };
+            let id = reviews.submit(&root, "c1", tool, preview, None, now);
+            let a = ReviewAnswer {
+                id,
+                chat: Some("c1".into()),
+                allow: allow_it,
+                always: false,
+            };
+            let got = answer_review(&reviews, &dialog(true), &allow, &root, &a, now).unwrap();
+            assert_eq!(
+                got.note,
+                CardNote::Review {
+                    tool: tool.into(),
+                    name: "jira-api".into(),
+                    outcome: want
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn the_agent_is_told_only_with_the_feature_on_and_a_chat_named() {
+        let note = crate::agent::card_note::CardNote::SecretAdded { name: "K".into() };
+        assert!(!tell_agent(None, "w", Some("c1"), &note), "agent off");
+        // an answer that names no chat tells nobody, with or without the agent
+        assert!(!tell_agent(None, "w", None, &note));
     }
 
     #[test]
@@ -615,6 +728,7 @@ mod tests {
         let run = |digest: &str| {
             let preview = super::super::review::Preview {
                 kind: "run".into(),
+                tool: "skill_run".into(),
                 name: "jira-sprint".into(),
                 place: "vault".into(),
                 folder: ".agents/skills/jira-sprint".into(),
@@ -632,7 +746,7 @@ mod tests {
                 "hash-1",
                 &[],
             ));
-            reviews.submit(&root, digest, preview, always, now)
+            reviews.submit(&root, "c1", digest, preview, always, now)
         };
         let answer = |id: &str| ReviewAnswer {
             id: id.into(),
@@ -643,13 +757,21 @@ mod tests {
         // declined: the run is approved this once, nothing is remembered
         let no = dialog(false);
         let id = run("aaaa1111");
-        assert!(!answer_review(&reviews, &no, &allow, &root, &answer(&id), now).unwrap());
+        assert!(
+            !answer_review(&reviews, &no, &allow, &root, &answer(&id), now)
+                .unwrap()
+                .recorded
+        );
         assert!(reviews.consume(&root, "aaaa1111", Some("c1"), now));
         assert!(!allow.allowed(&key, "hash-1"));
         // confirmed: remembered, and the dialog said the skill uses the network
         let yes = dialog(true);
         let id = run("bbbb2222");
-        assert!(answer_review(&reviews, &yes, &allow, &root, &answer(&id), now).unwrap());
+        assert!(
+            answer_review(&reviews, &yes, &allow, &root, &answer(&id), now)
+                .unwrap()
+                .recorded
+        );
         assert!(allow.allowed(&key, "hash-1"));
         assert!(yes.1.lock().unwrap()[0].contains("network"));
     }
@@ -670,6 +792,7 @@ mod tests {
         let now = std::time::Instant::now();
         let preview = Preview {
             kind: "create".into(),
+            tool: "skill_create".into(),
             name: "x".into(),
             place: "vault".into(),
             folder: ".agents/skills/x".into(),
@@ -681,8 +804,8 @@ mod tests {
             online: false,
             user_written: false,
         };
-        let id = reviews.submit(&root, "aaaa0000", preview, None, now);
-        let name = review_secret(&reviews, &root, &id, "JIRA_TOKEN", now).unwrap();
+        let id = reviews.submit(&root, "c1", "aaaa0000", preview, None, now);
+        let name = review_secret(&reviews, &root, &id, "JIRA_TOKEN", Some("c1"), now).unwrap();
         // what `skills_open_secret_entry` registers: the chat's project, not every project
         let (p, q) = ("/vault/P", "/vault/Q");
         let entries = Entries::default();

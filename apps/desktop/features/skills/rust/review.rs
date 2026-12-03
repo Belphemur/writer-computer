@@ -8,6 +8,11 @@
 //! the digest again, consumes the ticket and writes. The backend's permission mode is never
 //! consulted: every backend lets the call through, because nothing happens without a ticket.
 //!
+//! A card belongs to the chat whose call raised it: only that chat shows it, answers it or opens
+//! its secret entry (a card of another chat is [`ReviewError::OtherChat`]), and the agent asks
+//! whether one waits for a chat ([`Reviews::has_open`], the `agent.cards-open` point) so that no
+//! automatic reload of that chat's process dismisses it.
+//!
 //! The ticket is bound to the chat the card was answered in, and the retried call must come from
 //! that chat (the app resolves it: the MCP server's `chat` argument for Claude, the one running
 //! chat for OpenCode's shared server). A side that does not know its chat fails closed: an answer
@@ -39,6 +44,9 @@ pub struct ReviewFile {
 pub struct Preview {
     /// `create`, `update` or `run`.
     pub kind: String,
+    /// The tool the call came through (`skill_create`, `skill_update`, `skill_run`): what the
+    /// agent is told the answer is for.
+    pub tool: String,
     pub name: String,
     /// `vault` or the project's folder.
     pub place: String,
@@ -61,6 +69,8 @@ pub struct Preview {
 
 struct Pending {
     vault: PathBuf,
+    /// The chat whose call raised the card.
+    chat: String,
     digest: String,
     preview: Preview,
     /// A run: what "Always allow" records (`run_allow`'s key and the skill's hash).
@@ -88,7 +98,9 @@ pub enum ReviewError {
     Gone,
     /// The card belongs to another vault than the window that answered.
     OtherVault,
-    /// An approval that does not say which chat it was given in cannot be bound to one.
+    /// The card belongs to another chat than the one that asked.
+    OtherChat,
+    /// A request that does not say which chat it comes from cannot be matched to a card.
     NoChat,
 }
 
@@ -97,6 +109,7 @@ impl std::fmt::Display for ReviewError {
         match self {
             ReviewError::Gone => write!(f, "this review is gone: ask the agent to call again"),
             ReviewError::OtherVault => write!(f, "this review belongs to another vault"),
+            ReviewError::OtherChat => write!(f, "this review belongs to another chat"),
             ReviewError::NoChat => write!(f, "this review cannot tell which chat it is in"),
         }
     }
@@ -118,20 +131,58 @@ impl Reviews {
         st.tickets.retain(|t| now.duration_since(t.at) < TICKET_TTL);
     }
 
-    /// Is a review of exactly this already waiting (the agent called again before an answer)?
-    pub fn is_pending(&self, vault: &Path, digest: &str, now: Instant) -> bool {
+    /// Is a review of exactly this already waiting in this chat (the agent called again before an
+    /// answer)?
+    pub fn is_pending(&self, vault: &Path, chat: &str, digest: &str, now: Instant) -> bool {
         let mut st = self.lock();
         Self::expire(&mut st, now);
         st.pending
             .values()
-            .any(|p| p.vault == vault && p.digest == digest)
+            .any(|p| p.vault == vault && p.chat == chat && p.digest == digest)
     }
 
-    /// Records what the user is to review and answers its id. The same files asked for again
-    /// (the agent called again before an answer) are the same review.
+    /// The chat ended: its cards can never be answered, so they go.
+    pub fn close_chat(&self, vault: &Path, chat: &str) {
+        self.lock()
+            .pending
+            .retain(|_, p| !(p.vault == vault && p.chat == chat));
+    }
+
+    /// Does a card of this chat wait for the user (not answered, not expired)?
+    pub fn has_open(&self, vault: &Path, chat: &str, now: Instant) -> bool {
+        let mut st = self.lock();
+        Self::expire(&mut st, now);
+        st.pending
+            .values()
+            .any(|p| p.vault == vault && p.chat == chat)
+    }
+
+    /// The card `id` for the window of `vault` and the chat that asks: another vault's or another
+    /// chat's card is refused, a request without a chat matches none.
+    fn owned<'a>(
+        st: &'a State,
+        id: &str,
+        vault: &Path,
+        chat: Option<&str>,
+    ) -> Result<&'a Pending, ReviewError> {
+        let p = st.pending.get(id).ok_or(ReviewError::Gone)?;
+        if p.vault != vault {
+            return Err(ReviewError::OtherVault);
+        }
+        match chat {
+            None => Err(ReviewError::NoChat),
+            Some(c) if c != p.chat => Err(ReviewError::OtherChat),
+            Some(_) => Ok(p),
+        }
+    }
+
+    /// Records what the user is to review, for the chat that raised it, and answers its id. The
+    /// same files asked for again by the same chat (the agent called again before an answer) are
+    /// the same review.
     pub fn submit(
         &self,
         vault: &Path,
+        chat: &str,
         digest: &str,
         preview: Preview,
         always: Option<Grant>,
@@ -142,7 +193,7 @@ impl Reviews {
         if let Some((id, p)) = st
             .pending
             .iter_mut()
-            .find(|(_, p)| p.vault == vault && p.digest == digest)
+            .find(|(_, p)| p.vault == vault && p.chat == chat && p.digest == digest)
         {
             p.at = now;
             return id.clone();
@@ -165,6 +216,7 @@ impl Reviews {
             id.clone(),
             Pending {
                 vault: vault.to_path_buf(),
+                chat: chat.to_string(),
                 digest: digest.to_string(),
                 preview,
                 always,
@@ -174,15 +226,17 @@ impl Reviews {
         id
     }
 
-    /// What the card of review `id` shows, for the window of `vault`.
-    pub fn get(&self, id: &str, vault: &Path, now: Instant) -> Result<Preview, ReviewError> {
+    /// What the card of review `id` shows, for the window of `vault` and the chat it is in.
+    pub fn get(
+        &self,
+        id: &str,
+        vault: &Path,
+        chat: Option<&str>,
+        now: Instant,
+    ) -> Result<Preview, ReviewError> {
         let mut st = self.lock();
         Self::expire(&mut st, now);
-        let p = st.pending.get(id).ok_or(ReviewError::Gone)?;
-        if p.vault != vault {
-            return Err(ReviewError::OtherVault);
-        }
-        Ok(p.preview.clone())
+        Ok(Self::owned(&st, id, vault, chat)?.preview.clone())
     }
 
     /// The user's answer. Approving mints the one-shot ticket; either answer closes the review.
@@ -199,13 +253,7 @@ impl Reviews {
     ) -> Result<Option<Grant>, ReviewError> {
         let mut st = self.lock();
         Self::expire(&mut st, now);
-        let p = st.pending.get(id).ok_or(ReviewError::Gone)?;
-        if p.vault != vault {
-            return Err(ReviewError::OtherVault);
-        }
-        if allow && chat.is_none() {
-            return Err(ReviewError::NoChat);
-        }
+        Self::owned(&st, id, vault, chat.as_deref())?;
         let p = st.pending.remove(id).expect("it was just found");
         let recorded = p.always.clone().filter(|_| allow && always);
         if allow {
@@ -261,6 +309,7 @@ mod tests {
     fn preview(name: &str) -> Preview {
         Preview {
             kind: "create".into(),
+            tool: "skill_create".into(),
             name: name.into(),
             place: "vault".into(),
             folder: format!(".agents/skills/{name}"),
@@ -282,17 +331,23 @@ mod tests {
         let r = Reviews::default();
         let (v, other) = (Path::new("/v"), Path::new("/w"));
         let now = Instant::now();
-        let id = r.submit(v, "aaaa1111", preview("one"), None, now);
+        let id = r.submit(v, "chat-1", "aaaa1111", preview("one"), None, now);
         // the call before any answer writes nothing
         assert!(!r.consume(v, "aaaa1111", Some("chat-1"), now));
         // the same files again are the same review, and another vault cannot answer it
-        assert_eq!(r.submit(v, "aaaa1111", preview("one"), None, now), id);
+        assert_eq!(
+            r.submit(v, "chat-1", "aaaa1111", preview("one"), None, now),
+            id
+        );
         assert_eq!(
             r.answer(&id, other, None, true, false, now),
             Err(ReviewError::OtherVault)
         );
-        assert_eq!(r.get(&id, other, now), Err(ReviewError::OtherVault));
-        assert_eq!(r.get(&id, v, now).unwrap().name, "one");
+        assert_eq!(
+            r.get(&id, other, Some("chat-1"), now),
+            Err(ReviewError::OtherVault)
+        );
+        assert_eq!(r.get(&id, v, Some("chat-1"), now).unwrap().name, "one");
         r.answer(&id, v, Some("chat-1".into()), true, false, now)
             .unwrap();
         // other files, or another vault, do not use it; the same files do, once
@@ -305,17 +360,68 @@ mod tests {
         assert!(r.consume(v, "aaaa1111", Some("chat-1"), now));
         assert!(!r.consume(v, "aaaa1111", Some("chat-1"), now), "one use");
         // an approval that cannot say its chat is refused and the card stays
-        let id2 = r.submit(v, "9999aaaa", preview("two"), None, now);
+        let id2 = r.submit(v, "chat-1", "9999aaaa", preview("two"), None, now);
         assert_eq!(
             r.answer(&id2, v, None, true, false, now),
             Err(ReviewError::NoChat)
         );
-        assert!(r.get(&id2, v, now).is_ok());
+        assert!(r.get(&id2, v, Some("chat-1"), now).is_ok());
         // answering twice is gone
         assert_eq!(
-            r.answer(&id, v, Some("c".into()), true, false, now),
+            r.answer(&id, v, Some("chat-1".into()), true, false, now),
             Err(ReviewError::Gone)
         );
+    }
+
+    #[test]
+    fn a_card_belongs_to_the_chat_that_raised_it() {
+        let r = Reviews::default();
+        let v = Path::new("/v");
+        let now = Instant::now();
+        let id = r.submit(v, "chat-1", "aaaa1111", preview("one"), None, now);
+        // another chat neither sees, answers nor opens it, and a request with no chat matches none
+        assert_eq!(
+            r.get(&id, v, Some("chat-2"), now),
+            Err(ReviewError::OtherChat)
+        );
+        assert_eq!(r.get(&id, v, None, now), Err(ReviewError::NoChat));
+        for allow in [true, false] {
+            assert_eq!(
+                r.answer(&id, v, Some("chat-2".into()), allow, false, now),
+                Err(ReviewError::OtherChat)
+            );
+            assert_eq!(
+                r.answer(&id, v, None, allow, false, now),
+                Err(ReviewError::NoChat)
+            );
+        }
+        assert!(r.has_open(v, "chat-1", now));
+        // the same files asked by another chat are another card, not a view of the first
+        let other = r.submit(v, "chat-2", "aaaa1111", preview("one"), None, now);
+        assert_ne!(other, id);
+        assert!(r.is_pending(v, "chat-2", "aaaa1111", now));
+        assert!(!r.is_pending(v, "chat-3", "aaaa1111", now));
+        // an answer closes only its own chat's card
+        r.answer(&id, v, Some("chat-1".into()), false, false, now)
+            .unwrap();
+        assert!(!r.has_open(v, "chat-1", now));
+        assert!(r.has_open(v, "chat-2", now));
+        assert!(!r.has_open(Path::new("/w"), "chat-2", now), "another vault");
+        // an expired card is not open
+        assert!(!r.has_open(v, "chat-2", now + PENDING_TTL + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_chat_that_ended_takes_its_cards_with_it() {
+        let r = Reviews::default();
+        let v = Path::new("/v");
+        let now = Instant::now();
+        let gone = r.submit(v, "chat-1", "aaaa1111", preview("one"), None, now);
+        r.submit(v, "chat-2", "bbbb2222", preview("two"), None, now);
+        r.close_chat(v, "chat-1");
+        assert!(!r.has_open(v, "chat-1", now));
+        assert_eq!(r.get(&gone, v, Some("chat-1"), now), Err(ReviewError::Gone));
+        assert!(r.has_open(v, "chat-2", now));
     }
 
     #[test]
@@ -323,17 +429,18 @@ mod tests {
         let r = Reviews::default();
         let v = Path::new("/v");
         let now = Instant::now();
-        let id = r.submit(v, "dddd0000", preview("no"), None, now);
-        r.answer(&id, v, None, false, false, now).unwrap();
+        let id = r.submit(v, "chat-1", "dddd0000", preview("no"), None, now);
+        r.answer(&id, v, Some("chat-1".into()), false, false, now)
+            .unwrap();
         assert!(!r.consume(v, "dddd0000", None, now));
         assert_eq!(r.counts(), (0, 0));
-        let id = r.submit(v, "eeee0000", preview("yes"), None, now);
-        r.answer(&id, v, Some("c".into()), true, false, now)
+        let id = r.submit(v, "chat-1", "eeee0000", preview("yes"), None, now);
+        r.answer(&id, v, Some("chat-1".into()), true, false, now)
             .unwrap();
         // a call that does not know its chat spends nothing, and the ticket stays for the chat
         assert!(!r.consume(v, "eeee0000", None, now));
         assert!(!r.consume(v, "eeee0000", Some("other"), now));
-        assert!(r.consume(v, "eeee0000", Some("c"), now));
+        assert!(r.consume(v, "eeee0000", Some("chat-1"), now));
     }
 
     #[test]
@@ -347,23 +454,26 @@ mod tests {
             "hash",
             &[],
         ));
-        let id = r.submit(v, "11110000", preview("run"), offer.clone(), now);
+        let id = r.submit(v, "chat-1", "11110000", preview("run"), offer.clone(), now);
         assert_eq!(
-            r.answer(&id, v, Some("c".into()), true, true, now),
+            r.answer(&id, v, Some("chat-1".into()), true, true, now),
             Ok(offer.clone())
         );
         // not ticked, or denied: nothing to record
-        let id = r.submit(v, "11110001", preview("run"), offer.clone(), now);
+        let id = r.submit(v, "chat-1", "11110001", preview("run"), offer.clone(), now);
         assert_eq!(
-            r.answer(&id, v, Some("c".into()), true, false, now),
+            r.answer(&id, v, Some("chat-1".into()), true, false, now),
             Ok(None)
         );
-        let id = r.submit(v, "11110002", preview("run"), offer, now);
-        assert_eq!(r.answer(&id, v, None, false, true, now), Ok(None));
-        // a write offers none
-        let id = r.submit(v, "11110003", preview("w"), None, now);
+        let id = r.submit(v, "chat-1", "11110002", preview("run"), offer, now);
         assert_eq!(
-            r.answer(&id, v, Some("c".into()), true, true, now),
+            r.answer(&id, v, Some("chat-1".into()), false, true, now),
+            Ok(None)
+        );
+        // a write offers none
+        let id = r.submit(v, "chat-1", "11110003", preview("w"), None, now);
+        assert_eq!(
+            r.answer(&id, v, Some("chat-1".into()), true, true, now),
             Ok(None)
         );
     }
@@ -373,11 +483,12 @@ mod tests {
         let r = Reviews::default();
         let v = Path::new("/v");
         let t0 = Instant::now();
-        let id = r.submit(v, "ffff0000", preview("old"), None, t0);
+        let id = r.submit(v, "chat-1", "ffff0000", preview("old"), None, t0);
         let later = t0 + PENDING_TTL + Duration::from_secs(1);
-        assert_eq!(r.get(&id, v, later), Err(ReviewError::Gone));
-        let id = r.submit(v, "ffff1111", preview("t"), None, t0);
-        r.answer(&id, v, Some("c".into()), true, false, t0).unwrap();
+        assert_eq!(r.get(&id, v, Some("chat-1"), later), Err(ReviewError::Gone));
+        let id = r.submit(v, "chat-1", "ffff1111", preview("t"), None, t0);
+        r.answer(&id, v, Some("chat-1".into()), true, false, t0)
+            .unwrap();
         assert!(!r.consume(
             v,
             "ffff1111",
@@ -385,7 +496,7 @@ mod tests {
             t0 + TICKET_TTL + Duration::from_secs(1)
         ));
         for i in 0..(MAX_PENDING + 10) {
-            r.submit(v, &format!("{i:08x}"), preview("n"), None, t0);
+            r.submit(v, "chat-1", &format!("{i:08x}"), preview("n"), None, t0);
         }
         assert_eq!(r.counts().0, MAX_PENDING);
     }

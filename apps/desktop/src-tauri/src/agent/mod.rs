@@ -17,6 +17,7 @@ pub mod binary;
 mod boundary_tests;
 pub mod branch;
 pub mod branch_notes;
+pub mod card_note;
 pub mod changes;
 pub mod chat_store;
 pub mod claude_adapter;
