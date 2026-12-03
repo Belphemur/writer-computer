@@ -42,6 +42,19 @@ pub fn remote_url(root: &Path, name: &str) -> Result<Option<String>> {
         .map(|u| u.to_bstring().to_string()))
 }
 
+/// The URL git pushes remote `name` to: `pushurl` or the fetch URL, `url.<base>.insteadOf` and
+/// `pushInsteadOf` applied. `None` when there is no such remote.
+pub fn remote_push_url(root: &Path, name: &str) -> Result<Option<String>> {
+    let repo = open_gix(root)?;
+    let remote = match repo.try_find_remote(name) {
+        None => return Ok(None),
+        Some(found) => found.map_err(git)?,
+    };
+    Ok(remote
+        .url(gix::remote::Direction::Push)
+        .map(|u| u.to_bstring().to_string()))
+}
+
 /// Links `url` as remote `name` (`git remote add`, or `set-url` when it is there): the URL is
 /// stored as written, never rewritten, and a new remote gets git's default fetch refspec. A
 /// change goes into the section that holds the `url` (never a second one beside it). A remote

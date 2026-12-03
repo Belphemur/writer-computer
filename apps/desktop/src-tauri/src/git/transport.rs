@@ -9,9 +9,12 @@
 //! English fragments only. HTTPS credentials come from Writer's own binary registered per call as
 //! the ONLY credential helper (`-c credential.helper=` resets the user's list first, so git's
 //! `store` after a success never hands Writer's token to the user's helpers), and only when Writer
-//! has a credential for the vault (a saved token, or a forge CLI source); otherwise git runs
-//! with the user's own helpers untouched. The helper's command line names the binary, the source
-//! (`token`, `gh` or `fj`), the keychain service and the host the token was saved for, never a token.
+//! has a credential for the vault (a saved token, or a forge CLI source) and the remote is `https`;
+//! otherwise git runs with the user's own helpers untouched. The helper holds no secret and its
+//! command line names only the binary: this process vouches for the git child it starts
+//! (`vouch.rs`, [`Exec::run_git`]). A helper-carrying call is hardened first (`guard.rs`: the
+//! inherited `GIT_*` and proxy/TLS environment removed, `GIT_ALLOW_PROTOCOL=https`, `-c` pins) and
+//! not run at all when the repository's configuration runs programs or redirects requests.
 //! SSH is the user's agent, untouched.
 //!
 //! Errors are classified once ([`classify`]) into a short line and sanitized details: URLs lose
@@ -19,6 +22,8 @@
 
 use super::config_write;
 use super::forge::{self, Forge};
+use super::guard;
+use super::vouch;
 use crate::features::scope::Spawner;
 use crate::process_run::{run as run_bounded, RunOptions};
 pub use crate::process_run::{Output, RunError};
@@ -33,6 +38,8 @@ pub const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 pub const PUSH_TIMEOUT: Duration = Duration::from_secs(120);
 pub const QUICK_TIMEOUT: Duration = Duration::from_secs(15);
 /// A large-file transfer may legitimately take long (the app's close-time sync caps every call).
+/// How much a probe's output may be: the configuration of a repository is a few KiB.
+pub const PROBE_CAP: u64 = 1 << 20;
 pub const LFS_TIMEOUT: Duration = Duration::from_secs(1800);
 
 /// Where git and gh run: the scope's process starter and, for tests, directories searched first
@@ -51,6 +58,15 @@ pub struct Exec {
     /// Where `git-lfs` is installed, looked up once (the login shell is not free). Its folder is
     /// on every child's `PATH`, so git's own hooks (`pre-push`) find the tool too.
     lfs_dir: std::sync::Arc<std::sync::OnceLock<Option<PathBuf>>>,
+    /// Where a git run's credential vouch reads secrets and the process table (tests give fakes;
+    /// `None` is the keychain and the system's).
+    vouch_ports: Option<vouch::Ports>,
+    /// May this runner vouch at all? The headless CLI never does: it takes the caller's
+    /// environment, `PATH` and `git`, so a helper-carrying call there is refused.
+    vouch_allowed: bool,
+    /// The most a probe's output may be (git's own listing of the configuration): a probe that
+    /// reaches it is refused, never read as a prefix.
+    probe_cap: u64,
 }
 
 impl Exec {
@@ -62,7 +78,30 @@ impl Exec {
             env: Vec::new(),
             deadline: None,
             lfs_dir: Default::default(),
+            vouch_ports: None,
+            vouch_allowed: true,
+            probe_cap: PROBE_CAP,
         }
+    }
+
+    /// This runner never vouches: a helper-carrying call is refused ([`LOGIN_NEEDS_APP`]). The
+    /// headless `writer git:*` runs with the caller's environment and `git`, which Writer cannot
+    /// vouch for.
+    pub fn without_vouch(mut self) -> Exec {
+        self.vouch_allowed = false;
+        self
+    }
+
+    /// A smaller cap on a probe's output (tests).
+    pub fn with_probe_cap(mut self, cap: u64) -> Exec {
+        self.probe_cap = cap;
+        self
+    }
+
+    /// The secrets and process table the credential vouch uses (tests).
+    pub fn with_vouch_ports(mut self, ports: vouch::Ports) -> Exec {
+        self.vouch_ports = Some(ports);
+        self
     }
 
     /// Every call ends by `deadline` at the latest, whatever its own timeout: one budget for a
@@ -168,14 +207,27 @@ impl Exec {
         cmd
     }
 
-    /// `git` in `root`, with `core.quotepath=off` and, when given, Writer's credential helper.
-    pub fn git(&self, root: &Path, helper: Option<&Helper>, args: &[&str]) -> Command {
+    /// `git` in `root`, with `core.quotepath=off` and, when given, Writer's credential helper. A
+    /// helper-carrying command is hardened ([`guard`]: the inherited environment scrubbed, the
+    /// protocols limited to https, the `-c` pins) and is run only by [`Exec::run_git`], which
+    /// checks the configuration and vouches for it.
+    pub(super) fn git(&self, root: &Path, helper: Option<&Helper>, args: &[&str]) -> Command {
         let program = self.git_program();
         let mut cmd = self.command(&program, Some(root));
-        cmd.args(["-c", "core.quotepath=off"]);
         if let Some(h) = helper {
+            guard::scrub(&mut cmd);
+            // what the runner itself was given (a test's isolated HOME) is scrubbed too: only the
+            // names `guard::extra_allowed` lets through survive. What Writer pins goes last.
+            cmd.envs(
+                self.env
+                    .iter()
+                    .filter(|(k, _)| guard::extra_allowed(k))
+                    .map(|(k, v)| (k, v)),
+            );
+            guard::pin_env(&mut cmd);
             cmd.args(h.config_args());
         }
+        cmd.args(["-c", "core.quotepath=off"]);
         cmd.args(args);
         cmd
     }
@@ -206,17 +258,11 @@ impl Exec {
         self.lfs_dir().is_some()
     }
 
-    /// `git lfs <args>` in `root`. `endpoint` pins the LFS server to the remote's own
+    /// The arguments of `git lfs <args>`: `endpoint` pins the LFS server to the remote's own
     /// (`-c lfs.url`, which outranks the repository's `.lfsconfig`: a vault file must not be able
     /// to send the credentials Writer's helper answers with to another host).
-    pub fn git_lfs(
-        &self,
-        root: &Path,
-        helper: Option<&Helper>,
-        endpoint: Option<&str>,
-        args: &[&str],
-    ) -> Command {
-        let pins: Vec<String> = endpoint
+    fn lfs_args(endpoint: Option<&str>, args: &[&str]) -> Vec<String> {
+        let mut all: Vec<String> = endpoint
             .map(|e| {
                 vec![
                     "-c".into(),
@@ -226,10 +272,37 @@ impl Exec {
                 ]
             })
             .unwrap_or_default();
-        let mut all: Vec<&str> = pins.iter().map(String::as_str).collect();
-        all.push("lfs");
-        all.extend_from_slice(args);
+        all.push("lfs".into());
+        all.extend(args.iter().map(|a| a.to_string()));
+        all
+    }
+
+    /// `git lfs <args>` in `root` ([`Exec::lfs_args`]), unvouched (tests build commands with it).
+    #[cfg(test)]
+    pub(super) fn git_lfs(
+        &self,
+        root: &Path,
+        helper: Option<&Helper>,
+        endpoint: Option<&str>,
+        args: &[&str],
+    ) -> Command {
+        let all = Self::lfs_args(endpoint, args);
+        let all: Vec<&str> = all.iter().map(String::as_str).collect();
         self.git(root, helper, &all)
+    }
+
+    /// [`Exec::run_git`] for `git lfs <args>`.
+    pub fn run_git_lfs(
+        &self,
+        root: &Path,
+        helper: Option<&Helper>,
+        endpoint: Option<&str>,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<Output, TransportError> {
+        let all = Self::lfs_args(endpoint, args);
+        let all: Vec<&str> = all.iter().map(String::as_str).collect();
+        self.run_git(root, helper, &all, timeout)
     }
 
     /// Any other tool with the same environment (`xcode-select`).
@@ -289,11 +362,209 @@ impl Exec {
         timeout: Duration,
         stdin: Option<Vec<u8>>,
     ) -> Result<Output, RunError> {
+        self.run_inner(what, cmd, timeout, stdin, None)
+    }
+
+    /// `git <args>` in `root`, run to its end: THE seam for every network call. Without a `helper`
+    /// it is an ordinary call. With one, this process builds the hardened command
+    /// ([`Exec::git`]), reads the repository's effective configuration and does not run git at all
+    /// when it holds a key that runs a program or redirects the request ([`guard::refusal_from`], over git's own listing), and
+    /// otherwise vouches for the git child it starts ([`vouch::Vouch`]): the socket and the nonce
+    /// reach THAT child's environment only and are gone when the run ends. The helper process
+    /// answers nothing without them, and the secrets are read here, never there.
+    pub fn run_git(
+        &self,
+        root: &Path,
+        helper: Option<&Helper>,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<Output, TransportError> {
+        let Some(helper) = helper else {
+            let cmd = self.git(root, None, args);
+            let what = describe(&cmd);
+            return self.run_named(&what, cmd, timeout, None).map_err(run_error);
+        };
+        if !self.vouch_allowed {
+            return Err(TransportError::new(
+                Kind::Other,
+                LOGIN_NEEDS_APP,
+                String::new(),
+            ));
+        }
+        // git itself decides, through the hardened command the call will use: where the remote
+        // really goes, and what the configuration holds
+        let https = |args: &[&str]| -> Result<bool, TransportError> {
+            let out = self.probe(root, helper, args)?;
+            Ok(out.ok() && https_host(out.stdout.trim()).is_some())
+        };
+        if !(https(&["remote", "get-url", REMOTE])?
+            && https(&["remote", "get-url", "--push", REMOTE])?)
+        {
+            // not https as git will use it: no helper, no vouch, the user's own setup
+            let cmd = self.git(root, None, args);
+            let what = describe(&cmd);
+            return self.run_named(&what, cmd, timeout, None).map_err(run_error);
+        }
+        let (listing, watched) = match self.read_config(root, helper)? {
+            Ok(read) => read,
+            Err(line) => {
+                log::warn!(target: "git", "git {}: {line}", args.first().copied().unwrap_or(""));
+                return Err(TransportError::new(Kind::Other, &line, String::new()));
+            }
+        };
+        if let Some(line) = guard::refusal_from(listing.as_bytes()) {
+            log::warn!(target: "git", "git {}: {line}", args.first().copied().unwrap_or(""));
+            return Err(TransportError::new(Kind::Other, &line, String::new()));
+        }
+        let cmd = self.git(root, Some(helper), args);
+        let what = describe(&cmd);
+        self.run_vouched(cmd, &what, helper, timeout, watched)
+    }
+
+    /// A read-only question to git through the hardened command of a helper-carrying call. Output
+    /// that fills the cap may have more behind it: refused.
+    fn probe(&self, root: &Path, helper: &Helper, args: &[&str]) -> Result<Output, TransportError> {
+        let cmd = self.git(root, Some(helper), args);
+        let what = describe(&cmd);
+        let timeout = self.budget(QUICK_TIMEOUT).map_err(run_error)?;
+        let started = Instant::now();
+        let result = run_bounded(
+            &self.spawner,
+            cmd,
+            &RunOptions::new(timeout).max_out(self.probe_cap),
+        );
+        log_call(&what, started.elapsed(), &result);
+        let out = result.map_err(run_error)?;
+        if out.stdout.len() as u64 >= self.probe_cap {
+            let line = guard::refusal_line("config too large");
+            return Err(TransportError::new(Kind::Other, &line, String::new()));
+        }
+        Ok(out)
+    }
+
+    /// An environment variable as the hardened git will see it: the runner's own extra (only what
+    /// [`guard::extra_allowed`] lets through) or, for a name that is not scrubbed, the process's.
+    fn child_var(&self, name: &str) -> Option<std::ffi::OsString> {
+        if guard::extra_allowed(name) {
+            self.var(name)
+        } else {
+            None
+        }
+    }
+
+    /// git's own listing of the configuration the hardened call will read, and the state of every
+    /// file it came from. The files are recorded, the listing read, and the files recorded again:
+    /// the listing is only believed when they are the same, so what the check decides on is what
+    /// the vouch then guards (`Watched`, compared before every answer). `Err(line)` is a refusal.
+    pub(super) fn read_config(
+        &self,
+        root: &Path,
+        helper: &Helper,
+    ) -> Result<Result<(String, guard::Watched), String>, TransportError> {
+        let unreadable = || Ok(Err(guard::refusal_line("config unreadable")));
+        let list = ["config", "--list", "--show-scope", "--show-origin", "-z"];
+        let paths = self.probe(
+            root,
+            helper,
+            &[
+                "rev-parse",
+                "--git-path",
+                "config",
+                "--git-path",
+                "config.worktree",
+            ],
+        )?;
+        if !paths.ok() {
+            return unreadable();
+        }
+        let git_paths: Vec<PathBuf> = paths
+            .stdout
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| root.join(l))
+            .collect();
+        let home = self.child_var("HOME").map(PathBuf::from);
+        let xdg = self.child_var("XDG_CONFIG_HOME").map(PathBuf::from);
+        let global = self.child_var("GIT_CONFIG_GLOBAL").map(PathBuf::from);
+        let no_system = self.child_var("GIT_CONFIG_NOSYSTEM").is_some();
+        let seed = guard::default_files(
+            home.as_deref(),
+            xdg.as_deref(),
+            global.as_deref(),
+            no_system,
+            &git_paths,
+        );
+        // a first listing only to learn which files there are
+        let first = self.probe(root, helper, &list)?;
+        if !first.ok() {
+            return unreadable();
+        }
+        let mut files = guard::config_paths(first.stdout.as_bytes(), root, home.as_deref());
+        files.extend(seed);
+        files.sort();
+        files.dedup();
+        let before = guard::Watched::record(&files);
+        let listing = self.probe(root, helper, &list)?;
+        if !listing.ok() {
+            return unreadable();
+        }
+        // a file the listing names that was not recorded before it was read
+        let named = guard::config_paths(listing.stdout.as_bytes(), root, home.as_deref());
+        if named.iter().any(|p| !files.contains(p)) {
+            return Ok(Err(guard::refusal_line("config changed")));
+        }
+        let after = guard::Watched::record(&files);
+        if before != after {
+            return Ok(Err(guard::refusal_line("config changed")));
+        }
+        Ok(Ok((listing.stdout, after)))
+    }
+
+    /// `cmd` run to its end with this process vouching for it ([`vouch::Vouch`]); the checks of
+    /// [`Exec::run_git`] are the caller's.
+    pub(super) fn run_vouched(
+        &self,
+        mut cmd: Command,
+        what: &str,
+        helper: &Helper,
+        timeout: Duration,
+        watched: guard::Watched,
+    ) -> Result<Output, TransportError> {
+        let ports = self
+            .vouch_ports
+            .clone()
+            .unwrap_or_else(|| vouch::Ports::system(helper));
+        let vouch =
+            vouch::Vouch::start_watching(&self.spawner, helper, ports, watched).map_err(|e| {
+                let line = if e.kind() == std::io::ErrorKind::Unsupported {
+                    "Git sync over HTTPS with a login is not supported on this system".to_string()
+                } else {
+                    "Git failed".to_string()
+                };
+                TransportError::new(Kind::Other, &line, e.kind().to_string())
+            })?;
+        vouch.apply(&mut cmd);
+        // `vouch` outlives the run: it drops (and removes the socket) when this returns
+        self.run_inner(what, cmd, timeout, None, Some(vouch.on_spawn()))
+            .map_err(run_error)
+    }
+
+    fn run_inner(
+        &self,
+        what: &str,
+        cmd: Command,
+        timeout: Duration,
+        stdin: Option<Vec<u8>>,
+        on_spawn: Option<std::sync::Arc<dyn Fn(u32) + Send + Sync>>,
+    ) -> Result<Output, RunError> {
         let timeout = self.budget(timeout)?;
         let started = Instant::now();
         let mut opts = RunOptions::new(timeout);
         if let Some(bytes) = stdin {
             opts = opts.stdin_bytes(bytes);
+        }
+        if let Some(hook) = on_spawn {
+            opts = opts.on_spawn(hook);
         }
         let result = run_bounded(&self.spawner, cmd, &opts);
         log_call(what, started.elapsed(), &result);
@@ -426,7 +697,7 @@ pub enum Source {
 }
 
 impl Source {
-    /// The name in the helper's command line and in `.writer/git/state.json`.
+    /// The name in `.writer/git/state.json` (and `writer git:*` output).
     pub fn arg(self) -> &'static str {
         match self {
             Source::Token => "token",
@@ -469,7 +740,8 @@ impl Helper {
     }
 
     /// The helper of the vault at `root`, `None` when Writer has no credential for it (source
-    /// `token` with no token saved): git then runs with the user's own helpers alone.
+    /// `token` with no token saved) or its remote is not `https`: git then runs with the user's
+    /// own helpers alone.
     pub fn for_vault(
         root: &Path,
         exe: PathBuf,
@@ -477,7 +749,10 @@ impl Helper {
         token_saved: bool,
     ) -> Option<Helper> {
         let source = super::state::credential_source(root);
-        (source != Source::Token || token_saved).then(|| Helper {
+        // the helper only ever answers https: a remote of any other kind runs with the user's own
+        // setup (ssh agent), untouched
+        let https = https_remote(root);
+        (https && (source != Source::Token || token_saved)).then(|| Helper {
             exe,
             source,
             service,
@@ -485,28 +760,44 @@ impl Helper {
         })
     }
 
-    /// `-c credential.helper= -c credential.helper=!'<exe>' git-credential --source token
-    /// --service <service> --host <host>`: the empty value clears the user's helpers for this call
-    /// (git would otherwise `store` our token in them), then Writer's is the one helper; git
-    /// appends the operation (`get`). No token, only where to find it.
-    pub fn config_args(&self) -> Vec<String> {
-        let mut helper = format!(
-            "credential.helper=!{} {} --source {} --service {}",
-            shell_quote(&self.exe.to_string_lossy()),
-            CREDENTIAL_ARG,
-            self.source.arg(),
-            shell_quote(&self.service)
-        );
-        if let Some(host) = &self.host {
-            helper.push_str(&format!(" --host {}", shell_quote(host)));
-        }
+    /// `-c credential.helper= -c credential.helper=!'<exe>' git-credential` and the [`guard::PINS`]:
+    /// the empty value clears the user's helpers for this call (git would otherwise `store` our
+    /// token in them), then Writer's is the one helper; git appends the operation (`get`). The
+    /// helper holds no secret and reads none: it asks the process that started git
+    /// ([`Exec::run_git`], `vouch.rs`), which knows the source and the host, so the command line
+    /// names only the binary. Only [`Exec::git`] adds these, for a call that [`Exec::run_git`]
+    /// then vouches for.
+    pub(super) fn config_args(&self) -> Vec<String> {
         vec![
             "-c".into(),
             "credential.helper=".into(),
             "-c".into(),
-            helper,
+            format!(
+                "credential.helper=!{} {}",
+                shell_quote(&self.exe.to_string_lossy()),
+                CREDENTIAL_ARG
+            ),
         ]
+        .into_iter()
+        .chain(
+            guard::PINS
+                .iter()
+                .flat_map(|p| ["-c".to_string(), p.to_string()]),
+        )
+        .collect()
     }
+}
+
+/// Is the remote reached over `https` as git will use it, `url.<base>.insteadOf` and
+/// `pushInsteadOf` applied, for fetch and for push? Only then does the helper get registered and
+/// the guard apply: any other effective URL (an ssh rewrite, say) runs with the user's own setup
+/// and no vouch, since no token is involved.
+pub fn https_remote(root: &Path) -> bool {
+    let https = |url: Result<Option<String>, _>| {
+        url.ok().flatten().is_some_and(|u| https_host(&u).is_some())
+    };
+    https(config_write::remote_url(root, REMOTE))
+        && https(config_write::remote_push_url(root, REMOTE))
 }
 
 /// The host of an `https` remote URL (lower case, no user, port kept), `None` for any other kind.
@@ -516,6 +807,9 @@ pub fn https_host(url: &str) -> Option<String> {
     let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
+
+/// What a helper-carrying call says where it cannot be vouched for (the headless CLI).
+pub const LOGIN_NEEDS_APP: &str = "Open Writer to sync with your login";
 
 /// The first argument of Writer's binary in credential-helper mode.
 pub const CREDENTIAL_ARG: &str = "git-credential";
@@ -749,9 +1043,7 @@ impl Transport<'_> {
     }
 
     fn run(&self, args: &[&str], timeout: Duration) -> Result<Output, TransportError> {
-        self.exec
-            .run(self.exec.git(self.root, self.helper, args), timeout)
-            .map_err(run_error)
+        self.exec.run_git(self.root, self.helper, args, timeout)
     }
 
     fn fail(&self, out: &Output) -> TransportError {
@@ -822,10 +1114,13 @@ impl Transport<'_> {
 
     fn lfs_run(&self, args: &[&str]) -> Result<(), TransportError> {
         let endpoint = self.remote_url().as_deref().and_then(lfs_endpoint);
-        let cmd = self
-            .exec
-            .git_lfs(self.root, self.helper, endpoint.as_deref(), args);
-        let out = self.exec.run(cmd, LFS_TIMEOUT).map_err(run_error)?;
+        let out = self.exec.run_git_lfs(
+            self.root,
+            self.helper,
+            endpoint.as_deref(),
+            args,
+            LFS_TIMEOUT,
+        )?;
         if out.ok() {
             return Ok(());
         }

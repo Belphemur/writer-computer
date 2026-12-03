@@ -12,21 +12,25 @@ use std::path::PathBuf;
 
 const PLANTED: &str = "ghp_PLANTED_token_9f8e7d6c5b4a";
 
-/// `cli_token` answers for whichever forge CLI the source names (the table's functions are the
-/// real ones; here only the token's origin is replaced).
-fn ask(args: &[&str], request: &str, token: Option<&str>, cli_token: Option<&str>) -> String {
-    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+/// What the vouching process answers for a helper bound as `(source, host, operation)`.
+/// `token` is the secret, `cli_token` answers for whichever forge CLI the source names (the
+/// table's functions are the real ones; here only the token's origin is replaced).
+fn ask(
+    (source, host, op): (&str, Option<&str>, &str),
+    request: &str,
+    token: Option<&str>,
+    cli_token: Option<&str>,
+) -> String {
     let (token, cli_token) = (token.map(str::to_string), cli_token.map(str::to_string));
     let (t, c) = (|| token.clone(), |_: &Forge, _: &str| cli_token.clone());
-    let mut out = Vec::new();
-    let code = run(
-        &args,
-        Cursor::new(request.as_bytes().to_vec()),
-        &mut out,
+    answer(
+        op,
+        &parse_request(Cursor::new(request.as_bytes().to_vec())),
+        Source::parse(source).unwrap(),
+        host,
         &Lookup { token: &t, cli: &c },
-    );
-    assert_eq!(code, 0);
-    String::from_utf8(out).unwrap()
+    )
+    .unwrap_or_default()
 }
 
 const GITHUB: &str = "protocol=https\nhost=github.com\nusername=me\n\n";
@@ -35,7 +39,7 @@ const GITHUB_REQ: &str = "protocol=https\nhost=github.com\n\n";
 #[test]
 fn the_token_source_answers_get_over_https() {
     let out = ask(
-        &["--source", "token", "--host", "github.com", "get"],
+        ("token", Some("github.com"), "get"),
         GITHUB,
         Some(PLANTED),
         None,
@@ -43,7 +47,7 @@ fn the_token_source_answers_get_over_https() {
     assert_eq!(out, format!("username=me\npassword={PLANTED}\n\n"));
     // no username in the request: a fixed one
     let out = ask(
-        &["--source", "token", "--host", "git.example.test", "get"],
+        ("token", Some("git.example.test"), "get"),
         "protocol=https\nhost=git.example.test\n\n",
         Some("t0ken"),
         None,
@@ -56,7 +60,7 @@ fn the_token_answers_only_the_host_it_was_saved_for() {
     let other = "protocol=https\nhost=evil.example\n\n";
     assert_eq!(
         ask(
-            &["--source", "token", "--host", "github.com", "get"],
+            ("token", Some("github.com"), "get"),
             other,
             Some(PLANTED),
             None
@@ -64,10 +68,7 @@ fn the_token_answers_only_the_host_it_was_saved_for() {
         ""
     );
     // no recorded host: no answer at all
-    assert_eq!(
-        ask(&["--source", "token", "get"], GITHUB, Some(PLANTED), None),
-        ""
-    );
+    assert_eq!(ask(("token", None, "get"), GITHUB, Some(PLANTED), None), "");
     assert_eq!(
         transport::https_host("https://me@GitHub.com:443/o/r.git").as_deref(),
         Some("github.com:443")
@@ -79,7 +80,7 @@ fn the_token_answers_only_the_host_it_was_saved_for() {
 fn it_answers_nothing_for_store_erase_http_or_a_missing_token() {
     assert_eq!(
         ask(
-            &["--source", "token", "--host", "github.com", "store"],
+            ("token", Some("github.com"), "store"),
             GITHUB,
             Some("x"),
             None
@@ -88,7 +89,7 @@ fn it_answers_nothing_for_store_erase_http_or_a_missing_token() {
     );
     assert_eq!(
         ask(
-            &["--source", "token", "--host", "github.com", "erase"],
+            ("token", Some("github.com"), "erase"),
             GITHUB,
             Some("x"),
             None
@@ -97,7 +98,7 @@ fn it_answers_nothing_for_store_erase_http_or_a_missing_token() {
     );
     assert_eq!(
         ask(
-            &["--source", "token", "--host", "github.com", "get"],
+            ("token", Some("github.com"), "get"),
             "protocol=http\nhost=github.com\n\n",
             Some("x"),
             None
@@ -105,18 +106,13 @@ fn it_answers_nothing_for_store_erase_http_or_a_missing_token() {
         ""
     );
     assert_eq!(
-        ask(
-            &["--source", "token", "--host", "github.com", "get"],
-            GITHUB,
-            None,
-            None
-        ),
+        ask(("token", Some("github.com"), "get"), GITHUB, None, None),
         ""
     );
     // ssh never reaches a helper, but a stray request is refused
     assert_eq!(
         ask(
-            &["--source", "token", "--host", "github.com", "get"],
+            ("token", Some("github.com"), "get"),
             "protocol=ssh\nhost=github.com\n\n",
             Some("x"),
             None
@@ -127,16 +123,11 @@ fn it_answers_nothing_for_store_erase_http_or_a_missing_token() {
 
 #[test]
 fn the_gh_source_reads_the_token_at_use_and_only_for_github() {
-    let out = ask(
-        &["--source", "gh", "get"],
-        GITHUB,
-        Some("ignored"),
-        Some(PLANTED),
-    );
+    let out = ask(("gh", None, "get"), GITHUB, Some("ignored"), Some(PLANTED));
     assert_eq!(out, format!("username=me\npassword={PLANTED}\n\n"));
     assert_eq!(
         ask(
-            &["--source", "gh", "get"],
+            ("gh", None, "get"),
             "protocol=https\nhost=gitlab.com\n\n",
             None,
             Some(PLANTED)
@@ -144,14 +135,14 @@ fn the_gh_source_reads_the_token_at_use_and_only_for_github() {
         "",
         "gh's token is for GitHub only"
     );
-    assert_eq!(ask(&["--source", "gh", "get"], GITHUB, Some("t"), None), "");
+    assert_eq!(ask(("gh", None, "get"), GITHUB, Some("t"), None), "");
 }
 
 #[test]
 fn the_fj_source_answers_only_the_host_the_vault_is_bound_to() {
     let codeberg = "protocol=https\nhost=codeberg.org\nusername=me\n\n";
     let out = ask(
-        &["--source", "fj", "--host", "codeberg.org", "get"],
+        ("fj", Some("codeberg.org"), "get"),
         codeberg,
         Some("ignored"),
         Some(PLANTED),
@@ -161,7 +152,7 @@ fn the_fj_source_answers_only_the_host_the_vault_is_bound_to() {
     let loud = "protocol=https\nhost=Codeberg.ORG\n\n";
     assert_eq!(
         ask(
-            &["--source", "fj", "--host", "codeberg.org", "get"],
+            ("fj", Some("codeberg.org"), "get"),
             loud,
             None,
             Some(PLANTED)
@@ -171,7 +162,7 @@ fn the_fj_source_answers_only_the_host_the_vault_is_bound_to() {
     // another host, even a Forgejo one, gets nothing
     assert_eq!(
         ask(
-            &["--source", "fj", "--host", "codeberg.org", "get"],
+            ("fj", Some("codeberg.org"), "get"),
             "protocol=https\nhost=evil.example\n\n",
             None,
             Some(PLANTED)
@@ -179,18 +170,15 @@ fn the_fj_source_answers_only_the_host_the_vault_is_bound_to() {
         ""
     );
     // not bound to any host: no answer at all, GitHub included
+    assert_eq!(ask(("fj", None, "get"), codeberg, None, Some(PLANTED)), "");
     assert_eq!(
-        ask(&["--source", "fj", "get"], codeberg, None, Some(PLANTED)),
-        ""
-    );
-    assert_eq!(
-        ask(&["--source", "fj", "get"], GITHUB_REQ, None, Some(PLANTED)),
+        ask(("fj", None, "get"), GITHUB_REQ, None, Some(PLANTED)),
         ""
     );
     // http, store and a missing token
     assert_eq!(
         ask(
-            &["--source", "fj", "--host", "codeberg.org", "get"],
+            ("fj", Some("codeberg.org"), "get"),
             "protocol=http\nhost=codeberg.org\n\n",
             None,
             Some(PLANTED)
@@ -199,7 +187,7 @@ fn the_fj_source_answers_only_the_host_the_vault_is_bound_to() {
     );
     assert_eq!(
         ask(
-            &["--source", "fj", "--host", "codeberg.org", "store"],
+            ("fj", Some("codeberg.org"), "store"),
             codeberg,
             None,
             Some(PLANTED)
@@ -207,12 +195,7 @@ fn the_fj_source_answers_only_the_host_the_vault_is_bound_to() {
         ""
     );
     assert_eq!(
-        ask(
-            &["--source", "fj", "--host", "codeberg.org", "get"],
-            codeberg,
-            None,
-            None
-        ),
+        ask(("fj", Some("codeberg.org"), "get"), codeberg, None, None),
         ""
     );
 }
@@ -232,9 +215,6 @@ fn the_sources_are_the_tables_and_the_helper_names_them() {
         service: "svc".into(),
         host: Some("codeberg.org".into()),
     };
-    let args = h.config_args();
-    assert!(args[3].contains("--source fj"), "{args:?}");
-    assert!(args[3].ends_with("--host 'codeberg.org'"), "{args:?}");
     assert_eq!(
         h.sign_in_again().as_deref(),
         Some("Sign in again: fj auth login")
@@ -259,7 +239,7 @@ fn a_password_or_username_that_could_inject_a_protocol_line_is_no_answer() {
         // the secret token, then each forge CLI
         assert_eq!(
             ask(
-                &["--source", "token", "--host", "github.com", "get"],
+                ("token", Some("github.com"), "get"),
                 GITHUB,
                 Some(password),
                 None
@@ -275,18 +255,17 @@ fn a_password_or_username_that_could_inject_a_protocol_line_is_no_answer() {
                 Some("codeberg.org"),
             ),
         ] {
-            let mut args = vec!["--source", source];
-            if let Some(h) = host {
-                args.extend(["--host", h]);
-            }
-            args.push("get");
-            assert_eq!(ask(&args, request, None, Some(password)), "", "{source}");
+            assert_eq!(
+                ask((source, host, "get"), request, None, Some(password)),
+                "",
+                "{source}"
+            );
         }
     }
     // a username with a control character is refused the same way
     assert_eq!(
         ask(
-            &["--source", "token", "--host", "github.com", "get"],
+            ("token", Some("github.com"), "get"),
             "protocol=https\nhost=github.com\nusername=a\tb\n\n",
             Some("ok"),
             None
@@ -296,7 +275,7 @@ fn a_password_or_username_that_could_inject_a_protocol_line_is_no_answer() {
     // and an ordinary answer still goes through
     assert_eq!(
         ask(
-            &["--source", "token", "--host", "github.com", "get"],
+            ("token", Some("github.com"), "get"),
             GITHUB,
             Some("ok token"),
             None
@@ -314,10 +293,24 @@ fn the_helper_registration_names_where_the_token_is_never_the_token() {
         host: Some("github.com".into()),
     };
     let args = h.config_args();
-    // the user's helpers are cleared first, then Writer's is the only one
+    // the user's helpers are cleared first, then Writer's is the only one, and no hook runs
     assert_eq!(args[..3], ["-c", "credential.helper=", "-c"]);
-    assert!(args[3].starts_with("credential.helper=!'/Applications/Writer.app/Contents/MacOS/Writer' git-credential --source token"));
-    assert!(args[3].ends_with("--host 'github.com'"));
+    assert_eq!(
+        args[3],
+        "credential.helper=!'/Applications/Writer.app/Contents/MacOS/Writer' git-credential"
+    );
+    let pins: Vec<&str> = args[4..].iter().map(String::as_str).collect();
+    let expected: Vec<&str> = crate::git::guard::PINS
+        .iter()
+        .flat_map(|p| ["-c", *p])
+        .collect();
+    assert_eq!(pins, expected);
+    assert!(pins.contains(&"core.hooksPath=/dev/null"));
+    // nothing about where the secret lives: the helper reads no secret
+    assert!(args.iter().all(|a| !a.contains("--service")
+        && !a.contains("--source")
+        && !a.contains("--host")
+        && !a.contains("com.writer-computer")));
     assert!(args.iter().all(|a| !a.contains(PLANTED)));
     let quoted = Helper {
         exe: PathBuf::from("/Users/o'neil/Writer"),
@@ -326,15 +319,6 @@ fn the_helper_registration_names_where_the_token_is_never_the_token() {
         host: None,
     };
     assert!(quoted.config_args()[3].contains("'/Users/o'\\''neil/Writer'"));
-    assert_eq!(
-        service_of(&[
-            "--source".into(),
-            "gh".into(),
-            "--service".into(),
-            "svc".into()
-        ]),
-        Some("svc")
-    );
 }
 
 // ---- the planted token never leaks ------------------------------------------------------------------

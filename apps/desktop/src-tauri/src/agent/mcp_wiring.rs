@@ -339,11 +339,13 @@ pub const KEYCHAIN_CLI_DENIED: &[&str] = &[
     "*security -q -i*",
     "*security -v -i*",
     "*secret-tool *",
-    // Writer's own Git credential helper prints the Git token to any caller without a prompt
-    // (`writer git-credential get`), `git credential fill` runs it for the caller, and any other
-    // `git-credential-*` helper is the same kind of tool. A stopgap: see "Residual risks" in
-    // `SPECs/agent-python-sandbox-spec.md` and TODOS.md for the real fix. `git push` itself, which
-    // uses the helper to talk to the remote, is not denied.
+    // Writer's own Git credential helper (`writer git-credential get`) answers only the git child
+    // of the Writer process that started it (`git/vouch.rs`: a private socket, a nonce and a
+    // process-tree check), so a shell that runs it gets nothing. These patterns stay as defence in
+    // depth, and because any other `git-credential-*` helper (the user's own, `git credential
+    // fill` through them) is the same kind of tool: see "Residual risks" (5) in
+    // `SPECs/agent-python-sandbox-spec.md`. `git push` itself, which uses the helper to talk to
+    // the remote, is not denied.
     "*git-credential*",
     "*git credential *",
 ];

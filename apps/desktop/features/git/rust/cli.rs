@@ -598,6 +598,20 @@ fn sync_cmd(ctx: &Ctx, _args: &Args, _: &CommandSpec) -> Result<String, CliError
     headless_sync(ctx, &root)
 }
 
+/// A headless sync runs with the user's own git setup only. When the remote is reached over
+/// https and Writer holds a login for it (a saved token, or a forge CLI source) the sync needs
+/// Writer's helper, which only the running app vouches for: refused, before git starts.
+fn headless_login_check(
+    root: &std::path::Path,
+    service: String,
+    token_saved: bool,
+) -> Result<(), CliError> {
+    match Helper::for_vault(root, std::path::PathBuf::new(), service, token_saved) {
+        Some(_) => Err(CliError::fail(crate::git::transport::LOGIN_NEEDS_APP)),
+        None => Ok(()),
+    }
+}
+
 fn headless_sync(ctx: &Ctx, root: &std::path::Path) -> Result<String, CliError> {
     let data_dir = ctx.env.data_dir()?;
     let template = config::read_global_value(&data_dir, "git.commit-message")
@@ -619,7 +633,11 @@ fn headless_sync(ctx: &Ctx, root: &std::path::Path) -> Result<String, CliError> 
         out.push_str("no remote: versions only\n");
         return Ok(out);
     }
-    let exec = Exec::new(Spawner::detached());
+    // this process reads whether a token is set: nobody may attach to it or read its memory
+    crate::git::vouch::harden_process();
+    // the headless CLI never vouches (it takes the caller's environment and `git`): a sync that
+    // needs Writer's login is the app's to run
+    let exec = Exec::new(Spawner::detached()).without_vouch();
     let service =
         crate::plugin_secrets::PluginSecrets::service_name(crate::index::paths::RELEASE_IDENTIFIER);
     // only whether the token is set, never its value
@@ -628,14 +646,12 @@ fn headless_sync(ctx: &Ctx, root: &std::path::Path) -> Result<String, CliError> 
     ))
     .feature_keys_set(&[super::sync::TOKEN_KEY.to_string()])
     .is_ok_and(|k| !k.is_empty());
-    let helper = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Helper::for_vault(root, exe, service, token_saved));
+    headless_login_check(root, service, token_saved)?;
     let outcome = engine::sync(
         root,
         &engine::Options {
             exec: &exec,
-            helper: helper.as_ref(),
+            helper: None,
             secrets: Vec::new(),
             device: &dev,
             unlocked: None,
@@ -672,4 +688,45 @@ fn headless_sync(ctx: &Ctx, root: &std::path::Path) -> Result<String, CliError> 
         out.push_str(&format!("large file not downloaded: {f}\n"));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+
+    fn repo_with_remote(url: &str) -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = crate::git::test_child::env(tmp.path(), &[]);
+        let root = tmp.path().join("v");
+        std::fs::create_dir_all(&root).unwrap();
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec!["remote", "add", "origin", url],
+        ] {
+            let out = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&root)
+                .envs(env.iter().map(|(k, v)| (k, v)))
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        tmp
+    }
+
+    /// A headless sync of an https remote that needs Writer's login is refused before git starts;
+    /// one that needs none (no saved token, or a remote that is not https) goes on as before.
+    #[test]
+    fn a_headless_sync_that_needs_the_login_is_refused_and_one_that_does_not_goes_on() {
+        if !crate::git::sync::tests::have_git() {
+            return;
+        }
+        let https = repo_with_remote("https://example.invalid/o/r.git");
+        let root = https.path().join("v");
+        let err = headless_login_check(&root, "svc".into(), true).unwrap_err();
+        assert_eq!(err.text(), "Open Writer to sync with your login");
+        assert!(headless_login_check(&root, "svc".into(), false).is_ok());
+        let ssh = repo_with_remote("git@example.invalid:o/r.git");
+        assert!(headless_login_check(&ssh.path().join("v"), "svc".into(), true).is_ok());
+    }
 }

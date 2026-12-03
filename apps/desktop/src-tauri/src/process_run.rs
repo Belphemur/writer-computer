@@ -49,6 +49,18 @@ pub struct RunOptions {
     /// process it left behind (`sleep 60 &`) cannot outlive the run or hold its pipes open.
     /// Off for `git` and the like, whose helpers may be meant to stay.
     pub kill_group_on_exit: bool,
+    /// Called with the child's pid right after it is spawned (git's credential vouch records it).
+    pub on_spawn: Option<SpawnHook>,
+}
+
+/// A callback for [`RunOptions::on_spawn`].
+#[derive(Clone)]
+pub struct SpawnHook(pub std::sync::Arc<dyn Fn(u32) + Send + Sync>);
+
+impl std::fmt::Debug for SpawnHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SpawnHook")
+    }
 }
 
 impl RunOptions {
@@ -58,6 +70,7 @@ impl RunOptions {
             stdin: None,
             max_out: DEFAULT_MAX_OUT,
             kill_group_on_exit: false,
+            on_spawn: None,
         }
     }
 
@@ -79,6 +92,12 @@ impl RunOptions {
 
     pub fn kill_group_on_exit(mut self) -> Self {
         self.kill_group_on_exit = true;
+        self
+    }
+
+    /// `hook` runs with the child's pid as soon as it is spawned.
+    pub fn on_spawn(mut self, hook: std::sync::Arc<dyn Fn(u32) + Send + Sync>) -> Self {
+        self.on_spawn = Some(SpawnHook(hook));
         self
     }
 }
@@ -202,6 +221,9 @@ pub fn run_to_end(
         Err(_) if spawner.token().is_cancelled() => return Err(RunError::Cancelled),
         Err(e) => return Err(RunError::Io(e.kind().to_string())),
     };
+    if let Some(SpawnHook(hook)) = &opts.on_spawn {
+        hook(child.id());
+    }
     if let (Some(text), Some(mut si)) = (opts.stdin.clone(), child.take_stdin()) {
         // on a thread: a child that never reads must not outlive the timeout; one that exits
         // early closes the pipe and its exit status tells the story

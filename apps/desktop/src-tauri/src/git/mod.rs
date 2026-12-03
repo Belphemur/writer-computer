@@ -30,6 +30,7 @@ pub mod device;
 pub mod forge;
 pub mod forgejo;
 pub mod github;
+pub mod guard;
 pub mod history;
 pub mod ignore;
 pub mod lfs;
@@ -55,6 +56,7 @@ pub(crate) mod test_child;
 #[cfg(test)]
 mod tests;
 pub mod transport;
+pub mod vouch;
 
 pub use lfs::Lfs;
 pub use message::Change;

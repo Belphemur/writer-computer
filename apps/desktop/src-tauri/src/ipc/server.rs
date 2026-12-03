@@ -365,19 +365,17 @@ async fn accept_unix(
                 }
             },
         };
-        // Defence in depth beside the 0700 directory: only the same user. The pid is read from the
-        // same credentials (LOCAL_PEERPID on macOS, SO_PEERCRED on Linux) for `super::peer`.
-        let Ok(cred) = stream.peer_cred() else {
+        // Defence in depth beside the 0700 directory: only the same user. The pid comes from the
+        // same read (`peer::peer_of`) for `super::peer`.
+        use std::os::fd::AsRawFd;
+        let Some(cred) = super::peer::peer_of(stream.as_raw_fd()) else {
             continue;
         };
-        if cred.uid() != me {
+        if cred.uid != me {
             continue;
         }
         // the process and when it started, read now: a pid reused later is not this peer
-        let peer = cred
-            .pid()
-            .and_then(|p| u32::try_from(p).ok())
-            .map(|pid| PeerId::read(shared.procs.as_ref(), pid));
+        let peer = cred.pid.map(|pid| PeerId::read(shared.procs.as_ref(), pid));
         let Ok(permit) = limit.clone().try_acquire_owned() else {
             continue;
         };

@@ -91,29 +91,12 @@ pub fn allowed(
     agent_levels: usize,
 ) -> Allowed {
     let none = Allowed::default();
-    // the fingerprint taken at accept must be there and still be the process's
-    match (peer.started, procs.start_time(peer.pid)) {
-        (Some(then), Some(now)) if then == now => {}
-        _ => return none,
-    }
-    let peer = peer.pid;
-    // how many levels below the backend the peer is (1: its child), walking its parents
-    let mut level = 1;
-    let mut at = peer;
-    loop {
-        let Some(up) = procs.parent(at) else {
-            return none;
-        };
-        if up == backend {
-            break;
-        }
-        if up == at || up <= 1 || level >= DEPTH {
-            return none;
-        }
-        at = up;
-        level += 1;
-    }
-    let is_launcher = procs.exe(peer).is_some_and(|exe| same_file(&exe, launcher));
+    let Some(level) = level_below(procs, peer, backend) else {
+        return none;
+    };
+    let is_launcher = procs
+        .exe(peer.pid)
+        .is_some_and(|exe| same_file(&exe, launcher));
     if level == 1 {
         // a child of the backend must be Writer's own binary to be either
         return Allowed {
@@ -126,6 +109,104 @@ pub fn allowed(
     Allowed {
         agent: is_launcher && level <= agent_levels,
         shell: true,
+    }
+}
+
+/// How many levels below `ancestor` the process `peer` sits (1: its child), walking its parents:
+/// the one ancestry walker (the chat routes above and the git credential vouch,
+/// `git/vouch.rs`). `None` when anything cannot be read, when the process now at that pid is not
+/// the one the socket accepted (the start fingerprint differs or is missing), when `ancestor`
+/// is not above it within [`DEPTH`] levels: it fails closed.
+pub fn level_below(procs: &dyn Processes, peer: PeerId, ancestor: u32) -> Option<usize> {
+    // the fingerprint taken at accept must be there and still be the process's
+    match (peer.started, procs.start_time(peer.pid)) {
+        (Some(then), Some(now)) if then == now => {}
+        _ => return None,
+    }
+    let mut level = 1;
+    let mut at = peer.pid;
+    loop {
+        let up = procs.parent(at)?;
+        if up == ancestor {
+            return Some(level);
+        }
+        if up == at || up <= 1 || level >= DEPTH {
+            return None;
+        }
+        at = up;
+        level += 1;
+    }
+}
+
+/// Is the executable of `pid` the file `exe` (links followed)? `false` when either cannot be read.
+pub fn runs_file(procs: &dyn Processes, pid: u32, exe: &Path) -> bool {
+    procs.exe(pid).is_some_and(|p| same_file(&p, exe))
+}
+
+/// Who is on the other end of a connected Unix socket, as the system says.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerCred {
+    pub uid: u32,
+    /// `LOCAL_PEERPID` on macOS, `SO_PEERCRED` on Linux; `None` when the system will not say.
+    pub pid: Option<u32>,
+}
+
+/// The one reader of a socket's peer credentials, for the chat socket (`server.rs`) and the git
+/// credential vouch (`git/vouch.rs`). `None` when the system will not give even the uid.
+#[cfg(unix)]
+pub fn peer_of(fd: std::os::fd::RawFd) -> Option<PeerCred> {
+    #[cfg(target_os = "macos")]
+    {
+        let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
+        // SAFETY: both are plain integers the call fills; `fd` is a socket the caller holds.
+        if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
+            return None;
+        }
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        // SAFETY: `pid` and `len` are the size the option writes.
+        let r = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                (&mut pid as *mut libc::pid_t).cast(),
+                &mut len,
+            )
+        };
+        Some(PeerCred {
+            uid,
+            pid: (r == 0 && pid > 0).then_some(pid as u32),
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: as above, with the `ucred` the option fills.
+        let r = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        };
+        (r == 0).then_some(PeerCred {
+            uid: cred.uid,
+            pid: (cred.pid > 0).then_some(cred.pid as u32),
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = fd;
+        None
     }
 }
 

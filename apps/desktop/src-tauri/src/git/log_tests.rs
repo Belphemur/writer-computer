@@ -143,29 +143,27 @@ fn a_call_that_works_logs_its_name_and_duration_never_its_output_or_arguments() 
     assert!(git_lines(&lines).iter().all(|l| l["level"] == "INFO"));
 }
 
-/// The helper git runs for HTTPS gets the request on stdin and answers on stdout: neither is a log
-/// line, whatever the source.
+/// The vouching process answers the helper git runs for HTTPS: neither the request nor the answer
+/// is a log line, whatever the source.
 #[test]
 fn the_credential_helper_flow_logs_neither_its_request_nor_its_answer() {
     let lines = logged(|| {
         let token = || Some(TOKEN.to_string());
         let cli = |_: &Forge, _: &str| Some(TOKEN.to_string());
-        let mut out = Vec::new();
-        let args: Vec<String> = ["--source", "token", "--host", "github.com", "get"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let code = credential::run(
-            &args,
-            Cursor::new(b"protocol=https\nhost=github.com\nusername=me\n\n".to_vec()),
-            &mut out,
+        // the vouching process applies the rules and answers; the helper only relays
+        let reply = credential::answer(
+            "get",
+            &credential::parse_request(Cursor::new(
+                b"protocol=https\nhost=github.com\nusername=me\n\n".to_vec(),
+            )),
+            crate::git::transport::Source::Token,
+            Some("github.com"),
             &Lookup {
                 token: &token,
                 cli: &cli,
             },
         );
-        assert_eq!(code, 0);
-        assert!(String::from_utf8(out).unwrap().contains(TOKEN));
+        assert!(reply.unwrap().contains(TOKEN));
     });
     let all = serde_json::to_string(&lines).unwrap();
     assert!(!all.contains(TOKEN) && !all.contains("password="), "{all}");

@@ -125,7 +125,7 @@ pub(crate) fn app_path() -> String {
 pub fn login_path() -> String {
     let base = LOGIN_PATH.get_with(
         || {
-            let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty())?;
+            let shell = login_shell()?;
             run_login_shell(&shell, &["-ilc", LOGIN_SCRIPT], LOGIN_TIMEOUT)
         },
         app_path,
@@ -155,11 +155,82 @@ pub fn prepend_extra_path(base: &str, extra: Option<&str>) -> String {
 
 /* ------------------------------------------------------------------ which */
 
+/// The user's home: the account database's (`getpwuid`), never `$HOME` of the process, which a
+/// caller that starts Writer (`HOME=/tmp/x writer`) chooses. Tests honour `$HOME` (they point it
+/// at a temporary folder); `USERPROFILE` is the fallback where there is no account database.
 pub fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
+    #[cfg(unix)]
+    let account = account().map(|a| a.home);
+    #[cfg(not(unix))]
+    let account: Option<PathBuf> = None;
+    let env = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
+        .map(PathBuf::from);
+    pick(cfg!(test) || cfg!(not(unix)), account, env).filter(|p| p.is_absolute())
+}
+
+/// The user's login shell: the account database's, never `$SHELL` of the process (a caller that
+/// starts Writer chooses that one, and the shell is run to read the login `PATH`: a planted one
+/// would run and so would the `git` it finds). Tests honour `$SHELL`.
+pub fn login_shell() -> Option<String> {
+    #[cfg(unix)]
+    let account = account().map(|a| a.shell);
+    #[cfg(not(unix))]
+    let account: Option<String> = None;
+    let env = std::env::var("SHELL").ok();
+    pick(cfg!(test) || cfg!(not(unix)), account, env).filter(|s| !s.is_empty())
+}
+
+/// `env` when it is trusted and set, else the account's value.
+fn pick<T>(trust_env: bool, account: Option<T>, env: Option<T>) -> Option<T> {
+    if trust_env {
+        env.or(account)
+    } else {
+        account
+    }
+}
+
+/// The current user's entry in the account database.
+#[cfg(unix)]
+struct Account {
+    shell: String,
+    home: PathBuf,
+}
+
+#[cfg(unix)]
+fn account() -> Option<Account> {
+    use std::ffi::CStr;
+    let mut buf = vec![0u8; 4096];
+    loop {
+        // SAFETY: `pwd` and `buf` live through the call; `result` points into them when set.
+        let (rc, entry) = unsafe {
+            let mut pwd: libc::passwd = std::mem::zeroed();
+            let mut result: *mut libc::passwd = std::ptr::null_mut();
+            let rc = libc::getpwuid_r(
+                libc::geteuid(),
+                &mut pwd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            );
+            let entry = (!result.is_null() && !pwd.pw_shell.is_null() && !pwd.pw_dir.is_null())
+                .then(|| {
+                    (
+                        CStr::from_ptr(pwd.pw_shell).to_string_lossy().into_owned(),
+                        CStr::from_ptr(pwd.pw_dir).to_string_lossy().into_owned(),
+                    )
+                });
+            (rc, entry)
+        };
+        if rc == libc::ERANGE && buf.len() < (1 << 20) {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        return entry.map(|(shell, home)| Account {
+            shell,
+            home: PathBuf::from(home),
+        });
+    }
 }
 
 #[cfg(unix)]
@@ -923,6 +994,27 @@ mod tests {
         );
         assert_eq!(slow, None);
         assert!(t.elapsed() < Duration::from_secs(5), "SIGKILL on timeout");
+    }
+
+    /// A `SHELL` or `HOME` a caller planted (`SHELL=/tmp/x writer`) is not what Writer resolves: the
+    /// account database's is, whatever the process environment says.
+    #[test]
+    fn a_planted_shell_or_home_does_not_change_what_writer_resolves() {
+        assert_eq!(
+            pick(false, Some("/bin/zsh"), Some("/tmp/evil")),
+            Some("/bin/zsh")
+        );
+        assert_eq!(pick(false, None::<&str>, Some("/tmp/evil")), None);
+        // tests honour the environment (they plant their own shell and home)
+        assert_eq!(
+            pick(true, Some("/bin/zsh"), Some("/tmp/test")),
+            Some("/tmp/test")
+        );
+        #[cfg(unix)]
+        {
+            let a = account().expect("this user has an account");
+            assert!(a.home.is_absolute() && !a.shell.is_empty());
+        }
     }
 
     #[test]

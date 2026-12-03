@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Git: Writer's Git login is handed only to the Git that Writer itself started. Running Writer's credential helper from a shell, or from a program the vault's Git config or hooks start, gets nothing. A repository whose config runs programs or redirects requests is refused with a clear line. A sync with Writer closed that needs your login says "Open Writer to sync with your login".
 - Skills: Open SKILL.md opens the skill in a new tab beside Settings, and Open and Reveal work for global skills too; a failure shows on the page instead of silently reloading it. Fix skills counts the skills the agent can repair and says how many it can't (reached through a link or in .claude). A fix to a skill reached through a link reloads the chats that use it.
 - Tests: the end-to-end test build keeps secrets in memory and never touches the system keychain, so it no longer pops keychain prompts, and it refuses to start as the real app.
 - Agent: Writer's tools work even where an organization's policy blocks Writer's MCP server. Claude chats notice the block and use the `writer` command in the shell instead, with one quiet line in the chat, and those calls show as "Writer (via shell)" rows. OpenCode chats get secrets and skills as OpenCode's own tools, each tied to its chat. Every chat-bound call must come from that chat's own agent process. Settings > Agent shows the exact server entry to send to an admin, with Copy.

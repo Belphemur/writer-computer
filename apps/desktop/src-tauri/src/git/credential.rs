@@ -1,20 +1,27 @@
-//! Writer's binary as a git credential helper (ADR 2026-11-18 point 3, spec "Credentials"):
-//! `writer git-credential --source <token|gh|fj> --service <keychain service> get` speaks git's
-//! credential protocol (key=value lines on stdin, a blank line ends the request) and answers with
-//! the HTTPS password from the secret `features.git.token` or from a forge CLI's login (`gh auth
-//! token`, `fj`'s saved login), read at the moment of use and never copied. It answers only `get`,
-//! only over `https`, for the token only the host it was saved for (`--host`, recorded when the
-//! token was saved), and for a forge source only the hosts that forge's entry accepts
+//! Writer's binary as a git credential helper (ADR 2026-11-18 point 3 and its addendum
+//! 2026-12-03, spec "Credentials"): `writer git-credential get` speaks git's credential protocol
+//! (key=value lines on stdin, a blank line ends the request) but holds no secret and reads no
+//! keychain and no forge CLI. It forwards the request over the private socket named by
+//! `WRITER_GIT_CREDENTIAL`, with the nonce in `WRITER_GIT_NONCE` (both set by the Writer process
+//! that started git, for that git child only: `vouch.rs`), and prints what that process answers.
+//! Without the environment, a reachable socket or an answer it prints nothing and exits 0, so git
+//! falls through to "authentication failed".
+//!
+//! The rules of an answer ([`answer`]) run in the process that vouches, not here: only `get`,
+//! only over `https`, for the token only the host it was saved for (recorded when the token was
+//! saved), and for a forge source only the hosts that forge's entry accepts
 //! (`forge::Forge::accepts`: GitHub's hosts for `gh`, the host the user bound the vault to for
-//! `fj`). It is registered as git's only helper for Writer's calls
+//! `fj`). The helper is registered as git's only helper for Writer's calls
 //! (`transport::Helper::config_args`), so git never offers the token to the user's helpers.
 //!
-//! The answer is a [`Lookup`] away from the keychain and from the forge CLIs (the helper process has no
-//! app), so tests drive [`answer`] with plain closures. Nothing here logs.
+//! The answer is a [`Lookup`] away from the keychain and from the forge CLIs, so tests drive
+//! [`answer`] with plain closures. Nothing here logs.
 
 use super::forge::Forge;
-use super::transport::{Exec, Source};
+use super::transport::Source;
+use super::vouch;
 use std::io::{BufRead, Write};
+use std::path::Path;
 
 /// What git asked about.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -82,67 +89,55 @@ pub fn answer(
         .then(|| format!("username={username}\npassword={password}\n\n"))
 }
 
-/// The helper process: reads the request from `input`, writes the reply to `out`. Exit code 0.
-pub fn run(args: &[String], input: impl BufRead, out: &mut impl Write, lookup: &Lookup<'_>) -> u8 {
-    let mut source = Source::Token;
-    let mut host: Option<&str> = None;
-    let mut op = "";
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--source" => {
-                if let Some(s) = it.next().and_then(|v| Source::parse(v)) {
-                    source = s;
-                }
-            }
-            "--service" => {
-                it.next();
-            }
-            "--host" => host = it.next().map(String::as_str),
-            other if !other.starts_with("--") => op = other,
-            _ => {}
+/// The lines of a request that are forwarded: what identifies the server, never a secret
+/// (`password`, a refresh token) or anything else a caller could add.
+const FORWARDED: &[&str] = &["protocol", "host", "username"];
+
+/// The helper process: forwards the request on `input` to the socket `env` names and writes the
+/// answer to `out`. Exit code 0, whatever happens. `args` end with git's operation: only `get`
+/// is relayed (`store` and `erase` carry the password git just used, and the socket could by then
+/// be anyone's), and only [`FORWARDED`] lines go with it.
+pub fn run(
+    args: &[String],
+    env: impl Fn(&str) -> Option<String>,
+    input: impl BufRead,
+    out: &mut impl Write,
+) -> u8 {
+    if args.last().map(String::as_str) != Some("get") {
+        return 0;
+    }
+    let (Some(socket), Some(nonce)) = (env(vouch::ENV_SOCKET), env(vouch::ENV_NONCE)) else {
+        return 0;
+    };
+    let mut request = String::new();
+    for line in input.lines().map_while(Result::ok) {
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        if line
+            .split_once('=')
+            .is_some_and(|(k, _)| FORWARDED.contains(&k))
+        {
+            request.push_str(line);
+            request.push('\n');
         }
     }
-    let req = parse_request(input);
-    if let Some(reply) = answer(op, &req, source, host, lookup) {
+    request.push('\n');
+    if let Some(reply) = vouch::ask(Path::new(&socket), &nonce, "get", &request) {
         let _ = out.write_all(reply.as_bytes());
     }
     0
 }
 
-/// The value of `--service` in the helper's arguments.
-pub fn service_of(args: &[String]) -> Option<&str> {
-    args.windows(2)
-        .find(|w| w[0] == "--service")
-        .map(|w| w[1].as_str())
-}
-
-/// Entry of the real helper process (`main.rs`): the keychain is the secret store of the build
-/// named by `--service`, the forge CLIs run detached from any feature scope (this process has none).
+/// Entry of the real helper process (`main.rs`).
 pub fn run_process(args: &[String]) -> u8 {
-    use crate::plugin_secrets::{os_backend, PluginSecrets};
-    let service = service_of(args)
-        .map(str::to_string)
-        .unwrap_or_else(|| PluginSecrets::service_name(crate::index::paths::RELEASE_IDENTIFIER));
-    let store = PluginSecrets::new(os_backend(service));
-    let exec = Exec::new(crate::features::scope::Spawner::detached());
-    let token = || {
-        crate::features::secrets::secret_with(&store, "git", "features.git.token")
-            .ok()
-            .flatten()
-            .map(|v| v.expose().to_string())
-            .filter(|t| !t.is_empty())
-    };
-    let cli = |forge: &Forge, host: &str| (forge.token)(&exec, host);
     let stdin = std::io::stdin();
     run(
         args,
+        |k| std::env::var(k).ok(),
         stdin.lock(),
         &mut std::io::stdout(),
-        &Lookup {
-            token: &token,
-            cli: &cli,
-        },
     )
 }
 
