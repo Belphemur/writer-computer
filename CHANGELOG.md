@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Agent: Writer's shell check no longer tells the agent to use `skill_run` for a command that only calls a `writer` tool with a skill's folder as files; a command it can't read is refused with what it couldn't read (a substitution, fish syntax, an unknown `cd`) and how to write it instead.
 - Python runs and skills: a run can be granted a folder or file in your home, such as `~/.aws/config` for boto3 or `~/.kube/config`, shown on its card with a Read-only / Read and write choice (read-only by default; writing only for tool caches or folders you allow in a confirmation dialog). Keys and passwords stay secrets: files like `~/.aws/credentials` and `.env` are never granted and are hidden inside a granted folder, and `~/.ssh`, the keychains and Writer's own folders can't be granted at all. Skills list their folders in `writer-files`, and the agent can request paths when it creates a skill. Settings > Agent > Python sandbox lists the folders you allowed.
 - Agent: when you answer a card after the agent's call has stopped waiting, Writer now does the approved action itself and tells the agent the result, instead of asking it to call again; a retry while it runs opens no second card.
 - Bases: a Search field in a base's toolbar filters the current view as you type, matching the cells it shows and the file name (any order, ignoring case and accents). Cmd/Ctrl+F focuses it, Escape clears it. Summaries show a dash while you search, and nothing is saved to the `.base` file.

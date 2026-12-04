@@ -243,7 +243,7 @@
       "input": "cd $D && python3 scripts/run.py",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (empty Python code or a script path it cannot place in the vault)",
         "redirect": "run_python"
       }
     },
@@ -374,7 +374,7 @@
       "input": "python3 - <<EOF\nprint('$HOME')\nEOF",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a variable, glob or brace where the command is built)",
         "redirect": "run_python"
       }
     },
@@ -383,7 +383,7 @@
       "input": "python3 - <<EOF\n$(rm -rf x)\nEOF",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a variable, glob or brace where the command is built)",
         "redirect": "run_python"
       }
     },
@@ -690,7 +690,7 @@
       "input": "f() { python3 -c 'print(1)'; }; f",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a `( ... )` group, a `$( ... )` substitution or a backtick)",
         "redirect": "run_python"
       }
     },
@@ -699,7 +699,7 @@
       "input": "for i in 1 2; do python3 -c 'print(1)'; done",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a loop, `if`, function body or `and`/`or` chain)",
         "redirect": "run_python"
       }
     },
@@ -708,7 +708,7 @@
       "input": "if true; then python3 -c 'print(1)'; fi",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a loop, `if`, function body or `and`/`or` chain)",
         "redirect": "run_python"
       }
     },
@@ -717,7 +717,7 @@
       "input": "echo $(python3 -c 'print(1)')",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a `( ... )` group, a `$( ... )` substitution or a backtick)",
         "redirect": "run_python"
       }
     },
@@ -726,7 +726,7 @@
       "input": "echo `python3 -c 'print(1)'`",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a `( ... )` group, a `$( ... )` substitution or a backtick)",
         "redirect": "run_python"
       }
     },
@@ -735,7 +735,7 @@
       "input": "eval \"python3 -c 'print(1)'\"",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a wrapper such as eval, xargs or sudo that starts another command)",
         "redirect": "run_python"
       }
     },
@@ -744,7 +744,7 @@
       "input": "P=python3; $P -c 'print(1)'",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a variable, glob or brace where the command is built)",
         "redirect": "run_python"
       }
     },
@@ -753,7 +753,7 @@
       "input": "python3 notes/a.py $HOME",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a variable, glob or brace where the command is built)",
         "redirect": "run_python"
       }
     },
@@ -762,7 +762,7 @@
       "input": "python3 notes/*.py",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a variable, glob or brace where the command is built)",
         "redirect": "run_python"
       }
     },
@@ -771,7 +771,7 @@
       "input": "ls | xargs python3",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a wrapper such as eval, xargs or sudo that starts another command)",
         "redirect": "run_python"
       }
     },
@@ -780,7 +780,7 @@
       "input": "sudo python3 -c 'print(1)'",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a wrapper such as eval, xargs or sudo that starts another command)",
         "redirect": "run_python"
       }
     },
@@ -879,7 +879,7 @@
       "input": "python3 -c ''",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (empty Python code or a script path it cannot place in the vault)",
         "redirect": "run_python"
       }
     },
@@ -1141,7 +1141,7 @@
       "input": "f() { python3 x; }",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a `( ... )` group, a `$( ... )` substitution or a backtick)",
         "redirect": "run_python"
       }
     },
@@ -1150,8 +1150,7 @@
       "input": "echo $(cat .agents/skills/x/SKILL.md)",
       "expect": {
         "kind": "deny",
-        "reason": "Run skill scripts with skill_run (skill: <name>, script: scripts/<file>.py); the shell refuses them",
-        "redirect": "skill_run"
+        "reason": "Writer can't read this command line (a `( ... )` group, a `$( ... )` substitution or a backtick); run the command directly with plain arguments"
       }
     },
     {
@@ -1179,7 +1178,7 @@
       "input": "cat <<EOF\n$(python3 -c 'import os')\nEOF",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a `( ... )` group, a `$( ... )` substitution or a backtick)",
         "redirect": "run_python"
       }
     },
@@ -1198,7 +1197,7 @@
       "input": "python3 <(echo print)",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a `( ... )` group, a `$( ... )` substitution or a backtick)",
         "redirect": "run_python"
       }
     },
@@ -1231,7 +1230,7 @@
       "input": "py -3 x.py",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (an option it does not read)",
         "redirect": "run_python"
       }
     },
@@ -1240,7 +1239,7 @@
       "input": "/usr/bin/env -S python3 -c 1",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a wrapper such as eval, xargs or sudo that starts another command)",
         "redirect": "run_python"
       }
     },
@@ -1249,7 +1248,7 @@
       "input": "env -S 'python3 -c 1'",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a wrapper such as eval, xargs or sudo that starts another command)",
         "redirect": "run_python"
       }
     },
@@ -1314,7 +1313,7 @@
       "input": "p() { python3 \"$@\"; }; p -c 1",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a `( ... )` group, a `$( ... )` substitution or a backtick)",
         "redirect": "run_python"
       }
     },
@@ -1343,7 +1342,7 @@
       "input": "timeout 5 python3 -c 1",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a wrapper such as eval, xargs or sudo that starts another command)",
         "redirect": "run_python"
       }
     },
@@ -1352,7 +1351,7 @@
       "input": "nice python3 -c 1",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a wrapper such as eval, xargs or sudo that starts another command)",
         "redirect": "run_python"
       }
     },
@@ -1381,7 +1380,7 @@
       "input": "$'python3' -c 1",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a variable, glob or brace where the command is built)",
         "redirect": "run_python"
       }
     },
@@ -1390,7 +1389,7 @@
       "input": "python3 $'-c' 'print(1)'",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a variable, glob or brace where the command is built)",
         "redirect": "run_python"
       }
     },
@@ -1461,7 +1460,7 @@
       "input": "python3 -c \"print('$HOME')\"",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a variable, glob or brace where the command is built)",
         "redirect": "run_python"
       }
     },
@@ -1805,7 +1804,7 @@
       "input": "sh -c 'sh -c \"sh -c \\\"sh -c \\\\\\\"sh -c python3\\\\\\\"\\\"\"'",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (shell -c strings nested too deep)",
         "redirect": "run_python"
       }
     },
@@ -1884,7 +1883,7 @@
       "input": "cat .agents/skills/x/scripts/run.py | python3",
       "expect": {
         "kind": "deny",
-        "reason": "Run skill scripts with skill_run (skill: <name>, script: scripts/<file>.py); the shell refuses them",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
         "redirect": "skill_run"
       }
     },
@@ -1893,7 +1892,7 @@
       "input": "python3 < .agents/skills/x/scripts/run.py",
       "expect": {
         "kind": "deny",
-        "reason": "Run skill scripts with skill_run (skill: <name>, script: scripts/<file>.py); the shell refuses them",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
         "redirect": "skill_run"
       }
     },
@@ -1902,7 +1901,7 @@
       "input": "python3 - < .agents/skills/x/scripts/run.py",
       "expect": {
         "kind": "deny",
-        "reason": "Run skill scripts with skill_run (skill: <name>, script: scripts/<file>.py); the shell refuses them",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
         "redirect": "skill_run"
       }
     },
@@ -2074,7 +2073,7 @@
       "input": "python3 -c 1 >> $HOME/x",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a variable, glob or brace where the command is built)",
         "redirect": "run_python"
       }
     },
@@ -2103,7 +2102,7 @@
       "input": "! python3 -c 1",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a loop, `if`, function body or `and`/`or` chain)",
         "redirect": "run_python"
       }
     },
@@ -2112,7 +2111,7 @@
       "input": "{ python3 -c 1; }",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a variable, glob or brace where the command is built)",
         "redirect": "run_python"
       }
     },
@@ -2121,7 +2120,7 @@
       "input": "if true; then python3 -c 1; fi",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a loop, `if`, function body or `and`/`or` chain)",
         "redirect": "run_python"
       }
     },
@@ -2258,8 +2257,7 @@
       "input": "(cd .agents/skills/x && ./scripts/run.py)",
       "expect": {
         "kind": "deny",
-        "reason": "Run skill scripts with skill_run (skill: <name>, script: scripts/<file>.py); the shell refuses them",
-        "redirect": "skill_run"
+        "reason": "Writer can't read this command line (a `( ... )` group, a `$( ... )` substitution or a backtick); run the command directly with plain arguments"
       }
     },
     {
@@ -2277,8 +2275,7 @@
       "input": "D=.agents/skills/x; cd $D && ./scripts/run.py",
       "expect": {
         "kind": "deny",
-        "reason": "Run skill scripts with skill_run (skill: <name>, script: scripts/<file>.py); the shell refuses them",
-        "redirect": "skill_run"
+        "reason": "Writer can't read this command line (a cd to a place it cannot follow); run the command directly with plain arguments"
       }
     },
     {
@@ -2351,7 +2348,7 @@
       "input": "python3 -c 1; cat <<EOF\n$(python3 -c 'import os')\nEOF",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a `( ... )` group, a `$( ... )` substitution or a backtick)",
         "redirect": "run_python"
       }
     },
@@ -2368,8 +2365,7 @@
       "input": "python3 -c 1; cat <<EOF\n`/v/.agents/skills/x/scripts/run.py`\nEOF",
       "expect": {
         "kind": "deny",
-        "reason": "Run skill scripts with skill_run (skill: <name>, script: scripts/<file>.py); the shell refuses them",
-        "redirect": "skill_run"
+        "reason": "Writer can't read this command line (a `( ... )` group, a `$( ... )` substitution or a backtick); run the command directly with plain arguments"
       }
     },
     {
@@ -2472,7 +2468,7 @@
       "input": "python3 -c 'print(1)'; echo $(date)",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a `( ... )` group, a `$( ... )` substitution or a backtick)",
         "redirect": "run_python"
       }
     },
@@ -2597,7 +2593,7 @@
       "input": "arch -arm64 python3 -c 1",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a wrapper such as eval, xargs or sudo that starts another command)",
         "redirect": "run_python"
       }
     },
@@ -2606,7 +2602,7 @@
       "input": "coproc python3 -c 1",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a wrapper such as eval, xargs or sudo that starts another command)",
         "redirect": "run_python"
       }
     },
@@ -2642,7 +2638,7 @@
       "input": "popd && python3 .agents/skills/x/scripts/run.py",
       "expect": {
         "kind": "deny",
-        "reason": "Run skill scripts with skill_run (skill: <name>, script: scripts/<file>.py); the shell refuses them",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
         "redirect": "skill_run"
       }
     },
@@ -2658,7 +2654,7 @@
       "input": "cat .agents/skills/x/scripts/run.py | python3 -",
       "expect": {
         "kind": "deny",
-        "reason": "Run skill scripts with skill_run (skill: <name>, script: scripts/<file>.py); the shell refuses them",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
         "redirect": "skill_run"
       }
     },
@@ -2676,7 +2672,7 @@
       "input": "cat .agents/skills/x/scripts/run.sh | bash",
       "expect": {
         "kind": "deny",
-        "reason": "Run skill scripts with skill_run (skill: <name>, script: scripts/<file>.py); the shell refuses them",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/<file>.py); the shell refuses them",
         "redirect": "skill_run"
       }
     },
@@ -2781,7 +2777,7 @@
       "input": "bash -Z -c 'python3 -c 1'",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a wrapper such as eval, xargs or sudo that starts another command)",
         "redirect": "run_python"
       }
     },
@@ -2790,7 +2786,7 @@
       "input": "cat <<EOF\n$\\\n(python3 -c 'import os')\nEOF",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a `( ... )` group, a `$( ... )` substitution or a backtick)",
         "redirect": "run_python"
       }
     },
@@ -2799,7 +2795,193 @@
       "input": "python3 -c 1; cat <<EOF\n$\\\n(python3 -c 'import os')\nEOF",
       "expect": {
         "kind": "deny",
-        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "reason": "Run Python with run_python; Writer can't read this command line (a `( ... )` group, a `$( ... )` substitution or a backtick)",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "2026-12-04 chat: fish -lc around writer run_python with a ( ) substitution and a skill folder as files=",
+      "input": "/opt/homebrew/bin/fish -lc 'writer run_python timeout=120 files=(printf \"%s\\n\" .agents/skills/x/references \"Management/LUS Colleagues\" Management/Employee | string collect) code=- < /tmp/misnomers_build/t1.py' 2>&1 | tail -60",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer can't read this command line (a `( ... )` or `$( ... )` substitution or other syntax inside fish -c); run the command directly with plain arguments"
+      }
+    },
+    {
+      "name": "wrapper: bash -lc around a writer call with a skill folder as files= asks like the bare call",
+      "input": "bash -lc 'writer run_python files=.agents/skills/x/references code=- < /tmp/t1.py' 2>&1 | tail -60",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "wrapper: fish --login -c around a plain writer call asks",
+      "input": "fish --login -c 'writer run_python files=.agents/skills/x/references code=@t.py'",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "wrapper: sh -c does not hide a skill script on standard input of writer",
+      "input": "sh -c 'writer run_python code=- < .agents/skills/x/scripts/run.py'",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "wrapper: fish -c with a substitution and no skill or Python is not refused",
+      "input": "fish -c 'echo (date)'",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "wrapper: fish -c with a substitution around Python points at run_python",
+      "input": "fish --login -c 'python3 -c (echo 1)'",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; Writer can't read this command line (a `( ... )` or `$( ... )` substitution or other syntax inside fish -c)",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "writer segment: a skill folder as files= is data for the tool",
+      "input": "writer run_python files=.agents/skills/x/references code=@/tmp/t.py",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "writer segment: after an unknown cd the arguments are still the tool's data",
+      "input": "cd $D && writer run_python files=.agents/skills/x/references code=@/tmp/t.py",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "writer segment: stdin from a skill's script is refused",
+      "input": "writer run_python code=- < .agents/skills/x/scripts/run.py",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "writer segment: stdin from a skill's script behind an assignment",
+      "input": "X=1 writer run_python code=- < .agents/skills/x/scripts/run.py",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "writer segment: the launcher by its exact path is the tool, stdin from a skill is refused",
+      "input": "'/h/Library/Application Support/computer.writer.app/bin/writer' run_python code=- < .agents/skills/x/scripts/run.py",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "writer segment: the pipe from a skill's script into code=- is refused",
+      "input": "cat .agents/skills/x/scripts/run.py | writer run_python code=-",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "writer segment: stdin from a computed file is refused",
+      "input": "writer run_python code=- < $F",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer can't read this command line (a variable, glob or brace where the command is built); run the command directly with plain arguments"
+      }
+    },
+    {
+      "name": "writer segment: a script file named writer inside a skill is not the tool",
+      "input": ".agents/skills/x/scripts/writer run_python code=- < .agents/skills/x/scripts/run.py",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/<file>.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "writer segment: the rest of the line is still judged",
+      "input": "writer search query=x; python3 .agents/skills/x/scripts/run.py",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "writer segment: a later pipe into Python from a skill's script is refused",
+      "input": "writer foo; cat .agents/skills/x/scripts/run.py | python3",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "writer word: not the program word does not exempt the line",
+      "input": "echo writer; python3 .agents/skills/x/scripts/run.py",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "unknown cwd: a skill's script after cd $D names the skill",
+      "input": "cd $D && python3 .agents/skills/x/scripts/run.py",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "writer segment: code=/dev/stdin from a skill's script is refused",
+      "input": "writer run_python code=/dev/stdin < .agents/skills/x/scripts/run.py",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "writer segment: code=@/dev/stdin from a skill's script is refused",
+      "input": "writer run_python code=@/dev/stdin < .agents/skills/x/scripts/run.py",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "writer segment: code=/dev/stdin fed by a pipe from a skill's script is refused",
+      "input": "cat .agents/skills/x/scripts/run.py | writer run_python code=/dev/stdin",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "wrapper: fish -c with Python in quotes is unreadable, not rewritten",
+      "input": "fish -c \"python3 -c 'print(1)'\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; Writer can't read this command line (a `( ... )` or `$( ... )` substitution or other syntax inside fish -c)",
         "redirect": "run_python"
       }
     }

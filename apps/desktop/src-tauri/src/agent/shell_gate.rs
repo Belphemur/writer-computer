@@ -30,6 +30,15 @@
 //!
 //! The text is read by the one shell scanner (`bash_rules::scan_gate`); a command it cannot read
 //! is denied only when its text names a skill folder or a program the gate replaces, else it asks.
+//! The denial says what blocked the line ([`Unreadable`], one text per cause), never that it runs
+//! a skill script unless it does: `skill_run` is the reason only where the skill and script are
+//! named, or a skill's file is fed to an interpreter.
+//!
+//! A `writer ...` segment is Writer's own tool ([`is_writer`]): its arguments (`files=` a skill's
+//! folder) are that tool's data, so the skill-folder rules skip it; the rest of the line is judged
+//! as before, and `code=-` read from a skill's file is refused ([`writer_part`]). `bash -c`,
+//! `zsh -lc` and the other shells are read through to a small depth; `fish -c` is not parsed, a
+//! `(`, backtick or backslash in it is unreadable ([`Unreadable::FishSyntax`]).
 //! Every value the gate writes into a command is single-quoted when it holds anything but plain
 //! characters ([`quote`]). Logs carry the rule's id and the program's name, never the command.
 //!
@@ -44,9 +53,82 @@ use std::path::{Path, PathBuf};
 
 /// The reason that comes with `pip`, `uvx` and the other installers.
 pub const DECLARE_PACKAGES: &str = "Declare packages in run_python";
-/// The reason of Python the gate cannot read.
-pub const UNREADABLE: &str =
-    "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it";
+
+/// Why the gate cannot read a command line: the one set of causes and the one text of each (ADR
+/// 2026-12-02, addendum 2026-12-04). A refusal for a line it cannot read says which cause blocked
+/// it, never that the line "runs a skill script" unless it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unreadable {
+    /// A `( ... )` group, `$( ... )` or a backtick.
+    Substitution,
+    /// The same (and the rest of fish's syntax) inside `fish -c`, which the gate does not parse.
+    FishSyntax,
+    /// A loop, `if`, `begin`, function body or `and`/`or` chain around the command.
+    Compound,
+    /// `eval`, `xargs`, `sudo` and the other programs that start a command from their arguments.
+    Wrapper,
+    /// A variable, glob or brace where the program, a Python argument or a redirection is.
+    Expansion,
+    /// `bash -c` inside `bash -c`, deeper than the gate follows.
+    Nesting,
+    /// A Python option the gate does not read.
+    Option,
+    /// Python code that is empty, or a script path the gate cannot place in the vault (a lost `cd`).
+    Script,
+    /// A `cd` to a place the gate cannot follow (`cd $D`, `popd`).
+    Cwd,
+    /// An unterminated quote or other syntax the scanner does not read.
+    Syntax,
+}
+
+impl Unreadable {
+    fn cause(self) -> &'static str {
+        match self {
+            Unreadable::Substitution => {
+                "a `( ... )` group, a `$( ... )` substitution or a backtick"
+            }
+            Unreadable::FishSyntax => {
+                "a `( ... )` or `$( ... )` substitution or other syntax inside fish -c"
+            }
+            Unreadable::Compound => "a loop, `if`, function body or `and`/`or` chain",
+            Unreadable::Wrapper => {
+                "a wrapper such as eval, xargs or sudo that starts another command"
+            }
+            Unreadable::Expansion => "a variable, glob or brace where the command is built",
+            Unreadable::Nesting => "shell -c strings nested too deep",
+            Unreadable::Option => "an option it does not read",
+            Unreadable::Script => "empty Python code or a script path it cannot place in the vault",
+            Unreadable::Cwd => "a cd to a place it cannot follow",
+            Unreadable::Syntax => "an unterminated quote or syntax it does not read",
+        }
+    }
+
+    /// The refusal. `python`: the line names Python, so the reason says where it goes.
+    fn deny(self, python: bool) -> Decision {
+        if python {
+            Decision::deny(
+                format!(
+                    "Run Python with run_python; Writer can't read this command line ({})",
+                    self.cause()
+                ),
+                Some(Redirect::RunPython),
+            )
+        } else {
+            Decision::deny(
+                format!(
+                    "Writer can't read this command line ({}); run the command directly with plain arguments",
+                    self.cause()
+                ),
+                None,
+            )
+        }
+    }
+
+    /// The refusal of a Python line.
+    fn python(self) -> Decision {
+        self.deny(true)
+    }
+}
 
 /// A listed skill folder, as data (the Skills feature's listing, taken by the caller).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -706,6 +788,9 @@ fn word_in_ipc(word: &str, cwd: Option<&Path>, ctx: &GateCtx) -> bool {
 const KEYWORDS: &[&str] = &[
     "do", "then", "else", "elif", "if", "while", "until", "!", "{", "}", "time", "for", "case",
     "select", "function",
+    // fish's, skipped in every shell: a word that is no keyword there only makes the gate stricter
+    // fish's: `begin ... end`, `and`/`or`/`not` start a command, `switch` a body
+    "begin", "end", "and", "or", "not", "switch",
 ];
 /// Interpreters other than the shells that would run a file of a skill folder.
 const OTHER_INTERPRETERS: &[&str] = &[
@@ -823,8 +908,8 @@ enum PyParse {
     Refuse(Decision),
 }
 
-fn unreadable() -> PyParse {
-    PyParse::Refuse(Decision::deny(UNREADABLE, Some(Redirect::RunPython)))
+fn unreadable(cause: Unreadable) -> PyParse {
+    PyParse::Refuse(cause.python())
 }
 
 fn refuse_packages() -> PyParse {
@@ -837,7 +922,7 @@ fn parse_python(seg: &Segment, from: usize, packages: Vec<String>) -> PyParse {
     let words = &seg.words;
     // an expanded word cannot be read
     if seg.word_live[from.min(words.len())..].iter().any(|l| *l) {
-        return unreadable();
+        return unreadable(Unreadable::Expansion);
     }
     let n = words.len();
     let mut i = from;
@@ -870,7 +955,7 @@ fn parse_python(seg: &Segment, from: usize, packages: Vec<String>) -> PyParse {
                 "version" | "help" => return PyParse::Info,
                 "check-hash-based-pycs" if !long.contains('=') => i += 2,
                 "check-hash-based-pycs" => i += 1,
-                _ => return unreadable(),
+                _ => return unreadable(Unreadable::Option),
             }
             continue;
         }
@@ -891,7 +976,7 @@ fn parse_python(seg: &Segment, from: usize, packages: Vec<String>) -> PyParse {
                             Some(rest.to_string())
                         };
                         let Some(value) = value else {
-                            return unreadable();
+                            return unreadable(Unreadable::Option);
                         };
                         match ch {
                             'c' => {
@@ -916,7 +1001,7 @@ fn parse_python(seg: &Segment, from: usize, packages: Vec<String>) -> PyParse {
                             _ => break, // -W / -X: the value is consumed, the flags go on
                         }
                     }
-                    _ => return unreadable(),
+                    _ => return unreadable(Unreadable::Option),
                 }
             }
             i += taken;
@@ -941,7 +1026,7 @@ fn parse_uv_run(seg: &Segment, from: usize) -> Result<(usize, Vec<String>), Deci
     let words = &seg.words;
     let mut packages = Vec::new();
     let mut i = from;
-    let refuse = || Decision::deny(UNREADABLE, Some(Redirect::RunPython));
+    let refuse = || Unreadable::Option.python();
     while i < words.len() {
         let w = words[i].as_str();
         let split = |v: &str| {
@@ -1038,6 +1123,7 @@ fn python_params(
     ctx: &GateCtx,
 ) -> Result<Vec<String>, Decision> {
     let refuse = |reason: &str| Decision::deny(reason, Some(Redirect::RunPython));
+    let unreadable = || Unreadable::Script.python();
     let mut params = Vec::new();
     match &call.code {
         Code::Stdin => {
@@ -1050,7 +1136,7 @@ fn python_params(
         }
         Code::Text(text) => {
             if text.trim().is_empty() {
-                return Err(refuse(UNREADABLE));
+                return Err(unreadable());
             }
             let mut code = text.clone();
             if !call.args.is_empty() {
@@ -1081,16 +1167,16 @@ fn python_params(
                 ));
             }
             let Some(path) = resolve(file, cwd, ctx) else {
-                return Err(refuse(UNREADABLE));
+                return Err(unreadable());
             };
             let Ok(rel) = path.strip_prefix(&ctx.root) else {
                 return Err(refuse(
                     "Run Python with run_python; the sandbox reads scripts from the vault only, pass the code with code=",
                 ));
             };
-            let rel = rel.to_str().ok_or_else(|| refuse(UNREADABLE))?;
+            let rel = rel.to_str().ok_or_else(unreadable)?;
             if rel.is_empty() || rel.contains('\n') {
-                return Err(refuse(UNREADABLE));
+                return Err(unreadable());
             }
             params.push(format!("code={}", quote(&format!("@{rel}"))));
         }
@@ -1101,23 +1187,25 @@ fn python_params(
     Ok(params)
 }
 
-fn skill_redirect_reason(skill: Option<&InSkill>) -> String {
-    let (name, script) = match skill {
-        Some(s) => (
-            skill_name(s.skill),
-            if skills_run::plain(&s.rel) && skills_run::python_only(&s.rel).is_ok() {
-                s.rel.clone()
-            } else {
-                "scripts/<file>.py".to_string()
-            },
-        ),
-        None => ("<name>".to_string(), "scripts/<file>.py".to_string()),
+/// The `skill_run` refusal of a line that runs this skill's file; the skill is always named.
+fn skill_redirect_reason(s: &InSkill) -> String {
+    let name = skill_name(s.skill);
+    let script = if skills_run::plain(&s.rel) && skills_run::python_only(&s.rel).is_ok() {
+        s.rel.as_str()
+    } else {
+        "scripts/<file>.py"
     };
     format!("Run skill scripts with skill_run (skill: {name}, script: {script}); the shell refuses them")
 }
 
-fn skill_denied(skill: Option<&InSkill>) -> Decision {
+fn skill_denied(skill: &InSkill) -> Decision {
     Decision::deny(skill_redirect_reason(skill), Some(Redirect::SkillRun))
+}
+
+/// The refusal of a line about `text`: a line that names Python (while the gate rewrites it)
+/// points at `run_python`, any other says only what blocked it.
+fn unreadable_part(cause: Unreadable, text: &str, ctx: &GateCtx) -> Decision {
+    cause.deny(ctx.python && names_python(text))
 }
 
 /// The `writer skill_run` call for a script run, with the note.
@@ -1187,7 +1275,7 @@ fn segment_part(
     ctx: &GateCtx,
     cwd: Option<&Path>,
     depth: usize,
-    feeds: bool,
+    feeds: Option<&InSkill>,
 ) -> Part {
     let words = &seg.words;
     let start = first_command(seg);
@@ -1226,7 +1314,7 @@ fn segment_part(
     if seg.word_live[p] {
         // a variable as the program: only a problem when the line names Python or a skill
         return if names_gated(whole, ctx) {
-            Part::Deny(Decision::deny(UNREADABLE, Some(Redirect::RunPython)))
+            Part::Deny(unreadable_part(Unreadable::Expansion, whole, ctx))
         } else {
             Part::Plain
         };
@@ -1241,9 +1329,7 @@ fn segment_part(
             redirects: Vec::new(),
         };
         return match segment_part(&rest, whole, ctx, cwd, depth, feeds) {
-            Part::Python { .. } | Part::Skill { .. } => {
-                Part::Deny(Decision::deny(UNREADABLE, Some(Redirect::RunPython)))
-            }
+            Part::Python { .. } | Part::Skill { .. } => Part::Deny(Unreadable::Compound.python()),
             Part::Plain => Part::Plain,
             other => other,
         };
@@ -1259,6 +1345,9 @@ fn segment_part(
     }
     if SHELLS.contains(&base) {
         return shell_part(seg, p, whole, ctx, cwd, depth, feeds);
+    }
+    if is_writer(seg, ctx) {
+        return writer_part(seg, p, whole, cwd, ctx, feeds);
     }
     // Python refusals only while the gate rewrites Python (`run_python` is there to take it)
     let py_deny = |d: Decision| {
@@ -1318,6 +1407,66 @@ fn segment_part(
     Part::Plain
 }
 
+/// Is the segment a call of Writer's own tools: its program (past wrappers) is `writer`, or the
+/// launcher by its exact path (`<app data>/bin/writer`)? A word `writer` anywhere else is not.
+fn is_writer(seg: &Segment, ctx: &GateCtx) -> bool {
+    seg.words.get(program_index(seg)).is_some_and(|w| {
+        w == "writer"
+            || ctx
+                .data_dir
+                .as_ref()
+                .is_some_and(|d| Path::new(w) == d.join("bin").join("writer"))
+    })
+}
+
+/// A `writer ...` call is Writer's tool, not a skill script: its arguments (`files=` a skill's
+/// folder, `code=@x.py`) are data for that tool, which checks them itself (`run_python` runs a
+/// skill's script as the skill, `skill_run`, the grants). The one thing the shell adds is
+/// standard input: `code=-` read from a skill's file (a redirection or the pipe in front) is that
+/// script run as plain code, so it is refused with the `skill_run` redirect.
+fn writer_part(
+    seg: &Segment,
+    p: usize,
+    whole: &str,
+    cwd: Option<&Path>,
+    ctx: &GateCtx,
+    feeds: Option<&InSkill>,
+) -> Part {
+    if !seg.words[p + 1..].iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "code=-" | "code=/dev/stdin" | "code=@/dev/stdin"
+        )
+    }) {
+        return Part::Plain;
+    }
+    let inputs = || {
+        seg.redirects
+            .iter()
+            .filter(|r| r.heredoc.is_none() && whole[r.start..r.end].contains('<'))
+    };
+    if let Some(hit) = inputs().find_map(|r| resolve_hit(&r.target, cwd, ctx)) {
+        return Part::Deny(skill_denied(&hit));
+    }
+    if let Some(hit) = feeds {
+        return Part::Deny(skill_denied(hit));
+    }
+    // a file the shell expands cannot be told from a skill's
+    if inputs().any(|r| r.live) {
+        return Part::Deny(Unreadable::Expansion.deny(false));
+    }
+    Part::Plain
+}
+
+/// Does a command of the line other than a `writer` call name a skill folder?
+fn names_skill_outside_writer(segments: &[Segment], whole: &str, ctx: &GateCtx) -> bool {
+    segments
+        .iter()
+        .filter(|s| !is_writer(s, ctx))
+        .filter_map(|s| segment_text(s, whole))
+        .any(|t| names_skill(t, ctx))
+}
+
 fn resolve_hit<'a>(word: &str, cwd: Option<&Path>, ctx: &'a GateCtx) -> Option<InSkill<'a>> {
     in_skill(ctx, &resolve(word, cwd, ctx)?)
 }
@@ -1329,7 +1478,7 @@ fn opaque_part(seg: &Segment, from: usize, whole: &str, ctx: &GateCtx) -> Part {
     if names_gated(&tail, ctx)
         || (names_gated(whole, ctx) && seg.word_live[from..].iter().any(|l| *l))
     {
-        Part::Deny(Decision::deny(UNREADABLE, Some(Redirect::RunPython)))
+        Part::Deny(unreadable_part(Unreadable::Wrapper, &tail, ctx))
     } else {
         Part::Plain
     }
@@ -1344,7 +1493,7 @@ fn shell_part(
     ctx: &GateCtx,
     cwd: Option<&Path>,
     depth: usize,
-    feeds: bool,
+    feeds: Option<&InSkill>,
 ) -> Part {
     let words = &seg.words;
     // the shell's options, up to the first word that is none: `-c` marks the command text that
@@ -1376,9 +1525,19 @@ fn shell_part(
     }
     if has_c {
         if let Some(text) = words.get(i) {
-            if seg.word_live[i] || depth >= 4 {
+            // fish is not parsed: what the POSIX scanner cannot vouch for (a `( ... )`
+            // substitution, a backtick, a backslash) is unreadable
+            let fish = basename(&words[p]) == "fish" && text.contains(['(', '`', '\\']);
+            if seg.word_live[i] || depth >= 4 || fish {
                 return if names_gated(text, ctx) {
-                    Part::Deny(Decision::deny(UNREADABLE, Some(Redirect::RunPython)))
+                    let cause = if fish {
+                        Unreadable::FishSyntax
+                    } else if depth >= 4 {
+                        Unreadable::Nesting
+                    } else {
+                        Unreadable::Expansion
+                    };
+                    Part::Deny(unreadable_part(cause, text, ctx))
                 } else {
                     Part::Plain
                 };
@@ -1418,7 +1577,7 @@ fn interpreter_on_skill(
     p: usize,
     cwd: Option<&Path>,
     ctx: &GateCtx,
-    feeds: bool,
+    feeds: Option<&InSkill>,
 ) -> Part {
     let hit = seg.words[p + 1..]
         .iter()
@@ -1430,9 +1589,8 @@ fn interpreter_on_skill(
         )
         .find_map(|w| resolve_hit(w, cwd, ctx));
     match hit {
-        Some(hit) => Part::Deny(skill_denied(Some(&hit))),
-        None if feeds => Part::Deny(skill_denied(None)),
-        None => Part::Plain,
+        Some(hit) => Part::Deny(skill_denied(&hit)),
+        None => feeds.map_or(Part::Plain, |hit| Part::Deny(skill_denied(hit))),
     }
 }
 
@@ -1442,7 +1600,7 @@ fn python_part(
     whole: &str,
     ctx: &GateCtx,
     cwd: Option<&Path>,
-    feeds: bool,
+    feeds: Option<&InSkill>,
 ) -> Part {
     // a script of a skill, named as the file: the skill's rule is first
     if let Code::File(file) = &call.code {
@@ -1452,12 +1610,13 @@ fn python_part(
     }
     // a skill's script fed to Python on standard input (`cat run.py | python3`, `python3 < run.py`)
     if matches!(call.code, Code::Stdin) {
-        let from_file = seg.redirects.iter().any(|r| {
-            r.heredoc.is_none()
-                && resolve_hit(&r.target, cwd, ctx).is_some_and(|h| skills_run::plain(&h.rel))
-        });
-        if feeds || from_file {
-            return Part::Deny(skill_denied(None));
+        let from_file = seg
+            .redirects
+            .iter()
+            .filter(|r| r.heredoc.is_none())
+            .find_map(|r| resolve_hit(&r.target, cwd, ctx).filter(|h| skills_run::plain(&h.rel)));
+        if let Some(hit) = from_file.as_ref().or(feeds) {
+            return Part::Deny(skill_denied(hit));
         }
     }
     if !ctx.python {
@@ -1469,10 +1628,10 @@ fn python_part(
         .iter()
         .any(|r| r.heredoc.as_ref().is_some_and(|h| h.expands))
     {
-        return Part::Deny(Decision::deny(UNREADABLE, Some(Redirect::RunPython)));
+        return Part::Deny(Unreadable::Expansion.python());
     }
     if seg.redirects.iter().any(|r| r.live) {
-        return Part::Deny(Decision::deny(UNREADABLE, Some(Redirect::RunPython)));
+        return Part::Deny(Unreadable::Expansion.python());
     }
     let params = match python_params(&call, cwd, ctx) {
         Ok(p) => p,
@@ -1510,7 +1669,7 @@ fn skill_script_part(
     packages: Vec<String>,
     ctx: &GateCtx,
 ) -> Part {
-    let denied = skill_denied(Some(hit));
+    let denied = skill_denied(hit);
     if seg.word_live.iter().any(|l| *l)
         || !skills_run::plain(&hit.rel)
         || skills_run::python_only(&hit.rel).is_err()
@@ -1619,11 +1778,8 @@ fn body_refusal(body: &str, ctx: &GateCtx, secrets: &dyn Fn() -> Decision) -> Op
     if touches_secrets(body, ctx) {
         return Some(secrets());
     }
-    if names_skill(body, ctx) {
-        return Some(skill_denied(None));
-    }
-    if ctx.python && names_python(body) {
-        return Some(Decision::deny(UNREADABLE, Some(Redirect::RunPython)));
+    if names_gated(body, ctx) {
+        return Some(unreadable_part(Unreadable::Substitution, body, ctx));
     }
     ctx.denied
         .iter()
@@ -1664,14 +1820,13 @@ fn judge(command: &str, ctx: &GateCtx, cwd: &Path, depth: usize) -> Verdict {
         return Verdict::new(secrets(), "secrets", None);
     }
     let Some(segments) = scan_gate(command) else {
-        return if names_skill(command, ctx) {
-            Verdict::new(skill_denied(None), "unreadable", None)
-        } else if ctx.python && names_python(command) {
-            Verdict::new(
-                Decision::deny(UNREADABLE, Some(Redirect::RunPython)),
-                "unreadable",
-                None,
-            )
+        return if names_gated(command, ctx) {
+            let cause = if command.contains(['(', '`']) {
+                Unreadable::Substitution
+            } else {
+                Unreadable::Syntax
+            };
+            Verdict::new(unreadable_part(cause, command, ctx), "unreadable", None)
         } else {
             Verdict::new(Decision::Ask, "ask", None)
         };
@@ -1709,9 +1864,26 @@ fn judge(command: &str, ctx: &GateCtx, cwd: &Path, depth: usize) -> Verdict {
         {
             return Verdict::new(secrets(), "secrets", name);
         }
-        if at.is_none() && names_skill(command, ctx) {
+        if at.is_none()
+            && !is_writer(seg, ctx)
+            && names_skill_outside_writer(&segments, command, ctx)
+        {
             // the shell moved somewhere the gate cannot follow, and the line names a skill folder
-            return Verdict::new(skill_denied(None), "skill", name);
+            // (a `writer` call's arguments are that tool's data, it checks them itself)
+            // a word that is a skill's script (read from where the shell started) is that rule's
+            let hit = segments
+                .iter()
+                .filter(|s| !is_writer(s, ctx))
+                .flat_map(|s| s.words.iter())
+                .find_map(|w| resolve_hit(w, Some(cwd), ctx));
+            return match hit {
+                Some(hit) => Verdict::new(skill_denied(&hit), "skill", name),
+                None => Verdict::new(
+                    unreadable_part(Unreadable::Cwd, command, ctx),
+                    "unreadable",
+                    name,
+                ),
+            };
         }
         if denied_by_feature(seg, ctx).is_some() {
             return Verdict::new(
@@ -1739,29 +1911,25 @@ fn judge(command: &str, ctx: &GateCtx, cwd: &Path, depth: usize) -> Verdict {
             }
         }
         // standard input fed from a skill's file by the previous command of a pipe
-        let feeds = prev.is_some_and(|p| {
-            piped(p, seg, command)
-                && p.words
-                    .iter()
-                    .chain(p.redirects.iter().map(|r| &r.target))
-                    .any(|w| resolve_hit(w, at.as_deref(), ctx).is_some())
+        let feeds = prev.filter(|p| piped(p, seg, command)).and_then(|p| {
+            p.words
+                .iter()
+                .chain(p.redirects.iter().map(|r| &r.target))
+                .find_map(|w| resolve_hit(w, at.as_deref(), ctx))
         });
-        let part = segment_part(seg, command, ctx, at.as_deref(), depth, feeds);
+        let part = segment_part(seg, command, ctx, at.as_deref(), depth, feeds.as_ref());
         let replaced = matches!(part, Part::Python { .. } | Part::Skill { .. });
         match part {
             Part::Plain => {}
             Part::Asks => asks = true,
             Part::Deny(d) => {
-                let rule = if matches!(
-                    d,
+                let rule = match d {
                     Decision::Deny {
                         redirect: Some(Redirect::SkillRun),
                         ..
-                    }
-                ) {
-                    "skill"
-                } else {
-                    "python"
+                    } => "skill",
+                    Decision::Deny { redirect: None, .. } => "unreadable",
+                    _ => "python",
                 };
                 return Verdict::new(d, rule, name);
             }
