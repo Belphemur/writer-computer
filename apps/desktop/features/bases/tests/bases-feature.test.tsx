@@ -15,19 +15,22 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import { staticGraph } from "@tests/helpers/import-graph";
-import { createFeatureHost } from "@/lib/features/registry";
+import { createFeatureHost, featureHost } from "@/lib/features/registry";
 import { isFeatureEnabled, syncBuiltinFeatures } from "@/lib/features/builtin";
 import { editorExtensionContributions } from "@/lib/features/editor-extensions";
 import { getService, serviceContributions } from "@/lib/features/services";
 import { slotContributions } from "@/lib/features/slots";
 import { isFeatureActive } from "@/lib/features/active";
+import { keybindings } from "@/lib/keybindings/registry";
+import { detectPlatform } from "@/lib/platform";
 import { locationForPath, opensAsDocument } from "@/components/editor-area/page-kinds";
 import { pageKindView } from "@/components/editor-area/page-kinds/views";
+import { useEditorStore } from "@/stores/editor-store";
 import { useSettingsStore } from "@/stores/settings-store";
 import { useFeatureHealth } from "@/stores/feature-health-store";
 import schema from "@shared/settings.schema.json";
 import manifest from "../feature.json";
-import bases from "../web";
+import basesFeature from "../web";
 import { BASES_VIEWS, type BasesViewsService } from "../web/api";
 import { basesViewsService } from "../web/service";
 import { getBaseView, registerBaseView } from "../web/lib/view-registry";
@@ -35,6 +38,13 @@ import { getBaseView, registerBaseView } from "../web/lib/view-registry";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const host = createFeatureHost({ onError: () => {} });
+// The keybinding registry is global and the builtin sync already registered Search in base (an id
+// can be taken once), so this test host registers the feature without its keys; the keys are
+// asserted on the global registration below.
+const bases = {
+  ...basesFeature,
+  contributes: { ...basesFeature.contributes, keybindings: undefined, commands: undefined },
+};
 const features = [{ manifest, definition: bases }];
 const mine = (xs: { owner: string }[]) => xs.filter((x) => x.owner === "builtin:bases").length;
 const counts = () => [
@@ -191,6 +201,77 @@ describe("switched off", () => {
     expect(editorExtensionContributions.list().map((c) => c.id)).toContain("bases.embeds");
     await host.unregister("bases");
     expect(editorExtensionContributions.list().map((c) => c.id)).not.toContain("bases.embeds");
+  });
+});
+
+describe("Search in base key", () => {
+  const mod = detectPlatform() === "macos" ? { metaKey: true } : { ctrlKey: true };
+  /** Mod+F as the window sees it, coming from `target`. */
+  const modF = (target: Element) => {
+    const e = new KeyboardEvent("keydown", { key: "f", code: "KeyF", ...mod, bubbles: true });
+    target.dispatchEvent(e);
+    return keybindings.find(e, "bubble")?.id;
+  };
+  const openTab = (kind: string) =>
+    useEditorStore.setState({
+      tabs: [{ id: "t", location: { kind, path: "/v/a" } as never, back: [], forward: [] }],
+      activeTabId: "t",
+    });
+  const dropStartupCopy = async () => {
+    for (const h of [host, featureHost])
+      if (h.list().includes("bases")) await h.unregister("bases");
+  };
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+
+  it("is on the registry only while the feature is registered, as Mod+F in base-view", async () => {
+    try {
+      await dropStartupCopy();
+      expect(keybindings.get("bases.search")).toBeUndefined();
+      host.register(basesFeature);
+      const b = keybindings.get("bases.search");
+      expect(b?.keys).toEqual(["Mod+F"]);
+      expect(b?.when).toBe("base-view");
+      expect(manifest.contributes.keybindings.map((k) => k.id)).toEqual(["bases.search"]);
+      await host.unregister("bases");
+      expect(keybindings.get("bases.search")).toBeUndefined();
+    } finally {
+      useSettingsStore.setState({ settings: {} }); // the startup sync registers it again
+      await settle();
+    }
+  });
+
+  it("Mod+F finds the command in a base tab from the body, not from the agent pane, a cell editor or a PDF tab", async () => {
+    try {
+      await dropStartupCopy();
+      host.register(basesFeature);
+      const pane = document.createElement("div");
+      pane.setAttribute("data-agent-pane", "");
+      const composer = document.createElement("textarea");
+      pane.append(composer);
+      const base = document.createElement("div");
+      base.setAttribute("data-base-view", "/v/a.base");
+      const cell = document.createElement("input");
+      const search = document.createElement("input");
+      search.setAttribute("data-base-search", "");
+      base.append(cell, search);
+      document.body.append(pane, base);
+      openTab("base");
+      expect(modF(document.body)).toBe("bases.search");
+      expect(modF(base)).toBe("bases.search");
+      expect(modF(search)).toBe("bases.search");
+      expect(modF(composer)).toBeUndefined();
+      expect(modF(cell)).toBeUndefined();
+      openTab("pdf");
+      expect(modF(document.body)).not.toBe("bases.search");
+      openTab("file");
+      expect(modF(document.body)).toBeUndefined();
+      pane.remove();
+      base.remove();
+    } finally {
+      await dropStartupCopy();
+      useSettingsStore.setState({ settings: {} });
+      await settle();
+    }
   });
 });
 

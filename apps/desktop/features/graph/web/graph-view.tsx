@@ -6,12 +6,11 @@ import {
   GlobeIcon,
   ListViewIcon,
   Maximize01Icon,
-  Search01Icon,
   SidebarRightIcon,
 } from "@hugeicons/core-free-icons";
-import { HugeiconsIcon } from "@hugeicons/react";
 import { useMemo, useRef, useState } from "react";
 import type { GraphLocation } from "@/components/editor-area/page-kinds";
+import { SearchField } from "@/components/search-field";
 import { setGraphTabState } from "@/hooks/editor-api";
 import type { PageViewProps } from "@/lib/features/slots";
 import { clampDepth } from "./config";
@@ -76,35 +75,24 @@ export function GraphView({ location, isActive, tabId }: PageViewProps<GraphLoca
   return (
     <div className="relative flex h-full min-h-0 w-full flex-col" data-testid="graph-view">
       <div className="relative z-20 flex items-center gap-1 px-2 py-1.5">
-        <div className="relative">
-          <HugeiconsIcon
-            icon={Search01Icon}
-            size={13}
-            className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-[var(--text-muted)]"
-          />
-          <input
-            type="search"
-            aria-label="Search the graph"
-            placeholder="Search"
-            value={search}
-            className="h-7 w-44 rounded-md border border-transparent bg-[var(--surface-input)] pl-7 pr-2 text-[12px] text-[var(--text-secondary)] outline-none focus:border-[var(--focus-border)]"
-            onChange={(e) => {
-              matchCursor.current = -1;
-              setSearch(e.target.value);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && matchList && matchList.length > 0) {
-                // Enter walks the matches (best first, wrapping); Shift+Enter walks back.
-                const step = e.shiftKey ? -1 : 1;
-                const next = (matchCursor.current + step + matchList.length) % matchList.length;
-                matchCursor.current = next;
-                setCenterRequest({ key: matchList[next]!.key, n: (centerRequest?.n ?? 0) + 1 });
-              } else if (e.key === "Escape") {
-                setSearch("");
-              }
-            }}
-          />
-        </div>
+        <SearchField
+          size="compact"
+          label="Search the graph"
+          value={search}
+          onChange={(v) => {
+            matchCursor.current = -1;
+            setSearch(v);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && matchList && matchList.length > 0) {
+              // Enter walks the matches (best first, wrapping); Shift+Enter walks back.
+              const step = e.shiftKey ? -1 : 1;
+              const next = (matchCursor.current + step + matchList.length) % matchList.length;
+              matchCursor.current = next;
+              setCenterRequest({ key: matchList[next]!.key, n: (centerRequest?.n ?? 0) + 1 });
+            }
+          }}
+        />
         {surface.drill?.open != null && (
           <nav aria-label="Clusters" className="flex min-w-0 items-center gap-1 text-[12px]">
             <button

@@ -5,7 +5,7 @@ import { formatRelativeTime } from "@/lib/relative-time";
 import { mcpCoveredBy, mcpSwitchedAfter } from "@/lib/switches";
 import { useSettingsStore } from "@/stores/settings-store";
 import { BooleanControl } from "@/components/settings-panel/setting-control";
-import { SearchField } from "@/components/settings-panel/search-field";
+import { SearchField } from "@/components/search-field";
 import { mcpStatusLabel } from "@features/agent/web/lib/mcp-status";
 import {
   callAgent,

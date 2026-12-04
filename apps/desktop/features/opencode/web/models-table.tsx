@@ -14,7 +14,7 @@ import {
 import { isModelOn, type BackendModel } from "@/lib/features/agent-backends";
 import { switchedAfter } from "@/lib/switches";
 import { BooleanControl } from "@/components/settings-panel/setting-control";
-import { SearchField } from "@/components/settings-panel/search-field";
+import { SearchField } from "@/components/search-field";
 import {
   bulkSwitch,
   canSwitch,

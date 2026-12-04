@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: (p: string) => p }));
 
+import { allWhen } from "@tests/helpers/when";
 import "../src/lib/features/builtin";
 import { useKeyboardShortcuts } from "../src/hooks/use-keyboard-shortcuts";
 import {
@@ -33,14 +34,7 @@ import { useWorkspaceStore } from "../src/stores/workspace-store";
 const OS_KEYS: readonly OsKey[] = ["mac", "windows", "linux"];
 const key = (init: KeyboardEventInit & { code?: string }) =>
   new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
-const always = {
-  "not-compact": () => true,
-  "editor-not-focused": () => true,
-  "outside-agent-pane": () => true,
-  "image-viewer": () => true,
-  "pdf-viewer": () => true,
-  "no-viewer": () => true,
-};
+const always = allWhen();
 const binding = (id: string, keys: string[], over: Partial<Keybinding> = {}): Keybinding => ({
   id,
   keys,

@@ -28,6 +28,15 @@
     "fileKinds": ["base"]
   },
   "contributes": {
+    "commands": [
+      {
+        "id": "bases.search",
+        "label": "Search in base",
+        "description": "Filter the rows of the base as you type",
+        "when": "base-view"
+      }
+    ],
+    "keybindings": [{ "id": "bases.search", "keys": ["Mod+F"], "description": "Search in base" }],
     "editorExtensions": ["bases.embeds"],
     "slots": ["bases.base-tab"],
     "services": ["bases.views"]

@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: (p: string) => p }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 
+import { allWhen } from "@tests/helpers/when";
 import vectors from "@shared/chord-vectors.json";
 import {
   eventToChord,
@@ -25,14 +26,7 @@ import {
 } from "../src/lib/keybindings/registry";
 import type { Platform } from "../src/lib/platform";
 
-const always = {
-  "not-compact": () => true,
-  "editor-not-focused": () => true,
-  "outside-agent-pane": () => true,
-  "image-viewer": () => true,
-  "pdf-viewer": () => true,
-  "no-viewer": () => true,
-};
+const always = allWhen();
 const key = (init: KeyboardEventInit & { code?: string }) =>
   new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
 const binding = (

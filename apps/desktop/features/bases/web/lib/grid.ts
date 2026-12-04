@@ -58,6 +58,8 @@ export function groupLabel(group: Group): string {
 export function buildGridLayout(
   result: Pick<BaseQueryResult, "rows" | "groups">,
   collapsed: ReadonlySet<string>,
+  /** Draw a summary row per group even though no summary has a value (a search is on). */
+  summaryRows = false,
 ): GridLayout {
   const { rows, groups } = result;
   const items: GridItem[] = [];
@@ -90,7 +92,7 @@ export function buildGridLayout(
       count: group.len,
       collapsed: isCollapsed,
     });
-    if (group.summaries.some((s) => s !== null))
+    if (summaryRows || group.summaries.some((s) => s !== null))
       items.push({ kind: "group-summary", groupIndex, summaries: group.summaries });
     if (isCollapsed) return;
     for (let r = group.start; r < group.start + group.len; r++) {

@@ -79,8 +79,14 @@ function listedDescription(result: BaseQueryResult, row: Row): string | undefine
 const overrideKey = (rowPath: string, name: string) => `${rowPath}\u0000${name}`;
 
 interface Params {
-  /** The table's current query result. */
+  /** The result the views render, rows and cells addressed by index (the search filter's, if on). */
   result: BaseQueryResult | null;
+  /**
+   * The query's whole result, when `result` is a filtered copy of it: it owns what belongs to the
+   * query (a null cell's column type is guessed from all rows, frontmatter errors are kept per
+   * query). Defaults to `result`.
+   */
+  fullResult?: BaseQueryResult | null;
   refresh: () => Promise<void>;
   /**
    * Why every cell is read-only (an embedded base, spec 7.13); `null` for the editable tab. It is
@@ -107,7 +113,7 @@ interface Plan {
  * cell back and raises an error notice. After the queue drains the table requeries, and an
  * optimistic cell is dropped once a query that started after its write has landed.
  */
-export function useBaseEdits({ result, refresh, readOnly = null }: Params) {
+export function useBaseEdits({ result, fullResult = result, refresh, readOnly = null }: Params) {
   const [overrides, setOverrides] = useState<ReadonlyMap<string, Cell>>(new Map());
   const [notice, setNotice] = useState<Notice | null>(null);
   // Frontmatter errors found for the current result's rows; a new result clears them.
@@ -127,9 +133,11 @@ export function useBaseEdits({ result, refresh, readOnly = null }: Params) {
     rows: new Set(),
   });
   const latestResult = useRef(result);
+  const latestFull = useRef(fullResult);
   useEffect(() => {
     latestResult.current = result;
-  }, [result]);
+    latestFull.current = fullResult;
+  }, [result, fullResult]);
 
   const notify = useCallback((kind: Notice["kind"], message: string) => {
     noticeCounter.current += 1;
@@ -145,13 +153,13 @@ export function useBaseEdits({ result, refresh, readOnly = null }: Params) {
 
   const frontmatterErrorOf = useCallback(
     (rowPath: string): string | undefined =>
-      frontmatterErrors.result === result ? frontmatterErrors.errors.get(rowPath) : undefined,
-    [frontmatterErrors, result],
+      frontmatterErrors.result === fullResult ? frontmatterErrors.errors.get(rowPath) : undefined,
+    [frontmatterErrors, fullResult],
   );
 
   const rememberFrontmatterError = useCallback((rowPath: string, error: string) => {
     setFrontmatterErrors((s) => {
-      const current = latestResult.current;
+      const current = latestFull.current;
       const errors = new Map(s.result === current ? s.errors : []);
       if (errors.get(rowPath) === error && s.result === current) return s;
       errors.set(rowPath, error);
@@ -204,8 +212,9 @@ export function useBaseEdits({ result, refresh, readOnly = null }: Params) {
       const current = latestResult.current;
       const row = current?.rows[rowIndex];
       // a task row's note is edited as text by the tasks feature, whatever its frontmatter
-      if (!current || !row || row.line != null) return;
-      if (probed.current.result !== current) probed.current = { result: current, rows: new Set() };
+      const full = latestFull.current;
+      if (!current || !full || !row || row.line != null) return;
+      if (probed.current.result !== full) probed.current = { result: full, rows: new Set() };
       if (probed.current.rows.has(row.path)) return;
       probed.current.rows.add(row.path);
       let abs: string;
@@ -367,12 +376,12 @@ export function useBaseEdits({ result, refresh, readOnly = null }: Params) {
       const column = result!.columns[colIndex]!;
       // Nothing a task row's cell holds is a frontmatter property.
       if (isTaskRowColumn(column, row)) return { error: READ_ONLY_REASONS.task };
-      const target = editTargetFor(column, row.cells[colIndex]!, result!.rows, colIndex, row);
+      const target = editTargetFor(column, row.cells[colIndex]!, fullResult!.rows, colIndex, row);
       const beforeType =
         target.editable && row.cells[colIndex]!.type !== "null" ? target.kind : undefined;
       return { rowPath: row.path, name: column.key, next, nextType, beforeType };
     },
-    [readOnlyReason, result],
+    [readOnlyReason, result, fullResult],
   );
 
   /** Open an editor on a cell: refuses read-only cells, reads the raw value for the editor. */
@@ -383,7 +392,13 @@ export function useBaseEdits({ result, refresh, readOnly = null }: Params) {
       const current = latestResult.current!;
       const row = current.rows[rowIndex]!;
       const column = current.columns[colIndex]!;
-      const target = editTargetFor(column, row.cells[colIndex]!, current.rows, colIndex, row);
+      const target = editTargetFor(
+        column,
+        row.cells[colIndex]!,
+        latestFull.current!.rows,
+        colIndex,
+        row,
+      );
       if (!target.editable) return { ok: false, reason: target.reason };
       if (isTaskRowColumn(column, row)) return { ok: true, kind: "checkbox", raw: undefined };
       try {
@@ -574,7 +589,7 @@ export function useBaseEdits({ result, refresh, readOnly = null }: Params) {
             notify("error", `Nothing pasted: ${READ_ONLY_REASONS.task} (${row.path})`);
             return;
           }
-          const target = editTargetFor(column, row.cells[c]!, result.rows, c, row);
+          const target = editTargetFor(column, row.cells[c]!, fullResult!.rows, c, row);
           if (!target.editable) {
             notify("error", `Nothing pasted: ${target.reason} (${column.displayName})`);
             return;
@@ -599,7 +614,7 @@ export function useBaseEdits({ result, refresh, readOnly = null }: Params) {
       }
       void submit(plans, "edit");
     },
-    [notify, planFor, result, submit],
+    [notify, planFor, result, fullResult, submit],
   );
 
   // ---- undo / redo -------------------------------------------------------

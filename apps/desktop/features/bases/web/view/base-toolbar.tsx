@@ -8,7 +8,7 @@ interface Props {
   selected: string | undefined;
   onSelect: (name: string) => void;
   /** Rows shown and rows that matched before `limit`; `null` while there is no result. */
-  counts: { shown: number; matched: number } | null;
+  counts: { shown: number; matched: number; search?: boolean } | null;
   querying: boolean;
   /** The config menus (view, results, sort, ...), shown before the count. */
   menus?: React.ReactNode;
@@ -16,11 +16,15 @@ interface Props {
   onEditYaml?: () => void;
   /** Extra controls after the menus (the embed's open and edit buttons). */
   trailing?: React.ReactNode;
+  /** The search box beside the view switcher (tabs only: embeds have none). */
+  search?: React.ReactNode;
   /** Smaller bar for note embeds. */
   compact?: boolean;
 }
 
-export function resultsLabel(counts: { shown: number; matched: number }): string {
+export function resultsLabel(counts: { shown: number; matched: number; search?: boolean }): string {
+  // a search is on: `matched` is the rows shown before it ("2 of 40")
+  if (counts.search) return `${counts.shown} of ${counts.matched}`;
   const noun = (n: number) => `${n} ${n === 1 ? "result" : "results"}`;
   return counts.matched > counts.shown
     ? `${noun(counts.shown)} of ${counts.matched}`
@@ -37,6 +41,7 @@ export function BaseToolbar({
   menus,
   onEditYaml,
   trailing,
+  search,
   compact = false,
 }: Props) {
   return (
@@ -47,6 +52,7 @@ export function BaseToolbar({
     >
       <div className="flex min-w-0 flex-1 items-center">
         <ViewSwitcher views={views} selected={selected} onSelect={onSelect} />
+        {search}
       </div>
       {menus}
       {onEditYaml ? (

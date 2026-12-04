@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: (p: string) => p }));
 
+import { allWhen } from "@tests/helpers/when";
 import "../src/lib/features/builtin";
 import { parseChord } from "../src/lib/keybindings/chord";
 import { CORE_BINDINGS } from "../src/lib/keybindings/core-bindings";
@@ -20,14 +21,7 @@ import type { Platform } from "../src/lib/platform";
 
 const key = (init: KeyboardEventInit) =>
   new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
-const everywhere = {
-  "not-compact": () => true,
-  "editor-not-focused": () => true,
-  "outside-agent-pane": () => true,
-  "image-viewer": () => true,
-  "pdf-viewer": () => true,
-  "no-viewer": () => true,
-};
+const everywhere = allWhen();
 const registryFor = (platform: Platform) => {
   const r = new KeybindingRegistry(everywhere, () => platform);
   for (const b of CORE_BINDINGS) r.add("core", b);

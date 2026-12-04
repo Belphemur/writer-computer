@@ -22,6 +22,7 @@ import { CellEditor } from "./cell-editor";
 import { keyIntent } from "@/lib/link-activation";
 import { CellView, type CellActions } from "./cell-view";
 import type { CellRange, useBaseEdits } from "./use-base-edits";
+import { SUMMARIES_MASKED_TITLE, summariesMasked } from "../lib/row-search";
 import { useGroupCollapse } from "./use-group-collapse";
 import { useStickyGroups } from "./use-sticky-groups";
 
@@ -78,21 +79,26 @@ function SummaryCells({
   columns,
   widths,
   summaries,
+  masked,
 }: {
   columns: readonly Column[];
   widths: readonly number[];
   summaries: readonly (Cell | null)[];
+  /** A search is on: a configured summary shows a muted dash (see `summariesMasked`). */
+  masked: boolean;
 }) {
   return (
     <>
       {columns.map((column, c) => {
         const summary = summaries[c];
+        const dash = masked && !summary && !!column.summary;
         return (
           <div
             key={column.key}
             role="gridcell"
             aria-colindex={c + 1}
             data-summary-cell
+            title={dash ? SUMMARIES_MASKED_TITLE : undefined}
             style={{ width: widths[c] }}
             className="flex shrink-0 items-center gap-1.5 truncate px-2 text-[11px] text-text-muted"
           >
@@ -102,6 +108,11 @@ function SummaryCells({
                 <span className="font-medium tabular-nums text-text-secondary">
                   {summary.type === "error" ? "Error" : summary.display}
                 </span>
+              </>
+            ) : dash ? (
+              <>
+                <span>{column.summary}</span>
+                <span>—</span>
               </>
             ) : null}
           </div>
@@ -202,13 +213,15 @@ export function BaseTable({ result, view, edits, actions, config, label }: Props
   const rowHeight = rowHeightPx(view);
   const markers = useMemo(() => sortIndicators(view), [view]);
 
+  const masked = summariesMasked(result);
+  const maskedRows = masked && columns.some((c) => c.summary);
   const layout = useMemo<GridLayout | { error: string }>(() => {
     try {
-      return buildGridLayout(result, collapsed);
+      return buildGridLayout(result, collapsed, maskedRows);
     } catch (e) {
       return { error: e instanceof Error ? e.message : String(e) };
     }
-  }, [result, collapsed]);
+  }, [result, collapsed, maskedRows]);
   const grid = "error" in layout ? null : layout;
 
   const rowIndexByPath = useMemo(() => new Map(rows.map((r, i) => [r.path, i])), [rows]);
@@ -219,7 +232,7 @@ export function BaseTable({ result, view, edits, actions, config, label }: Props
   }, [grid, rows.length]);
 
   const items = grid?.items ?? [];
-  const showFooter = !result.groups && result.summaries.some((s) => s !== null);
+  const showFooter = !result.groups && (maskedRows || result.summaries.some((s) => s !== null));
   const { rangeExtractor, activeRef } = useStickyGroups(items);
   const virtualizer = useVirtualizer({
     count: items.length,
@@ -734,7 +747,12 @@ export function BaseTable({ result, view, edits, actions, config, label }: Props
                     data-group-summary
                     className="flex border-b border-[var(--line-subtler)]"
                   >
-                    <SummaryCells columns={columns} widths={widths} summaries={item.summaries} />
+                    <SummaryCells
+                      columns={columns}
+                      widths={widths}
+                      summaries={item.summaries}
+                      masked={masked}
+                    />
                   </div>
                 );
               }
@@ -799,7 +817,12 @@ export function BaseTable({ result, view, edits, actions, config, label }: Props
             style={{ height: rowHeight, width: totalWidth }}
             className="sticky bottom-0 z-10 flex border-t border-border bg-surface-primary"
           >
-            <SummaryCells columns={columns} widths={widths} summaries={result.summaries} />
+            <SummaryCells
+              columns={columns}
+              widths={widths}
+              summaries={result.summaries}
+              masked={masked}
+            />
           </div>
         ) : null}
       </div>

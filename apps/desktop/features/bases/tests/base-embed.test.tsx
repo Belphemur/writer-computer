@@ -496,6 +496,11 @@ describe("embedded base: states", () => {
     expect(frame.className).toContain("overflow-hidden");
   });
 
+  it("has no search box", async () => {
+    await mountEmbed(fileEmbed);
+    expect(host.querySelector("[data-base-search]")).toBeNull();
+  });
+
   it("a missing base file is an explicit error, with an Edit button", async () => {
     m.resolveWikiLinkTarget.mockResolvedValue(null);
     const onEdit = await mountEmbed({ kind: "file", target: "gone.base" });

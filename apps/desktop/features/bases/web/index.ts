@@ -12,15 +12,38 @@
 //
 // Switched off: the base tab shows "Bases is turned off" with Turn on and Open as text, `.base`
 // files open as text, embeds fall back to plain wiki links, and `getService("bases.views")` is
-// empty. There are no palette commands, shortcuts or settings of its own today.
+// empty. Its one command and shortcut, Search in base (Cmd+F in a base tab), go with it; no settings.
 import { defineFeature } from "@/lib/features/registry";
+import type { CommandContribution, KeybindingContribution } from "@/lib/features/types";
+import { isBaseViewActive } from "@/lib/keybindings/when";
 import manifest from "../feature.json";
 import { BASES_VIEWS } from "./api";
+import { activeSearch } from "./lib/search-controller";
 import { basesViewsService, disposeBasesViews } from "./service";
+
+const focusSearch = () => activeSearch()?.focus();
+
+const commands: CommandContribution[] = manifest.contributes.commands.map((c) => ({
+  id: c.id,
+  label: c.label,
+  description: c.description,
+  when: () => isBaseViewActive(),
+  run: focusSearch,
+}));
+
+// Cmd+F is the editor's find (CodeMirror) while an editor has focus; a base tab has none.
+const keybindings: KeybindingContribution[] = manifest.contributes.keybindings.map((k) => ({
+  ...k,
+  category: "View",
+  when: "base-view",
+  run: focusSearch,
+}));
 
 export default defineFeature({
   id: manifest.id,
   contributes: {
+    commands,
+    keybindings,
     editorExtensions: [
       {
         id: "bases.embeds",

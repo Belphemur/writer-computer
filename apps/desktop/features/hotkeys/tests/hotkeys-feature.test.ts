@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: (p: string) => p }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 
+import { allWhen } from "@tests/helpers/when";
 import { featurePaletteCommands } from "@/lib/features/palette";
 import { settingsSectionContributions } from "@/lib/features/settings-sections";
 import { createFeatureHost } from "@/lib/features/registry";
@@ -99,14 +100,7 @@ describe("hotkeys feature registration", () => {
 
 // ---------------------------------------------------------------- model
 
-const always = {
-  "not-compact": () => true,
-  "editor-not-focused": () => true,
-  "outside-agent-pane": () => true,
-  "image-viewer": () => true,
-  "pdf-viewer": () => true,
-  "no-viewer": () => true,
-};
+const always = allWhen();
 const binding = (
   id: string,
   keys: Keybinding["keys"],

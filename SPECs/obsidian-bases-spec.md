@@ -585,3 +585,13 @@ The engine also serves DQL (spec [`SPECs/dataview-spec.md`](dataview-spec.md)). 
 ## Task rows (Writer extension)
 
 A base may set `rows: tasks` (default `files`): rows are the tasks of the vault with the `task.*` properties and the file's `file.*` / `note.*`. Spec: [`tasks-spec.md`](tasks-spec.md) section 4.
+
+## Search in a view
+
+A base tab has a search box in its toolbar, beside the view switcher (magnifier, placeholder "Search"). It filters the current view live, like a browser's find: it is never written to the `.base` file (nor anywhere in `.obsidian`), it is kept in the tab while the tab lives and starts empty in a new one. Note embeds get no box.
+
+- **Matches.** A row stays when every typed word occurs somewhere in its text: the displayed values of the view's own columns (formulas included, as formatted) and the file name. Case, accents and `_` / `-` are ignored, using the app's one folding (`prepare` in `src/lib/search-rank.ts`), not a second one. Hidden extra columns a view asks for are not searched.
+- **Where.** `lib/row-search.ts` narrows the query result once, in `view/index.tsx`, before it reaches the view renderer, so the table, cards, list, calendar and plugin views all get it, and the cell edits (which address rows by index) see the same rows. Each row's folded text is built once per result (only when a word is typed, cached per result), not per keystroke; the typed text lives in the field and the tab hears a deferred value. Cell edits address rows of the filtered result but guess an empty cell's type from all rows. The query is kept per base path: another base opened in the tab starts empty.
+- **Groups and summaries.** Groups follow their rows and empty ones disappear. Summaries are computed by the Rust engine over all rows (no recompute: that would be a second engine path), so the footer and group summary rows stay but show a muted "—" with the tooltip "Summaries cover all rows" (the filtered result carries null summaries and a mark, `summariesMasked`, the table reads; plugin views see no value). The count reads "N of M" while a search is on, M being the rows shown before it.
+- **Keys.** Cmd/Ctrl+F focuses the box (binding `bases.search`, context `base-view`, exclusive with the PDF's), only when the key comes from the base's own body or `document.body`, never from the agent pane or a cell being edited. Escape clears the text; on an empty box it leaves the field and the focus goes back to the view body.
+- **Empty.** No row matches: one line, "No matches", above the view (which stays mounted).

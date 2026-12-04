@@ -103,6 +103,8 @@ interface Props {
   onEditYaml: () => void;
   /** Show the raw text of a `.base` that does not parse (not for an inline block: it is on screen). */
   showRawText?: boolean;
+  /** The search filter hides every row: one quiet line shows above the view (which stays mounted, so a plugin view keeps its state). */
+  noMatches?: boolean;
 }
 
 /**
@@ -118,6 +120,7 @@ export function BaseViewBody({
   edits,
   onEditYaml,
   showRawText = true,
+  noMatches = false,
 }: Props) {
   const { document, result } = state;
   const entry = getBaseView(viewType);
@@ -155,6 +158,11 @@ export function BaseViewBody({
       ) : null}
       {result?.error ? <ViewErrorBanner error={result.error} /> : null}
       <Warnings warnings={warnings} />
+      {noMatches ? (
+        <div data-base-no-matches className="px-3 py-3 text-[13px] text-text-muted">
+          No matches
+        </div>
+      ) : null}
       {viewProps ? (
         <BaseEditsContext.Provider value={edits}>
           {!entry ? (
