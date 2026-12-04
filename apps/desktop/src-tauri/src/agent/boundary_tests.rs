@@ -15,7 +15,7 @@ const EXEMPT: [&str; 2] = ["claude_stream.rs", "claude_adapter.rs"];
 
 /// English that is not a tool name, by file and exact fragment. Listed one by one so a tool name
 /// cannot hide behind a broad allowance.
-const ENGLISH: [(&str, &str); 3] = [
+const ENGLISH: [(&str, &str); 4] = [
     (
         "project.rs",
         "Instructions for the agent working in this project. Edit freely.",
@@ -23,6 +23,8 @@ const ENGLISH: [(&str, &str); 3] = [
     // "Read" and "LS" are plain English as well as tool names
     ("writer_prompt.rs", "Read notes before editing."),
     ("project_context.rs", "Read notes on demand;"),
+    // the settings page's name, in the ADR's own note text
+    ("shell_gate.rs", "Settings > Agent > Python"),
 ];
 
 /// Whole literals that are English, by file (the string must equal it, nothing around it).

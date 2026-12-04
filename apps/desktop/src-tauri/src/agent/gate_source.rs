@@ -1,0 +1,64 @@
+//! What the shell gate reads about the machine at each call (`shell_gate::GateSource`), from the
+//! disk and the global settings: the skill folders Writer lists (with the links `.claude/skills`
+//! and `.agents/skills` give them), the app data folder, the home and the network setting of the
+//! Python sandbox. Tauri-free, so the app (Claude's hook) and the `writer` process (OpenCode's
+//! plugin asks `writer shell_gate`) answer the gate alike. Nothing is kept: a skill switched on or
+//! off is seen at once.
+
+use super::shell_gate::{GateData, GateSource, SkillFolder};
+use std::path::{Path, PathBuf};
+
+/// The gate's facts over the app data folder `data_dir` (`None`: no settings, no data folder).
+#[derive(Debug, Clone, Default)]
+pub struct DiskGateSource {
+    pub data_dir: Option<PathBuf>,
+}
+
+impl GateSource for DiskGateSource {
+    fn data(&self, root: &Path) -> GateData {
+        let data_dir = self.data_dir.clone();
+        let home = crate::plugin_env::home_dir();
+        let network_on = data_dir.as_deref().is_some_and(|d| {
+            crate::pysandbox::app_run::online_refusal(
+                crate::platform::Os::current(),
+                crate::pysandbox::settings_from_config(d).network,
+            )
+            .is_none()
+        });
+        let switches = crate::skills_state::read_switches(root, data_dir.as_deref());
+        let projects: Vec<String> = super::project::list(root, false)
+            .map(|v| v.into_iter().map(|p| p.info.path).collect())
+            .unwrap_or_default();
+        let listed = super::skills::inventory(root, &projects, home.as_deref(), None, &switches)
+            .unwrap_or_default();
+        let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let skills = listed
+            .into_iter()
+            .map(|s| {
+                let dir = if Path::new(&s.dir).is_absolute() {
+                    PathBuf::from(&s.dir)
+                } else {
+                    canon.join(&s.dir)
+                };
+                // the other places a skill of this name is reached by (a link in the other folder)
+                let links = [".claude/skills", ".agents/skills"]
+                    .iter()
+                    .map(|f| canon.join(f).join(&s.name))
+                    .filter(|l| *l != dir)
+                    .collect();
+                SkillFolder {
+                    dir,
+                    links,
+                    place: s.project.clone().unwrap_or_else(|| s.scope.to_string()),
+                    online: false,
+                }
+            })
+            .collect();
+        GateData {
+            data_dir,
+            home,
+            skills,
+            network_on,
+        }
+    }
+}

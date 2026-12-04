@@ -1,0 +1,1085 @@
+{
+  "note": "Cases of agent::shell_gate::decide (ADR 2026-12-02 and its addenda of 2026-12-03). One table for the Rust test and, through the hook answer and the plugin, both backends. ctx is the gate's data; a case may override networkOn and cwd. expect holds the outcome kind and, for a rewrite, the exact command and note, for a deny the reason and the Writer tool it points at.",
+  "ctx": {
+    "root": "/v",
+    "cwd": "/v",
+    "home": "/h",
+    "dataDir": "/h/Library/Application Support/computer.writer.app",
+    "skills": [
+      {
+        "dir": "/v/.agents/skills/x",
+        "links": ["/v/.claude/skills/x"],
+        "place": "vault",
+        "online": false
+      },
+      {
+        "dir": "/v/.agents/skills/net",
+        "links": [],
+        "place": "vault",
+        "online": true
+      }
+    ],
+    "networkOn": true,
+    "python": true,
+    "denied": ["python", "python *", "curl", "curl *"],
+    "scripts": {
+      "/v/.agents/skills/x/scripts/fetch.py": "# /// script\n# dependencies = [\"requests>=2\"]\n# ///\nprint(1)\n"
+    }
+  },
+  "cases": [
+    {
+      "name": "skill: python3 on a script",
+      "input": "python3 .agents/skills/x/scripts/run.py",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer skill_run skill=x script=scripts/run.py",
+        "note": "Ran x's scripts/run.py with skill_run (Writer's Python sandbox; offline; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "skill: python3 with arguments",
+      "input": "python3 .agents/skills/x/scripts/run.py --dry-run 'a b'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer skill_run skill=x script=scripts/run.py args='[\"--dry-run\",\"a b\"]'",
+        "note": "Ran x's scripts/run.py with skill_run (Writer's Python sandbox; offline; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "skill: uv run",
+      "input": "uv run .agents/skills/x/scripts/run.py",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer skill_run skill=x script=scripts/run.py",
+        "note": "Ran x's scripts/run.py with skill_run (Writer's Python sandbox; offline; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "skill: uv run --with, declared package",
+      "input": "uv run --with requests .agents/skills/x/scripts/fetch.py",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer skill_run skill=x script=scripts/fetch.py",
+        "note": "Ran x's scripts/fetch.py with skill_run (Writer's Python sandbox; offline; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "skill: uv run --with, undeclared package",
+      "input": "uv run --with requests --with rich .agents/skills/x/scripts/run.py",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer skill_run skill=x script=scripts/run.py",
+        "note": "Ran x's scripts/run.py with skill_run (Writer's Python sandbox; offline; writes go to <run folder>). Add requests, rich to the script's own `# /// script` dependencies: skill_run installs only those."
+      }
+    },
+    {
+      "name": "skill: cd then relative run",
+      "input": "cd .agents/skills/x && ./scripts/run.py",
+      "expect": {
+        "kind": "rewrite",
+        "command": "cd .agents/skills/x && writer skill_run skill=x script=scripts/run.py",
+        "note": "Ran x's scripts/run.py with skill_run (Writer's Python sandbox; offline; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "skill: cd then python3",
+      "input": "cd .agents/skills/x && python3 scripts/run.py a",
+      "expect": {
+        "kind": "rewrite",
+        "command": "cd .agents/skills/x && writer skill_run skill=x script=scripts/run.py args='[\"a\"]'",
+        "note": "Ran x's scripts/run.py with skill_run (Writer's Python sandbox; offline; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "skill: absolute path",
+      "input": "python3 /v/.agents/skills/x/scripts/run.py",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer skill_run skill=x script=scripts/run.py",
+        "note": "Ran x's scripts/run.py with skill_run (Writer's Python sandbox; offline; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "skill: through a link",
+      "input": "python3 .claude/skills/x/scripts/run.py",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer skill_run skill=x script=scripts/run.py",
+        "note": "Ran x's scripts/run.py with skill_run (Writer's Python sandbox; offline; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "skill: env python3",
+      "input": "/usr/bin/env python3 .agents/skills/x/scripts/run.py",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer skill_run skill=x script=scripts/run.py",
+        "note": "Ran x's scripts/run.py with skill_run (Writer's Python sandbox; offline; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "skill: executed directly",
+      "input": "./.agents/skills/x/scripts/run.py go",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer skill_run skill=x script=scripts/run.py args='[\"go\"]'",
+        "note": "Ran x's scripts/run.py with skill_run (Writer's Python sandbox; offline; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "skill: online skill, network on",
+      "input": "python3 .agents/skills/net/scripts/run.py",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer skill_run skill=net script=scripts/run.py",
+        "note": "Ran net's scripts/run.py with skill_run (Writer's Python sandbox; online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "skill: online skill, network off",
+      "input": "python3 .agents/skills/net/scripts/run.py",
+      "networkOn": false,
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer skill_run skill=net script=scripts/run.py",
+        "note": "Ran net's scripts/run.py with skill_run (Writer's Python sandbox; offline; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "skill: in a pipe is denied",
+      "input": "python3 .agents/skills/x/scripts/run.py | head",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "skill: in a list is denied",
+      "input": "python3 .agents/skills/x/scripts/run.py && echo done",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "skill: with a redirection is denied",
+      "input": "python3 .agents/skills/x/scripts/run.py > out.txt",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "skill: script outside scripts/ is denied",
+      "input": "python3 .agents/skills/x/tools/run.py",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/<file>.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "skill: not python is denied",
+      "input": "bash .agents/skills/x/scripts/run.sh",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/<file>.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "skill: node is denied",
+      "input": "node .agents/skills/x/scripts/run.js",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/<file>.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "skill: a shell script executed is denied",
+      "input": "./.agents/skills/x/scripts/run.sh",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/<file>.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "skill: unknown cd is denied for a relative run",
+      "input": "cd $D && python3 scripts/run.py",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "skill: reading SKILL.md is allowed",
+      "input": "cat .agents/skills/x/SKILL.md",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "skill: listing a skill folder is allowed",
+      "input": "ls .agents/skills/x/scripts",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "python: -c",
+      "input": "python3 -c 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: -c with quotes",
+      "input": "python3 -c \"print('it\\'s')\"",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='print('\\''it\\'\\''s'\\'')'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: -c with a single quote",
+      "input": "python3 -c 'print(\"it'\"'\"'s\")'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='print(\"it'\\''s\")'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: file in the vault",
+      "input": "python3 notes/scripts/clean.py",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code=@notes/scripts/clean.py",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: file with arguments is refused",
+      "input": "python3 notes/clean.py --all",
+      "expect": {
+        "kind": "deny",
+        "reason": "run_python takes no arguments: put them in the code",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: -c with arguments",
+      "input": "python3 -c 'import sys;print(sys.argv)' a b",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='import sys\nsys.argv = [\"-c\", \"a\", \"b\"]\nimport sys;print(sys.argv)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: file outside the vault is refused",
+      "input": "python3 /tmp/x.py",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; the sandbox reads scripts from the vault only, pass the code with code=",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: heredoc",
+      "input": "python3 - <<'EOF'\nprint(1)\nEOF",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code=- <<'EOF'\nprint(1)\nEOF",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: the ADR compound case",
+      "input": "python3 - <<'EOF' 2>&1 || echo PYFAIL\nprint(1)\nEOF",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code=- <<'EOF' 2>&1 || echo PYFAIL\nprint(1)\nEOF",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: heredoc with tabs <<-",
+      "input": "python3 - <<-'EOF'\n\tprint(1)\n\tEOF",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code=- <<-'EOF'\n\tprint(1)\n\tEOF",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: heredoc, unquoted tag, nothing expands",
+      "input": "python3 - <<EOF\nprint(1)\nEOF",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code=- <<EOF\nprint(1)\nEOF",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: heredoc, unquoted tag expands",
+      "input": "python3 - <<EOF\nprint('$HOME')\nEOF",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: heredoc, unquoted tag with a command substitution",
+      "input": "python3 - <<EOF\n$(rm -rf x)\nEOF",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: no arguments reads stdin",
+      "input": "python3",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code=-",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: from a pipe",
+      "input": "echo 'print(1)' | python3 -",
+      "expect": {
+        "kind": "rewrite",
+        "command": "echo 'print(1)' | writer run_python online=true code=-",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: from a redirected file",
+      "input": "python3 < notes/a.py",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code=- < notes/a.py",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: into head",
+      "input": "python3 -c 'print(1)' | head -1",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='print(1)' | head -1",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: redirected to a file",
+      "input": "python3 -c 'print(1)' > out.txt",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='print(1)' > out.txt",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: stderr merged",
+      "input": "python3 -c 'print(1)' 2>&1",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='print(1)' 2>&1",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: after &&",
+      "input": "cd notes && python3 -c 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "cd notes && writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: after ;",
+      "input": "echo a; python3 -c 'print(1)'; echo b",
+      "expect": {
+        "kind": "rewrite",
+        "command": "echo a; writer run_python online=true code='print(1)'; echo b",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: two commands on a line",
+      "input": "python3 -c 'print(1)' && python3 -c 'print(2)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='print(1)' && writer run_python online=true code='print(2)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: python, python3.12, any path",
+      "input": "/usr/local/bin/python3.12 -c 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: plain python",
+      "input": "python -c 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: env",
+      "input": "env python3 -c 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: env with assignments",
+      "input": "env A=1 B=2 python3 -c 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: assignment before",
+      "input": "PYTHONPATH=. python3 -c 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: flags are dropped",
+      "input": "python3 -u -B -I -X dev -W ignore -c 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: clustered flags",
+      "input": "python3 -uc 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: -c glued",
+      "input": "python3 -c'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: time wrapper",
+      "input": "time python3 -c 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: exec wrapper",
+      "input": "exec python3 -c 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: bash -c",
+      "input": "bash -c 'python3 -c \"print(1)\"'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "bash -c 'writer run_python online=true code='\\''print(1)'\\'''",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: bash -lc with a list",
+      "input": "bash -lc 'cd notes && python3 -c \"print(1)\"'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "bash -lc 'cd notes && writer run_python online=true code='\\''print(1)'\\'''",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: sh -c without python is asked",
+      "input": "sh -c 'echo hi'",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "python: uv run python",
+      "input": "uv run python -c 'print(1)'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: uv run --with",
+      "input": "uv run --with requests python -c 'import requests'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='import requests' dependencies=requests",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: uv run --with two packages",
+      "input": "uv run --with 'requests,rich' --with=numpy notes/a.py",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code=@notes/a.py dependencies='requests\nrich\nnumpy'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: uv run a file",
+      "input": "uv run notes/a.py",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code=@notes/a.py",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: uv run -q",
+      "input": "uv run -q --no-project notes/a.py",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code=@notes/a.py",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: uv run other program is refused",
+      "input": "uv run pytest",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; uv run runs here only a Python file or python",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: network off, offline note",
+      "input": "python3 -c 'print(1)'",
+      "networkOn": false,
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python code='print(1)'",
+        "note": "Ran in Writer's Python sandbox (offline: network is off in Settings > Agent > Python; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: offline compound",
+      "input": "python3 - <<'EOF' 2>&1 || echo PYFAIL\nprint(1)\nEOF",
+      "networkOn": false,
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python code=- <<'EOF' 2>&1 || echo PYFAIL\nprint(1)\nEOF",
+        "note": "Ran in Writer's Python sandbox (offline: network is off in Settings > Agent > Python; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: in a function body is refused",
+      "input": "f() { python3 -c 'print(1)'; }; f",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: in a loop is refused",
+      "input": "for i in 1 2; do python3 -c 'print(1)'; done",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: in an if is refused",
+      "input": "if true; then python3 -c 'print(1)'; fi",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: command substitution is refused",
+      "input": "echo $(python3 -c 'print(1)')",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: backticks are refused",
+      "input": "echo `python3 -c 'print(1)'`",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: eval is refused",
+      "input": "eval \"python3 -c 'print(1)'\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: a variable as the program is refused",
+      "input": "P=python3; $P -c 'print(1)'",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: an expanded argument is refused",
+      "input": "python3 notes/a.py $HOME",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: a glob argument is refused",
+      "input": "python3 notes/*.py",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: xargs is refused",
+      "input": "ls | xargs python3",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: sudo is refused",
+      "input": "sudo python3 -c 'print(1)'",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: pip",
+      "input": "pip install requests",
+      "expect": {
+        "kind": "deny",
+        "reason": "Declare packages in run_python",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: pip3",
+      "input": "pip3 install requests",
+      "expect": {
+        "kind": "deny",
+        "reason": "Declare packages in run_python",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: -m pip",
+      "input": "python3 -m pip install requests",
+      "expect": {
+        "kind": "deny",
+        "reason": "Declare packages in run_python",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: -m venv",
+      "input": "python3 -m venv .venv",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; the sandbox can't run `-m venv`",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: -m other module",
+      "input": "python3 -m http.server",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; the sandbox can't run `-m http.server`",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: uv pip",
+      "input": "uv pip install requests",
+      "expect": {
+        "kind": "deny",
+        "reason": "Declare packages in run_python",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: uvx",
+      "input": "uvx ruff check .",
+      "expect": {
+        "kind": "deny",
+        "reason": "Declare packages in run_python",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: --version asks",
+      "input": "python3 --version",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "python: code that reads as stdin is refused",
+      "input": "python3 -c -",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: code that reads as a file is refused",
+      "input": "python3 -c '@notes/a.py'",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: empty -c is refused",
+      "input": "python3 -c ''",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "python: multi-line -c",
+      "input": "python3 -c 'import os\nprint(os.getcwd())'",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='import os\nprint(os.getcwd())'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: relative path after cd",
+      "input": "cd notes && python3 a.py",
+      "expect": {
+        "kind": "rewrite",
+        "command": "cd notes && writer run_python online=true code=@notes/a.py",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "python: relative path from cwd",
+      "input": "python3 a.py",
+      "cwd": "/v/notes",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code=@notes/a.py",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "secrets: ipc token by absolute path",
+      "input": "cat '/h/Library/Application Support/computer.writer.app/ipc/ipc.token'",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "secrets: ipc token, ~ and unquoted spaces",
+      "input": "cat ~/Library/Application Support/computer.writer.app/ipc/ipc.token",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "secrets: ipc token, escaped spaces",
+      "input": "cat ~/Library/Application\\ Support/computer.writer.app/ipc/ipc.token",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "secrets: ipc folder with $HOME",
+      "input": "ls $HOME/Library/Application\\ Support/computer.writer.app/ipc",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "secrets: relative through cd",
+      "input": "cd '/h/Library/Application Support/computer.writer.app' && cat ipc/ipc.token",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "secrets: a rewrite never carries one",
+      "input": "cat ~/Library/Application\\ Support/computer.writer.app/ipc/ipc.token; python3 -c 'print(1)'",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "secrets: keychain",
+      "input": "security find-generic-password -s Writer -w",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "secrets: keychain by path",
+      "input": "/usr/bin/security find-generic-password -s Writer -w",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "secrets: keychain inside bash -c",
+      "input": "bash -c \"security find-generic-password -s Writer -w\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "secrets: secret-tool",
+      "input": "secret-tool lookup service writer",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "secrets: git credential",
+      "input": "git credential fill",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "denied: curl",
+      "input": "curl -s https://x.test",
+      "expect": {
+        "kind": "deny",
+        "reason": "`curl` is replaced by a Writer tool here; see your instructions"
+      }
+    },
+    {
+      "name": "denied: curl behind a pipe",
+      "input": "echo a | curl -s https://x.test",
+      "expect": {
+        "kind": "deny",
+        "reason": "`curl` is replaced by a Writer tool here; see your instructions"
+      }
+    },
+    {
+      "name": "read-only: ls",
+      "input": "ls -la",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "read-only: git status",
+      "input": "git status",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "read-only: cat in the vault",
+      "input": "cat notes/a.md",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "read-only: grep pipeline",
+      "input": "grep -r todo notes | head -5",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "read-only: python in a string is no python",
+      "input": "echo 'run python3 later'",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "read-only: grep for python",
+      "input": "grep -r python notes",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "read-only: a file named python.md",
+      "input": "cat notes/python.md",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "ask: rm",
+      "input": "rm notes/a.md",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "ask: a redirect to a file",
+      "input": "echo hi > notes/a.md",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "ask: unreadable without python",
+      "input": "echo $(date)",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "ask: a here-document without python",
+      "input": "cat <<'EOF'\nhi\nEOF",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "ask: an unterminated here-document",
+      "input": "cat <<'EOF'\nhi",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "ask: bash -c without python",
+      "input": "bash -c 'ls'",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "python off: python is the usual rules",
+      "input": "python3 -c 'print(1)'",
+      "python": false,
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "python off: pip is the usual rules",
+      "input": "pip install requests",
+      "python": false,
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "python off: a skill script keeps its rule",
+      "input": "python3 .agents/skills/x/scripts/run.py",
+      "python": false,
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer skill_run skill=x script=scripts/run.py",
+        "note": "Ran x's scripts/run.py with skill_run (Writer's Python sandbox; offline; writes go to <run folder>)."
+      }
+    },
+    {
+      "name": "unreadable: names python",
+      "input": "f() { python3 x; }",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; this command hides or builds the Python call, so the shell does not run it",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "unreadable: names a skill folder",
+      "input": "echo $(cat .agents/skills/x/SKILL.md)",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: <name>, script: scripts/<file>.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    }
+  ]
+}

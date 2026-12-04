@@ -29,6 +29,7 @@ pub mod edit_inverse;
 pub mod env;
 pub mod events;
 pub mod files;
+pub mod gate_source;
 #[cfg(test)]
 pub(crate) mod golden_tests;
 pub mod mcp_menu;
@@ -45,6 +46,7 @@ pub mod runner;
 #[cfg(all(test, unix))]
 mod runner_tests;
 pub mod session;
+pub mod shell_gate;
 pub mod shell_readonly;
 pub mod shell_writer;
 pub mod skills;

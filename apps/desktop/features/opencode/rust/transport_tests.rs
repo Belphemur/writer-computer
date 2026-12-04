@@ -50,6 +50,7 @@ pub(super) fn launch(mode: AgentPermissionMode) -> LaunchConfig {
         skills: Vec::new(),
         user_skills: None,
         denied_skills: Vec::new(),
+        shell_gate: None,
         settings: settings(mode),
         restart_on_config_change: false,
     }

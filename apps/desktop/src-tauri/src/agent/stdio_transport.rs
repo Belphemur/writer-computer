@@ -15,16 +15,20 @@
 //! environment values (spec section 8).
 
 use super::binary::is_older_than_verified;
+use super::claude_adapter::ClaudeAdapter;
 use super::claude_stream::{
-    build_args, encode_cancel_queued, encode_control_error, encode_interrupt,
-    encode_permission_allow, encode_permission_deny, encode_queued_message, encode_set_model,
-    encode_set_permission_mode, encode_steer_message, encode_user_message,
-    parse_cancel_queued_response, ClaudeSpawn, ClaudeStreamMapper, SessionRef,
+    build_args, encode_cancel_queued, encode_control_error, encode_hook_answer,
+    encode_initialize_hooks, encode_interrupt, encode_permission_allow, encode_permission_deny,
+    encode_queued_message, encode_set_model, encode_set_permission_mode, encode_steer_message,
+    encode_user_message, parse_cancel_queued_response, ClaudeSpawn, ClaudeStreamMapper, HookCall,
+    SessionRef, SHELL_GATE_CALLBACK,
 };
 use super::env;
 use super::events::*;
+use super::mcp_wiring::ToolsAdapter;
 use super::permission_update::updated_permissions;
 use super::tool_keys::ToolKeys;
+use super::tool_table::Role;
 use super::transport::{
     Close, Delivery, Ended, Inbound, LaunchConfig, LiveChange, Mapped, Message, ModelChange,
     Outbound, PermissionReply, Phrases, Receipt, SpawnError, StartRequest, Transport,
@@ -154,6 +158,8 @@ struct State {
     /// (request id, the model asked for)
     model_request: Option<(String, Option<String>)>,
     mode_request: Option<String>,
+    /// The shell gate this process was started with: set only when the CLI can run the hook.
+    gate: Option<super::shell_gate::ShellGate>,
 }
 
 impl State {
@@ -217,6 +223,7 @@ pub fn connect(init: TransportInit) -> Result<Arc<dyn Transport>, String> {
             cancel_waits: HashMap::new(),
             model_request: None,
             mode_request: None,
+            gate: None,
         }),
     }))
 }
@@ -461,6 +468,9 @@ impl StdioTransport {
             }
             out
         };
+        if let Some(call) = out.hook_callback {
+            self.answer_hook(gen, call);
+        }
         if let Some(id) = out.unsupported_control_request {
             // never leave the CLI waiting
             log::info!(target: "agent", "agent: answered an unsupported control request with an error");
@@ -476,6 +486,30 @@ impl StdioTransport {
                 accepted: out.command_queued,
             }),
         );
+    }
+
+    /// The `PreToolUse` hook of the shell gate: the decision of `shell_gate::decide`, at once (the
+    /// CLI waits). Nothing is logged but the rule (`shell_gate::decide` does that).
+    fn answer_hook(&self, gen: u64, call: HookCall) {
+        let gate = {
+            let st = self.state.lock();
+            (st.gen == gen).then(|| st.gate.clone()).flatten()
+        };
+        let command = call.tool_input.get("command").and_then(Value::as_str);
+        let answer = match (gate, command) {
+            (Some(gate), Some(command)) if call.callback_id == SHELL_GATE_CALLBACK => {
+                let decision = gate.decide(command);
+                encode_hook_answer(&call.request_id, &decision, &call.tool_input)
+            }
+            // a hook for another tool, or one this process did not register: no decision
+            (Some(_), None) if call.callback_id == SHELL_GATE_CALLBACK => encode_hook_answer(
+                &call.request_id,
+                &super::shell_gate::Decision::Allow,
+                &call.tool_input,
+            ),
+            _ => encode_control_error(&call.request_id, "unsupported"),
+        };
+        self.write(answer);
     }
 
     /// The CLI's answers to our own control requests: the cancel of a waiting line, a model and a
@@ -609,6 +643,11 @@ impl Transport for StdioTransport {
             }
             None => (None, None),
         };
+        // the hook is how the gate reaches a call in every permission mode: a CLI older than the
+        // verified one is not asked for it, and the deny patterns stay as the only guard
+        let gate = launch.shell_gate.clone().filter(|_| {
+            launch.cli_version.is_some() && !is_older_than_verified(launch.cli_version.as_deref())
+        });
         let args = build_args(&ClaudeSpawn {
             session,
             settings: &settings,
@@ -619,6 +658,7 @@ impl Transport for StdioTransport {
             mcp: mcp.as_ref(),
             skills: &skills,
             denied_skills: &launch.denied_skills,
+            gated: gate.is_some(),
         })
         .map_err(|e| {
             discard(mcp_file.as_deref());
@@ -659,6 +699,7 @@ impl Transport for StdioTransport {
             st.cancel_waits.clear();
             st.model_request = None;
             st.mode_request = None;
+            st.gate = gate.clone();
         }
         let prepared = Prepared {
             program: program.clone(),
@@ -691,6 +732,13 @@ impl Transport for StdioTransport {
             Ok(id) => {
                 if st.failed_gen != Some(req.gen) {
                     self.proc_cell.store(id, Ordering::SeqCst);
+                }
+                if gate.is_some() {
+                    // register the shell gate's hook before the first message
+                    if let Some(shell) = ClaudeAdapter.tool_table().name_of(Role::Shell) {
+                        let id = st.next_id("init");
+                        self.write(encode_initialize_hooks(&id, shell));
+                    }
                 }
                 Ok(())
             }

@@ -28,6 +28,7 @@ const TOOLS = [
     }
   }
 ];
+const SHELL_TOOL = "shell";
 
 // `writer tool`: the registry's own validation, feature gate and handler. The arguments go in as
 // JSON on standard input; the output is the tool's text, a failure its error line.
@@ -53,9 +54,53 @@ function run(name, session, call, input) {
   });
 }
 
+// The shell gate (ADR 2026-12-02, addendum 2026-12-03): `writer shell_gate` is Writer's one decision
+// about a shell command, the same Rust the Claude hook asks. It answers JSON and this copies it:
+// a rewrite replaces the command (and its note starts the output), a deny rejects the call with
+// the reason, anything else leaves the call to the host's permission flow. A gate that cannot
+// answer rejects the call.
+function gate(command) {
+  return new Promise((resolve, reject) => {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("OPENCODE_")));
+    const child = spawn(WRITER[0], [...WRITER.slice(1), "shell_gate", "command=-"], { env });
+    let out = "";
+    child.stdout.on("data", (d) => (out += d));
+    child.on("error", () => reject(new Error("Writer could not check this shell command")));
+    child.on("close", (code) => {
+      try {
+        if (code !== 0) throw new Error("exit");
+        resolve(JSON.parse(out));
+      } catch {
+        reject(new Error("Writer could not check this shell command"));
+      }
+    });
+    child.stdin.end(command);
+  });
+}
+
+const NOTES = new Map();
+
 export default {
   id: "writer-tools",
   setup(ctx) {
+    ctx.tool.hook("execute.before", async (event) => {
+      if (event.tool !== SHELL_TOOL || typeof event.input?.command !== "string") return;
+      const decision = await gate(event.input.command);
+      if (decision.kind === "deny") throw new Error(decision.reason);
+      if (decision.kind === "rewrite") {
+        event.input.command = decision.command;
+        NOTES.set(event.id, decision.note);
+      }
+    });
+    ctx.tool.hook("execute.after", async (event) => {
+      if (event.tool !== SHELL_TOOL || !NOTES.has(event.id)) return;
+      const note = NOTES.get(event.id);
+      NOTES.delete(event.id);
+      for (const part of event.result?.content ?? []) {
+        if (part.type === "text") part.text = note + "\n" + part.text;
+      }
+      if (typeof event.result?.output?.output === "string") event.result.output.output = note + "\n" + event.result.output.output;
+    });
     ctx.tool.transform((editor) => {
       editor.namespace({ name: NAMESPACE, description: "Writer's tools" });
       for (const tool of TOOLS) {

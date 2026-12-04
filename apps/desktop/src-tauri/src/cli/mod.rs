@@ -29,6 +29,7 @@ pub(crate) mod cmd_tasks;
 pub mod format;
 pub mod mcp;
 pub mod registry;
+mod shell_gate;
 #[cfg(test)]
 mod skill_doc;
 pub mod vault;

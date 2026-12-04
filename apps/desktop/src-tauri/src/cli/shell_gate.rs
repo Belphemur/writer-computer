@@ -1,0 +1,92 @@
+//! `writer shell_gate`: the shell gate's decision for one command, as JSON, for a backend plugin
+//! that cannot link Rust (OpenCode's `tool.execute.before`; ADR 2026-12-02, addendum 2026-12-03).
+//! The decision is `agent::shell_gate::decide`, the one both backends use; this reads the same
+//! facts the app does (`agent::gate_source`) from the disk and the global settings, so the plugin
+//! only copies the answer. Not a tool of the agent (`mcp::EXCLUDED`), and it writes nothing.
+
+use super::args::Args;
+use super::registry::CommandSpec;
+use super::{CliError, Ctx};
+use crate::agent::gate_source::DiskGateSource;
+use crate::agent::shell_gate::{is_gated_pattern, ShellGate};
+use std::sync::Arc;
+
+pub fn run(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
+    let command = args.require("command")?;
+    let root = ctx.root()?.canonicalize()?;
+    let data_dir = ctx.env.data_dir().ok();
+    // Python is rewritten only while a Writer tool replaces it: the features' denied commands
+    // name it, read the way `writer mcp` reads them
+    let guidance = data_dir
+        .as_deref()
+        .map(|dir| crate::features::agent_guidance(dir, &super::mcp::mcp_finder()))
+        .unwrap_or_default();
+    let python = guidance.shell_denied.iter().any(|c| is_gated_pattern(c));
+    let gate = ShellGate::new(
+        Arc::new(DiskGateSource { data_dir }),
+        root.clone(),
+        root,
+        python,
+        guidance.shell_patterns(),
+    );
+    Ok(gate.decide(command).to_json())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{execute, Env};
+    use serde_json::Value;
+
+    /// A vault with one skill, and an app data folder: the decision comes from the same rules the
+    /// Claude hook uses, as the JSON OpenCode's plugin copies.
+    fn decide(command: &str) -> Value {
+        let vault = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let skill = vault.path().join(".agents/skills/x");
+        std::fs::create_dir_all(skill.join("scripts")).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: x\ndescription: Does x.\n---\nRun it.\n",
+        )
+        .unwrap();
+        std::fs::write(skill.join("scripts/run.py"), "print(1)\n").unwrap();
+        let mut env = Env::system();
+        env.app_data_dir = Some(data.path().to_path_buf());
+        let root = vault.path().canonicalize().unwrap();
+        let argv = vec![
+            format!("vault={}", root.display()),
+            "shell_gate".to_string(),
+            format!("command={command}"),
+        ];
+        let out = execute(&argv, &root, &env);
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        serde_json::from_str(&out.stdout).unwrap()
+    }
+
+    #[test]
+    fn the_plugin_gets_the_one_decision_as_json() {
+        // a skill's script: the rewrite (the same text as the vectors)
+        let d = decide("python3 .agents/skills/x/scripts/run.py go");
+        assert_eq!(d["kind"], "rewrite");
+        assert_eq!(
+            d["command"],
+            "writer skill_run skill=x script=scripts/run.py args='[\"go\"]'"
+        );
+        assert!(d["note"]
+            .as_str()
+            .unwrap()
+            .starts_with("Ran x's scripts/run.py"));
+        // a skill's script that is not Python: the refusal, with the tool to use
+        let d = decide("bash .agents/skills/x/scripts/run.sh");
+        assert_eq!(d["kind"], "deny");
+        assert_eq!(d["redirect"], "skill_run");
+        // read-only is allowed, anything else asks
+        assert_eq!(decide("ls")["kind"], "allow");
+        assert_eq!(decide("rm a.md")["kind"], "ask");
+        // the keychain tools are denied whatever the backend
+        assert_eq!(
+            decide("security find-generic-password -s Writer -w")["kind"],
+            "deny"
+        );
+    }
+}

@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 const FAKE: &str = r##"#!/bin/bash
 D="$(cd "$(dirname "$0")" && pwd)"
-if [ "$1" = "--version" ]; then echo "2.1.325 (Claude Code)"; exit 0; fi
+if [ "$1" = "--version" ]; then echo "$(cat "$D/version.txt" 2>/dev/null || echo 2.1.325) (Claude Code)"; exit 0; fi
 if [ "$1" = auth ]; then echo '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"pro"}'; exit 0; fi
 MODE="$(cat "$D/mode.txt" 2>/dev/null || echo normal)"
 SID=""; prev=""
@@ -81,6 +81,7 @@ play() { # fixture, max lines
   exec 4<&-
 }
 while IFS= read -r line <&3; do
+  case "$line" in *'"subtype":"initialize"'*) echo "$line" >> "$D/init.log"; continue;; esac
   echo "$line" >> "$D/stdin.log"
   MODE="$(cat "$D/mode.txt" 2>/dev/null || echo normal)"
   case "$line" in
@@ -105,6 +106,10 @@ while IFS= read -r line <&3; do
     hang) play "$f" 17; sleep 300;;
     unsupported)
       printf '%s\n' '{"type":"control_request","request_id":"h1","request":{"subtype":"hook_callback","callback_id":"x"}}'
+      read -r resp <&3 || exit 0; echo "$resp" >> "$D/stdin.log"
+      play "$f";;
+    hook)
+      cat "$D/hook-request.json"
       read -r resp <&3 || exit 0; echo "$resp" >> "$D/stdin.log"
       play "$f";;
     *) play "$f";;
@@ -3296,10 +3301,10 @@ fn the_guidance_is_in_the_system_prompt_and_the_shell_deny_only_with_the_server(
         .unwrap();
     let argv = &spawns(2, "second process")[1];
     assert!(argv.contains("- Use the `run_python` tool.\n"), "{argv}");
-    assert!(
-        argv.contains("--disallowedTools Bash(python) Bash(python *) Bash(uv run) Bash(uv run *)"),
-        "{argv}"
-    );
+    // the shell gate's hook is registered (the fake CLI is the verified version), so the Python
+    // patterns it handles itself are not rules: they stay only for a CLI that cannot run it
+    assert!(!argv.contains("Bash(python"), "{argv}");
+    assert!(argv.contains("--disallowedTools Bash(*security"), "{argv}");
     // a launcher path the backend cannot be given (not UTF-8): no server, so no line and no rule
     #[cfg(unix)]
     {
@@ -6240,4 +6245,130 @@ fn no_launcher_means_no_server_to_fall_back_from() {
         "unset",
         "no WRITER_CHAT without the launcher"
     );
+}
+
+/// The shell gate's data for the tests: one skill, the network on.
+struct TestGate {
+    root: PathBuf,
+}
+
+impl super::shell_gate::GateSource for TestGate {
+    fn data(&self, _root: &Path) -> super::shell_gate::GateData {
+        super::shell_gate::GateData {
+            data_dir: None,
+            home: None,
+            skills: vec![super::shell_gate::SkillFolder {
+                dir: self.root.join(".agents/skills/x"),
+                links: Vec::new(),
+                place: "vault".into(),
+                online: false,
+            }],
+            network_on: true,
+        }
+    }
+}
+
+/// One round of the shell gate's hook against the fake CLI: the CLI asks about `command` and the
+/// reply Writer wrote to its stdin comes back as the hook output. `version` is what the fake
+/// reports.
+fn hook_round(command: &str, version: &str) -> (Harness, Option<serde_json::Value>) {
+    let mut h = Harness::new(&["ok-turn"], "hook");
+    std::fs::write(h.fdir.join("version.txt"), version).unwrap();
+    let fx: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/claude-hook-pretooluse.json")).unwrap();
+    let mut call = fx["hookCallback"].clone();
+    call["request"]["input"]["tool_input"]["command"] = command.into();
+    std::fs::write(h.fdir.join("hook-request.json"), format!("{call}\n")).unwrap();
+    h.sessions.ports().set_shell_gate(Arc::new(TestGate {
+        root: h.root.clone(),
+    }));
+    h.sessions
+        .ports()
+        .set_guidance(python_says(&["python", "uv run"]));
+    let mut p = h.params(CHAT, "w", None);
+    p.cli_dir = Some(h.cli_dir());
+    h.sessions.start(p).unwrap();
+    h.send(CHAT, "x");
+    h.turn_finished(CHAT);
+    let reply = h
+        .log("stdin.log")
+        .lines()
+        .find(|l| l.contains("\"request_id\":\"req-1\""))
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap());
+    (h, reply)
+}
+
+fn hook_output(reply: &serde_json::Value) -> &serde_json::Value {
+    &reply["response"]["response"]["hookSpecificOutput"]
+}
+
+/// ADR 2026-12-02, decision 2, over a fake CLI: Writer registers the hook before the first
+/// message, and a Python call in the shell is answered with the rewrite (the note rides as
+/// `additionalContext`), whatever the permission mode.
+#[test]
+fn a_python_call_in_the_shell_is_answered_with_the_rewrite() {
+    let (h, reply) = hook_round("python3 -c 'print(1)'", "2.1.325");
+    let init = h.log("init.log");
+    assert_eq!(init.lines().count(), 1, "one initialize request");
+    assert!(
+        init.contains("writer-shell-gate") && init.contains("\"matcher\":\"Bash\""),
+        "{init}"
+    );
+    let reply = reply.expect("a reply");
+    let out = hook_output(&reply);
+    assert_eq!(
+        out["updatedInput"]["command"],
+        "writer run_python online=true code='print(1)'"
+    );
+    assert!(out["additionalContext"]
+        .as_str()
+        .unwrap()
+        .starts_with("Ran in Writer's Python sandbox (online"));
+    // the rest of the tool's input stays
+    assert_eq!(
+        out["updatedInput"]["description"],
+        "Print gate-probe string"
+    );
+}
+
+#[test]
+fn a_skill_script_in_the_shell_is_answered_with_skill_run_and_a_secret_is_denied() {
+    let (_h, reply) = hook_round("python3 .agents/skills/x/scripts/run.py go", "2.1.325");
+    let reply = reply.unwrap();
+    assert_eq!(
+        hook_output(&reply)["updatedInput"]["command"],
+        "writer skill_run skill=x script=scripts/run.py args='[\"go\"]'"
+    );
+    let (_h, reply) = hook_round("pip install requests", "2.1.325");
+    let reply = reply.unwrap();
+    let out = hook_output(&reply);
+    assert_eq!(out["permissionDecision"], "deny");
+    assert_eq!(
+        out["permissionDecisionReason"],
+        "Declare packages in run_python"
+    );
+}
+
+#[test]
+fn a_command_that_is_none_of_the_gates_business_asks_or_decides_nothing() {
+    let (_h, reply) = hook_round("rm notes/a.md", "2.1.325");
+    assert_eq!(hook_output(&reply.unwrap())["permissionDecision"], "ask");
+    let (_h, reply) = hook_round("ls -la", "2.1.325");
+    let reply = reply.unwrap();
+    assert_eq!(reply["response"]["response"], serde_json::json!({}));
+}
+
+/// A CLI older than the verified one is not asked for the hook: no initialize request, the Python
+/// patterns stay as the guard (denied as before), and a stray hook callback gets an error.
+#[test]
+fn a_cli_that_cannot_run_the_hook_keeps_python_denied_by_its_patterns() {
+    let (h, reply) = hook_round("python3 -c 'print(1)'", "2.1.100");
+    assert!(h.log("init.log").is_empty());
+    let argv = h.log("argv.log");
+    assert!(
+        argv.contains("Bash(python)") && argv.contains("Bash(python *)"),
+        "{argv}"
+    );
+    let reply = reply.unwrap();
+    assert_eq!(reply["response"]["subtype"], "error", "{reply}");
 }

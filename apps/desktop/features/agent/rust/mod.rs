@@ -65,6 +65,18 @@ impl<R: Runtime> GuidancePort for FeatureGuidance<R> {
     }
 }
 
+/// What the shell gate reads at each call (`agent::gate_source`), over the app data folder.
+struct AppGateData<R: Runtime>(AppHandle<R>);
+
+impl<R: Runtime> crate::agent::shell_gate::GateSource for AppGateData<R> {
+    fn data(&self, root: &std::path::Path) -> crate::agent::shell_gate::GateData {
+        let source = crate::agent::gate_source::DiskGateSource {
+            data_dir: self.0.path().app_data_dir().ok(),
+        };
+        crate::agent::shell_gate::GateSource::data(&source, root)
+    }
+}
+
 /// [`ApprovalsPort`] over the secrets store: the user's "Always allow" for a call that uses
 /// secrets, per secret and per project, kept in the Keychain document and nowhere else. A store
 /// that cannot be read means "not approved" (the call asks); one that cannot be written fails the
@@ -154,6 +166,10 @@ impl<R: Runtime> Feature<R> for Agent {
         state
             .ports()
             .set_approvals(Arc::new(KeychainApprovals(app.clone())));
+        // the shell gate's facts (ADR 2026-12-02), read at each shell call
+        state
+            .ports()
+            .set_shell_gate(Arc::new(AppGateData(app.clone())));
         let sessions = scope.manage(state);
         // What the scope counts, stops and reports, without keeping the state alive past its stop.
         let weak = Arc::downgrade(&sessions);

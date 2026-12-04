@@ -192,6 +192,32 @@ enum Redirect {
     In,
 }
 
+/// A here-document the scanner read in [`Mode::Gate`]: its delimiter and what its body holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Heredoc {
+    pub tag: String,
+    /// The delimiter was quoted (`<<'EOF'`, `<<"EOF"`, `<<\EOF`): the body is literal text.
+    pub quoted: bool,
+    /// `<<-`: leading tabs of the body lines and of the delimiter line are not part of them.
+    pub strip_tabs: bool,
+    /// An unquoted delimiter whose body holds `$`, a backtick or a backslash: the shell expands it
+    /// before the program reads it (and `$(...)` runs a command).
+    pub expands: bool,
+}
+
+/// A redirection of a command, with where it sits in the text ([`Mode::Gate`] only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Redirection {
+    /// Byte range of the operator and its target (`2>&1`, `> out.txt`, `<<-'EOF'`).
+    pub start: usize,
+    pub end: usize,
+    /// The target's text (the delimiter for a here-document).
+    pub target: String,
+    /// The target is expanded by the shell (`> $F`, `> *.txt`).
+    pub live: bool,
+    pub heredoc: Option<Heredoc>,
+}
+
 /// One command of a split line: its words, and the characters the scanner saw **unquoted** in it
 /// (`$` also inside double quotes), of `LIVE`: the ones a shell expands, reads a file for or
 /// treats as a comment. Prefix rules ignore them; the read-only classifier refuses on them.
@@ -199,28 +225,80 @@ enum Redirect {
 pub(super) struct Segment {
     pub words: Vec<String>,
     pub live: String,
+    /// Byte range of each word in the scanned text, quotes included.
+    pub spans: Vec<(usize, usize)>,
+    /// Whether each word holds an unquoted character the shell expands (`$`, a glob, a brace).
+    pub word_live: Vec<bool>,
+    /// The command's redirections, in order ([`Mode::Gate`] only; empty otherwise).
+    pub redirects: Vec<Redirection>,
 }
 
 /// The characters recorded in [`Segment::live`]: expansion (`$`), input redirection and comment
 /// (`<`, `#`), brace expansion (`{`, `}`) and globs (`*`, `?`, `[`); a word-initial `=` is
 /// recorded too (zsh's `=cmd` expansion).
 const LIVE: &str = "$<#{}*?[";
+/// What makes a WORD live (the others of [`LIVE`] are operators or comment markers).
+const WORD_LIVE: &str = "${}*?[";
+
+/// What the scanner accepts. `Strict` refuses a redirection to a file and here-documents (the
+/// prefix rules and the read-only classifier); `Gate` reads them, with positions, for the shell
+/// gate, which rewrites one command in place.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Strict,
+    Gate,
+}
+
+struct Cursor<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl Cursor<'_> {
+    fn peek(&self) -> Option<char> {
+        self.text[self.at..].chars().next()
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.at += c.len_utf8();
+        Some(c)
+    }
+}
 
 struct Scanner {
+    mode: Mode,
     segments: Vec<Segment>,
     /// Live characters seen since the last segment ended (carried over an empty segment).
     live: String,
     words: Vec<String>,
+    spans: Vec<(usize, usize)>,
+    word_live: Vec<bool>,
+    redirects: Vec<Redirection>,
     cur: String,
+    cur_live: bool,
     in_word: bool,
+    word_start: usize,
+    /// Byte offset of the character being read: where a word that ends here ends.
+    at: usize,
     pending: Option<Redirect>,
+    redirect_start: usize,
+    /// Here-documents whose body starts at the next newline: (segment, redirection) indexes.
+    awaiting: Vec<(usize, usize)>,
     refused: bool,
 }
 
 impl Scanner {
-    fn push_char(&mut self, c: char) {
+    fn begin(&mut self, start: usize) {
+        if !self.in_word {
+            self.word_start = start;
+            self.in_word = true;
+        }
+    }
+
+    fn push_char(&mut self, c: char, start: usize) {
+        self.begin(start);
         self.cur.push(c);
-        self.in_word = true;
     }
 
     fn end_word(&mut self) {
@@ -228,14 +306,28 @@ impl Scanner {
             return;
         }
         let text = std::mem::take(&mut self.cur);
+        let live = std::mem::take(&mut self.cur_live);
         self.in_word = false;
         match self.pending.take() {
-            None => self.words.push(text),
-            Some(Redirect::In) => {}
-            Some(Redirect::Out { amp }) => {
-                let fd = amp && (text == "1" || text == "2");
-                if text != "/dev/null" && !fd {
-                    self.refused = true;
+            None => {
+                self.words.push(text);
+                self.spans.push((self.word_start, self.at));
+                self.word_live.push(live);
+            }
+            Some(kind) => {
+                if self.mode == Mode::Gate {
+                    self.redirects.push(Redirection {
+                        start: self.redirect_start,
+                        end: self.at,
+                        target: text,
+                        live,
+                        heredoc: None,
+                    });
+                } else if let Redirect::Out { amp } = kind {
+                    let fd = amp && (text == "1" || text == "2");
+                    if text != "/dev/null" && !fd {
+                        self.refused = true;
+                    }
                 }
             }
         }
@@ -246,31 +338,52 @@ impl Scanner {
         if self.pending.take().is_some() {
             self.refused = true; // `echo >` with no target
         }
-        if !self.words.is_empty() {
+        if !self.words.is_empty() || (self.mode == Mode::Gate && !self.redirects.is_empty()) {
+            let index = self.segments.len();
+            for (i, r) in self.redirects.iter().enumerate() {
+                if r.heredoc.is_some() {
+                    self.awaiting.push((index, i));
+                }
+            }
             self.segments.push(Segment {
                 words: std::mem::take(&mut self.words),
                 live: std::mem::take(&mut self.live),
+                spans: std::mem::take(&mut self.spans),
+                word_live: std::mem::take(&mut self.word_live),
+                redirects: std::mem::take(&mut self.redirects),
             });
         }
     }
 
     /// An unquoted `>` or `<`: a leading all-digit word is the descriptor (`2>&1`), not an
     /// argument.
-    fn redirect(&mut self, op: char, chars: &mut std::iter::Peekable<std::str::Chars>) {
+    fn redirect(&mut self, op: char, cur: &mut Cursor) {
+        let start;
         if self.in_word && !self.cur.is_empty() && self.cur.chars().all(|c| c.is_ascii_digit()) {
+            start = self.word_start;
             self.cur.clear();
             self.in_word = false;
         } else {
             self.end_word();
+            start = self.at;
         }
         if self.pending.take().is_some() {
             self.refused = true; // `> >`
         }
+        self.redirect_start = start;
         if op == '<' {
-            match chars.peek() {
-                Some('<') | Some('(') => self.refused = true, // heredoc, here-string, <(...)
+            match cur.peek() {
+                Some('<') => {
+                    if self.mode == Mode::Gate {
+                        self.heredoc(start, cur);
+                    } else {
+                        self.refused = true; // heredoc, here-string
+                    }
+                    return;
+                }
+                Some('(') => self.refused = true, // <(...)
                 Some('&') => {
-                    chars.next();
+                    cur.next();
                 }
                 _ => {}
             }
@@ -278,18 +391,126 @@ impl Scanner {
             return;
         }
         let mut amp = false;
-        match chars.peek() {
+        match cur.peek() {
             Some('(') => self.refused = true, // >(...)
             Some('>') | Some('|') => {
-                chars.next();
+                cur.next();
             }
             Some('&') => {
-                chars.next();
+                cur.next();
                 amp = true;
             }
             _ => {}
         }
         self.pending = Some(Redirect::Out { amp });
+    }
+
+    /// `<<[-]TAG` after the first `<` (the cursor is on the second): reads the delimiter and
+    /// records the here-document, whose body is read at the next newline.
+    fn heredoc(&mut self, start: usize, cur: &mut Cursor) {
+        cur.next(); // the second `<`
+        if cur.peek() == Some('<') {
+            self.refused = true; // `<<<` here-string
+            return;
+        }
+        let strip_tabs = cur.peek() == Some('-');
+        if strip_tabs {
+            cur.next();
+        }
+        while matches!(cur.peek(), Some(' ' | '\t')) {
+            cur.next();
+        }
+        let mut tag = String::new();
+        let mut quoted = false;
+        while let Some(c) = cur.peek() {
+            if c.is_whitespace() || ";&|<>()".contains(c) {
+                break;
+            }
+            cur.next();
+            match c {
+                '\'' | '"' => {
+                    quoted = true;
+                    loop {
+                        match cur.next() {
+                            Some(n) if n == c => break,
+                            Some(n) => tag.push(n),
+                            None => {
+                                self.refused = true;
+                                return;
+                            }
+                        }
+                    }
+                }
+                '\\' => {
+                    quoted = true;
+                    match cur.next() {
+                        Some(n) => tag.push(n),
+                        None => {
+                            self.refused = true;
+                            return;
+                        }
+                    }
+                }
+                '$' | '`' => {
+                    self.refused = true; // a delimiter that expands
+                    return;
+                }
+                c => tag.push(c),
+            }
+        }
+        if tag.is_empty() {
+            self.refused = true;
+            return;
+        }
+        self.redirects.push(Redirection {
+            start,
+            end: cur.at,
+            target: tag.clone(),
+            live: false,
+            heredoc: Some(Heredoc {
+                tag,
+                quoted,
+                strip_tabs,
+                expands: false,
+            }),
+        });
+    }
+
+    /// The segment ended at a newline: the bodies of the here-documents it opened follow, one
+    /// after the other, each up to its delimiter line. An unterminated body refuses the line.
+    fn read_bodies(&mut self, cur: &mut Cursor) {
+        for (seg, red) in std::mem::take(&mut self.awaiting) {
+            let Some(h) = self.segments[seg].redirects[red].heredoc.clone() else {
+                continue;
+            };
+            let mut expands = false;
+            loop {
+                if cur.at >= cur.text.len() {
+                    self.refused = true; // no delimiter line
+                    return;
+                }
+                let rest = &cur.text[cur.at..];
+                let (line, step) = match rest.find('\n') {
+                    Some(i) => (&rest[..i], i + 1),
+                    None => (rest, rest.len()),
+                };
+                cur.at += step;
+                let compared = if h.strip_tabs {
+                    line.trim_start_matches('\t')
+                } else {
+                    line
+                };
+                if compared == h.tag {
+                    break;
+                }
+                if !h.quoted && line.contains(['$', '`', '\\']) {
+                    expands = true;
+                }
+            }
+            if let Some(h) = self.segments[seg].redirects[red].heredoc.as_mut() {
+                h.expands = expands;
+            }
+        }
     }
 }
 
@@ -301,28 +522,61 @@ fn split(command: &str) -> Option<Vec<Vec<String>>> {
 
 /// [`split`] with what each segment holds unquoted ([`Segment::live`]): the one scanner.
 pub(super) fn scan(command: &str) -> Option<Vec<Segment>> {
+    scan_in(command, Mode::Strict)
+}
+
+/// The scanner for the shell gate: the same reading, but a redirection to a file and a
+/// here-document are read (with their positions) instead of refused, and every word carries its
+/// byte range, so one command can be replaced in place.
+pub(super) fn scan_gate(command: &str) -> Option<Vec<Segment>> {
+    scan_in(command, Mode::Gate)
+}
+
+fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
     let mut s = Scanner {
+        mode,
         segments: Vec::new(),
         live: String::new(),
         words: Vec::new(),
+        spans: Vec::new(),
+        word_live: Vec::new(),
+        redirects: Vec::new(),
         cur: String::new(),
+        cur_live: false,
         in_word: false,
+        word_start: 0,
+        at: 0,
         pending: None,
+        redirect_start: 0,
+        awaiting: Vec::new(),
         refused: false,
     };
-    let mut chars = command.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut cur = Cursor {
+        text: command,
+        at: 0,
+    };
+    loop {
+        let start = cur.at;
+        let Some(c) = cur.next() else { break };
+        s.at = start;
         // every character here is unquoted (a quote or an escape takes its text inside)
         // zsh expands a word that starts with `=` to a program's full path (`=ls` is `/bin/ls`)
-        if LIVE.contains(c) || (c == '=' && !s.in_word) {
+        let initial_eq = c == '=' && !s.in_word;
+        if LIVE.contains(c) || initial_eq {
             s.live.push(c);
         }
         match c {
-            '\n' | ';' => s.end_segment(),
+            '\n' => {
+                s.end_segment();
+                if !s.awaiting.is_empty() {
+                    s.read_bodies(&mut cur);
+                }
+            }
+            ';' => s.end_segment(),
             c if c.is_whitespace() => s.end_word(),
-            '&' => match chars.peek() {
+            '&' => match cur.peek() {
                 Some('&') => {
-                    chars.next();
+                    cur.next();
                     s.end_segment();
                 }
                 // `&>/dev/null`: the `&` belongs to the redirection
@@ -330,50 +584,55 @@ pub(super) fn scan(command: &str) -> Option<Vec<Segment>> {
                 _ => s.end_segment(),
             },
             '|' => {
-                if matches!(chars.peek(), Some('|') | Some('&')) {
-                    chars.next();
+                if matches!(cur.peek(), Some('|') | Some('&')) {
+                    cur.next();
                 }
                 s.end_segment();
             }
-            '>' | '<' => s.redirect(c, &mut chars),
+            '>' | '<' => s.redirect(c, &mut cur),
             '(' | ')' | '`' => return None,
             '#' if !s.in_word => {
                 // a comment runs to the end of the line
-                for n in chars.by_ref() {
+                while let Some(n) = cur.next() {
                     if n == '\n' {
+                        s.at = cur.at - 1;
                         s.end_segment();
+                        if !s.awaiting.is_empty() {
+                            s.read_bodies(&mut cur);
+                        }
                         break;
                     }
                 }
             }
-            '\\' => match chars.next() {
+            '\\' => match cur.next() {
                 Some('\n') | None => {}
-                Some(n) => s.push_char(n),
+                Some(n) => s.push_char(n, start),
             },
             '\'' => {
-                s.in_word = true;
+                s.begin(start);
                 loop {
-                    match chars.next()? {
+                    match cur.next()? {
                         '\'' => break,
                         n => s.cur.push(n),
                     }
                 }
             }
             '"' => {
-                s.in_word = true;
+                s.begin(start);
                 loop {
-                    match chars.next()? {
+                    match cur.next()? {
                         '"' => break,
                         '`' => return None,
-                        '$' if chars.peek() == Some(&'(') => return None,
+                        '$' if cur.peek() == Some('(') => return None,
                         // `$VAR` expands inside double quotes; `$"` closing the quote does not
                         '$' => {
-                            if chars.peek() != Some(&'"') {
+                            if cur.peek() != Some('"') {
                                 s.live.push('$');
+                                s.cur_live = true;
                             }
                             s.cur.push('$');
                         }
-                        '\\' => match chars.next()? {
+                        '\\' => match cur.next()? {
                             n @ ('"' | '\\' | '$' | '`') => s.cur.push(n),
                             n => {
                                 s.cur.push('\\');
@@ -384,14 +643,20 @@ pub(super) fn scan(command: &str) -> Option<Vec<Segment>> {
                     }
                 }
             }
-            c => s.push_char(c),
+            c => {
+                if WORD_LIVE.contains(c) || initial_eq {
+                    s.cur_live = true;
+                }
+                s.push_char(c, start);
+            }
         }
         if s.refused {
             return None;
         }
     }
+    s.at = command.len();
     s.end_segment();
-    if s.refused {
+    if s.refused || !s.awaiting.is_empty() {
         return None;
     }
     // live characters of a command with no words (`< file` alone) taint the last segment
@@ -401,6 +666,9 @@ pub(super) fn scan(command: &str) -> Option<Vec<Segment>> {
             None => s.segments.push(Segment {
                 words: Vec::new(),
                 live: s.live,
+                spans: Vec::new(),
+                word_live: Vec::new(),
+                redirects: Vec::new(),
             }),
         }
     }

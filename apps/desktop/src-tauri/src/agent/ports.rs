@@ -13,6 +13,7 @@
 use super::events::AgentPermissionMode;
 use super::mcp_wiring::ToolsAdapter;
 use super::roles::Rendered;
+use super::shell_gate::{GateSource, NoGateData};
 use super::skills_wiring::SkillsAdapter;
 use super::writer_prompt::MemoryNote;
 use crate::features::guidance::Guidance;
@@ -237,6 +238,7 @@ pub struct AgentPorts {
     chats: RwLock<Arc<dyn ChatPort>>,
     settings: RwLock<Arc<dyn SettingsPort>>,
     guidance: RwLock<Arc<dyn GuidancePort>>,
+    shell_gate: RwLock<Arc<dyn GateSource>>,
 }
 
 impl Default for AgentPorts {
@@ -247,6 +249,7 @@ impl Default for AgentPorts {
             chats: RwLock::new(Arc::new(NoChats)),
             settings: RwLock::new(Arc::new(NoSettings)),
             guidance: RwLock::new(Arc::new(NoGuidance)),
+            shell_gate: RwLock::new(Arc::new(NoGateData)),
         }
     }
 }
@@ -266,6 +269,15 @@ impl AgentPorts {
 
     pub fn guidance(&self) -> Arc<dyn GuidancePort> {
         Arc::clone(&self.guidance.read())
+    }
+
+    /// What the shell gate reads at each call (skills, folders, the network setting).
+    pub fn shell_gate(&self) -> Arc<dyn GateSource> {
+        Arc::clone(&self.shell_gate.read())
+    }
+
+    pub fn set_shell_gate(&self, source: Arc<dyn GateSource>) {
+        *self.shell_gate.write() = source;
     }
 
     pub fn approvals(&self) -> Arc<dyn ApprovalsPort> {

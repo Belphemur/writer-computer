@@ -955,6 +955,17 @@ pub static COMMANDS: &[CommandSpec] = &[
         mcp::run_tool
     ),
     cmd!(
+        "shell_gate",
+        "Meta",
+        "Decide what to do with one shell command of the agent (allow, ask, deny, or the command to run instead) as JSON, for a backend plugin; not a tool itself",
+        &[reqs("command", "the shell command, or - for standard input")],
+        NO_FLAGS,
+        NO_FORMATS,
+        None,
+        reads,
+        super::shell_gate::run
+    ),
+    cmd!(
         "help",
         "Meta",
         "List commands, or show help for one",

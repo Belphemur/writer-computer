@@ -1,0 +1,52 @@
+{
+ "_": "Probe of the shell gate's hooks against the real OpenCode 2.4.3, 2026-12-03. Isolated launcher: synthetic HOME and XDG_*, a free port, its own process group, a free model of the built-in provider, a throwaway plugin that only logged and mutated. Scrubbed of ids, paths and the server password. Nothing of the user's config or auth was touched.",
+ "registration": {
+  "call": "ctx.tool.hook(\"execute.before\", fn)",
+  "note": "`execute.before` is the one valid name on ctx.tool.hook (any other: `ee[s] is not a function`); ctx.shell.hook accepts any name and is for the user's own `!` shell"
+ },
+ "executeBeforeEvent": {
+  "tool": "shell",
+  "info": {
+   "name": "shell",
+   "id": "shell"
+  },
+  "codemode": false,
+  "sessionID": "ses_SCRUBBED",
+  "agent": "build",
+  "messageID": "msg_SCRUBBED",
+  "id": "call_SCRUBBED",
+  "input": {
+   "command": "echo gate-probe"
+  },
+  "note": "one argument; the tool name is `shell`; the call id is `id`"
+ },
+ "mutation": {
+  "change": "event.input.command = \"echo hooked-by-plugin\"",
+  "result": "the tool ran the new command: tool part content `hooked-by-plugin\\n`, `state.input.command` still the original"
+ },
+ "deny": {
+  "change": "throw new Error(reason) in execute.before",
+  "result": "the call did not run and the model read the error text"
+ },
+ "executeAfterEvent": {
+  "extra": {
+   "status": "completed",
+   "result": {
+    "output": {
+     "exitCode": 0,
+     "output": "gate-probe\\n"
+    },
+    "content": [
+     {
+      "type": "text",
+      "text": "gate-probe\\n"
+     }
+    ],
+    "metadata": {
+     "exit": 0
+    }
+   }
+  },
+  "mutation": "prefixing result.content[].text and result.output.output reached the model"
+ }
+}

@@ -53,7 +53,7 @@ pub struct Script {
     pub text: String,
 }
 
-fn plain(rel: &str) -> bool {
+pub(crate) fn plain(rel: &str) -> bool {
     rel.starts_with("scripts/")
         && !rel.contains(['\\', '\0'])
         && rel.len() <= 200

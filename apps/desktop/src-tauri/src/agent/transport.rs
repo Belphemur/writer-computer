@@ -187,6 +187,9 @@ pub struct LaunchConfig {
     /// Global skills the backend would load by itself and Writer does not hand over (switched off
     /// or invalid): names, for a backend that can refuse them (OpenCode's `skill` deny rules).
     pub denied_skills: Vec<String>,
+    /// The decision about every shell call (`shell_gate`), asked by the backend's own pre-run seam
+    /// (Claude's `PreToolUse` hook, OpenCode's plugin). `None` in tests with no gate.
+    pub shell_gate: Option<super::shell_gate::ShellGate>,
     pub settings: AgentSettings,
     /// The backend's `RoleAdapter::restart_on_config_change`.
     pub restart_on_config_change: bool,

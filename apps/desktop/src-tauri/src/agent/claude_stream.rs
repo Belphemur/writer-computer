@@ -40,6 +40,18 @@ enum BlockKind {
     Tool(String),
 }
 
+/// The id Writer gives its one hook, answered from `shell_gate::decide`.
+pub const SHELL_GATE_CALLBACK: &str = "writer-shell-gate";
+
+/// A `hook_callback` the CLI sent (shape pinned by `fixtures/claude-hook-pretooluse.json`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HookCall {
+    pub request_id: String,
+    pub callback_id: String,
+    pub tool_name: String,
+    pub tool_input: Value,
+}
+
 /// Result of mapping one stdout line.
 #[derive(Debug, Default, PartialEq)]
 pub struct MapOutput {
@@ -47,6 +59,9 @@ pub struct MapOutput {
     /// A `control_request` of a subtype Writer does not implement (hooks, MCP, elicitation).
     /// The runner MUST answer it with [`encode_control_error`], or the CLI waits forever.
     pub unsupported_control_request: Option<String>,
+    /// A `hook_callback` (the `PreToolUse` hook Writer registered at start): the runner answers it
+    /// with [`encode_hook_answer`], or the CLI waits for it.
+    pub hook_callback: Option<HookCall>,
     /// Sub-agent tasks that started or ended (`system` `task_*` lines). Not UI events: the runner
     /// keeps its turn open while a task runs (`SPECs/agent-roles-spec.md`, section 2).
     pub tasks: Vec<TaskSignal>,
@@ -183,6 +198,7 @@ impl ClaudeStreamMapper {
                     retryable: false,
                 }],
                 unsupported_control_request: None,
+                hook_callback: None,
                 tasks: Vec::new(),
                 user_echo: None,
                 command_queued: None,
@@ -673,6 +689,22 @@ impl ClaudeStreamMapper {
             return;
         };
         let Some(req) = v.get("request") else { return };
+        if str_of(req, "subtype") == Some("hook_callback") {
+            let input = req.get("input");
+            out.hook_callback = Some(HookCall {
+                request_id: request_id.to_string(),
+                callback_id: str_of(req, "callback_id").unwrap_or_default().to_string(),
+                tool_name: input
+                    .and_then(|i| str_of(i, "tool_name"))
+                    .unwrap_or_default()
+                    .to_string(),
+                tool_input: input
+                    .and_then(|i| i.get("tool_input"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            });
+            return;
+        }
         if str_of(req, "subtype") != Some("can_use_tool") {
             out.unsupported_control_request = Some(request_id.to_string());
             return;
@@ -1001,6 +1033,44 @@ pub fn encode_permission_deny(request_id: &str, message: &str) -> String {
 }
 
 /// Answer to a `control_request` Writer does not implement.
+/// The `initialize` control request that registers the shell gate: a `PreToolUse` hook on the
+/// shell tool (named by the tool table), answered over this channel (ADR 2026-12-02, decision 2).
+pub fn encode_initialize_hooks(request_id: &str, shell_tool: &str) -> String {
+    json!({"type":"control_request","request_id":request_id,"request":{
+        "subtype":"initialize",
+        "hooks":{"PreToolUse":[{"matcher":shell_tool,"hookCallbackIds":[SHELL_GATE_CALLBACK]}]}}})
+    .to_string()
+}
+
+/// The answer to the shell gate's hook for `decision`: a deny carries the reason the agent reads,
+/// ask hands the call to the CLI's own permission request, a rewrite replaces the command (the
+/// rest of the tool's input stays) and tells the agent what ran in `additionalContext`, an allow
+/// decides nothing so the CLI's own rules apply.
+pub fn encode_hook_answer(
+    request_id: &str,
+    decision: &crate::agent::shell_gate::Decision,
+    tool_input: &Value,
+) -> String {
+    use crate::agent::shell_gate::Decision;
+    let output = match decision {
+        Decision::Allow => json!({}),
+        Decision::Ask => json!({"hookSpecificOutput":{
+            "hookEventName":"PreToolUse","permissionDecision":"ask"}}),
+        Decision::Deny { reason, .. } => json!({"hookSpecificOutput":{
+            "hookEventName":"PreToolUse","permissionDecision":"deny",
+            "permissionDecisionReason":reason}}),
+        Decision::Rewrite { command, note } => {
+            let mut input = tool_input.clone();
+            input["command"] = json!(command);
+            json!({"hookSpecificOutput":{
+                "hookEventName":"PreToolUse","updatedInput":input,"additionalContext":note}})
+        }
+    };
+    json!({"type":"control_response","response":{
+        "subtype":"success","request_id":request_id,"response":output}})
+    .to_string()
+}
+
 pub fn encode_control_error(request_id: &str, error: &str) -> String {
     json!({"type":"control_response","response":{"subtype":"error","request_id":request_id,"error":error}})
         .to_string()
@@ -1038,6 +1108,10 @@ pub struct ClaudeSpawn<'a> {
     /// Skills to refuse by name (`SkillsAdapter::refusals`): `--disallowedTools Skill(<name>)`,
     /// with the other deny rules.
     pub denied_skills: &'a [String],
+    /// The `PreToolUse` hook gates the shell (`initialize` is sent at start): the deny patterns of
+    /// the commands the gate itself handles (Python and its installers, which it rewrites or
+    /// refuses with their own reasons) are left out; without the hook they stay as the backstop.
+    pub gated: bool,
 }
 
 /// The `--settings` JSON that points the CLI's auto memory at `dir` (the `memory_directory`
@@ -1231,6 +1305,7 @@ pub fn build_args(spawn: &ClaudeSpawn) -> Result<Vec<String>, String> {
         .chain(
             crate::agent::mcp_wiring::shell_deny_patterns(spawn.mcp)
                 .iter()
+                .filter(|p| !(spawn.gated && crate::agent::shell_gate::is_gated_pattern(p)))
                 .filter_map(|p| shell.map(|s| format!("{s}({p})"))),
         )
         .chain(
@@ -2455,7 +2530,7 @@ mod tests {
     fn unsupported_control_requests_are_reported_for_an_error_reply() {
         let mut m = ClaudeStreamMapper::new();
         let out = m.map_line(
-            r#"{"type":"control_request","request_id":"h1","request":{"subtype":"hook_callback","callback_id":"x"}}"#,
+            r#"{"type":"control_request","request_id":"h1","request":{"subtype":"mcp_message","server_name":"x"}}"#,
         );
         assert!(out.events.is_empty());
         assert_eq!(out.unsupported_control_request.as_deref(), Some("h1"));
@@ -2855,6 +2930,7 @@ mod tests {
                 mcp: None,
                 skills,
                 denied_skills: &[],
+                gated: false,
             })
         };
         let with = argv(std::slice::from_ref(&launch)).unwrap();
@@ -2908,6 +2984,7 @@ mod tests {
             mcp: None,
             skills: &[],
             denied_skills: &[],
+            gated: false,
         })
         .unwrap();
         assert_eq!(&args[..3], ["-p", "--input-format", "stream-json"]);
@@ -2942,6 +3019,7 @@ mod tests {
             mcp: None,
             skills: &[],
             denied_skills: &[],
+            gated: false,
         })
         .unwrap();
         assert!(resumed.contains(&"--resume".to_string()));
@@ -2971,6 +3049,7 @@ mod tests {
                 mcp: None,
                 skills: &[],
                 denied_skills: &[],
+                gated: false,
             })
             .unwrap();
             let at = args.iter().position(|a| a == "--thinking-display");
@@ -2997,6 +3076,7 @@ mod tests {
             mcp: None,
             skills: &[],
             denied_skills: &[],
+            gated: false,
         })
         .unwrap();
         let pos = |f: &str| args.iter().position(|a| a == f).unwrap();
@@ -3024,6 +3104,7 @@ mod tests {
                 mcp: None,
                 skills: &[],
                 denied_skills: &[],
+                gated: false,
             })
         };
         assert!(bad(&|_| {}, SessionRef::New("not-a-uuid".into())).is_err());
@@ -3110,6 +3191,7 @@ mod tests {
                 mcp: None,
                 skills: &[],
                 denied_skills: &[],
+                gated: false,
             })
             .unwrap()
         };
@@ -3148,6 +3230,7 @@ mod tests {
                 mcp: Some(mcp),
                 skills: &[],
                 denied_skills: &[],
+                gated: false,
             })
         };
         // the launch as the adapter made it is never turned into an argv
@@ -3233,6 +3316,7 @@ mod tests {
                 mcp,
                 skills: &[],
                 denied_skills: &[],
+                gated: false,
             })
             .unwrap()
         };
@@ -3303,8 +3387,125 @@ mod tests {
             mcp: Some(&bad),
             skills: &[],
             denied_skills: &[],
+            gated: false,
         })
         .is_err());
+    }
+
+    fn hook_fixture() -> Value {
+        serde_json::from_str(include_str!("fixtures/claude-hook-pretooluse.json")).unwrap()
+    }
+
+    /// The shell gate's hook (ADR 2026-12-02, decision 2), pinned against a real CLI (2.1.335):
+    /// the initialize request registers one `PreToolUse` hook on the tool table's shell tool, and
+    /// the CLI's `hook_callback` is read into the command's own input.
+    #[test]
+    fn the_shell_gate_hook_is_registered_and_its_callback_read_as_the_real_cli_sends_it() {
+        let fx = hook_fixture();
+        let sent: Value = serde_json::from_str(&encode_initialize_hooks("init1", "Bash")).unwrap();
+        assert_eq!(sent, fx["initializeRequest"]);
+        let mut m = ClaudeStreamMapper::new();
+        let out = m.map_line(&fx["hookCallback"].to_string());
+        assert!(out.unsupported_control_request.is_none() && out.events.is_empty());
+        let call = out.hook_callback.expect("a hook call");
+        assert_eq!(call.callback_id, SHELL_GATE_CALLBACK);
+        assert_eq!(call.tool_name, "Bash");
+        assert_eq!(call.tool_input["command"], "echo gate-probe");
+    }
+
+    /// Rewrite carries the whole tool input with the new command and the note; deny the reason;
+    /// ask asks; allow decides nothing (the shapes the real CLI honoured).
+    #[test]
+    fn the_hook_answer_follows_the_decision() {
+        use crate::agent::shell_gate::{Decision, Redirect};
+        let fx = hook_fixture();
+        let input = fx["hookCallback"]["request"]["input"]["tool_input"].clone();
+        let answer = |d: &Decision| -> Value {
+            serde_json::from_str(&encode_hook_answer("req-1", d, &input)).unwrap()
+        };
+        let deny = answer(&Decision::Deny {
+            reason: "Use the Writer tool instead (probe)".into(),
+            redirect: Some(Redirect::RunPython),
+        });
+        assert_eq!(deny, fx["denyAnswer"]);
+        let rewrite = answer(&Decision::Rewrite {
+            command: "echo rewritten-by-hook".into(),
+            note: "Ran in Writer sandbox NOTE".into(),
+        });
+        let out = &rewrite["response"]["response"]["hookSpecificOutput"];
+        assert_eq!(out["updatedInput"]["command"], "echo rewritten-by-hook");
+        // the rest of the tool's input stays
+        assert_eq!(out["updatedInput"]["description"], input["description"]);
+        assert_eq!(out["additionalContext"], "Ran in Writer sandbox NOTE");
+        assert!(out.get("permissionDecision").is_none());
+        let ask = answer(&Decision::Ask);
+        assert_eq!(
+            ask["response"]["response"]["hookSpecificOutput"]["permissionDecision"],
+            "ask"
+        );
+        let allow = answer(&Decision::Allow);
+        assert_eq!(allow["response"]["response"], serde_json::json!({}));
+        assert_eq!(allow["response"]["request_id"], "req-1");
+    }
+
+    /// With the hook the deny patterns of the commands the gate handles itself (Python and its
+    /// installers) are left out, so a rewritten command is never met by them; the others stay.
+    /// Without the hook (an old CLI) every pattern stays, and shell Python is denied as before.
+    #[test]
+    fn the_python_deny_patterns_stay_only_when_the_hook_cannot_run() {
+        let wiring = crate::agent::mcp_wiring::wiring(
+            &crate::agent::claude_adapter::ClaudeAdapter,
+            Path::new("/data/bin/writer"),
+            Path::new("/Users/me/Notes"),
+        )
+        .unwrap()
+        .with_shell_denied(vec![
+            "python".into(),
+            "python *".into(),
+            "pip *".into(),
+            "uv run *".into(),
+            "uvx".into(),
+            "curl *".into(),
+        ]);
+        let data = tempfile::tempdir().unwrap();
+        let wired = wiring.materialize(data.path()).unwrap().0;
+        let rules = |gated: bool| -> Vec<String> {
+            let v = build_args(&ClaudeSpawn {
+                session: SessionRef::New(UUID.into()),
+                settings: &settings(),
+                append_system_prompt: None,
+                add_dirs: &[],
+                agents: None,
+                memory_dir: None,
+                mcp: Some(&wired),
+                skills: &[],
+                denied_skills: &[],
+                gated,
+            })
+            .unwrap();
+            let at = v.iter().position(|a| a == "--disallowedTools").unwrap();
+            v[at + 1..]
+                .iter()
+                .take_while(|a| !a.starts_with("--"))
+                .cloned()
+                .collect()
+        };
+        let off = rules(false);
+        assert!(off.contains(&"Bash(python)".to_string()));
+        assert!(off.contains(&"Bash(uvx)".to_string()));
+        let on = rules(true);
+        for gone in [
+            "Bash(python)",
+            "Bash(python *)",
+            "Bash(pip *)",
+            "Bash(uv run *)",
+            "Bash(uvx)",
+        ] {
+            assert!(!on.contains(&gone.to_string()), "{gone}");
+        }
+        assert!(on.contains(&"Bash(curl *)".to_string()));
+        // the keychain tools stay either way
+        assert!(on.iter().any(|r| r.contains("find-generic-password")));
     }
 
     /// The shell commands a Writer tool replaces (`McpWiring::shell_denied`) are `--disallowedTools`
@@ -3334,6 +3535,7 @@ mod tests {
                 mcp: wired.as_ref(),
                 skills: &[],
                 denied_skills: &[],
+                gated: false,
             })
             .unwrap()
         };
@@ -3411,6 +3613,7 @@ mod tests {
                 mcp: None,
                 skills: &[],
                 denied_skills: &[],
+                gated: false,
             })
             .unwrap()
         };

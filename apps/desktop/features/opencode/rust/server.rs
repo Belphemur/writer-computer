@@ -1093,7 +1093,11 @@ impl OpencodeServer {
         let mut env = crate::cli::Env::system();
         env.app_data_dir = Some(settings.app_data.clone());
         let key_file = plugin_tools::dir_of(&settings.config_file).join(plugin_tools::KEY_FILE);
-        let text = plugin_tools::render(prefix, &plugin_tools::entries(&env), &key_file);
+        // the shell tool the gate's hook is for comes from OpenCode's tool table, never a name here
+        let shell = super::adapter::table()
+            .name_of(crate::agent::tool_table::Role::Shell)
+            .unwrap_or("shell");
+        let text = plugin_tools::render(prefix, &plugin_tools::entries(&env), &key_file, shell);
         let entry = json!({
             "package": plugin_tools::dir_of(&settings.config_file),
             "options": {"reloadKey": plugin_tools::reload_key(&text)},

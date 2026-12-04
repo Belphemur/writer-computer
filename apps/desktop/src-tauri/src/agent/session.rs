@@ -623,6 +623,18 @@ impl AgentSessions {
                 .with_shell_forms(forms)
                 .with_shell_hint(guidance.shell_route_text())
         });
+        // the one decision about every shell call; Python is rewritten only while a Writer tool
+        // replaces it (the features' denied commands name it)
+        let shell_gate = super::shell_gate::ShellGate::new(
+            self.shared.ports.shell_gate(),
+            p.root.clone(),
+            cwd.to_path_buf(),
+            guidance
+                .shell_denied
+                .iter()
+                .any(|c| super::shell_gate::is_gated_pattern(c)),
+            guidance.shell_patterns(),
+        );
         let guidance_text = guidance.text();
         let system_prompt = project.append_system_prompt(&SpawnContext {
             root: &p.root,
@@ -655,6 +667,7 @@ impl AgentSessions {
                 skills,
                 user_skills,
                 denied_skills: p.denied_skills.clone(),
+                shell_gate: Some(shell_gate),
                 settings,
                 restart_on_config_change: backend.roles().restart_on_config_change(),
             },
@@ -691,6 +704,7 @@ impl AgentSessions {
             skills: Vec::new(),
             user_skills: None,
             denied_skills: Vec::new(),
+            shell_gate: None,
             settings,
             restart_on_config_change: false,
         };
@@ -823,6 +837,7 @@ impl AgentSessions {
             skills: Vec::new(),
             user_skills: None,
             denied_skills: Vec::new(),
+            shell_gate: None,
             settings: req.settings.clone(),
             restart_on_config_change: false,
         });
