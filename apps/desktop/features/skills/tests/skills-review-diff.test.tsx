@@ -109,6 +109,8 @@ const preview = (kind: "create" | "update", files: ReviewFile[]): Preview => ({
   args: [],
   reads: [],
   online: false,
+  wasOnline: false,
+  onlineBlocked: null,
   userWritten: false,
   run: null,
 });

@@ -144,6 +144,7 @@ describe("a skill card on the shell route", () => {
       allow: true,
       always: false,
       readOnly: [],
+      offline: false,
     });
   });
 

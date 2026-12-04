@@ -207,6 +207,7 @@ impl CheckDraft {
                 .map(|l| l.trim().to_string())
                 .filter(|l| !l.is_empty())
                 .collect(),
+            online: false,
             agent_made: false,
         }
     }
@@ -303,6 +304,10 @@ pub struct ReviewAnswer {
     /// (anything that is not a folder of the card that asked to write is ignored).
     #[serde(default)]
     pub read_only: Vec<String>,
+    /// The user refused the network a skill write asked for: the skill is written without it
+    /// (ignored on a card that did not ask, and on a run).
+    #[serde(default)]
+    pub offline: bool,
 }
 
 /// What `skills_review_answer` tells the card.
@@ -426,6 +431,7 @@ pub fn answer_review(
         now,
         &read_only,
         &sockets,
+        a.offline,
     )?;
     // whether "Always allow" was recorded, for the card to say "Allowed once" when it was not
     let recorded = match recorded {
@@ -741,6 +747,8 @@ mod tests {
             args: vec![],
             reads: vec![],
             online: false,
+            was_online: false,
+            online_blocked: None,
             user_written: false,
             run: None,
         };
@@ -750,6 +758,7 @@ mod tests {
             allow,
             always: false,
             read_only: vec![],
+            offline: false,
         };
         // the answer type has no place for a value
         assert!(serde_json::from_value::<ReviewAnswer>(serde_json::json!({
@@ -831,6 +840,8 @@ mod tests {
             args: vec![],
             reads: vec![],
             online: false,
+            was_online: false,
+            online_blocked: None,
             user_written: false,
             run: None,
         };
@@ -881,6 +892,8 @@ mod tests {
                 args: vec![],
                 reads: vec![],
                 online: false,
+                was_online: false,
+                online_blocked: None,
                 user_written: false,
                 run: None,
             };
@@ -891,6 +904,7 @@ mod tests {
                 allow: allow_it,
                 always: false,
                 read_only: vec![],
+                offline: false,
             };
             let got = answer_review(&reviews, &dialog(true), &allow, &root, &a, now).unwrap();
             assert_eq!(
@@ -944,6 +958,8 @@ mod tests {
                 args: vec![],
                 reads: vec![],
                 online: true,
+                was_online: false,
+                online_blocked: None,
                 user_written: false,
                 run: None,
             };
@@ -961,6 +977,7 @@ mod tests {
             allow: true,
             always: true,
             read_only: vec![],
+            offline: false,
         };
         // declined: the run is approved this once, nothing is remembered
         let no = dialog(false);
@@ -1013,6 +1030,8 @@ mod tests {
             args: vec![],
             reads: vec![],
             online: false,
+            was_online: false,
+            online_blocked: None,
             user_written: false,
             run: None,
         };

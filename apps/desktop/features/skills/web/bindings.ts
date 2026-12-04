@@ -451,7 +451,18 @@ export type Preview = {
 	args: string[],
 	/**  A run: the vault files it may read (as the call named them). */
 	reads: string[],
+	/**
+	 *  A run: the skill declares the network. A write: the skill will (a card the user can refuse
+	 *  the network on).
+	 */
 	online: boolean,
+	/**  An update: the skill used the network before this write. */
+	wasOnline: boolean,
+	/**
+	 *  The network is asked for and online runs are not available: the line the card says
+	 *  ("Online runs are off in Settings > Agent").
+	 */
+	onlineBlocked: string | null,
 	/**  An update to a skill the user wrote: it always asks, in every mode. */
 	userWritten: boolean,
 	/**  A run: why the card is there and whether it offers "Always allow". */
@@ -474,6 +485,11 @@ export type ReviewAnswer = {
 	 *  (anything that is not a folder of the card that asked to write is ignored).
 	 */
 	readOnly?: string[],
+	/**
+	 *  The user refused the network a skill write asked for: the skill is written without it
+	 *  (ignored on a card that did not ask, and on a run).
+	 */
+	offline?: boolean,
 };
 
 /**  What `skills_review_answer` tells the card. */

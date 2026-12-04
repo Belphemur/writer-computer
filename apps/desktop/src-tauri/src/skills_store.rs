@@ -86,6 +86,9 @@ pub struct Draft {
     /// The folders of the home folder it asks for, as lines of `metadata.writer-files` (`~/.aws`,
     /// `~/.aws/sso/cache rw`): the user's choice on the card is what is written.
     pub paths: Vec<String>,
+    /// It asks to use the network (`metadata.writer-network: online`): the user's choice on the
+    /// card is what is written.
+    pub online: bool,
     /// The agent wrote it: the file says so (`metadata.writer-created-by`).
     pub agent_made: bool,
 }
@@ -101,6 +104,8 @@ pub struct Update {
     pub secrets: Option<Vec<String>>,
     /// The new lines of `metadata.writer-files`, replacing the old; left as they are when `None`.
     pub paths: Option<Vec<String>>,
+    /// `Some(true)` asks for the network, `Some(false)` takes it away; left as it is when `None`.
+    pub network: Option<bool>,
 }
 
 /// What a write would do, checked and ready.
@@ -120,6 +125,10 @@ pub struct Plan {
     /// The folders of the home folder the written `SKILL.md` declares (`metadata.writer-files`),
     /// as lines: read once with the validation, so a card's trust never parses the text again.
     pub folders: Vec<String>,
+    /// The written `SKILL.md` declares the network (`metadata.writer-network: online`).
+    pub online: bool,
+    /// An update: the skill declared the network before it. `false` for a create.
+    pub was_online: bool,
     /// The existing skill was written by the user (an update to it always asks).
     pub user_written: bool,
     /// An update: each file it writes (`SKILL.md` and `files`) as it was on disk when planned;
@@ -146,21 +155,25 @@ impl Plan {
         crate::plugin_store::sha256_hex(buf.as_bytes())
     }
 
-    /// The same plan declaring `lines` as `metadata.writer-files`: what the user's choice on the
-    /// card leaves of what was asked. Only that value of the planned text is rewritten (nothing is
-    /// read from the disk again) and the result is judged by the validator like any text.
-    pub fn with_folders(mut self, lines: Vec<String>) -> Result<Plan, StoreError> {
-        self.skill_md = skills_spec::patch_text(&self.skill_md, None, None, None, Some(&lines))
-            .map_err(StoreError::Invalid)?;
+    /// The same plan with what the user's choices on the card leave of what was asked: `lines` as
+    /// `metadata.writer-files` (`None`: as planned) and `online` as `metadata.writer-network`
+    /// (`None`: as planned). Only those values of the planned text are rewritten (nothing is read
+    /// from the disk again) and the result is judged by the validator like any text.
+    pub fn narrowed(
+        mut self,
+        lines: Option<Vec<String>>,
+        online: Option<bool>,
+    ) -> Result<Plan, StoreError> {
+        self.skill_md =
+            skills_spec::patch_text(&self.skill_md, None, None, None, lines.as_deref(), online)
+                .map_err(StoreError::Invalid)?;
         let report = skills_spec::check(&self.name, &self.skill_md, true);
         if report.has_errors() {
             return Err(StoreError::Findings(report.findings));
         }
-        self.folders = report
-            .parsed
-            .as_ref()
-            .map(|p| p.folders())
-            .unwrap_or_default();
+        let parsed = report.parsed.as_ref();
+        self.folders = parsed.map(|p| p.folders()).unwrap_or_default();
+        self.online = parsed.is_some_and(|p| p.online());
         Ok(self)
     }
 
@@ -355,6 +368,7 @@ struct Built<'a> {
     files: BTreeMap<String, String>,
     has_scripts: bool,
     secrets: Vec<String>,
+    was_online: bool,
     user_written: bool,
     disk: BTreeMap<String, Current>,
 }
@@ -370,6 +384,7 @@ fn finish(b: Built<'_>) -> Result<Plan, StoreError> {
         .as_ref()
         .map(|p| p.folders())
         .unwrap_or_default();
+    let online = report.parsed.as_ref().is_some_and(|p| p.online());
     Ok(Plan {
         name: b.name.to_string(),
         update: b.update,
@@ -379,6 +394,8 @@ fn finish(b: Built<'_>) -> Result<Plan, StoreError> {
         hints: report.findings,
         secrets: b.secrets,
         folders,
+        online,
+        was_online: b.was_online,
         user_written: b.user_written,
         disk: b.disk,
         root: b.root.to_path_buf(),
@@ -391,7 +408,13 @@ fn finish(b: Built<'_>) -> Result<Plan, StoreError> {
 pub fn plan_create(root: &Path, d: &Draft) -> Result<Plan, StoreError> {
     check_files(&d.files)?;
     let (base, prefix) = base_of(root, &d.place)?;
-    let meta = skills_spec::metadata_with(&BTreeMap::new(), &d.secrets, &d.paths, d.agent_made);
+    let meta = skills_spec::metadata_with(
+        &BTreeMap::new(),
+        &d.secrets,
+        &d.paths,
+        d.online,
+        d.agent_made,
+    );
     let text = skills_spec::render(&d.name, &d.description, &meta, &d.body);
     // the name is judged before it touches a path
     let has_scripts = d.files.keys().any(|k| k.starts_with("scripts/"));
@@ -405,6 +428,7 @@ pub fn plan_create(root: &Path, d: &Draft) -> Result<Plan, StoreError> {
         files: d.files.clone(),
         has_scripts,
         secrets: d.secrets.clone(),
+        was_online: false,
         user_written: false,
         disk: BTreeMap::new(),
     })?;
@@ -478,6 +502,7 @@ pub fn plan_update(root: &Path, u: &Update) -> Result<Plan, StoreError> {
         u.body.as_deref(),
         u.secrets.as_deref(),
         u.paths.as_deref(),
+        u.network,
     )
     .map_err(StoreError::Invalid)?;
     let has_scripts =
@@ -495,6 +520,7 @@ pub fn plan_update(root: &Path, u: &Update) -> Result<Plan, StoreError> {
         files: u.files.clone(),
         has_scripts,
         secrets,
+        was_online: parsed.online(),
         user_written: !agent_made,
         disk,
     })
@@ -869,6 +895,7 @@ mod tests {
             files: BTreeMap::from([("scripts/run.py".to_string(), "print(1)\n".to_string())]),
             secrets: vec!["JIRA_TOKEN".into()],
             paths: vec![],
+            online: false,
             agent_made: true,
         }
     }
@@ -905,6 +932,7 @@ mod tests {
                 .collect(),
             secrets: None,
             paths: None,
+            network: None,
         };
         let names = [
             "references/inner/x.py",
@@ -1083,6 +1111,7 @@ mod tests {
             files: BTreeMap::from([("scripts/x.py".to_string(), "x".to_string())]),
             secrets: None,
             paths: None,
+            network: None,
         };
         assert!(plan_update(&root, &u)
             .unwrap_err()
@@ -1133,6 +1162,7 @@ mod tests {
                 files: BTreeMap::new(),
                 secrets: None,
                 paths: None,
+                network: None,
             },
         )
         .unwrap();
@@ -1155,6 +1185,7 @@ mod tests {
             files: BTreeMap::new(),
             secrets: Some(vec!["API_KEY".into()]),
             paths: None,
+            network: None,
         };
         let plan = plan_update(&root, &u).unwrap();
         // the card shows this text: it is what will be on disk
@@ -1178,6 +1209,7 @@ mod tests {
             files: BTreeMap::from([("references/n.md".to_string(), "n".to_string())]),
             secrets: None,
             paths: None,
+            network: None,
         };
         apply(&plan_update(&root, &only_file).unwrap()).unwrap();
         assert_eq!(fs::read_to_string(dir.join("SKILL.md")).unwrap(), before);
@@ -1185,6 +1217,7 @@ mod tests {
         let none = Update {
             secrets: Some(vec![]),
             paths: None,
+            network: None,
             files: BTreeMap::new(),
             ..only_file
         };
@@ -1210,6 +1243,7 @@ mod tests {
             ]),
             secrets: None,
             paths: None,
+            network: None,
         };
         let plan = plan_update(&root, &u).unwrap();
         assert!(apply(&plan).is_err());
@@ -1312,6 +1346,7 @@ mod tests {
             files: BTreeMap::from([("references/notes.md".to_string(), "n\n".to_string())]),
             secrets: None,
             paths: None,
+            network: None,
         };
         let plan = plan_update(&root, &u).unwrap();
         assert!(!plan.user_written);
@@ -1362,6 +1397,7 @@ mod tests {
                 .collect(),
             secrets: None,
             paths: None,
+            network: None,
         }
     }
 
@@ -1485,6 +1521,7 @@ mod tests {
             files: BTreeMap::new(),
             secrets: Some(vec!["X_KEY".into()]),
             paths: None,
+            network: None,
         };
         let plan = plan_update(&root, &u).unwrap();
         assert!(plan.user_written);

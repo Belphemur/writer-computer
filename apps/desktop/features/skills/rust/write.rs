@@ -86,6 +86,17 @@ fn files_of(args: &Map<String, Value>) -> Result<BTreeMap<String, String>, Strin
     }
 }
 
+/// `network=`: `online` asks for the network, `offline` takes it away, absent leaves it as it is.
+fn network_of(args: &Map<String, Value>) -> Result<Option<bool>, String> {
+    match text(args, "network")?.map(|t| t.trim().to_ascii_lowercase()) {
+        None => Ok(None),
+        Some(t) if t.is_empty() => Ok(None),
+        Some(t) if t == skills_run::ONLINE => Ok(Some(true)),
+        Some(t) if t == "offline" => Ok(Some(false)),
+        Some(_) => Err("network is online or offline".into()),
+    }
+}
+
 /// A write the agent asked for.
 #[derive(Debug, Clone)]
 pub enum Write {
@@ -102,6 +113,8 @@ impl Write {
         let secrets = text(args, "secrets")?.map(skills_spec::parse_secrets);
         // the folders it asks for: lines of the one grammar, judged by the validator when planned
         let paths = text(args, "paths")?.map(crate::pysandbox::file_list);
+        // the network it asks for (`online`), or takes away (`offline`): the user decides on the card
+        let network = network_of(args)?;
         match tool {
             "skill_create" => Ok(Write::Create(Draft {
                 place,
@@ -111,6 +124,7 @@ impl Write {
                 files,
                 secrets: secrets.unwrap_or_default(),
                 paths: paths.unwrap_or_default(),
+                online: network == Some(true),
                 agent_made: true,
             })),
             "skill_update" => Ok(Write::Update(Update {
@@ -121,6 +135,7 @@ impl Write {
                 files,
                 secrets,
                 paths,
+                network,
             })),
             other => Err(format!("{other} is not a skill write")),
         }
@@ -148,7 +163,12 @@ fn place_text(p: &Place) -> String {
     }
 }
 
-fn preview_of(w: &Write, plan: &Plan, folders: Vec<crate::pysandbox::grants::Folder>) -> Preview {
+fn preview_of(
+    env: &Env<'_>,
+    w: &Write,
+    plan: &Plan,
+    folders: Vec<crate::pysandbox::grants::Folder>,
+) -> Preview {
     // an update is shown against the disk; a create has nothing there to compare with
     let file = |path: &str, text: &str| match plan.disk.get(path) {
         Some(was) if plan.update => ReviewFile::against(path, text, was),
@@ -168,10 +188,23 @@ fn preview_of(w: &Write, plan: &Plan, folders: Vec<crate::pysandbox::grants::Fol
         hints: plan.hints.iter().map(|h| h.message.clone()).collect(),
         args: Vec::new(),
         reads: Vec::new(),
-        online: false,
+        online: plan.online,
+        was_online: plan.was_online,
+        online_blocked: (plan.online && !plan.was_online)
+            .then(|| online_blocked(env))
+            .flatten(),
         user_written: plan.user_written,
         run: None,
     }
+}
+
+/// Why a skill that uses the network can't run online now (the card says it in a line), `None`
+/// when online runs are on: the setting `agent.python.network` and the OS, as `run_python` has them.
+fn online_blocked(env: &Env<'_>) -> Option<String> {
+    let on = env
+        .data_dir
+        .is_some_and(|d| crate::pysandbox::settings_from_config(d).network);
+    crate::pysandbox::app_run::online_blocked_note(crate::platform::Os::current(), on)
 }
 
 fn outcome_of(w: &Write, plan: &Plan, status: Status, review_id: Option<String>) -> Outcome {
@@ -193,8 +226,13 @@ fn outcome_of(w: &Write, plan: &Plan, status: Status, review_id: Option<String>)
 /// May the call skip the card: automatic mode, a skill the agent made (a create, or an update to
 /// one it made), and every secret it names already stored (only the user can type a value).
 fn skips_the_card(env: &Env<'_>, plan: &Plan) -> bool {
-    // a skill that declares folders of the home folder always asks: only the user chooses them
-    if !env.auto || plan.user_written || !plan.folders.is_empty() {
+    // a skill that declares folders of the home folder always asks: only the user chooses them,
+    // and so the network: a skill that newly asks for it
+    if !env.auto
+        || plan.user_written
+        || !plan.folders.is_empty()
+        || (plan.online && !plan.was_online)
+    {
         return false;
     }
     !names_unstored(env, &plan.secrets)
@@ -250,24 +288,38 @@ pub fn handle_write(env: &Env<'_>, root: &Path, w: Write) -> Result<Outcome, Str
         .map_err(|why| format!("`{}` was not written: {why}", plan.name))?;
     let digest = plan.digest();
     held_check(env, root, &digest)?;
-    if let Some(super::review::Choice { read_only, .. }) =
-        env.reviews.consume(root, &digest, Some(env.chat), env.now)
+    if let Some(super::review::Choice {
+        read_only, offline, ..
+    }) = env.reviews.consume(root, &digest, Some(env.chat), env.now)
     {
-        // what the user left of what was asked: only a stricter mode, never a wider one
+        // what the user left of what was asked: only a stricter mode, never a wider one, and the
+        // network only as far as they left it
         let chosen = grants::chosen_read_only(&rows, &read_only);
-        let plan = if chosen.is_empty() {
+        let lines =
+            (!chosen.is_empty()).then(|| grants::downgraded_lines(&plan.folders, &rows, &chosen));
+        let online = (offline && plan.online).then_some(false);
+        let plan = if lines.is_none() && online.is_none() {
             plan
         } else {
-            let lines = grants::downgraded_lines(&plan.folders, &rows, &chosen);
-            plan.with_folders(lines).map_err(|e| e.to_string())?
+            plan.narrowed(lines, online).map_err(|e| e.to_string())?
         };
         return write_out(&w, &plan);
     }
     if skips_the_card(env, &plan) {
         return write_out(&w, &plan);
     }
-    let trust = write_trust(env, root, &plan);
-    let id = submit_review(env, root, &digest, preview_of(&w, &plan, rows), trust)?;
+    // the trust an approval records is of the skill as the user may leave it: for one that asks
+    // for the network, the offline one (their refusal); an approval that keeps it online records
+    // none (`Reviews::answer_with`)
+    let trust = if plan.online {
+        plan.clone()
+            .narrowed(None, Some(false))
+            .ok()
+            .and_then(|offline| write_trust(env, root, &offline))
+    } else {
+        write_trust(env, root, &plan)
+    };
+    let id = submit_review(env, root, &digest, preview_of(env, &w, &plan, rows), trust)?;
     Ok(outcome_of(&w, &plan, Status::Review, Some(id)))
 }
 
@@ -283,10 +335,11 @@ fn plan_of(root: &Path, w: &Write) -> Result<Plan, String> {
 fn write_out(w: &Write, plan: &Plan) -> Result<Outcome, String> {
     skills_store::apply(plan).map_err(|e| e.to_string())?;
     log::info!(
-        "skill {} by the agent: {} secret(s) named, {} folder(s) declared",
+        "skill {} by the agent: {} secret(s) named, {} folder(s) declared, online={}",
         if plan.update { "updated" } else { "created" },
         plan.secrets.len(),
-        plan.folders.len()
+        plan.folders.len(),
+        plan.online
     );
     Ok(outcome_of(w, plan, Status::Written, None))
 }
@@ -296,8 +349,9 @@ fn write_out(w: &Write, plan: &Plan) -> Result<Outcome, String> {
 /// and `scripts/`. A skill that is trusted as it is keeps its other files trusted (the card shows
 /// only what changes); any other file the skill has is not on the card, so it stays unapproved.
 fn write_trust(env: &Env<'_>, root: &Path, plan: &Plan) -> Option<run_allow::Grant> {
-    // a skill that names secrets, or declares folders of the home folder, is never trusted silently
-    if !plan.secrets.is_empty() || !plan.folders.is_empty() {
+    // a skill that names secrets, declares folders of the home folder or uses the network is never
+    // trusted silently
+    if !plan.secrets.is_empty() || !plan.folders.is_empty() || plan.online {
         return None;
     }
     let mut files = skills_run::Manifest::new();
@@ -622,6 +676,8 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
             args: run.args.clone(),
             reads: run.files.clone(),
             online,
+            was_online: false,
+            online_blocked: online.then(|| online_blocked(env)).flatten(),
             user_written: false,
             run: Some(trust::RunCard::new(reason, env.route, hash.as_deref())),
         };
@@ -705,7 +761,11 @@ fn recorded_choice(
         .filter(|f| kept.iter().any(|k| k.folder == f.folder && k.sockets))
         .map(|f| f.folder.clone())
         .collect();
-    super::review::Choice { read_only, sockets }
+    super::review::Choice {
+        read_only,
+        sockets,
+        offline: false,
+    }
 }
 
 /// The folders `skill` declares, resolved now with every rule (`pysandbox::grants`): the home
@@ -1789,6 +1849,7 @@ mod tests {
                 files: [("scripts/run.py".to_string(), text.to_string())].into(),
                 secrets: None,
                 paths: None,
+                network: None,
             };
             crate::skills_store::plan_update(&f.root, &u)
                 .unwrap()
@@ -2085,6 +2146,238 @@ mod tests {
             assert!(!e.is_empty(), "{bad}");
         }
         assert!(!f.root.join(".agents/skills/other").exists());
+    }
+
+    // ---- the network (writer-network) ---------------------------------------------------------
+
+    fn network_args(name: &str, network: Option<&str>) -> Map<String, Value> {
+        let mut a = create_args(name, "");
+        if let Some(n) = network {
+            a.insert("network".into(), json!(n));
+        }
+        a
+    }
+
+    fn skill_of(f: &Fixture, name: &str) -> skills_spec::Parsed {
+        let md =
+            fs::read_to_string(f.root.join(format!(".agents/skills/{name}/SKILL.md"))).unwrap();
+        skills_spec::check(name, &md, true).parsed.unwrap()
+    }
+
+    fn shown(f: &Fixture, o: &Outcome) -> Preview {
+        f.reviews
+            .get(
+                o.review_id.as_deref().unwrap(),
+                &f.root,
+                Some("c1"),
+                Instant::now(),
+            )
+            .unwrap()
+    }
+
+    /// Answers a card the way the app does (`core::answer_review`), with the network refused or not.
+    fn answer_net(f: &Fixture, o: &Outcome, offline: bool) {
+        let g = f
+            .reviews
+            .answer_with(
+                o.review_id.as_deref().unwrap(),
+                &f.root,
+                Some("c1".into()),
+                true,
+                false,
+                Instant::now(),
+                &[],
+                &[],
+                offline,
+            )
+            .unwrap();
+        if let Some(g) = g {
+            f.allow.allow(&g).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_create_that_asks_for_the_network_shows_it_never_skips_the_card_and_writes_the_users_choice(
+    ) {
+        let f = Fixture::new();
+        let w = |n: &str| Write::parse("skill_create", &network_args(n, Some("online"))).unwrap();
+        // automatic mode does not skip it: only the user decides on the network
+        let first = handle_write(&f.env(true), &f.root, w("net-one")).unwrap();
+        assert_eq!(first.status, Status::Review);
+        let card = shown(&f, &first);
+        assert!(card.online && !card.was_online && card.kind == "create");
+        // the setting is off in this fixture: the card says so in one line
+        assert!(card.online_blocked.is_some());
+        if !cfg!(target_os = "linux") {
+            assert_eq!(
+                card.online_blocked.as_deref(),
+                Some("Online runs are off in Settings > Agent")
+            );
+        }
+        assert!(!f.root.join(".agents/skills/net-one").exists());
+        // approved with the network: written online, in the same call that took the ticket
+        answer_net(&f, &first, false);
+        let done = handle_write(&f.env(true), &f.root, w("net-one")).unwrap();
+        assert_eq!(done.status, Status::Written);
+        assert!(skill_of(&f, "net-one").online());
+        // refused: the same card, the skill is written without the network
+        let first = handle_write(&f.env(false), &f.root, w("net-two")).unwrap();
+        answer_net(&f, &first, true);
+        let done = handle_write(&f.env(false), &f.root, w("net-two")).unwrap();
+        assert_eq!(done.status, Status::Written);
+        let md = fs::read_to_string(f.root.join(".agents/skills/net-two/SKILL.md")).unwrap();
+        assert!(
+            !skill_of(&f, "net-two").online() && !md.contains("writer-network"),
+            "{md}"
+        );
+        // a plain create has no network on its card
+        let plain = Write::parse("skill_create", &network_args("plain", None)).unwrap();
+        let o = handle_write(&f.env(false), &f.root, plain).unwrap();
+        let card = shown(&f, &o);
+        assert!(!card.online && card.online_blocked.is_none());
+    }
+
+    #[test]
+    fn a_refusal_of_the_network_counts_only_on_a_card_that_asked_for_it() {
+        let f = Fixture::new();
+        let w = Write::parse("skill_create", &network_args("plain", None)).unwrap();
+        let o = handle_write(&f.env(false), &f.root, w.clone()).unwrap();
+        answer_net(&f, &o, true);
+        let choice = f
+            .reviews
+            .consume(
+                &f.root,
+                &plan_of(&f.root, &w).unwrap().digest(),
+                Some("c1"),
+                Instant::now(),
+            )
+            .unwrap();
+        assert!(!choice.offline);
+    }
+
+    #[test]
+    fn an_update_keeps_the_network_without_network_and_sets_or_takes_it_away_with_it() {
+        let f = Fixture::new();
+        let create = Write::parse("skill_create", &network_args("net", Some("online"))).unwrap();
+        let o = handle_write(&f.env(false), &f.root, create.clone()).unwrap();
+        answer_net(&f, &o, false);
+        handle_write(&f.env(false), &f.root, create).unwrap();
+        let update = |extra: Value| {
+            let mut a = json!({"name": "net", "description": "Does it better. Use when asked."});
+            if let Some(n) = extra.as_str() {
+                a["network"] = json!(n);
+            }
+            Write::parse("skill_update", a.as_object().unwrap()).unwrap()
+        };
+        let run = |w: Write, offline: bool| {
+            let o = handle_write(&f.env(false), &f.root, w.clone()).unwrap();
+            assert_eq!(o.status, Status::Review);
+            let card = shown(&f, &o);
+            answer_net(&f, &o, offline);
+            handle_write(&f.env(false), &f.root, w).unwrap();
+            card
+        };
+        // no `network`: kept, and the card is not a change of it
+        let card = run(update(Value::Null), false);
+        assert!(card.online && card.was_online && card.online_blocked.is_none());
+        assert!(skill_of(&f, "net").online());
+        // `offline`: taken away, the card says it was online
+        let card = run(update(json!("offline")), false);
+        assert!(!card.online && card.was_online);
+        assert!(!skill_of(&f, "net").online());
+        // `online` again: a change the card names; the user refuses it, so it stays offline
+        let card = run(update(json!("online")), true);
+        assert!(card.online && !card.was_online);
+        assert!(!skill_of(&f, "net").online());
+        // approved this time
+        run(update(json!("online")), false);
+        assert!(skill_of(&f, "net").online());
+        // any other word is the error the agent reads
+        let mut a = network_args("bad", Some("yes"));
+        a.insert("name".into(), json!("bad"));
+        assert!(Write::parse("skill_create", &a).is_err());
+    }
+
+    #[test]
+    fn the_approval_follows_the_network_and_an_online_skill_is_not_trusted_silently() {
+        let f = Fixture::new();
+        let digest = |n: Option<&str>| {
+            let w = Write::parse("skill_create", &network_args("same", n)).unwrap();
+            plan_of(&f.root, &w).unwrap().digest()
+        };
+        assert_ne!(digest(None), digest(Some("online")));
+        assert_eq!(digest(None), digest(Some("offline")));
+        // approving a card is no trust for the skill's run when it uses the network
+        let online = plan_of(
+            &f.root,
+            &Write::parse("skill_create", &network_args("same", Some("online"))).unwrap(),
+        )
+        .unwrap();
+        assert!(write_trust(&f.env(false), &f.root, &online).is_none());
+    }
+
+    /// What a run of the written skill asks: `None` when it runs with no card.
+    fn run_needs_card(f: &Fixture, name: &str) -> Option<(Preview, trust::RunCard)> {
+        match handle_run(&f.env(false), &f.root, run_args(name)).unwrap() {
+            RunDecision::Approved(_) => None,
+            RunDecision::Review(o) => Some(shown_run(f, &o)),
+        }
+    }
+
+    fn shown_run(f: &Fixture, o: &Outcome) -> (Preview, trust::RunCard) {
+        let p = shown(f, o);
+        let card = p.run.clone().expect("a run card says why");
+        (p, card)
+    }
+
+    #[test]
+    fn trust_follows_the_skill_as_written_a_refused_network_is_trusted_offline_and_an_allowed_one_is_not(
+    ) {
+        for (name, offline) in [("net-refused", true), ("net-allowed", false)] {
+            let f = Fixture::new();
+            let w = Write::parse("skill_create", &network_args(name, Some("online"))).unwrap();
+            let o = handle_write(&f.env(false), &f.root, w.clone()).unwrap();
+            answer_net(&f, &o, offline);
+            handle_write(&f.env(false), &f.root, w).unwrap();
+            assert_eq!(skill_of(&f, name).online(), !offline);
+            let mut a = run_args(name);
+            a.script = "scripts/run.py".into();
+            let asks = match handle_run(&f.env(false), &f.root, a).unwrap() {
+                RunDecision::Approved(a) => {
+                    assert!(!a.online);
+                    false
+                }
+                RunDecision::Review(_) => true,
+            };
+            // written offline: trusted like any offline skill, no card; online: its first run asks
+            assert_eq!(asks, !offline, "{name}");
+        }
+    }
+
+    #[test]
+    fn an_edit_that_adds_the_network_key_is_a_run_card_that_says_it_and_a_changed_skill() {
+        let f = Fixture::new();
+        skill_with_script(&f, "plain", "", "print(1)\n");
+        // approved once: trusted as it is
+        let (_, card) = run_needs_card(&f, "plain").unwrap();
+        assert_eq!(card.reason, trust::CardReason::Unapproved);
+        let o = review_outcome(handle_run(&f.env(false), &f.root, run_args("plain")).unwrap());
+        approve(&f, &o);
+        assert!(run_needs_card(&f, "plain").is_none());
+        // a file-tool edit adds `writer-network: online`: the next run asks, and the card says it
+        let md = f.root.join(".agents/skills/plain/SKILL.md");
+        let text = fs::read_to_string(&md).unwrap();
+        fs::write(
+            &md,
+            text.replace(
+                "---\n\nbody",
+                "metadata:\n  writer-network: \"online\"\n---\n\nbody",
+            ),
+        )
+        .unwrap();
+        let (p, card) = run_needs_card(&f, "plain").unwrap();
+        assert!(p.online);
+        assert_eq!(card.reason, trust::CardReason::Changed);
     }
 
     fn folders(lines: &str) -> String {

@@ -1746,6 +1746,7 @@ mod tests {
             files: Default::default(),
             secrets: None,
             paths: None,
+            network: None,
         };
         // a whole linked `.agents/skills`
         let (_t, root) = vault();

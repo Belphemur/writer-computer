@@ -8,6 +8,7 @@
 //! Tauri-free. An **error** means the skill is not loaded; a **hint** means it still loads. The
 //! rules are pinned by `shared/skills-spec-vectors.json`, read by this file's tests.
 
+use crate::skills_run::{NETWORK_KEY, ONLINE};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use yaml_rust2::{yaml::Hash, Yaml, YamlLoader};
@@ -94,6 +95,11 @@ impl Parsed {
         files_of(&self.metadata)
             .map(|lines| crate::pysandbox::grants::texts(&lines))
             .unwrap_or_default()
+    }
+
+    /// The skill declares that its scripts use the network (`metadata.writer-network: online`).
+    pub fn online(&self) -> bool {
+        crate::skills_run::declares_online(&self.metadata)
     }
 
     /// The agent wrote it (`metadata.writer-created-by: agent`).
@@ -438,17 +444,22 @@ fn quoted(s: &str) -> String {
 }
 
 /// The metadata of a skill Writer writes: `base` (what the file already had, for an update) with
-/// the keys Writer owns set from `secrets`, `folders` (lines of `metadata.writer-files`) and
-/// `created_by_agent`.
+/// the keys Writer owns set from `secrets`, `folders` (lines of `metadata.writer-files`), `online`
+/// (`metadata.writer-network`) and `created_by_agent`.
 pub fn metadata_with(
     base: &BTreeMap<String, String>,
     secrets: &[String],
     folders: &[String],
+    online: bool,
     created_by_agent: bool,
 ) -> BTreeMap<String, String> {
     let mut meta = base.clone();
     meta.remove(SECRETS_KEY);
     meta.remove(FILES_KEY);
+    meta.remove(NETWORK_KEY);
+    if online {
+        meta.insert(NETWORK_KEY.into(), ONLINE.into());
+    }
     if !secrets.is_empty() {
         meta.insert(SECRETS_KEY.into(), secrets.join(" "));
     }
@@ -498,6 +509,7 @@ pub fn patch_text(
     body: Option<&str>,
     secrets: Option<&[String]>,
     folders: Option<&[String]>,
+    online: Option<bool>,
 ) -> Result<String, String> {
     use crate::index::patch;
     use serde_json::Value;
@@ -511,6 +523,10 @@ pub fn patch_text(
     }
     if let Some(lines) = folders {
         text = patch_metadata(&text, FILES_KEY, &lines.join("\n"))?;
+    }
+    if let Some(on) = online {
+        // offline is the absence of the key
+        text = patch_metadata(&text, NETWORK_KEY, if on { ONLINE } else { "" })?;
     }
     if let Some(b) = body {
         let span = crate::index::frontmatter::fm_span(&text)
@@ -621,6 +637,7 @@ mod tests {
             &BTreeMap::new(),
             &["JIRA_TOKEN".into(), "JIRA_SITE".into()],
             &[],
+            false,
             true,
         );
         let t = render(
@@ -642,7 +659,7 @@ mod tests {
     fn an_update_keeps_the_other_metadata_and_the_agent_mark() {
         let t = "---\nname: a\ndescription: d\nmetadata:\n  author: me\n  writer-created-by: agent\n---\n\nbody\n";
         let p = check("a", t, true).parsed.unwrap();
-        let meta = metadata_with(&p.metadata, &["X_KEY".to_string()], &[], false);
+        let meta = metadata_with(&p.metadata, &["X_KEY".to_string()], &[], false, false);
         let out = render("a", "d", &meta, &p.body);
         let again = check("a", &out, true);
         assert!(again.findings.is_empty(), "{:?} in {out}", again.findings);

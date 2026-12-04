@@ -10,7 +10,7 @@ A skill is a folder `.agents/skills/<name>/` in the vault or in a project, follo
 ## Tools
 
 - `skill_list`: every skill, its place, whether it is on, its secrets by name and what the validator found. Check it first, and update a skill rather than make a near-duplicate.
-- `skill_create`: `name`, `description`, `body`, `place` (`vault`, the default, or a project's folder), `files` (a JSON object: a path under `scripts/`, `references/` or `assets/` to its whole text) `secrets` (names only) and `paths` (see below).
+- `skill_create`: `name`, `description`, `body`, `place` (`vault`, the default, or a project's folder), `files` (a JSON object: a path under `scripts/`, `references/` or `assets/` to its whole text) `secrets` (names only), `paths` and `network` (see below).
 - `skill_update`: the same, for a skill that exists; what you leave out stays, and front matter you do not name (`allowed-tools`, `license`) is kept as it is.
 - `skill_run`: `skill` (its name), `script` (a path under `scripts/`, like `scripts/run.py`), `args` (a list of strings) and `place` when two skills share a name. Python only.
 
@@ -31,7 +31,7 @@ A skill whose work is a script gives the same result every time. The instruction
 
 1. Write the script in `scripts/` (Python: `scripts/run.py`). It takes arguments, prints what it did, and has `--dry-run` where it changes anything: the dry run prints the plan and changes nothing.
 2. Test it with `run_python` before you create the skill, on a real input. Add `online=true` only when it needs the network; the user approves each such call. See `writer-python` for the sandbox, its limits and the files a script may read.
-3. Once the skill exists, run its script only with `skill_run`. A shell command that runs a file from a skill folder is refused: use `skill_run`. A skill without secrets runs with no card while its files are what the user approved; after you change it with a file tool the next run asks once ("changed since you approved it"). A skill with secrets shows a card that names them, and the user can tick "Always allow" for it until it changes. A skill whose scripts need the network says so in its front matter (`metadata: writer-network: online`).
+3. Once the skill exists, run its script only with `skill_run`. A shell command that runs a file from a skill folder is refused: use `skill_run`. A skill without secrets runs with no card while its files are what the user approved; after you change it with a file tool the next run asks once ("changed since you approved it"). A skill with secrets shows a card that names them, and the user can tick "Always allow" for it until it changes. A skill whose scripts need the network asks for it with `network=online` on `skill_create` or `skill_update` (`offline` takes it away; without it an update keeps what the skill has): the card says "Uses the network" and only what the user chooses is written to `writer-network`. Don't add it by editing `SKILL.md`: the skill's next run then asks again ("changed since you approved it") and its card shows "Uses the network".
 4. In the body: run it with `--dry-run`, show the plan, then run it for real after the user agrees.
 
 A skill with instructions only works, but Settings hints that a script would make it repeatable.

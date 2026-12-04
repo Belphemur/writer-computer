@@ -1087,6 +1087,8 @@ describe("the agent's cards", () => {
     args: [],
     reads: [],
     online: false,
+    wasOnline: false,
+    onlineBlocked: null as string | null,
     userWritten: false,
     run: null,
   };
@@ -1160,6 +1162,7 @@ describe("the agent's cards", () => {
       allow: true,
       always: false,
       readOnly: [],
+      offline: false,
     });
     expect(container.querySelector("[data-skill-review-done]")!.textContent).toContain("Approved");
   });
@@ -1344,6 +1347,73 @@ describe("the agent's cards", () => {
     expect(ipc.skillsReviewAnswer).toHaveBeenLastCalledWith(
       expect.objectContaining({ allow: true, readOnly: ["~/plain"] }),
     );
+  });
+
+  const press = async (label: string) => {
+    const b = [...container.querySelectorAll("button")].find(
+      (x) => x.textContent === label,
+    ) as HTMLButtonElement;
+    await act(async () => b.click());
+  };
+
+  it("a skill that asks for the network says so, lets the user refuse it, and the answer carries the refusal", async () => {
+    ipc.skillsReviewGet.mockResolvedValue({
+      ...preview,
+      secrets: [],
+      online: true,
+      onlineBlocked: "Online runs are off in Settings > Agent",
+    });
+    ipc.skillsReviewAnswer.mockResolvedValue({ recorded: false, told: true });
+    await mount(card(review()));
+    const lines = () => container.querySelectorAll("[data-skill-card-network]");
+    expect(container.querySelector("[data-skill-network-state]")!.textContent).toBe(
+      "Uses the network",
+    );
+    // the one place a write card states the network
+    expect(lines()).toHaveLength(1);
+    expect((container.textContent!.match(/uses the network/gi) ?? []).length).toBe(1);
+    expect(container.querySelector("[data-skill-network-blocked]")!.textContent).toBe(
+      "Online runs are off in Settings > Agent",
+    );
+    // allowed by default: the answer does not refuse
+    const allow = container.querySelector('[data-skill-network-option="allow"]')!;
+    expect(allow.getAttribute("aria-checked")).toBe("true");
+    await press("Offline");
+    expect(container.querySelector("[data-skill-network-state]")!.textContent).toBe(
+      "Won't use the network",
+    );
+    expect(container.textContent).not.toMatch(/uses the network/i);
+    await press("Approve");
+    expect(ipc.skillsReviewAnswer).toHaveBeenLastCalledWith(
+      expect.objectContaining({ allow: true, offline: true }),
+    );
+  });
+
+  it("a refused card never sends a refusal of the network, and an update that drops it says so", async () => {
+    ipc.skillsReviewGet.mockResolvedValue({
+      ...preview,
+      kind: "update",
+      secrets: [],
+      online: false,
+      wasOnline: true,
+    });
+    ipc.skillsReviewAnswer.mockResolvedValue({ recorded: false, told: true });
+    await mount(card(review({ tool: "skill_update" })));
+    expect(container.querySelector("[data-skill-network-state]")!.textContent).toBe(
+      "No longer uses the network",
+    );
+    // nothing to choose when it no longer asks
+    expect(container.querySelector("[data-skill-network-option]")).toBeNull();
+    await press("Deny");
+    expect(ipc.skillsReviewAnswer).toHaveBeenLastCalledWith(
+      expect.objectContaining({ allow: false, offline: false }),
+    );
+  });
+
+  it("a skill that does not touch the network has no network row", async () => {
+    ipc.skillsReviewGet.mockResolvedValue(preview);
+    await mount(card(review()));
+    expect(container.querySelector("[data-skill-card-network]")).toBeNull();
   });
 
   it("a created skill that asks for folders shows the picker and the answer carries the stricter mode", async () => {

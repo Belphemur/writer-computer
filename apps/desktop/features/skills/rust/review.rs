@@ -127,7 +127,14 @@ pub struct Preview {
     pub args: Vec<String>,
     /// A run: the vault files it may read (as the call named them).
     pub reads: Vec<String>,
+    /// A run: the skill declares the network. A write: the skill will (a card the user can refuse
+    /// the network on).
     pub online: bool,
+    /// An update: the skill used the network before this write.
+    pub was_online: bool,
+    /// The network is asked for and online runs are not available: the line the card says
+    /// ("Online runs are off in Settings > Agent").
+    pub online_blocked: Option<String>,
     /// An update to a skill the user wrote: it always asks, in every mode.
     pub user_written: bool,
     /// A run: why the card is there and whether it offers "Always allow".
@@ -155,6 +162,8 @@ struct Ticket {
     /// The real folders that had unix sockets allowed when the user answered (after the native
     /// dialog of "Allow sockets"): the snapshot the run is held to.
     sockets: Vec<String>,
+    /// The user refused the network on the card: the skill is written without it.
+    offline: bool,
     /// The review it came from.
     review: String,
     /// A call that waited on the card took the approval: its second pass or continuation spends
@@ -170,6 +179,8 @@ pub struct Choice {
     pub read_only: Vec<String>,
     /// The real folders that had unix sockets allowed at the answer.
     pub sockets: Vec<String>,
+    /// The user refused the network the skill asked for.
+    pub offline: bool,
 }
 
 #[derive(Default)]
@@ -339,14 +350,15 @@ impl Reviews {
         now: Instant,
         read_only: &[String],
     ) -> Result<Option<Grant>, ReviewError> {
-        self.answer_with(id, vault, chat, allow, always, now, read_only, &[])
+        self.answer_with(id, vault, chat, allow, always, now, read_only, &[], false)
     }
 
     /// The user's answer. Approving mints the one-shot ticket; either answer closes the review.
     /// `always` (a run's "Always allow") answers what the caller records for good, when the review
     /// offered it. `read_only` is the folders the user made read-only: the ticket keeps them for the
     /// run, and an "Always allow" is recorded with those modes. Only a folder of the card that
-    /// asked to write counts.
+    /// asked to write counts. `offline` is the user's refusal of the network a write asked for:
+    /// only a card that asked for it counts.
     #[allow(clippy::too_many_arguments)]
     pub fn answer_with(
         &self,
@@ -358,6 +370,7 @@ impl Reviews {
         now: Instant,
         read_only: &[String],
         sockets: &[String],
+        offline: bool,
     ) -> Result<Option<Grant>, ReviewError> {
         let mut st = self.lock();
         Self::expire(&mut st, now);
@@ -370,6 +383,9 @@ impl Reviews {
             .always
             .clone()
             .filter(|g| allow && (always || g.on_approval))
+            // the trust of a write was minted for the skill without the network (the user's
+            // refusal): a skill left online is never trusted silently
+            .filter(|_| !(p.preview.kind != "run" && p.preview.online && !offline))
             .map(|mut g| {
                 // the record holds what the user chose (its folders show in Settings as chosen) and
                 // which of them had unix sockets allowed when they approved (the snapshot)
@@ -390,6 +406,7 @@ impl Reviews {
                 chat,
                 read_only,
                 sockets: crate::pysandbox::grants::sockets_in(&p.preview.folders, sockets),
+                offline: offline && p.preview.kind != "run" && p.preview.online,
                 review: id.to_string(),
                 // held until the answer path says whether a waiting call took it (`release`)
                 held: true,
@@ -421,6 +438,7 @@ impl Reviews {
             Choice {
                 read_only: t.read_only,
                 sockets: t.sockets,
+                offline: t.offline,
             }
         })
     }
@@ -478,6 +496,8 @@ mod tests {
             args: vec![],
             reads: vec![],
             online: false,
+            was_online: false,
+            online_blocked: None,
             user_written: false,
             run: None,
         }

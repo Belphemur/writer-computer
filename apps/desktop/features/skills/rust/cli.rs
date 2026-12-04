@@ -47,6 +47,11 @@ const PATHS: ParamSpec = p(
     "folders of the user's home folder the script reads, one per line: the narrowest, like ~/.aws or ~/.aws/config, read-only unless the tool must write (add ` rw`). The user chooses on the card what is kept; never ~/.ssh or credential files (keys are secrets)",
 );
 
+const NETWORK: ParamSpec = p(
+    "network",
+    "online if the script needs the network, offline to take it away; left as it is when absent. Only the user's choice on the card is written; never edit SKILL.md for it. Online runs need Settings > Agent > Python > Network",
+);
+
 const CREATE_PARAMS: &[ParamSpec] = &[
     reqv("name", "the skill's name: lowercase letters, digits and single hyphens; it is the folder name"),
     reqv("description", "what the skill does and when to use it, at most 1024 characters: the line agents pick skills by"),
@@ -55,6 +60,7 @@ const CREATE_PARAMS: &[ParamSpec] = &[
     FILES,
     SECRETS,
     PATHS,
+    NETWORK,
 ];
 
 const RUN_PARAMS: &[ParamSpec] = &[
@@ -82,6 +88,7 @@ const UPDATE_PARAMS: &[ParamSpec] = &[
         "paths",
         "the new list of home folders, replacing the old; left as it is when absent. The user chooses on the card what is kept",
     ),
+    NETWORK,
 ];
 
 pub static COMMANDS: &[CommandSpec] = &[
@@ -126,7 +133,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         ..cmd!(
             "skill_update",
             "Skills",
-            "Change a skill that exists: its description, instructions, files or secret names. Everything else in its SKILL.md stays as it is. Validates first. The user sees the resulting files in a card and the call is repeated after they approve, like skill_create. A call is at most 64 KiB in all, so a large skill grows over several calls (files you leave out stay). You cannot delete a skill or switch it off",
+            "Change a skill that exists: its description, instructions, files, secret names or network. Everything else in its SKILL.md stays as it is. Validates first. The call shows the user the resulting files in a card and waits for the answer: approved, the change is written in that same call. If it says it is still waiting, do not call again: Writer writes it when they approve and tells you in a message. paths (folders of the home folder) are a request: the user chooses on the card what is kept. A call is at most 64 KiB in all, so a large skill grows over several calls (files you leave out stay). You cannot delete a skill or switch it off",
             UPDATE_PARAMS,
             NO_FLAGS,
             NO_FORMATS,
@@ -191,6 +198,7 @@ pub(super) const WRITE_KEYS: &[&str] = &[
     "files",
     "secrets",
     "paths",
+    "network",
 ];
 pub(super) const RUN_KEYS: &[&str] = &["skill", "script", "args", "place", "files"];
 
@@ -293,6 +301,35 @@ mod tests {
             assert!(by(n).agent_only, "{n}: not from a shell");
             assert!(!by(n).destructive, "{n}: the backend never asks");
         }
+    }
+
+    #[test]
+    fn no_description_tells_the_agent_to_repeat_a_call_for_the_approval() {
+        for c in crate::cli::registry::commands().filter(|c| c.approves_in_app) {
+            assert!(!c.summary.contains("repeated"), "{}", c.name);
+            for (at, _) in c.summary.match_indices("call again") {
+                assert!(
+                    c.summary[..at].ends_with("not "),
+                    "{}: call again, not negated",
+                    c.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn create_and_update_take_the_network_as_text_the_app_forwards() {
+        // `online` / `offline` (an update needs a way to take it away, which a flag cannot say), so
+        // it is a text parameter on both and forwarded like `paths`
+        for n in ["skill_create", "skill_update"] {
+            let c = COMMANDS.iter().find(|c| c.name == n).unwrap();
+            let net = c.params.iter().find(|p| p.name == "network").unwrap();
+            assert!(!net.required, "{n}");
+            assert!(net.desc.contains("never edit SKILL.md"), "{n}");
+            assert!(c.flags.iter().all(|f| f.0 != "network"), "{n}");
+        }
+        let a = Args::new(vec![("name", "x"), ("network", "online")], vec![]);
+        assert_eq!(forwarded(None, &a, WRITE_KEYS)["network"], "online");
     }
 
     #[test]

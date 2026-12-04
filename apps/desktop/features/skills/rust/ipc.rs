@@ -296,26 +296,18 @@ fn said(ok: bool, text: &str) -> Value {
     json!({ "said": { "ok": ok, "text": text } })
 }
 
+/// What a write call may carry: the CLI's one list, with the chat and the tool.
+fn write_arg_names() -> Vec<&'static str> {
+    [&["chat", "tool"][..], super::cli::WRITE_KEYS].concat()
+}
+
 fn write(
     call: &Call,
     handle: &Arc<dyn ChatHandle>,
     route: crate::ipc::ToolRoute,
     owner: bool,
 ) -> Result<Outcome, IpcError> {
-    let args = args_of(
-        call,
-        &[
-            "chat",
-            "tool",
-            "name",
-            "description",
-            "body",
-            "place",
-            "files",
-            "secrets",
-            "paths",
-        ],
-    )?;
+    let args = args_of(call, &write_arg_names())?;
     let tool = args
         .get("tool")
         .and_then(Value::as_str)
@@ -1000,6 +992,68 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn the_write_handler_accepts_every_key_the_cli_forwards() {
+            let names = write_arg_names();
+            for k in crate::features::skills::cli::WRITE_KEYS {
+                assert!(names.contains(k), "{k}");
+            }
+            assert!(names.contains(&"network") && names.contains(&"chat"));
+        }
+
+        fn network_create(
+            h: &Arc<WaitHost>,
+            name: &str,
+        ) -> std::thread::JoinHandle<Result<Value, IpcError>> {
+            write_call(
+                h,
+                json!({
+                    "chat": "chat-w", crate::ipc::CHAT_KEY_ARG: KEY, "tool": "skill_create",
+                    "name": name, "description": "Use when testing the network.", "body": "# Demo\n",
+                    "network": "online"
+                }),
+            )
+        }
+
+        fn answer_network(h: &WaitHost, id: &str, offline: bool) {
+            review::global()
+                .answer_with(
+                    id,
+                    &h.vault,
+                    Some("chat-w".into()),
+                    true,
+                    false,
+                    Instant::now(),
+                    &[],
+                    &[],
+                    offline,
+                )
+                .unwrap();
+            for tx in h.chat.signals.lock().unwrap().drain(..) {
+                let _ = tx.send(CardAnswer::Approved);
+            }
+        }
+
+        #[test]
+        fn a_skill_asking_for_the_network_waits_and_is_written_online_or_without_it_as_the_user_chose(
+        ) {
+            for (name, offline) in [("net-on", false), ("net-off", true)] {
+                let (_d, h) = fixture(30_000);
+                let call = network_create(&h, name);
+                let id = waiting_id(&h);
+                let md = h.vault.join(format!(".agents/skills/{name}/SKILL.md"));
+                assert!(!md.exists(), "nothing is written before the answer");
+                answer_network(&h, &id, offline);
+                call.join().unwrap().unwrap();
+                let text = std::fs::read_to_string(&md).unwrap();
+                assert_eq!(
+                    text.contains("\"writer-network\": \"online\""),
+                    !offline,
+                    "{text}"
+                );
+            }
+        }
+
+        #[test]
         fn a_denied_review_answers_with_the_line_and_writes_nothing() {
             let (_d, h) = fixture(30_000);
             let call = create(&h, "wait-no");
@@ -1443,6 +1497,8 @@ pub(crate) mod tests {
             // the network setting is off: the same refusal the online tool gives
             let e = go(&host(false, true), approved("echo x", &[], true)).unwrap_err();
             assert!(e.message.contains("online"), "{}", e.message);
+            // and it names the setting the user turns on
+            assert!(e.message.contains("Settings > Agent"), "{}", e.message);
             // the Python feature is not running: nothing runs unowned
             let e = go(&host(true, false), approved("echo x", &[], false)).unwrap_err();
             assert!(e.message.contains("Python feature is not running"));

@@ -25,6 +25,8 @@ const MAX_HASHED_FILES: usize = 200;
 const MAX_HASHED_BYTES: u64 = 4 * 1024 * 1024;
 /// The metadata key a skill declares that its scripts need the network with.
 pub const NETWORK_KEY: &str = "writer-network";
+/// Its one value that turns the network on; a skill without the key (or with any other value) runs offline.
+pub const ONLINE: &str = "online";
 
 /// A script that is not Python gets this finding, from `skill_run` and from the shell gate.
 pub fn python_only(script_rel: &str) -> Result<(), Finding> {
@@ -42,7 +44,7 @@ pub fn python_only(script_rel: &str) -> Result<(), Finding> {
 
 /// The skill declares that its scripts use the network (`metadata.writer-network: online`).
 pub fn declares_online(metadata: &std::collections::BTreeMap<String, String>) -> bool {
-    metadata.get(NETWORK_KEY).map(|v| v.trim()) == Some("online")
+    metadata.get(NETWORK_KEY).map(|v| v.trim()) == Some(ONLINE)
 }
 
 /// Does the `SKILL.md` text `md` of the skill `name` declare it (parsed as the validator does)?

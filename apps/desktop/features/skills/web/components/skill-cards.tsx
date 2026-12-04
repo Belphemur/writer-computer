@@ -211,6 +211,62 @@ function ReviewCard({
   );
 }
 
+/** What a skill write does to the network, and (when it asks for it) the user's Online / Offline:
+ *  only what they leave is written to `writer-network`, so refusing writes the rest without it. */
+function NetworkChoice({
+  preview,
+  refuse,
+  onRefuse,
+}: {
+  preview: Preview;
+  refuse: boolean;
+  onRefuse: (refuse: boolean) => void;
+}) {
+  const asks = preview.online;
+  const option = (value: boolean, label: string) => (
+    <button
+      type="button"
+      role="radio"
+      aria-checked={refuse === value}
+      data-skill-network-option={value ? "refuse" : "allow"}
+      onClick={() => onRefuse(value)}
+      className={`rounded-md border px-1.5 py-0.5 text-[11.5px] ${
+        refuse === value
+          ? "border-[var(--link-color)] text-[var(--text-primary)]"
+          : "border-[var(--line-subtle)] text-[var(--text-muted)]"
+      }`}
+    >
+      {label}
+    </button>
+  );
+  return (
+    <div data-skill-card-network>
+      <div className="flex flex-wrap items-baseline gap-x-2">
+        <span data-skill-network-state>
+          {!asks
+            ? "No longer uses the network"
+            : refuse
+              ? "Won't use the network"
+              : preview.kind === "create" || preview.wasOnline
+                ? "Uses the network"
+                : "Now uses the network"}
+        </span>
+        {asks && (
+          <span role="radiogroup" aria-label="Network" className="inline-flex gap-1">
+            {option(false, "Online")}
+            {option(true, "Offline")}
+          </span>
+        )}
+      </div>
+      {asks && preview.onlineBlocked && (
+        <p data-skill-network-blocked className="text-[11.5px] text-[var(--text-muted)]">
+          {preview.onlineBlocked}
+        </p>
+      )}
+    </div>
+  );
+}
+
 function PendingReview({
   reviewId,
   chatId,
@@ -236,6 +292,8 @@ function PendingReview({
   });
   const [stored, setStored] = useState<ReadonlySet<string>>(new Set());
   const [always, setAlways] = useState(false);
+  // the user refuses the network a skill write asks for: the skill is written without it
+  const [refuseNetwork, setRefuseNetwork] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -287,6 +345,7 @@ function PendingReview({
         allow,
         always: allow && always,
         readOnly: allow ? modes.readOnly : [],
+        offline: allow && refuseNetwork,
       });
       // "Always allow" asked and not confirmed in the native dialog: the run is allowed this once
       onAnswer(encodeAnswer(!allow ? "denied" : always && !recorded ? "once" : "approved", told));
@@ -354,6 +413,11 @@ function PendingReview({
           </span>
         )}
       </div>
+      {run && preview.online && preview.onlineBlocked && (
+        <p data-skill-network-blocked className="text-[11.5px] text-[var(--text-muted)]">
+          {preview.onlineBlocked}
+        </p>
+      )}
       {run && preview.args.length > 0 && (
         <div>
           <div className="mb-0.5 text-[11.5px] text-[var(--text-muted)]">Arguments</div>
@@ -373,6 +437,9 @@ function PendingReview({
           </div>
           <FolderGrants folders={preview.folders} modes={modes} />
         </div>
+      )}
+      {!run && (preview.online || preview.wasOnline) && (
+        <NetworkChoice preview={preview} refuse={refuseNetwork} onRefuse={setRefuseNetwork} />
       )}
       <ReviewFiles preview={preview} />
       {preview.hints.map((h) => (
