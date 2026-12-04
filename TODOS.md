@@ -34,6 +34,8 @@ Done in code and tested (Rust and jsdom). Not yet seen in a running app. One lin
 
 **Tabs from other devices** ([`SPECs/device-tabs-spec.md`](SPECs/device-tabs-spec.md), [ADR](docs/decisions/2026-11-30-keep-each-devices-open-tabs-in-its-own-file-in-the-vault.md), issue #3): with Share Open Tabs on in two copies of one vault, tabs opened on one show on the other's new-tab page under its device name; click, middle click and Cmd/Ctrl+click open here; a deleted note greys out; the list refreshes after a Git sync; on by default; off deletes this device's file and writes nothing, on publishes at once; a device closed for an hour drops off the list; the look of the section in both themes.
 
+- [ ] 6. Folder grants for Python and skill runs (`~/.aws` for boto3 and the like): read-only by default, write opt-in, declared by a skill (`metadata.writer-files`) or `run_python files=`, shown on the card, a fixed deny list; ADR [2026-12-04](docs/decisions/2026-12-04-grant-a-home-folder-to-a-python-or-skill-run-on-a-card.md)
+
 **Git** ([`SPECs/git-sync-spec.md`](SPECs/git-sync-spec.md)): panel and Settings > Git look; "Edit .gitignore" opens a dot file; a real agent turn commits; close and exit flush; the History tab; the merge view, note bar and binary buttons (columns are not row-aligned); remote sync against a real remote; LFS with the real `git-lfs` and a real remote (Advanced row, panel count). Signing: a real 1Password `op-ssh-sign` and a real forge's signed-commit rejection text.
 
 **Features**
