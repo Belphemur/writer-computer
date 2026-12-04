@@ -93,6 +93,12 @@ pub trait BackendOps: Send + Sync {
     /// The transport of one chat.
     fn connect(&self, init: TransportInit) -> Result<Arc<dyn Transport>, String>;
 
+    /// The startup check of the route of Writer's tools (`route_probe`): `Some` for a backend that
+    /// has a route besides its MCP server (Claude: the shell), `None` for one that does not.
+    fn route_probe(&self) -> Option<Arc<dyn super::route_probe::RouteProbe>> {
+        None
+    }
+
     /// The one-shot call behind the automatic title; `None` when this backend cannot make one.
     fn titler<'a>(&self, ctx: &HelperCtx<'a>) -> Option<Box<dyn TitleAsker + 'a>>;
 
@@ -211,6 +217,10 @@ impl BackendOps for ClaudeOps {
 
     fn connect(&self, init: TransportInit) -> Result<Arc<dyn Transport>, String> {
         super::stdio_transport::connect(init)
+    }
+
+    fn route_probe(&self) -> Option<Arc<dyn super::route_probe::RouteProbe>> {
+        Some(Arc::new(super::route_probe::CliRouteProbe))
     }
 
     fn titler<'a>(&self, ctx: &HelperCtx<'a>) -> Option<Box<dyn TitleAsker + 'a>> {

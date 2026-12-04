@@ -369,6 +369,12 @@ mod tests {
             why: "env_clear + the probe target's env, from `agent::env::current`",
         },
         Exempt {
+            file: "agent/route_probe.rs",
+            call: "Command::new(&t.program)",
+            cfg: None,
+            why: "env_clear + the check target's env, from `agent::env::current`",
+        },
+        Exempt {
             file: "features/opencode/rust/server.rs",
             call: "Command::new(&spec.program)",
             cfg: None,

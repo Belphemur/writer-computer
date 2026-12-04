@@ -264,3 +264,52 @@ The call answers "waiting for the user; call again after they answer", and then 
 - [ ] `ask_user_for_secret` returns which names were added.
 - [ ] The same holds on the MCP route and OpenCode's plugin route (fakes).
 - [ ] No thread is held per waiting call (an async wait), shown by a test with many waiting calls.
+
+## Addendum (2026-12-04, decided with the maintainer): when the policy blocks the server, Claude is never told of Writer's MCP tools
+
+**Trigger.** From the running 0.12.0 app, in a chat where the organization's policy blocks Writer's server, a tool row read "Searched savings plan: Failed: `<tool_use_error>Error: No such tool available: mcp__writer__search</tool_use_error>`". The model called a tool that does not exist on that route.
+
+**Root causes.**
+
+1. Everything the model reads at spawn named MCP tools, whatever the route: the Writer system block (the search line, `mcp__writer__search`), the `--agents` definitions (the sub-agents' `tools` were `mcp__writer__*` and their prompts ended with that search line) and the bundled skills (`writer-search`, `writer-cli`). Those texts are fixed at spawn.
+2. The route settles only at `init`, and `init` does not come before the first user message (probed with `claude` 2.1.335: with `initialize` sent and no message, nothing but the control answer arrives). So the first turn of every chat was always rendered for MCP.
+3. The note that corrects it rode the message after `init` (turn two at the earliest), and it said only that the tools are "not available", never that the names the model had read do not exist; sub-agents, fixed at spawn with MCP-only tools (no Bash), could not follow it at all.
+4. Nothing remembered the route between chats: every chat of a blocked machine repeated 1 to 3.
+
+**Decision.**
+
+1. **One renderer, the route is its input.** `tool_route::Route` goes into the system block, the sub-agent definitions and the notes; the text of a route is generated from the registry and the backend's table, and a contract test renders everything for the shell route and asserts that nothing contains the MCP prefix (and that the MCP rendering does, so it cannot pass by saying nothing). On the shell route the route note is in the system block, in place of the "if a tool is missing" line, so the first message already knows; the sub-agents hold `Bash` instead of the MCP tools (read-only by their prompt, the permission rules and the shell gate, the same trust as before the MCP server). The skills name a tool by its command, never by the prefix (`BUNDLE_VERSION` 48). Writer still hands the server's config to Claude on every route, so the policy decides and Writer never hides the server.
+2. **Remember the route.** `agent-route.json` in the app data folder keeps the last settled route per backend (`mcp`, `policy`, `failed`, with the time). A spawn is rendered for it. When `init` says otherwise, the memory is updated both ways, the next spawn uses the other rendering (`McpWiring.alternate`), and the agent is told with its next message: for the shell, that the earlier `mcp__…` names do not exist, for chats and sub-agents started with them; for MCP, that the tools are there.
+3. **Check at startup.** At Writer's start and whenever the Agent feature is switched on, one background check settles whether Claude would block the server, with no model call and off the main thread, and writes the result to the memory both ways, so a stale "blocked" is corrected before the next spawn and the first chat already knows. Signals probed with the real CLI in a temp dir with synthetic data:
+   - the control request `mcp_status` over stream-json: answered before any user message, lists the server given by `--mcp-config` with its status. **Chosen.** Run with `--strict-mcp-config` and `--no-session-persistence` so none of the person's other servers starts and no session is written;
+   - `claude mcp list` / `get`: neither takes `--mcp-config`, so they cannot say anything about Writer's server;
+   - the managed policy file: not read. Its path is platform- and version-specific, it was not present to verify against, and reading it would duplicate the CLI's own rules;
+   - `system/init` without a message: does not arrive (cause 2).
+     A failure of the check (no CLI, a timeout, an unknown answer) is logged without text or paths and leaves the memory as it is; it never assumes blocked or allowed. A chat that starts before the check ends uses the memory as it is, and its own `init` settles it.
+4. **Not done.** The first chat on a machine with no memory, where the check has not finished yet, is still rendered for MCP; its first turn can still name the tools. `init` fixes the second message and every spawn after it. The Settings > Agent page shows no route today, so the "last checked" line asked for is not added.
+5. **Not changed.** The `--allowedTools` rules keep the server's tools while the server is wired: they are permission rules, not text the model reads.
+
+**Verification.**
+
+- [x] No text rendered for the shell route contains `mcp__writer__` (block, `--agents`, note), checked in `tool_route::tests` and on the argv of a fake `claude`.
+- [x] A remembered block renders the first and the following spawns for the shell, sub-agents with `Bash`.
+- [x] The memory flips back when `init` says connected; the next spawn is rendered for MCP.
+- [x] The startup check corrects a stale block before the next spawn, and remembers a block with the policy reason; a failed check changes nothing.
+
+### Fix pass of the same addendum (2026-12-04, review of the lane, decided with the maintainer)
+
+- **The memory cannot stick at the shell within a run.** A call of one of Writer's own tools proves the server is up and reopens the MCP route (memory, next spawn, a note to the agent); a server `init` lists as `pending` is asked its state by the live process (the `mcp_status` request of the startup check, one reader) every half second instead of waiting out the grace.
+- **A read-only role stays read-only in Writer's own decision.** The sub-agents of the shell route hold `Bash`. At the call-author step of the shell gate's hook, a call by a sub-agent of a `readOnly` role is confined to reading (`read_only_role`): an ask, a rewrite whose rest asks and a rewrite into a writing `writer` command become a deny, in every permission mode; the main agent's calls are not touched.
+- **The features' sentences are route-aware** (`Guidance::text_for(route)`): each feature writes its sentences once and says them as `writer <tool>` on the shell route, so no instruction in a shell-route block tells the agent to call a tool that is not offered; `shell_route` is only the late-route hint.
+- **State lives where it belongs**: the rendering pair is `LaunchConfig.routes`, what the live process read is `live_route`, so a server that fails, comes back and fails again is told to the agent each time.
+- **One Claude protocol place, one status reader**: the probe's argv and the `mcp_status` encoder and parser are in `claude_stream`; the check is `BackendOps::route_probe` (OpenCode none); the probe's config goes through the chat's own file path.
+- **The check fails closed** (only connected is MCP; only an explicit not-connected state, or an absence from a fully parsed list, is the shell; anything unknown is an error that changes nothing), runs the chats' program, and a first spawn with nothing remembered waits for a running check at most 4 seconds.
+- **Budgets per route** (4200 MCP, 5300 shell), shares per feature for the shell sentences and the late-route hint, const-asserted; `shellRoute` in `shared/agent-roles.json` is the one map of the shell-route capability.
+- **Not done**: the block is rendered twice per spawn (once per route) so a settle at `init` can switch without rendering again; the second render reads a few small instruction files and was left rather than made lazy.
+
+### Verification fixes (2026-12-04)
+
+- **Confinement fails closed.** The transport's own call tracker remembers every call id with its parent. A call with a parent of an unknown label, or of a `readOnly` role, is confined; a call never seen, or without a `tool_use_id`, is confined while any read-only (or unlabeled) sub-agent runs; the main agent's call with no sub-agent running is untouched. The hook's `agent_type`, when the CLI sends it, decides first. Whether the CLI sends `agent_type` and in which order the hook and the sub-agent's assistant line arrive could not be probed without a model and a login: the fixtures (`subagent-explorer-hooks.jsonl`, `subagent-explorer-hook-first.jsonl`, `main-agent-hooks.jsonl`) are synthetic, and the rule holds for either order.
+- **The status poller ends.** At the grace (`route_pending_until`) it expires the pending route and returns; a refused or unreadable answer stops the asking (the grace still ends by itself); one question at a time is in flight.
+- **Python and Skills say the shell form from one template** (`tool_route::command_name`).
+- **Not done**: one owner of the sub-agent tracker (the transport keeps it, the runner has its own); a TODOS line.

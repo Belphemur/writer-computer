@@ -181,6 +181,30 @@ mod guidance_tests {
         }
     }
 
+    /// The shell route says the same sentences with the `writer` command, bare tool never, and
+    /// both the sentences and the late-route hint fit their shares (`writer_prompt`).
+    #[test]
+    fn the_shell_route_says_the_command_and_fits_its_shares() {
+        let g = guidance(&facts(true, true, false)).unwrap();
+        let shell = g.shell_instructions.join(" ");
+        assert_eq!(g.shell_instructions.len(), g.instructions.len());
+        assert!(
+            shell.contains("`writer run_python`")
+                && shell.contains("`writer run_python` with `online=true`")
+        );
+        assert!(
+            !shell
+                .replace("`writer run_python", "")
+                .contains("run_python"),
+            "{shell}"
+        );
+        assert!(shell.chars().count() <= crate::agent::writer_prompt::PYTHON_GUIDANCE_CHARS);
+        assert!(
+            g.shell_route_text().chars().count()
+                <= crate::agent::writer_prompt::PYTHON_SHELL_HINT_CHARS
+        );
+    }
+
     #[test]
     fn the_tool_is_named_and_the_python_commands_denied_by_default() {
         let g = guidance(&facts(true, false, false)).unwrap();

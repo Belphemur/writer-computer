@@ -18,6 +18,7 @@ use super::ports::{InjectAgentsMd, ProjectPort, SpawnContext};
 use super::project::{self, ProjectDetail, ProjectUpdate, AGENTS_FILE, CLAUDE_FILE};
 use super::roles::Rendered;
 use super::skills_wiring::SkillsAdapter;
+use super::tool_route::Route;
 use super::writer_prompt::{self, MemoryNote};
 use crate::index::{FileFilter, Index};
 use serde::{Deserialize, Serialize};
@@ -602,6 +603,11 @@ pub struct BundleInput<'a> {
     pub query_skills: &'a [&'static str],
     /// The features' joined guidance for the Writer block's last rule (`None`: no line).
     pub guidance: Option<&'a str>,
+    /// The route this launch is rendered for (`tool_route::Route`): on the shell route no text
+    /// names an MCP tool.
+    pub route: Route,
+    /// On the shell route, the route note (`tool_route::note`) the Writer block carries.
+    pub route_note: Option<&'a str>,
 }
 
 /// The Writer system block for a chat: the vault's folder name and, for a project chat, its name
@@ -618,6 +624,8 @@ fn writer_block(input: &BundleInput) -> String {
         memory: input.memory,
         tools: input.tools,
         guidance: input.guidance,
+        route: input.route,
+        route_note: input.route_note,
         place: writer_prompt::Place {
             vault,
             project: input
@@ -780,6 +788,8 @@ impl ProjectPort for ProjectLibrary {
             skills: ctx.skills,
             query_skills: ctx.query_skills,
             guidance: ctx.guidance,
+            route: ctx.route,
+            route_note: ctx.route_note,
         })
         .map_err(|e| e.to_string())?;
         Ok(
@@ -860,6 +870,8 @@ mod tests {
             skills: &ClaudeAdapter,
             query_skills: &["writer-search", "writer-bases"],
             guidance: None,
+            route: Route::Mcp,
+            route_note: None,
         })
     }
 
@@ -995,6 +1007,8 @@ mod tests {
             skills: &ClaudeAdapter,
             query_skills: &["writer-search", "writer-bases"],
             guidance: None,
+            route: Route::Mcp,
+            route_note: None,
         };
         let s = lib.append_system_prompt(&ctx).unwrap().unwrap();
         assert!(s.starts_with("from ui\n\n"));
@@ -1157,6 +1171,8 @@ mod tests {
             skills: &ClaudeAdapter,
             query_skills: &["writer-search", "writer-bases"],
             guidance: None,
+            route: Route::Mcp,
+            route_note: None,
         })
         .unwrap();
         let s = b.append_system_prompt.unwrap();
@@ -1185,6 +1201,8 @@ mod tests {
             skills: &ClaudeAdapter,
             query_skills: &["writer-search", "writer-bases"],
             guidance: None,
+            route: Route::Mcp,
+            route_note: None,
         };
         for cli in [false, true] {
             let b = build(&input(cli)).unwrap();
@@ -1208,6 +1226,8 @@ mod tests {
             skills: &ClaudeAdapter,
             query_skills: &["writer-search", "writer-bases"],
             guidance: None,
+            route: Route::Mcp,
+            route_note: None,
         })
         .unwrap();
         let s = b.append_system_prompt.unwrap();
@@ -1235,6 +1255,8 @@ mod tests {
             skills: &ClaudeAdapter,
             query_skills: &["writer-search", "writer-bases"],
             guidance: None,
+            route: Route::Mcp,
+            route_note: None,
         })
         .unwrap();
         let expected = format!(

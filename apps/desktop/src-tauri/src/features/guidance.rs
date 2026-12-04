@@ -24,6 +24,10 @@ pub type Finder<'a> = dyn Fn(&str) -> Option<PathBuf> + 'a;
 pub struct Guidance {
     /// Short sentences telling the agent to use a Writer tool.
     pub instructions: Vec<String>,
+    /// The same instructions as they read when the shell is the route (`writer <tool>` where the
+    /// instruction says `<tool>`): a feature writes each sentence once and says it both ways, so no
+    /// text tells an agent to call a tool that is not offered. [`Guidance::text_for`] picks.
+    pub shell_instructions: Vec<String>,
     /// Shell commands the tools replace, as the program and any leading subcommand words
     /// (`python`, `uv run`). Empty when the person lets the shell keep them.
     pub shell_denied: Vec<String>,
@@ -35,7 +39,10 @@ pub struct Guidance {
 
 impl Guidance {
     pub fn is_empty(&self) -> bool {
-        self.instructions.is_empty() && self.shell_denied.is_empty() && self.shell_route.is_empty()
+        self.instructions.is_empty()
+            && self.shell_instructions.is_empty()
+            && self.shell_denied.is_empty()
+            && self.shell_route.is_empty()
     }
 
     /// The shell-route sentences as one text, empty without any.
@@ -46,6 +53,17 @@ impl Guidance {
     /// The instructions as one text, `None` without any.
     pub fn text(&self) -> Option<String> {
         (!self.instructions.is_empty()).then(|| self.instructions.join(" "))
+    }
+
+    /// The instructions for a route of Writer's tools: the tools' own on MCP, the `writer`
+    /// command's on the shell route. `None` without any.
+    pub fn text_for(&self, route: crate::agent::tool_route::Route) -> Option<String> {
+        let lines = if route.is_shell() {
+            &self.shell_instructions
+        } else {
+            &self.instructions
+        };
+        (!lines.is_empty()).then(|| lines.join(" "))
     }
 
     /// The shell rules as backend-neutral glob patterns: the command alone and the command with
@@ -75,6 +93,7 @@ pub fn collect<R: Runtime>(
             continue;
         };
         all.instructions.extend(g.instructions);
+        all.shell_instructions.extend(g.shell_instructions);
         all.shell_route.extend(g.shell_route);
         for c in g.shell_denied {
             if !all.shell_denied.contains(&c) {

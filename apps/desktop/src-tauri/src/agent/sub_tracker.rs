@@ -91,6 +91,9 @@ pub struct SubTracker {
     task_launch: HashMap<String, String>,
     /// The `SubagentHandback` calls (a sub-agent delivering its report), by call id.
     handbacks: HashSet<String>,
+    /// Every call id seen, the main agent's too (`must_confine` tells a main call from one never
+    /// seen).
+    seen: HashSet<String>,
 }
 
 /// What the tracker decided about one event, by where it goes: a resume (`running` after an end)
@@ -128,6 +131,7 @@ impl SubTracker {
             tasks: HashSet::new(),
             task_launch: HashMap::new(),
             handbacks: HashSet::new(),
+            seen: HashSet::new(),
         }
     }
 
@@ -140,6 +144,7 @@ impl SubTracker {
                 parent_tool_call_id,
                 ..
             } => {
+                self.seen.insert(tool_call_id.clone());
                 if self.tools.is_launch(tool) {
                     self.launches.entry(tool_call_id.clone()).or_default();
                 }
@@ -395,6 +400,32 @@ impl SubTracker {
             .iter()
             .flat_map(|c| self.settle(c, status, None))
             .collect()
+    }
+
+    /// Must a call be confined to reading (`read_only_role`)? Fails closed: when the call may be a
+    /// sub-agent's of a role `read_only` names, or its author cannot be told.
+    /// - made by a sub-agent (it has a parent): by that run's role, and a run whose role is not
+    ///   known (its launch input is not complete) is confined;
+    /// - seen, with no parent: the main agent's own, never confined;
+    /// - never seen, or no call id at all (the hook came before the call's line, or without its id):
+    ///   confined while any run that is a read-only role's, or of a role not known yet, is running.
+    pub fn must_confine(&self, call_id: Option<&str>, read_only: &dyn Fn(&str) -> bool) -> bool {
+        if let Some(id) = call_id {
+            if let Some(parent) = self.parents.get(id) {
+                return self
+                    .launches
+                    .get(parent)
+                    .and_then(|l| l.label.as_deref())
+                    .is_none_or(read_only);
+            }
+            if self.seen.contains(id) {
+                return false;
+            }
+        }
+        self.launches.values().any(|l| {
+            (!l.finished || l.status == Some(SubagentRunStatus::Running))
+                && l.label.as_deref().is_none_or(read_only)
+        })
     }
 
     /// The sub-agent that made `call_id`; `None` for the main agent's own calls.

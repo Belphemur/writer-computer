@@ -50,6 +50,11 @@ pub struct HookCall {
     pub callback_id: String,
     pub tool_name: String,
     pub tool_input: Value,
+    /// The tool call the hook is about (`tool_use_id`): whose call it is is told by it.
+    pub tool_use_id: Option<String>,
+    /// The sub-agent's own type when the CLI says it (`agent_type` of the hook input), `None` for
+    /// the main agent or a CLI that does not.
+    pub agent_type: Option<String>,
 }
 
 /// Result of mapping one stdout line.
@@ -702,6 +707,14 @@ impl ClaudeStreamMapper {
                     .and_then(|i| i.get("tool_input"))
                     .cloned()
                     .unwrap_or(Value::Null),
+                tool_use_id: input
+                    .and_then(|i| str_of(i, "tool_use_id"))
+                    .or_else(|| str_of(req, "tool_use_id"))
+                    .map(str::to_string),
+                agent_type: input
+                    .and_then(|i| str_of(i, "agent_type"))
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string),
             });
             return;
         }
@@ -1189,6 +1202,89 @@ pub fn build_title_args(model: Option<&str>, system_prompt: &str) -> Result<Vec<
     a.push("--system-prompt".into());
     a.push(system_prompt.into());
     Ok(a)
+}
+
+/// The argv of the startup check of the tool route (`route_probe`, ADR 2026-12-02 addendum
+/// 2026-12-04): stream-json over stdio like a chat, with no model call. `--strict-mcp-config` so
+/// none of the person's other MCP servers is started, `--no-session-persistence` so no session is
+/// written; the server's entry is `mcp`'s file launch. Never a bypass flag.
+pub fn probe_args(mcp: &McpWiring) -> Result<Vec<String>, String> {
+    let Launch::Argv(launch) = &mcp.launch else {
+        return Err("the server entry must be a file".into());
+    };
+    let mut a: Vec<String> = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--no-session-persistence",
+        "--strict-mcp-config",
+    ]
+    .map(String::from)
+    .to_vec();
+    a.extend(launch.iter().cloned());
+    Ok(a)
+}
+
+/// The plain `initialize` control request (no hooks): the CLI starts up and answers.
+pub fn encode_initialize(request_id: &str) -> String {
+    json!({"type":"control_request","request_id":request_id,"request":{"subtype":"initialize"}})
+        .to_string()
+}
+
+/// The control request that lists the MCP servers with their states. The CLI answers it before any
+/// user message (probed with 2.1.335: `system/init` itself comes only with the first message), so
+/// the startup check and a chat waiting on a `pending` server both ask it.
+pub fn encode_mcp_status(request_id: &str) -> String {
+    json!({"type":"control_request","request_id":request_id,"request":{"subtype":"mcp_status"}})
+        .to_string()
+}
+
+/// What a line is, to an `mcp_status` request.
+#[derive(Debug, PartialEq)]
+pub enum StatusAnswer {
+    /// Another line or another request's answer.
+    NotOurs,
+    /// The CLI refused the request.
+    Refused,
+    /// A success whose list is not what is known (missing, or an entry without a name): nothing
+    /// is read from it.
+    Unreadable,
+    Servers(Vec<McpServerStatus>),
+}
+
+/// Reads the answer to [`encode_mcp_status`] `request_id`. A status word that is not known is
+/// `McpState::Unknown`, never guessed; an entry that does not parse makes the whole list
+/// `Unreadable`, so an absent server can only mean "the list had none".
+pub fn parse_mcp_status(line: &str, request_id: &str) -> StatusAnswer {
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        return StatusAnswer::NotOurs;
+    };
+    let r = &v["response"];
+    if v["type"] != "control_response" || r["request_id"] != request_id {
+        return StatusAnswer::NotOurs;
+    }
+    if r["subtype"] != "success" {
+        return StatusAnswer::Refused;
+    }
+    let Some(list) = r["response"]["mcpServers"].as_array() else {
+        return StatusAnswer::Unreadable;
+    };
+    let servers: Option<Vec<McpServerStatus>> = list
+        .iter()
+        .map(|x| {
+            Some(McpServerStatus {
+                name: x.get("name")?.as_str()?.to_string(),
+                status: x
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map_or(McpState::Unknown, McpState::parse),
+            })
+        })
+        .collect();
+    servers.map_or(StatusAnswer::Unreadable, StatusAnswer::Servers)
 }
 
 /// The argv after the program name. Fixed flags first; everything user-supplied is validated so
@@ -3689,5 +3785,52 @@ mod tests {
         let json = memory_settings_json(Path::new("/v/a\"b\\c")).unwrap();
         let back: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(back["autoMemoryDirectory"], "/v/a\"b\\c");
+    }
+
+    /// ADR 2026-12-02 addendum: the startup check starts the CLI the way a chat does (stream-json,
+    /// the server's file entry) with no model call, and only its own flags: strict MCP config (the
+    /// person's other servers do not start), no session written, never a bypass flag or a prompt.
+    #[test]
+    fn the_route_probe_argv_is_pinned() {
+        let wiring = McpWiring {
+            launch: Launch::Argv(vec!["--mcp-config".into(), "/run/mcp.json".into()]),
+            allowed: vec![],
+            shell_denied: vec![],
+            chat: None,
+            shell_forms: Vec::new(),
+            shell_hint: String::new(),
+        };
+        assert_eq!(
+            probe_args(&wiring).unwrap(),
+            [
+                "-p",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--no-session-persistence",
+                "--strict-mcp-config",
+                "--mcp-config",
+                "/run/mcp.json"
+            ]
+        );
+        // an entry that is not a written file (its key would sit in the argv) is refused
+        let unwritten = McpWiring {
+            launch: Launch::ArgvFile {
+                flag: "--mcp-config".into(),
+                content: "{}".into(),
+            },
+            ..wiring
+        };
+        assert!(probe_args(&unwritten).is_err());
+        assert_eq!(
+            serde_json::from_str::<Value>(&encode_mcp_status("r1")).unwrap()["request"]["subtype"],
+            "mcp_status"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&encode_initialize("r0")).unwrap()["request"],
+            json!({"subtype": "initialize"})
+        );
     }
 }

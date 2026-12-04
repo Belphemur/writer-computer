@@ -153,6 +153,21 @@ impl<R: Runtime> ApprovalsPort for KeychainApprovals<R> {
     }
 }
 
+/// The agent program the person chose (`agent.binary-path`), read from the global settings in the
+/// app data folder the way the chats get it; `None` for the auto-detected one.
+#[cfg(not(test))]
+fn binary_setting<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
+    let dir = app.path().app_data_dir().ok()?;
+    binary_in(&dir)
+}
+
+/// [`binary_setting`] over a data folder.
+fn binary_in(data_dir: &std::path::Path) -> Option<String> {
+    crate::config::read_global_string(data_dir, "agent.binary-path")
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+}
+
 /// The sessions of the started agent, `None` while the feature is off.
 pub(crate) fn sessions_if_started<R: Runtime>(app: &AppHandle<R>) -> Option<Arc<AgentSessions>> {
     features::state_of::<R, AgentSessions>(app, "agent")
@@ -203,6 +218,25 @@ impl<R: Runtime> Feature<R> for Agent {
         state
             .ports()
             .set_shell_gate(Arc::new(AppGateData(app.clone())));
+        // Would Claude connect Writer's server, or does a policy keep it out? Asked in the
+        // background at every start of the feature (the app's start and a switch on), with no
+        // model call, so the first chat is already rendered for the route (ADR 2026-12-02,
+        // addendum). Not in tests: it starts the real CLI when one is installed.
+        #[cfg(not(test))]
+        {
+            let app = app.clone();
+            let for_binary = app.clone();
+            state.check_route(
+                move || {
+                    app.path()
+                        .app_data_dir()
+                        .ok()
+                        .and_then(|d| crate::agent::cli_launcher::shared_dir(&d))
+                },
+                // the program the chats run (`agent.binary-path`), from the global settings
+                move || binary_setting(&for_binary),
+            );
+        }
         let sessions = scope.manage(state);
         // What the scope counts, stops and reports, without keeping the state alive past its stop.
         let weak = Arc::downgrade(&sessions);
@@ -253,6 +287,28 @@ impl<R: Runtime> Feature<R> for Agent {
 
 #[cfg(test)]
 mod tests {
+    /// The route check runs the program the chats run: `agent.binary-path` of the global settings.
+    #[test]
+    fn the_route_check_reads_the_chats_program_from_the_global_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(binary_in(dir.path()), None);
+        std::fs::write(
+            dir.path().join("config"),
+            "agent.binary-path = /opt/claude/bin/claude\n",
+        )
+        .unwrap();
+        assert_eq!(
+            binary_in(dir.path()).as_deref(),
+            Some("/opt/claude/bin/claude")
+        );
+        std::fs::write(dir.path().join("config"), "agent.binary-path = \n").unwrap();
+        assert_eq!(
+            binary_in(dir.path()),
+            None,
+            "blank means the auto-detected one"
+        );
+    }
+
     use super::*;
     use crate::config::{ConfigValue, Settings};
     use crate::features::ipc_tests::{app_with, request};

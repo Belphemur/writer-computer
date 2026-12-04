@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Agent: where an organization's policy blocks Writer's MCP server, Claude is no longer told of Writer's MCP tools at all: Writer checks the route when it starts (with Agent on) and remembers it, so the first chat, its sub-agents and its skills are already told to use the `writer` command in the shell. Read-only sub-agents stay read-only on that route.
 - Agent: OpenCode now asks Writer before every shell command, like Claude. A shell card has "For this chat" and "Always allow" (per project) on both backends, and Settings > Agent > Shell rules lists the saved rules with Remove. A saved rule never covers a command that reads a file through `<`, and Writer never saves a rule for its own `writer` command.
 
 - Editor: the spelling and lint card is readable in dark mode again (it was drawn light with light text).

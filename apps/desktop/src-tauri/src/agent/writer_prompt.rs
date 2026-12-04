@@ -11,6 +11,7 @@
 use super::mcp_wiring::ToolsAdapter;
 use super::memory;
 use super::roles::Rendered;
+use super::tool_route::{self, Route};
 use super::tool_table::{Role, ToolTable};
 use crate::cli::mcp;
 
@@ -21,9 +22,32 @@ use crate::cli::mcp;
 /// then to 960 and the block to 4200 when the skills feature's paragraph (about 700 characters,
 /// the longest, Python's about 250 beside it) was counted: the worst case rendered without
 /// guidance is 3217). A test fails above it: grow the block only by replacing text.
-pub const MAX_CHARS: usize = 4200;
+pub const MAX_CHARS_MCP: usize = 4200;
 
-/// The share of [`MAX_CHARS`] the features' joined guidance may take (`PromptInput::guidance`,
+/// The shell route's budget: its note stands where the one "if a tool is missing" line stood and
+/// names every command of the registry in the first message, and the features say their sentences
+/// as `writer <tool>` (a little longer). A test pins each route's worst case.
+pub const MAX_CHARS_SHELL: usize = 5300;
+
+/// The block's budget for a route.
+pub fn max_chars(route: Route) -> usize {
+    if route.is_shell() {
+        MAX_CHARS_SHELL
+    } else {
+        MAX_CHARS_MCP
+    }
+}
+
+/// The share of the route note the features' late-route sentences (`Guidance::shell_route_text`,
+/// said when a chat learns at `init` that the tools are commands) may take, and each feature's own
+/// share of it; each feature's test holds its text to its share, and the shares add up to at most
+/// the whole (a const assertion; a new feature adds its share).
+pub const SHELL_HINT_MAX_CHARS: usize = 400;
+pub const PYTHON_SHELL_HINT_CHARS: usize = 150;
+pub const SKILLS_SHELL_HINT_CHARS: usize = 150;
+const _: () = assert!(PYTHON_SHELL_HINT_CHARS + SKILLS_SHELL_HINT_CHARS <= SHELL_HINT_MAX_CHARS);
+
+/// The share of the budget the features' joined guidance may take (`PromptInput::guidance`,
 /// about 100 tokens); the budget tests render the worst case with a text of this length, and each
 /// feature that contributes one holds its own text to it.
 pub const GUIDANCE_MAX_CHARS: usize = 960;
@@ -32,6 +56,14 @@ pub const GUIDANCE_MAX_CHARS: usize = 960;
 /// shares add up to at most [`GUIDANCE_MAX_CHARS`] (a test says so; a new feature adds its share).
 pub const PYTHON_GUIDANCE_CHARS: usize = 250;
 pub const SKILLS_GUIDANCE_CHARS: usize = 710;
+
+/// The same shares for the sentences as the shell route says them (`writer <tool>` where the tool
+/// was named: a little longer), and the reserve they add up to: the shell worst case renders with
+/// it. The budgets are separate (`max_chars`).
+pub const SKILLS_SHELL_GUIDANCE_CHARS: usize = 760;
+pub const GUIDANCE_SHELL_MAX_CHARS: usize = 1010;
+const _: () =
+    assert!(PYTHON_GUIDANCE_CHARS + SKILLS_SHELL_GUIDANCE_CHARS <= GUIDANCE_SHELL_MAX_CHARS);
 
 const HEADER: &str = "## Writer environment";
 
@@ -105,16 +137,29 @@ impl<'a> Names<'a> {
 /// The one line that tells an agent how to search the vault with the `writer` tools, named the
 /// way `tools`' backend names them. The main block adds [`BASH_AFTER_SEARCH`]; the read-only
 /// sub-agents (`roles::role_prompt`, which have no Bash) take it as it is.
-pub fn search_line(tools: &dyn ToolsAdapter) -> String {
-    let name = |c: &str| tools.tool_name(&mcp::tool_of(c));
+pub fn search_line(tools: &dyn ToolsAdapter, route: Route) -> String {
+    let shell = Names::of(tools.tool_table()).shell;
     let [first, rest @ ..] = SEARCH_COMMANDS;
+    if route.is_shell() {
+        // the shell route: the same commands as the registry names them, no tool named at all
+        let rest: Vec<String> = rest
+            .iter()
+            .map(|c| format!("`{}`", tool_route::command_name(c)))
+            .collect();
+        return format!(
+            "Search the vault with the `writer` command, not {shell} grep or find: `{}` first, also {}, and `{}` for a note's headings.",
+            tool_route::command_form(first),
+            rest.join(", "),
+            tool_route::command_name(OUTLINE_COMMAND),
+        );
+    }
+    let name = |c: &str| tools.tool_name(&mcp::tool_of(c));
     let rest: Vec<String> = rest
         .iter()
         .map(|c| format!("`{}`", mcp::tool_name_of(c)))
         .collect();
     format!(
-        "Search the vault with the `writer` tools, not {} grep or find: `{}` first, also {}, and `{}` for a note's headings.",
-        Names::of(tools.tool_table()).shell,
+        "Search the vault with the `writer` tools, not {shell} grep or find: `{}` first, also {}, and `{}` for a note's headings.",
         name(first),
         rest.join(", "),
         mcp::tool_name_of(OUTLINE_COMMAND),
@@ -221,6 +266,11 @@ pub struct PromptInput<'a> {
     pub place: Place<'a>,
     /// The chat's backend: how it names Writer's tools in the search line.
     pub tools: &'a dyn ToolsAdapter,
+    /// The route this block is rendered for. On the shell route no text names an MCP tool.
+    pub route: Route,
+    /// On the shell route, the route note (`tool_route::note`): it takes the place of the
+    /// "if a tool is missing" line, so the first message already knows the tools are commands.
+    pub route_note: Option<&'a str>,
     /// What the features on tell every agent about their tools, joined
     /// (`features::guidance::Guidance::text`): one line, last of the rules. `None`: no line.
     pub guidance: Option<&'a str>,
@@ -236,6 +286,8 @@ pub fn render(input: &PromptInput<'_>) -> String {
         memory,
         place,
         tools,
+        route,
+        route_note,
         guidance,
     } = *input;
     let names = Names::of(tools.tool_table());
@@ -252,10 +304,13 @@ pub fn render(input: &PromptInput<'_>) -> String {
     if writer_cli {
         lines.push(format!(
             "{} {}",
-            search_line(tools),
+            search_line(tools, route),
             names.fill(BASH_AFTER_SEARCH)
         ));
-        lines.push(CLI_FALLBACK.to_string());
+        lines.push(match (route, route_note) {
+            (Route::Shell(_), Some(note)) => note.to_string(),
+            _ => CLI_FALLBACK.to_string(),
+        });
     }
     lines.push(names.fill(if writer_cli { BASH_CLI } else { BASH_PLAIN }));
     lines.extend(guidance.map(str::to_string));
@@ -305,6 +360,8 @@ mod tests {
             place,
             tools: &ClaudeAdapter,
             guidance: None,
+            route: Route::Mcp,
+            route_note: None,
         })
     }
 
@@ -417,6 +474,8 @@ Vault: Notes. Working at the vault root.
             place: PLACE,
             tools: &ClaudeAdapter,
             guidance: Some("Use the `run_python` tool."),
+            route: Route::Mcp,
+            route_note: None,
         });
         assert_eq!(with.matches("code=-").count(), 1, "{with}");
     }
@@ -458,6 +517,8 @@ Vault: Notes. Working at the vault root.
                 place: PLACE,
                 tools: &ClaudeAdapter,
                 guidance: Some(text),
+                route: Route::Mcp,
+                route_note: None,
             })
         };
         for cli in [false, true] {
@@ -605,8 +666,8 @@ Vault: Notes. Working at the vault root.
                     for m in [None, Some(VAULT), Some(PROJECT)] {
                         let n = r(cli, o, m).chars().count();
                         assert!(
-                            n <= MAX_CHARS,
-                            "block (cli={cli}, worker={worker}, orchestrated={}, memory={m:?}) is {n} chars, budget {MAX_CHARS}",
+                            n <= MAX_CHARS_MCP,
+                            "block (cli={cli}, worker={worker}, orchestrated={}, memory={m:?}) is {n} chars, budget {MAX_CHARS_MCP}",
                             o.is_some()
                         );
                     }
@@ -641,12 +702,56 @@ Vault: Notes. Working at the vault root.
             place,
             tools: &ClaudeAdapter,
             guidance: Some(&guidance),
+            route: Route::Mcp,
+            route_note: None,
         })
         .chars()
         .count();
         assert!(
-            n <= MAX_CHARS,
-            "worst case is {n} chars, budget {MAX_CHARS}"
+            n <= MAX_CHARS_MCP,
+            "worst case is {n} chars, budget {MAX_CHARS_MCP}"
+        );
+    }
+
+    /// The shell route's worst case: the same block with the route note in place of the fallback
+    /// line (every form of the registry; the features' sentences are in the guidance) fits.
+    #[test]
+    fn the_shell_routes_worst_case_fits_the_budget() {
+        let path = format!("{}/MEMORY.md", "d".repeat(LONG_PATH - "/MEMORY.md".len()));
+        let rendered = ClaudeAdapter.render_for(
+            &RenderInput {
+                writer_cli: true,
+                tier_models: &Default::default(),
+                flags: &Flags::current().with("changes-coverage", true),
+            },
+            Route::Shell(tool_route::Reason::Policy),
+        );
+        let name = "n".repeat(NAME_MAX);
+        let folder = "p".repeat(LONG_FOLDER);
+        let guidance = "g".repeat(GUIDANCE_SHELL_MAX_CHARS);
+        let note = tool_route::note(
+            tool_route::Reason::Policy,
+            &tool_route::shell_forms(&crate::cli::Env::system()),
+            "",
+        );
+        let n = render(&PromptInput {
+            writer_cli: true,
+            orchestration: Some(&rendered),
+            memory: Some(MemoryNote::Project { vault_index: &path }),
+            place: Place {
+                vault: &name,
+                project: Some((&name, &folder)),
+            },
+            tools: &ClaudeAdapter,
+            guidance: Some(&guidance),
+            route: Route::Shell(tool_route::Reason::Policy),
+            route_note: Some(&note),
+        })
+        .chars()
+        .count();
+        assert!(
+            n <= MAX_CHARS_SHELL,
+            "shell worst case is {n} chars, budget {MAX_CHARS_SHELL}"
         );
     }
 
@@ -797,6 +902,8 @@ Vault: Notes. Working at the vault root.
             place: PLACE,
             tools: &FakeAdapter::PER_CHAT,
             guidance: None,
+            route: Route::Mcp,
+            route_note: None,
         });
         assert!(text.contains("`writer.search` first, also `files`, `graph_backlinks`"));
         assert!(!text.contains("mcp__"));

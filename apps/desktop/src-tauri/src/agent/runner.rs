@@ -23,10 +23,11 @@ use super::files::Outgoing;
 use super::mcp_menu::Switches;
 use super::permission_update::{allow_rules, updated_permissions};
 use super::ports::{AgentPorts, ChatSessionInfo};
+use super::route_memory;
 use super::session::{EventLog, Shared, Sink, Timing};
 use super::sub_tracker::{Author, Decided, SubTracker};
 use super::subagents::resolve_launch;
-use super::tool_route;
+use super::tool_route::{self, Route};
 use super::transport::{
     Close, Delivery, Ended, Inbound, LaunchConfig, LiveChange, Mapped, Message, ModelChange,
     Outbound, PermissionReply, Phrases, SpawnError, StartRequest, Transport, TransportInit,
@@ -500,6 +501,16 @@ struct Inner {
     route_note: Option<String>,
     /// The chat was told once: a respawn does not tell it, or the person, again.
     route_told: bool,
+    /// The route the live process's texts (system block, sub-agents) were rendered for: what it
+    /// read, set at each spawn; `launch.routes.active` is what the next one reads.
+    live_route: Route,
+    /// The agent was told the tools are commands after its process read MCP names (a note went
+    /// out or is held), so a return to MCP says so.
+    shell_noted: bool,
+    /// Writer's server was shown to be up in this process (a status or a tool call).
+    server_proven: bool,
+    /// The live process refused (or garbled) the question about its servers: not asked again.
+    status_unavailable: bool,
     /// When a Writer server that `init` listed as still connecting stops being given the benefit
     /// of the doubt (`Timing::route_grace`). Cleared by Writer's own evidence: a call of a Writer
     /// MCP tool, or any later status.
@@ -744,6 +755,10 @@ impl Session {
                 shell_route: None,
                 route_note: None,
                 route_told: false,
+                live_route: Route::Mcp,
+                shell_noted: false,
+                server_proven: false,
+                status_unavailable: false,
                 route_pending_until: None,
                 respawns: 0,
                 fallback_used: false,
@@ -907,6 +922,11 @@ impl Session {
             g.last_activity = Instant::now();
             // the new process reads everything fresh
             g.stale = None;
+            g.route_pending_until = None;
+            g.live_route = launch.routes.active;
+            g.shell_noted = false;
+            g.server_proven = false;
+            g.status_unavailable = false;
             gen
         };
         let launch = self.with_mcp_denies(launch, &shared);
@@ -984,6 +1004,13 @@ impl Session {
         match inbound.message {
             Message::Started { pid } => self.on_spawn(gen, pid),
             Message::Mapped(out) => self.on_mapped(gen, out),
+            Message::McpStatus(servers) => self.on_mcp_status(gen, &servers),
+            Message::McpStatusUnavailable => {
+                let mut g = self.inner.lock();
+                if g.live_gen == Some(gen) {
+                    g.status_unavailable = true;
+                }
+            }
             Message::Refused => {
                 let mut g = self.inner.lock();
                 if g.live_gen == Some(gen) {
@@ -1114,6 +1141,7 @@ impl Session {
                         // a call of Writer's MCP tool: the server is up, so MCP stays the route
                         if tool_route::is_writer_server_tool(self.backend.tools(), tool) {
                             g.route_pending_until = None;
+                            self.open_mcp_route(&mut g);
                         }
                         // the permission request can come first: then it waits for the user
                         let waiting = g
@@ -1560,16 +1588,17 @@ impl Session {
         }
         match tool_route::settle(servers, complete) {
             tool_route::Settled::Undecided => {
-                // `init`'s own list says it is still connecting: give it its startup time
-                if complete {
+                // `init`'s own list says it is still connecting: give it its startup time, and ask
+                // the live process for the state instead of waiting the whole time out
+                if complete && g.route_pending_until.is_none() {
                     g.route_pending_until = Some(Instant::now() + self.timing.route_grace);
+                    self.poll_pending_route(g.live_gen);
                 }
                 return None;
             }
             tool_route::Settled::Mcp => {
                 g.route_pending_until = None;
-                g.shell_route = None;
-                g.route_note = None;
+                self.open_mcp_route(g);
                 return None;
             }
             tool_route::Settled::Shell => {}
@@ -1578,7 +1607,81 @@ impl Session {
         self.open_shell_route(g)
     }
 
-    /// Makes the shell the route (see [`Self::settle_route`]); the line and the note, once.
+    /// Writer's server is up (a status says so, or a call of one of its tools did): MCP is the
+    /// route. The memory says so, the next spawn is rendered for it, and an agent that was told the
+    /// tools are commands (its process read the shell rendering, or got the shell note) is told
+    /// they are tools, with its next message. Idempotent: it works once per process.
+    fn open_mcp_route(&self, g: &mut Inner) {
+        if !g.launch.mcp.as_ref().is_some_and(|w| w.chat.is_some()) {
+            return;
+        }
+        g.shell_route = None;
+        g.route_note = None;
+        if std::mem::replace(&mut g.server_proven, true) {
+            return;
+        }
+        self.remember_route(g, tool_route::Route::Mcp);
+        if g.launch.routes.active.is_shell() {
+            self.switch_rendering(g, None);
+        }
+        if g.live_route.is_shell() || std::mem::take(&mut g.shell_noted) {
+            g.route_note = Some(tool_route::mcp_note(self.backend.mcp()));
+        }
+    }
+
+    /// Asks the live process for its servers' states every half second while Writer's server is
+    /// `pending` (the answer comes back as `Message::McpStatus`, one status reader for the check and
+    /// the chat, `claude_stream::parse_mcp_status`), until it is settled, the grace has run out or
+    /// the process is gone.
+    fn poll_pending_route(&self, gen: Option<u64>) {
+        let me = self.me.clone();
+        self.spawn_helper("agent-route-poll", move |sp| {
+            let mut wait = Duration::from_millis(500);
+            loop {
+                if !sp.sleep(wait) {
+                    return;
+                }
+                let Some(s) = me.upgrade() else { return };
+                let mut g = s.inner.lock();
+                let now = Instant::now();
+                let Some(until) = g.route_pending_until.filter(|_| g.live_gen == gen) else {
+                    return;
+                };
+                if now >= until {
+                    // the grace is over, however idle the chat: the shell becomes the route
+                    if let Some(notice) = s.expire_pending_route(&mut g, now) {
+                        s.log.push(notice);
+                    }
+                    return;
+                }
+                if g.status_unavailable {
+                    // the process does not answer: no more questions, only the grace to wait out
+                    wait = until
+                        .saturating_duration_since(now)
+                        .max(Duration::from_millis(50));
+                } else {
+                    drop(g);
+                    s.transport.ask_mcp_status();
+                }
+            }
+        });
+    }
+
+    /// The live process listed its servers (`Message::McpStatus`): the same settle as `init`'s list.
+    fn on_mcp_status(&self, gen: u64, servers: &[McpServerStatus]) {
+        let mut g = self.inner.lock();
+        if g.live_gen != Some(gen) {
+            return;
+        }
+        if let Some(notice) = self.settle_route(&mut g, servers, true) {
+            self.log.push(notice);
+        }
+        // a list that holds a still-pending Writer server leaves the grace running
+    }
+
+    /// Makes the shell the route (see [`Self::settle_route`]). The quiet line is the person's once;
+    /// the note is the agent's at every move into the shell that its process did not read (it was
+    /// rendered for MCP), so a server that fails, comes back and fails again is said again.
     fn open_shell_route(&self, g: &mut Inner) -> Option<AgentEvent> {
         let wiring = g.launch.mcp.as_ref().filter(|w| w.chat.is_some())?;
         let reason = if self.transport.writer_server_blocked() {
@@ -1586,15 +1689,28 @@ impl Session {
         } else {
             tool_route::Reason::Failed
         };
-        g.shell_route = Some(reason);
+        let (forms, hint) = (wiring.shell_forms.clone(), wiring.shell_hint.clone());
+        let was_open = g.shell_route.replace(reason).is_some();
+        g.server_proven = false;
+        self.remember_route(g, tool_route::Route::Shell(reason));
+        if !g.launch.routes.active.is_shell() {
+            // the next spawn is rendered for the shell, with the reason as it is now known
+            self.switch_rendering(g, Some(reason));
+        }
+        if !was_open && !g.live_route.is_shell() && !g.shell_noted {
+            // the process read texts that name MCP tools (nothing was known at its start): the note
+            // says they do not exist, for sub-agents started with them too
+            g.shell_noted = true;
+            g.route_note = Some(tool_route::note_after(
+                reason,
+                &forms,
+                &hint,
+                tool_route::server_prefix(self.backend.tools()).as_deref(),
+            ));
+        }
         if std::mem::replace(&mut g.route_told, true) {
             return None;
         }
-        g.route_note = Some(tool_route::note(
-            reason,
-            &wiring.shell_forms,
-            &wiring.shell_hint,
-        ));
         log::info!(
             target: "agent",
             "agent: Writer's tools run through the shell command (server {})",
@@ -1604,6 +1720,57 @@ impl Session {
             text: tool_route::notice(reason),
             lasting: true,
         })
+    }
+
+    /// Remembers the settled route for the next spawn (`route_memory`): a small file in the app
+    /// data folder, read and written off the chat's lock, and written only when it changes.
+    fn remember_route(&self, g: &Inner, route: tool_route::Route) {
+        let Some(dir) = g
+            .launch
+            .cli_dir
+            .as_deref()
+            .and_then(route_memory::dir_of)
+            .map(std::path::Path::to_path_buf)
+        else {
+            return;
+        };
+        let backend = self.backend.id;
+        self.spawn_helper("agent-route-memory", move |_| {
+            if route_memory::read(&dir, backend).is_some_and(|r| r.route == route) {
+                return;
+            }
+            if let Err(e) = route_memory::write(&dir, backend, route, route_memory::now()) {
+                log::warn!(target: "agent", "agent: could not remember the tool route: {e}");
+            }
+        });
+    }
+
+    /// Makes the other rendering of the launch the one the next spawn uses (the route settled to
+    /// something else than the texts were rendered for). `reason` is the shell's, when it is now
+    /// known: the words of the rendered note follow it.
+    fn switch_rendering(&self, g: &mut Inner, reason: Option<tool_route::Reason>) {
+        let launch = &mut g.launch;
+        let Some(alt) = launch.routes.other.take() else {
+            return;
+        };
+        let current = tool_route::Rendering {
+            route: launch.routes.active,
+            system_prompt: launch.system_prompt.take(),
+            agents: launch.agents.take(),
+        };
+        let mut alt = *alt;
+        if let (Some(reason), Route::Shell(rendered)) = (reason, alt.route) {
+            if rendered != reason {
+                alt.route = Route::Shell(reason);
+                alt.system_prompt = alt
+                    .system_prompt
+                    .map(|t| t.replace(rendered.words(), reason.words()));
+            }
+        }
+        launch.routes.active = alt.route;
+        launch.system_prompt = alt.system_prompt;
+        launch.agents = alt.agents;
+        launch.routes.other = Some(Box::new(current));
     }
 
     /// The route a key opens, from the transport (`Transport::tool_route`).

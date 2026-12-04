@@ -164,6 +164,8 @@ pub struct LaunchConfig {
     pub program: Option<PathBuf>,
     pub cli_version: Option<String>,
     pub system_prompt: Option<String>,
+    /// The route `system_prompt` and `agents` were rendered for, and the other route's texts.
+    pub routes: super::tool_route::RouteState,
     pub add_dirs: Vec<String>,
     /// The roles rendered for the backend (Claude: the `--agents` JSON), `None` when
     /// orchestration is off.
@@ -193,7 +195,13 @@ pub struct LaunchConfig {
     pub settings: AgentSettings,
     /// The backend's `RoleAdapter::restart_on_config_change`.
     pub restart_on_config_change: bool,
+    /// How long the CLI has to answer the hook registration before it counts as refused
+    /// (`Timing::hook_answer_wait`).
+    pub hook_answer_wait: std::time::Duration,
 }
+
+/// The production wait for the hook registration answer: a slow cold start may take this long.
+pub const HOOK_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// One inbound message of a chat's transport.
 #[derive(Debug)]
@@ -210,6 +218,12 @@ pub enum Message {
         pid: Option<u32>,
     },
     Mapped(Mapped),
+    /// The live process listed its MCP servers with their states (the answer to
+    /// `Transport::ask_mcp_status`).
+    McpStatus(Vec<McpServerStatus>),
+    /// The process refused the question or answered something that is no list: it will not be
+    /// asked again in this process.
+    McpStatusUnavailable,
     /// A live change (a model or a permission mode) was refused: a restart applies it.
     Refused,
     /// [`Transport::unqueue`] was confirmed for this receipt. Sent in order with the other
@@ -303,6 +317,10 @@ pub trait Transport: Send + Sync {
     /// Which route the key a process of this chat was given opens (`tool_keys::ToolKeys`), or `None`
     /// for any other string: what the socket checks a chat-bound call against (ADR 2026-12-02). The
     /// keys live in the transport because they are the ones of its current process or server.
+    /// Asks the live process for its MCP servers' states; the answer comes back as
+    /// [`Message::McpStatus`]. A backend that cannot answers nothing.
+    fn ask_mcp_status(&self) {}
+
     fn tool_route(&self, _key: &str) -> Option<crate::ipc::ToolRoute> {
         None
     }

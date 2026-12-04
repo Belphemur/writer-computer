@@ -41,7 +41,10 @@ pub mod permission_update;
 pub mod ports;
 pub mod project;
 pub mod project_context;
+pub mod read_only_role;
 pub mod roles;
+pub mod route_memory;
+pub mod route_probe;
 pub mod runner;
 #[cfg(all(test, unix))]
 mod runner_tests;

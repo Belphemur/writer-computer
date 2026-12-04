@@ -220,7 +220,10 @@ mod tests {
         for role in ["writer-explorer", "writer-worker"] {
             let prompt = v[role]["prompt"].as_str().unwrap();
             assert!(
-                prompt.contains(&crate::agent::writer_prompt::search_line(&ClaudeAdapter)),
+                prompt.contains(&crate::agent::writer_prompt::search_line(
+                    &ClaudeAdapter,
+                    crate::agent::tool_route::Route::Mcp
+                )),
                 "{role}"
             );
             assert!(!prompt.contains("{search-line}"), "{role}");
@@ -231,7 +234,10 @@ mod tests {
         }
         // every `mcp__writer__x` and the bare tool names the line gives exist and are granted
         let prompt = v["writer-explorer"]["prompt"].as_str().unwrap();
-        let line = crate::agent::writer_prompt::search_line(&ClaudeAdapter);
+        let line = crate::agent::writer_prompt::search_line(
+            &ClaudeAdapter,
+            crate::agent::tool_route::Route::Mcp,
+        );
         let first = ClaudeAdapter.tool_name(&mcp::tool_of("search"));
         assert!(line.contains(&first) && granted.contains(&first));
         for word in line.split('`').skip(1).step_by(2) {
@@ -483,7 +489,10 @@ mod tests {
         assert!(!tools.iter().any(|t| t.starts_with("mcp__")));
 
         let prompt = role_prompt(&FakeAdapter::PER_CHAT, explorer, true);
-        let line = crate::agent::writer_prompt::search_line(&FakeAdapter::PER_CHAT);
+        let line = crate::agent::writer_prompt::search_line(
+            &FakeAdapter::PER_CHAT,
+            crate::agent::tool_route::Route::Mcp,
+        );
         assert!(prompt.contains(&line) && line.contains("`writer.search` first"));
         assert!(!prompt.contains("mcp__") && !prompt.contains("{search-line}"));
         // Claude's text is untouched by the other adapter existing

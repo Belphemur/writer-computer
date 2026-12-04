@@ -52,7 +52,7 @@ const STDERR_KEEP: usize = 2048;
 
 /// What a managed policy did to an MCP server, from Claude's stderr.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PolicyBlock {
+pub(super) enum PolicyBlock {
     /// Writer's own server (`cli::mcp::SERVER_NAME`): its tools are missing, the CLI is the route.
     WriterServer,
     /// Another server: Writer's tools are unaffected.
@@ -93,7 +93,7 @@ impl PolicyWatch {
 /// The classes of the "Warning: MCP server blocked by enterprise policy: <name>" lines of
 /// `stderr` (the CLI's own text, printed at spawn), each once, by comparing `<name>` with
 /// Writer's server name.
-fn server_blocked_by_policy(stderr: &str) -> Vec<PolicyBlock> {
+pub(super) fn server_blocked_by_policy(stderr: &str) -> Vec<PolicyBlock> {
     const MARK: &str = "mcp server blocked by enterprise policy:";
     let mut out = Vec::new();
     // complete lines only: a name cut by a chunk is read when the rest arrives
@@ -165,6 +165,12 @@ struct State {
     saved: Option<super::shell_gate::ShellGate>,
     /// The request id of this process's `initialize` (the hook registration), until it is answered.
     init_request: Option<String>,
+    /// Who made each call, kept from the mapped events by a tracker of its own (the same one the
+    /// runner keeps, fed in the same order) so the shell gate's hook, answered on this thread
+    /// before the runner has read the call, knows a sub-agent of a read-only role made it.
+    authors: super::sub_tracker::SubTracker,
+    /// The ids of the `mcp_status` requests asked of this process and not answered yet.
+    status_requests: std::collections::HashSet<String>,
     /// The CLI refused the hook registration: the next spawns do not ask for it, and keep the
     /// Python deny patterns as the guard (like an old CLI). Kept across spawns of this chat.
     hook_failed: bool,
@@ -189,13 +195,6 @@ pub(super) struct Restart {
     session_id: String,
     resume: bool,
 }
-
-/// How long the CLI has to answer the hook registration before it counts as refused (10 seconds,
-/// for a slow cold start; a second in tests).
-#[cfg(not(test))]
-const HOOK_ANSWER_WAIT: Duration = Duration::from_secs(10);
-#[cfg(test)]
-const HOOK_ANSWER_WAIT: Duration = Duration::from_secs(1);
 
 impl State {
     fn next_id(&mut self, kind: &str) -> String {
@@ -268,6 +267,8 @@ pub(super) fn connect_concrete(init: TransportInit) -> Result<Arc<StdioTransport
             gate: None,
             saved: None,
             init_request: None,
+            authors: super::sub_tracker::SubTracker::new(ClaudeAdapter.tool_table()),
+            status_requests: Default::default(),
             hook_failed: false,
             serial: 0,
             restart: None,
@@ -512,6 +513,13 @@ impl StdioTransport {
                 self.on_control_response(&mut st, gen, line, &mut events);
             }
             let out = st.mapper.map_line(line);
+            // who made each call: before a hook for it can be asked (the lines come in order)
+            for s in &out.tasks {
+                st.authors.on_task(s);
+            }
+            for ev in &out.events {
+                st.authors.observe(ev);
+            }
             // `init`: the CLI has read its config, the file with the key is not needed any more
             if out
                 .events
@@ -605,14 +613,30 @@ impl StdioTransport {
     /// The `PreToolUse` hook of the shell gate: the decision of `shell_gate::decide`, at once (the
     /// CLI waits). Nothing is logged but the rule (`shell_gate::decide` does that).
     fn answer_hook(&self, gen: u64, call: HookCall) {
-        let gate = {
+        let (gate, read_only) = {
             let st = self.state.lock();
-            (st.gen == gen).then(|| st.gate.clone()).flatten()
+            // a call that may be a read-only sub-agent's is confined to reading
+            // (`read_only_role`, failing closed): by the CLI's own word when the hook says whose
+            // it is, else by what the events showed
+            let is_read_only = |label: &str| super::roles::is_read_only_label(label);
+            let read_only = match call.agent_type.as_deref() {
+                Some(t) => is_read_only(&super::roles::role_label(t)),
+                None => st
+                    .authors
+                    .must_confine(call.tool_use_id.as_deref(), &is_read_only),
+            };
+            (
+                (st.gen == gen).then(|| st.gate.clone()).flatten(),
+                read_only,
+            )
         };
         let command = call.tool_input.get("command").and_then(Value::as_str);
         let answer = match (gate, command) {
             (Some(gate), Some(command)) if call.callback_id == SHELL_GATE_CALLBACK => {
-                let decision = gate.decide(command);
+                let mut decision = gate.decide(command);
+                if read_only {
+                    decision = super::read_only_role::confine(decision, command, &self.root);
+                }
                 encode_hook_answer(&call.request_id, &decision, &call.tool_input)
             }
             // a hook call with no command to run: nothing to decide
@@ -663,6 +687,19 @@ impl StdioTransport {
             .and_then(|r| r.get("request_id"))
             .and_then(Value::as_str);
         let ok = resp.and_then(|r| r.get("subtype")).and_then(Value::as_str) == Some("success");
+        if let Some(request) = id.filter(|i| st.status_requests.contains(*i)) {
+            let request = request.to_string();
+            st.status_requests.remove(&request);
+            match super::claude_stream::parse_mcp_status(line, &request) {
+                super::claude_stream::StatusAnswer::Servers(servers) => {
+                    self.push(gen, Message::McpStatus(servers));
+                }
+                _ => {
+                    self.push(gen, Message::McpStatusUnavailable);
+                }
+            }
+            return;
+        }
         if id.is_some() && st.init_request.as_deref() == id {
             if ok {
                 st.init_request = None;
@@ -725,6 +762,8 @@ impl StdioTransport {
             }
             let stderr = String::from_utf8_lossy(&st.stderr).to_ascii_lowercase();
             st.mapper = ClaudeStreamMapper::new();
+            st.authors = super::sub_tracker::SubTracker::new(ClaudeAdapter.tool_table());
+            st.status_requests.clear();
             // a waiter learns there is no answer; a registration nobody will answer is not waited for
             st.init_wait = None;
             st.init_request = None;
@@ -775,7 +814,7 @@ impl StdioTransport {
                 let app_data = launch
                     .cli_dir
                     .as_deref()
-                    .and_then(Path::parent)
+                    .and_then(super::route_memory::dir_of)
                     .ok_or_else(|| SpawnError::Invalid("no app data folder".into()))?;
                 let (w, file) = w.materialize(app_data).map_err(SpawnError::Invalid)?;
                 (Some(w), file)
@@ -828,6 +867,8 @@ impl StdioTransport {
             st.starting = true;
             st.sync_failure = None;
             st.mapper = ClaudeStreamMapper::new();
+            st.authors = super::sub_tracker::SubTracker::new(ClaudeAdapter.tool_table());
+            st.status_requests.clear();
             st.stderr.clear();
             st.policy = PolicyWatch::default();
             // a file the last process never got to delete goes with it
@@ -903,10 +944,9 @@ impl StdioTransport {
                         st.init_wait = Some(tx);
                         self.write(encode_initialize_hooks(&id, shell));
                         let weak = self.me.clone();
+                        let hook_wait = req.launch.hook_answer_wait;
                         let waiting = self.spawner.spawn("agent-hook-wait", move |_| {
-                            if let Err(RecvTimeoutError::Timeout) =
-                                rx.recv_timeout(HOOK_ANSWER_WAIT)
-                            {
+                            if let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(hook_wait) {
                                 if let Some(t) = weak.upgrade() {
                                     t.hook_refused(serial);
                                 }
@@ -1136,6 +1176,20 @@ impl Transport for StdioTransport {
 
     fn tool_route(&self, key: &str) -> Option<crate::ipc::ToolRoute> {
         self.state.lock().keys.as_ref()?.route_of(key)
+    }
+
+    fn ask_mcp_status(&self) {
+        let id = {
+            let mut st = self.state.lock();
+            // one question at a time: a silent process is not asked again and again
+            if !st.status_requests.is_empty() {
+                return;
+            }
+            let id = st.next_id("status");
+            st.status_requests.insert(id.clone());
+            id
+        };
+        self.write(super::claude_stream::encode_mcp_status(&id));
     }
 
     fn writer_server_blocked(&self) -> bool {

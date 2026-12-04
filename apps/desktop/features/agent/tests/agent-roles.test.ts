@@ -50,6 +50,13 @@ describe("agent roles registry", () => {
     ]);
   });
 
+  it("names only known capabilities in shellRoute (the one map Rust reads too)", () => {
+    for (const [from, to] of Object.entries(registry.shellRoute)) {
+      expect(capabilities, from).toContain(from);
+      expect(capabilities, to).toContain(to);
+    }
+  });
+
   it("uses unique lowercase slugs, known tiers and known capabilities", () => {
     const ids = AGENT_ROLES.map((r) => r.id);
     expect(new Set(ids).size).toBe(ids.length);

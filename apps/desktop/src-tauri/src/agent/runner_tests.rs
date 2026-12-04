@@ -17,7 +17,8 @@
 //!
 //! Modes (read from `mode.txt` at every stdin line, and once at launch): `normal`,
 //! `crash-after-init`, `crash-before-init`, `hang`, `resume-missing`, `mode-error`,
-//! `unsupported`, `grandchild`, `policy-block` (the managed-policy warning for Writer's own MCP
+//! `unsupported`, `grandchild`, `status-connected` (the answer to `mcp_status` lists `writer`
+//! connected; `status-failed` and `policy-block` list it failed, `status-refuse` refuses the request; any other mode lists it pending), `policy-block` (the managed-policy warning for Writer's own MCP
 //! server on stderr at launch, which only picks the words of the notice).
 
 use super::binary::HOOK_VERIFIED_VERSION;
@@ -56,6 +57,16 @@ if [ "$MODE" = grandchild ]; then sleep 300 & echo $! > "$D/grandchild.pid"; fi
 turn=0
 STEER_UUID=""
 uuid_of() { printf '%s' "$1" | sed -nE 's/.*"uuid":"([^"]*)".*/\1/p'; }
+# the next line Writer sends that is an answer: an `mcp_status` question may come at any time
+next_answer() {
+  while read -r resp <&3; do
+    case "$resp" in
+      *'"subtype":"mcp_status"'*) echo "$resp" >> "$D/status.log";;
+      *) return 0;;
+    esac
+  done
+  return 1
+}
 play() { # fixture, max lines
   sed -E "s/\"session_id\":\"[^\"]*\"/\"session_id\":\"$SID\"/g" "$1" > "$D/turn.tmp"
   exec 4< "$D/turn.tmp"
@@ -65,8 +76,8 @@ play() { # fixture, max lines
     n=$((n+1))
     [ -n "$2" ] && [ "$n" -ge "$2" ] && break
     case "$l" in
-      *'"type":"control_request"'*) read -r resp <&3 || exit 0; echo "$resp" >> "$D/stdin.log";;
-      *'"type":"fake_take_stdin"'*) read -r resp <&3 || exit 0; echo "$resp" >> "$D/stdin.log"; STEER_UUID=$(uuid_of "$resp");;
+      *'"type":"control_request"'*) next_answer || exit 0; echo "$resp" >> "$D/stdin.log";;
+      *'"type":"fake_take_stdin"'*) next_answer || exit 0; echo "$resp" >> "$D/stdin.log"; STEER_UUID=$(uuid_of "$resp");;
       *'"type":"fake_cancel"'*)
         read -r req <&3 || exit 0; echo "$req" >> "$D/stdin.log"
         rid=$(printf '%s' "$req" | sed -E 's/.*"request_id":"([^"]*)".*/\1/')
@@ -82,6 +93,15 @@ play() { # fixture, max lines
   exec 4<&-
 }
 while IFS= read -r line <&3; do
+  case "$line" in *'"subtype":"mcp_status"'*)
+    echo "$line" >> "$D/status.log"
+    rid=$(printf '%s' "$line" | sed -E 's/.*"request_id":"([^"]*)".*/\1/')
+    if [ "$MODE" = status-refuse ]; then
+      printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"no"}}\n' "$rid"; continue
+    fi
+    case "$MODE" in status-connected) st=connected;; policy-block|status-failed) st=failed;; *) st=pending;; esac
+    printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"mcpServers":[{"name":"writer","status":"%s"}]}}}\n' "$rid" "$st"
+    continue;; esac
   case "$line" in *'"subtype":"initialize"'*)
     echo "$line" >> "$D/init.log"
     rid=$(printf '%s' "$line" | sed -E 's/.*"request_id":"([^"]*)".*/\1/')
@@ -115,11 +135,11 @@ while IFS= read -r line <&3; do
     hang) play "$f" 17; sleep 300;;
     unsupported)
       printf '%s\n' '{"type":"control_request","request_id":"h1","request":{"subtype":"hook_callback","callback_id":"x"}}'
-      read -r resp <&3 || exit 0; echo "$resp" >> "$D/stdin.log"
+      next_answer || exit 0; echo "$resp" >> "$D/stdin.log"
       play "$f";;
     hook)
       cat "$D/hook-request.json"
-      read -r resp <&3 || exit 0; echo "$resp" >> "$D/stdin.log"
+      next_answer || exit 0; echo "$resp" >> "$D/stdin.log"
       play "$f";;
     *) play "$f";;
   esac
@@ -257,6 +277,8 @@ fn test_timing() -> Timing {
         steer_ack: Duration::from_millis(600),
         unqueue_ack: Duration::from_millis(1500),
         route_grace: Duration::from_secs(300),
+        route_check_wait: Duration::from_millis(300),
+        hook_answer_wait: Duration::from_secs(10),
     }
 }
 
@@ -3352,7 +3374,10 @@ impl ProjectPort for CliSeen {
         super::ports::DefaultProject.resolve_cwd(root, project)
     }
     fn append_system_prompt(&self, ctx: &SpawnContext<'_>) -> Result<Option<String>, String> {
-        self.0.lock().push(ctx.writer_cli);
+        // a wired chat is also rendered for the other route: count the active one (MCP, no memory)
+        if !ctx.route.is_shell() {
+            self.0.lock().push(ctx.writer_cli);
+        }
         Ok(None)
     }
     fn project_permission_mode(
@@ -3433,9 +3458,12 @@ impl ProjectPort for SkillsSeen {
         super::ports::DefaultProject.resolve_cwd(root, project)
     }
     fn append_system_prompt(&self, ctx: &SpawnContext<'_>) -> Result<Option<String>, String> {
-        self.0
-            .lock()
-            .push((ctx.writer_cli, ctx.query_skills.to_vec()));
+        // a wired chat is also rendered for the other route: count the active one (MCP, no memory)
+        if !ctx.route.is_shell() {
+            self.0
+                .lock()
+                .push((ctx.writer_cli, ctx.query_skills.to_vec()));
+        }
         Ok(None)
     }
     fn project_permission_mode(&self, _: &Path, _: Option<&str>) -> Option<AgentPermissionMode> {
@@ -6769,7 +6797,12 @@ fn a_rewrite_with_a_rest_that_is_not_read_only_still_asks_in_every_mode() {
 /// message: it is killed and the chat starts again without the hook, the held message going to the
 /// new process (ADR 2026-12-02, addendum 2026-12-03: fail closed, no turn on an ungated process).
 fn ungated_restart(mode: &str) {
-    let mut h = Harness::new(&["ok-turn", "ok-turn"], mode);
+    // generous everywhere but where the silence is the test: only then a short wait
+    let mut timing = test_timing();
+    if mode == "init-silent" {
+        timing.hook_answer_wait = Duration::from_secs(2);
+    }
+    let mut h = Harness::with_timing(&["ok-turn", "ok-turn"], mode, timing);
     std::fs::write(h.fdir.join("version.txt"), HOOK_VERIFIED_VERSION).unwrap();
     h.sessions.ports().set_shell_gate(Arc::new(TestGate {
         root: h.root.clone(),
@@ -6927,4 +6960,548 @@ fn a_cli_that_cannot_run_the_hook_keeps_python_denied_by_its_patterns() {
     // read as "no decision"), and the agent is told to ask again
     let reply = reply.unwrap();
     assert_eq!(hook_output(&reply)["permissionDecision"], "deny", "{reply}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// ADR 2026-12-02, addendum "when the policy blocks the server, Claude is never told of Writer's
+// MCP tools": the route is remembered, every text is rendered for it, the startup check corrects it
+
+/// A project port that returns the real Writer block for what the spawn says (route and note
+/// included), so the texts that reach the CLI's argv are the ones a chat gets.
+struct BlockPort;
+
+impl ProjectPort for BlockPort {
+    fn resolve_cwd(&self, root: &Path, project: Option<&str>) -> Result<PathBuf, String> {
+        super::ports::DefaultProject.resolve_cwd(root, project)
+    }
+    fn append_system_prompt(&self, ctx: &SpawnContext<'_>) -> Result<Option<String>, String> {
+        Ok(Some(super::writer_prompt::render(
+            &super::writer_prompt::PromptInput {
+                writer_cli: ctx.writer_cli,
+                orchestration: ctx.orchestration,
+                memory: None,
+                place: super::writer_prompt::Place {
+                    vault: "v",
+                    project: None,
+                },
+                tools: ctx.tools,
+                route: ctx.route,
+                route_note: ctx.route_note,
+                guidance: ctx.guidance,
+            },
+        )))
+    }
+    fn project_permission_mode(&self, _: &Path, _: Option<&str>) -> Option<AgentPermissionMode> {
+        None
+    }
+    fn touch_last_used(&self, _root: &Path, _project: &str) {}
+}
+
+const CHAT2: &str = "6a2f41a2-9b7c-4d52-8c36-2f1c4ee0a111";
+
+impl Harness {
+    fn app_data(&self) -> PathBuf {
+        self.cli_dir().parent().unwrap().to_path_buf()
+    }
+
+    fn remember(&self, route: super::tool_route::Route) {
+        super::route_memory::write(&self.app_data(), "claude", route, 1).unwrap();
+    }
+
+    fn remembered(&self) -> Option<super::tool_route::Route> {
+        super::route_memory::read(&self.app_data(), "claude").map(|r| r.route)
+    }
+
+    /// A chat with the launcher and the skills bundle (so the block names Writer's tools).
+    fn start_rendered(&self, chat: &str) {
+        let mut p = self.params(chat, "w", None);
+        p.cli_dir = Some(self.cli_dir());
+        p.skills_bundle = Some(crate::managed_skills::Bundle::at(
+            "/app data/agent-skills/writer-0badc0de",
+            &["writer-cli", "writer-search"],
+        ));
+        self.sessions.start(p).unwrap();
+    }
+
+    /// The argv of each process of a chat the fake saw, in order, without the allowed-tools rules
+    /// (permission rules, not text the model reads) and without the startup check's own process.
+    fn argvs(&self) -> Vec<String> {
+        self.log("argv.log")
+            .split("-p --input-format")
+            .skip(1)
+            .filter(|a| !a.contains("--strict-mcp-config"))
+            .map(
+                |a| match (a.find("--allowedTools"), a.find("--disallowedTools")) {
+                    (Some(from), Some(to)) if from < to => format!("{}{}", &a[..from], &a[to..]),
+                    _ => a.to_string(),
+                },
+            )
+            .collect()
+    }
+}
+
+const MCP_TEXT: &str = "mcp__writer__";
+
+#[test]
+fn a_remembered_policy_block_renders_the_first_spawn_and_the_sub_agents_for_the_shell() {
+    use super::tool_route::{Reason, Route};
+    let mut h = Harness::new(&["writer-failed-turn", "ok-turn"], "policy-block");
+    h.sessions.ports().set_project(Arc::new(BlockPort));
+    h.remember(Route::Shell(Reason::Policy));
+    h.start_rendered(CHAT);
+    h.send(CHAT, "first");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    let argvs = h.argvs();
+    assert_eq!(argvs.len(), 1);
+    // no text of the first spawn names an MCP tool: the block, the sub-agent definitions and the
+    // allowed tools all speak of the `writer` command
+    assert!(!argvs[0].contains(MCP_TEXT), "{}", argvs[0]);
+    assert!(argvs[0].contains("--agents") && argvs[0].contains("writer-explorer"));
+    assert!(argvs[0].contains("`writer search query=…`"), "{}", argvs[0]);
+    assert!(
+        argvs[0].contains("not available as tools"),
+        "the note is in the block"
+    );
+    // the first message is the person's alone, and the person is told once
+    assert!(!user_texts(&h)[0].contains("not available as tools"));
+    h.drain();
+    assert_eq!(route_notices(&h).len(), 1);
+    // the config the CLI got still names Writer's server (the policy decides, Writer never hides it)
+    assert!(h.log("mcpconfig.json").contains("\"writer\""));
+}
+
+#[test]
+fn the_first_spawn_learns_the_route_and_every_later_spawn_is_rendered_for_it() {
+    use super::tool_route::{Reason, Route};
+    let mut h = Harness::new(&["writer-failed-turn", "ok-turn"], "policy-block");
+    h.sessions.ports().set_project(Arc::new(BlockPort));
+    h.start_rendered(CHAT);
+    h.send(CHAT, "first");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    // nothing was known: the first process was rendered for MCP, and the agent is told so on its
+    // next message, with the tools named as the ones that do not exist
+    assert!(h.argvs()[0].contains(MCP_TEXT));
+    h.wait_until("the route is remembered", || h.remembered().is_some());
+    assert_eq!(h.remembered(), Some(Route::Shell(Reason::Policy)));
+    h.send(CHAT, "second");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    let second = &user_texts(&h)[1];
+    assert!(second.contains("not available as tools"), "{second}");
+    assert!(
+        second.contains(&format!("`{MCP_TEXT}…`")) && second.contains("sub-agents"),
+        "{second}"
+    );
+    // a chat started now carries no MCP text, and neither does the restart of the first one
+    h.start_rendered(CHAT2);
+    h.wait_until("a second process", || h.argvs().len() == 2);
+    assert!(!h.argvs()[1].contains(MCP_TEXT), "{}", h.argvs()[1]);
+}
+
+#[test]
+fn a_server_that_connects_after_a_remembered_block_flips_the_memory_and_the_next_spawn_back() {
+    use super::tool_route::{Reason, Route};
+    let mut h = Harness::new(
+        &["writer-connected-turn", "writer-connected-turn"],
+        "normal",
+    );
+    h.sessions.ports().set_project(Arc::new(BlockPort));
+    h.remember(Route::Shell(Reason::Policy));
+    h.start_rendered(CHAT);
+    h.send(CHAT, "first");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    assert!(
+        !h.argvs()[0].contains(MCP_TEXT),
+        "rendered for the shell at first"
+    );
+    h.wait_until("the memory flips", || h.remembered() == Some(Route::Mcp));
+    // the agent is told the tools are there, with the next message
+    h.send(CHAT, "second");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    let second = &user_texts(&h)[1];
+    assert!(second.contains("available as tools"), "{second}");
+    assert!(
+        second.contains(MCP_TEXT),
+        "the note names the tools: {second}"
+    );
+    h.drain();
+    assert!(
+        route_notices(&h).is_empty(),
+        "the person's line is for the block, not the return"
+    );
+    // and a chat started now is rendered for MCP again
+    h.start_rendered(CHAT2);
+    h.wait_until("a second process", || h.argvs().len() == 2);
+    assert!(h.argvs()[1].contains(MCP_TEXT));
+}
+
+#[test]
+fn the_startup_check_corrects_a_stale_block_before_the_next_spawn() {
+    use super::tool_route::{Reason, Route};
+    let h = Harness::new(&["ok-turn"], "status-connected");
+    h.sessions.ports().set_project(Arc::new(BlockPort));
+    h.remember(Route::Shell(Reason::Policy));
+    let fake = h.fake.to_string_lossy().into_owned();
+    // the real check against the fake CLI: no user message, no model, its folder is gone after
+    let got = h
+        .sessions
+        .check_route_blocking(crate::agent::backend::claude(), &h.cli_dir(), Some(&fake))
+        .expect("the check");
+    assert_eq!(got, Route::Mcp);
+    assert_eq!(h.remembered(), Some(Route::Mcp));
+    assert!(!h.app_data().join("route-probe").exists());
+    assert!(h
+        .lines("stdin.log")
+        .iter()
+        .all(|l| !l.contains("\"type\":\"user\"")));
+    h.start_rendered(CHAT);
+    h.wait_until("a process", || h.argvs().len() == 1);
+    assert!(
+        h.argvs()[0].contains(MCP_TEXT),
+        "rendered for MCP: the memory was corrected"
+    );
+    assert!(!h.argvs()[0].contains("not available as tools"));
+}
+
+#[test]
+fn the_startup_check_remembers_a_block_the_other_way_with_the_policy_reason() {
+    use super::tool_route::{Reason, Route};
+    let h = Harness::new(&["ok-turn"], "policy-block");
+    h.remember(Route::Mcp);
+    let fake = h.fake.to_string_lossy().into_owned();
+    let got = h
+        .sessions
+        .check_route_blocking(crate::agent::backend::claude(), &h.cli_dir(), Some(&fake))
+        .expect("the check");
+    assert_eq!(got, Route::Shell(Reason::Policy));
+    assert_eq!(h.remembered(), Some(Route::Shell(Reason::Policy)));
+}
+
+struct FailingProbe;
+
+impl super::route_probe::RouteProbe for FailingProbe {
+    fn probe(
+        &self,
+        _: &super::route_probe::Target,
+        _: Duration,
+        _: &crate::features::scope::Spawner,
+    ) -> Result<super::tool_route::Route, String> {
+        Err("timed out".into())
+    }
+}
+
+#[test]
+fn a_failed_check_leaves_the_memory_as_it_is_and_assumes_nothing() {
+    use super::tool_route::{Reason, Route};
+    let h = Harness::new(&["ok-turn"], "normal");
+    h.sessions.set_route_probe(Arc::new(FailingProbe));
+    let fake = h.fake.to_string_lossy().into_owned();
+    // nothing remembered: still nothing; blocked: still blocked
+    assert!(h
+        .sessions
+        .check_route_blocking(crate::agent::backend::claude(), &h.cli_dir(), Some(&fake))
+        .is_err());
+    assert_eq!(h.remembered(), None);
+    h.remember(Route::Shell(Reason::Policy));
+    assert!(h
+        .sessions
+        .check_route_blocking(crate::agent::backend::claude(), &h.cli_dir(), Some(&fake))
+        .is_err());
+    assert_eq!(h.remembered(), Some(Route::Shell(Reason::Policy)));
+    // no CLI at all is a failure too
+    assert!(h
+        .sessions
+        .check_route_blocking(
+            crate::agent::backend::claude(),
+            &h.cli_dir(),
+            Some("/nonexistent/claude")
+        )
+        .is_err());
+    assert_eq!(h.remembered(), Some(Route::Shell(Reason::Policy)));
+}
+
+// ---------------------------------------------------------------------------------------------
+// fix pass of the lane: the memory cannot stick, a read-only role stays read-only, the first spawn
+// waits for the check, one status reader
+
+fn listed_state(status: super::events::McpState) -> Vec<super::events::McpServerStatus> {
+    vec![super::events::McpServerStatus {
+        name: "writer".into(),
+        status,
+    }]
+}
+
+/// Finding 1 (b): `init` said `pending`; the live process is asked for its servers' states (the same
+/// request and reader as the startup check) and says connected, long before the grace ends. The
+/// memory (`Shell(Failed)` from an earlier run) flips back, and the next spawn carries MCP names.
+#[test]
+fn a_pending_server_is_asked_not_waited_for_and_the_memory_flips_before_the_grace() {
+    use super::tool_route::{Reason, Route};
+    let mut h = Harness::new(&["writer-pending-turn"], "status-connected");
+    h.sessions.ports().set_project(Arc::new(BlockPort));
+    h.remember(Route::Shell(Reason::Failed));
+    h.start_rendered(CHAT);
+    h.send(CHAT, "first");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    // the grace is 300 s: only the answer to the live process's own question can flip it
+    h.wait_until("the memory flips", || h.remembered() == Some(Route::Mcp));
+    assert!(
+        !h.lines("status.log").is_empty(),
+        "the live process was asked"
+    );
+    h.start_rendered(CHAT2);
+    h.wait_until("a second process", || h.argvs().len() == 2);
+    assert!(h.argvs()[1].contains(MCP_TEXT), "rendered for MCP again");
+}
+
+/// Finding 1 (a): a call of one of Writer's own tools proves the server is up: the shell route
+/// closes and the memory flips, without any status.
+#[test]
+fn a_call_of_a_writer_tool_flips_a_remembered_block_back() {
+    use super::tool_route::{Reason, Route};
+    let mut h = Harness::new(&["writer-pending-then-tool-turn"], "normal");
+    h.sessions.ports().set_project(Arc::new(BlockPort));
+    h.remember(Route::Shell(Reason::Policy));
+    h.start_rendered(CHAT);
+    h.send(CHAT, "first");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    h.wait_until("the memory flips", || h.remembered() == Some(Route::Mcp));
+    assert!(!h.sessions.get("w", CHAT).unwrap().shell_route_open());
+}
+
+/// Finding 4: MCP, then failed, connected, failed again. The process read the MCP texts all along
+/// (`live_route`), so every move into the shell tells the agent; the way back says the tools are
+/// there; the person's line is shown once.
+#[test]
+fn every_move_into_the_shell_after_mcp_texts_is_told_to_the_agent_and_the_line_once() {
+    use super::events::McpState;
+    let mut h = Harness::new(&["writer-failed-turn"], "normal");
+    h.start_rendered(CHAT);
+    h.send(CHAT, "one");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    let session = h.sessions.get("w", CHAT).unwrap();
+    assert!(session.shell_route_open());
+    let say = |h: &mut Harness, text: &str| {
+        h.send(CHAT, text);
+        assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    };
+    say(&mut h, "two");
+    session.mcp_checked(&listed_state(McpState::Connected));
+    assert!(!session.shell_route_open());
+    say(&mut h, "three");
+    session.mcp_checked(&listed_state(McpState::Failed));
+    assert!(session.shell_route_open());
+    say(&mut h, "four");
+    let texts = user_texts(&h);
+    assert!(!texts[0].contains("not available as tools"));
+    assert!(texts[1].contains("not available as tools"), "{}", texts[1]);
+    assert!(texts[2].contains("available as tools") && !texts[2].contains("not available"));
+    assert!(
+        texts[3].contains("not available as tools"),
+        "the second failure is told: {}",
+        texts[3]
+    );
+    h.drain();
+    assert_eq!(route_notices(&h).len(), 1, "the line is the person's once");
+}
+
+struct SlowProbe {
+    wait: Duration,
+    says: super::tool_route::Route,
+}
+
+impl super::route_probe::RouteProbe for SlowProbe {
+    fn probe(
+        &self,
+        _: &super::route_probe::Target,
+        _: Duration,
+        _: &crate::features::scope::Spawner,
+    ) -> Result<super::tool_route::Route, String> {
+        std::thread::sleep(self.wait);
+        Ok(self.says)
+    }
+}
+
+/// Finding 6: with nothing remembered, a first spawn waits for a startup check that is running (at
+/// most `route_check_wait`), so it is rendered for the answer; past the bound it goes on for MCP.
+#[test]
+fn a_first_spawn_waits_briefly_for_a_running_check_and_not_past_the_bound() {
+    use super::tool_route::{Reason, Route};
+    let check = |h: &Harness, wait: u64| {
+        h.sessions.set_route_probe(Arc::new(SlowProbe {
+            wait: Duration::from_millis(wait),
+            says: Route::Shell(Reason::Policy),
+        }));
+        let (cli, fake) = (h.cli_dir(), h.fake.to_string_lossy().into_owned());
+        h.sessions
+            .check_route(move || Some(cli), move || Some(fake));
+    };
+    // a bound wide enough that load cannot pass it by accident (a behaviour check, not a clock)
+    let mut timing = test_timing();
+    timing.route_check_wait = Duration::from_millis(3000);
+    // quicker than the bound: the chat is rendered for what the check found
+    let h = Harness::with_timing(&["ok-turn"], "normal", timing);
+    h.sessions.ports().set_project(Arc::new(BlockPort));
+    check(&h, 50);
+    h.start_rendered(CHAT);
+    h.wait_until("a process", || h.argvs().len() == 1);
+    assert!(!h.argvs()[0].contains(MCP_TEXT), "{}", h.argvs()[0]);
+    // slower than the bound: the spawn is not held up past it, and is rendered for MCP
+    let h = Harness::with_timing(&["ok-turn"], "normal", timing);
+    h.sessions.ports().set_project(Arc::new(BlockPort));
+    check(&h, 8000);
+    let started = Instant::now();
+    h.start_rendered(CHAT);
+    assert!(
+        started.elapsed() < Duration::from_millis(7000),
+        "{:?}",
+        started.elapsed()
+    );
+    h.wait_until("a process", || h.argvs().len() == 1);
+    assert!(h.argvs()[0].contains(MCP_TEXT));
+}
+
+/// Finding 8: the check runs the program the chats run (`agent.binary-path`), not another.
+#[test]
+fn the_startup_check_runs_the_chats_program() {
+    use super::tool_route::Route;
+    let h = Harness::new(&["ok-turn"], "status-connected");
+    let (cli, fake) = (h.cli_dir(), h.fake.to_string_lossy().into_owned());
+    h.sessions
+        .check_route(move || Some(cli), move || Some(fake));
+    h.wait_until("the check ends", || h.remembered() == Some(Route::Mcp));
+    let ran = h.log("argv.log");
+    assert!(
+        ran.contains("--strict-mcp-config") && ran.contains("--no-session-persistence"),
+        "{ran}"
+    );
+    assert!(
+        h.lines("stdin.log")
+            .iter()
+            .all(|l| !l.contains("\"type\":\"user\"")),
+        "no message, no model"
+    );
+}
+
+/// Finding 2: the calls of a sub-agent of a read-only role are confined by Writer's own decision,
+/// in every permission mode; the main agent's same command is not. `writer search` goes on, `rm` and
+/// `writer delete` are refused with the reason.
+#[test]
+fn a_read_only_sub_agent_can_search_and_cannot_run_what_writes_in_any_mode() {
+    for mode in [
+        AgentPermissionMode::Manual,
+        AgentPermissionMode::AcceptEdits,
+    ] {
+        let mut h = Harness::new(&["subagent-explorer-hooks"], "normal");
+        std::fs::write(h.fdir.join("version.txt"), "2.1.335").unwrap();
+        h.sessions.ports().set_shell_gate(Arc::new(TestGate {
+            root: h.root.clone(),
+        }));
+        let mut p = h.params(CHAT, "w", None);
+        p.request.settings.permission_mode = mode;
+        p.cli_dir = Some(h.cli_dir());
+        h.sessions.start(p).unwrap();
+        h.send(CHAT, "x");
+        h.turn_finished(CHAT);
+        let reply = |n: u32| {
+            let line = h
+                .log("stdin.log")
+                .lines()
+                .find(|l| l.contains(&format!("\"request_id\":\"req-{n}\"")))
+                .unwrap_or_else(|| panic!("an answer to req-{n}"))
+                .to_string();
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            hook_output(&v).clone()
+        };
+        let denies = |o: &serde_json::Value| o["permissionDecision"] == "deny";
+        assert!(
+            !denies(&reply(1)),
+            "{mode:?}: the explorer's search goes on"
+        );
+        for n in [2, 3] {
+            let o = reply(n);
+            assert!(denies(&o), "{mode:?}: req-{n}");
+            assert!(o["permissionDecisionReason"]
+                .as_str()
+                .unwrap()
+                .contains("read-only sub-agent"));
+        }
+        assert!(
+            !denies(&reply(4)),
+            "{mode:?}: the main agent's own command is the usual decision"
+        );
+    }
+}
+
+/// One run of a fixture whose lines carry hook calls, with the shell gate on: the hook output of each
+/// request `req-<n>`, in order.
+fn hook_outputs(fixture: &str, n: u32) -> Vec<serde_json::Value> {
+    let mut h = Harness::new(&[fixture], "normal");
+    std::fs::write(h.fdir.join("version.txt"), "2.1.335").unwrap();
+    h.sessions.ports().set_shell_gate(Arc::new(TestGate {
+        root: h.root.clone(),
+    }));
+    let mut p = h.params(CHAT, "w", None);
+    p.cli_dir = Some(h.cli_dir());
+    h.sessions.start(p).unwrap();
+    h.send(CHAT, "x");
+    h.turn_finished(CHAT);
+    (1..=n)
+        .map(|i| {
+            let line = h
+                .log("stdin.log")
+                .lines()
+                .find(|l| l.contains(&format!("\"request_id\":\"req-{i}\"")))
+                .unwrap_or_else(|| panic!("an answer to req-{i}"))
+                .to_string();
+            hook_output(&serde_json::from_str::<serde_json::Value>(&line).unwrap()).clone()
+        })
+        .collect()
+}
+
+fn is_denied(o: &serde_json::Value) -> bool {
+    o["permissionDecision"] == "deny"
+}
+
+/// V1: confinement fails closed. With an explorer running, a hook for a call the events have not
+/// shown yet (the hook can come before the sub-agent's assistant line) or with no call id is
+/// confined, a read still goes on; the main agent's own `rm` with no explorer running is left to
+/// the usual decision.
+#[test]
+fn confinement_fails_closed_while_a_read_only_sub_agent_runs_and_not_otherwise() {
+    let o = hook_outputs("subagent-explorer-hook-first", 3);
+    assert!(
+        is_denied(&o[0]),
+        "an unseen call while an explorer runs: {o:?}"
+    );
+    assert!(is_denied(&o[1]), "no call id while an explorer runs: {o:?}");
+    assert!(!is_denied(&o[2]), "a read goes on: {o:?}");
+    let o = hook_outputs("main-agent-hooks", 2);
+    assert!(!is_denied(&o[0]), "the main agent's own call: {o:?}");
+    assert!(
+        !is_denied(&o[1]),
+        "no call id and no sub-agent running: {o:?}"
+    );
+}
+
+/// V2: a process that refuses the question about its servers is asked once; the poller then waits
+/// out the grace and the shell opens by itself, on a chat nobody touches.
+#[test]
+fn a_refused_status_question_is_asked_once_and_the_grace_still_ends_by_itself() {
+    let mut timing = test_timing();
+    timing.route_grace = Duration::from_millis(1200);
+    let mut h = Harness::with_timing(&["writer-pending-turn"], "status-refuse", timing);
+    h.start_rendered(CHAT);
+    h.send(CHAT, "first");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    // nobody reads the route here: only the poller can end the grace
+    h.next(
+        CHAT,
+        "the shell line",
+        |e| matches!(e, AgentEvent::Notice { text, .. } if text.contains("`writer` command")),
+    );
+    assert_eq!(
+        h.lines("status.log").len(),
+        1,
+        "asked once, not every half second"
+    );
 }

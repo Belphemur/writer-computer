@@ -8,12 +8,13 @@
 
 use super::mcp_wiring::{Launch, ToolsAdapter, WriterServer};
 use super::roles::{
-    backend_name, delegation_sentence, leak_read_tools, offered_roles, role_prompt, role_tools,
-    CapabilitySupport, RenderInput, Rendered, RenderedRole, RoleAdapter,
+    backend_name, delegation_sentence, leak_read_tools, offered_roles, role_prompt_on,
+    role_tools_on, CapabilitySupport, RenderInput, Rendered, RenderedRole, RoleAdapter,
 };
 use super::skills::{native_refusals, DiskSkill, Refusals};
 use super::skills_wiring::{SkillsAdapter, SkillsLaunch};
 use super::subagents::role_model;
+use super::tool_route::Route;
 use super::tool_table::{Role, ToolTable};
 use crate::cli::mcp::{self, ToolSpec};
 use crate::managed_skills::{Bundle, UserSkills, PLUGIN_NAME, USER_PLUGIN_NAME};
@@ -181,6 +182,10 @@ impl RoleAdapter for ClaudeAdapter {
     }
 
     fn render(&self, input: &RenderInput<'_>) -> Rendered {
+        self.render_for(input, Route::Mcp)
+    }
+
+    fn render_for(&self, input: &RenderInput<'_>, route: Route) -> Rendered {
         let mut agents = Map::new();
         let mut roles = Vec::new();
         for role in offered_roles(input.flags) {
@@ -188,11 +193,11 @@ impl RoleAdapter for ClaudeAdapter {
             def.insert("description".into(), json!(role.purpose));
             def.insert(
                 "prompt".into(),
-                json!(role_prompt(self, role, input.writer_cli)),
+                json!(role_prompt_on(self, role, input.writer_cli, route)),
             );
             def.insert(
                 "tools".into(),
-                json!(role_tools(self, role, input.writer_cli)),
+                json!(role_tools_on(self, role, input.writer_cli, route)),
             );
             if let Some(model) = role_model(role, input.tier_models) {
                 def.insert("model".into(), json!(model));

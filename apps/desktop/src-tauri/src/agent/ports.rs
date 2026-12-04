@@ -15,6 +15,7 @@ use super::mcp_wiring::ToolsAdapter;
 use super::roles::Rendered;
 use super::shell_gate::{GateSource, NoGateData};
 use super::skills_wiring::SkillsAdapter;
+use super::tool_route::Route;
 use super::writer_prompt::MemoryNote;
 use crate::features::guidance::Guidance;
 use parking_lot::RwLock;
@@ -72,6 +73,11 @@ pub struct SpawnContext<'a> {
     /// What the features on tell every agent about their tools, joined
     /// ([`GuidancePort`]); the Writer block's guidance line. `None`: no line.
     pub guidance: Option<&'a str>,
+    /// The route this launch is rendered for (`tool_route::Route`): on the shell route no text
+    /// names an MCP tool.
+    pub route: Route,
+    /// On the shell route, the route note (`tool_route::note`) the Writer block carries.
+    pub route_note: Option<&'a str>,
 }
 
 /// Facts about a chat's CLI session, reported to the chat store.

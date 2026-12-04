@@ -11,10 +11,24 @@
 
 use super::mcp_wiring::ToolsAdapter;
 use super::skills_wiring::SkillsAdapter;
+use super::tool_route::Route;
 use crate::cli::mcp;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
+
+/// The capability that carries `capability` on a route: itself, or on the shell route what the
+/// registry's `shellRoute` says.
+fn on_route(capability: &str, route: Route) -> &str {
+    if route.is_shell() {
+        registry()
+            .shell_route
+            .get(capability)
+            .map_or(capability, String::as_str)
+    } else {
+        capability
+    }
+}
 
 /// The capability that needs the managed `writer` skills installed for the spawned CLI.
 pub const WRITER_CLI_READ: &str = "writer-cli-read";
@@ -25,6 +39,10 @@ pub struct Registry {
     pub version: u32,
     pub tiers: Vec<String>,
     pub capabilities: BTreeMap<String, String>,
+    /// The capability that carries another one when the shell is the route of Writer's tools (its
+    /// server is blocked or not connected): `writer-cli-read` reads with the shell's commands.
+    #[serde(default)]
+    pub shell_route: BTreeMap<String, String>,
     pub roles: Vec<Role>,
 }
 
@@ -70,6 +88,15 @@ pub fn registry() -> &'static Registry {
         serde_json::from_str(include_str!("../../../shared/agent-roles.json"))
             .expect("agent-roles.json is malformed")
     })
+}
+
+/// Is the sub-agent labelled `label` (`role_label`) of a read-only role? Writer's own decision for
+/// its calls confines them to reading (`read_only_role`).
+pub fn is_read_only_label(label: &str) -> bool {
+    registry()
+        .roles
+        .iter()
+        .any(|r| r.id == label && r.read_only)
 }
 
 /// The backend-visible name of a role: `writer-<id>` (derived here only, so chats and the
@@ -209,6 +236,12 @@ pub trait RoleAdapter: ToolsAdapter + SkillsAdapter {
     fn capability(&self, capability: &str) -> CapabilitySupport;
     /// Roles, tiers and flags to this backend's config.
     fn render(&self, input: &RenderInput<'_>) -> Rendered;
+    /// [`Self::render`] for a route of Writer's tools: on the shell route the definitions name
+    /// no MCP tool and a role that reads with Writer's tools holds the shell instead. A backend
+    /// with no shell route (OpenCode) renders the same for both.
+    fn render_for(&self, input: &RenderInput<'_>, _route: Route) -> Rendered {
+        self.render(input)
+    }
     /// The backend reads skills, MCP servers, settings and instruction files only when its
     /// process starts, so Writer restarts a chat's process (`--resume`) when one of them changes
     /// (`config_sync.rs`, `agent.auto-reload`). A backend that reloads them itself answers
@@ -231,9 +264,21 @@ pub fn leak_read_tools(adapter: &dyn ToolsAdapter) -> &'static [&'static str] {
 
 /// The tool names a backend gives a role's granted capabilities, in order, without repeats.
 pub fn role_tools(adapter: &dyn RoleAdapter, role: &Role, writer_cli: bool) -> Vec<&'static str> {
+    role_tools_on(adapter, role, writer_cli, Route::Mcp)
+}
+
+/// [`role_tools`] on a route: without Writer's server the `writer-cli-read` capability is the
+/// shell (the commands run there, read-only by the role prompt and the permission rules), never
+/// an MCP tool that does not exist.
+pub fn role_tools_on(
+    adapter: &dyn RoleAdapter,
+    role: &Role,
+    writer_cli: bool,
+    route: Route,
+) -> Vec<&'static str> {
     let mut tools: Vec<&'static str> = Vec::new();
     for cap in role.granted(writer_cli) {
-        if let CapabilitySupport::Tools(names) = adapter.capability(cap) {
+        if let CapabilitySupport::Tools(names) = adapter.capability(on_route(cap, route)) {
             for n in names {
                 if !tools.contains(n) {
                     tools.push(n);
@@ -252,11 +297,21 @@ const SEARCH_LINE_TOKEN: &str = "{search-line}";
 /// backend's tool names (`A and B`), then the `promptByCapability` sentences of the granted
 /// capabilities, with the search line in the backend's tool names.
 pub fn role_prompt(adapter: &dyn RoleAdapter, role: &Role, writer_cli: bool) -> String {
+    role_prompt_on(adapter, role, writer_cli, Route::Mcp)
+}
+
+/// [`role_prompt`] on a route (the search line names commands, not tools, on the shell route).
+pub fn role_prompt_on(
+    adapter: &dyn RoleAdapter,
+    role: &Role,
+    writer_cli: bool,
+    route: Route,
+) -> String {
     let mut prompt = role.prompt.clone();
     for cap in registry().capabilities.keys() {
         let token = format!("{{{cap}}}");
         if prompt.contains(&token) {
-            let names = match adapter.capability(cap) {
+            let names = match adapter.capability(on_route(cap, route)) {
                 CapabilitySupport::Tools(names) => names.join(" and "),
                 CapabilitySupport::Setting(_) | CapabilitySupport::Unsupported { .. } => {
                     String::new()
@@ -274,7 +329,7 @@ pub fn role_prompt(adapter: &dyn RoleAdapter, role: &Role, writer_cli: bool) -> 
     if prompt.contains(SEARCH_LINE_TOKEN) {
         prompt = prompt.replace(
             SEARCH_LINE_TOKEN,
-            &super::writer_prompt::search_line(adapter),
+            &super::writer_prompt::search_line(adapter, route),
         );
     }
     prompt

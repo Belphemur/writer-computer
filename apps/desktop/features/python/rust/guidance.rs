@@ -36,6 +36,13 @@ pub(super) struct Facts {
     pub shell_allowed: bool,
 }
 
+/// A sentence about `run_python` as the shell route says it: the tool becomes the command.
+fn as_command(line: &str) -> String {
+    let command = format!("`{}`", crate::agent::tool_route::command_name("run_python"));
+    line.replace("`run_python` tool", &format!("{command} command"))
+        .replace("`run_python`", &command)
+}
+
 pub(super) fn guidance(f: &Facts) -> Option<Guidance> {
     if !f.available {
         return None;
@@ -46,8 +53,11 @@ pub(super) fn guidance(f: &Facts) -> Option<Guidance> {
         instructions.push(ONLINE.to_string());
         replaced.extend(SHELL_ONLINE);
     }
+    let shell_instructions = instructions.iter().map(|l| as_command(l)).collect();
     Some(Guidance {
         instructions,
+        // the same sentences with the tool named as the `writer` command
+        shell_instructions,
         shell_denied: if f.shell_allowed {
             Vec::new()
         } else {

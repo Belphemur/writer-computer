@@ -39,6 +39,7 @@ fn settings(mode: AgentPermissionMode) -> AgentSettings {
 
 pub(super) fn launch(mode: AgentPermissionMode) -> LaunchConfig {
     LaunchConfig {
+        routes: Default::default(),
         program: None,
         cli_version: None,
         system_prompt: Some("WRITER".into()),
@@ -53,6 +54,7 @@ pub(super) fn launch(mode: AgentPermissionMode) -> LaunchConfig {
         shell_gate: None,
         settings: settings(mode),
         restart_on_config_change: false,
+        hook_answer_wait: Duration::from_secs(10),
     }
 }
 

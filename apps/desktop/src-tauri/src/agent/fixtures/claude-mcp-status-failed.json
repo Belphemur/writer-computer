@@ -1,0 +1,25 @@
+{
+  "type": "control_response",
+  "response": {
+    "subtype": "success",
+    "request_id": "mcp_1",
+    "response": {
+      "mcpServers": [
+        {
+          "name": "writer",
+          "status": "failed",
+          "config": {
+            "type": "stdio",
+            "command": "/path/to/writer",
+            "args": [
+              "mcp"
+            ]
+          },
+          "transport": "stdio",
+          "scope": "dynamic",
+          "source": "dynamic"
+        }
+      ]
+    }
+  }
+}

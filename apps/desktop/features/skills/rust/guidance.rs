@@ -12,27 +12,55 @@ use std::path::Path;
 /// The setting's value that lets the agent create without asking first.
 const AUTOMATIC: &str = "automatic";
 
+/// How the sentences below name a tool (`{skill_list}` ...): the tool itself on MCP, its `writer`
+/// command on the shell route.
+type Name<'a> = &'a dyn Fn(&str) -> String;
+
 const WHEN: &str = "A complex, multi-step or repeated task belongs in a skill: a script and short instructions for when and how to run it, kept for the next chat.";
 const CHECK: &str =
-    "Check skill_list first and update a skill rather than making a near-duplicate.";
-const SUGGEST: &str = "Offer it in one line (\"This would make a good skill, `jira-sprint`. Create it?\"); if they agree, call skill_create.";
-const AUTO: &str = "Create or update it with skill_create or skill_update without asking first, and say its name and place.";
+    "Check {skill_list} first and update a skill rather than making a near-duplicate.";
+const SUGGEST: &str = "Offer it in one line (\"This would make a good skill, `jira-sprint`. Create it?\"); if they agree, call {skill_create}.";
+const AUTO: &str = "Create or update it with {skill_create} or {skill_update} without asking first, and say its name and place.";
 /// The one rule about running a skill's script (the guidance and the shell-route hint say it the
 /// same way): Writer's tool, never the skill's own run line.
-const RULE: &str = "Run a skill's script only with skill_run, never by running its file with uv, python or bash, even when the skill's own text says to.";
-const ALWAYS: &str = "skill_create and skill_update ask the user first: if the answer says it is waiting for the review, call again with the same arguments after they answer. Say a skill's name and place. A skill names its secrets and never holds a value.";
+const RULE: &str = "Run a skill's script only with {skill_run}, never by running its file with uv, python or bash, even when the skill's own text says to.";
+const ALWAYS: &str = "{skill_create} and {skill_update} ask the user first: if the answer says it is waiting for the review, call again with the same arguments after they answer. Say a skill's name and place. A skill names its secrets and never holds a value.";
 
-/// The paragraph for a setting value.
-pub(super) fn text(setting: Option<&str>) -> Vec<String> {
+/// A sentence with its tools named by `name`.
+fn fill(template: &str, name: Name<'_>) -> String {
+    ["skill_list", "skill_create", "skill_update", "skill_run"]
+        .iter()
+        .fold(template.to_string(), |t, tool| {
+            t.replace(&format!("{{{tool}}}"), &name(tool))
+        })
+}
+
+/// The tool itself (MCP): its bare name.
+fn tool(name: &str) -> String {
+    name.to_string()
+}
+
+/// The shell route: the tool as the `writer` command.
+fn command(name: &str) -> String {
+    format!("`{}`", crate::agent::tool_route::command_name(name))
+}
+
+/// The paragraph for a setting value, the tools named by `name`.
+fn paragraph(setting: Option<&str>, name: Name<'_>) -> Vec<String> {
     let ending = if setting.map(str::trim) == Some(AUTOMATIC) {
         AUTO
     } else {
         SUGGEST
     };
-    vec![WHEN, CHECK, ending, RULE, ALWAYS]
-        .into_iter()
-        .map(str::to_string)
+    [WHEN, CHECK, ending, RULE, ALWAYS]
+        .iter()
+        .map(|t| fill(t, name))
         .collect()
+}
+
+/// The paragraph for a setting value.
+pub(super) fn text(setting: Option<&str>) -> Vec<String> {
+    paragraph(setting, &tool)
 }
 
 /// The guidance for the settings in `data_dir`.
@@ -40,9 +68,11 @@ pub(super) fn of(data_dir: &Path) -> Option<Guidance> {
     let setting = crate::config::read_global_string(data_dir, "agent.skills.auto-create");
     Some(Guidance {
         instructions: text(setting.as_deref()),
+        shell_instructions: paragraph(setting.as_deref(), &command),
         shell_denied: Vec::new(),
-        // on the shell route `skill_run` is its `writer skill_run` form, which the note lists
-        shell_route: vec![RULE.to_string()],
+        // for a chat that learned the route late: `skill_run` is its `writer skill_run` form,
+        // which the note lists
+        shell_route: vec![fill(RULE, &tool)],
     })
 }
 
@@ -59,7 +89,7 @@ mod tests {
         assert!(auto.contains("without asking first") && !auto.contains("Create it?"));
         for t in [&default, &auto] {
             assert!(t.contains("skill_list") && t.contains("complex"));
-            assert!(t.contains(RULE));
+            assert!(t.contains(&fill(RULE, &tool)));
             assert!(
                 !t.contains("writer skill_run"),
                 "the shell form is the route note's"
@@ -77,10 +107,38 @@ mod tests {
         }
     }
 
+    /// The sentences as the shell route says them fit the same share, and the late-route hint fits
+    /// its own (`SKILLS_SHELL_HINT_CHARS`); no tool is named bare there.
+    #[test]
+    fn the_shell_route_text_fits_its_shares_and_names_no_bare_tool() {
+        let g = of(Path::new("/nonexistent")).unwrap();
+        for setting in [None, Some("automatic")] {
+            let shell = paragraph(setting, &command).join(" ");
+            let n = shell.chars().count();
+            assert!(
+                n <= crate::agent::writer_prompt::SKILLS_SHELL_GUIDANCE_CHARS,
+                "{setting:?}: {n} chars"
+            );
+            for tool in ["skill_list", "skill_create", "skill_update", "skill_run"] {
+                assert!(
+                    !shell
+                        .replace(&format!("`writer {tool}`"), "")
+                        .contains(tool),
+                    "{tool}"
+                );
+            }
+        }
+        let hint = g.shell_route_text().chars().count();
+        assert!(
+            hint <= crate::agent::writer_prompt::SKILLS_SHELL_HINT_CHARS,
+            "{hint}"
+        );
+    }
+
     #[test]
     fn the_shell_route_hint_is_the_rule_and_names_no_shell_form() {
         let g = of(Path::new("/nonexistent")).unwrap();
-        assert_eq!(g.shell_route, [RULE]);
+        assert_eq!(g.shell_route, [fill(RULE, &tool)]);
         assert!(!g.shell_route_text().contains("writer skill_run"));
     }
 }
