@@ -1,5 +1,7 @@
-import { useState, type ReactNode } from "react";
-import { collapseContext, PAGE_ROWS, type DiffRow } from "@/lib/text-diff";
+import { useMemo, useState, type ReactNode } from "react";
+import { useLineHighlighter, type HighlightSpan } from "@/lib/code-highlight";
+import { collapseContext, PAGE_ROWS, sidesOf, type DiffRow } from "@/lib/text-diff";
+import { MarkedText } from "./code-text";
 
 const ROW_TONE: Record<DiffRow["kind"], string> = {
   context: "text-text-secondary",
@@ -13,7 +15,9 @@ const SIGN_LABEL: Record<DiffRow["kind"], string> = {
   del: "removed",
 };
 
-function Row({ row }: { row: DiffRow }) {
+const NO_SIDES = { old: "", new: "" };
+
+function Row({ row, spans }: { row: DiffRow; spans?: readonly HighlightSpan[] }) {
   return (
     <div
       data-diff-row={row.kind}
@@ -37,7 +41,9 @@ function Row({ row }: { row: DiffRow }) {
         <span aria-hidden="true">{SIGN[row.kind]}</span>
         <span className="sr-only">{SIGN_LABEL[row.kind]}: </span>
       </span>
-      <span className="min-w-0 flex-1 pl-1 break-words whitespace-pre-wrap">{row.text || " "}</span>
+      <span className="min-w-0 flex-1 pl-1 break-words whitespace-pre-wrap">
+        <MarkedText text={row.text} spans={spans} />
+      </span>
     </div>
   );
 }
@@ -49,17 +55,25 @@ export function LineDiff({
   rows,
   truncated,
   label,
+  fileName,
   className = "max-h-[28rem]",
 }: {
   rows: readonly DiffRow[];
   truncated?: boolean;
   label: string;
+  /** Colours the rows by this file's language, when one is known (`lib/code-highlight.ts`). */
+  fileName?: string;
   /** Sizing of the box; a page that scrolls the diff itself passes none. */
   className?: string;
 }) {
   const [opened, setOpened] = useState<ReadonlySet<number>>(new Set());
   const [limit, setLimit] = useState(PAGE_ROWS);
   const segments = collapseContext(rows);
+  const sides = useMemo(() => (fileName ? sidesOf(rows) : NO_SIDES), [rows, fileName]);
+  const before = useLineHighlighter(fileName, sides.old);
+  const after = useLineHighlighter(fileName, sides.new);
+  const spansOf = (row: DiffRow) =>
+    row.kind === "del" ? before?.((row.oldLine ?? 1) - 1) : after?.((row.newLine ?? 1) - 1);
   if (rows.length === 0)
     return <p className="px-2 py-1 text-[11.5px] text-text-muted">No line changes</p>;
 
@@ -86,7 +100,7 @@ export function LineDiff({
     seg.rows.forEach((row, j) => {
       if (budget <= 0) return void (more += 1);
       budget -= 1;
-      out.push(<Row key={`${i}-${j}`} row={row} />);
+      out.push(<Row key={`${i}-${j}`} row={row} spans={spansOf(row)} />);
     });
   });
   return (
@@ -94,6 +108,7 @@ export function LineDiff({
       role="group"
       aria-label={label}
       data-diff
+      data-code-highlight={fileName ? "" : undefined}
       tabIndex={0}
       className={`${className} overflow-auto rounded-md border border-border bg-[var(--surface-subtle)]/40 py-1`}
     >

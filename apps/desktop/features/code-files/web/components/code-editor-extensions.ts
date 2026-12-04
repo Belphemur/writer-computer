@@ -10,7 +10,6 @@ import {
 import { Compartment, EditorState, Prec, type Extension } from "@codemirror/state";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import {
-  HighlightStyle,
   LanguageDescription,
   bracketMatching,
   foldGutter,
@@ -21,13 +20,13 @@ import {
 } from "@codemirror/language";
 import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
-import { tags } from "@lezer/highlight";
 import { generalSyntaxHighlights } from "@/lib/prosemark-core/syntaxHighlighting";
 import { editorSearchExtensions } from "@/components/editor-area/editor-search-extensions";
 import { useEditorSearchStore } from "@/components/editor-area/editor-search-store";
 import * as editorApi from "@/hooks/editor-api";
 import { focusOnReveal } from "@/lib/page-visibility";
 import { type IndentStyle } from "../lib/code-language";
+import { codeExtraHighlightStyle } from "../lib/code-highlight-style";
 
 /** The per-view compartments the pane reconfigures: language, indentation, wrapping, read-only, history. */
 export interface CodeEditorCompartments {
@@ -48,24 +47,7 @@ export function createCodeEditorCompartments(): CodeEditorCompartments {
   };
 }
 
-/** Code tokens the note palette does not colour (functions, properties, numbers, operators),
- *  mapped onto the same `--pm-syntax-*` variables so they match fenced code blocks. */
-const codeExtraHighlights = syntaxHighlighting(
-  HighlightStyle.define([
-    {
-      tag: [tags.function(tags.variableName), tags.function(tags.propertyName)],
-      color: "var(--pm-syntax-definition-variable)",
-    },
-    { tag: [tags.propertyName, tags.attributeName], color: "var(--pm-syntax-definition-property)" },
-    { tag: [tags.number, tags.integer, tags.float], color: "var(--pm-syntax-literal)" },
-    { tag: [tags.tagName, tags.heading], color: "var(--pm-syntax-keyword)" },
-    {
-      tag: [tags.meta, tags.processingInstruction],
-      color: "var(--pm-syntax-special-variable-macro)",
-    },
-    { tag: tags.variableName, color: "var(--pm-syntax-local-variable)" },
-  ]),
-);
+const codeExtraHighlights = syntaxHighlighting(codeExtraHighlightStyle);
 
 const codeTheme = EditorView.theme({
   "&": { height: "100%" },

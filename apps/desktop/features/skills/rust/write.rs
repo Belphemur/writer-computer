@@ -12,7 +12,7 @@
 //!   else records a review. The run itself is not here: the caller runs what was approved.
 
 use super::outcome::{Outcome, Status};
-use super::review::{Preview, ReviewFile, Reviews};
+use super::review::{FileChange, Preview, ReviewFile, Reviews};
 use super::run_allow::{self, Allowances};
 use super::secrets::AgentSecrets;
 use super::trust;
@@ -149,14 +149,13 @@ fn place_text(p: &Place) -> String {
 }
 
 fn preview_of(w: &Write, plan: &Plan, folders: Vec<crate::pysandbox::grants::Folder>) -> Preview {
-    let mut files = vec![ReviewFile {
-        path: "SKILL.md".into(),
-        text: plan.skill_md.clone(),
-    }];
-    files.extend(plan.files.iter().map(|(path, text)| ReviewFile {
-        path: path.clone(),
-        text: text.clone(),
-    }));
+    // an update is shown against the disk; a create has nothing there to compare with
+    let file = |path: &str, text: &str| match plan.disk.get(path) {
+        Some(was) if plan.update => ReviewFile::against(path, text, was),
+        _ => ReviewFile::whole(path, text, FileChange::New),
+    };
+    let mut files = vec![file("SKILL.md", &plan.skill_md)];
+    files.extend(plan.files.iter().map(|(path, text)| file(path, text)));
     Preview {
         kind: if plan.update { "update" } else { "create" }.into(),
         tool: w.tool().into(),
@@ -479,21 +478,25 @@ fn shown_files(
     covered: Option<&skills_run::Covered>,
     reason: &trust::CardReason,
 ) -> Vec<ReviewFile> {
-    let mut files = vec![ReviewFile {
-        path: script.rel.clone(),
-        text: script.text.clone(),
-    }];
+    let mut files = vec![ReviewFile::whole(
+        script.rel.clone(),
+        script.text.clone(),
+        FileChange::Shown,
+    )];
     if let (false, Some(covered)) = (reason.guarded(), covered) {
         files.extend(
             covered
                 .iter()
                 .filter(|(rel, _)| *rel != script.rel)
-                .map(|(rel, bytes)| ReviewFile {
-                    path: rel.clone(),
+                .map(|(rel, bytes)| {
                     // a file that is no text is said so, never shown as a lossy copy of itself
-                    text: std::str::from_utf8(bytes)
-                        .map(str::to_string)
-                        .unwrap_or_else(|_| format!("(binary, {} bytes)", bytes.len())),
+                    ReviewFile::whole(
+                        rel.clone(),
+                        std::str::from_utf8(bytes)
+                            .map(str::to_string)
+                            .unwrap_or_else(|_| format!("(binary, {} bytes)", bytes.len())),
+                        FileChange::Shown,
+                    )
                 }),
         );
     }
@@ -1730,6 +1733,191 @@ mod tests {
         answer_ok(&f, &first);
         handle_write(&f.env(false), &f.root, upd2).unwrap();
         assert!(approved(&f, Agent, run_args("tool")));
+    }
+
+    /// An update's card shows each changed file against the disk and the unchanged ones by name;
+    /// a create's files are shown whole. Either way `text` is the whole planned text and the
+    /// digest covers all of it, including lines the diff folds away.
+    #[test]
+    fn an_update_card_is_a_diff_and_the_approval_still_covers_the_whole_text() {
+        let f = Fixture::new();
+        let long: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+        skill_with_script(&f, "tool", "", &long);
+        fs::write(
+            f.root.join(".agents/skills/tool/scripts/same.py"),
+            "print('same')\n",
+        )
+        .unwrap();
+        let planned = long.replace("line 2\n", "line two\n");
+        let files =
+            json!({"scripts/run.py": planned, "scripts/same.py": "print('same')\n"}).to_string();
+        let args = json!({"name": "tool", "body": "new body", "files": files});
+        let write = Write::parse("skill_update", args.as_object().unwrap()).unwrap();
+        let o = handle_write(&f.env(false), &f.root, write.clone()).unwrap();
+        let p = f
+            .reviews
+            .get(
+                o.review_id.as_deref().unwrap(),
+                &f.root,
+                Some("c1"),
+                Instant::now(),
+            )
+            .unwrap();
+        let by = |path: &str| p.files.iter().find(|x| x.path == path).unwrap();
+        assert_eq!(
+            by("SKILL.md").change,
+            super::super::review::FileChange::Changed
+        );
+        assert!(by("SKILL.md").diff.is_some());
+        let run = by("scripts/run.py");
+        assert_eq!(run.change, super::super::review::FileChange::Changed);
+        assert_eq!(run.text, planned, "the card holds the whole planned text");
+        let diff = run.diff.as_ref().unwrap();
+        assert_eq!((diff.added, diff.removed), (1, 1));
+        let same = by("scripts/same.py");
+        assert_eq!(same.change, super::super::review::FileChange::Unchanged);
+        assert!(same.diff.is_none());
+        assert_eq!(same.text, "print('same')\n");
+
+        // the digest is over the planned texts, so a line the diff folds away still changes it
+        let plan = |text: &str| {
+            let u = Update {
+                place: Place::Vault,
+                name: "tool".into(),
+                description: None,
+                body: Some("new body".into()),
+                files: [("scripts/run.py".to_string(), text.to_string())].into(),
+                secrets: None,
+                paths: None,
+            };
+            crate::skills_store::plan_update(&f.root, &u)
+                .unwrap()
+                .digest()
+        };
+        let folded = planned.replace("line 25\n", "line 25 changed\n");
+        assert_ne!(plan(&planned), plan(&folded));
+
+        // a create has nothing to compare with: every file is whole and new
+        let created = Write::parse("skill_create", &create_args("fresh", "")).unwrap();
+        let o = handle_write(&f.env(false), &f.root, created).unwrap();
+        let p = f
+            .reviews
+            .get(
+                o.review_id.as_deref().unwrap(),
+                &f.root,
+                Some("c1"),
+                Instant::now(),
+            )
+            .unwrap();
+        assert!(p
+            .files
+            .iter()
+            .all(|x| x.diff.is_none() && x.change == super::super::review::FileChange::New));
+    }
+
+    fn card_for(f: &Fixture, args: Value) -> (Outcome, Preview) {
+        let write = Write::parse("skill_update", args.as_object().unwrap()).unwrap();
+        let o = handle_write(&f.env(false), &f.root, write).unwrap();
+        let p = f
+            .reviews
+            .get(
+                o.review_id.as_deref().unwrap(),
+                &f.root,
+                Some("c1"),
+                Instant::now(),
+            )
+            .unwrap();
+        (o, p)
+    }
+
+    /// A diff is given only when it shows every character of both texts: a long line, a diff cut
+    /// short and a line-ending change are shown whole, with the reason.
+    #[test]
+    fn a_card_that_would_hide_content_shows_the_text_whole_with_a_reason() {
+        let f = Fixture::new();
+        let long_old = format!("{}\nend\n", "a".repeat(2500));
+        skill_with_script(&f, "tool", "", &long_old);
+        let long_new = format!("{}\nend\n", "b".repeat(2500));
+        let files = json!({ "scripts/run.py": long_new }).to_string();
+        let (_, p) = card_for(&f, json!({"name": "tool", "files": files}));
+        let run = p.files.iter().find(|x| x.path == "scripts/run.py").unwrap();
+        assert!(run.diff.is_none());
+        assert_eq!(run.change, FileChange::Changed);
+        assert_eq!(run.note.as_deref(), Some("long line"));
+        assert_eq!(run.text, long_new);
+
+        // 20,001 lines with the change at the end: the rows are cut before it
+        let many: String = (0..20_001).map(|i| format!("l{i}\n")).collect();
+        fs::write(f.root.join(".agents/skills/tool/scripts/run.py"), &many).unwrap();
+        let changed = many.replace("l20000\n", "last\n");
+        let files = json!({ "scripts/run.py": changed }).to_string();
+        let (_, p) = card_for(&f, json!({"name": "tool", "files": files}));
+        let run = p.files.iter().find(|x| x.path == "scripts/run.py").unwrap();
+        assert!(run.diff.is_none());
+        assert_eq!(run.change, FileChange::Changed);
+        assert_eq!(run.note.as_deref(), Some("too large"));
+
+        // CRLF against LF: rows drop the carriage return, so the text is shown whole
+        fs::write(f.root.join(".agents/skills/tool/scripts/run.py"), "a\nb\n").unwrap();
+        let files = json!({ "scripts/run.py": "a\r\nb\r\n" }).to_string();
+        let (_, p) = card_for(&f, json!({"name": "tool", "files": files}));
+        let run = p.files.iter().find(|x| x.path == "scripts/run.py").unwrap();
+        assert!(run.diff.is_none());
+        assert_eq!(run.note.as_deref(), Some("line endings"));
+    }
+
+    /// The approval holds what the card diffed against: a file that changes on disk after the
+    /// card, one the card showed as a change or as unchanged, makes the same call another review
+    /// and writes nothing.
+    #[test]
+    fn a_file_changed_on_disk_after_the_card_is_another_review() {
+        // one fresh vault per file: an approval left over would be spent by the next round
+        for touched in ["scripts/run.py", "scripts/same.py"] {
+            let f = Fixture::new();
+            skill_with_script(&f, "tool", "", "print('old')\n");
+            let dir = f.root.join(".agents/skills/tool");
+            fs::write(dir.join("scripts/same.py"), "print('same')\n").unwrap();
+            let files =
+                json!({"scripts/run.py": "print('new')\n", "scripts/same.py": "print('same')\n"})
+                    .to_string();
+            let args = json!({"name": "tool", "files": files});
+            let again = || {
+                let write = Write::parse("skill_update", args.as_object().unwrap()).unwrap();
+                handle_write(&f.env(false), &f.root, write).unwrap()
+            };
+            let first = again();
+            assert_eq!(first.status, Status::Review);
+            answer_ok(&f, &first);
+            let path = dir.join(touched);
+            fs::write(&path, "print('someone else')\n").unwrap();
+            let second = again();
+            assert_eq!(
+                second.status,
+                Status::Review,
+                "{touched} changed: asked again"
+            );
+            assert_ne!(second.review_id, first.review_id);
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                "print('someone else')\n",
+                "nothing was written"
+            );
+            if touched == "scripts/same.py" {
+                // the card showed it as unchanged; the new card shows it as the change it now is
+                let p = f
+                    .reviews
+                    .get(
+                        second.review_id.as_deref().unwrap(),
+                        &f.root,
+                        Some("c1"),
+                        Instant::now(),
+                    )
+                    .unwrap();
+                let same = p.files.iter().find(|x| x.path == touched).unwrap();
+                assert_eq!(same.change, FileChange::Changed);
+                assert!(same.diff.is_some());
+            }
+        }
     }
 
     #[test]

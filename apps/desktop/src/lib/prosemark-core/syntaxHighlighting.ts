@@ -212,66 +212,68 @@ export const __testSyntaxHighlighting = {
   baseThemeSpec,
 };
 
-export const generalSyntaxHighlights = syntaxHighlighting(
-  HighlightStyle.define([
-    {
-      tag: tags.link,
-      color: "var(--pm-syntax-link)",
-    },
-    {
-      tag: tags.keyword,
-      color: "var(--pm-syntax-keyword)",
-    },
-    {
-      tag: [tags.atom, tags.bool, tags.url, tags.contentSeparator, tags.labelName],
-      color: "var(--pm-syntax-atom)",
-    },
-    {
-      tag: [tags.literal, tags.inserted],
-      color: "var(--pm-syntax-literal)",
-    },
-    {
-      tag: [tags.string, tags.deleted],
-      color: "var(--pm-syntax-string)",
-    },
-    {
-      tag: [tags.regexp, tags.escape, tags.special(tags.string)],
-      color: "var(--pm-syntax-regexp)",
-    },
-    {
-      tag: tags.definition(tags.variableName),
-      color: "var(--pm-syntax-definition-variable)",
-    },
-    {
-      tag: tags.local(tags.variableName),
-      color: "var(--pm-syntax-local-variable)",
-    },
-    {
-      tag: [tags.typeName, tags.namespace],
-      color: "var(--pm-syntax-type-namespace)",
-    },
-    {
-      tag: tags.className,
-      color: "var(--pm-syntax-class-name)",
-    },
-    {
-      tag: [tags.special(tags.variableName), tags.macroName],
-      color: "var(--pm-syntax-special-variable-macro)",
-    },
-    {
-      tag: tags.definition(tags.propertyName),
-      color: "var(--pm-syntax-definition-property)",
-    },
-    {
-      tag: tags.comment,
-      color: "var(--pm-syntax-comment)",
-    },
-    {
-      tag: tags.invalid,
-      color: "var(--pm-syntax-invalid)",
-    },
-  ]),
-);
+/** The editor's token colours, unwrapped: the one table, also read by `lib/code-highlight.ts` for
+ *  text coloured outside an editor (the diff component, a file on a review card). */
+export const generalHighlightStyle = HighlightStyle.define([
+  {
+    tag: tags.link,
+    color: "var(--pm-syntax-link)",
+  },
+  {
+    tag: tags.keyword,
+    color: "var(--pm-syntax-keyword)",
+  },
+  {
+    tag: [tags.atom, tags.bool, tags.url, tags.contentSeparator, tags.labelName],
+    color: "var(--pm-syntax-atom)",
+  },
+  {
+    tag: [tags.literal, tags.inserted],
+    color: "var(--pm-syntax-literal)",
+  },
+  {
+    tag: [tags.string, tags.deleted],
+    color: "var(--pm-syntax-string)",
+  },
+  {
+    tag: [tags.regexp, tags.escape, tags.special(tags.string)],
+    color: "var(--pm-syntax-regexp)",
+  },
+  {
+    tag: tags.definition(tags.variableName),
+    color: "var(--pm-syntax-definition-variable)",
+  },
+  {
+    tag: tags.local(tags.variableName),
+    color: "var(--pm-syntax-local-variable)",
+  },
+  {
+    tag: [tags.typeName, tags.namespace],
+    color: "var(--pm-syntax-type-namespace)",
+  },
+  {
+    tag: tags.className,
+    color: "var(--pm-syntax-class-name)",
+  },
+  {
+    tag: [tags.special(tags.variableName), tags.macroName],
+    color: "var(--pm-syntax-special-variable-macro)",
+  },
+  {
+    tag: tags.definition(tags.propertyName),
+    color: "var(--pm-syntax-definition-property)",
+  },
+  {
+    tag: tags.comment,
+    color: "var(--pm-syntax-comment)",
+  },
+  {
+    tag: tags.invalid,
+    color: "var(--pm-syntax-invalid)",
+  },
+]);
+
+export const generalSyntaxHighlights = syntaxHighlighting(generalHighlightStyle);
 
 export const lightTheme = EditorView.theme({
   ".cm-content": {

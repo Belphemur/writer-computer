@@ -16,10 +16,13 @@ const TOGGLE =
 export function TextDiffView({
   diff,
   label,
+  fileName,
   className,
 }: {
   diff: TextDiffData;
   label: string;
+  /** Colours the line diff by this file's language (`lib/code-highlight.ts`); plain without it. */
+  fileName?: string;
   /** Sizing of the box around the view (a page that scrolls it itself passes its own). */
   className?: string;
 }) {
@@ -27,7 +30,13 @@ export function TextDiffView({
   const [source, setSource] = useState(diff.formattingOnly === true);
   if (!rendered) {
     return (
-      <LineDiff rows={diff.rows} truncated={diff.truncated} label={label} className={className} />
+      <LineDiff
+        rows={diff.rows}
+        truncated={diff.truncated}
+        label={label}
+        fileName={fileName}
+        className={className}
+      />
     );
   }
   return (
@@ -51,7 +60,13 @@ export function TextDiffView({
         </button>
       </div>
       {source ? (
-        <LineDiff rows={diff.rows} truncated={diff.truncated} label={label} className={className} />
+        <LineDiff
+          rows={diff.rows}
+          truncated={diff.truncated}
+          label={label}
+          fileName={fileName}
+          className={className}
+        />
       ) : (
         <RenderedDiff note={rendered} label={label} className={className} />
       )}

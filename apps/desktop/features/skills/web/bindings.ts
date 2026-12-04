@@ -199,6 +199,47 @@ export type Created = {
 	dir: string,
 };
 
+export type DiffBlock = {
+	style: DiffBlockStyle,
+	/**  Heading level (1 to 6) or list depth (0 for the first). */
+	level: number,
+	change: DiffBlockChange,
+	/**
+	 *  One `eq` part for an unchanged block, one `ins` or `del` part for an added or removed one,
+	 *  the word diff for a changed one.
+	 */
+	parts: DiffPart[],
+};
+
+export type DiffBlockChange = "same" | "added" | "removed" | "changed";
+
+export type DiffBlockStyle = "paragraph" | "heading" | "list-item" | "quote" | "code" | "rule";
+
+export type DiffOp = "eq" | "ins" | "del";
+
+export type DiffPart = {
+	op: DiffOp,
+	text: string,
+};
+
+/**  One front matter property: `before` is `None` when it was added, `after` when it was removed. */
+export type DiffProp = {
+	name: string,
+	before: string | null,
+	after: string | null,
+};
+
+export type DiffRow = {
+	kind: DiffRowKind,
+	/**  1-based; None on an added row. */
+	oldLine: number | null,
+	/**  1-based; None on a removed row. */
+	newLine: number | null,
+	text: string,
+};
+
+export type DiffRowKind = "context" | "add" | "del";
+
 export type DiskSkill = {
 	name: string,
 	/**  One line, at most 300 characters; empty when the skill has none. */
@@ -275,6 +316,15 @@ export type DiskSkill = {
 	realDir: string | null,
 };
 
+/**  How a file on the card stands against the disk. */
+export type FileChange = 
+/**  Not on disk: every file of a create, and a file an update adds. */
+"new" | "changed" | 
+/**  The update writes the text that is already there: the card lists the name only. */
+"unchanged" | 
+/**  Shown as it is, with nothing on disk to compare it to: a run's files. */
+"shown";
+
 /**
  *  One thing the validator found. `code` is stable (the vectors and the web key on it); `message`
  *  is the text shown, with the fix.
@@ -347,6 +397,12 @@ export type LinkKind =
 
 /**  What a granted folder may be used for. On the wire (`read`, `readWrite`) the cards render it. */
 export type Mode = "read" | "readWrite";
+
+export type NoteDiff = {
+	/**  Only the properties that changed. */
+	front: DiffProp[],
+	blocks: DiffBlock[],
+};
 
 /**  What a refresh found that needs the user. */
 export type Pending = {
@@ -431,10 +487,19 @@ export type ReviewAnswered = {
 	told: boolean,
 };
 
-/**  One file the card shows in full. */
+/**
+ *  One file the card shows. `text` is always the whole planned text (what the approval covers);
+ *  `diff` is the same file against the disk for a changed file of an update, derived for the
+ *  view, never a second source of what is written. A changed file with no `diff` is shown whole,
+ *  and `note` says why in a word or two ("too large", "not text", "link", "long line", "line
+ *  endings"): a diff is given only when it shows every character of both texts.
+ */
 export type ReviewFile = {
 	path: string,
 	text: string,
+	change: FileChange,
+	diff: TextDiff | null,
+	note: string | null,
 };
 
 /**  What a run's card says about itself: why it is there and whether "Always allow" is offered. */
@@ -459,6 +524,20 @@ export type SkillRow = {
 	 *  approved (`trust.rs`); `None` for any other row.
 	 */
 	trust: Trust | null,
+};
+
+/**  Both views of the difference between two texts. */
+export type TextDiff = {
+	/**  The line diff, the "Source" view. Empty when the texts are equal. */
+	rows: DiffRow[],
+	/**  `rows` stops early (very large diff). */
+	truncated?: boolean,
+	added: number,
+	removed: number,
+	/**  The texts differ, but only in whitespace and line breaks. */
+	formattingOnly?: boolean,
+	/**  The rendered view of a note, when it was asked for. */
+	rendered?: NoteDiff | null,
 };
 
 /**  A skill row's trust in Settings. */

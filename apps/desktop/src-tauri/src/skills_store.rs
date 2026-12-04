@@ -122,6 +122,9 @@ pub struct Plan {
     pub folders: Vec<String>,
     /// The existing skill was written by the user (an update to it always asks).
     pub user_written: bool,
+    /// An update: each file it writes (`SKILL.md` and `files`) as it was on disk when planned;
+    /// empty for a create. Part of the digest, and what the review card diffs against.
+    pub disk: BTreeMap<String, Current>,
     root: PathBuf,
     base: PathBuf,
 }
@@ -136,6 +139,10 @@ impl Plan {
             buf.push_str(&format!("{rel}\0{}\0{text}\0", text.len()));
         }
         buf.push_str(&self.secrets.join(" "));
+        // what the write replaces: the card's diff is of this, so approving it is approving this
+        for (rel, now) in &self.disk {
+            buf.push_str(&format!("\0disk\0{rel}\0{}", now.fold()));
+        }
         crate::plugin_store::sha256_hex(buf.as_bytes())
     }
 
@@ -163,6 +170,101 @@ impl Plan {
 
     fn dir_abs(&self) -> PathBuf {
         self.base.join(AGENTS_DIR).join(&self.name)
+    }
+}
+
+/// Why a file on disk is not shown as text on a review card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// It, or a folder above it, is a link: Writer reads and writes through none.
+    Link,
+    /// Over the read cap.
+    TooLarge,
+    /// Not UTF-8.
+    NotText,
+    /// Not a regular file.
+    NotFile,
+}
+
+impl Why {
+    /// The terse reason on the card.
+    pub fn label(self) -> &'static str {
+        match self {
+            Why::Link => "link",
+            Why::TooLarge => "too large",
+            Why::NotText => "not text",
+            Why::NotFile => "not a file",
+        }
+    }
+}
+
+/// A file of a skill as it was on disk when the update was planned. Read once, held on the
+/// [`Plan`] and folded into its digest: the card's diff and the approval are of this state, so a
+/// file that changes after the card makes the next call another review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Current {
+    Absent,
+    Text(String),
+    /// There, but not shown as text; `hash` is of the bytes read (empty for a link).
+    Opaque {
+        why: Why,
+        hash: String,
+    },
+}
+
+impl Current {
+    fn of_bytes(buf: &[u8]) -> Current {
+        let opaque = |why| Current::Opaque {
+            why,
+            hash: crate::plugin_store::sha256_hex(buf),
+        };
+        if buf.len() as u64 > PLAN_READ_BYTES {
+            return opaque(Why::TooLarge);
+        }
+        match std::str::from_utf8(buf) {
+            Ok(t) => Current::Text(t.to_string()),
+            Err(_) => opaque(Why::NotText),
+        }
+    }
+
+    /// What the digest holds of this file.
+    fn fold(&self) -> String {
+        match self {
+            Current::Absent => "absent".into(),
+            Current::Text(t) => format!("text:{}", crate::plugin_store::sha256_hex(t.as_bytes())),
+            Current::Opaque { why, hash } => format!("opaque:{}:{hash}", why.label()),
+        }
+    }
+}
+
+/// The file `rel` of the skill folder `dir` as it is now: read through no link (none in the path,
+/// none at the file) and within `PLAN_READ_BYTES`.
+fn read_current(dir: &Path, rel: &str) -> Current {
+    let link = || Current::Opaque {
+        why: Why::Link,
+        hash: String::new(),
+    };
+    if fs_entry::symlink_in_path(dir, Path::new(rel)).is_some() {
+        return link();
+    }
+    let path = dir.join(rel);
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Current::Absent,
+        Ok(m) if m.is_file() => {}
+        _ => {
+            return Current::Opaque {
+                why: Why::NotFile,
+                hash: String::new(),
+            }
+        }
+    }
+    match fs_entry::read_capped_nofollow(&path, PLAN_READ_BYTES) {
+        Ok(buf) => Current::of_bytes(&buf),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Current::Absent,
+        Err(_) => Current::Opaque {
+            why: Why::NotFile,
+            hash: String::new(),
+        },
     }
 }
 
@@ -254,6 +356,7 @@ struct Built<'a> {
     has_scripts: bool,
     secrets: Vec<String>,
     user_written: bool,
+    disk: BTreeMap<String, Current>,
 }
 
 /// The finished plan, or the findings that stop it.
@@ -277,6 +380,7 @@ fn finish(b: Built<'_>) -> Result<Plan, StoreError> {
         secrets: b.secrets,
         folders,
         user_written: b.user_written,
+        disk: b.disk,
         root: b.root.to_path_buf(),
         base: b.base,
     })
@@ -302,6 +406,7 @@ pub fn plan_create(root: &Path, d: &Draft) -> Result<Plan, StoreError> {
         has_scripts,
         secrets: d.secrets.clone(),
         user_written: false,
+        disk: BTreeMap::new(),
     })?;
     if fs::symlink_metadata(plan.dir_abs()).is_ok() {
         return Err(StoreError::Invalid(format!(
@@ -348,6 +453,11 @@ pub fn plan_update(root: &Path, u: &Update) -> Result<Plan, StoreError> {
     let buf =
         fs_entry::read_capped(&file, PLAN_READ_BYTES).map_err(|e| StoreError::Io(e.to_string()))?;
     let cut = buf.len() as u64 > PLAN_READ_BYTES;
+    // the one read of what the write replaces: SKILL.md from these bytes, the other files now
+    let mut disk = BTreeMap::from([("SKILL.md".to_string(), Current::of_bytes(&buf))]);
+    for rel in u.files.keys() {
+        disk.insert(rel.clone(), read_current(&dir, rel));
+    }
     if cut && u.body.is_none() {
         return Err(StoreError::Invalid(too_large_update(false)));
     }
@@ -386,6 +496,7 @@ pub fn plan_update(root: &Path, u: &Update) -> Result<Plan, StoreError> {
         has_scripts,
         secrets,
         user_written: !agent_made,
+        disk,
     })
     .map_err(|e| match e {
         // the same finding with the update's wording; the other findings come back as they are
@@ -760,6 +871,80 @@ mod tests {
             paths: vec![],
             agent_made: true,
         }
+    }
+
+    /// What an update replaces is read once, through no link, and is part of the digest.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_reads_what_it_replaces_through_no_link_and_the_digest_holds_it() {
+        use std::os::unix::fs::symlink;
+        let (_t, root) = vault();
+        apply(&plan_create(&root, &draft("tool")).unwrap()).unwrap();
+        let dir = root.join(".agents/skills/tool");
+        let outside = root.join("outside");
+        fs::create_dir_all(outside.join("inner")).unwrap();
+        fs::write(outside.join("inner/x.py"), "secret\n").unwrap();
+        fs::write(outside.join("real.py"), "real\n").unwrap();
+        // a link in a middle folder, a link at the file, over the cap, not UTF-8
+        symlink(&outside, dir.join("references")).unwrap();
+        symlink(outside.join("real.py"), dir.join("scripts/linked.py")).unwrap();
+        fs::write(
+            dir.join("scripts/big.py"),
+            vec![b'a'; PLAN_READ_BYTES as usize + 1],
+        )
+        .unwrap();
+        fs::write(dir.join("scripts/blob.py"), [0xff, 0xfe, 0x80]).unwrap();
+        let update = |files: &[&str]| Update {
+            place: Place::Vault,
+            name: "tool".into(),
+            description: None,
+            body: Some("new".into()),
+            files: files
+                .iter()
+                .map(|f| (f.to_string(), "x\n".to_string()))
+                .collect(),
+            secrets: None,
+            paths: None,
+        };
+        let names = [
+            "references/inner/x.py",
+            "scripts/linked.py",
+            "scripts/big.py",
+            "scripts/blob.py",
+            "scripts/run.py",
+            "scripts/new.py",
+        ];
+        let plan = plan_update(&root, &update(&names)).unwrap();
+        let why = |rel: &str| match &plan.disk[rel] {
+            Current::Opaque { why, .. } => Some(*why),
+            _ => None,
+        };
+        assert_eq!(why("references/inner/x.py"), Some(Why::Link));
+        assert_eq!(why("scripts/linked.py"), Some(Why::Link));
+        assert_eq!(why("scripts/big.py"), Some(Why::TooLarge));
+        assert_eq!(why("scripts/blob.py"), Some(Why::NotText));
+        assert_eq!(
+            plan.disk["scripts/run.py"],
+            Current::Text("print(1)\n".into())
+        );
+        assert_eq!(plan.disk["scripts/new.py"], Current::Absent);
+        assert!(matches!(plan.disk["SKILL.md"], Current::Text(_)));
+        // nothing behind a link is in the plan, and a change on disk is another digest
+        let digest = plan.digest();
+        assert_eq!(
+            plan_update(&root, &update(&names)).unwrap().digest(),
+            digest
+        );
+        fs::write(dir.join("scripts/blob.py"), [0xff, 0xfe, 0x81]).unwrap();
+        assert_ne!(
+            plan_update(&root, &update(&names)).unwrap().digest(),
+            digest
+        );
+        fs::write(dir.join("scripts/new.py"), "appeared\n").unwrap();
+        assert_ne!(
+            plan_update(&root, &update(&names)).unwrap().digest(),
+            digest
+        );
     }
 
     #[test]

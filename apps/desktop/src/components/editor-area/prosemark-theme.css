@@ -1,6 +1,9 @@
 /* Writer theme overrides for ProseMark/CodeMirror */
 
-.cm-editor {
+/* `[data-code-highlight]`: the same tokens for text coloured outside an editor (`components/diff`,
+   `lib/code-highlight.ts`), so a diff or a file card reads like the editor in both themes. */
+.cm-editor,
+[data-code-highlight] {
   --pm-header-mark-color: var(--text-muted);
   --pm-link-color: var(--link-color);
   --pm-muted-color: var(--text-muted);

@@ -20,6 +20,7 @@
 
 use super::run_allow::Grant;
 use super::trust::RunCard;
+use crate::skills_store::Current;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -31,12 +32,72 @@ pub const PENDING_TTL: Duration = Duration::from_secs(30 * 60);
 pub const TICKET_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_PENDING: usize = 32;
 
-/// One file the card shows in full.
+/// How a file on the card stands against the disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum FileChange {
+    /// Not on disk: every file of a create, and a file an update adds.
+    New,
+    Changed,
+    /// The update writes the text that is already there: the card lists the name only.
+    Unchanged,
+    /// Shown as it is, with nothing on disk to compare it to: a run's files.
+    Shown,
+}
+
+/// One file the card shows. `text` is always the whole planned text (what the approval covers);
+/// `diff` is the same file against the disk for a changed file of an update, derived for the
+/// view, never a second source of what is written. A changed file with no `diff` is shown whole,
+/// and `note` says why in a word or two ("too large", "not text", "link", "long line", "line
+/// endings"): a diff is given only when it shows every character of both texts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewFile {
     pub path: String,
     pub text: String,
+    pub change: FileChange,
+    pub diff: Option<crate::text_diff::TextDiff>,
+    pub note: Option<String>,
+}
+
+impl ReviewFile {
+    /// A file shown as it is: a run's script, or a file of a create (`FileChange::New`).
+    pub fn whole(path: impl Into<String>, text: impl Into<String>, change: FileChange) -> Self {
+        ReviewFile {
+            path: path.into(),
+            text: text.into(),
+            change,
+            diff: None,
+            note: None,
+        }
+    }
+
+    /// A file of an update against what was on disk when it was planned (`Plan::disk`).
+    pub fn against(path: impl Into<String>, text: impl Into<String>, was: &Current) -> Self {
+        use crate::text_diff::NotExact;
+        let text = text.into();
+        let mut file = ReviewFile::whole(path, String::new(), FileChange::Changed);
+        match was {
+            Current::Absent => file.change = FileChange::New,
+            Current::Text(old) if *old == text => file.change = FileChange::Unchanged,
+            Current::Text(old) => match crate::text_diff::compare_exact(old, &text) {
+                Ok(d) => file.diff = Some(d),
+                Err(why) => {
+                    file.note = Some(
+                        match why {
+                            NotExact::TooLarge => "too large",
+                            NotExact::LongLine => "long line",
+                            NotExact::LineEndings => "line endings",
+                        }
+                        .into(),
+                    )
+                }
+            },
+            Current::Opaque { why, .. } => file.note = Some(why.label().into()),
+        }
+        file.text = text;
+        file
+    }
 }
 
 /// What the card shows: everything the call would write or run.
@@ -410,10 +471,7 @@ mod tests {
             name: name.into(),
             place: "vault".into(),
             folder: format!(".agents/skills/{name}"),
-            files: vec![ReviewFile {
-                path: "SKILL.md".into(),
-                text: "x".into(),
-            }],
+            files: vec![ReviewFile::whole("SKILL.md", "x", FileChange::New)],
             secrets: vec![],
             folders: Vec::new(),
             hints: vec![],

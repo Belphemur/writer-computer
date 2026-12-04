@@ -94,3 +94,16 @@ export function foldRuns<T>(
 /** The line diff folded: unchanged lines far from a change are hidden. */
 export const collapseContext = (rows: readonly DiffRow[], context = CONTEXT_LINES) =>
   foldRuns(rows, (r) => r.kind === "context", context);
+
+/** The two texts a line diff was made from, put back from its rows (every row is there, folded
+ *  runs included): what a syntax highlighter parses, so a token that spans lines is read whole. A
+ *  `truncated` diff gives the texts up to where it stopped. */
+export function sidesOf(rows: readonly DiffRow[]): { old: string; new: string } {
+  const old: string[] = [];
+  const next: string[] = [];
+  for (const r of rows) {
+    if (r.kind !== "add") old.push(r.text);
+    if (r.kind !== "del") next.push(r.text);
+  }
+  return { old: old.join("\n"), new: next.join("\n") };
+}

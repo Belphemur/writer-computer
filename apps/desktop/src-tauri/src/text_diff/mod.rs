@@ -41,9 +41,14 @@ pub struct DiffRow {
     pub text: String,
 }
 
+/// Would `cut_row` shorten this line? The one rule, asked by a view that must show a text whole.
+fn is_cut(line: &str) -> bool {
+    line.strip_suffix('\r').unwrap_or(line).chars().count() > MAX_ROW_CHARS
+}
+
 fn cut_row(line: &str) -> String {
     let line = line.strip_suffix('\r').unwrap_or(line);
-    if line.chars().count() > MAX_ROW_CHARS {
+    if is_cut(line) {
         let mut s: String = line.chars().take(MAX_ROW_CHARS).collect();
         s.push('…');
         s
@@ -127,6 +132,34 @@ pub fn compare(old: &str, new: &str, rendered: bool) -> Option<TextDiff> {
         formatting_only,
         rendered: rendered.then(|| note::diff_note(old, new)),
     })
+}
+
+/// Why [`compare_exact`] has no diff to give: the view then shows the text whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotExact {
+    /// Too many lines or rows to diff in full.
+    TooLarge,
+    /// A line is longer than a row shows (`MAX_ROW_CHARS`): a row would hide part of it.
+    LongLine,
+    /// A carriage return: rows drop it, so a line-ending change would look like no change.
+    LineEndings,
+}
+
+/// [`compare`] for a card whose approval depends on what it shows: a diff only when every row
+/// shows its line in full, none was dropped, and nothing a row hides (a line cut at
+/// `MAX_ROW_CHARS`, a carriage return) differs between the two texts.
+pub fn compare_exact(old: &str, new: &str) -> Result<TextDiff, NotExact> {
+    if old.contains('\r') || new.contains('\r') {
+        return Err(NotExact::LineEndings);
+    }
+    let long = |t: &str| split_lines(t).into_iter().any(is_cut);
+    if long(old) || long(new) {
+        return Err(NotExact::LongLine);
+    }
+    match compare(old, new, false) {
+        Some(d) if !d.truncated => Ok(d),
+        _ => Err(NotExact::TooLarge),
+    }
 }
 
 #[cfg(test)]

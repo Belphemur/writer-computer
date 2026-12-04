@@ -8,10 +8,13 @@
 // (`skillsOpenSecretEntry`, counted against the chat's limits), and "The agent never sees these
 // values".
 import { useEffect, useRef, useState } from "react";
+import { hasHidden } from "@/lib/visible-chars";
 import { openPath } from "@/lib/link-activation";
 import { absoluteInVault } from "@/lib/paths";
 import { logger } from "@/lib/logger";
 import { AgentWaiting } from "@/components/agent-waiting";
+import { CodeText } from "@/components/diff/code-text";
+import { TextDiffView } from "@/components/diff/text-diff-view";
 import { SecretRow } from "@/components/secret-row";
 import { FolderGrants, useFolderModes } from "@/components/folder-grants";
 import { onSecretEntryDone } from "@/stores/secrets-store";
@@ -42,6 +45,55 @@ const TITLE: Record<string, string> = {
 };
 
 const noop = () => {};
+
+/** What the card shows of its files: an update, each changed file as a diff against the disk and
+ *  the unchanged ones by name; anything else (a create, a run, a changed file too large to diff)
+ *  the file's text as it is. The same colouring either way (`lib/code-highlight.ts`). What is
+ *  approved is the planned text of every file (`files[].text`, the digest's), never these views. */
+function ReviewFiles({ preview }: { preview: Preview }) {
+  const update = preview.kind === "update";
+  const shown = preview.files.filter((f) => !(update && f.change === "unchanged"));
+  const hidden = shown.filter((f) => hasHidden(f.text));
+  const same = preview.files.filter((f) => update && f.change === "unchanged");
+  return (
+    <>
+      {shown.map((f) => (
+        <div key={f.path} data-review-file={f.change}>
+          <div className="mb-0.5 flex items-center gap-1.5 font-mono text-[11.5px] text-[var(--text-muted)]">
+            {f.path}
+            {update && (
+              <span className="rounded-full bg-[var(--surface-subtle)] px-1.5 text-[10.5px] leading-4">
+                {f.change === "new" ? "New" : "Changed"}
+                {f.note && ` · ${f.note}`}
+              </span>
+            )}
+          </div>
+          {update && f.diff ? (
+            <TextDiffView
+              diff={f.diff}
+              fileName={f.path}
+              label={`Changes to ${f.path}`}
+              className="max-h-56"
+            />
+          ) : (
+            <CodeText text={f.text} fileName={f.path} label={f.path} />
+          )}
+        </div>
+      ))}
+      {hidden.length > 0 && (
+        <p data-review-hidden className="text-[11.5px] text-[var(--danger)]">
+          Hidden characters:{" "}
+          <span className="font-mono">{hidden.map((f) => f.path).join(", ")}</span>
+        </p>
+      )}
+      {same.length > 0 && (
+        <p data-review-unchanged className="text-[11.5px] text-[var(--text-muted)]">
+          Unchanged: <span className="font-mono">{same.map((f) => f.path).join(", ")}</span>
+        </p>
+      )}
+    </>
+  );
+}
 
 export function SkillToolCard({
   result,
@@ -322,12 +374,7 @@ function PendingReview({
           <FolderGrants folders={preview.folders} modes={modes} />
         </div>
       )}
-      {preview.files.map((f) => (
-        <div key={f.path}>
-          <div className="mb-0.5 font-mono text-[11.5px] text-[var(--text-muted)]">{f.path}</div>
-          <pre className={PRE}>{f.text}</pre>
-        </div>
-      ))}
+      <ReviewFiles preview={preview} />
       {preview.hints.map((h) => (
         <p key={h} className="text-[11.5px] text-[var(--text-muted)]">
           {h}

@@ -257,7 +257,16 @@ async fn write_waiting(call: Call) -> Result<Value, IpcError> {
         return Ok(json!({ "outcome": first }));
     };
     match wait_for_review(&handle, &root, &id, &first.tool, tool_call).await {
-        Reviewed::Approved => Ok(json!({ "outcome": pass(true).await? })),
+        Reviewed::Approved => {
+            let outcome = pass(true).await?;
+            // the files changed after the card (the digest holds what they were): the approval
+            // does not cover this, Writer opened a new review, and the agent is told so, never
+            // left on a second silent wait or told it was written
+            if review_of(&outcome).is_some() {
+                return Ok(said(false, CHANGED_SINCE_TEXT));
+            }
+            Ok(json!({ "outcome": outcome }))
+        }
         Reviewed::Said { text, ok } => Ok(said(ok, &text)),
         Reviewed::Pending(waiter) => {
             // the call answers "still waiting"; the user's later answer writes the skill and the
@@ -278,6 +287,9 @@ async fn write_waiting(call: Call) -> Result<Value, IpcError> {
         }
     }
 }
+
+/// What the agent hears when the skill's files changed on disk between the card and the write.
+pub(crate) const CHANGED_SINCE_TEXT: &str = "Not written: the skill's files changed since the user approved. Writer asked again in a new review. Don't retry; wait for the user's answer.";
 
 /// A call's answer that is a line, not an outcome (`Reply::Said`).
 fn said(ok: bool, text: &str) -> Value {
@@ -516,7 +528,7 @@ fn late_write_text(tool: &str, name: &str, wrote: Result<Outcome, IpcError>) -> 
             format!("The user approved {tool} of `{name}`. {}", o.sentence(None))
         }
         Ok(_) => format!(
-            "The user approved {tool} of `{name}` but it was not written: the call changed and needs a new review. Call it again."
+            "The user approved {tool} of `{name}` but it was not written: the skill's files changed since the user approved. Writer asked again in a new review; wait for the user's answer."
         ),
         Err(e) => format!(
             "The user approved {tool} of `{name}` but it was not written: {}",
@@ -866,11 +878,20 @@ pub(crate) mod tests {
             h: &Arc<WaitHost>,
             name: &str,
         ) -> std::thread::JoinHandle<Result<Value, IpcError>> {
+            write_call(
+                h,
+                json!({
+                    "chat": "chat-w", crate::ipc::CHAT_KEY_ARG: KEY, "tool": "skill_create",
+                    "name": name, "description": "Use when testing the wait.", "body": "# Demo\n"
+                }),
+            )
+        }
+
+        fn write_call(
+            h: &Arc<WaitHost>,
+            args: Value,
+        ) -> std::thread::JoinHandle<Result<Value, IpcError>> {
             let cmd = COMMANDS.iter().find(|c| c.name == "skills:write").unwrap();
-            let args = json!({
-                "chat": "chat-w", crate::ipc::CHAT_KEY_ARG: KEY, "tool": "skill_create",
-                "name": name, "description": "Use when testing the wait.", "body": "# Demo\n"
-            });
             let call = Call {
                 host: h.clone(),
                 vault: Some(crate::ipc::registry::Vault {
@@ -942,6 +963,40 @@ pub(crate) mod tests {
             };
             assert_eq!(o.status, Status::Written, "{v}");
             assert!(h.vault.join(".agents/skills/wait-ok/SKILL.md").is_file());
+        }
+
+        /// The files changed on disk between the card and the approved pass: nothing is written,
+        /// the agent is told Writer asked again (never "written", never a silent second wait).
+        #[test]
+        fn an_approved_update_whose_files_changed_since_is_told_so_and_writes_nothing() {
+            let (_d, h) = fixture(30_000);
+            let dir = h.vault.join(".agents/skills/wait-up");
+            std::fs::create_dir_all(dir.join("scripts")).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                "---\nname: wait-up\ndescription: Use when testing the wait.\n---\n\nbody\n",
+            )
+            .unwrap();
+            std::fs::write(dir.join("scripts/run.py"), "print('old')\n").unwrap();
+            let call = write_call(
+                &h,
+                json!({
+                    "chat": "chat-w", crate::ipc::CHAT_KEY_ARG: KEY, "tool": "skill_update",
+                    "name": "wait-up", "files": "{\"scripts/run.py\": \"print('new')\\n\"}"
+                }),
+            );
+            let id = waiting_id(&h);
+            std::fs::write(dir.join("scripts/run.py"), "print('other')\n").unwrap();
+            answer(&h, &id, true, CardAnswer::Approved);
+            let v = call.join().unwrap().unwrap();
+            let Reply::Said { ok, text } = reply_of(&v).unwrap() else {
+                panic!("a line: {v}");
+            };
+            assert!(!ok && text == CHANGED_SINCE_TEXT);
+            assert_eq!(
+                std::fs::read_to_string(dir.join("scripts/run.py")).unwrap(),
+                "print('other')\n"
+            );
         }
 
         #[test]

@@ -12,8 +12,15 @@
 // with Turn on and Open as text, nothing is listed in the tree, and `getService` is empty.
 import { defineFeature } from "@/lib/features/registry";
 import { CODE_FILES_RULES } from "@/lib/code-files";
+import { CODE_HIGHLIGHT, type CodeHighlight } from "@/lib/code-highlight";
 import manifest from "../feature.json";
 import { codeFilesRules } from "./rules";
+
+/** Syntax colour for the diff component and the review cards; the parsers load on first use. */
+const codeHighlight: CodeHighlight = {
+  highlighter: (fileName, text) =>
+    import("./lib/highlight").then((m) => m.lineHighlighter(fileName, text)),
+};
 
 export default defineFeature({
   id: manifest.id,
@@ -25,6 +32,9 @@ export default defineFeature({
         load: () => import("./components/code-editor-pane").then((m) => m.CodeEditorPane),
       },
     ],
-    services: [{ id: CODE_FILES_RULES, service: codeFilesRules }],
+    services: [
+      { id: CODE_FILES_RULES, service: codeFilesRules },
+      { id: CODE_HIGHLIGHT, service: codeHighlight },
+    ],
   },
 });

@@ -55,7 +55,7 @@ afterEach(async () => {
 describe("registration", () => {
   it("registers every contribution and removes exactly them on unregister", async () => {
     host.register(codeFiles);
-    expect(counts()).toEqual([1, 1]);
+    expect(counts()).toEqual([1, 2]);
     await host.unregister("code-files");
     expect(counts()).toEqual([0, 0]);
   });
@@ -243,12 +243,16 @@ describe("startup chunk", () => {
     const reached = [...staticGraph(resolve(import.meta.dirname, "../web/index.ts"))].map(rel);
     expect(reached.filter((f) => /components\/code-editor|lib\/code-language/.test(f))).toEqual([]);
     expect(reached.filter((f) => /@codemirror|language-data/.test(f))).toEqual([]);
+    // the highlighter (parsers, language data) is behind an import() the first colouring makes
+    expect(reached.filter((f) => /lib\/highlight/.test(f))).toEqual([]);
   });
 
   for (const entry of [
     "src/components/editor-area/page-kinds/views.tsx",
     "src/components/editor-area/page-kinds/index.ts",
     "src/lib/code-files.ts",
+    "src/lib/code-highlight.ts",
+    "src/components/diff/text-diff-view.tsx",
   ]) {
     it(`${entry} reaches no Code files module statically`, () => {
       const reached = [...staticGraph(resolve(import.meta.dirname, "../../..", entry))].map(rel);
