@@ -25,6 +25,8 @@ export interface ProjectClient {
   make(args: MakeProjectArgs): Promise<ProjectDetail>;
   update(path: string, update: ProjectUpdate): Promise<ProjectDetail>;
   archive(path: string, archived: boolean): Promise<ProjectDetail>;
+  /** Where Archive would move the project; null when it is already in the archive folder. */
+  archiveDestination(path: string): Promise<string | null>;
   inspectFolder(path: string): Promise<FolderInspection>;
   manifest(path: string): Promise<ManifestPreview>;
 }
@@ -44,6 +46,7 @@ export function createProjectClient(): ProjectClient {
     make: (a) => call("agent_make_project", { ...a }),
     update: (path, update) => call("agent_update_project", { path, update }),
     archive: (path, archived) => call("agent_archive_project", { path, archived }),
+    archiveDestination: (path) => call("agent_archive_destination", { path }),
     inspectFolder: (path) => call("agent_inspect_folder", { path }),
     manifest: (path) => call("agent_project_manifest", { path }),
   };

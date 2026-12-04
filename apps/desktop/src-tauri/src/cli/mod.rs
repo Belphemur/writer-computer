@@ -313,8 +313,8 @@ impl<'a> Ctx<'a> {
         Ok(self.index.get_or_init(|| Arc::new(index)))
     }
 
-    /// The folder a search or listing leaves out (`crate::archive`; the features that are on
-    /// answer, `features::cli_search_exclusion`), unless the call passed `archived` or its explicit
+    /// The folder a search or listing leaves out (`crate::archive`; the core
+    /// setting `files.archive-folder`, `archive::cli_setting`), unless the call passed `archived` or its explicit
     /// `scope` folder (`path=`, `folder=`) is inside it.
     pub fn exclude_folder(
         &self,
@@ -325,9 +325,9 @@ impl<'a> Ctx<'a> {
             return Ok(None);
         }
         Ok(crate::archive::scoped(
-            crate::features::cli_search_exclusion(
-                self.env.data_dir().ok().as_deref(),
+            crate::archive::folder(
                 self.root()?,
+                crate::archive::cli_setting(self.env.data_dir().ok().as_deref()).as_deref(),
             ),
             scope,
         ))

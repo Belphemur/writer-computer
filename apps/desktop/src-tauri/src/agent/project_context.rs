@@ -132,7 +132,7 @@ impl FsSourceIndex {
                 let Some(name) = e.file_name().to_str().map(str::to_string) else {
                     continue;
                 };
-                if name.starts_with('.') || name == "node_modules" {
+                if crate::vault_ops::is_hidden_name(&name) {
                     continue;
                 }
                 let child = if rel.is_empty() {

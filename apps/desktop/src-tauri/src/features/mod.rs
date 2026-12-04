@@ -403,78 +403,9 @@ pub trait Feature<R: Runtime>: Send + Sync {
         None
     }
 
-    /// The vault folder this feature keeps out of search and listings, vault-relative (the Agent's
-    /// archive folder, `SPECs/search-spec.md` "Archive"); `None` when it keeps out none. Pure data
-    /// like [`Self::agent_guidance`], asked only while the feature is on, by the app and by the
-    /// `writer` CLI alike through [`search_exclusion`] and [`cli_search_exclusion`]: core names no
-    /// feature and no setting.
-    fn search_exclusion(&self, _ask: &SearchScope<'_>) -> Option<String> {
-        None
-    }
-
     fn manifest(&self) -> Result<Manifest, serde_json::Error> {
         serde_json::from_str(self.manifest_source())
     }
-}
-
-/// What [`Feature::search_exclusion`] is asked.
-pub struct SearchScope<'a> {
-    /// The vault root (canonical).
-    pub root: &'a Path,
-    /// A global setting's raw value by key: the window's settings in the app, the global `config`
-    /// file in the CLI.
-    pub setting: &'a dyn Fn(&str) -> Option<String>,
-}
-
-/// The first answer of the features that are on ([`Feature::search_exclusion`]); `live` says
-/// whether feature `id` is on. A feature that is off is not asked in effect: its answer is
-/// dropped, so nothing is kept out of search while it is off.
-fn first_exclusion<R: Runtime>(
-    features: &[&'static dyn Feature<R>],
-    ask: &SearchScope<'_>,
-    live: impl Fn(&str) -> bool,
-) -> Option<String> {
-    // a feature that is off is never asked (as `guidance::collect` does)
-    features.iter().find_map(|f| {
-        let id = f.manifest().ok()?.id;
-        if !live(&id) {
-            return None;
-        }
-        f.search_exclusion(ask)
-    })
-}
-
-/// The folder search and listings leave out in the app, for the window `label` over `root`: the
-/// answer of a live feature, read from that window's settings at each call so a change applies
-/// to the next search.
-pub fn search_exclusion<R: Runtime>(
-    app: &AppHandle<R>,
-    label: &str,
-    root: &Path,
-) -> Option<String> {
-    let setting = |key: &str| crate::config::global_string(app, label, key);
-    first_exclusion(
-        &registry::<R>(),
-        &SearchScope {
-            root,
-            setting: &setting,
-        },
-        |id| is_live(app, id),
-    )
-}
-
-/// [`search_exclusion`] for the `writer` CLI, which has no app: the global `config` file in
-/// `data_dir` (none: the settings' defaults) and the features' switches in it ([`cli_off`]).
-pub fn cli_search_exclusion(data_dir: Option<&Path>, root: &Path) -> Option<String> {
-    let setting = |key: &str| data_dir.and_then(|d| crate::config::read_global_string(d, key));
-    first_exclusion(
-        &registry::<Wry>(),
-        &SearchScope {
-            root,
-            setting: &setting,
-        },
-        |id| data_dir.is_none_or(|d| cli_off(d, id).is_none()),
-    )
 }
 
 /// Every registered first-party feature, in startup order (teardown runs reversed). A
@@ -1426,46 +1357,6 @@ mod tests {
     use crate::config::ConfigValue;
     use std::sync::Mutex;
     use tauri::test::mock_app;
-
-    /// A feature that keeps a folder out of search, over the fixture's manifest (id `fixture-hello`).
-    struct Excluder;
-    impl Feature<tauri::test::MockRuntime> for Excluder {
-        fn manifest_source(&self) -> &'static str {
-            super::fixture::MANIFEST
-        }
-        fn search_exclusion(&self, ask: &SearchScope<'_>) -> Option<String> {
-            (ask.setting)("fixture.folder").or_else(|| Some("Shelf".into()))
-        }
-    }
-
-    #[test]
-    fn a_search_exclusion_counts_only_while_the_feature_is_on() {
-        let features: [&'static dyn Feature<tauri::test::MockRuntime>; 1] = [&Excluder];
-        let root = std::path::Path::new("/vault");
-        let setting = |k: &str| (k == "fixture.folder").then(|| "Old".to_string());
-        let ask = SearchScope {
-            root,
-            setting: &setting,
-        };
-        assert_eq!(
-            first_exclusion(&features, &ask, |id| id == "fixture-hello").as_deref(),
-            Some("Old")
-        );
-        assert_eq!(first_exclusion(&features, &ask, |_| false), None);
-        let none = |_: &str| None;
-        let ask = SearchScope {
-            root,
-            setting: &none,
-        };
-        assert_eq!(
-            first_exclusion(&features, &ask, |_| true).as_deref(),
-            Some("Shelf")
-        );
-        assert_eq!(
-            first_exclusion::<tauri::test::MockRuntime>(&[], &ask, |_| true),
-            None
-        );
-    }
 
     pub(super) fn settings_with(dir: &std::path::Path, values: &[(&str, bool)]) -> Settings {
         let mut s = Settings::new(dir.to_path_buf()).unwrap();

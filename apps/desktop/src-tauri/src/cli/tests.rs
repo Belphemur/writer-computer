@@ -53,7 +53,21 @@ impl T {
         t.write("Archive/Old.md", "old [[Beta]]\n");
         t.write("tasks.base", BASE);
         t.write(".obsidian/app.json", "{}");
+        // the fixture's own `Archive/` folder is ordinary here: the archive is elsewhere unless a
+        // test asks for the default (`default_archive`)
+        t.set_config("files.archive-folder", "Nowhere");
         t
+    }
+
+    /// The default archive folder (`Archive`): the setting unset.
+    fn default_archive(&self) {
+        let path = self.data.path().join("config");
+        let old = fs::read_to_string(&path).unwrap_or_default();
+        fs::write(
+            path,
+            crate::config::remove_key_from_config("files.archive-folder", &old),
+        )
+        .unwrap();
     }
 
     fn write(&self, rel: &str, content: &str) {
@@ -1973,6 +1987,7 @@ fn make_project(t: &T, rel: &str) {
 #[test]
 fn project_archive_and_unarchive_round_trip_through_the_one_function() {
     let t = T::new();
+    t.default_archive();
     make_project(&t, "Work/Demo");
     assert_eq!(
         t.ok(&["project:archive", "path=Work/Demo"]),
@@ -2007,17 +2022,17 @@ fn project_archive_honours_the_global_setting_and_refuses_bad_input() {
     make_project(&t, "Work/Demo");
     fs::write(
         t.data.path().join("config"),
-        "agent.projects-archive-folder = Old/Stuff\n",
+        "files.archive-folder = Old/Stuff\n",
     )
     .unwrap();
     assert_eq!(
         t.ok(&["project:archive", "path=Work/Demo"]),
-        "Archived Work/Demo -> Old/Stuff/Demo\n"
+        "Archived Work/Demo -> Old/Stuff/Projects/Demo\n"
     );
     // a folder outside the vault, a missing project, a plain folder and a missing path
     fs::write(
         t.data.path().join("config"),
-        "agent.projects-archive-folder = ../out\n",
+        "files.archive-folder = ../out\n",
     )
     .unwrap();
     make_project(&t, "Work/Other");
@@ -2284,6 +2299,7 @@ fn skill_update_text_arrives_unchanged_on_the_shell_route() {
 /// notes (`SPECs/search-spec.md` "Archive").
 fn archive_vault() -> T {
     let t = T::new();
+    t.default_archive();
     t.write(
         "Archive/Projects/Shelf/Shelved.md",
         "shelved [[Beta]] zebrafish\n",
@@ -2308,8 +2324,7 @@ fn an_archived_note_is_left_out_of_search_and_files_unless_archived_is_set() {
         assert!(!out.contains(shelved), "{line:?}: {out}");
     }
     assert!(t.ok(&["search", "query=zebrafish"]).contains("Home2.md"));
-    assert!(!t.ok(&["folders"]).contains("Archive/Projects"));
-    assert!(t.ok(&["folders"]).contains("Archive"));
+    assert!(!t.ok(&["folders"]).contains("Archive"));
     // the `archived` flag brings it back everywhere
     for line in [
         &["search", "query=zebrafish", "archived"][..],
@@ -2330,16 +2345,13 @@ fn an_archived_note_is_left_out_of_search_and_files_unless_archived_is_set() {
         .ok(&["folders", "folder=Archive/Projects"])
         .contains("Archive/Projects/Shelf"));
     for line in [
-        &["search", "query=zebrafish", "path=Archive/Projects"][..],
+        &["search", "query=zebrafish", "path=Archive"][..],
+        &["search", "query=zebrafish", "path=Archive/Projects"],
         &["search", "query=/zebrafish/", "path=Archive/Projects/Shelf"],
-        &["search:context", "query=zebrafish", "path=Archive/Projects"],
+        &["search:context", "query=zebrafish", "path=Archive"],
     ] {
         assert!(t.ok(line).contains(shelved), "{line:?}");
     }
-    // a scope next to it does not
-    assert!(!t
-        .ok(&["search", "query=zebrafish", "path=Archive"])
-        .contains(shelved));
 }
 
 #[test]
@@ -2361,24 +2373,24 @@ fn the_archive_setting_moves_a_note_in_and_out_of_search_without_a_reindex() {
     t.write("Old/Stuff/Gone.md", "gone zebrafish\n");
     let gone = "Old/Stuff/Gone.md";
     assert!(t.ok(&["search", "query=zebrafish"]).contains(gone));
-    t.set_config("agent.projects-archive-folder", "Old/Stuff");
+    t.set_config("files.archive-folder", "Old/Stuff");
     let out = t.ok(&["search", "query=zebrafish"]);
     assert!(!out.contains(gone), "{out}");
     // the old default folder is searchable again
     assert!(out.contains("Archive/Projects/Shelf/Shelved.md"), "{out}");
-    // blank is the default again
-    t.set_config("agent.projects-archive-folder", "\"\"");
+    // unset is the default again
+    t.default_archive();
     assert!(t.ok(&["search", "query=zebrafish"]).contains(gone));
 }
 
 #[test]
-fn with_the_agent_feature_off_nothing_is_archived() {
+fn with_the_agent_feature_off_the_archive_is_still_left_out() {
     let t = archive_vault();
     t.switch("agent", false);
+    let shelved = "Archive/Projects/Shelf/Shelved.md";
+    assert!(!t.ok(&["search", "query=zebrafish"]).contains(shelved));
+    assert!(!t.ok(&["files"]).contains(shelved));
     assert!(t
-        .ok(&["search", "query=zebrafish"])
-        .contains("Archive/Projects/Shelf/Shelved.md"));
-    assert!(t
-        .ok(&["files"])
-        .contains("Archive/Projects/Shelf/Shelved.md"));
+        .ok(&["search", "query=zebrafish", "archived"])
+        .contains(shelved));
 }

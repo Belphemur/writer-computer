@@ -1,38 +1,88 @@
 //! The archive: the one rule for "is this vault path archived", shared by every search and
 //! listing that leaves archived files out (`SPECs/search-spec.md` "Archive").
 //!
-//! The archive folder is the Agent setting `agent.projects-archive-folder`, but core never asks
-//! for it by name: the Agent feature answers [`crate::features::Feature::search_exclusion`] and
-//! `features::search_exclusion_*` hands the app and the `writer` CLI the folder (none while the
-//! feature is off). Archived files stay in the index, so links, backlinks, Bases, tags and the
-//! graph still reach them; only searches ask this rule, at query time, so a change of the setting
-//! changes the next result with no reindex. The rule has three forms of one fact, kept side by
-//! side so they cannot drift: [`is_archived`] for in-memory rows (the name search),
-//! [`not_archived_sql`] for the index's queries, and [`folder`] which turns the setting's raw
-//! value into the folder. [`scoped`] lifts the filter when the caller scoped the search to the
-//! archive itself. Tauri-free.
+//! The archive folder is the core setting `files.archive-folder` (Files & vault, default
+//! `Archive`); it holds archived notes and, under `Projects/`, archived agent projects. It is
+//! left out whether the Agent feature is on or off. Archived files stay in the index, so links,
+//! backlinks, Bases, tags and the graph still reach them; only searches ask this rule, at query
+//! time, so a change of the setting changes the next result with no reindex. The rule has three
+//! forms of one fact, kept side by side so they cannot drift: [`is_archived`] for in-memory rows
+//! (the name search), [`not_archived_sql`] for the index's queries, and [`folder`] which turns
+//! the setting's raw value into the folder ([`resolve`] is the same with the reason it refused).
+//! [`scoped`] lifts the filter when the caller scoped the search to the archive itself.
+//! Tauri-free; the window's setting is read by `commands::archive`, the CLI's by [`cli_setting`].
 
-use crate::agent::project;
 use crate::index::paths::under_folder_sql;
+use crate::vault_ops::{self, VaultOpError};
 use rusqlite::types::Value as SqlValue;
 use std::path::Path;
 
-/// The archive folder for the setting's raw value (blank or absent: the default folder),
-/// vault-relative and confined to the vault, or `None` for a value the settings refuse (outside
-/// the vault, hidden) or a folder that cannot be resolved: nothing is archived then. A folder that
-/// does not exist yet is fine. The path takes the case the disk has when the volume ignores case
-/// (the index holds paths as the disk spells them). Callers reach it through the Agent
-/// feature's [`crate::features::Feature::search_exclusion`], never directly.
-pub fn folder(root: &Path, setting: Option<&str>) -> Option<String> {
-    match project::archive_folder(root, setting) {
-        Ok(f) => Some(f),
-        Err(project::ProjectError::Io(_)) => {
-            // no path or message: either could name the vault
-            log::warn!("archive folder could not be resolved; searching every file");
-            None
-        }
-        Err(_) => None,
+/// The setting that names the archive folder (blank: [`DEFAULT_FOLDER`]).
+pub const SETTING_FOLDER: &str = "files.archive-folder";
+pub const DEFAULT_FOLDER: &str = "Archive";
+
+/// The archive folder for the setting's raw value (blank or absent: the default), confined to the
+/// vault and never hidden. Returns its vault-relative path; the folder need not exist yet. The
+/// path takes the case the disk has when the volume ignores case (the index holds paths as the
+/// disk spells them).
+pub fn resolve(root: &Path, setting: Option<&str>) -> Result<String, VaultOpError> {
+    let rel = vault_ops::confine(&root.canonicalize()?, normalized(setting))?.rel;
+    if vault_ops::has_hidden_segment(&rel) {
+        return Err(VaultOpError::Invalid(format!(
+            "{rel} is a hidden folder; the archive lives in a visible vault folder"
+        )));
     }
+    Ok(rel)
+}
+
+/// [`resolve`] for a search: `None` for a value `resolve` refuses (outside the vault, hidden) or
+/// a folder that cannot be resolved, so nothing is archived then. The refusal is logged once per
+/// distinct value (a search asks at every keystroke), never with the value or a path.
+pub fn folder(root: &Path, setting: Option<&str>) -> Option<String> {
+    let refused = |msg: &str| {
+        if first_refusal(setting) {
+            log::warn!("{msg}");
+        }
+        None
+    };
+    match resolve(root, setting) {
+        Ok(f) => Some(f),
+        // no path or message: either could name the vault
+        Err(VaultOpError::Io(_)) => {
+            refused("archive folder could not be resolved; searching every file")
+        }
+        Err(_) => refused(
+            "archive folder setting is not a visible folder of the vault; nothing is archived",
+        ),
+    }
+}
+
+/// True when `setting` is not the value refused last (kept in memory only: the last one, so a
+/// search that asks at every keystroke logs once and the memory stays one string). Keyed on the
+/// value [`resolve`] reads: trimmed, without the trailing `/`.
+fn first_refusal(setting: Option<&str>) -> bool {
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let key = normalized(setting).to_string();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_deref() == Some(key.as_str()) {
+        return false;
+    }
+    *last = Some(key);
+    true
+}
+
+/// The setting as `resolve` reads it: trimmed, without a trailing `/`, blank meaning the default.
+fn normalized(setting: Option<&str>) -> &str {
+    setting
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_FOLDER)
+}
+
+/// The setting as the global `config` file in `data_dir` holds it: what the `writer` CLI has
+/// (it has no settings layer). None: absent, or no data dir.
+pub fn cli_setting(data_dir: Option<&Path>) -> Option<String> {
+    data_dir.and_then(|d| crate::config::read_global_string(d, SETTING_FOLDER))
 }
 
 /// `rel` (vault-relative, forward slashes) is the archive `folder` or inside it. With no folder
@@ -145,15 +195,33 @@ mod tests {
     fn blank_is_the_default_and_a_refused_setting_archives_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        assert_eq!(folder(&root, None).as_deref(), Some("Archive/Projects"));
-        assert_eq!(
-            folder(&root, Some("  ")).as_deref(),
-            Some("Archive/Projects")
-        );
+        assert_eq!(folder(&root, None).as_deref(), Some("Archive"));
+        assert_eq!(folder(&root, Some("  ")).as_deref(), Some("Archive"));
         assert_eq!(folder(&root, Some("Old/")).as_deref(), Some("Old"));
         assert_eq!(folder(&root, Some("../out")), None);
         // a hidden folder is refused, so nothing is archived
         assert_eq!(folder(&root, Some(".hidden/Archive")), None);
+        assert_eq!(folder(&root, Some("A/node_modules")), None);
+        for bad in ["../out", ".hidden/x", "A/.obsidian", "A/../../out"] {
+            assert!(
+                matches!(resolve(&root, Some(bad)), Err(VaultOpError::Invalid(_))),
+                "{bad}"
+            );
+        }
+        assert!(resolve(&root, Some(root.parent().unwrap().to_str().unwrap())).is_err());
+    }
+
+    #[test]
+    fn a_refused_value_is_reported_once_however_often_it_is_asked() {
+        // distinct to this test: the record is process-wide
+        let v = Some("../refused-once-test");
+        assert!(first_refusal(v));
+        assert!(!first_refusal(v));
+        // the same value as `resolve` reads it: spaces and a trailing slash do not make a new one
+        assert!(!first_refusal(Some("  ../refused-once-test/ ")));
+        // only the last one is kept: another value is new, and the first is new again after it
+        assert!(first_refusal(Some("../another-refused-test")));
+        assert!(first_refusal(v));
     }
 
     #[test]

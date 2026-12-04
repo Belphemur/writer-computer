@@ -205,13 +205,6 @@ impl<R: Runtime> Feature<R> for Agent {
         Some(Box::new(bindings::builder::<R>().invoke_handler()))
     }
 
-    /// The archive folder (setting `agent.projects-archive-folder`) is kept out of search while
-    /// the Agent is on (`SPECs/search-spec.md` "Archive").
-    fn search_exclusion(&self, ask: &features::SearchScope<'_>) -> Option<String> {
-        let setting = (ask.setting)(crate::agent::project::SETTING_ARCHIVE_FOLDER);
-        crate::archive::folder(ask.root, setting.as_deref())
-    }
-
     /// `project:archive` and `project:unarchive`.
     fn cli_commands(&self) -> &'static [CommandSpec] {
         cli::COMMANDS

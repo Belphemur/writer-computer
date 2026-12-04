@@ -133,9 +133,10 @@ pub async fn agent_archive_project<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<ProjectDetail, AppError> {
     let root = root_of(&app, &webview)?;
-    let setting = archive_folder_setting(&app, webview.label());
+    let setting = crate::commands::archive::setting(&app, webview.label());
     blocking(move || {
-        let folder = project::archive_folder(&root, setting.as_deref()).map_err(map_err)?;
+        let folder =
+            crate::archive::resolve(&root, setting.as_deref()).map_err(|e| map_err(e.into()))?;
         if let Some(sessions) = super::super::sessions_if_started(&app) {
             let cwd = project::resolve_cwd(&root, Some(&path)).map_err(map_err)?;
             sessions
@@ -158,9 +159,24 @@ pub async fn agent_archive_project<R: Runtime>(
     .await
 }
 
-/// `agent.projects-archive-folder` as the window's settings hold it (blank: the default).
-fn archive_folder_setting<R: Runtime>(app: &tauri::AppHandle<R>, label: &str) -> Option<String> {
-    crate::config::global_string(app, label, project::SETTING_ARCHIVE_FOLDER)
+/// The folder Archive would move the project into (`<archive folder>/Projects`), or `null` when
+/// the project is already inside the archive folder and Archive only marks it. Shown by the
+/// Archive dialog, so the web keeps no copy of the rule.
+#[tauri::command]
+#[specta::specta]
+pub async fn agent_archive_destination<R: Runtime>(
+    path: String,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+) -> Result<Option<String>, AppError> {
+    let root = root_of(&app, &webview)?;
+    let setting = crate::commands::archive::setting(&app, webview.label());
+    blocking(move || {
+        let folder =
+            crate::archive::resolve(&root, setting.as_deref()).map_err(|e| map_err(e.into()))?;
+        project::archive_destination(&root, &path, &folder).map_err(map_err)
+    })
+    .await
 }
 
 /// What "Make project" would do to a folder, for the dialog's convert mode.

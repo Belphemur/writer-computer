@@ -341,6 +341,17 @@
       "default": ""
     },
     {
+      "key": "files.archive-folder",
+      "label": "Archive Folder",
+      "description": "Vault folder for archived notes and projects. Left out of search, Quick Open and @; links still work.",
+      "category": "Files",
+      "type": "string",
+      "normalize": "trim",
+      "placeholder": "Archive",
+      "scope": "global",
+      "default": "Archive"
+    },
+    {
       "key": "files.insert-final-newline",
       "label": "Insert Final Newline",
       "description": "Ensure files end with a newline when saving",

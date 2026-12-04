@@ -14,7 +14,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         ..cmd!(
             "project:archive",
             "Agent",
-            "Archive an agent project: flag it and move its folder into the archive folder (setting agent.projects-archive-folder, default Archive/Projects)",
+            "Archive an agent project: flag it and move its folder into Projects under the archive folder (setting files.archive-folder, default Archive)",
             &[req("path", "vault-relative project folder, e.g. Projects/Client")],
             NO_FLAGS,
             NO_FORMATS,

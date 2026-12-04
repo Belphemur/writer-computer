@@ -80,7 +80,7 @@ pub async fn fuzzy_search(
                     kinds: kinds.filter(|k| !k.is_empty()),
                     exclude_folder: name_exclusion(
                         archived,
-                        crate::features::search_exclusion(&app, webview.label(), index.root()),
+                        crate::commands::archive::folder(&app, webview.label(), index.root()),
                     ),
                     ..NameFilter::default()
                 },

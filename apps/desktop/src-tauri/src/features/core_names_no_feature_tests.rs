@@ -1,6 +1,6 @@
 //! Core names no feature: outside `features/`, no code asks whether one feature in particular is
 //! on (`is_live(app, "agent")`, `cli_enabled(dir, "agent")`). Core asks the feature (a trait
-//! method such as [`crate::features::Feature::search_exclusion`], a point, a registry) and the
+//! method such as [`crate::features::Feature::agent_guidance`], a point, a registry) and the
 //! feature's own off state does the rest, so core keeps working with any feature removed.
 //! A call that takes a variable (a loop over the registry, the CLI's `spec.feature`) is fine;
 //! a string literal is the smell.

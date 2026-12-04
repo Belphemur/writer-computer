@@ -251,6 +251,7 @@ export interface AgentCommands {
   >;
   agent_update_project: Command<"agent_update_project", { path: string; update: ProjectUpdate }>;
   agent_archive_project: Command<"agent_archive_project", { path: string; archived: boolean }>;
+  agent_archive_destination: Command<"agent_archive_destination", { path: string }>;
   agent_inspect_folder: Command<"agent_inspect_folder", { path: string }>;
   agent_project_manifest: Command<"agent_project_manifest", { path: string }>;
 }

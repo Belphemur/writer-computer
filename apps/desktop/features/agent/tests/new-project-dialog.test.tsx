@@ -75,6 +75,7 @@ function fakeClient(over: Partial<ProjectClient> = {}) {
       },
       text: "",
     })),
+    archiveDestination: vi.fn(async () => null),
     ...over,
   } satisfies ProjectClient;
   return client;

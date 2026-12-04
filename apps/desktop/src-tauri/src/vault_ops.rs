@@ -224,6 +224,18 @@ pub fn confine(root: &Path, input: &str) -> Result<Confined, VaultOpError> {
     )
 }
 
+/// A vault-relative path with a dot segment or `node_modules`: Writer's index, sidebar and the
+/// `writer` CLI skip it, so a folder meant to be listed (a project, the archive) cannot be there.
+pub fn has_hidden_segment(rel: &str) -> bool {
+    rel.split('/').any(is_hidden_name)
+}
+
+/// One path segment Writer hides: a dot name or `node_modules` (the per-name form of
+/// [`has_hidden_segment`], for directory walks).
+pub fn is_hidden_name(name: &str) -> bool {
+    name.starts_with('.') || name == "node_modules"
+}
+
 /// [`confine`] without the protected folders (`.obsidian`): for a caller that has already
 /// authorized the path (`authorize_path`) and moves a file there on purpose, such as a plugin's
 /// own data file. Still refuses `..`, a path outside the vault, a link out of it and `.git`.

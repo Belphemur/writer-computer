@@ -11,6 +11,7 @@
   },
   "rust": {
     "commands": [
+      "agent_archive_destination",
       "agent_archive_project",
       "agent_auto_title",
       "agent_branch_summary",

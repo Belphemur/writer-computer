@@ -449,7 +449,7 @@ pub async fn index_search(
             return Err(AppError::Io(INDEX_BUILDING_MESSAGE.into()));
         }
         let mut options = request.options;
-        let exclusion = crate::features::search_exclusion(&app, webview.label(), index.root());
+        let exclusion = crate::commands::archive::folder(&app, webview.label(), index.root());
         apply_exclusion(&mut options, exclusion);
         if options.recency {
             options.opened = crate::commands::recents::opened_under(&app, index.root());

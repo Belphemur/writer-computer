@@ -85,6 +85,7 @@ function client(over: Partial<ProjectClient> = {}): ProjectClient {
       text: "",
     })),
     archive: vi.fn(async () => archived),
+    archiveDestination: vi.fn(async () => "Archive/Projects"),
     ...over,
   } as unknown as ProjectClient;
 }
@@ -285,6 +286,41 @@ describe("Archive confirmation modal", () => {
     expect(dialog()!.textContent).toContain("Acme");
     expect(dialog()!.textContent).toContain("Archive/Projects");
     expect(dialog()!.querySelector("button[aria-busy]")).toBe(document.activeElement);
+  });
+
+  it("shows the destination the backend gives, never a copy of the rule", async () => {
+    const c = await renderDialog(client({ archiveDestination: vi.fn(async () => "Old/Projects") }));
+    await ask();
+    expect(c.archiveDestination).toHaveBeenCalledWith("Projects/Acme");
+    expect(dialog()!.textContent).toContain("to Old/Projects ");
+    expect(dialog()!.textContent).not.toContain("//");
+  });
+
+  it("says something neutral while the destination loads, never Moves or Marks", async () => {
+    await renderDialog(
+      client({ archiveDestination: vi.fn(() => new Promise<string | null>(() => {})) }),
+    );
+    await ask();
+    const t = dialog()!.textContent!;
+    expect(t).toContain("Archives");
+    expect(t).not.toContain("Moves");
+    expect(t).not.toContain("Marks");
+  });
+
+  it("shows the error when the destination cannot be read", async () => {
+    await renderDialog(
+      client({ archiveDestination: vi.fn(async () => Promise.reject(new Error("no archive"))) }),
+    );
+    await ask();
+    expect(dialog()!.querySelector('[role="alert"]')!.textContent).toBe("no archive");
+    expect(dialog()!.textContent).not.toContain("Moves");
+  });
+
+  it("says it only marks a project that is already inside the archive folder", async () => {
+    await renderDialog(client({ archiveDestination: vi.fn(async () => null) }));
+    await ask();
+    expect(dialog()!.textContent).toContain("already in the archive folder");
+    expect(dialog()!.textContent).not.toContain("Moves");
   });
 
   it("Cancel and Escape close it and do nothing", async () => {

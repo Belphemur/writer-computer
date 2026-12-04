@@ -105,6 +105,7 @@ const FULL: { [K in keyof AgentCommands]: AgentArgs<K> } = {
   },
   agent_update_project: { path: "p", update: {} },
   agent_archive_project: { path: "p", archived: true },
+  agent_archive_destination: { path: "p" },
   agent_inspect_folder: { path: "p" },
   agent_project_manifest: { path: "p" },
 };

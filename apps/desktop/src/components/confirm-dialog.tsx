@@ -5,7 +5,7 @@ const BUTTON =
   "h-8 rounded-lg px-3 text-[13px] text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)] disabled:opacity-50";
 const CONFIRM = "h-8 rounded-lg px-3 text-[13px] font-medium text-white disabled:opacity-50";
 
-function describe(error: unknown): string {
+export function describe(error: unknown): string {
   if (error instanceof Error) return error.message;
   if (typeof error === "string") return error;
   return "Something went wrong.";

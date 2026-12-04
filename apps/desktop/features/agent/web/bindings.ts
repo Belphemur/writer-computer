@@ -217,6 +217,12 @@ export const commands = {
 	 *  while a chat of it runs a turn or waits on a permission. Returns the project at its new path.
 	 */
 	agentArchiveProject: (path: string, archived: boolean, options?: InvokeOptions) => __TAURI_INVOKE<ProjectDetail>("plugin:agent|agent_archive_project", { path, archived }, options),
+	/**
+	 *  The folder Archive would move the project into (`<archive folder>/Projects`), or `null` when
+	 *  the project is already inside the archive folder and Archive only marks it. Shown by the
+	 *  Archive dialog, so the web keeps no copy of the rule.
+	 */
+	agentArchiveDestination: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("plugin:agent|agent_archive_destination", { path }, options),
 	agentInspectFolder: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<FolderInspection>("plugin:agent|agent_inspect_folder", { path }, options),
 	agentProjectManifest: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<ManifestPreview>("plugin:agent|agent_project_manifest", { path }, options),
 };

@@ -725,7 +725,7 @@ pub fn all_chat_dirs(root: &Path) -> Vec<PathBuf> {
             let Some(name) = name.to_str() else { continue };
             if name == PROJECT_CHATS_DIR {
                 out.push(entry.path());
-            } else if name.starts_with('.') || name == "node_modules" {
+            } else if crate::vault_ops::is_hidden_name(name) {
                 continue;
             } else if depth < MAX_WALK_DEPTH {
                 stack.push((entry.path(), depth + 1));

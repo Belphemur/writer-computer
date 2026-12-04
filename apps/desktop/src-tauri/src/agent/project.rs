@@ -31,10 +31,9 @@ pub const KEY_ARCHIVED: &str = "copilot-project-archived-at";
 /// Where an archived project lived before the move (vault-relative folder), so Unarchive can put
 /// it back. Writer's own key; Copilot ignores it.
 pub const KEY_ARCHIVED_FROM: &str = "writer-project-archived-from";
-/// The setting behind the archive folder (`features/agent/settings.schema.json`) and its default;
-/// a blank value means the default.
-pub const SETTING_ARCHIVE_FOLDER: &str = "agent.projects-archive-folder";
-pub const DEFAULT_ARCHIVE_FOLDER: &str = "Archive/Projects";
+/// The folder of the archive (core setting `files.archive-folder`, [`crate::archive`]) that
+/// Archive moves a project into: `<archive folder>/Projects/<name>`.
+pub const ARCHIVE_SUBFOLDER: &str = "Projects";
 pub const KEY_INCLUSIONS: &str = "copilot-project-inclusions";
 pub const KEY_EXCLUSIONS: &str = "copilot-project-exclusions";
 pub const KEY_WEB_URLS: &str = "copilot-project-web-urls";
@@ -247,10 +246,7 @@ pub fn sanitize_name(name: &str) -> Res<String> {
 /// A folder the agent can use as a project is visible: Writer's index, sidebar and the
 /// `writer` CLI skip dot segments, so a project there would never be listed.
 fn reject_hidden(rel: &str) -> Res<()> {
-    if rel
-        .split('/')
-        .any(|s| s.starts_with('.') || s == "node_modules")
-    {
+    if vault_ops::has_hidden_segment(rel) {
         return Err(ProjectError::Invalid(format!(
             "{rel} is a hidden folder; projects live in visible vault folders"
         )));
@@ -611,7 +607,7 @@ pub fn list(root: &Path, include_archived: bool) -> Res<Vec<ProjectDetail>> {
                 continue;
             };
             if ft.is_dir() {
-                if name.starts_with('.') || name == "node_modules" {
+                if crate::vault_ops::is_hidden_name(&name) {
                     continue;
                 }
                 if depth < MAX_DEPTH {
@@ -1059,14 +1055,33 @@ pub fn update(root: &Path, rel: &str, up: &ProjectUpdate, now_ms: i64) -> Res<Pr
 // -------------------------------------------------------------------------------------------
 // Archive
 
-/// The archive folder from the setting's raw value (blank or absent: the default), confined to
-/// the vault and never hidden. Returns its vault-relative path; the folder need not exist yet.
-pub fn archive_folder(root: &Path, setting: Option<&str>) -> Res<String> {
-    let raw = setting
-        .map(|s| s.trim().trim_end_matches('/'))
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_ARCHIVE_FOLDER);
-    Ok(confine_dir(&root.canonicalize()?, raw)?.rel)
+/// Where Archive moves a project of the archive folder `archive_folder`: its `Projects`
+/// subfolder. The one place that joins them.
+fn archive_target(archive_folder: &str) -> String {
+    format!("{archive_folder}/{ARCHIVE_SUBFOLDER}")
+}
+
+/// The one plan of Archive for the project folder `c_rel`: the folder it moves into, or `None`
+/// when it is already inside the archive folder (Archive then only marks it). Refused when the
+/// archive folder is inside the project (it would move into itself). Both [`archive`] and
+/// [`archive_destination`] ask it, so the dialog never promises what Archive refuses.
+fn archive_plan(c_rel: &str, archive_folder: &str) -> Res<Option<String>> {
+    if crate::archive::within(c_rel, archive_folder) {
+        return Ok(None);
+    }
+    if crate::archive::within(archive_folder, c_rel) {
+        return Err(ProjectError::Invalid(format!(
+            "the archive folder {archive_folder} is inside {c_rel}"
+        )));
+    }
+    Ok(Some(archive_target(archive_folder)))
+}
+
+/// What Archive would do with the project in folder `rel`: [`archive_plan`]. What the Archive
+/// dialog shows.
+pub fn archive_destination(root: &Path, rel: &str, archive_folder: &str) -> Res<Option<String>> {
+    let c = confine_dir(&root.canonicalize()?, rel)?;
+    archive_plan(&c.rel, archive_folder)
 }
 
 /// `name`, else `name 2`, `name 3`, ... : the first that does not exist in `parent` (a dangling
@@ -1145,11 +1160,11 @@ fn move_project(
 /// Archive (`archived = true`) or restore the project in folder `rel`. The one function behind
 /// the app and the `writer project:archive` / `project:unarchive` commands (ADR "archive agent
 /// projects by moving their folder"). `archive_folder` is the vault-relative archive folder
-/// ([`archive_folder`]).
+/// ([`crate::archive::resolve`]); a project is moved into its `Projects` subfolder.
 ///
 /// Archive sets `copilot-project-archived-at` (the one "archived" test, also Copilot's) and
-/// `writer-project-archived-from`, then moves the folder into the archive folder; a project
-/// already inside it is only flagged. Unarchive moves it back to `writer-project-archived-from`
+/// `writer-project-archived-from`, then moves the folder into `<archive folder>/Projects`; a
+/// project already anywhere inside the archive folder is only flagged. Unarchive moves it back to `writer-project-archived-from`
 /// (a project of the archive folder without that key goes to the vault root; one outside the
 /// archive folder is only unflagged) and removes both keys. The caller makes sure no chat of the
 /// project is running (`AgentSessions::stop_idle_in`). Returns the project at its new path.
@@ -1174,17 +1189,12 @@ pub fn archive(
         if detail.info.archived_at.is_none() {
             next = set(&next, KEY_ARCHIVED, Json::from(now_ms))?;
         }
-        if in_archive {
-            (next, None)
-        } else {
-            if crate::archive::within(archive_folder, &c.rel) {
-                return Err(ProjectError::Invalid(format!(
-                    "the archive folder {archive_folder} is inside {}",
-                    c.rel
-                )));
+        match archive_plan(&c.rel, archive_folder)? {
+            None => (next, None),
+            Some(target) => {
+                let next = set(&next, KEY_ARCHIVED_FROM, Json::from(c.rel.clone()))?;
+                (next, Some((target, name)))
             }
-            let next = set(&next, KEY_ARCHIVED_FROM, Json::from(c.rel.clone()))?;
-            (next, Some((archive_folder.to_string(), name)))
         }
     } else {
         let from = text_value(props_map(&text)?.get(KEY_ARCHIVED_FROM));
@@ -1732,7 +1742,7 @@ custom: value\n---\nfree notes\n";
         .is_err());
     }
 
-    const ARCH: &str = DEFAULT_ARCHIVE_FOLDER;
+    const ARCH: &str = crate::archive::DEFAULT_FOLDER;
 
     fn archive_to_default(root: &Path, rel: &str, archived: bool, now: i64) -> Res<ProjectDetail> {
         archive(root, None, rel, archived, ARCH, now)
@@ -1895,27 +1905,47 @@ custom: value\n---\nfree notes\n";
     }
 
     #[test]
-    fn the_archive_folder_setting_is_confined_and_never_hidden() {
+    fn a_project_is_archived_into_projects_under_the_archive_folder() {
         let (_d, root) = vault();
-        assert_eq!(archive_folder(&root, None).unwrap(), "Archive/Projects");
+        create(&root, &req("Arc"), NOW).unwrap();
+        create(&root, &req("Two"), NOW).unwrap();
+        let p = archive(&root, None, "Projects/Arc", true, "Old/Stuff", NOW + 1).unwrap();
+        assert_eq!(p.info.path, "Old/Stuff/Projects/Arc");
+        // a project elsewhere in the archive folder is only flagged, not moved
+        std::fs::create_dir_all(root.join("Old/Stuff/Notes")).unwrap();
+        std::fs::rename(root.join("Projects/Two"), root.join("Old/Stuff/Notes/Two")).unwrap();
+        let p = archive(
+            &root,
+            None,
+            "Old/Stuff/Notes/Two",
+            true,
+            "Old/Stuff",
+            NOW + 2,
+        )
+        .unwrap();
+        assert_eq!(p.info.path, "Old/Stuff/Notes/Two");
+        assert_eq!(p.info.archived_at, Some(NOW + 2));
+    }
+
+    #[test]
+    fn the_destination_is_projects_under_the_archive_folder_or_none_inside_it() {
+        let (_d, root) = vault();
+        create(&root, &req("Arc"), NOW).unwrap();
+        let dest = |rel: &str, f: &str| archive_destination(&root, rel, f).unwrap();
         assert_eq!(
-            archive_folder(&root, Some("  ")).unwrap(),
-            "Archive/Projects"
+            dest("Projects/Arc", "Old/Stuff").as_deref(),
+            Some("Old/Stuff/Projects")
         );
-        assert_eq!(
-            archive_folder(&root, Some("Old/Stuff/")).unwrap(),
-            "Old/Stuff"
-        );
-        for bad in ["../out", ".hidden/x", "A/.obsidian", "A/../../out"] {
-            assert!(
-                matches!(
-                    archive_folder(&root, Some(bad)),
-                    Err(ProjectError::Invalid(_))
-                ),
-                "{bad}"
-            );
-        }
-        assert!(archive_folder(&root, Some(root.parent().unwrap().to_str().unwrap())).is_err());
+        assert_eq!(dest("Archive/Projects/Arc", "Archive"), None);
+        assert_eq!(dest("Archive/Notes/Arc", "Archive"), None);
+        // the archive folder inside the project: refused, as Archive refuses it
+        assert!(matches!(
+            archive_destination(&root, "Projects/Arc", "Projects/Arc/old"),
+            Err(ProjectError::Invalid(_))
+        ));
+        // the folder `archive` really moves into is the one shown
+        let moved = archive(&root, None, "Projects/Arc", true, "Old/Stuff", NOW + 1).unwrap();
+        assert_eq!(moved.info.path, "Old/Stuff/Projects/Arc");
     }
 
     #[test]

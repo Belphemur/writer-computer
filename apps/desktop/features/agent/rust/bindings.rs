@@ -75,6 +75,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             projects::agent_make_project::<Wry>,
             projects::agent_update_project::<Wry>,
             projects::agent_archive_project::<Wry>,
+            projects::agent_archive_destination::<Wry>,
             projects::agent_inspect_folder::<Wry>,
             projects::agent_project_manifest::<Wry>,
         ])

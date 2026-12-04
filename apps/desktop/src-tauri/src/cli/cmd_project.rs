@@ -16,11 +16,8 @@ fn run(ctx: &Ctx, args: &Args, archived: bool) -> Result<String, CliError> {
     let root = ctx.root()?;
     let path = args.require("path")?;
     // the app's setting, read from the global config file (the CLI has no settings layer)
-    let setting =
-        ctx.env.data_dir().ok().and_then(|dir| {
-            crate::config::read_global_string(&dir, project::SETTING_ARCHIVE_FOLDER)
-        });
-    let folder = project::archive_folder(root, setting.as_deref()).map_err(fail)?;
+    let setting = crate::archive::cli_setting(ctx.env.data_dir().ok().as_deref());
+    let folder = crate::archive::resolve(root, setting.as_deref()).map_err(|e| fail(e.into()))?;
     let from = ctx.confine(path)?.rel;
     let moved = project::archive(
         root,
