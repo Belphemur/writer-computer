@@ -557,12 +557,13 @@ body.tree-dragging [data-tree-path] {
 }
 
 /* The opaque surface of CodeMirror's lint tooltip (spelling, lint: a compact card, design.md
-   section 5); its card layout is `lint-tooltip-theme.ts`. In `@layer components` with
+   section 5); its card layout is `lint-tooltip-theme.ts`. CodeMirror puts `cm-tooltip-lint` on an
+   inner `ul`, so the surface is the `.cm-tooltip` that holds it (`:has(> ...)`). In `@layer components` with
    `!important`: CodeMirror's base theme paints `.cm-tooltip` light from an unlayered sheet, and an
    Obsidian plugin's `!important` lives in the later `plugins` layer; for important declarations an
    earlier layer wins over a later one and over unlayered ones, so this beats both. */
 @layer components {
-  .cm-tooltip.cm-tooltip-lint {
+  .cm-tooltip:has(> .cm-tooltip-lint) {
     background: var(--bg-base) !important;
     color: var(--text-primary) !important;
     border: 1px solid var(--border-color) !important;
