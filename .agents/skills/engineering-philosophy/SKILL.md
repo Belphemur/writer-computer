@@ -7,6 +7,17 @@ description: Writer's coding philosophy, applied to every code change and review
 
 The order is the rule. When two principles disagree, the earlier one wins. This applies to Rust and TypeScript, app code and tests, and to code written by agents.
 
+## Why this comes first
+
+Writer is a large codebase (Rust core, TypeScript web, built-in features, CLI, agent backends) worked on by people and by many agents in parallel. Every shortcut that is cheap in one change is paid for in all the later ones:
+
+- **Duplicated knowledge drifts.** Two copies of a rule get fixed one at a time, and the bug comes back from the copy nobody remembered. Agents copy what they see, so one copy becomes five.
+- **A structure that needs edits in several files per new case** turns every feature into a risky multi-file change and every review into a hunt. Registries and traits make the next case one entry.
+- **Code that cannot be tested in isolation** hides regressions behind Tauri, the disk or a process. Boundaries make the core provable.
+- **Cleverness and speculation** cost every future reader, and an abstraction built for a case that does not exist is one more thing to keep consistent.
+
+So the rule is not taste: it is how the code stays changeable. Proper architecture here means one owner per piece of knowledge, extension by registry or trait, and side effects at the boundary. Skipping this skill to go faster is the slow path.
+
 ## 1. DRY (highest priority): one source of truth for every piece of knowledge
 
 DRY is about **knowledge**, not text. A rule, a constant, a type, a protocol shape, a mapping, a validation or a UI pattern must live in exactly one place; everything else derives from it.
@@ -41,6 +52,17 @@ DRY is about **knowledge**, not text. A rule, a constant, a type, a protocol sha
 3. **Check the shape.** Does adding this case touch more than one file? Is there a per-case branch? Is a module doing two jobs? Fix the structure, then add the case.
 4. **Then simplify.** Remove indirection that no longer earns its keep.
 5. **In review, flag in this order:** duplication of knowledge (DRY), then structural violations (SOLID), then needless complexity (KISS). Report findings with the file, the duplicated or violated thing and the single place it should live.
+
+## Red flags (stop and restructure)
+
+| You are about to...                               | Do instead                                                  |
+| ------------------------------------------------- | ----------------------------------------------------------- |
+| copy a block "and tweak it"                       | find the owner, generalize it, call it from both places     |
+| add a case that touches 2+ files                  | add the registry or table first, then one entry             |
+| add a branch on a kind, id or name in shared code | move the difference into the registry entry or trait        |
+| keep a Rust and a TS copy of one rule             | one shared data file or generated type, plus a drift test   |
+| add an abstraction for a case that does not exist | write the plain code; extract at the second real occurrence |
+| reach into Tauri, disk or a clock from core logic | inject it behind a trait or function at the boundary        |
 
 ## When the principles seem to conflict
 
