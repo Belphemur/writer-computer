@@ -101,10 +101,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         feature: FEATURE,
         agent_only: true,
         gate: Some(sandbox_gate),
-        shell_forms: &[
-            "writer ask_user_for_secret name=… reason=…",
-            "writer ask_user_for_secret secrets=- <<'EOF' … EOF",
-        ],
+        shell_forms: &[&["name", "reason"], &["secrets"]],
         ..cmd!(
             "ask_user_for_secret",
             "Python",

@@ -177,6 +177,7 @@ pub(crate) mod tests {
     use crate::ipc::{ChatHandle, RunApproval, ToolRoute};
     use crate::plugin_secrets::PluginSecrets;
     use crate::pysandbox::testkit::Keychain;
+    use serde_json::json;
     use std::fs;
     use std::sync::{Arc, OnceLock};
     use std::time::Instant;
@@ -238,6 +239,14 @@ pub(crate) mod tests {
         limit: std::time::Duration,
         /// What `tool_limit` answers: no route limit unless a test sets one.
         route_limit: std::sync::Mutex<Option<std::time::Duration>>,
+        /// How often the chat was told an approved run began after its call ended.
+        lost: std::sync::atomic::AtomicUsize,
+        /// Calls of `id()` so far; the one numbered `hold_at` (when not 0) waits for `released`
+        /// and says it is `held`, so a test can stop a call at a known step.
+        ids: std::sync::atomic::AtomicUsize,
+        hold_at: std::sync::atomic::AtomicUsize,
+        held: std::sync::atomic::AtomicBool,
+        released: std::sync::atomic::AtomicBool,
     }
 
     impl Chat {
@@ -248,12 +257,26 @@ pub(crate) mod tests {
                 signals: Default::default(),
                 limit,
                 route_limit: Default::default(),
+                lost: Default::default(),
+                ids: Default::default(),
+                hold_at: Default::default(),
+                held: Default::default(),
+                released: Default::default(),
             })
         }
     }
 
     impl ChatHandle for Chat {
         fn id(&self) -> String {
+            use std::sync::atomic::Ordering::SeqCst;
+            let n = self.ids.fetch_add(1, SeqCst) + 1;
+            if n == self.hold_at.load(SeqCst) {
+                self.held.store(true, SeqCst);
+                let start = Instant::now();
+                while !self.released.load(SeqCst) && start.elapsed().as_secs() < 20 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
             "chat-1".into()
         }
         fn project(&self) -> PathBuf {
@@ -285,6 +308,9 @@ pub(crate) mod tests {
         }
         fn count_secret_prompt(&self) -> Result<(), String> {
             Ok(())
+        }
+        fn note_run_lost(&self) {
+            self.lost.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -714,6 +740,155 @@ pub(crate) mod tests {
         assert_eq!(first_line(&done.text), RAN_AS);
         assert!(done.text.contains("hello"), "{}", done.text);
         assert!(review_id(&done.text).is_none(), "no card is left open");
+    }
+
+    /// `skills:run` itself (`run_checked`, what the command calls once it has the chat): approved
+    /// during the wait, the run happens in the same call and the report comes back in it.
+    #[test]
+    fn skills_run_approved_during_the_wait_returns_the_report_in_the_same_call() {
+        shared();
+        let h = host(false, true);
+        skill(&h.vault, "", SCRIPT);
+        let chat = Chat::new(&h.vault, std::time::Duration::from_secs(30));
+        let args = RunArgs::parse(
+            json!({"skill": "echoer", "script": "scripts/run.py"})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        let (host, root, handle): (Arc<dyn crate::ipc::Host>, _, Arc<dyn ChatHandle>) =
+            (h.clone(), h.vault.clone(), chat.clone());
+        let call = std::thread::spawn(move || {
+            tauri::async_runtime::block_on(run_checked(
+                &host,
+                root,
+                handle,
+                ToolRoute::Agent,
+                None,
+                args,
+            ))
+        });
+        approve_during_the_wait(&h, &chat);
+        let v = call.join().unwrap().unwrap();
+        let Reply::Ran { ok, text, .. } = reply_of(&v).unwrap() else {
+            panic!("a run: {v}");
+        };
+        assert!(ok && text.contains("hello"), "{text}");
+        assert_eq!(
+            chat.lost.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the call returned its report"
+        );
+    }
+
+    /// The caller ends after the approval while the run goes on: the chat is told once.
+    #[test]
+    fn a_skill_run_whose_caller_ends_after_the_approval_tells_the_chat_once() {
+        shared();
+        let h = host(false, true);
+        let marker = h.vault.join("started");
+        skill(
+            &h.vault,
+            "",
+            &format!("touch {}; sleep 2\n", marker.display()),
+        );
+        let chat = Chat::new(&h.vault, std::time::Duration::from_secs(30));
+        let args = RunArgs::parse(
+            json!({"skill": "echoer", "script": "scripts/run.py"})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        let (host, root, handle): (Arc<dyn crate::ipc::Host>, _, Arc<dyn ChatHandle>) =
+            (h.clone(), h.vault.clone(), chat.clone());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut set = tokio::task::JoinSet::new();
+            set.spawn(async move {
+                run_checked(&host, root, handle, ToolRoute::Agent, None, args).await
+            });
+            while chat.signals.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            // approved on the card, then the user's answer reaches the waiting call
+            let id = chat
+                .waited
+                .lock()
+                .unwrap()
+                .first()
+                .cloned()
+                .expect("a card");
+            approve(&h, &id, false);
+            let tx = chat.signals.lock().unwrap().pop().unwrap();
+            tx.send(crate::ipc::CardAnswer::Approved).unwrap();
+            let start = Instant::now();
+            while !marker.exists() {
+                assert!(start.elapsed().as_secs() < 20, "the run did not start");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            set.abort_all();
+            while set.join_next().await.is_some() {}
+            assert_eq!(chat.lost.load(std::sync::atomic::Ordering::SeqCst), 1);
+        });
+    }
+
+    /// The caller ends after the approval but before the run is reached (the second look at the
+    /// call is still deciding): nothing ran, so no note is sent.
+    #[test]
+    fn a_caller_that_ends_during_the_second_decision_sends_no_note() {
+        use std::sync::atomic::Ordering::SeqCst;
+        shared();
+        let h = host(false, true);
+        skill(&h.vault, "", "echo hi\n");
+        let chat = Chat::new(&h.vault, std::time::Duration::from_secs(30));
+        // id() is asked by the first decision, the wait, then the second decision
+        chat.hold_at.store(3, SeqCst);
+        let args = RunArgs::parse(
+            json!({"skill": "echoer", "script": "scripts/run.py"})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        let (host, root, handle): (Arc<dyn crate::ipc::Host>, _, Arc<dyn ChatHandle>) =
+            (h.clone(), h.vault.clone(), chat.clone());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut set = tokio::task::JoinSet::new();
+            set.spawn(async move {
+                run_checked(&host, root, handle, ToolRoute::Agent, None, args).await
+            });
+            while chat.signals.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let id = chat
+                .waited
+                .lock()
+                .unwrap()
+                .first()
+                .cloned()
+                .expect("a card");
+            approve(&h, &id, false);
+            let tx = chat.signals.lock().unwrap().pop().unwrap();
+            tx.send(crate::ipc::CardAnswer::Approved).unwrap();
+            let start = Instant::now();
+            while !chat.held.load(SeqCst) {
+                assert!(
+                    start.elapsed().as_secs() < 20,
+                    "the second decision did not start"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            set.abort_all();
+            while set.join_next().await.is_some() {}
+            assert_eq!(chat.lost.load(SeqCst), 0, "no run was reached");
+            chat.released.store(true, SeqCst);
+        });
     }
 
     /// A denial during the wait is the call's answer, and nothing runs.

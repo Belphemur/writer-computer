@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Python runs: Writer reads a secret's value only after you approve the run; a refused or waiting run never reads the keychain, and a secret whose name the agent may not use is refused before the card. If the agent's call ends after you approved a run, the agent is told its output was lost (with your next message, never by starting a turn after Stop).
+- Skills: an Always allow whose skill was moved or deleted outside Writer shows as Missing, with Revoke. Agent: the same secret request asked again while its card is open joins that card and counts once.
+
 ## 0.12.0 - 2026-12-03
 
 - Agent: Python the agent runs in the shell (`python3 -c`, a script, a here-doc, `uv run`, also inside a longer command line) now runs in Writer's Python sandbox through `run_python`, online after your card, instead of being refused; the rest of that line is still judged and asks when it isn't read-only. A skill's script run in the shell becomes `skill_run`. Python the gate can't read (`$(…)`, `eval`, loops), `pip` and `uvx` are refused with a reason. Works on Claude (a pre-tool hook; a Claude that refuses the hook keeps shell Python blocked) and OpenCode (Writer's plugin).

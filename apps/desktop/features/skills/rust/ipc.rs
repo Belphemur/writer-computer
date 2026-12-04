@@ -356,30 +356,45 @@ pub(crate) async fn run_checked(
         })
     };
     let budget = crate::ipc::Budget::start(handle.tool_limit(route));
-    let mut decided = decide().await?;
-    if let RunDecision::Review(outcome) = &decided {
-        if let Some(id) = review_of(outcome).map(str::to_string) {
-            match wait_for_review(&handle, &root, &id, &outcome.tool, tool_call).await {
-                Reviewed::Approved => {
-                    // the ticket is minted; a run that would not finish inside the shell's limit
-                    // is left for the agent's next call, which it takes
-                    if !budget.covers(app_run::worst_case(
-                        Duration::from_secs(crate::pysandbox::DEFAULT_TIMEOUT_SECS),
-                        false,
-                    )) {
-                        return Ok(said(true, &app_run::approved_call_again("skill_run")));
+    // held from the start of the approved run to its answer: a caller that goes away in between
+    // leaves a run that cannot be stopped and an output that has nowhere to go, and the chat is
+    // told once
+    let mut late: Option<crate::ipc::LateRun> = None;
+    let outcome: Result<Value, IpcError> = async {
+        let mut decided = decide().await?;
+        if let RunDecision::Review(outcome) = &decided {
+            if let Some(id) = review_of(outcome).map(str::to_string) {
+                match wait_for_review(&handle, &root, &id, &outcome.tool, tool_call).await {
+                    Reviewed::Approved => {
+                        // the ticket is minted; a run that would not finish inside the shell's
+                        // limit is left for the agent's next call, which it takes
+                        if !budget.covers(app_run::worst_case(
+                            Duration::from_secs(crate::pysandbox::DEFAULT_TIMEOUT_SECS),
+                            false,
+                        )) {
+                            return Ok(said(true, &app_run::approved_call_again("skill_run")));
+                        }
+                        decided = decide().await?;
                     }
-                    decided = decide().await?;
+                    Reviewed::Said { text, ok } => return Ok(said(ok, &text)),
+                    Reviewed::Pending => {}
                 }
-                Reviewed::Said { text, ok } => return Ok(said(ok, &text)),
-                Reviewed::Pending => {}
+            }
+        }
+        match decided {
+            RunDecision::Review(o) => Ok(json!({ "outcome": *o })),
+            RunDecision::Approved(approved) => {
+                // from here the run is going on: a caller that ends now loses its output
+                late = Some(crate::ipc::LateRun::for_chat(&handle));
+                execute(host, root.clone(), project.clone(), *approved).await
             }
         }
     }
-    match decided {
-        RunDecision::Review(o) => Ok(json!({ "outcome": *o })),
-        RunDecision::Approved(approved) => execute(host, root, project, *approved).await,
+    .await;
+    if let Some(guard) = late.take() {
+        guard.disarm();
     }
+    outcome
 }
 
 /// The run of an approved skill script (see [`run`]).

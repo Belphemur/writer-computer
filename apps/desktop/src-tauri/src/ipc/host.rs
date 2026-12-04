@@ -153,6 +153,10 @@ pub trait ChatHandle: Send + Sync {
     /// the command and the tool call when the route knows it) so it is pinned while the call has no result yet. The card's answer reaches the
     /// waiter through the one path that answers cards (`AgentSessions::review_closed`).
     fn wait_card(&self, card: &str, command: &str, tool_call: Option<String>) -> CardWaiter;
+    /// The chat tells its agent, as a note with its next message, that an approved run began after
+    /// the call that asked for it had ended (its output was lost: [`super::LateRun`]). The default,
+    /// for a chat with nobody to tell, does nothing.
+    fn note_run_lost(&self) {}
     /// How long a call waits on a card of this chat: [`super::CARD_WAIT`]; a test host shortens it.
     fn card_wait(&self) -> std::time::Duration {
         super::CARD_WAIT

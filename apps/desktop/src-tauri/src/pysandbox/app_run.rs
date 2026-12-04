@@ -70,6 +70,45 @@ pub fn unavailable(tool: &str) -> Denied {
     ))
 }
 
+/// The half of [`values`] that needs no value: every name must be granted to the Agent for the
+/// run's `project` and meet the agent's name rule (`check_agent_secret_name`). Checked before the user is asked, so a run that can never go is refused
+/// without a card; the values are read after the approval ([`values`]). Loads the store's document
+/// on first use, as any read of it does.
+pub fn check_granted(
+    host: &dyn Host,
+    project: &std::path::Path,
+    names: &[String],
+    tool: &str,
+) -> Result<(), Denied> {
+    let store = host.secrets().ok_or_else(|| unavailable(tool))?;
+    let refused = store
+        .refused_for(&engine::CONSUMER, Some(&project.to_string_lossy()), names)
+        .map_err(|_| unavailable(tool))?;
+    if !refused.is_empty() {
+        return Err(Denied::Refused(refusal(&refused, tool)));
+    }
+    let unusable: Vec<String> = names
+        .iter()
+        .filter(|n| engine::check_agent_secret_name(n).is_err())
+        .cloned()
+        .collect();
+    if unusable.is_empty() {
+        Ok(())
+    } else {
+        Err(Denied::Refused(rules_refusal(&unusable, tool)))
+    }
+}
+
+/// The refusal of names (or values) that no longer meet the agent's rules.
+fn rules_refusal(unusable: &[String], tool: &str) -> String {
+    format!(
+        "{tool} was not run: {} no longer meet{} the agent's rules for a secret (a name like JIRA_TOKEN that the sandbox does not set itself, and a value of at least {} bytes); the user can fix it in Settings > Secrets",
+        unusable.join(", "),
+        if unusable.len() == 1 { "s" } else { "" },
+        crate::secret_consumers::rules().agent_min_value_bytes
+    )
+}
+
 /// The values of `names` for a run: each must be granted to the Agent, and meet the rules again at
 /// read time (a value that changed since it was granted, or a name the sandbox sets itself, is
 /// never handed over). A secret the user granted to Agent for some projects only is refused in any
@@ -97,12 +136,7 @@ pub fn values(
         .map(|(name, _)| name.clone())
         .collect();
     if !unusable.is_empty() {
-        return Err(Denied::Refused(format!(
-            "{tool} was not run: {} no longer meet{} the agent's rules for a secret (a name like JIRA_TOKEN that the sandbox does not set itself, and a value of at least {} bytes); the user can fix it in Settings > Secrets",
-            unusable.join(", "),
-            if unusable.len() == 1 { "s" } else { "" },
-            crate::secret_consumers::rules().agent_min_value_bytes
-        )));
+        return Err(Denied::Refused(rules_refusal(&unusable, tool)));
     }
     Ok(SecretPairs(
         lookup

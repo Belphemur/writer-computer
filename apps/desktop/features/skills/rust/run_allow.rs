@@ -40,6 +40,9 @@ pub struct Allowance {
     /// The secrets the skill declared when it was approved: empty for a skill that is trusted
     /// because it uses none (`trust.rs`), which Settings does not list as an "Always allow".
     pub secrets: Vec<String>,
+    /// The skill's folder is gone (moved or deleted outside Writer, which no event saw): the entry
+    /// is still in the keychain, so Settings lists it as Missing with Revoke, never hides it.
+    pub missing: bool,
 }
 
 /// What the callers know of the allowances: the keychain's (`PluginSecrets`), or a fake.
@@ -49,7 +52,8 @@ pub trait Allowances: Send + Sync {
     fn allowed(&self, key: &str, hash: &str) -> bool;
     /// Allows a skill, replacing its earlier entry.
     fn allow(&self, grant: &Grant) -> Result<(), String>;
-    /// The entries of the vault at `root`, whose skill folder still exists.
+    /// The entries of the vault at `root`, one whose skill folder is gone included
+    /// ([`Allowance::missing`]).
     fn list(&self, root: &Path) -> Result<Vec<Allowance>, String>;
     /// The files the trust of `key` covers, when they are the ones `hash` stands for (`manifests.rs`):
     /// `None` for a store that keeps none, a missing or unreadable record, or one that does not match.
@@ -144,11 +148,12 @@ impl Allowances for PluginSecrets {
         Ok(self
             .skill_runs()?
             .into_iter()
-            .filter(|(_, r)| r.vault == vault && root.join(&r.folder).join("SKILL.md").is_file())
+            .filter(|(_, r)| r.vault == vault)
             .map(|(key, r)| Allowance {
                 key,
                 skill: r.folder.rsplit('/').next().unwrap_or("").to_string(),
                 project: r.project,
+                missing: !root.join(&r.folder).join("SKILL.md").is_file(),
                 folder: r.folder,
                 secrets: r.secrets,
             })
@@ -345,22 +350,46 @@ mod tests {
             .unwrap();
         s.allow(&grant(&root, ".agents/skills/b", "h", &[]))
             .unwrap();
-        // a skill whose folder is gone, and another vault's, are not listed
-        s.allow(&grant(&root, ".agents/skills/gone", "h", &[]))
-            .unwrap();
+        // another vault's is not listed
         s.allow(&grant(Path::new("/another"), ".agents/skills/b", "h", &[]))
             .unwrap();
         let mut rows = s.list(&root).unwrap();
         rows.sort_by(|a, b| a.skill.cmp(&b.skill));
         assert_eq!(
             rows.iter()
-                .map(|r| (r.skill.as_str(), r.project.as_str()))
+                .map(|r| (r.skill.as_str(), r.project.as_str(), r.missing))
                 .collect::<Vec<_>>(),
-            [("a", "Proj"), ("b", "")]
+            [("a", "Proj", false), ("b", "", false)]
         );
         s.revoke_allowance(&rows[0].key).unwrap();
         assert_eq!(s.list(&root).unwrap().len(), 1);
         assert!(!s.allowed(&rows[0].key, "h"));
+    }
+
+    /// A skill folder moved or deleted outside Writer leaves its entry in the keychain: it is
+    /// listed as missing (so the user can revoke it), not hidden, and revoking removes it.
+    #[test]
+    fn an_allowance_whose_skill_vanished_outside_writer_is_listed_as_missing_and_revocable() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        skill(&root, ".agents/skills/kept");
+        let s = store();
+        s.allow(&grant(&root, ".agents/skills/kept", "h", &[]))
+            .unwrap();
+        s.allow(&grant(&root, ".agents/skills/gone", "h", &[]))
+            .unwrap();
+        let mut rows = s.list(&root).unwrap();
+        rows.sort_by(|a, b| a.skill.cmp(&b.skill));
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.skill.as_str(), r.missing))
+                .collect::<Vec<_>>(),
+            [("gone", true), ("kept", false)]
+        );
+        s.revoke_allowance(&rows[0].key).unwrap();
+        let left = s.list(&root).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].skill, "kept");
     }
 
     #[test]

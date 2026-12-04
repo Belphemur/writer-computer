@@ -309,3 +309,14 @@ Decisions made while implementing points 1 to 7 (details in `SPECs/agent-python-
 - [ ] Duplicate or invalid names are refused before any card shows.
 - [ ] Mute and Not now close every row.
 - [ ] A value never appears in an event, note or log (sentinel test).
+
+## Addendum (2026-12-04): approval hardening after the D8 reviews
+
+Four loose ends of the card wait (D8) closed in one change; none changes who may run what.
+
+- **Values after the approval.** `AppApprover::approve` checks only the grants before Writer's card (`app_run::check_granted`, which copies no value), so a name that can never be used still gets no card. The values and the read-time rules (`app_run::values`) come after the approval is granted: a denied or waiting run never reads a value. The grants live in the same Keychain document as the values, so the first grant check of a session may load that document; what this removes is the value read and the value copies before a decision.
+- **A caller that ends after approving.** `run_online` and the skill route's `run_checked` hold a `LateRun` guard from the approval to the answer. A call dropped in between (the blocking run cannot be stopped) tells the chat once, with its next message, that the output was lost.
+- **One request, one slot.** A secret request asked again while its card is open (same names, reasons and hints), by a repeat or by two parallel calls, joins that card and takes no slot of the per-turn and per-chat limits.
+- **A missing skill's "Always allow"** is listed in Settings > Agent > Skills as Missing, with Revoke, instead of staying hidden in the keychain.
+
+Smaller: `ask_user_for_secret`'s two shell forms are parameter-name groups rendered from the declared parameters (a contract test checks each name), and the answer text of a chat that ended is `ipc::CHAT_ENDED_TEXT`, apart from the `agent.chat-ended` point.

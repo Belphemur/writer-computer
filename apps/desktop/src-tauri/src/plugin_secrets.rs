@@ -33,7 +33,7 @@ use std::collections::BTreeMap;
 
 /// Reserved id prefix of the secrets built-in features own (`features.<id>.<key>`).
 pub const FEATURE_PREFIX: &str = "features.";
-const DOC_ACCOUNT: &str = "secrets:v2";
+pub(crate) const DOC_ACCOUNT: &str = "secrets:v2";
 const DOC_VERSION: u32 = 2;
 const MAX_SECRET_BYTES: usize = 2048;
 const MAX_SECRETS: usize = 256;
@@ -235,6 +235,10 @@ pub struct PluginSecrets {
     backend: Box<dyn SecretBackend>,
     /// The cached document (`None` until a read succeeded). Also serialises read-modify-write.
     cache: Mutex<Option<State>>,
+    /// How many times a value was read out of the store for a run ([`PluginSecrets::values_for`]):
+    /// what a test asks to know that a denied or waiting run never read one.
+    #[cfg(test)]
+    value_reads: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -378,6 +382,19 @@ impl State {
         }
     }
 
+    /// Does secret `id` exist, is it one a run sees, and may `consumer` use it in `project`? The
+    /// one rule of [`PluginSecrets::values_for`] and [`PluginSecrets::refused_for`].
+    fn usable(
+        &self,
+        id: &str,
+        consumer: &secret_consumers::Consumer,
+        project: Option<&str>,
+    ) -> bool {
+        self.secrets.contains_key(id)
+            && plugin_visible(id)
+            && self.granted_in(id, consumer, project)
+    }
+
     /// The allowances of the skills that declare secret `id`: gone with the secret or the agent's
     /// access to it.
     fn drop_skill_runs_declaring(&mut self, id: &str) {
@@ -400,10 +417,18 @@ fn plugin_visible(id: &str) -> bool {
 }
 
 impl PluginSecrets {
+    /// See the field.
+    #[cfg(test)]
+    pub(crate) fn value_reads(&self) -> usize {
+        self.value_reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn new(backend: Box<dyn SecretBackend>) -> Self {
         Self {
             backend,
             cache: Mutex::new(None),
+            #[cfg(test)]
+            value_reads: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -492,6 +517,25 @@ impl PluginSecrets {
             .collect())
     }
 
+    /// The names of `names` that `consumer` may not use in a run of `project` (unknown, not
+    /// granted, or granted to Agent for other projects only): the grant check of
+    /// [`PluginSecrets::values_for`] without copying a value out, so a run can be refused before
+    /// the user is asked, and read only after.
+    pub fn refused_for(
+        &self,
+        consumer: &secret_consumers::Consumer,
+        project: Option<&str>,
+        names: &[String],
+    ) -> Result<Vec<String>, String> {
+        let mut g = self.cache.lock();
+        let st = self.loaded(&mut g)?;
+        Ok(names
+            .iter()
+            .filter(|name| !st.usable(name, consumer, project))
+            .cloned()
+            .collect())
+    }
+
     /// The values of `names` for `consumer` in a run of `project`: those it may read, and the names
     /// it may not (unknown, not granted, or granted to Agent for other projects only). The one
     /// read an agent run uses, so one rule decides both.
@@ -501,12 +545,15 @@ impl PluginSecrets {
         project: Option<&str>,
         names: &[String],
     ) -> Result<Lookup, String> {
+        #[cfg(test)]
+        self.value_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut g = self.cache.lock();
         let st = self.loaded(&mut g)?;
         let mut out = Lookup::default();
         for name in names {
             match st.secrets.get(name) {
-                Some(v) if plugin_visible(name) && st.granted_in(name, consumer, project) => {
+                Some(v) if st.usable(name, consumer, project) => {
                     out.values.0.insert(name.clone(), v.clone());
                 }
                 _ => out.refused.push(name.clone()),

@@ -327,6 +327,20 @@ fn took_over() -> CardAnswer {
 struct OpenSecret {
     request_id: String,
     rows: Vec<OpenRow>,
+    /// What was asked (name, reason, hint, stored, of each row): a call that asks the
+    /// same again while this card is open joins it and counts nothing more.
+    asked: Vec<AskedRow>,
+}
+
+/// A row of a request as the agent wrote it, with whether a secret of that name is stored (the
+/// card shows it): a request asked again after that changed is a new card.
+type AskedRow = (String, String, Option<String>, bool);
+
+/// The identity of a request: its rows as the agent wrote them and as the card shows them.
+fn asked_key(rows: &[SecretRow]) -> Vec<AskedRow> {
+    rows.iter()
+        .map(|r| (r.name.clone(), r.reason.clone(), r.hint.clone(), r.exists))
+        .collect()
 }
 
 struct OpenRow {
@@ -1973,7 +1987,7 @@ impl Session {
     /// The chat ended with a request for a secret or an approval of a run still open: both
     /// resolve as declined, so the card says why it is closed instead of waiting for ever.
     fn drop_open_cards(&self, g: &mut Inner) {
-        self.release_waits(g, crate::ipc::CHAT_ENDED);
+        self.release_waits(g, crate::ipc::CHAT_ENDED_TEXT);
         let ids = [
             g.secret_open.take().map(|o| o.request_id),
             g.run_open.take().map(|o| o.request_id),
@@ -2769,6 +2783,19 @@ impl Session {
         if rows.is_empty() {
             return Err("no secret named".into());
         }
+        // the same request again while its card is open (the agent repeats it, or two calls ask
+        // at once): it waits on that card and takes no slot of the limits, as a repeated approval
+        // of a run keeps one card
+        let asked = asked_key(rows);
+        if let Some(open) = g
+            .secret_open
+            .as_ref()
+            .filter(|o| o.asked == asked)
+            .map(|o| o.request_id.clone())
+        {
+            let waiter = self.register_wait(&mut g, &open, None, None);
+            return Ok((open, waiter));
+        }
         // limits first: a refused request opens nothing and replaces nothing
         g.take_secret_prompt()?;
         if let Some(old) = g.secret_open.take() {
@@ -2788,6 +2815,7 @@ impl Session {
                     stored: false,
                 })
                 .collect(),
+            asked,
         });
         log::info!(target: "agent", "agent: asked the user for {} secret(s)", rows.len());
         self.log.push(AgentEvent::SecretRequest {
@@ -3162,6 +3190,17 @@ impl Session {
         true
     }
 
+    /// The agent hears `note` (no card: nothing waits on it) with its next message. `false` for a
+    /// chat that has ended.
+    pub(crate) fn note_lost_run(&self) -> bool {
+        let mut g = self.inner.lock();
+        if g.terminal {
+            return false;
+        }
+        g.secret_notes.push(CardNote::RunLost.text());
+        true
+    }
+
     /// A call of a feature waits on its card `card` (a skill's review): registered now, and the
     /// pane told which card the running call waits on. The answer reaches it through
     /// [`Self::note_card`].
@@ -3174,7 +3213,7 @@ impl Session {
         let mut g = self.inner.lock();
         if g.terminal {
             return CardWaiter::answered(CardAnswer::Said {
-                text: crate::ipc::CHAT_ENDED.into(),
+                text: crate::ipc::CHAT_ENDED_TEXT.into(),
                 ok: false,
             });
         }

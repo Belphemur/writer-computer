@@ -341,6 +341,8 @@ mod secrets {
         limit: Mutex<std::time::Duration>,
         /// What `tool_limit` answers (no route limit unless a test sets one).
         route_limit: Mutex<Option<std::time::Duration>>,
+        /// How often the chat was told an approved run began after its call ended.
+        lost: std::sync::atomic::AtomicUsize,
     }
 
     impl FakeChat {
@@ -410,6 +412,9 @@ mod secrets {
         }
         fn count_secret_prompt(&self) -> Result<(), String> {
             Ok(())
+        }
+        fn note_run_lost(&self) {
+            self.lost.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -498,6 +503,7 @@ mod secrets {
                 signals: Mutex::default(),
                 limit: Mutex::new(std::time::Duration::from_millis(30)),
                 route_limit: Mutex::new(None),
+                lost: Default::default(),
             }),
             known_chat: "chat-1",
             engine,
@@ -640,6 +646,76 @@ mod secrets {
         assert_ne!(runs[0].1, runs[1].1);
     }
 
+    /// ADR 2026-12-02 D8 follow-up: the Keychain's values are read once the run is approved, never
+    /// for a run that is waiting on its card or was denied. The grants are still checked first, so
+    /// a name that can never be used gets no card.
+    #[test]
+    fn a_waiting_or_denied_run_reads_no_value() {
+        let (h, _) = host();
+        // waiting: the card is open, the bound passes
+        let e = call(&h, ipc::RUN_ONLINE, run_args("echo hi")).unwrap_err();
+        assert_eq!(e.message, crate::pysandbox::secrets::WAITING);
+        assert_eq!(h.chat.runs.lock().unwrap().len(), 1, "the card was asked");
+        assert_eq!(h.store.value_reads(), 0, "a waiting run read no value");
+        // denied during the wait
+        patient(&h);
+        let waiting = spawn_call(&h, ipc::RUN_ONLINE, run_args("echo hi"));
+        until_waiting(&h, 2);
+        assert!(h.chat.answer(CardAnswer::Said {
+            text: "The user denied the secrets for the run; don't retry it".into(),
+            ok: false,
+        }));
+        let out = waiting.join().unwrap().unwrap();
+        assert_eq!(out["ok"], false, "{out}");
+        assert_eq!(h.store.value_reads(), 0, "a denied run read no value");
+        // an ungranted name is refused before the card, still without a read
+        let before = h.chat.runs.lock().unwrap().len();
+        call(
+            &h,
+            ipc::RUN_ONLINE,
+            json!({"code": "x", "secrets": "UNGRANTED_KEY", "chat": "chat-1"}),
+        )
+        .unwrap_err();
+        assert_eq!(h.chat.runs.lock().unwrap().len(), before, "no card");
+        assert_eq!(h.store.value_reads(), 0);
+        // approved: now the value is read, once, for the run
+        *h.chat.approved.lock().unwrap() = true;
+        let out = call(&h, ipc::RUN_ONLINE, run_args("echo hi")).unwrap();
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(h.store.value_reads(), 1);
+    }
+
+    /// A name the sandbox sets itself fails the name rule, which needs no value, so it is refused
+    /// before any card even when it was granted before the rule existed.
+    #[test]
+    fn a_granted_reserved_name_gets_no_card_and_no_value_read() {
+        use crate::plugin_secrets::SecretBackend;
+        let kc = Keychain::default();
+        kc.inner
+            .set(
+                crate::plugin_secrets::DOC_ACCOUNT,
+                &json!({
+                    "version": 2,
+                    "secrets": {"PYTHON_KEY": "long-enough-value-1"},
+                    "access": {"PYTHON_KEY": [crate::pysandbox::secrets::CONSUMER.id]},
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let h = host_over(&kc, true);
+        *h.chat.approved.lock().unwrap() = true;
+        let e = call(
+            &h,
+            ipc::RUN_ONLINE,
+            json!({"code": "echo hi", "secrets": "PYTHON_KEY", "chat": "chat-1"}),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidArgs, "{e}");
+        assert!(e.message.contains("PYTHON_KEY"), "{e}");
+        assert!(h.chat.runs.lock().unwrap().is_empty(), "no card");
+        assert_eq!(h.store.value_reads(), 0);
+    }
+
     #[test]
     fn names_the_agent_may_not_use_are_refused_before_any_approval_and_without_a_value() {
         let (h, _) = host();
@@ -685,7 +761,9 @@ mod secrets {
             e.message.contains("JIRA_TOKEN") && !e.message.contains("short"),
             "{e}"
         );
-        assert!(h.chat.runs.lock().unwrap().is_empty());
+        // the rules need the value, so they apply after the approval: the card was asked once and
+        // the value never left the run
+        assert_eq!(h.chat.runs.lock().unwrap().len(), 1);
     }
 
     /// There is no routing by the running turn: a call that names no chat, or whose key is not the
@@ -1035,6 +1113,52 @@ mod secrets {
         assert!(out["text"].as_str().unwrap().contains("token=[JIRA_TOKEN]"));
         assert!(!out.to_string().contains(SENTINEL));
         assert_eq!(h.chat.runs.lock().unwrap().len(), 2, "asked again, granted");
+        assert_eq!(
+            h.chat.lost.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a call that returned its report loses nothing"
+        );
+    }
+
+    /// The caller goes away after the user approved, while the run goes on (a blocking run cannot
+    /// be stopped): the chat is told once that the output was lost, and not for a call that ended.
+    #[test]
+    fn a_caller_that_ends_after_the_approval_tells_the_chat_once_its_output_was_lost() {
+        let (h, _) = host();
+        patient(&h);
+        let marker = h.vault.join("started");
+        let code = format!("touch {}; sleep 2", marker.display());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let cmd = ipc::COMMANDS
+                .iter()
+                .find(|c| c.name == ipc::RUN_ONLINE)
+                .unwrap();
+            let mut set = tokio::task::JoinSet::new();
+            set.spawn(call_future(&h, cmd, &h.vault.clone(), run_args(&code)));
+            while h.chat.signals.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            *h.chat.approved.lock().unwrap() = true;
+            assert!(h.chat.answer(CardAnswer::Approved));
+            // pass 1 is running: the script has started
+            let start = std::time::Instant::now();
+            while !marker.exists() {
+                assert!(start.elapsed().as_secs() < 20, "the run did not start");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert_eq!(h.chat.lost.load(std::sync::atomic::Ordering::SeqCst), 0);
+            set.abort_all();
+            while set.join_next().await.is_some() {}
+            assert_eq!(
+                h.chat.lost.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "exactly one note"
+            );
+        });
     }
 
     /// A late approval that the route's remaining time cannot cover does not run inline: the call
@@ -1069,7 +1193,7 @@ mod secrets {
         for line in [
             "The user denied the secrets for the run; don't retry it, ask them what they want instead.",
             "Cancelled: the user stopped the turn",
-            "The chat ended",
+            crate::ipc::CHAT_ENDED_TEXT,
         ] {
             let (h, _) = host();
             patient(&h);

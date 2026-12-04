@@ -91,18 +91,37 @@ pub fn notice(reason: Reason) -> String {
 /// One tool as the shell takes it: `writer name key=…`, a verbatim parameter (a script) as `key=-`
 /// with a heredoc. From the registry's own parameters, never written by hand.
 fn shell_form(spec: &CommandSpec) -> Vec<String> {
-    if !spec.shell_forms.is_empty() {
-        return spec.shell_forms.iter().map(|f| f.to_string()).collect();
+    let required: Vec<&str> = spec
+        .params
+        .iter()
+        .filter(|p| p.required)
+        .map(|p| p.name)
+        .collect();
+    if spec.shell_forms.is_empty() {
+        return vec![render_form(spec, &required)];
     }
+    spec.shell_forms
+        .iter()
+        .map(|group| render_form(spec, group))
+        .collect()
+}
+
+/// `writer <tool>` and each named parameter of the spec: `key=…`, or `key=- <<'EOF' … EOF` for one
+/// that is read from stdin. A name the spec does not declare is skipped here and fails
+/// `every_shell_form_names_declared_parameters`.
+fn render_form(spec: &CommandSpec, names: &[&str]) -> String {
     let mut line = format!("writer {}", spec.name);
-    for p in spec.params.iter().filter(|p| p.required) {
+    for p in names
+        .iter()
+        .filter_map(|n| spec.params.iter().find(|p| p.name == *n))
+    {
         if p.stdin {
             line.push_str(&format!(" {}=- <<'EOF' … EOF", p.name));
         } else {
             line.push_str(&format!(" {}=…", p.name));
         }
     }
-    vec![line]
+    line
 }
 
 /// The tools that matter without the server, as shell commands: the ones that only an agent can
@@ -281,6 +300,26 @@ mod tests {
             "{:?}",
             shell_form(update)
         );
+    }
+
+    /// A written group can only name what the command declares, so a renamed parameter cannot leave
+    /// a stale form in the note the agent reads.
+    #[test]
+    fn every_shell_form_names_declared_parameters() {
+        let mut groups = 0;
+        for spec in crate::cli::registry::commands() {
+            for group in spec.shell_forms {
+                groups += 1;
+                for name in *group {
+                    assert!(
+                        spec.params.iter().any(|p| p.name == *name),
+                        "{}: {name} is not a declared parameter",
+                        spec.name
+                    );
+                }
+            }
+        }
+        assert!(groups >= 2, "ask_user_for_secret declares its two forms");
     }
 
     #[test]

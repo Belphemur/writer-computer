@@ -773,8 +773,8 @@ describe("Settings > Agent > Skills, switches and Claude Code outside Writer", (
 
 describe("Settings > Agent > Skills, allowed to run", () => {
   const allowed = [
-    { key: "k1", skill: "jira-sprint", project: "Projects/Sprints", folder: "x" },
-    { key: "k2", skill: "tidy", project: "", folder: "y" },
+    { key: "k1", skill: "jira-sprint", project: "Projects/Sprints", folder: "x", missing: false },
+    { key: "k2", skill: "tidy", project: "", folder: "y", missing: false },
   ];
 
   it("lists each skill with its project and revokes one", async () => {
@@ -791,6 +791,16 @@ describe("Settings > Agent > Skills, allowed to run", () => {
     await flush();
     expect(ipc.skillsAllowanceRevoke).toHaveBeenCalledWith("k1");
     expect(container.querySelectorAll("[data-skill-allowance]")).toHaveLength(1);
+  });
+
+  it("marks an allowance whose skill folder is gone as Missing, with Revoke", async () => {
+    ipc.skillsInventory.mockResolvedValue({ projects: [], rows: [] });
+    ipc.skillsAllowances.mockResolvedValue([{ ...allowed[1]!, missing: true }, allowed[0]!]);
+    await remount(<SkillsSection />);
+    const rows = [...container.querySelectorAll("[data-skill-allowance]")];
+    expect(rows[0]!.textContent).toContain("Missing");
+    expect(rows[0]!.querySelector("button")?.textContent).toBe("Revoke");
+    expect(rows[1]!.textContent).not.toContain("Missing");
   });
 
   it("shows nothing while no skill is allowed", async () => {

@@ -288,7 +288,8 @@ function Row({
 }
 
 /** The skills allowed to run their scripts without a card ("Always allow"): the skill and its
- *  project, with Revoke. Nothing is shown while there are none. */
+ *  project, with Revoke. One whose folder is gone shows Missing: it is still allowed in the
+ *  keychain until revoked. Nothing is shown while there are none. */
 function AllowedToRun() {
   const [rows, setRows] = useState<Allowance[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -318,6 +319,7 @@ function AllowedToRun() {
               <span className="text-[var(--text-muted)]">
                 {r.project === "" ? "in the vault" : `in ${r.project}`}
               </span>
+              {r.missing && <span className="text-[var(--danger)]"> Missing</span>}
             </span>
             <button
               type="button"

@@ -18,6 +18,12 @@ pub const CONSUMER: Consumer = Consumer {
 /// again each time a value is read for a run, so a value changed since is refused too. The message
 /// never quotes the value.
 pub fn check_agent_secret(id: &str, value: &str) -> Result<(), String> {
+    check_agent_secret_name(id)?;
+    check_agent_secret_value(value)
+}
+
+/// The name half of [`check_agent_secret`]: needs no value, so it applies before the user is asked.
+pub fn check_agent_secret_name(id: &str) -> Result<(), String> {
     if !is_env_name(id) {
         return Err(
             "EINVAL: a secret the agent may use is named like an environment variable (JIRA_TOKEN: capitals, digits and underscores, starting with a letter)"
@@ -29,6 +35,11 @@ pub fn check_agent_secret(id: &str, value: &str) -> Result<(), String> {
             "EINVAL: {id} is a variable the sandbox sets itself; use another name"
         ));
     }
+    Ok(())
+}
+
+/// The value half of [`check_agent_secret`]: needs the value, so it applies after the approval.
+pub fn check_agent_secret_value(value: &str) -> Result<(), String> {
     let min = crate::secret_consumers::rules().agent_min_value_bytes;
     if value.len() < min {
         return Err(format!(

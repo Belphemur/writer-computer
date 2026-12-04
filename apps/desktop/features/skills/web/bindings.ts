@@ -115,6 +115,11 @@ export type Allowance = {
 	 *  because it uses none (`trust.rs`), which Settings does not list as an "Always allow".
 	 */
 	secrets: string[],
+	/**
+	 *  The skill's folder is gone (moved or deleted outside Writer, which no event saw): the entry
+	 *  is still in the keychain, so Settings lists it as Missing with Revoke, never hides it.
+	 */
+	missing: boolean,
 };
 
 /**  Why a run shows a card. */

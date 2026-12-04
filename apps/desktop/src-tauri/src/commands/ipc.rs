@@ -268,6 +268,12 @@ impl crate::ipc::ChatHandle for SessionChat {
         self.0.wait_card(card, command, tool_call)
     }
 
+    fn note_run_lost(&self) {
+        // only a note: it rides with the user's next message or the end of a turn, never starts
+        // one (a Stop must stay stopped), and no send runs in a Drop on an async worker
+        self.0.note_lost_run();
+    }
+
     fn count_secret_prompt(&self) -> Result<(), String> {
         self.0.take_entry_prompt()
     }

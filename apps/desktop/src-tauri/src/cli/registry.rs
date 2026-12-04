@@ -82,11 +82,12 @@ pub struct CommandSpec {
     /// tool in its allowed tools, OpenCode answers it itself. A write stays a write for read-only
     /// roles and for Plan mode, which never get it.
     pub approves_in_app: bool,
-    /// The forms the shell route shows for this command, written out, when the ones made from the
-    /// parameters (`agent::tool_route::shell_form`: the required ones) would leave one out:
-    /// `ask_user_for_secret` takes one secret as `name=… reason=…` or several as `secrets=-`. Empty:
-    /// the made form.
-    pub shell_forms: &'static [&'static str],
+    /// The forms the shell route shows for this command, as groups of parameter names, when the one
+    /// made from the required parameters (`agent::tool_route::shell_form`) would leave one out:
+    /// `ask_user_for_secret` takes one secret as `[name, reason]` or several as `[secrets]`. Each
+    /// group is rendered from the parameters' own declarations (a heredoc for a `stdin` one), never
+    /// written out; a name that is not a declared parameter fails a test. Empty: the made form.
+    pub shell_forms: &'static [&'static [&'static str]],
 }
 
 impl CommandSpec {

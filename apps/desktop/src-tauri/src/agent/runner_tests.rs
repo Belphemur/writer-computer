@@ -5558,11 +5558,19 @@ fn storing_one_row_and_dismissing_names_each_in_the_note_and_mute_closes_every_r
 fn a_card_of_several_names_takes_one_slot_of_each_limit() {
     let mut h = Harness::new(&["ok-turn"], "normal");
     let session = started_session(&mut h);
-    let five = ["A_KEY", "B_KEY", "C_KEY", "D_KEY", "E_KEY"];
-    for _ in 0..3 {
-        ask_rows(&session, &rows(&five)).unwrap();
+    // five names each, a different five each time (the same request again joins its open card)
+    let five = |i: usize| ["A", "B", "C", "D", "E"].map(|n| format!("{n}{i}_KEY"));
+    let ask = |i: usize| {
+        let names = five(i);
+        ask_rows(
+            &session,
+            &rows(&names.iter().map(String::as_str).collect::<Vec<_>>()),
+        )
+    };
+    for i in 0..3 {
+        ask(i).unwrap();
     }
-    let e = ask_rows(&session, &rows(&five)).unwrap_err();
+    let e = ask(3).unwrap_err();
     assert!(e.contains("3 secrets in this turn"), "{e}");
     assert!(session.ask_secrets(&[]).is_err());
 }
@@ -5783,6 +5791,33 @@ fn a_waiting_request_for_secrets_is_answered_with_the_names_and_sends_no_note() 
     ));
 }
 
+/// Two calls that ask the same while the card is open (parallel calls, or the agent repeating
+/// itself) share the one card and take one slot of the per-turn and per-chat limits; both hear the
+/// answer.
+#[test]
+fn the_same_request_asked_twice_while_open_keeps_one_card_and_counts_once() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    let (first, w1) = session.ask_secrets(&rows(&["A_KEY"])).unwrap();
+    let (again, w2) = session.ask_secrets(&rows(&["A_KEY"])).unwrap();
+    assert_eq!(first, again, "the second call joined the first card");
+    session.finish_secret_row(&first, "A_KEY", SecretOutcome::Saved);
+    for w in [w1, w2] {
+        assert_eq!(
+            waited(w, 2000),
+            Waited::Answered(CardAnswer::Said {
+                text: "The user added `A_KEY`.".into(),
+                ok: true
+            })
+        );
+    }
+    // three a turn: the pair counted once, so two more different requests still fit, a third not
+    ask_rows(&session, &rows(&["B_KEY"])).unwrap();
+    ask_rows(&session, &rows(&["C_KEY"])).unwrap();
+    let refused = ask_rows(&session, &rows(&["D_KEY"])).unwrap_err();
+    assert!(refused.contains("already asked"), "{refused}");
+}
+
 /// Stop answers every waiting call (the cards stay as they are today); the chat's end answers them
 /// and resolves the cards.
 #[test]
@@ -5808,7 +5843,9 @@ fn stop_and_the_chats_end_release_the_waiting_calls() {
     let w = waiting(approve_call(&session, &["OTHER_TOKEN"], "d3"));
     h.sessions.close("w", CHAT).unwrap();
     match waited(w, 2000) {
-        Waited::Answered(CardAnswer::Said { text, ok }) => assert!(!ok && text == "The chat ended"),
+        Waited::Answered(CardAnswer::Said { text, ok }) => {
+            assert!(!ok && text == crate::ipc::CHAT_ENDED_TEXT)
+        }
         other => panic!("{other:?}"),
     }
     for _ in 0..2 {
@@ -5816,6 +5853,25 @@ fn stop_and_the_chats_end_release_the_waiting_calls() {
             matches!(e, AgentEvent::SecretResolved { .. })
         });
     }
+}
+
+/// A late run's note (the caller ended after the user approved): after Stop it only waits. It
+/// starts no turn and sends no message; the user's next message carries it.
+#[test]
+fn a_lost_run_note_after_stop_sends_nothing_and_rides_with_the_next_message() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    h.sessions.cancel("w", CHAT).unwrap();
+    let before = h.log("stdin.log");
+    assert!(session.note_lost_run());
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert_eq!(h.log("stdin.log"), before, "no message was sent");
+    assert_eq!(session.secret_note_count(), 1);
+    h.send(CHAT, "next");
+    let line = CardNote::RunLost.text();
+    h.wait_until("the next message carried the note", || {
+        h.log("stdin.log").contains(&line)
+    });
 }
 
 /// A feature's review: the call waits on its id; the answer path (`review_closed`) hands the

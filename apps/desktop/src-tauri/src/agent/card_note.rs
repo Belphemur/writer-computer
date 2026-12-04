@@ -30,6 +30,9 @@ pub enum CardNote {
     /// "Allow for this chat" of a run's secrets (ADR 2026-12-02, addendum D7): the exact set, for
     /// any code, until the chat ends.
     RunForChat { secrets: Vec<String> },
+    /// The call that asked for a run ended after the user approved it (its caller went away; a
+    /// running sandbox cannot be stopped): the run may have gone on and its output was lost.
+    RunLost,
     /// A request card for secrets closed (ADR 2026-12-02, addendum of 2026-12-03): the names that
     /// were stored (or an existing secret granted) and the ones that were not, in the card's
     /// order. `muted`: the user also asked not to be asked again in this chat.
@@ -135,6 +138,7 @@ impl CardNote {
                      A later run that uses exactly these secrets needs no approval; one that adds another asks again."
                 )
             }
+            CardNote::RunLost => "Your call ended after the user approved its run; the run may have gone on and its output was lost. Check before running it again.".into(),
             CardNote::Secrets {
                 added,
                 not_added,
@@ -191,6 +195,10 @@ mod tests {
             }
             .text(),
             "The user allowed `A`, `B` for runs in this chat: call run_python again with the same arguments. A later run that uses exactly these secrets needs no approval; one that adds another asks again."
+        );
+        assert_eq!(
+            CardNote::RunLost.text(),
+            "Your call ended after the user approved its run; the run may have gone on and its output was lost. Check before running it again."
         );
         let names = |l: &[&str]| l.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         let secrets = |added: &[&str], not_added: &[&str], muted| {

@@ -26,7 +26,43 @@ pub const CARD_COMMAND_TIMEOUT: Duration = Duration::from_secs(CARD_WAIT.as_secs
 
 /// What a call that was waiting is told when the chat ends under it: one text for the session
 /// that releases it and the waiter whose sender went away.
-pub const CHAT_ENDED: &str = "The chat ended";
+pub const CHAT_ENDED_TEXT: &str = "The chat ended";
+
+/// Held by a call from the moment the user approved its run until it has its answer. If the call
+/// is dropped first (the caller went away while the blocking run goes on, and nothing can abort
+/// it), the run's output has nowhere to go, so the guard tells the chat once; a call that returns
+/// disarms it ([`LateRun::disarm`]).
+pub struct LateRun {
+    lost: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl LateRun {
+    /// Armed: `lost` runs when this is dropped without [`LateRun::disarm`].
+    pub fn new(lost: impl FnOnce() + Send + 'static) -> LateRun {
+        LateRun {
+            lost: Some(Box::new(lost)),
+        }
+    }
+
+    /// Armed for `chat`: the line "your approved run started after your call ended" is its note.
+    pub fn for_chat(chat: &std::sync::Arc<dyn super::host::ChatHandle>) -> LateRun {
+        let chat = std::sync::Arc::clone(chat);
+        LateRun::new(move || chat.note_run_lost())
+    }
+
+    /// The call has its answer: nothing was lost.
+    pub fn disarm(mut self) {
+        self.lost = None;
+    }
+}
+
+impl Drop for LateRun {
+    fn drop(&mut self) {
+        if let Some(lost) = self.lost.take() {
+            lost();
+        }
+    }
+}
 
 /// Room kept below a route's limit when a call that waited decides whether it can still do its
 /// work inside it.
@@ -120,7 +156,7 @@ impl CardWaiter {
             Ok(Ok(answer)) => Some(answer),
             // the session dropped the sender without an answer: it is gone
             Ok(Err(_)) => Some(CardAnswer::Said {
-                text: CHAT_ENDED.into(),
+                text: CHAT_ENDED_TEXT.into(),
                 ok: false,
             }),
             Err(_) => {
@@ -237,6 +273,24 @@ mod tests {
         }));
         drop(w);
         assert_eq!(gone.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_late_run_tells_once_when_dropped_and_never_when_disarmed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let told = Arc::new(AtomicUsize::new(0));
+        let t = Arc::clone(&told);
+        let kept = LateRun::new(move || {
+            t.fetch_add(1, Ordering::SeqCst);
+        });
+        kept.disarm();
+        assert_eq!(told.load(Ordering::SeqCst), 0);
+        let t = Arc::clone(&told);
+        drop(LateRun::new(move || {
+            t.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(told.load(Ordering::SeqCst), 1);
     }
 
     /// A sender whose receiver closed learns that nobody took the answer (the session then sends
