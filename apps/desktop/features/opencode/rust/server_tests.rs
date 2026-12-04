@@ -1082,13 +1082,15 @@ fn a_reload_that_waited_too_long_is_made_anyway_once() {
     let fake = h.launcher.current().server.clone();
     wait_for("the stream", 5, || fake.streams() == 1);
     let reloads = || fake.find("POST", "/api/location/reload").len();
-    h.server.set_reload_deadline(Duration::from_millis(150));
+    // The deadline starts at the first deferred reload; it must outlast the second
+    // `apply_config` on a slow runner, or the "not yet" check below races it (Linux CI).
+    h.server.set_reload_deadline(Duration::from_millis(1500));
     fake.emit(&exec_event("session.execution.started", "ses_a"));
     wait_for("the event", 5, || h.server.dropped() == 1);
     h.server.apply_config("{\"v\":1}\n").unwrap();
     h.server.apply_config("{\"v\":2}\n").unwrap();
     assert_eq!(reloads(), 0);
-    wait_for("the reload past the deadline", 5, || reloads() == 1);
+    wait_for("the reload past the deadline", 10, || reloads() == 1);
     fake.emit(&exec_event("session.execution.succeeded", "ses_a"));
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(reloads(), 1, "once");
