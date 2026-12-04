@@ -152,7 +152,7 @@ function FilePalette() {
     fileQuery,
     20,
     fileSearch && !commandsOnly,
-    commandsOnly ? null : kind,
+    { kind: commandsOnly ? null : kind },
   );
   const { files: globalRecents } = useGlobalRecentFiles(30, isOpen && isCompactFileMode);
   // In standalone mode new files are created next to the active file.

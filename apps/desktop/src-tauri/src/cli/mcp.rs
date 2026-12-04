@@ -1070,6 +1070,31 @@ mod tests {
     }
 
     #[test]
+    fn archived_is_a_boolean_on_the_four_listing_and_search_tools_and_brings_the_archive_back() {
+        let f = Fixture::new();
+        f.write("Archive/Projects/Shelf/Shelved.md", "okapi\n");
+        let listed = f.request("tools/list", json!({}));
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        for tool in ["files", "folders", "search", "search_context"] {
+            let t = tools.iter().find(|t| t["name"] == tool).unwrap();
+            let prop = &t["inputSchema"]["properties"]["archived"];
+            assert_eq!(prop["type"], "boolean", "{tool}");
+            assert!(prop["description"].as_str().unwrap().contains("archive"));
+        }
+        let hidden = text_of(&f.call("search", json!({"query": "okapi", "score": false})));
+        assert!(hidden.trim().is_empty(), "{hidden}");
+        let shown = text_of(&f.call(
+            "search",
+            json!({"query": "okapi", "score": false, "archived": true}),
+        ));
+        assert_eq!(shown, "Archive/Projects/Shelf/Shelved.md\n");
+        let files = text_of(&f.call("files", json!({"archived": true})));
+        assert!(files.contains("Shelved.md"), "{files}");
+        let files = text_of(&f.call("files", json!({"archived": false})));
+        assert!(!files.contains("Shelved.md"), "{files}");
+    }
+
+    #[test]
     fn values_are_taken_as_they_are_not_as_command_line_text() {
         let f = Fixture::new();
         let r = f.call(

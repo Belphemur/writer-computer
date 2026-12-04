@@ -1,5 +1,6 @@
 //! Where the index lives and which vault paths it covers.
 
+use rusqlite::types::Value as SqlValue;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
@@ -24,6 +25,23 @@ pub fn index_db_path(app_data_dir: &Path, canonical_root: &Path) -> PathBuf {
 pub fn vault_key(canonical_root: &Path) -> String {
     let digest = Sha256::digest(canonical_root.to_string_lossy().as_bytes());
     digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// `[folder + "/", folder + "0")` covers exactly the paths under `folder/` under SQLite's
+/// byte-wise TEXT ordering ('0' follows '/'). `folder` has no trailing slash.
+pub fn folder_range(folder: &str) -> (String, String) {
+    (format!("{folder}/"), format!("{folder}0"))
+}
+
+/// The one SQL condition "this `files` path column is below `folder`" (any depth, the folder
+/// itself and a lookalike such as `folder0` or `folder.md` not included): a bare condition and its
+/// binds, for the caller to join with `AND`. `folder` has no trailing slash and is not empty.
+pub fn under_folder_sql(col: &str, folder: &str) -> (String, Vec<SqlValue>) {
+    let (lo, hi) = folder_range(folder);
+    (
+        format!("({col} >= ? AND {col} < ?)"),
+        vec![lo.into(), hi.into()],
+    )
 }
 
 /// The platform app data directory for `identifier`, mirroring Tauri's

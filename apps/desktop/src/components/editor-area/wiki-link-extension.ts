@@ -300,7 +300,7 @@ async function wikiLinkCompletions(context: CompletionContext): Promise<Completi
   const workspaceRoot = getWorkspaceRoot();
   if (!workspaceRoot) return null;
 
-  const suggestions = await wikiSuggestions(query, tauri.fuzzySearch);
+  const suggestions = await wikiSuggestions(query, tauri.fuzzySearchForLinks);
   if (suggestions.length === 0) return null;
 
   const options: Completion[] = suggestions.map(({ label, detail, insertText }) => ({

@@ -1,0 +1,62 @@
+//! Core names no feature: outside `features/`, no code asks whether one feature in particular is
+//! on (`is_live(app, "agent")`, `cli_enabled(dir, "agent")`). Core asks the feature (a trait
+//! method such as [`crate::features::Feature::search_exclusion`], a point, a registry) and the
+//! feature's own off state does the rest, so core keeps working with any feature removed.
+//! A call that takes a variable (a loop over the registry, the CLI's `spec.feature`) is fine;
+//! a string literal is the smell.
+
+use regex_lite::Regex;
+use std::path::{Path, PathBuf};
+
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            // the features machinery and its tests are the one place that names ids
+            if p.file_name()
+                .is_some_and(|n| n != "features" && n != "fixtures")
+            {
+                rust_files(&p, out);
+            }
+        } else if p.extension().is_some_and(|x| x == "rs") {
+            out.push(p);
+        }
+    }
+}
+
+/// The production part of a file: everything before its `#[cfg(test)] mod`.
+fn production(text: &str) -> &str {
+    ["\n#[cfg(test)]\nmod ", "\n#[cfg(test)]\npub(crate) mod "]
+        .iter()
+        .filter_map(|m| text.find(m))
+        .min()
+        .map_or(text, |i| &text[..i])
+}
+
+#[test]
+fn core_asks_no_feature_by_a_literal_id() {
+    let call = Regex::new(
+        r#"\b(is_live|cli_enabled|cli_off|is_enabled|off_reason)\s*\([^;{}]*"[a-z][a-z0-9-]*""#,
+    )
+    .unwrap();
+    let mut files = Vec::new();
+    rust_files(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut files,
+    );
+    let mut found = Vec::new();
+    for file in files {
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        if name == "tests.rs" || name.ends_with("_tests.rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        for m in call.find_iter(production(&text)) {
+            found.push(format!("{}: {}", file.display(), m.as_str()));
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "core must not name a feature (ask the feature through a trait method or a point): {found:#?}"
+    );
+}

@@ -104,6 +104,8 @@ pub struct NameFilter {
     pub exts: Option<Vec<String>>,
     /// Kind ids (`index::kinds`), any of them; `None` means every kind.
     pub kinds: Option<Vec<String>>,
+    /// The archive folder (`crate::archive::folder`): it and everything under it is left out.
+    pub exclude_folder: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -487,6 +489,9 @@ fn rank<'a>(
     }
     let mut hits: Vec<Hit> = Vec::new();
     for (path, entry) in entries {
+        if crate::archive::is_archived(path, filter.exclude_folder.as_deref()) {
+            continue;
+        }
         if let Some(prefix) = &folder_prefix {
             if !entry.lower.starts_with(prefix.as_str()) {
                 continue;
@@ -1002,6 +1007,52 @@ mod tests {
             .into_iter()
             .map(|m| m.path)
             .collect()
+    }
+
+    #[test]
+    fn the_archive_folder_and_what_is_under_it_is_left_out_of_name_search_and_listing() {
+        let h = harness(|r| {
+            write(r, "Notes/plan.md", "# Plan");
+            write(r, "Archive/Projects/Old/plan.md", "# Old plan");
+            write(r, "Archive/Projects 2/plan.md", "# Lookalike");
+        });
+        h.index.refresh_blocking().unwrap();
+        let find = |q: &str, folder: Option<&str>| -> Vec<String> {
+            h.cache
+                .search(
+                    q,
+                    50,
+                    &NameFilter {
+                        exclude_folder: folder.map(str::to_string),
+                        ..NameFilter::default()
+                    },
+                )
+                .unwrap()
+                .matches
+                .into_iter()
+                .map(|m| m.path)
+                .collect()
+        };
+        let mut all = find("plan", None);
+        all.sort();
+        assert_eq!(
+            all,
+            [
+                "Archive/Projects 2/plan.md",
+                "Archive/Projects/Old/plan.md",
+                "Notes/plan.md"
+            ]
+        );
+        let mut kept = find("plan", Some("Archive/Projects"));
+        kept.sort();
+        assert_eq!(kept, ["Archive/Projects 2/plan.md", "Notes/plan.md"]);
+        // the empty query (recents) leaves it out too
+        assert!(!find("", Some("Archive/Projects"))
+            .contains(&"Archive/Projects/Old/plan.md".to_string()));
+        // a setting change is the next call's argument: the same rows, no reindex
+        let mut moved = find("plan", Some("Archive/Projects 2"));
+        moved.sort();
+        assert_eq!(moved, ["Archive/Projects/Old/plan.md", "Notes/plan.md"]);
     }
 
     #[test]

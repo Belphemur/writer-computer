@@ -462,9 +462,9 @@ pub fn hint_sql(hint: &PushdownHint) -> (Vec<String>, Vec<SqlValue>) {
         if folder.is_empty() {
             continue;
         }
-        conds.push("f.path >= ? AND f.path < ?".to_string());
-        args.push(format!("{folder}/").into());
-        args.push(format!("{folder}0").into());
+        let (cond, binds) = super::paths::under_folder_sql("f.path", folder);
+        conds.push(cond);
+        args.extend(binds);
     }
     if let Some(ext) = &hint.ext {
         conds.push("f.ext = ?".to_string());

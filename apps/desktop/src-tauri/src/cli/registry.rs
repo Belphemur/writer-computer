@@ -205,6 +205,12 @@ pub(crate) const FILE: ParamSpec = p(
     "file",
     "file name, resolved like a wikilink (no folder, no extension)",
 );
+/// The `archived` flag of the commands that list or search files: they leave out the archive
+/// folder (`crate::archive`) unless it is set. The one description the agent reads.
+pub(crate) const ARCHIVED: (&str, &str) = (
+    "archived",
+    "also include files in the archive folder (left out by default); use it when the user asks about archived or old projects",
+);
 pub(crate) const PATH: ParamSpec = p("path", "exact vault-relative path, e.g. folder/note.md");
 
 const RELOCATE_FLAGS: &[(&str, &str)] = &[
@@ -320,7 +326,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             p("folder", "only files under this folder"),
             p("ext", "only this extension")
         ],
-        &[("total", "print only the count")],
+        &[("total", "print only the count"), ARCHIVED],
         NO_FORMATS,
         None,
         reads,
@@ -342,7 +348,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Files",
         "List folders",
         &[p("folder", "only folders under this folder")],
-        &[("total", "print only the count")],
+        &[("total", "print only the count"), ARCHIVED],
         NO_FORMATS,
         None,
         reads,
@@ -514,7 +520,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         &[
             ("total", "print only the count"),
             ("case", "case sensitive"),
-            ("score", SCORE_HELP)
+            ("score", SCORE_HELP),
+            ARCHIVED
         ],
         &["text", "json"],
         Some("text"),
@@ -537,7 +544,11 @@ pub static COMMANDS: &[CommandSpec] = &[
             p("limit", "maximum number of lines"),
             p("format", "text | json")
         ],
-        &[("case", "case sensitive"), ("score", SCORE_HELP)],
+        &[
+            ("case", "case sensitive"),
+            ("score", SCORE_HELP),
+            ARCHIVED
+        ],
         &["text", "json"],
         Some("text"),
         reads,

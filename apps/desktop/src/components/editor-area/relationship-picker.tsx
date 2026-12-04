@@ -1,5 +1,6 @@
 import { useRef, useState, type KeyboardEvent } from "react";
 import { useFuzzySearch } from "@/components/command-palette/use-fuzzy-search";
+import { fuzzySearchForLinks } from "@/lib/tauri";
 import { isAlreadyLinked } from "@/lib/relationships";
 import { wikiCompletionDisplay } from "@/lib/wiki-links";
 import type { SearchResult } from "@/types/fs";
@@ -23,7 +24,9 @@ export function RelationshipPicker({ anchorRef, linked, onPick, onClose }: Picke
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
   const input = useRef<HTMLInputElement>(null);
-  const { results, error } = useFuzzySearch(query, FETCH);
+  const { results, error } = useFuzzySearch(query, FETCH, true, {
+    search: fuzzySearchForLinks,
+  });
   const items = results.filter((r) => !isAlreadyLinked(linked, r));
   const at = Math.min(active, Math.max(items.length - 1, 0));
 

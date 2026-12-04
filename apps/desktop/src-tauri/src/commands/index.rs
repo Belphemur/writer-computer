@@ -280,6 +280,12 @@ pub(crate) fn window_index<R: Runtime>(
     Ok((state, index))
 }
 
+/// Content search leaves out `exclusion` (the folder a live feature keeps out of search), unless
+/// the request is scoped to a folder inside it (`archive::scoped`).
+fn apply_exclusion(options: &mut SearchOptions, exclusion: Option<String>) {
+    options.exclude_folder = crate::archive::scoped(exclusion, options.folder.as_deref());
+}
+
 #[tauri::command]
 pub async fn index_status(
     webview: tauri::Webview,
@@ -443,10 +449,33 @@ pub async fn index_search(
             return Err(AppError::Io(INDEX_BUILDING_MESSAGE.into()));
         }
         let mut options = request.options;
+        let exclusion = crate::features::search_exclusion(&app, webview.label(), index.root());
+        apply_exclusion(&mut options, exclusion);
         if options.recency {
             options.opened = crate::commands::recents::opened_under(&app, index.root());
         }
         index.search(&request.query, &options).map_err(app_err)
     })
     .await
+}
+
+#[cfg(test)]
+mod exclusion_tests {
+    use super::*;
+
+    #[test]
+    fn content_search_applies_the_exclusion_unless_scoped_inside_it() {
+        let mut o = SearchOptions::default();
+        apply_exclusion(&mut o, Some("Archive/Projects".into()));
+        assert_eq!(o.exclude_folder.as_deref(), Some("Archive/Projects"));
+        let mut o = SearchOptions {
+            folder: Some("Archive/Projects/Demo/.chats".into()),
+            ..SearchOptions::default()
+        };
+        apply_exclusion(&mut o, Some("Archive/Projects".into()));
+        assert_eq!(o.exclude_folder, None);
+        let mut o = SearchOptions::default();
+        apply_exclusion(&mut o, None);
+        assert_eq!(o.exclude_folder, None);
+    }
 }

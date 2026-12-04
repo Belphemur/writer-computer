@@ -8,16 +8,16 @@ description: "Search the text of a vault with the `writer` CLI (full-text, ranke
 Two commands query the vault's full-text index (SQLite FTS5). Both are read-only. See the `writer-cli` skill for the general grammar, vault selection and exit codes.
 
 ```
-writer search query=<query> [path=<folder>] [limit=<n>] [format=text|json] [total] [case] [score]
-writer search:context query=<query> [path=<folder>] [limit=<n>] [format=text|json] [case] [score]
+writer search query=<query> [path=<folder>] [limit=<n>] [format=text|json] [archived] [total] [case] [score]
+writer search:context query=<query> [path=<folder>] [limit=<n>] [format=text|json] [archived] [case] [score]
 ```
 
 - `search` lists matching **files**, best match first (one path per line, or a JSON array of paths with `format=json`; with `score`, each path is prefixed `1.00 text `, and in the agent pane, where `score` is on, JSON items are objects `{path, score, match}`). `total` prints only the number of matching files. `limit=` caps files.
 - `search:context` lists matching **lines** as `path:line: text`, best file first. JSON is an array of `{path, line, text}`. `limit=` caps lines, so it is the one to use before editing: the line numbers let you read just the right region. A PDF hit has a page instead of a line (`path:p3: text`, JSON `{path, page, text}`), and a drawing's text has neither (`path: text`).
 - `path=<folder>` restricts to a folder (a vault-relative folder, not a pattern). The in-query `path:` filter below is different: it matches anywhere in the path.
-- What is searched is the vault's listed files by **kind**: `note` (Markdown), `pdf` (the text of the pages, plus the document title), `code` (the text files the code-files setting lists), `drawing` (the text of an Excalidraw drawing's elements). `image` and `base` files are found by name only, and a PDF that is encrypted or damaged is found by name only. Hidden folders, `.obsidian`, secret-looking names (`.env`, `secrets.yaml`) and other attachments are not searched.
+- What is searched is the vault's listed files by **kind**: `note` (Markdown), `pdf` (the text of the pages, plus the document title), `code` (the text files the code-files setting lists), `drawing` (the text of an Excalidraw drawing's elements). `image` and `base` files are found by name only, and a PDF that is encrypted or damaged is found by name only. Hidden folders, `.obsidian`, secret-looking names (`.env`, `secrets.yaml`) and other attachments are not searched. Files in the **archive folder** (archived agent projects, `Archive/Projects` unless the user changed it) are left out too, as they are from `writer files` and `folders`: add the `archived` flag when the user asks about archived or old projects, or a search that should find something finds nothing. Links and backlinks still reach archived notes.
 
-`score` adds how confident the result is (below). Without it the output is only paths, or `path:line: text`. In Writer's agent pane, when it offers them as tools, these are the `writer` server's tools `search` and `search_context` (your tool list shows their full names; without them, run `writer search` in the shell) (`query`, `path`, `limit`, `format` as strings, `total`, `case` and `score` as booleans); there `score` is on unless you pass `false`. Pass the query as plain text: the quoting section below is only for the shell, so a lone phrase is `"exact phrase"` with its own quotes and nothing extra.
+`score` adds how confident the result is (below). Without it the output is only paths, or `path:line: text`. In Writer's agent pane, when it offers them as tools, these are the `writer` server's tools `search` and `search_context` (your tool list shows their full names; without them, run `writer search` in the shell) (`query`, `path`, `limit`, `format` as strings, `total`, `case`, `score` and `archived` as booleans); there `score` is on unless you pass `false`. Pass the query as plain text: the quoting section below is only for the shell, so a lone phrase is `"exact phrase"` with its own quotes and nothing extra.
 
 ## Query syntax
 

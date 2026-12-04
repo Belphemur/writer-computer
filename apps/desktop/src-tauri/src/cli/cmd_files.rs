@@ -71,6 +71,7 @@ pub fn files(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError
     let page = index.query_files(&FileFilter {
         folder: args.get("folder").map(str::to_string),
         ext: args.get("ext").map(str::to_string),
+        exclude_folder: ctx.exclude_folder(args, args.get("folder"))?,
         ..FileFilter::default()
     })?;
     if args.flag("total") {
@@ -94,10 +95,12 @@ pub fn file(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError>
 pub fn folders(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     let index = ctx.index()?;
     let prefix = args.get("folder").map(|f| f.trim_matches('/').to_string());
+    let archive = ctx.exclude_folder(args, args.get("folder"))?;
     let list: Vec<String> = index
         .list_folders(prefix.as_deref())?
         .into_iter()
         .filter(|f| prefix.as_deref() != Some(f.path.as_str()))
+        .filter(|f| !crate::archive::is_archived(&f.path, archive.as_deref()))
         .map(|f| f.path)
         .collect();
     if args.flag("total") {

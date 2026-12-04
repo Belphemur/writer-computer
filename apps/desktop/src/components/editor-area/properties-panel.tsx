@@ -115,7 +115,7 @@ export function PropertiesPanel({ filePath }: PropertiesPanelProps) {
     removeItem: (key, index) => apply(removeListItem(frontmatter, key, index)),
     setTags: (key, tags) => apply(setTagString(frontmatter, key, tags)),
     addLink: async (row, file) => {
-      const link = await linkForNote(file, tauri.fuzzySearch);
+      const link = await linkForNote(file, tauri.fuzzySearchForLinks);
       return apply(addRelationship(frontmatter, row, link));
     },
     removeLink: (row, index) => apply(removeRelationship(frontmatter, row, index)),

@@ -1,5 +1,6 @@
 pub mod agent;
 mod app_menu;
+pub mod archive;
 pub mod attachments;
 pub mod bases;
 pub mod cli;

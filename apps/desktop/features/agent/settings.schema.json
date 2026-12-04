@@ -129,7 +129,7 @@
     {
       "key": "agent.projects-archive-folder",
       "label": "Archived projects folder",
-      "description": "Vault folder that Archive moves a project into (created when needed; Unarchive moves it back). A blank value means Archive/Projects. It must be inside the vault and not a hidden folder.",
+      "description": "Vault folder that Archive moves a project into (created when needed; Unarchive moves it back). A blank value means Archive/Projects. It must be inside the vault and not a hidden folder. Left out of search.",
       "category": "Agent",
       "type": "string",
       "normalize": "trim",

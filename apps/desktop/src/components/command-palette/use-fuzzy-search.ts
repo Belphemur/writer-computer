@@ -2,6 +2,21 @@ import { useEffect, useRef, useState } from "react";
 import * as tauri from "@/lib/tauri";
 import type { SearchResult } from "@/types/fs";
 
+/** The vault's file-name search: `tauri.fuzzySearch`, or `tauri.fuzzySearchForLinks` for a link
+ *  picker (where an archived note stays linkable; the rule lives in `lib/tauri.ts`). */
+export type FuzzySearchFn = (
+  query: string,
+  limit?: number,
+  kinds?: string[],
+) => Promise<SearchResult[]>;
+
+export interface FuzzySearchOptions {
+  /** Narrow the list to one file kind (the palette's chip). */
+  kind?: string | null;
+  /** Which search to run; a module-level function, so it is a stable dependency. */
+  search?: FuzzySearchFn;
+}
+
 interface FuzzySearchState {
   /** The query these results answer; empty-ness is compared so recents never show under a typed query. */
   query: string;
@@ -14,13 +29,13 @@ interface FuzzySearchState {
  * and modified files. An empty query lists recent files (opened first). When `enabled` is false
  * (standalone windows without an index) nothing is requested. `error` is set when the index
  * failed (not when the list is merely short); callers show it instead of
- * "No results". `kind` narrows the list to one file kind (the palette's chip).
+ * "No results". `options.kind` narrows the list to one file kind (the palette's chip).
  */
 export function useFuzzySearch(
   query: string,
   limit = 20,
   enabled = true,
-  kind: string | null = null,
+  { kind = null, search = tauri.fuzzySearch }: FuzzySearchOptions = {},
 ) {
   const [state, setState] = useState<FuzzySearchState>({ query: "", results: [], error: null });
   const debounceRef = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -37,7 +52,7 @@ export function useFuzzySearch(
 
     let stale = false;
     debounceRef.current = setTimeout(() => {
-      (kind ? tauri.fuzzySearch(query, limit, [kind]) : tauri.fuzzySearch(query, limit))
+      search(query, limit, kind ? [kind] : undefined)
         .then((results) => {
           if (!stale) setState({ query, results, error: null });
         })
@@ -55,7 +70,7 @@ export function useFuzzySearch(
         clearTimeout(debounceRef.current);
       }
     };
-  }, [query, limit, enabled, kind]);
+  }, [query, limit, enabled, kind, search]);
 
   // Disabled hooks have no results — derive this during render instead of
   // clearing state in the effect, so callers never see a stale frame.

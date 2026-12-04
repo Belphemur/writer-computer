@@ -934,3 +934,104 @@ fn relevance_edge_cases() {
     let r = relevance(&[scored_hit(0.0, false)], false);
     assert_eq!((r[0].kind, r[0].score), (MatchKind::Filter, None));
 }
+
+#[test]
+fn archived_files_are_left_out_of_search_and_listings_but_stay_in_the_index() {
+    const ARCHIVE: &str = "Archive/Projects";
+    let v = V::new();
+    v.write("Live.md", "live quokka note, links [[Shelved]]\n");
+    v.write(
+        "Archive/Projects/Demo/Shelved.md",
+        "shelved quokka [[Live]]\n",
+    );
+    v.write("Archive/Projects 2/Near.md", "lookalike quokka\n");
+    let index = v.index();
+    index.refresh_blocking().unwrap();
+    let hidden = SearchOptions {
+        exclude_folder: Some(ARCHIVE.into()),
+        ..SearchOptions::default()
+    };
+    let shelved = "Archive/Projects/Demo/Shelved.md";
+
+    // full text, a filter-only query and the fuzzy fallback (a typo only matches by fuzzy)
+    let fuzzy = SearchOptions {
+        fuzzy: true,
+        ..SearchOptions::default()
+    };
+    for q in ["quokka", "path:Demo", "kind:note", "Shelvd"] {
+        let all = index.search(q, &fuzzy).unwrap();
+        assert!(paths(&all).contains(&shelved), "{q}: {:?}", paths(&all));
+        let kept = index
+            .search(
+                q,
+                &SearchOptions {
+                    fuzzy: true,
+                    ..hidden.clone()
+                },
+            )
+            .unwrap();
+        assert!(!paths(&kept).contains(&shelved), "{q}: {:?}", paths(&kept));
+    }
+    assert!(paths(&search(&index, "quokka")).contains(&shelved));
+    let kept = index.search("quokka", &hidden).unwrap();
+    assert_eq!(kept.total, 2);
+    assert!(paths(&kept).contains(&"Archive/Projects 2/Near.md"));
+
+    // the listing
+    let listed = |exclude_folder: Option<&str>| {
+        index
+            .query_files(&FileFilter {
+                exclude_folder: exclude_folder.map(str::to_string),
+                ..FileFilter::default()
+            })
+            .unwrap()
+    };
+    assert_eq!(listed(None).total, 3);
+    assert_eq!(listed(Some(ARCHIVE)).total, 2);
+
+    // still indexed: links resolve to it, backlinks come from and reach it
+    assert_eq!(
+        index.resolve_link("Live.md", "Shelved").unwrap().as_deref(),
+        Some(shelved)
+    );
+    assert!(index
+        .backlinks("Live.md")
+        .unwrap()
+        .iter()
+        .any(|b| b.source == shelved));
+    assert!(index
+        .backlinks(shelved)
+        .unwrap()
+        .iter()
+        .any(|b| b.source == "Live.md"));
+
+    // a search scoped to the archive itself finds what is there (the chat search of an archived
+    // project): the caller lifts the filter with `archive::scoped`
+    let scoped = |scope: &str| SearchOptions {
+        folder: Some(scope.into()),
+        exclude_folder: crate::archive::scoped(Some(ARCHIVE.into()), Some(scope)),
+        ..SearchOptions::default()
+    };
+    assert!(paths(
+        &index
+            .search("quokka", &scoped("Archive/Projects/Demo"))
+            .unwrap()
+    )
+    .contains(&shelved));
+    assert!(index
+        .search("quokka", &scoped("Archive"))
+        .unwrap()
+        .hits
+        .iter()
+        .all(|h| h.path != shelved));
+
+    // moving the folder in or out of the archive is the next call's argument: no reindex
+    let other = SearchOptions {
+        exclude_folder: Some("Archive/Projects 2".into()),
+        ..SearchOptions::default()
+    };
+    let moved = index.search("quokka", &other).unwrap();
+    assert!(
+        paths(&moved).contains(&shelved) && !paths(&moved).contains(&"Archive/Projects 2/Near.md")
+    );
+}

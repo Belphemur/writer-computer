@@ -73,6 +73,7 @@ fn regex_files(ctx: &Ctx, args: &Args) -> Result<Vec<crate::index::FileRow>, Cli
         .query_files(&FileFilter {
             folder: args.get("path").map(str::to_string),
             ext: Some("md".into()),
+            exclude_folder: ctx.exclude_folder(args, args.get("path"))?,
             ..FileFilter::default()
         })?
         .rows)
@@ -94,6 +95,7 @@ fn fts_collect(
     let index = ctx.index()?;
     let mut opts = SearchOptions {
         folder: args.get("path").map(str::to_string),
+        exclude_folder: ctx.exclude_folder(args, args.get("path"))?,
         case_sensitive: args.flag("case"),
         limit: Some(SEARCH_PAGE),
         snippet_len: Some(0),

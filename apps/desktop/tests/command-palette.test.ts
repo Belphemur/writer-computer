@@ -17,7 +17,42 @@ describe("fuzzySearch IPC", () => {
     mockedInvoke.mockResolvedValue([]);
     const { fuzzySearch } = await import("../src/lib/tauri");
     await fuzzySearch("test", 20);
-    expect(mockedInvoke).toHaveBeenCalledWith("fuzzy_search", { query: "test", limit: 20 });
+    expect(mockedInvoke).toHaveBeenCalledWith("fuzzy_search", {
+      query: "test",
+      limit: 20,
+      kinds: undefined,
+      archived: undefined,
+    });
+  });
+
+  test("link autocomplete asks for archived notes too, quick open and @ do not", async () => {
+    mockedInvoke.mockResolvedValue([]);
+    const { fuzzySearch, fuzzySearchForLinks } = await import("../src/lib/tauri");
+    await fuzzySearchForLinks("old", 8);
+    expect(mockedInvoke).toHaveBeenLastCalledWith("fuzzy_search", {
+      query: "old",
+      limit: 8,
+      kinds: undefined,
+      archived: true,
+    });
+    await fuzzySearch("old", 8);
+    expect(mockedInvoke).toHaveBeenLastCalledWith(
+      "fuzzy_search",
+      expect.objectContaining({ archived: undefined }),
+    );
+  });
+});
+
+describe("the composer's @ search", () => {
+  test("asks the vault search the way quick open does: archived files are not requested", async () => {
+    mockedInvoke.mockResolvedValue([]);
+    const { fuzzySearch } = await import("../src/lib/tauri");
+    const { searchMentions } = await import("../features/agent/web/lib/mentions");
+    await searchMentions("plan", fuzzySearch);
+    const [command, payload] = mockedInvoke.mock.calls.at(-1)!;
+    expect(command).toBe("fuzzy_search");
+    expect(payload).toMatchObject({ query: "plan" });
+    expect((payload as { archived?: boolean }).archived).not.toBe(true);
   });
 });
 

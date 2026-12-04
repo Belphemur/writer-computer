@@ -98,6 +98,10 @@ pub struct SearchOptions {
     /// When few notes match exactly, append similar ones: typo-tolerant and
     /// subsequence matches on file names, headings and tags.
     pub fuzzy: bool,
+    /// Leave out the archive folder and everything under it (`crate::archive::folder`); filled by
+    /// the app and the CLI, not IPC, and `None` searches every file.
+    #[serde(skip)]
+    pub exclude_folder: Option<String>,
     /// Last-opened unix ms by vault-relative path; filled by the app, not IPC.
     #[serde(skip)]
     pub opened: OpenedMap,
@@ -282,11 +286,15 @@ fn conditions(q: &ParsedQuery, o: &SearchOptions) -> Res<(String, Vec<SqlValue>)
             return Err(IndexError::Invalid(format!("invalid folder: {folder}")));
         }
         if !folder.is_empty() {
-            sql.push_str(" AND f.path >= ? AND f.path < ?");
-            args.push(format!("{folder}/").into());
-            args.push(format!("{folder}0").into());
+            let (cond, binds) = super::paths::under_folder_sql("f.path", folder);
+            sql.push_str(&format!(" AND {cond}"));
+            args.extend(binds);
         }
     }
+    let (archive_sql, archive_args) =
+        crate::archive::not_archived_sql("f.path", o.exclude_folder.as_deref());
+    sql.push_str(&archive_sql);
+    args.extend(archive_args);
     let mut tags: Vec<String> = Vec::new();
     for t in &o.tags {
         tags.push(

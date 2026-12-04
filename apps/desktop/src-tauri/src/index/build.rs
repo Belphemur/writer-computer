@@ -351,12 +351,6 @@ pub(crate) fn load_existing(
     Ok(out)
 }
 
-/// `[prefix + "/", prefix + "0")` covers exactly the paths under `prefix/`
-/// under SQLite's byte-wise TEXT ordering ('0' follows '/').
-fn prefix_range(prefix: &str) -> (String, String) {
-    (format!("{prefix}/"), format!("{prefix}0"))
-}
-
 fn paths_in(conn: &Connection) -> Result<Vec<String>, IndexError> {
     let mut st = conn.prepare("SELECT path FROM files")?;
     let rows = st.query_map([], |r| r.get::<_, String>(0))?;
@@ -948,7 +942,7 @@ pub(crate) fn index_paths(
         };
         match std::fs::symlink_metadata(abs) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let (lo, hi) = prefix_range(&rel_str);
+                let (lo, hi) = super::paths::folder_range(&rel_str);
                 let mut st = conn.prepare(
                     "SELECT path FROM files WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
                 )?;
@@ -968,7 +962,7 @@ pub(crate) fn index_paths(
                 }
             }
             Ok(meta) if meta.is_dir() => {
-                let existing = load_existing(conn, Some(prefix_range(&rel_str)))?;
+                let existing = load_existing(conn, Some(super::paths::folder_range(&rel_str)))?;
                 let mut seen = HashSet::new();
                 for entry in walk_builder_with(abs, policy.clone()).build() {
                     let entry = match entry {

@@ -2279,3 +2279,106 @@ fn skill_update_text_arrives_unchanged_on_the_shell_route() {
     assert_eq!(inline.get("body"), Some(BODY));
     assert_eq!(inline.get("description"), Some(BODY));
 }
+
+/// A vault with a shelved note in the default archive folder, linked from and linking to live
+/// notes (`SPECs/search-spec.md` "Archive").
+fn archive_vault() -> T {
+    let t = T::new();
+    t.write(
+        "Archive/Projects/Shelf/Shelved.md",
+        "shelved [[Beta]] zebrafish\n",
+    );
+    t.write("Home2.md", "see [[Shelved]] and zebrafish live\n");
+    t
+}
+
+#[test]
+fn an_archived_note_is_left_out_of_search_and_files_unless_archived_is_set() {
+    let t = archive_vault();
+    let shelved = "Archive/Projects/Shelf/Shelved.md";
+    for line in [
+        &["search", "query=zebrafish"][..],
+        &["search", "query=/zebrafish/"],
+        &["search:context", "query=zebrafish"],
+        &["search:context", "query=/zebrafish/"],
+        &["search", "query=kind:note path=Archive"],
+        &["files"],
+    ] {
+        let out = t.ok(line);
+        assert!(!out.contains(shelved), "{line:?}: {out}");
+    }
+    assert!(t.ok(&["search", "query=zebrafish"]).contains("Home2.md"));
+    assert!(!t.ok(&["folders"]).contains("Archive/Projects"));
+    assert!(t.ok(&["folders"]).contains("Archive"));
+    // the `archived` flag brings it back everywhere
+    for line in [
+        &["search", "query=zebrafish", "archived"][..],
+        &["search", "query=/zebrafish/", "archived"],
+        &["search:context", "query=zebrafish", "archived"],
+        &["files", "archived"],
+    ] {
+        assert!(t.ok(line).contains(shelved), "{line:?}");
+    }
+    assert!(t
+        .ok(&["folders", "archived"])
+        .contains("Archive/Projects/Shelf"));
+    // an explicit scope inside the archive is a choice: it lists what is there
+    assert!(t
+        .ok(&["files", "folder=Archive/Projects/Shelf"])
+        .contains(shelved));
+    assert!(t
+        .ok(&["folders", "folder=Archive/Projects"])
+        .contains("Archive/Projects/Shelf"));
+    for line in [
+        &["search", "query=zebrafish", "path=Archive/Projects"][..],
+        &["search", "query=/zebrafish/", "path=Archive/Projects/Shelf"],
+        &["search:context", "query=zebrafish", "path=Archive/Projects"],
+    ] {
+        assert!(t.ok(line).contains(shelved), "{line:?}");
+    }
+    // a scope next to it does not
+    assert!(!t
+        .ok(&["search", "query=zebrafish", "path=Archive"])
+        .contains(shelved));
+}
+
+#[test]
+fn an_archived_note_still_takes_part_in_links_and_backlinks() {
+    let t = archive_vault();
+    // the archived note is a link target and a link source, found by name
+    assert_eq!(t.linking_notes("file=Shelved"), 1);
+    assert!(t.linking_notes("file=Beta") >= 2);
+    let unresolved = t.ok(&["graph:unresolved"]);
+    assert!(!unresolved.contains("Shelved"), "{unresolved}");
+    assert!(t
+        .ok(&["file", "path=Archive/Projects/Shelf/Shelved.md"])
+        .contains("Shelved"));
+}
+
+#[test]
+fn the_archive_setting_moves_a_note_in_and_out_of_search_without_a_reindex() {
+    let t = archive_vault();
+    t.write("Old/Stuff/Gone.md", "gone zebrafish\n");
+    let gone = "Old/Stuff/Gone.md";
+    assert!(t.ok(&["search", "query=zebrafish"]).contains(gone));
+    t.set_config("agent.projects-archive-folder", "Old/Stuff");
+    let out = t.ok(&["search", "query=zebrafish"]);
+    assert!(!out.contains(gone), "{out}");
+    // the old default folder is searchable again
+    assert!(out.contains("Archive/Projects/Shelf/Shelved.md"), "{out}");
+    // blank is the default again
+    t.set_config("agent.projects-archive-folder", "\"\"");
+    assert!(t.ok(&["search", "query=zebrafish"]).contains(gone));
+}
+
+#[test]
+fn with_the_agent_feature_off_nothing_is_archived() {
+    let t = archive_vault();
+    t.switch("agent", false);
+    assert!(t
+        .ok(&["search", "query=zebrafish"])
+        .contains("Archive/Projects/Shelf/Shelved.md"));
+    assert!(t
+        .ok(&["files"])
+        .contains("Archive/Projects/Shelf/Shelved.md"));
+}

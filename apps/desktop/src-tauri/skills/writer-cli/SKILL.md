@@ -75,7 +75,7 @@ Icons: `icon:set path=Projects icon=📁` (or `icon=icon:Rocket01Icon`, a Hugeic
 ## Typical tasks
 
 ```
-writer files folder=Projects                      # list files under a folder
+writer files folder=Projects                      # list files under a folder (archived projects are left out: add the `archived` flag)
 writer files ext=py                               # code files too: py, ts, sh... (see below)
 writer read file=Recipe                           # print a note
 writer create name="Weekly review" content="# Week\n\n- [ ] plan"

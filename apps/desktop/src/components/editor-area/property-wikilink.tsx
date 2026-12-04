@@ -124,7 +124,7 @@ export function useWikiSuggest(): {
       return;
     }
     const query = m[1];
-    void wikiSuggestions(query, tauri.fuzzySearch)
+    void wikiSuggestions(query, tauri.fuzzySearchForLinks)
       .then((items) => {
         if (id !== seq.current) return;
         anchor.current = el;

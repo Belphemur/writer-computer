@@ -11,9 +11,9 @@ One bullet per command: `required` parameters are marked, everything else is opt
 
 ## Files
 
-- `files` — List files. Params: `folder=` (only files under this folder), `ext=` (only this extension). Flags: `total` (print only the count).
+- `files` — List files. Params: `folder=` (only files under this folder), `ext=` (only this extension). Flags: `total` (print only the count), `archived` (also include files in the archive folder (left out by default); use it when the user asks about archived or old projects).
 - `file` — Show information about a file. Params: `file=`, `path=`.
-- `folders` — List folders. Params: `folder=` (only folders under this folder). Flags: `total` (print only the count).
+- `folders` — List folders. Params: `folder=` (only folders under this folder). Flags: `total` (print only the count), `archived` (also include files in the archive folder (left out by default); use it when the user asks about archived or old projects).
 - `folder` — Show information about a folder. Params: `path=` (required; folder path), `info=` (files | folders | size (one value only)).
 
 ## Content
@@ -28,8 +28,8 @@ One bullet per command: `required` parameters are marked, everything else is opt
 
 ## Search
 
-- `search` — List files whose text or name matches a query, best match first. Params: `query=` (required; words, "phrase", -word, a OR b, pre*, tag:/path:/file:/kind:/ext:, or /regex/), `path=` (limit to this folder), `limit=` (maximum number of files), `format=` (text | json). Flags: `total` (print only the count), `case` (case sensitive), `score` (add score 0-1 (1 = best of this query) and match kind).
-- `search:context` — Matching lines as path:line: text, best file first. Params: `query=` (required; words, "phrase", -word, a OR b, pre*, tag:/path:/file:/kind:/ext:, or /regex/), `path=` (limit to this folder), `limit=` (maximum number of lines), `format=` (text | json). Flags: `case` (case sensitive), `score` (add score 0-1 (1 = best of this query) and match kind).
+- `search` — List files whose text or name matches a query, best match first. Params: `query=` (required; words, "phrase", -word, a OR b, pre*, tag:/path:/file:/kind:/ext:, or /regex/), `path=` (limit to this folder), `limit=` (maximum number of files), `format=` (text | json). Flags: `total` (print only the count), `case` (case sensitive), `score` (add score 0-1 (1 = best of this query) and match kind), `archived` (also include files in the archive folder (left out by default); use it when the user asks about archived or old projects).
+- `search:context` — Matching lines as path:line: text, best file first. Params: `query=` (required; words, "phrase", -word, a OR b, pre*, tag:/path:/file:/kind:/ext:, or /regex/), `path=` (limit to this folder), `limit=` (maximum number of lines), `format=` (text | json). Flags: `case` (case sensitive), `score` (add score 0-1 (1 = best of this query) and match kind), `archived` (also include files in the archive folder (left out by default); use it when the user asks about archived or old projects).
 
 ## Properties
 

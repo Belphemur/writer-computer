@@ -384,8 +384,19 @@ export function fuzzySearch(
   query: string,
   limit?: number,
   kinds?: string[],
+  /** Also list files in the archive folder (left out by default): the link pickers. */
+  archived?: boolean,
 ): Promise<SearchResult[]> {
-  return invoke("fuzzy_search", { query, limit, kinds });
+  return invoke("fuzzy_search", { query, limit, kinds, archived });
+}
+
+/** [`fuzzySearch`] for the link pickers: an archived note stays linkable. */
+export function fuzzySearchForLinks(
+  query: string,
+  limit?: number,
+  kinds?: string[],
+): Promise<SearchResult[]> {
+  return fuzzySearch(query, limit, kinds, true);
 }
 
 // Font commands

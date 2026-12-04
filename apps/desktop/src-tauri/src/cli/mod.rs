@@ -313,6 +313,26 @@ impl<'a> Ctx<'a> {
         Ok(self.index.get_or_init(|| Arc::new(index)))
     }
 
+    /// The folder a search or listing leaves out (`crate::archive`; the features that are on
+    /// answer, `features::cli_search_exclusion`), unless the call passed `archived` or its explicit
+    /// `scope` folder (`path=`, `folder=`) is inside it.
+    pub fn exclude_folder(
+        &self,
+        args: &args::Args,
+        scope: Option<&str>,
+    ) -> Result<Option<String>, CliError> {
+        if args.flag("archived") {
+            return Ok(None);
+        }
+        Ok(crate::archive::scoped(
+            crate::features::cli_search_exclusion(
+                self.env.data_dir().ok().as_deref(),
+                self.root()?,
+            ),
+            scope,
+        ))
+    }
+
     /// A note for stderr (never stdout).
     pub fn warn(&self, msg: impl Into<String>) {
         self.warnings.borrow_mut().push(msg.into());

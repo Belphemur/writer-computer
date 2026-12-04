@@ -1069,11 +1069,6 @@ pub fn archive_folder(root: &Path, setting: Option<&str>) -> Res<String> {
     Ok(confine_dir(&root.canonicalize()?, raw)?.rel)
 }
 
-/// `rel` is `folder` or inside it.
-fn is_within(rel: &str, folder: &str) -> bool {
-    rel == folder || rel.strip_prefix(folder).is_some_and(|r| r.starts_with('/'))
-}
-
 /// `name`, else `name 2`, `name 3`, ... : the first that does not exist in `parent` (a dangling
 /// symlink counts as taken).
 fn free_name(parent: &Path, name: &str) -> String {
@@ -1172,7 +1167,7 @@ pub fn archive(
         .ok_or_else(|| ProjectError::NotFound(format!("{} has no {PROJECT_FILE}", c.rel)))?;
     let detail = parse_project_md(&text, &c.rel, &c.abs)?
         .ok_or_else(|| ProjectError::NotFound(format!("{} is not a project", c.rel)))?;
-    let in_archive = is_within(&c.rel, archive_folder);
+    let in_archive = crate::archive::within(&c.rel, archive_folder);
     let name = c.rel.rsplit('/').next().unwrap_or(&c.rel).to_string();
     let (next, dest) = if archived {
         let mut next = text.clone();
@@ -1182,7 +1177,7 @@ pub fn archive(
         if in_archive {
             (next, None)
         } else {
-            if is_within(archive_folder, &c.rel) {
+            if crate::archive::within(archive_folder, &c.rel) {
                 return Err(ProjectError::Invalid(format!(
                     "the archive folder {archive_folder} is inside {}",
                     c.rel

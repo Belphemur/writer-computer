@@ -4,7 +4,7 @@ import { contextRefLabel, estimateTokens } from "@features/agent/web/lib/context
 import { createEventPump } from "@features/agent/web/lib/client";
 import type { AgentEvent, AgentEventEnvelope } from "@features/agent/web/lib/events";
 import { renderAgentMarkdown, wikilinkTarget } from "@features/agent/web/lib/markdown";
-import { candidatesFromResults } from "@features/agent/web/lib/mentions";
+import { candidatesFromResults, searchMentions } from "@features/agent/web/lib/mentions";
 import {
   createMockAgentClient,
   pickScenario,
@@ -124,6 +124,16 @@ describe("mentions", () => {
     ]);
     expect(out[0]).toMatchObject({ kind: "folder", path: "Projects" });
     expect(out.some((c) => c.kind === "note" && c.path === "Other/project-x.md")).toBe(true);
+  });
+
+  it("offers only what the vault search returns: an archived file the search left out is never suggested, nor its folders", async () => {
+    // `fuzzy_search` leaves the archive folder out in Rust (SPECs/search-spec.md "Archive"); the
+    // menu keeps no list of its own and derives its folders from the hits alone
+    const search = vi.fn(async () => [{ relative_path: "Notes/plan.md" }]);
+    const out = await searchMentions("plan", search);
+    expect(search).toHaveBeenCalledWith("plan", expect.any(Number));
+    expect(out.map((c) => c.path)).toEqual(["Notes/plan.md"]);
+    expect(out.some((c) => c.path.startsWith("Archive"))).toBe(false);
   });
 
   it("shows a title override first with the file path behind it, else the file name", () => {

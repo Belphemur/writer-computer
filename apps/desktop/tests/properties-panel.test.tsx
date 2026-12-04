@@ -48,6 +48,9 @@ vi.mock("../src/lib/tauri", async (orig) => ({
   fuzzySearch: vi.fn(async () => [
     { path: "/vault/Alpha.md", filename: "Alpha.md", relative_path: "Alpha.md", title: null },
   ]),
+  fuzzySearchForLinks: vi.fn(async () => [
+    { path: "/vault/Alpha.md", filename: "Alpha.md", relative_path: "Alpha.md", title: null },
+  ]),
 }));
 vi.mock("@/lib/theme", () => ({ applyTheme: vi.fn(), applyCssVarBindings: vi.fn() }));
 // A small stand-in for the Hugeicons shards (the picker would load all 26 chunks, ~6 MB).
@@ -625,13 +628,14 @@ async function search(text: string) {
 
 describe("relationships properties", () => {
   beforeEach(() => {
-    vi.mocked(tauri.fuzzySearch).mockImplementation(async (query: string) =>
+    const search = async (query: string) =>
       FILES.filter((f) => f.filename.toLowerCase().includes(query.toLowerCase())).map((f) => ({
         ...f,
         score: 1,
         match_indices: [],
-      })),
-    );
+      }));
+    vi.mocked(tauri.fuzzySearch).mockImplementation(search);
+    vi.mocked(tauri.fuzzySearchForLinks).mockImplementation(search);
   });
 
   it("a link or a list of links is inferred as relationships; a mixed list stays a list", async () => {
@@ -688,7 +692,8 @@ describe("relationships properties", () => {
     // note name with a folder hint; Gamma is already linked, so it is not offered
     expect(options()).toEqual(["Alpha", "BetaProjects", "BetaArchive"]);
     await search("bet");
-    expect(tauri.fuzzySearch).toHaveBeenCalledWith("bet", expect.any(Number));
+    // the link picker asks for archived notes too: they stay linkable
+    expect(tauri.fuzzySearchForLinks).toHaveBeenCalledWith("bet", expect.any(Number), undefined);
     expect(options()).toEqual(["BetaProjects", "BetaArchive"]);
     await search("zzz");
     expect(options()).toEqual([]);

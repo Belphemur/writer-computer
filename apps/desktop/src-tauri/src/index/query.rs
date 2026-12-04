@@ -74,6 +74,11 @@ pub struct FileFilter {
     pub descending: bool,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
+    /// Leave out the archive folder and everything under it (`crate::archive::folder` says what
+    /// it is now): a listing for a reader sets it, a query that must see every file (Bases, the
+    /// graph) does not.
+    #[serde(skip)]
+    pub exclude_folder: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -104,9 +109,9 @@ fn where_clause(filter: &FileFilter) -> Res<(String, Vec<SqlValue>)> {
             conds.push("f.folder = ?".into());
             args.push(folder.to_string().into());
         } else if !folder.is_empty() {
-            conds.push("f.path >= ? AND f.path < ?".into());
-            args.push(format!("{folder}/").into());
-            args.push(format!("{folder}0").into());
+            let (cond, binds) = super::paths::under_folder_sql("f.path", folder);
+            conds.push(cond);
+            args.extend(binds);
         }
     }
     if let Some(ext) = &filter.ext {
@@ -126,6 +131,12 @@ fn where_clause(filter: &FileFilter) -> Res<(String, Vec<SqlValue>)> {
     if let Some(q) = &filter.name_contains {
         conds.push("f.name LIKE ? ESCAPE '\\'".into());
         args.push(format!("%{}%", like_escape(q)).into());
+    }
+    let (archive_sql, archive_args) =
+        crate::archive::not_archived_sql("f.path", filter.exclude_folder.as_deref());
+    if let Some(cond) = archive_sql.strip_prefix(" AND ") {
+        conds.push(cond.to_string());
+        args.extend(archive_args);
     }
     let sql = if conds.is_empty() {
         String::new()
@@ -742,9 +753,9 @@ impl Index {
             if let Some(folder) = &filter.folder {
                 let folder = trim_folder(folder);
                 if !folder.is_empty() {
-                    conds.push("f.path >= ? AND f.path < ?".into());
-                    args.push(format!("{folder}/").into());
-                    args.push(format!("{folder}0").into());
+                    let (cond, binds) = super::paths::under_folder_sql("f.path", folder);
+                    conds.push(cond);
+                    args.extend(binds);
                 }
             }
             if let Some(s) = &filter.status {

@@ -31,9 +31,21 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// The folder name search leaves out: `exclusion` (what a live feature keeps out of search),
+/// unless the caller asked for `archived` files too (the link pickers).
+fn name_exclusion(archived: Option<bool>, exclusion: Option<String>) -> Option<String> {
+    if archived.unwrap_or(false) {
+        None
+    } else {
+        exclusion
+    }
+}
+
 /// Quick-open / link-autocomplete search over the listed files (every kind): fuzzy,
 /// typo-tolerant, boosted by recently opened/modified files (`index/rank.rs`).
 /// An empty query lists files by recency (opened first, then modified).
+/// Files in the archive folder are left out unless `archived` is true (the link pickers: an
+/// archived note stays linkable; `SPECs/search-spec.md` "Archive").
 ///
 /// While the cold index build is still running the result is built from the
 /// rows committed so far; the frontend's `isIndexing` flag (cleared by
@@ -44,6 +56,7 @@ pub async fn fuzzy_search(
     query: String,
     limit: Option<u32>,
     kinds: Option<Vec<String>>,
+    archived: Option<bool>,
     webview: tauri::Webview,
     app: tauri::AppHandle,
 ) -> Result<Vec<SearchResult>, AppError> {
@@ -65,6 +78,10 @@ pub async fn fuzzy_search(
                 limit,
                 &NameFilter {
                     kinds: kinds.filter(|k| !k.is_empty()),
+                    exclude_folder: name_exclusion(
+                        archived,
+                        crate::features::search_exclusion(&app, webview.label(), index.root()),
+                    ),
                     ..NameFilter::default()
                 },
                 &ctx,
@@ -390,5 +407,18 @@ mod tests {
         }
         assert!(validate_file_name("Note.md").is_ok());
         assert!(validate_file_name("..hidden.md").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod exclusion_tests {
+    use super::*;
+
+    #[test]
+    fn archived_true_skips_the_exclusion_and_the_default_keeps_it() {
+        let ex = || Some("Archive/Projects".to_string());
+        assert_eq!(name_exclusion(None, ex()), ex());
+        assert_eq!(name_exclusion(Some(false), ex()), ex());
+        assert_eq!(name_exclusion(Some(true), ex()), None);
     }
 }
