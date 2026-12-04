@@ -5,6 +5,7 @@
 use desktop_lib::agent::chat_store::is_session_missing;
 use desktop_lib::agent::claude_stream::*;
 use desktop_lib::agent::events::*;
+use desktop_lib::agent::mcp_wiring::shell_deny_patterns;
 use desktop_lib::agent::permission_update::updated_permissions;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -687,7 +688,16 @@ fn a_native_skill_is_loaded_once_and_an_off_or_invalid_one_is_refused_in_the_lau
         .take_while(|a| !a.starts_with("--"))
         .copied()
         .collect();
-    assert_eq!(denies, ["WebFetch", "Skill(bad-one)", "Skill(off-one)"]);
+    // the user's rule, then the keychain tools Writer always denies (the list the launch takes
+    // them from, not a copy), then the skills'
+    let keychain: Vec<String> = shell_deny_patterns(None)
+        .iter()
+        .map(|p| format!("Bash({p})"))
+        .collect();
+    let mut want: Vec<&str> = vec!["WebFetch"];
+    want.extend(keychain.iter().map(String::as_str));
+    want.extend(["Skill(bad-one)", "Skill(off-one)"]);
+    assert_eq!(denies, want);
     assert!(!got.contains(&"Skill(alpha)") && !got.contains(&"Skill(beta)"));
     // the plugin folder holds `beta` and not `alpha`
     let plugin = got[got.iter().position(|a| *a == "--plugin-dir").unwrap() + 1];

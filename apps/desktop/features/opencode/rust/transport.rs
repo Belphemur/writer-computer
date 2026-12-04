@@ -1923,17 +1923,8 @@ impl TInner {
     }
 }
 
-/// `*` matches any run of characters; everything else is literal.
-pub(super) fn glob(pattern: &str, text: &str) -> bool {
-    match pattern.split_once('*') {
-        None => pattern == text,
-        Some((head, tail)) => text.strip_prefix(head).is_some_and(|rest| {
-            (0..=rest.len())
-                .filter(|i| rest.is_char_boundary(*i))
-                .any(|i| glob(tail, &rest[i..]))
-        }),
-    }
-}
+/// `*` matches any run of characters; everything else is literal (the one matcher, shared).
+pub(super) use crate::agent::bash_rules::glob;
 
 async fn interrupt(client: &Client, session: &str, resume: bool) -> Result<Value, ApiError> {
     let query: &[(&str, &str)] = if resume { &[("resume", "true")] } else { &[] };

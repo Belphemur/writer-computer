@@ -958,7 +958,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         "shell_gate",
         "Meta",
         "Decide what to do with one shell command of the agent (allow, ask, deny, or the command to run instead) as JSON, for a backend plugin; not a tool itself",
-        &[reqs("command", "the shell command, or - for standard input")],
+        &[
+            reqs("command", "the shell command, or - for standard input"),
+            p(
+                "cwd",
+                "absolute directory the command starts in (the vault root when absent)"
+            ),
+        ],
         NO_FLAGS,
         NO_FORMATS,
         None,

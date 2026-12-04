@@ -465,9 +465,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     let manifest = covered.as_ref().map(skills_run::manifest_of);
     let content = manifest.as_ref().map(skills_run::content_hash);
     let md = std::fs::read_to_string(dir.join("SKILL.md")).map_err(|e| e.to_string())?;
-    let online = skills_spec::check(&skill.name, &md, true)
-        .parsed
-        .is_some_and(|p| skills_run::declares_online(&p.metadata));
+    let online = skills_run::skill_declares_online(&skill.name, &md);
     let place = place_of(&skill);
     let outcome = |status, review_id| Outcome {
         status,

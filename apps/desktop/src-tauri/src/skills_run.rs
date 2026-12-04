@@ -45,6 +45,14 @@ pub fn declares_online(metadata: &std::collections::BTreeMap<String, String>) ->
     metadata.get(NETWORK_KEY).map(|v| v.trim()) == Some("online")
 }
 
+/// Does the `SKILL.md` text `md` of the skill `name` declare it (parsed as the validator does)?
+/// The one reading, for `skill_run` and the shell gate.
+pub fn skill_declares_online(name: &str, md: &str) -> bool {
+    crate::skills_spec::check(name, md, true)
+        .parsed
+        .is_some_and(|p| declares_online(&p.metadata))
+}
+
 /// A script resolved inside a skill folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Script {
@@ -559,7 +567,7 @@ pub fn literals_only(code: &str, max: usize) -> String {
 
 /// `path` with `.` and `..` resolved by text (nothing is read, no link followed): the same
 /// reading of a path the shell gate gives it.
-fn lexical(path: &Path) -> PathBuf {
+pub(crate) fn lexical(path: &Path) -> PathBuf {
     use std::path::Component::{CurDir, Normal, ParentDir, Prefix, RootDir};
     let mut out = PathBuf::new();
     for c in path.components() {

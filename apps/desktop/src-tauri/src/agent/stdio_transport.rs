@@ -14,7 +14,7 @@
 //! Never logged: user text, assistant text, tool input/output, note paths, the system prompt,
 //! environment values (spec section 8).
 
-use super::binary::is_older_than_verified;
+use super::binary::{can_run_hook, is_older_than_verified};
 use super::claude_adapter::ClaudeAdapter;
 use super::claude_stream::{
     build_args, encode_cancel_queued, encode_control_error, encode_hook_answer,
@@ -160,7 +160,39 @@ struct State {
     mode_request: Option<String>,
     /// The shell gate this process was started with: set only when the CLI can run the hook.
     gate: Option<super::shell_gate::ShellGate>,
+    /// The request id of this process's `initialize` (the hook registration), until it is answered.
+    init_request: Option<String>,
+    /// The CLI refused the hook registration: the next spawns do not ask for it, and keep the
+    /// Python deny patterns as the guard (like an old CLI). Kept across spawns of this chat.
+    hook_failed: bool,
+    /// Numbers the processes of this chat: the events of one that was replaced are ignored.
+    serial: u64,
+    /// What a respawn needs (the last start).
+    restart: Option<Restart>,
+    /// While the hook registration is unanswered, the user messages that wait for it: Writer owns
+    /// stdin, and nothing is sent to a process that may not be gated.
+    held: Option<Vec<String>>,
+    /// Dropped when the registration is answered, which ends its 5 second wait.
+    init_wait: Option<Sender<()>>,
+    /// The registration was answered with an error (set under the lock, acted on after it).
+    refusal: Option<u64>,
 }
+
+/// The last start, to start again without the hook.
+#[derive(Clone)]
+pub(super) struct Restart {
+    launch: LaunchConfig,
+    gen: u64,
+    session_id: String,
+    resume: bool,
+}
+
+/// How long the CLI has to answer the hook registration before it counts as refused (10 seconds,
+/// for a slow cold start; a second in tests).
+#[cfg(not(test))]
+const HOOK_ANSWER_WAIT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const HOOK_ANSWER_WAIT: Duration = Duration::from_secs(1);
 
 impl State {
     fn next_id(&mut self, kind: &str) -> String {
@@ -177,6 +209,8 @@ pub struct StdioTransport {
     cwd: std::path::PathBuf,
     project_path: Option<String>,
     inbound: Sender<Inbound>,
+    /// The feature's own threads (the hook answer's wait).
+    spawner: crate::features::scope::Spawner,
     /// `ProcManager` id of the current process, 0 for none; read by the writer thread.
     proc_cell: Arc<AtomicU64>,
     write_tx: Sender<String>,
@@ -185,6 +219,10 @@ pub struct StdioTransport {
 
 /// The `claude` backend's transport factory (`backend::claude`).
 pub fn connect(init: TransportInit) -> Result<Arc<dyn Transport>, String> {
+    connect_concrete(init).map(|t| t as Arc<dyn Transport>)
+}
+
+pub(super) fn connect_concrete(init: TransportInit) -> Result<Arc<StdioTransport>, String> {
     let (write_tx, rx) = channel();
     let cell = Arc::new(AtomicU64::new(0));
     {
@@ -207,6 +245,7 @@ pub fn connect(init: TransportInit) -> Result<Arc<dyn Transport>, String> {
         cwd: init.cwd,
         project_path: init.project_path,
         inbound: init.inbound,
+        spawner: init.spawner,
         proc_cell: cell,
         write_tx,
         state: Mutex::new(State {
@@ -224,6 +263,13 @@ pub fn connect(init: TransportInit) -> Result<Arc<dyn Transport>, String> {
             model_request: None,
             mode_request: None,
             gate: None,
+            init_request: None,
+            hook_failed: false,
+            serial: 0,
+            restart: None,
+            held: None,
+            init_wait: None,
+            refusal: None,
         }),
     }))
 }
@@ -333,13 +379,17 @@ impl StdioTransport {
         self.inbound.send(Inbound { gen, message }).is_ok()
     }
 
-    fn make_emit(&self, gen: u64) -> Emit {
+    fn make_emit(&self, gen: u64, serial: u64) -> Emit {
         let weak = self.me.clone();
         let lines = Mutex::new(LineBuf::default());
         Arc::new(move |ev| {
             let Some(t) = weak.upgrade() else {
                 return false;
             };
+            // a process that was replaced (the hook was refused) says nothing any more
+            if t.state.lock().serial != serial {
+                return true;
+            }
             match ev {
                 ProcEvent::Spawn { pid } => {
                     return t.push(gen, Message::Started { pid: Some(pid) });
@@ -468,6 +518,11 @@ impl StdioTransport {
             }
             out
         };
+        let refused = self.state.lock().refusal.take();
+        if let Some(serial) = refused {
+            self.hook_refused(serial);
+            return;
+        }
         if let Some(call) = out.hook_callback {
             self.answer_hook(gen, call);
         }
@@ -501,10 +556,20 @@ impl StdioTransport {
                 let decision = gate.decide(command);
                 encode_hook_answer(&call.request_id, &decision, &call.tool_input)
             }
-            // a hook for another tool, or one this process did not register: no decision
+            // a hook call with no command to run: nothing to decide
             (Some(_), None) if call.callback_id == SHELL_GATE_CALLBACK => encode_hook_answer(
                 &call.request_id,
                 &super::shell_gate::Decision::Allow,
+                &call.tool_input,
+            ),
+            // our hook, asked of a process that has no gate now (a stale one, or the registration
+            // was refused): the call does not run, the agent is told to ask again
+            (None, _) if call.callback_id == SHELL_GATE_CALLBACK => encode_hook_answer(
+                &call.request_id,
+                &super::shell_gate::Decision::Deny {
+                    reason: "Writer's shell check is not running for this process; run the command again".into(),
+                    redirect: None,
+                },
                 &call.tool_input,
             ),
             _ => encode_control_error(&call.request_id, "unsupported"),
@@ -539,6 +604,20 @@ impl StdioTransport {
             .and_then(|r| r.get("request_id"))
             .and_then(Value::as_str);
         let ok = resp.and_then(|r| r.get("subtype")).and_then(Value::as_str) == Some("success");
+        if id.is_some() && st.init_request.as_deref() == id {
+            if ok {
+                st.init_request = None;
+                st.init_wait = None;
+                // registered: what waited goes now, in order
+                for line in st.held.take().unwrap_or_default() {
+                    self.write(line);
+                }
+            } else {
+                // the request stays open until `hook_refused` has acted on it
+                st.refusal = Some(st.serial);
+            }
+            return;
+        }
         if id.is_some() && st.model_request.as_ref().map(|(r, _)| r.as_str()) == id {
             let (_, requested) = st.model_request.take().unwrap();
             if ok {
@@ -587,7 +666,10 @@ impl StdioTransport {
             }
             let stderr = String::from_utf8_lossy(&st.stderr).to_ascii_lowercase();
             st.mapper = ClaudeStreamMapper::new();
-            // a waiter learns there is no answer
+            // a waiter learns there is no answer; a registration nobody will answer is not waited for
+            st.init_wait = None;
+            st.init_request = None;
+            st.held = None;
             st.cancel_waits.clear();
             st.model_request = None;
             st.mode_request = None;
@@ -605,12 +687,10 @@ impl StdioTransport {
     }
 }
 
-impl Transport for StdioTransport {
-    fn phrases(&self) -> &'static Phrases {
-        &PHRASES
-    }
-
-    fn start(&self, req: &StartRequest<'_>) -> Result<(), SpawnError> {
+impl StdioTransport {
+    /// Spawn the process of `req`: the CLI, its hook registration when it can be gated, and the
+    /// timer that treats a registration nobody answers as refused.
+    fn start_inner(&self, req: &StartRequest<'_>) -> Result<(), SpawnError> {
         let launch: &LaunchConfig = req.launch;
         let program = launch.program.clone().ok_or(SpawnError::NotFound)?;
         let session = if req.resume {
@@ -645,9 +725,12 @@ impl Transport for StdioTransport {
         };
         // the hook is how the gate reaches a call in every permission mode: a CLI older than the
         // verified one is not asked for it, and the deny patterns stay as the only guard
-        let gate = launch.shell_gate.clone().filter(|_| {
-            launch.cli_version.is_some() && !is_older_than_verified(launch.cli_version.as_deref())
-        });
+        let serial;
+        let hook_failed = self.state.lock().hook_failed;
+        let gate = launch
+            .shell_gate
+            .clone()
+            .filter(|_| can_run_hook(launch.cli_version.as_deref()) && !hook_failed);
         let args = build_args(&ClaudeSpawn {
             session,
             settings: &settings,
@@ -700,6 +783,21 @@ impl Transport for StdioTransport {
             st.model_request = None;
             st.mode_request = None;
             st.gate = gate.clone();
+            st.init_request = None;
+            st.init_wait = None;
+            if !hook_failed {
+                // after a refusal the queue stays open across the respawn (`hook_refused`)
+                st.held = None;
+            }
+            st.refusal = None;
+            st.serial += 1;
+            serial = st.serial;
+            st.restart = Some(Restart {
+                launch: launch.clone(),
+                gen: req.gen,
+                session_id: req.session_id.to_string(),
+                resume: req.resume,
+            });
         }
         let prepared = Prepared {
             program: program.clone(),
@@ -717,7 +815,7 @@ impl Transport for StdioTransport {
             self.project_path.as_deref().unwrap_or("."),
             req.resume,
         );
-        let emit = self.make_emit(req.gen);
+        let emit = self.make_emit(req.gen, serial);
         let spawned = self
             .procs
             .spawn(&self.label, &self.root, "agent", &prepared, emit);
@@ -737,7 +835,27 @@ impl Transport for StdioTransport {
                     // register the shell gate's hook before the first message
                     if let Some(shell) = ClaudeAdapter.tool_table().name_of(Role::Shell) {
                         let id = st.next_id("init");
+                        st.init_request = Some(id.clone());
+                        // nothing is sent until the CLI has answered; 5 seconds without an answer
+                        // count as a refusal
+                        st.held = Some(Vec::new());
+                        let (tx, rx) = channel::<()>();
+                        st.init_wait = Some(tx);
                         self.write(encode_initialize_hooks(&id, shell));
+                        let weak = self.me.clone();
+                        let waiting = self.spawner.spawn("agent-hook-wait", move |_| {
+                            if let Err(RecvTimeoutError::Timeout) =
+                                rx.recv_timeout(HOOK_ANSWER_WAIT)
+                            {
+                                if let Some(t) = weak.upgrade() {
+                                    t.hook_refused(serial);
+                                }
+                            }
+                        });
+                        if waiting.is_err() {
+                            // only the timeout is lost: the answer still releases the messages
+                            log::warn!(target: "agent", "agent: no thread to time the hook registration");
+                        }
                     }
                 }
                 Ok(())
@@ -745,6 +863,104 @@ impl Transport for StdioTransport {
             Err(e) if e.starts_with("EBUSY") => Err(SpawnError::Busy),
             Err(e) => Err(SpawnError::Invalid(e)),
         }
+    }
+
+    /// The hook registration was refused, or not answered in time: no message has been sent yet,
+    /// so the process is killed and the chat is started again without the hook (the Python deny
+    /// patterns are the guard, as for an old CLI), and the held messages go to the new process.
+    /// The serial of the current process (tests).
+    #[cfg(test)]
+    pub(super) fn serial(&self) -> u64 {
+        self.state.lock().serial
+    }
+
+    pub(super) fn hook_refused(&self, serial: u64) {
+        if let Some(restart) = self.begin_refusal(serial) {
+            self.finish_refusal(restart);
+        }
+    }
+
+    /// Closes the registration and kills the process; the queue of held messages stays open, so a
+    /// send during the respawn joins it in order. `None`: the registration was already answered
+    /// (a success that landed as the timer fired) or the process is not the current one: no-op.
+    pub(super) fn begin_refusal(&self, serial: u64) -> Option<Restart> {
+        let restart = {
+            let mut st = self.state.lock();
+            if st.serial != serial || st.init_request.is_none() {
+                return None;
+            }
+            log::warn!(target: "agent", "agent: the chat runs without the shell gate: Python is blocked");
+            st.init_request = None;
+            st.init_wait = None;
+            st.hook_failed = true;
+            st.gate = None;
+            // the events of the process being replaced are ignored from here
+            st.serial += 1;
+            st.held.get_or_insert_with(Vec::new);
+            let restart = st.restart.clone();
+            if restart.is_none() {
+                st.held = None;
+            }
+            restart
+        };
+        let id = self.proc_cell.swap(0, Ordering::SeqCst);
+        if id != 0 {
+            let _ = self.procs.kill(&self.label, id, Sig::Kill, true);
+        }
+        restart
+    }
+
+    pub(super) fn finish_refusal(&self, r: Restart) {
+        let req = StartRequest {
+            gen: r.gen,
+            session_id: &r.session_id,
+            resume: r.resume,
+            launch: &r.launch,
+        };
+        match self.start_inner(&req) {
+            Ok(()) => {
+                // the new process is up: what was held goes now, under the lock, so a send that
+                // comes in meanwhile is behind it
+                let mut st = self.state.lock();
+                for line in st.held.take().unwrap_or_default() {
+                    self.write(line);
+                }
+            }
+            Err(e) => {
+                self.state.lock().held = None;
+                let (kind, message, retryable) = match e {
+                    SpawnError::NotFound => (
+                        AgentErrorKind::BinaryNotFound,
+                        "claude not found".to_string(),
+                        false,
+                    ),
+                    SpawnError::Failed {
+                        kind,
+                        message,
+                        retryable,
+                    } => (kind, message, retryable),
+                    other => (AgentErrorKind::SpawnFailed, format!("{other:?}"), true),
+                };
+                self.push(
+                    r.gen,
+                    Message::StartFailed {
+                        kind,
+                        message,
+                        retryable,
+                    },
+                );
+            }
+        }
+    }
+}
+
+impl Transport for StdioTransport {
+    fn phrases(&self) -> &'static Phrases {
+        &PHRASES
+    }
+
+    fn start(&self, req: &StartRequest<'_>) -> Result<(), SpawnError> {
+        self.start_inner(req)
     }
 
     fn send(&self, msg: &Outbound<'_>) -> Receipt {
@@ -759,6 +975,17 @@ impl Transport for StdioTransport {
                 receipt.to_string(),
             ),
         };
+        {
+            // the hook is not confirmed yet: the message waits for it
+            let mut st = self.state.lock();
+            if let Some(held) = st.held.as_mut() {
+                held.push(line);
+                return Receipt {
+                    message_id: id.clone(),
+                    backend_id: id,
+                };
+            }
+        }
         self.write(line);
         Receipt {
             message_id: id.clone(),

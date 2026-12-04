@@ -20,6 +20,7 @@
 //! `unsupported`, `grandchild`, `policy-block` (the managed-policy warning for Writer's own MCP
 //! server on stderr at launch, which only picks the words of the notice).
 
+use super::binary::HOOK_VERIFIED_VERSION;
 use super::config_sync::{McpProbe, ProbeTarget};
 use super::events::*;
 use super::ports::{ChatPort, InjectAgentsMd, ProjectPort, SpawnContext};
@@ -81,7 +82,15 @@ play() { # fixture, max lines
   exec 4<&-
 }
 while IFS= read -r line <&3; do
-  case "$line" in *'"subtype":"initialize"'*) echo "$line" >> "$D/init.log"; continue;; esac
+  case "$line" in *'"subtype":"initialize"'*)
+    echo "$line" >> "$D/init.log"
+    rid=$(printf '%s' "$line" | sed -E 's/.*"request_id":"([^"]*)".*/\1/')
+    if [ "$MODE" = init-error ]; then
+      printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"hooks not supported"}}\n' "$rid"
+    elif [ "$MODE" != init-silent ]; then
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$rid"
+    fi
+    continue;; esac
   echo "$line" >> "$D/stdin.log"
   MODE="$(cat "$D/mode.txt" 2>/dev/null || echo normal)"
   case "$line" in
@@ -95,7 +104,7 @@ while IFS= read -r line <&3; do
         printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$rid"
       fi
       continue;;
-    *'"type":"user"'*) STEER_UUID=$(uuid_of "$line");;
+    *'"type":"user"'*) STEER_UUID=$(uuid_of "$line"); echo "$$" >> "$D/user-pids.log";;
     *) continue;;
   esac
   f="$(sed -n "$((turn+1))p" "$D/turns.txt")"; turn=$((turn+1))
@@ -3265,6 +3274,8 @@ fn python_says(denied: &[&str]) -> Arc<Says> {
 #[test]
 fn the_guidance_is_in_the_system_prompt_and_the_shell_deny_only_with_the_server() {
     let h = Harness::new(&["ok-turn", "ok-turn", "ok-turn"], "normal");
+    // a CLI that can run the shell gate's hook
+    std::fs::write(h.fdir.join("version.txt"), HOOK_VERIFIED_VERSION).unwrap();
     // the system block spans lines, so a spawn's argv is what follows the previous one's start
     let spawns = |n: usize, what: &str| -> Vec<String> {
         h.wait_until(what, || {
@@ -4216,7 +4227,10 @@ fn mcp_harness(turns: &[&str], probe: Arc<FakeProbe>) -> Harness {
 
 /// A backend that lists its servers itself (OpenCode's `GET /api/mcp`): its chats run on the same
 /// transport as Claude's here, but its `mcp_list` is its own and counts the calls.
-struct ListingOps(Arc<std::sync::atomic::AtomicUsize>);
+struct ListingOps(Arc<std::sync::atomic::AtomicUsize>, Option<TransportSlot>);
+
+/// Where a test backend keeps the transport it was asked for.
+type TransportSlot = Arc<Mutex<Option<Arc<super::stdio_transport::StdioTransport>>>>;
 
 impl super::backend::BackendOps for ListingOps {
     fn binary_setting(&self) -> &'static str {
@@ -4256,7 +4270,11 @@ impl super::backend::BackendOps for ListingOps {
         &self,
         init: super::transport::TransportInit,
     ) -> Result<Arc<dyn super::transport::Transport>, String> {
-        super::stdio_transport::connect(init)
+        let t = super::stdio_transport::connect_concrete(init)?;
+        if let Some(slot) = &self.1 {
+            *slot.lock() = Some(Arc::clone(&t));
+        }
+        Ok(t)
     }
     fn titler<'a>(
         &self,
@@ -4280,7 +4298,7 @@ fn a_failing_server_of_a_backend_that_lists_itself_is_rechecked_through_its_own_
                 Arc::new(super::backend::Backend::new(
                     "listing",
                     &super::claude_adapter::ClaudeAdapter,
-                    Arc::new(ListingOps(Arc::clone(&counter))),
+                    Arc::new(ListingOps(Arc::clone(&counter), None)),
                 ))
             })
         });
@@ -6272,6 +6290,15 @@ impl super::shell_gate::GateSource for TestGate {
 /// reply Writer wrote to its stdin comes back as the hook output. `version` is what the fake
 /// reports.
 fn hook_round(command: &str, version: &str) -> (Harness, Option<serde_json::Value>) {
+    hook_round_in(command, version, AgentPermissionMode::Manual)
+}
+
+/// [`hook_round`] in a permission mode.
+fn hook_round_in(
+    command: &str,
+    version: &str,
+    mode: AgentPermissionMode,
+) -> (Harness, Option<serde_json::Value>) {
     let mut h = Harness::new(&["ok-turn"], "hook");
     std::fs::write(h.fdir.join("version.txt"), version).unwrap();
     let fx: serde_json::Value =
@@ -6286,6 +6313,7 @@ fn hook_round(command: &str, version: &str) -> (Harness, Option<serde_json::Valu
         .ports()
         .set_guidance(python_says(&["python", "uv run"]));
     let mut p = h.params(CHAT, "w", None);
+    p.request.settings.permission_mode = mode;
     p.cli_dir = Some(h.cli_dir());
     h.sessions.start(p).unwrap();
     h.send(CHAT, "x");
@@ -6307,7 +6335,7 @@ fn hook_output(reply: &serde_json::Value) -> &serde_json::Value {
 /// `additionalContext`), whatever the permission mode.
 #[test]
 fn a_python_call_in_the_shell_is_answered_with_the_rewrite() {
-    let (h, reply) = hook_round("python3 -c 'print(1)'", "2.1.325");
+    let (h, reply) = hook_round("python3 -c 'print(1)'", "2.1.335");
     let init = h.log("init.log");
     assert_eq!(init.lines().count(), 1, "one initialize request");
     assert!(
@@ -6333,13 +6361,13 @@ fn a_python_call_in_the_shell_is_answered_with_the_rewrite() {
 
 #[test]
 fn a_skill_script_in_the_shell_is_answered_with_skill_run_and_a_secret_is_denied() {
-    let (_h, reply) = hook_round("python3 .agents/skills/x/scripts/run.py go", "2.1.325");
+    let (_h, reply) = hook_round("python3 .agents/skills/x/scripts/run.py go", "2.1.335");
     let reply = reply.unwrap();
     assert_eq!(
         hook_output(&reply)["updatedInput"]["command"],
         "writer skill_run skill=x script=scripts/run.py args='[\"go\"]'"
     );
-    let (_h, reply) = hook_round("pip install requests", "2.1.325");
+    let (_h, reply) = hook_round("pip install requests", "2.1.335");
     let reply = reply.unwrap();
     let out = hook_output(&reply);
     assert_eq!(out["permissionDecision"], "deny");
@@ -6350,16 +6378,206 @@ fn a_skill_script_in_the_shell_is_answered_with_skill_run_and_a_secret_is_denied
 }
 
 #[test]
-fn a_command_that_is_none_of_the_gates_business_asks_or_decides_nothing() {
-    let (_h, reply) = hook_round("rm notes/a.md", "2.1.325");
-    assert_eq!(hook_output(&reply.unwrap())["permissionDecision"], "ask");
-    let (_h, reply) = hook_round("ls -la", "2.1.325");
+fn a_command_that_is_none_of_the_gates_business_decides_nothing() {
+    // a plain ask is left to the CLI's own rules, in every mode
+    for mode in [
+        AgentPermissionMode::Manual,
+        AgentPermissionMode::AcceptEdits,
+        AgentPermissionMode::Auto,
+        AgentPermissionMode::DontAsk,
+    ] {
+        let (_h, reply) = hook_round_in("rm notes/a.md", "2.1.335", mode);
+        let reply = reply.unwrap();
+        assert_eq!(
+            reply["response"]["response"],
+            serde_json::json!({}),
+            "{mode:?}"
+        );
+    }
+    let (_h, reply) = hook_round("ls -la", "2.1.335");
     let reply = reply.unwrap();
     assert_eq!(reply["response"]["response"], serde_json::json!({}));
 }
 
+/// A rewrite does not vouch for the rest of the line: `python3 -c 1; rm -rf x` runs the Python in
+/// the sandbox and still asks about `rm`, in every permission mode the app launches (including the
+/// ones that never ask for an ordinary call), and a line whose rest only reads is not asked about.
+/// The real CLI honoured `ask` with `updatedInput` in all of them (`fixtures/claude-hook-ask-modes.json`).
+#[test]
+fn a_rewrite_with_a_rest_that_is_not_read_only_still_asks_in_every_mode() {
+    for mode in [
+        AgentPermissionMode::Manual,
+        AgentPermissionMode::AcceptEdits,
+        AgentPermissionMode::Auto,
+        AgentPermissionMode::DontAsk,
+    ] {
+        let (_h, reply) = hook_round_in("python3 -c 1; rm -rf notes", "2.1.335", mode);
+        let reply = reply.expect("a reply");
+        let out = hook_output(&reply);
+        assert_eq!(
+            out["updatedInput"]["command"], "writer run_python online=true code=1; rm -rf notes",
+            "{mode:?}"
+        );
+        assert_eq!(out["permissionDecision"], "ask", "{mode:?}");
+        let (_h, reply) = hook_round_in("python3 -c 1; ls notes", "2.1.335", mode);
+        let reply = reply.expect("a reply");
+        assert!(
+            hook_output(&reply).get("permissionDecision").is_none(),
+            "{mode:?}"
+        );
+    }
+}
+
+/// Runs one turn of a chat on a CLI that can be gated and whose `initialize` is answered by
+/// `mode` (`init-error`: an error; `init-silent`: never). The first process must never get the
+/// message: it is killed and the chat starts again without the hook, the held message going to the
+/// new process (ADR 2026-12-02, addendum 2026-12-03: fail closed, no turn on an ungated process).
+fn ungated_restart(mode: &str) {
+    let mut h = Harness::new(&["ok-turn", "ok-turn"], mode);
+    std::fs::write(h.fdir.join("version.txt"), HOOK_VERIFIED_VERSION).unwrap();
+    h.sessions.ports().set_shell_gate(Arc::new(TestGate {
+        root: h.root.clone(),
+    }));
+    h.sessions
+        .ports()
+        .set_guidance(python_says(&["python", "python *", "uv run *"]));
+    let mut p = h.params(CHAT, "w", None);
+    p.cli_dir = Some(h.cli_dir());
+    h.sessions.start(p).unwrap();
+    h.send(CHAT, "x");
+    h.turn_finished(CHAT);
+    let argv = h.log("argv.log");
+    let spawns: Vec<&str> = argv.split("-p --input-format").skip(1).collect();
+    assert_eq!(spawns.len(), 2, "one process replaced by one: {argv}");
+    assert!(
+        !spawns[0].contains("Bash(python"),
+        "the first process relied on the hook: {}",
+        spawns[0]
+    );
+    assert!(
+        spawns[1].contains("Bash(python)") && spawns[1].contains("Bash(python *)"),
+        "the second one has the patterns: {}",
+        spawns[1]
+    );
+    assert_eq!(
+        h.log("init.log").lines().count(),
+        1,
+        "the hook is not asked for again"
+    );
+    // the message reached the second process only
+    let pids: Vec<String> = h.lines("pids.log");
+    let users: Vec<String> = h.lines("user-pids.log");
+    assert_eq!(pids.len(), 2, "{pids:?}");
+    assert_eq!(users, [pids[1].clone()], "no turn ran on the first process");
+}
+
+#[test]
+fn a_refused_hook_registration_restarts_the_chat_with_the_python_patterns() {
+    ungated_restart("init-error");
+}
+
+/// No answer in 5 seconds is a refusal too.
+#[test]
+fn an_unanswered_hook_registration_counts_as_refused_after_five_seconds() {
+    ungated_restart("init-silent");
+}
+
+/// A gated chat on a backend that hands its transport to the test: the harness (the chat is
+/// started, nothing sent) and the transport.
+fn gated_chat(
+    mode: &str,
+    turns: &[&str],
+) -> (Harness, Arc<super::stdio_transport::StdioTransport>) {
+    let h = Harness::new(turns, mode);
+    std::fs::write(h.fdir.join("version.txt"), HOOK_VERIFIED_VERSION).unwrap();
+    h.sessions.ports().set_shell_gate(Arc::new(TestGate {
+        root: h.root.clone(),
+    }));
+    h.sessions
+        .ports()
+        .set_guidance(python_says(&["python", "python *", "uv run *"]));
+    let slot: TransportSlot = Arc::new(Mutex::new(None));
+    let keep = Arc::clone(&slot);
+    h.sessions
+        .points()
+        .provide_raw(&crate::agent::api::BACKENDS, "capture-feature", move |id| {
+            (id == "capture").then(|| {
+                Arc::new(super::backend::Backend::new(
+                    "capture",
+                    &super::claude_adapter::ClaudeAdapter,
+                    Arc::new(ListingOps(
+                        Arc::new(Default::default()),
+                        Some(Arc::clone(&keep)),
+                    )),
+                ))
+            })
+        });
+    let mut p = h.params(CHAT, "w", None);
+    p.request.backend = Some("capture".into());
+    p.cli_dir = Some(h.cli_dir());
+    h.sessions.start(p).unwrap();
+    let t = slot
+        .lock()
+        .clone()
+        .expect("the backend was asked for a transport");
+    (h, t)
+}
+
+/// A success answer that lands just as the timer fires: the refusal path is then a no-op. The
+/// working gated process is not killed and keeps the messages it was sent.
+#[test]
+fn a_refusal_after_the_hook_was_confirmed_changes_nothing() {
+    let (mut h, t) = gated_chat("normal", &["ok-turn", "ok-turn"]);
+    h.send(CHAT, "x");
+    h.turn_finished(CHAT);
+    t.hook_refused(t.serial());
+    h.send(CHAT, "y");
+    h.turn_finished(CHAT);
+    assert_eq!(h.lines("pids.log").len(), 1, "no second process");
+    assert_eq!(
+        h.lines("user-pids.log").len(),
+        2,
+        "both messages, one process"
+    );
+}
+
+/// A message sent while the chat starts again without the hook joins the queue behind the held
+/// one and reaches the new process, in order.
+#[test]
+fn a_send_during_the_respawn_joins_the_held_queue_in_order() {
+    use super::transport::{Delivery, Outbound, Transport};
+    let (h, t) = gated_chat("init-silent", &["ok-turn", "ok-turn"]);
+    let msg = |text: &'static str| Outbound {
+        text,
+        files: &[],
+        delivery: Delivery::Start { receipt: "r" },
+    };
+    h.wait_until("the first process is up", || {
+        !h.lines("pids.log").is_empty() && !h.log("init.log").is_empty()
+    });
+    t.send(&msg("first"));
+    let restart = t
+        .begin_refusal(t.serial())
+        .expect("the registration was open");
+    // the old process is gone, the new one is not up yet
+    t.send(&msg("second"));
+    t.finish_refusal(restart);
+    h.wait_until("both messages arrived", || {
+        h.lines("user-pids.log").len() >= 2
+    });
+    let stdin = h.log("stdin.log");
+    let (a, b) = (stdin.find("first"), stdin.find("second"));
+    assert!(a.is_some() && b.is_some() && a < b, "{stdin}");
+    let pids = h.lines("pids.log");
+    assert_eq!(pids.len(), 2, "{pids:?}");
+    assert_eq!(
+        h.lines("user-pids.log")[..],
+        [pids[1].clone(), pids[1].clone()]
+    );
+}
+
 /// A CLI older than the verified one is not asked for the hook: no initialize request, the Python
-/// patterns stay as the guard (denied as before), and a stray hook callback gets an error.
+/// patterns stay as the guard (denied as before), and a stray hook callback is denied.
 #[test]
 fn a_cli_that_cannot_run_the_hook_keeps_python_denied_by_its_patterns() {
     let (h, reply) = hook_round("python3 -c 'print(1)'", "2.1.100");
@@ -6369,6 +6587,8 @@ fn a_cli_that_cannot_run_the_hook_keeps_python_denied_by_its_patterns() {
         argv.contains("Bash(python)") && argv.contains("Bash(python *)"),
         "{argv}"
     );
+    // a stray call of our hook, to a process with no gate: denied (never an error the CLI may
+    // read as "no decision"), and the agent is told to ask again
     let reply = reply.unwrap();
-    assert_eq!(reply["response"]["subtype"], "error", "{reply}");
+    assert_eq!(hook_output(&reply)["permissionDecision"], "deny", "{reply}");
 }

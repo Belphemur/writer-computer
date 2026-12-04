@@ -1,0 +1,62 @@
+{
+ "_": "Probe of the shell gate hook's `ask` against the real claude CLI 2.1.335, 2026-12-03, run in a fresh temporary directory with a synthetic prompt (`echo ask-probe`), `--permission-prompt-tool stdio` as Writer launches it, and a hook that answered `permissionDecision: ask` (alone, and with `updatedInput`). Question: is `ask` honoured when the permission mode would not ask for an ordinary call? Answer: yes in every mode Writer launches (the CLI sent a `can_use_tool` request for the call, which Writer shows as a card). `bypassPermissions` was not probed: Writer never launches it (`claude_stream::build_args`, and a setMode to it is never forwarded). Model text is left out.",
+ "cli": "2.1.335",
+ "results": [
+  {
+   "mode": "auto",
+   "initMode": "auto",
+   "hook": "ask",
+   "canUseToolRequests": 1,
+   "toolResultIsError": true
+  },
+  {
+   "mode": "auto",
+   "initMode": "auto",
+   "hook": "rewrite-ask",
+   "canUseToolRequests": 1,
+   "toolResultIsError": true
+  },
+  {
+   "mode": "dontAsk",
+   "initMode": "dontAsk",
+   "hook": "ask",
+   "canUseToolRequests": 1,
+   "toolResultIsError": true
+  },
+  {
+   "mode": "dontAsk",
+   "initMode": "dontAsk",
+   "hook": "rewrite-ask",
+   "canUseToolRequests": 1,
+   "toolResultIsError": true
+  },
+  {
+   "mode": "acceptEdits",
+   "initMode": "acceptEdits",
+   "hook": "ask",
+   "canUseToolRequests": 1,
+   "toolResultIsError": true
+  },
+  {
+   "mode": "acceptEdits",
+   "initMode": "acceptEdits",
+   "hook": "rewrite-ask",
+   "canUseToolRequests": 1,
+   "toolResultIsError": true
+  },
+  {
+   "mode": "manual",
+   "initMode": "default",
+   "hook": "ask",
+   "canUseToolRequests": 1,
+   "toolResultIsError": true
+  },
+  {
+   "mode": "manual",
+   "initMode": "default",
+   "hook": "rewrite-ask",
+   "canUseToolRequests": 1,
+   "toolResultIsError": true
+  }
+ ]
+}

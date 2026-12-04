@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Agent: Python the agent runs in the shell (`python3 -c`, a script, a here-doc, `uv run`, also inside a longer command line) now runs in Writer's Python sandbox through `run_python`, online after your card, instead of being refused; the rest of that line is still judged and asks when it isn't read-only. A skill's script run in the shell becomes `skill_run`. Python the gate can't read (`$(…)`, `eval`, loops), `pip` and `uvx` are refused with a reason. Works on Claude (a pre-tool hook; a Claude that refuses the hook keeps shell Python blocked) and OpenCode (Writer's plugin).
 - Agent: the agent can ask for up to five secrets on one card; Not now and Mute close the whole card.
 - Python runs: a secrets card's Allow button has "Allow for this chat" (the same secrets, any code, until the chat ends or you stop it), confirmed in a native dialog.
 - Agent: a call that opens a card waits up to 100 seconds for your answer, on every route; Approve runs it in the same call when there's time left, and the card says the agent is waiting. If the agent's call has gone, your answer reaches it as a note instead.

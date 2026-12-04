@@ -36,14 +36,11 @@
 //! What text analysis cannot see (a script that writes a copy of a skill's script elsewhere, a
 //! link made at run time) is the ADR's recorded limit.
 
-use super::bash_rules::{scan_gate, Segment};
+use super::bash_rules::{glob, scan_gate, Segment, OPAQUE_WRAPPERS, PLAIN_WRAPPERS, SHELLS};
 use super::mcp_wiring::KEYCHAIN_CLI_DENIED;
 use super::shell_readonly;
 use crate::skills_run;
-use std::path::{Component, Path, PathBuf};
-
-/// What the notes say where the run's folder will be: the app fills it in when the run is made.
-pub const RUN_FOLDER: &str = "<run folder>";
+use std::path::{Path, PathBuf};
 
 /// The reason that comes with `pip`, `uvx` and the other installers.
 pub const DECLARE_PACKAGES: &str = "Declare packages in run_python";
@@ -114,10 +111,39 @@ pub enum Decision {
         reason: String,
         redirect: Option<Redirect>,
     },
+    /// Run `command` instead, and tell the agent `note`. `rest` is what the commands that were not
+    /// replaced still need: a line that also runs `curl` or `rm` is still a line that asks.
     Rewrite {
         command: String,
         note: String,
+        rest: Rest,
     },
+}
+
+/// What the rest of a rewritten line, the commands the gate did not replace, needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rest {
+    /// Every other command only reads (`shell_readonly`).
+    Allow,
+    /// Something else on the line writes, runs or reaches out: the backend's own permission applies.
+    Ask,
+}
+
+impl Rest {
+    fn or(self, other: Rest) -> Rest {
+        if self == Rest::Ask || other == Rest::Ask {
+            Rest::Ask
+        } else {
+            Rest::Allow
+        }
+    }
+
+    pub fn kind(self) -> &'static str {
+        match self {
+            Rest::Allow => "allow",
+            Rest::Ask => "ask",
+        }
+    }
 }
 
 impl Decision {
@@ -138,10 +164,15 @@ impl Decision {
                 "reason": reason,
                 "redirect": redirect.map(Redirect::tool),
             }),
-            Decision::Rewrite { command, note } => serde_json::json!({
+            Decision::Rewrite {
+                command,
+                note,
+                rest,
+            } => serde_json::json!({
                 "kind": "rewrite",
                 "command": command,
                 "note": note,
+                "rest": rest.kind(),
             }),
         };
         v.to_string()
@@ -264,7 +295,8 @@ impl ShellGate {
         let data = self.source.data(&self.root);
         let read = |p: &Path| {
             let meta = std::fs::metadata(p).ok()?;
-            (meta.len() <= MAX_HEADER_BYTES)
+            // a regular file only: opening a FIFO would wait for a writer
+            (meta.is_file() && meta.len() <= MAX_HEADER_BYTES)
                 .then(|| std::fs::read_to_string(p).ok())
                 .flatten()
         };
@@ -297,13 +329,20 @@ fn basename(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
-/// `python`, `python3`, `python3.12`.
+/// `python`, `python3`, `python3.12`, `python3.13t`, `pythonw3`, `pypy3`, `ipython`, `py`: the
+/// programs that run Python code.
 fn is_python(name: &str) -> bool {
     let base = basename(name);
-    base.strip_prefix("python").is_some_and(|rest| {
-        rest.chars().all(|c| c.is_ascii_digit() || c == '.')
-            && !rest.starts_with('.')
-            && !rest.ends_with('.')
+    if base == "py" {
+        return true;
+    }
+    ["python", "pypy", "ipython"].iter().any(|stem| {
+        base.strip_prefix(stem).is_some_and(|rest| {
+            rest.chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '.' | 't' | 'w' | 'd'))
+                && !rest.starts_with('.')
+                && !rest.ends_with('.')
+        })
     })
 }
 
@@ -331,57 +370,22 @@ pub fn quote(value: &str) -> String {
     }
 }
 
-/// `*` is any run of characters: the one wildcard of the backends' rule syntaxes.
-fn glob(pattern: &str, text: &str) -> bool {
-    let parts: Vec<&str> = pattern.split('*').collect();
-    let [first, middle @ .., last] = parts.as_slice() else {
-        return pattern == text;
-    };
-    let Some(mut rest) = text.strip_prefix(first) else {
-        return false;
-    };
-    for part in middle {
-        match rest.find(part) {
-            Some(i) => rest = &rest[i + part.len()..],
-            None => return false,
-        }
-    }
-    rest.ends_with(last)
-}
-
-/// `.` and `..` resolved by text: nothing is read, no link is followed.
-fn lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
 /// Where the word `word` points when the shell is in `cwd`, `None` when that is not known.
 fn resolve(word: &str, cwd: Option<&Path>, ctx: &GateCtx) -> Option<PathBuf> {
     if word.is_empty() || word.contains('\0') {
         return None;
     }
     if let Some(rest) = word.strip_prefix("~/").or((word == "~").then_some("")) {
-        return Some(lexical(&ctx.home.as_ref()?.join(rest)));
+        return Some(skills_run::lexical(&ctx.home.as_ref()?.join(rest)));
     }
     if word.starts_with('~') {
         return None;
     }
     let p = Path::new(word);
     if p.is_absolute() {
-        return Some(lexical(p));
+        return Some(skills_run::lexical(p));
     }
-    Some(lexical(&cwd?.join(p)))
+    Some(skills_run::lexical(&cwd?.join(p)))
 }
 
 /// A skill and the path under its folder that `path` is.
@@ -448,7 +452,10 @@ fn unquote(text: &str) -> String {
 
 /// Writer's IPC folder or a keychain tool, named anywhere in the text.
 fn touches_secrets(text: &str, ctx: &GateCtx) -> bool {
-    let flat = unquote(text);
+    let flat = unquote(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     if KEYCHAIN_CLI_DENIED.iter().any(|p| glob(p, &flat)) {
         return true;
     }
@@ -469,7 +476,47 @@ fn touches_secrets(text: &str, ctx: &GateCtx) -> bool {
             forms.push(format!("{home}/{rel}/ipc"));
         }
     }
+    // a relative form, once the shell has moved somewhere the gate cannot follow
+    if let Some(leaf) = Path::new(data).file_name().and_then(|n| n.to_str()) {
+        forms.push(format!("{leaf}/ipc"));
+    }
     forms.iter().any(|f| flat.contains(f.as_str()))
+}
+
+/// The keychain tool's subcommands that read or hand out a secret.
+const KEYCHAIN_WORDS: &[&str] = &[
+    "find-generic-password",
+    "find-internet-password",
+    "dump-keychain",
+    "unlock-keychain",
+];
+
+/// The `security` tool, by its name after any path, with an option cluster that makes it read
+/// commands from standard input (`-i`, `-qvi`).
+fn is_interactive_keychain(seg: &Segment) -> bool {
+    let p = program_index(seg);
+    seg.words.get(p).is_some_and(|w| basename(w) == "security")
+        && seg.words[p + 1..].iter().any(|w| {
+            w.strip_prefix('-')
+                .is_some_and(|l| !l.starts_with('-') && l.contains('i'))
+        })
+}
+
+/// A word the shell expands that names the app data folder (`.../computer.writer.app/ip?/...`):
+/// it cannot be told from the token's folder.
+fn live_word_in_data_dir(seg: &Segment, ctx: &GateCtx) -> bool {
+    let Some(leaf) = ctx
+        .data_dir
+        .as_ref()
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+    else {
+        return false;
+    };
+    seg.words
+        .iter()
+        .zip(&seg.word_live)
+        .any(|(w, live)| *live && w.contains(leaf))
 }
 
 /// Does a word, resolved from `cwd`, lead into Writer's IPC folder (`../ipc`, a relative form)?
@@ -492,19 +539,14 @@ const KEYWORDS: &[&str] = &[
     "do", "then", "else", "elif", "if", "while", "until", "!", "{", "}", "time", "for", "case",
     "select", "function",
 ];
-/// Wrappers dropped with the command they start (they only start it).
-const PLAIN_WRAPPERS: &[&str] = &["exec", "command", "builtin", "nohup", "time"];
-/// Programs that run another command from their arguments: Python behind one cannot be rewritten.
-const OPAQUE: &[&str] = &[
-    "eval", "sudo", "su", "doas", "xargs", "timeout", "nice", "watch", "script", "stdbuf",
-    "setsid", "ionice", "chroot", "parallel", "ssh", "find", "awk", "gawk",
+/// Interpreters other than the shells that would run a file of a skill folder.
+const OTHER_INTERPRETERS: &[&str] = &[
+    "node", "perl", "ruby", "php", "deno", "bun", "source", ".", "uv", "tsx", "npx",
 ];
-const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh"];
-/// Interpreters that would run a file of a skill folder.
-const INTERPRETERS: &[&str] = &[
-    "sh", "bash", "zsh", "dash", "ksh", "node", "perl", "ruby", "php", "deno", "bun", "source",
-    ".", "uv", "tsx", "npx",
-];
+
+fn is_interpreter(base: &str) -> bool {
+    SHELLS.contains(&base) || OTHER_INTERPRETERS.contains(&base)
+}
 
 /// What one word-range edit does to the text: replace `(start, end)` with `text`.
 type Edit = (usize, usize, String);
@@ -516,6 +558,8 @@ enum Part {
     Python {
         edits: Vec<Edit>,
         note: String,
+        /// What the segment itself still needs: a redirection that writes a file.
+        rest: Rest,
     },
     Skill {
         run: SkillRun,
@@ -584,13 +628,10 @@ fn run_python_command(ctx: &GateCtx, params: &[String]) -> String {
 
 fn note_python(ctx: &GateCtx) -> String {
     if ctx.network_on {
-        format!(
-            "Ran in Writer's Python sandbox (online, asked in the app; writes go to {RUN_FOLDER})."
-        )
+        "Ran in Writer's Python sandbox (online, asked in the app).".to_string()
     } else {
-        format!(
-            "Ran in Writer's Python sandbox (offline: network is off in Settings > Agent > Python; writes go to {RUN_FOLDER})."
-        )
+        "Ran in Writer's Python sandbox (offline: network is off in Settings > Agent > Python)."
+            .to_string()
     }
 }
 
@@ -840,19 +881,28 @@ fn python_params(
             params.push("code=-".to_string());
         }
         Code::Text(text) => {
-            let blank = text.trim().is_empty();
-            let single = !text.contains('\n');
-            // `-` and `@file` would be read by run_python as stdin and a file
-            if blank || (single && (text.trim() == "-" || text.starts_with('@'))) {
+            if text.trim().is_empty() {
                 return Err(refuse(UNREADABLE));
             }
             let mut code = text.clone();
             if !call.args.is_empty() {
-                let argv: Vec<String> = std::iter::once("-c".to_string())
-                    .chain(call.args.iter().cloned())
-                    .map(|a| serde_json::to_string(&a).expect("a string is JSON"))
+                // the code runs through `exec(compile(...))`: its line numbers stay its own and a
+                // `from __future__` import stays first in it
+                let json = |s: &str| serde_json::to_string(s).expect("a string is JSON");
+                let argv: Vec<String> = std::iter::once("-c")
+                    .chain(call.args.iter().map(String::as_str))
+                    .map(json)
                     .collect();
-                code = format!("import sys\nsys.argv = [{}]\n{code}", argv.join(", "));
+                code = format!(
+                    "import sys\nsys.argv = [{}]\nexec(compile({}, \"<string>\", \"exec\"))\n",
+                    argv.join(", "),
+                    json(&code)
+                );
+            }
+            // a text the CLI would read as stdin (`-`) or a vault file (`@x.py`) gets a first
+            // line break: it is Python's own text again, and Python ignores it
+            if crate::cli::verbatim_reference(&code).is_some() {
+                code.insert(0, '\n');
             }
             params.push(format!("code={}", quote(&code)));
         }
@@ -929,7 +979,7 @@ fn skill_rewrite(
         "offline"
     };
     let mut note = format!(
-        "Ran {name}'s {} with skill_run (Writer's Python sandbox; {net}; writes go to {RUN_FOLDER}).",
+        "Ran {name}'s {} with skill_run (Writer's Python sandbox; {net}).",
         hit.rel
     );
     if !call.packages.is_empty() {
@@ -961,6 +1011,7 @@ fn segment_part(
     ctx: &GateCtx,
     cwd: Option<&Path>,
     depth: usize,
+    feeds: bool,
 ) -> Part {
     let words = &seg.words;
     let start = first_command(seg);
@@ -1013,7 +1064,7 @@ fn segment_part(
             word_live: seg.word_live[p + 1..].to_vec(),
             redirects: Vec::new(),
         };
-        return match segment_part(&rest, whole, ctx, cwd, depth) {
+        return match segment_part(&rest, whole, ctx, cwd, depth, feeds) {
             Part::Python { .. } | Part::Skill { .. } => {
                 Part::Deny(Decision::deny(UNREADABLE, Some(Redirect::RunPython)))
             }
@@ -1021,7 +1072,7 @@ fn segment_part(
             other => other,
         };
     }
-    if OPAQUE.contains(&base) {
+    if OPAQUE_WRAPPERS.contains(&base) {
         return opaque_part(seg, p, whole, ctx);
     }
     if ctx.python && is_pip(program) {
@@ -1031,7 +1082,7 @@ fn segment_part(
         return Part::Deny(Decision::deny(DECLARE_PACKAGES, Some(Redirect::RunPython)));
     }
     if SHELLS.contains(&base) {
-        return shell_part(seg, p, ctx, cwd, depth);
+        return shell_part(seg, p, whole, ctx, cwd, depth, feeds);
     }
     // Python refusals only while the gate rewrites Python (`run_python` is there to take it)
     let py_deny = |d: Decision| {
@@ -1075,7 +1126,7 @@ fn segment_part(
         return match parse_python(seg, target, packages) {
             PyParse::Info => Part::Asks,
             PyParse::Refuse(d) => py_deny(d),
-            PyParse::Call(call) => python_part(seg, call, ctx, cwd),
+            PyParse::Call(call) => python_part(seg, call, whole, ctx, cwd, feeds),
         };
     }
 
@@ -1085,12 +1136,8 @@ fn segment_part(
             return skill_script_part(seg, &hit, words[p + 1..].to_vec(), Vec::new(), ctx);
         }
     }
-    if INTERPRETERS.contains(&base) {
-        for w in &words[p + 1..] {
-            if let Some(hit) = resolve_hit(w, cwd, ctx) {
-                return Part::Deny(skill_denied(Some(&hit)));
-            }
-        }
+    if is_interpreter(base) {
+        return interpreter_on_skill(seg, p, cwd, ctx, feeds);
     }
     Part::Plain
 }
@@ -1114,21 +1161,46 @@ fn opaque_part(seg: &Segment, from: usize, whole: &str, ctx: &GateCtx) -> Part {
 
 /// `bash -c '<text>'`: the text is judged by the same rules and a rewrite is put back inside the
 /// quotes.
-fn shell_part(seg: &Segment, p: usize, ctx: &GateCtx, cwd: Option<&Path>, depth: usize) -> Part {
+fn shell_part(
+    seg: &Segment,
+    p: usize,
+    whole: &str,
+    ctx: &GateCtx,
+    cwd: Option<&Path>,
+    depth: usize,
+    feeds: bool,
+) -> Part {
     let words = &seg.words;
+    // the shell's options, up to the first word that is none: `-c` marks the command text that
+    // follows them; `-o name` and `-O name` take a word, `--rcfile file` too
     let mut i = p + 1;
+    let mut has_c = false;
     while let Some(w) = words.get(i) {
+        if w == "--" {
+            i += 1;
+            break;
+        }
+        if let Some(long) = w.strip_prefix("--") {
+            i += if matches!(long, "rcfile" | "init-file") {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        let minus = w.starts_with('-');
         let Some(letters) = w
-            .strip_prefix('-')
-            .filter(|l| !l.is_empty() && !l.starts_with('-'))
+            .strip_prefix(['-', '+'])
+            .filter(|l| !l.is_empty() && l.chars().all(|c| "cleixupoOsrv".contains(c)))
         else {
             break;
         };
-        if letters.contains('c') && letters.chars().all(|c| "cleixup".contains(c)) {
-            let Some(text) = words.get(i + 1) else {
-                return Part::Plain;
-            };
-            if seg.word_live[i + 1] || depth >= 4 {
+        has_c |= minus && letters.contains('c');
+        i += 1 + letters.chars().filter(|c| matches!(c, 'o' | 'O')).count();
+    }
+    if has_c {
+        if let Some(text) = words.get(i) {
+            if seg.word_live[i] || depth >= 4 {
                 return if names_gated(text, ctx) {
                     Part::Deny(Decision::deny(UNREADABLE, Some(Redirect::RunPython)))
                 } else {
@@ -1138,36 +1210,78 @@ fn shell_part(seg: &Segment, p: usize, ctx: &GateCtx, cwd: Option<&Path>, depth:
             let inner = judge(text, ctx, cwd.unwrap_or(&ctx.cwd), depth + 1);
             return match inner.decision {
                 Decision::Deny { .. } => Part::Deny(inner.decision),
-                Decision::Rewrite { command, note } => Part::Python {
+                Decision::Rewrite {
+                    command,
+                    note,
+                    rest,
+                } => Part::Python {
                     edits: {
-                        let (s, e) = seg.spans[i + 1];
+                        let (s, e) = seg.spans[i];
                         vec![(s, e, quote(&command))]
                     },
                     note,
+                    rest: rest.or(writes_files(seg, whole)),
                 },
                 _ => Part::Plain,
             };
         }
-        if letters.chars().all(|c| "leixup".contains(c)) {
-            i += 1;
-        } else {
-            break;
-        }
+        return Part::Plain;
     }
     // `bash file`: a skill's script by an interpreter that is not Python
-    for w in &words[p + 1..] {
-        if let Some(hit) = resolve_hit(w, cwd, ctx) {
-            return Part::Deny(skill_denied(Some(&hit)));
-        }
+    match interpreter_on_skill(seg, p, cwd, ctx, feeds) {
+        // options the gate does not know: Python behind them is refused
+        Part::Plain => opaque_part(seg, p + 1, whole, ctx),
+        other => other,
     }
-    Part::Plain
 }
 
-fn python_part(seg: &Segment, call: PyCall, ctx: &GateCtx, cwd: Option<&Path>) -> Part {
+/// An interpreter that runs a skill's file: named as an argument, read from a redirection or fed
+/// by the pipe in front of it.
+fn interpreter_on_skill(
+    seg: &Segment,
+    p: usize,
+    cwd: Option<&Path>,
+    ctx: &GateCtx,
+    feeds: bool,
+) -> Part {
+    let hit = seg.words[p + 1..]
+        .iter()
+        .chain(
+            seg.redirects
+                .iter()
+                .filter(|r| r.heredoc.is_none())
+                .map(|r| &r.target),
+        )
+        .find_map(|w| resolve_hit(w, cwd, ctx));
+    match hit {
+        Some(hit) => Part::Deny(skill_denied(Some(&hit))),
+        None if feeds => Part::Deny(skill_denied(None)),
+        None => Part::Plain,
+    }
+}
+
+fn python_part(
+    seg: &Segment,
+    call: PyCall,
+    whole: &str,
+    ctx: &GateCtx,
+    cwd: Option<&Path>,
+    feeds: bool,
+) -> Part {
     // a script of a skill, named as the file: the skill's rule is first
     if let Code::File(file) = &call.code {
         if let Some(hit) = resolve_hit(file, cwd, ctx) {
             return skill_script_part(seg, &hit, call.args.clone(), call.packages.clone(), ctx);
+        }
+    }
+    // a skill's script fed to Python on standard input (`cat run.py | python3`, `python3 < run.py`)
+    if matches!(call.code, Code::Stdin) {
+        let from_file = seg.redirects.iter().any(|r| {
+            r.heredoc.is_none()
+                && resolve_hit(&r.target, cwd, ctx).is_some_and(|h| skills_run::plain(&h.rel))
+        });
+        if feeds || from_file {
+            return Part::Deny(skill_denied(None));
         }
     }
     if !ctx.python {
@@ -1191,6 +1305,23 @@ fn python_part(seg: &Segment, call: PyCall, ctx: &GateCtx, cwd: Option<&Path>) -
     Part::Python {
         edits: replace_words(seg, 0, seg.words.len(), run_python_command(ctx, &params)),
         note: note_python(ctx),
+        rest: writes_files(seg, whole),
+    }
+}
+
+/// Does a redirection of this segment write a file (`> out`, `>> log`)? Descriptors and
+/// `/dev/null` do not.
+fn writes_files(seg: &Segment, whole: &str) -> Rest {
+    let writes = seg.redirects.iter().any(|r| {
+        let op = &whole[r.start..r.end];
+        r.heredoc.is_none()
+            && op.contains('>')
+            && !(r.target == "/dev/null" || (op.contains(">&") && matches!(&*r.target, "1" | "2")))
+    });
+    if writes {
+        Rest::Ask
+    } else {
+        Rest::Allow
     }
 }
 
@@ -1237,20 +1368,113 @@ fn apply(command: &str, mut edits: Vec<Edit>) -> String {
     out
 }
 
+/// `cd`, `pushd` and `popd`: the commands that move the shell.
 fn is_cd(seg: &Segment) -> bool {
-    seg.words.first().is_some_and(|w| w == "cd")
+    seg.words
+        .first()
+        .is_some_and(|w| matches!(w.as_str(), "cd" | "pushd" | "popd"))
 }
 
-/// Where the shell is after `cd ...` (`None` when the target is not a plain word).
+/// Where the shell is after `cd ...` (`None` when the target is not a plain word: `cd -`, `popd`,
+/// `cd $D`, two targets). Options (`-P`, `-L`, `--`) are skipped.
 fn after_cd(seg: &Segment, cwd: Option<&Path>, ctx: &GateCtx) -> Option<PathBuf> {
+    if seg.words[0] == "popd" {
+        return None;
+    }
     let args: Vec<usize> = (1..seg.words.len())
-        .filter(|&i| seg.words[i] != "--")
+        .filter(|&i| !(seg.words[i].starts_with('-') && seg.words[i].len() > 1))
         .collect();
     match args.as_slice() {
-        [] => ctx.home.clone(),
+        [] if seg.words[0] == "cd" => ctx.home.clone(),
         [i] if !seg.word_live[*i] && seg.words[*i] != "-" => resolve(&seg.words[*i], cwd, ctx),
         _ => None,
     }
+}
+
+/// The word that is the program of a segment: past assignments, the plain wrappers, `env` (and its
+/// assignments) and the keywords of a compound command.
+fn program_index(seg: &Segment) -> usize {
+    let words = &seg.words;
+    let mut p = first_command(seg);
+    while let Some(w) = words.get(p) {
+        let base = basename(w);
+        if PLAIN_WRAPPERS.contains(&base) || KEYWORDS.contains(&w.as_str()) {
+            p += 1;
+        } else if base == "env" {
+            p += 1;
+            while p < words.len()
+                && (super::bash_rules::is_assignment(&words[p])
+                    || words[p] == "-i"
+                    || words[p] == "--ignore-environment")
+            {
+                p += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    p.min(words.len())
+}
+
+/// The segment's own text in the line (words and redirections), for the read-only check.
+fn segment_text<'a>(seg: &Segment, whole: &'a str) -> Option<&'a str> {
+    let starts = seg
+        .spans
+        .iter()
+        .map(|s| s.0)
+        .chain(seg.redirects.iter().map(|r| r.start));
+    let ends = seg
+        .spans
+        .iter()
+        .map(|s| s.1)
+        .chain(seg.redirects.iter().map(|r| r.end));
+    Some(&whole[starts.min()?..ends.max()?])
+}
+
+/// Does the text name `program` as a word (a command the line may run inside an expansion)?
+fn names_program(text: &str, program: &str) -> bool {
+    text.split(|c: char| c.is_whitespace() || "'\"`$(){}<>|&;=,:\\!".contains(c))
+        .any(|t| !t.is_empty() && basename(t) == program)
+}
+
+/// What a here-document body that runs commands (`$(...)`, backticks) is refused for: it names
+/// a secret, Python, a skill folder or a program a feature replaces. `None`: it only asks.
+fn body_refusal(body: &str, ctx: &GateCtx, secrets: &dyn Fn() -> Decision) -> Option<Decision> {
+    if touches_secrets(body, ctx) {
+        return Some(secrets());
+    }
+    if names_skill(body, ctx) {
+        return Some(skill_denied(None));
+    }
+    if ctx.python && names_python(body) {
+        return Some(Decision::deny(UNREADABLE, Some(Redirect::RunPython)));
+    }
+    ctx.denied
+        .iter()
+        .filter(|p| !is_gated_pattern(p))
+        .filter_map(|p| p.split_whitespace().next())
+        .map(|f| f.trim_matches('*'))
+        .find(|f| !f.is_empty() && names_program(body, f))
+        .map(|f| Decision::deny(replaced_reason(f), None))
+}
+
+fn replaced_reason(program: &str) -> String {
+    format!("`{program}` is replaced by a Writer tool here; see your instructions")
+}
+
+/// Is the program in the text the segment starts with (after wrappers) one the features replaced?
+fn denied_by_feature<'a>(seg: &Segment, ctx: &'a GateCtx) -> Option<&'a String> {
+    let p = program_index(seg);
+    let program = seg.words.get(p)?;
+    let mut text = basename(program).to_string();
+    for w in &seg.words[p + 1..] {
+        text.push(' ');
+        text.push_str(w);
+    }
+    ctx.denied
+        .iter()
+        .filter(|d| !is_gated_pattern(d))
+        .find(|d| glob(d, &text))
 }
 
 fn judge(command: &str, ctx: &GateCtx, cwd: &Path, depth: usize) -> Verdict {
@@ -1281,8 +1505,11 @@ fn judge(command: &str, ctx: &GateCtx, cwd: &Path, depth: usize) -> Verdict {
     let mut notes: Vec<String> = Vec::new();
     let mut skills: Vec<(usize, SkillRun)> = Vec::new();
     let mut asks = false;
+    // what the commands that are not replaced need (the line's `rest`)
+    let mut rest = Rest::Allow;
     let mut program: Option<String> = None;
     let mut rule = "ask";
+    let mut prev: Option<&Segment> = None;
     for (index, seg) in segments.iter().enumerate() {
         let start = first_command(seg);
         let name = seg.words.get(start).map(|w| basename(w).to_string());
@@ -1294,22 +1521,30 @@ fn judge(command: &str, ctx: &GateCtx, cwd: &Path, depth: usize) -> Verdict {
             .iter()
             .chain(seg.redirects.iter().map(|r| &r.target))
             .any(|w| word_in_ipc(w, at.as_deref(), ctx));
-        if words_in_ipc {
+        let program_live = seg
+            .word_live
+            .get(program_index(seg))
+            .copied()
+            .unwrap_or(false);
+        if words_in_ipc
+            || is_interactive_keychain(seg)
+            || live_word_in_data_dir(seg, ctx)
+            || (program_live && KEYCHAIN_WORDS.iter().any(|k| command.contains(k)))
+        {
             return Verdict::new(secrets(), "secrets", name);
         }
-        let text = seg.words[start.min(seg.words.len())..].join(" ");
-        if let Some(pattern) = ctx
-            .denied
-            .iter()
-            .filter(|p| !is_gated_pattern(p))
-            .find(|p| glob(p, &text))
-        {
-            let _ = pattern;
+        if at.is_none() && names_skill(command, ctx) {
+            // the shell moved somewhere the gate cannot follow, and the line names a skill folder
+            return Verdict::new(skill_denied(None), "skill", name);
+        }
+        if denied_by_feature(seg, ctx).is_some() {
             return Verdict::new(
                 Decision::deny(
-                    format!(
-                        "`{}` is replaced by a Writer tool here; see your instructions",
-                        name.clone().unwrap_or_default()
+                    replaced_reason(
+                        seg.words
+                            .get(program_index(seg))
+                            .map(|w| basename(w))
+                            .unwrap_or_default(),
                     ),
                     None,
                 ),
@@ -1317,7 +1552,27 @@ fn judge(command: &str, ctx: &GateCtx, cwd: &Path, depth: usize) -> Verdict {
                 name,
             );
         }
-        match segment_part(seg, command, ctx, at.as_deref(), depth) {
+        // a here-document the shell runs commands in while it reads it
+        let mut runs = false;
+        for h in seg.redirects.iter().filter_map(|r| r.heredoc.as_ref()) {
+            if h.runs {
+                runs = true;
+                if let Some(d) = body_refusal(&command[h.body.0..h.body.1], ctx, &secrets) {
+                    return Verdict::new(d, "unreadable", name);
+                }
+            }
+        }
+        // standard input fed from a skill's file by the previous command of a pipe
+        let feeds = prev.is_some_and(|p| {
+            piped(p, seg, command)
+                && p.words
+                    .iter()
+                    .chain(p.redirects.iter().map(|r| &r.target))
+                    .any(|w| resolve_hit(w, at.as_deref(), ctx).is_some())
+        });
+        let part = segment_part(seg, command, ctx, at.as_deref(), depth, feeds);
+        let replaced = matches!(part, Part::Python { .. } | Part::Skill { .. });
+        match part {
             Part::Plain => {}
             Part::Asks => asks = true,
             Part::Deny(d) => {
@@ -1334,18 +1589,38 @@ fn judge(command: &str, ctx: &GateCtx, cwd: &Path, depth: usize) -> Verdict {
                 };
                 return Verdict::new(d, rule, name);
             }
-            Part::Python { edits: e, note } => {
+            Part::Python {
+                edits: e,
+                note,
+                rest: r,
+            } => {
                 edits.extend(e);
                 if !notes.contains(&note) {
                     notes.push(note);
                 }
+                rest = rest.or(r);
                 rule = "python";
             }
             Part::Skill { run } => skills.push((index, run)),
         }
+        if !replaced {
+            // a command the gate did not replace has to be read-only, or the line asks
+            let readonly = if is_cd(seg) {
+                // moving the shell changes nothing outside it, unless the target is computed
+                !seg.word_live.iter().any(|l| *l)
+            } else {
+                segment_text(seg, command)
+                    .is_none_or(|t| shell_readonly::is_read_only(t, Some(&ctx.root)))
+            } && writes_files(seg, command) == Rest::Allow;
+            if runs || asks || !readonly {
+                rest = Rest::Ask;
+            }
+            asks |= runs;
+        }
         if is_cd(seg) {
             at = after_cd(seg, at.as_deref(), ctx);
         }
+        prev = Some(seg);
     }
     if let Some((index, run)) = skills.first() {
         // a plain run: alone, or after `cd` commands, with no redirection and nothing else
@@ -1360,6 +1635,7 @@ fn judge(command: &str, ctx: &GateCtx, cwd: &Path, depth: usize) -> Verdict {
             Decision::Rewrite {
                 command: apply(command, edits),
                 note,
+                rest,
             },
             "skill",
             program,
@@ -1370,6 +1646,7 @@ fn judge(command: &str, ctx: &GateCtx, cwd: &Path, depth: usize) -> Verdict {
             Decision::Rewrite {
                 command: apply(command, edits),
                 note: notes.join(" "),
+                rest,
             },
             rule,
             program,
@@ -1379,6 +1656,16 @@ fn judge(command: &str, ctx: &GateCtx, cwd: &Path, depth: usize) -> Verdict {
         return Verdict::new(Decision::Allow, "readonly", program);
     }
     Verdict::new(Decision::Ask, "ask", program)
+}
+
+/// Is `next` the command a pipe from `prev` feeds (`prev | next`, `prev |& next`)?
+fn piped(prev: &Segment, next: &Segment, whole: &str) -> bool {
+    let (Some(p), Some(n)) = (segment_text(prev, whole), segment_text(next, whole)) else {
+        return false;
+    };
+    let from = p.as_ptr() as usize - whole.as_ptr() as usize + p.len();
+    let to = n.as_ptr() as usize - whole.as_ptr() as usize;
+    from <= to && matches!(whole[from..to].trim(), "|" | "|&")
 }
 
 #[cfg(test)]
@@ -1421,6 +1708,8 @@ mod tests {
         reason: Option<String>,
         redirect: Option<String>,
         note: Option<String>,
+        /// What the rest of a rewritten line needs (`allow` or `ask`).
+        rest: Option<String>,
     }
 
     #[derive(Deserialize)]
@@ -1465,6 +1754,7 @@ mod tests {
                 ("reason", d.reason),
                 ("redirect", d.redirect),
                 ("note", d.note),
+                ("rest", d.rest),
             ] {
                 if let Some(val) = val {
                     e.insert(k.into(), val.into());
@@ -1523,10 +1813,15 @@ mod tests {
                 redirect: redirect.map(|r| r.tool().to_string()),
                 ..Expect::default()
             },
-            Decision::Rewrite { command, note } => Expect {
+            Decision::Rewrite {
+                command,
+                note,
+                rest,
+            } => Expect {
                 kind: "rewrite".into(),
                 command: Some(command.clone()),
                 note: Some(note.clone()),
+                rest: Some(rest.kind().to_string()),
                 ..Expect::default()
             },
         }
@@ -1554,6 +1849,7 @@ mod tests {
             assert_eq!(got.reason, want.reason, "{}", case.name);
             assert_eq!(got.redirect, want.redirect, "{}", case.name);
             assert_eq!(got.note, want.note, "{}", case.name);
+            assert_eq!(got.rest, want.rest, "{}", case.name);
         }
         assert!(dump.is_empty(), "no expectation:\n{}", dump.join("\n"));
     }

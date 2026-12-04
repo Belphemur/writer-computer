@@ -14,6 +14,18 @@ use std::sync::Arc;
 pub fn run(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     let command = args.require("command")?;
     let root = ctx.root()?.canonicalize()?;
+    // where the command starts: the backend's session directory, so a relative path reads as the
+    // shell will read it; never guessed (a relative or odd one is an error, the plugin denies)
+    let cwd = match args.get("cwd") {
+        None => root.clone(),
+        Some(c) => {
+            let path = std::path::Path::new(c);
+            if !path.is_absolute() || c.contains('\0') {
+                return Err(CliError::Usage("cwd must be an absolute directory".into()));
+            }
+            path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+        }
+    };
     let data_dir = ctx.env.data_dir().ok();
     // Python is rewritten only while a Writer tool replaces it: the features' denied commands
     // name it, read the way `writer mcp` reads them
@@ -24,8 +36,8 @@ pub fn run(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> 
     let python = guidance.shell_denied.iter().any(|c| is_gated_pattern(c));
     let gate = ShellGate::new(
         Arc::new(DiskGateSource { data_dir }),
-        root.clone(),
         root,
+        cwd,
         python,
         guidance.shell_patterns(),
     );
@@ -40,6 +52,11 @@ mod tests {
     /// A vault with one skill, and an app data folder: the decision comes from the same rules the
     /// Claude hook uses, as the JSON OpenCode's plugin copies.
     fn decide(command: &str) -> Value {
+        decide_in(command, None)
+    }
+
+    /// The decision for a command started in `cwd` (a path under the vault), the vault root when `None`.
+    fn decide_in(command: &str, cwd: Option<&str>) -> Value {
         let vault = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let skill = vault.path().join(".agents/skills/x");
@@ -58,9 +75,42 @@ mod tests {
             "shell_gate".to_string(),
             format!("command={command}"),
         ];
+        let cwd = cwd.map(|c| format!("cwd={}", root.join(c).display()));
+        let argv: Vec<String> = argv.into_iter().chain(cwd).collect();
         let out = execute(&argv, &root, &env);
         assert_eq!(out.code, 0, "{}", out.stderr);
         serde_json::from_str(&out.stdout).unwrap()
+    }
+
+    /// OpenCode's plugin passes the session directory: a relative script is the skill's script
+    /// from inside the skill, and not from the vault root.
+    #[test]
+    fn the_decision_follows_the_directory_the_command_starts_in() {
+        let command = "python3 scripts/run.py";
+        // from the vault root it is some file of the vault: Python's rule
+        let d = decide_in(command, None);
+        assert!(d["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("writer run_python"));
+        // from inside the skill it is the skill's script: the skill's rule
+        let d = decide_in(command, Some(".agents/skills/x"));
+        assert_eq!(d["kind"], "rewrite");
+        assert!(d["command"].as_str().unwrap().contains("skill_run skill=x"));
+        // a relative directory is refused, never guessed
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        let out = execute(
+            &[
+                format!("vault={}", root.display()),
+                "shell_gate".into(),
+                "command=ls".into(),
+                "cwd=relative/dir".into(),
+            ],
+            &root,
+            &Env::system(),
+        );
+        assert_ne!(out.code, 0);
     }
 
     #[test]

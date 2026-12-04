@@ -505,24 +505,7 @@ impl crate::agent::roles::RoleAdapter for FakeAdapter {
 
 #[cfg(test)]
 mod tests {
-    /// `*` is any run of characters, spaces included: the one wildcard both backends' rule
-    /// syntaxes share (Claude's `Bash(a*b)`, OpenCode's bash resource glob).
-    fn glob(pattern: &str, text: &str) -> bool {
-        let parts: Vec<&str> = pattern.split('*').collect();
-        let [first, middle @ .., last] = parts.as_slice() else {
-            return pattern == text;
-        };
-        let Some(mut rest) = text.strip_prefix(first) else {
-            return false;
-        };
-        for part in middle {
-            match rest.find(part) {
-                Some(i) => rest = &rest[i + part.len()..],
-                None => return false,
-            }
-        }
-        rest.ends_with(last)
-    }
+    use crate::agent::bash_rules::glob;
 
     fn denied(cmd: &str) -> bool {
         KEYCHAIN_CLI_DENIED.iter().any(|p| glob(p, cmd))

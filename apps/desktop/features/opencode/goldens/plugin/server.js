@@ -57,25 +57,55 @@ function run(name, session, call, input) {
 // The shell gate (ADR 2026-12-02, addendum 2026-12-03): `writer shell_gate` is Writer's one decision
 // about a shell command, the same Rust the Claude hook asks. It answers JSON and this copies it:
 // a rewrite replaces the command (and its note starts the output), a deny rejects the call with
-// the reason, anything else leaves the call to the host's permission flow. A gate that cannot
-// answer rejects the call.
-function gate(command) {
+// the reason, ask and allow leave the call to the host's permission flow. A gate that cannot
+// answer in time, or answers something this does not know, rejects the call. `cwd` is the
+// directory the call starts in, so a relative path reads as the shell will read it.
+const GATE_TIMEOUT_MS = 8000;
+const GATE_FAILED = "Writer could not check this shell command";
+const REST_REFUSED = "This line also has a command that needs your approval, which cannot be asked here after the rewrite. Run the Python or skill call on its own";
+function gate(command, cwd) {
   return new Promise((resolve, reject) => {
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("OPENCODE_")));
-    const child = spawn(WRITER[0], [...WRITER.slice(1), "shell_gate", "command=-"], { env });
+    const args = [...WRITER.slice(1), "shell_gate", "command=-"];
+    if (cwd) args.push(`cwd=${cwd}`);
+    const child = spawn(WRITER[0], args, { env, stdio: ["pipe", "pipe", "ignore"] });
     let out = "";
+    let done = false;
+    const finish = (fn, value) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      fn(value);
+    };
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      child.stdout.destroy(); // a grandchild may still hold the pipe
+      finish(reject, new Error(GATE_FAILED));
+    }, GATE_TIMEOUT_MS);
     child.stdout.on("data", (d) => (out += d));
-    child.on("error", () => reject(new Error("Writer could not check this shell command")));
+    child.on("error", () => finish(reject, new Error(GATE_FAILED)));
     child.on("close", (code) => {
       try {
         if (code !== 0) throw new Error("exit");
-        resolve(JSON.parse(out));
+        const decision = JSON.parse(out);
+        if (!["allow", "ask", "deny", "rewrite"].includes(decision?.kind)) throw new Error("kind");
+        finish(resolve, decision);
       } catch {
-        reject(new Error("Writer could not check this shell command"));
+        finish(reject, new Error(GATE_FAILED));
       }
     });
     child.stdin.end(command);
   });
+}
+
+// The directory a session's commands start in: the session's own, else the server's.
+async function sessionDirectory(ctx, sessionID) {
+  let dir;
+  try {
+    dir = (await ctx.session.get({ sessionID }))?.location?.directory;
+  } catch {}
+  dir ??= ctx.location?.directory;
+  return typeof dir === "string" && dir.startsWith("/") ? dir : undefined;
 }
 
 const NOTES = new Map();
@@ -85,9 +115,12 @@ export default {
   setup(ctx) {
     ctx.tool.hook("execute.before", async (event) => {
       if (event.tool !== SHELL_TOOL || typeof event.input?.command !== "string") return;
-      const decision = await gate(event.input.command);
+      const decision = await gate(event.input.command, await sessionDirectory(ctx, event.sessionID));
       if (decision.kind === "deny") throw new Error(decision.reason);
       if (decision.kind === "rewrite") {
+        // the rest of the line needs the user, and this host cannot ask about it after the
+        // rewrite: it is refused, to be run as its own call
+        if (decision.rest === "ask") throw new Error(REST_REFUSED);
         event.input.command = decision.command;
         NOTES.set(event.id, decision.note);
       }

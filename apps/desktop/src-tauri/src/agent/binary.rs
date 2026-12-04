@@ -22,6 +22,10 @@ use std::time::{Duration, Instant};
 
 /// The version the CLI behaviour in the spec was verified against.
 pub const VERIFIED_VERSION: &str = "2.1.325";
+/// The version the shell gate's hook (`initialize` with a `PreToolUse` callback, answered over the
+/// control channel) was probed against (`fixtures/claude-hook-pretooluse.json`); the hook is only
+/// asked of a CLI that is not older.
+pub const HOOK_VERIFIED_VERSION: &str = "2.1.335";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, specta::Type)]
@@ -195,6 +199,12 @@ fn numeric(v: &str) -> Vec<u64> {
 /// `true` only for a known version older than the verified one.
 pub fn is_older_than_verified(version: Option<&str>) -> bool {
     version.is_some_and(|v| numeric(v) < numeric(VERIFIED_VERSION))
+}
+
+/// `true` only for a known version that is not older than [`HOOK_VERIFIED_VERSION`]: the CLI the
+/// hook was verified against, or a newer one. An unknown version is not trusted with it.
+pub fn can_run_hook(version: Option<&str>) -> bool {
+    version.is_some_and(|v| numeric(v) >= numeric(HOOK_VERIFIED_VERSION))
 }
 
 type ProbeKey = (PathBuf, u64, std::time::SystemTime);
@@ -418,6 +428,11 @@ mod tests {
         assert!(!is_older_than_verified(Some("2.1.325")));
         assert!(!is_older_than_verified(Some("2.10.0")));
         assert!(!is_older_than_verified(None), "unknown is not old");
+        // the hook is asked only of a version it was probed on, never of an unknown one
+        assert!(!can_run_hook(None));
+        assert!(!can_run_hook(Some("2.1.334")));
+        assert!(can_run_hook(Some(HOOK_VERIFIED_VERSION)));
+        assert!(can_run_hook(Some("2.10.0")));
     }
 
     #[test]

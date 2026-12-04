@@ -46,11 +46,17 @@ impl GateSource for DiskGateSource {
                     .map(|f| canon.join(f).join(&s.name))
                     .filter(|l| *l != dir)
                     .collect();
+                let md = dir.join("SKILL.md");
+                // a regular, small file only (a FIFO would wait for a writer)
+                let online = std::fs::metadata(&md)
+                    .is_ok_and(|m| m.is_file() && m.len() <= crate::skills_run::MAX_SCRIPT_BYTES)
+                    && std::fs::read_to_string(&md)
+                        .is_ok_and(|text| crate::skills_run::skill_declares_online(&s.name, &text));
                 SkillFolder {
                     dir,
                     links,
                     place: s.project.clone().unwrap_or_else(|| s.scope.to_string()),
-                    online: false,
+                    online,
                 }
             })
             .collect();

@@ -31,29 +31,10 @@ const FILTERS: &[&str] = &["head", "tail", "grep", "wc", "sort", "uniq", "cut", 
 const NO_RULE: &[&str] = &["cd"];
 /// Programs whose first word is not a subcommand but code or another program to run.
 const REFUSED_PROGRAMS: &[&str] = &[
-    "eval",
-    "sudo",
-    "su",
-    "doas",
     "rm",
-    "exec",
     "source",
     ".",
-    "xargs",
     "env",
-    "command",
-    "builtin",
-    "nohup",
-    "time",
-    "find",
-    "sh",
-    "bash",
-    "zsh",
-    "dash",
-    "fish",
-    "ksh",
-    "csh",
-    "tcsh",
     "python",
     "node",
     "perl",
@@ -61,8 +42,6 @@ const REFUSED_PROGRAMS: &[&str] = &[
     "php",
     "deno",
     "bun",
-    "awk",
-    "gawk",
     "osascript",
     "for",
     "while",
@@ -83,6 +62,45 @@ const REFUSED_PROGRAMS: &[&str] = &[
     "[[",
     "!",
 ];
+
+/// The shells: a program that runs the text of its `-c` argument.
+pub(crate) const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh"];
+/// Wrappers that only start the command that follows them.
+pub(crate) const PLAIN_WRAPPERS: &[&str] = &["exec", "command", "builtin", "nohup", "time"];
+/// Programs that run another command from their arguments, so what they start cannot be read.
+/// The one list the prefix rules refuse and the shell gate will not read through.
+pub(crate) const OPAQUE_WRAPPERS: &[&str] = &[
+    "eval", "sudo", "su", "doas", "xargs", "timeout", "nice", "watch", "script", "stdbuf",
+    "setsid", "ionice", "chroot", "parallel", "ssh", "find", "awk", "gawk", "coproc", "arch",
+];
+
+/// Is `base` a program a prefix rule would allow far more than the user saw?
+fn is_refused(base: &str) -> bool {
+    REFUSED_PROGRAMS.contains(&base)
+        || SHELLS.contains(&base)
+        || PLAIN_WRAPPERS.contains(&base)
+        || OPAQUE_WRAPPERS.contains(&base)
+}
+
+/// `*` is any run of characters: the one wildcard the backends' rule syntaxes share (Claude's
+/// `Bash(a*b)`, OpenCode's bash resource glob). The one matcher of the gate, the keychain rules'
+/// tests and OpenCode's rule conversion.
+pub fn glob(pattern: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let [first, middle @ .., last] = parts.as_slice() else {
+        return pattern == text;
+    };
+    let Some(mut rest) = text.strip_prefix(first) else {
+        return false;
+    };
+    for part in middle {
+        match rest.find(part) {
+            Some(i) => rest = &rest[i + part.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
+}
 
 /// CLIs whose operation is two words (`aws sts get-caller-identity`).
 const TWO_LEVEL: &[&str] = &["aws", "gcloud", "az", "gh", "oci"];
@@ -131,7 +149,7 @@ fn rule_for(words: &[String]) -> Option<Option<String>> {
     }
     // python3.11 -> python
     let family = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-    if REFUSED_PROGRAMS.contains(&base) || REFUSED_PROGRAMS.contains(&family) {
+    if is_refused(base) || is_refused(family) {
         return None;
     }
     let mut rule = program.clone();
@@ -203,6 +221,11 @@ pub(super) struct Heredoc {
     /// An unquoted delimiter whose body holds `$`, a backtick or a backslash: the shell expands it
     /// before the program reads it (and `$(...)` runs a command).
     pub expands: bool,
+    /// An unquoted delimiter whose body holds `$(` or a backtick: the shell RUNS a command while it
+    /// reads the body, so the body is code, not text.
+    pub runs: bool,
+    /// Byte range of the body lines (empty for an empty body).
+    pub body: (usize, usize),
 }
 
 /// A redirection of a command, with where it sits in the text ([`Mode::Gate`] only).
@@ -472,6 +495,8 @@ impl Scanner {
                 quoted,
                 strip_tabs,
                 expands: false,
+                runs: false,
+                body: (0, 0),
             }),
         });
     }
@@ -483,7 +508,9 @@ impl Scanner {
             let Some(h) = self.segments[seg].redirects[red].heredoc.clone() else {
                 continue;
             };
-            let mut expands = false;
+            let mut joined = String::new();
+            let body_start = cur.at;
+            let mut body_end = cur.at;
             loop {
                 if cur.at >= cur.text.len() {
                     self.refused = true; // no delimiter line
@@ -503,12 +530,19 @@ impl Scanner {
                 if compared == h.tag {
                     break;
                 }
-                if !h.quoted && line.contains(['$', '`', '\\']) {
-                    expands = true;
-                }
+                joined.push_str(line);
+                joined.push('\n');
+                body_end = cur.at;
             }
+            // an unquoted body is read by the shell with every backslash-newline pair removed
+            // (`$\<newline>(cmd)` is `$(cmd)`)
+            let joined = joined.replace("\\\n", "");
+            let expands = !h.quoted && joined.contains(['$', '`', '\\']);
+            let runs = !h.quoted && (joined.contains("$(") || joined.contains('`'));
             if let Some(h) = self.segments[seg].redirects[red].heredoc.as_mut() {
                 h.expands = expands;
+                h.runs = runs;
+                h.body = (body_start, body_end);
             }
         }
     }
@@ -608,6 +642,24 @@ fn scan_in(command: &str, mode: Mode) -> Option<Vec<Segment>> {
                 Some('\n') | None => {}
                 Some(n) => s.push_char(n, start),
             },
+            // ANSI-C quoting: a backslash escapes, so `\'` does not end the word. The text is not
+            // what it says (`$'\x41'` is `A`), so the word is live
+            '$' if cur.peek() == Some('\'') => {
+                cur.next();
+                s.begin(start);
+                s.cur_live = true;
+                s.cur.push('$');
+                loop {
+                    match cur.next()? {
+                        '\'' => break,
+                        '\\' => {
+                            s.cur.push('\\');
+                            s.cur.push(cur.next()?);
+                        }
+                        n => s.cur.push(n),
+                    }
+                }
+            }
             '\'' => {
                 s.begin(start);
                 loop {

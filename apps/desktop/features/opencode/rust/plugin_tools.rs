@@ -107,25 +107,55 @@ function run(name, session, call, input) {{
 // The shell gate (ADR 2026-12-02, addendum 2026-12-03): `writer shell_gate` is Writer's one decision
 // about a shell command, the same Rust the Claude hook asks. It answers JSON and this copies it:
 // a rewrite replaces the command (and its note starts the output), a deny rejects the call with
-// the reason, anything else leaves the call to the host's permission flow. A gate that cannot
-// answer rejects the call.
-function gate(command) {{
+// the reason, ask and allow leave the call to the host's permission flow. A gate that cannot
+// answer in time, or answers something this does not know, rejects the call. `cwd` is the
+// directory the call starts in, so a relative path reads as the shell will read it.
+const GATE_TIMEOUT_MS = 8000;
+const GATE_FAILED = "Writer could not check this shell command";
+const REST_REFUSED = "This line also has a command that needs your approval, which cannot be asked here after the rewrite. Run the Python or skill call on its own";
+function gate(command, cwd) {{
   return new Promise((resolve, reject) => {{
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("OPENCODE_")));
-    const child = spawn(WRITER[0], [...WRITER.slice(1), "shell_gate", "command=-"], {{ env }});
+    const args = [...WRITER.slice(1), "shell_gate", "command=-"];
+    if (cwd) args.push(`cwd=${{cwd}}`);
+    const child = spawn(WRITER[0], args, {{ env, stdio: ["pipe", "pipe", "ignore"] }});
     let out = "";
+    let done = false;
+    const finish = (fn, value) => {{
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      fn(value);
+    }};
+    const timer = setTimeout(() => {{
+      child.kill("SIGKILL");
+      child.stdout.destroy(); // a grandchild may still hold the pipe
+      finish(reject, new Error(GATE_FAILED));
+    }}, GATE_TIMEOUT_MS);
     child.stdout.on("data", (d) => (out += d));
-    child.on("error", () => reject(new Error("Writer could not check this shell command")));
+    child.on("error", () => finish(reject, new Error(GATE_FAILED)));
     child.on("close", (code) => {{
       try {{
         if (code !== 0) throw new Error("exit");
-        resolve(JSON.parse(out));
+        const decision = JSON.parse(out);
+        if (!["allow", "ask", "deny", "rewrite"].includes(decision?.kind)) throw new Error("kind");
+        finish(resolve, decision);
       }} catch {{
-        reject(new Error("Writer could not check this shell command"));
+        finish(reject, new Error(GATE_FAILED));
       }}
     }});
     child.stdin.end(command);
   }});
+}}
+
+// The directory a session's commands start in: the session's own, else the server's.
+async function sessionDirectory(ctx, sessionID) {{
+  let dir;
+  try {{
+    dir = (await ctx.session.get({{ sessionID }}))?.location?.directory;
+  }} catch {{}}
+  dir ??= ctx.location?.directory;
+  return typeof dir === "string" && dir.startsWith("/") ? dir : undefined;
 }}
 
 const NOTES = new Map();
@@ -135,9 +165,12 @@ export default {{
   setup(ctx) {{
     ctx.tool.hook("execute.before", async (event) => {{
       if (event.tool !== SHELL_TOOL || typeof event.input?.command !== "string") return;
-      const decision = await gate(event.input.command);
+      const decision = await gate(event.input.command, await sessionDirectory(ctx, event.sessionID));
       if (decision.kind === "deny") throw new Error(decision.reason);
       if (decision.kind === "rewrite") {{
+        // the rest of the line needs the user, and this host cannot ask about it after the
+        // rewrite: it is refused, to be run as its own call
+        if (decision.rest === "ask") throw new Error(REST_REFUSED);
         event.input.command = decision.command;
         NOTES.set(event.id, decision.note);
       }}
@@ -440,7 +473,11 @@ mod tests {
         let writer = dir.path().join("writer");
         std::fs::write(
             &writer,
-            format!("#!/bin/sh\ncat >/dev/null\ncat '{}'\n", answer.display()),
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{d}/argv'\ncat >/dev/null\ncat '{a}'\n",
+                d = dir.path().display(),
+                a = answer.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&writer, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -456,9 +493,14 @@ mod tests {
             r#"
 import plugin from "./plugin.mjs";
 const hooks = {};
-plugin.setup({ tool: { hook: (n, f) => (hooks[n] = f), transform: () => {} }, permission: {} });
+plugin.setup({
+  tool: { hook: (n, f) => (hooks[n] = f), transform: () => {} },
+  permission: {},
+  location: { directory: "/server/dir" },
+  session: { get: async ({ sessionID }) => ({ location: { directory: "/work/" + sessionID } }) },
+});
 const run = async (tool, command) => {
-  const event = { tool, id: "call_1", input: { command }, result: { content: [{ type: "text", text: "out\n" }], output: { output: "out\n" } } };
+  const event = { tool, sessionID: "s1", id: "call_1", input: { command }, result: { content: [{ type: "text", text: "out\n" }], output: { output: "out\n" } } };
   let error = null;
   try { await hooks["execute.before"](event); await hooks["execute.after"](event); } catch (e) { error = e.message; }
   return { command: event.input.command, text: event.result.content[0].text, error };
@@ -497,6 +539,21 @@ console.log(JSON.stringify([
             json!({"kind":"deny","reason":"Declare packages in run_python","redirect":"run_python"}),
         );
         assert_eq!(r[0]["error"], "Declare packages in run_python");
+        // the call starts where its session does: the gate is given that directory
+        let argv = std::fs::read_to_string(dir.path().join("argv")).unwrap();
+        assert!(argv.lines().any(|l| l == "cwd=/work/s1"), "{argv}");
+        // a rewrite whose rest needs approval is refused (nothing asks after the rewrite)
+        let r = run(
+            json!({"kind":"rewrite","command":"writer run_python code=-","note":"N","rest":"ask"}),
+        );
+        assert!(r[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("needs your approval"));
+        assert_eq!(r[0]["command"], "python3 -c 'x'");
+        // a kind this does not know is a gate that failed
+        let r = run(json!({"kind":"approve"}));
+        assert_eq!(r[0]["error"], "Writer could not check this shell command");
         // ask and allow: nothing changes, the host's permission flow follows
         for kind in ["ask", "allow"] {
             let r = run(json!({ "kind": kind }));
@@ -510,6 +567,25 @@ console.log(JSON.stringify([
             .current_dir(dir.path())
             .output()
             .unwrap();
+        let r: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r[0]["error"], "Writer could not check this shell command");
+        // a gate that does not answer is killed after its time, and the call is rejected
+        std::fs::write(&writer, "#!/bin/sh\nsleep 30\n").unwrap();
+        let slow = std::fs::read_to_string(dir.path().join("plugin.mjs"))
+            .unwrap()
+            .replace(
+                "const GATE_TIMEOUT_MS = 8000;",
+                "const GATE_TIMEOUT_MS = 300;",
+            );
+        assert!(slow.contains("GATE_TIMEOUT_MS = 300"));
+        std::fs::write(dir.path().join("plugin.mjs"), slow).unwrap();
+        let started = std::time::Instant::now();
+        let out = std::process::Command::new(&node)
+            .arg("run.mjs")
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
         let r: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(r[0]["error"], "Writer could not check this shell command");
     }

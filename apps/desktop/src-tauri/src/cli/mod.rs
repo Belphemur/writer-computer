@@ -539,6 +539,28 @@ pub fn execute_invocation(inv: &args::Invocation, cwd: &Path, env: &Env) -> Outc
     }
 }
 
+/// What a verbatim parameter's value stands for instead of itself.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reference<'a> {
+    /// `-`: standard input.
+    Stdin,
+    /// `@<vault file>`: that file's text (one line only).
+    File(&'a str),
+}
+
+/// Does the value stand for standard input or a file (`code=-`, `code=@a.py`)? The one reading,
+/// used by [`resolve_verbatim_inputs`] and by the shell gate, which must never hand a script's text
+/// to the CLI in a shape that would be read as one.
+pub fn verbatim_reference(value: &str) -> Option<Reference<'_>> {
+    if value == "-" {
+        return Some(Reference::Stdin);
+    }
+    value
+        .strip_prefix('@')
+        .filter(|p| !p.trim_end().contains('\n'))
+        .map(Reference::File)
+}
+
 /// The verbatim parameters (JSON, scripts) of `spec` given as `@<vault file>` (read through the vault confinement:
 /// never outside the vault, never `.obsidian`) or `-` (standard input, command line only) become
 /// the text they name. A JSON document never starts with `@` or is a lone `-`, and neither does a
@@ -553,25 +575,24 @@ fn resolve_verbatim_inputs(
         let Some(value) = args.get(param.name) else {
             continue;
         };
-        let text = if value == "-" {
-            if !stdin_allowed {
-                return Err(CliError::Usage(format!(
-                    "{}=- (standard input) is not available here; give the text itself or {}=@<file>",
-                    param.name, param.name
-                )));
+        let text = match verbatim_reference(value) {
+            Some(Reference::Stdin) => {
+                if !stdin_allowed {
+                    return Err(CliError::Usage(format!(
+                        "{}=- (standard input) is not available here; give the text itself or {}=@<file>",
+                        param.name, param.name
+                    )));
+                }
+                (ctx.env.read_stdin)()?
             }
-            (ctx.env.read_stdin)()?
-        } else if let Some(path) = value
-            .strip_prefix('@')
-            .filter(|p| !p.trim_end().contains('\n'))
-        {
-            let c = ctx.confine(path.trim())?;
-            if !c.abs.is_file() {
-                return Err(CliError::fail(format!("{}: no such file", c.rel)));
+            Some(Reference::File(path)) => {
+                let c = ctx.confine(path.trim())?;
+                if !c.abs.is_file() {
+                    return Err(CliError::fail(format!("{}: no such file", c.rel)));
+                }
+                vault_ops::read_text(&c.abs)?
             }
-            vault_ops::read_text(&c.abs)?
-        } else {
-            continue;
+            None => continue,
         };
         args.set(param.name, text);
     }

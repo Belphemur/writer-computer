@@ -1032,7 +1032,6 @@ pub fn encode_permission_deny(request_id: &str, message: &str) -> String {
     .to_string()
 }
 
-/// Answer to a `control_request` Writer does not implement.
 /// The `initialize` control request that registers the shell gate: a `PreToolUse` hook on the
 /// shell tool (named by the tool table), answered over this channel (ADR 2026-12-02, decision 2).
 pub fn encode_initialize_hooks(request_id: &str, shell_tool: &str) -> String {
@@ -1043,9 +1042,9 @@ pub fn encode_initialize_hooks(request_id: &str, shell_tool: &str) -> String {
 }
 
 /// The answer to the shell gate's hook for `decision`: a deny carries the reason the agent reads,
-/// ask hands the call to the CLI's own permission request, a rewrite replaces the command (the
-/// rest of the tool's input stays) and tells the agent what ran in `additionalContext`, an allow
-/// decides nothing so the CLI's own rules apply.
+/// a rewrite replaces the command (the rest of the tool's input stays) and tells the agent what
+/// ran in `additionalContext`, forcing the CLI's permission request when the rest of the line
+/// needs the user; a plain ask and an allow decide nothing, so the CLI's own rules apply.
 pub fn encode_hook_answer(
     request_id: &str,
     decision: &crate::agent::shell_gate::Decision,
@@ -1053,17 +1052,26 @@ pub fn encode_hook_answer(
 ) -> String {
     use crate::agent::shell_gate::Decision;
     let output = match decision {
-        Decision::Allow => json!({}),
-        Decision::Ask => json!({"hookSpecificOutput":{
-            "hookEventName":"PreToolUse","permissionDecision":"ask"}}),
+        // a plain ask decides nothing, like allow: the CLI's own rules apply and each permission
+        // mode keeps its meaning (ADR 2026-12-02, addendum "a plain Ask leaves the mode alone")
+        Decision::Allow | Decision::Ask => json!({}),
         Decision::Deny { reason, .. } => json!({"hookSpecificOutput":{
             "hookEventName":"PreToolUse","permissionDecision":"deny",
             "permissionDecisionReason":reason}}),
-        Decision::Rewrite { command, note } => {
+        Decision::Rewrite {
+            command,
+            note,
+            rest,
+        } => {
             let mut input = tool_input.clone();
             input["command"] = json!(command);
-            json!({"hookSpecificOutput":{
-                "hookEventName":"PreToolUse","updatedInput":input,"additionalContext":note}})
+            let mut out = json!({
+                "hookEventName":"PreToolUse","updatedInput":input,"additionalContext":note});
+            // the rest of the line still needs the user: the CLI asks, with the new command
+            if *rest == crate::agent::shell_gate::Rest::Ask {
+                out["permissionDecision"] = json!("ask");
+            }
+            json!({ "hookSpecificOutput": out })
         }
     };
     json!({"type":"control_response","response":{
@@ -1071,6 +1079,7 @@ pub fn encode_hook_answer(
     .to_string()
 }
 
+/// Answer to a `control_request` Writer does not implement.
 pub fn encode_control_error(request_id: &str, error: &str) -> String {
     json!({"type":"control_response","response":{"subtype":"error","request_id":request_id,"error":error}})
         .to_string()
@@ -3396,6 +3405,31 @@ mod tests {
         serde_json::from_str(include_str!("fixtures/claude-hook-pretooluse.json")).unwrap()
     }
 
+    /// The hook's `ask` reaches the user in every permission mode the app launches (probe of the
+    /// real CLI, `fixtures/claude-hook-ask-modes.json`): the decision to rewrite a line whose rest
+    /// needs the user is `updatedInput` plus `ask`, with no mode left out. A mode the app can start
+    /// that the probe did not cover fails here.
+    #[test]
+    fn the_hooks_ask_was_probed_in_every_mode_the_app_launches() {
+        let fx: Value =
+            serde_json::from_str(include_str!("fixtures/claude-hook-ask-modes.json")).unwrap();
+        let rows = fx["results"].as_array().unwrap();
+        for mode in [
+            AgentPermissionMode::Manual,
+            AgentPermissionMode::AcceptEdits,
+            AgentPermissionMode::Auto,
+            AgentPermissionMode::DontAsk,
+        ] {
+            for hook in ["ask", "rewrite-ask"] {
+                let row = rows
+                    .iter()
+                    .find(|r| r["mode"] == mode.as_cli_arg() && r["hook"] == hook)
+                    .unwrap_or_else(|| panic!("no probe of {mode:?} with {hook}"));
+                assert_eq!(row["canUseToolRequests"], 1, "{mode:?} {hook}");
+            }
+        }
+    }
+
     /// The shell gate's hook (ADR 2026-12-02, decision 2), pinned against a real CLI (2.1.335):
     /// the initialize request registers one `PreToolUse` hook on the tool table's shell tool, and
     /// the CLI's `hook_callback` is read into the command's own input.
@@ -3414,10 +3448,10 @@ mod tests {
     }
 
     /// Rewrite carries the whole tool input with the new command and the note; deny the reason;
-    /// ask asks; allow decides nothing (the shapes the real CLI honoured).
+    /// ask and allow decide nothing (the shapes the real CLI honoured).
     #[test]
     fn the_hook_answer_follows_the_decision() {
-        use crate::agent::shell_gate::{Decision, Redirect};
+        use crate::agent::shell_gate::{Decision, Redirect, Rest};
         let fx = hook_fixture();
         let input = fx["hookCallback"]["request"]["input"]["tool_input"].clone();
         let answer = |d: &Decision| -> Value {
@@ -3431,6 +3465,7 @@ mod tests {
         let rewrite = answer(&Decision::Rewrite {
             command: "echo rewritten-by-hook".into(),
             note: "Ran in Writer sandbox NOTE".into(),
+            rest: Rest::Allow,
         });
         let out = &rewrite["response"]["response"]["hookSpecificOutput"];
         assert_eq!(out["updatedInput"]["command"], "echo rewritten-by-hook");
@@ -3438,11 +3473,18 @@ mod tests {
         assert_eq!(out["updatedInput"]["description"], input["description"]);
         assert_eq!(out["additionalContext"], "Ran in Writer sandbox NOTE");
         assert!(out.get("permissionDecision").is_none());
+        // the rest of the line needs the user: the same new command, and the CLI asks about it
+        let asks = answer(&Decision::Rewrite {
+            command: "echo rewritten-by-hook".into(),
+            note: "NOTE".into(),
+            rest: Rest::Ask,
+        });
+        let out = &asks["response"]["response"]["hookSpecificOutput"];
+        assert_eq!(out["updatedInput"]["command"], "echo rewritten-by-hook");
+        assert_eq!(out["permissionDecision"], "ask");
         let ask = answer(&Decision::Ask);
-        assert_eq!(
-            ask["response"]["response"]["hookSpecificOutput"]["permissionDecision"],
-            "ask"
-        );
+        // a plain ask decides nothing: each permission mode keeps its meaning
+        assert_eq!(ask["response"]["response"], serde_json::json!({}));
         let allow = answer(&Decision::Allow);
         assert_eq!(allow["response"]["response"], serde_json::json!({}));
         assert_eq!(allow["response"]["request_id"], "req-1");
