@@ -24,7 +24,7 @@ const AUTO: &str = "Create or update it with {skill_create} or {skill_update} wi
 /// The one rule about running a skill's script (the guidance and the shell-route hint say it the
 /// same way): Writer's tool, never the skill's own run line.
 const RULE: &str = "Run a skill's script only with {skill_run}, never by running its file with uv, python or bash, even when the skill's own text says to.";
-const ALWAYS: &str = "{skill_create} and {skill_update} ask the user first: if the answer says it is waiting for the review, call again with the same arguments after they answer. Say a skill's name and place. A skill names its secrets and never holds a value.";
+const ALWAYS: &str = "{skill_create} and {skill_update} ask the user first and write in the same call; if still waiting, don't call again: Writer tells you the result. Say a skill's name and place. A skill names its secrets and never holds a value.";
 
 /// A sentence with its tools named by `name`.
 fn fill(template: &str, name: Name<'_>) -> String {

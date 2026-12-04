@@ -139,6 +139,35 @@ pub struct CheckDraft {
     pub references: bool,
     pub assets: bool,
     pub secrets: Vec<String>,
+    /// The folders of the home folder the script reads, one line each (`~/.aws`,
+    /// `~/.aws/sso/cache rw`), as typed.
+    #[serde(default)]
+    pub folders: Vec<String>,
+    /// The real folders (as `form_folders` shows them) the user made read-only: only a line that
+    /// asked to write counts, so this can only make the skill stricter.
+    #[serde(default)]
+    pub read_only: Vec<String>,
+}
+
+/// The lines of a `metadata.writer-files`, resolved on disk now with every rule of
+/// `pysandbox::grants` (the user's choices included): the rows a card or the New skill form shows.
+/// The first line that breaks a rule or leads nowhere is the error.
+pub fn resolve_lines(
+    root: &Path,
+    home: Option<&Path>,
+    data_dir: Option<&Path>,
+    choices: &crate::pysandbox::grants::Choices,
+    lines: &[String],
+) -> Result<Vec<crate::pysandbox::grants::Folder>, String> {
+    use crate::pysandbox::grants;
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parsed = grants::parse_lines(lines.iter().map(String::as_str))?;
+    let home = home.ok_or_else(|| "Writer could not find the home folder".to_string())?;
+    grants::Resolver::new(home, data_dir, root, choices)
+        .and_then(|r| r.resolve_all(&parsed))
+        .map(|resolved| grants::folders(&resolved))
 }
 
 impl CheckDraft {
@@ -172,6 +201,12 @@ impl CheckDraft {
             body: self.instructions.clone(),
             files,
             secrets,
+            paths: self
+                .folders
+                .iter()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect(),
             agent_made: false,
         }
     }
@@ -228,12 +263,24 @@ pub struct Created {
 /// Create: validates, then writes the files. A finding writes no skill. The skill is on (a new
 /// skill has no switch entry). The secrets it names are names only: their values are entered in
 /// the entry window, before or after.
-pub fn create(root: &Path, form: &CheckDraft) -> Result<Created, String> {
-    let plan = skills_store::plan_create(root, &form.draft()).map_err(|e| e.to_string())?;
+pub fn create(
+    root: &Path,
+    form: &CheckDraft,
+    rows: &[crate::pysandbox::grants::Folder],
+) -> Result<Created, String> {
+    use crate::pysandbox::grants;
+    let mut draft = form.draft();
+    // what the user left of the lines they typed: a stricter mode only, never a wider one
+    let chosen = grants::chosen_read_only(rows, &form.read_only);
+    if !chosen.is_empty() {
+        draft.paths = grants::downgraded_lines(&draft.paths, rows, &chosen);
+    }
+    let plan = skills_store::plan_create(root, &draft).map_err(|e| e.to_string())?;
     let done = skills_store::apply(&plan).map_err(|e| e.to_string())?;
     log::info!(
-        "skill created from the form: {} secret(s) named",
-        plan.secrets.len()
+        "skill created from the form: {} secret(s) named, {} folder(s) declared",
+        plan.secrets.len(),
+        plan.folders.len()
     );
     Ok(Created {
         path: done.skill_md_rel,
@@ -252,6 +299,10 @@ pub struct ReviewAnswer {
     pub allow: bool,
     /// A run's "Always allow" for the skill's current content.
     pub always: bool,
+    /// The real folders the user made read-only on a run's card, stricter than the skill declares
+    /// (anything that is not a folder of the card that asked to write is ignored).
+    #[serde(default)]
+    pub read_only: Vec<String>,
 }
 
 /// What `skills_review_answer` tells the card.
@@ -274,11 +325,19 @@ pub fn tell_agent(
     chat: Option<&str>,
     card: &str,
     note: &crate::agent::card_note::CardNote,
+    reviews: &super::review::Reviews,
 ) -> bool {
-    match (sessions, chat) {
-        (Some(s), Some(chat)) => s.review_closed(label, chat, card, note),
-        _ => false,
+    use crate::agent::card_note::Told;
+    let told = match (sessions, chat) {
+        (Some(s), Some(chat)) => s.review_told(label, chat, card, note),
+        _ => Told::Gone,
+    };
+    // the ticket the answer minted is held for the call that took the answer; with none, it is
+    // the agent's own retry's
+    if told != Told::Waiter {
+        reviews.release(card);
     }
+    told != Told::Gone
 }
 
 /// What answering a card did.
@@ -324,6 +383,14 @@ pub fn answer_review(
     now: std::time::Instant,
 ) -> Result<Answered, AnswerError> {
     let shown = reviews.get(&a.id, root, a.chat.as_deref(), now)?;
+    // the dialog names the folders as the user chose them
+    let read_only = crate::pysandbox::grants::chosen_read_only(&shown.folders, &a.read_only);
+    let sockets_now =
+        crate::pysandbox::grants::sockets_among(&allow.folder_choices(), &shown.folders);
+    let chosen = crate::pysandbox::grants::with_sockets(
+        &crate::pysandbox::grants::with_read_only(&shown.folders, &read_only),
+        &sockets_now,
+    );
     // "Always allow" outlives the card, and a plugin in the same webview can call this command, so
     // it is confirmed in the native dialog a plugin cannot press (`secret_confirm`); declined, the
     // run is still approved this once
@@ -333,8 +400,13 @@ pub fn answer_review(
         && confirm.confirm(
             "Writer skills",
             &format!(
-                "Always allow the skill \"{}\", with any arguments, to run its scripts here until it changes?{}",
+                "Always allow the skill \"{}\", with any arguments, to run its scripts here until it changes?{}{}",
                 shown.name,
+                // the secrets and the folders it reaches, as the chat's dialog says them
+                match crate::secret_confirm::reach(&shown.secrets, &chosen).join(" and ") {
+                    r if r.is_empty() => String::new(),
+                    r => format!(" It will {r}."),
+                },
                 if shown.online {
                     " It uses the network."
                 } else {
@@ -342,7 +414,19 @@ pub fn answer_review(
                 }
             ),
         );
-    let recorded = reviews.answer(&a.id, root, a.chat.clone(), a.allow, always, now)?;
+    // the folders that have unix sockets allowed now, read after the user's native choice of "Allow
+    // sockets" (so Allow sockets then Approve is one card): what this approval covers
+    let sockets = sockets_now;
+    let recorded = reviews.answer_with(
+        &a.id,
+        root,
+        a.chat.clone(),
+        a.allow,
+        always,
+        now,
+        &read_only,
+        &sockets,
+    )?;
     // whether "Always allow" was recorded, for the card to say "Allowed once" when it was not
     let recorded = match recorded {
         // the trust an approval records is no choice of the user's: if it cannot be kept (the
@@ -522,6 +606,8 @@ mod tests {
             references: false,
             assets: false,
             secrets: vec!["JIRA_TOKEN".into(), "JIRA_SITE".into()],
+            folders: vec![],
+            read_only: vec![],
         }
     }
 
@@ -543,7 +629,7 @@ mod tests {
     fn create_writes_the_names_and_the_form_has_no_place_for_a_value() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().canonicalize().unwrap();
-        let made = create(&root, &form("jira-sprint")).unwrap();
+        let made = create(&root, &form("jira-sprint"), &[]).unwrap();
         assert_eq!(made.path, ".agents/skills/jira-sprint/SKILL.md");
         // both names are in the skill and nothing else about them is
         let md = fs::read_to_string(root.join(&made.path)).unwrap();
@@ -558,11 +644,58 @@ mod tests {
         assert!(serde_json::from_value::<CheckDraft>(with_value).is_err());
     }
 
+    /// The form's folders: the rows are the real folders, Read-only is what the user leaves a line
+    /// that asked to write, and only that is written. Synthetic home, never the user's.
+    #[test]
+    fn the_form_writes_the_folders_the_user_left_and_never_a_wider_mode() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path().canonicalize().unwrap();
+        for d in [".aws/sso/cache", ".kube"] {
+            fs::create_dir_all(h.join(d)).unwrap();
+        }
+        let choices = crate::pysandbox::grants::Choices::default();
+        let lines = vec!["~/.aws/sso/cache rw".to_string(), "~/.kube".to_string()];
+        let rows = resolve_lines(&root, Some(&h), None, &choices, &lines).unwrap();
+        assert_eq!(rows.len(), 2);
+        let mut f = form("aws-report");
+        f.secrets = vec![];
+        f.folders = lines.clone();
+        // the user makes the cache read-only; `.kube` was read-only, a stray name is ignored
+        f.read_only = vec![
+            "~/.aws/sso/cache".into(),
+            "~/.kube".into(),
+            "~/elsewhere".into(),
+        ];
+        let made = create(&root, &f, &rows).unwrap();
+        let md = fs::read_to_string(root.join(&made.path)).unwrap();
+        let parsed = skills_spec::check("aws-report", &md, true).parsed.unwrap();
+        assert_eq!(parsed.folders(), ["~/.aws/sso/cache", "~/.kube"], "{md}");
+        // untouched, the line stays as typed
+        let mut g = form("aws-kept");
+        g.secrets = vec![];
+        g.folders = lines;
+        let made = create(&root, &g, &rows).unwrap();
+        let md = fs::read_to_string(root.join(&made.path)).unwrap();
+        let parsed = skills_spec::check("aws-kept", &md, true).parsed.unwrap();
+        assert!(
+            parsed
+                .folders()
+                .contains(&"~/.aws/sso/cache rw".to_string()),
+            "{md}"
+        );
+        // a line the rules refuse, or one that is not there, is the error the form shows
+        for bad in ["~/.ssh", "~/missing"] {
+            assert!(resolve_lines(&root, Some(&h), None, &choices, &[bad.into()]).is_err());
+        }
+    }
+
     #[test]
     fn a_finding_leaves_no_skill() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().canonicalize().unwrap();
-        assert!(create(&root, &form("Bad_Name")).is_err());
+        assert!(create(&root, &form("Bad_Name"), &[]).is_err());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
     }
 
@@ -603,6 +736,7 @@ mod tests {
             folder: ".agents/skills/x".into(),
             files: vec![],
             secrets: vec!["JIRA_TOKEN".into()],
+            folders: Vec::new(),
             hints: vec![],
             args: vec![],
             reads: vec![],
@@ -615,6 +749,7 @@ mod tests {
             chat: Some("c1".into()),
             allow,
             always: false,
+            read_only: vec![],
         };
         // the answer type has no place for a value
         assert!(serde_json::from_value::<ReviewAnswer>(serde_json::json!({
@@ -633,7 +768,7 @@ mod tests {
             now,
         )
         .unwrap();
-        assert!(!reviews.consume(&root, "aaaa0000", None, now));
+        assert!(reviews.consume(&root, "aaaa0000", None, now).is_none());
         // Approve mints the ticket
         let id = reviews.submit(&root, "c1", "bbbb0000", preview.clone(), None, now);
         answer_review(
@@ -645,7 +780,9 @@ mod tests {
             now,
         )
         .unwrap();
-        assert!(reviews.consume(&root, "bbbb0000", Some("c1"), now));
+        assert!(reviews
+            .consume(&root, "bbbb0000", Some("c1"), now)
+            .is_some());
         // another window's vault cannot answer it
         let id = reviews.submit(&root, "c1", "cccc0000", preview, None, now);
         let other = tempfile::tempdir().unwrap();
@@ -689,6 +826,7 @@ mod tests {
             folder: ".agents/skills/x".into(),
             files: vec![],
             secrets: vec!["JIRA_TOKEN".into()],
+            folders: Vec::new(),
             hints: vec![],
             args: vec![],
             reads: vec![],
@@ -738,6 +876,7 @@ mod tests {
                 folder: ".agents/skills/jira-api".into(),
                 files: vec![],
                 secrets: vec![],
+                folders: Vec::new(),
                 hints: vec![],
                 args: vec![],
                 reads: vec![],
@@ -751,6 +890,7 @@ mod tests {
                 chat: Some("c1".into()),
                 allow: allow_it,
                 always: false,
+                read_only: vec![],
             };
             let got = answer_review(&reviews, &dialog(true), &allow, &root, &a, now).unwrap();
             assert_eq!(
@@ -771,9 +911,13 @@ mod tests {
             not_added: vec![],
             muted: false,
         };
-        assert!(!tell_agent(None, "w", Some("c1"), "r1", &note), "agent off");
+        let none = super::super::review::Reviews::default();
+        assert!(
+            !tell_agent(None, "w", Some("c1"), "r1", &note, &none),
+            "agent off"
+        );
         // an answer that names no chat tells nobody, with or without the agent
-        assert!(!tell_agent(None, "w", None, "r1", &note));
+        assert!(!tell_agent(None, "w", None, "r1", &note, &none));
     }
 
     #[test]
@@ -795,6 +939,7 @@ mod tests {
                 folder: ".agents/skills/jira-sprint".into(),
                 files: vec![],
                 secrets: vec![],
+                folders: Vec::new(),
                 hints: vec![],
                 args: vec![],
                 reads: vec![],
@@ -815,6 +960,7 @@ mod tests {
             chat: Some("c1".into()),
             allow: true,
             always: true,
+            read_only: vec![],
         };
         // declined: the run is approved this once, nothing is remembered
         let no = dialog(false);
@@ -824,7 +970,9 @@ mod tests {
                 .unwrap()
                 .recorded
         );
-        assert!(reviews.consume(&root, "aaaa1111", Some("c1"), now));
+        assert!(reviews
+            .consume(&root, "aaaa1111", Some("c1"), now)
+            .is_some());
         assert!(!allow.allowed(&key, "hash-1"));
         // confirmed: remembered, and the dialog said the skill uses the network
         let yes = dialog(true);
@@ -860,6 +1008,7 @@ mod tests {
             folder: ".agents/skills/x".into(),
             files: vec![],
             secrets: vec!["JIRA_TOKEN".into()],
+            folders: Vec::new(),
             hints: vec![],
             args: vec![],
             reads: vec![],

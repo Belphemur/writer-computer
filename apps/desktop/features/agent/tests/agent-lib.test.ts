@@ -237,7 +237,7 @@ describe("event pump", () => {
   });
 
   it("a resync hands the chat's allowances to the store, not only the events", async () => {
-    const allowances = [{ id: "a1", secrets: ["JIRA_TOKEN"] }];
+    const allowances = [{ id: "a1", secrets: ["JIRA_TOKEN"], folders: [] }];
     const cardWaits = [{ cardId: "r1", command: "skill_update", toolCallId: null }];
     const snapshot = vi.fn(async () => ({
       state: "idle" as const,

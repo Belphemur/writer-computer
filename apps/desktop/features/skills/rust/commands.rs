@@ -158,7 +158,36 @@ pub async fn skills_create<R: Runtime>(
     form: CheckDraft,
 ) -> Result<Created, AppError> {
     let root = root_of(&app, &webview)?;
-    blocking(move || core::create(&root, &form).map_err(AppError::InvalidPath)).await
+    let data = data_dir(&app)?;
+    let choices = secrets::allowances_of(&app).folder_choices();
+    blocking(move || {
+        let home = crate::plugin_env::home_dir();
+        let rows =
+            core::resolve_lines(&root, home.as_deref(), Some(&data), &choices, &form.folders)
+                .map_err(AppError::InvalidPath)?;
+        core::create(&root, &form, &rows).map_err(AppError::InvalidPath)
+    })
+    .await
+}
+
+/// The form's folder lines resolved as a card would show them (the real folder, its mode, what is
+/// hidden), for the picker. Writes nothing; the first line that breaks a rule is the error.
+#[tauri::command]
+#[specta::specta]
+pub async fn skills_form_folders<R: Runtime>(
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+    lines: Vec<String>,
+) -> Result<Vec<crate::pysandbox::grants::Folder>, AppError> {
+    let root = root_of(&app, &webview)?;
+    let data = data_dir(&app)?;
+    let choices = secrets::allowances_of(&app).folder_choices();
+    blocking(move || {
+        let home = crate::plugin_env::home_dir();
+        core::resolve_lines(&root, home.as_deref(), Some(&data), &choices, &lines)
+            .map_err(AppError::InvalidPath)
+    })
+    .await
 }
 
 /// Switches a skill on or off. `scope` is `global` (then `name` is the key, in the app data
@@ -403,6 +432,7 @@ pub async fn skills_review_answer<R: Runtime>(
             chat.as_deref(),
             &answer.id,
             &answered.note,
+            review::global(),
         );
         Ok(core::ReviewAnswered {
             recorded: answered.recorded,
@@ -426,7 +456,11 @@ pub async fn skills_allowances<R: Runtime>(
     blocking(move || {
         allow
             .list(&root)
-            .map(|rows| rows.into_iter().filter(|r| !r.secrets.is_empty()).collect())
+            .map(|rows| {
+                rows.into_iter()
+                    .filter(|r| !r.secrets.is_empty() || !r.folders.is_empty())
+                    .collect()
+            })
             .map_err(AppError::Io)
     })
     .await

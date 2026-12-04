@@ -11,6 +11,7 @@ const calls = vi.hoisted(() => ({
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (cmd: string, args?: { secret: string; project: string }) => {
     if (cmd === "secrets_approvals") return calls.list;
+    if (cmd === "secrets_folder_choices") return { builtin: [], writable: [], sockets: [] };
     if (cmd === "secrets_revoke_approval") {
       calls.revoked.push([args!.secret, args!.project]);
       calls.list = calls.list.filter(

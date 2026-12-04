@@ -507,19 +507,28 @@ pub async fn agent_open_secret_entry_with_value<R: Runtime>(
 /// Answers Writer's own approval of an online run's secrets (Allow once, Always allow, Deny). The
 /// decision is the app's: a one-shot ticket for exactly the call that asked, or the project's
 /// remembered approval in the keyring. A store that cannot be written keeps the card open.
+/// `read_only` is the real folders the user made read-only on the card (stricter than the run
+/// asked; anything else in it is ignored).
 #[tauri::command]
 #[specta::specta]
 pub async fn agent_answer_secret_run<R: Runtime>(
     chat_id: ChatId,
     request_id: String,
     answer: SecretRunAnswer,
+    read_only: Option<Vec<String>>,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
 ) -> Result<(), AppError> {
     let label = webview.label().to_string();
     blocking(move || {
         sessions(&app)?
-            .answer_secret_run(&label, &chat_id, &request_id, answer)
+            .answer_secret_run(
+                &label,
+                &chat_id,
+                &request_id,
+                answer,
+                &read_only.unwrap_or_default(),
+            )
             .map_err(rejected)
     })
     .await

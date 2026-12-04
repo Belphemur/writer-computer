@@ -29,14 +29,6 @@ pub fn worst_case(timeout: std::time::Duration, has_dependencies: bool) -> std::
     timeout + install
 }
 
-/// What a call answers when the user approved during its wait but the run no longer fits in the
-/// route's time: the approval is in place, so the same call again runs at once.
-pub fn approved_call_again(tool: &str) -> String {
-    format!(
-        "The user approved this run. It would not finish inside the time this call has left: call {tool} again with exactly the same arguments and it runs now."
-    )
-}
-
 /// Why a run cannot have the network, or `None` when it can: not on Linux (its sandbox cannot keep
 /// a script from localhost and the host's local sockets while the network is on, ADR 2026-11-30),
 /// and not while the person has not turned it on. The refusal of a call that asks for it
@@ -190,10 +182,14 @@ pub async fn run_in_app(host: &Arc<dyn Host>, run: AppRun) -> Result<Report, Ipc
             return Err(IpcError::new(ErrorCode::Unavailable, why));
         }
     }
+    let host = Arc::clone(host);
     tokio::task::spawn_blocking(move || {
+        // the user's folder choices, read here (the keyring) and never taken from the call
+        let mut request = run.request;
+        request.allowed = host.folder_choices();
         engine.run(
             run.vault,
-            &run.request,
+            &request,
             run.network,
             run.approver.as_deref().map(|a| a as &dyn Approver),
             run.ask,
@@ -227,6 +223,12 @@ pub fn answer(ok: bool, text: &str) -> serde_json::Value {
     }
 }
 
+/// The text of a note the agent hears for a run that finished after its call ended: capped like
+/// an in-call answer (`answer`), the one cap.
+pub fn capped(text: &str) -> String {
+    cap_ends(text, MAX_TEXT)
+}
+
 /// `text` cut to about `max` bytes in the middle, both ends kept the way `Keep::Ends` keeps a
 /// stream, with a visible marker for what was left out.
 fn cap_ends(text: &str, max: usize) -> String {
@@ -248,4 +250,23 @@ fn cap_ends(text: &str, max: usize) -> String {
         tail - head,
         &text[tail..]
     )
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+
+    /// A note for a run that finished after its call ended is capped like an in-call answer.
+    #[test]
+    fn a_late_note_is_capped_like_an_in_call_answer() {
+        let big = "x".repeat(MAX_TEXT * 3);
+        let note = capped(&big);
+        assert!(
+            note.len() < MAX_TEXT + 64 && note.contains("bytes cut"),
+            "{}",
+            note.len()
+        );
+        assert_eq!(note, answer(true, &big)["text"].as_str().unwrap());
+        assert_eq!(capped("small"), "small");
+    }
 }

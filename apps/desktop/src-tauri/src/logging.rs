@@ -49,7 +49,7 @@ const MAX_VAULT_ROOTS: usize = 32;
 // ---------- Location ----------
 
 /// The app identifier, read from the one place it is declared.
-fn identifier() -> &'static str {
+pub(crate) fn identifier() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| {
         serde_json::from_str::<serde_json::Value>(include_str!("../tauri.conf.json"))

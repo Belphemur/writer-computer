@@ -80,6 +80,8 @@ pub struct ChatAllowance {
     /// The shell rule allowed for this chat, when it is one.
     #[serde(default)]
     pub shell: Option<String>,
+    /// The folders of the home folder the allowance covers: the real folder and its mode.
+    pub folders: Vec<crate::pysandbox::grants::Folder>,
 }
 
 pub use crate::ipc::SecretRow;
@@ -388,6 +390,11 @@ pub enum AgentEvent {
     SecretRunRequest {
         request_id: String,
         secrets: Vec<String>,
+        /// The folders of the home folder the run reads (ADR 2026-12-04): the real folder, the
+        /// name it was asked for when that was a link, and the mode; sorted, one row each on the card.
+        folders: Vec<crate::pysandbox::grants::Folder>,
+        /// The run has the network. False: a run of folders alone.
+        online: bool,
         /// The call as the app observed it (`code`, `dependencies`, `files`, `timeout`,
         /// `secrets`, in the tool's own shape): what the card shows, never taken from the client.
         #[specta(type = specta_typescript::Unknown)]
@@ -1309,6 +1316,11 @@ mod tests {
             AgentEvent::SecretRunRequest {
                 request_id: "r".into(),
                 secrets: vec!["JIRA_TOKEN".into()],
+                folders: vec![
+                    crate::pysandbox::grants::Folder::from_key("~/.aws"),
+                    crate::pysandbox::grants::Folder::from_key("~/.aws/sso/cache rw"),
+                ],
+                online: false,
                 input: json!({"code":"print(1)","files":"a.csv"}),
                 via_shell: true,
             },
@@ -1317,6 +1329,7 @@ mod tests {
                     id: "a".into(),
                     secrets: vec!["JIRA_TOKEN".into()],
                     shell: None,
+                    folders: vec![crate::pysandbox::grants::Folder::from_key("~/.aws")],
                 }],
             },
             AgentEvent::SecretRunCovered {

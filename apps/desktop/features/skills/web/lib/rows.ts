@@ -25,7 +25,8 @@ function matches(row: SkillRow, query: string): boolean {
   return (
     row.skill.name.toLowerCase().includes(q) ||
     row.skill.description.toLowerCase().includes(q) ||
-    row.skill.secrets.some((s) => s.toLowerCase().includes(q))
+    row.skill.secrets.some((s) => s.toLowerCase().includes(q)) ||
+    row.skill.folders.some((f) => f.toLowerCase().includes(q))
   );
 }
 
@@ -166,13 +167,16 @@ const TRUST_BADGE = {
   unapproved: { text: "Not approved: asks on next run", accent: true },
 } as const;
 
-/** The pills after a name: scripts, trust, each secret by name, `.claude`, agent-made. */
+/** The pills after a name: scripts, trust, each secret by name, each folder of the home folder,
+ *  `.claude`, agent-made. */
 export function badges(row: SkillRow): { text: string; accent?: boolean }[] {
   const s = row.skill;
   const out: { text: string; accent?: boolean }[] = [];
   if (s.hasScripts) out.push({ text: "scripts", accent: true });
   if (row.trust) out.push(TRUST_BADGE[row.trust]);
   for (const secret of s.secrets) out.push({ text: secret });
+  // the folders it declares, as written (`~/.aws`, `~/.aws/sso/cache rw`)
+  for (const line of s.folders) out.push({ text: line });
   if (s.native && s.scope !== "writer") out.push({ text: ".claude" });
   if (s.agentMade) out.push({ text: "by agent" });
   if (row.owner) out.push({ text: row.owner });

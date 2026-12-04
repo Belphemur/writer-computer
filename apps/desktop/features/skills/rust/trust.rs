@@ -21,7 +21,7 @@
 //! - when the skill is switched on in Settings ([`switched`], which also drops it on off);
 //! - once ([`seed_once`]).
 //!
-//! A skill that declares secrets is never trusted this way: its card names them every time, and
+//! A skill that declares secrets or folders of the home folder is never trusted this way: its card names them every time, and
 //! only the user's tick of "Always allow" (bound to the whole run's hash, never honoured on the
 //! shell route) keeps it away.
 
@@ -45,6 +45,16 @@ pub enum CardReason {
     Changed,
     /// The skill uses these secrets: the user approves the run (or "Always allow"s the skill).
     Secrets { names: Vec<String> },
+    /// The skill uses no secret but declares folders of the home folder (`metadata.writer-files`,
+    /// ADR 2026-12-04): the user approves the run (or "Always allow"s the skill), like a secret.
+    Folders,
+}
+
+impl CardReason {
+    /// The skill names secrets or folders: the run is approved by the user, never trusted silently.
+    pub fn guarded(&self) -> bool {
+        matches!(self, CardReason::Secrets { .. } | CardReason::Folders)
+    }
 }
 
 /// What a run's card says about itself: why it is there and whether "Always allow" is offered.
@@ -56,14 +66,12 @@ pub struct RunCard {
 }
 
 impl RunCard {
-    /// "Always allow" is offered for a skill that uses secrets, whose whole run can be hashed, and
-    /// never on the shell route (ADR 2026-12-02, D4: its key is readable by every process of the
+    /// "Always allow" is offered for a skill that uses secrets or folders of the home folder, whose
+    /// whole run can be hashed, and never on the shell route (ADR 2026-12-02, D4: its key is readable by every process of the
     /// agent). An unapproved or changed no-secret skill has no tick: approving the card is what
     /// trusts it.
     pub fn new(reason: CardReason, route: ToolRoute, run_hash: Option<&str>) -> RunCard {
-        let always = matches!(reason, CardReason::Secrets { .. })
-            && route != ToolRoute::Shell
-            && run_hash.is_some();
+        let always = reason.guarded() && route != ToolRoute::Shell && run_hash.is_some();
         RunCard { reason, always }
     }
 }
@@ -75,12 +83,13 @@ pub fn needs_card(
     allow: &dyn Allowances,
     key: &str,
     secrets: &[String],
+    folders: &[String],
     content: Option<&str>,
     run: Option<&str>,
     route: ToolRoute,
 ) -> Option<CardReason> {
     let allowed = |hash: Option<&str>| hash.is_some_and(|h| allow.allowed(key, h));
-    if secrets.is_empty() {
+    if secrets.is_empty() && folders.is_empty() {
         // nothing secret to guard, so the route does not matter
         if allowed(content) {
             return None;
@@ -92,8 +101,16 @@ pub fn needs_card(
             CardReason::Unapproved
         });
     }
-    (route == ToolRoute::Shell || !allowed(run)).then(|| CardReason::Secrets {
-        names: secrets.to_vec(),
+    // a skill that names secrets or folders is allowed only by the user's "Always allow" of this
+    // exact run, and never on the shell route
+    (route == ToolRoute::Shell || !allowed(run)).then(|| {
+        if secrets.is_empty() {
+            CardReason::Folders
+        } else {
+            CardReason::Secrets {
+                names: secrets.to_vec(),
+            }
+        }
     })
 }
 
@@ -111,7 +128,7 @@ pub enum Trust {
 /// The trust of a skill that can run a script and uses no secret, `None` for any other row. `runs`
 /// is one read of the store for the whole page.
 pub fn status(runs: &BTreeMap<String, SkillRun>, root: &Path, skill: &DiskSkill) -> Option<Trust> {
-    if !skill.handed() || !skill.secrets.is_empty() {
+    if !skill.handed() || skill.guarded() {
         return None;
     }
     let target = skill.target.as_deref()?;
@@ -131,7 +148,7 @@ pub fn status(runs: &BTreeMap<String, SkillRun>, root: &Path, skill: &DiskSkill)
 /// user approves what they see. Nothing for a skill that is off, invalid, uses secrets or cannot be
 /// read whole.
 fn record(allow: &dyn Allowances, root: &Path, skill: &DiskSkill) -> Result<(), String> {
-    if !skill.handed() || !skill.secrets.is_empty() {
+    if !skill.handed() || skill.guarded() {
         return Ok(());
     }
     let Some(files) = skill.target.as_deref().and_then(skills_run::covered_files) else {
@@ -266,7 +283,7 @@ fn resave(
     skill: &DiskSkill,
     saves: &[&Save],
 ) -> Result<(), String> {
-    if !skill.handed() || !skill.secrets.is_empty() {
+    if !skill.handed() || skill.guarded() {
         return Ok(());
     }
     // the manifest narrows: it is the one the keychain's hash stands for, or none
@@ -451,7 +468,7 @@ mod tests {
         let key = run_allow::key(root, DIR);
         for route in [ToolRoute::Agent, ToolRoute::Shell] {
             assert_eq!(
-                needs_card(&s, &key, &[], Some("c1"), Some("r1"), route),
+                needs_card(&s, &key, &[], &[], Some("c1"), Some("r1"), route),
                 Some(CardReason::Unapproved)
             );
         }
@@ -461,13 +478,13 @@ mod tests {
         let ok = skills_run::content_hash(&m);
         for route in [ToolRoute::Agent, ToolRoute::Shell] {
             assert_eq!(
-                needs_card(&s, &key, &[], Some(&ok), Some("r1"), route),
+                needs_card(&s, &key, &[], &[], Some(&ok), Some("r1"), route),
                 None
             );
             // edited, or a folder that cannot be read whole
             for now in [Some("c2"), None] {
                 assert_eq!(
-                    needs_card(&s, &key, &[], now, Some("r2"), route),
+                    needs_card(&s, &key, &[], &[], now, Some("r2"), route),
                     Some(CardReason::Changed)
                 );
             }
@@ -476,7 +493,7 @@ mod tests {
         let t = store();
         t.allow(&run_allow::grant(root, DIR, "r1", &[])).unwrap();
         assert_eq!(
-            needs_card(&t, &key, &[], Some("c1"), Some("r1"), ToolRoute::Agent),
+            needs_card(&t, &key, &[], &[], Some("c1"), Some("r1"), ToolRoute::Agent),
             Some(CardReason::Changed)
         );
     }
@@ -493,7 +510,7 @@ mod tests {
             })
         };
         let ask = |s: &Store, run: &str, route| {
-            needs_card(s, &key, &secrets, Some("c1"), Some(run), route)
+            needs_card(s, &key, &secrets, &[], Some("c1"), Some(run), route)
         };
         assert_eq!(ask(&s, "r1", ToolRoute::Agent), reason());
         // the trust of its files is not an approval of its secrets

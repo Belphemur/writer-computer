@@ -292,7 +292,11 @@ interface AgentState {
     value: string,
   ) => Promise<string | null>;
   /** The user's answer to the approval of an online run's secrets; an error text or null. */
-  answerSecretRun: (requestId: string, answer: SecretRunAnswer) => Promise<string | null>;
+  answerSecretRun: (
+    requestId: string,
+    answer: SecretRunAnswer,
+    readOnly?: string[],
+  ) => Promise<string | null>;
   /** The user's Stop on an "allowed for this chat" line; an error text or null. */
   revokeChatAllow: (allowId: string) => Promise<string | null>;
   setPermissionMode: (mode: AgentPermissionMode) => Promise<void>;
@@ -1717,8 +1721,10 @@ export const useAgentStore = create<AgentState>((set, get) => {
         return classifyStartError(e).message;
       }
     },
-    answerSecretRun: async (requestId, answer) =>
-      onActiveChat((client, chatId) => client.answerSecretRun({ chatId, requestId, answer })),
+    answerSecretRun: async (requestId, answer, readOnly = []) =>
+      onActiveChat((client, chatId) =>
+        client.answerSecretRun({ chatId, requestId, answer, readOnly }),
+      ),
     revokeChatAllow: async (allowId) =>
       onActiveChat((client, chatId) => client.revokeChatAllow({ chatId, allowId })),
     answerQuestion: async (requestId, answers) => {

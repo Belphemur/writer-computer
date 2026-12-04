@@ -67,6 +67,7 @@ beforeEach(() => {
     files: [{ path: "SKILL.md", text: "x" }],
     hints: [],
     secrets: [],
+    folders: [],
     args: [],
     reads: [],
     online: false,
@@ -142,6 +143,7 @@ describe("a skill card on the shell route", () => {
       chat: "chat-1",
       allow: true,
       always: false,
+      readOnly: [],
     });
   });
 

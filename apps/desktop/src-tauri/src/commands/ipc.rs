@@ -242,13 +242,16 @@ impl crate::ipc::ChatHandle for SessionChat {
     }
 
     fn approve_run(&self, run: &crate::ipc::RunApproval) -> Result<crate::ipc::Approval, String> {
-        self.0.approve_run_call(
+        self.0.approve_run_as(
             run.route,
             run.names,
+            run.folders,
+            run.online,
             run.digest,
             run.input.clone(),
             run.tool_call.clone(),
             std::time::Instant::now(),
+            run.owner,
         )
     }
 
@@ -272,6 +275,14 @@ impl crate::ipc::ChatHandle for SessionChat {
         // only a note: it rides with the user's next message or the end of a turn, never starts
         // one (a Stop must stay stopped), and no send runs in a Drop on an async worker
         self.0.note_lost_run();
+    }
+
+    fn expire_run_card(&self, request_id: &str) {
+        self.0.expire_run_card(request_id);
+    }
+
+    fn note_late(&self, text: String) {
+        self.0.note_late(text);
     }
 
     fn count_secret_prompt(&self) -> Result<(), String> {

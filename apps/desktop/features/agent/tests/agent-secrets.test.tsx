@@ -12,13 +12,16 @@ const hoisted = vi.hoisted(() => ({
   ),
   openEntry: vi.fn(async (_id: string, _name: string): Promise<string | null> => null),
   decide: vi.fn(async (..._a: unknown[]) => {}),
-  answerRun: vi.fn(async (_id: string, _a: string): Promise<string | null> => null),
+  answerRun: vi.fn(
+    async (_id: string, _a: string, _readOnly?: string[]): Promise<string | null> => null,
+  ),
   revoke: vi.fn(async (_id: string): Promise<string | null> => null),
 }));
 vi.mock("@features/agent/web/hooks/agent-api", () => ({
   answerAgentSecret: (id: string, a: string, name?: string) => hoisted.answerSecret(id, a, name),
   openAgentSecretEntry: (id: string, name: string) => hoisted.openEntry(id, name),
-  answerAgentSecretRun: (id: string, a: string) => hoisted.answerRun(id, a),
+  answerAgentSecretRun: (id: string, a: string, readOnly?: string[]) =>
+    hoisted.answerRun(id, a, readOnly),
   decideAgentPermission: (...a: unknown[]) => hoisted.decide(...a),
   revokeAgentChatAllow: (id: string) => hoisted.revoke(id),
 }));
@@ -34,6 +37,24 @@ import { ChatAllowanceLine } from "@features/agent/web/components/chat-allowance
 import { createChat, reduceEvent } from "@features/agent/web/lib/reduce";
 import type { AgentEvent } from "@features/agent/web/lib/events";
 import type { SecretRequestView } from "@features/agent/web/lib/transcript";
+import type { FolderRow } from "@/lib/secret-copy";
+
+/** One folder of a run as the app sends it. */
+const row = (
+  folder: string,
+  mode: FolderRow["mode"] = "read",
+  extra: Partial<FolderRow> = {},
+): FolderRow => ({
+  folder,
+  declared: null,
+  mode,
+  writePending: false,
+  hasSocket: false,
+  sockets: false,
+  hidden: [],
+  loginTokens: [],
+  ...extra,
+});
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -255,6 +276,8 @@ describe("Writer's own approval of an online run", () => {
   const RUN = {
     requestId: "run1",
     secrets: ["JIRA_TOKEN", "OTHER_TOKEN"],
+    folders: [] as FolderRow[],
+    online: true,
     input: INPUT,
     viaShell: false,
   };
@@ -301,15 +324,15 @@ describe("Writer's own approval of an online run", () => {
   it("answers once or deny, and Escape denies", async () => {
     await mountRun();
     await act(async () => button("Allow once").click());
-    expect(hoisted.answerRun).toHaveBeenLastCalledWith("run1", "once");
+    expect(hoisted.answerRun).toHaveBeenLastCalledWith("run1", "once", []);
     await act(async () => button("Deny").click());
-    expect(hoisted.answerRun).toHaveBeenLastCalledWith("run1", "deny");
+    expect(hoisted.answerRun).toHaveBeenLastCalledWith("run1", "deny", []);
     await act(async () => {
       $("[data-agent-secret-run]")!.dispatchEvent(
         new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
       );
     });
-    expect(hoisted.answerRun).toHaveBeenLastCalledWith("run1", "deny");
+    expect(hoisted.answerRun).toHaveBeenLastCalledWith("run1", "deny", []);
   });
 
   /** ADR 2026-11-30 addendum 2026-12-03: an online run with no secret is Writer's card too. */
@@ -325,13 +348,95 @@ describe("Writer's own approval of an online run", () => {
       "Deny",
     ]);
     await act(async () => button("Always allow").click());
-    expect(hoisted.answerRun).toHaveBeenLastCalledWith("run1", "always");
+    expect(hoisted.answerRun).toHaveBeenLastCalledWith("run1", "always", []);
     // not from the shell
     await act(async () => root.render(<SecretRunCard run={{ ...plain, viaShell: true }} />));
     expect([...container.querySelectorAll("button")].map((b) => b.textContent)).toEqual([
       "Allow once",
       "Deny",
     ]);
+  });
+
+  /** ADR 2026-12-04: a run that reads folders of the home folder. */
+  describe("folders of the home folder", () => {
+    const rows3 = [row("~/.aws"), row("~/.aws/sso/cache", "readWrite")];
+    const buttons = () => [...container.querySelectorAll("button")].map((b) => b.textContent);
+
+    it("shows one row per folder with its mode and the keys sentence", async () => {
+      const run = { ...RUN, secrets: [], folders: rows3, online: false };
+      await act(async () => root.render(<SecretRunCard run={run} />));
+      const rows = [...container.querySelectorAll("[data-folder-grant]")].map((r) => [
+        r.querySelector("code")?.textContent,
+        r.querySelector("[data-folder-grant-mode]")?.textContent,
+      ]);
+      // a row that asked read-only is only shown; one that asked to write has the picker, on
+      // Read and write because the folder is on the write list
+      expect(rows).toEqual([
+        ["~/.aws", "read-only"],
+        ["~/.aws/sso/cache", undefined],
+      ]);
+      expect(
+        [...container.querySelectorAll('[data-folder-mode-option][aria-checked="true"]')].map((b) =>
+          b.getAttribute("data-folder-mode-option"),
+        ),
+      ).toEqual(["readWrite"]);
+      expect($("[data-folder-grants-keys]")?.textContent).toBe(
+        "The script can read every file in these folders, keys included; Writer can't hide them from its output.",
+      );
+      // no network: it says folders, not the network, and warns of no host
+      expect(container.textContent).toContain("Run reads your folders");
+      expect(container.textContent).not.toContain("Run uses the network");
+      expect($("[data-agent-secret-run-warning]")).toBeNull();
+    });
+
+    it("says what is not allowed yet, what is hidden and which name was a link", async () => {
+      const run = {
+        ...RUN,
+        secrets: [],
+        online: false,
+        folders: [
+          row("~/real", "read", { declared: "~/alias" }),
+          row("~/.aws", "read", { hidden: ["credentials"], loginTokens: ["cache"] }),
+          row("~/plain", "read", { writePending: true, sockets: true }),
+        ],
+      };
+      await act(async () => root.render(<SecretRunCard run={run} />));
+      const rows = [...container.querySelectorAll("[data-folder-grant]")];
+      expect(rows[0]!.textContent).toContain("~/alias→~/real");
+      expect(rows[1]!.querySelector("[data-folder-hidden]")?.textContent).toBe(
+        "credentials hidden: use a Writer secret",
+      );
+      expect(rows[1]!.querySelector("[data-folder-login-tokens]")?.textContent).toBe(
+        "cache hidden (login tokens): grant it by its own path",
+      );
+      // asked read-only: no picker; "not allowed to write yet" is only for a card with no picker
+      expect(rows[2]!.querySelector("[data-folder-mode-option]")).toBeNull();
+      expect(rows[2]!.querySelector("[data-folder-sockets]")?.textContent).toBe(
+        "unix sockets allowed",
+      );
+    });
+
+    it("is allowed once or for this chat, never for the project, whatever the network", async () => {
+      for (const online of [false, true]) {
+        const run = { ...RUN, secrets: [], folders: rows3, online };
+        await act(async () => root.render(<SecretRunCard run={run} />));
+        // the chevron has no text: it is the dropdown that holds Allow for this chat
+        expect(buttons().slice(2)).toEqual(["Allow once", "", "Deny"]);
+        expect(container.textContent).not.toMatch(/always allow/i);
+      }
+      const run = { ...RUN, secrets: [], folders: rows3, online: false };
+      await act(async () => root.render(<SecretRunCard run={run} />));
+      await act(async () => button("Allow once").click());
+      expect(hoisted.answerRun).toHaveBeenLastCalledWith("run1", "once", []);
+    });
+
+    it("an online run with folders keeps the host warning, and shows no row for none", async () => {
+      const run = { ...RUN, secrets: [], folders: [row("~/.kube")], online: true };
+      await act(async () => root.render(<SecretRunCard run={run} />));
+      expect($("[data-agent-secret-run-warning]")).not.toBeNull();
+      await act(async () => root.render(<SecretRunCard run={{ ...run, folders: [] }} />));
+      expect($("[data-folder-grants]")).toBeNull();
+    });
   });
 
   it("offers no Always allow for a run that came by the shell", async () => {
@@ -354,7 +459,7 @@ describe("Writer's own approval of an online run", () => {
     expect(menuItems()).toEqual(["Allow for this chat"]);
     expect(document.querySelector("[data-row-menu-note]")).toBeNull();
     await act(async () => (document.querySelector("[role=menuitem]") as HTMLElement).click());
-    expect(hoisted.answerRun).toHaveBeenLastCalledWith("run1", "for-chat");
+    expect(hoisted.answerRun).toHaveBeenLastCalledWith("run1", "for-chat", []);
     expect(menuItems()).toEqual([]);
   });
 
@@ -397,10 +502,10 @@ describe("Writer's own approval of an online run", () => {
       chat,
       ev({
         type: "chat-secret-allowances",
-        allowances: [{ id: "a1", secrets: ["A", "B"] }],
+        allowances: [{ id: "a1", secrets: ["A", "B"], folders: [] }],
       }),
     );
-    expect(chat.secretAllowances).toEqual([{ id: "a1", secrets: ["A", "B"] }]);
+    expect(chat.secretAllowances).toEqual([{ id: "a1", secrets: ["A", "B"], folders: [] }]);
     chat = reduceEvent(
       chat,
       ev({
@@ -464,7 +569,7 @@ describe("Writer's own approval of an online run", () => {
 
   it("the line names the secrets and Stop revokes by id", async () => {
     await act(async () =>
-      root.render(<ChatAllowanceLine allowance={{ id: "a1", secrets: ["A", "B"] }} />),
+      root.render(<ChatAllowanceLine allowance={{ id: "a1", secrets: ["A", "B"], folders: [] }} />),
     );
     expect($("[data-agent-chat-allowance]")?.textContent).toBe("A, B allowed for this chatStop");
     await act(async () => button("Stop").click());
@@ -474,7 +579,9 @@ describe("Writer's own approval of an online run", () => {
   it("a shell rule allowed for this chat is the same line, with the same Stop", async () => {
     await act(async () =>
       root.render(
-        <ChatAllowanceLine allowance={{ id: "a2", secrets: [], shell: "make build:*" }} />,
+        <ChatAllowanceLine
+          allowance={{ id: "a2", secrets: [], folders: [], shell: "make build:*" }}
+        />,
       ),
     );
     expect($("[data-agent-chat-allowance]")?.textContent).toBe(
@@ -484,10 +591,29 @@ describe("Writer's own approval of an online run", () => {
     expect(hoisted.revoke).toHaveBeenCalledWith("a2");
   });
 
+  it("the line names the folders next to the secrets", async () => {
+    await act(async () =>
+      root.render(
+        <ChatAllowanceLine
+          allowance={{ id: "a1", secrets: ["A"], folders: [row("~/.aws/sso/cache", "readWrite")] }}
+        />,
+      ),
+    );
+    expect($("[data-agent-chat-allowance]")?.textContent).toBe(
+      "A, ~/.aws/sso/cache (read and write) allowed for this chatStop",
+    );
+    await act(async () =>
+      root.render(
+        <ChatAllowanceLine allowance={{ id: "a2", secrets: [], folders: [row("~/.kube")] }} />,
+      ),
+    );
+    expect($("[data-agent-chat-allowance]")?.textContent).toBe("~/.kube allowed for this chatStop");
+  });
+
   it("shows a failed Stop inline", async () => {
     hoisted.revoke.mockResolvedValueOnce("This allowance is gone");
     await act(async () =>
-      root.render(<ChatAllowanceLine allowance={{ id: "a1", secrets: ["A"] }} />),
+      root.render(<ChatAllowanceLine allowance={{ id: "a1", secrets: ["A"], folders: [] }} />),
     );
     await act(async () => button("Stop").click());
     expect($("[data-agent-allowance-problem]")?.textContent).toBe("This allowance is gone");
@@ -510,6 +636,8 @@ describe("Writer's own approval of an online run", () => {
         type: "secret-run-request",
         requestId: "run1",
         secrets: ["JIRA_TOKEN"],
+        folders: [row("~/.aws")],
+        online: false,
         input: { code: "print(1)" },
         viaShell: true,
       }),
@@ -517,6 +645,8 @@ describe("Writer's own approval of an online run", () => {
     expect(chat.secretRun).toEqual({
       requestId: "run1",
       secrets: ["JIRA_TOKEN"],
+      folders: [row("~/.aws")],
+      online: false,
       input: { code: "print(1)" },
       viaShell: true,
     });

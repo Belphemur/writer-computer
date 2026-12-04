@@ -57,6 +57,7 @@ impl GateSource for DiskGateSource {
                     links,
                     place: s.project.clone().unwrap_or_else(|| s.scope.to_string()),
                     online,
+                    folders: s.folders.clone(),
                 }
             })
             .collect();

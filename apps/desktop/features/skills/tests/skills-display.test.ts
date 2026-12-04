@@ -33,6 +33,7 @@ const skill = (over: Partial<DiskSkill>): DiskSkill => ({
   findings: [],
   heldBack: null,
   secrets: [],
+  folders: [],
   hasScripts: true,
   agentMade: false,
   alsoInClaude: null,
@@ -180,6 +181,12 @@ describe("groups", () => {
     expect(badges(inv.rows[3]!).map((b) => b.text)).toEqual(["scripts", "Python sandbox"]);
     // the same store the run reads says whether its files are what the user approved
     expect(badges(row({}, null, "trusted")).map((b) => b.text)).toEqual(["scripts", "Trusted"]);
+    // the folders it declares, as written, after the secrets
+    expect(
+      badges(row({ hasScripts: false, folders: ["~/.aws", "~/.aws/sso/cache rw"] })).map(
+        (b) => b.text,
+      ),
+    ).toEqual(["~/.aws", "~/.aws/sso/cache rw"]);
     expect(badges(row({}, null, "unapproved")).map((b) => b.text)).toEqual([
       "scripts",
       "Not approved: asks on next run",

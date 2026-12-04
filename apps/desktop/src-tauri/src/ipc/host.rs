@@ -41,6 +41,14 @@ pub trait Host: Send + Sync + 'static {
     fn secrets(&self) -> Option<&crate::plugin_secrets::PluginSecrets> {
         None
     }
+    /// The user's folder choices (writable beyond Writer's list, sockets), which a run's folders
+    /// are resolved with; none where the host has no store or it cannot be read (the strictest
+    /// answer). Reads the keyring the first time: call from blocking code.
+    fn folder_choices(&self) -> crate::pysandbox::grants::Choices {
+        self.secrets()
+            .and_then(|s| s.folder_choices().ok())
+            .unwrap_or_default()
+    }
     /// Writer's app data folder, where the Python engine keeps its runs and environments. `None`
     /// where the host has none (a test host).
     fn data_dir(&self) -> Option<PathBuf> {
@@ -87,6 +95,13 @@ pub trait Host: Send + Sync + 'static {
 /// a one-shot ticket is tied to.
 pub struct RunApproval<'a> {
     pub names: &'a [String],
+    /// The folders of the home folder the run reads (ADR 2026-12-04), resolved by the run: the real
+    /// folder and its mode, sorted. Shown on the card (with the declared name when it was a link),
+    /// and part of what "Allow for this chat" is keyed on. A run with any is never allowed
+    /// project-wide.
+    pub folders: &'a [crate::pysandbox::grants::Folder],
+    /// The run has the network (false: a run of folders alone).
+    pub online: bool,
     /// The hash of the script, requirements, names and staged file contents (`call_digest`),
     /// computed by the app.
     pub digest: &'a str,
@@ -99,13 +114,26 @@ pub struct RunApproval<'a> {
     /// The backend's id of the tool call, when the route knows it (OpenCode's plugin call): a run
     /// that an allowance covers is shown under that call. `None` on the routes that do not carry it.
     pub tool_call: Option<String>,
+    /// The call owns the approval it waited for (its second pass, or its continuation after the
+    /// wait): only an owner may spend a ticket that a waiting call took.
+    pub owner: bool,
 }
 
 /// What the app decided about an online run.
 pub enum Approval {
-    Granted,
+    /// Approved. `read_only` is the real folders (`~/a/b`) the user made read-only on the card,
+    /// stricter than the run asked: the run applies them before it starts. `sockets` is the real
+    /// folders that had unix sockets allowed when the user approved (the snapshot): a folder
+    /// allowed sockets since is refused by the run.
+    Granted {
+        read_only: Vec<String>,
+        sockets: Vec<String>,
+    },
     /// A card is open; the call waits on it.
     Waiting(CardWaiter),
+    /// The user approved this request and a call that waited on the card holds the approval (its
+    /// continuation runs it): this call spends nothing and is told so.
+    Held,
 }
 
 /// How a chat-bound call reached the socket, told by which of the chat's keys it carried.
@@ -157,6 +185,14 @@ pub trait ChatHandle: Send + Sync {
     /// the call that asked for it had ended (its output was lost: [`super::LateRun`]). The default,
     /// for a chat with nobody to tell, does nothing.
     fn note_run_lost(&self) {}
+    /// The agent hears `text` as the outcome of a call that answered "still waiting" (a skill
+    /// written or a run finished after the user's late approval, a refusal): a message of its own
+    /// on an idle chat, with the next message of a turn that runs. The default does nothing.
+    fn note_late(&self, _text: String) {}
+    /// A run card whose call gave up for good (`finish_later` ran out of waiting) is closed: the
+    /// card disappears, a later answer is refused as unknown and no note is queued. The default
+    /// does nothing.
+    fn expire_run_card(&self, _request_id: &str) {}
     /// How long a call waits on a card of this chat: [`super::CARD_WAIT`]; a test host shortens it.
     fn card_wait(&self) -> std::time::Duration {
         super::CARD_WAIT

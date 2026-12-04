@@ -58,6 +58,9 @@ pub struct Preview {
     pub files: Vec<ReviewFile>,
     /// Secret names only.
     pub secrets: Vec<String>,
+    /// A run: the folders of the home folder the skill declares (ADR 2026-12-04), resolved: the
+    /// real folder, the name when it was a link, and the mode; one row each on the card.
+    pub folders: Vec<crate::pysandbox::grants::Folder>,
     pub hints: Vec<String>,
     /// A run: the arguments and whether the skill declares the network.
     pub args: Vec<String>,
@@ -86,7 +89,26 @@ struct Ticket {
     vault: PathBuf,
     digest: String,
     chat: Option<String>,
+    /// The real folders the user made read-only on the card (stricter than the skill declares).
+    read_only: Vec<String>,
+    /// The real folders that had unix sockets allowed when the user answered (after the native
+    /// dialog of "Allow sockets"): the snapshot the run is held to.
+    sockets: Vec<String>,
+    /// The review it came from.
+    review: String,
+    /// A call that waited on the card took the approval: its second pass or continuation spends
+    /// the ticket, and a repeat of the call is told so. Released when no call took the answer.
+    held: bool,
     at: Instant,
+}
+
+/// What a consumed ticket carries from the card: the user's choices the run applies.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Choice {
+    /// The real folders made read-only, stricter than the skill declares.
+    pub read_only: Vec<String>,
+    /// The real folders that had unix sockets allowed at the answer.
+    pub sockets: Vec<String>,
 }
 
 #[derive(Default)]
@@ -243,9 +265,9 @@ impl Reviews {
         Ok(Self::owned(&st, id, vault, chat)?.preview.clone())
     }
 
-    /// The user's answer. Approving mints the one-shot ticket; either answer closes the review.
-    /// `always` (a run's "Always allow") answers what the caller records for good, when the review
-    /// offered it.
+    /// [`Reviews::answer_with`] with no folder that had sockets allowed (the tests' short form).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub fn answer(
         &self,
         id: &str,
@@ -254,6 +276,27 @@ impl Reviews {
         allow: bool,
         always: bool,
         now: Instant,
+        read_only: &[String],
+    ) -> Result<Option<Grant>, ReviewError> {
+        self.answer_with(id, vault, chat, allow, always, now, read_only, &[])
+    }
+
+    /// The user's answer. Approving mints the one-shot ticket; either answer closes the review.
+    /// `always` (a run's "Always allow") answers what the caller records for good, when the review
+    /// offered it. `read_only` is the folders the user made read-only: the ticket keeps them for the
+    /// run, and an "Always allow" is recorded with those modes. Only a folder of the card that
+    /// asked to write counts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn answer_with(
+        &self,
+        id: &str,
+        vault: &Path,
+        chat: Option<String>,
+        allow: bool,
+        always: bool,
+        now: Instant,
+        read_only: &[String],
+        sockets: &[String],
     ) -> Result<Option<Grant>, ReviewError> {
         let mut st = self.lock();
         Self::expire(&mut st, now);
@@ -261,10 +304,22 @@ impl Reviews {
         let p = st.pending.remove(id).expect("it was just found");
         // an "Always allow" needs the user's tick; the trust of a skill without secrets (minted from
         // what the card showed) is recorded by the approval itself
+        let read_only = crate::pysandbox::grants::chosen_read_only(&p.preview.folders, read_only);
         let recorded = p
             .always
             .clone()
-            .filter(|g| allow && (always || g.on_approval));
+            .filter(|g| allow && (always || g.on_approval))
+            .map(|mut g| {
+                // the record holds what the user chose (its folders show in Settings as chosen) and
+                // which of them had unix sockets allowed when they approved (the snapshot)
+                if !p.preview.folders.is_empty() {
+                    g.run.folders = crate::pysandbox::grants::snapshot_keys(
+                        &crate::pysandbox::grants::with_read_only(&p.preview.folders, &read_only),
+                        sockets,
+                    );
+                }
+                g
+            });
         if allow {
             st.tickets
                 .retain(|t| !(t.vault == p.vault && t.digest == p.digest));
@@ -272,15 +327,27 @@ impl Reviews {
                 vault: p.vault,
                 digest: p.digest,
                 chat,
+                read_only,
+                sockets: crate::pysandbox::grants::sockets_in(&p.preview.folders, sockets),
+                review: id.to_string(),
+                // held until the answer path says whether a waiting call took it (`release`)
+                held: true,
                 at: now,
             });
         }
         Ok(recorded)
     }
 
-    /// The retried call: `true` once for a ticket of this vault and these exact files, from the
-    /// chat that approved it. A side that does not know its chat fails closed.
-    pub fn consume(&self, vault: &Path, digest: &str, chat: Option<&str>, now: Instant) -> bool {
+    /// The retried call: once for a ticket of this vault and these exact files, from the chat that
+    /// approved it, the folders the user made read-only on its card. A side that does not know its
+    /// chat fails closed (`None`).
+    pub fn consume(
+        &self,
+        vault: &Path,
+        digest: &str,
+        chat: Option<&str>,
+        now: Instant,
+    ) -> Option<Choice> {
         let mut st = self.lock();
         Self::expire(&mut st, now);
         let at = st.tickets.iter().position(|t| {
@@ -288,12 +355,33 @@ impl Reviews {
                 && t.digest == digest
                 && matches!((t.chat.as_deref(), chat), (Some(a), Some(b)) if a == b)
         });
-        match at {
-            Some(i) => {
-                st.tickets.remove(i);
-                true
+        at.map(|i| {
+            let t = st.tickets.remove(i);
+            Choice {
+                read_only: t.read_only,
+                sockets: t.sockets,
             }
-            None => false,
+        })
+    }
+
+    /// Whether a ticket for this request is held by a call that waited on its card.
+    pub fn is_held(&self, vault: &Path, digest: &str, chat: Option<&str>, now: Instant) -> bool {
+        let mut st = self.lock();
+        Self::expire(&mut st, now);
+        st.tickets.iter().any(|t| {
+            t.held
+                && t.vault == vault
+                && t.digest == digest
+                && matches!((t.chat.as_deref(), chat), (Some(a), Some(b)) if a == b)
+        })
+    }
+
+    /// No call took the answer of review `id` (nobody waited, the chat is gone): its ticket is the
+    /// agent's own retry's to spend.
+    pub fn release(&self, id: &str) {
+        let mut st = self.lock();
+        for t in st.tickets.iter_mut().filter(|t| t.review == id) {
+            t.held = false;
         }
     }
 
@@ -327,6 +415,7 @@ mod tests {
                 text: "x".into(),
             }],
             secrets: vec![],
+            folders: Vec::new(),
             hints: vec![],
             args: vec![],
             reads: vec![],
@@ -343,14 +432,14 @@ mod tests {
         let now = Instant::now();
         let id = r.submit(v, "chat-1", "aaaa1111", preview("one"), None, now);
         // the call before any answer writes nothing
-        assert!(!r.consume(v, "aaaa1111", Some("chat-1"), now));
+        assert!(r.consume(v, "aaaa1111", Some("chat-1"), now).is_none());
         // the same files again are the same review, and another vault cannot answer it
         assert_eq!(
             r.submit(v, "chat-1", "aaaa1111", preview("one"), None, now),
             id
         );
         assert_eq!(
-            r.answer(&id, other, None, true, false, now),
+            r.answer(&id, other, None, true, false, now, &[]),
             Err(ReviewError::OtherVault)
         );
         assert_eq!(
@@ -358,27 +447,30 @@ mod tests {
             Err(ReviewError::OtherVault)
         );
         assert_eq!(r.get(&id, v, Some("chat-1"), now).unwrap().name, "one");
-        r.answer(&id, v, Some("chat-1".into()), true, false, now)
+        r.answer(&id, v, Some("chat-1".into()), true, false, now, &[])
             .unwrap();
         // other files, or another vault, do not use it; the same files do, once
-        assert!(!r.consume(v, "bbbb2222", None, now));
-        assert!(!r.consume(other, "aaaa1111", None, now));
+        assert!(r.consume(v, "bbbb2222", None, now).is_none());
+        assert!(r.consume(other, "aaaa1111", None, now).is_none());
         assert!(
-            !r.consume(v, "aaaa1111", Some("chat-2"), now),
+            r.consume(v, "aaaa1111", Some("chat-2"), now).is_none(),
             "another chat"
         );
-        assert!(r.consume(v, "aaaa1111", Some("chat-1"), now));
-        assert!(!r.consume(v, "aaaa1111", Some("chat-1"), now), "one use");
+        assert!(r.consume(v, "aaaa1111", Some("chat-1"), now).is_some());
+        assert!(
+            r.consume(v, "aaaa1111", Some("chat-1"), now).is_none(),
+            "one use"
+        );
         // an approval that cannot say its chat is refused and the card stays
         let id2 = r.submit(v, "chat-1", "9999aaaa", preview("two"), None, now);
         assert_eq!(
-            r.answer(&id2, v, None, true, false, now),
+            r.answer(&id2, v, None, true, false, now, &[]),
             Err(ReviewError::NoChat)
         );
         assert!(r.get(&id2, v, Some("chat-1"), now).is_ok());
         // answering twice is gone
         assert_eq!(
-            r.answer(&id, v, Some("chat-1".into()), true, false, now),
+            r.answer(&id, v, Some("chat-1".into()), true, false, now, &[]),
             Err(ReviewError::Gone)
         );
     }
@@ -397,11 +489,11 @@ mod tests {
         assert_eq!(r.get(&id, v, None, now), Err(ReviewError::NoChat));
         for allow in [true, false] {
             assert_eq!(
-                r.answer(&id, v, Some("chat-2".into()), allow, false, now),
+                r.answer(&id, v, Some("chat-2".into()), allow, false, now, &[]),
                 Err(ReviewError::OtherChat)
             );
             assert_eq!(
-                r.answer(&id, v, None, allow, false, now),
+                r.answer(&id, v, None, allow, false, now, &[]),
                 Err(ReviewError::NoChat)
             );
         }
@@ -412,7 +504,7 @@ mod tests {
         assert!(r.is_pending(v, "chat-2", "aaaa1111", now));
         assert!(!r.is_pending(v, "chat-3", "aaaa1111", now));
         // an answer closes only its own chat's card
-        r.answer(&id, v, Some("chat-1".into()), false, false, now)
+        r.answer(&id, v, Some("chat-1".into()), false, false, now, &[])
             .unwrap();
         assert!(!r.has_open(v, "chat-1", now));
         assert!(r.has_open(v, "chat-2", now));
@@ -440,17 +532,17 @@ mod tests {
         let v = Path::new("/v");
         let now = Instant::now();
         let id = r.submit(v, "chat-1", "dddd0000", preview("no"), None, now);
-        r.answer(&id, v, Some("chat-1".into()), false, false, now)
+        r.answer(&id, v, Some("chat-1".into()), false, false, now, &[])
             .unwrap();
-        assert!(!r.consume(v, "dddd0000", None, now));
+        assert!(r.consume(v, "dddd0000", None, now).is_none());
         assert_eq!(r.counts(), (0, 0));
         let id = r.submit(v, "chat-1", "eeee0000", preview("yes"), None, now);
-        r.answer(&id, v, Some("chat-1".into()), true, false, now)
+        r.answer(&id, v, Some("chat-1".into()), true, false, now, &[])
             .unwrap();
         // a call that does not know its chat spends nothing, and the ticket stays for the chat
-        assert!(!r.consume(v, "eeee0000", None, now));
-        assert!(!r.consume(v, "eeee0000", Some("other"), now));
-        assert!(r.consume(v, "eeee0000", Some("chat-1"), now));
+        assert!(r.consume(v, "eeee0000", None, now).is_none());
+        assert!(r.consume(v, "eeee0000", Some("other"), now).is_none());
+        assert!(r.consume(v, "eeee0000", Some("chat-1"), now).is_some());
     }
 
     #[test]
@@ -466,24 +558,24 @@ mod tests {
         ));
         let id = r.submit(v, "chat-1", "11110000", preview("run"), offer.clone(), now);
         assert_eq!(
-            r.answer(&id, v, Some("chat-1".into()), true, true, now),
+            r.answer(&id, v, Some("chat-1".into()), true, true, now, &[]),
             Ok(offer.clone())
         );
         // not ticked, or denied: nothing to record
         let id = r.submit(v, "chat-1", "11110001", preview("run"), offer.clone(), now);
         assert_eq!(
-            r.answer(&id, v, Some("chat-1".into()), true, false, now),
+            r.answer(&id, v, Some("chat-1".into()), true, false, now, &[]),
             Ok(None)
         );
         let id = r.submit(v, "chat-1", "11110002", preview("run"), offer, now);
         assert_eq!(
-            r.answer(&id, v, Some("chat-1".into()), false, true, now),
+            r.answer(&id, v, Some("chat-1".into()), false, true, now, &[]),
             Ok(None)
         );
         // a write offers none
         let id = r.submit(v, "chat-1", "11110003", preview("w"), None, now);
         assert_eq!(
-            r.answer(&id, v, Some("chat-1".into()), true, true, now),
+            r.answer(&id, v, Some("chat-1".into()), true, true, now, &[]),
             Ok(None)
         );
     }
@@ -497,14 +589,16 @@ mod tests {
         let later = t0 + PENDING_TTL + Duration::from_secs(1);
         assert_eq!(r.get(&id, v, Some("chat-1"), later), Err(ReviewError::Gone));
         let id = r.submit(v, "chat-1", "ffff1111", preview("t"), None, t0);
-        r.answer(&id, v, Some("chat-1".into()), true, false, t0)
+        r.answer(&id, v, Some("chat-1".into()), true, false, t0, &[])
             .unwrap();
-        assert!(!r.consume(
-            v,
-            "ffff1111",
-            None,
-            t0 + TICKET_TTL + Duration::from_secs(1)
-        ));
+        assert!(r
+            .consume(
+                v,
+                "ffff1111",
+                None,
+                t0 + TICKET_TTL + Duration::from_secs(1)
+            )
+            .is_none());
         for i in 0..(MAX_PENDING + 10) {
             r.submit(v, "chat-1", &format!("{i:08x}"), preview("n"), None, t0);
         }

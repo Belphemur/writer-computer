@@ -187,6 +187,10 @@ pub struct SkillRun {
     /// The secrets the skill declared when it was approved (names only).
     #[serde(default)]
     pub secrets: Vec<String>,
+    /// The folders of the home folder the skill declared when it was approved (lines with their
+    /// modes, ADR 2026-12-04); a skill that declares any is never trusted silently.
+    #[serde(default)]
+    pub folders: Vec<String>,
 }
 
 pub type SkillRuns = BTreeMap<String, SkillRun>;
@@ -198,6 +202,8 @@ pub const MAX_SKILL_RUNS: usize = 200;
 /// or one command's text as a card offered it).
 pub const MAX_SHELL_RULES: usize = 300;
 pub const MAX_SHELL_RULE_CHARS: usize = 1024;
+/// A folder choice's own budget (its lists are capped by `Choices::MAX`), apart from the shell rules'.
+const MAX_FOLDER_CHOICE_CHARS: usize = 1024;
 /// The bytes the saved shell rules (and their project keys) may take in the document: a quarter of
 /// it, so they can never crowd out the secrets the document is for.
 const MAX_SHELL_RULE_BYTES: usize = MAX_DOC_BYTES / 4;
@@ -234,6 +240,10 @@ struct State {
     /// trusted, once (ADR 2026-12-02, addendum "an enabled skill without secrets runs without a
     /// card"). In the document so that no file the agent's shell can write sets or clears it.
     skill_trust_seeded: bool,
+    /// `folder_choices`: the folders the user allowed scripts to write beyond Writer's list, and
+    /// the ones where they may open unix sockets (ADR 2026-12-04, addendum). Written only through
+    /// a native confirmation; in the document so no file the agent's shell can write sets it.
+    folder_choices: crate::pysandbox::grants::Choices,
 }
 
 /// The `approvals` key of the runs that use no secret. It can never be an agent secret's name (an
@@ -271,6 +281,12 @@ struct Doc {
     shell_rules: Lists,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     skill_trust_seeded: bool,
+    #[serde(default, skip_serializing_if = "choices_empty")]
+    folder_choices: crate::pysandbox::grants::Choices,
+}
+
+fn choices_empty(c: &crate::pysandbox::grants::Choices) -> bool {
+    c.writable.is_empty() && c.sockets.is_empty()
 }
 
 /// One secret as Settings shows it: the name and the consumers that may read it, never a value.
@@ -350,6 +366,7 @@ fn encode(state: &State) -> Result<String, String> {
         skill_runs: state.skill_runs.clone(),
         shell_rules: state.shell_rules.clone(),
         skill_trust_seeded: state.skill_trust_seeded,
+        folder_choices: state.folder_choices.clone(),
     })
     .map_err(|_| "EIO: could not encode the secrets".to_string())?;
     if raw.len() > MAX_DOC_BYTES {
@@ -476,6 +493,7 @@ impl PluginSecrets {
                         skill_runs: d.skill_runs,
                         shell_rules: d.shell_rules,
                         skill_trust_seeded: d.skill_trust_seeded,
+                        folder_choices: d.folder_choices,
                     },
                     Ok(_) => return Err("EIO: the secret store has an unsupported version".into()),
                     Err(e) => {
@@ -927,6 +945,49 @@ impl PluginSecrets {
         }
         if list.is_empty() {
             next.shell_rules.remove(project);
+        }
+        self.commit(&mut g, next)
+    }
+
+    /// The user's folder choices (see [`State::folder_choices`]).
+    pub fn folder_choices(&self) -> Result<crate::pysandbox::grants::Choices, String> {
+        let mut g = self.cache.lock();
+        Ok(self.loaded(&mut g)?.folder_choices.clone())
+    }
+
+    /// The one write of the folder choices: `f` edits them, each list is capped and kept sorted
+    /// without repeats, and the whole document is committed. Nothing is written when `f` leaves
+    /// them as they were. The callers are the confirmed dialogs (`secret_confirm`) and Settings'
+    /// Remove, never a command an agent or a plugin can reach unconfirmed.
+    pub fn folder_choices_edit(
+        &self,
+        f: impl FnOnce(&mut crate::pysandbox::grants::Choices),
+    ) -> Result<(), String> {
+        let mut g = self.cache.lock();
+        let mut next = self.loaded(&mut g)?.clone();
+        let before = next.folder_choices.clone();
+        f(&mut next.folder_choices);
+        for list in [
+            &mut next.folder_choices.writable,
+            &mut next.folder_choices.sockets,
+        ] {
+            list.sort();
+            list.dedup();
+            if list
+                .iter()
+                .any(|f| f.chars().count() > MAX_FOLDER_CHOICE_CHARS)
+            {
+                return Err("EINVAL: not a folder".into());
+            }
+            if list.len() > crate::pysandbox::grants::Choices::MAX {
+                return Err(format!(
+                    "EINVAL: at most {} folders can be allowed; remove one in Settings",
+                    crate::pysandbox::grants::Choices::MAX
+                ));
+            }
+        }
+        if next.folder_choices == before {
+            return Ok(());
         }
         self.commit(&mut g, next)
     }

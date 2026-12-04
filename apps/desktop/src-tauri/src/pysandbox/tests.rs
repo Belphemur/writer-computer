@@ -26,6 +26,7 @@ impl Sandbox for Recording {
             program: program.to_path_buf(),
             args: args.to_vec(),
             confine: None,
+            seccomp: None,
         })
     }
 }
@@ -87,6 +88,7 @@ impl Rig {
             settings,
             data_dir: self.data.clone(),
             vault_root: self.vault.clone(),
+            home: None,
             env: vec![
                 ("PATH".into(), "/usr/bin:/bin".into()),
                 ("LANG".into(), "en_US.UTF-8".into()),
@@ -112,6 +114,10 @@ fn request(code: &str) -> Request {
         files: vec![],
         args: Vec::new(),
         staged_digest: None,
+        approved_folders: None,
+        approved_sockets: None,
+        allowed: Default::default(),
+        grants: Vec::new(),
         timeout: Duration::from_secs(20),
         secrets: vec![],
     }
@@ -186,6 +192,10 @@ mod fake {
         let req = |d: &str| Request {
             files: files.clone(),
             staged_digest: Some(d.to_string()),
+            approved_folders: None,
+            approved_sockets: None,
+            allowed: Default::default(),
+            grants: Vec::new(),
             ..request("cat vault/a.txt")
         };
         assert!(run(&ctx, &req(&digest))
@@ -582,6 +592,397 @@ mod fake {
         assert!(!marker.exists());
     }
 
+    // ---- folder grants (ADR 2026-12-04) ----
+
+    /// A temporary home folder holding `dirs`, with the run's own `HOME` pointed nowhere near it.
+    fn home_with(dirs: &[&str]) -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().canonicalize().unwrap();
+        for d in dirs {
+            fs::create_dir_all(home.join(d)).unwrap();
+        }
+        (t, home)
+    }
+
+    fn granted(lines: &[&str]) -> Vec<super::grants::GrantLine> {
+        super::grants::parse_lines(lines.iter().copied()).unwrap()
+    }
+
+    #[test]
+    fn a_granted_folder_reaches_the_policy_by_its_real_path_and_sets_the_tools_variables() {
+        let rig = Rig::new();
+        let (_t, home) = home_with(&[".aws/sso/cache", ".kube", "plain"]);
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.home = Some(home.clone());
+        let req = Request {
+            grants: granted(&["~/.aws", "~/.aws/sso/cache rw", "~/plain"]),
+            ..request("env")
+        };
+        let r = run(&ctx, &req).unwrap();
+        let p = sb.policies.lock().unwrap().clone();
+        let g = &p[0].grants;
+        assert_eq!(g.len(), 3);
+        assert_eq!(g[0].path, home.join(".aws"));
+        assert!(!g[0].writable() && g[1].writable() && !g[2].writable());
+        // the run's own folder is still the only other writable place, and HOME is not the home
+        assert_eq!(p[0].writes, std::slice::from_ref(&p[0].cwd));
+        let env = |name: &str| {
+            r.stdout
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("{name}=")))
+                .map(str::to_string)
+        };
+        assert_eq!(
+            env("AWS_CONFIG_FILE").unwrap(),
+            home.join(".aws/config").to_string_lossy()
+        );
+        assert_eq!(
+            env("AWS_SHARED_CREDENTIALS_FILE").unwrap(),
+            home.join(".aws/credentials").to_string_lossy()
+        );
+        assert!(env("KUBECONFIG").is_none() && env("CLOUDSDK_CONFIG").is_none());
+        assert!(Path::new(&env("HOME").unwrap()).starts_with(rig.data.join("python/runs")));
+        // a run with none has no grant and none of the variables
+        let plain = run(&ctx, &request("env")).unwrap();
+        assert!(!plain.stdout.contains("AWS_CONFIG_FILE"));
+        assert!(sb.policies.lock().unwrap()[1].grants.is_empty());
+    }
+
+    #[test]
+    fn a_grant_that_breaks_a_rule_stops_the_run_before_anything_is_made_or_executed() {
+        use super::grants::{GrantLine, Mode};
+        let rig = Rig::new();
+        let (_t, home) = home_with(&[".ssh", ".aws", "plain", "Library/Keychains"]);
+        std::os::unix::fs::symlink(home.join(".ssh"), home.join("to-ssh")).unwrap();
+        std::os::unix::fs::symlink(&home, home.join("to-home")).unwrap();
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.home = Some(home.clone());
+        let marker = rig.data.join("ran");
+        let code = format!("touch {}", marker.display());
+        let line = |rel: &str, mode| GrantLine {
+            rel: rel.into(),
+            mode,
+        };
+        // built by hand, as a caller that skipped the declaration check would
+        for bad in [
+            line("~/.ssh", Mode::Read),
+            line("~/.ssh", Mode::ReadWrite),
+            line("~/Library/Keychains", Mode::Read),
+            line("~", Mode::Read),
+            line("~/plain/../.ssh", Mode::Read),
+            line("~/to-ssh", Mode::Read),
+            line("~/to-home", Mode::ReadWrite),
+            line("~/missing", Mode::Read),
+            line("/etc", Mode::Read),
+        ] {
+            let req = Request {
+                grants: vec![bad.clone()],
+                ..request(&code)
+            };
+            let e = run(&ctx, &req).unwrap_err();
+            assert!(matches!(e, Error::BadGrant(_)), "{bad:?}: {e}");
+            assert!(
+                !e.to_string().contains(&*home.to_string_lossy()),
+                "no path in {e}"
+            );
+        }
+        assert!(!marker.exists());
+        assert!(
+            sb.policies.lock().unwrap().is_empty(),
+            "no sandbox was asked"
+        );
+        // nothing was made for the refused runs
+        assert!(
+            !rig.data.join("python/runs").exists()
+                || fs::read_dir(rig.data.join("python/runs")).unwrap().count() == 0
+        );
+        // no home folder at all: refused too, a run without grants does not need one
+        ctx.home = None;
+        let one = Request {
+            grants: granted(&["~/.aws"]),
+            ..request(&code)
+        };
+        assert!(matches!(run(&ctx, &one), Err(Error::BadGrant(_))));
+        assert!(run(&ctx, &request(":")).is_ok());
+    }
+
+    #[test]
+    fn writers_data_folder_and_the_vault_cannot_be_granted_even_inside_the_home() {
+        let rig = Rig::new();
+        // the rig's vault and data folders live in the temp area; make a home that holds both
+        let (_t, home) = home_with(&["Vault", "data"]);
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.home = Some(home.clone());
+        ctx.vault_root = home.join("Vault");
+        ctx.data_dir = home.join("data");
+        for g in ["~/Vault", "~/data", "~/data/python"] {
+            fs::create_dir_all(home.join(g.trim_start_matches("~/"))).unwrap();
+            let req = Request {
+                grants: granted(&[g]),
+                ..request(":")
+            };
+            assert!(matches!(run(&ctx, &req), Err(Error::BadGrant(_))), "{g}");
+        }
+    }
+
+    /// An approver that records the grants and the network it was shown.
+    #[derive(Default)]
+    struct SeesGrants {
+        seen: std::sync::Mutex<Vec<(String, Vec<String>, bool)>>,
+    }
+
+    impl Approver for SeesGrants {
+        fn approve(&self, call: &RunCall) -> Result<SecretPairs, Denied> {
+            self.seen.lock().unwrap().push((
+                call.digest.to_string(),
+                super::grants::keys(call.folders),
+                call.online,
+            ));
+            Ok(SecretPairs::default())
+        }
+    }
+
+    #[test]
+    fn the_approver_is_shown_the_resolved_folders_with_their_modes_and_another_set_is_another_call()
+    {
+        crate::logging::test_logger();
+        let rig = Rig::new();
+        let (_t, home) = home_with(&[".aws/sso/cache", ".kube"]);
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let approver = SeesGrants::default();
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.home = Some(home.clone());
+        ctx.secrets = Some(&approver);
+        ctx.ask = true;
+        let with = |lines: &[&str]| Request {
+            grants: granted(lines),
+            ..request(":")
+        };
+        run(&ctx, &with(&["~/.kube", "~/.aws"])).unwrap();
+        run(&ctx, &with(&["~/.aws", "~/.kube"])).unwrap();
+        run(&ctx, &with(&["~/.aws/sso/cache rw", "~/.kube"])).unwrap();
+        run(&ctx, &with(&["~/.aws"])).unwrap();
+        run(&ctx, &request(":")).unwrap();
+        let seen = approver.seen.lock().unwrap();
+        assert_eq!(seen[0].1, ["~/.aws", "~/.kube"]);
+        assert_eq!(seen[0].0, seen[1].0, "the order is not part of the call");
+        assert_eq!(seen[2].1, ["~/.aws/sso/cache rw", "~/.kube"]);
+        let digests: std::collections::HashSet<&String> = seen.iter().map(|s| &s.0).collect();
+        assert_eq!(
+            digests.len(),
+            4,
+            "a mode and a folder each make another call"
+        );
+        assert!(seen[4].1.is_empty());
+        // counts and modes only: no path in a log line
+        for rec in crate::logging::test_records() {
+            assert!(
+                !rec.contains(&*home.to_string_lossy()) && !rec.contains(".aws"),
+                "{rec}"
+            );
+        }
+    }
+
+    /// Approves, and says the user made some folders read-only on the card.
+    struct MakesReadOnly(Vec<String>);
+
+    impl Approver for MakesReadOnly {
+        fn approve(&self, _: &RunCall) -> Result<SecretPairs, Denied> {
+            Ok(SecretPairs::default())
+        }
+        fn read_only(&self) -> Vec<String> {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn what_the_user_made_read_only_on_the_card_reaches_the_policy_and_never_widens_it() {
+        let rig = Rig::new();
+        let (_t, home) = home_with(&[".aws/sso/cache", ".kube", "plain"]);
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        // ~/plain asked to write where it is not allowed yet, ~/.aws/sso/cache is writable by the
+        // table; the user made ~/plain read-only, and ~/.kube (asked read-only) and a folder that
+        // is no grant of the run are named too
+        let approver = MakesReadOnly(vec![
+            "~/plain".into(),
+            "~/.kube".into(),
+            "~/elsewhere".into(),
+        ]);
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.home = Some(home);
+        ctx.secrets = Some(&approver);
+        ctx.ask = true;
+        let req = Request {
+            grants: granted(&["~/plain rw", "~/.aws/sso/cache rw", "~/.kube"]),
+            ..request(":")
+        };
+        // without the choice the run does not start: ~/plain is not allowed to write yet
+        let plain_rw = MakesReadOnly(vec![]);
+        ctx.secrets = Some(&plain_rw);
+        assert!(matches!(run(&ctx, &req), Err(Error::BadGrant(_))));
+        ctx.secrets = Some(&approver);
+        run(&ctx, &req).unwrap();
+        let p = sb.policies.lock().unwrap().clone();
+        let g = &p[0].grants;
+        assert_eq!(g.len(), 3);
+        let writable = |real: &str| g.iter().find(|g| g.real == real).unwrap().writable();
+        assert!(!writable("~/plain"), "made read-only");
+        assert!(writable("~/.aws/sso/cache"), "as asked");
+        assert!(!writable("~/.kube"), "never widened");
+    }
+
+    /// Re-points a link while the card is open, as someone with the folder could.
+    struct Repoints {
+        link: PathBuf,
+        to: PathBuf,
+        asked: std::sync::Mutex<u32>,
+    }
+
+    impl Approver for Repoints {
+        fn approve(&self, _: &RunCall) -> Result<SecretPairs, Denied> {
+            *self.asked.lock().unwrap() += 1;
+            fs::remove_file(&self.link).unwrap();
+            std::os::unix::fs::symlink(&self.to, &self.link).unwrap();
+            Ok(SecretPairs::default())
+        }
+    }
+
+    #[test]
+    fn a_link_re_pointed_between_the_card_and_the_start_stops_the_run_before_the_sandbox() {
+        let rig = Rig::new();
+        let (_t, home) = home_with(&["first", "second"]);
+        std::os::unix::fs::symlink(home.join("first"), home.join("alias")).unwrap();
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let approver = Repoints {
+            link: home.join("alias"),
+            to: home.join("second"),
+            asked: Default::default(),
+        };
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.home = Some(home.clone());
+        ctx.secrets = Some(&approver);
+        ctx.ask = true;
+        let req = Request {
+            grants: granted(&["~/alias"]),
+            ..request(":")
+        };
+        let e = run(&ctx, &req).unwrap_err();
+        assert!(
+            matches!(&e, Error::BadGrant(m) if m.contains("changed after it was approved")),
+            "{e}"
+        );
+        assert_eq!(*approver.asked.lock().unwrap(), 1);
+        assert!(
+            sb.policies.lock().unwrap().is_empty(),
+            "nothing was started"
+        );
+    }
+
+    #[test]
+    fn a_folder_approved_by_a_skills_card_is_the_real_one_or_the_run_stops() {
+        let rig = Rig::new();
+        let (_t, home) = home_with(&["first", "second"]);
+        std::os::unix::fs::symlink(home.join("second"), home.join("alias")).unwrap();
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.home = Some(home.clone());
+        // the card was of `first`; the link leads to `second` now
+        let req = Request {
+            grants: granted(&["~/alias"]),
+            approved_folders: Some(vec!["~/first".into()]),
+            approved_sockets: None,
+            allowed: Default::default(),
+            ..request(":")
+        };
+        assert!(matches!(run(&ctx, &req), Err(Error::BadGrant(_))));
+        assert!(sb.policies.lock().unwrap().is_empty());
+        let same = Request {
+            approved_folders: Some(vec!["~/second".into()]),
+            approved_sockets: None,
+            allowed: Default::default(),
+            ..req
+        };
+        run(&ctx, &same).unwrap();
+    }
+
+    #[test]
+    fn nested_grants_are_not_linked_through_each_other_into_the_real_folder() {
+        let rig = Rig::new();
+        let (_t, home) = home_with(&[".aws/sso/cache", ".aws/cli/cache"]);
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.home = Some(home.clone());
+        let req = Request {
+            grants: granted(&["~/.aws", "~/.aws/sso/cache rw", "~/.aws/cli/cache rw"]),
+            ..request("ls -la \"$HOME/.aws\" > out.txt; cat out.txt")
+        };
+        run(&ctx, &req).unwrap();
+        // nothing was created in the real folders by linking
+        assert_eq!(
+            fs::read_dir(home.join(".aws")).unwrap().count(),
+            2,
+            "the real .aws holds only sso and cli"
+        );
+        assert_eq!(
+            fs::read_dir(home.join(".aws/sso/cache")).unwrap().count(),
+            0
+        );
+    }
+
+    /// The filter reaches the wrapper through an inherited pipe, whole, and the other end is shut.
+    #[cfg(unix)]
+    #[test]
+    fn the_seccomp_program_reaches_the_program_through_an_inherited_pipe() {
+        let bytes: Vec<u8> = (0..=255u8).cycle().take(1600).collect();
+        let mut cmd = std::process::Command::new("/bin/sh");
+        let (fd, number) = super::run::seccomp_pipe(&bytes, &mut cmd).unwrap();
+        let out = cmd
+            .arg("-c")
+            .arg(format!("cat <&{number}"))
+            .output()
+            .unwrap();
+        drop(fd);
+        assert!(out.status.success());
+        assert_eq!(out.stdout, bytes);
+    }
+
+    #[test]
+    fn a_run_that_fails_on_a_home_path_it_was_not_given_hears_where_paths_come_from() {
+        let rig = Rig::new();
+        let (_t, home) = home_with(&[".aws"]);
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.home = Some(home.clone());
+        let miss = format!("cat {}/.aws/config", home.display());
+        // no grant: the hint follows the output
+        let r = run(&ctx, &request(&miss)).unwrap();
+        assert!(
+            !r.succeeded() && r.hint == Some(super::run::PATHS_HINT),
+            "{}",
+            r.render()
+        );
+        assert!(r
+            .render()
+            .trim_end()
+            .ends_with("Paths outside the vault need `files=`"));
+        // the run's own HOME followed by a dot folder is the same mistake
+        let r = run(&ctx, &request("cat \"$HOME/.aws/config\"")).unwrap();
+        assert_eq!(r.hint, Some(super::run::PATHS_HINT), "{}", r.render());
+        // a failure that is about something else, a success, and a run that was granted: no hint
+        let r = run(&ctx, &request("cat /nowhere-at-all")).unwrap();
+        assert_eq!(r.hint, None, "{}", r.render());
+        assert_eq!(run(&ctx, &request(":")).unwrap().hint, None);
+        fs::write(home.join(".aws/config"), "x").unwrap();
+        let granted = Request {
+            grants: granted(&["~/.aws/config"]),
+            ..request("cat /nonexistent-in-the-home/x")
+        };
+        assert_eq!(run(&ctx, &granted).unwrap().hint, None);
+    }
+
     #[test]
     fn listed_vault_files_appear_read_only_under_vault_and_nothing_else_does() {
         let rig = Rig::new();
@@ -618,6 +1019,10 @@ mod fake {
             &Request {
                 args: Vec::new(),
                 staged_digest: None,
+                approved_folders: None,
+                approved_sockets: None,
+                allowed: Default::default(),
+                grants: Vec::new(),
                 timeout: Duration::from_secs(1),
                 ..request(&code)
             },
@@ -972,6 +1377,429 @@ attempt("list-outside", lambda: os.listdir({outdir:?}))
         assert!(!target.exists());
     }
 
+    /// Runs `code` with `grants` of the home folder `home`, in the real sandbox.
+    fn run_granted(rig: &Rig, home: &Path, grants: &[&str], code: &str) -> Option<Report> {
+        run_granted_with(rig, home, grants, super::grants::Choices::default(), code)
+    }
+
+    fn run_granted_with(
+        rig: &Rig,
+        home: &Path,
+        grants: &[&str],
+        allowed: super::grants::Choices,
+        code: &str,
+    ) -> Option<Report> {
+        // approved with the sockets the user had allowed (what a card's answer snapshots)
+        let approved = Some(allowed.sockets.clone());
+        run_granted_approved(rig, home, grants, allowed, approved, code).map(|r| r.unwrap())
+    }
+
+    /// [`run_granted_with`] with the sockets the approval knew of given: `None` is an approval that
+    /// knew of none.
+    fn run_granted_approved(
+        rig: &Rig,
+        home: &Path,
+        grants: &[&str],
+        allowed: super::grants::Choices,
+        approved_sockets: Option<Vec<String>>,
+        code: &str,
+    ) -> Option<Result<Report, Error>> {
+        let (sb, py) = (sandbox()?, python()?);
+        let only_python = move |n: &str| (n == "python3").then(|| py.clone());
+        let mut ctx = rig.context(
+            sb.as_ref(),
+            &only_python,
+            Settings {
+                binary: python(),
+                network: false,
+            },
+        );
+        ctx.home = Some(home.to_path_buf());
+        let req = Request {
+            grants: super::grants::parse_lines(grants.iter().copied()).unwrap(),
+            allowed,
+            approved_sockets,
+            ..request(code)
+        };
+        Some(run(&ctx, &req))
+    }
+
+    #[test]
+    fn real_sandbox_reads_a_granted_folder_read_only_and_writes_only_where_rw_says() {
+        let rig = Rig::new();
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path().canonicalize().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside = outside_dir.path().canonicalize().unwrap();
+        for d in [".aws/sso/cache", "plain", "not-granted"] {
+            fs::create_dir_all(home.join(d)).unwrap();
+        }
+        fs::write(home.join(".aws/config"), "[default]\nregion = eu-west-1\n").unwrap();
+        fs::write(home.join("plain/note.txt"), "plain").unwrap();
+        fs::write(home.join("not-granted/secret.txt"), "no").unwrap();
+        fs::write(outside.join("canary.txt"), "outside").unwrap();
+        // a link inside the writable grant that leads out of it
+        std::os::unix::fs::symlink(&outside, home.join(".aws/sso/cache/leak")).unwrap();
+        let code = format!(
+            r#"
+import os
+def attempt(label, f):
+    try:
+        print(label, "ALLOWED", f())
+    except Exception as e:
+        print(label, "DENIED")
+attempt("read-config", lambda: open(os.environ["AWS_CONFIG_FILE"]).read().splitlines()[1])
+attempt("write-in-ro-grant", lambda: open({ro:?}, "w").write("x"))
+attempt("write-in-rw-grant", lambda: open({rw:?}, "w").write("x"))
+attempt("write-ro-neighbour", lambda: open({plain:?}, "a").write("x"))
+attempt("write-through-link", lambda: open({leak:?}, "w").write("x"))
+attempt("read-through-link", lambda: open({canary:?}).read())
+attempt("read-not-granted", lambda: open({other:?}).read())
+attempt("list-home", lambda: os.listdir({home:?}))
+attempt("write-home", lambda: open({stray:?}, "w").write("x"))
+"#,
+            ro = home.join(".aws/new.txt").display().to_string(),
+            rw = home.join(".aws/sso/cache/token.json").display().to_string(),
+            plain = home.join("plain/note.txt").display().to_string(),
+            leak = home
+                .join(".aws/sso/cache/leak/written.txt")
+                .display()
+                .to_string(),
+            canary = home
+                .join(".aws/sso/cache/leak/canary.txt")
+                .display()
+                .to_string(),
+            other = home.join("not-granted/secret.txt").display().to_string(),
+            home = home.display().to_string(),
+            stray = home.join("stray.txt").display().to_string(),
+        );
+        let Some(r) = run_granted(
+            &rig,
+            &home,
+            &["~/.aws", "~/.aws/sso/cache rw", "~/plain"],
+            &code,
+        ) else {
+            eprintln!("skipped: no sandbox or no python3 on this machine");
+            return;
+        };
+        assert!(r.succeeded(), "{}", r.render());
+        let out = &r.stdout;
+        assert!(
+            out.contains("read-config ALLOWED region = eu-west-1"),
+            "{out}"
+        );
+        assert!(out.contains("write-in-ro-grant DENIED"), "{out}");
+        assert!(out.contains("write-in-rw-grant ALLOWED"), "{out}");
+        assert!(home.join(".aws/sso/cache/token.json").exists());
+        assert!(out.contains("write-ro-neighbour DENIED"), "{out}");
+        // a link in the writable grant that leads out is followed neither for writes nor reads
+        assert!(out.contains("write-through-link DENIED"), "{out}");
+        assert!(out.contains("read-through-link DENIED"), "{out}");
+        assert!(!outside.join("written.txt").exists());
+        assert!(out.contains("read-not-granted DENIED"), "{out}");
+        assert!(out.contains("write-home DENIED"), "{out}");
+        assert!(!home.join(".aws/new.txt").exists() && !home.join("stray.txt").exists());
+        assert!(
+            !home
+                .join("plain/note.txt")
+                .metadata()
+                .map(|m| m.len() != 5)
+                .unwrap_or(true),
+            "the read-only grant is unchanged"
+        );
+    }
+
+    #[test]
+    fn real_sandbox_finds_a_linked_grant_at_its_home_path_inside_the_runs_home() {
+        let rig = Rig::new();
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path().canonicalize().unwrap();
+        fs::create_dir_all(home.join("dotfiles/aws")).unwrap();
+        fs::write(
+            home.join("dotfiles/aws/config"),
+            "[default]\nregion = eu-west-1\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(home.join("dotfiles/aws"), home.join(".aws")).unwrap();
+        let code = r#"
+import os
+def attempt(label, f):
+    try:
+        print(label, "ALLOWED", f())
+    except Exception as e:
+        print(label, "DENIED")
+attempt("expanduser", lambda: open(os.path.expanduser("~/.aws/config")).read().splitlines()[1])
+attempt("variable", lambda: open(os.environ["AWS_CONFIG_FILE"]).read().splitlines()[1])
+attempt("write-through-home-link", lambda: open(os.path.expanduser("~/.aws/new.txt"), "w").write("x"))
+"#;
+        let Some(r) = run_granted(&rig, &home, &["~/.aws"], code) else {
+            eprintln!("skipped: no sandbox or no python3 on this machine");
+            return;
+        };
+        assert!(r.succeeded(), "{}", r.render());
+        let out = &r.stdout;
+        assert!(
+            out.contains("expanduser ALLOWED region = eu-west-1"),
+            "{out}"
+        );
+        assert!(out.contains("variable ALLOWED region = eu-west-1"), "{out}");
+        assert!(out.contains("write-through-home-link DENIED"), "{out}");
+        assert!(!home.join("dotfiles/aws/new.txt").exists());
+        // the run's folder is gone with its links; what they led to is untouched
+        assert!(home.join("dotfiles/aws/config").exists());
+    }
+
+    /// A listening unix socket in a granted folder: refused unless the user allowed sockets for
+    /// that folder, and then only that folder's.
+    #[cfg(unix)]
+    #[test]
+    fn real_sandbox_connects_to_a_unix_socket_only_in_a_folder_the_user_allowed_it_for() {
+        use std::os::unix::net::UnixListener;
+        let rig = Rig::new();
+        // a short home: a unix socket path is limited to about a hundred bytes
+        let home2_dir = tempfile::Builder::new()
+            .prefix("h")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let home2 = home2_dir.path().canonicalize().unwrap();
+        let mut servers = Vec::new();
+        for d in ["docker", "other"] {
+            fs::create_dir_all(home2.join(d)).unwrap();
+            servers.push(UnixListener::bind(home2.join(d).join("s")).unwrap());
+        }
+        let code = format!(
+            r#"
+import socket
+def attempt(label, path):
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(path); print(label, "CONNECTED")
+    except Exception as e:
+        print(label, "DENIED")
+attempt("docker", {docker:?})
+attempt("other", {other:?})
+"#,
+            docker = home2.join("docker/s").display().to_string(),
+            other = home2.join("other/s").display().to_string(),
+        );
+        // without a choice: neither
+        let Some(r) = run_granted(&rig, &home2, &["~/docker", "~/other"], &code) else {
+            eprintln!("skipped: no sandbox or no python3 on this machine");
+            return;
+        };
+        assert!(
+            r.stdout.contains("docker DENIED") && r.stdout.contains("other DENIED"),
+            "{}",
+            r.render()
+        );
+        // with sockets allowed for ~/docker: that one only
+        let r = run_granted_with(
+            &rig,
+            &home2,
+            &["~/docker", "~/other"],
+            super::grants::Choices {
+                writable: vec![],
+                sockets: vec!["~/docker".into()],
+            },
+            &code,
+        )
+        .unwrap();
+        assert!(r.stdout.contains("docker CONNECTED"), "{}", r.render());
+        assert!(r.stdout.contains("other DENIED"), "{}", r.render());
+        // sockets allowed after the approval: the run does not start, whatever the choice says now
+        let allowed = super::grants::Choices {
+            writable: vec![],
+            sockets: vec!["~/docker".into()],
+        };
+        for before in [None, Some(vec![]), Some(vec!["~/other".to_string()])] {
+            let e = run_granted_approved(
+                &rig,
+                &home2,
+                &["~/docker", "~/other"],
+                allowed.clone(),
+                before,
+                &code,
+            )
+            .unwrap()
+            .unwrap_err();
+            assert!(
+                e.to_string()
+                    .contains(super::grants::SOCKETS_AFTER_APPROVAL),
+                "{e}"
+            );
+        }
+        // and the snapshot of the approval is what lets it: the same folder, approved with it
+        let r = run_granted_approved(
+            &rig,
+            &home2,
+            &["~/docker", "~/other"],
+            allowed,
+            Some(vec!["~/docker".into()]),
+            &code,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(r.stdout.contains("docker CONNECTED"), "{}", r.render());
+        drop(servers);
+    }
+
+    /// One file as a grant: that file alone, not its neighbours, read-only unless allowed.
+    #[test]
+    fn real_sandbox_gives_one_granted_file_and_none_of_its_neighbours() {
+        let rig = Rig::new();
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path().canonicalize().unwrap();
+        fs::create_dir_all(home.join(".aws")).unwrap();
+        fs::write(home.join(".aws/config"), "[default]\nregion = eu-west-1\n").unwrap();
+        fs::write(home.join(".aws/credentials"), "neighbour").unwrap();
+        let code = format!(
+            r#"
+import os
+def attempt(label, f):
+    try:
+        print(label, "ALLOWED", f())
+    except Exception as e:
+        print(label, "DENIED")
+attempt("config", lambda: open(os.environ["AWS_CONFIG_FILE"]).read().splitlines()[1])
+attempt("home-path", lambda: open(os.path.expanduser("~/.aws/config")).read().splitlines()[1])
+attempt("write-config", lambda: open(os.environ["AWS_CONFIG_FILE"], "a").write("x"))
+attempt("neighbour", lambda: open({neighbour:?}).read())
+"#,
+            neighbour = home.join(".aws/credentials").display().to_string()
+        );
+        let Some(r) = run_granted(&rig, &home, &["~/.aws/config"], &code) else {
+            eprintln!("skipped: no sandbox or no python3 on this machine");
+            return;
+        };
+        let out = &r.stdout;
+        assert!(out.contains("config ALLOWED region = eu-west-1"), "{out}");
+        assert!(
+            out.contains("home-path ALLOWED region = eu-west-1"),
+            "{out}"
+        );
+        assert!(out.contains("write-config DENIED"), "{out}");
+        assert!(out.contains("neighbour DENIED"), "{out}");
+    }
+
+    /// Credential files inside a granted folder are not there for the run, and the login tokens of
+    /// a parent grant are not either; the folder's other files are.
+    #[test]
+    fn real_sandbox_hides_credential_files_and_login_tokens_inside_a_granted_folder() {
+        let rig = Rig::new();
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path().canonicalize().unwrap();
+        fs::create_dir_all(home.join(".aws/sso/cache")).unwrap();
+        fs::write(home.join(".aws/config"), "[default]\n").unwrap();
+        fs::write(home.join(".aws/credentials"), "KEYS").unwrap();
+        fs::write(home.join(".aws/sso/cache/tok.json"), "LOGIN").unwrap();
+        let code = format!(
+            r#"
+import os
+def attempt(label, f):
+    try:
+        print(label, "ALLOWED", f())
+    except Exception as e:
+        print(label, "DENIED")
+attempt("config", lambda: open({config:?}).read().strip())
+attempt("credentials", lambda: open({creds:?}).read())
+attempt("token", lambda: open({token:?}).read())
+attempt("via-home-link", lambda: open(os.path.expanduser("~/.aws/credentials")).read())
+"#,
+            config = home.join(".aws/config").display().to_string(),
+            creds = home.join(".aws/credentials").display().to_string(),
+            token = home.join(".aws/sso/cache/tok.json").display().to_string(),
+        );
+        let Some(r) = run_granted(&rig, &home, &["~/.aws"], &code) else {
+            eprintln!("skipped: no sandbox or no python3 on this machine");
+            return;
+        };
+        let out = &r.stdout;
+        assert!(out.contains("config ALLOWED [default]"), "{out}");
+        assert!(out.contains("credentials DENIED"), "{out}");
+        assert!(out.contains("token DENIED"), "{out}");
+        assert!(out.contains("via-home-link DENIED"), "{out}");
+        assert!(!out.contains("KEYS") && !out.contains("LOGIN"), "{out}");
+        // granted by its own path, the token folder is there; the credentials still are not
+        let r = run_granted(&rig, &home, &["~/.aws", "~/.aws/sso/cache"], &code).unwrap();
+        let out = &r.stdout;
+        assert!(out.contains("token ALLOWED LOGIN"), "{out}");
+        assert!(out.contains("credentials DENIED"), "{out}");
+    }
+
+    /// Renaming the folder that holds a hidden file, inside a folder the run may write, would
+    /// expose it under the new name: the rename is refused and the file is not read either way.
+    #[test]
+    fn real_sandbox_refuses_to_rename_the_parent_of_a_hidden_file_inside_a_writable_grant() {
+        let rig = Rig::new();
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path().canonicalize().unwrap();
+        let cache = home.join(".aws/cli/cache");
+        fs::create_dir_all(cache.join("a/b")).unwrap();
+        fs::write(cache.join("a/b/.env"), "KEYS").unwrap();
+        fs::write(cache.join("a/b/plain.txt"), "fine").unwrap();
+        let code = format!(
+            r#"
+import os
+cache = {cache:?}
+def attempt(label, f):
+    try:
+        print(label, "ALLOWED", f())
+    except Exception as e:
+        print(label, "DENIED")
+attempt("read-before", lambda: open(cache + "/a/b/.env").read())
+attempt("rename-parent", lambda: os.rename(cache + "/a", cache + "/z"))
+attempt("rename-inner", lambda: os.rename(cache + "/a/b", cache + "/a/c"))
+attempt("read-after-z", lambda: open(cache + "/z/b/.env").read())
+attempt("read-after-c", lambda: open(cache + "/a/c/.env").read())
+attempt("plain", lambda: open(cache + "/a/b/plain.txt").read())
+attempt("write-new", lambda: open(cache + "/a/b/new.txt", "w").write("x"))
+"#,
+            cache = cache.display().to_string(),
+        );
+        let Some(r) = run_granted(&rig, &home, &["~/.aws/cli/cache rw"], &code) else {
+            eprintln!("skipped: no sandbox or no python3 on this machine");
+            return;
+        };
+        let out = &r.stdout;
+        assert!(out.contains("read-before DENIED"), "{out}");
+        assert!(out.contains("rename-parent DENIED"), "{out}");
+        assert!(out.contains("rename-inner DENIED"), "{out}");
+        assert!(out.contains("read-after-z DENIED"), "{out}");
+        assert!(out.contains("read-after-c DENIED"), "{out}");
+        assert!(!out.contains("KEYS"), "{out}");
+        // the folder is still the run's to use
+        assert!(out.contains("plain ALLOWED fine"), "{out}");
+        assert!(out.contains("write-new ALLOWED"), "{out}");
+        assert_eq!(fs::read_to_string(cache.join("a/b/.env")).unwrap(), "KEYS");
+    }
+
+    #[test]
+    fn real_sandbox_gives_nothing_of_the_home_folder_without_a_grant() {
+        let rig = Rig::new();
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path().canonicalize().unwrap();
+        fs::create_dir_all(home.join(".aws")).unwrap();
+        fs::write(home.join(".aws/config"), "[default]\n").unwrap();
+        let code = format!(
+            r#"
+try:
+    open({config:?}).read(); print("config ALLOWED")
+except Exception:
+    print("config DENIED")
+"#,
+            config = home.join(".aws/config").display().to_string()
+        );
+        let Some(r) = run_granted(&rig, &home, &[], &code) else {
+            eprintln!("skipped: no sandbox or no python3 on this machine");
+            return;
+        };
+        assert!(r.stdout.contains("config DENIED"), "{}", r.stdout);
+        // and with the grant of a sibling folder only, it is still not there
+        fs::create_dir_all(home.join("other")).unwrap();
+        let r = run_granted(&rig, &home, &["~/other"], &code).unwrap();
+        assert!(r.stdout.contains("config DENIED"), "{}", r.stdout);
+    }
+
     #[test]
     fn real_sandbox_blocks_the_network_unless_it_was_asked_for() {
         let Some(_) = sandbox().and(python()) else {
@@ -1017,6 +1845,10 @@ attempt("list-outside", lambda: os.listdir({outdir:?}))
             &Request {
                 args: Vec::new(),
                 staged_digest: None,
+                approved_folders: None,
+                approved_sockets: None,
+                allowed: Default::default(),
+                grants: Vec::new(),
                 timeout: Duration::from_secs(1),
                 ..request("while True:\n    pass")
             },

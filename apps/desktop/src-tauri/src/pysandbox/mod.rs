@@ -18,6 +18,10 @@
 //!    says so; a wall-clock timeout kills the process group; output is capped to its first and
 //!    last bytes; memory and file size are limited where the OS can.
 //!
+//! A run may also be granted folders of the user's home (`grants`, ADR 2026-12-04): bound into the
+//! sandbox at their real paths, read-only unless the grant says `rw`, with the variables the
+//! tool needs to find them.
+//!
 //! Nothing here installs a tool, writes outside Writer's own folder or logs a script, its output
 //! or a path.
 
@@ -25,12 +29,14 @@ pub mod app_run;
 mod deps;
 mod engine;
 mod envs;
+pub mod grants;
 mod landlock_sandbox;
 mod policy;
 mod run;
 pub mod secrets;
 mod stage;
 pub use stage::inputs_digest;
+mod seccomp;
 #[cfg(test)]
 pub(crate) mod testkit;
 mod toolchain;
@@ -123,6 +129,23 @@ pub struct Request {
     /// stages them itself and refuses to go on when what it staged is not that. `None` for a run
     /// nobody approved by digest.
     pub staged_digest: Option<String>,
+    /// Folders of the user's home this run is granted (ADR 2026-12-04), as declared. Whoever sets
+    /// them has had them approved (a card, or a person at a plain shell); the run resolves them
+    /// again, checks the rules and gives the sandbox the real folders.
+    pub grants: Vec<grants::GrantLine>,
+    /// The real folders (`grants::keys`) the caller's card approved, when one did (a skill's run):
+    /// the run resolves `grants` again and refuses to go on when they are other folders, a link
+    /// that was re-pointed since. `None`: the run's own approval, which sees the resolved ones.
+    pub approved_folders: Option<Vec<String>>,
+    /// The real folders that had unix sockets allowed when the user approved (a skill's card or
+    /// "Always allow"); `None` for a run the approver decides (its snapshot is asked of it). A
+    /// folder with sockets allowed now that is not in the set was allowed after the approval: the
+    /// run does not start.
+    pub approved_sockets: Option<Vec<String>>,
+    /// The user's folder choices the grants are resolved with (`grants::Choices`): filled by the
+    /// app from its store (`app_run::run_in_app`), never by a caller's arguments. Empty from a
+    /// plain shell, where nothing was ever chosen.
+    pub allowed: grants::Choices,
     pub timeout: Duration,
     /// The names of the secrets this run asks for. The values are never part of a request: after
     /// the files are staged the context's [`secrets::Approver`] decides and reads them, they are
@@ -144,6 +167,9 @@ pub enum Error {
     BadDependency(String),
     #[error("{0}")]
     BadFile(String),
+    /// A folder grant that breaks a rule or is not there (`grants.rs`): the text says which.
+    #[error("{0}")]
+    BadGrant(String),
     #[error("no sandbox on this machine ({0}); Writer does not run code without one")]
     NoSandbox(String),
     #[error("installing the dependencies failed: {0}")]
@@ -163,6 +189,7 @@ impl Error {
             Error::BadBinary(m) => Error::BadBinary(scrub.text(&m)),
             Error::BadDependency(m) => Error::BadDependency(scrub.text(&m)),
             Error::BadFile(m) => Error::BadFile(scrub.text(&m)),
+            Error::BadGrant(m) => Error::BadGrant(scrub.text(&m)),
             Error::NoSandbox(m) => Error::NoSandbox(scrub.text(&m)),
             Error::Install(m) => Error::Install(scrub.text(&m)),
             Error::Io(m) => Error::Io(scrub.text(&m)),

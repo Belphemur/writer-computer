@@ -37,7 +37,7 @@
         "folder": ".agents/skills/jira-sprint",
         "reviewId": "review-1-abcd1234"
       },
-      "text": "Waiting for the user to review the skill; call again with the same arguments after they answer.\nwriter-skill {\"status\":\"review\",\"tool\":\"skill_create\",\"name\":\"jira-sprint\",\"place\":\"vault\",\"folder\":\".agents/skills/jira-sprint\",\"reviewId\":\"review-1-abcd1234\"}"
+      "text": "Still waiting for the user to review the skill in Writer. Do not call it again and do not end the task as done: when they answer, Writer does it and tells you the result in a message.\nwriter-skill {\"status\":\"review\",\"tool\":\"skill_create\",\"name\":\"jira-sprint\",\"place\":\"vault\",\"folder\":\".agents/skills/jira-sprint\",\"reviewId\":\"review-1-abcd1234\"}"
     },
     {
       "name": "a run waiting for the card",
@@ -49,7 +49,7 @@
         "folder": ".agents/skills/jira-sprint",
         "reviewId": "review-2-0f0f0f0f"
       },
-      "text": "Waiting for the user to review the run; call again with the same arguments after they answer.\nwriter-skill {\"status\":\"review\",\"tool\":\"skill_run\",\"name\":\"jira-sprint\",\"place\":\"vault\",\"folder\":\".agents/skills/jira-sprint\",\"reviewId\":\"review-2-0f0f0f0f\"}"
+      "text": "Still waiting for the user to review the run in Writer. Do not call it again and do not end the task as done: when they answer, Writer does it and tells you the result in a message.\nwriter-skill {\"status\":\"review\",\"tool\":\"skill_run\",\"name\":\"jira-sprint\",\"place\":\"vault\",\"folder\":\".agents/skills/jira-sprint\",\"reviewId\":\"review-2-0f0f0f0f\"}"
     },
     {
       "name": "a run that printed",
@@ -76,7 +76,7 @@
         "reviewId": "review-2-0f0f0f0f"
       },
       "output": null,
-      "text": "Waiting for the user to review the run; call again with the same arguments after they answer.\nwriter-skill {\"status\":\"review\",\"tool\":\"skill_run\",\"name\":\"jira-sprint\",\"place\":\"vault\",\"folder\":\".agents/skills/jira-sprint\",\"files\":[\"scripts/run.py\"],\"reads\":[\"data/a.csv\",\"notes\"],\"reviewId\":\"review-2-0f0f0f0f\"}"
+      "text": "Still waiting for the user to review the run in Writer. Do not call it again and do not end the task as done: when they answer, Writer does it and tells you the result in a message.\nwriter-skill {\"status\":\"review\",\"tool\":\"skill_run\",\"name\":\"jira-sprint\",\"place\":\"vault\",\"folder\":\".agents/skills/jira-sprint\",\"files\":[\"scripts/run.py\"],\"reads\":[\"data/a.csv\",\"notes\"],\"reviewId\":\"review-2-0f0f0f0f\"}"
     }
   ]
 }

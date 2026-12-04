@@ -48,7 +48,7 @@ const FULL: { [K in keyof AgentCommands]: AgentArgs<K> } = {
     message: null,
   },
   agent_answer_question: { chatId: "c", requestId: "r", answers: null },
-  agent_answer_secret_run: { chatId: "c", requestId: "r", answer: "deny" },
+  agent_answer_secret_run: { chatId: "c", requestId: "r", answer: "deny", readOnly: [] },
   agent_revoke_chat_allow: { chatId: "c", allowId: "a" },
   agent_answer_secret: { chatId: "c", requestId: "r", answer: "not-now", name: null },
   agent_open_secret_entry: { chatId: "c", requestId: "r", name: "N_KEY" },

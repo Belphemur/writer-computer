@@ -47,8 +47,8 @@ pub const CHAT_KEY_ARG: &str = "chat_key";
 /// stream shows running for that session, and it is served once.
 pub const CALL_ARG: &str = "call";
 pub use card_wait::{
-    Budget, CardAnswer, CardWaiter, LateRun, Waited, CARD_COMMAND_TIMEOUT, CARD_WAIT,
-    CHAT_ENDED_TEXT,
+    finish_later, Budget, CardAnswer, CardWaiter, LateRun, Waited, CARD_COMMAND_TIMEOUT,
+    CARD_EXPIRED_TEXT, CARD_HELD_TEXT, CARD_WAIT, CHAT_ENDED_TEXT, LATE_WAIT,
 };
 pub use host::{Approval, BoxFuture, ChatHandle, Host, RunApproval, ToolRoute};
 pub use protocol::{ErrorCode, IpcError};

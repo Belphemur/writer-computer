@@ -16,6 +16,7 @@ export const diskSkill = (s: SkillFixture): DiskSkill => ({
   findings: [],
   heldBack: null,
   secrets: [],
+  folders: [],
   hasScripts: true,
   agentMade: false,
   alsoInClaude: null,

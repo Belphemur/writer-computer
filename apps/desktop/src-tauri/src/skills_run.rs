@@ -266,7 +266,7 @@ pub fn ran_as(name: &str, script: &str) -> String {
 /// card: nothing ran yet.
 pub fn waiting_on_card(name: &str, script: &str) -> String {
     format!(
-        "This is `{name}`'s script (`{script}`): it runs as skill_run once the user approves the card. After they answer, call skill_run skill=`{name}` script=`{script}`."
+        "This is `{name}`'s script (`{script}`): it runs as skill_run once the user approves the card. Do not call again: when they approve, Writer runs it and tells you the output in a message."
     )
 }
 

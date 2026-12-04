@@ -617,9 +617,10 @@ impl AgentSessions {
         chat_id: &str,
         request_id: &str,
         answer: SecretRunAnswer,
+        read_only: &[String],
     ) -> Result<(), Rejected> {
         self.get(label, chat_id)?
-            .answer_secret_run(request_id, answer)
+            .answer_secret_run(request_id, answer, read_only)
             .map_err(Rejected)?;
         self.resume_if_idle(label, chat_id);
         Ok(())
@@ -1181,14 +1182,27 @@ impl AgentSessions {
     /// the deferred automatic reload run, first (`Session::send` restarts a stale idle chat
     /// before it writes). Nothing for an unknown chat.
     pub fn review_closed(&self, label: &str, chat_id: &str, card: &str, note: &CardNote) -> bool {
+        self.review_told(label, chat_id, card, note) != super::card_note::Told::Gone
+    }
+
+    /// [`Self::review_closed`], saying who heard the answer: a waiting call (it does the work), or
+    /// the agent's next message.
+    pub fn review_told(
+        &self,
+        label: &str,
+        chat_id: &str,
+        card: &str,
+        note: &CardNote,
+    ) -> super::card_note::Told {
+        use super::card_note::Told;
         let Ok(s) = self.get(label, chat_id) else {
-            return false;
+            return Told::Gone;
         };
-        if !s.note_card(card, note) {
-            return false;
+        let told = s.note_card_told(card, note);
+        if told != Told::Gone {
+            self.resume_if_idle(label, chat_id);
         }
-        self.resume_if_idle(label, chat_id);
-        true
+        told
     }
 
     /// The name of an open row of a secret request, checked against the window the card is in.

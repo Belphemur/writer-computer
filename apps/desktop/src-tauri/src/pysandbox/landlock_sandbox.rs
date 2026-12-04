@@ -7,7 +7,8 @@
 //! paths may be read and which written (ABI 3, Linux 6.2). It does not restrict UDP, abstract
 //! unix sockets or localhost, so the network is not Landlock's: an offline run also installs a
 //! seccomp filter that makes `socket()` fail (no TCP, no UDP, no unix socket, whatever the
-//! kernel's Landlock ABI), built with `libc` alone. Fail closed:
+//! kernel's Landlock ABI), the one seccomp implementation of the sandbox (`seccomp.rs`). Fail
+//! closed:
 //!
 //! - the ruleset must come back `FullyEnforced` (it handles every file system right of ABI 3, so
 //!   a kernel older than 6.2 is refused); a partial or absent enforcement stops the spawn;
@@ -19,8 +20,8 @@
 //! Known gaps, unlike `bwrap`: no pid, mount or ipc namespace, and a process that already holds a
 //! socket (none is inherited) could use it. The ADR says so.
 //!
-//! [`Plan::from_policy`] and [`socket_filter`] are pure (the rules, testable anywhere); the crate
-//! is named only here and only on Linux.
+//! [`Plan::from_policy`] is pure (the rules, testable anywhere); the crate is named only here and
+//! only on Linux.
 
 use super::policy::{Policy, Reads, NETWORK_ETC};
 use std::path::PathBuf;
@@ -45,70 +46,6 @@ const SYSTEM_READS: &[&str] = &[
 /// The one device a script may write.
 const WRITABLE_DEVICES: &[&str] = &["/dev/null"];
 
-/// One classic-BPF instruction of the seccomp filter, as data (`libc::sock_filter` on Linux).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Insn {
-    pub code: u16,
-    pub jt: u8,
-    pub jf: u8,
-    pub k: u32,
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const BPF_LD_W_ABS: u16 = 0x20;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const BPF_JEQ_K: u16 = 0x15;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const BPF_JGE_K: u16 = 0x35;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const BPF_RET_K: u16 = 0x06;
-/// Offsets in `struct seccomp_data`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const OFFSET_NR: u32 = 0;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const OFFSET_ARCH: u32 = 4;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const RET_ALLOW: u32 = 0x7fff_0000;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const RET_EPERM: u32 = 0x0005_0000 | 1;
-/// The x32 ABI (x86_64 with 32-bit pointers) reports the x86_64 architecture and numbers its
-/// system calls from here: `socket` there is `0x40000000 + 41`, which an equality test misses.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const X32_BASE: u32 = 0x4000_0000;
-/// `io_uring_setup`, `io_uring_enter`, `io_uring_register` (the same on every architecture): an
-/// asynchronous ring can open and use sockets without a `socket()` call of the script's.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const IO_URING: [u32; 3] = [425, 426, 427];
-
-/// The filter that makes `socket()` and the io_uring calls fail with EPERM and allows every other
-/// call: a call made with another architecture's numbers (32-bit compatibility) is refused too,
-/// since its `socket` could not be told, and so is every x32 call (`x32`: the build is x86_64).
-/// `arch` is the `AUDIT_ARCH_*` of this build, `socket_nr` its `SYS_socket`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn socket_filter(arch: u32, socket_nr: u32, x32: bool) -> Vec<Insn> {
-    let mut checks = vec![];
-    if x32 {
-        checks.push((BPF_JGE_K, X32_BASE));
-    }
-    checks.push((BPF_JEQ_K, socket_nr));
-    checks.extend(IO_URING.iter().map(|n| (BPF_JEQ_K, *n)));
-    // 0 load arch, 1 compare, 2 load number, then the checks, allow, deny
-    let deny = 3 + checks.len() + 1;
-    let insn = |code, jt, jf, k| Insn { code, jt, jf, k };
-    let mut out = vec![
-        insn(BPF_LD_W_ABS, 0, 0, OFFSET_ARCH),
-        insn(BPF_JEQ_K, 0, (deny - 2) as u8, arch),
-        insn(BPF_LD_W_ABS, 0, 0, OFFSET_NR),
-    ];
-    for (i, (code, k)) in checks.into_iter().enumerate() {
-        out.push(insn(code, (deny - (3 + i + 1)) as u8, 0, k));
-    }
-    out.push(insn(BPF_RET_K, 0, 0, RET_ALLOW));
-    out.push(insn(BPF_RET_K, 0, 0, RET_EPERM));
-    out
-}
-
 /// What to enforce on a child: the whole of the rules, as data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
@@ -130,12 +67,21 @@ impl Plan {
                 .chain(NETWORK_ETC.iter().filter(|_| policy.network))
                 .map(PathBuf::from)
                 .chain(roots.iter().cloned())
+                // every grant is read; the writable ones are written too (below)
+                .chain(policy.grants.iter().map(|g| g.path.clone()))
                 .collect(),
         };
         let read_write = policy
             .writes
             .iter()
             .cloned()
+            .chain(
+                policy
+                    .grants
+                    .iter()
+                    .filter(|g| g.writable())
+                    .map(|g| g.path.clone()),
+            )
             .chain(WRITABLE_DEVICES.iter().map(PathBuf::from))
             .collect();
         Plan {
@@ -148,7 +94,7 @@ impl Plan {
 
 #[cfg(target_os = "linux")]
 mod enforce {
-    use super::{socket_filter, Plan};
+    use super::Plan;
     use landlock::{
         Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
         RulesetCreated, RulesetCreatedAttr, RulesetStatus, ABI,
@@ -187,13 +133,6 @@ mod enforce {
             .map_err(|e| format!("Landlock is not available with every right Writer needs ({e}); Linux 6.2 or newer is required"))
     }
 
-    #[cfg(target_arch = "x86_64")]
-    const ARCH: Option<u32> = Some(0xC000_003E);
-    #[cfg(target_arch = "aarch64")]
-    const ARCH: Option<u32> = Some(0xC000_00B7);
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    const ARCH: Option<u32> = None;
-
     /// Can this kernel create a ruleset with every file system right of ABI 3 (Linux 6.2), and
     /// does it really enforce it? A kernel can accept the ruleset and still not enforce it (the
     /// LSM off in `lsm=`, a container), so a `/bin/true` child is confined for real once, with
@@ -205,6 +144,7 @@ mod enforce {
         let probe = Plan::from_policy(&super::Policy {
             reads: super::Reads::Only(vec![]),
             writes: vec![],
+            grants: vec![],
             network: false,
             cwd: "/".into(),
         });
@@ -252,23 +192,12 @@ mod enforce {
     }
 
     /// The filter as the kernel's structures, made in the parent. `None`: not needed. `Err`: needed
-    /// and this architecture cannot have it.
+    /// and this architecture cannot have it. The one seccomp implementation (`seccomp.rs`).
     fn seccomp(plan: &Plan) -> Result<Option<Vec<libc::sock_filter>>, String> {
         if !plan.deny_network {
             return Ok(None);
         }
-        let arch = ARCH.ok_or("offline runs need a seccomp filter, which Writer has only for x86_64 and aarch64; install bubblewrap")?;
-        Ok(Some(
-            socket_filter(arch, libc::SYS_socket as u32, cfg!(target_arch = "x86_64"))
-                .into_iter()
-                .map(|i| libc::sock_filter {
-                    code: i.code,
-                    jt: i.jt,
-                    jf: i.jf,
-                    k: i.k,
-                })
-                .collect(),
-        ))
+        super::super::seccomp::host_program(super::super::seccomp::Refuse::AllSockets).map(Some)
     }
 
     /// Makes `cmd` restrict itself with `plan` before it executes. The spawn fails (never runs
@@ -345,6 +274,7 @@ mod tests {
         Policy {
             reads: Reads::Only(vec!["/py/prefix".into(), "/data/envs/abc".into()]),
             writes: vec!["/data/runs/r1".into()],
+            grants: vec![],
             network,
             cwd: "/data/runs/r1".into(),
         }
@@ -380,55 +310,13 @@ mod tests {
         let plan = Plan::from_policy(&Policy {
             reads: Reads::Everything,
             writes: vec!["/cache".into(), "/env".into()],
+            grants: vec![],
             network: true,
             cwd: "/cache".into(),
         });
         assert_eq!(plan.read, [PathBuf::from("/")]);
         assert_eq!(&plan.read_write[..2], ["/cache", "/env"].map(PathBuf::from));
         assert!(!plan.deny_network);
-    }
-
-    /// Runs the classic-BPF program over a system call, as the kernel would.
-    fn verdict(f: &[Insn], arch: u32, nr: u32) -> u32 {
-        let (mut acc, mut pc) = (0u32, 0usize);
-        loop {
-            let i = f[pc];
-            pc += 1;
-            match i.code {
-                BPF_LD_W_ABS => acc = if i.k == OFFSET_ARCH { arch } else { nr },
-                BPF_JEQ_K => pc += if acc == i.k { i.jt } else { i.jf } as usize,
-                BPF_JGE_K => pc += if acc >= i.k { i.jt } else { i.jf } as usize,
-                BPF_RET_K => return i.k,
-                other => panic!("unknown instruction {other:#x}"),
-            }
-        }
-    }
-
-    #[test]
-    fn the_filter_fails_socket_io_uring_x32_and_foreign_calls_and_allows_the_rest() {
-        const X86_64: u32 = 0xC000_003E;
-        for x32 in [true, false] {
-            let f = socket_filter(X86_64, 41, x32);
-            for denied in [41, 425, 426, 427] {
-                assert_eq!(verdict(&f, X86_64, denied), RET_EPERM, "{denied}");
-            }
-            for allowed in [0, 1, 2, 59, 231, 424, 428] {
-                assert_eq!(verdict(&f, X86_64, allowed), RET_ALLOW, "{allowed}");
-            }
-            // a foreign architecture is refused whatever the call
-            assert_eq!(verdict(&f, 0x4000_0003, 0), RET_EPERM);
-            // x32: its `socket` and any other of its calls
-            let want = if x32 { RET_EPERM } else { RET_ALLOW };
-            assert_eq!(verdict(&f, X86_64, X32_BASE + 41), want);
-            assert_eq!(verdict(&f, X86_64, X32_BASE), want);
-        }
-        // every jump of the program lands inside it
-        let f = socket_filter(X86_64, 41, true);
-        for (i, insn) in f.iter().enumerate() {
-            if insn.code == BPF_JEQ_K || insn.code == BPF_JGE_K {
-                assert!(i + 1 + (insn.jt.max(insn.jf) as usize) < f.len());
-            }
-        }
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -473,6 +361,7 @@ mod tests {
         let policy = Policy {
             reads: Reads::Only(vec![]),
             writes: vec![work.clone()],
+            grants: vec![],
             network: false,
             cwd: work.clone(),
         };

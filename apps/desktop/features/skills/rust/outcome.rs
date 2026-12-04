@@ -71,7 +71,16 @@ impl Outcome {
     /// The text the agent reads: what happened in words, then the marker line. `output` is what a
     /// run printed.
     pub fn render(&self, output: Option<&str>) -> String {
-        let body = match self.status {
+        format!(
+            "{}\n{MARKER}{}",
+            self.sentence(output),
+            serde_json::to_string(self).expect("an outcome is JSON")
+        )
+    }
+
+    /// What happened, in words, without the marker line: the render of a note to the agent.
+    pub fn sentence(&self, output: Option<&str>) -> String {
+        match self.status {
             Status::Written => {
                 let verb = if self.update { "Updated" } else { "Created" };
                 let folder = self.folder.as_deref().unwrap_or("");
@@ -96,15 +105,11 @@ impl Outcome {
                     "skill"
                 };
                 format!(
-                    "Waiting for the user to review the {what}; call again with the same arguments after they answer."
+                    "Still waiting for the user to review the {what} in Writer. Do not call it again and do not end the task as done: when they answer, Writer does it and tells you the result in a message."
                 )
             }
             Status::Ran => output.unwrap_or("").trim_end().to_string(),
-        };
-        format!(
-            "{body}\n{MARKER}{}",
-            serde_json::to_string(self).expect("an outcome is JSON")
-        )
+        }
     }
 }
 

@@ -18,6 +18,8 @@ pub struct Engine {
     /// Writer's app data folder (the engine owns `python/` in it).
     pub data_dir: PathBuf,
     pub settings: Settings,
+    /// The user's home folder, where a run's folder grants are (`pysandbox::grants`).
+    pub home: Option<PathBuf>,
     /// The agent's child environment (secrets stripped); a run keeps a few names of it.
     pub env: Vec<(String, String)>,
     pub find: Find,
@@ -51,6 +53,7 @@ impl Engine {
         Ok(Engine {
             os,
             settings: settings_from_config(&data_dir),
+            home: crate::plugin_env::home_dir(),
             data_dir,
             env,
             find: Arc::new(find),
@@ -80,6 +83,7 @@ impl Engine {
             settings,
             data_dir: self.data_dir.clone(),
             vault_root,
+            home: self.home.clone(),
             env: self.env.clone(),
             find: &find,
             sandbox: self.sandbox.as_ref(),

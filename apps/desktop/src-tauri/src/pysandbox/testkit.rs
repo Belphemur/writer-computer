@@ -25,6 +25,7 @@ impl Sandbox for Passthrough {
             program: program.to_path_buf(),
             args: args.to_vec(),
             confine: None,
+            seccomp: None,
         })
     }
 }
@@ -48,6 +49,7 @@ pub fn fake_engine(dir: &Path, network: bool) -> Arc<Engine> {
     Arc::new(Engine {
         os: crate::platform::Os::MacOs,
         data_dir: data.canonicalize().unwrap(),
+        home: None,
         settings: Settings {
             binary: None,
             network,

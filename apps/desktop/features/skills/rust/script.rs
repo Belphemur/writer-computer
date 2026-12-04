@@ -9,7 +9,8 @@
 //!
 //! - the same text as a script: runs as `skill_run` of that script with no arguments, the call's
 //!   `files` as `files`; the result's first line says so. A secret name the skill does not declare
-//!   refuses the call; nothing is added;
+//!   refuses the call; nothing is added; the same for a folder of the home folder (`files=` lines
+//!   starting with `~`) its skill does not declare;
 //! - a reference to the file or its folder: refused with the redirect, nothing runs;
 //! - a skill that is switched off or invalid: refused with that reason, before either.
 
@@ -96,6 +97,14 @@ pub(crate) fn answer(data_dir: Option<&Path>, ask: &SkillScriptAsk) -> Option<Sk
             },
             skill.name,
             skill.name,
+        ));
+    }
+    // the folders of the home folder are the skill's own too (ADR 2026-12-04): a call that names one
+    // the skill does not declare is refused, and a call that names none still gets the skill's
+    if ask.folders.iter().any(|f| !skill.folders.contains(f)) {
+        return refused(format!(
+            "run_python was not run: a skill's script uses only its own folders (metadata.writer-files), and this call names one `{}` does not declare. Call skill_run skill=`{}` script=`{script}`",
+            skill.name, skill.name,
         ));
     }
     let run = RunArgs {
@@ -226,8 +235,11 @@ pub(crate) mod tests {
                 true,
                 false,
                 Instant::now(),
+                &[],
             )
             .unwrap();
+        // no waiting call took this answer: the agent's own retry spends the ticket
+        review::global().release(&id);
     }
 
     /// The chat the point is asked for: a card's wait here ends on the test's say (`signals`) or
@@ -244,6 +256,8 @@ pub(crate) mod tests {
         /// Calls of `id()` so far; the one numbered `hold_at` (when not 0) waits for `released`
         /// and says it is `held`, so a test can stop a call at a known step.
         ids: std::sync::atomic::AtomicUsize,
+        /// What the agent heard as the outcome of a call that had answered "still waiting".
+        late: std::sync::Mutex<Vec<String>>,
         hold_at: std::sync::atomic::AtomicUsize,
         held: std::sync::atomic::AtomicBool,
         released: std::sync::atomic::AtomicBool,
@@ -259,6 +273,7 @@ pub(crate) mod tests {
                 route_limit: Default::default(),
                 lost: Default::default(),
                 ids: Default::default(),
+                late: Default::default(),
                 hold_at: Default::default(),
                 held: Default::default(),
                 released: Default::default(),
@@ -286,7 +301,10 @@ pub(crate) mod tests {
             self.root.clone()
         }
         fn approve_run(&self, _: &RunApproval) -> Result<crate::ipc::Approval, String> {
-            Ok(crate::ipc::Approval::Granted)
+            Ok(crate::ipc::Approval::Granted {
+                read_only: vec![],
+                sockets: vec![],
+            })
         }
         fn ask_secrets(
             &self,
@@ -311,6 +329,9 @@ pub(crate) mod tests {
         }
         fn note_run_lost(&self) {
             self.lost.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn note_late(&self, text: String) {
+            self.late.lock().unwrap().push(text);
         }
     }
 
@@ -363,6 +384,7 @@ pub(crate) mod tests {
             tool_call: None,
             code: code.to_string(),
             files: files.iter().map(|s| s.to_string()).collect(),
+            folders: Vec::new(),
             secrets: secrets.iter().map(|s| s.to_string()).collect(),
         }
     }
@@ -395,8 +417,11 @@ pub(crate) mod tests {
                 true,
                 always,
                 Instant::now(),
+                &[],
             )
             .unwrap();
+        // no waiting call took this answer (the tests' second call is the agent's own retry)
+        review::global().release(id);
         if let Some(g) = grant {
             shared().store.allow(&g).unwrap();
         }
@@ -406,7 +431,7 @@ pub(crate) mod tests {
         text.lines().next().unwrap()
     }
 
-    const WAITING: &str = "This is `echoer`'s script (`scripts/run.py`): it runs as skill_run once the user approves the card. After they answer, call skill_run skill=`echoer` script=`scripts/run.py`.";
+    const WAITING: &str = "This is `echoer`'s script (`scripts/run.py`): it runs as skill_run once the user approves the card. Do not call again: when they approve, Writer runs it and tells you the output in a message.";
 
     const RAN_AS: &str =
         "Ran as skill_run of `echoer` (`scripts/run.py`); call skill_run next time.";
@@ -914,37 +939,103 @@ pub(crate) mod tests {
         assert!(!done.text.contains("hello"));
     }
 
+    /// Waits until the agent has heard `n` late outcomes.
+    fn until_told(chat: &Chat, n: usize) -> Vec<String> {
+        let start = Instant::now();
+        loop {
+            let told = chat.late.lock().unwrap().clone();
+            if told.len() >= n {
+                return told;
+            }
+            assert!(start.elapsed().as_secs() < 20, "the agent was not told");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     /// A late approval does not run inline when the route's remaining time cannot cover the
-    /// script: the call says so, the ticket is minted, and the same call again runs at once.
+    /// script, and never asks the agent to call again: the run goes on in Writer (the ticket is
+    /// in place) and the agent hears its output.
     #[test]
-    fn a_late_approval_that_the_routes_time_cannot_cover_says_call_again() {
+    fn a_late_approval_that_the_routes_time_cannot_cover_runs_after_the_call_and_tells_the_agent() {
         shared();
         let h = host(false, true);
         skill(&h.vault, "", SCRIPT);
         let chat = Chat::new(&h.vault, std::time::Duration::from_secs(30));
         *chat.route_limit.lock().unwrap() = Some(std::time::Duration::from_secs(10));
         let a = ask_in(&h, chat.clone(), ToolRoute::Shell, "echo hello", &[], &[]);
-        let again = a.clone();
         let call = std::thread::spawn(move || asked(&a).unwrap());
         approve_during_the_wait(&h, &chat);
         let late = call.join().unwrap();
         assert!(
-            late.ok && late.text.contains("call skill_run again"),
+            late.ok && late.text.contains("you get its output in a message"),
             "{}",
             late.text
         );
-        assert!(!late.text.contains("hello"), "nothing ran");
-        // the ticket is in place: the call again runs
-        let ran = asked(&ask_in(
+        assert!(!late.text.contains("hello"), "nothing ran in the call");
+        let told = until_told(&chat, 1);
+        assert!(
+            told[0].contains("hello") && told[0].contains("succeeded"),
+            "{told:?}"
+        );
+        assert!(!told[0].contains("call skill_run again"), "{told:?}");
+    }
+
+    /// The wait ran out: the call is still waiting and says not to call again; the user's later
+    /// approval runs the script once and the agent hears the output.
+    #[test]
+    fn an_approval_after_the_wait_runs_the_script_once_and_tells_the_agent() {
+        shared();
+        let h = host(false, true);
+        skill(&h.vault, "", SCRIPT);
+        let chat = Chat::new(&h.vault, std::time::Duration::from_millis(30));
+        let first = asked(&ask_in(
             &h,
-            Chat::new(&h.vault, std::time::Duration::from_millis(30)),
-            ToolRoute::Shell,
+            chat.clone(),
+            ToolRoute::Agent,
             "echo hello",
             &[],
             &[],
         ))
         .unwrap();
-        assert!(ran.text.contains("hello"), "{}", ran.text);
-        drop(again);
+        assert!(first.text.contains("Do not call again"), "{}", first.text);
+        let id = review_id(&first.text).expect("the review");
+        approve(&h, &id, false);
+        for tx in chat.signals.lock().unwrap().drain(..) {
+            let _ = tx.send(crate::ipc::CardAnswer::Approved);
+        }
+        let told = until_told(&chat, 1);
+        assert!(
+            told[0].contains("hello") && told[0].contains("approved"),
+            "{told:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(chat.late.lock().unwrap().len(), 1, "run and told once");
+    }
+
+    /// A refusal after the wait is told as the refusal.
+    #[test]
+    fn a_refusal_after_the_wait_is_told_to_the_agent() {
+        shared();
+        let h = host(false, true);
+        skill(&h.vault, "", SCRIPT);
+        let chat = Chat::new(&h.vault, std::time::Duration::from_millis(30));
+        let first = asked(&ask_in(
+            &h,
+            chat.clone(),
+            ToolRoute::Agent,
+            "echo hello",
+            &[],
+            &[],
+        ))
+        .unwrap();
+        assert!(review_id(&first.text).is_some());
+        for tx in chat.signals.lock().unwrap().drain(..) {
+            let _ = tx.send(crate::ipc::CardAnswer::Said {
+                text: "The user denied skill_run of `echoer`; don't retry it.".into(),
+                ok: false,
+            });
+        }
+        let told = until_told(&chat, 1);
+        assert!(told[0].contains("don't retry"), "{told:?}");
     }
 }

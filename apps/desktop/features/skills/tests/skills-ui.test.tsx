@@ -22,6 +22,7 @@ const ipc = vi.hoisted(() => ({
   skillsInventory: vi.fn(),
   skillsCheck: vi.fn(),
   skillsCreate: vi.fn(),
+  skillsFormFolders: vi.fn(),
   skillsSetEnabled: vi.fn(),
   skillsDelete: vi.fn(),
   skillsMoveToAgents: vi.fn(),
@@ -97,6 +98,24 @@ function PaneCard(
 }
 import { SkillsSection } from "../web/components/skills-section";
 import linkedFixture from "./fixtures/linked-row.json";
+import type { FolderRow } from "@/lib/secret-copy";
+
+/** One folder of a run as the app sends it. */
+const folderRow = (
+  folder: string,
+  mode: FolderRow["mode"] = "read",
+  extra: Partial<FolderRow> = {},
+): FolderRow => ({
+  folder,
+  declared: null,
+  mode,
+  writePending: false,
+  hasSocket: false,
+  sockets: false,
+  hidden: [],
+  loginTokens: [],
+  ...extra,
+});
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -118,6 +137,7 @@ const skill = (over: Partial<DiskSkill>): DiskSkill => ({
   findings: [],
   heldBack: null,
   secrets: [],
+  folders: [],
   hasScripts: true,
   agentMade: false,
   alsoInClaude: null,
@@ -165,6 +185,7 @@ beforeEach(() => {
   chat.available = true;
   useSettingsStore.setState({ settings: {} });
   ipc.skillsCheck.mockResolvedValue({ findings: [], limits: LIMITS });
+  ipc.skillsFormFolders.mockResolvedValue([]);
   ipc.skillsSecretNames.mockResolvedValue(["JIRA_SITE"]);
   ipc.skillsSetEnabled.mockResolvedValue(undefined);
   ipc.skillsAllowances.mockResolvedValue([]);
@@ -773,8 +794,24 @@ describe("Settings > Agent > Skills, switches and Claude Code outside Writer", (
 
 describe("Settings > Agent > Skills, allowed to run", () => {
   const allowed = [
-    { key: "k1", skill: "jira-sprint", project: "Projects/Sprints", folder: "x", missing: false },
-    { key: "k2", skill: "tidy", project: "", folder: "y", missing: false },
+    {
+      key: "k1",
+      skill: "jira-sprint",
+      project: "Projects/Sprints",
+      folder: "x",
+      secrets: [],
+      folders: [],
+      missing: false,
+    },
+    {
+      key: "k2",
+      skill: "tidy",
+      project: "",
+      folder: "y",
+      secrets: [],
+      folders: [],
+      missing: false,
+    },
   ];
 
   it("lists each skill with its project and revokes one", async () => {
@@ -791,6 +828,25 @@ describe("Settings > Agent > Skills, allowed to run", () => {
     await flush();
     expect(ipc.skillsAllowanceRevoke).toHaveBeenCalledWith("k1");
     expect(container.querySelectorAll("[data-skill-allowance]")).toHaveLength(1);
+  });
+
+  it("an allowance shows its secrets and folders as pills, the mode of a written one said", async () => {
+    ipc.skillsInventory.mockResolvedValue({ projects: [], rows: [] });
+    ipc.skillsAllowances.mockResolvedValue([
+      {
+        ...allowed[0]!,
+        secrets: ["JIRA_TOKEN"],
+        folders: [folderRow("~/.aws"), folderRow("~/.aws/sso/cache", "readWrite")],
+      },
+    ]);
+    await remount(<SkillsSection />);
+    const row = container.querySelector("[data-skill-allowance]")!;
+    expect(
+      [...row.querySelectorAll("[data-skill-allowance-secret]")].map((e) => e.textContent),
+    ).toEqual(["JIRA_TOKEN"]);
+    expect(
+      [...row.querySelectorAll("[data-skill-allowance-folder]")].map((e) => e.textContent),
+    ).toEqual(["~/.aws", "~/.aws/sso/cache (read and write)"]);
   });
 
   it("marks an allowance whose skill folder is gone as Missing, with Revoke", async () => {
@@ -854,6 +910,59 @@ describe("the New skill form", () => {
     await act(async () => void (await new Promise((r) => setTimeout(r, 260))));
     // three characters, though the emoji is two UTF-16 units
     expect(container.textContent).toContain("3/1024");
+  });
+
+  it("the form's home folders show the picker, Read-only by default, and Create sends what the user left", async () => {
+    ipc.skillsCreate.mockResolvedValue({
+      path: ".agents/skills/jira-sprint/SKILL.md",
+      dir: ".agents/skills/jira-sprint",
+    });
+    ipc.skillsFormFolders.mockResolvedValue([
+      folderRow("~/.aws/sso/cache", "readWrite"),
+      folderRow("~/plain", "readWrite", { writePending: true }),
+    ]);
+    await mount(<NewSkillForm projects={[]} onDone={vi.fn()} />);
+    await fill();
+    const area = container.querySelector("#sk-home") as HTMLTextAreaElement;
+    expect(container.querySelector("[data-skill-home-folders-msg]")!.textContent).toBe(
+      "One path per line. Read-only is usually enough.",
+    );
+    await type(area, "~/.aws/sso/cache rw\n~/plain rw");
+    await act(async () => void (await new Promise((r) => setTimeout(r, 260))));
+    expect(ipc.skillsFormFolders).toHaveBeenLastCalledWith(["~/.aws/sso/cache rw", "~/plain rw"]);
+    // a row that asked to write and is not allowed starts Read-only and says so
+    expect(container.querySelectorAll("[data-folder-grant]")).toHaveLength(2);
+    expect(container.querySelector("[data-folder-asked-to-write]")).not.toBeNull();
+    // the cache may write: the user makes it Read-only too
+    await act(async () =>
+      container
+        .querySelector<HTMLButtonElement>('[role="radiogroup"] [data-folder-mode-option="read"]')!
+        .click(),
+    );
+    await act(async () =>
+      container
+        .querySelector("form")!
+        .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })),
+    );
+    await flush();
+    const sent = ipc.skillsCreate.mock.calls.at(-1)![0];
+    expect(sent.folders).toEqual(["~/.aws/sso/cache rw", "~/plain rw"]);
+    expect([...sent.readOnly].sort()).toEqual(["~/.aws/sso/cache", "~/plain"]);
+  });
+
+  it("a folder line the rules refuse is shown and blocks Create", async () => {
+    ipc.skillsFormFolders.mockRejectedValue("~/.ssh: it holds keys or settings");
+    await mount(<NewSkillForm projects={[]} onDone={vi.fn()} />);
+    await fill();
+    await type(container.querySelector("#sk-home") as HTMLTextAreaElement, "~/.ssh");
+    await act(async () => void (await new Promise((r) => setTimeout(r, 260))));
+    expect(container.querySelector("[data-skill-home-folders-msg]")!.textContent).toContain(
+      "~/.ssh",
+    );
+    const create = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent === "Create",
+    )!;
+    expect((create as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("Create sends the names of the secrets, never a value, and the row's Save… opens the entry window", async () => {
@@ -973,6 +1082,7 @@ describe("the agent's cards", () => {
       { path: "scripts/run.py", text: "print('hello')" },
     ],
     secrets: ["JIRA_TOKEN", "JIRA_SITE"],
+    folders: [] as FolderRow[],
     hints: [],
     args: [],
     reads: [],
@@ -1049,6 +1159,7 @@ describe("the agent's cards", () => {
       chat: "chat-1",
       allow: true,
       always: false,
+      readOnly: [],
     });
     expect(container.querySelector("[data-skill-review-done]")!.textContent).toContain("Approved");
   });
@@ -1173,6 +1284,92 @@ describe("the agent's cards", () => {
       "uses your secrets A",
     );
     expect(container.querySelector('input[type="checkbox"]')).toBeNull();
+  });
+
+  it("a skill with folders shows a row for each with its mode, the keys sentence and Always allow (ADR 2026-12-04)", async () => {
+    ipc.skillsReviewGet.mockResolvedValue({
+      ...preview,
+      kind: "run",
+      secrets: [],
+      folders: [folderRow("~/.aws"), folderRow("~/.aws/sso/cache", "readWrite")],
+      run: { reason: { kind: "folders" }, always: true },
+      args: [],
+      online: false,
+    });
+    await mount(
+      <PaneCard command="skill_run" input={{}} result={review({ tool: "skill_run" })} chatId="c" />,
+    );
+    expect(container.querySelector("[data-skill-card-reason]")!.textContent).toBe(
+      "jira-sprint reads folders of your home folder: approve this run",
+    );
+    const rows = [...container.querySelectorAll("[data-folder-grant]")].map((r) => [
+      r.querySelector("code")!.textContent,
+      r.querySelector("[data-folder-grant-mode]")?.textContent ?? "picker",
+    ]);
+    expect(rows).toEqual([
+      ["~/.aws", "read-only"],
+      ["~/.aws/sso/cache", "picker"],
+    ]);
+    expect(container.querySelector("[data-folder-grants-keys]")!.textContent).toBe(
+      "The script can read every file in these folders, keys included; Writer can't hide them from its output.",
+    );
+    // no secret rows, and Always allow is offered
+    expect(container.querySelector("[data-skill-card-secrets]")).toBeNull();
+    expect(container.querySelector('input[type="checkbox"]')).not.toBeNull();
+  });
+
+  it("the answer carries the folders the user made read-only, and Allow writing here frees a pending row (ADR 2026-12-04)", async () => {
+    ipc.skillsReviewGet.mockResolvedValue({
+      ...preview,
+      kind: "run",
+      secrets: [],
+      folders: [
+        folderRow("~/.aws/sso/cache", "readWrite"),
+        folderRow("~/plain", "readWrite", { writePending: true }),
+      ],
+      run: { reason: { kind: "folders" }, always: true },
+      args: [],
+      online: false,
+    });
+    ipc.skillsReviewAnswer.mockResolvedValue({ recorded: false, told: true });
+    await mount(
+      <PaneCard command="skill_run" input={{}} result={review({ tool: "skill_run" })} chatId="c" />,
+    );
+    // the pending row starts Read-only and asks to write
+    expect(container.querySelector("[data-folder-asked-to-write]")).not.toBeNull();
+    const approve = [...container.querySelectorAll("button")].find((b) =>
+      b.textContent?.startsWith("Approve"),
+    )!;
+    await act(async () => approve.click());
+    expect(ipc.skillsReviewAnswer).toHaveBeenLastCalledWith(
+      expect.objectContaining({ allow: true, readOnly: ["~/plain"] }),
+    );
+  });
+
+  it("a created skill that asks for folders shows the picker and the answer carries the stricter mode", async () => {
+    ipc.skillsReviewGet.mockResolvedValue({
+      ...preview,
+      secrets: [],
+      folders: [folderRow("~/.aws/sso/cache", "readWrite"), folderRow("~/.kube")],
+    });
+    ipc.skillsReviewAnswer.mockResolvedValue({ recorded: false, told: true });
+    await mount(card(review()));
+    expect(container.querySelector("[data-skill-card-folders]")!.textContent).toContain(
+      "Folders this skill asks for",
+    );
+    expect(container.querySelectorAll("[data-folder-grant]")).toHaveLength(2);
+    // the cache asked to write and may: the user makes it Read-only
+    const group = container.querySelector('[role="radiogroup"]')!;
+    await act(async () =>
+      group.querySelector<HTMLButtonElement>('[data-folder-mode-option="read"]')!.click(),
+    );
+    const approve = [...container.querySelectorAll("button")].find((b) =>
+      b.textContent?.startsWith("Approve"),
+    )!;
+    await act(async () => approve.click());
+    expect(ipc.skillsReviewAnswer).toHaveBeenLastCalledWith(
+      expect.objectContaining({ allow: true, readOnly: ["~/.aws/sso/cache"] }),
+    );
   });
 
   it("says Allowed once when the native dialog did not confirm Always allow", async () => {

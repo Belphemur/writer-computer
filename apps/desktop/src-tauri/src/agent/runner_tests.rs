@@ -4911,14 +4911,21 @@ struct FakeApprovals {
     fail_write: std::sync::atomic::AtomicBool,
     /// The native dialog of "Allow for this chat": what it was asked, and whether it is declined.
     chat_asked: parking_lot::Mutex<Vec<Vec<String>>>,
+    chat_asked_grants: parking_lot::Mutex<Vec<(Vec<String>, bool)>>,
     decline_chat: std::sync::atomic::AtomicBool,
     /// The saved shell rules of each project.
     shell: parking_lot::Mutex<Vec<(PathBuf, Vec<String>)>>,
     /// The native dialog of the shell rules refuses (project and chat alike).
     decline_shell: std::sync::atomic::AtomicBool,
+    /// The user's folder choices, as the store would answer when a card is answered.
+    choices: parking_lot::Mutex<crate::pysandbox::grants::Choices>,
 }
 
 impl super::ports::ApprovalsPort for FakeApprovals {
+    fn folder_choices(&self) -> crate::pysandbox::grants::Choices {
+        self.choices.lock().clone()
+    }
+
     fn approved(&self, project: &Path, names: &[String]) -> bool {
         self.approved
             .lock()
@@ -4965,8 +4972,16 @@ impl super::ports::ApprovalsPort for FakeApprovals {
         Ok(())
     }
 
-    fn approve_for_chat(&self, names: &[String]) -> Result<(), String> {
+    fn approve_for_chat(
+        &self,
+        names: &[String],
+        folders: &[crate::pysandbox::grants::Folder],
+        online: bool,
+    ) -> Result<(), String> {
         self.chat_asked.lock().push(names.to_vec());
+        self.chat_asked_grants
+            .lock()
+            .push((crate::pysandbox::grants::keys(folders), online));
         if self.decline_chat.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("EPERM: not confirmed in the dialog; nothing was changed".into());
         }
@@ -5004,7 +5019,7 @@ fn run_request_id(h: &mut Harness) -> (String, Vec<String>) {
 }
 
 fn answer(h: &Harness, id: &str, a: SecretRunAnswer) -> Result<(), super::session::Rejected> {
-    h.sessions.answer_secret_run("w", CHAT, id, a)
+    h.sessions.answer_secret_run("w", CHAT, id, a, &[])
 }
 
 /// ADR 2026-11-30 addendum 2026-12-03, decided by the lead: `run_python` is in the backend's allow
@@ -5085,6 +5100,189 @@ fn always_allow_is_for_a_run_without_secrets_on_the_agents_own_route_only() {
     );
     let (id, _) = run_request_id(&mut h);
     assert!(answer(&h, &id, SecretRunAnswer::Always).is_err());
+}
+
+// ---- folders of the home folder (ADR 2026-12-04) ----
+
+/// The rows of `keys` (`~/.aws`, `~/.aws/sso/cache rw`).
+fn folder_rows(keys: &[&str]) -> Vec<crate::pysandbox::grants::Folder> {
+    keys.iter()
+        .map(|k| crate::pysandbox::grants::Folder::from_key(k))
+        .collect()
+}
+
+/// A run that reads `grants` (and names `n` secrets), by the agent's own route: `Ok(true)` granted,
+/// `Ok(false)` a card is open.
+fn run_with_grants(
+    session: &super::runner::Session,
+    route: crate::ipc::ToolRoute,
+    n: &[&str],
+    grants: &[&str],
+    online: bool,
+    digest: &str,
+) -> Result<bool, String> {
+    session
+        .approve_run_call(
+            route,
+            &names(n),
+            &folder_rows(grants),
+            online,
+            digest,
+            observed(),
+            None,
+            Instant::now(),
+        )
+        .map(|a| matches!(a, crate::ipc::Approval::Granted { .. }))
+}
+
+/// The card of a run with folders carries them and the network, and the project's "Always allow"
+/// never covers it, nor does it get offered the choice: a run that reads folders is allowed once or
+/// for this chat only.
+#[test]
+fn a_run_with_folders_has_a_card_with_them_and_never_a_project_wide_always_allow() {
+    use crate::ipc::ToolRoute::Agent;
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let port = Arc::new(FakeApprovals::default());
+    h.sessions.ports().set_approvals(port.clone());
+    let session = started_session(&mut h);
+    // the project was allowed for runs that read nothing of the home folder...
+    port.approved.lock().push((h.root.clone(), Vec::new()));
+    assert_eq!(
+        run_with_grants(&session, Agent, &[], &[], true, "plain-online"),
+        Ok(true)
+    );
+    // ...and that does not cover one that reads a folder, online or not
+    for online in [true, false] {
+        assert_eq!(
+            run_with_grants(&session, Agent, &[], &["~/.aws"], online, "d"),
+            Ok(false),
+            "online={online}"
+        );
+        match h.next(CHAT, "secret-run-request", |e| {
+            matches!(e, AgentEvent::SecretRunRequest { .. })
+        }) {
+            AgentEvent::SecretRunRequest {
+                request_id,
+                folders,
+                online: shown,
+                ..
+            } => {
+                assert_eq!(crate::pysandbox::grants::keys(&folders), ["~/.aws"]);
+                assert_eq!(shown, online);
+                // "Always allow" is refused for it, though the project is allowed
+                assert!(answer(&h, &request_id, SecretRunAnswer::Always).is_err());
+                answer(&h, &request_id, SecretRunAnswer::Deny).unwrap();
+            }
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(
+        port.approved.lock().len(),
+        1,
+        "nothing was recorded for the project"
+    );
+}
+
+/// "Allow once" covers exactly the call: the digest holds the folders, so another set asks.
+#[test]
+fn allow_once_of_a_run_with_folders_covers_that_call_only() {
+    use crate::ipc::ToolRoute::Agent;
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let session = started_session(&mut h);
+    assert_eq!(
+        run_with_grants(&session, Agent, &[], &["~/.aws"], false, "d1"),
+        Ok(false)
+    );
+    let (id, _) = run_request_id(&mut h);
+    answer(&h, &id, SecretRunAnswer::Once).unwrap();
+    assert_eq!(
+        run_with_grants(&session, Agent, &[], &["~/.aws"], false, "d2"),
+        Ok(false)
+    );
+    let (id, _) = run_request_id(&mut h);
+    answer(&h, &id, SecretRunAnswer::Deny).unwrap();
+    assert_eq!(
+        run_with_grants(&session, Agent, &[], &["~/.aws"], false, "d1"),
+        Ok(true)
+    );
+    assert_eq!(
+        run_with_grants(&session, Agent, &[], &["~/.aws"], false, "d1"),
+        Ok(false)
+    );
+}
+
+/// ADR 2026-12-04: the chat's allowance is keyed on the secrets, the folders with their modes and
+/// the network. The same key runs with no card for any code; any change asks.
+#[test]
+fn allow_for_this_chat_of_a_run_with_folders_is_keyed_on_the_folders_modes_and_network() {
+    use crate::ipc::ToolRoute::{Agent, Shell};
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let port = Arc::new(FakeApprovals::default());
+    h.sessions.ports().set_approvals(port.clone());
+    let session = idle_session(&mut h);
+    let g = ["~/.aws", "~/.aws/sso/cache rw"];
+    assert_eq!(
+        run_with_grants(&session, Agent, &[], &g, false, "first"),
+        Ok(false)
+    );
+    let (id, _) = run_request_id(&mut h);
+    answer(&h, &id, SecretRunAnswer::ForChat).unwrap();
+    // the dialog was asked naming the folders; the allowance line lists them
+    assert_eq!(
+        port.chat_asked_grants.lock().as_slice(),
+        [(names(&g), false)],
+        "the dialog is told the folders and the network"
+    );
+    match h.next(CHAT, "chat-secret-allowances", allowances_event) {
+        AgentEvent::ChatSecretAllowances { allowances } => {
+            assert_eq!(allowances.len(), 1);
+            assert!(allowances[0].secrets.is_empty());
+            assert_eq!(crate::pysandbox::grants::keys(&allowances[0].folders), g);
+        }
+        _ => unreachable!(),
+    }
+    h.turn_finished(CHAT);
+    // the same folders and modes, another script, either order, either route: no card
+    for (route, set, digest) in [
+        (Agent, ["~/.aws/sso/cache rw", "~/.aws"], "other-code"),
+        (Shell, ["~/.aws", "~/.aws/sso/cache rw"], "third-code"),
+    ] {
+        assert_eq!(
+            run_with_grants(&session, route, &[], &set, false, digest),
+            Ok(true)
+        );
+        match h.next(CHAT, "secret-run-covered", covered_event) {
+            AgentEvent::SecretRunCovered { .. } => {}
+            _ => unreachable!(),
+        }
+    }
+    // a different mode, one folder more or less, the network, or a secret added: each asks
+    let cases: [(&[&str], &[&str], bool); 5] = [
+        (&[], &["~/.aws rw", "~/.aws/sso/cache rw"], false),
+        (&[], &["~/.aws"], false),
+        (&[], &["~/.aws", "~/.aws/sso/cache rw", "~/.kube"], false),
+        (&[], &["~/.aws", "~/.aws/sso/cache rw"], true),
+        (&["A_TOKEN"], &["~/.aws", "~/.aws/sso/cache rw"], false),
+    ];
+    for (n, grants, online) in cases {
+        assert_eq!(
+            run_with_grants(&session, Agent, n, grants, online, "any"),
+            Ok(false),
+            "{n:?} {grants:?} {online}"
+        );
+        let (id, _) = run_request_id(&mut h);
+        answer(&h, &id, SecretRunAnswer::Deny).unwrap();
+    }
+}
+
+/// "Allow for this chat" needs secrets or folders: a run with neither has only the project's choice.
+#[test]
+fn allow_for_this_chat_of_a_run_with_neither_secrets_nor_folders_is_refused() {
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let session = started_session(&mut h);
+    assert_eq!(session.approve_run(&[], "d", observed()), Ok(false));
+    let (id, _) = run_request_id(&mut h);
+    assert!(answer(&h, &id, SecretRunAnswer::ForChat).is_err());
 }
 
 fn allowances_event(e: &AgentEvent) -> bool {
@@ -5188,12 +5386,14 @@ fn a_covered_run_names_its_tool_call_when_the_route_knows_it() {
             .approve_run_call(
                 Agent,
                 &names(&["A_TOKEN"]),
+                &[],
+                true,
                 "other",
                 observed(),
                 Some("call-9".into()),
                 Instant::now()
             )
-            .map(|a| matches!(a, crate::ipc::Approval::Granted)),
+            .map(|a| matches!(a, crate::ipc::Approval::Granted { .. })),
         Ok(true)
     );
     match h.next(CHAT, "secret-run-covered", covered_event) {
@@ -5904,7 +6104,8 @@ fn no_note(h: &Harness) {
 fn waiting(a: Result<Approval, String>) -> CardWaiter {
     match a {
         Ok(Approval::Waiting(w)) => w,
-        Ok(Approval::Granted) => panic!("granted, not waiting"),
+        Ok(Approval::Granted { .. }) => panic!("granted, not waiting"),
+        Ok(Approval::Held) => panic!("held, not waiting"),
         Err(e) => panic!("{e}"),
     }
 }
@@ -5917,10 +6118,32 @@ fn approve_call(
     session.approve_run_call(
         crate::ipc::ToolRoute::Agent,
         &names(n),
+        &[],
+        true,
         digest,
         observed(),
         None,
         Instant::now(),
+    )
+}
+
+/// [`approve_call`] as the call that owns the approval it waited for (its second pass or its
+/// continuation): it may spend a ticket a waiting call took.
+fn approve_owned(
+    session: &super::runner::Session,
+    n: &[&str],
+    digest: &str,
+) -> Result<Approval, String> {
+    session.approve_run_as(
+        crate::ipc::ToolRoute::Agent,
+        &names(n),
+        &[],
+        true,
+        digest,
+        observed(),
+        None,
+        Instant::now(),
+        true,
     )
 }
 
@@ -5938,10 +6161,10 @@ fn a_waiting_call_takes_the_answer_and_no_note_is_sent() {
         session.claim_secret_notes().is_empty(),
         "no note for a wait that took it"
     );
-    // the ticket is there for the call's second pass
+    // the ticket is there for the call's second pass (the owner of the approval it waited for)
     assert!(matches!(
-        approve_call(&session, &["JIRA_TOKEN"], "d"),
-        Ok(Approval::Granted)
+        approve_owned(&session, &["JIRA_TOKEN"], "d"),
+        Ok(Approval::Granted { .. })
     ));
     // a denial is the call's own answer
     let w = waiting(approve_call(&session, &["JIRA_TOKEN"], "d2"));
@@ -6023,6 +6246,104 @@ fn two_calls_on_one_card_share_a_denial_and_split_an_approval() {
         Waited::Answered(CardAnswer::Said { ok: false, .. })
     ));
     no_note(&h);
+}
+
+/// The waiter an expired in-call bound hands back is still registered: an answer just after the
+/// bound reaches it (the continuation's wait), and no "approved, call again" note is queued.
+#[test]
+fn an_answer_just_after_the_in_call_bound_reaches_the_kept_waiter_and_queues_no_note() {
+    use crate::agent::card_note::Told;
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    let w = session.wait_card("review-late", "skill_update", None);
+    let kept = tauri::async_runtime::block_on(w.wait_keeping(Duration::from_millis(20)))
+        .expect_err("nobody answered inside the bound");
+    let note = CardNote::Review {
+        tool: "skill_update".into(),
+        name: "jira".into(),
+        outcome: ReviewOutcome::Approved,
+    };
+    assert_eq!(
+        h.sessions.review_told("w", CHAT, "review-late", &note),
+        Told::Waiter
+    );
+    assert_eq!(waited(kept, 2000), Waited::Answered(CardAnswer::Approved));
+    assert_eq!(session.secret_note_count(), 0, "no note was queued");
+    no_note(&h);
+}
+
+/// The approval a waiting call took is that call's: a retry of the same request while it is held
+/// is told so and spends nothing, and the owner (its second pass, its continuation) spends it
+/// once. With no waiter, the ticket is the retry's.
+#[test]
+fn an_approval_a_waiting_call_took_is_held_for_it_and_a_retry_opens_no_second_card() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    let w = waiting(approve_call(&session, &["JIRA_TOKEN"], "d"));
+    let (id, _) = run_request_id(&mut h);
+    answer(&h, &id, SecretRunAnswer::Once).unwrap();
+    assert_eq!(waited(w, 2000), Waited::Answered(CardAnswer::Approved));
+    // the retry between the answer and the continuation
+    assert!(matches!(
+        approve_call(&session, &["JIRA_TOKEN"], "d"),
+        Ok(Approval::Held)
+    ));
+    let owned = |s: &super::runner::Session| {
+        s.approve_run_as(
+            crate::ipc::ToolRoute::Agent,
+            &names(&["JIRA_TOKEN"]),
+            &[],
+            true,
+            "d",
+            observed(),
+            None,
+            Instant::now(),
+            true,
+        )
+    };
+    assert!(matches!(owned(&session), Ok(Approval::Granted { .. })));
+    // one run: the ticket is spent, the owner's repeat asks again
+    assert!(matches!(owned(&session), Ok(Approval::Waiting(_))));
+    no_note(&h);
+}
+
+/// A run card whose continuation gave up closes with the expiry: the card is resolved, a later
+/// answer is refused as unknown and no fallback note is queued.
+#[test]
+fn an_expired_run_card_is_closed_and_a_later_answer_is_refused() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    let w = waiting(approve_call(&session, &["JIRA_TOKEN"], "d"));
+    let (id, _) = run_request_id(&mut h);
+    session.expire_run_card(&id);
+    h.next(
+        CHAT,
+        "card resolved",
+        |e| matches!(e, AgentEvent::SecretResolved { request_id, .. } if *request_id == id),
+    );
+    assert!(
+        answer(&h, &id, SecretRunAnswer::Once).is_err(),
+        "unknown request"
+    );
+    assert_eq!(session.secret_note_count(), 0);
+    no_note(&h);
+    drop(w);
+}
+
+/// Card A's continuation expiring does not close a newer card B of another call.
+#[test]
+fn an_expired_run_card_never_closes_a_newer_one() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    let a = waiting(approve_call(&session, &["JIRA_TOKEN"], "a"));
+    let (id_a, _) = run_request_id(&mut h);
+    assert_eq!(a.card(), Some(id_a.as_str()), "the waiter knows its card");
+    // another call's card replaces A's (A is settled), then A's continuation expires
+    let _b = waiting(approve_call(&session, &["JIRA_TOKEN"], "b"));
+    let (id_b, _) = run_request_id(&mut h);
+    session.expire_run_card(&id_a);
+    // B is still open: answering it works
+    assert!(answer(&h, &id_b, SecretRunAnswer::Deny).is_ok());
 }
 
 /// A caller that went away (its wait dropped: the socket closed) takes no answer: the approval
@@ -6644,6 +6965,7 @@ impl super::shell_gate::GateSource for TestGate {
                 links: Vec::new(),
                 place: "vault".into(),
                 online: false,
+                folders: Vec::new(),
             }],
             network_on: true,
         }
@@ -7504,4 +7826,222 @@ fn a_refused_status_question_is_asked_once_and_the_grace_still_ends_by_itself() 
         1,
         "asked once, not every half second"
     );
+}
+
+/// ADR 2026-12-04, addendum: what is approved is the REAL folder. The card shows the name it was
+/// asked for next to it, and an allowance made for one real folder never covers a link that now
+/// leads to another.
+#[test]
+fn the_card_shows_declared_and_real_and_an_allowance_is_of_the_real_folder() {
+    use crate::ipc::ToolRoute::Agent;
+    use crate::pysandbox::grants::{Folder, Mode};
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    h.sessions
+        .ports()
+        .set_approvals(Arc::new(FakeApprovals::default()));
+    let session = idle_session(&mut h);
+    let linked = |real: &str| {
+        vec![Folder {
+            folder: real.into(),
+            declared: Some("~/alias".into()),
+            mode: Mode::Read,
+            write_pending: false,
+            sockets: false,
+            has_socket: false,
+            hidden: vec![],
+            login_tokens: vec![],
+        }]
+    };
+    let run = |real: &str, digest: &str| {
+        session
+            .approve_run_call(
+                Agent,
+                &[],
+                &linked(real),
+                false,
+                digest,
+                observed(),
+                None,
+                Instant::now(),
+            )
+            .map(|a| matches!(a, crate::ipc::Approval::Granted { .. }))
+    };
+    assert_eq!(run("~/plain", "d1"), Ok(false));
+    // the card row has both names
+    let (id, shown) = match h.next(CHAT, "secret-run-request", |e| {
+        matches!(e, AgentEvent::SecretRunRequest { .. })
+    }) {
+        AgentEvent::SecretRunRequest {
+            request_id,
+            folders,
+            ..
+        } => (request_id, folders),
+        _ => unreachable!(),
+    };
+    assert_eq!(shown[0].folder, "~/plain");
+    assert_eq!(shown[0].declared.as_deref(), Some("~/alias"));
+    answer(&h, &id, SecretRunAnswer::ForChat).unwrap();
+    h.turn_finished(CHAT);
+    // the same real folder, any code: no card
+    assert_eq!(run("~/plain", "other"), Ok(true));
+    // the same name leading elsewhere now: a card
+    assert_eq!(run("~/elsewhere", "other"), Ok(false));
+}
+
+/// ADR 2026-12-04, addendum "The cards": the user may make a row stricter than the run asked
+/// (read and write to read-only), never wider. The ticket and the chat allowance keep the choice
+/// and hand it to every run they cover; anything that is not a folder that asked to write is
+/// ignored.
+#[test]
+fn the_cards_read_only_choice_reaches_the_ticket_and_the_chat_allowance() {
+    use crate::ipc::{Approval, ToolRoute::Agent};
+    use crate::pysandbox::grants::Mode;
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let port = Arc::new(FakeApprovals::default());
+    h.sessions.ports().set_approvals(port.clone());
+    let session = idle_session(&mut h);
+    let rows = folder_rows(&["~/cache rw", "~/data rw", "~/plain"]);
+    let ask = |digest: &str| {
+        session
+            .approve_run_call(
+                Agent,
+                &[],
+                &rows,
+                false,
+                digest,
+                observed(),
+                None,
+                Instant::now(),
+            )
+            .unwrap()
+    };
+    let open_id = |h: &mut Harness| match h.next(CHAT, "secret-run-request", |e| {
+        matches!(e, AgentEvent::SecretRunRequest { .. })
+    }) {
+        AgentEvent::SecretRunRequest { request_id, .. } => request_id,
+        _ => unreachable!(),
+    };
+    let ro = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    // Allow once: ~/data made read-only; a read-only row, a folder that is not in the request and a
+    // duplicate are ignored
+    assert!(matches!(ask("d1"), Approval::Waiting(_)));
+    let id = open_id(&mut h);
+    h.sessions
+        .answer_secret_run(
+            "w",
+            CHAT,
+            &id,
+            SecretRunAnswer::Once,
+            &ro(&["~/data", "~/data", "~/plain", "~/elsewhere"]),
+        )
+        .unwrap();
+    h.turn_finished(CHAT);
+    match ask("d1") {
+        Approval::Granted { read_only, .. } => assert_eq!(read_only, ["~/data"]),
+        Approval::Waiting(_) | Approval::Held => panic!("the ticket covers the call"),
+    }
+    // one use
+    assert!(matches!(ask("d1"), Approval::Waiting(_)));
+    let id = open_id(&mut h);
+    // Allow for this chat: the allowance keeps the choice and the line shows the chosen modes
+    h.sessions
+        .answer_secret_run("w", CHAT, &id, SecretRunAnswer::ForChat, &ro(&["~/cache"]))
+        .unwrap();
+    h.turn_finished(CHAT);
+    match ask("any other code") {
+        Approval::Granted { read_only, .. } => assert_eq!(read_only, ["~/cache"]),
+        Approval::Waiting(_) | Approval::Held => panic!("the chat allowance covers the run"),
+    }
+    // the native dialog was asked about the modes as chosen
+    assert_eq!(
+        port.chat_asked_grants.lock().last().unwrap().0,
+        ["~/cache", "~/data rw", "~/plain"]
+    );
+    let line = session.allowances();
+    assert_eq!(line.len(), 1);
+    let mode_of = |f: &str| line[0].folders.iter().find(|r| r.folder == f).unwrap().mode;
+    assert_eq!(mode_of("~/cache"), Mode::Read, "chosen");
+    assert_eq!(mode_of("~/data"), Mode::ReadWrite, "as asked");
+}
+
+/// Unix sockets are a snapshot, never a key (ADR 2026-12-04, verification V1): Allow sockets and
+/// then Allow is one card whose ticket carries the folder; an allowance made before sockets were
+/// allowed carries none, so a run under it is refused by the run itself ("ask again").
+#[test]
+fn an_approval_keeps_the_folders_that_had_sockets_when_the_user_answered() {
+    use crate::ipc::{Approval, ToolRoute::Agent};
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let port = Arc::new(FakeApprovals::default());
+    h.sessions.ports().set_approvals(port.clone());
+    let session = idle_session(&mut h);
+    let ask = |digest: &str| {
+        session
+            .approve_run_call(
+                Agent,
+                &[],
+                &folder_rows(&["~/docker", "~/plain"]),
+                false,
+                digest,
+                observed(),
+                None,
+                Instant::now(),
+            )
+            .unwrap()
+    };
+    let open_id = |h: &mut Harness| match h.next(CHAT, "secret-run-request", |e| {
+        matches!(e, AgentEvent::SecretRunRequest { .. })
+    }) {
+        AgentEvent::SecretRunRequest { request_id, .. } => request_id,
+        _ => unreachable!(),
+    };
+    // the card opens; the user presses Allow sockets (the store changes), then Allow once: one card
+    assert!(matches!(ask("d1"), Approval::Waiting(_)));
+    let id = open_id(&mut h);
+    port.choices.lock().sockets = vec!["~/docker".into()];
+    h.sessions
+        .answer_secret_run("w", CHAT, &id, SecretRunAnswer::Once, &[])
+        .unwrap();
+    h.turn_finished(CHAT);
+    match ask("d1") {
+        Approval::Granted { sockets, .. } => assert_eq!(sockets, ["~/docker"]),
+        Approval::Waiting(_) | Approval::Held => panic!("Allow sockets then Allow is one card"),
+    }
+    // an allowance made before sockets were allowed has none; the key is the same, so no new card,
+    // and the run is the one that refuses
+    port.choices.lock().sockets = vec![];
+    assert!(matches!(ask("d2"), Approval::Waiting(_)));
+    let id = open_id(&mut h);
+    h.sessions
+        .answer_secret_run("w", CHAT, &id, SecretRunAnswer::ForChat, &[])
+        .unwrap();
+    h.turn_finished(CHAT);
+    port.choices.lock().sockets = vec!["~/docker".into()];
+    match ask("any other code") {
+        Approval::Granted { sockets, .. } => {
+            assert!(sockets.is_empty(), "the allowance knew of no socket")
+        }
+        Approval::Waiting(_) | Approval::Held => {
+            panic!("the same request is covered by the allowance")
+        }
+    }
+    // the dialog of the chat allowance said what was approved
+    assert_eq!(
+        port.chat_asked_grants.lock().last().unwrap().0,
+        ["~/docker", "~/plain"]
+    );
+}
+
+/// Writing is never granted by the choice: a row that asked read-only has no write option, so
+/// nothing in `read_only` can widen it, and a request with no choice has none.
+#[test]
+fn a_read_only_choice_never_widens_a_run() {
+    use crate::pysandbox::grants::{chosen_read_only, with_read_only, Mode};
+    let rows = folder_rows(&["~/a rw", "~/b"]);
+    assert_eq!(
+        chosen_read_only(&rows, &["~/b".into(), "~/a".into()]),
+        ["~/a"]
+    );
+    let shown = with_read_only(&rows, &["~/a".into(), "~/b".into()]);
+    assert!(shown.iter().all(|r| r.mode == Mode::Read));
+    assert!(chosen_read_only(&rows, &[]).is_empty());
 }

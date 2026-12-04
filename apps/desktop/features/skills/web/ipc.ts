@@ -14,6 +14,7 @@ export type CardReason = wire.CardReason;
 export type ReviewAnswer = wire.ReviewAnswer;
 export type ReviewAnswered = wire.ReviewAnswered;
 export type Created = wire.Created;
+export type Folder = wire.Folder;
 export type Allowance = wire.Allowance;
 export type DiskSkill = wire.DiskSkill;
 export type SkillRow = wire.SkillRow;
@@ -31,6 +32,12 @@ export function skillsInventory(): Promise<Inventory> {
  *  Takes names only: a secret's typed value never travels with the live check. */
 export function skillsCheck(form: CheckDraft): Promise<Checked> {
   return commands.skillsCheck(form);
+}
+
+/** The form's folder lines resolved as a card shows them (the real folder, its mode, what is
+ *  hidden); rejects with the first line that breaks a rule. Writes nothing. */
+export function skillsFormFolders(lines: string[]): Promise<Folder[]> {
+  return commands.skillsFormFolders(lines);
 }
 
 /** Writes the skill (its secrets are names); answers the `SKILL.md` to open. */

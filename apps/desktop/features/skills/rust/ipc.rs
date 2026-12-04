@@ -15,7 +15,7 @@ use super::secrets::{self, AgentSecrets};
 use super::write::{self, Approved, Env, RunArgs, RunDecision, Write};
 use crate::ipc::{
     boxed, identity, BoxFuture, Call, CardAnswer, ChatHandle, IpcCommand, IpcError, ToolBinding,
-    VaultRule, Waited, CARD_COMMAND_TIMEOUT,
+    VaultRule, CARD_COMMAND_TIMEOUT,
 };
 use crate::pysandbox::app_run;
 use crate::pysandbox::secrets::{Approver, Denied, RunCall, SecretPairs};
@@ -140,6 +140,7 @@ fn with_env<T>(
     route: crate::ipc::ToolRoute,
     project: &Path,
     prompt: &dyn Fn() -> Result<(), String>,
+    owner: bool,
     f: impl FnOnce(&Env<'_>) -> T,
 ) -> Result<T, IpcError> {
     let auto = app
@@ -158,6 +159,7 @@ fn with_env<T>(
         route,
         project,
         prompt,
+        owner,
         auto,
         now: Instant::now(),
     };
@@ -177,7 +179,7 @@ enum Reviewed {
     Said { text: String, ok: bool },
     /// The user has not answered within the bound, or answered before the call looked: the first
     /// outcome (waiting) stands and the agent hears the answer as a note.
-    Pending,
+    Pending(crate::ipc::CardWaiter),
 }
 
 /// Waits on the review card `review_id` of this chat for at most [`CARD_WAIT`], on no thread. The
@@ -218,10 +220,12 @@ async fn wait_on_card(
         // (it is in the waiter): either way nothing is left to wait for
         Duration::ZERO
     };
-    match waiter.wait(limit).await {
-        Waited::Answered(CardAnswer::Approved) => Reviewed::Approved,
-        Waited::Answered(CardAnswer::Said { text, ok }) => Reviewed::Said { text, ok },
-        Waited::StillWaiting => Reviewed::Pending,
+    // the waiter that outlives the bound is handed back still registered: the call's continuation
+    // (`finish_later`) holds it, so the card is never without a waiter between the two
+    match waiter.wait_keeping(limit).await {
+        Ok(CardAnswer::Approved) => Reviewed::Approved,
+        Ok(CardAnswer::Said { text, ok }) => Reviewed::Said { text, ok },
+        Err(waiter) => Reviewed::Pending(waiter),
     }
 }
 
@@ -240,18 +244,38 @@ async fn write_waiting(call: Call) -> Result<Value, IpcError> {
     let tool_call = call.tool_call_id()?;
     let root = call.vault()?.root.clone();
     let call = Arc::new(call);
-    let pass = || {
+    let pass = |owner: bool| {
         let (call, handle) = (Arc::clone(&call), Arc::clone(&handle));
-        off_thread(move || write(&call, &handle, route))
+        off_thread(move || write(&call, &handle, route, owner))
     };
-    let first = pass().await?;
+    let first = match pass(false).await {
+        // a call that waited holds this approval and writes it: this one is told so
+        Err(e) if e.message == crate::ipc::CARD_HELD_TEXT => return Ok(said(true, &e.message)),
+        other => other?,
+    };
     let Some(id) = review_of(&first).map(str::to_string) else {
         return Ok(json!({ "outcome": first }));
     };
     match wait_for_review(&handle, &root, &id, &first.tool, tool_call).await {
-        Reviewed::Approved => Ok(json!({ "outcome": pass().await? })),
+        Reviewed::Approved => Ok(json!({ "outcome": pass(true).await? })),
         Reviewed::Said { text, ok } => Ok(said(ok, &text)),
-        Reviewed::Pending => Ok(json!({ "outcome": first })),
+        Reviewed::Pending(waiter) => {
+            // the call answers "still waiting"; the user's later answer writes the skill and the
+            // agent hears the written skill (writer-cards: the answer is the result)
+            let (tool, name) = (first.tool.clone(), first.name.clone());
+            let (call, handle_for_write) = (Arc::clone(&call), Arc::clone(&handle));
+            crate::ipc::finish_later(
+                &handle,
+                Some((waiter, review::PENDING_TTL)),
+                || {},
+                move || async move {
+                    let wrote =
+                        off_thread(move || write(&call, &handle_for_write, route, true)).await;
+                    late_write_text(&tool, &name, wrote)
+                },
+            );
+            Ok(json!({ "outcome": first }))
+        }
     }
 }
 
@@ -264,6 +288,7 @@ fn write(
     call: &Call,
     handle: &Arc<dyn ChatHandle>,
     route: crate::ipc::ToolRoute,
+    owner: bool,
 ) -> Result<Outcome, IpcError> {
     let args = args_of(
         call,
@@ -276,6 +301,7 @@ fn write(
             "place",
             "files",
             "secrets",
+            "paths",
         ],
     )?;
     let tool = args
@@ -295,6 +321,7 @@ fn write(
         route,
         &project,
         &|| handle.count_secret_prompt(),
+        owner,
         |env| write::handle_write(env, &root, w),
     )?
     .map_err(refused)
@@ -335,25 +362,16 @@ pub(crate) async fn run_checked(
     let app = running()?;
     // the project the run is in: a secret limited to other projects is refused here
     let project = handle.project();
-    let decide = || {
-        let (app, root, project, run, handle) = (
+    let decide = |owner: bool| {
+        decide_run(
             Arc::clone(&app),
             root.clone(),
             project.clone(),
             run.clone(),
             Arc::clone(&handle),
-        );
-        off_thread(move || {
-            with_env(
-                &app,
-                &handle.id(),
-                route,
-                &project,
-                &|| handle.count_secret_prompt(),
-                |env| write::handle_run(env, &root, run),
-            )?
-            .map_err(refused)
-        })
+            route,
+            owner,
+        )
     };
     let budget = crate::ipc::Budget::start(handle.tool_limit(route));
     // held from the start of the approved run to its answer: a caller that goes away in between
@@ -361,23 +379,50 @@ pub(crate) async fn run_checked(
     // told once
     let mut late: Option<crate::ipc::LateRun> = None;
     let outcome: Result<Value, IpcError> = async {
-        let mut decided = decide().await?;
+        let mut decided = match decide(false).await {
+            // a call that waited holds this approval and runs it: this one is told so
+            Err(e) if e.message == crate::ipc::CARD_HELD_TEXT => {
+                return Ok(said(true, &e.message))
+            }
+            other => other?,
+        };
         if let RunDecision::Review(outcome) = &decided {
             if let Some(id) = review_of(outcome).map(str::to_string) {
-                match wait_for_review(&handle, &root, &id, &outcome.tool, tool_call).await {
+                match wait_for_review(&handle, &root, &id, &outcome.tool, tool_call.clone()).await {
                     Reviewed::Approved => {
                         // the ticket is minted; a run that would not finish inside the shell's
-                        // limit is left for the agent's next call, which it takes
+                        // limit goes on after this call, and the agent hears its output
                         if !budget.covers(app_run::worst_case(
                             Duration::from_secs(crate::pysandbox::DEFAULT_TIMEOUT_SECS),
                             false,
                         )) {
-                            return Ok(said(true, &app_run::approved_call_again("skill_run")));
+                            let (host, root, project, run) =
+                                (host.clone(), root.clone(), project.clone(), run.clone());
+                            let (app, chat) = (Arc::clone(&app), Arc::clone(&handle));
+                            crate::ipc::finish_later(&handle, None, || {}, move || {
+                                late_run_text(host, app, root, project, run, chat, route)
+                            });
+                            return Ok(said(
+                                true,
+                                "The user approved this run. It would not finish inside the time this call has left, so it runs now in Writer and you get its output in a message: do not call again.",
+                            ));
                         }
-                        decided = decide().await?;
+                        decided = decide(true).await?;
                     }
                     Reviewed::Said { text, ok } => return Ok(said(ok, &text)),
-                    Reviewed::Pending => {}
+                    Reviewed::Pending(waiter) => {
+                        // the user's later approval runs the script and the agent hears the
+                        // output (writer-cards: the answer is the result)
+                        let (host, root, project, run) =
+                            (host.clone(), root.clone(), project.clone(), run.clone());
+                        let (app, chat) = (Arc::clone(&app), Arc::clone(&handle));
+                        crate::ipc::finish_later(
+                            &handle,
+                            Some((waiter, review::PENDING_TTL)),
+                || {},
+                            move || late_run_text(host, app, root, project, run, chat, route),
+                        );
+                    }
                 }
             }
         }
@@ -397,6 +442,89 @@ pub(crate) async fn run_checked(
     outcome
 }
 
+/// The skill's check for a run, off the async threads: approved (a ticket or an allowance
+/// covers it) or a review to open.
+async fn decide_run(
+    app: Arc<App>,
+    root: PathBuf,
+    project: PathBuf,
+    run: RunArgs,
+    handle: Arc<dyn ChatHandle>,
+    route: crate::ipc::ToolRoute,
+    owner: bool,
+) -> Result<RunDecision, IpcError> {
+    off_thread(move || {
+        with_env(
+            &app,
+            &handle.id(),
+            route,
+            &project,
+            &|| handle.count_secret_prompt(),
+            owner,
+            |env| write::handle_run(env, &root, run),
+        )?
+        .map_err(refused)
+    })
+    .await
+}
+
+/// A run the user approved after its call answered "still waiting" (or with no time left in
+/// it): decided again (the ticket is in place), run, and what the agent hears: the output.
+async fn late_run_text(
+    host: Arc<dyn crate::ipc::Host>,
+    app: Arc<App>,
+    root: PathBuf,
+    project: PathBuf,
+    run: RunArgs,
+    handle: Arc<dyn ChatHandle>,
+    route: crate::ipc::ToolRoute,
+) -> String {
+    let skill = run.skill.clone();
+    let ran = match decide_run(app, root.clone(), project.clone(), run, handle, route, true).await {
+        Ok(RunDecision::Approved(approved)) => execute(&host, root, project, *approved).await,
+        Ok(RunDecision::Review(_)) => {
+            return format!(
+                "The user approved the run of `{skill}` but it changed and needs a new review: call skill_run again."
+            )
+        }
+        Err(e) => Err(e),
+    };
+    match ran.map(|v| reply_of(&v)) {
+        Ok(Ok(reply)) => {
+            let (ok, text) = reply.rendered();
+            format!(
+                "The user approved the run of `{skill}`; it {}. Output:\n{}",
+                if ok { "succeeded" } else { "failed" },
+                app_run::capped(&text)
+            )
+        }
+        Ok(Err(_)) => {
+            format!("The run of `{skill}` finished in a shape this version does not know.")
+        }
+        Err(e) => format!(
+            "The user approved the run of `{skill}` but it did not run: {}",
+            e.message
+        ),
+    }
+}
+
+/// What the agent hears when the user approved a skill write after its call had answered "still
+/// waiting": the written skill, or why it was not written.
+fn late_write_text(tool: &str, name: &str, wrote: Result<Outcome, IpcError>) -> String {
+    match wrote {
+        Ok(o) if o.status == Status::Written => {
+            format!("The user approved {tool} of `{name}`. {}", o.sentence(None))
+        }
+        Ok(_) => format!(
+            "The user approved {tool} of `{name}` but it was not written: the call changed and needs a new review. Call it again."
+        ),
+        Err(e) => format!(
+            "The user approved {tool} of `{name}` but it was not written: {}",
+            e.message
+        ),
+    }
+}
+
 /// The run of an approved skill script (see [`run`]).
 async fn execute(
     host: &Arc<dyn crate::ipc::Host>,
@@ -408,6 +536,16 @@ async fn execute(
         code: approved.code.clone(),
         dependencies: String::new(),
         files: approved.files.clone(),
+        // the folders as the card resolved them: the run resolves them again and goes on only
+        // when they are the same real folders
+        grants: approved
+            .folders
+            .iter()
+            .map(crate::pysandbox::grants::Folder::line)
+            .collect(),
+        approved_folders: Some(crate::pysandbox::grants::keys(&approved.folders)),
+        approved_sockets: Some(approved.sockets.clone()),
+        allowed: Default::default(),
         args: approved.args.clone(),
         staged_digest: Some(approved.staged.clone()),
         timeout: Duration::from_secs(crate::pysandbox::DEFAULT_TIMEOUT_SECS),
@@ -431,8 +569,9 @@ async fn execute(
     )
     .await?;
     log::info!(
-        "skill run finished: secrets={}, online={}",
+        "skill run finished: secrets={}, folders={}, online={}",
         approved.secrets.len(),
+        approved.folders.len(),
         approved.online
     );
     let mut line = app_run::answer(report.succeeded(), &report.render());
@@ -586,6 +725,8 @@ pub(crate) mod tests {
             waited: Mutex<Vec<String>>,
             signals: Mutex<Vec<crate::ipc::card_wait::CardSignal>>,
             limit_ms: Mutex<u64>,
+            /// What the agent heard as the outcome of a call that had answered "still waiting".
+            late: Mutex<Vec<String>>,
         }
 
         impl ChatHandle for WaitChat {
@@ -615,6 +756,9 @@ pub(crate) mod tests {
             }
             fn card_wait(&self) -> Duration {
                 Duration::from_millis(*self.limit_ms.lock().unwrap())
+            }
+            fn note_late(&self, text: String) {
+                self.late.lock().unwrap().push(text);
             }
             fn count_secret_prompt(&self) -> Result<(), String> {
                 Ok(())
@@ -714,7 +858,7 @@ pub(crate) mod tests {
                 None,
                 || false,
             ));
-            assert!(matches!(got, Reviewed::Pending));
+            assert!(matches!(got, Reviewed::Pending(_)));
             assert!(started.elapsed() < Duration::from_secs(5));
         }
 
@@ -760,10 +904,25 @@ pub(crate) mod tests {
                     allow,
                     false,
                     Instant::now(),
+                    &[],
                 )
                 .unwrap();
+            // a wait that ended (the call answered "still waiting") has no receiver left
             for tx in h.chat.signals.lock().unwrap().drain(..) {
-                tx.send(to_call.clone()).unwrap();
+                let _ = tx.send(to_call.clone());
+            }
+        }
+
+        /// Waits until the agent has heard `n` late outcomes.
+        fn until_told(h: &WaitHost, n: usize) -> Vec<String> {
+            let start = Instant::now();
+            loop {
+                let told = h.chat.late.lock().unwrap().clone();
+                if told.len() >= n {
+                    return told;
+                }
+                assert!(start.elapsed().as_secs() < 20, "the agent was not told");
+                std::thread::sleep(Duration::from_millis(5));
             }
         }
 
@@ -808,7 +967,8 @@ pub(crate) mod tests {
             assert!(!h.vault.join(".agents/skills/wait-no").exists());
         }
 
-        /// Past the bound the answer is the first outcome ("waiting"), the review stays open.
+        /// Past the bound the answer is the first outcome ("waiting"), the review stays open and
+        /// the call's own waiter is kept by its continuation (to write when the user answers).
         #[test]
         fn past_the_bound_the_call_answers_with_the_review_and_it_stays_open() {
             let (_d, h) = fixture(30);
@@ -817,7 +977,11 @@ pub(crate) mod tests {
                 panic!("an outcome");
             };
             assert_eq!(o.status, Status::Review);
+            let (_, text) = Reply::Outcome(o.clone()).rendered();
+            assert!(text.contains("Do not call it again"), "{text}");
             let id = o.review_id.expect("a review id");
+            // one registration: the call's own waiter is handed to its continuation, never
+            // registered again
             assert_eq!(
                 h.chat.waited.lock().unwrap().as_slice(),
                 std::slice::from_ref(&id)
@@ -825,6 +989,157 @@ pub(crate) mod tests {
             assert!(review::global()
                 .get(&id, &h.vault, Some("chat-w"), Instant::now())
                 .is_ok());
+        }
+
+        /// writer-cards: a skill approved after the wait is still written, once, and the agent
+        /// hears the written skill (never "call it again").
+        #[test]
+        fn a_review_approved_after_the_wait_writes_the_skill_once_and_tells_the_agent() {
+            let (_d, h) = fixture(30);
+            let v = create(&h, "wait-later").join().unwrap().unwrap();
+            let Reply::Outcome(o) = reply_of(&v).unwrap() else {
+                panic!("an outcome");
+            };
+            let id = o.review_id.expect("a review id");
+            let skill = h.vault.join(".agents/skills/wait-later/SKILL.md");
+            assert!(!skill.exists(), "nothing is written before the answer");
+            answer(&h, &id, true, CardAnswer::Approved);
+            let told = until_told(&h, 1);
+            assert!(
+                told[0].contains("Created skill wait-later") && told[0].contains("approved"),
+                "{told:?}"
+            );
+            assert!(!told[0].contains("call it again"), "{told:?}");
+            assert!(skill.is_file());
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(
+                h.chat.late.lock().unwrap().len(),
+                1,
+                "written and told once"
+            );
+        }
+
+        /// A refusal after the wait is told as the refusal and nothing is written.
+        #[test]
+        fn a_review_denied_after_the_wait_is_told_and_writes_nothing() {
+            let (_d, h) = fixture(30);
+            let v = create(&h, "wait-later-no").join().unwrap().unwrap();
+            let Reply::Outcome(o) = reply_of(&v).unwrap() else {
+                panic!("an outcome");
+            };
+            let line = "The user denied skill_create of `wait-later-no`; don't retry it, ask them what they want instead.";
+            answer(
+                &h,
+                &o.review_id.expect("a review id"),
+                false,
+                CardAnswer::Said {
+                    text: line.into(),
+                    ok: false,
+                },
+            );
+            assert_eq!(until_told(&h, 1), [line]);
+            assert!(!h.vault.join(".agents/skills/wait-later-no").exists());
+        }
+
+        /// The approval a waiting call took is its own: a retry between the answer and the
+        /// continuation is told so (no write, no second card), then the continuation writes once
+        /// and the agent hears it once.
+        #[test]
+        fn a_retry_between_the_answer_and_the_continuation_gives_one_write_and_one_note() {
+            let (_d, h) = fixture(30);
+            let v = create(&h, "wait-held").join().unwrap().unwrap();
+            let Reply::Outcome(o) = reply_of(&v).unwrap() else {
+                panic!("an outcome");
+            };
+            let id = o.review_id.expect("a review id");
+            // the user approves: the ticket is minted (held for the waiting call) and the
+            // continuation has not yet been signalled
+            review::global()
+                .answer(
+                    &id,
+                    &h.vault,
+                    Some("chat-w".into()),
+                    true,
+                    false,
+                    Instant::now(),
+                    &[],
+                )
+                .unwrap();
+            let retry = create(&h, "wait-held").join().unwrap().unwrap();
+            let Reply::Said { ok, text } = reply_of(&retry).unwrap() else {
+                panic!("a line, not a review");
+            };
+            assert!(ok && text == crate::ipc::CARD_HELD_TEXT, "{text}");
+            assert!(!h.vault.join(".agents/skills/wait-held/SKILL.md").exists());
+            assert_eq!(h.chat.waited.lock().unwrap().len(), 1, "no second card");
+            // the continuation takes the answer: one write, one note
+            for tx in h.chat.signals.lock().unwrap().drain(..) {
+                let _ = tx.send(CardAnswer::Approved);
+            }
+            let told = until_told(&h, 1);
+            assert!(told[0].contains("Created skill wait-held"), "{told:?}");
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(h.chat.late.lock().unwrap().len(), 1);
+            // the answer path releases a ticket nobody took: the agent's own retry spends it
+            let v = create(&h, "wait-released").join().unwrap().unwrap();
+            let Reply::Outcome(o) = reply_of(&v).unwrap() else {
+                panic!("an outcome");
+            };
+            let id = o.review_id.expect("a review id");
+            review::global()
+                .answer(
+                    &id,
+                    &h.vault,
+                    Some("chat-w".into()),
+                    true,
+                    false,
+                    Instant::now(),
+                    &[],
+                )
+                .unwrap();
+            review::global().release(&id);
+            let again = create(&h, "wait-released").join().unwrap().unwrap();
+            let Reply::Outcome(o) = reply_of(&again).unwrap() else {
+                panic!("an outcome");
+            };
+            assert_eq!(o.status, Status::Written);
+        }
+
+        /// A review nobody answers: the continuation tells the agent it expired and writes nothing.
+        #[test]
+        fn a_review_that_expires_unanswered_is_told_and_writes_nothing() {
+            let (_d, h) = fixture(30);
+            let handle: Arc<dyn ChatHandle> = h.chat.clone();
+            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let r = Arc::clone(&ran);
+            let waiter = handle.wait_card("r-expire", "skill_update", None);
+            tauri::async_runtime::block_on(async {
+                crate::ipc::finish_later(
+                    &handle,
+                    Some((waiter, Duration::from_millis(30))),
+                    || {},
+                    move || async move {
+                        r.store(true, std::sync::atomic::Ordering::SeqCst);
+                        String::new()
+                    },
+                );
+            });
+            assert_eq!(until_told(&h, 1), [crate::ipc::CARD_EXPIRED_TEXT]);
+            assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+        }
+
+        /// The agent repeating the call while its card is open opens no second card.
+        #[test]
+        fn the_same_call_again_while_the_card_is_open_is_the_same_card() {
+            let (_d, h) = fixture(30);
+            let first = create(&h, "wait-twice").join().unwrap().unwrap();
+            let second = create(&h, "wait-twice").join().unwrap().unwrap();
+            let id = |v: &Value| match reply_of(v).unwrap() {
+                Reply::Outcome(o) => o.review_id,
+                _ => None,
+            };
+            assert!(id(&first).is_some());
+            assert_eq!(id(&first), id(&second));
         }
     }
 
@@ -923,11 +1238,13 @@ pub(crate) mod tests {
                     review_id: None,
                     update: false,
                 },
+                sockets: vec![],
                 code: code.into(),
                 args: vec![],
                 files: vec![],
                 staged: String::new(),
                 secrets: secrets.iter().map(|s| s.to_string()).collect(),
+                folders: Vec::new(),
                 online,
             }
         }

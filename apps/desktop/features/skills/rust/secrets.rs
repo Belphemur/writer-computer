@@ -97,6 +97,12 @@ impl<R: Runtime> Allowances for AppAllow<R> {
     fn mark_trust_seeded(&self) -> Result<(), String> {
         self.store()?.mark_trust_seeded()
     }
+
+    fn folder_choices(&self) -> crate::pysandbox::grants::Choices {
+        self.store()
+            .map(|s| Allowances::folder_choices(&*s))
+            .unwrap_or_default()
+    }
 }
 
 /// The allowances as a [`crate::vault_events::Follower`]: a failure is a warning without a path.

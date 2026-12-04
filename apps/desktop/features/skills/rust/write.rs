@@ -17,6 +17,7 @@ use super::run_allow::{self, Allowances};
 use super::secrets::AgentSecrets;
 use super::trust;
 use crate::agent::skills::{self, DiskSkill};
+use crate::pysandbox::grants;
 use crate::skills_run::{self, Script};
 use crate::skills_spec;
 use crate::skills_state;
@@ -46,6 +47,9 @@ pub struct Env<'a> {
     /// asked once when a review card that names secrets not stored yet is created, so a skill tool
     /// cannot open cards past the limits of a request card or into a muted chat.
     pub prompt: &'a dyn Fn() -> Result<(), String>,
+    /// The call owns the approval it waited for (its second pass, or its continuation): only it
+    /// may spend a ticket a waiting call took; any other is told so (`HELD`).
+    pub owner: bool,
     /// `agent.skills.auto-create` is `automatic`.
     pub auto: bool,
     pub now: Instant,
@@ -96,6 +100,8 @@ impl Write {
         let name = required(args, "name")?.trim().to_string();
         let files = files_of(args)?;
         let secrets = text(args, "secrets")?.map(skills_spec::parse_secrets);
+        // the folders it asks for: lines of the one grammar, judged by the validator when planned
+        let paths = text(args, "paths")?.map(crate::pysandbox::file_list);
         match tool {
             "skill_create" => Ok(Write::Create(Draft {
                 place,
@@ -104,6 +110,7 @@ impl Write {
                 body: required(args, "body")?.to_string(),
                 files,
                 secrets: secrets.unwrap_or_default(),
+                paths: paths.unwrap_or_default(),
                 agent_made: true,
             })),
             "skill_update" => Ok(Write::Update(Update {
@@ -113,6 +120,7 @@ impl Write {
                 body: text(args, "body")?.map(str::to_string),
                 files,
                 secrets,
+                paths,
             })),
             other => Err(format!("{other} is not a skill write")),
         }
@@ -140,7 +148,7 @@ fn place_text(p: &Place) -> String {
     }
 }
 
-fn preview_of(w: &Write, plan: &Plan) -> Preview {
+fn preview_of(w: &Write, plan: &Plan, folders: Vec<crate::pysandbox::grants::Folder>) -> Preview {
     let mut files = vec![ReviewFile {
         path: "SKILL.md".into(),
         text: plan.skill_md.clone(),
@@ -157,6 +165,7 @@ fn preview_of(w: &Write, plan: &Plan) -> Preview {
         folder: plan.dir_rel.clone(),
         files,
         secrets: plan.secrets.clone(),
+        folders,
         hints: plan.hints.iter().map(|h| h.message.clone()).collect(),
         args: Vec::new(),
         reads: Vec::new(),
@@ -185,7 +194,8 @@ fn outcome_of(w: &Write, plan: &Plan, status: Status, review_id: Option<String>)
 /// May the call skip the card: automatic mode, a skill the agent made (a create, or an update to
 /// one it made), and every secret it names already stored (only the user can type a value).
 fn skips_the_card(env: &Env<'_>, plan: &Plan) -> bool {
-    if !env.auto || plan.user_written {
+    // a skill that declares folders of the home folder always asks: only the user chooses them
+    if !env.auto || plan.user_written || !plan.folders.is_empty() {
         return false;
     }
     !names_unstored(env, &plan.secrets)
@@ -221,27 +231,65 @@ fn submit_review(
         .submit(root, env.chat, digest, preview, always, env.now))
 }
 
+/// A request whose approval a waiting call took belongs to that call: a repeat is told so and
+/// opens no second card (`crate::ipc::CARD_HELD_TEXT`, which the socket's handler turns into the
+/// call's answer).
+fn held_check(env: &Env<'_>, root: &Path, digest: &str) -> Result<(), String> {
+    if !env.owner && env.reviews.is_held(root, digest, Some(env.chat), env.now) {
+        return Err(crate::ipc::CARD_HELD_TEXT.to_string());
+    }
+    Ok(())
+}
+
 /// A `skill_create` or `skill_update`: written, or waiting for the user. A finding or a place that
 /// is not allowed is the error text the agent reads, and nothing is written.
 pub fn handle_write(env: &Env<'_>, root: &Path, w: Write) -> Result<Outcome, String> {
-    let plan = match &w {
+    let plan = plan_of(root, &w)?;
+    // the folders it declares, as they are on disk now: a line that breaks a rule is the error the
+    // agent reads, and the card shows the real folders with the picker
+    let rows = resolve_lines(env, root, &plan.folders)
+        .map_err(|why| format!("`{}` was not written: {why}", plan.name))?;
+    let digest = plan.digest();
+    held_check(env, root, &digest)?;
+    if let Some(super::review::Choice { read_only, .. }) =
+        env.reviews.consume(root, &digest, Some(env.chat), env.now)
+    {
+        // what the user left of what was asked: only a stricter mode, never a wider one
+        let chosen = grants::chosen_read_only(&rows, &read_only);
+        let plan = if chosen.is_empty() {
+            plan
+        } else {
+            let lines = grants::downgraded_lines(&plan.folders, &rows, &chosen);
+            plan.with_folders(lines).map_err(|e| e.to_string())?
+        };
+        return write_out(&w, &plan);
+    }
+    if skips_the_card(env, &plan) {
+        return write_out(&w, &plan);
+    }
+    let trust = write_trust(env, root, &plan);
+    let id = submit_review(env, root, &digest, preview_of(&w, &plan, rows), trust)?;
+    Ok(outcome_of(&w, &plan, Status::Review, Some(id)))
+}
+
+fn plan_of(root: &Path, w: &Write) -> Result<Plan, String> {
+    match w {
         Write::Create(d) => skills_store::plan_create(root, d),
         Write::Update(u) => skills_store::plan_update(root, u),
     }
-    .map_err(|e| e.to_string())?;
-    let digest = plan.digest();
-    if env.reviews.consume(root, &digest, Some(env.chat), env.now) || skips_the_card(env, &plan) {
-        skills_store::apply(&plan).map_err(|e| e.to_string())?;
-        log::info!(
-            "skill {} by the agent: {} secret(s) named",
-            if plan.update { "updated" } else { "created" },
-            plan.secrets.len()
-        );
-        return Ok(outcome_of(&w, &plan, Status::Written, None));
-    }
-    let trust = write_trust(env, root, &plan);
-    let id = submit_review(env, root, &digest, preview_of(&w, &plan), trust)?;
-    Ok(outcome_of(&w, &plan, Status::Review, Some(id)))
+    .map_err(|e| e.to_string())
+}
+
+/// Writes an approved plan: the files, and the outcome the agent reads.
+fn write_out(w: &Write, plan: &Plan) -> Result<Outcome, String> {
+    skills_store::apply(plan).map_err(|e| e.to_string())?;
+    log::info!(
+        "skill {} by the agent: {} secret(s) named, {} folder(s) declared",
+        if plan.update { "updated" } else { "created" },
+        plan.secrets.len(),
+        plan.folders.len()
+    );
+    Ok(outcome_of(w, plan, Status::Written, None))
 }
 
 /// What approving the card of a write trusts, minted now from what the card shows and never from
@@ -249,7 +297,8 @@ pub fn handle_write(env: &Env<'_>, root: &Path, w: Write) -> Result<Outcome, Str
 /// and `scripts/`. A skill that is trusted as it is keeps its other files trusted (the card shows
 /// only what changes); any other file the skill has is not on the card, so it stays unapproved.
 fn write_trust(env: &Env<'_>, root: &Path, plan: &Plan) -> Option<run_allow::Grant> {
-    if !plan.secrets.is_empty() {
+    // a skill that names secrets, or declares folders of the home folder, is never trusted silently
+    if !plan.secrets.is_empty() || !plan.folders.is_empty() {
         return None;
     }
     let mut files = skills_run::Manifest::new();
@@ -310,7 +359,17 @@ impl RunArgs {
                 .filter(|p| !p.is_empty())
                 .map(str::to_string),
             files: match text(args, "files")? {
-                Some(raw) => crate::pysandbox::file_list(raw),
+                Some(raw) => {
+                    let files = crate::pysandbox::file_list(raw);
+                    // a skill's folders are its own, from `metadata.writer-files`: never a call's
+                    if files
+                        .iter()
+                        .any(|f| crate::pysandbox::grants::is_grant_line(f))
+                    {
+                        return Err("files= names files of the vault: a skill's folders of the home folder come from its metadata.writer-files, never from the call".into());
+                    }
+                    files
+                }
                 None => Vec::new(),
             },
         })
@@ -334,6 +393,15 @@ pub struct Approved {
     pub staged: String,
     /// The skill's own `metadata.writer-secrets`, never ones the agent names.
     pub secrets: Vec<String>,
+    /// The skill's own `metadata.writer-files`, resolved when the run was decided (the real
+    /// folder, the name when it was a link, the mode), never ones the agent names. The run
+    /// resolves them again and refuses to go on if they are other folders.
+    /// With the modes the user chose on the card (a folder made read-only is read-only here); the
+    /// approval and the allowance were of the declared ones.
+    pub folders: Vec<crate::pysandbox::grants::Folder>,
+    /// The real folders that had unix sockets allowed when the user approved (the card's answer or
+    /// the "Always allow" record): the run refuses a folder allowed sockets since.
+    pub sockets: Vec<String>,
     /// The skill declares `metadata.writer-network: online`.
     pub online: bool,
 }
@@ -415,7 +483,7 @@ fn shown_files(
         path: script.rel.clone(),
         text: script.text.clone(),
     }];
-    if let (false, Some(covered)) = (matches!(reason, trust::CardReason::Secrets { .. }), covered) {
+    if let (false, Some(covered)) = (reason.guarded(), covered) {
         files.extend(
             covered
                 .iter()
@@ -436,6 +504,11 @@ fn shown_files(
 /// script a Python file inside its folder.
 pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecision, String> {
     let (skill, dir) = find_skill(env, root, &run)?;
+    // the skill's folders of the home folder, as they are on disk now: refused here, before a
+    // card, when one breaks a rule or is gone (the run checks them again). The card, the digest
+    // and an "Always allow" are of these real folders, so a link re-pointed asks again.
+    let folders = resolve_folders(env, root, &skill)?;
+    let folder_keys = crate::pysandbox::grants::keys(&folders);
     let script: Script = skills_run::resolve_script(&dir, &run.script)?;
     // the bytes of every file the run reads, as the run will stage them
     let staged = crate::pysandbox::inputs_digest(
@@ -446,7 +519,12 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     )
     .map_err(|e| e.to_string())?;
     // what an "Always allow" covers; `None` when the skill cannot be read whole: it asks every time
-    let hash = skills_run::skill_hash(&dir, &script, &staged);
+    let bound = if folders.is_empty() {
+        staged.clone()
+    } else {
+        format!("{staged}\0{}", folder_keys.join("\n"))
+    };
+    let hash = skills_run::skill_hash(&dir, &script, &bound);
     // the skill's files once, as the card will show them and as the trust will be minted from them
     let covered = skills_run::covered_files(&dir);
     // the script on the card is the one hashed: one read, or the call is refused
@@ -486,7 +564,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     let shell = env.route == crate::ipc::ToolRoute::Shell;
     let digest = crate::plugin_store::sha256_hex(
         format!(
-            "run\0{}\0{}\0{}\0{}\0{staged}\0{}\0{online}\0{}\0{shell}\0{}",
+            "run\0{}\0{}\0{}\0{}\0{staged}\0{}\0{online}\0{}\0{shell}\0{}\0{}",
             skill.dir,
             script.rel,
             script.text.len(),
@@ -494,21 +572,40 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
             skill.secrets.join(" "),
             serde_json::to_string(&run.args).unwrap_or_default(),
             content.as_deref().unwrap_or("-"),
+            folder_keys.join("\n"),
         )
         .as_bytes(),
     );
+    held_check(env, root, &digest)?;
     let key = run_allow::key(root, &skill.dir);
-    let card = trust::needs_card(
+    let mut card = trust::needs_card(
         env.allow,
         &key,
         &skill.secrets,
+        &skill.folders,
         content.as_deref(),
         hash.as_deref(),
         env.route,
     );
-    let approved = card.is_none() || env.reviews.consume(root, &digest, Some(env.chat), env.now);
-    if let (false, Some(reason)) = (approved, card) {
-        let secrets_card = matches!(reason, trust::CardReason::Secrets { .. });
+    // an "Always allow" holds the real folders and modes the user approved: what the skill resolves
+    // to now must be those (a link re-pointed, a folder allowed sockets since), else a card
+    if card.is_none() && !folders.is_empty() && !record_holds(env, &key, &folders) {
+        card = Some(if skill.secrets.is_empty() {
+            trust::CardReason::Folders
+        } else {
+            trust::CardReason::Secrets {
+                names: skill.secrets.clone(),
+            }
+        });
+    }
+    // approved by an "Always allow" (its record holds the modes the user chose) or by the ticket of
+    // a card (it holds the folders the user made read-only); `None`: the card is needed
+    let choice = match card {
+        None => Some(recorded_choice(env, &key, &folders)),
+        Some(_) => env.reviews.consume(root, &digest, Some(env.chat), env.now),
+    };
+    if let (None, Some(reason)) = (&choice, card) {
+        let guarded_card = reason.guarded();
         let preview = Preview {
             kind: "run".into(),
             tool: "skill_run".into(),
@@ -517,6 +614,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
             folder: skill.dir.clone(),
             files: shown_files(&script, covered.as_ref(), &reason),
             secrets: skill.secrets.clone(),
+            folders: folders.clone(),
             hints: Vec::new(),
             args: run.args.clone(),
             reads: run.files.clone(),
@@ -527,9 +625,10 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
         // what an approval records: for a skill without secrets, the trust of the files this card
         // shows; for a skill with secrets, the "Always allow" the user may tick (never on the shell)
         let always = preview.run.as_ref().is_some_and(|c| c.always);
-        let grant = if secrets_card {
-            hash.filter(|_| always)
-                .map(|h| run_allow::grant(root, &skill.dir, &h, &skill.secrets))
+        let grant = if guarded_card {
+            hash.filter(|_| always).map(|h| {
+                run_allow::guarded_grant(root, &skill.dir, &h, &skill.secrets, &folder_keys)
+            })
         } else {
             manifest.map(|m| run_allow::trust_grant(root, &skill.dir, &m))
         };
@@ -539,6 +638,8 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
             Some(id),
         ))));
     }
+    // `choice` is `Some` here: a card was needed and answered, or none was
+    let choice = choice.unwrap_or_default();
     Ok(RunDecision::Approved(Box::new(Approved {
         outcome: outcome(Status::Ran, None),
         code: script.text.clone(),
@@ -546,8 +647,90 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
         files: run.files.clone(),
         staged,
         secrets: skill.secrets.clone(),
+        folders: crate::pysandbox::grants::with_read_only(&folders, &choice.read_only),
+        sockets: choice.sockets,
         online,
     })))
+}
+
+/// Does the "Always allow" of the skill at `key` hold exactly the folders it resolves to now: the
+/// same real folders, the same sockets, and for each a mode no wider than the skill's (the user
+/// may have chosen read-only for one that asks to write)?
+fn record_holds(env: &Env<'_>, key: &str, folders: &[crate::pysandbox::grants::Folder]) -> bool {
+    use crate::pysandbox::grants::{Folder, Mode};
+    let Some(run) = env.allow.runs().ok().and_then(|mut m| m.remove(key)) else {
+        return false;
+    };
+    let kept: Vec<Folder> = run.folders.iter().map(|k| Folder::from_key(k)).collect();
+    kept.len() == folders.len()
+        && folders.iter().all(|f| {
+            kept.iter().any(|k| {
+                k.folder == f.folder
+                    // sockets allowed since the approval are another approval; ones the user took
+                    // away since are no widening
+                    && (k.sockets || !f.sockets)
+                    && (k.mode == f.mode || (k.mode == Mode::Read && f.mode == Mode::ReadWrite))
+            })
+        })
+}
+
+/// What an "Always allow" of the skill at `key` holds beyond what the skill declares: the folders
+/// it holds as read-only though the skill declares them with write (the user chose that when they
+/// allowed it), and the folders that had unix sockets allowed when they did (the snapshot). The
+/// record's folders say both.
+fn recorded_choice(
+    env: &Env<'_>,
+    key: &str,
+    folders: &[crate::pysandbox::grants::Folder],
+) -> super::review::Choice {
+    use crate::pysandbox::grants::{Folder, Mode};
+    let Some(run) = env.allow.runs().ok().and_then(|mut m| m.remove(key)) else {
+        return Default::default();
+    };
+    let kept: Vec<Folder> = run.folders.iter().map(|k| Folder::from_key(k)).collect();
+    let read_only = folders
+        .iter()
+        .filter(|f| f.mode == Mode::ReadWrite)
+        .filter(|f| {
+            kept.iter()
+                .any(|k| k.folder == f.folder && k.mode == Mode::Read)
+        })
+        .map(|f| f.folder.clone())
+        .collect();
+    let sockets = folders
+        .iter()
+        .filter(|f| kept.iter().any(|k| k.folder == f.folder && k.sockets))
+        .map(|f| f.folder.clone())
+        .collect();
+    super::review::Choice { read_only, sockets }
+}
+
+/// The folders `skill` declares, resolved now with every rule (`pysandbox::grants`): the home
+/// folder, Writer's own folders and the vault are where they really are. Empty for a skill with
+/// none, which needs no home folder.
+fn resolve_folders(
+    env: &Env<'_>,
+    root: &Path,
+    skill: &DiskSkill,
+) -> Result<Vec<crate::pysandbox::grants::Folder>, String> {
+    resolve_lines(env, root, &skill.folders)
+        .map_err(|why| format!("`{}` was not run: {why}", skill.name))
+}
+
+/// The lines of a `metadata.writer-files`, resolved on disk now (the card of a run and of a write
+/// show the same rows). A line that breaks a rule or leads nowhere is the error.
+fn resolve_lines(
+    env: &Env<'_>,
+    root: &Path,
+    lines: &[String],
+) -> Result<Vec<crate::pysandbox::grants::Folder>, String> {
+    super::core::resolve_lines(
+        root,
+        env.home,
+        env.data_dir,
+        &env.allow.folder_choices(),
+        lines,
+    )
 }
 
 #[cfg(test)]
@@ -561,6 +744,8 @@ mod tests {
         _t: tempfile::TempDir,
         root: std::path::PathBuf,
         data: tempfile::TempDir,
+        /// The user's home folder of the test, with a few folders a skill may be granted.
+        home: tempfile::TempDir,
         reviews: Reviews,
         secrets: Recording,
         allow: super::super::manifests::WithManifests<crate::plugin_secrets::PluginSecrets>,
@@ -571,8 +756,13 @@ mod tests {
             let t = tempfile::tempdir().unwrap();
             let root = t.path().canonicalize().unwrap();
             let data = tempfile::tempdir().unwrap();
+            let home = tempfile::tempdir().unwrap();
+            for d in [".aws/sso/cache", ".kube"] {
+                fs::create_dir_all(home.path().join(d)).unwrap();
+            }
             Fixture {
                 _t: t,
+                home,
                 root,
                 reviews: Reviews::default(),
                 secrets: Recording::default(),
@@ -593,7 +783,7 @@ mod tests {
         fn env_in<'a>(&'a self, auto: bool, chat: &'a str) -> Env<'a> {
             Env {
                 data_dir: Some(self.data.path()),
-                home: None,
+                home: Some(self.home.path()),
                 secrets: &self.secrets,
                 allow: &self.allow,
                 reviews: &self.reviews,
@@ -601,6 +791,8 @@ mod tests {
                 route: crate::ipc::ToolRoute::Agent,
                 project: Path::new("/vault"),
                 prompt: &|| Ok(()),
+                // the tests that approve and call again are the call that owns the approval
+                owner: true,
                 auto,
                 now: Instant::now(),
             }
@@ -623,7 +815,15 @@ mod tests {
         // the app records what an approval returns (`core::answer_review`)
         let g = f
             .reviews
-            .answer(id, &f.root, Some("c1".into()), true, false, Instant::now())
+            .answer(
+                id,
+                &f.root,
+                Some("c1".into()),
+                true,
+                false,
+                Instant::now(),
+                &[],
+            )
             .unwrap();
         if let Some(g) = g {
             f.allow.allow(&g).unwrap();
@@ -859,7 +1059,15 @@ mod tests {
         // Always allow: recorded for this content
         let rec = f
             .reviews
-            .answer(&id, &f.root, Some("c1".into()), true, true, Instant::now())
+            .answer(
+                &id,
+                &f.root,
+                Some("c1".into()),
+                true,
+                true,
+                Instant::now(),
+                &[],
+            )
             .unwrap()
             .expect("a run offers it");
         f.allow.allow(&rec).unwrap();
@@ -912,6 +1120,7 @@ mod tests {
                 true,
                 true,
                 Instant::now(),
+                &[],
             )
             .unwrap()
             .expect("a run offers Always allow");
@@ -1065,6 +1274,7 @@ mod tests {
                 true,
                 false,
                 Instant::now(),
+                &[],
             )
             .unwrap();
         match handle_run(&f.env(false), &f.root, run_args("net")).unwrap() {
@@ -1144,6 +1354,7 @@ mod tests {
                 true,
                 true,
                 Instant::now(),
+                &[],
             )
             .unwrap()
     }
@@ -1332,6 +1543,7 @@ mod tests {
                 true,
                 false,
                 Instant::now(),
+                &[],
             )
             .unwrap();
         if let Some(g) = g {
@@ -1586,5 +1798,457 @@ mod tests {
             ))
             .unwrap();
         assert!(approved(&f, Agent, run_args("tool")));
+    }
+
+    // ---- folders of the home folder (ADR 2026-12-04) -----------------------------------------
+
+    /// Front matter for a skill that declares folders: `writer-files` is one line per folder.
+    /// `paths` (requested folders): a card with a row for each, never skipped in automatic mode;
+    /// what is written is the user's choice, never wider than asked; the retry with the same
+    /// arguments is the same review whatever was chosen.
+    #[test]
+    fn requested_paths_are_a_card_with_rows_and_only_the_users_choice_is_written() {
+        let f = Fixture::new();
+        let args = |paths: &str| {
+            let mut a = create_args("aws-report", "");
+            a.insert("paths".into(), json!(paths));
+            a
+        };
+        let want = "~/.aws/sso/cache rw\n~/.kube";
+        let w = || Write::parse("skill_create", &args(want)).unwrap();
+        // automatic mode does not skip it
+        let first = handle_write(&f.env(true), &f.root, w()).unwrap();
+        assert_eq!(first.status, Status::Review);
+        assert!(!f.root.join(".agents").exists());
+        let id = first.review_id.clone().unwrap();
+        let card = f
+            .reviews
+            .get(&id, &f.root, Some("c1"), Instant::now())
+            .unwrap();
+        assert_eq!(
+            card.folders.iter().map(|r| r.key()).collect::<Vec<_>>(),
+            ["~/.aws/sso/cache rw", "~/.kube"]
+        );
+        // the user makes the cache read-only
+        f.reviews
+            .answer(
+                &id,
+                &f.root,
+                Some("c1".into()),
+                true,
+                false,
+                Instant::now(),
+                &["~/.aws/sso/cache".into(), "~/.kube".into()],
+            )
+            .unwrap();
+        let done = handle_write(&f.env(true), &f.root, w()).unwrap();
+        assert_eq!(done.status, Status::Written);
+        let md = fs::read_to_string(f.root.join(".agents/skills/aws-report/SKILL.md")).unwrap();
+        let parsed = skills_spec::check("aws-report", &md, true).parsed.unwrap();
+        assert_eq!(
+            parsed.folders(),
+            ["~/.aws/sso/cache", "~/.kube"],
+            "read-only now, and ~/.kube was never writable: {md}"
+        );
+    }
+
+    #[test]
+    fn an_update_with_paths_replaces_them_and_without_keeps_them_and_a_bad_path_is_the_error() {
+        let f = Fixture::new();
+        let mut a = create_args("aws-report", "");
+        a.insert("paths".into(), json!("~/.kube"));
+        let w = Write::parse("skill_create", &a).unwrap();
+        let o = handle_write(&f.env(false), &f.root, w.clone()).unwrap();
+        answer_ok(&f, &o);
+        handle_write(&f.env(false), &f.root, w).unwrap();
+        let md_of = |f: &Fixture| {
+            fs::read_to_string(f.root.join(".agents/skills/aws-report/SKILL.md")).unwrap()
+        };
+        assert!(md_of(&f).contains("~/.kube"));
+        // an update that names no paths leaves them as they are
+        let keep = json!({"name": "aws-report", "description": "Does it better. Use when asked."});
+        let keep = Write::parse("skill_update", keep.as_object().unwrap()).unwrap();
+        let o = handle_write(&f.env(false), &f.root, keep.clone()).unwrap();
+        assert_eq!(o.status, Status::Review);
+        answer_ok(&f, &o);
+        handle_write(&f.env(false), &f.root, keep).unwrap();
+        assert!(md_of(&f).contains("~/.kube"));
+        // paths replaces them
+        let swap = json!({"name": "aws-report", "paths": "~/.aws/sso/cache"});
+        let swap = Write::parse("skill_update", swap.as_object().unwrap()).unwrap();
+        let o = handle_write(&f.env(false), &f.root, swap.clone()).unwrap();
+        answer_ok(&f, &o);
+        handle_write(&f.env(false), &f.root, swap).unwrap();
+        let md = md_of(&f);
+        assert!(
+            md.contains(".aws/sso/cache") && !md.contains("~/.kube"),
+            "{md}"
+        );
+        // a path the rules refuse, or one that is not there, is the error the agent reads
+        for bad in ["~/.ssh", "~/missing", "/etc"] {
+            let mut a = create_args("other", "");
+            a.insert("paths".into(), json!(bad));
+            let e = handle_write(
+                &f.env(false),
+                &f.root,
+                Write::parse("skill_create", &a).unwrap(),
+            )
+            .unwrap_err();
+            assert!(!e.is_empty(), "{bad}");
+        }
+        assert!(!f.root.join(".agents/skills/other").exists());
+    }
+
+    fn folders(lines: &str) -> String {
+        format!(
+            "metadata:\n  writer-files: {}\n",
+            serde_json::to_string(lines).unwrap()
+        )
+    }
+
+    #[test]
+    fn a_skill_with_folders_asks_with_a_row_for_each_and_is_never_trusted_silently() {
+        use super::super::trust::CardReason;
+        use crate::ipc::ToolRoute::{Agent, Shell};
+        let f = Fixture::new();
+        skill_with_script(
+            &f,
+            "aws",
+            &folders("~/.aws/sso/cache rw\n~/.aws"),
+            "print(1)\n",
+        );
+        // trusting the files as they are (what a switch or an approved write does) is no use here
+        let all = skills_run::covered_files(&f.root.join(".agents/skills/aws")).unwrap();
+        f.allow
+            .allow(&run_allow::trust_grant(
+                &f.root,
+                ".agents/skills/aws",
+                &skills_run::manifest_of(&all),
+            ))
+            .unwrap();
+        let (preview, card) = card_of(&f, decision(&f, Agent, run_args("aws")));
+        assert_eq!(
+            crate::pysandbox::grants::keys(&preview.folders),
+            ["~/.aws", "~/.aws/sso/cache rw"]
+        );
+        assert_eq!(card.reason, CardReason::Folders);
+        assert!(card.always, "Always allow is offered on the agent's route");
+        // the shell's card has none, like a skill with secrets
+        let (_, shell) = card_of(&f, decision(&f, Shell, run_args("aws")));
+        assert!(!shell.always);
+        // an approval of the card is for this run only: the next one asks again
+        let o = review_outcome(decision(&f, Agent, run_args("aws")));
+        approve(&f, &o);
+        assert!(approved(&f, Agent, run_args("aws")), "the ticket");
+        assert!(!approved(&f, Agent, run_args("aws")), "spent");
+    }
+
+    #[test]
+    fn a_folder_made_read_only_on_the_card_is_read_only_in_the_run_and_in_the_allowance() {
+        use crate::ipc::ToolRoute::Agent;
+        use crate::pysandbox::grants::{keys, Mode};
+        let f = Fixture::new();
+        skill_with_script(
+            &f,
+            "aws",
+            &folders("~/.aws/sso/cache rw\n~/.aws"),
+            "print(1)\n",
+        );
+        let modes = |a: &Approved| a.folders.iter().map(|r| r.mode).collect::<Vec<_>>();
+        let answer = |o: &Outcome, always: bool, read_only: &[String]| {
+            f.reviews
+                .answer(
+                    o.review_id.as_deref().unwrap(),
+                    &f.root,
+                    Some("c1".into()),
+                    true,
+                    always,
+                    Instant::now(),
+                    read_only,
+                )
+                .unwrap()
+        };
+        let cache = "~/.aws/sso/cache".to_string();
+        // the ticket keeps the choice: the run's folders carry it, the approval was of the request
+        let o = review_outcome(decision(&f, Agent, run_args("aws")));
+        // a folder that asked read-only, and one that is not on the card, are ignored
+        answer(
+            &o,
+            false,
+            &[cache.clone(), "~/.aws".into(), "~/other".into()],
+        );
+        let a = match decision(&f, Agent, run_args("aws")) {
+            RunDecision::Approved(a) => *a,
+            RunDecision::Review(_) => panic!("the ticket approves the retry"),
+        };
+        assert_eq!(keys(&a.folders), ["~/.aws", "~/.aws/sso/cache"]);
+        assert_eq!(modes(&a), [Mode::Read, Mode::Read]);
+        // an answer with no choice is the request as it was (write kept)
+        let o = review_outcome(decision(&f, Agent, run_args("aws")));
+        answer(&o, false, &[]);
+        let RunDecision::Approved(a) = decision(&f, Agent, run_args("aws")) else {
+            panic!("the ticket approves the retry")
+        };
+        assert_eq!(keys(&a.folders), ["~/.aws", "~/.aws/sso/cache rw"]);
+        // "Always allow" records the chosen modes, and the next run (no card) applies them
+        let o = review_outcome(decision(&f, Agent, run_args("aws")));
+        let rec = answer(&o, true, std::slice::from_ref(&cache)).expect("Always allow");
+        assert_eq!(rec.run.folders, ["~/.aws", "~/.aws/sso/cache"]);
+        f.allow.allow(&rec).unwrap();
+        let RunDecision::Approved(a) = decision(&f, Agent, run_args("aws")) else {
+            panic!("always allowed")
+        };
+        assert_eq!(keys(&a.folders), ["~/.aws", "~/.aws/sso/cache"]);
+        // an allowance recorded with write keeps write
+        let o = review_outcome({
+            skill_with_script(&f, "aws", &folders("~/.aws/sso/cache rw"), "print(2)\n");
+            decision(&f, Agent, run_args("aws"))
+        });
+        let rec = answer(&o, true, &[]).expect("Always allow");
+        assert_eq!(rec.run.folders, ["~/.aws/sso/cache rw"]);
+        f.allow.allow(&rec).unwrap();
+        let RunDecision::Approved(a) = decision(&f, Agent, run_args("aws")) else {
+            panic!("always allowed")
+        };
+        assert_eq!(keys(&a.folders), ["~/.aws/sso/cache rw"]);
+    }
+
+    #[test]
+    fn always_allow_of_a_skill_with_folders_holds_until_its_grants_change() {
+        use crate::ipc::ToolRoute::{Agent, Shell};
+        let f = Fixture::new();
+        skill_with_script(&f, "aws", &folders("~/.aws"), "print(1)\n");
+        let o = review_outcome(decision(&f, Agent, run_args("aws")));
+        let rec = f
+            .reviews
+            .answer(
+                o.review_id.as_deref().unwrap(),
+                &f.root,
+                Some("c1".into()),
+                true,
+                true,
+                Instant::now(),
+                &[],
+            )
+            .unwrap()
+            .expect("a skill with folders offers Always allow");
+        assert_eq!(rec.run.folders, ["~/.aws"]);
+        assert!(rec.run.secrets.is_empty());
+        f.allow.allow(&rec).unwrap();
+        // listed as an "Always allow" in Settings, though it names no secret
+        let listed = f.allow.list(&f.root).unwrap();
+        assert_eq!(listed[0].folders.len(), 1);
+        assert_eq!(listed[0].folders[0].key(), "~/.aws");
+        let a = match decision(&f, Agent, run_args("aws")) {
+            RunDecision::Approved(a) => *a,
+            RunDecision::Review(_) => panic!("always allowed"),
+        };
+        assert_eq!(crate::pysandbox::grants::keys(&a.folders), ["~/.aws"]);
+        // never on the shell
+        assert!(!approved(&f, Shell, run_args("aws")));
+        // another set of folders is another skill to the allowance: it asks again
+        for changed in [
+            folders("~/.aws\n~/.aws/sso/cache rw"),
+            folders("~/.aws\n~/.kube"),
+        ] {
+            skill_with_script(&f, "aws", &changed, "print(1)\n");
+            assert!(!approved(&f, Agent, run_args("aws")), "{changed}");
+        }
+        // and back: the allowance was bound to the earlier text, which is no longer there
+        skill_with_script(&f, "aws", &folders("~/.aws"), "print(1)\n");
+        assert!(approved(&f, Agent, run_args("aws")));
+    }
+
+    /// An "Always allow" holds real folders: a link re-pointed to another folder, and a record whose
+    /// folders are not what the skill resolves to, both ask again (re-review N7).
+    #[cfg(unix)]
+    #[test]
+    fn a_re_pointed_link_and_a_record_of_other_folders_ask_again() {
+        use crate::ipc::ToolRoute::Agent;
+        use crate::pysandbox::grants::{Folder, Mode};
+        let f = Fixture::new();
+        let home = f.home.path();
+        fs::create_dir_all(home.join("one")).unwrap();
+        fs::create_dir_all(home.join("two")).unwrap();
+        std::os::unix::fs::symlink(home.join("one"), home.join("link")).unwrap();
+        skill_with_script(&f, "linked", &folders("~/link"), "print(1)\n");
+        let o = review_outcome(decision(&f, Agent, run_args("linked")));
+        let rec = f
+            .reviews
+            .answer(
+                o.review_id.as_deref().unwrap(),
+                &f.root,
+                Some("c1".into()),
+                true,
+                true,
+                Instant::now(),
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rec.run.folders,
+            ["~/one"],
+            "the record holds the real folder"
+        );
+        f.allow.allow(&rec).unwrap();
+        assert!(approved(&f, Agent, run_args("linked")));
+        // the same name now leads to another folder
+        fs::remove_file(home.join("link")).unwrap();
+        std::os::unix::fs::symlink(home.join("two"), home.join("link")).unwrap();
+        assert!(
+            !approved(&f, Agent, run_args("linked")),
+            "a card, not a run"
+        );
+
+        // the record itself: the same real folders, sockets and no wider a mode, or it does not hold
+        let key = run_allow::key(&f.root, ".agents/skills/linked");
+        let row = |k: &str| Folder::from_key(k);
+        let env = f.env(false);
+        let hold = |kept: &[&str], now: &[Folder]| {
+            let mut grant = rec.clone();
+            grant.run.folders = kept.iter().map(|k| k.to_string()).collect();
+            f.allow.allow(&grant).unwrap();
+            record_holds(&env, &key, now)
+        };
+        assert!(hold(&["~/two"], &[row("~/two")]));
+        assert!(!hold(&["~/one"], &[row("~/two")]), "another folder");
+        assert!(
+            !hold(&["~/two", "~/one"], &[row("~/two")]),
+            "an extra one kept"
+        );
+        assert!(
+            !hold(&["~/two"], &[row("~/two"), row("~/one")]),
+            "a new one"
+        );
+        // the user may have made a write-asking folder read-only; never the other way round
+        assert!(hold(&["~/two"], &[row("~/two rw")]));
+        assert!(!hold(&["~/two rw"], &[row("~/two")]));
+        assert_eq!(row("~/two rw").mode, Mode::ReadWrite);
+        // allowing sockets since is another approval
+        assert!(!hold(&["~/two"], &[row("~/two +sockets")]));
+        assert!(hold(&["~/two +sockets"], &[row("~/two +sockets")]));
+    }
+
+    #[test]
+    fn a_folder_a_skill_may_not_have_is_not_a_valid_skill_and_a_missing_one_refuses_at_card_time() {
+        let f = Fixture::new();
+        for bad in [
+            "~/.ssh",
+            "~/.aws\n~/.config/gh rw",
+            "~",
+            "~/a/../.ssh",
+            "/etc",
+        ] {
+            skill_with_script(&f, "aws", &folders(bad), "print(1)\n");
+            let e = handle_run(&f.env(false), &f.root, run_args("aws"))
+                .err()
+                .unwrap();
+            assert!(e.contains("on and valid"), "{bad}: {e}");
+        }
+        // a valid declaration whose folder is not there: no card is made
+        skill_with_script(&f, "aws", &folders("~/not-there"), "print(1)\n");
+        let e = handle_run(&f.env(false), &f.root, run_args("aws"))
+            .err()
+            .unwrap();
+        assert!(
+            e.contains("does not exist") && e.contains("`aws` was not run"),
+            "{e}"
+        );
+        assert!(
+            !e.contains(&*f.home.path().to_string_lossy()),
+            "no path in {e}"
+        );
+        // and with no home folder at all
+        skill_with_script(&f, "aws", &folders("~/.aws"), "print(1)\n");
+        let no_home = Env {
+            home: None,
+            ..f.env(false)
+        };
+        assert!(handle_run(&no_home, &f.root, run_args("aws")).is_err());
+        // a link out of the home folder is refused by its real path
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc", f.home.path().join("etc-link")).unwrap();
+            skill_with_script(&f, "aws", &folders("~/etc-link"), "print(1)\n");
+            assert!(handle_run(&f.env(false), &f.root, run_args("aws")).is_err());
+        }
+    }
+
+    #[test]
+    fn a_skill_with_folders_and_secrets_names_both_and_a_plain_skill_has_no_folders() {
+        use super::super::trust::CardReason;
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        skill_with_script(
+            &f,
+            "both",
+            "metadata:\n  writer-secrets: \"API_KEY\"\n  writer-files: \"~/.kube\"\n",
+            "print(1)\n",
+        );
+        let (p, card) = card_of(&f, decision(&f, Agent, run_args("both")));
+        assert_eq!(crate::pysandbox::grants::keys(&p.folders), ["~/.kube"]);
+        assert!(matches!(card.reason, CardReason::Secrets { .. }));
+        skill_with_script(&f, "plain", "", "print(1)\n");
+        let (p, _) = card_of(&f, decision(&f, Agent, run_args("plain")));
+        assert!(p.folders.is_empty());
+    }
+
+    /// The card, the digest and an "Always allow" are of the REAL folder: a link that leads
+    /// somewhere else now is another folder, so the recorded allowance no longer covers the run.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_re_pointed_after_always_allow_asks_again_and_the_card_shows_both_names() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        let home = f.home.path().canonicalize().unwrap();
+        for d in ["first", "second"] {
+            fs::create_dir_all(home.join(d)).unwrap();
+        }
+        std::os::unix::fs::symlink(home.join("first"), home.join("alias")).unwrap();
+        skill_with_script(&f, "aws", &folders("~/alias"), "print(1)\n");
+        let o = review_outcome(decision(&f, Agent, run_args("aws")));
+        let (p, _) = card_of(&f, decision(&f, Agent, run_args("aws")));
+        assert_eq!(p.folders[0].folder, "~/first");
+        assert_eq!(p.folders[0].declared.as_deref(), Some("~/alias"));
+        let rec = f
+            .reviews
+            .answer(
+                o.review_id.as_deref().unwrap(),
+                &f.root,
+                Some("c1".into()),
+                true,
+                true,
+                Instant::now(),
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.run.folders, ["~/first"], "the real folder is recorded");
+        f.allow.allow(&rec).unwrap();
+        assert!(approved(&f, Agent, run_args("aws")));
+        // re-pointed: the same SKILL.md, another folder
+        fs::remove_file(home.join("alias")).unwrap();
+        std::os::unix::fs::symlink(home.join("second"), home.join("alias")).unwrap();
+        assert!(!approved(&f, Agent, run_args("aws")));
+        let (p, _) = card_of(&f, decision(&f, Agent, run_args("aws")));
+        assert_eq!(p.folders[0].folder, "~/second");
+    }
+
+    #[test]
+    fn skill_run_files_never_takes_a_folder_of_the_home_folder() {
+        let args = |files: &str| -> Map<String, Value> {
+            json!({"skill": "aws", "script": "scripts/run.py", "files": files})
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        assert!(RunArgs::parse(&args("a.csv")).is_ok());
+        for bad in ["~/.aws", "a.csv\n~/.aws/sso/cache rw", "~"] {
+            let e = RunArgs::parse(&args(bad)).unwrap_err();
+            assert!(e.contains("metadata.writer-files"), "{bad}: {e}");
+        }
+        // a vault file that merely starts with ~ is a file
+        assert!(RunArgs::parse(&args("~$draft.docx")).is_ok());
     }
 }

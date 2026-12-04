@@ -20,6 +20,10 @@ pub const MAX_SKILL_FILE_BYTES: usize = 64 * 1024;
 
 /// The metadata key that lists the secrets a skill's script needs, by name, separated by spaces.
 pub const SECRETS_KEY: &str = "writer-secrets";
+/// The metadata key that lists the folders of the user's home a skill's script is granted (ADR
+/// 2026-12-04), one per line: `~/.aws` or `~/.aws/sso/cache rw`. The grammar and the rules are
+/// `pysandbox::grants`, the one validator.
+pub const FILES_KEY: &str = "writer-files";
 /// The metadata key (and its value) that marks a skill the agent wrote.
 pub const CREATED_BY_KEY: &str = "writer-created-by";
 pub const CREATED_BY_AGENT: &str = "agent";
@@ -83,10 +87,32 @@ impl Parsed {
         )
     }
 
+    /// The folders the skill declares (`metadata.writer-files`) as lines (`~/.aws`,
+    /// `~/.aws/sso/cache rw`), sorted; empty when none, or when a line breaks a rule (which
+    /// [`check`] reports, and the skill is then not loaded).
+    pub fn folders(&self) -> Vec<String> {
+        files_of(&self.metadata)
+            .map(|lines| crate::pysandbox::grants::texts(&lines))
+            .unwrap_or_default()
+    }
+
     /// The agent wrote it (`metadata.writer-created-by: agent`).
     pub fn created_by_agent(&self) -> bool {
         self.metadata.get(CREATED_BY_KEY).map(String::as_str) == Some(CREATED_BY_AGENT)
     }
+}
+
+/// The grants of `metadata.writer-files`: one per line, the one grammar of `pysandbox::grants`.
+fn files_of(
+    metadata: &BTreeMap<String, String>,
+) -> Result<Vec<crate::pysandbox::grants::GrantLine>, String> {
+    crate::pysandbox::grants::parse_lines(
+        metadata
+            .get(FILES_KEY)
+            .map(String::as_str)
+            .unwrap_or("")
+            .lines(),
+    )
 }
 
 /// Names separated by whitespace, each once, in order.
@@ -364,6 +390,22 @@ pub fn check(folder: &str, text: &str, has_scripts: bool) -> Report {
             ),
         ));
     }
+    // the folders a script is granted: checked here, where they are declared, with the rules the
+    // card and the run check again
+    if let Err(why) = files_of(&metadata) {
+        findings.push(Finding::error(
+            "folder-grant",
+            Some("metadata"),
+            // the refusal names the folder as normalised; a long one is cut, never echoed whole
+            format!(
+                "writer-files: {}.",
+                why.chars()
+                    .take(200)
+                    .collect::<String>()
+                    .trim_end_matches('.')
+            ),
+        ));
+    }
     if !has_scripts && !findings.iter().any(Finding::is_error) {
         findings.push(Finding {
             severity: Severity::Hint,
@@ -396,16 +438,22 @@ fn quoted(s: &str) -> String {
 }
 
 /// The metadata of a skill Writer writes: `base` (what the file already had, for an update) with
-/// the two keys Writer owns set from `secrets` and `created_by_agent`.
+/// the keys Writer owns set from `secrets`, `folders` (lines of `metadata.writer-files`) and
+/// `created_by_agent`.
 pub fn metadata_with(
     base: &BTreeMap<String, String>,
     secrets: &[String],
+    folders: &[String],
     created_by_agent: bool,
 ) -> BTreeMap<String, String> {
     let mut meta = base.clone();
     meta.remove(SECRETS_KEY);
+    meta.remove(FILES_KEY);
     if !secrets.is_empty() {
         meta.insert(SECRETS_KEY.into(), secrets.join(" "));
+    }
+    if !folders.is_empty() {
+        meta.insert(FILES_KEY.into(), folders.join("\n"));
     }
     if created_by_agent {
         meta.insert(CREATED_BY_KEY.into(), CREATED_BY_AGENT.into());
@@ -449,6 +497,7 @@ pub fn patch_text(
     description: Option<&str>,
     body: Option<&str>,
     secrets: Option<&[String]>,
+    folders: Option<&[String]>,
 ) -> Result<String, String> {
     use crate::index::patch;
     use serde_json::Value;
@@ -458,7 +507,10 @@ pub fn patch_text(
             .map_err(|e| e.to_string())?;
     }
     if let Some(list) = secrets {
-        text = patch_secrets(&text, list)?;
+        text = patch_metadata(&text, SECRETS_KEY, &list.join(" "))?;
+    }
+    if let Some(lines) = folders {
+        text = patch_metadata(&text, FILES_KEY, &lines.join("\n"))?;
     }
     if let Some(b) = body {
         let span = crate::index::frontmatter::fm_span(&text)
@@ -485,29 +537,28 @@ pub fn patch_text(
     Ok(text)
 }
 
-/// Sets, replaces or removes `metadata.writer-secrets`, adding the `metadata:` block when the
-/// file has none.
-fn patch_secrets(text: &str, secrets: &[String]) -> Result<String, String> {
+/// Sets, replaces or removes (an empty `value`) one `metadata` key Writer owns, adding the
+/// `metadata:` block when the file has none.
+fn patch_metadata(text: &str, name: &str, value: &str) -> Result<String, String> {
     use crate::index::patch;
     use serde_json::Value;
     let has_metadata = patch::read_property(text, "metadata")
         .map_err(|e| e.to_string())?
         .is_some();
-    let key = format!("metadata.{SECRETS_KEY}");
+    let key = format!("metadata.{name}");
     let has_key = has_metadata
         && patch::read_property(text, &key)
             .map(|p| p.is_some())
             .unwrap_or(false);
-    if secrets.is_empty() {
+    if value.is_empty() {
         return if has_key {
             patch::remove_property(text, &key).map_err(|e| e.to_string())
         } else {
             Ok(text.to_string())
         };
     }
-    let value = secrets.join(" ");
     if has_metadata {
-        return patch::set_property(text, &key, &Value::String(value), None)
+        return patch::set_property(text, &key, &Value::String(value.to_string()), None)
             .map_err(|e| e.to_string());
     }
     let span = crate::index::frontmatter::fm_span(text)
@@ -516,8 +567,8 @@ fn patch_secrets(text: &str, secrets: &[String]) -> Result<String, String> {
     let mut out = text[..span.fm_end].to_string();
     out.push_str(&format!(
         "metadata:{eol}  {}: {}{eol}",
-        quoted(SECRETS_KEY),
-        quoted(&value)
+        quoted(name),
+        quoted(value)
     ));
     out.push_str(&text[span.fm_end..]);
     Ok(out)
@@ -569,6 +620,7 @@ mod tests {
         let meta = metadata_with(
             &BTreeMap::new(),
             &["JIRA_TOKEN".into(), "JIRA_SITE".into()],
+            &[],
             true,
         );
         let t = render(
@@ -590,7 +642,7 @@ mod tests {
     fn an_update_keeps_the_other_metadata_and_the_agent_mark() {
         let t = "---\nname: a\ndescription: d\nmetadata:\n  author: me\n  writer-created-by: agent\n---\n\nbody\n";
         let p = check("a", t, true).parsed.unwrap();
-        let meta = metadata_with(&p.metadata, &["X_KEY".to_string()], false);
+        let meta = metadata_with(&p.metadata, &["X_KEY".to_string()], &[], false);
         let out = render("a", "d", &meta, &p.body);
         let again = check("a", &out, true);
         assert!(again.findings.is_empty(), "{:?} in {out}", again.findings);
@@ -599,6 +651,44 @@ mod tests {
         assert!(q.created_by_agent());
         assert_eq!(q.secrets(), ["X_KEY"]);
         assert_eq!(q.body.trim(), "body");
+    }
+
+    #[test]
+    fn the_folders_a_skill_declares_are_read_with_the_one_grammar() {
+        let text = |files: &str| {
+            render(
+                "x",
+                "Does a thing. Use when asked.",
+                &BTreeMap::from([(FILES_KEY.to_string(), files.to_string())]),
+                "Body.",
+            )
+        };
+        let ok = check("x", &text("~/.kube\n~/.aws/sso/cache rw\n~/.aws"), true);
+        assert!(!ok.has_errors(), "{:?}", ok.findings);
+        assert_eq!(
+            ok.parsed.unwrap().folders(),
+            ["~/.aws", "~/.aws/sso/cache rw", "~/.kube"]
+        );
+        for bad in [
+            "~/.ssh",
+            "~/.config/gh rw",
+            "~",
+            "~/a/../b",
+            "/etc",
+            "elsewhere",
+        ] {
+            let r = check("x", &text(bad), true);
+            assert!(r.has_errors(), "{bad}");
+            assert_eq!(r.findings[0].code, "folder-grant", "{bad}");
+            // an invalid declaration grants nothing
+            assert!(r.parsed.unwrap().folders().is_empty(), "{bad}");
+        }
+        // no declaration, no folders
+        assert!(check("x", &text(""), true)
+            .parsed
+            .unwrap()
+            .folders()
+            .is_empty());
     }
 
     #[test]

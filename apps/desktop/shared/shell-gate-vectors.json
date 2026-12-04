@@ -17,6 +17,13 @@
         "links": [],
         "place": "vault",
         "online": true
+      },
+      {
+        "dir": "/v/.agents/skills/aws",
+        "links": [],
+        "place": "vault",
+        "online": false,
+        "folders": ["~/.aws", "~/.aws/sso/cache rw"]
       }
     ],
     "networkOn": true,
@@ -34,6 +41,16 @@
         "kind": "rewrite",
         "command": "writer skill_run skill=x script=scripts/run.py",
         "note": "Ran x's scripts/run.py with skill_run (Writer's Python sandbox; offline).",
+        "rest": "allow"
+      }
+    },
+    {
+      "name": "skill: a skill with folders carries them in the note, the run itself gets them from the skill",
+      "input": "python3 .agents/skills/aws/scripts/run.py",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer skill_run skill=aws script=scripts/run.py",
+        "note": "Ran aws's scripts/run.py with skill_run (Writer's Python sandbox; offline). It has the skill's folders ~/.aws, ~/.aws/sso/cache rw (asked in the app).",
         "rest": "allow"
       }
     },

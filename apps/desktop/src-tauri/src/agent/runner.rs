@@ -36,6 +36,7 @@ use crate::features::points::Points;
 use crate::features::scope::{CancelToken, Spawner};
 use crate::ipc::card_wait::CardSignal;
 use crate::ipc::{Approval, CardAnswer, CardWaiter};
+use crate::pysandbox::grants::{self, Folder};
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -236,6 +237,10 @@ pub(crate) const TICKET_TTL: Duration = Duration::from_secs(600);
 struct OpenRun {
     request_id: String,
     names: Vec<String>,
+    /// The folders of the home folder the run reads (the real folder and its mode, sorted, ADR
+    /// 2026-12-04) and whether it has the network: what the card shows and an allowance is keyed on.
+    folders: Vec<Folder>,
+    online: bool,
     digest: String,
     /// The call came by the agent's shell: no standing approval covers it.
     via_shell: bool,
@@ -245,6 +250,16 @@ struct OpenRun {
 struct Ticket {
     key: String,
     expires: Instant,
+    /// The real folders the user made read-only on the card (stricter than the request): the run
+    /// that consumes the ticket gets them as read-only.
+    read_only: Vec<String>,
+    /// The real folders that had unix sockets allowed when the user answered (after the native
+    /// dialog of "Allow sockets"): the snapshot a run under the ticket is held to.
+    sockets: Vec<String>,
+    /// A live call that waited on the card took the approval: the ticket is that call's to spend
+    /// (its continuation or its second pass), and a retry of the same request is told so instead
+    /// of spending it ([`Approval::Held`]). Released when no call took the answer.
+    held: bool,
 }
 
 /// What the card says when "Always allow" could not be remembered: a declined confirmation, or the
@@ -266,40 +281,75 @@ fn run_key(names: &[String], digest: &str) -> String {
     format!("{}\u{0}{digest}", sorted_names(names).join(","))
 }
 
-/// Consumes the ticket for `key` when one is there and not expired; expired ones are dropped.
-fn take_ticket(tickets: &mut Vec<Ticket>, key: &str, now: Instant) -> bool {
+/// Consumes the ticket for `key` when one is there and not expired (its read-only folders are the
+/// answer); expired ones are dropped.
+fn take_ticket(
+    tickets: &mut Vec<Ticket>,
+    key: &str,
+    now: Instant,
+) -> Option<(Vec<String>, Vec<String>)> {
     tickets.retain(|t| t.expires > now);
-    match tickets.iter().position(|t| t.key == key) {
-        Some(i) => {
-            tickets.remove(i);
-            true
-        }
-        None => false,
-    }
+    let i = tickets.iter().position(|t| t.key == key)?;
+    let t = tickets.remove(i);
+    Some((t.read_only, t.sockets))
 }
 
 /// What one "For this chat" allows.
 enum AllowKind {
-    /// A run's secrets (any code): sorted and without repeats.
-    Secrets(Vec<String>),
+    /// A run (any code): its secrets and folders, covered while the request is the same.
+    Run(RunAllow),
     /// A shell rule (`bash_rules::covered_by`), read by the chat's gate.
     Shell(String),
 }
 
-/// One "For this chat" (secrets of a run, or a shell rule): `id` is what its Stop revokes by. The
-/// one list, one event and one revoke for both kinds.
+/// The request a run's "For this chat" covers: `names` and `folders` sorted and without repeats,
+/// with the network the run had (an allowance of a run's folders offline never covers the same run
+/// online). The folders are the agent's request ([`approved_folders`]), never the user's choices.
+struct RunAllow {
+    names: Vec<String>,
+    /// [`approved_folders`]: the real folders and the modes asked for, no display name.
+    folders: Vec<Folder>,
+    /// The real folders the user made read-only when they allowed it: the allowance covers the
+    /// request, and a run under it gets these as read-only.
+    read_only: Vec<String>,
+    /// The folders that had sockets allowed when the user allowed it: the snapshot.
+    sockets: Vec<String>,
+    online: bool,
+}
+
+/// One "For this chat" (a run's secrets and folders, or a shell rule): `id` is what its Stop
+/// revokes by. The one list, one event and one revoke for both kinds.
 struct ChatAllow {
     id: String,
     kind: AllowKind,
 }
 
 impl ChatAllow {
-    fn secrets(&self) -> Option<&[String]> {
+    fn run(&self) -> Option<&RunAllow> {
         match &self.kind {
-            AllowKind::Secrets(n) => Some(n),
+            AllowKind::Run(r) => Some(r),
             AllowKind::Shell(_) => None,
         }
     }
+
+    fn covers(&self, names: &[String], folders: &[Folder], online: bool) -> Option<&RunAllow> {
+        self.run()
+            .filter(|r| r.names == names && r.folders == folders && r.online == online)
+    }
+}
+
+/// The folders of a run sorted by key, one per folder (the display name kept: the card shows it).
+fn sorted_folders(rows: &[Folder]) -> Vec<Folder> {
+    let mut v = rows.to_vec();
+    v.sort_by_key(Folder::key);
+    v.dedup_by_key(|f| f.key());
+    v
+}
+
+/// What an allowance is compared by: the real folders and the modes the agent asked for. A link
+/// re-pointed since the allowance is another folder, so another card.
+fn approved_folders(rows: &[Folder]) -> Vec<Folder> {
+    sorted_folders(rows).iter().map(Folder::approved).collect()
 }
 
 /// The sorted, de-duplicated names of a run: what an allowance is compared by (the same
@@ -2118,7 +2168,7 @@ impl Session {
             command,
             tool_call_id: tool_call,
         });
-        waiter
+        waiter.on_card(card)
     }
 
     /// A call stopped waiting on `card` without an answer (its bound passed, or the call ended):
@@ -2171,10 +2221,12 @@ impl Session {
 
     /// A card was answered: a waiting call takes the answer, or (none waits, the call gave up or
     /// never came) the agent is told with its next message.
-    fn answered(&self, g: &mut Inner, card: &str, note: &CardNote) {
-        if !self.settle_card(g, card, &note.answer()) {
+    fn answered(&self, g: &mut Inner, card: &str, note: &CardNote) -> bool {
+        let taken = self.settle_card(g, card, &note.answer());
+        if !taken {
             g.secret_notes.push(note.text());
         }
+        taken
     }
 
     /// Every waiting call is answered `text` (Stop, the chat's end): none is left holding a wait.
@@ -2250,14 +2302,16 @@ impl Session {
         g.chat_allows
             .iter()
             .map(|a| match &a.kind {
-                AllowKind::Secrets(names) => ChatAllowance {
+                AllowKind::Run(r) => ChatAllowance {
                     id: a.id.clone(),
-                    secrets: names.clone(),
+                    secrets: r.names.clone(),
+                    folders: grants::with_read_only(&r.folders, &r.read_only),
                     shell: None,
                 },
                 AllowKind::Shell(rule) => ChatAllowance {
                     id: a.id.clone(),
                     secrets: Vec::new(),
+                    folders: Vec::new(),
                     shell: Some(rule.clone()),
                 },
             })
@@ -2272,7 +2326,7 @@ impl Session {
             .iter()
             .filter_map(|a| match &a.kind {
                 AllowKind::Shell(r) => Some(r.clone()),
-                AllowKind::Secrets(_) => None,
+                AllowKind::Run(_) => None,
             })
             .collect()
     }
@@ -3189,21 +3243,45 @@ impl Session {
         input: Value,
         now: Instant,
     ) -> Result<bool, String> {
-        self.approve_run_call(route, names, digest, input, None, now)
-            .map(|a| matches!(a, Approval::Granted))
+        self.approve_run_call(route, names, &[], true, digest, input, None, now)
+            .map(|a| matches!(a, Approval::Granted { .. }))
     }
 
     /// [`Session::approve_run_at`] for a call whose tool call id the route knows (`tool_call`):
     /// granted, or a wait on the card (made in the same step as the card, or found open for this
     /// same call: ADR 2026-12-02, addendum D8).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn approve_run_call(
         &self,
         route: crate::ipc::ToolRoute,
         names: &[String],
+        folders: &[Folder],
+        online: bool,
         digest: &str,
         input: Value,
         tool_call: Option<String>,
         now: Instant,
+    ) -> Result<Approval, String> {
+        self.approve_run_as(
+            route, names, folders, online, digest, input, tool_call, now, false,
+        )
+    }
+
+    /// [`Session::approve_run_call`] for the call that owns the approval it waited for (`owner`:
+    /// its second pass or its continuation): only it may spend a ticket a waiting call took.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn approve_run_as(
+        &self,
+        route: crate::ipc::ToolRoute,
+        names: &[String],
+        folders: &[Folder],
+        online: bool,
+        digest: &str,
+        input: Value,
+        tool_call: Option<String>,
+        now: Instant,
+        owner: bool,
     ) -> Result<Approval, String> {
         // a chat that is not live is refused before any approval is looked at: a remembered
         // "Always allow" never lets a dead session's call through
@@ -3213,33 +3291,51 @@ impl Session {
         // A run that names a secret is allowed once at a time: no "Always allow" covers it (only a
         // skill's script, bound to its hash, is allowed for good: `skill_run`), whatever the store
         // holds, and none covers the shell route. The store itself refuses to say yes for a name.
+        // (nor one that reads folders of the home folder: those are allowed once, or for this chat)
         if route == crate::ipc::ToolRoute::Agent
             && names.is_empty()
+            && folders.is_empty()
             && self.ports.approvals().approved(&self.cwd, names)
         {
-            return Ok(Approval::Granted);
+            return Ok(Approval::Granted {
+                read_only: vec![],
+                sockets: vec![],
+            });
         }
         let key = run_key(names, digest);
         let mut g = self.inner.lock();
         if g.terminal || g.live_gen.is_none() {
             return Err("this chat has no running agent".into());
         }
-        if take_ticket(&mut g.tickets, &key, now) {
-            return Ok(Approval::Granted);
+        if !owner
+            && g.tickets
+                .iter()
+                .any(|t| t.key == key && t.held && t.expires > now)
+        {
+            return Ok(Approval::Held);
+        }
+        if let Some((read_only, sockets)) = take_ticket(&mut g.tickets, &key, now) {
+            return Ok(Approval::Granted { read_only, sockets });
         }
         // "Allow for this chat" (addendum D7): exactly this set of secrets, any code, either route.
         // The project's grants and the values were checked by the caller before this, every run.
         let sorted = sorted_names(names);
-        if !sorted.is_empty()
-            && g.chat_allows
-                .iter()
-                .any(|a| a.secrets() == Some(&sorted[..]))
-        {
+        let shown = sorted_folders(folders);
+        let allowed = approved_folders(folders);
+        let covering = (!sorted.is_empty() || !allowed.is_empty())
+            .then(|| {
+                g.chat_allows
+                    .iter()
+                    .find_map(|a| a.covers(&sorted, &allowed, online))
+                    .map(|r| (r.read_only.clone(), r.sockets.clone()))
+            })
+            .flatten();
+        if let Some((read_only, sockets)) = covering {
             self.log.push(AgentEvent::SecretRunCovered {
                 secrets: sorted,
                 tool_call_id: tool_call,
             });
-            return Ok(Approval::Granted);
+            return Ok(Approval::Granted { read_only, sockets });
         }
         let same = g
             .run_open
@@ -3263,6 +3359,8 @@ impl Session {
         g.run_open = Some(OpenRun {
             request_id: request_id.clone(),
             names: names.to_vec(),
+            folders: shown.clone(),
+            online,
             digest: digest.to_string(),
             via_shell: route == crate::ipc::ToolRoute::Shell,
         });
@@ -3270,6 +3368,8 @@ impl Session {
         self.log.push(AgentEvent::SecretRunRequest {
             request_id: request_id.clone(),
             secrets: names.to_vec(),
+            folders: shown,
+            online,
             input,
             via_shell: route == crate::ipc::ToolRoute::Shell,
         });
@@ -3288,32 +3388,50 @@ impl Session {
         &self,
         request_id: &str,
         answer: SecretRunAnswer,
+        read_only: &[String],
     ) -> Result<(), String> {
-        let (names, digest, via_shell) = {
+        let (names, folders, online, digest, via_shell) = {
             let g = self.inner.lock();
             let open = g
                 .run_open
                 .as_ref()
                 .filter(|o| o.request_id == request_id)
                 .ok_or_else(|| "unknown or already answered request".to_string())?;
-            (open.names.clone(), open.digest.clone(), open.via_shell)
+            (
+                open.names.clone(),
+                open.folders.clone(),
+                open.online,
+                open.digest.clone(),
+                open.via_shell,
+            )
         };
+        // what the user made read-only: only rows of this request that asked to write
+        let read_only = grants::chosen_read_only(&folders, read_only);
+        // the folders that have sockets allowed now, read after the native dialog of "Allow
+        // sockets" (so Allow sockets then Allow is one card): what this approval covers
+        let sockets = grants::sockets_among(&self.ports.approvals().folder_choices(), &folders);
         // "Always allow" is for a run that names no secret, on the agent's own route: the project's
         // approval goes to the secrets store, outside the session lock; a store that cannot be
         // written leaves the card open and remembers nothing
         if answer == SecretRunAnswer::ForChat {
-            if names.is_empty() {
-                return Err("only a run that names secrets can be allowed for this chat".into());
+            if names.is_empty() && folders.is_empty() {
+                return Err(
+                    "only a run that names secrets or folders can be allowed for this chat".into(),
+                );
             }
             // confirmed in the native dialog (a plugin can reach the command): declined, the card
             // stays open and no allowance is made
             self.ports
                 .approvals()
-                .approve_for_chat(&sorted_names(&names))
+                .approve_for_chat(
+                    &sorted_names(&names),
+                    &grants::with_sockets(&grants::with_read_only(&folders, &read_only), &sockets),
+                    online,
+                )
                 .map_err(approval_error)?;
         }
         if answer == SecretRunAnswer::Always {
-            if !names.is_empty() || via_shell {
+            if !names.is_empty() || !folders.is_empty() || via_shell {
                 return Err("this run cannot be allowed for good".into());
             }
             self.ports
@@ -3331,23 +3449,46 @@ impl Session {
                 g.tickets.push(Ticket {
                     key: run_key(&names, &digest),
                     expires: Instant::now() + TICKET_TTL,
+                    read_only: read_only.clone(),
+                    sockets: sockets.clone(),
+                    held: true,
                 });
                 SecretOutcome::Approved
             }
             SecretRunAnswer::ForChat => {
                 let sorted = sorted_names(&names);
-                if !g
-                    .chat_allows
-                    .iter()
-                    .any(|a| a.secrets() == Some(&sorted[..]))
-                {
-                    g.chat_allows.push(ChatAllow {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        kind: AllowKind::Secrets(sorted),
-                    });
-                    self.push_allowances(&g);
+                let allowed = approved_folders(&folders);
+                // the same request allowed again keeps its allowance, with the latest choice of modes
+                let same = g.chat_allows.iter_mut().find_map(|a| match &mut a.kind {
+                    AllowKind::Run(r)
+                        if r.names == sorted && r.folders == allowed && r.online == online =>
+                    {
+                        Some(r)
+                    }
+                    _ => None,
+                });
+                match same {
+                    Some(r) if r.read_only == read_only && r.sockets == sockets => {}
+                    Some(r) => {
+                        r.read_only = read_only.clone();
+                        r.sockets = sockets.clone();
+                        self.push_allowances(&g);
+                    }
+                    None => {
+                        g.chat_allows.push(ChatAllow {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            kind: AllowKind::Run(RunAllow {
+                                names: sorted,
+                                folders: allowed,
+                                read_only: read_only.clone(),
+                                sockets: sockets.clone(),
+                                online,
+                            }),
+                        });
+                        self.push_allowances(&g);
+                    }
                 }
-                log::info!(target: "agent", "agent: allowed a run's {} secret(s) for this chat", names.len());
+                log::info!(target: "agent", "agent: allowed a run's {} secret(s) and {} folder(s) for this chat", names.len(), folders.len());
                 SecretOutcome::Approved
             }
             SecretRunAnswer::Deny => SecretOutcome::Denied,
@@ -3355,6 +3496,9 @@ impl Session {
         let note = match answer {
             SecretRunAnswer::ForChat => CardNote::RunForChat {
                 secrets: sorted_names(&names),
+                folders: crate::pysandbox::grants::keys(&grants::with_read_only(
+                    &folders, &read_only,
+                )),
             },
             _ => CardNote::Run {
                 with_secrets: !names.is_empty(),
@@ -3367,7 +3511,14 @@ impl Session {
         };
         // a call waiting on the card takes the answer (and does the run in the same call); none
         // waits, the agent is told with its next message
-        self.answered(&mut g, request_id, &note);
+        let taken = self.answered(&mut g, request_id, &note);
+        if !taken {
+            // nobody waits: the agent's own retry spends the ticket
+            let key = run_key(&names, &digest);
+            for t in g.tickets.iter_mut().filter(|t| t.key == key) {
+                t.held = false;
+            }
+        }
         self.log.push(AgentEvent::SecretResolved {
             request_id: request_id.to_string(),
             outcome,
@@ -3513,13 +3664,23 @@ impl Session {
     /// (and no note is kept), else the agent hears it with its next message, or as a message of its
     /// own on an idle chat (the caller then calls [`Self::resume_with_notes`]). `false` for a chat
     /// that has ended: nobody will hear it, so nothing is kept.
+    #[cfg(test)]
     pub(crate) fn note_card(&self, card: &str, note: &CardNote) -> bool {
+        self.note_card_told(card, note) != super::card_note::Told::Gone
+    }
+
+    /// [`Self::note_card`], saying who heard the answer.
+    pub(crate) fn note_card_told(&self, card: &str, note: &CardNote) -> super::card_note::Told {
+        use super::card_note::Told;
         let mut g = self.inner.lock();
         if g.terminal {
-            return false;
+            return Told::Gone;
         }
-        self.answered(&mut g, card, note);
-        true
+        if self.answered(&mut g, card, note) {
+            Told::Waiter
+        } else {
+            Told::Note
+        }
     }
 
     /// The agent hears `note` (no card: nothing waits on it) with its next message. `false` for a
@@ -3530,6 +3691,35 @@ impl Session {
             return false;
         }
         g.secret_notes.push(CardNote::RunLost.text());
+        true
+    }
+
+    /// The run card `request_id`'s call gave up for good (a newer card of another call stays): the card is closed in the same step as the
+    /// expiry note, so a later answer is refused as unknown and no fallback note is queued.
+    pub(crate) fn expire_run_card(&self, request_id: &str) {
+        let mut g = self.inner.lock();
+        if let Some(open) = g.run_open.take_if(|o| o.request_id == request_id) {
+            self.log.push(AgentEvent::SecretResolved {
+                request_id: open.request_id,
+                outcome: SecretOutcome::Declined,
+            });
+        }
+    }
+
+    /// The outcome of a call that answered "still waiting" (`ipc::finish_later`): the agent hears
+    /// it as a message of its own on an idle chat, or with the next message of a turn that runs.
+    /// `false` for a chat that has ended.
+    pub(crate) fn note_late(self: &Arc<Self>, text: String) -> bool {
+        {
+            let mut g = self.inner.lock();
+            if g.terminal {
+                return false;
+            }
+            g.secret_notes.push(text);
+        }
+        if !self.turn_running() {
+            self.resume_with_notes();
+        }
         true
     }
 

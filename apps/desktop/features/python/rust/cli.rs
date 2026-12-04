@@ -33,7 +33,7 @@ const DEPENDENCIES: Param = p(
     "dependencies",
     "packages, one per line, installed with uv before the run (numpy>=1.26); needs uv",
 );
-const FILES: Param = p("files", "vault-relative files or folders the script may read, one per line; they appear read-only under vault/ in its working directory");
+const FILES: Param = p("files", "vault-relative files or folders the script may read, one per line; they appear read-only under vault/ in its working directory. Paths outside the vault are invisible until named: a line that starts with ~/ names a folder or one file of the user's home folder (~/.aws, ~/.aws/config). Ask for the narrowest path, read-only unless the tool must write (~/.aws/sso/cache rw). Writer shows it on a card and the user approves every run, or for this chat. Keys, tokens and passwords are secrets, not files: name them in secrets=");
 const TIMEOUT: Param = p(
     "timeout",
     "seconds the script may run, default 30, at most 300",
@@ -44,7 +44,7 @@ const SECRETS: Param = p(
     concat!(
         "names of secrets the user stored in Writer and granted to the agent, one per line (JIRA_TOKEN). ",
         crate::never_sees!(),
-        " Writer puts the value in this run's environment (os.environ[\"JIRA_TOKEN\"]) and replaces it with [JIRA_TOKEN] in the output. Use list_secrets for the names. The first call asks the user and comes back waiting; call again with the same arguments after they answer"
+        " Writer puts the value in this run's environment (os.environ[\"JIRA_TOKEN\"]) and replaces it with [JIRA_TOKEN] in the output. Use list_secrets for the names. The call asks the user and waits for the answer: approved, it runs in that same call. If it says it is still waiting, do not call again: Writer runs it when they approve and tells you in a message"
     ),
 );
 
@@ -247,11 +247,17 @@ fn run_python(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
             return Err(CliError::fail(why));
         }
     }
+    // vault files and folders of the home folder share `files=`: the shape and the rules of the
+    // folders are checked here too, so a refused one fails before the app is asked
+    let (vault_files, grants) =
+        pysandbox::grants::split_files(args.get("files").unwrap_or("")).map_err(CliError::Usage)?;
     // an online run of an agent is approved by the app, which runs it (a card, a ticket or the
     // project's "Always allow", whatever the backend's permission mode), and so is any run that
-    // names secrets; a person at a plain shell has no chat to ask and runs an online run here
-    if !names.is_empty() || (online && ctx.env.mcp.get().is_some()) {
-        return run_in_app(ctx, args, &names);
+    // names secrets or a folder of the home folder; a person at a plain shell has no chat to ask
+    // and runs it here
+    let agent = ctx.env.mcp.get().is_some();
+    if !names.is_empty() || (agent && (online || !grants.is_empty())) {
+        return run_in_app(ctx, args, &names, online);
     }
     // a call of an agent that is a skill's script is `skill_run`'s, on every route (ADR
     // 2026-12-02, addendum 2026-12-03); the app decides, here nothing is known of skills
@@ -263,12 +269,13 @@ fn run_python(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
     let request = Request {
         code: code.to_string(),
         dependencies: args.get("dependencies").unwrap_or("").to_string(),
-        files: args
-            .get("files")
-            .map(crate::pysandbox::file_list)
-            .unwrap_or_default(),
+        files: vault_files,
         args: Vec::new(),
         staged_digest: None,
+        approved_folders: None,
+        approved_sockets: None,
+        allowed: Default::default(),
+        grants,
         timeout,
         secrets: Vec::new(),
     };
@@ -313,6 +320,7 @@ fn app_call(
     ctx: &Ctx,
     args: &Args,
     names: &[String],
+    online: bool,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut call = with_agent_call(ctx, serde_json::Map::new());
     for key in ["code", "dependencies", "files", "timeout"] {
@@ -323,6 +331,9 @@ fn app_call(
     if !names.is_empty() {
         call.insert("secrets".into(), serde_json::json!(names.join("\n")));
     }
+    // what the call asked for, said outright (`ONLINE`; not part of the digest a plugin call is
+    // bound to): a run of folders without it is offline, one without folders online
+    call.insert(super::ipc::ONLINE.into(), serde_json::json!(online));
     call
 }
 
@@ -336,7 +347,7 @@ fn ask_skill_script(ctx: &Ctx, args: &Args) -> Result<Option<(bool, String)>, Cl
     let root = ctx.root()?;
     let send = |call| crate::cli::cmd_app::send(ctx, super::ipc::RUN_ONLINE, Some(root), call);
     look_for_skill_script(
-        app_call(ctx, args, &[]),
+        app_call(ctx, args, &[], false),
         args.get("code").unwrap_or(""),
         send,
     )
@@ -406,8 +417,8 @@ pub(super) fn found_of(answer: &serde_json::Value) -> Option<(bool, String)> {
 /// secret names) and gets back the scrubbed report. The app grants, shows the user what will run,
 /// reads the Keychain and runs the sandbox; without the user's approval of this exact call it
 /// answers at once that it is waiting, and nothing runs.
-fn run_in_app(ctx: &Ctx, args: &Args, names: &[String]) -> Result<String, CliError> {
-    let call = app_call(ctx, args, names);
+fn run_in_app(ctx: &Ctx, args: &Args, names: &[String], online: bool) -> Result<String, CliError> {
+    let call = app_call(ctx, args, names, online);
     let answer = match crate::cli::cmd_app::call_app(ctx, super::ipc::RUN_ONLINE, Some(ctx.root()?), call) {
         Ok(a) => a,
         Err(CliError::NotRunning) => {

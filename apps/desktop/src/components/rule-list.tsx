@@ -24,6 +24,7 @@ export function RuleList({
   onRemove,
   readOnly = false,
   rowAttribute,
+  empty = "No saved rules.",
 }: {
   rows: RuleRow[] | null;
   error: string | null;
@@ -31,6 +32,8 @@ export function RuleList({
   readOnly?: boolean;
   /** The data attribute each row carries (`data-agent-rule` style), for tests. */
   rowAttribute: string;
+  /** The empty state once `rows` has arrived. */
+  empty?: string;
 }): ReactNode {
   const list = rows ?? [];
   return (
@@ -38,7 +41,7 @@ export function RuleList({
       <div className="overflow-hidden rounded-xl border border-[var(--line-subtler)]">
         {list.length === 0 && (
           <div className="px-3 py-2.5 text-[13px] text-[var(--text-muted)]">
-            {error ? `Could not read the rules: ${error}` : rows ? "No saved rules." : "Loading…"}
+            {error ? `Could not read the rules: ${error}` : rows ? empty : "Loading…"}
           </div>
         )}
         {list.map((r, i) => (

@@ -86,6 +86,9 @@ pub struct DiskSkill {
     pub held_back: Option<String>,
     /// The secrets it needs, by name (`metadata.writer-secrets`).
     pub secrets: Vec<String>,
+    /// The folders of the home folder its script is granted (`metadata.writer-files`, ADR
+    /// 2026-12-04) as lines (`~/.aws`, `~/.aws/sso/cache rw`), sorted; empty for none.
+    pub folders: Vec<String>,
     pub has_scripts: bool,
     /// `metadata.writer-created-by: agent`.
     pub agent_made: bool,
@@ -155,6 +158,12 @@ impl DiskSkill {
     /// On and valid: what a chat may use of it (a native skill is loaded by the backend itself).
     pub fn loaded(&self) -> bool {
         self.enabled && !self.findings.iter().any(Finding::is_error)
+    }
+
+    /// Its run is guarded: it names secrets or folders of the home folder, so no silent trust
+    /// covers it; the user approves the run, or "Always allow"s the skill (never on the shell).
+    pub fn guarded(&self) -> bool {
+        !self.secrets.is_empty() || !self.folders.is_empty()
     }
 
     /// Writer hands it to a chat: a skill of Writer's storage that is on and valid.
@@ -374,6 +383,7 @@ fn scan_folder(scan: Scan<'_>, folder: &Path, native: bool, out: &mut Vec<DiskSk
             findings: report.findings,
             held_back: None,
             secrets: parsed.secrets(),
+            folders: parsed.folders(),
             has_scripts,
             agent_made: parsed.created_by_agent(),
             also_in_claude: None,
@@ -870,6 +880,7 @@ pub(crate) fn test_native(name: &str) -> DiskSkill {
         findings: Vec::new(),
         held_back: None,
         secrets: Vec::new(),
+        folders: Vec::new(),
         has_scripts: false,
         agent_made: false,
         also_in_claude: None,
@@ -1734,6 +1745,7 @@ mod tests {
             body: None,
             files: Default::default(),
             secrets: None,
+            paths: None,
         };
         // a whole linked `.agents/skills`
         let (_t, root) = vault();

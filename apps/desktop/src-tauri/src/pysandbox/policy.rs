@@ -17,6 +17,7 @@
 //! Generating the profile or the argument list is separate from running it, so the tests read
 //! both. Nothing here starts a process except [`Sandbox::check`].
 
+use super::grants::{Grant, Hidden};
 use super::landlock_sandbox as ll;
 use super::Error;
 use std::ffi::OsString;
@@ -40,6 +41,9 @@ pub struct Policy {
     pub reads: Reads,
     /// Folders (read and write); every other path is read-only or unreachable.
     pub writes: Vec<PathBuf>,
+    /// Folders of the user's home the run was granted (ADR 2026-12-04), resolved: read-only, or
+    /// read and write when the grant says so. Only a [`Reads::Only`] policy has any.
+    pub grants: Vec<Grant>,
     /// Outbound network. Off for a script unless the person's setting says otherwise.
     pub network: bool,
     /// The working directory of the process.
@@ -64,6 +68,9 @@ pub struct Wrapped {
     /// Landlock rules the child applies to itself before it executes (the program runs as it is,
     /// not through a wrapper); `None` for the sandboxes that are a wrapper.
     pub confine: Option<ll::Plan>,
+    /// A seccomp program (the kernel's `sock_filter` array, as bytes) bubblewrap reads from a pipe
+    /// (`--seccomp`, [`SECCOMP_FD`] in `args`): `None` for the sandboxes that need none.
+    pub seccomp: Option<Vec<u8>>,
 }
 
 /// One OS's way to confine a process. Small on purpose, so the tests of the runner use a fake.
@@ -74,6 +81,10 @@ pub trait Sandbox: Send + Sync {
     /// `program args` confined by `policy`. `Err`: a path the OS's rules cannot carry.
     fn wrap(&self, policy: &Policy, program: &Path, args: &[OsString]) -> Result<Wrapped, String>;
 }
+
+/// The file descriptor number bubblewrap's `--seccomp` is given: replaced by the real one when the
+/// filter's pipe is made (`run.rs`), since a fixed number could be the spawn's own.
+pub const SECCOMP_FD: &str = "{seccomp-fd}";
 
 /// A script that has the network on Linux would reach localhost and the abstract unix sockets of
 /// the host, which `--share-net` and Landlock cannot separate from the internet: the online tool
@@ -185,6 +196,28 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
                 .iter()
                 .map(|r| param("R", r))
                 .collect::<Result<Vec<_>, _>>()?;
+            // a grant is a parameter like any path: never text of the profile
+            let granted = policy
+                .grants
+                .iter()
+                .map(|g| {
+                    // one file is a literal, a folder a subpath
+                    param("G", &g.path).map(|rule| {
+                        if g.file {
+                            rule.replacen("subpath", "literal", 1)
+                        } else {
+                            rule
+                        }
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let granted_writable: Vec<&String> = policy
+                .grants
+                .iter()
+                .zip(&granted)
+                .filter(|(g, _)| g.writable())
+                .map(|(_, rule)| rule)
+                .collect();
             let system_paths = || {
                 MAC_SYSTEM_READS
                     .iter()
@@ -203,6 +236,7 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
                 .map(PathBuf::from)
                 .chain(policy.reads_roots().cloned())
                 .chain(policy.writes.iter().cloned())
+                .chain(policy.grants.iter().map(|g| g.path.clone()))
                 .flat_map(|path| {
                     path.ancestors()
                         .skip(1)
@@ -218,16 +252,76 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
                 .collect::<Result<Vec<_>, _>>()?;
             // (the wildcard `file-read*` below does not bring metadata back after the denial)
             p.push_str(&format!(
-                "(allow file-read-metadata {} {listed} {} {})\n",
+                "(allow file-read-metadata {} {listed} {} {} {})\n",
                 system.join(" "),
                 writes.join(" "),
+                granted.join(" "),
                 literals.join(" ")
             ));
             p.push_str(&format!(
                 "(allow file-read* process-exec* {} {listed})\n",
                 system.join(" ")
             ));
+            if !granted.is_empty() {
+                // read for every grant, write for the ones that said so; nothing executes there
+                p.push_str(&format!("(allow file-read* {})\n", granted.join(" ")));
+            }
+            // unix sockets inside a folder the user allowed them for, and nowhere else
+            let granted_sockets: Vec<&String> = policy
+                .grants
+                .iter()
+                .zip(&granted)
+                .filter(|(g, _)| g.sockets)
+                .map(|(_, rule)| rule)
+                .collect();
+            if !granted_sockets.is_empty() {
+                p.push_str(&format!(
+                    "(allow network-outbound {})\n",
+                    granted_sockets
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ));
+            }
+            // credential files and login tokens inside a granted folder, whatever else allows them
+            let hidden = hidden_of(policy)
+                .into_iter()
+                .map(|h| {
+                    param("H", &h.path).map(|rule| {
+                        if h.dir {
+                            rule
+                        } else {
+                            rule.replacen("subpath", "literal", 1)
+                        }
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if !granted_writable.is_empty() {
+                p.push_str(&format!(
+                    "(allow file-write* {})\n",
+                    granted_writable
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ));
+            }
             p.push_str(&format!("(allow file-map-executable {listed})\n"));
+            if !hidden.is_empty() {
+                p.push_str(&format!(
+                    "(deny file-read* file-write* {})\n",
+                    hidden.join(" ")
+                ));
+            }
+            // a rename of a folder above a hidden entry would move it out of the deny rule
+            let guarded = hidden_parents(policy)
+                .iter()
+                .map(|d| param("P", d).map(|s| s.replacen("subpath", "literal", 1)))
+                .collect::<Result<Vec<_>, _>>()?;
+            if !guarded.is_empty() {
+                p.push_str(&format!("(deny file-write* {})\n", guarded.join(" ")));
+            }
             if policy.network {
                 // the internet, not the machine: no unix socket (the user's agents and Writer's
                 // own socket are those), no localhost; only the system resolver's socket
@@ -274,6 +368,7 @@ impl Sandbox for SandboxExec {
             program: self.tool.clone(),
             args: out,
             confine: None,
+            seccomp: None,
         })
     }
 }
@@ -303,6 +398,56 @@ pub struct Bubblewrap {
     pub tool: PathBuf,
 }
 
+/// What the run must not see inside its grants: each grant's hidden things, except one that is
+/// itself granted by its own path, which the user chose explicitly (a grant inside a login-token
+/// folder is refused when resolved, so none is under a hidden one).
+fn hidden_of(policy: &Policy) -> Vec<&Hidden> {
+    policy
+        .grants
+        .iter()
+        .flat_map(|g| g.hidden.iter())
+        .filter(|h| !policy.grants.iter().any(|g| g.path == h.path))
+        .collect()
+}
+
+/// The folders between a writable grant and each thing hidden inside it (the grant's own folder
+/// excluded: renaming it needs write in a folder that is not granted). Renaming one of them moves
+/// the hidden entry to a name the deny rule does not cover, so macOS denies writing to each.
+fn hidden_parents(policy: &Policy) -> Vec<PathBuf> {
+    let hidden = hidden_of(policy);
+    let mut out: Vec<PathBuf> = Vec::new();
+    for g in policy.grants.iter().filter(|g| g.writable() && !g.file) {
+        for h in hidden.iter().filter(|h| h.path.starts_with(&g.path)) {
+            out.extend(
+                h.path
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|a| *a != g.path && a.starts_with(&g.path))
+                    .map(Path::to_path_buf),
+            );
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Does a run with these grants need the filter that refuses `socket(AF_UNIX)`? A read-only bind
+/// does not stop `connect()` to a socket inside the folder (Docker Desktop's, an SSH agent's); only
+/// a folder the user allowed sockets for lifts it, and then it is lifted for the whole run. So a
+/// run that mixes a folder allowed sockets with another folder that holds a socket and is not
+/// allowed is refused: the filter cannot be lifted for one folder.
+fn needs_unix_socket_filter(policy: &Policy) -> Result<bool, String> {
+    if policy.grants.is_empty() {
+        return Ok(false);
+    }
+    let lifted = policy.grants.iter().any(|g| g.sockets);
+    if lifted && policy.grants.iter().any(|g| g.has_socket && !g.sockets) {
+        return Err("a folder is allowed unix sockets and another holds a socket it is not allowed: grant them in separate runs".into());
+    }
+    Ok(!lifted)
+}
+
 fn bwrap_args(policy: &Policy) -> Result<Vec<OsString>, String> {
     let mut a: Vec<OsString> = Vec::new();
     let mut push = |parts: &[&str]| a.extend(parts.iter().map(OsString::from));
@@ -330,6 +475,27 @@ fn bwrap_args(policy: &Policy) -> Result<Vec<OsString>, String> {
     for w in &policy.writes {
         let w = text(w)?;
         push(&["--bind", w, w]);
+    }
+    // the resolved folder only: a link inside it that leads out is not there to follow
+    for g in &policy.grants {
+        let path = text(&g.path)?;
+        push(&[
+            if g.writable() { "--bind" } else { "--ro-bind" },
+            path,
+            path,
+        ]);
+    }
+    // credential files and login tokens inside a granted folder: an empty file or folder over them
+    for h in hidden_of(policy) {
+        let path = text(&h.path)?;
+        if h.dir {
+            push(&["--tmpfs", path]);
+        } else {
+            push(&["--ro-bind", "/dev/null", path]);
+        }
+    }
+    if needs_unix_socket_filter(policy)? {
+        push(&["--seccomp", SECCOMP_FD]);
     }
     push(&["--chdir", text(&policy.cwd)?, "--"]);
     Ok(a)
@@ -363,10 +529,16 @@ impl Sandbox for Bubblewrap {
         let mut out = bwrap_args(policy)?;
         out.push(text(program)?.into());
         out.extend(args.iter().cloned());
+        let seccomp = if needs_unix_socket_filter(policy)? {
+            Some(super::seccomp::bytes(super::seccomp::Refuse::UnixSockets)?)
+        } else {
+            None
+        };
         Ok(Wrapped {
             program: self.tool.clone(),
             args: out,
             confine: None,
+            seccomp,
         })
     }
 }
@@ -388,13 +560,34 @@ impl Sandbox for Landlock {
 
     fn wrap(&self, policy: &Policy, program: &Path, args: &[OsString]) -> Result<Wrapped, String> {
         script_with_network(policy)?;
-        for p in policy.writes.iter().chain(std::iter::once(&policy.cwd)) {
+        // the offline filter of the plan already refuses every socket(); a folder the user allowed
+        // sockets for needs bubblewrap, which can lift it for the run
+        if policy.grants.iter().any(|g| g.sockets) {
+            return Err(
+                "unix sockets in a folder need bubblewrap on this machine (install it)".into(),
+            );
+        }
+        // hiding credential files inside a folder is bubblewrap's to do (Landlock only adds)
+        if !hidden_of(policy).is_empty() {
+            return Err("hiding credential files inside a granted folder needs bubblewrap on this machine (install it)".into());
+        }
+        // a rule on one file is bubblewrap's to make
+        if policy.grants.iter().any(|g| g.file) {
+            return Err("a single file as a grant needs bubblewrap on this machine (install it); name its folder".into());
+        }
+        for p in policy
+            .writes
+            .iter()
+            .chain(policy.grants.iter().map(|g| &g.path))
+            .chain(std::iter::once(&policy.cwd))
+        {
             text(p)?;
         }
         Ok(Wrapped {
             program: text(program).map(PathBuf::from)?,
             args: args.to_vec(),
             confine: Some(ll::Plan::from_policy(policy)),
+            seccomp: None,
         })
     }
 }
@@ -458,6 +651,7 @@ mod tests {
         Policy {
             reads: Reads::Only(vec!["/py/prefix".into(), "/data/envs/abc".into()]),
             writes: vec!["/data/runs/r1".into()],
+            grants: vec![],
             network,
             cwd: "/data/runs/r1".into(),
         }
@@ -504,6 +698,7 @@ mod tests {
         let install = Policy {
             reads: Reads::Everything,
             writes: vec!["/cache".into()],
+            grants: vec![],
             network: true,
             cwd: "/cache".into(),
         };
@@ -523,6 +718,7 @@ mod tests {
         for bad in ["relative/dir", "", "/with\0nul"] {
             let policy = Policy {
                 writes: vec![bad.into()],
+                grants: vec![],
                 ..run_policy(false)
             };
             assert!(sbpl(&policy).is_err(), "{bad:?}");
@@ -606,6 +802,381 @@ mod tests {
         assert_eq!(w.program, Path::new("/usr/bin/bwrap"));
     }
 
+    fn granted(path: &str, rw: bool) -> Grant {
+        use super::super::grants::{GrantLine, Mode};
+        Grant {
+            line: GrantLine {
+                rel: "~/x".into(),
+                mode: if rw { Mode::ReadWrite } else { Mode::Read },
+            },
+            path: path.into(),
+            real: "~/x".into(),
+            write_pending: false,
+            sockets: false,
+            has_socket: false,
+            file: false,
+            hidden: vec![],
+        }
+    }
+
+    fn with_grants() -> Policy {
+        Policy {
+            grants: vec![
+                granted("/home/u/.aws", false),
+                granted("/home/u/.aws/sso/cache", true),
+            ],
+            ..run_policy(false)
+        }
+    }
+
+    #[test]
+    fn a_macos_grant_is_a_parameter_with_a_read_rule_and_a_write_rule_only_when_it_says_so() {
+        let (p, params) = sbpl(&with_grants()).unwrap();
+        // never in the profile text; always a parameter, G<n>
+        for path in ["/home/u/.aws", "/home/u/.aws/sso/cache"] {
+            assert!(!p.contains(path), "{path} leaked into the profile");
+        }
+        let g: Vec<&(String, String)> = params.iter().filter(|(k, _)| k.starts_with('G')).collect();
+        assert_eq!(g.len(), 2);
+        assert_eq!(g[0].1, "/home/u/.aws");
+        assert_eq!(g[1].1, "/home/u/.aws/sso/cache");
+        let (ro, rw) = (&g[0].0, &g[1].0);
+        assert!(p.contains(&format!(
+            "(allow file-read* (subpath (param \"{ro}\")) (subpath (param \"{rw}\")))"
+        )));
+        // writing is allowed for the second only
+        assert!(p.contains(&format!("(allow file-write* (subpath (param \"{rw}\")))")));
+        assert!(!p.contains(&format!("file-write* (subpath (param \"{ro}\"))")));
+        assert!(!p.contains(&format!(
+            "(subpath (param \"{ro}\")) (subpath (param \"{rw}\"))) file-write"
+        )));
+        // the path to a grant resolves (metadata of the folders above it)
+        assert!(params
+            .iter()
+            .any(|(k, v)| k.starts_with('A') && v == "/home/u"));
+        // the grant's own metadata is allowed with its reads
+        let meta = p
+            .lines()
+            .find(|l| l.starts_with("(allow file-read-metadata"))
+            .unwrap();
+        assert!(meta.contains(&format!("(param \"{ro}\")")));
+        // no grant: no rule, no parameter, the home folder is not touched
+        let (plain, plain_params) = sbpl(&run_policy(false)).unwrap();
+        assert!(plain_params.iter().all(|(k, _)| !k.starts_with('G')));
+        assert!(!plain.contains("(allow file-write* (subpath (param \"G"));
+    }
+
+    #[test]
+    fn a_grant_the_profile_cannot_carry_is_refused_not_escaped() {
+        for bad in ["relative/dir", "", "/with\0nul"] {
+            let policy = Policy {
+                grants: vec![granted(bad, false)],
+                ..run_policy(false)
+            };
+            assert!(sbpl(&policy).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_macos_command_carries_the_grants_as_parameters() {
+        let sb = SandboxExec {
+            tool: SANDBOX_EXEC.into(),
+        };
+        let w = sb
+            .wrap(&with_grants(), Path::new("/env/bin/python"), &[])
+            .unwrap();
+        let args = strings(w.args);
+        assert!(args
+            .iter()
+            .any(|a| a.ends_with("=/home/u/.aws") && a.starts_with('G')));
+        assert!(args
+            .iter()
+            .any(|a| a.ends_with("=/home/u/.aws/sso/cache") && a.starts_with('G')));
+        // the profile text is the one argument after -p, with no path of a grant in it
+        assert!(!args[1].contains("/home/u"));
+    }
+
+    fn socket_granted(path: &str) -> Grant {
+        Grant {
+            sockets: true,
+            ..granted(path, false)
+        }
+    }
+
+    #[test]
+    fn bubblewrap_binds_each_grant_and_a_grant_run_gets_the_unix_socket_filter() {
+        let a = strings(bwrap_args(&with_grants()).unwrap());
+        let joined = a.join(" ");
+        assert!(joined.contains("--ro-bind /home/u/.aws /home/u/.aws"));
+        assert!(joined.contains("--bind /home/u/.aws/sso/cache /home/u/.aws/sso/cache"));
+        // the run's own folder plus the one writable grant; the read-only one is not --bind
+        assert_eq!(a.iter().filter(|s| *s == "--bind").count(), 2);
+        assert!(!joined.contains("--bind /home/u/.aws /home/u/.aws"));
+        // the filter is read from a pipe: the argument is the placeholder `run.rs` swaps
+        let at = a.iter().position(|s| s == "--seccomp").expect("--seccomp");
+        assert_eq!(a[at + 1], SECCOMP_FD);
+        assert!(joined.ends_with("--chdir /data/runs/r1 --"));
+        // no grants: no home folder bound and no filter
+        let none = strings(bwrap_args(&run_policy(false)).unwrap()).join(" ");
+        assert!(!none.contains("/home") && !none.contains("--seccomp"));
+        // a folder the user allowed sockets for lifts the filter (for the run)
+        let lifted = Policy {
+            grants: vec![socket_granted("/home/u/.docker")],
+            ..run_policy(false)
+        };
+        let l = strings(bwrap_args(&lifted).unwrap()).join(" ");
+        assert!(
+            l.contains("--ro-bind /home/u/.docker /home/u/.docker") && !l.contains("--seccomp")
+        );
+        // a path bubblewrap cannot take is refused
+        let bad = Policy {
+            grants: vec![granted("relative", false)],
+            ..run_policy(false)
+        };
+        assert!(bwrap_args(&bad).is_err());
+    }
+
+    #[test]
+    fn landlock_reads_every_grant_writes_the_writable_ones_and_cannot_lift_the_socket_filter() {
+        let w = Landlock
+            .wrap(&with_grants(), Path::new("/env/bin/python"), &[])
+            .unwrap();
+        let plan = w.confine.unwrap();
+        assert!(plan.read.contains(&"/home/u/.aws".into()));
+        assert!(plan.read.contains(&"/home/u/.aws/sso/cache".into()));
+        assert!(plan.read_write.contains(&"/home/u/.aws/sso/cache".into()));
+        assert!(!plan.read_write.contains(&"/home/u/.aws".into()));
+        // an offline plan refuses every socket(); a folder with sockets allowed needs bubblewrap
+        assert!(plan.deny_network);
+        let lifted = Policy {
+            grants: vec![socket_granted("/home/u/.docker")],
+            ..run_policy(false)
+        };
+        let e = Landlock.wrap(&lifted, Path::new("/p"), &[]).unwrap_err();
+        assert!(e.contains("need bubblewrap"), "{e}");
+        let bad = Policy {
+            grants: vec![granted("relative", false)],
+            ..run_policy(false)
+        };
+        assert!(Landlock.wrap(&bad, Path::new("/p"), &[]).is_err());
+    }
+
+    /// The folders between a writable grant and what is hidden in it are write-denied on macOS (a
+    /// rename of one would move the hidden entry out of its deny rule), and only those.
+    #[test]
+    fn macos_denies_writing_to_the_folders_above_a_hidden_entry_inside_a_writable_grant() {
+        use super::super::grants::{GrantLine, Hidden, Mode};
+        let grant = |path: &str, rw: bool, hidden: Vec<Hidden>| Grant {
+            line: GrantLine {
+                rel: "~/x".into(),
+                mode: if rw { Mode::ReadWrite } else { Mode::Read },
+            },
+            hidden,
+            ..granted(path, rw)
+        };
+        let secret = |p: &str| Hidden {
+            path: p.into(),
+            dir: false,
+            token: false,
+        };
+        let policy = Policy {
+            grants: vec![
+                grant(
+                    "/home/u/cache",
+                    true,
+                    vec![
+                        secret("/home/u/cache/a/b/.env"),
+                        secret("/home/u/cache/top.key"),
+                    ],
+                ),
+                // read-only: nothing can be renamed, no parent rule
+                grant("/home/u/ro", false, vec![secret("/home/u/ro/a/.env")]),
+            ],
+            ..run_policy(false)
+        };
+        let mut parents = hidden_parents(&policy);
+        parents.sort();
+        // the grant's own folder is not one (renaming it needs write in a folder not granted)
+        assert_eq!(
+            parents,
+            [
+                PathBuf::from("/home/u/cache/a"),
+                PathBuf::from("/home/u/cache/a/b")
+            ]
+        );
+        let (p, params) = sbpl(&policy).unwrap();
+        let guards: Vec<&(String, String)> =
+            params.iter().filter(|(k, _)| k.starts_with('P')).collect();
+        assert_eq!(guards.len(), 2);
+        let rule = p
+            .lines()
+            .find(|l| l.starts_with("(deny file-write* (literal (param \"P"))
+            .expect("a write denial for the parents");
+        for (k, _) in &guards {
+            assert!(
+                rule.contains(&format!("(literal (param \"{k}\"))")),
+                "{rule}"
+            );
+        }
+        // none of the paths is in the profile text
+        assert!(!p.contains("/home/u"));
+    }
+
+    /// One filter for the whole run: a run that mixes a folder allowed sockets with another that
+    /// holds a socket it is not allowed is refused, not half-lifted.
+    #[test]
+    fn a_run_that_mixes_a_socket_folder_with_an_unallowed_one_is_refused_on_bubblewrap() {
+        let holds = Grant {
+            has_socket: true,
+            ..granted("/home/u/agent", false)
+        };
+        let allowed = Grant {
+            has_socket: true,
+            ..socket_granted("/home/u/.docker")
+        };
+        let mixed = Policy {
+            grants: vec![allowed.clone(), holds.clone()],
+            ..run_policy(false)
+        };
+        let e = bwrap_args(&mixed).unwrap_err();
+        assert!(e.contains("separate runs"), "{e}");
+        let bw = Bubblewrap {
+            tool: "/usr/bin/bwrap".into(),
+        };
+        assert!(bw.wrap(&mixed, Path::new("/p"), &[]).is_err());
+        // either alone is fine: the filter stays for the one not allowed, is lifted for the other
+        let only_held = Policy {
+            grants: vec![holds, granted("/home/u/plain", false)],
+            ..run_policy(false)
+        };
+        assert!(strings(bwrap_args(&only_held).unwrap()).contains(&"--seccomp".to_string()));
+        let only_allowed = Policy {
+            grants: vec![allowed, granted("/home/u/plain", false)],
+            ..run_policy(false)
+        };
+        assert!(!strings(bwrap_args(&only_allowed).unwrap()).contains(&"--seccomp".to_string()));
+    }
+
+    /// A hidden folder is shown only to a grant that is that folder, not to one under it.
+    #[test]
+    fn a_hidden_entry_is_unhidden_only_by_a_grant_of_its_own_path() {
+        use super::super::grants::Hidden;
+        let token = Hidden {
+            path: "/home/u/.aws/sso/cache".into(),
+            dir: true,
+            token: true,
+        };
+        let parent = Grant {
+            hidden: vec![token.clone()],
+            ..granted("/home/u/.aws", false)
+        };
+        let own = granted("/home/u/.aws/sso/cache", false);
+        let inside = granted("/home/u/.aws/sso/cache/inner", false);
+        let hidden = |grants: Vec<Grant>| {
+            hidden_of(&Policy {
+                grants,
+                ..run_policy(false)
+            })
+            .len()
+        };
+        assert_eq!(hidden(vec![parent.clone()]), 1);
+        assert_eq!(hidden(vec![parent.clone(), own]), 0);
+        assert_eq!(hidden(vec![parent, inside]), 1);
+    }
+
+    fn with_hidden() -> Policy {
+        use super::super::grants::Hidden;
+        Policy {
+            grants: vec![Grant {
+                hidden: vec![
+                    Hidden {
+                        path: "/home/u/.aws/credentials".into(),
+                        dir: false,
+                        token: false,
+                    },
+                    Hidden {
+                        path: "/home/u/.aws/sso/cache".into(),
+                        dir: true,
+                        token: true,
+                    },
+                ],
+                ..granted("/home/u/.aws", false)
+            }],
+            ..run_policy(false)
+        }
+    }
+
+    #[test]
+    fn credential_files_and_login_tokens_are_hidden_on_every_sandbox_that_can() {
+        // bubblewrap: an empty file or folder over each, after the bind of the folder
+        let a = strings(bwrap_args(&with_hidden()).unwrap());
+        let joined = a.join(" ");
+        let bind = joined.find("--ro-bind /home/u/.aws /home/u/.aws").unwrap();
+        let file = joined
+            .find("--ro-bind /dev/null /home/u/.aws/credentials")
+            .unwrap();
+        let dir = joined.find("--tmpfs /home/u/.aws/sso/cache").unwrap();
+        assert!(bind < file && bind < dir, "{joined}");
+        // macOS: a deny rule per path, a literal for a file, after every allowance, as parameters
+        let (p, params) = sbpl(&with_hidden()).unwrap();
+        assert!(!p.contains("/home/u"), "no path in the profile");
+        let h: Vec<&(String, String)> = params.iter().filter(|(k, _)| k.starts_with('H')).collect();
+        assert_eq!(h.len(), 2);
+        let deny = p
+            .lines()
+            .find(|l| l.starts_with("(deny file-read* file-write*"))
+            .expect("a deny rule");
+        assert!(
+            deny.contains(&format!("(literal (param \"{}\"))", h[0].0)),
+            "{deny}"
+        );
+        assert!(
+            deny.contains(&format!("(subpath (param \"{}\"))", h[1].0)),
+            "{deny}"
+        );
+        let allow = p.rfind("(allow file-read* (subpath (param \"G").unwrap();
+        assert!(p.find(deny).unwrap() > allow);
+        // Landlock only adds rights: it cannot hide, so it refuses
+        let e = Landlock
+            .wrap(&with_hidden(), Path::new("/p"), &[])
+            .unwrap_err();
+        assert!(e.contains("needs bubblewrap"), "{e}");
+        // a path granted by its own name is not hidden: the user chose it
+        let mut explicit = with_hidden();
+        explicit
+            .grants
+            .push(granted("/home/u/.aws/sso/cache", false));
+        let joined = strings(bwrap_args(&explicit).unwrap()).join(" ");
+        assert!(
+            !joined.contains("--tmpfs /home/u/.aws/sso/cache"),
+            "{joined}"
+        );
+        assert!(joined.contains("--ro-bind /dev/null /home/u/.aws/credentials"));
+        // none hidden, nothing added
+        assert!(!strings(bwrap_args(&with_grants()).unwrap())
+            .join(" ")
+            .contains("/dev/null"));
+    }
+
+    #[test]
+    fn a_single_file_is_a_literal_on_macos_a_bind_on_bubblewrap_and_bubblewrap_only() {
+        let file = Policy {
+            grants: vec![Grant {
+                file: true,
+                ..granted("/home/u/.aws/config", false)
+            }],
+            ..run_policy(false)
+        };
+        let (p, params) = sbpl(&file).unwrap();
+        let g = params.iter().find(|(k, _)| k.starts_with('G')).unwrap();
+        assert!(p.contains(&format!("(literal (param \"{}\"))", g.0)));
+        assert!(!p.contains(&format!("(subpath (param \"{}\"))", g.0)));
+        let a = strings(bwrap_args(&file).unwrap()).join(" ");
+        assert!(a.contains("--ro-bind /home/u/.aws/config /home/u/.aws/config"));
+        let e = Landlock.wrap(&file, Path::new("/p"), &[]).unwrap_err();
+        assert!(e.contains("needs bubblewrap"), "{e}");
+    }
+
     struct Fake(&'static str, bool);
 
     impl Sandbox for Fake {
@@ -622,6 +1193,7 @@ mod tests {
                 program: program.to_path_buf(),
                 args: args.to_vec(),
                 confine: None,
+                seccomp: None,
             })
         }
     }

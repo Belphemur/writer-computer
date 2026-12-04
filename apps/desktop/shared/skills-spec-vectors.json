@@ -12,6 +12,7 @@
     "metadata-type": "error",
     "field-type": "error",
     "secret-name": "error",
+    "folder-grant": "error",
     "no-frontmatter": "error",
     "frontmatter-yaml": "error",
     "too-large": "error",
@@ -213,6 +214,41 @@
       "text": "---\nname: x\ndescription: Does a thing. Use when asked.\nmetadata:\n  writer-secrets: \"jira-token\"\n---\n\nBody.\n",
       "scripts": true,
       "codes": ["secret-name"]
+    },
+    {
+      "id": "files-ok",
+      "folder": "x",
+      "text": "---\nname: x\ndescription: Does a thing. Use when asked.\nmetadata:\n  writer-files: \"~/.aws\\n~/.aws/sso/cache rw\"\n---\n\nBody.\n",
+      "scripts": true,
+      "codes": []
+    },
+    {
+      "id": "files-denied",
+      "folder": "x",
+      "text": "---\nname: x\ndescription: Does a thing. Use when asked.\nmetadata:\n  writer-files: \"~/.ssh\"\n---\n\nBody.\n",
+      "scripts": true,
+      "codes": ["folder-grant"]
+    },
+    {
+      "id": "files-dot-dot",
+      "folder": "x",
+      "text": "---\nname: x\ndescription: Does a thing. Use when asked.\nmetadata:\n  writer-files: \"~/a/../.ssh rw\"\n---\n\nBody.\n",
+      "scripts": true,
+      "codes": ["folder-grant"]
+    },
+    {
+      "id": "files-home-itself",
+      "folder": "x",
+      "text": "---\nname: x\ndescription: Does a thing. Use when asked.\nmetadata:\n  writer-files: \"~\"\n---\n\nBody.\n",
+      "scripts": true,
+      "codes": ["folder-grant"]
+    },
+    {
+      "id": "files-outside-home",
+      "folder": "x",
+      "text": "---\nname: x\ndescription: Does a thing. Use when asked.\nmetadata:\n  writer-files: \"/etc\"\n---\n\nBody.\n",
+      "scripts": true,
+      "codes": ["folder-grant"]
     },
     {
       "id": "no-frontmatter",

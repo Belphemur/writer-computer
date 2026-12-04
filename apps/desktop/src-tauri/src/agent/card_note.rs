@@ -8,28 +8,48 @@
 /// What the user did with a feature's review of a tool call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewOutcome {
-    /// Approved (once or for good): the agent's retried call goes through.
+    /// Approved (once or for good). A call that waited on the card hears this as its own answer
+    /// (`CardNote::answer`) and does the work; as a note it is the safety net for a card answered
+    /// with no live waiter, where the agent's own retry spends the ticket.
     Approved,
     Denied,
+}
+
+/// Who heard a card's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Told {
+    /// A call that waited on the card took the answer: it (or its continuation) does the work.
+    Waiter,
+    /// Nobody waited: the agent hears a note with its next message.
+    Note,
+    /// The chat has ended: nobody hears it.
+    Gone,
 }
 
 /// A card closed, and how.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CardNote {
     /// A feature's review of `tool` for `name` (the Skills feature's `skill_update` of `jira-api`).
+    /// As a note: the safety net for a card answered with no live waiter, not the normal path.
     Review {
         tool: String,
         name: String,
         outcome: ReviewOutcome,
     },
-    /// The approval of an online run (`with_secrets`: it names secrets).
+    /// The approval of an online run (`with_secrets`: it names secrets). As a note: the safety net
+    /// for a card answered with no live waiter, not the normal path.
     Run {
         with_secrets: bool,
         outcome: ReviewOutcome,
     },
     /// "Allow for this chat" of a run's secrets (ADR 2026-12-02, addendum D7): the exact set, for
-    /// any code, until the chat ends.
-    RunForChat { secrets: Vec<String> },
+    /// any code, until the chat ends. As a note: the safety net for a card answered with no live
+    /// waiter, not the normal path.
+    RunForChat {
+        secrets: Vec<String>,
+        /// The folders of the home folder it reads (ADR 2026-12-04), as lines.
+        folders: Vec<String>,
+    },
     /// The call that asked for a run ended after the user approved it (its caller went away; a
     /// running sandbox cannot be stopped): the run may have gone on and its output was lost.
     RunLost,
@@ -131,11 +151,23 @@ impl CardNote {
                     format!("The user denied {what}; don't retry it, ask them what they want instead.")
                 }
             }
-            CardNote::RunForChat { secrets } => {
+            CardNote::RunForChat { secrets, folders } if folders.is_empty() => {
                 let names = quoted(secrets);
                 format!(
                     "The user allowed {names} for runs in this chat: call run_python again with the same arguments. \
                      A later run that uses exactly these secrets needs no approval; one that adds another asks again."
+                )
+            }
+            CardNote::RunForChat { secrets, folders } => {
+                let mut what = Vec::new();
+                if !secrets.is_empty() {
+                    what.push(format!("the secrets {}", quoted(secrets)));
+                }
+                what.push(format!("the folders {}", quoted(folders)));
+                format!(
+                    "The user allowed {} for runs in this chat: call run_python again with the same arguments. \
+                     A later run that uses exactly these needs no approval; one that adds another asks again.",
+                    what.join(" and ")
                 )
             }
             CardNote::RunLost => "Your call ended after the user approved its run; the run may have gone on and its output was lost. Check before running it again.".into(),
@@ -191,7 +223,8 @@ mod tests {
             .starts_with("The user approved the secrets for the run: call run_python again"));
         assert_eq!(
             CardNote::RunForChat {
-                secrets: vec!["A".into(), "B".into()]
+                secrets: vec!["A".into(), "B".into()],
+                folders: vec![],
             }
             .text(),
             "The user allowed `A`, `B` for runs in this chat: call run_python again with the same arguments. A later run that uses exactly these secrets needs no approval; one that adds another asks again."

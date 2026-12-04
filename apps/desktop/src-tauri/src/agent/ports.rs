@@ -228,10 +228,21 @@ pub trait ApprovalsPort: Send + Sync {
     fn approve(&self, _project: &Path, _names: &[String]) -> Result<(), String> {
         Err("approvals are not available".into())
     }
-    /// "Allow for this chat" of `names` (any code, until the chat ends): confirmed natively first,
-    /// nothing is stored. An error leaves the card open and no allowance.
-    fn approve_for_chat(&self, _names: &[String]) -> Result<(), String> {
+    /// "Allow for this chat" of `names` and the folders `grants` (any code, until the chat ends):
+    /// confirmed natively first, nothing is stored. An error leaves the card open and no allowance.
+    fn approve_for_chat(
+        &self,
+        _names: &[String],
+        _folders: &[crate::pysandbox::grants::Folder],
+        _online: bool,
+    ) -> Result<(), String> {
         Err("approvals are not available".into())
+    }
+    /// The user's folder choices (writable beyond the table, unix sockets): read when a card is
+    /// answered, so the approval keeps which folders had sockets allowed (ADR 2026-12-04). A store
+    /// that cannot be read has none.
+    fn folder_choices(&self) -> crate::pysandbox::grants::Choices {
+        crate::pysandbox::grants::Choices::default()
     }
     /// Writer's own saved shell rules for `project` ("Always allow" on a shell card, both
     /// backends; `bash_rules::covered_by` matches them). A store that cannot be read has none, so

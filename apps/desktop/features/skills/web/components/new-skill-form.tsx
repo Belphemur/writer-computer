@@ -4,6 +4,7 @@
 // secret-entry window, where it is typed and stored; "The agent never sees these values".
 import { useEffect, useMemo, useState } from "react";
 import { Dropdown, DROPDOWN_SETTINGS_CLASS } from "@/components/dropdown/dropdown";
+import { FolderGrants, useFolderModes } from "@/components/folder-grants";
 import { openPath } from "@/lib/link-activation";
 import { absoluteInVault } from "@/lib/paths";
 import { logger } from "@/lib/logger";
@@ -12,11 +13,13 @@ import { useWorkspaceStore } from "@/stores/workspace-store";
 import {
   skillsCheck,
   skillsCreate,
+  skillsFormFolders,
   skillsFormSecretEntry,
   skillsSecretNames,
   type CheckDraft,
   type Checked,
   type Finding,
+  type Folder,
 } from "../ipc";
 import { askAgent, askAgentPrompt, canAskAgent } from "../lib/ask-agent";
 import { hasError } from "../lib/rows";
@@ -57,6 +60,20 @@ export function NewSkillForm({
   const [references, setReferences] = useState(false);
   const [assets, setAssets] = useState(false);
   const [secrets, setSecrets] = useState<SecretRow[]>([]);
+  // the folders of the home folder the script reads: one line each, resolved for the picker
+  const [folderText, setFolderText] = useState("");
+  const [folderRows, setFolderRows] = useState<Folder[]>([]);
+  const [folderError, setFolderError] = useState<string | null>(null);
+  const modes = useFolderModes(folderRows);
+  const folderLines = useMemo(
+    () =>
+      folderText
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => l !== ""),
+    [folderText],
+  );
+  const folderKey = JSON.stringify(folderLines);
   const [stored, setStored] = useState<ReadonlySet<string>>(new Set());
   const [findings, setFindings] = useState<Finding[]>([]);
   // the validator's own limits, from its answer (a count in characters, never UTF-16 units)
@@ -85,19 +102,19 @@ export function NewSkillForm({
 
   // What the check and Create are given: the form with its secrets as names. A value is never in
   // it: it is typed in the entry window.
-  const checkDraft = useMemo<CheckDraft>(
-    () => ({
-      name,
-      description,
-      place,
-      instructions,
-      scripts,
-      references,
-      assets,
-      secrets: secrets.map((s) => s.name.trim()).filter((n) => n !== ""),
-    }),
-    [name, description, place, instructions, scripts, references, assets, secrets],
-  );
+  const checkDraft: CheckDraft = {
+    name,
+    description,
+    place,
+    instructions,
+    scripts,
+    references,
+    assets,
+    secrets: secrets.map((s) => s.name.trim()).filter((n) => n !== ""),
+    folders: folderLines,
+    // Read-only unless the user left a line that asked to write on Read and write
+    readOnly: modes.readOnly,
+  };
   const checkKey = JSON.stringify(checkDraft);
 
   // The one validator, asked a moment after the last keystroke; a stale answer is dropped.
@@ -118,7 +135,37 @@ export function NewSkillForm({
     };
   }, [checkKey]);
 
-  const blocked = hasError(findings) || name === "" || description.trim() === "";
+  // The lines resolved a moment after the last keystroke; a stale answer is dropped.
+  useEffect(() => {
+    let live = true;
+    const lines = JSON.parse(folderKey) as string[];
+    if (lines.length === 0) {
+      setFolderRows([]);
+      setFolderError(null);
+      return;
+    }
+    const t = setTimeout(() => {
+      skillsFormFolders(lines).then(
+        (rows) => {
+          if (!live) return;
+          setFolderRows(rows);
+          setFolderError(null);
+        },
+        (e) => {
+          if (!live) return;
+          setFolderRows([]);
+          setFolderError(String(e));
+        },
+      );
+    }, 200);
+    return () => {
+      live = false;
+      clearTimeout(t);
+    };
+  }, [folderKey]);
+
+  const blocked =
+    hasError(findings) || folderError !== null || name === "" || description.trim() === "";
   const forName = findings.filter((f) => f.field === "name");
   const forDescription = findings.filter((f) => f.field === "description");
   const others = findings.filter((f) => f.field !== "name" && f.field !== "description");
@@ -273,6 +320,34 @@ export function NewSkillForm({
           </label>
         </div>
       </fieldset>
+
+      <div data-skill-home-folders>
+        <label className={LABEL} htmlFor="sk-home">
+          Home folders the script reads
+        </label>
+        <textarea
+          id="sk-home"
+          rows={2}
+          className={`${INPUT} h-auto py-2 font-mono text-[12.5px]`}
+          placeholder="~/.aws"
+          spellCheck={false}
+          value={folderText}
+          onChange={(e) => setFolderText(e.target.value)}
+        />
+        <div
+          data-skill-home-folders-msg
+          className={`mt-1 text-[11.5px] ${
+            folderError ? "text-[var(--danger)]" : "text-[var(--text-muted)]"
+          }`}
+        >
+          {folderError ?? "One path per line. Read-only is usually enough."}
+        </div>
+        {folderRows.length > 0 && (
+          <div className="mt-1.5">
+            <FolderGrants folders={folderRows} modes={modes} />
+          </div>
+        )}
+      </div>
 
       <div>
         <span className={LABEL}>Secrets the script needs</span>

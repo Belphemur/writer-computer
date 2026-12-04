@@ -4,6 +4,7 @@ import { BUTTON, ROW } from "@/components/settings-panel/secret-form";
 import { appliesHere, FEATURE_SETTINGS } from "@/lib/settings-schema";
 import { type SecretApproval, tauriSecretsClient } from "@/lib/secrets-client";
 import manifest from "../feature.json";
+import { Folders } from "./folders-section";
 
 /** The projects the user chose "Always allow" for, each revocable (the next run asks again). Only
  *  online runs that use no secret can be allowed this way (`*`): a run that uses a secret is
@@ -80,13 +81,14 @@ function Approvals() {
   );
 }
 
-/** The Python sandbox page: the settings of its fragment, then the per-project approvals. */
+/** The Python sandbox page: the settings of its fragment, then the per-project approvals and the folders. */
 export default function PythonSection() {
   const defs = (FEATURE_SETTINGS[manifest.id] ?? []).filter((d) => appliesHere(d));
   return (
     <>
       {defs.length > 0 && <SettingRows defs={defs} />}
       <Approvals />
+      <Folders />
     </>
   );
 }

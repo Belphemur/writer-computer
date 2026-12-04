@@ -25,6 +25,11 @@ export const commands = {
 	/**  Create: writes the files and answers the `SKILL.md` to open. The secrets are names. */
 	skillsCreate: (form: CheckDraft, options?: InvokeOptions) => __TAURI_INVOKE<Created>("plugin:skills|skills_create", { form }, options),
 	/**
+	 *  The form's folder lines resolved as a card would show them (the real folder, its mode, what is
+	 *  hidden), for the picker. Writes nothing; the first line that breaks a rule is the error.
+	 */
+	skillsFormFolders: (lines: string[], options?: InvokeOptions) => __TAURI_INVOKE<Folder[]>("plugin:skills|skills_form_folders", { lines }, options),
+	/**
 	 *  Switches a skill on or off. `scope` is `global` (then `name` is the key, in the app data
 	 *  folder) or anything else (then `dir` is the skill's folder, in `.writer/skills.json`).
 	 */
@@ -116,6 +121,11 @@ export type Allowance = {
 	 */
 	secrets: string[],
 	/**
+	 *  The real folders of the home folder it was approved with (the folder and its mode): empty
+	 *  for a skill that declared none.
+	 */
+	folders: Folder[],
+	/**
 	 *  The skill's folder is gone (moved or deleted outside Writer, which no event saw): the entry
 	 *  is still in the keychain, so Settings lists it as Missing with Revoke, never hides it.
 	 */
@@ -129,7 +139,12 @@ export type CardReason =
 /**  The skill uses no secret and its files are not what the user last approved. */
 { kind: "changed" } | 
 /**  The skill uses these secrets: the user approves the run (or "Always allow"s the skill). */
-{ kind: "secrets"; names: string[] };
+{ kind: "secrets"; names: string[] } | 
+/**
+ *  The skill uses no secret but declares folders of the home folder (`metadata.writer-files`,
+ *  ADR 2026-12-04): the user approves the run (or "Always allow"s the skill), like a secret.
+ */
+{ kind: "folders" };
 
 /**
  *  What the New skill form holds, for the live check and for Create: a secret is a name here,
@@ -146,6 +161,16 @@ export type CheckDraft = {
 	references: boolean,
 	assets: boolean,
 	secrets: string[],
+	/**
+	 *  The folders of the home folder the script reads, one line each (`~/.aws`,
+	 *  `~/.aws/sso/cache rw`), as typed.
+	 */
+	folders?: string[],
+	/**
+	 *  The real folders (as `form_folders` shows them) the user made read-only: only a line that
+	 *  asked to write counts, so this can only make the skill stricter.
+	 */
+	readOnly?: string[],
 };
 
 /**  What the live check answers. */
@@ -225,6 +250,11 @@ export type DiskSkill = {
 	heldBack: string | null,
 	/**  The secrets it needs, by name (`metadata.writer-secrets`). */
 	secrets: string[],
+	/**
+	 *  The folders of the home folder its script is granted (`metadata.writer-files`, ADR
+	 *  2026-12-04) as lines (`~/.aws`, `~/.aws/sso/cache rw`), sorted; empty for none.
+	 */
+	folders: string[],
 	hasScripts: boolean,
 	/**  `metadata.writer-created-by: agent`. */
 	agentMade: boolean,
@@ -257,6 +287,42 @@ export type Finding = {
 	message: string,
 };
 
+/**
+ *  One folder of a run as an approval sees it (events, digests, chat keys, cards): the REAL
+ *  home-relative folder and its mode. `declared` is the name it was asked for when that was a
+ *  link to somewhere else, shown as "declared → real"; it is display only, never part of a key.
+ */
+export type Folder = {
+	folder: string,
+	declared: string | null,
+	mode: Mode,
+	/**
+	 *  Read and write was asked for and is not allowed for this folder yet: the card offers
+	 *  "Allow writing here". Display only, never part of a key (allowing it changes nothing else).
+	 */
+	writePending: boolean,
+	/**
+	 *  The user allowed unix sockets for this folder now (display, and what a record keeps as its
+	 *  snapshot): never part of the key.
+	 */
+	sockets: boolean,
+	/**
+	 *  A unix socket file is inside it (display only, never part of a key): the card offers
+	 *  "Allow sockets" for it.
+	 */
+	hasSocket: boolean,
+	/**
+	 *  Names of credential files inside it that the run does not see ("`credentials` hidden: use
+	 *  a Writer secret"). Display only.
+	 */
+	hidden: string[],
+	/**
+	 *  Names of login-token folders inside it that the run does not see (they are granted by
+	 *  their own path only). Display only.
+	 */
+	loginTokens: string[],
+};
+
 export type Inventory = {
 	rows: SkillRow[],
 	/**  The vault-relative folders of the projects, for the form's "Where" and the groups. */
@@ -278,6 +344,9 @@ export type LinkKind =
 "entry" | 
 /**  A folder above it (`.agents/skills`) is a link. */
 "folder";
+
+/**  What a granted folder may be used for. On the wire (`read`, `readWrite`) the cards render it. */
+export type Mode = "read" | "readWrite";
 
 /**  What a refresh found that needs the user. */
 export type Pending = {
@@ -316,6 +385,11 @@ export type Preview = {
 	files: ReviewFile[],
 	/**  Secret names only. */
 	secrets: string[],
+	/**
+	 *  A run: the folders of the home folder the skill declares (ADR 2026-12-04), resolved: the
+	 *  real folder, the name when it was a link, and the mode; one row each on the card.
+	 */
+	folders: Folder[],
 	hints: string[],
 	/**  A run: the arguments and whether the skill declares the network. */
 	args: string[],
@@ -339,6 +413,11 @@ export type ReviewAnswer = {
 	allow: boolean,
 	/**  A run's "Always allow" for the skill's current content. */
 	always: boolean,
+	/**
+	 *  The real folders the user made read-only on a run's card, stricter than the skill declares
+	 *  (anything that is not a folder of the card that asked to write is ignored).
+	 */
+	readOnly?: string[],
 };
 
 /**  What `skills_review_answer` tells the card. */

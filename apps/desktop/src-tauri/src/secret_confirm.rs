@@ -154,19 +154,47 @@ pub fn approve_always(
     store.approve(project, names)
 }
 
+/// What a run reaches, as a native dialog says it: the secrets it uses and the folders of the home
+/// folder it reads, each with its mode (ADR 2026-12-04; the real folder, not a link's name). Empty
+/// when it reaches neither. The one wording of the chat dialog and of a skill's Always allow.
+pub fn reach(names: &[String], folders: &[crate::pysandbox::grants::Folder]) -> Vec<String> {
+    let mut what = Vec::new();
+    if !names.is_empty() {
+        let quoted: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
+        what.push(format!("use {}", quoted.join(", ")));
+    }
+    if !folders.is_empty() {
+        let described: Vec<String> = folders
+            .iter()
+            .map(|f| format!("\"{}\"", f.describe()))
+            .collect();
+        what.push(format!(
+            "reach the folders {} (keys included)",
+            described.join(", ")
+        ));
+    }
+    what
+}
+
 /// "Allow for this chat" of a run's secrets (ADR 2026-12-02, addendum D7): later runs that name
 /// exactly these secrets go ahead with no card, whatever code they hold, until the chat ends. It
 /// widens what one press allows beyond the call the card showed, so it is confirmed natively,
 /// naming the secrets and the chat. Nothing is stored: the allowance lives in the session.
-pub fn approve_for_chat(confirm: &dyn Confirm, names: &[String]) -> Result<(), String> {
-    let list = names
-        .iter()
-        .map(|n| format!("\"{n}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
+pub fn approve_for_chat(
+    confirm: &dyn Confirm,
+    names: &[String],
+    folders: &[crate::pysandbox::grants::Folder],
+    online: bool,
+) -> Result<(), String> {
+    let what = reach(names, folders);
+    // the network is part of what the allowance covers (a run of folders offline never covers it online)
+    let net = if online { ", with the network" } else { "" };
     ask(
         confirm,
-        format!("Let the agent use {list} in every Python run of this chat, with any code, until the chat ends?"),
+        format!(
+            "Let the agent {} in every Python run of this chat, with any code{net}, until the chat ends?",
+            what.join(" and ")
+        ),
     )
 }
 
@@ -210,6 +238,62 @@ pub fn approve_shell_for_chat(confirm: &dyn Confirm, rules: &[String]) -> Result
             rule_list(rules)
         ),
     )
+}
+
+/// The two choices a user makes about a folder of the home folder (ADR 2026-12-04, addendum).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderChoice {
+    /// Scripts may write in it, beyond Writer's own list of caches.
+    Write,
+    /// Scripts may open unix sockets inside it.
+    Sockets,
+}
+
+/// What the user is told before a folder choice is saved: read-only is usually enough, and what the
+/// choice allows. The words of the one dialog, whichever card or Settings page asked.
+fn folder_choice_message(choice: FolderChoice, folder: &str) -> String {
+    match choice {
+        FolderChoice::Write => format!(
+            "Allow scripts to write in \"{folder}\"? Read-only is usually enough. A script that can write there can change files that other programs read or run, such as settings and tools. It stays allowed until you remove it in Settings > Agent > Folders."
+        ),
+        FolderChoice::Sockets => format!(
+            "Allow scripts to use unix sockets in \"{folder}\"? A script that reaches a socket there can control whatever listens on it, such as a container engine or an agent that holds keys. It stays allowed until you remove it in Settings > Agent > Folders."
+        ),
+    }
+}
+
+/// "Allow writing here" / "Allow sockets" on a card, in the New skill form or in Settings: confirmed
+/// in the native dialog (the agent and plugins can't press it) and saved in the Keychain document.
+/// `folder` is the REAL folder as a card shows it (`~/a/b`); it must pass the same lexical rules as
+/// any grant, so nothing on the deny list can be added. Nothing is written when declined.
+pub fn allow_folder(
+    store: &PluginSecrets,
+    confirm: &dyn Confirm,
+    choice: FolderChoice,
+    folder: &str,
+) -> Result<(), String> {
+    let line =
+        crate::pysandbox::grants::parse_line(folder).map_err(|why| format!("EINVAL: {why}"))?;
+    ask(confirm, folder_choice_message(choice, &line.rel))?;
+    store.folder_choices_edit(|c| match choice {
+        FolderChoice::Write => c.writable.push(line.rel.clone()),
+        FolderChoice::Sockets => c.sockets.push(line.rel.clone()),
+    })
+}
+
+/// Settings' Remove: forgets a choice. Turning something off never asks (as `set_access` does not).
+pub fn forget_folder(
+    store: &PluginSecrets,
+    choice: FolderChoice,
+    folder: &str,
+) -> Result<(), String> {
+    store.folder_choices_edit(|c| {
+        let list = match choice {
+            FolderChoice::Write => &mut c.writable,
+            FolderChoice::Sockets => &mut c.sockets,
+        };
+        list.retain(|f| f != folder);
+    })
 }
 
 #[cfg(test)]
@@ -287,7 +371,7 @@ mod tests {
         assert_eq!(widen_agent(&s, &no, "JIRA_TOKEN").unwrap_err(), DECLINED);
         // an Allow for this chat
         assert_eq!(
-            approve_for_chat(&no, &["JIRA_TOKEN".into()]).unwrap_err(),
+            approve_for_chat(&no, &["JIRA_TOKEN".into()], &[], true).unwrap_err(),
             DECLINED
         );
         assert_eq!(doc(&kc), before, "nothing was written");
@@ -299,7 +383,7 @@ mod tests {
     #[test]
     fn allow_for_this_chat_names_every_secret_and_the_chat() {
         let yes = fake(true);
-        approve_for_chat(&yes, &["A_TOKEN".into(), "B_TOKEN".into()]).unwrap();
+        approve_for_chat(&yes, &["A_TOKEN".into(), "B_TOKEN".into()], &[], true).unwrap();
         let asked = yes.asked.lock();
         assert!(
             asked[0].contains("\"A_TOKEN\", \"B_TOKEN\""),
@@ -307,6 +391,47 @@ mod tests {
             asked[0]
         );
         assert!(asked[0].contains("this chat"), "{}", asked[0]);
+        assert!(asked[0].contains("with the network"), "{}", asked[0]);
+    }
+
+    #[test]
+    fn allow_for_this_chat_names_each_folder_with_its_mode_and_the_network() {
+        use crate::pysandbox::grants::{Folder, Mode};
+        let row = |folder: &str, mode| Folder {
+            folder: folder.into(),
+            declared: Some("~/alias".into()),
+            mode,
+            write_pending: false,
+            sockets: false,
+            has_socket: false,
+            hidden: vec![],
+            login_tokens: vec![],
+        };
+        let yes = fake(true);
+        let rows = [
+            row("~/.aws", Mode::Read),
+            row("~/.aws/sso/cache", Mode::ReadWrite),
+        ];
+        approve_for_chat(&yes, &["A_TOKEN".into()], &rows, false).unwrap();
+        approve_for_chat(&yes, &[], &rows[..1], true).unwrap();
+        let asked = yes.asked.lock();
+        // the real folders with their modes, the secrets too, and no network offline
+        assert!(asked[0].contains("\"A_TOKEN\""), "{}", asked[0]);
+        assert!(asked[0].contains("\"~/.aws (read-only)\""), "{}", asked[0]);
+        assert!(
+            asked[0].contains("\"~/.aws/sso/cache (read and write)\""),
+            "{}",
+            asked[0]
+        );
+        assert!(asked[0].contains("keys included"), "{}", asked[0]);
+        assert!(!asked[0].contains("network"), "{}", asked[0]);
+        assert!(
+            !asked[0].contains("alias"),
+            "the real folder is what is allowed"
+        );
+        // online says so; folders alone name no secret
+        assert!(asked[1].contains("with the network"), "{}", asked[1]);
+        assert!(!asked[1].contains("use \""), "{}", asked[1]);
     }
 
     #[test]
@@ -453,5 +578,57 @@ mod tests {
         let asked = yes.asked.lock();
         assert!(asked[0].contains("git push:*") && asked[0].contains("\"P\""));
         assert!(!asked[0].contains("/v/"), "the folder's name, not its path");
+    }
+
+    #[test]
+    fn a_folder_choice_is_confirmed_saved_and_forgotten_and_never_for_a_denied_folder() {
+        let (s, _) = store();
+        let no = fake(false);
+        assert_eq!(
+            allow_folder(&s, &no, FolderChoice::Write, "~/plain").unwrap_err(),
+            DECLINED
+        );
+        assert!(s.folder_choices().unwrap().writable.is_empty());
+        let yes = fake(true);
+        allow_folder(&s, &yes, FolderChoice::Write, "~/plain").unwrap();
+        allow_folder(&s, &yes, FolderChoice::Write, "~/plain").unwrap();
+        allow_folder(&s, &yes, FolderChoice::Sockets, "~/.docker").unwrap();
+        let c = s.folder_choices().unwrap();
+        assert_eq!(c.writable, ["~/plain"], "once, sorted");
+        assert_eq!(c.sockets, ["~/.docker"]);
+        // the dialog says read-only is usually enough, and what the choice allows
+        let asked = yes.asked.lock().clone();
+        assert!(
+            asked[0].contains("Read-only is usually enough"),
+            "{}",
+            asked[0]
+        );
+        assert!(asked[0].contains("change files that other programs read or run"));
+        assert!(
+            asked[2].contains("control whatever listens"),
+            "{}",
+            asked[2]
+        );
+        // nothing on the deny list, and no path that is not under the home folder, can be added
+        for bad in [
+            "~/.ssh",
+            "~/.gnupg/x",
+            "/etc",
+            "~",
+            "~/a/../.ssh",
+            "~/.\u{17f}sh",
+        ] {
+            for choice in [FolderChoice::Write, FolderChoice::Sockets] {
+                assert!(allow_folder(&s, &yes, choice, bad).is_err(), "{bad}");
+            }
+        }
+        assert_eq!(s.folder_choices().unwrap(), c, "nothing else was written");
+        // Remove never asks
+        let before = no.asked.lock().len();
+        forget_folder(&s, FolderChoice::Write, "~/plain").unwrap();
+        forget_folder(&s, FolderChoice::Sockets, "~/.docker").unwrap();
+        assert!(s.folder_choices().unwrap().writable.is_empty());
+        assert!(s.folder_choices().unwrap().sockets.is_empty());
+        assert_eq!(no.asked.lock().len(), before);
     }
 }

@@ -19,6 +19,9 @@ pub(super) const RUN: &str = "Use the `run_python` tool (Writer's sandbox) for P
 /// For the shell route (`Guidance::shell_route`): the tool as the shell takes it, its form coming
 /// from the registry through the route note.
 pub(super) const SHELL_ROUTE: &str = "If `run_python` is not offered as a tool, call it as `writer run_python`, never python, pip, uv or uvx.";
+/// Outside the vault nothing is visible until named (ADR 2026-12-04); the `files=` description
+/// carries the rest, and the secrets are taught by their own tool.
+pub(super) const PATHS: &str = "Name `~/` paths in `files=`, read-only.";
 pub(super) const ONLINE: &str = "For HTTP use `run_python` with `online=true`, not curl or wget.";
 
 /// The shell commands `run_python` replaces.
@@ -47,7 +50,7 @@ pub(super) fn guidance(f: &Facts) -> Option<Guidance> {
     if !f.available {
         return None;
     }
-    let mut instructions = vec![RUN.to_string()];
+    let mut instructions = vec![RUN.to_string(), PATHS.to_string()];
     let mut replaced: Vec<&str> = SHELL_PYTHON.to_vec();
     if f.online {
         instructions.push(ONLINE.to_string());

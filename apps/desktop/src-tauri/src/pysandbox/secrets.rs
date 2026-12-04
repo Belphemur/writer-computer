@@ -63,7 +63,8 @@ pub fn parse_names(text: &str) -> Result<Vec<String>, String> {
 }
 
 /// The hash of one online call, computed by the app from what it observed: the script, the
-/// requirements it will install, the secret set, the contents of the staged files (`staged`,
+/// requirements it will install, the secret set, the folder grants (`grants::keys`: the real
+/// folders and their modes), the network, the contents of the staged files (`staged`,
 /// `stage::content_digest`) and the timeout. What a one-shot approval ticket is tied to, so a changed script,
 /// dependency list, secret set or file needs a new approval. Fields are length-prefixed so two
 /// different calls never hash alike by shifting text between fields. Names only, never a value.
@@ -71,6 +72,8 @@ pub fn call_digest(
     code: &str,
     requirements: &[String],
     names: &[String],
+    grants: &[String],
+    online: bool,
     staged: &str,
     timeout_secs: u64,
 ) -> String {
@@ -82,6 +85,13 @@ pub fn call_digest(
     field(code);
     field(&requirements.join("\n"));
     field(&sorted.join(","));
+    // the folders of the home folder the run reads (sorted lines with their modes) and the
+    // network: part of what was approved, so another set asks again
+    let mut folders: Vec<&str> = grants.iter().map(String::as_str).collect();
+    folders.sort_unstable();
+    folders.dedup();
+    field(&folders.join("\n"));
+    field(if online { "online" } else { "offline" });
     field(staged);
     field(&timeout_secs.to_string());
     crate::hash::sha256_hex(buf.as_bytes())
@@ -92,6 +102,12 @@ pub fn call_digest(
 #[derive(Debug)]
 pub struct RunCall<'a> {
     pub names: &'a [String],
+    /// The folders of the home folder this run is granted, resolved: the real folder and its mode
+    /// (`~/.aws`, `~/.aws/sso/cache` read and write), sorted. What the card shows and the digest
+    /// binds; the sandbox gets exactly these.
+    pub folders: &'a [super::grants::Folder],
+    /// The run has the network.
+    pub online: bool,
     pub digest: &'a str,
     pub code: &'a str,
     pub requirements: &'a [String],
@@ -111,7 +127,7 @@ impl std::fmt::Debug for SecretPairs {
 }
 
 /// The message of a call that waits for the user's approval: no value was read, nothing ran.
-pub const WAITING: &str = "Waiting for the user to approve this run; call again with the same arguments after they answer";
+pub const WAITING: &str = "Still waiting for the user to approve this run in Writer. Do not call again and do not end the task as done: when they approve, it runs and Writer tells you the output in a message";
 
 /// Why a run that names secrets did not start. The text is what the agent reads: names and
 /// counts, never a value.
@@ -139,6 +155,20 @@ impl std::fmt::Display for Denied {
 /// `run` after the files are staged and before anything executes.
 pub trait Approver: Sync {
     fn approve(&self, call: &RunCall) -> Result<SecretPairs, Denied>;
+
+    /// The real folders (`~/a/b`) the user made read-only on the card, stricter than the run asked:
+    /// asked right after [`Approver::approve`] answered, and applied before the sandbox is built.
+    /// The default: none.
+    fn read_only(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The real folders that had unix sockets allowed when the user approved: asked with
+    /// [`Approver::read_only`]. A folder with sockets allowed now that is not among them was
+    /// allowed after the approval, and the run does not start. The default: none.
+    fn sockets(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// `[NAME]`, what a scrubbed value becomes.
@@ -734,26 +764,61 @@ mod tests {
     fn a_changed_script_argument_file_or_secret_set_is_a_different_call() {
         let names = ["A_KEY".to_string()];
         let reqs = ["requests".to_string()];
-        let base = call_digest("print(1)", &reqs, &names, "files-1", 30);
-        assert_eq!(base, call_digest("print(1)", &reqs, &names, "files-1", 30));
+        let base = call_digest("print(1)", &reqs, &names, &[], false, "files-1", 30);
+        assert_eq!(
+            base,
+            call_digest("print(1)", &reqs, &names, &[], false, "files-1", 30)
+        );
         for other in [
-            call_digest("print(2)", &reqs, &names, "files-1", 30),
-            call_digest("print(1)", &[], &names, "files-1", 30),
-            call_digest("print(1)", &reqs, &["B_KEY".to_string()], "files-1", 30),
+            call_digest("print(2)", &reqs, &names, &[], false, "files-1", 30),
+            call_digest("print(1)", &[], &names, &[], false, "files-1", 30),
+            call_digest(
+                "print(1)",
+                &reqs,
+                &["B_KEY".to_string()],
+                &[],
+                false,
+                "files-1",
+                30,
+            ),
             // a staged file changed
-            call_digest("print(1)", &reqs, &names, "files-2", 30),
+            call_digest("print(1)", &reqs, &names, &[], false, "files-2", 30),
             // a longer timeout is a different call
-            call_digest("print(1)", &reqs, &names, "files-1", 31),
+            call_digest("print(1)", &reqs, &names, &[], false, "files-1", 31),
             // text moved between fields is not the same call
-            call_digest("print(1)\n", &reqs, &names, "files-1", 30),
+            call_digest("print(1)\n", &reqs, &names, &[], false, "files-1", 30),
+            // a folder of the home folder, its mode, and the network are part of what was approved
+            call_digest(
+                "print(1)",
+                &reqs,
+                &names,
+                &["~/.aws".to_string()],
+                false,
+                "files-1",
+                30,
+            ),
+            call_digest("print(1)", &reqs, &names, &[], true, "files-1", 30),
         ] {
             assert_ne!(base, other);
         }
+        let aws = ["~/.aws".to_string()];
+        let aws_rw = ["~/.aws rw".to_string()];
+        assert_ne!(
+            call_digest("x", &[], &[], &aws, false, "", 30),
+            call_digest("x", &[], &[], &aws_rw, false, "", 30)
+        );
+        // the order of the folders is not part of it
+        let ab = ["~/.aws".to_string(), "~/.kube".to_string()];
+        let ba = ["~/.kube".to_string(), "~/.aws".to_string()];
+        assert_eq!(
+            call_digest("x", &[], &[], &ab, false, "", 30),
+            call_digest("x", &[], &[], &ba, false, "", 30)
+        );
         let two = ["B_KEY".to_string(), "A_KEY".to_string()];
         let rev = ["A_KEY".to_string(), "B_KEY".to_string()];
         assert_eq!(
-            call_digest("x", &[], &two, "", 30),
-            call_digest("x", &[], &rev, "", 30)
+            call_digest("x", &[], &two, &[], false, "", 30),
+            call_digest("x", &[], &rev, &[], false, "", 30)
         );
     }
 

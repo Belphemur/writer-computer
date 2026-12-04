@@ -242,6 +242,7 @@ export function createMockAgentClient(opts: MockOptions): AgentClient & {
         findings: [],
         heldBack: null,
         secrets: [],
+        folders: [],
         hasScripts: false,
         agentMade: false,
         alsoInClaude: null,

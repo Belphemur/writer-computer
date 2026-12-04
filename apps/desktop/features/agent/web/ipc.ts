@@ -112,10 +112,11 @@ export interface AgentCommands {
     "agent_open_secret_entry_with_value",
     { projectPath: Opt<string>; suggestedName: Opt<string>; value: string }
   >;
-  /** Answers the approval of an online run's secrets: once (a one-shot ticket) or deny. */
+  /** Answers the approval of an online run's secrets: once (a one-shot ticket) or deny.
+   *  `readOnly`: the real folders the user made read-only on the card. */
   agent_answer_secret_run: Command<
     "agent_answer_secret_run",
-    { chatId: string; requestId: string; answer: SecretRunAnswer }
+    { chatId: string; requestId: string; answer: SecretRunAnswer; readOnly?: Opt<string[]> }
   >;
   /** Stops one "allowed for this chat" of a run's secrets: the next run that names them asks again. */
   agent_revoke_chat_allow: Command<"agent_revoke_chat_allow", { chatId: string; allowId: string }>;

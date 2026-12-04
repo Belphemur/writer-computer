@@ -13,6 +13,7 @@ import { absoluteInVault } from "@/lib/paths";
 import { logger } from "@/lib/logger";
 import { AgentWaiting } from "@/components/agent-waiting";
 import { SecretRow } from "@/components/secret-row";
+import { FolderGrants, useFolderModes } from "@/components/folder-grants";
 import { onSecretEntryDone } from "@/stores/secrets-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import type { ToolCardProps } from "@/lib/features/agent-tool-cards";
@@ -28,6 +29,8 @@ import {
 } from "../ipc";
 import { parseOutcome, scopeOf, type Outcome } from "../lib/outcome";
 import { isReviewGone } from "../lib/review-errors";
+
+const NO_FOLDERS: Preview["folders"] = [];
 
 const PRE =
   "max-h-56 overflow-auto rounded-md bg-[var(--surface-subtle)] px-2 py-1.5 font-mono text-[11.5px] whitespace-pre-wrap break-words";
@@ -88,6 +91,9 @@ function Reason({ name, reason }: { name: string; reason: CardReason }) {
         : approve this run
       </>
     );
+  }
+  if (reason.kind === "folders") {
+    return <>{skill} reads folders of your home folder: approve this run</>;
   }
   return (
     <>
@@ -169,6 +175,8 @@ function PendingReview({
   const [preview, setPreview] = useState<Preview | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  // Read-only / Read and write per folder row; the answer carries what the user made stricter
+  const modes = useFolderModes(preview?.folders ?? NO_FOLDERS);
   // the pane hands a new callback every render; the load must not run again for it
   const answerRef = useRef(onAnswer);
   useEffect(() => {
@@ -226,6 +234,7 @@ function PendingReview({
         chat: chatId,
         allow,
         always: allow && always,
+        readOnly: allow ? modes.readOnly : [],
       });
       // "Always allow" asked and not confirmed in the native dialog: the run is allowed this once
       onAnswer(encodeAnswer(!allow ? "denied" : always && !recorded ? "once" : "approved", told));
@@ -303,6 +312,14 @@ function PendingReview({
         <div data-skill-reads>
           <div className="mb-0.5 text-[11.5px] text-[var(--text-muted)]">Reads</div>
           <pre className={PRE}>{preview.reads.join("\n")}</pre>
+        </div>
+      )}
+      {preview.folders.length > 0 && (
+        <div data-skill-card-folders>
+          <div className="mb-0.5 text-[11.5px] text-[var(--text-muted)]">
+            {run ? "Folders this skill declares" : "Folders this skill asks for"}
+          </div>
+          <FolderGrants folders={preview.folders} modes={modes} />
         </div>
       )}
       {preview.files.map((f) => (

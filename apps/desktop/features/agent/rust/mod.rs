@@ -135,6 +135,13 @@ impl<R: Runtime> ApprovalsPort for KeychainApprovals<R> {
         )
     }
 
+    fn folder_choices(&self) -> crate::pysandbox::grants::Choices {
+        self.0
+            .try_state::<crate::plugin_secrets::PluginSecrets>()
+            .and_then(|s| s.folder_choices().ok())
+            .unwrap_or_default()
+    }
+
     fn confirm_shell_chat(&self, rules: &[String]) -> Result<(), String> {
         let confirm = self
             .0
@@ -144,12 +151,17 @@ impl<R: Runtime> ApprovalsPort for KeychainApprovals<R> {
     }
 
     /// "Allow for this chat" is confirmed in the same native dialog.
-    fn approve_for_chat(&self, names: &[String]) -> Result<(), String> {
+    fn approve_for_chat(
+        &self,
+        names: &[String],
+        folders: &[crate::pysandbox::grants::Folder],
+        online: bool,
+    ) -> Result<(), String> {
         let confirm = self
             .0
             .try_state::<crate::commands::confirm::ConfirmPort>()
             .ok_or_else(|| "no confirmation dialog".to_string())?;
-        crate::secret_confirm::approve_for_chat(&*confirm.0, names)
+        crate::secret_confirm::approve_for_chat(&*confirm.0, names, folders, online)
     }
 }
 

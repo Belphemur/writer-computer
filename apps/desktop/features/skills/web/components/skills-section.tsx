@@ -1,6 +1,7 @@
 // Settings > Agent > Skills (ADR 2026-12-02, the agreed mockup): one list of every skill a chat can
 // see, grouped by where it lives, with a switch per skill and the problems the validator found. The
 // rules are Rust's; this page shows them. Terse on purpose: names, switches, one line per problem.
+import { MODE_WORDS } from "@/lib/secret-copy";
 import {
   Delete02Icon,
   File01Icon,
@@ -287,6 +288,9 @@ function Row({
   );
 }
 
+const ALLOWED_PILL =
+  "ml-1.5 rounded-full bg-[var(--surface-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-muted)]";
+
 /** The skills allowed to run their scripts without a card ("Always allow"): the skill and its
  *  project, with Revoke. One whose folder is gone shows Missing: it is still allowed in the
  *  keychain until revoked. Nothing is shown while there are none. */
@@ -320,6 +324,17 @@ function AllowedToRun() {
                 {r.project === "" ? "in the vault" : `in ${r.project}`}
               </span>
               {r.missing && <span className="text-[var(--danger)]"> Missing</span>}
+              {r.secrets.map((n) => (
+                <span key={n} data-skill-allowance-secret className={ALLOWED_PILL}>
+                  {n}
+                </span>
+              ))}
+              {r.folders.map((f) => (
+                <span key={f.folder + f.mode} data-skill-allowance-folder className={ALLOWED_PILL}>
+                  {f.folder}
+                  {f.mode === "readWrite" && ` (${MODE_WORDS.readWrite})`}
+                </span>
+              ))}
             </span>
             <button
               type="button"

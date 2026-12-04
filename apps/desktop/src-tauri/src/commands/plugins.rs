@@ -457,6 +457,75 @@ pub async fn secrets_set_access(
     .await
 }
 
+/// The folders of the home folder a run may write or open unix sockets in, as Settings > Agent >
+/// Folders lists them (ADR 2026-12-04): Writer's own list of caches (greyed, not removable) and the
+/// user's two lists.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderChoicesView {
+    builtin: Vec<String>,
+    writable: Vec<String>,
+    sockets: Vec<String>,
+}
+
+#[tauri::command]
+pub async fn secrets_folder_choices(app: tauri::AppHandle) -> Result<FolderChoicesView, AppError> {
+    blocking(move || {
+        let c = app.state::<PluginSecrets>().folder_choices().map_err(io)?;
+        Ok(FolderChoicesView {
+            builtin: crate::pysandbox::grants::builtin_writable(),
+            writable: c.writable,
+            sockets: c.sockets,
+        })
+    })
+    .await
+}
+
+fn folder_choice_of(choice: &str) -> Result<crate::secret_confirm::FolderChoice, AppError> {
+    match choice {
+        "write" => Ok(crate::secret_confirm::FolderChoice::Write),
+        "sockets" => Ok(crate::secret_confirm::FolderChoice::Sockets),
+        _ => Err(io("EINVAL: choice is write or sockets".to_string())),
+    }
+}
+
+/// "Allow writing here" / "Allow sockets" of a card, the New skill form or Settings: confirmed in
+/// the native dialog (a plugin runs in the same webview and could call this itself), then saved in
+/// the Keychain document. `folder` is the real folder the card shows (`~/a/b`).
+#[tauri::command]
+pub async fn secrets_folder_choice_allow(
+    app: tauri::AppHandle,
+    choice: String,
+    folder: String,
+) -> Result<(), AppError> {
+    let choice = folder_choice_of(&choice)?;
+    blocking(move || {
+        crate::secret_confirm::allow_folder(
+            &app.state::<PluginSecrets>(),
+            &*app.state::<crate::commands::confirm::ConfirmPort>().0,
+            choice,
+            &folder,
+        )
+        .map_err(io)
+    })
+    .await
+}
+
+/// Settings' Remove of a folder choice: never asks.
+#[tauri::command]
+pub async fn secrets_folder_choice_forget(
+    app: tauri::AppHandle,
+    choice: String,
+    folder: String,
+) -> Result<(), AppError> {
+    let choice = folder_choice_of(&choice)?;
+    blocking(move || {
+        crate::secret_confirm::forget_folder(&app.state::<PluginSecrets>(), choice, &folder)
+            .map_err(io)
+    })
+    .await
+}
+
 /// One "Always allow" of an online run: the secret (`*`: runs without a secret) and the project.
 #[derive(serde::Serialize)]
 pub struct ApprovalView {

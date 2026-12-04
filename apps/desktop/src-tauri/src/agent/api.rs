@@ -196,7 +196,11 @@ pub struct SkillScriptAsk {
     /// the row.
     pub tool_call: Option<String>,
     pub code: String,
+    /// The vault files the call names.
     pub files: Vec<String>,
+    /// The folders of the home folder the call names (`~/.aws`, `~/.aws rw` lines, sorted): a
+    /// skill's script has only the ones its skill declares (ADR 2026-12-04).
+    pub folders: Vec<String>,
     /// The secret names the call passes, sorted.
     pub secrets: Vec<String>,
 }

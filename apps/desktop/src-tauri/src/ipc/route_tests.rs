@@ -110,7 +110,10 @@ impl ChatHandle for Chat {
         self.root.clone()
     }
     fn approve_run(&self, _: &RunApproval) -> Result<crate::ipc::Approval, String> {
-        Ok(crate::ipc::Approval::Granted)
+        Ok(crate::ipc::Approval::Granted {
+            read_only: vec![],
+            sockets: vec![],
+        })
     }
     fn ask_secrets(&self, _: &[crate::ipc::SecretRow]) -> Result<crate::ipc::CardWaiter, String> {
         Ok(crate::ipc::CardWaiter::answered(

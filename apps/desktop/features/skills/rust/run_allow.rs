@@ -40,6 +40,9 @@ pub struct Allowance {
     /// The secrets the skill declared when it was approved: empty for a skill that is trusted
     /// because it uses none (`trust.rs`), which Settings does not list as an "Always allow".
     pub secrets: Vec<String>,
+    /// The real folders of the home folder it was approved with (the folder and its mode): empty
+    /// for a skill that declared none.
+    pub folders: Vec<crate::pysandbox::grants::Folder>,
     /// The skill's folder is gone (moved or deleted outside Writer, which no event saw): the entry
     /// is still in the keychain, so Settings lists it as Missing with Revoke, never hides it.
     pub missing: bool,
@@ -74,6 +77,11 @@ pub trait Allowances: Send + Sync {
     /// Has the one-time trust of the skills that were on been done (`trust::seed_once`)?
     fn trust_seeded(&self) -> bool;
     fn mark_trust_seeded(&self) -> Result<(), String>;
+    /// The user's folder choices (writable beyond the table, sockets), which a skill's folders
+    /// are resolved with. A store that cannot be read has none: the strictest answer.
+    fn folder_choices(&self) -> crate::pysandbox::grants::Choices {
+        crate::pysandbox::grants::Choices::default()
+    }
 }
 
 fn digest(text: &str) -> String {
@@ -100,6 +108,19 @@ pub fn project_of(folder: &str) -> String {
 
 /// The grant for a skill: what its card records when the user ticks "Always allow".
 pub fn grant(vault: &Path, folder: &str, hash: &str, secrets: &[String]) -> Grant {
+    guarded_grant(vault, folder, hash, secrets, &[])
+}
+
+/// [`grant`] for a skill that also declares folders of the home folder (`folders`: the keys of the
+/// real folders the card showed, `grants::keys`): what the skill's card records when it names
+/// secrets, folders, or both.
+pub fn guarded_grant(
+    vault: &Path,
+    folder: &str,
+    hash: &str,
+    secrets: &[String],
+    folders: &[String],
+) -> Grant {
     Grant {
         key: key(vault, folder),
         run: SkillRun {
@@ -108,6 +129,7 @@ pub fn grant(vault: &Path, folder: &str, hash: &str, secrets: &[String]) -> Gran
             project: project_of(folder),
             folder: folder.to_string(),
             secrets: secrets.to_vec(),
+            folders: folders.to_vec(),
         },
         on_approval: false,
         manifest: None,
@@ -156,6 +178,11 @@ impl Allowances for PluginSecrets {
                 missing: !root.join(&r.folder).join("SKILL.md").is_file(),
                 folder: r.folder,
                 secrets: r.secrets,
+                folders: r
+                    .folders
+                    .iter()
+                    .map(|k| crate::pysandbox::grants::Folder::from_key(k))
+                    .collect(),
             })
             .collect())
     }
@@ -213,6 +240,10 @@ impl Allowances for PluginSecrets {
 
     fn mark_trust_seeded(&self) -> Result<(), String> {
         self.set_skill_trust_seeded()
+    }
+
+    fn folder_choices(&self) -> crate::pysandbox::grants::Choices {
+        PluginSecrets::folder_choices(self).unwrap_or_default()
     }
 }
 

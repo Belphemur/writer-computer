@@ -161,7 +161,7 @@ const NETWORK_OFF: &str =
 
 mod guidance_tests {
     use super::super::guidance::{
-        facts as settings_facts, guidance, Facts, ONLINE, RUN, SHELL_ONLINE, SHELL_PYTHON,
+        facts as settings_facts, guidance, Facts, ONLINE, PATHS, RUN, SHELL_ONLINE, SHELL_PYTHON,
     };
 
     fn facts(available: bool, online: bool, shell_allowed: bool) -> Facts {
@@ -208,7 +208,7 @@ mod guidance_tests {
     #[test]
     fn the_tool_is_named_and_the_python_commands_denied_by_default() {
         let g = guidance(&facts(true, false, false)).unwrap();
-        assert_eq!(g.instructions, [RUN]);
+        assert_eq!(g.instructions, [RUN, PATHS]);
         assert_eq!(g.shell_denied, SHELL_PYTHON);
         // curl and wget are not denied, nor named, while the network is not available
         assert!(!g.shell_denied.iter().any(|c| c == "curl" || c == "wget"));
@@ -218,7 +218,7 @@ mod guidance_tests {
     #[test]
     fn curl_and_wget_join_only_while_the_network_is_available() {
         let g = guidance(&facts(true, true, false)).unwrap();
-        assert_eq!(g.instructions, [RUN, ONLINE]);
+        assert_eq!(g.instructions, [RUN, PATHS, ONLINE]);
         assert!(ONLINE.contains("`run_python`") && ONLINE.contains("online=true"));
         assert!(!g.text().unwrap().contains("run_python_online"));
         let all: Vec<&str> = SHELL_PYTHON.iter().chain(SHELL_ONLINE).copied().collect();
@@ -367,6 +367,12 @@ mod secrets {
         route_limit: Mutex<Option<std::time::Duration>>,
         /// How often the chat was told an approved run began after its call ended.
         lost: std::sync::atomic::AtomicUsize,
+        /// What the chat's agent heard as the outcome of a call that had answered "still waiting".
+        late: Mutex<Vec<String>>,
+        /// The approval of the request is held by a call that waited: a non-owner is told so.
+        held: Mutex<bool>,
+        /// The folders and the network of each run approval asked (ADR 2026-12-04).
+        folders: Mutex<Vec<(Vec<String>, bool)>>,
     }
 
     impl FakeChat {
@@ -408,8 +414,18 @@ mod secrets {
                 run.digest.to_string(),
                 run.input.clone(),
             ));
+            self.folders
+                .lock()
+                .unwrap()
+                .push((crate::pysandbox::grants::keys(run.folders), run.online));
+            if *self.held.lock().unwrap() && !run.owner {
+                return Ok(crate::ipc::Approval::Held);
+            }
             if *self.approved.lock().unwrap() {
-                return Ok(crate::ipc::Approval::Granted);
+                return Ok(crate::ipc::Approval::Granted {
+                    read_only: vec![],
+                    sockets: vec![],
+                });
             }
             Ok(crate::ipc::Approval::Waiting(self.waiter()))
         }
@@ -439,6 +455,9 @@ mod secrets {
         }
         fn note_run_lost(&self) {
             self.lost.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn note_late(&self, text: String) {
+            self.late.lock().unwrap().push(text);
         }
     }
 
@@ -502,6 +521,11 @@ mod secrets {
     }
 
     fn host_over(kc: &Keychain, network: bool) -> Arc<FakeHost> {
+        host_over_in(kc, network, None)
+    }
+
+    /// [`host_over`] for an engine whose home folder is `home` (a run's folder grants are there).
+    fn host_over_in(kc: &Keychain, network: bool, home: Option<&Path>) -> Arc<FakeHost> {
         let dir = tempfile::tempdir().unwrap();
         let vault = dir.path().join("vault");
         std::fs::create_dir_all(&vault).unwrap();
@@ -513,7 +537,8 @@ mod secrets {
             .unwrap();
         store.user_set("UNGRANTED_KEY", "another-87654321").unwrap();
         store.set("plugin-key", "plugin-value-1").unwrap();
-        let engine = fake_engine(dir.path(), network);
+        let mut engine = fake_engine(dir.path(), network);
+        Arc::get_mut(&mut engine).unwrap().home = home.map(Path::to_path_buf);
         Arc::new(FakeHost {
             vault: vault.clone(),
             store,
@@ -528,6 +553,9 @@ mod secrets {
                 limit: Mutex::new(std::time::Duration::from_millis(30)),
                 route_limit: Mutex::new(None),
                 lost: Default::default(),
+                late: Default::default(),
+                held: Default::default(),
+                folders: Mutex::default(),
             }),
             known_chat: "chat-1",
             engine,
@@ -645,7 +673,7 @@ mod secrets {
         args["dependencies"] = json!("");
         let e = call(&h, ipc::RUN_ONLINE, args.clone()).unwrap_err();
         assert_eq!(e.message, crate::pysandbox::secrets::WAITING);
-        assert!(e.message.contains("call again with the same arguments"));
+        assert!(e.message.contains("Do not call again"));
         assert!(!marker.exists(), "the script did not run");
         // what the card shows is what the app staged, in the tool's own shape
         let runs = h.chat.runs.lock().unwrap();
@@ -668,6 +696,193 @@ mod secrets {
         call(&h, ipc::RUN_ONLINE, args).unwrap_err();
         let runs = h.chat.runs.lock().unwrap();
         assert_ne!(runs[0].1, runs[1].1);
+    }
+
+    // ---- folders of the home folder (ADR 2026-12-04) ----
+
+    /// A host whose engine's home folder holds `.aws` (with a config file) and `.kube`.
+    fn host_with_home() -> (Arc<FakeHost>, tempfile::TempDir) {
+        host_with_home_over(&Keychain::default())
+    }
+
+    fn host_with_home_over(kc: &Keychain) -> (Arc<FakeHost>, tempfile::TempDir) {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().canonicalize().unwrap();
+        for d in [".aws/sso/cache", ".kube"] {
+            std::fs::create_dir_all(path.join(d)).unwrap();
+        }
+        std::fs::write(path.join(".aws/config"), "[default]\n").unwrap();
+        (host_over_in(kc, true, Some(&path)), home)
+    }
+
+    #[test]
+    fn a_run_with_folders_asks_the_card_with_them_and_shows_the_vault_files_apart() {
+        let (h, _home) = host_with_home();
+        std::fs::write(h.vault.join("a.csv"), "1,2\n").unwrap();
+        let args = json!({
+            "code": "echo \"cfg=$AWS_CONFIG_FILE\"; ls vault",
+            "files": "a.csv\n~/.aws/sso/cache rw\n~/.aws",
+            "online": false,
+            "chat": "chat-1",
+        });
+        let e = call(&h, ipc::RUN_ONLINE, args.clone()).unwrap_err();
+        assert_eq!(e.message, crate::pysandbox::secrets::WAITING);
+        // the card is asked with the folders (sorted, with their modes), no network, and the
+        // vault's files in `files` alone
+        assert_eq!(
+            h.chat.folders.lock().unwrap().as_slice(),
+            [(
+                vec!["~/.aws".to_string(), "~/.aws/sso/cache rw".to_string()],
+                false
+            )]
+        );
+        let runs = h.chat.runs.lock().unwrap();
+        assert_eq!(runs[0].2["files"], "a.csv");
+        drop(runs);
+        // approved: it runs in the same app, with the variable and the staged file
+        *h.chat.approved.lock().unwrap() = true;
+        let out = call(&h, ipc::RUN_ONLINE, args).unwrap();
+        assert_eq!(out["ok"], true, "{out}");
+        let text = out["text"].as_str().unwrap();
+        assert!(
+            text.contains("cfg=") && text.contains(".aws/config"),
+            "{text}"
+        );
+        assert!(text.contains("a.csv"), "{text}");
+    }
+
+    #[test]
+    fn a_run_with_folders_and_no_secret_is_offline_unless_it_says_online() {
+        use crate::plugin_secrets::SecretBackend;
+        let kc = Keychain::default();
+        kc.inner
+            .set(
+                crate::plugin_secrets::DOC_ACCOUNT,
+                &json!({
+                    "version": 2,
+                    "secrets": {"API_KEY": "long-enough-value-1"},
+                    "access": {"API_KEY": [crate::pysandbox::secrets::CONSUMER.id]},
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let (h, _home) = host_with_home_over(&kc);
+        let run = |extra: serde_json::Value| {
+            let mut args = json!({"code": "echo hi", "files": "~/.kube", "chat": "chat-1"});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            call(&h, ipc::RUN_ONLINE, args).unwrap_err();
+        };
+        run(json!({}));
+        run(json!({"online": true}));
+        run(json!({"online": false, "secrets": "API_KEY"}));
+        // folders and a secret: the secret needs the network, so online unless it says not
+        run(json!({"secrets": "API_KEY"}));
+        let seen: Vec<bool> = h
+            .chat
+            .folders
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, online)| *online)
+            .collect();
+        assert_eq!(seen, [false, true, false, true]);
+        // a run with no folders is online, as it always was
+        let before = h.chat.folders.lock().unwrap().len();
+        call(
+            &h,
+            ipc::RUN_ONLINE,
+            json!({"code": "echo hi", "chat": "chat-1"}),
+        )
+        .unwrap_err();
+        assert!(h.chat.folders.lock().unwrap()[before].1);
+        // anything but a boolean is refused
+        let e = call(
+            &h,
+            ipc::RUN_ONLINE,
+            json!({"code": "echo hi", "online": "yes", "chat": "chat-1"}),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidArgs);
+    }
+
+    #[test]
+    fn a_folder_that_may_not_be_granted_or_is_not_there_gets_no_card_and_nothing_runs() {
+        let (h, _home) = host_with_home();
+        let marker = h.vault.join("ran");
+        let code = format!("touch {}", marker.display());
+        for bad in [
+            "~/.ssh",
+            "~/.aws\n~/.config/gh rw",
+            "~",
+            "~/a/../.ssh",
+            "~/.aws/../../etc",
+            "~/missing",
+        ] {
+            let e = call(
+                &h,
+                ipc::RUN_ONLINE,
+                json!({"code": code, "files": bad, "online": false, "chat": "chat-1"}),
+            )
+            .unwrap_err();
+            assert_ne!(e.message, crate::pysandbox::secrets::WAITING, "{bad}");
+            assert!(
+                !e.message
+                    .contains(&*h.engine.home.as_ref().unwrap().to_string_lossy()),
+                "no path in {}",
+                e.message
+            );
+        }
+        assert!(h.chat.runs.lock().unwrap().is_empty(), "no card for any");
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn the_shell_refuses_a_folder_that_may_not_be_granted_before_the_app_is_asked() {
+        for bad in ["files=~/.ssh", "files=~/.aws rw\n~/.gnupg", "files=~"] {
+            let out = run_cli(
+                &["run_python", "code=print(1)", bad],
+                Some(AgentCall {
+                    chat: Some("chat-1".into()),
+                    session: None,
+                    call: None,
+                    key: Some(TEST_KEY.into()),
+                    native_chat_bound: false,
+                }),
+            );
+            assert_ne!(out.code, crate::cli::EXIT_OK, "{bad}");
+            // refused by the grammar, not by a missing app
+            assert!(
+                out.stderr.contains("never granted")
+                    || out.stderr.contains("home folder itself")
+                    || out.stderr.contains("read-only"),
+                "{bad}: {}",
+                out.stderr
+            );
+        }
+    }
+
+    /// The one-use ticket is the call's digest: it holds the folders and their modes.
+    #[test]
+    fn the_digest_of_a_run_holds_the_folders_so_another_set_is_another_call() {
+        let (h, _home) = host_with_home();
+        let go = |files: &str| {
+            call(
+                &h,
+                ipc::RUN_ONLINE,
+                json!({"code": "echo hi", "files": files, "online": false, "chat": "chat-1"}),
+            )
+            .unwrap_err();
+        };
+        go("~/.aws");
+        go("~/.aws");
+        go("~/.aws\n~/.aws/sso/cache rw");
+        go("~/.aws\n~/.kube");
+        let runs = h.chat.runs.lock().unwrap();
+        assert_eq!(runs[0].1, runs[1].1);
+        assert_ne!(runs[1].1, runs[2].1, "the mode");
+        assert_ne!(runs[1].1, runs[3].1, "another folder");
     }
 
     /// ADR 2026-12-02 D8 follow-up: the Keychain's values are read once the run is approved, never
@@ -1185,31 +1400,98 @@ mod secrets {
         });
     }
 
-    /// A late approval that the route's remaining time cannot cover does not run inline: the call
-    /// says to call again (the ticket is minted), and nothing ran in this one.
+    /// A retry of a request whose approval a waiting call holds is told so: no card, no run.
     #[test]
-    fn a_late_approval_the_routes_time_cannot_cover_says_call_again_and_runs_nothing() {
+    fn a_retry_while_a_waiting_call_holds_the_approval_is_told_so_and_runs_nothing() {
+        let (h, _) = host();
+        *h.chat.held.lock().unwrap() = true;
+        let marker = h.vault.join("ran");
+        let code = format!("touch {}", marker.display());
+        let out = call(&h, ipc::RUN_ONLINE, run_args(&code)).unwrap();
+        assert_eq!(out["text"], crate::ipc::CARD_HELD_TEXT);
+        assert_eq!(out["ok"], true);
+        assert!(!marker.exists());
+        assert_eq!(h.chat.cards.lock().unwrap().len(), 0, "no card");
+    }
+
+    /// Waits until the chat's agent has heard `n` late outcomes.
+    fn until_told(h: &FakeHost, n: usize) -> Vec<String> {
+        let start = std::time::Instant::now();
+        loop {
+            let told = h.chat.late.lock().unwrap().clone();
+            if told.len() >= n {
+                return told;
+            }
+            assert!(start.elapsed().as_secs() < 20, "the agent was not told");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// A late approval that the route's remaining time cannot cover does not run inline and does
+    /// not ask the agent to call again: the run goes on in Writer (the ticket is minted) and the
+    /// agent hears its output as a note.
+    #[test]
+    fn a_late_approval_the_routes_time_cannot_cover_runs_after_the_call_and_the_agent_is_told() {
         let (h, _) = host();
         patient(&h);
         // a shell-like limit the default 30 s script cannot fit in once the wait has begun
         *h.chat.route_limit.lock().unwrap() = Some(std::time::Duration::from_secs(10));
         let marker = h.vault.join("ran");
-        let code = format!("touch {}", marker.display());
+        let code = format!("touch {}; echo done-late", marker.display());
         let waiting = spawn_call(&h, ipc::RUN_ONLINE, run_args(&code));
         until_waiting(&h, 1);
         *h.chat.approved.lock().unwrap() = true;
         assert!(h.chat.answer(CardAnswer::Approved));
         let out = waiting.join().unwrap().unwrap();
+        let said = out["text"].as_str().unwrap();
+        assert!(said.contains("you get its output in a message"), "{out}");
+        assert!(!said.contains("call run_python again"), "{out}");
+        let told = until_told(&h, 1);
         assert!(
-            out["text"]
-                .as_str()
-                .unwrap()
-                .contains("call run_python again"),
-            "{out}"
+            told[0].contains("succeeded") && told[0].contains("done-late"),
+            "{told:?}"
         );
-        assert!(!marker.exists(), "nothing ran in the late call");
-        assert_eq!(h.chat.runs.lock().unwrap().len(), 1, "no second pass");
-        // with room, the same approval runs inline (the test above)
+        assert!(marker.exists(), "it ran, once");
+        assert_eq!(h.chat.late.lock().unwrap().len(), 1);
+    }
+
+    /// The wait ran out with the card open: the call says it is still waiting and not to call
+    /// again; the user's later approval runs the script once and the agent hears the output.
+    #[test]
+    fn an_approval_after_the_wait_runs_the_script_and_the_agent_hears_its_output() {
+        let (h, _) = host();
+        let marker = h.vault.join("ran");
+        let code = format!("touch {}; echo late-output", marker.display());
+        let e = call(&h, ipc::RUN_ONLINE, run_args(&code)).unwrap_err();
+        assert_eq!(e.message, crate::pysandbox::secrets::WAITING);
+        assert!(!marker.exists(), "nothing ran in the call");
+        *h.chat.approved.lock().unwrap() = true;
+        assert!(
+            h.chat.answer(CardAnswer::Approved),
+            "the call's wait took it"
+        );
+        let told = until_told(&h, 1);
+        assert!(told[0].contains("late-output"), "{told:?}");
+        assert!(!told[0].contains("call run_python again"), "{told:?}");
+        assert!(marker.exists());
+        assert_eq!(h.chat.late.lock().unwrap().len(), 1, "told once");
+        assert_eq!(h.chat.runs.lock().unwrap().len(), 2, "asked, then granted");
+    }
+
+    /// A refusal after the wait is told as the refusal, and nothing runs.
+    #[test]
+    fn a_refusal_after_the_wait_is_told_and_nothing_runs() {
+        let (h, _) = host();
+        let marker = h.vault.join("ran");
+        let code = format!("touch {}", marker.display());
+        call(&h, ipc::RUN_ONLINE, run_args(&code)).unwrap_err();
+        assert!(h.chat.answer(CardAnswer::Said {
+            text: "The user denied the run; don't retry it.".into(),
+            ok: false
+        }));
+        let told = until_told(&h, 1);
+        assert!(told[0].contains("don't retry"), "{told:?}");
+        assert!(!marker.exists());
     }
 
     #[test]
@@ -1234,19 +1516,6 @@ mod secrets {
             assert_eq!(out["text"], line);
             assert!(!marker.exists(), "{line}");
         }
-    }
-
-    /// Past the bound the call answers as before (the card stays) and a later answer finds nobody
-    /// waiting, so the session sends the note.
-    #[test]
-    fn past_the_bound_the_call_answers_waiting_and_a_late_answer_is_not_taken() {
-        let (h, _) = host();
-        let e = call(&h, ipc::RUN_ONLINE, run_args("echo hi")).unwrap_err();
-        assert_eq!(e.message, crate::pysandbox::secrets::WAITING);
-        assert!(
-            !h.chat.answer(CardAnswer::Approved),
-            "nobody was waiting: the note goes instead"
-        );
     }
 
     #[test]

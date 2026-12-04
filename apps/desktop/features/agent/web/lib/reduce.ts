@@ -672,6 +672,8 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
         secretRun: {
           requestId: event.requestId,
           secrets: event.secrets,
+          folders: event.folders,
+          online: event.online,
           input: event.input,
           viaShell: event.viaShell,
         },

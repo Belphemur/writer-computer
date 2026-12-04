@@ -2,6 +2,7 @@
  * The transcript model the agent pane renders (spec section 3.3). Plain data only: the reducer
  * (`reduce.ts`) folds `AgentEvent`s into it, components read it, nothing here has behaviour.
  */
+import type { FolderRow } from "@/lib/secret-copy";
 import type { SessionChangesState } from "./session-changes";
 import type {
   AgentErrorKind,
@@ -234,6 +235,11 @@ export type SecretRequestView = {
 export type SecretRunView = {
   requestId: string;
   secrets: string[];
+  /** The folders of the home folder the run reads (ADR 2026-12-04): the real folder, the name it
+   *  was asked for when that was a link, and the mode; one row each on the card. */
+  folders: FolderRow[];
+  /** The run has the network; false: a run of folders alone. */
+  online: boolean;
   /** The call as the app observed it (`code`, `dependencies`, `files`, `timeout`, `secrets`): what
    *  the card shows, as the permission card shows a tool input. */
   input: unknown;

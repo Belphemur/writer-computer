@@ -1,10 +1,12 @@
 import { useState } from "react";
+import { MODE_WORDS } from "@/lib/secret-copy";
 import { revokeAgentChatAllow } from "@features/agent/web/hooks/agent-api";
 import type { ChatAllowance } from "@features/agent/web/lib/events";
 
 /**
- * One quiet line for an "Allow for this chat" (ADR 2026-12-02, addendum D7): a run's secret names
- * or a shell rule, and Stop, which ends it so the next run it covers asks again.
+ * One quiet line for an "Allow for this chat" of a run's secrets and folders (ADR 2026-12-02,
+ * addendum D7; ADR 2026-12-04): the names and the folders, and Stop, which ends it so the next run
+ * that names them asks again.
  */
 export function ChatAllowanceLine({ allowance }: { allowance: ChatAllowance }) {
   const [busy, setBusy] = useState(false);
@@ -18,12 +20,21 @@ export function ChatAllowanceLine({ allowance }: { allowance: ChatAllowance }) {
         {allowance.shell != null ? (
           <code data-agent-allowance-shell>{allowance.shell}</code>
         ) : (
-          allowance.secrets.map((n, i) => (
-            <span key={n}>
-              {i > 0 && ", "}
-              <code>{n}</code>
-            </span>
-          ))
+          <>
+            {allowance.secrets.map((n, i) => (
+              <span key={n}>
+                {i > 0 && ", "}
+                <code>{n}</code>
+              </span>
+            ))}
+            {allowance.folders.map((f, i) => (
+              <span key={`${f.folder}\u0000${f.mode}`}>
+                {(i > 0 || allowance.secrets.length > 0) && ", "}
+                <code>{f.folder}</code>
+                {f.mode === "readWrite" && ` (${MODE_WORDS.readWrite})`}
+              </span>
+            ))}
+          </>
         )}{" "}
         allowed for this chat
       </span>

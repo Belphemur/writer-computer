@@ -152,6 +152,10 @@ impl<A: Allowances> Allowances for WithManifests<A> {
     fn mark_trust_seeded(&self) -> Result<(), String> {
         self.inner.mark_trust_seeded()
     }
+
+    fn folder_choices(&self) -> crate::pysandbox::grants::Choices {
+        self.inner.folder_choices()
+    }
 }
 
 #[cfg(test)]

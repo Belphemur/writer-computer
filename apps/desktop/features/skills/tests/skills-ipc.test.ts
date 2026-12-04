@@ -15,6 +15,8 @@ const CHECK: ipc.CheckDraft = {
   references: false,
   assets: true,
   secrets: ["S_ONE"],
+  folders: ["~/.aws"],
+  readOnly: [],
 };
 const ANSWER: ipc.ReviewAnswer = {
   id: "review-1",
@@ -30,6 +32,10 @@ describeFeatureIpc({
     skills_inventory: { call: () => ipc.skillsInventory(), args: {} },
     skills_check: { call: () => ipc.skillsCheck(CHECK), args: { form: CHECK } },
     skills_create: { call: () => ipc.skillsCreate(CHECK), args: { form: CHECK } },
+    skills_form_folders: {
+      call: () => ipc.skillsFormFolders(["~/.aws"]),
+      args: { lines: ["~/.aws"] },
+    },
     skills_set_enabled: {
       call: () => ipc.skillsSetEnabled("scope1", "dir1", "name1", true),
       args: { scope: "scope1", dir: "dir1", name: "name1", on: true },

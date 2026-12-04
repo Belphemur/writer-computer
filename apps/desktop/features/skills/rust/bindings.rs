@@ -15,6 +15,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             commands::skills_reveal::<Wry>,
             commands::skills_check::<Wry>,
             commands::skills_create::<Wry>,
+            commands::skills_form_folders::<Wry>,
             commands::skills_set_enabled::<Wry>,
             commands::skills_delete::<Wry>,
             commands::skills_move_to_agents::<Wry>,

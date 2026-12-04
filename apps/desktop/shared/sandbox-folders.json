@@ -1,0 +1,102 @@
+{
+  "$comment": "What a Python or skill run may be granted from the user's home folder (ADR 2026-12-04), read by Rust only (pysandbox/grants.rs). `deny`: home-relative folders and files that are never granted, each with everything under it (and any folder that holds one), compared on a Unicode case fold. Writer's own folders (data, logs, caches, WebKit) and the vault are denied by the code, from where they really are. `writable`: the only folders that may be granted read and write without the user's say (cache and log subfolders that tools refresh, never a whole configuration folder: `~/.azure` and `~/.config/gcloud` hold settings and extensions a script could rewrite), each with everything under it; any other `rw` line is refused, since a writable autostart, `bin` or config folder would let a script run code outside the sandbox. `credentialFiles`: files that hold keys, never granted (not even by name) and hidden inside a granted folder, together with any file whose name `code_files::is_secret_name` says holds credentials (`shared/code-files.json`, never a second copy); a Writer secret is how a script gets one. `loginTokens`: short-lived login tokens, hidden when a parent folder is granted and available only when granted by their own path. `vars`: the variables a granted folder sets so the tool finds it, since a run's HOME is its own folder; `path` is relative to the granted folder, empty for the folder itself.",
+  "maxGrants": 8,
+  "credentialFiles": [
+    "~/.aws/credentials",
+    "~/.docker/config.json",
+    "~/.netrc",
+    "~/.config/gcloud/credentials.db",
+    "~/.config/gcloud/access_tokens.db",
+    "~/.config/gcloud/application_default_credentials.json",
+    "~/.kube/token",
+    "~/.azure/msal_token_cache.json",
+    "~/.azure/msal_token_cache.bin",
+    "~/.azure/accessTokens.json",
+    "~/.azure/service_principal_entries.json"
+  ],
+  "loginTokens": [
+    "~/.aws/sso/cache",
+    "~/.aws/cli/cache",
+    "~/.kube/cache/oidc-login",
+    "~/.config/gcloud/legacy_credentials"
+  ],
+  "writable": ["~/.aws/sso/cache", "~/.aws/cli/cache", "~/.kube/cache", "~/.config/gcloud/logs"],
+  "deny": [
+    "~/.ssh",
+    "~/.gnupg",
+    "~/Library/Keychains",
+    "~/.local/share/keyrings",
+    "~/.claude",
+    "~/.config/opencode",
+    "~/.local/share/opencode",
+    "~/.codex",
+    "~/Library/Application Support/Google/Chrome",
+    "~/Library/Application Support/Firefox",
+    "~/Library/Application Support/BraveSoftware",
+    "~/Library/Application Support/Microsoft Edge",
+    "~/Library/Application Support/Google/Chrome Beta",
+    "~/Library/Application Support/Google/Chrome Canary",
+    "~/Library/Application Support/Arc",
+    "~/Library/Application Support/Vivaldi",
+    "~/Library/Application Support/com.operasoftware.Opera",
+    "~/Library/Application Support/Chromium",
+    "~/.mozilla",
+    "~/snap/firefox",
+    "~/.var/app/org.mozilla.firefox",
+    "~/.config/microsoft-edge",
+    "~/.config/vivaldi",
+    "~/.config/opera",
+    "~/Library/LaunchAgents",
+    "~/.config/autostart",
+    "~/.config/systemd/user",
+    "~/.config/environment.d",
+    "~/.config/google-chrome",
+    "~/.config/chromium",
+    "~/.config/BraveSoftware",
+    "~/.config/gh",
+    "~/.config/git",
+    "~/.gitconfig",
+    "~/.git-credentials",
+    "~/.netrc",
+    "~/.zshrc",
+    "~/.zshenv",
+    "~/.zprofile",
+    "~/.zlogin",
+    "~/.zlogout",
+    "~/.bashrc",
+    "~/.bash_profile",
+    "~/.bash_login",
+    "~/.bash_logout",
+    "~/.profile",
+    "~/.config/fish"
+  ],
+  "vars": [
+    {
+      "folder": "~/.aws",
+      "set": [
+        { "name": "AWS_CONFIG_FILE", "path": "config" },
+        { "name": "AWS_SHARED_CREDENTIALS_FILE", "path": "credentials" }
+      ]
+    },
+    {
+      "folder": "~/.aws/config",
+      "set": [{ "name": "AWS_CONFIG_FILE", "path": "" }]
+    },
+    {
+      "folder": "~/.kube/config",
+      "set": [{ "name": "KUBECONFIG", "path": "" }]
+    },
+    {
+      "folder": "~/.config/gcloud",
+      "set": [{ "name": "CLOUDSDK_CONFIG", "path": "" }]
+    },
+    {
+      "folder": "~/.kube",
+      "set": [{ "name": "KUBECONFIG", "path": "config" }]
+    },
+    {
+      "folder": "~/.azure",
+      "set": [{ "name": "AZURE_CONFIG_DIR", "path": "" }]
+    }
+  ]
+}

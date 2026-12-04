@@ -4,6 +4,7 @@ import { Key01Icon } from "@hugeicons/core-free-icons";
 import { answerAgentSecretRun } from "@features/agent/web/hooks/agent-api";
 import type { SecretRunView } from "@features/agent/web/lib/transcript";
 import { NEVER_SEES } from "@/lib/secret-copy";
+import { FolderGrants, useFolderModes } from "@/components/folder-grants";
 import { SplitButton } from "@/components/split-button";
 import type { SecretRunAnswer } from "@features/agent/web/lib/events";
 import { inputJson } from "@features/agent/web/lib/tool-kinds";
@@ -23,21 +24,32 @@ export const SHELL_CHAT_NOTE =
  * the agent skips it; the agent's call waits until this is answered and is then repeated. It shows
  * what will run, as the app observed it (the script, the dependencies, the files) and the secret
  * names, never a value. A run with no secret may be allowed for the project (Always allow), never
- * one with a secret or one that came by the shell. A run with secrets has a split button: Allow
- * once, and in its dropdown Allow for this chat (this set of secrets, any code, until the chat
- * ends; ADR 2026-12-02, addendum D7), on either route.
+ * one with a secret, one that reads folders of the home folder (one row each, with its mode) or one
+ * that came by the shell. A run with secrets has a split button: Allow
+ * once, and in its dropdown Allow for this chat (this set of secrets, folders and network, any
+ * code, until the chat ends; ADR 2026-12-02, addendum D7), on either route; so has a run with
+ * folders.
  */
 export function SecretRunCard({ run, waiting = false }: { run: SecretRunView; waiting?: boolean }) {
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  // Read-only / Read and write per row; the answer carries what the user made stricter
+  const modes = useFolderModes(run.folders);
 
   const withSecrets = run.secrets.length > 0;
-  const canAlways = !withSecrets && !run.viaShell;
+  const withFolders = run.folders.length > 0;
+  // allowed once or for this chat: what names a secret or a folder is never allowed project-wide
+  const guarded = withSecrets || withFolders;
+  const canAlways = !guarded && !run.viaShell;
 
   async function answer(kind: SecretRunAnswer) {
     setBusy(true);
     setProblem(null);
-    const error = await answerAgentSecretRun(run.requestId, kind);
+    const error = await answerAgentSecretRun(
+      run.requestId,
+      kind,
+      kind === "deny" ? [] : modes.readOnly,
+    );
     setBusy(false);
     if (error) setProblem(error);
   }
@@ -69,8 +81,10 @@ export function SecretRunCard({ run, waiting = false }: { run: SecretRunView; wa
                 </span>
               ))}
             </>
-          ) : (
+          ) : run.online ? (
             "Run uses the network"
+          ) : (
+            "Run reads your folders"
           )}
         </span>
       </div>
@@ -78,23 +92,30 @@ export function SecretRunCard({ run, waiting = false }: { run: SecretRunView; wa
       <div className="mt-2" data-agent-secret-run-input>
         <CodeBlock text={inputJson(run.input, "")} label="What will run" />
       </div>
+      {withFolders && (
+        <div className="mt-2" data-agent-secret-run-folders>
+          <FolderGrants folders={run.folders} modes={modes} />
+        </div>
+      )}
       {withSecrets && (
         <p className="mt-2 text-[12.5px] font-medium" data-agent-secret-never-sees>
           {NEVER_SEES}
         </p>
       )}
-      <p className="mt-1 text-[12px] text-text-muted" data-agent-secret-run-warning>
-        {withSecrets
-          ? "The script can send it to any host."
-          : "The script can send the files it reads to any host."}
-      </p>
-      {withSecrets && (
+      {run.online && (
+        <p className="mt-1 text-[12px] text-text-muted" data-agent-secret-run-warning>
+          {withSecrets
+            ? "The script can send it to any host."
+            : "The script can send the files it reads to any host."}
+        </p>
+      )}
+      {guarded && (
         <p className="mt-0.5 text-[12px] text-text-muted" data-agent-secret-run-skill>
           To allow this every time, make it a skill.
         </p>
       )}
       <div className="mt-2 flex flex-wrap items-center gap-1.5">
-        {withSecrets ? (
+        {guarded ? (
           <SplitButton
             data-agent-secret-run-split
             label="Allow once"

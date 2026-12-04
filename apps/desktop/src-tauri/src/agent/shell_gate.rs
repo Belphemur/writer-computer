@@ -59,6 +59,9 @@ pub struct SkillFolder {
     pub place: String,
     /// The skill declares `writer-network: online`.
     pub online: bool,
+    /// The folders of the home folder the skill declares (`writer-files`, ADR 2026-12-04), as
+    /// lines. The rewrite is `skill_run`, which gives the run the skill's own: the note says so.
+    pub folders: Vec<String>,
 }
 
 /// Reads a script's text (the packages its header declares).
@@ -1147,6 +1150,14 @@ fn skill_rewrite(
         "Ran {name}'s {} with skill_run (Writer's Python sandbox; {net}).",
         hit.rel
     );
+    if !hit.skill.folders.is_empty() {
+        // the skill's own folders go with the script, asked in the app: a rewritten `python3`
+        // (`run_python`) carries none
+        note.push_str(&format!(
+            " It has the skill's folders {} (asked in the app).",
+            hit.skill.folders.join(", ")
+        ));
+    }
     if !call.packages.is_empty() {
         let declared = ctx
             .script_text
@@ -1939,6 +1950,8 @@ mod tests {
         place: String,
         #[serde(default)]
         online: bool,
+        #[serde(default)]
+        folders: Vec<String>,
     }
 
     #[derive(Deserialize)]
@@ -2042,6 +2055,7 @@ mod tests {
                     links: s.links.iter().map(PathBuf::from).collect(),
                     place: s.place.clone(),
                     online: s.online,
+                    folders: s.folders.clone(),
                 })
                 .collect(),
             network_on: case.network_on.unwrap_or(v.ctx.network_on),
@@ -2079,6 +2093,57 @@ mod tests {
                 rest: Some(rest.kind().to_string()),
                 ..Expect::default()
             },
+        }
+    }
+
+    /// The skill's folders ride on the skill's `skill_run` rewrite (the note says so and the run
+    /// takes them from the skill, never from the command); a rewritten `python3` names none.
+    #[test]
+    fn a_skill_rewrite_carries_the_skills_folders_and_a_python_rewrite_none() {
+        let v = vectors();
+        let case = |input: &str| Case {
+            name: String::new(),
+            input: input.into(),
+            cwd: None,
+            network_on: None,
+            python: None,
+            expect: None,
+        };
+        let skill = run(&v, &case("python3 .agents/skills/aws/scripts/run.py"));
+        let Decision::Rewrite { command, note, .. } = skill else {
+            panic!("a rewrite");
+        };
+        assert!(
+            command.starts_with("writer skill_run skill=aws "),
+            "{command}"
+        );
+        assert!(
+            !command.contains("files="),
+            "the folders are not an argument: {command}"
+        );
+        assert!(
+            note.contains("~/.aws") && note.contains("~/.aws/sso/cache rw"),
+            "{note}"
+        );
+        // a skill with none says nothing of folders
+        let Decision::Rewrite { note, .. } =
+            run(&v, &case("python3 .agents/skills/x/scripts/run.py"))
+        else {
+            panic!("a rewrite");
+        };
+        assert!(!note.contains("folders"), "{note}");
+        // Python typed in the shell is run_python with no folder at all
+        for line in [
+            "python3 -c 'print(1)'",
+            "python3 -c 'open(\"/etc/hosts\")' ~/.aws",
+        ] {
+            if let Decision::Rewrite { command, .. } = run(&v, &case(line)) {
+                assert!(command.starts_with("writer run_python "), "{command}");
+                assert!(
+                    !command.contains("files=") && !command.contains("~/.aws rw"),
+                    "{command}"
+                );
+            }
         }
     }
 

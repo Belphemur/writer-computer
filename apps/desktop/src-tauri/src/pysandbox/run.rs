@@ -1,5 +1,6 @@
 //! One run, from the request to the report (module doc in `mod.rs`).
 
+use super::grants::{self, Grant, GrantLine, Resolver};
 use super::policy::{Policy, Reads, Sandbox, Wrapped};
 use super::stage::{self, Work};
 use super::{deps, envs, toolchain, Error, Limits, Request, Settings, Toolchain};
@@ -19,6 +20,9 @@ pub struct Context<'a> {
     pub data_dir: PathBuf,
     /// The vault's canonical root: the only place listed files come from.
     pub vault_root: PathBuf,
+    /// The user's home folder, where a run's folder grants are looked for (`grants.rs`); `None`
+    /// refuses a run that has any.
+    pub home: Option<PathBuf>,
     /// The agent's child environment (`agent::env::child_env`: secrets stripped). Only a few
     /// names of it reach a run (`narrow`).
     pub env: Vec<(String, String)>,
@@ -50,6 +54,37 @@ pub struct Report {
     pub cut: u64,
     /// The time the dependencies took to install, when this run had to (not for a cached set).
     pub installed: Option<Duration>,
+    /// A line for the agent when the run failed on a path outside the vault that it never named
+    /// (`PATHS_HINT`): rendered after the output.
+    pub hint: Option<&'static str>,
+}
+
+/// Said after a failed run that looked for a path of the home folder it was not given.
+pub const PATHS_HINT: &str = "Paths outside the vault need `files=`";
+
+/// Did a failed run look for a path in the home folder it was not granted? Its stderr says a path
+/// is missing or denied and names the user's home folder, or the run's own `HOME` followed by a
+/// dot folder (`~/.aws` expanded), or a literal `~/`. Text only: nothing here reads a file.
+fn missed_a_home_path(stderr: &str, home: Option<&Path>, run_home: &Path) -> bool {
+    let said_so = [
+        "No such file or directory",
+        "FileNotFoundError",
+        "PermissionError",
+        "Operation not permitted",
+    ]
+    .iter()
+    .any(|m| stderr.contains(m));
+    if !said_so {
+        return false;
+    }
+    let named = |p: &Path| {
+        let s = p.to_string_lossy();
+        !s.is_empty() && s != "/" && stderr.contains(&*s)
+    };
+    home.is_some_and(named)
+        || stderr.contains(&format!("{}/.", run_home.to_string_lossy()))
+        || stderr.contains("'~/")
+        || stderr.contains("\"~/")
 }
 
 impl Report {
@@ -89,6 +124,9 @@ impl Report {
         if self.stdout.is_empty() && self.stderr.is_empty() {
             out.push_str("(no output)\n");
         }
+        if let Some(hint) = self.hint {
+            out.push_str(&format!("{hint}\n"));
+        }
         if self.cut > 0 {
             out.push_str(&format!(
                 "[{} bytes were cut from the middle of the output]\n",
@@ -97,6 +135,74 @@ impl Report {
         }
         out
     }
+}
+
+/// The resolved folders of a run and the variables they set.
+type Granted = (Vec<Grant>, Vec<(String, String)>);
+
+/// The folders a run is granted, on disk now, and the variables they set: checked against the
+/// rules at run time whatever was checked when they were declared and approved. Nothing is
+/// resolved for a run with none, so such a run needs no home folder.
+fn resolve_grants(
+    ctx: &Context,
+    lines: &[GrantLine],
+    allowed: &grants::Choices,
+) -> Result<Granted, Error> {
+    if lines.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let home = ctx
+        .home
+        .as_deref()
+        .ok_or_else(|| Error::BadGrant("Writer could not find the home folder".into()))?;
+    let resolver = Resolver::new(home, Some(&ctx.data_dir), &ctx.vault_root, allowed)
+        .map_err(Error::BadGrant)?;
+    let resolved = resolver.resolve_all(lines).map_err(Error::BadGrant)?;
+    let env = resolver.env(&resolved);
+    Ok((resolved, env))
+}
+
+/// Each grant is also at its home-relative path inside the run's `HOME`, linked to the real folder,
+/// so a tool that reads `~/.aws/sso/cache` (`expanduser`, the SDK's own default) finds it. A grant
+/// under another one is already there through that link (a link made inside it would write into
+/// the real folder), and a name the run's own folder already has is left alone. The run's folder
+/// removes the links, never what they lead to.
+#[cfg(unix)]
+fn link_grants(work: &Work, grants: &[Grant]) -> Result<(), Error> {
+    let mut done: Vec<PathBuf> = Vec::new();
+    // what the run itself already has at its top (`vault/`, `tmp/`, ...) is never replaced
+    let own: Vec<std::ffi::OsString> = fs::read_dir(&work.dir)
+        .map_err(Error::from)?
+        .filter_map(|e| e.ok().map(|e| e.file_name()))
+        .collect();
+    let mut ordered: Vec<&Grant> = grants.iter().collect();
+    ordered.sort_by_key(|g| g.line.rel.len());
+    for g in ordered {
+        let rel = PathBuf::from(g.line.rel.trim_start_matches("~/"));
+        if done.iter().any(|d| rel.starts_with(d)) {
+            continue;
+        }
+        let at = work.dir.join(&rel);
+        if rel
+            .components()
+            .next()
+            .is_some_and(|c| own.iter().any(|o| o.as_os_str() == c.as_os_str()))
+            || at.symlink_metadata().is_ok()
+        {
+            continue;
+        }
+        if let Some(parent) = at.parent() {
+            fs::create_dir_all(parent).map_err(Error::from)?;
+        }
+        std::os::unix::fs::symlink(&g.path, &at).map_err(Error::from)?;
+        done.push(rel);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn link_grants(_: &Work, _: &[Grant]) -> Result<(), Error> {
+    Ok(())
 }
 
 /// The names of the agent's environment a run keeps: the locale and the time zone.
@@ -154,6 +260,7 @@ pub fn env_names_set_by_the_sandbox() -> Vec<String> {
         dir: PathBuf::from("/nowhere"),
     });
     let mut names: Vec<String> = home_vars(&work).into_iter().map(|(k, _)| k).collect();
+    names.extend(grants::variable_names());
     names.extend(
         [
             "MPLBACKEND",
@@ -203,6 +310,77 @@ fn limit(cmd: &mut Command, limits: &Limits) {
 #[cfg(not(unix))]
 fn limit(_: &mut Command, _: &Limits) {}
 
+/// Are the two lookups of the same grants one and the same, leaving out what the user may have
+/// chosen or a socket that appeared between them (unix sockets, [`grants::Grant::has_socket`])?
+fn same_but_sockets(a: &[grants::Grant], b: &[grants::Grant]) -> bool {
+    let plain = |gs: &[grants::Grant]| -> Vec<grants::Grant> {
+        gs.iter()
+            .cloned()
+            .map(|g| grants::Grant {
+                sockets: false,
+                has_socket: false,
+                ..g
+            })
+            .collect()
+    };
+    plain(a) == plain(b)
+}
+
+/// A pipe that holds `bytes` and whose read end the spawned program inherits (the other end is
+/// closed): the descriptor to keep open until the spawn, and its number for the argument list.
+#[cfg(unix)]
+pub(super) fn seccomp_pipe(
+    bytes: &[u8],
+    cmd: &mut Command,
+) -> Result<(std::os::fd::OwnedFd, std::os::fd::RawFd), Error> {
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    let mut fds = [0 as libc::c_int; 2];
+    // close-on-exec from the start, so no program started meanwhile inherits either end
+    // SAFETY: the call fills two descriptors that this function owns from here on.
+    #[cfg(target_os = "linux")]
+    let made = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    // (macOS has no `pipe2`; the filter is only handed to bubblewrap, which is Linux)
+    // SAFETY: as above; the flag is set at once, on a descriptor that is valid and ours.
+    #[cfg(not(target_os = "linux"))]
+    let made = unsafe {
+        let made = libc::pipe(fds.as_mut_ptr());
+        if made == 0 {
+            for fd in fds {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+        }
+        made
+    };
+    if made != 0 {
+        return Err(Error::Io(
+            "could not make a pipe for the sandbox filter".into(),
+        ));
+    }
+    // SAFETY: both are fresh, valid and owned only here.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    let mut w = std::fs::File::from(write);
+    w.write_all(bytes).map_err(Error::from)?;
+    drop(w);
+    let number = read.as_raw_fd();
+    // SAFETY: between fork and exec the closure only clears one flag with `fcntl`.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(number, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok((read, number))
+}
+
+#[cfg(not(unix))]
+fn seccomp_pipe(_: &[u8], _: &mut Command) -> Result<((), i32), Error> {
+    Err(Error::Io("the sandbox filter needs a unix system".into()))
+}
+
 /// Runs a wrapped program to its end. `limits`: the script's, `None` for the install phase.
 fn exec(
     spawner: &Spawner,
@@ -214,7 +392,27 @@ fn exec(
     limits: Option<&Limits>,
 ) -> Result<Finished, Error> {
     let mut cmd = Command::new(&wrapped.program);
-    cmd.args(&wrapped.args)
+    // a seccomp program rides on a pipe the wrapper reads (`bwrap --seccomp`); `_filter` keeps the
+    // read end open until the child has been spawned
+    let (args, _filter) = match &wrapped.seccomp {
+        Some(bytes) => {
+            let (fd, number) = seccomp_pipe(bytes, &mut cmd)?;
+            let args = wrapped
+                .args
+                .iter()
+                .map(|a| {
+                    if a == super::policy::SECCOMP_FD {
+                        OsString::from(number.to_string())
+                    } else {
+                        a.clone()
+                    }
+                })
+                .collect::<Vec<_>>();
+            (args, Some(fd))
+        }
+        None => (wrapped.args.clone(), None),
+    };
+    cmd.args(&args)
         .current_dir(cwd)
         .env_clear()
         .envs(env)
@@ -344,6 +542,7 @@ fn build_env(
     let policy = Policy {
         reads: Reads::Everything,
         writes: vec![env_dir.to_path_buf(), cache.to_path_buf(), work.dir.clone()],
+        grants: Vec::new(),
         network: true,
         cwd: work.dir.clone(),
     };
@@ -422,6 +621,18 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         ctx.find,
         !requirements.is_empty(),
     )?;
+    // before anything is made: a grant that breaks a rule or is gone leaves nothing behind
+    let (mut grants, grant_env) = resolve_grants(ctx, &req.grants, &req.allowed)?;
+    let folders = grants::folders(&grants);
+    if req
+        .approved_folders
+        .as_ref()
+        .is_some_and(|k| *k != grants::keys(&folders))
+    {
+        return Err(Error::BadGrant(
+            "a folder changed after it was approved; ask again".into(),
+        ));
+    }
     let base = ctx.data_dir.join("python");
     fs::create_dir_all(&base).map_err(Error::from)?;
     let base = base.canonicalize().map_err(Error::from)?;
@@ -449,8 +660,12 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     // exist from this point only, and only in this function's `values`.
     // A run that names none is decided there too when the caller asked (`Context::ask`): the same
     // card, no value.
-    let values = if req.secrets.is_empty() && !ctx.ask {
-        super::secrets::SecretPairs::default()
+    let (values, read_only, approver_sockets) = if req.secrets.is_empty() && !ctx.ask {
+        (
+            super::secrets::SecretPairs::default(),
+            Vec::new(),
+            Vec::new(),
+        )
     } else {
         let approver = ctx.secrets.ok_or_else(|| {
             Error::Denied(super::secrets::Denied::Unavailable(
@@ -461,20 +676,31 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             &req.code,
             &requirements,
             &req.secrets,
+            &grants::keys(&folders),
+            ctx.settings.network,
             &stage::content_digest(&work.vault())?,
             req.timeout.as_secs(),
         );
-        approver
+        let values = approver
             .approve(&super::secrets::RunCall {
                 names: &req.secrets,
+                folders: &folders,
+                online: ctx.settings.network,
                 digest: &digest,
                 code: &req.code,
                 requirements: &requirements,
                 files: &staged,
                 timeout_secs: req.timeout.as_secs(),
             })
-            .map_err(Error::Denied)?
+            .map_err(Error::Denied)?;
+        (values, approver.read_only(), approver.sockets())
     };
+    // the folders that had sockets allowed when the user approved: a skill's card or record says
+    // (`approved_sockets`), else the approver of the run
+    let approved_sockets = req.approved_sockets.clone().unwrap_or(approver_sockets);
+    // what the user made read-only on the card, before the policy is built; the comparison below
+    // is made on the same downgraded set
+    grants::make_read_only(&mut grants, &read_only);
 
     // Built once: every text this run returns, a report or an error, goes through it.
     let scrub = super::secrets::Scrubber::new(&values.0);
@@ -489,9 +715,27 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         };
         roots.dedup();
 
+        // the folders are what was approved, or the run does not start: a link that was re-pointed
+        // since the card (or since the first look) is another folder. Unix sockets are the user's
+        // choice at run time, so they are not compared: they are checked against the snapshot of
+        // the approval, and the policy is built from this fresh look
+        let mut again = resolve_grants(ctx, &req.grants, &req.allowed)?.0;
+        grants::make_read_only(&mut again, &read_only);
+        if !same_but_sockets(&again, &grants) {
+            return Err(Error::BadGrant(
+                "a folder changed after it was approved; ask again".into(),
+            ));
+        }
+        if again
+            .iter()
+            .any(|g| g.sockets && !approved_sockets.contains(&g.real))
+        {
+            return Err(Error::BadGrant(grants::SOCKETS_AFTER_APPROVAL.into()));
+        }
         let policy = Policy {
             reads: Reads::Only(roots),
             writes: vec![work.dir.clone()],
+            grants: again,
             network: ctx.settings.network,
             cwd: work.dir.clone(),
         };
@@ -501,6 +745,15 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             .chain([work.script().into()])
             .chain(req.args.iter().map(OsString::from))
             .collect();
+        // writing is the user's to allow, per folder (`grants::Choices`): a run that still asks
+        // for it where it is not allowed does not start, whatever else was approved
+        if let Some(g) = grants.iter().find(|g| g.write_pending) {
+            return Err(Error::BadGrant(format!(
+                "{} is not allowed to write yet: allow it on the card, or ask for read-only",
+                g.real
+            )));
+        }
+        link_grants(&work, &grants)?;
         let wrapped = ctx
             .sandbox
             .wrap(&policy, &python, &args)
@@ -509,6 +762,8 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         env.extend(home_vars(&work));
         env.push(pair("MPLBACKEND", "Agg"));
         env.push(pair("PYTHONUNBUFFERED", "1"));
+        // the tool's own variable for each granted folder (the run's HOME is its own folder)
+        env.extend(grant_env.iter().cloned());
         // the one place a secret enters a run: the script's own environment, after the install phase
         env.extend(values.0.iter().cloned());
         let bin = match &chosen {
@@ -533,7 +788,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         )?;
         let duration = started.elapsed();
         log::info!(
-        "python run: sandbox={} toolchain={} deps={} files={} secrets={} exit={:?} timed_out={} ms={}",
+        "python run: sandbox={} toolchain={} deps={} files={} secrets={} grants={} writable_grants={} exit={:?} timed_out={} ms={}",
         ctx.sandbox.name(),
         match chosen {
             Toolchain::Uv(_) => "uv",
@@ -542,6 +797,8 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         requirements.len(),
         staged.len(),
         values.0.len(),
+        grants.len(),
+        grants.iter().filter(|g| g.writable()).count(),
         done.output.code,
         done.timed_out,
         duration.as_millis()
@@ -552,6 +809,11 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         } else {
             (scrub.stream(out), scrub.stream(err))
         };
+        let hint = (grants.is_empty()
+            && !done.timed_out
+            && done.output.code != Some(0)
+            && missed_a_home_path(&stderr, ctx.home.as_deref(), &work.dir))
+        .then_some(PATHS_HINT);
         Ok(Report {
             exit: done.output.code,
             timed_out: done.timed_out,
@@ -561,6 +823,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             stderr,
             cut: done.cut,
             installed,
+            hint,
         })
     };
     launch().map_err(|e| e.scrubbed(&scrub))

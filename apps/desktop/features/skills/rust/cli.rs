@@ -42,6 +42,11 @@ const SECRETS: ParamSpec = p(
     "names of the secrets the script needs, separated by spaces, like JIRA_TOKEN: names only, never a value (the user types the values in Writer)",
 );
 
+const PATHS: ParamSpec = p(
+    "paths",
+    "folders of the user's home folder the script reads, one per line: the narrowest, like ~/.aws or ~/.aws/config, read-only unless the tool must write (add ` rw`). The user chooses on the card what is kept; never ~/.ssh or credential files (keys are secrets)",
+);
+
 const CREATE_PARAMS: &[ParamSpec] = &[
     reqv("name", "the skill's name: lowercase letters, digits and single hyphens; it is the folder name"),
     reqv("description", "what the skill does and when to use it, at most 1024 characters: the line agents pick skills by"),
@@ -49,6 +54,7 @@ const CREATE_PARAMS: &[ParamSpec] = &[
     PLACE,
     FILES,
     SECRETS,
+    PATHS,
 ];
 
 const RUN_PARAMS: &[ParamSpec] = &[
@@ -71,6 +77,10 @@ const UPDATE_PARAMS: &[ParamSpec] = &[
     p(
         "secrets",
         "the new list of secret names, replacing the old; left as it is when absent",
+    ),
+    p(
+        "paths",
+        "the new list of home folders, replacing the old; left as it is when absent. The user chooses on the card what is kept",
     ),
 ];
 
@@ -98,7 +108,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         ..cmd!(
             "skill_create",
             "Skills",
-            "Create a skill in .agents/skills of the vault or a project: SKILL.md plus optional scripts/, references/ and assets/ files. Validates first and writes nothing on a finding. The first call shows the user the files in a card and answers that it is waiting; when they approve, call again with the same arguments and the skill is written. Put the work in a script and keep the instructions to when and how to run it. A call is at most 64 KiB in all: create the skill with its first files and add the rest with skill_update calls. Needs the Writer app",
+            "Create a skill in .agents/skills of the vault or a project: SKILL.md plus optional scripts/, references/ and assets/ files. Validates first and writes nothing on a finding. The call shows the user the files in a card and waits for the answer: approved, the skill is written in that same call. If it says it is still waiting, do not call again: Writer writes it when they approve and tells you in a message. Put the work in a script and keep the instructions to when and how to run it. A call is at most 64 KiB in all: create the skill with its first files and add the rest with skill_update calls. Needs the Writer app",
             CREATE_PARAMS,
             NO_FLAGS,
             NO_FORMATS,
@@ -134,7 +144,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         ..cmd!(
             "skill_run",
             "Skills",
-            "Run a skill's Python script in Writer's sandbox: the one way to run a skill's scripts (the shell refuses them). The first call shows the user the script and its arguments in a card and answers that it is waiting; when they approve, call again with the same arguments. The skill's own declared secrets are used by name, never ones you name. Only Python runs",
+            "Run a skill's Python script in Writer's sandbox: the one way to run a skill's scripts (the shell refuses them). The call shows the user the script and its arguments in a card and waits for the answer: approved, it runs in that same call and returns its output. If it says it is still waiting, do not call again: Writer runs it when they approve and tells you in a message. The skill's own declared secrets are used by name, never ones you name. Only Python runs",
             RUN_PARAMS,
             NO_FLAGS,
             NO_FORMATS,
@@ -173,8 +183,15 @@ fn from_app(ctx: &Ctx, cmd: &str, map: Map<String, Value>) -> Result<Reply, CliE
 
 /// The arguments `skills:write` and `skills:run` forward (the socket commands' bindings in `ipc.rs`
 /// read the same lists, so the digest the app recomputes follows what the CLI sends).
-pub(super) const WRITE_KEYS: &[&str] =
-    &["name", "description", "body", "place", "files", "secrets"];
+pub(super) const WRITE_KEYS: &[&str] = &[
+    "name",
+    "description",
+    "body",
+    "place",
+    "files",
+    "secrets",
+    "paths",
+];
 pub(super) const RUN_KEYS: &[&str] = &["skill", "script", "args", "place", "files"];
 
 fn write_tool(ctx: &Ctx, args: &Args, tool: &str) -> Result<String, CliError> {
@@ -247,6 +264,7 @@ fn skill_list(ctx: &Ctx, _: &Args, _: &CommandSpec) -> Result<String, CliError> 
                 "agentMade": s.agent_made,
                 "hasScripts": s.has_scripts,
                 "secrets": s.secrets,
+                "folders": s.folders,
                 "findings": s.findings.iter().map(|f| json!({
                     "severity": if f.severity == Severity::Error { "error" } else { "hint" },
                     "message": f.message,
