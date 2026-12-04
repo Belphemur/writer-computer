@@ -30,6 +30,7 @@ struct Shared {
     max_read_bytes: u64,
     read_only_bytes: u64,
     binary_sniff_bytes: usize,
+    agent_folders: Vec<String>,
     file_names: Vec<String>,
     never_extensions: Vec<String>,
     secret_name_words: Vec<String>,
@@ -407,40 +408,42 @@ pub fn is_listed_row_with(p: &Policy, name: &str, _ext: &str) -> bool {
     is_listed_name_with(p, name)
 }
 
-/// Is a vault-relative path (`.agents/skills/x/run.py`) visible: no hidden segment except the
-/// `skills` subtree of `.agents` / `.claude` (when `code-files.show-agent-folders`), nothing in the
-/// ignored-folder list, never `node_modules`.
-///
-/// `is_dir` only matters for the top-level `.agents` / `.claude` directory itself.
+/// Is a vault-relative path (`.agents/skills/x/run.py`, `proj/.agents/skills/x/run.py`) visible: no
+/// hidden segment except the `skills` subtree of a `.agents` / `.claude` folder at any depth (a
+/// vault's or a project's, when `code-files.show-agent-folders`), nothing in the ignored-folder
+/// list, never `node_modules`.
 pub fn rel_is_visible(rel: &Path) -> bool {
     with_current(|p| rel_is_visible_with(p, rel))
 }
 
+/// Is `name` one of the folders whose `skills` subtree is the one dot-folder exception, at any
+/// depth (`agentFolders` in `shared/code-files.json`)?
+fn is_agent_folder_name(name: &str) -> bool {
+    SHARED.agent_folders.iter().any(|f| f == name)
+}
+
 /// [`rel_is_visible`] under an explicit policy.
 pub fn rel_is_visible_with(p: &Policy, rel: &Path) -> bool {
-    let mut first: Option<String> = None;
-    for (index, name) in rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy())
-        .enumerate()
-    {
+    // Inside an agent folder: its next segment must be `skills`, and no further agent folder
+    // opens below it (one level of exception).
+    let mut in_agent = false;
+    let mut after_agent_root = false;
+    for name in rel.components().map(|c| c.as_os_str().to_string_lossy()) {
         let name = name.as_ref();
         if ALWAYS_HIDDEN.contains(&name) {
             return false;
         }
         if (name.starts_with('.') && name.len() > 1) || name == ".." {
-            let agent_root = index == 0 && (name == ".agents" || name == ".claude");
-            if !(agent_root && p.show_agent_folders) {
+            if !(is_agent_folder_name(name) && !in_agent && p.show_agent_folders) {
                 return false;
             }
-        } else if index == 1 {
-            // second segment under `.agents` / `.claude` must be `skills`
-            if matches!(first.as_deref(), Some(".agents") | Some(".claude")) && name != "skills" {
+            in_agent = true;
+            after_agent_root = true;
+        } else {
+            if after_agent_root && name != "skills" {
                 return false;
             }
-        }
-        if index == 0 {
-            first = Some(name.to_string());
+            after_agent_root = false;
         }
         // The dot-folders in the default ignore list (`.venv`, `.next`...) are dot-hidden
         // already; the others hide by name at any depth.
@@ -554,22 +557,11 @@ pub fn rel_in_ignored_folder(rel: &Path) -> bool {
     })
 }
 
-/// Is `rel` the top-level `.agents` or `.claude` directory (shown only when it holds `skills/`)?
+/// Is `rel` a `.agents` or `.claude` directory at any depth (shown only when it holds `skills/`)?
 pub fn is_agent_root_rel(rel: &Path) -> bool {
-    let mut c = rel.components();
-    match (c.next(), c.next()) {
-        (Some(a), None) => matches!(a.as_os_str().to_str(), Some(".agents") | Some(".claude")),
-        _ => false,
-    }
-}
-
-/// Is the vault-relative path inside an agent skills tree (`.agents/skills/...`)?
-pub fn is_agent_skill_rel(rel: &Path) -> bool {
-    let mut c = rel.components().map(|c| c.as_os_str().to_string_lossy());
-    matches!(
-        (c.next().as_deref(), c.next().as_deref()),
-        (Some(".agents") | Some(".claude"), Some("skills"))
-    )
+    rel.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_agent_folder_name)
 }
 
 /// NUL byte in the first 8 KiB (`binarySniffBytes`): not text.
@@ -714,8 +706,25 @@ mod tests {
         assert!(!v(".agents/other/x.py"));
         assert!(!v(".agents/skills/x/.env"));
         assert!(!v(".agents/skills/x/.git/config"));
-        assert!(!v("sub/.agents/skills/x/run.py"));
+        // a project's own agent folder is the same rule at any depth
+        assert!(v("sub/.agents"));
+        assert!(v("sub/.agents/skills/x/scripts/run.py"));
+        assert!(v("proj/.claude/skills/x/SKILL.md"));
+        assert!(!v("proj/.agents/other/x"));
+        assert!(!v("proj/.claude/settings.json"));
+        assert!(!v("proj/.agents/skills/x/.env"));
+        assert!(!v("proj/.agents/skills/x/.git/config"));
+        assert!(!v("proj/.agents/skills/x/.agents/skills/y"));
+        assert!(!v(".agents/skills/x/.claude/skills/y"));
+        assert!(!v("proj/.agents/skills/x/node_modules/a.js"));
         assert!(!v(".agents/skills/x/node_modules/a.js"));
+    }
+
+    #[test]
+    fn the_agent_root_helper_works_at_any_depth() {
+        assert!(is_agent_root_rel(Path::new(".agents")));
+        assert!(is_agent_root_rel(Path::new("projects/M/.claude")));
+        assert!(!is_agent_root_rel(Path::new("projects/M/.agents/skills")));
     }
 
     #[test]
@@ -729,6 +738,14 @@ mod tests {
         assert!(rel_is_visible_with(
             &on,
             Path::new(".agents/skills/x/run.py")
+        ));
+        assert!(!rel_is_visible_with(
+            &off,
+            Path::new("proj/.agents/skills/x/scripts/run.py")
+        ));
+        assert!(rel_is_visible_with(
+            &on,
+            Path::new("proj/.agents/skills/x/scripts/run.py")
         ));
         // a custom ignore list replaces the default one
         let custom = policy_from_settings(true, None, Some(vec!["gen".into()]), None, None, None);

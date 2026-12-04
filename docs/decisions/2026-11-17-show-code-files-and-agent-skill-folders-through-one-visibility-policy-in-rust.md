@@ -50,3 +50,7 @@ Chosen option: the `code_files` module, because it is the only choice with one s
 ## More Information
 
 Spec: [`SPECs/code-files-spec.md`](../../SPECs/code-files-spec.md).
+
+## Addendum (2026-12-04): agent folders at any depth
+
+The decision said "the `skills` subtree of a top-level `.agents` or `.claude`". Project skills live in `<project>/.agents/skills`, so the exception now applies to a `.agents` or `.claude` folder at any depth, by the same rule (`rel_is_visible_with`): the folder appears only when it holds `skills`, and nothing else inside it is shown. It opens one level only: an agent folder inside another's `skills` tree stays hidden. `code-files.show-agent-folders` is still the off switch, for the vault root and projects alike. A symlink to an agent folder is judged by the real path of every child (`fs_entry::resolve_entry`), so a link such as `notes/cfg -> ../P/.claude` lists only `skills`, never the settings next to it. The folder names are `agentFolders` in `shared/code-files.json`. The managed-skills sync and the skills feature's folder finding do not read the policy and are unchanged.

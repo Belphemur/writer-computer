@@ -362,6 +362,9 @@ describe("agent skill paths", () => {
     expect(isAgentFolderPath("/v/.agents", root)).toBe(true);
     expect(isAgentFolderPath("/v/.claude/skills", root)).toBe(true);
     expect(isAgentFolderPath("/v/.claude/skills/x", root)).toBe(false);
+    expect(isAgentFolderPath("/v/projects/M/.agents", root)).toBe(true);
+    expect(isAgentFolderPath("/v/projects/M/.agents/skills", root)).toBe(true);
+    expect(isAgentFolderPath("/v/projects/M/skills", root)).toBe(false);
     const managed = ["/v/.agents/skills/writer-cli"];
     expect(managedSkillDirFor("/v/.agents/skills/writer-cli/SKILL.md", managed)).toBe(managed[0]);
     expect(managedSkillDirFor("/v/.agents/skills/mine/SKILL.md", managed)).toBeNull();

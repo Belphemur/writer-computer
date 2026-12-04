@@ -240,12 +240,10 @@ pub(crate) fn walk_files_by_exact_name(
             let Some(resolved) = resolve_entry(&path, ft, &dir, Some(&root_real)) else {
                 continue;
             };
+            // `resolve_entry` has judged the real path by the visibility policy
             let Ok(rel) = resolved.real.strip_prefix(&root_real) else {
                 continue;
             };
-            if !crate::code_files::rel_is_visible(rel) {
-                continue;
-            }
             if let Some(matcher) = ignore {
                 let is_dir = resolved.is_dir();
                 if matcher.is_ignored(&path, is_dir)

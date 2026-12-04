@@ -930,6 +930,15 @@ mod tests {
             Path::new("/workspace/.claude/settings.json"),
             root
         ));
+        // a project's own agent folder follows the same rule
+        assert!(!should_ignore(
+            Path::new("/workspace/P/.agents/skills/x/run.py"),
+            root
+        ));
+        assert!(should_ignore(
+            Path::new("/workspace/P/.claude/settings.json"),
+            root
+        ));
         assert!(should_ignore(
             Path::new("/workspace/.agents/skills/x/node_modules/a.js"),
             root

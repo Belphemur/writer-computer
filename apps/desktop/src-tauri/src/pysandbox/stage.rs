@@ -154,7 +154,13 @@ fn copy_dir(
         let Some(found) = fs_entry::resolve_entry(&entry.path(), kind, real, Some(root)) else {
             continue;
         };
-        let visible = found.real.strip_prefix(root).is_ok_and(shared)
+        // `resolve_entry` already judged the real path by the visibility policy; what is left is
+        // the secret name of the target and the rule on the listed path.
+        let visible = found.real.strip_prefix(root).is_ok()
+            && !found
+                .real
+                .file_name()
+                .is_some_and(|n| crate::code_files::is_secret_name(&n.to_string_lossy()))
             && real
                 .join(entry.file_name())
                 .strip_prefix(root)

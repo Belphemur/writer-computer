@@ -3,6 +3,7 @@
   "maxReadBytes": 20971520,
   "readOnlyBytes": 2097152,
   "binarySniffBytes": 8192,
+  "agentFolders": [".agents", ".claude"],
   "fileNames": ["Dockerfile", "Makefile", "GNUmakefile"],
   "neverExtensions": ["env", "pem", "key", "p12", "pfx", "keystore", "ipynb", "md", "base"],
   "secretNameWords": ["secret", "credential", "password", "private-key", "private_key"],

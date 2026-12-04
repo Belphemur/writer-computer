@@ -109,7 +109,7 @@
     {
       "key": "code-files.show-agent-folders",
       "label": "Show Agent Skill Folders",
-      "description": "Show .agents/skills and .claude/skills (agent skills with their scripts) in the sidebar and index. Nothing else inside .agents or .claude is shown, and .claude/settings*.json never is. Takes effect for the index the next time the workspace opens.",
+      "description": "Show .agents/skills and .claude/skills (agent skills with their scripts), in the vault and in project folders, in the sidebar and index. Nothing else inside .agents or .claude is shown, and .claude/settings*.json never is. Takes effect for the index the next time the workspace opens.",
       "category": "Code files",
       "type": "boolean",
       "scope": "global",

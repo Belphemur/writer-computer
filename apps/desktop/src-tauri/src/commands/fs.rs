@@ -371,8 +371,11 @@ pub fn read_directory_with(
             // `.agents` / `.claude` show only when they hold a `skills` folder (the rest of
             // those folders is hidden), so a settings-only `.claude` never appears empty. The
             // folder may be a followed symlink; a link leaving the vault does not count.
-            let agent_root = root_ref
-                .and_then(|r| entry_path.strip_prefix(r).ok())
+            // Judged by the real path: a link to a settings-only `.claude` is not shown either.
+            let agent_root = walk
+                .root_real
+                .as_deref()
+                .and_then(|r| resolved.real.strip_prefix(r).ok())
                 .is_some_and(crate::code_files::is_agent_root_rel);
             let visible = if agent_root {
                 crate::fs_entry::resolve_path(
@@ -1589,6 +1592,71 @@ mod tests {
             assert!(state.names.is_ready());
             assert_agents_vault_lists(&state, root);
         }
+    }
+
+    /// A project's agent folders: `P/.claude` holds settings and skills, `P/.agents` only an
+    /// `other` folder, `Q/.claude` only settings. Links `notes/cfg -> ../P/.claude` and
+    /// `notes/rootcfg -> ../.claude` lead to a folder whose settings must stay hidden.
+    #[cfg(unix)]
+    fn project_agents_vault() -> (TempDir, PathBuf) {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for d in [
+            "P/.claude/skills/x",
+            "P/.agents/other",
+            "Q/.claude",
+            "notes",
+            ".claude/skills/y",
+        ] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        fs::write(root.join("P/.claude/skills/x/SKILL.md"), "# x").unwrap();
+        fs::write(root.join("P/.claude/settings.local.json"), "{}").unwrap();
+        fs::write(root.join("P/.agents/other/a.md"), "# a").unwrap();
+        fs::write(root.join("Q/.claude/settings.json"), "{}").unwrap();
+        fs::write(root.join(".claude/skills/y/SKILL.md"), "# y").unwrap();
+        fs::write(root.join(".claude/settings.local.json"), "{}").unwrap();
+        symlink("../P/.claude", root.join("notes/cfg")).unwrap();
+        symlink("../.claude", root.join("notes/rootcfg")).unwrap();
+        symlink("../Q/.claude", root.join("notes/qcfg")).unwrap();
+        (dir, root)
+    }
+
+    #[cfg(unix)]
+    fn each_state(root: &Path, check: impl Fn(&WorkspaceState)) {
+        let state = WorkspaceState::default();
+        state.replace_workspace_root(root.to_path_buf());
+        check(&state);
+        let state = state_with_names(root, &[]);
+        state.replace_workspace_root(root.to_path_buf());
+        check(&state);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_projects_agent_folder_shows_only_when_it_holds_skills() {
+        let (_keep, root) = project_agents_vault();
+        each_state(&root, |state| {
+            assert_eq!(listed(state, &root.join("P")), [".claude"]);
+            assert_eq!(listed(state, &root.join("P/.claude")), ["skills"]);
+            assert_eq!(listed(state, &root.join("P/.claude/skills")), ["x"]);
+            // settings-only `.claude`, and an `.agents` without `skills`, never appear
+            assert!(listed(state, &root.join("Q")).is_empty());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_an_agent_folder_lists_only_its_skills() {
+        let (_keep, root) = project_agents_vault();
+        each_state(&root, |state| {
+            for link in ["notes/cfg", "notes/rootcfg"] {
+                assert_eq!(listed(state, &root.join(link)), ["skills"], "{link}");
+            }
+            // a link to a settings-only `.claude` is not listed
+            assert_eq!(listed(state, &root.join("notes")), ["cfg", "rootcfg"]);
+        });
     }
 
     #[test]

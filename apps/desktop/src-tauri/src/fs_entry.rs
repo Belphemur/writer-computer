@@ -98,7 +98,8 @@ pub fn canonical_root(root: Option<&Path>) -> Option<PathBuf> {
 ///
 /// `file_type` is the entry's own type (not following links). `root_real` comes from
 /// [`canonical_root`]. Returns `None` for what must not be shown or walked: a link that is
-/// dangling, leaves the vault, forms a cycle or lands in a hidden location, and special files.
+/// dangling, leaves the vault, forms a cycle or lands in a hidden location, any entry whose real path the
+/// visibility policy hides (a child of a linked `.claude` other than `skills`), and special files.
 pub fn resolve_entry(
     path: &Path,
     file_type: FileType,
@@ -106,6 +107,14 @@ pub fn resolve_entry(
     root_real: Option<&Path>,
 ) -> Option<ResolvedEntry> {
     if !file_type.is_symlink() {
+        let real = parent_real.join(path.file_name()?);
+        // A folder reached through a link (`notes/cfg -> ../P/.claude`) is judged by where it
+        // really is, so its children cannot pass the visibility rule under the link's name.
+        if let Some(rel) = root_real.and_then(|r| real.strip_prefix(r).ok()) {
+            if !crate::code_files::rel_is_visible(rel) {
+                return None;
+            }
+        }
         let kind = if file_type.is_dir() {
             EntryKind::Dir
         } else if file_type.is_file() {
@@ -115,7 +124,7 @@ pub fn resolve_entry(
         };
         return Some(ResolvedEntry {
             kind,
-            real: parent_real.join(path.file_name()?),
+            real,
             symlink: false,
         });
     }

@@ -1,3 +1,4 @@
+import codeFiles from "@shared/code-files.json";
 import { getService } from "@/lib/features/services";
 import { getFileName } from "@/lib/paths";
 
@@ -28,29 +29,34 @@ export function isCodePath(path: string): boolean {
   return isCodeName(getFileName(path));
 }
 
-/** An agent skills tree path (`<root>/.agents/skills/...` or `.claude/skills`)? */
+const isAgentFolder = (name: string | undefined): boolean =>
+  name !== undefined && codeFiles.agentFolders.includes(name);
+
+/**
+ * The skill folder of a path inside the vault ROOT's agent skills tree (`<root>/.agents/skills/x`
+ * or `.claude/skills/x`), else null. Root only on purpose: Writer's managed skills live there.
+ */
 export function agentSkillDir(path: string, root: string | null): string | null {
   if (!root) return null;
   const normalizedRoot = root.replace(/\\/g, "/").replace(/\/$/, "");
   const normalized = path.replace(/\\/g, "/");
   if (!normalized.startsWith(normalizedRoot + "/")) return null;
   const rel = normalized.slice(normalizedRoot.length + 1).split("/");
-  if ((rel[0] === ".agents" || rel[0] === ".claude") && rel[1] === "skills" && rel.length >= 3) {
+  if (isAgentFolder(rel[0]) && rel[1] === "skills" && rel.length >= 3) {
     return `${normalizedRoot}/${rel[0]}/skills/${rel[2]}`;
   }
   return null;
 }
 
-/** Top-level `.agents` / `.claude` folder or their `skills` folder (badged "agent skills"). */
+/** A `.agents` / `.claude` folder at any depth (a project's too) or its `skills` folder (badged "agent skills"). */
 export function isAgentFolderPath(path: string, root: string | null): boolean {
   if (!root) return false;
   const normalizedRoot = root.replace(/\\/g, "/").replace(/\/$/, "");
   const normalized = path.replace(/\\/g, "/");
   if (!normalized.startsWith(normalizedRoot + "/")) return false;
-  const rel = normalized.slice(normalizedRoot.length + 1);
-  return (
-    rel === ".agents" || rel === ".claude" || rel === ".agents/skills" || rel === ".claude/skills"
-  );
+  const rel = normalized.slice(normalizedRoot.length + 1).split("/");
+  const last = rel[rel.length - 1];
+  return isAgentFolder(last) || (last === "skills" && isAgentFolder(rel[rel.length - 2]));
 }
 
 function extOf(name: string): string {
