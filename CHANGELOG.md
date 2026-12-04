@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Agent: the agent can ask for up to five secrets on one card; Not now and Mute close the whole card.
+- Python runs: a secrets card's Allow button has "Allow for this chat" (the same secrets, any code, until the chat ends or you stop it), confirmed in a native dialog.
+- Agent: a call that opens a card waits up to 100 seconds for your answer, on every route; Approve runs it in the same call when there's time left, and the card says the agent is waiting. If the agent's call has gone, your answer reaches it as a note instead.
 - Skills: an enabled skill that uses no secrets runs without asking, with any arguments, as long as its files are exactly what you approved (on a card, by saving it in Writer, or by switching it on). A skill the agent changed asks once, listing every file. A skill that uses secrets still asks and says why, with Always allow for that skill.
 - Python runs: a secret is now removed from the output, errors and the agent's view even when the script prints it encoded (URL-encoded, JSON or Python escapes, hex, base64 in any variant, inside a longer base64 string such as a Basic auth header, or wrapped across lines), and when two secrets overlap.
 - Skills: when the agent runs a skill's script through `run_python` (pasting its text, or loading the file), Writer runs it as that skill instead, with the skill's own checks, card, secrets and Always allow; code that loads a skill's file is refused with the exact skill_run call to make. A switched-off skill's script is refused.
