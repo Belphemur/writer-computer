@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.13.0 - 2026-12-04
+
 - Agent: Writer's shell check no longer tells the agent to use `skill_run` for a command that only calls a `writer` tool with a skill's folder as files; a command it can't read is refused with what it couldn't read (a substitution, fish syntax, an unknown `cd`) and how to write it instead.
 - Skills: a skill update's review card shows what changes in each file as a diff, and a new skill's card shows its files as text, both with syntax colours for Markdown and code. Hidden or right-to-left characters are marked and named on the card, a file the diff can't show exactly is shown whole, and if a file changes on disk while the card waits, Writer asks again instead of writing over it.
 - Python runs and skills: a run can be granted a folder or file in your home, such as `~/.aws/config` for boto3 or `~/.kube/config`, shown on its card with a Read-only / Read and write choice (read-only by default; writing only for tool caches or folders you allow in a confirmation dialog). Keys and passwords stay secrets: files like `~/.aws/credentials` and `.env` are never granted and are hidden inside a granted folder, and `~/.ssh`, the keychains and Writer's own folders can't be granted at all. Skills list their folders in `writer-files`, and the agent can request paths when it creates a skill. Settings > Agent > Python sandbox lists the folders you allowed.
@@ -10,7 +12,6 @@
 - Search: notes in the archive folder (Settings > Agent, "Archived projects folder") are left out of search, Quick Open and the agent's `@` picker, while links to them still work and `[[` still offers them. The agent's search tools skip them too, unless asked for archived notes. Searching inside the archive folder itself still finds them.
 - Agent: where an organization's policy blocks Writer's MCP server, Claude is no longer told of Writer's MCP tools at all: Writer checks the route when it starts (with Agent on) and remembers it, so the first chat, its sub-agents and its skills are already told to use the `writer` command in the shell. Read-only sub-agents stay read-only on that route.
 - Agent: OpenCode now asks Writer before every shell command, like Claude. A shell card has "For this chat" and "Always allow" (per project) on both backends, and Settings > Agent > Shell rules lists the saved rules with Remove. A saved rule never covers a command that reads a file through `<`, and Writer never saves a rule for its own `writer` command.
-
 - Editor: the spelling and lint card is readable in dark mode again (it was drawn light with light text).
 - Python runs: Writer reads a secret's value only after you approve the run; a refused or waiting run never reads the keychain, and a secret whose name the agent may not use is refused before the card. If the agent's call ends after you approved a run, the agent is told its output was lost (with your next message, never by starting a turn after Stop).
 - Skills: an Always allow whose skill was moved or deleted outside Writer shows as Missing, with Revoke. Agent: the same secret request asked again while its card is open joins that card and counts once.
