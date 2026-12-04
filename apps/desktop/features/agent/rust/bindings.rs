@@ -67,6 +67,8 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             chats::agent_import_chat_file::<Wry>,
             chats::agent_permission_rules::<Wry>,
             chats::agent_remove_permission_rule::<Wry>,
+            chats::agent_shell_rules::<Wry>,
+            chats::agent_remove_shell_rule::<Wry>,
             projects::agent_list_projects::<Wry>,
             projects::agent_read_project::<Wry>,
             projects::agent_create_project::<Wry>,

@@ -3,10 +3,8 @@ import { MODAL_PANEL, ModalShell } from "@/components/modal-shell";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useSetSetting, useSetting } from "@/hooks/use-settings";
 import { useWorkspaceRoot } from "@/hooks/use-workspace";
+import { BUTTON, RuleList } from "@/components/rule-list";
 import { chatHistoryClient } from "@features/agent/web/lib/chat-history-client";
-
-const BUTTON =
-  "shrink-0 rounded-lg border border-[var(--line-subtle)] px-3 py-1.5 text-[13px] text-[var(--text-primary)] transition-colors hover:bg-[var(--surface-subtle-strong)] disabled:opacity-50";
 
 function describe(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -58,29 +56,14 @@ function SavedRules() {
         <code>.claude/settings.local.json</code>. Rules in your own{" "}
         <code>~/.claude/settings.json</code> also apply but are not edited here.
       </p>
-      <div className="overflow-hidden rounded-xl border border-[var(--line-subtler)]">
-        {all.length === 0 && (
-          <div className="px-3 py-2.5 text-[13px] text-[var(--text-muted)]">
-            {error ? `Could not read the rules: ${error}` : "No saved rules."}
-          </div>
-        )}
-        {all.map(({ r, kind }, i) => (
-          <div
-            key={`${kind}:${r}`}
-            className={`flex items-center justify-between gap-3 px-3 py-2 ${
-              i === 0 ? "" : "border-t border-[var(--line-subtler)]"
-            }`}
-          >
-            <span className="min-w-0 flex-1 select-text break-all font-mono text-[12px] text-[var(--text-primary)]">
-              <span className="mr-2 text-[var(--text-muted)]">{kind}</span>
-              {r}
-            </span>
-            <button type="button" className={BUTTON} onClick={() => void remove(r)}>
-              Remove
-            </button>
-          </div>
-        ))}
-      </div>
+      <RuleList
+        rowAttribute="data-agent-rule"
+        rows={
+          rules ? all.map(({ r, kind }) => ({ key: `${kind}:${r}`, label: kind, text: r })) : null
+        }
+        error={error}
+        onRemove={(key) => void remove(key.slice(key.indexOf(":") + 1))}
+      />
     </section>
   );
 }

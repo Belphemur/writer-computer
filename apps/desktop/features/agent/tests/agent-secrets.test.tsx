@@ -471,6 +471,19 @@ describe("Writer's own approval of an online run", () => {
     expect(hoisted.revoke).toHaveBeenCalledWith("a1");
   });
 
+  it("a shell rule allowed for this chat is the same line, with the same Stop", async () => {
+    await act(async () =>
+      root.render(
+        <ChatAllowanceLine allowance={{ id: "a2", secrets: [], shell: "make build:*" }} />,
+      ),
+    );
+    expect($("[data-agent-chat-allowance]")?.textContent).toBe(
+      "make build:* allowed for this chatStop",
+    );
+    await act(async () => button("Stop").click());
+    expect(hoisted.revoke).toHaveBeenCalledWith("a2");
+  });
+
   it("shows a failed Stop inline", async () => {
     hoisted.revoke.mockResolvedValueOnce("This allowance is gone");
     await act(async () =>

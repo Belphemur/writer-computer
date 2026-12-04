@@ -194,6 +194,14 @@ pub type SkillRuns = BTreeMap<String, SkillRun>;
 /// The most "Always allow" entries kept, outside [`MAX_SECRETS`].
 pub const MAX_SKILL_RUNS: usize = 200;
 
+/// The most saved shell rules kept in all projects, and the longest one (a rule is a prefix, a glob
+/// or one command's text as a card offered it).
+pub const MAX_SHELL_RULES: usize = 300;
+pub const MAX_SHELL_RULE_CHARS: usize = 1024;
+/// The bytes the saved shell rules (and their project keys) may take in the document: a quarter of
+/// it, so they can never crowd out the secrets the document is for.
+const MAX_SHELL_RULE_BYTES: usize = MAX_DOC_BYTES / 4;
+
 /// The document in memory: the values, who may read each one, and the runs the user approved.
 #[derive(Clone, Default)]
 struct State {
@@ -217,6 +225,11 @@ struct State {
     agent_projects: Lists,
     /// `skill_runs`: a skill's "Always allow", by key (see [`SkillRun`]).
     skill_runs: SkillRuns,
+    /// `shell_rules`: per project (canonical path), the "Always allow" rules of the user for the
+    /// agent's shell commands (`ruleContent`s, matched by `bash_rules::covered_by`). Writer's own,
+    /// on both backends: in the document, not in a file the agent's shell could write, so the
+    /// agent cannot allow itself. The gate runs first, so a rule never beats a deny or a rewrite.
+    shell_rules: Lists,
     /// `skill_trust_seeded`: the skills that were switched on when no-secret trust shipped were
     /// trusted, once (ADR 2026-12-02, addendum "an enabled skill without secrets runs without a
     /// card"). In the document so that no file the agent's shell can write sets or clears it.
@@ -254,6 +267,8 @@ struct Doc {
     agent_projects: Lists,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     skill_runs: SkillRuns,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    shell_rules: Lists,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     skill_trust_seeded: bool,
 }
@@ -333,6 +348,7 @@ fn encode(state: &State) -> Result<String, String> {
         approvals: state.approvals.clone(),
         agent_projects: state.agent_projects.clone(),
         skill_runs: state.skill_runs.clone(),
+        shell_rules: state.shell_rules.clone(),
         skill_trust_seeded: state.skill_trust_seeded,
     })
     .map_err(|_| "EIO: could not encode the secrets".to_string())?;
@@ -458,6 +474,7 @@ impl PluginSecrets {
                         approvals: d.approvals,
                         agent_projects: d.agent_projects,
                         skill_runs: d.skill_runs,
+                        shell_rules: d.shell_rules,
                         skill_trust_seeded: d.skill_trust_seeded,
                     },
                     Ok(_) => return Err("EIO: the secret store has an unsupported version".into()),
@@ -828,6 +845,88 @@ impl PluginSecrets {
             return Err(format!(
                 "EINVAL: at most {MAX_SKILL_RUNS} skills can be allowed for good; revoke one in Settings"
             ));
+        }
+        self.commit(&mut g, next)
+    }
+
+    /// The saved shell rules of `project`, in the order they were saved.
+    pub fn shell_rules(&self, project: &str) -> Result<Vec<String>, String> {
+        let mut g = self.cache.lock();
+        Ok(self
+            .loaded(&mut g)?
+            .shell_rules
+            .get(project)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Every saved shell rule as `(project, rule)`, for Settings.
+    pub fn shell_rule_list(&self) -> Result<Vec<(String, String)>, String> {
+        let mut g = self.cache.lock();
+        Ok(self
+            .loaded(&mut g)?
+            .shell_rules
+            .iter()
+            .flat_map(|(p, rules)| rules.iter().map(move |r| (p.clone(), r.clone())))
+            .collect())
+    }
+
+    /// Saves shell rules for `project` (the user's "Always allow" on a shell card). A rule already
+    /// there is kept once; an empty or over-long one, or too many rules, is refused and nothing is
+    /// written. Committed with the whole document.
+    pub fn shell_rules_allow(&self, project: &str, rules: &[String]) -> Result<(), String> {
+        check_id(project)?;
+        if rules.is_empty()
+            || rules
+                .iter()
+                .any(|r| r.trim().is_empty() || r.chars().count() > MAX_SHELL_RULE_CHARS)
+        {
+            return Err("EINVAL: not a shell rule".into());
+        }
+        let mut g = self.cache.lock();
+        let mut next = self.loaded(&mut g)?.clone();
+        let list = next.shell_rules.entry(project.to_string()).or_default();
+        let before = list.len();
+        for r in rules {
+            if !list.contains(r) {
+                list.push(r.clone());
+            }
+        }
+        if list.len() == before {
+            return Ok(());
+        }
+        if next.shell_rules.values().map(Vec::len).sum::<usize>() > MAX_SHELL_RULES {
+            return Err(format!(
+                "EINVAL: at most {MAX_SHELL_RULES} shell rules can be saved; remove one in Settings"
+            ));
+        }
+        let bytes: usize = next
+            .shell_rules
+            .iter()
+            .map(|(p, rules)| p.len() + rules.iter().map(String::len).sum::<usize>())
+            .sum();
+        if bytes > MAX_SHELL_RULE_BYTES {
+            return Err(format!(
+                "EINVAL: saved shell rules are limited to {MAX_SHELL_RULE_BYTES} bytes together; remove one in Settings"
+            ));
+        }
+        self.commit(&mut g, next)
+    }
+
+    /// Forgets one saved shell rule (Settings' Remove); a rule that is not there is not an error.
+    pub fn shell_rule_revoke(&self, project: &str, rule: &str) -> Result<(), String> {
+        let mut g = self.cache.lock();
+        let mut next = self.loaded(&mut g)?.clone();
+        let Some(list) = next.shell_rules.get_mut(project) else {
+            return Ok(());
+        };
+        let before = list.len();
+        list.retain(|r| r != rule);
+        if list.len() == before {
+            return Ok(());
+        }
+        if list.is_empty() {
+            next.shell_rules.remove(project);
         }
         self.commit(&mut g, next)
     }
@@ -1473,6 +1572,83 @@ mod tests {
             ["JIRA_TOKEN"],
             "a refused save stores nothing"
         );
+    }
+
+    /// Writer's own saved shell rules: per project, in the document (never a file), deduplicated,
+    /// capped, revocable, and a rejected write leaves the document as it was.
+    #[test]
+    fn saved_shell_rules_are_per_project_in_the_document_and_revocable() {
+        let (s, f) = secrets();
+        assert!(s.shell_rules("/v/P").unwrap().is_empty());
+        s.shell_rules_allow("/v/P", &["git status:*".into(), "ls:*".into()])
+            .unwrap();
+        // the same rule again is kept once
+        s.shell_rules_allow("/v/P", &["ls:*".into()]).unwrap();
+        assert_eq!(s.shell_rules("/v/P").unwrap(), ["git status:*", "ls:*"]);
+        assert!(s.shell_rules("/v/Q").unwrap().is_empty(), "per project");
+        assert_eq!(
+            doc(&f)["shell_rules"]["/v/P"],
+            serde_json::json!(["git status:*", "ls:*"])
+        );
+        assert_eq!(
+            s.shell_rule_list().unwrap(),
+            [
+                ("/v/P".to_string(), "git status:*".to_string()),
+                ("/v/P".to_string(), "ls:*".to_string())
+            ]
+        );
+        // refused, nothing written: empty, over-long, none at all
+        let before = doc(&f);
+        assert!(s.shell_rules_allow("/v/P", &["  ".into()]).is_err());
+        assert!(s.shell_rules_allow("/v/P", &[]).is_err());
+        assert!(s
+            .shell_rules_allow("/v/P", &["x".repeat(MAX_SHELL_RULE_CHARS + 1)])
+            .is_err());
+        assert_eq!(doc(&f), before);
+        // revoking one leaves the other; the last one takes the project's entry with it
+        s.shell_rule_revoke("/v/P", "ls:*").unwrap();
+        s.shell_rule_revoke("/v/P", "not there").unwrap();
+        assert_eq!(s.shell_rules("/v/P").unwrap(), ["git status:*"]);
+        s.shell_rule_revoke("/v/P", "git status:*").unwrap();
+        assert!(doc(&f).get("shell_rules").is_none());
+    }
+
+    /// Shell rules have a byte budget of their own, a part of the document, and a refusal says it
+    /// is about shell rules and leaves the secrets (and the rules) as they were.
+    #[test]
+    #[cfg(not(windows))]
+    fn saved_shell_rules_have_a_byte_budget_that_leaves_room_for_secrets() {
+        let (s, f) = secrets();
+        s.user_set("JIRA_TOKEN", SENTINEL).unwrap();
+        let long = |n: usize| format!("{}:*", "x".repeat(900) + &n.to_string());
+        let mut saved = 0;
+        let err = loop {
+            match s.shell_rules_allow("/v/P", &[long(saved)]) {
+                Ok(()) => saved += 1,
+                Err(e) => break e,
+            }
+            assert!(saved < MAX_SHELL_RULES, "the budget comes first");
+        };
+        assert!(err.contains("shell rules"), "{err}");
+        assert!(saved * 900 <= MAX_SHELL_RULE_BYTES);
+        let before = doc(&f);
+        assert!(s.shell_rules_allow("/v/P", &[long(999)]).is_err());
+        assert_eq!(doc(&f), before);
+        // the secrets still fit: the budget is a quarter of the document
+        s.user_set("OTHER_TOKEN", SENTINEL).unwrap();
+        assert_eq!(s.shell_rules("/v/P").unwrap().len(), saved);
+    }
+
+    #[test]
+    fn saved_shell_rules_are_capped() {
+        let (s, _f) = secrets();
+        for i in 0..MAX_SHELL_RULES {
+            s.shell_rules_allow("/v/P", &[format!("cmd{i}:*")]).unwrap();
+        }
+        assert!(s.shell_rules_allow("/v/P", &["one more:*".into()]).is_err());
+        assert_eq!(s.shell_rules("/v/P").unwrap().len(), MAX_SHELL_RULES);
+        // a rule already there is not "one more"
+        s.shell_rules_allow("/v/P", &["cmd0:*".into()]).unwrap();
     }
 
     /// The Keychain is the only store: a keyring that cannot be read or written refuses every

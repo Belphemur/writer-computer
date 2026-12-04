@@ -29,7 +29,7 @@
 use super::adapter::OpencodeAdapter;
 use super::config::{self, ConfigInput};
 use super::opencode_api::ModelRef;
-use super::transport::{Ask, Asker, Policy};
+use super::transport::{Ask, Asker, Policy, ShellCall};
 use crate::agent::events::AgentPermissionMode;
 use crate::agent::mcp_wiring::ToolsAdapter;
 use crate::agent::roles::{backend_name, registry};
@@ -371,6 +371,45 @@ impl Policy for ModePolicy {
             || self.writer_tool_call(ask)
             || self.codemode_call(ask)
             || self.edit_allowed(ask)
+    }
+
+    fn shell_call(&self, ask: &Ask<'_>) -> ShellCall {
+        let Some(shell) = self.shell_action.as_deref().filter(|s| *s == ask.action) else {
+            return ShellCall::NotShell;
+        };
+        // the server denies the shell in Plan: nothing is asked there
+        if ask.mode == AgentPermissionMode::Plan {
+            return ShellCall::NotShell;
+        }
+        // an inner call of a codemode script carries its own arguments; a direct call's are its
+        // input (the permission's own `metadata.input` is not always there)
+        let direct = ask.input.filter(|_| ask.via != self.codemode.as_deref());
+        match [ask.args, direct]
+            .into_iter()
+            .flatten()
+            .find_map(|input| self.table.primary_arg(shell, input))
+        {
+            Some(command) => ShellCall::Typed(command.to_string()),
+            None => ShellCall::Unseen,
+        }
+    }
+
+    fn with_command(&self, input: Option<&Value>, command: &str) -> Option<Value> {
+        let shell = self.shell_action.as_deref()?;
+        let keys = self.table.primary_keys(shell);
+        let mut shown = input.cloned().unwrap_or_else(|| serde_json::json!({}));
+        let key = keys
+            .iter()
+            .find(|k| shown.get(k.as_str()).is_some_and(Value::is_string))
+            .or(keys.first())?;
+        shown
+            .as_object_mut()?
+            .insert(key.clone(), Value::String(command.to_string()));
+        Some(shown)
+    }
+
+    fn is_shell(&self, action: &str) -> bool {
+        self.shell_action.as_deref() == Some(action)
     }
 
     fn config(&self, launch: &LaunchConfig) -> Result<Option<String>, String> {

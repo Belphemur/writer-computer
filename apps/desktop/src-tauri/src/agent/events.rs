@@ -75,7 +75,11 @@ pub enum SecretRunAnswer {
 #[serde(rename_all = "camelCase")]
 pub struct ChatAllowance {
     pub id: String,
+    /// The secrets of a run allowed for this chat (empty for a shell rule).
     pub secrets: Vec<String>,
+    /// The shell rule allowed for this chat, when it is one.
+    #[serde(default)]
+    pub shell: Option<String>,
 }
 
 pub use crate::ipc::SecretRow;
@@ -1312,6 +1316,7 @@ mod tests {
                 allowances: vec![ChatAllowance {
                     id: "a".into(),
                     secrets: vec!["JIRA_TOKEN".into()],
+                    shell: None,
                 }],
             },
             AgentEvent::SecretRunCovered {

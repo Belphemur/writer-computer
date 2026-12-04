@@ -57,12 +57,14 @@ function run(name, session, call, input) {
 // The shell gate (ADR 2026-12-02, addendum 2026-12-03): `writer shell_gate` is Writer's one decision
 // about a shell command, the same Rust the Claude hook asks. It answers JSON and this copies it:
 // a rewrite replaces the command (and its note starts the output), a deny rejects the call with
-// the reason, ask and allow leave the call to the host's permission flow. A gate that cannot
+// the reason, ask and allow leave the call to the host's permission flow. The host asks for the
+// shell AFTER this hook (probed: `fixtures/plugin-shell-order-probe.json`), about the command this
+// left, and Writer answers that ask from the same decision over the same text, so a rewritten
+// line whose rest needs the user reaches a card that shows the rewritten line. A gate that cannot
 // answer in time, or answers something this does not know, rejects the call. `cwd` is the
 // directory the call starts in, so a relative path reads as the shell will read it.
 const GATE_TIMEOUT_MS = 8000;
 const GATE_FAILED = "Writer could not check this shell command";
-const REST_REFUSED = "This line also has a command that needs your approval, which cannot be asked here after the rewrite. Run the Python or skill call on its own";
 function gate(command, cwd) {
   return new Promise((resolve, reject) => {
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("OPENCODE_")));
@@ -118,9 +120,7 @@ export default {
       const decision = await gate(event.input.command, await sessionDirectory(ctx, event.sessionID));
       if (decision.kind === "deny") throw new Error(decision.reason);
       if (decision.kind === "rewrite") {
-        // the rest of the line needs the user, and this host cannot ask about it after the
-        // rewrite: it is refused, to be run as its own call
-        if (decision.rest === "ask") throw new Error(REST_REFUSED);
+        // the host's permission ask follows, about this command: Writer judges the rest there
         event.input.command = decision.command;
         NOTES.set(event.id, decision.note);
       }

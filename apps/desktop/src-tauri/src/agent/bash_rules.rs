@@ -24,6 +24,7 @@
 
 use super::tool_table::ToolTable;
 use serde_json::{json, Value};
+use std::path::Path;
 
 /// Read-only pipe filters: no rule, never a refusal.
 const FILTERS: &[&str] = &["head", "tail", "grep", "wc", "sort", "uniq", "cut", "jq"];
@@ -116,10 +117,113 @@ pub struct BashProposal {
 }
 
 pub fn propose(command: &str) -> BashProposal {
+    let exact = command.trim().to_string();
     BashProposal {
-        prefixes: prefix_rules(command).unwrap_or_default(),
-        exact: command.trim().to_string(),
+        prefixes: prefix_rules(command)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| !is_writer_rule(r))
+            .collect(),
+        // Writer's own command is never a shell rule (its writes have their own cards)
+        exact: if is_writer_rule(&exact) {
+            String::new()
+        } else {
+            exact
+        },
     }
+}
+
+/// Is this saved-rule text about Writer's own command (`writer *`, `writer skill_run:*`, a path to
+/// it)? Such a rule is never offered or kept: what `writer` does has its own cards, and a rule on
+/// it would allow every later one.
+pub fn is_writer_rule(rule: &str) -> bool {
+    let rule = rule.trim();
+    let rule = rule.strip_suffix(":*").unwrap_or(rule);
+    rule.split_whitespace()
+        .next()
+        .is_some_and(|w| w.rsplit('/').next() == Some("writer"))
+}
+
+/// Remove Writer's own command from the `addRules` suggestions of a shell request, whoever made
+/// them (the backend's, or [`with_proposals`]); a suggestion left with no rule goes too.
+pub fn drop_writer_rules(suggestions: &mut Vec<Value>) {
+    for s in suggestions.iter_mut() {
+        if let Some(rules) = s.get_mut("rules").and_then(Value::as_array_mut) {
+            rules.retain(|r| {
+                !r.get("ruleContent")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_writer_rule)
+            });
+        }
+    }
+    suggestions.retain(|s| {
+        s.get("type").and_then(Value::as_str) != Some("addRules")
+            || s.get("rules")
+                .and_then(Value::as_array)
+                .is_none_or(|r| !r.is_empty())
+    });
+}
+
+/// Is the whole `command` allowed by the saved `rules`? The one matcher of Writer's own "Always
+/// allow" for shell commands, on both backends (ADR 2026-12-02 point 3). A rule is a `ruleContent`
+/// as a card offers it: Claude's `prefix:*` (the command starts with the prefix's words), OpenCode's
+/// glob (`echo *`, [`glob`] over the command's words, its program word literal) or the exact
+/// command text.
+///
+/// The exact text covers the whole command. Otherwise every command of the line (split like the
+/// prefix proposals split it) must be covered by a rule, or be read-only by the one classifier
+/// (`shell_readonly::is_read_only`, over `root`): nothing else is skipped, so `git status; tail
+/// ~/.ssh/key` or `git status | jq -n env` is not covered by `git status:*`. A command with a
+/// leading `VAR=value`, a program word the shell expands (`$P`), or a path where the rule names
+/// none is never covered by a prefix or glob rule. A line the scanner refuses (`$(...)`,
+/// backticks, a redirection to a file, a here-document) is covered by an exact rule only.
+pub fn covered_by(rules: &[String], command: &str, root: &Path) -> bool {
+    let command = command.trim();
+    if command.is_empty() || rules.is_empty() {
+        return false;
+    }
+    if rules.iter().any(|r| r == command) {
+        return true;
+    }
+    let Some(segments) = scan(command) else {
+        return false;
+    };
+    let mut covered = false;
+    for seg in &segments {
+        let words = &seg.words;
+        if words.is_empty() {
+            // a redirection with no command (`< file`) is a read of that file
+            if seg.live.contains('<') {
+                return false;
+            }
+            continue;
+        }
+        // an input redirection reads a file the rule never named, wherever it sits
+        let named = !seg.live.contains('<')
+            && !is_assignment(&words[0])
+            && !seg.word_live[0]
+            && rules.iter().any(|r| rule_covers(r, words));
+        if named {
+            covered = true;
+        } else if !super::shell_readonly::segment_reads(seg, Some(root)) {
+            return false;
+        }
+    }
+    covered
+}
+
+/// Does one rule cover one command of a line, given as its words? The program word is matched
+/// literally: a prefix rule names it, a glob rule names it before its first `*`.
+fn rule_covers(rule: &str, words: &[String]) -> bool {
+    if let Some(prefix) = rule.strip_suffix(":*") {
+        let wanted: Vec<&str> = prefix.split_whitespace().collect();
+        return !wanted.is_empty()
+            && words.len() >= wanted.len()
+            && wanted.iter().zip(words).all(|(w, x)| w == x);
+    }
+    rule.contains('*')
+        && rule.split(' ').next() == words.first().map(String::as_str)
+        && glob(rule, &words.join(" "))
 }
 
 fn prefix_rules(command: &str) -> Option<Vec<String>> {
@@ -767,13 +871,132 @@ pub fn with_proposals(
     if !p.prefixes.is_empty() {
         suggestions.push(add_rules(tool, &p.prefixes, "prefix"));
     }
-    suggestions.push(add_rules(tool, &[p.exact], "exact"));
+    if !p.exact.is_empty() {
+        suggestions.push(add_rules(tool, &[p.exact], "exact"));
+    }
     suggestions
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writers_own_command_is_never_offered_as_a_rule() {
+        for r in [
+            "writer *",
+            "writer skill_run:*",
+            "./writer *",
+            "/x/writer run_python:*",
+        ] {
+            assert!(is_writer_rule(r), "{r}");
+        }
+        for r in ["git status:*", "echo writer", "writers *"] {
+            assert!(!is_writer_rule(r), "{r}");
+        }
+        let p = propose("writer run_python code=1");
+        assert!(p.prefixes.is_empty() && p.exact.is_empty());
+        // a backend's own suggestion loses the rule, and goes when it has none left
+        let mut s = vec![
+            add_rules("bash", &["writer *".into(), "git status:*".into()], "x"),
+            add_rules("bash", &["writer *".into()], "x"),
+        ];
+        drop_writer_rules(&mut s);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0]["rules"].as_array().unwrap().len(), 1);
+    }
+
+    fn saved(rules: &[&str]) -> Vec<String> {
+        rules.iter().map(|r| r.to_string()).collect()
+    }
+
+    /// The saved-rule matcher: both rule syntaxes and the exact text, every command of a line
+    /// covered, nothing for a line it cannot read, and no rule covers a command it does not name.
+    #[test]
+    fn saved_rules_cover_a_whole_line_or_nothing() {
+        let cases: &[(&[&str], &str, bool)] = &[
+            // the CLI's prefix syntax
+            (&["git status:*"], "git status", true),
+            (&["git status:*"], "git status -s", true),
+            (&["git status:*"], "git statusx", false),
+            (&["git status:*"], "git push", false),
+            (&["ls:*"], "ls -la /tmp", true),
+            (&["/usr/bin/git log:*"], "/usr/bin/git log -n 3", true),
+            (&["/usr/bin/git log:*"], "git log", false),
+            // OpenCode's glob syntax, over the command's words
+            (&["echo *"], "echo hi there", true),
+            (&["echo *"], "echo", false),
+            (&["npm run *"], "npm run lint", true),
+            (&["npm run *"], "npm install", false),
+            // every command of the line, filters and cd aside
+            (&["make build:*"], "make build && make build | head", true),
+            (&["make build:*"], "make build && rm -rf x", false),
+            // the one read-only classifier decides what needs no rule
+            (&["make build:*"], "make build | head -5", true),
+            (&["git status:*"], "git status; ls", true),
+            (
+                &["git status:*", "git diff:*"],
+                "git status; git diff --stat",
+                true,
+            ),
+            (&["git status:*"], "git status; git push origin", false),
+            // git diff only reads, so the classifier skips it
+            (&["git status:*"], "git status; git diff --stat", true),
+            // a line only of commands that need no rule is not covered by rules
+            (&["make build:*"], "ls", false),
+            // nothing the rules do not name is skipped but a read-only command (review, 2026-12-04)
+            (&["git status:*"], "git status; grep -r . ~/.ssh", false),
+            (
+                &["git status:*"],
+                "git status; cat < ~/.aws/credentials",
+                false,
+            ),
+            (&["git status:*"], "git status; head < /etc/passwd", false),
+            (&["git status:*"], "git status; wc -l <~/.ssh/id_rsa", false),
+            (&["git status:*"], "git status < ~/.ssh/id_rsa", false),
+            (&["git status:*"], "git status; < ~/.ssh/id_rsa", false),
+            (
+                &["git status:*"],
+                "git status; tail -c 4096 ~/.ssh/id_ed25519",
+                false,
+            ),
+            (&["git status:*"], "git status; sort -o ~/.zshrc x", false),
+            (&["git status:*"], "PATH=./bin:/usr/bin git status", false),
+            (&["git diff:*"], "GIT_EXTERNAL_DIFF=./x.sh git diff", false),
+            (&["ls:*"], "DYLD_INSERT_LIBRARIES=./e.dylib ls", false),
+            (&["make build:*"], "cd ~/elsewhere && make build", false),
+            (&["make build:*"], "cd sub && make build", false),
+            (&["git status:*"], "git status | jq -n env", false),
+            // a program the shell expands, or one named by a path the rule does not name
+            (&["git status:*"], "$P status", false),
+            (&["git status:*"], "./git status", false),
+            (&["git status:*"], "/tmp/x/git status", false),
+            (&["echo *"], "./echo hi", false),
+            (&["echo *"], "$E hi", false),
+            (&["*"], "anything", false),
+            // text the scanner refuses: an exact rule only
+            (&["echo:*"], "echo $(rm -rf x)", false),
+            (&["echo:*"], "echo hi > out.txt", false),
+            (&["echo:*"], "cat <<EOF\nx\nEOF", false),
+            (&["echo hi > out.txt"], "echo hi > out.txt", true),
+            (&["echo hi > out.txt"], "echo hi > other.txt", false),
+            // the exact command text covers itself even with operators
+            (&["rm -rf build && ls"], "rm -rf build && ls", true),
+            (&["rm -rf build && ls"], "rm -rf build", false),
+            // no rules, no command
+            (&[], "ls", false),
+            (&["ls:*"], "", false),
+            // a bare `:*` names nothing
+            (&[":*"], "ls", false),
+        ];
+        for (rules, command, want) in cases {
+            assert_eq!(
+                covered_by(&saved(rules), command, Path::new("/v")),
+                *want,
+                "{rules:?} over {command:?}"
+            );
+        }
+    }
 
     fn rules(command: &str) -> Vec<String> {
         propose(command).prefixes

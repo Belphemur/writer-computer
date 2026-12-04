@@ -634,7 +634,14 @@ impl AgentSessions {
                 .iter()
                 .any(|c| super::shell_gate::is_gated_pattern(c)),
             guidance.shell_patterns(),
-        );
+        )
+        // the user's saved "Always allow" rules for this chat's project (Writer's own store, both
+        // backends); they are asked after the decision, never before
+        .with_saved({
+            let approvals = self.shared.ports.approvals();
+            let project = cwd.to_path_buf();
+            Arc::new(move || approvals.shell_rules(&project))
+        });
         let guidance_text = guidance.text();
         let system_prompt = project.append_system_prompt(&SpawnContext {
             root: &p.root,

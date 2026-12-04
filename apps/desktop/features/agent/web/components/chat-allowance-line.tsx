@@ -3,8 +3,8 @@ import { revokeAgentChatAllow } from "@features/agent/web/hooks/agent-api";
 import type { ChatAllowance } from "@features/agent/web/lib/events";
 
 /**
- * One quiet line for an "Allow for this chat" of a run's secrets (ADR 2026-12-02, addendum D7):
- * the names, and Stop, which ends it so the next run that names them asks again.
+ * One quiet line for an "Allow for this chat" (ADR 2026-12-02, addendum D7): a run's secret names
+ * or a shell rule, and Stop, which ends it so the next run it covers asks again.
  */
 export function ChatAllowanceLine({ allowance }: { allowance: ChatAllowance }) {
   const [busy, setBusy] = useState(false);
@@ -15,12 +15,16 @@ export function ChatAllowanceLine({ allowance }: { allowance: ChatAllowance }) {
       className="flex flex-wrap items-center gap-x-2 px-1 text-[12px] text-text-muted"
     >
       <span className="min-w-0 flex-1 break-words">
-        {allowance.secrets.map((n, i) => (
-          <span key={n}>
-            {i > 0 && ", "}
-            <code>{n}</code>
-          </span>
-        ))}{" "}
+        {allowance.shell != null ? (
+          <code data-agent-allowance-shell>{allowance.shell}</code>
+        ) : (
+          allowance.secrets.map((n, i) => (
+            <span key={n}>
+              {i > 0 && ", "}
+              <code>{n}</code>
+            </span>
+          ))
+        )}{" "}
         allowed for this chat
       </span>
       <button

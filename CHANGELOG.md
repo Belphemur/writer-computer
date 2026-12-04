@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Agent: OpenCode now asks Writer before every shell command, like Claude. A shell card has "For this chat" and "Always allow" (per project) on both backends, and Settings > Agent > Shell rules lists the saved rules with Remove. A saved rule never covers a command that reads a file through `<`, and Writer never saves a rule for its own `writer` command.
+
 - Editor: the spelling and lint card is readable in dark mode again (it was drawn light with light text).
 - Python runs: Writer reads a secret's value only after you approve the run; a refused or waiting run never reads the keychain, and a secret whose name the agent may not use is refused before the card. If the agent's call ends after you approved a run, the agent is told its output was lost (with your next message, never by starting a turn after Stop).
 - Skills: an Always allow whose skill was moved or deleted outside Writer shows as Missing, with Revoke. Agent: the same secret request asked again while its card is open joins that card and counts once.

@@ -227,6 +227,22 @@ pub trait ApprovalsPort: Send + Sync {
     fn approve_for_chat(&self, _names: &[String]) -> Result<(), String> {
         Err("approvals are not available".into())
     }
+    /// Writer's own saved shell rules for `project` ("Always allow" on a shell card, both
+    /// backends; `bash_rules::covered_by` matches them). A store that cannot be read has none, so
+    /// a command asks.
+    fn shell_rules(&self, _project: &Path) -> Vec<String> {
+        Vec::new()
+    }
+    /// The native confirmation of "For this chat" for shell rules (nothing is stored: the chat
+    /// keeps them); an error leaves the card open.
+    fn confirm_shell_chat(&self, _rules: &[String]) -> Result<(), String> {
+        Err("approvals are not available".into())
+    }
+    /// Saves the rules the user ticked on a shell card (confirmed in the native dialog first); an
+    /// error leaves the card open.
+    fn allow_shell(&self, _project: &Path, _rules: &[String]) -> Result<(), String> {
+        Err("approvals are not available".into())
+    }
 }
 
 struct NoApprovals;

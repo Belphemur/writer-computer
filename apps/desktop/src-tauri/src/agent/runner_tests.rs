@@ -1104,6 +1104,8 @@ fn a_plain_line_written_but_never_acknowledged_is_sent_again_once_with_its_id() 
 #[test]
 fn permission_round_trip_allow_with_persist_choices() {
     let mut h = Harness::new(&["permission-allow"], "normal");
+    let approvals = Arc::new(FakeApprovals::default());
+    h.sessions.ports().set_approvals(approvals.clone());
     h.start(CHAT);
     h.send(CHAT, "run it");
     let req = |h: &mut Harness| match h.next(CHAT, "permission-request", |e| {
@@ -1194,11 +1196,16 @@ fn permission_round_trip_allow_with_persist_choices() {
     );
     assert!(answers[0].contains(&id1));
     assert!(answers[1].contains("\"behavior\":\"allow\""));
+    // the request is a shell command: its "Always allow" is Writer's own rule, so the CLI is told
+    // to run it once and persists nothing (no `.claude/settings.local.json`, no session rule)
     assert!(
-        answers[1].contains("addRules") && answers[1].contains("localSettings"),
+        !answers[1].contains("addRules") && !answers[1].contains("localSettings"),
         "{}",
         answers[1]
     );
+    let saved = approvals.shell.lock().clone();
+    assert_eq!(saved.len(), 1, "one rule set saved");
+    assert!(!saved[0].1.is_empty());
 }
 
 fn question_request(h: &mut Harness) -> (String, Vec<Question>) {
@@ -1339,6 +1346,9 @@ fn stop_clears_an_open_question_as_cancelled() {
 #[test]
 fn a_ticked_subset_is_forwarded_and_a_rule_never_offered_is_refused() {
     let mut h = Harness::new(&["permission-deny"], "normal");
+    h.sessions
+        .ports()
+        .set_approvals(Arc::new(FakeApprovals::default()));
     h.start(CHAT);
     h.send(CHAT, "x");
     let id = match h.next(CHAT, "request", |e| {
@@ -1369,9 +1379,246 @@ fn a_ticked_subset_is_forwarded_and_a_rule_never_offered_is_refused() {
         h.log("stdin.log").contains("control_response")
     });
     let answer = h.log("stdin.log");
-    assert!(answer.contains("\"destination\":\"session\""), "{answer}");
-    assert!(answer.contains("python3 -c 'print(2)'"), "{answer}");
-    assert!(!answer.contains("proposal"), "{answer}");
+    // a shell command's "For this chat" is Writer's own rule: the CLI runs it once and keeps no
+    // session rule of its own, the chat's allowances hold the ticked rule
+    assert!(
+        !answer.contains("addRules") && !answer.contains("proposal"),
+        "{answer}"
+    );
+    assert_eq!(
+        h.sessions.get("w", CHAT).unwrap().shell_rules(),
+        ["python3 -c 'print(2)'"]
+    );
+}
+
+/// A saved rule that covers the command the CLI asks about answers it with no card (Claude's
+/// `can_use_tool`), the command running once, and a rule that does not cover it is a card.
+#[test]
+fn a_saved_shell_rule_answers_the_clis_ask_with_no_card() {
+    let mut h = Harness::new(&["permission-allow"], "normal");
+    let approvals = Arc::new(FakeApprovals::default());
+    approvals
+        .shell
+        .lock()
+        .push((h.root.clone(), vec!["python3 -c 'print(1)'".to_string()]));
+    h.sessions.ports().set_approvals(approvals.clone());
+    h.start(CHAT);
+    h.send(CHAT, "run it");
+    // the fixture's first ask is a file write: a card, answered by hand
+    let write = match h.next(CHAT, "the write's card", |e| {
+        matches!(e, AgentEvent::PermissionRequest { .. })
+    }) {
+        AgentEvent::PermissionRequest {
+            request_id, tool, ..
+        } => {
+            assert_eq!(tool, "Write");
+            request_id
+        }
+        _ => unreachable!(),
+    };
+    h.sessions
+        .permission(
+            "w",
+            CHAT,
+            &write,
+            PermissionDecision::Allow,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    // its second ask is the shell command the saved rule covers: no card, and the turn ends
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    h.wait_until("both answers reached the CLI", || {
+        h.log("stdin.log").matches("control_response").count() == 2
+    });
+    let stdin = h.log("stdin.log");
+    assert!(
+        !stdin.contains("addRules"),
+        "once, nothing persisted: {stdin}"
+    );
+    h.drain();
+    let cards = h
+        .seen
+        .iter()
+        .filter(|e| matches!(e.event, AgentEvent::PermissionRequest { .. }))
+        .count();
+    assert_eq!(
+        cards, 1,
+        "the write's card only: none for a command a rule covers"
+    );
+}
+
+/// "For this chat" of a shell command is a chat allowance like a run's secrets: one list, shown on
+/// the chat's line (`ChatSecretAllowances`), read by the gate, revoked by its Stop; after the Stop
+/// the next covered command asks again.
+#[test]
+fn a_shell_rule_for_this_chat_is_one_allowance_on_the_line_the_gate_reads_and_stop_revokes() {
+    let mut h = Harness::new(&["permission-deny"], "normal");
+    h.sessions
+        .ports()
+        .set_approvals(Arc::new(FakeApprovals::default()));
+    h.start(CHAT);
+    h.send(CHAT, "x");
+    let id = match h.next(CHAT, "request", |e| {
+        matches!(e, AgentEvent::PermissionRequest { .. })
+    }) {
+        AgentEvent::PermissionRequest { request_id, .. } => request_id,
+        _ => unreachable!(),
+    };
+    h.sessions
+        .permission(
+            "w",
+            CHAT,
+            &id,
+            PermissionDecision::Allow,
+            Some(PermissionPersist::Session),
+            Some(vec!["python3 -c 'print(2)'".to_string()]),
+            None,
+        )
+        .unwrap();
+    let line = match h.next(CHAT, "the allowance line", |e| {
+        matches!(e, AgentEvent::ChatSecretAllowances { .. })
+    }) {
+        AgentEvent::ChatSecretAllowances { allowances } => allowances,
+        _ => unreachable!(),
+    };
+    assert_eq!(line.len(), 1);
+    assert_eq!(line[0].shell.as_deref(), Some("python3 -c 'print(2)'"));
+    assert!(line[0].secrets.is_empty());
+    let session = h.sessions.get("w", CHAT).unwrap();
+    let gate = session
+        .launch_gate()
+        .expect("every start carries the chat's gate");
+    let covered = |g: &super::shell_gate::ShellGate| {
+        g.answer_ask("python3 -c 'print(2)'", &[]) == super::shell_gate::Asked::Once
+    };
+    assert!(covered(&gate), "the gate reads the chat's allowance");
+    assert!(!matches!(
+        gate.answer_ask("rm x", &[]),
+        super::shell_gate::Asked::Once
+    ));
+    h.sessions
+        .revoke_chat_allow("w", CHAT, &line[0].id)
+        .unwrap();
+    assert!(!covered(&gate), "after Stop the command asks again");
+    assert!(session.shell_rules().is_empty());
+}
+
+/// The native dialog confirms a shell rule, for the project and for the chat; a refusal stores
+/// nothing and leaves the card open.
+#[test]
+fn a_refused_dialog_stores_no_shell_rule_and_the_card_stays_open() {
+    let mut h = Harness::new(&["permission-deny"], "normal");
+    let approvals = Arc::new(FakeApprovals::default());
+    approvals
+        .decline_shell
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    h.sessions.ports().set_approvals(approvals.clone());
+    h.start(CHAT);
+    h.send(CHAT, "x");
+    let id = match h.next(CHAT, "request", |e| {
+        matches!(e, AgentEvent::PermissionRequest { .. })
+    }) {
+        AgentEvent::PermissionRequest { request_id, .. } => request_id,
+        _ => unreachable!(),
+    };
+    for persist in [PermissionPersist::Project, PermissionPersist::Session] {
+        let r = h.sessions.permission(
+            "w",
+            CHAT,
+            &id,
+            PermissionDecision::Allow,
+            Some(persist),
+            Some(vec!["python3 -c 'print(2)'".to_string()]),
+            None,
+        );
+        assert!(r.is_err(), "{persist:?}");
+    }
+    assert!(approvals.shell.lock().is_empty());
+    assert!(h.sessions.get("w", CHAT).unwrap().shell_rules().is_empty());
+    assert_eq!(
+        h.sessions.get("w", CHAT).unwrap().state(),
+        AgentSessionState::AwaitingPermission,
+        "the card stays open"
+    );
+}
+
+/// Without the hook (a CLI that cannot run it) the gate still comes first: a saved rule never
+/// answers a command the gate would rewrite or deny, it stays a card.
+#[test]
+fn without_the_hook_a_saved_rule_never_answers_a_command_the_gate_would_rewrite() {
+    let mut h = Harness::new(&["permission-allow"], "normal");
+    std::fs::write(h.fdir.join("version.txt"), "2.1.325").unwrap();
+    h.sessions.ports().set_shell_gate(Arc::new(TestGate {
+        root: h.root.clone(),
+    }));
+    h.sessions
+        .ports()
+        .set_guidance(python_says(&["python", "python *", "uv run *"]));
+    let approvals = Arc::new(FakeApprovals::default());
+    approvals
+        .shell
+        .lock()
+        .push((h.root.clone(), vec!["python3 -c 'print(1)'".to_string()]));
+    h.sessions.ports().set_approvals(approvals);
+    let mut p = h.params(CHAT, "w", None);
+    p.cli_dir = Some(h.cli_dir());
+    h.sessions.start(p).unwrap();
+    h.send(CHAT, "x");
+    let write = match h.next(CHAT, "the write's card", |e| {
+        matches!(e, AgentEvent::PermissionRequest { .. })
+    }) {
+        AgentEvent::PermissionRequest { request_id, .. } => request_id,
+        _ => unreachable!(),
+    };
+    h.sessions
+        .permission(
+            "w",
+            CHAT,
+            &write,
+            PermissionDecision::Allow,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    match h.next(CHAT, "the shell card", |e| {
+        matches!(e, AgentEvent::PermissionRequest { .. })
+    }) {
+        AgentEvent::PermissionRequest { tool, .. } => assert_eq!(tool, "Bash"),
+        _ => unreachable!(),
+    }
+}
+
+/// On a line the gate rewrote, the card offers rules for the rest only, and a rule is saved only
+/// for the shell tool.
+#[test]
+fn a_rewritten_lines_card_offers_the_rest_only_and_only_shell_rules_are_saved() {
+    use super::mcp_wiring::ToolsAdapter;
+    let tools = super::claude_adapter::ClaudeAdapter.tool_table();
+    let line = "writer run_python online=true code='print(1)' && git push origin main";
+    let rest = super::shell_gate::rest_of_rewritten_line(line).unwrap();
+    assert_eq!(rest, "git push origin main");
+    let offered = super::bash_rules::with_proposals(
+        tools,
+        "Bash",
+        &serde_json::json!({"command": rest}),
+        Vec::new(),
+    );
+    let rules: Vec<String> = offered
+        .iter()
+        .flat_map(|s| s["rules"].as_array().cloned().unwrap_or_default())
+        .filter_map(|r| r["ruleContent"].as_str().map(String::from))
+        .collect();
+    assert!(rules.iter().all(|r| !r.starts_with("writer")), "{rules:?}");
+    assert!(rules.contains(&"git push:*".to_string()), "{rules:?}");
+    // no generated segment: nothing to strip
+    assert!(super::shell_gate::rest_of_rewritten_line("git push").is_none());
+    assert_eq!(
+        super::shell_gate::rest_of_rewritten_line("writer skill_run skill=x script=a.py").unwrap(),
+        ""
+    );
 }
 
 #[test]
@@ -4637,6 +4884,10 @@ struct FakeApprovals {
     /// The native dialog of "Allow for this chat": what it was asked, and whether it is declined.
     chat_asked: parking_lot::Mutex<Vec<Vec<String>>>,
     decline_chat: std::sync::atomic::AtomicBool,
+    /// The saved shell rules of each project.
+    shell: parking_lot::Mutex<Vec<(PathBuf, Vec<String>)>>,
+    /// The native dialog of the shell rules refuses (project and chat alike).
+    decline_shell: std::sync::atomic::AtomicBool,
 }
 
 impl super::ports::ApprovalsPort for FakeApprovals {
@@ -4654,6 +4905,35 @@ impl super::ports::ApprovalsPort for FakeApprovals {
         self.approved
             .lock()
             .push((project.to_path_buf(), names.to_vec()));
+        Ok(())
+    }
+
+    fn shell_rules(&self, project: &Path) -> Vec<String> {
+        self.shell
+            .lock()
+            .iter()
+            .filter(|(p, _)| p == project)
+            .flat_map(|(_, r)| r.clone())
+            .collect()
+    }
+
+    fn confirm_shell_chat(&self, _rules: &[String]) -> Result<(), String> {
+        if self.decline_shell.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("EPERM: not confirmed in the dialog; nothing was changed".into());
+        }
+        Ok(())
+    }
+
+    fn allow_shell(&self, project: &Path, rules: &[String]) -> Result<(), String> {
+        if self.decline_shell.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("EPERM: not confirmed in the dialog; nothing was changed".into());
+        }
+        if self.fail_write.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("keychain locked".into());
+        }
+        self.shell
+            .lock()
+            .push((project.to_path_buf(), rules.to_vec()));
         Ok(())
     }
 

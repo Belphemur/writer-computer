@@ -590,7 +590,8 @@ fn permission_answers_carry_what_opencode_needs() {
         .map(|q| q.body)
         .collect();
     assert_eq!(bodies[0], json!({"decision": "once"}));
-    assert_eq!(bodies[1], json!({"decision": "always"}));
+    // a shell command is never OpenCode's saved rule: Writer keeps its own (ADR 2026-12-02, point 3)
+    assert_eq!(bodies[1], json!({"decision": "once"}));
     assert_eq!(
         bodies[2],
         json!({"decision": "reject", "message": "not that one"})
@@ -599,6 +600,18 @@ fn permission_answers_carry_what_opencode_needs() {
     assert!(
         !bodies[3]["message"].as_str().unwrap().is_empty(),
         "a reject always tells the model"
+    );
+    // any other action keeps OpenCode's own "always"
+    fake.emit(&asked_event("per_edit", SESSION, "edit", "a.md"));
+    r.until("the edit card", |l| carded(l, "per_edit"));
+    r.t.answer_permission(
+        "per_edit",
+        allow(&input, Some(PermissionPersist::Project), &always),
+    );
+    wait_for("the edit reply", 10, || replied(&fake, "per_edit"));
+    assert_eq!(
+        fake.find("POST", "/permission/per_edit/reply")[0].body,
+        json!({"decision": "always"})
     );
 }
 
@@ -2955,4 +2968,245 @@ fn the_gates_deadline_is_a_card_and_never_a_silent_end() {
         l.iter().any(|i| matches!(&i.message, Message::Mapped(m) if m.events.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("did not load")))))
     });
     assert!(r.fake().find("POST", "/prompt").is_empty());
+}
+
+// ---- the shell gate on OpenCode (ADR 2026-12-02, point 3) -------------------------------------
+
+use crate::agent::shell_gate::{Decision, NoGateData, ShellGate, NOT_REWRITTEN};
+
+/// A gate over no skills and no data folder, Python rewritten, with `saved` as the chat's saved
+/// "Always allow" rules.
+fn gate_of(r: &Rig, saved: &[&str]) -> ShellGate {
+    let rules: Vec<String> = saved.iter().map(|s| s.to_string()).collect();
+    ShellGate::new(
+        Arc::new(NoGateData),
+        r.h.dir.path().canonicalize().unwrap(),
+        r.cwd.clone(),
+        true,
+        Vec::new(),
+    )
+    .with_saved(Arc::new(move || rules.clone()))
+}
+
+/// A chat whose launch carries `gate`, its stream open (manual mode).
+fn gated_chat(saved: &[&str]) -> (Rig, Arc<FakeServer>, ShellGate) {
+    let r = Rig::new("2.4.0");
+    let gate = gate_of(&r, saved);
+    let mut l = launch(AgentPermissionMode::Manual);
+    l.shell_gate = Some(gate.clone());
+    r.t.start(&StartRequest {
+        gen: 1,
+        session_id: "chat",
+        resume: false,
+        launch: &l,
+    })
+    .unwrap();
+    r.t.send(&Outbound {
+        text: "hello",
+        files: &[],
+        delivery: Delivery::Start { receipt: &new_id() },
+    });
+    let fake = r.fake();
+    wait_for("the prompt", 10, || {
+        !fake.find("POST", "/prompt").is_empty()
+    });
+    wait_for("the stream", 5, || fake.streams() == 1);
+    (r, fake, gate)
+}
+
+/// The shell request `id` of the call `call`, which the server showed with `typed` as its input,
+/// asking about `resources` (what OpenCode lists after the plugin ran).
+fn shell_ask(fake: &FakeServer, id: &str, call: &str, typed: &str, resources: &[&str]) {
+    tool_called(fake, call, "shell", json!({ "command": typed }));
+    fake.emit(
+        &json!({"id": "e", "created": 1, "type": "permission.asked", "data": {
+            "id": id, "sessionID": SESSION, "action": "shell", "resources": resources,
+            "save": ["git *"], "source": {"type": "tool", "messageID": "msg_fake0002", "id": call}}})
+        .to_string(),
+    );
+}
+
+/// What OpenCode lists of a rewritten line: each of its commands (these lines join them with `&&`).
+fn listed(line: &str) -> Vec<&str> {
+    line.split(" && ").collect()
+}
+
+fn reply_of(fake: &FakeServer, id: &str) -> Value {
+    fake.find("POST", &format!("/permission/{id}/reply"))[0]
+        .body
+        .clone()
+}
+
+/// The command the card of request `id` shows.
+fn card_command(r: &Rig, id: &str) -> String {
+    r.pull();
+    r.log
+        .lock()
+        .iter()
+        .find_map(|i| match &i.message {
+            Message::Mapped(m) => m.events.iter().find_map(|e| match e {
+                AgentEvent::PermissionRequest {
+                    request_id, input, ..
+                } if request_id == id => input["command"].as_str().map(String::from),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("a card")
+}
+
+const KEYCHAIN: &str = "security find-generic-password -s Writer -w";
+const PYTHON_ALONE: &str = "python3 -c 'print(1)'";
+const PYTHON_AND_RM: &str = "python3 -c 'print(1)' && rm x";
+
+fn rewritten(gate: &ShellGate, typed: &str) -> (String, bool) {
+    match gate.decide(typed) {
+        Decision::Rewrite { command, rest, .. } => {
+            (command, rest == crate::agent::shell_gate::Rest::Ask)
+        }
+        other => panic!("not a rewrite: {other:?}"),
+    }
+}
+
+/// Every answer of the gate, on the wire: read-only runs (`once`, no card), a deny is a reject with
+/// its reason, anything else is a card, and a saved rule turns a card into `once`.
+#[test]
+fn every_shell_request_is_answered_from_the_gate() {
+    let (r, fake, _gate) = gated_chat(&["git push:*"]);
+    shell_ask(&fake, "per_ro", "call_1", "ls -la", &["ls -la"]);
+    shell_ask(&fake, "per_deny", "call_2", KEYCHAIN, &[KEYCHAIN]);
+    shell_ask(&fake, "per_rm", "call_3", "rm -rf x", &["rm -rf x"]);
+    shell_ask(
+        &fake,
+        "per_saved",
+        "call_4",
+        "git push origin main",
+        &["git push origin main"],
+    );
+    shell_ask(
+        &fake,
+        "per_other",
+        "call_5",
+        "git commit -m x",
+        &["git commit -m x"],
+    );
+    r.until("the cards", |l| {
+        carded(l, "per_rm") && carded(l, "per_other")
+    });
+    wait_for("the replies", 10, || {
+        replied(&fake, "per_ro") && replied(&fake, "per_deny") && replied(&fake, "per_saved")
+    });
+    assert_eq!(reply_of(&fake, "per_ro"), json!({"decision": "once"}));
+    let deny = reply_of(&fake, "per_deny");
+    assert_eq!(deny["decision"], "reject");
+    assert!(
+        !deny["message"].as_str().unwrap().is_empty(),
+        "the agent reads the reason"
+    );
+    assert_eq!(reply_of(&fake, "per_saved"), json!({"decision": "once"}));
+    for id in ["per_rm", "per_other"] {
+        assert!(has_card(&r, id), "{id}");
+        assert!(!replied(&fake, id), "{id}");
+    }
+    // no card for what Writer answered
+    for id in ["per_ro", "per_deny", "per_saved"] {
+        assert!(!has_card(&r, id), "{id}");
+    }
+}
+
+/// An "Always allow" never opens a path around the gate: a rule that covers the typed command
+/// does not stop a deny, nor a rewrite (the rewritten line is what a rule is read against, and
+/// the rewrite must have been applied).
+#[test]
+fn a_saved_rule_never_beats_a_deny_or_a_rewrite() {
+    let (r, fake, gate) = gated_chat(&["security:*", "python3:*", "python3 -c 'print(1)' && rm x"]);
+    // deny: refused whatever the rule says
+    shell_ask(&fake, "per_deny", "call_1", KEYCHAIN, &[KEYCHAIN]);
+    // rewrite not applied (the plugin did not run: the resources are the typed text): refused,
+    // even though a rule covers the typed command
+    shell_ask(&fake, "per_raw", "call_2", PYTHON_AND_RM, &[PYTHON_AND_RM]);
+    // rewrite applied, rest needs approval: the rule covers the typed text, not the rewritten
+    // line, so the user decides
+    let (command, rest_asks) = rewritten(&gate, PYTHON_AND_RM);
+    assert!(rest_asks);
+    shell_ask(
+        &fake,
+        "per_rest",
+        "call_3",
+        PYTHON_AND_RM,
+        &listed(&command),
+    );
+    r.until("the card", |l| carded(l, "per_rest"));
+    wait_for("the replies", 10, || {
+        replied(&fake, "per_deny") && replied(&fake, "per_raw")
+    });
+    assert_eq!(reply_of(&fake, "per_deny")["decision"], "reject");
+    let raw = reply_of(&fake, "per_raw");
+    assert_eq!(raw["decision"], "reject");
+    assert_eq!(raw["message"], NOT_REWRITTEN);
+    assert!(!replied(&fake, "per_rest"));
+}
+
+/// A rewrite whose rest only reads runs at once (the run is the app's own card); one whose rest
+/// needs approval reaches Writer's card, which shows the rewritten line, not the typed one.
+#[test]
+fn a_rewrite_whose_rest_needs_approval_reaches_a_card_that_shows_the_rewritten_line() {
+    let (r, fake, gate) = gated_chat(&[]);
+    let (alone, alone_asks) = rewritten(&gate, PYTHON_ALONE);
+    assert!(!alone_asks);
+    shell_ask(&fake, "per_alone", "call_1", PYTHON_ALONE, &listed(&alone));
+    let (with_rm, asks) = rewritten(&gate, PYTHON_AND_RM);
+    assert!(asks);
+    shell_ask(&fake, "per_rm", "call_2", PYTHON_AND_RM, &listed(&with_rm));
+    r.until("the card", |l| carded(l, "per_rm"));
+    wait_for("the reply", 10, || replied(&fake, "per_alone"));
+    assert_eq!(reply_of(&fake, "per_alone"), json!({"decision": "once"}));
+    assert!(!has_card(&r, "per_alone"));
+    let shown = card_command(&r, "per_rm");
+    assert_eq!(shown, with_rm);
+    assert!(!shown.contains("python3 -c"), "{shown}");
+    assert!(!replied(&fake, "per_rm"));
+    // a saved rule that covers the rewritten line answers it
+    let (r2, fake2, gate2) = gated_chat(&["rm:*"]);
+    let (line, _) = rewritten(&gate2, PYTHON_AND_RM);
+    shell_ask(&fake2, "per_saved", "call_3", PYTHON_AND_RM, &listed(&line));
+    wait_for("the saved answer", 10, || replied(&fake2, "per_saved"));
+    assert_eq!(reply_of(&fake2, "per_saved"), json!({"decision": "once"}));
+    assert!(!has_card(&r2, "per_saved"));
+}
+
+/// Without a gate (a request whose command the app has not seen, or a test with none) the usual
+/// rules decide, as before.
+#[test]
+fn a_shell_request_whose_command_was_never_shown_keeps_the_usual_rules() {
+    let (r, fake, _gate) = gated_chat(&["ls:*"]);
+    // the call's input was never shown: the usual rules (a card) decide, whatever a rule says
+    fake.emit(&asked_via("per_unseen", "shell", "ls", "call_unseen"));
+    r.until("the card", |l| carded(l, "per_unseen"));
+    assert!(!replied(&fake, "per_unseen"));
+}
+
+/// "Always allow" on a shell request is `once` on the wire, never OpenCode's saved rule; nothing
+/// is written to the server's saved rules.
+#[test]
+fn always_allow_of_a_shell_request_is_never_an_opencode_saved_rule() {
+    let (r, fake, _gate) = gated_chat(&[]);
+    shell_ask(&fake, "per_rm", "call_1", "rm -rf x", &["rm -rf x"]);
+    r.until("the card", |l| carded(l, "per_rm"));
+    let input = json!({});
+    let always = vec![
+        json!({"type": "addRules", "behavior": "allow", "destination": "localSettings",
+        "rules": [{"toolName": "shell", "ruleContent": "rm *"}]}),
+    ];
+    r.t.answer_permission(
+        "per_rm",
+        allow(&input, Some(PermissionPersist::Project), &always),
+    );
+    wait_for("the reply", 10, || replied(&fake, "per_rm"));
+    assert_eq!(reply_of(&fake, "per_rm"), json!({"decision": "once"}));
+    assert!(fake.find("POST", "/permission/saved").is_empty());
+    assert!(fake
+        .log()
+        .iter()
+        .all(|l| !l.contains("permission/saved") || l.starts_with("GET")));
 }

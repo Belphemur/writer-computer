@@ -85,6 +85,8 @@ const FULL: { [K in keyof AgentCommands]: AgentArgs<K> } = {
   agent_import_chat_file: { projectPath: null, sourcePath: "/x" },
   agent_permission_rules: { projectPath: null },
   agent_remove_permission_rule: { projectPath: null, rule: "r" },
+  agent_shell_rules: {},
+  agent_remove_shell_rule: { project: "", rule: "r" },
   agent_list_projects: { includeArchived: null },
   agent_read_project: { path: "p" },
   agent_create_project: {

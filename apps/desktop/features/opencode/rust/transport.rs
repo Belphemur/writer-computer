@@ -27,6 +27,7 @@ use super::server::{ChatInput, Connection, OpencodeServer, ServerError, StartSta
 use crate::agent::events::*;
 use crate::agent::files::{FileKind, FilePart};
 use crate::agent::permission_update::{allow_rules, updated_permissions, AllowRule};
+use crate::agent::shell_gate::{Asked, ShellGate};
 use crate::agent::transport::*;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -80,6 +81,21 @@ pub trait Policy: Send + Sync {
     /// agent (a worker's confined edit under accept-edits), never as an OpenCode session rule: a
     /// session-level allow beats a role's own deny (spec 10.9).
     fn auto_allow(&self, ask: &Ask<'_>) -> bool;
+    /// What `ask` is to the shell gate: the command the agent typed (the call's own input, or the
+    /// inner call's arguments under a codemode script), when it is a shell request outside Plan
+    /// (the server denies the shell there).
+    fn shell_call(&self, _ask: &Ask<'_>) -> ShellCall {
+        ShellCall::NotShell
+    }
+    /// `input`, the input of a shell call, with `command` as the command it runs: what the card of
+    /// a rewritten command shows.
+    fn with_command(&self, _input: Option<&Value>, _command: &str) -> Option<Value> {
+        None
+    }
+    /// Is `action` the shell tool's permission action?
+    fn is_shell(&self, _action: &str) -> bool {
+        false
+    }
     /// The text of Writer's OpenCode config file for this launch (spec section 8), `Ok(None)`
     /// when the policy does not own the file (the transport then leaves it as it is). Written
     /// before the server starts and again at every start: a change is a location reload. An
@@ -87,6 +103,17 @@ pub trait Policy: Send + Sync {
     fn config(&self, _launch: &LaunchConfig) -> Result<Option<String>, String> {
         Ok(None)
     }
+}
+
+/// What a request is to the shell gate (`Policy::shell_call`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShellCall {
+    /// Not a shell request (or one in Plan).
+    NotShell,
+    /// A shell request whose command the agent typed is known.
+    Typed(String),
+    /// A shell request whose command the app has not seen: the usual rules decide.
+    Unseen,
 }
 
 /// Whose request it is: the chat's own session, or a sub-agent session the chat launched (known
@@ -120,6 +147,34 @@ pub struct Ask<'a> {
     /// The arguments the permission itself carries (`metadata.input`): for an inner call of a
     /// codemode script, the inner call's own (`input` is then the script's `code`).
     pub args: Option<&'a Value>,
+}
+
+/// What Writer answers to a permission request itself.
+enum Reply {
+    Once(String),
+    Reject { id: String, message: String },
+}
+
+/// What [`TInner::permission_step`] found.
+enum Step {
+    /// Writer does not answer it: the card.
+    Card,
+    Reply(Reply),
+    /// A shell request with a known command: the gate decides.
+    Gate(Box<GateStep>),
+}
+
+struct GateStep {
+    id: String,
+    /// The tool call that raised it, to show a rewritten command on its card.
+    call: Option<String>,
+    gate: ShellGate,
+    /// The command as the agent typed it.
+    typed: String,
+    resources: Vec<String>,
+    /// The mode, the chat's rules or a read-only command already allow it (the usual rules): kept
+    /// for a request the gate leaves to the user.
+    covered: bool,
 }
 
 /// What the gate found wrong.
@@ -285,6 +340,9 @@ struct TState {
     watch_seq: u64,
     /// The generation whose `start` is waiting on the server (set around `ensure_started`).
     starting: Option<u64>,
+    /// The chat's shell gate (`LaunchConfig::shell_gate`): the one decision every shell request is
+    /// answered from. `None` only where a test brings no gate.
+    gate: Option<ShellGate>,
 }
 
 /// A caller of `unqueue` waiting for the server's word on one inbox item.
@@ -533,6 +591,7 @@ impl Transport for OpencodeTransport {
             st.mode = Some(s.permission_mode);
             st.system_prompt = req.launch.system_prompt.clone();
             st.memory = req.launch.memory_dir.clone();
+            st.gate = req.launch.shell_gate.clone();
             if let Some(m) = s.model.as_deref().and_then(ModelRef::parse) {
                 st.model = Some(ModelRef {
                     variant: s
@@ -653,6 +712,11 @@ impl Transport for OpencodeTransport {
                 suggestions,
                 ..
             } => match persist {
+                // a shell command never becomes OpenCode's saved rule: Writer's own rule, kept by the
+                // `Session`, is the only "Always allow" of the shell (ADR 2026-12-02, point 3)
+                Some(PermissionPersist::Project) if self.inner.is_shell_request(request_id) => {
+                    ("once", None, Vec::new(), false)
+                }
                 // for ever, for this project: OpenCode's saved rule
                 Some(PermissionPersist::Project) => ("always", None, Vec::new(), false),
                 // for this chat only: Writer's own rules (spec 10.9), the ticked ones of the
@@ -755,6 +819,16 @@ pub(super) fn kept_rules(suggestions: &[Value], ticked: Option<&[String]>) -> Ve
 }
 
 impl TInner {
+    /// Is the pending request `request_id` the shell's?
+    fn is_shell_request(&self, request_id: &str) -> bool {
+        self.st
+            .lock()
+            .map
+            .as_ref()
+            .and_then(|m| m.permission_action(request_id))
+            .is_some_and(|a| self.policy.is_shell(a))
+    }
+
     fn push(&self, gen: u64, message: Message) {
         let _ = self.inbound.send(Inbound { gen, message });
     }
@@ -1786,12 +1860,15 @@ impl TInner {
         }
     }
 
-    /// The id of a request that Writer answers `once` itself: the chat's own session's, or a linked
-    /// sub-agent's of this chat that the policy accepts (never another chat's, never one whose
-    /// launch call is not linked yet).
-    fn auto_reply(&self, ev: &WireEvent) -> Option<String> {
+    /// The first look at a permission request, under the lock: Writer answers a request of the
+    /// chat's own session, or of a linked sub-agent of this chat, itself when the mode, the user's
+    /// "for this chat" or a read-only command says so (never another chat's, never a request whose
+    /// launch call is not linked yet). A shell request with a known command goes to the gate.
+    fn permission_step(&self, ev: &WireEvent) -> Step {
         let d = &ev.data;
-        let (id, action) = (d["id"].as_str()?, d["action"].as_str()?);
+        let (Some(id), Some(action)) = (d["id"].as_str(), d["action"].as_str()) else {
+            return Step::Card;
+        };
         let resources: Vec<String> = d["resources"]
             .as_array()
             .map(|a| {
@@ -1801,12 +1878,17 @@ impl TInner {
             })
             .unwrap_or_default();
         let st = self.st.lock();
-        let session = d["sessionID"].as_str()?;
+        let Some(session) = d["sessionID"].as_str() else {
+            return Step::Card;
+        };
         // the chat's own session, or one of its sub-agents; any other session is not this chat's
         let from = if Some(session) == st.session.as_deref() {
             Asker::Own
         } else {
-            Asker::SubAgent(st.map.as_ref()?.child_agent(session)?)
+            match st.map.as_ref().and_then(|m| m.child_agent(session)) {
+                Some(agent) => Asker::SubAgent(agent),
+                None => return Step::Card,
+            }
         };
         // "allow for this chat" is the chat's own rule: it never reaches a sub-agent
         let kept = from == Asker::Own
@@ -1816,6 +1898,7 @@ impl TInner {
                     && resources.iter().all(|x| glob(&r.resource, x))
             });
         let mode = st.mode.unwrap_or(AgentPermissionMode::Manual);
+        let call = d["source"]["id"].as_str();
         let ask = Ask {
             from,
             mode,
@@ -1824,15 +1907,73 @@ impl TInner {
             root: &self.root,
             cwd: &self.cwd,
             memory: st.memory.as_deref(),
-            via: d["source"]["id"]
-                .as_str()
-                .and_then(|call| st.map.as_ref()?.call_name(call)),
-            input: d["source"]["id"]
-                .as_str()
-                .and_then(|call| st.map.as_ref()?.call_input(call)),
+            via: call.and_then(|call| st.map.as_ref()?.call_name(call)),
+            input: call.and_then(|call| st.map.as_ref()?.call_input(call)),
             args: d["metadata"].get("input"),
         };
-        (kept || self.policy.auto_allow(&ask)).then(|| id.to_string())
+        let covered = kept || self.policy.auto_allow(&ask);
+        if let (ShellCall::Typed(typed), Some(gate)) = (self.policy.shell_call(&ask), &st.gate) {
+            return Step::Gate(Box::new(GateStep {
+                id: id.to_string(),
+                call: call.map(String::from),
+                gate: gate.clone(),
+                typed,
+                resources,
+                covered,
+            }));
+        }
+        if covered {
+            Step::Reply(Reply::Once(id.to_string()))
+        } else {
+            Step::Card
+        }
+    }
+
+    /// What Writer answers to a permission request itself, `None` for the card. A shell request
+    /// is answered from the gate's one decision (`ShellGate::answer_ask`), asked off the lock and
+    /// off the event task (it reads the disk): a deny is a reject with its reason whatever a mode
+    /// or rule says, a read-only command or a rewrite whose rest only reads runs, a command a saved
+    /// rule covers runs; anything else is the card, which shows the rewritten line when the
+    /// plugin rewrote the command.
+    async fn permission_reply(&self, ev: &WireEvent) -> Option<Reply> {
+        match self.permission_step(ev) {
+            Step::Card => None,
+            Step::Reply(r) => Some(r),
+            Step::Gate(g) => {
+                let GateStep {
+                    id,
+                    call,
+                    gate,
+                    typed,
+                    resources,
+                    covered,
+                } = *g;
+                let asked =
+                    tokio::task::spawn_blocking(move || gate.answer_ask(&typed, &resources))
+                        .await
+                        // a gate that died is a refusal, never a pass
+                        .unwrap_or_else(|_| {
+                            Asked::Reject("Writer could not check this command".into())
+                        });
+                match asked {
+                    Asked::Reject(message) => Some(Reply::Reject { id, message }),
+                    Asked::Once => Some(Reply::Once(id)),
+                    Asked::Card { command } => {
+                        if let (Some(command), Some(call)) = (command, call) {
+                            let mut st = self.st.lock();
+                            if let Some(map) = st.map.as_mut() {
+                                let shown =
+                                    self.policy.with_command(map.call_input(&call), &command);
+                                if let Some(shown) = shown {
+                                    map.set_call_input(&call, shown);
+                                }
+                            }
+                        }
+                        covered.then_some(Reply::Once(id))
+                    }
+                }
+            }
+        }
     }
 
     /// One thing the server said, for this chat.
@@ -1856,13 +1997,17 @@ impl TInner {
             }
             return;
         }
-        // a request the mode or the user's "for this chat" already answered: no card
+        // a request the mode, the gate or the user's rules already answered: no card
         if ev.kind == "permission.asked" {
-            if let Some(id) = self.auto_reply(&ev) {
+            if let Some(reply) = self.permission_reply(&ev).await {
+                let (id, decision, message) = match reply {
+                    Reply::Once(id) => (id, "once", None),
+                    Reply::Reject { id, message } => (id, "reject", Some(message)),
+                };
                 let _ = self.cmd.send(Cmd::Permission {
                     id,
-                    decision: "once",
-                    message: None,
+                    decision,
+                    message,
                     session_rules: Vec::new(),
                     accept_edits: false,
                 });

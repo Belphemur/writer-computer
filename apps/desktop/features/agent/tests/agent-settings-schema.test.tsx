@@ -223,6 +223,11 @@ describe("Settings > Agent", { timeout: 30_000 }, () => {
       if (cmd === "plugin:agent|agent_mcp_servers") return mcpMenu();
       if (cmd === "plugin:agent|agent_permission_rules")
         return { allow: ["Bash(ls)"], deny: ["Bash(rm)"] };
+      if (cmd === "plugin:agent|agent_shell_rules")
+        return [
+          { project: "", rule: "git status:*" },
+          { project: "Projects/A", rule: "make build:*" },
+        ];
       if (cmd === "set_setting") {
         setCalls.push([String(args.key), args.value]);
         return args.value;
@@ -320,6 +325,21 @@ describe("Settings > Agent", { timeout: 30_000 }, () => {
     });
     await act(async () => buttonByText("Done")!.click());
     expect(q('[role="dialog"]')).toBeNull();
+  });
+
+  it("lists Writer's saved shell rules, with the project, and Remove goes to Writer's store", async () => {
+    await mount();
+    const list = q("[data-agent-shell-rules]")!;
+    const rows = [...list.querySelectorAll<HTMLElement>("[data-agent-shell-rule]")];
+    expect(rows.map((r) => r.textContent)).toEqual([
+      "git status:*Remove",
+      "Projects/Amake build:*Remove",
+    ]);
+    await act(async () => buttonByText("Remove", rows[1])!.click());
+    expect(invokeMock).toHaveBeenCalledWith("plugin:agent|agent_remove_shell_rule", {
+      project: "Projects/A",
+      rule: "make build:*",
+    });
   });
 
   it("lists the catalog with the enabled count and toggles models", async () => {

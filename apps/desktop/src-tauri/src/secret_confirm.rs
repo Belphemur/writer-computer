@@ -170,6 +170,48 @@ pub fn approve_for_chat(confirm: &dyn Confirm, names: &[String]) -> Result<(), S
     )
 }
 
+/// The rules a shell card's "Always allow" or "For this chat" saves, as a dialog lists them (the
+/// rule text is what is being allowed; it is never logged).
+fn rule_list(rules: &[String]) -> String {
+    rules
+        .iter()
+        .map(|r| format!("  {r}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// "Always allow" of shell rules in `project` (a folder): later commands they cover run with no
+/// card, in every chat of the project, until the rule is removed in Settings. Confirmed natively
+/// (a plugin can reach the command that saves it), naming the rules, then written to the store.
+pub fn approve_shell_always(
+    store: &PluginSecrets,
+    confirm: &dyn Confirm,
+    project: &str,
+    rules: &[String],
+) -> Result<(), String> {
+    ask(
+        confirm,
+        format!(
+            "Always allow the agent to run commands that match these in \"{}\"?\n{}",
+            folder_of(project),
+            rule_list(rules)
+        ),
+    )?;
+    store.shell_rules_allow(project, rules)
+}
+
+/// "For this chat" of shell rules: commands they cover run with no card until the chat ends.
+/// Nothing is stored: the chat keeps them.
+pub fn approve_shell_for_chat(confirm: &dyn Confirm, rules: &[String]) -> Result<(), String> {
+    ask(
+        confirm,
+        format!(
+            "Let the agent run commands that match these in this chat, until the chat ends?\n{}",
+            rule_list(rules)
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,5 +431,27 @@ mod tests {
             s.list_entries().unwrap()[0].agent_projects,
             Some(vec!["/vault/Work".to_string()])
         );
+    }
+
+    /// The shell rules are confirmed natively, with the rule text; a declined dialog stores nothing.
+    #[test]
+    fn shell_rules_are_confirmed_with_their_text_and_a_decline_stores_nothing() {
+        let (s, kc) = store();
+        let rules = vec!["git push:*".to_string()];
+        let before = doc(&kc);
+        let no = fake(false);
+        assert_eq!(
+            approve_shell_always(&s, &no, "/v/P", &rules).unwrap_err(),
+            DECLINED
+        );
+        assert_eq!(approve_shell_for_chat(&no, &rules).unwrap_err(), DECLINED);
+        assert_eq!(doc(&kc), before);
+        assert!(s.shell_rules("/v/P").unwrap().is_empty());
+        let yes = fake(true);
+        approve_shell_always(&s, &yes, "/v/P", &rules).unwrap();
+        assert_eq!(s.shell_rules("/v/P").unwrap(), rules);
+        let asked = yes.asked.lock();
+        assert!(asked[0].contains("git push:*") && asked[0].contains("\"P\""));
+        assert!(!asked[0].contains("/v/"), "the folder's name, not its path");
     }
 }

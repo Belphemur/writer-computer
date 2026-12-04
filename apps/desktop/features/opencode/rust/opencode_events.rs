@@ -108,8 +108,9 @@ pub struct MapState {
     calls: HashMap<String, (String, String)>,
     rows: HashMap<String, Vec<Row>>,
     forms: HashMap<String, PendingForm>,
-    /// Request id -> the session it was asked in (a sub-agent's request is answered there).
-    permissions: HashMap<String, String>,
+    /// Request id -> the session it was asked in (a sub-agent's request is answered there) and the
+    /// permission action it is for.
+    permissions: HashMap<String, (String, String)>,
     turn: TurnSum,
     /// An execution started and its end was not shown yet.
     turn_open: bool,
@@ -154,7 +155,20 @@ impl MapState {
 
     /// The session a pending permission request was asked in.
     pub fn permission_session(&self, request_id: &str) -> Option<&str> {
-        self.permissions.get(request_id).map(String::as_str)
+        self.permissions.get(request_id).map(|(s, _)| s.as_str())
+    }
+
+    /// The permission action a pending request is for (`edit`, `shell`, ...).
+    pub fn permission_action(&self, request_id: &str) -> Option<&str> {
+        self.permissions.get(request_id).map(|(_, a)| a.as_str())
+    }
+
+    /// Replaces the input the card of this call shows (a shell call whose command Writer's plugin
+    /// rewrote: the card shows what will run). Nothing happens for a call that is not known.
+    pub fn set_call_input(&mut self, call_id: &str, input: Value) {
+        if let Some(slot) = self.inputs.get_mut(call_id) {
+            *slot = input;
+        }
     }
 
     /// The name of a tool call of this chat (or of one of its sub-agents), by its call id.
@@ -715,7 +729,8 @@ impl MapState {
     // ------------------------------------------------------------------ permissions and forms
 
     fn on_permission(&mut self, session: &str, p: PermissionAsked, out: &mut Mapped) {
-        self.permissions.insert(p.id.clone(), session.to_string());
+        self.permissions
+            .insert(p.id.clone(), (session.to_string(), p.action.clone()));
         let source = p.source.id.as_str();
         let called = self.calls.get(source).map(|(name, _)| name.as_str());
         // an inner call of a codemode `execute`: the card is about the inner call and its own

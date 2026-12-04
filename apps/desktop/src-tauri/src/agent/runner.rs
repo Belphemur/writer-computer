@@ -21,7 +21,7 @@ use super::config_sync::{self, Decision, McpWatch, Msg, Reason, StaleView};
 use super::events::*;
 use super::files::Outgoing;
 use super::mcp_menu::Switches;
-use super::permission_update::updated_permissions;
+use super::permission_update::{allow_rules, updated_permissions};
 use super::ports::{AgentPorts, ChatSessionInfo};
 use super::session::{EventLog, Shared, Sink, Timing};
 use super::sub_tracker::{Author, Decided, SubTracker};
@@ -219,6 +219,9 @@ struct PendingPerm {
     /// A `Bash` call waiting for approval: it is not running yet, so its command window
     /// (`command_windows.rs`) is shut until the user allows it.
     command_call: Option<String>,
+    /// The request is the shell tool's: its "Always allow" is Writer's own saved rule, on every
+    /// backend, never the backend's persisted rule.
+    shell: bool,
     /// An open question card (`AskUserQuestion`): the call it belongs to. It is answered by
     /// [`Session::answer_question`], never by a permission decision, and is as busy as a card.
     question: Option<QuestionPending>,
@@ -274,10 +277,28 @@ fn take_ticket(tickets: &mut Vec<Ticket>, key: &str, now: Instant) -> bool {
     }
 }
 
-/// One "Allow for this chat": `names` sorted and without repeats, `id` what its Stop revokes by.
+/// What one "For this chat" allows.
+enum AllowKind {
+    /// A run's secrets (any code): sorted and without repeats.
+    Secrets(Vec<String>),
+    /// A shell rule (`bash_rules::covered_by`), read by the chat's gate.
+    Shell(String),
+}
+
+/// One "For this chat" (secrets of a run, or a shell rule): `id` is what its Stop revokes by. The
+/// one list, one event and one revoke for both kinds.
 struct ChatAllow {
     id: String,
-    names: Vec<String>,
+    kind: AllowKind,
+}
+
+impl ChatAllow {
+    fn secrets(&self) -> Option<&[String]> {
+        match &self.kind {
+            AllowKind::Secrets(n) => Some(n),
+            AllowKind::Shell(_) => None,
+        }
+    }
 }
 
 /// The sorted, de-duplicated names of a run: what an allowance is compared by (the same
@@ -620,6 +641,18 @@ fn inbound_loop(rx: Receiver<Inbound>, session: Weak<Session>, token: CancelToke
     }
 }
 
+/// `config` with the chat's own shell rules (its "For this chat" allowances of kind `Shell`) given
+/// to its gate, read at each ask.
+fn with_chat_rules(mut config: LaunchConfig, chat: Weak<Session>) -> LaunchConfig {
+    config.shell_gate = config.shell_gate.map(|gate| {
+        let chat = chat.clone();
+        gate.with_chat_rules(Arc::new(move || {
+            chat.upgrade().map(|s| s.shell_rules()).unwrap_or_default()
+        }))
+    });
+    config
+}
+
 impl Session {
     /// An `Err` is a thread the host refused (the feature is stopping): the chat is not created.
     pub(crate) fn new(init: SessionInit, config: LaunchConfig) -> Result<Arc<Session>, String> {
@@ -666,7 +699,7 @@ impl Session {
             log,
             live: AtomicBool::new(false),
             inner: StateLock::new(Inner {
-                launch: config,
+                launch: with_chat_rules(config, me.clone()),
                 agent_tiers: BTreeMap::new(),
                 session_model: None,
                 stale: None,
@@ -786,6 +819,7 @@ impl Session {
 
     /// Refresh the next spawn's configuration. A running process keeps its own.
     pub(crate) fn configure(&self, config: LaunchConfig) {
+        let config = with_chat_rules(config, self.me.clone());
         let mut g = self.inner.lock();
         // read live by the config watch: a running chat follows the setting too
         g.launch.settings.auto_reload = config.settings.auto_reload;
@@ -794,6 +828,12 @@ impl Session {
             return;
         }
         g.launch = config;
+    }
+
+    /// The shell gate the next start carries (tests).
+    #[cfg(test)]
+    pub(crate) fn launch_gate(&self) -> Option<super::shell_gate::ShellGate> {
+        self.inner.lock().launch.shell_gate.clone()
     }
 
     /// Report a failure that happened before any process existed.
@@ -1037,6 +1077,31 @@ impl Session {
                 out.tasks.iter().flat_map(|s| g.subs.on_task(s)).collect();
             for mut ev in task_events.into_iter().chain(out.events) {
                 // runner-originated events that follow `ev`
+                // on a line the gate rewrote, the card offers rules for the rest of the line only,
+                // never one that would match the segment Writer generated
+                if let AgentEvent::PermissionRequest {
+                    tool,
+                    input,
+                    suggestions,
+                    ..
+                } = &mut ev
+                {
+                    if tools.is_shell(tool) {
+                        super::bash_rules::drop_writer_rules(suggestions);
+                        if let Some(rest) = tools
+                            .primary_arg(tool, input)
+                            .and_then(super::shell_gate::rest_of_rewritten_line)
+                        {
+                            let key = tools.primary_keys(tool).first().cloned();
+                            let shown = key.map(|k| serde_json::json!({ k: rest }));
+                            *suggestions = shown
+                                .map(|i| {
+                                    super::bash_rules::with_proposals(tools, tool, &i, Vec::new())
+                                })
+                                .unwrap_or_default();
+                        }
+                    }
+                }
                 let Decided {
                     before: resumes,
                     after: mut extra,
@@ -1389,6 +1454,7 @@ impl Session {
                         command_call: tool_call_id
                             .clone()
                             .filter(|_| self.backend.tools().is_shell(tool)),
+                        shell: self.backend.tools().is_shell(tool),
                         question: None,
                     },
                 );
@@ -1408,6 +1474,7 @@ impl Session {
                         input: Value::Null,
                         suggestions: vec![],
                         command_call: None,
+                        shell: false,
                         question: Some(QuestionPending {
                             tool_call_id: tool_call_id.clone(),
                         }),
@@ -2015,9 +2082,30 @@ impl Session {
     fn allowance_rows(g: &Inner) -> Vec<ChatAllowance> {
         g.chat_allows
             .iter()
-            .map(|a| ChatAllowance {
-                id: a.id.clone(),
-                secrets: a.names.clone(),
+            .map(|a| match &a.kind {
+                AllowKind::Secrets(names) => ChatAllowance {
+                    id: a.id.clone(),
+                    secrets: names.clone(),
+                    shell: None,
+                },
+                AllowKind::Shell(rule) => ChatAllowance {
+                    id: a.id.clone(),
+                    secrets: Vec::new(),
+                    shell: Some(rule.clone()),
+                },
+            })
+            .collect()
+    }
+
+    /// The shell rules the user allowed for this chat: what its gate reads.
+    pub(crate) fn shell_rules(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .chat_allows
+            .iter()
+            .filter_map(|a| match &a.kind {
+                AllowKind::Shell(r) => Some(r.clone()),
+                AllowKind::Secrets(_) => None,
             })
             .collect()
     }
@@ -2686,6 +2774,75 @@ impl Session {
             // the request stays open: the card can answer again
             return Err("none of the chosen rules was offered for this request".into());
         }
+        // "Always allow" and "For this chat" of a shell command are Writer's own rules on every
+        // backend (ADR 2026-12-02, point 3): kept in Writer's store (per project) or in the chat's
+        // memory, matched by Writer's one matcher, the command answered once. Neither Claude's
+        // settings file, nor its session rules, nor OpenCode's saved rules hold them, and a later
+        // call still meets the gate first. The store is written outside the lock; one that cannot
+        // be written leaves the card open.
+        let own_rule = decision == PermissionDecision::Allow
+            && pending.shell
+            && matches!(
+                persist,
+                Some(PermissionPersist::Project | PermissionPersist::Session)
+            );
+        if own_rule {
+            let tools = self.backend.tools();
+            // only rules of the shell tool (a suggestion may carry another's)
+            let saved: Vec<String> = allow_rules(&perms)
+                .into_iter()
+                .filter(|r| {
+                    tools.is_shell(&r.action) && !super::bash_rules::is_writer_rule(&r.resource)
+                })
+                .map(|r| r.resource)
+                .collect();
+            drop(g);
+            // confirmed in the native dialog (a plugin can reach this command), then kept
+            if !saved.is_empty() {
+                let approvals = self.ports.approvals();
+                if persist == Some(PermissionPersist::Session) {
+                    approvals
+                        .confirm_shell_chat(&saved)
+                        .map_err(approval_error)?;
+                } else {
+                    approvals
+                        .allow_shell(&self.cwd, &saved)
+                        .map_err(approval_error)?;
+                    log::info!(target: "agent", "agent: saved {} shell rule(s) for a project", saved.len());
+                }
+            }
+            g = self.inner.lock();
+            if g.live_gen.is_none() {
+                return Err("this chat has no running process".into());
+            }
+            if !g.pending.contains_key(request_id) {
+                return Err("unknown or already resolved permission request".into());
+            }
+            if persist == Some(PermissionPersist::Session) {
+                let mut added = false;
+                for rule in saved {
+                    let known = g
+                        .chat_allows
+                        .iter()
+                        .any(|a| matches!(&a.kind, AllowKind::Shell(r) if *r == rule));
+                    if !known {
+                        g.chat_allows.push(ChatAllow {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            kind: AllowKind::Shell(rule),
+                        });
+                        added = true;
+                    }
+                }
+                if added {
+                    self.push_allowances(&g);
+                }
+            }
+        }
+        let (persist, rules) = if own_rule {
+            (None, None)
+        } else {
+            (persist, rules)
+        };
         let p = g.pending.remove(request_id).expect("checked above");
         let (reply, resolution) = match decision {
             PermissionDecision::Allow => (
@@ -2906,7 +3063,11 @@ impl Session {
         // "Allow for this chat" (addendum D7): exactly this set of secrets, any code, either route.
         // The project's grants and the values were checked by the caller before this, every run.
         let sorted = sorted_names(names);
-        if !sorted.is_empty() && g.chat_allows.iter().any(|a| a.names == sorted) {
+        if !sorted.is_empty()
+            && g.chat_allows
+                .iter()
+                .any(|a| a.secrets() == Some(&sorted[..]))
+        {
             self.log.push(AgentEvent::SecretRunCovered {
                 secrets: sorted,
                 tool_call_id: tool_call,
@@ -3008,10 +3169,14 @@ impl Session {
             }
             SecretRunAnswer::ForChat => {
                 let sorted = sorted_names(&names);
-                if !g.chat_allows.iter().any(|a| a.names == sorted) {
+                if !g
+                    .chat_allows
+                    .iter()
+                    .any(|a| a.secrets() == Some(&sorted[..]))
+                {
                     g.chat_allows.push(ChatAllow {
                         id: uuid::Uuid::new_v4().to_string(),
-                        names: sorted,
+                        kind: AllowKind::Secrets(sorted),
                     });
                     self.push_allowances(&g);
                 }

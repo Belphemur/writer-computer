@@ -75,7 +75,7 @@ pub fn is_read_only(command: &str, root: Option<&Path>) -> bool {
     !segments.is_empty() && segments.iter().all(|g| segment_reads(g, root))
 }
 
-fn segment_reads(segment: &Segment, root: Option<&Path>) -> bool {
+pub(super) fn segment_reads(segment: &Segment, root: Option<&Path>) -> bool {
     let words = &segment.words;
     if !segment.live.is_empty() {
         return false;

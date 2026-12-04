@@ -200,6 +200,10 @@ export const commands = {
 	agentImportChatFile: (projectPath: string | null, sourcePath: string, options?: InvokeOptions) => __TAURI_INVOKE<ChatFile>("plugin:agent|agent_import_chat_file", { projectPath, sourcePath }, options),
 	agentPermissionRules: (projectPath: string | null, options?: InvokeOptions) => __TAURI_INVOKE<PermissionRules>("plugin:agent|agent_permission_rules", { projectPath }, options),
 	agentRemovePermissionRule: (projectPath: string | null, rule: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:agent|agent_remove_permission_rule", { projectPath, rule }, options),
+	/**  Writer's own saved shell rules of this vault's projects, both backends (ADR 2026-12-02, point 3). */
+	agentShellRules: (options?: InvokeOptions) => __TAURI_INVOKE<ShellRule[]>("plugin:agent|agent_shell_rules", undefined, options),
+	/**  Removes one saved shell rule (Settings' Remove): the next call that it covered asks again. */
+	agentRemoveShellRule: (project: string, rule: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:agent|agent_remove_shell_rule", { project, rule }, options),
 	agentListProjects: (includeArchived: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<ProjectDetail[]>("plugin:agent|agent_list_projects", { includeArchived }, options),
 	agentReadProject: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<ProjectDetail>("plugin:agent|agent_read_project", { path }, options),
 	agentCreateProject: (name: string, parent: string | null, description: string, inclusions: string[], instructions: string, options?: InvokeOptions) => __TAURI_INVOKE<ProjectDetail>("plugin:agent|agent_create_project", { name, parent, description, inclusions, instructions }, options),
@@ -556,7 +560,10 @@ export type ChatActionName = "rename" | "autotitle" | "pin" | "unpin" | "archive
  */
 export type ChatAllowance = {
 	id: string,
+	/**  The secrets of a run allowed for this chat (empty for a shell rule). */
 	secrets: string[],
+	/**  The shell rule allowed for this chat, when it is one. */
+	shell?: string | null,
 };
 
 /**
@@ -1185,6 +1192,15 @@ export type Severity =
 "error" | 
 /**  The skill loads; the line says how it would be better. */
 "hint";
+
+/**
+ *  One of Writer's own saved "Always allow" rules for shell commands, as Settings lists it: the
+ *  project (vault-relative, empty for the vault's own) and the rule as the card offered it.
+ */
+export type ShellRule = {
+	project: string,
+	rule: string,
+};
 
 export type SnapshotReply = {
 	state: AgentSessionState,

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { BUTTON } from "@/components/rule-list";
 import { linkHandlers } from "@/lib/link-activation";
 import { useRovingTablist } from "@/hooks/use-roving-tablist";
 import { useAllSettings, useSetSetting } from "@/hooks/use-settings";
@@ -29,6 +30,7 @@ import {
 } from "@features/agent/web/stores/backend-usability";
 import { SETTINGS_SCHEMA } from "@/lib/settings-schema";
 import { AgentConfigureDialog, locateBinary } from "./agent-configure";
+import { AgentShellRules } from "./agent-shell-rules";
 import { AgentMcp } from "./agent-mcp";
 import { AgentMemory } from "./agent-memory";
 import { AgentSkills } from "./agent-skills";
@@ -42,8 +44,6 @@ const text = (v: unknown, fallback: string): string => (typeof v === "string" ? 
 
 const CARD =
   "overflow-hidden rounded-2xl border border-[var(--line-subtler)] bg-[var(--surface-card)]";
-const BUTTON =
-  "shrink-0 rounded-lg border border-[var(--line-subtle)] px-3 py-1.5 text-[13px] text-[var(--text-primary)] transition-colors hover:bg-[var(--surface-subtle-strong)] disabled:opacity-50";
 const COMING_SOON_NOTE = 'Coming soon. See "Other backends" in the agent spec.';
 
 function Glyph({ glyph, size = 18 }: { glyph: BackendGlyph; size?: number }) {
@@ -437,6 +437,8 @@ export function AgentSection() {
       />
 
       <AgentMemory />
+
+      <AgentShellRules />
 
       <AgentSkills backendId={backend.id} />
       <SchemaRows keys={["workspace.managed-agent-skills"]} />

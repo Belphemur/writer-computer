@@ -901,6 +901,53 @@ mod tests {
         }
     }
 
+    /// ADR 2026-12-02, point 3: the shell asks Writer for every agent that has it, and no rule
+    /// anywhere allows it, so every shell call reaches `permission.asked` (the gate answers there)
+    /// and nothing OpenCode keeps or reads can let one through. The only shell rules are asks, and
+    /// the denies of the commands a Writer tool replaces.
+    #[test]
+    fn the_shell_asks_for_every_agent_that_has_it_and_is_never_allowed() {
+        let doc = fixture_doc();
+        let shell_rules = |rules: &Value| -> Vec<(String, String)> {
+            rules
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["action"] == "shell" || r["action"] == "*")
+                .map(|r| {
+                    (
+                        r["action"].as_str().unwrap().to_string(),
+                        r["effect"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect()
+        };
+        // the top level and the primary agent reach the shell through `*: ask`, never an allow
+        assert!(shell_rules(&doc["permissions"])
+            .iter()
+            .all(|(_, effect)| effect == "ask"));
+        let writer = shell_rules(&doc["agents"][AGENT]["permissions"]);
+        assert_eq!(writer[0], ("*".to_string(), "ask".to_string()));
+        assert!(writer.iter().all(|(_, effect)| effect != "allow"));
+        // every agent that can use the shell asks for it (a role granted it, by name) or denies
+        // all; none allows it, by name or by `*`
+        for (name, def) in defined(&doc) {
+            let rules = shell_rules(&def["permissions"]);
+            assert!(
+                rules.iter().all(|(_, effect)| effect != "allow"),
+                "{name} allows the shell"
+            );
+        }
+        // a role granted the shell asks for it by name
+        let roles = role_rules(table(), &["shell", "read"]);
+        assert!(roles
+            .iter()
+            .any(|r| r["action"] == "shell" && r["effect"] == "ask"));
+        assert!(!roles
+            .iter()
+            .any(|r| r["action"] == "shell" && r["effect"] == "allow"));
+    }
+
     /// The shell commands a Writer tool replaces are denied for every agent whose list allows or
     /// asks for the shell action (the primary agent through its wildcard ask, a role granted the
     /// shell by name), as `{action: shell, resource: <pattern>, effect: deny}` after its other

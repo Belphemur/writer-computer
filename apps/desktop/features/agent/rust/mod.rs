@@ -110,6 +110,39 @@ impl<R: Runtime> ApprovalsPort for KeychainApprovals<R> {
         crate::secret_confirm::approve_always(&store, &*confirm.0, &Self::project(project), names)
     }
 
+    fn shell_rules(&self, project: &std::path::Path) -> Vec<String> {
+        self.0
+            .try_state::<crate::plugin_secrets::PluginSecrets>()
+            .and_then(|s| s.shell_rules(&Self::project(project)).ok())
+            .unwrap_or_default()
+    }
+
+    /// "Always allow" of shell rules is confirmed in the same native dialog, naming the rules.
+    fn allow_shell(&self, project: &std::path::Path, rules: &[String]) -> Result<(), String> {
+        let store = self
+            .0
+            .try_state::<crate::plugin_secrets::PluginSecrets>()
+            .ok_or_else(|| "no secret store".to_string())?;
+        let confirm = self
+            .0
+            .try_state::<crate::commands::confirm::ConfirmPort>()
+            .ok_or_else(|| "no confirmation dialog".to_string())?;
+        crate::secret_confirm::approve_shell_always(
+            &store,
+            &*confirm.0,
+            &Self::project(project),
+            rules,
+        )
+    }
+
+    fn confirm_shell_chat(&self, rules: &[String]) -> Result<(), String> {
+        let confirm = self
+            .0
+            .try_state::<crate::commands::confirm::ConfirmPort>()
+            .ok_or_else(|| "no confirmation dialog".to_string())?;
+        crate::secret_confirm::approve_shell_for_chat(&*confirm.0, rules)
+    }
+
     /// "Allow for this chat" is confirmed in the same native dialog.
     fn approve_for_chat(&self, names: &[String]) -> Result<(), String> {
         let confirm = self

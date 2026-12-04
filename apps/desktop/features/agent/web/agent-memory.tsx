@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { BUTTON } from "@/components/rule-list";
 import { linkHandlers, openPath } from "@/lib/link-activation";
 import { useAgentProjectPath } from "@features/agent/web/hooks/use-agent";
 import { logger } from "@/lib/logger";
@@ -15,8 +16,6 @@ import { callAgent, type ImportReport, type MemoryFolder, type MemoryOverview } 
 
 const CARD =
   "overflow-hidden rounded-2xl border border-[var(--line-subtler)] bg-[var(--surface-card)]";
-const BUTTON =
-  "shrink-0 rounded-lg border border-[var(--line-subtle)] px-3 py-1.5 text-[13px] text-[var(--text-primary)] transition-colors hover:bg-[var(--surface-subtle-strong)] disabled:opacity-50";
 const SMALL =
   "shrink-0 rounded-md px-2 py-1 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--item-hover-bg)] hover:text-[var(--text-primary)] disabled:opacity-50";
 

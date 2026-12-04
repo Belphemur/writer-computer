@@ -221,6 +221,9 @@ export interface AgentCommands {
     "agent_remove_permission_rule",
     { projectPath: string | null; rule: string }
   >;
+  /** Writer's own saved "Always allow" rules for shell commands, of this vault's projects. */
+  agent_shell_rules: Command<"agent_shell_rules", Record<string, never>>;
+  agent_remove_shell_rule: Command<"agent_remove_shell_rule", { project: string; rule: string }>;
   agent_list_projects: Command<"agent_list_projects", { includeArchived?: Opt<boolean> }>;
   agent_read_project: Command<"agent_read_project", { path: string }>;
   agent_create_project: Command<

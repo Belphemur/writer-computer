@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { RuleList } from "@/components/rule-list";
 import { removeSavedRule, savedRules, type SavedRules } from "./ipc";
 
 const describe = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -42,41 +43,18 @@ export function SavedRules() {
           </span>
         )}
       </h3>
-      <div className="mt-2 overflow-hidden rounded-xl border border-[var(--line-subtler)]">
-        {(rules ?? []).length === 0 && (
-          <div className="px-3 py-2.5 text-[13px] text-[var(--text-muted)]">
-            {error ? `Could not read the rules: ${error}` : rules ? "No saved rules." : "Loading…"}
-          </div>
-        )}
-        {(rules ?? []).map((r, i) => (
-          <div
-            key={r.id}
-            data-opencode-rule={r.id}
-            className={`flex items-center justify-between gap-3 px-3 py-2 ${
-              i === 0 ? "" : "border-t border-[var(--line-subtler)]"
-            }`}
-          >
-            <span className="min-w-0 flex-1 select-text break-all font-mono text-[12px] text-[var(--text-primary)]">
-              <span className="mr-2 text-[var(--text-muted)]">{r.action}</span>
-              {r.resource}
-            </span>
-            {!readOnly && (
-              <button
-                type="button"
-                onClick={() => void remove(r.id)}
-                className="shrink-0 rounded-lg border border-[var(--line-subtle)] px-3 py-1.5 text-[13px] text-[var(--text-primary)] hover:bg-[var(--surface-subtle-strong)]"
-              >
-                Remove
-              </button>
-            )}
-          </div>
-        ))}
+      <div className="mt-2">
+        <RuleList
+          rowAttribute="data-opencode-rule"
+          rows={
+            rules?.map((r) => ({ key: r.id, marker: r.id, label: r.action, text: r.resource })) ??
+            null
+          }
+          error={error}
+          readOnly={readOnly}
+          onRemove={(id) => void remove(id)}
+        />
       </div>
-      {error && (rules ?? []).length > 0 && (
-        <div role="alert" className="mt-1 text-[12px] text-[var(--danger)]">
-          {error}
-        </div>
-      )}
     </section>
   );
 }

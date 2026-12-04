@@ -712,6 +712,111 @@ pub async fn agent_remove_permission_rule<R: Runtime>(
     .await
 }
 
+/// One of Writer's own saved "Always allow" rules for shell commands, as Settings lists it: the
+/// project (vault-relative, empty for the vault's own) and the rule as the card offered it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellRule {
+    pub project: String,
+    pub rule: String,
+}
+
+/// The saved rules (`(project path, rule)`) of the projects inside `root`, project by vault-relative
+/// path. A project outside the vault is another vault's.
+fn shell_rules_in(root: &Path, all: Vec<(String, String)>) -> Vec<ShellRule> {
+    all.into_iter()
+        .filter_map(|(project, rule)| {
+            let rel = Path::new(&project).strip_prefix(root).ok()?;
+            Some(ShellRule {
+                project: rel.to_string_lossy().into_owned(),
+                rule,
+            })
+        })
+        .collect()
+}
+
+/// The key the store holds a project under: the one the chat's `cwd` makes (`ApprovalsPort`).
+fn shell_rule_project(root: &Path, project: &str) -> String {
+    let path = if project.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(project)
+    };
+    path.to_string_lossy().into_owned()
+}
+
+fn secrets_of<R: Runtime>(
+    app: &AppHandle<R>,
+) -> Result<tauri::State<'_, crate::plugin_secrets::PluginSecrets>, AppError> {
+    app.try_state::<crate::plugin_secrets::PluginSecrets>()
+        .ok_or_else(|| AppError::Io("no secret store".into()))
+}
+
+/// Writer's own saved shell rules of this vault's projects, both backends (ADR 2026-12-02, point 3).
+#[tauri::command]
+#[specta::specta]
+pub async fn agent_shell_rules<R: Runtime>(
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+) -> Result<Vec<ShellRule>, AppError> {
+    let root = root_of(&app, &webview)?;
+    blocking(move || {
+        let all = secrets_of(&app)?.shell_rule_list().map_err(AppError::Io)?;
+        Ok(shell_rules_in(&root, all))
+    })
+    .await
+}
+
+/// Removes one saved shell rule (Settings' Remove): the next call that it covered asks again.
+#[tauri::command]
+#[specta::specta]
+pub async fn agent_remove_shell_rule<R: Runtime>(
+    project: String,
+    rule: String,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+) -> Result<(), AppError> {
+    let root = root_of(&app, &webview)?;
+    blocking(move || {
+        secrets_of(&app)?
+            .shell_rule_revoke(&shell_rule_project(&root, &project), &rule)
+            .map_err(AppError::Io)
+    })
+    .await
+}
+
+#[cfg(test)]
+mod shell_rule_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_rules_of_projects_inside_the_vault_are_listed_by_relative_path() {
+        let root = Path::new("/v");
+        let all = vec![
+            ("/v".to_string(), "ls:*".to_string()),
+            ("/v/Projects/A".to_string(), "git status:*".to_string()),
+            ("/other".to_string(), "rm:*".to_string()),
+            ("/vault2/P".to_string(), "x:*".to_string()),
+        ];
+        assert_eq!(
+            shell_rules_in(root, all),
+            [
+                ShellRule {
+                    project: String::new(),
+                    rule: "ls:*".into()
+                },
+                ShellRule {
+                    project: "Projects/A".into(),
+                    rule: "git status:*".into()
+                },
+            ]
+        );
+        // the key a removal builds is the key the chat's cwd made
+        assert_eq!(shell_rule_project(root, ""), "/v");
+        assert_eq!(shell_rule_project(root, "Projects/A"), "/v/Projects/A");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

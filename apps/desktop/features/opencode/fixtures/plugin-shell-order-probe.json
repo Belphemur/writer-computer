@@ -1,0 +1,37 @@
+{
+ "_": "Probe of the order of the plugin's execute.before hook and the permission ask for one shell call, against the real OpenCode 2.4.3, 2026-12-04. Isolated launcher (tools/oc.py): synthetic HOME and XDG_*, a free port, its own process group, a local scripted model (shared/capture/fake_model.py, no real model), a throwaway plugin that logged and mutated, config `*: ask`, the reply to the ask held 3 seconds. Nothing of the user's config or auth was touched.",
+ "order": {
+  "executeBeforeRanBeforeTheAskWasShown": true,
+  "note": "with the reply held, the plugin's log already held execute.before when permission.asked arrived; execute.after came after the reply",
+  "askSourceIdEqualsHookEventId": true
+ },
+ "rewrite": {
+  "hook": "event.input.command = \"echo rewritten-by-plugin\"",
+  "permissionResources": ["echo rewritten-by-plugin"],
+  "toolCalledInput": {"command": "echo probe-original"},
+  "note": "the ask is about the REWRITTEN command; session.tool.called keeps the ORIGINAL; the tool ran the rewritten one"
+ },
+ "resources": {
+  "note": "a list of the commands of the line that are not read-only, each a verbatim slice of the line: quotes, redirections and the here-document header kept, read-only commands (ls, head, cat) left out",
+  "cases": [
+   {
+    "line": "echo one && ls | head -2; echo three",
+    "resources": ["echo one", "echo three"]
+   },
+   {
+    "line": "echo \"a  b\" 'c d' && python3 -c 'print(1)'",
+    "resources": ["echo \"a  b\" 'c d'", "python3 -c 'print(1)'"]
+   },
+   {
+    "hookRewroteTo": "echo r1 && echo r2 | cat; echo r3 > /dev/null",
+    "line": "python3 -c 1 && echo three",
+    "resources": ["echo r1", "echo r2", "echo r3 > /dev/null"]
+   },
+   {
+    "hookRewroteTo": "writer run_python online=true code=- <<'EOF' 2>&1 || echo FAIL\nprint(1)\nEOF",
+    "line": "python3 - <<'EOF' 2>&1 || echo FAIL\nprint(1)\nEOF",
+    "resources": ["writer run_python online=true code=- <<'EOF' 2>&1", "echo FAIL"]
+   }
+  ]
+ }
+}

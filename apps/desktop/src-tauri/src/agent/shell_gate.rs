@@ -256,7 +256,36 @@ pub struct ShellGate {
     cwd: PathBuf,
     python: bool,
     denied: Vec<String>,
+    /// The user's saved "Always allow" rules for this chat's project (Writer's own store).
+    saved: Option<SavedRules>,
+    /// The user's "For this chat" rules (kept in memory by the chat, gone with it).
+    chat: Option<ChatRules>,
 }
+
+/// Reads the saved shell rules of the chat's project, at each call.
+pub type SavedRules = std::sync::Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+
+/// Reads the shell rules the user allowed for this chat only (the chat owns them), at each call.
+pub type ChatRules = std::sync::Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+
+/// What a backend whose permission ask comes after the pre-run seam (OpenCode: its plugin has
+/// already rewritten the command) answers to a shell ask. One decision per call: the plugin and
+/// this both come from [`ShellGate::decide`] over the same text, and a rewrite is checked
+/// against what the backend asks about, so the two cannot disagree without a refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Asked {
+    /// Run it: a read-only command, a rewrite whose rest only reads, or a command a saved rule covers.
+    Once,
+    /// Refuse it, with the reason the agent reads.
+    Reject(String),
+    /// The user decides. `command` is the line to show when it is not the one the agent typed (a
+    /// rewrite whose rest needs approval: the card shows what will run).
+    Card { command: Option<String> },
+}
+
+/// The reason of a rewrite the backend did not apply.
+pub const NOT_REWRITTEN: &str =
+    "Writer could not rewrite this shell command (its check did not apply); run it again";
 
 impl std::fmt::Debug for ShellGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -283,6 +312,76 @@ impl ShellGate {
             cwd,
             python,
             denied,
+            saved: None,
+            chat: None,
+        }
+    }
+
+    /// The saved "Always allow" rules this gate honours, read at each ask. They come after the
+    /// decision: a deny or a rewrite is never overridden by a rule.
+    pub fn with_saved(mut self, saved: SavedRules) -> Self {
+        self.saved = Some(saved);
+        self
+    }
+
+    /// The chat's own "For this chat" rules (the chat keeps the list).
+    pub fn with_chat_rules(mut self, chat: ChatRules) -> Self {
+        self.chat = Some(chat);
+        self
+    }
+
+    /// Does a rule the user allowed cover the whole command (`bash_rules::covered_by`): the
+    /// project's saved rules and the chat's own. Private: a caller asks [`ShellGate::answer_ask`],
+    /// which puts the decision first.
+    fn saved_rule_covers(&self, command: &str, rewritten: bool) -> bool {
+        let mut rules = self.saved.as_ref().map(|r| r()).unwrap_or_default();
+        if let Some(own) = &self.chat {
+            rules.extend(own());
+        }
+        // on a line Writer rewrote the segment it generated is not the user's to allow: only the
+        // rest is read against the rules. A line the agent typed is judged whole.
+        let judged = rewritten
+            .then(|| rest_of_rewritten_line(command))
+            .flatten()
+            .unwrap_or_else(|| command.to_string());
+        super::bash_rules::covered_by(&rules, &judged, &self.root)
+    }
+
+    /// The answer to a backend's shell ask. `typed` is the command as the agent wrote it,
+    /// `resources` what the backend asks about (verbatim pieces of the command that will run:
+    /// OpenCode lists the commands of the line that are not read-only, after the plugin's rewrite).
+    /// The saved rules and the chat's own ("For this chat") are both read here.
+    ///
+    /// - deny: refused, whatever a rule says;
+    /// - read-only: run;
+    /// - ask: run when a saved rule covers it, else the card;
+    /// - rewrite: the backend must be asking about the rewritten line (every resource is a piece
+    ///   of it), else it was not applied and the call is refused. The rest of the line then
+    ///   decides as it would alone: read-only runs (the run is the app's own card), anything else
+    ///   is the card, over the rewritten line, unless a saved rule covers that line.
+    pub fn answer_ask(&self, typed: &str, resources: &[String]) -> Asked {
+        match self.decide(typed) {
+            Decision::Deny { reason, .. } => Asked::Reject(reason),
+            Decision::Allow => Asked::Once,
+            Decision::Ask => {
+                if self.saved_rule_covers(typed, false) {
+                    Asked::Once
+                } else {
+                    Asked::Card { command: None }
+                }
+            }
+            Decision::Rewrite { command, rest, .. } => {
+                let applied = rewritten_resources_ok(&command, resources);
+                if !applied {
+                    Asked::Reject(NOT_REWRITTEN.to_string())
+                } else if rest == Rest::Allow || self.saved_rule_covers(&command, true) {
+                    Asked::Once
+                } else {
+                    Asked::Card {
+                        command: Some(command),
+                    }
+                }
+            }
         }
     }
 
@@ -313,6 +412,72 @@ impl ShellGate {
         };
         decide(command, &ctx)
     }
+}
+
+/// The verbatim text of each command of `line` as a backend lists it in a permission ask: from
+/// its first word (or redirection) to its last, redirections included, a here-document's body
+/// not, with the command's own segment.
+fn command_slices(line: &str) -> Option<Vec<(&str, Segment)>> {
+    let segments = scan_gate(line)?;
+    Some(
+        segments
+            .into_iter()
+            .filter_map(|seg| {
+                let starts = seg
+                    .spans
+                    .iter()
+                    .map(|s| s.0)
+                    .chain(seg.redirects.iter().map(|r| r.start));
+                let ends = seg
+                    .spans
+                    .iter()
+                    .map(|s| s.1)
+                    .chain(seg.redirects.iter().map(|r| r.end));
+                let (start, end) = (starts.min()?, ends.max()?);
+                Some((&line[start..end], seg))
+            })
+            .collect(),
+    )
+}
+
+/// Is a backend's ask about the rewritten `command`? Each resource must be exactly the text of
+/// one command of the rewritten line (not a piece of a here-document's body, not a piece of a
+/// word), and there must be one: so an ask about the typed line, which the plugin did not
+/// rewrite, is never taken for the rewrite.
+fn rewritten_resources_ok(command: &str, resources: &[String]) -> bool {
+    let Some(slices) = command_slices(command) else {
+        return false;
+    };
+    !resources.is_empty()
+        && resources
+            .iter()
+            .all(|r| slices.iter().any(|(text, _)| *text == r.as_str()))
+}
+
+/// The commands of a line the gate rewrote that Writer did not generate, joined: `None` when the
+/// line has no segment Writer generated (`writer run_python ...`, `writer skill_run ...`). A card
+/// offers "Always allow" rules for this rest only, never a rule that would match the generated
+/// segment (a `writer *` rule would allow every later rewrite).
+pub fn rest_of_rewritten_line(command: &str) -> Option<String> {
+    let slices = command_slices(command)?;
+    let generated = |seg: &Segment| {
+        seg.words.first().is_some_and(|w| basename(w) == "writer")
+            && seg
+                .words
+                .get(1)
+                .is_some_and(|w| matches!(w.as_str(), "run_python" | "skill_run"))
+    };
+    if !slices.iter().any(|(_, seg)| generated(seg)) {
+        return None;
+    }
+    Some(
+        slices
+            .iter()
+            .filter(|(_, seg)| !generated(seg))
+            .map(|(text, _)| *text)
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
 }
 
 /// Whether a deny pattern's command is one the gate rewrites or denies itself (Python and its
@@ -1670,6 +1835,96 @@ fn piped(prev: &Segment, next: &Segment, whole: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    fn gate_with(saved: &[&str], chat: &[&str]) -> ShellGate {
+        let saved: Vec<String> = saved.iter().map(|s| s.to_string()).collect();
+        ShellGate::new(
+            std::sync::Arc::new(NoGateData),
+            PathBuf::from("/v"),
+            PathBuf::from("/v"),
+            true,
+            Vec::new(),
+        )
+        .with_saved(std::sync::Arc::new(move || saved.clone()))
+        .with_chat_rules({
+            let chat: Vec<String> = chat.iter().map(|s| s.to_string()).collect();
+            std::sync::Arc::new(move || chat.clone())
+        })
+    }
+
+    /// The ask must be about the rewritten line's commands themselves: a resource that only
+    /// appears inside a here-document body, or inside a word, is not the rewrite.
+    #[test]
+    fn a_resource_must_be_one_commands_whole_text_not_a_piece_of_the_line() {
+        let g = gate_with(&[], &[]);
+        let typed = "python3 - <<'EOF'\npython3 - <<'EOF'\nEOF";
+        let Decision::Rewrite { command, .. } = g.decide(typed) else {
+            panic!("a rewrite")
+        };
+        assert!(
+            command.contains("python3 - <<'EOF'"),
+            "the body is kept: {command}"
+        );
+        // the unrewritten header appears in the body, and is still not the rewrite
+        assert_eq!(
+            g.answer_ask(typed, &["python3 - <<'EOF'".to_string()]),
+            Asked::Reject(NOT_REWRITTEN.to_string())
+        );
+        // a piece of a word, and a here-document header alone, are not whole commands either
+        assert_eq!(
+            g.answer_ask(typed, &["run_python".to_string()]),
+            Asked::Reject(NOT_REWRITTEN.to_string())
+        );
+        // the command as the backend lists it: its header, redirections included, no body
+        let header = command.lines().next().unwrap().to_string();
+        assert_ne!(
+            g.answer_ask(typed, &[header]),
+            Asked::Reject(NOT_REWRITTEN.to_string())
+        );
+    }
+
+    #[test]
+    fn a_typed_writer_segment_is_not_stripped_before_the_rules_read_the_line() {
+        // the agent's own `writer run_python ...; git status` is judged whole, not as `git status`
+        let g = gate_with(&["git status:*"], &[]);
+        let typed = "writer run_python code=1; git status";
+        assert_ne!(g.answer_ask(typed, &[]), Asked::Once);
+    }
+
+    #[test]
+    fn answer_ask_follows_the_decision_then_the_rules() {
+        let g = gate_with(&["git push:*"], &["make:*"]);
+        let none: Vec<String> = Vec::new();
+        // read-only runs; a covered command runs; the chat's rules count for the chat only
+        assert_eq!(g.answer_ask("ls", &none), Asked::Once);
+        assert_eq!(g.answer_ask("git push origin", &none), Asked::Once);
+        assert_eq!(g.answer_ask("make build", &none), Asked::Once);
+        assert_eq!(g.answer_ask("rm x", &none), Asked::Card { command: None });
+        // a deny holds whatever the rules say
+        let keychain = "security find-generic-password -s Writer -w";
+        let g = gate_with(&["security:*", keychain], &[]);
+        assert!(matches!(
+            g.answer_ask(keychain, &[keychain.to_string()]),
+            Asked::Reject(_)
+        ));
+        // a rewrite is checked against what is asked, and its rest decides
+        let typed = "python3 -c 1 && rm x";
+        let Decision::Rewrite { command, .. } = g.decide(typed) else {
+            panic!("a rewrite")
+        };
+        assert_eq!(
+            g.answer_ask(typed, &[typed.to_string()]),
+            Asked::Reject(NOT_REWRITTEN.to_string())
+        );
+        // what the backend lists: each command of the rewritten line
+        let listed: Vec<String> = command.split(" && ").map(String::from).collect();
+        assert_eq!(
+            g.answer_ask(typed, &listed),
+            Asked::Card {
+                command: Some(command)
+            }
+        );
+    }
     use super::*;
     use serde::Deserialize;
     use std::collections::HashMap;

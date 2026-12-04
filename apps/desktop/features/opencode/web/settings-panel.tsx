@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { BUTTON } from "@/components/rule-list";
 import { useAllSettings, useSetSetting } from "@/hooks/use-settings";
 import { useSettingsStore } from "@/stores/settings-store";
 import { switchedAfter } from "@/lib/switches";
@@ -27,9 +28,6 @@ import {
 } from "./ipc";
 import { ModelsTable } from "./models-table";
 import { SavedRules } from "./saved-rules";
-
-const BUTTON =
-  "shrink-0 rounded-lg border border-[var(--line-subtle)] px-3 py-1.5 text-[13px] text-[var(--text-primary)] transition-colors hover:bg-[var(--surface-subtle-strong)] disabled:opacity-50";
 
 /** The one line shown when Writer runs OpenCode without the user's own config, by why. */
 const CONFIG_SKIPPED: Record<Exclude<GlobalConfig, "loaded">, string> = {

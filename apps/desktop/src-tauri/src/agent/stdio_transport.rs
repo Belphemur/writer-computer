@@ -160,6 +160,9 @@ struct State {
     mode_request: Option<String>,
     /// The shell gate this process was started with: set only when the CLI can run the hook.
     gate: Option<super::shell_gate::ShellGate>,
+    /// The chat's gate, for the user's saved "Always allow" rules only: kept whether or not the
+    /// CLI can run the hook (a rule answers the CLI's ask either way).
+    saved: Option<super::shell_gate::ShellGate>,
     /// The request id of this process's `initialize` (the hook registration), until it is answered.
     init_request: Option<String>,
     /// The CLI refused the hook registration: the next spawns do not ask for it, and keep the
@@ -263,6 +266,7 @@ pub(super) fn connect_concrete(init: TransportInit) -> Result<Arc<StdioTransport
             model_request: None,
             mode_request: None,
             gate: None,
+            saved: None,
             init_request: None,
             hook_failed: false,
             serial: 0,
@@ -531,7 +535,9 @@ impl StdioTransport {
             log::info!(target: "agent", "agent: answered an unsupported control request with an error");
             self.write(encode_control_error(&id, "unsupported"));
         }
-        events.extend(out.events);
+        // a shell command a saved rule covers is answered here, with no card
+        let (kept, covered) = self.split_saved_rule_asks(gen, out.events);
+        events.extend(kept);
         self.push(
             gen,
             Message::Mapped(Mapped {
@@ -541,6 +547,59 @@ impl StdioTransport {
                 accepted: out.command_queued,
             }),
         );
+        for (request_id, input) in covered {
+            log::info!(target: "agent", "agent: a saved rule allowed a shell command");
+            self.answer_permission(
+                &request_id,
+                PermissionReply::Allow {
+                    input: &input,
+                    persist: None,
+                    rules: None,
+                    suggestions: &[],
+                },
+            );
+        }
+    }
+
+    /// Takes the shell permission requests that one of the user's saved rules covers out of
+    /// `events` (request id and the CLI's own input, for the answer). The gate ran first (the
+    /// hook), so a command it denies never gets here and one it rewrote is judged as rewritten.
+    fn split_saved_rule_asks(
+        &self,
+        gen: u64,
+        events: Vec<AgentEvent>,
+    ) -> (Vec<AgentEvent>, Vec<(String, Value)>) {
+        let gate = {
+            let st = self.state.lock();
+            (st.gen == gen).then(|| st.saved.clone()).flatten()
+        };
+        let Some(gate) = gate else {
+            return (events, Vec::new());
+        };
+        let table = ClaudeAdapter.tool_table();
+        let mut kept = Vec::new();
+        let mut covered = Vec::new();
+        for ev in events {
+            match &ev {
+                // the same step the OpenCode transport takes: the gate's decision first (a deny or
+                // a rewrite that has not been applied stays a card, even with no hook), the saved
+                // rules only for what then asks
+                AgentEvent::PermissionRequest {
+                    request_id,
+                    tool,
+                    input,
+                    ..
+                } if table.is_shell(tool)
+                    && table.primary_arg(tool, input).is_some_and(|c| {
+                        gate.answer_ask(c, &[]) == crate::agent::shell_gate::Asked::Once
+                    }) =>
+                {
+                    covered.push((request_id.clone(), input.clone()));
+                }
+                _ => kept.push(ev),
+            }
+        }
+        (kept, covered)
     }
 
     /// The `PreToolUse` hook of the shell gate: the decision of `shell_gate::decide`, at once (the
@@ -783,6 +842,7 @@ impl StdioTransport {
             st.model_request = None;
             st.mode_request = None;
             st.gate = gate.clone();
+            st.saved = launch.shell_gate.clone();
             st.init_request = None;
             st.init_wait = None;
             if !hook_failed {
