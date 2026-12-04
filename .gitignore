@@ -49,6 +49,8 @@ SPECs/Agent/qa-typing-pass-2026-10-04/videos/
 !.agents/skills/writer-decisions/
 !.agents/skills/writer-release/
 .claude/skills/*
+# Claude Code finds a skill only here: track the link for our always-apply one.
+!.claude/skills/engineering-philosophy
 
 # OpenCode recorder work folders (raw captures hold unscrubbed local paths)
 oc-work/
