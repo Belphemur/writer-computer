@@ -20,6 +20,14 @@ macro_rules! wlog {
     };
 }
 
+/// A workspace's (or standalone file's) watcher, shared as `Arc<Mutex<…>>`:
+/// `Watcher::watch` takes `&mut self`, and the Linux event loop re-arms the
+/// recursive watch after directory surgery (`rearm_directory_watches`), so the
+/// state that owns the handle and the loop that drives it share it through a
+/// mutex. The loop holds its side only as a `Weak`, so it can never keep a
+/// dropped watcher alive.
+pub type WatcherHandle = Arc<parking_lot::Mutex<RecommendedWatcher>>;
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileChangeEvent {
@@ -332,6 +340,95 @@ fn runtime_watch_failure(error: &notify::Error, reported: &mut bool) -> Option<S
     Some(watch_failure_message(error))
 }
 
+/// Directories of a debounced batch whose recursive watch must be
+/// re-established (the Linux re-arm below): a `Create(Folder)` or a
+/// `Modify(Name(_))` whose path is strictly inside the root, passes
+/// `should_ignore` (no inotify budget for `node_modules`/`.git`), and still
+/// stats as a real directory — a symlink never counts, so a re-arm cannot
+/// follow a link out of the vault (notify's recursive watch follows its
+/// root) — so a rename's vanished old path drops out and a directory already
+/// deleted within the batch is skipped. Deduped and sorted,
+/// so a directory two events reached re-arms once, in a stable order. Pure
+/// classification: the caller does the re-watching.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the re-arm is inotify-specific; the tests run everywhere
+fn rearm_targets(events: &[Event], root: &Path) -> Vec<PathBuf> {
+    let mut targets: HashSet<PathBuf> = HashSet::new();
+    for event in events {
+        let is_directory_arrival = matches!(
+            event.kind,
+            EventKind::Create(notify::event::CreateKind::Folder)
+                | EventKind::Modify(notify::event::ModifyKind::Name(_))
+        );
+        if !is_directory_arrival {
+            continue;
+        }
+        for path in &event.paths {
+            // `symlink_metadata`, not `is_dir`: a link's own metadata is never
+            // a directory, so a re-arm cannot follow one out of the vault.
+            let is_real_dir = path.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+            if path.as_path() == root
+                || !path.starts_with(root)
+                || should_ignore(path, root)
+                || !is_real_dir
+            {
+                continue;
+            }
+            targets.insert(path.clone());
+        }
+    }
+    let mut sorted: Vec<PathBuf> = targets.into_iter().collect();
+    sorted.sort();
+    sorted
+}
+
+/// Re-establish the recursive watch on every directory a batch proved stale
+/// (Linux). inotify watches directory inodes, so when a directory is renamed
+/// inside the vault, moved in from outside, or `rm -rf`-recreated, the watch
+/// table drifts from disk: notify then reports a renamed directory under its
+/// old path forever, never watches a moved-in one, and loses what was written
+/// into a rebuilt one before its registration landed. notify's re-watch is
+/// idempotent — adding a watched root again re-walks the subtree and re-anchors
+/// its path map — so one `watch` per stale directory heals every mode.
+/// `limit_reported` is the thread's own once-flag: a watch table that fills
+/// during the re-arms tells the user once, like a full table at start does.
+#[cfg(target_os = "linux")]
+fn rearm_directory_watches(
+    watcher: &std::sync::Weak<parking_lot::Mutex<RecommendedWatcher>>,
+    events: &[Event],
+    root: &Path,
+    handle: &AppHandle,
+    label: &str,
+    epoch: u64,
+    limit_reported: &mut bool,
+) {
+    let targets = rearm_targets(events, root);
+    if targets.is_empty() {
+        return;
+    }
+    // Upgraded per batch, never held: a strong `Arc` here would keep the
+    // watcher alive after the state drops it, and the watcher's drop is what
+    // disconnects the event loop's channel and ends its thread.
+    let Some(watcher) = watcher.upgrade() else {
+        return;
+    };
+    let mut watcher = watcher.lock();
+    for target in targets {
+        match watcher.watch(&target, RecursiveMode::Recursive) {
+            Ok(()) => {
+                wlog!("re-armed recursive watch on {}", target.display());
+            }
+            Err(err) => {
+                if let Some(message) = runtime_watch_failure(&err, limit_reported) {
+                    log::error!("File watcher ran out of watches while re-arming: {err}");
+                    emit_watch_failed(handle, label, root, epoch, message);
+                } else {
+                    wlog!("re-arm of {} failed: {err}", target.display());
+                }
+            }
+        }
+    }
+}
+
 /// Start a file watcher targeted at a specific window. All emitted events
 /// are routed via `emit_to(&window_label, ...)` so two windows hosting
 /// different workspaces don't cross-talk on file events. The watcher
@@ -343,7 +440,7 @@ pub fn start_watcher(
     window_label: String,
     root: &Path,
     epoch: u64,
-) -> Result<RecommendedWatcher, notify::Error> {
+) -> Result<WatcherHandle, notify::Error> {
     let root_path = root.to_path_buf();
     let (tx, rx) = std::sync::mpsc::channel::<notify::Result<Event>>();
 
@@ -351,10 +448,27 @@ pub fn start_watcher(
         move |res| {
             let _ = tx.send(res);
         },
-        notify::Config::default().with_poll_interval(Duration::from_millis(DEBOUNCE_MS)),
+        // Never follow symlinks in the walks (the startup walk and the re-arms): notify's
+        // default config walks THROUGH in-vault symlinks and registers watches for whatever
+        // they point at, even outside the vault — against the watcher's own policy (the index
+        // and watcher never follow links; a link's target inside the vault is watched directly
+        // as the ordinary directory it is). A watch ROOT is always dereferenced regardless
+        // (inotify's walk resolves the asked-for root even without follow_links), which is fine:
+        // the workspace root is canonicalized at open and `rearm_targets` admits real
+        // directories only.
+        notify::Config::default()
+            .with_poll_interval(Duration::from_millis(DEBOUNCE_MS))
+            .with_follow_symlinks(false),
     )?;
 
     watcher.watch(&root_path, RecursiveMode::Recursive)?;
+
+    // Shared with the event loop only through a `Weak` (see the re-arm below):
+    // a strong clone there would keep the watcher alive after the state drops
+    // it, and the watcher's drop is what disconnects the loop.
+    let watcher: WatcherHandle = Arc::new(parking_lot::Mutex::new(watcher));
+    #[cfg(target_os = "linux")]
+    let thread_watcher = Arc::downgrade(&watcher);
 
     let captured_epoch = epoch;
     let watched_root = root_path.clone();
@@ -367,6 +481,8 @@ pub fn start_watcher(
         let mut last_emit = Instant::now();
         let mut pending: Vec<Event> = Vec::new();
         let mut limit_reported = false;
+        #[cfg(target_os = "linux")]
+        let mut rearm_limit_reported = false;
 
         loop {
             match rx.recv_timeout(Duration::from_millis(DEBOUNCE_MS)) {
@@ -415,6 +531,21 @@ pub fn start_watcher(
             }
 
             notify_observers(&state, &label, &watched_root, &pending);
+
+            // Directory surgery (a folder renamed in the vault, moved in from
+            // outside, or rm -rf'd and rebuilt) drifts the watch table away
+            // from disk on Linux; re-watch what this batch proved stale.
+            // macOS needs nothing: FSEvents is path-based and cannot drift.
+            #[cfg(target_os = "linux")]
+            rearm_directory_watches(
+                &thread_watcher,
+                &pending,
+                &watched_root,
+                &handle,
+                &label,
+                captured_epoch,
+                &mut rearm_limit_reported,
+            );
 
             let mut rebuild_ignore = false;
             // Paths the vault index must re-read. Collected before the
@@ -654,7 +785,7 @@ pub fn start_file_watcher(
     window_label: String,
     file: &Path,
     epoch: u64,
-) -> Result<RecommendedWatcher, notify::Error> {
+) -> Result<WatcherHandle, notify::Error> {
     let file_path = file.to_path_buf();
     let parent = file_path
         .parent()
@@ -740,7 +871,7 @@ pub fn start_file_watcher(
         }
     });
 
-    Ok(watcher)
+    Ok(Arc::new(parking_lot::Mutex::new(watcher)))
 }
 
 /// Rebuild the workspace gitignore matcher on a one-shot background thread,
@@ -781,11 +912,14 @@ fn spawn_ignore_rebuild(
     });
 }
 
-/// Drop a `RecommendedWatcher` on a detached thread. `notify`'s `Drop` impl
+/// Drop a workspace's watcher on a detached thread. `notify`'s `Drop` impl
 /// can briefly block on FSEvents unregistration (macOS) or inotify watch
 /// removal (Linux); off-loading keeps the IPC thread responsive when the
-/// user rapidly switches workspaces.
-pub fn drop_watcher_off_thread(watcher: Option<RecommendedWatcher>) {
+/// user rapidly switches workspaces. The handle is the last strong `Arc`
+/// (the event loop holds a `Weak`), so the watcher dies here — unless a
+/// re-arm is mid-flight, whose upgraded guard holds the last ref a moment
+/// longer and drops it on the event thread instead.
+pub fn drop_watcher_off_thread(watcher: Option<WatcherHandle>) {
     let Some(watcher) = watcher else {
         return;
     };
@@ -1040,5 +1174,147 @@ mod tests {
         .unwrap();
 
         assert_eq!(actual, expected);
+    }
+
+    // The re-arm targets stat the disk on purpose (a rename's vanished old
+    // path must drop out), so they get real temp dirs, one per test.
+    fn rearm_temp_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "writer-watcher-rearm-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        root
+    }
+
+    fn rearm_event(kind: EventKind, paths: &[&Path]) -> Event {
+        let mut event = Event::new(kind);
+        event.paths = paths.iter().map(|p| p.to_path_buf()).collect();
+        event
+    }
+
+    fn folder_create(path: &Path) -> Event {
+        rearm_event(
+            EventKind::Create(notify::event::CreateKind::Folder),
+            &[path],
+        )
+    }
+
+    fn name_event(mode: notify::event::RenameMode, paths: &[&Path]) -> Event {
+        rearm_event(
+            EventKind::Modify(notify::event::ModifyKind::Name(mode)),
+            paths,
+        )
+    }
+
+    #[test]
+    fn rearm_targets_pick_live_directories_of_directory_membership_events() {
+        let root = rearm_temp_root("live");
+        let created = root.join("created");
+        let renamed = root.join("renamed");
+        std::fs::create_dir(&created).unwrap();
+        std::fs::create_dir(&renamed).unwrap();
+
+        let targets = rearm_targets(
+            &[
+                folder_create(&created),
+                name_event(notify::event::RenameMode::To, &[&renamed]),
+            ],
+            &root,
+        );
+
+        // Sorted, so the expected order is pinned.
+        assert_eq!(targets, vec![created, renamed]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rearm_targets_drop_the_vanished_old_side_of_a_rename() {
+        let root = rearm_temp_root("both");
+        let new = root.join("new");
+        std::fs::create_dir(&new).unwrap();
+        let old = root.join("old"); // the rename's From side: gone from disk
+
+        let targets = rearm_targets(
+            &[name_event(notify::event::RenameMode::Both, &[&old, &new])],
+            &root,
+        );
+
+        assert_eq!(targets, vec![new]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rearm_targets_skip_files_even_when_renamed() {
+        let root = rearm_temp_root("files");
+        let file = root.join("note.md");
+        std::fs::write(&file, b"hi").unwrap();
+
+        let targets = rearm_targets(
+            &[
+                rearm_event(EventKind::Create(notify::event::CreateKind::File), &[&file]),
+                name_event(notify::event::RenameMode::To, &[&file]),
+            ],
+            &root,
+        );
+
+        assert!(targets.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rearm_targets_stay_out_of_ignored_folders_and_out_of_the_root() {
+        let root = rearm_temp_root("ignored");
+        let node_modules = root.join("node_modules");
+        std::fs::create_dir(&node_modules).unwrap();
+
+        let targets = rearm_targets(&[folder_create(&node_modules), folder_create(&root)], &root);
+
+        assert!(targets.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rearm_targets_deduplicate_a_directory_two_events_reach() {
+        let root = rearm_temp_root("dedup");
+        let dir = root.join("dir");
+        std::fs::create_dir(&dir).unwrap();
+
+        let targets = rearm_targets(
+            &[
+                folder_create(&dir),
+                name_event(notify::event::RenameMode::Both, &[&root.join("was"), &dir]),
+            ],
+            &root,
+        );
+
+        assert_eq!(targets, vec![dir]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rearm_targets_follow_no_link_out_of_the_vault() {
+        let root = rearm_temp_root("links");
+        let outside = std::env::temp_dir().join(format!(
+            "writer-watcher-rearm-outside-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir(&outside).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        // A directory link moved in by rename must not become a watch target:
+        // the re-watch would follow it out of the vault.
+        let targets = rearm_targets(
+            &[name_event(notify::event::RenameMode::To, &[&link])],
+            &root,
+        );
+
+        assert!(targets.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
     }
 }

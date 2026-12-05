@@ -97,11 +97,22 @@ This should work after the prior spec landed. Confirm with a manual vim-save rep
 
 If the user opens `~/notes` and that's a symlink to `~/Documents/notes`, after canonicalization the workspace root is the resolved path. `directoryCache` keys are stored canonical. Watcher events arrive canonical. The frontend's `root` matches. ✓ — but the session file from a previous launch may still store the un-canonical root. `prepare_workspace_state` should canonicalize before lookup; the prior spec already mentions this. Confirm in code that recents-list rehydration also normalizes.
 
+## 2026-12-05: Linux residual misses characterized and fixed (agent directory surgery)
+
+The "files the agent touches don't appear in the sidebar, especially when OpenCode uses Code Mode, Linux only" report is reproduced and root-caused on this Linux machine with the repo's pinned notify 9.0.0 (inotify 0.11.5): inotify watches directory _inodes_, and `start_watcher` set the recursive root watch once at vault open and never re-armed it, so whenever an agent replaces a directory the watch table drifts away from disk. Four measured failure modes, all exercised in a scratch vault:
+
+1. **Renamed directory → stale event paths.** After `mv sub sub2`, the subtree goes dark: notify 9 queues a watch removal on `MOVED_FROM` and its `MOVE_SELF` re-key is an unimplemented TODO upstream, and in this machine's repro the surviving watch kept reporting later writes inside `sub2/` under the old `sub/...` path — either mechanism loses the new paths for the index and the sidebar.
+2. **Directory moved into the vault → never watched.** `mv /tmp/inbox vault/inbox` fires `Modify(Name(To))` once; notify never watches the moved-in directory, and every later write inside it fires nothing, forever.
+3. **Brand-new directory → initial content lost from the event stream.** Files written between the directory's creation and notify's watch registration produce no events. The index feed still catches that content because it walks directory-create subtrees at batch time; the event stream does not.
+4. **`rm -rf` + recreate** of a watched directory: the recreated directory's initial content produces no events (the same race as 3, plus a fresh inode the watch table may not cover).
+
+**Method:** a notify 9.0.0 inotify repro driver on this machine — create, rename, move-in and rebuild directories around a watched root, and record which events arrive. **Fix:** the event loop re-arms the recursive watch on every directory a debounced batch proves stale (`watcher.rs::rearm_targets`, applied by `rearm_directory_watches`): a `Create(Folder)` or `Modify(Name(_))` path that is strictly inside the root, passes `should_ignore` (so `node_modules`/`.git` never cost inotify budget), and still stats as a real directory (a `symlink_metadata` dir — links never count, so a re-arm cannot follow a link out of the vault). notify's re-watch is designed to be idempotent — its docs: "Adding the root again returns its descriptor… The walk below then adds the directories that an earlier walk could not watch" — and a fresh `watch(new_path)` re-anchors the stale path map, so one call heals all four modes. The re-watch needs `&mut`, so the watcher handle became an `Arc<Mutex<…>>` shared with the event thread (weakly, so the thread can never keep a dropped watcher alive). Gated to Linux: macOS is unaffected, because FSEvents is path-based and cannot drift. Unit tests in `watcher.rs` cover the target classification; the real-window check lives in `TODOS.md` ("Check in a real window").
+
 ### Proposed investigation plan
 
 Before writing any fix:
 
-1. **Add debug logging** behind a feature flag or `tracing::debug!` calls at four points in `watcher.rs`:
+1. **Add debug logging** behind a feature flag or `tracing::debug!` calls at four points in `watcher.rs` (done — the `wlog!` macro covers all four points):
    - Event arrival into the channel.
    - Filter decisions (`should_ignore`, `is_workspace_ignored`, `is_self_write` — which one suppressed).
    - Emit to frontend.
@@ -223,7 +234,7 @@ Per CLAUDE.md memory ([`feedback_kebab_case_filenames.md`](../../../../.claude/p
 
 ### External file watcher (Problem 1)
 
-- [ ] Debug logs added behind `tracing::debug!` macros at the four watcher decision points listed above.
+- [x] Debug logs added behind `tracing::debug!` macros at the four watcher decision points listed above (landed as the `wlog!` macro: event arrival, filter decisions, emits, self-write retention).
 - [ ] All seven manual repros from the investigation plan run on a dev build, results recorded (in the SPEC, or in a follow-up doc the SPEC links to).
 - [ ] If hypothesis A (TTL too short for delayed-sync FS) confirms: replace timestamp matching with content-hash matching in `is_self_write` / `record_write`. New `cargo test` coverage: a self-write with a 30-second-delayed echo is still suppressed (content matches); an external write 100 ms after a save with **different** content falls through (content differs).
 - [ ] No regression in the existing test suite: `should_ignore_*`, `self_write_*`, `add_subtree_*`, `remove_subtree_*` (`watcher.rs:451+`) continue to pass.
