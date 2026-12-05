@@ -46,6 +46,7 @@ export const PACKAGES: Package[] = [
     glyph: LinuxGlyph,
   },
   { id: "rpm", label: ".rpm", primary: "Download .rpm", glyph: LinuxGlyph },
+  { id: "pacman", label: "Arch Linux", primary: "Download for Arch Linux", glyph: LinuxGlyph },
   { id: "mac", os: "mac", label: "macOS", primary: "Download for macOS", glyph: AppleGlyph },
 ];
 

@@ -8,7 +8,7 @@ Key facts:
 
 - Price: free. No account, no subscription, no paid tier.
 - Open source: the full source code is on GitHub.
-- Platform: macOS and Linux (AppImage, .deb, .rpm).
+- Platform: macOS and Linux (AppImage, .deb, .rpm, pacman for Arch Linux and the AUR).
 - Size: about 6 MB to download, under 10 MB installed.
 - Speed: starts faster than Apple Notes and Obsidian.
 - Cold starts: instant even on very large workspaces. The window opens with the top level of the folder and the last open note; the file watcher and search index are built in the background.

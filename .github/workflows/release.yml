@@ -124,6 +124,10 @@ jobs:
         if: runner.os == 'Linux'
         # The floor is in apps/desktop/shared/release.json (docs/releasing.md "Linux requirements").
         run: node scripts/release.mjs glibc --binary apps/desktop/src-tauri/target/release/writer-desktop
+      - name: Pacman package
+        if: runner.os == 'Linux'
+        # Repacks the .deb into target/release/bundle/pacman in an Arch container: no second build.
+        run: node scripts/release.mjs pacman
       - name: Collect the assets
         run: node scripts/release.mjs collect --platform "${{ matrix.platform }}" --out release-assets
       - uses: actions/upload-artifact@v4.6.2

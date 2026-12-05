@@ -7,7 +7,7 @@
 import release from "../../desktop/shared/release.json";
 
 /** The packages the page offers; also the ids of their entries in `release.json`. */
-export const PACKAGE_IDS = ["mac", "appimage", "deb", "rpm"] as const;
+export const PACKAGE_IDS = ["mac", "appimage", "deb", "rpm", "pacman"] as const;
 export type PackageId = (typeof PACKAGE_IDS)[number];
 
 /** One download URL per package, and the page to fall back to for a release's own files. */
@@ -20,5 +20,5 @@ export const ASSET_SUFFIXES = Object.fromEntries(
 
 /** Every package pointing at one page: what is shown before, or without, a published release. */
 export function allAt(url: string): DownloadAssets {
-  return { mac: url, appimage: url, deb: url, rpm: url, releases: url };
+  return { mac: url, appimage: url, deb: url, rpm: url, pacman: url, releases: url };
 }

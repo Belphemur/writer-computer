@@ -27,8 +27,9 @@ Download from the [releases page](https://github.com/Belphemur/writer-computer/r
 - **macOS (Apple silicon):** open the DMG and drag Writer to Applications. Builds are ad-hoc signed, not notarized: the first launch needs right-click > Open, or `xattr -d com.apple.quarantine /Applications/Writer.app`.
 - **Linux, AppImage (x86_64):** `chmod +x Writer_*.AppImage` and run it. It updates itself.
 - **Linux, `.deb` / `.rpm` (x86_64):** `sudo apt install ./Writer_*.deb` or `sudo dnf install ./Writer-*.rpm`. When a new version is out, an "Update Available" dialog has a **Download** button; your package manager installs it.
-- **Linux requirements:** every Linux package is built on Ubuntu 26.04, so it needs glibc 2.43 or newer (that era or later) and WebKitGTK 2.40 or newer. An older distribution cannot run any of the three; the `.deb`/`.rpm` carry the same binary.
-- **`writer` command:** the `.deb`/`.rpm` install `/usr/bin/writer`. From the AppImage or the macOS app, Settings > Command line links it into `~/.local/bin` (Linux, no sudo) or `/usr/local/bin` (macOS); Settings says when that folder is not on your PATH.
+- **Linux, pacman (Arch, x86_64):** `sudo pacman -U writer-bin-*.pkg.tar.zst`, or `yay -S writer-bin` from the AUR. The AUR package follows each release; the package manager installs the update the dialog links to.
+- **Linux requirements:** every Linux package is built on Ubuntu 26.04, so it needs glibc 2.43 or newer (that era or later) and WebKitGTK 2.40 or newer. An older distribution cannot run any of them; the `.deb`, `.rpm` and pacman packages carry the same binary.
+- **`writer` command:** the `.deb`, `.rpm` and pacman packages install `/usr/bin/writer`. From the AppImage or the macOS app, Settings > Command line links it into `~/.local/bin` (Linux, no sudo) or `/usr/local/bin` (macOS); Settings says when that folder is not on your PATH.
 
 ## Development
 

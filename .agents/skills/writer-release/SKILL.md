@@ -31,6 +31,7 @@ The procedure and its rules live in [`docs/releasing.md`](../../../docs/releasin
 7. **Hand over.** The run takes about an hour and ends in a **draft**. Tell the maintainer:
    - the run URL;
    - that the draft needs their review and **Publish release** (§4, §5);
+   - that publishing also runs the **AUR** workflow, which pushes `writer-bin` to the AUR (it needs the one-time `AUR_SSH_PRIVATE_KEY` setup in §"Arch package"); check that run is green;
    - that macOS is ad-hoc signed until the Developer ID secrets exist.
      Never publish it yourself.
 

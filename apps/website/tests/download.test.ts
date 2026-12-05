@@ -45,6 +45,7 @@ describe("the download button", () => {
     appimage: "https://x/Writer.AppImage",
     deb: "https://x/Writer.deb",
     rpm: "https://x/Writer.rpm",
+    pacman: "https://x/Writer.pkg.tar.zst",
     releases: "https://x/releases",
   };
   const render = (os: DownloadOs) =>
@@ -61,13 +62,25 @@ describe("the download button", () => {
   test("on a Mac the button is the dmg and the Linux packages are the links", () => {
     const html = render("mac");
     expect(html).toContain("Download for macOS");
-    expect(hrefs(html)).toEqual([assets.mac, assets.appimage, assets.deb, assets.rpm]);
+    expect(hrefs(html)).toEqual([
+      assets.mac,
+      assets.appimage,
+      assets.deb,
+      assets.rpm,
+      assets.pacman,
+    ]);
   });
 
   test("on Linux the button is the AppImage and the rest are the links", () => {
     const html = render("linux");
     expect(html).toContain("Download for Linux");
-    expect(hrefs(html)).toEqual([assets.appimage, assets.deb, assets.rpm, assets.mac]);
+    expect(hrefs(html)).toEqual([
+      assets.appimage,
+      assets.deb,
+      assets.rpm,
+      assets.pacman,
+      assets.mac,
+    ]);
   });
 
   test("on ChromeOS the button is the .deb", () => {
