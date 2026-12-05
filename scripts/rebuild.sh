@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Rebuild the Writer desktop app from the current checkout. The release path is the tag-triggered
-# workflow (docs/releasing.md); this is the everyday local build.
+# workflow (docs/releasing.md); this is the everyday local build. Local release builds run thin LTO
+# with parallel codegen units for speed; CI ships the repo's fat-LTO profile.
 #
 #   bash scripts/rebuild.sh              release build + macOS .app/.dmg (updater artifacts off)
 #   bash scripts/rebuild.sh --debug      debug build, binary only, no bundle (fast iteration)
@@ -72,6 +73,13 @@ if [ "$MODE" = debug ]; then
   echo "built: $DESKTOP_DIR/src-tauri/target/debug/writer-desktop"
   exit 0
 fi
+
+# Local speed (shipped artifacts come from CI, not this script): thin LTO with parallel codegen
+# units instead of the repo's fat-LTO single-unit release profile, whose final crate runs one
+# single-threaded LTO pass for minutes. Thin keeps the profile's opt-level=s and strip; the cost
+# is some binary size.
+export CARGO_PROFILE_RELEASE_LTO=thin
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
 
 BUNDLE_ARGS=()
 if [ -n "$BUNDLES" ]; then
