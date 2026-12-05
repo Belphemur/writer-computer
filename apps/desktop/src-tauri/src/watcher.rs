@@ -344,8 +344,10 @@ fn runtime_watch_failure(error: &notify::Error, reported: &mut bool) -> Option<S
 /// re-established (the Linux re-arm below): a `Create(Folder)` or a
 /// `Modify(Name(_))` whose path is strictly inside the root, passes
 /// `should_ignore` (no inotify budget for `node_modules`/`.git`), and still
-/// stats as a live directory — so a rename's vanished old path drops out and a
-/// directory already deleted within the batch is skipped. Deduped and sorted,
+/// stats as a real directory — a symlink never counts, so a re-arm cannot
+/// follow a link out of the vault (notify's recursive watch follows its
+/// root) — so a rename's vanished old path drops out and a directory already
+/// deleted within the batch is skipped. Deduped and sorted,
 /// so a directory two events reached re-arms once, in a stable order. Pure
 /// classification: the caller does the re-watching.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // the re-arm is inotify-specific; the tests run everywhere
@@ -361,10 +363,13 @@ fn rearm_targets(events: &[Event], root: &Path) -> Vec<PathBuf> {
             continue;
         }
         for path in &event.paths {
+            // `symlink_metadata`, not `is_dir`: a link's own metadata is never
+            // a directory, so a re-arm cannot follow one out of the vault.
+            let is_real_dir = path.symlink_metadata().is_ok_and(|meta| meta.is_dir());
             if path.as_path() == root
                 || !path.starts_with(root)
                 || should_ignore(path, root)
-                || !path.is_dir()
+                || !is_real_dir
             {
                 continue;
             }
@@ -901,7 +906,9 @@ fn spawn_ignore_rebuild(
 /// can briefly block on FSEvents unregistration (macOS) or inotify watch
 /// removal (Linux); off-loading keeps the IPC thread responsive when the
 /// user rapidly switches workspaces. The handle is the last strong `Arc`
-/// (the event loop holds a `Weak`), so the watcher dies here.
+/// (the event loop holds a `Weak`), so the watcher dies here — unless a
+/// re-arm is mid-flight, whose upgraded guard holds the last ref a moment
+/// longer and drops it on the event thread instead.
 pub fn drop_watcher_off_thread(watcher: Option<WatcherHandle>) {
     let Some(watcher) = watcher else {
         return;
@@ -1274,5 +1281,30 @@ mod tests {
 
         assert_eq!(targets, vec![dir]);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rearm_targets_follow_no_link_out_of_the_vault() {
+        let root = rearm_temp_root("links");
+        let outside = std::env::temp_dir().join(format!(
+            "writer-watcher-rearm-outside-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir(&outside).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        // A directory link moved in by rename must not become a watch target:
+        // the re-watch would follow it out of the vault.
+        let targets = rearm_targets(
+            &[name_event(notify::event::RenameMode::To, &[&link])],
+            &root,
+        );
+
+        assert!(targets.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
     }
 }

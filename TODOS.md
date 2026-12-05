@@ -68,7 +68,7 @@ Done in code and tested (Rust and jsdom). Not yet seen in a running app. One lin
 
 **Linux** (spec [`SPECs/linux-support-spec.md`](SPECs/linux-support-spec.md)): 0.9.0 in a real session: frameless window, the ☰ popup and Alt, Ctrl+, and Ctrl+Q, opaque surfaces, terminals, the sticky watch-limit notice, the `.deb` and `.rpm` `/usr/bin/writer` link, AppImage self-update and the `ARGV0` CLI.
 
-- Watcher directory surgery ([`SPECs/reveal-in-sidebar-and-external-watcher-spec.md`](SPECs/reveal-in-sidebar-and-external-watcher-spec.md), 2026-12-05 fix): with an agent chat open (OpenCode, Code Mode), have it `mkdir` a folder and write notes, `mv` a folder, and `rm -rf` + rebuild one; new files must appear in the sidebar live.
+- Watcher directory surgery ([`SPECs/reveal-in-sidebar-and-external-watcher-spec.md`](SPECs/reveal-in-sidebar-and-external-watcher-spec.md), 2026-12-05 fix): with an agent chat open (OpenCode, its direct tools), have it `mkdir` a folder and write notes, `mv` a folder, and `rm -rf` + rebuild one; new files must appear in the sidebar live.
 
 ## Up Next
 
