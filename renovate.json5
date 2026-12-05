@@ -14,6 +14,10 @@
   // often starved, so keep the open-PR queue short enough to actually finish.
   prConcurrentLimit: 4,
 
+  // No lock-file maintenance PRs: both lockfiles ride the grouped update PRs that
+  // touch their manifests, so a standalone maintenance PR only adds merge conflicts.
+  lockFileMaintenance: { enabled: false },
+
   // One batch a week: routine updates land as two grouped PRs early Monday (UTC) — one for
   // the pnpm workspace, one for Cargo. Major updates still arrive inside the window, but as
   // their own PRs so they can be read alone.
