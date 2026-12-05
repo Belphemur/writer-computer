@@ -321,6 +321,16 @@
           "action": "shell",
           "resource": "*git credential *",
           "effect": "deny"
+        },
+        {
+          "action": "execute",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "opencode_worktree_create",
+          "resource": "*",
+          "effect": "deny"
         }
       ]
     },
@@ -799,6 +809,7 @@
     "servers": {
       "writer": {
         "type": "local",
+        "codemode": false,
         "command": [
           "/app/bin/writer",
           "mcp"

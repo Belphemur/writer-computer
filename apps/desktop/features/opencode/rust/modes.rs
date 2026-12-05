@@ -23,7 +23,11 @@
 //!   2026-11-30 addendum 2026-12-03) (decided with the user, ADR 2026-11-30 amended 2026-12-01);
 //! - `auto` is accept-edits plus the **codemode** `execute` tool: the inner calls of a script
 //!   (`source` = the `execute` call) are answered `once`, whatever server they target; direct
-//!   shell, web and other tools still ask. `dontAsk` is manual (decided with the user,
+//!   shell, web and other tools still ask. Writer's config denies `execute` (Code Mode removed,
+//!   U4 amended 2026-12-04), so its tools and a user-enabled MCP server's are direct
+//!   `<server>_<tool>` calls and no script should arrive; if one did, the codemode answers
+//!   apply unchanged, and in `auto` that is permissive — the deny, not this policy, is what
+//!   removes Code Mode. `dontAsk` is manual (decided with the user,
 //!   2026-11-24; `auto` and codemode: 2026-11-30).
 
 use super::adapter::OpencodeAdapter;
@@ -361,6 +365,9 @@ impl Policy for ModePolicy {
     ///    script, in every mode but Plan (the chat's, or a writing role's), unless it sets the
     ///    tool's destructive flag; a call of any other server is a card;
     /// 3. in `auto`, any **inner call of a codemode script**, whatever server (same askers);
+    ///    Writer's config denies the codemode tool (U4 amended 2026-12-04), so this answers
+    ///    nothing today; the answer is retained as written — in `auto` it accepts any inner
+    ///    call — and the deny, not this policy, is what keeps the request away;
     /// 4. over `effective(mode)`. Accept-edits (and `auto`): the chat's own edit and a writing
     ///    sub-agent's edit are answered when `confined_edit` (so `.obsidian`, `.git` and anything
     ///    outside the vault always get a card); direct shell and web never. Manual: only the chat's

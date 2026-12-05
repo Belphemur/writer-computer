@@ -313,3 +313,7 @@ The call answers "waiting for the user; call again after they answer", and then 
 - **The status poller ends.** At the grace (`route_pending_until`) it expires the pending route and returns; a refused or unreadable answer stops the asking (the grace still ends by itself); one question at a time is in flight.
 - **Python and Skills say the shell form from one template** (`tool_route::command_name`).
 - **Not done**: one owner of the sub-agent tracker (the transport keeps it, the runner has its own); a TODOS line.
+
+## Note (2026-12-04): the OpenCode MCP route no longer runs through codemode
+
+Point 1 routes OpenCode's tools "MCP through codemode … Codemode stays for token economy". [Amended](2026-11-23-add-opencode-as-an-agent-backend-driven-through-its-v2-server.md): Writer's config denies the codemode `execute` tool (Code Mode removed) and the `writer` server entry sets `codemode: false` — the model wrapped single reads and edits in scripts, chained nothing and spent more tokens — so the tools are direct `writer_<tool>` calls. The chat-bound plugin tools of point 3 are unchanged, and a user-enabled MCP server's entry is never rewritten (its tools become direct calls through the deny).
