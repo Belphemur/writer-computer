@@ -121,3 +121,15 @@ opt-level = "s"
 # Unwind, not abort: features::guard catches a panic at every feature boundary (ADR 2026-11-17
 # "contain feature failures with unwinding panics"). Keep this when merging upstream.
 panic = "unwind"
+# Fat LTO ships from the tag-triggered CI only. The everyday local build (scripts/rebuild.sh)
+# overrides to thin LTO with parallel codegen units; nothing else may slow local builds.
+
+# Fast local and CI test builds: line tables keep panic backtraces at file:line without the
+# full debuginfo that dominates compile and link time, and build scripts and proc-macros run
+# at opt-0 otherwise, so every clean build pays their unoptimized runtime.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.build-override]
+opt-level = 1
+debug = 0
