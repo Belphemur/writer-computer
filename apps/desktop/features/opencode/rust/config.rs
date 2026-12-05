@@ -13,7 +13,7 @@
 //!   `title.rs`, A5). Within one list no rule repeats an action and pattern, and the only denies
 //!   after the allows are the shell patterns a Writer tool replaces: a rule never depends on which
 //!   of two matches wins;
-//! - `mcp.servers.writer`, with codemode left on (U4): the adapter's fragment;
+//! - `mcp.servers.writer`, with codemode off (U4 amended 2026-12-04): the adapter's fragment;
 //! - `instructions` and `skills` as absolute paths: with the project's own config off the vault's
 //!   `AGENTS.md`, `CLAUDE.md` and skill folders load only when listed (spec 4.12).
 //!
@@ -142,6 +142,32 @@ fn deny_skills(agents: &mut Map<String, Value>, table: &ToolTable, names: &[Stri
             if reaches {
                 rules.extend(names.iter().map(|n| rule_json(action, n, "deny")));
             }
+        }
+    }
+}
+
+/// Appends a deny of the codemode tool (`execute`, the table's `Role::Codemode`) on every
+/// resource to every agent whose list reaches it by name or through the wildcard. Denying
+/// `execute` with resource `*` removes Code Mode (OpenCode's docs, Tools > Execute): the tools it
+/// would have reached — Writer's own (the server entry also sets `codemode: false`) and a
+/// user-enabled MCP server's, whatever the entry's own codemode — are then direct
+/// `<server>_<tool>` tools with their own definitions. Why: the model wrapped single reads and
+/// edits in scripts, chained nothing and spent more tokens (U4 amended 2026-12-04, ADR
+/// 2026-11-23). The deny comes last (the last match wins), after the head of the list. An agent
+/// that denies the tool already gets none.
+fn deny_codemode(agents: &mut Map<String, Value>, table: &ToolTable) {
+    let Some(action) = table.name_of(Role::Codemode) else {
+        return;
+    };
+    for def in agents.values_mut() {
+        let Some(rules) = def.get_mut("permissions").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let reaches = rules
+            .iter()
+            .any(|r| (r["action"] == "*" || r["action"] == action) && r["effect"] != "deny");
+        if reaches {
+            rules.push(rule(action, "deny"));
         }
     }
 }
@@ -597,6 +623,7 @@ pub fn build(input: &ConfigInput<'_>) -> Value {
     }
     deny_shell(&mut agents, input.table, &shell_denied);
     deny_skills(&mut agents, input.table, input.skills_denied);
+    deny_codemode(&mut agents, input.table);
     let mut doc = json!({
         "permissions": [rule("*", "ask")],
         "default_agent": AGENT,
@@ -832,8 +859,9 @@ mod tests {
         let skill = table().names_of(Role::Skill)[0];
         let deny = json!({"action": skill, "resource": "old-skill", "effect": "deny"});
         let rules = doc["agents"][AGENT]["permissions"].as_array().unwrap();
-        // the head of the list is untouched and the deny is last (the last match wins)
-        assert_eq!(rules.last().unwrap(), &deny);
+        // the head of the list is untouched and the deny is in it (it wins over the head's ask
+        // for its own action; the codemode deny of U4 amended 2026-12-04 ends the list)
+        assert!(rules.contains(&deny));
         assert!(rules.len() > 2);
         // an agent that denies everything already refuses it, and gets no rule of its own
         let worker = doc["agents"]["worker"]["permissions"].as_array().unwrap();
@@ -881,10 +909,12 @@ mod tests {
             .take_while(|r| r["effect"] == "allow")
             .count();
         assert!(writer[1..=allows].iter().all(|r| r["action"] != "*"));
-        // what follows the allows is only shell denies, so nothing allowed can out-rank them
+        // what follows the allows is only denies — the shell commands a Writer tool replaces,
+        // then the codemode tool (U4 amended 2026-12-04) — so nothing allowed can out-rank them
+        let codemode = table().name_of(Role::Codemode).expect("a codemode row");
         assert!(writer[1 + allows..]
             .iter()
-            .all(|r| r["action"] == "shell" && r["effect"] == "deny"));
+            .all(|r| r["effect"] == "deny" && (r["action"] == "shell" || r["action"] == codemode)));
         for (name, def) in defined(&doc) {
             let mut seen = std::collections::HashSet::new();
             for r in def["permissions"].as_array().unwrap() {
@@ -969,8 +999,11 @@ mod tests {
             .collect();
         let doc = fixture_doc();
         let writer = doc["agents"][AGENT]["permissions"].as_array().unwrap();
+        // the codemode deny (U4 amended 2026-12-04) is appended after the shell denies
+        let codemode = table().name_of(Role::Codemode).expect("a codemode row");
+        assert_eq!(writer.last().unwrap(), &rule_json(codemode, "*", "deny"));
         assert_eq!(
-            &writer[writer.len() - expected.len()..],
+            &writer[writer.len() - expected.len() - 1..writer.len() - 1],
             expected.as_slice()
         );
         for role in ["writer-explorer", "writer-worker"] {
@@ -1177,8 +1210,37 @@ mod tests {
         }
     }
 
+    /// U4 amended (ADR 2026-11-23, 2026-12-04): the primary agent's list ends with the deny of
+    /// the codemode tool on every resource — denying `execute` removes Code Mode (OpenCode's
+    /// docs, Tools > Execute), so Writer's tools and a user-enabled MCP server's are direct
+    /// calls — and no list names the codemode action twice (a role that denies it gets none).
     #[test]
-    fn writers_server_keeps_codemode_and_the_vault_files_are_listed_by_absolute_path() {
+    fn the_primary_agent_denies_the_codemode_tool_and_no_list_names_it_twice() {
+        let doc = fixture_doc();
+        let codemode = table().name_of(Role::Codemode).expect("a codemode row");
+        for (name, def) in doc["agents"].as_object().unwrap() {
+            let Some(rules) = def["permissions"].as_array() else {
+                continue;
+            };
+            let named: Vec<&Value> = rules.iter().filter(|r| r["action"] == codemode).collect();
+            assert!(named.len() <= 1, "{name} names the codemode tool twice");
+            if def["mode"] == "primary" && def["hidden"] != true && !named.is_empty() {
+                assert_eq!(rules.last().unwrap(), named[0]);
+            }
+            for r in named {
+                assert_eq!(r["effect"], "deny", "{name}");
+                assert_eq!(r["resource"], "*", "{name}");
+            }
+        }
+        let writer = doc["agents"][AGENT]["permissions"].as_array().unwrap();
+        assert_eq!(
+            writer.last().unwrap(),
+            &json!({"action": codemode, "resource": "*", "effect": "deny"})
+        );
+    }
+
+    #[test]
+    fn writers_server_has_codemode_off_and_the_vault_files_are_listed_by_absolute_path() {
         let doc = fixture_doc();
         let server = &doc["mcp"]["servers"]["writer"];
         assert_eq!(server["type"], "local");
@@ -1189,7 +1251,9 @@ mod tests {
             server["environment"],
             json!({"WRITER_MCP_NATIVE": "chat-bound", "WRITER_VAULT": "/vault"})
         );
-        assert!(server.get("codemode").is_none());
+        // U4 amended (ADR 2026-11-23, 2026-12-04): Writer's tools are direct `writer_<tool>`
+        // calls, not inner calls of a codemode `execute` script.
+        assert_eq!(server["codemode"], json!(false));
         for path in doc["instructions"]
             .as_array()
             .unwrap()
