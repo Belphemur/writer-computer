@@ -20,14 +20,22 @@ defaults:
     shell: bash
 
 concurrency:
-  group: aur-${{ github.event.release.tag_name || inputs.tag }}
+  # One group for every tag: two releases publishing at once would race the same AUR clone and
+  # push, and the loser would die on a non-fast-forward. Serialized, the second run re-clones and
+  # sees the first's commit.
+  group: aur
   cancel-in-progress: false
 
 jobs:
   publish:
     name: Publish writer-bin
-    # A fork has no AUR package and no secret; a prerelease is not published to the AUR.
-    if: github.repository == 'Belphemur/writer-computer' && !github.event.release.prerelease
+    # A fork has no AUR package and no secret; a prerelease is not published to the AUR; a
+    # workflow_dispatch runs only from the release branch, so the code that holds the key is
+    # always the repository's own release path, never a collaborator's branch.
+    if: >-
+      github.repository == 'Belphemur/writer-computer'
+      && !github.event.release.prerelease
+      && (github.event_name == 'release' || github.ref_name == 'writer-computer-agents')
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:

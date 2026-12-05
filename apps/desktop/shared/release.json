@@ -20,6 +20,12 @@
     },
     { "id": "deb", "platform": "linux-x86_64", "folder": "deb", "suffix": ".deb" },
     { "id": "rpm", "platform": "linux-x86_64", "folder": "rpm", "suffix": ".rpm" },
-    { "id": "pacman", "platform": "linux-x86_64", "folder": "pacman", "suffix": ".pkg.tar.zst" }
+    {
+      "id": "pacman",
+      "platform": "linux-x86_64",
+      "folder": "pacman",
+      "suffix": ".pkg.tar.zst",
+      "skipPrerelease": true
+    }
   ]
 }

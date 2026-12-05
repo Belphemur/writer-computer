@@ -26,6 +26,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -72,7 +73,7 @@ export const PLATFORM_ASSETS = Object.fromEntries(
     return [
       platform,
       {
-        files: mine.map((a) => [a.folder, a.suffix]),
+        files: mine.map((a) => [a.folder, a.suffix, a.id]),
         updater: [updater.folder, updater.suffix],
       },
     ];
@@ -90,6 +91,23 @@ export function parseTag(tag) {
     );
   }
   return { version: m[1], prerelease: m[2] !== undefined };
+}
+
+/** -1, 0 or 1: two dotted versions compared part by part, as numbers and not text. */
+export function compareVersions(a, b) {
+  const [x, y] = [a, b].map((v) => v.split(".").map(Number));
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (x[i] ?? 0) - (y[i] ?? 0);
+    if (d) return Math.sign(d);
+  }
+  return 0;
+}
+
+/** A version's `-rc.1` style suffix, or null. makepkg forbids a hyphen in pkgver, so a version
+ *  with one is a prerelease the pacman package skips — the AUR gets stable releases only. */
+export function prereleaseSuffix(version) {
+  const m = /-(.+)/.exec(version);
+  return m ? m[1] : null;
 }
 
 /** The `[package] version` of a Cargo.toml text. */
@@ -252,9 +270,8 @@ function makepkg(dir, args, { capture = false } = {}) {
   return execFileSync("docker", docker, opts);
 }
 
-/** Repack `debPath` into `outDir`; returns the .pkg.tar.zst's name. */
-function buildPacman(debPath, outDir) {
-  const version = debVersion(debPath);
+/** Repack `debPath` (version `version`) into `outDir`; returns the .pkg.tar.zst's name. */
+function buildPacman(debPath, version, outDir) {
   const deb = basename(debPath);
   const work = mkdtempSync(join(tmpdir(), "writer-pacman-"));
   try {
@@ -294,21 +311,36 @@ async function downloadAsset(url) {
   return Buffer.from(await response.arrayBuffer());
 }
 
-/** The ssh command for the AUR: the workflow's key, and only the AUR host key trusted. */
+/** aur.archlinux.org's ed25519 host key, pinned rather than trusted on first contact. Its
+ *  fingerprint (SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4) is published on the AUR home
+ *  page and archlinux.org/news/aur-migration-new-ssh-hostkeys; a rotated or substituted key fails
+ *  the run, and the constant changes only on purpose. */
+const AUR_HOST_KEY =
+  "aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN";
+
+/** The ssh command for the AUR: the workflow's key, and only the pinned AUR host key trusted. */
 function aurSsh(work, key) {
   const keyFile = join(work, "aur-key");
   writeFileSync(keyFile, key.endsWith("\n") ? key : `${key}\n`, { mode: 0o600 });
   const knownHosts = join(work, "known_hosts");
-  writeFileSync(
-    knownHosts,
-    execFileSync("ssh-keyscan", ["-t", "ed25519", "aur.archlinux.org"], { encoding: "utf8" }),
-  );
+  writeFileSync(knownHosts, `${AUR_HOST_KEY}\n`);
   return {
     ...process.env,
     GIT_SSH_COMMAND:
       `ssh -i "${keyFile}" -o IdentitiesOnly=yes -o BatchMode=yes ` +
       `-o UserKnownHostsFile="${knownHosts}" -o StrictHostKeyChecking=yes`,
   };
+}
+
+/** Throws when the AUR's current pkgver is newer than `version`: a rerun of an older tag must
+ *  not downgrade the package. An empty PKGBUILD (first publish) has nothing to compare. */
+export function noDowngrade(pkgbuild, version) {
+  const published = /^pkgver=(\S+)/m.exec(pkgbuild ?? "")?.[1];
+  if (published && compareVersions(published, version) > 0) {
+    throw new Error(
+      `The AUR already has writer-bin ${published}; refusing to downgrade it to ${version}.`,
+    );
+  }
 }
 
 /** Render writer-bin from the published release's .deb and push it to the AUR. */
@@ -326,15 +358,25 @@ async function publishAur({ tag, repo, token, key }) {
   const debSuffix = RELEASE_ASSETS.deb?.suffix;
   if (!debSuffix) throw new Error("apps/desktop/shared/release.json has no 'deb' asset.");
   const deb = pickReleaseAsset(release.assets, debSuffix);
-  const recipe = renderPkgbuild({
-    version,
-    deb: deb.name,
-    source: deb.browser_download_url,
-    sha256: sha256(await downloadAsset(deb.browser_download_url)),
-  });
-
   const work = mkdtempSync(join(tmpdir(), "writer-aur-"));
   try {
+    // The published .deb is the payload: hash it and pin the recipe to the version inside it, so a
+    // replaced or misplaced asset cannot advertise the tag's version.
+    const debBytes = await downloadAsset(deb.browser_download_url);
+    const debFile = join(work, deb.name);
+    writeFileSync(debFile, debBytes);
+    const payloadVersion = debVersion(debFile);
+    if (payloadVersion !== version) {
+      throw new Error(
+        `The release's ${deb.name} is version ${payloadVersion}, not ${version}: ${tag} has the wrong .deb attached.`,
+      );
+    }
+    const recipe = renderPkgbuild({
+      version,
+      deb: deb.name,
+      source: deb.browser_download_url,
+      sha256: sha256(debBytes),
+    });
     const PKGBUILD = join(work, "PKGBUILD");
     writeFileSync(PKGBUILD, recipe);
     writeFileSync(join(work, ".SRCINFO"), makepkg(work, ["--printsrcinfo"], { capture: true }));
@@ -360,6 +402,8 @@ async function publishAur({ tag, repo, token, key }) {
     }
     copyFileSync(PKGBUILD, join(aur, "PKGBUILD"));
     copyFileSync(join(work, ".SRCINFO"), join(aur, ".SRCINFO"));
+    const cloned = join(aur, "PKGBUILD");
+    noDowngrade(existsSync(cloned) ? readFileSync(cloned, "utf8") : "", version);
     if (!execFileSync("git", ["status", "--porcelain"], { cwd: aur, encoding: "utf8" }).trim()) {
       console.log(`writer-bin ${version}-1 is already on the AUR.`);
       return;
@@ -396,13 +440,16 @@ function only(dir, suffix) {
   return join(dir, names[0]);
 }
 
-/** Copy `platform`'s assets from `bundleDir` into `outDir`; returns the platform descriptor. */
-export function collect(platform, bundleDir, outDir) {
+/** Copy `platform`'s assets from `bundleDir` into `outDir`; returns the platform descriptor.
+ *  A prerelease skips the assets marked `skipPrerelease` (the pacman package: makepkg allows no
+ *  hyphen in pkgver, and the AUR gets stable releases only). */
+export function collect(platform, bundleDir, outDir, { prerelease = false } = {}) {
   const spec = PLATFORM_ASSETS[platform];
   if (!spec)
     throw new Error(`Unknown platform "${platform}" (${Object.keys(PLATFORM_ASSETS).join(", ")}).`);
   mkdirSync(outDir, { recursive: true });
-  for (const [folder, suffix] of spec.files) {
+  for (const [folder, suffix, id] of spec.files) {
+    if (prerelease && RELEASE_ASSETS[id]?.skipPrerelease) continue;
     const file = only(join(bundleDir, folder), suffix);
     copyFileSync(file, join(outDir, basename(file)));
   }
@@ -423,22 +470,14 @@ export function collect(platform, bundleDir, outDir) {
 export function maxGlibc(objdump) {
   const versions = [...objdump.matchAll(/GLIBC_(\d+(?:\.\d+)*)/g)].map((m) => m[1]);
   if (!versions.length) return null;
-  const cmp = (a, b) => {
-    const [x, y] = [a, b].map((v) => v.split(".").map(Number));
-    for (let i = 0; i < Math.max(x.length, y.length); i++) {
-      const d = (x[i] ?? 0) - (y[i] ?? 0);
-      if (d) return d;
-    }
-    return 0;
-  };
-  return versions.reduce((hi, v) => (cmp(v, hi) > 0 ? v : hi));
+  return versions.reduce((hi, v) => (compareVersions(v, hi) > 0 ? v : hi));
 }
 
 /** Throws when the binary's `objdump -T` text needs a glibc newer than `floor`. */
 export function checkGlibc(objdump, floor = RELEASE.glibcFloor) {
   const top = maxGlibc(objdump);
   if (top === null) throw new Error("objdump -T listed no GLIBC_ symbol: is this a Linux binary?");
-  if (maxGlibc(`GLIBC_${floor} GLIBC_${top}`) !== floor) {
+  if (compareVersions(top, floor) > 0) {
     throw new Error(
       `The binary needs glibc ${top}, above the floor ${floor} (apps/desktop/shared/release.json). ` +
         "Raise the floor and the docs that quote it (docs/releasing.md, README) on purpose, or build on an older base.",
@@ -528,7 +567,9 @@ async function main(argv) {
     process.stdout.write(changelogNotes(read("CHANGELOG.md"), a.version));
   } else if (cmd === "collect") {
     need(a, "platform", "out");
-    const d = collect(a.platform, BUNDLE_DIR, resolve(a.out));
+    const d = collect(a.platform, BUNDLE_DIR, resolve(a.out), {
+      prerelease: a.tag ? parseTag(a.tag).prerelease : false,
+    });
     console.log(`collected ${a.platform}: updater asset ${d.asset}`);
   } else if (cmd === "manifest") {
     need(a, "dir", "tag", "repo", "notes");
@@ -545,7 +586,17 @@ async function main(argv) {
     console.log(`glibc: the binary needs ${top}, floor ${RELEASE.glibcFloor}`);
   } else if (cmd === "pacman") {
     const deb = a.deb ? resolve(a.deb) : only(join(BUNDLE_DIR, "deb"), ".deb");
-    console.log(`pacman: ${buildPacman(deb, resolve(a.out ?? join(BUNDLE_DIR, "pacman")))}`);
+    const version = debVersion(deb);
+    if (prereleaseSuffix(version)) {
+      console.log(
+        `pacman: skipped, ${version} is a prerelease (makepkg allows no hyphen in pkgver; ` +
+          "the AUR gets stable releases only)",
+      );
+    } else {
+      console.log(
+        `pacman: ${buildPacman(deb, version, resolve(a.out ?? join(BUNDLE_DIR, "pacman")))}`,
+      );
+    }
   } else if (cmd === "aur") {
     need(a, "tag", "repo");
     await publishAur({

@@ -196,6 +196,22 @@ describe("collect", () => {
     expect(readdirSync(out)).toContain("Writer_0.9.0_aarch64.dmg");
   });
 
+  test("a prerelease skips the pacman asset (makepkg allows no hyphen in pkgver)", () => {
+    const { bundle: b, out } = bundle(linux);
+    expect(release.collect("linux-x86_64", b, out, { prerelease: true })).toEqual({
+      platform: "linux-x86_64",
+      asset: "Writer_0.9.0_amd64.AppImage",
+      signature: "SIG",
+    });
+    expect(readdirSync(out).sort()).toEqual([
+      "Writer-0.9.0-1.x86_64.rpm",
+      "Writer_0.9.0_amd64.AppImage",
+      "Writer_0.9.0_amd64.AppImage.sig",
+      "Writer_0.9.0_amd64.deb",
+      "linux-x86_64.platform.json",
+    ]);
+  });
+
   test("a missing bundle, a missing or empty signature all fail", () => {
     const { "deb/Writer_0.9.0_amd64.deb": _deb, ...noDeb } = linux;
     const a = bundle(noDeb);
@@ -232,6 +248,7 @@ describe("the Arch package recipe", () => {
     expect(release.RELEASE_ASSETS.pacman).toMatchObject({
       folder: "pacman",
       suffix: ".pkg.tar.zst",
+      skipPrerelease: true,
     });
   });
 
@@ -241,6 +258,23 @@ describe("the Arch package recipe", () => {
     );
     expect(release.parseControlVersion("Package: writer\nVersion: 0.9.0-1\n")).toBe("0.9.0-1");
     expect(() => release.parseControlVersion("Package: writer\n")).toThrow(/no Version/);
+  });
+
+  test("compares versions as numbers and reads a prerelease suffix", () => {
+    expect(release.compareVersions("2.9", "2.34")).toBe(-1);
+    expect(release.compareVersions("2.34", "2.34")).toBe(0);
+    expect(release.compareVersions("2.35", "2.34")).toBe(1);
+    expect(release.prereleaseSuffix("0.9.0")).toBeNull();
+    expect(release.prereleaseSuffix("0.9.0-rc.1")).toBe("rc.1");
+  });
+
+  test("refuses to downgrade the AUR, and accepts the same or older pkgver", () => {
+    expect(() => release.noDowngrade("pkgver=0.13.0\npkgrel=1\n", "0.12.0")).toThrow(
+      /already has writer-bin 0\.13\.0.*downgrade.*0\.12\.0/,
+    );
+    expect(() => release.noDowngrade("pkgver=0.12.0\n", "0.13.0")).not.toThrow();
+    expect(() => release.noDowngrade("pkgver=0.13.0\n", "0.13.0")).not.toThrow();
+    expect(() => release.noDowngrade("", "0.13.0")).not.toThrow();
   });
 
   test("picks the one release asset by suffix", () => {
@@ -333,5 +367,13 @@ describe("the one source of release facts", () => {
     expect(read(".github/workflows/release.yml")).not.toContain(release.RELEASE.branch);
     expect(read("scripts/distribute.sh")).not.toContain(release.RELEASE.branch);
     expect(read("scripts/distribute.sh")).not.toContain(release.RELEASE.repo);
+  });
+
+  test("the workflows collect with the tag and keep the AUR publishes serialized", () => {
+    expect(read(".github/workflows/release.yml")).toMatch(/collect --platform .*--tag /);
+    expect(read(".github/workflows/aur-publish.yml")).toContain("group: aur");
+    expect(read(".github/workflows/aur-publish.yml")).toMatch(
+      /github\.ref_name == 'writer-computer-agents'/,
+    );
   });
 });

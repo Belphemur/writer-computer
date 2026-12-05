@@ -129,7 +129,8 @@ jobs:
         # Repacks the .deb into target/release/bundle/pacman in an Arch container: no second build.
         run: node scripts/release.mjs pacman
       - name: Collect the assets
-        run: node scripts/release.mjs collect --platform "${{ matrix.platform }}" --out release-assets
+        # The tag tells collect to skip prerelease-only assets (the pacman package) on a -rc run.
+        run: node scripts/release.mjs collect --platform "${{ matrix.platform }}" --out release-assets --tag "$GITHUB_REF_NAME"
       - uses: actions/upload-artifact@v4.6.2
         with:
           name: assets-${{ matrix.platform }}
