@@ -12,6 +12,7 @@ const ASSETS = {
   appimage: `${BASE}/Writer_0.9.0_amd64.AppImage`,
   deb: `${BASE}/Writer_0.9.0_amd64.deb`,
   rpm: `${BASE}/Writer-0.9.0-1.x86_64.rpm`,
+  pacman: `${BASE}/writer-bin-0.9.0-1-x86_64.pkg.tar.zst`,
   releases: PAGE,
 };
 
@@ -35,6 +36,10 @@ const payload = {
     { name: "Writer_0.9.0_amd64.AppImage", browser_download_url: ASSETS.appimage },
     { name: "Writer_0.9.0_amd64.deb", browser_download_url: ASSETS.deb },
     { name: "Writer-0.9.0-1.x86_64.rpm", browser_download_url: ASSETS.rpm },
+    {
+      name: "writer-bin-0.9.0-1-x86_64.pkg.tar.zst",
+      browser_download_url: ASSETS.pacman,
+    },
   ],
 };
 
@@ -56,6 +61,7 @@ describe("parseLatestRelease", () => {
       ["appimage", ".AppImage"],
       ["deb", ".deb"],
       ["rpm", ".rpm"],
+      ["pacman", ".pkg.tar.zst"],
     ] as const) {
       const assets = payload.assets.filter((a) => !a.name.endsWith(suffix));
       expect(parseLatestRelease({ ...payload, assets })?.assets).toEqual({
@@ -80,6 +86,7 @@ describe("parseLatestRelease", () => {
       appimage: RELEASES,
       deb: RELEASES,
       rpm: RELEASES,
+      pacman: RELEASES,
       releases: RELEASES,
     });
     expect(parseLatestRelease({ ...payload, assets: [] })?.assets.mac).toBe(PAGE);
@@ -115,6 +122,7 @@ describe("build-time fallback", () => {
       appimage: RELEASES,
       deb: RELEASES,
       rpm: RELEASES,
+      pacman: RELEASES,
       releases: RELEASES,
     });
     expect(LATEST_RELEASE_URL).toBe(
@@ -132,6 +140,7 @@ describe("build-time fallback", () => {
       appimage: ".AppImage",
       deb: ".deb",
       rpm: ".rpm",
+      pacman: ".pkg.tar.zst",
     });
   });
 });

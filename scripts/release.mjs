@@ -12,18 +12,44 @@
 //                                     then deletes, so DIR holds only release assets); fails when
 //                                     a required platform is missing
 //   glibc    --binary FILE            fails when FILE needs a newer glibc than the floor
+//   pacman   [--deb FILE] [--out DIR]  repack the built .deb into writer-bin's .pkg.tar.zst
+//   aur      --tag T --repo OWNER/NAME [--token T]
+//                                     render writer-bin from the published release's .deb and push
+//                                     it to the AUR (the key is AUR_SSH_PRIVATE_KEY)
 //
 // The repository, the branch, the asset names and the glibc floor are facts of
 // apps/desktop/shared/release.json, read here and by the website, the updater test and distribute.sh.
+// The Arch package's one recipe is packaging/arch/PKGBUILD.in, rendered here for both consumers.
 //
 // Every function throws an Error whose message says what to fix; the CLI prints it and exits 1.
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const TAURI_DIR = join(ROOT, "apps/desktop/src-tauri");
+const BUNDLE_DIR = join(
+  process.env.CARGO_TARGET_DIR ?? join(TAURI_DIR, "target"),
+  "release/bundle",
+);
+
+/** The Arch package's one recipe; `renderPkgbuild` fills it for a release asset and for the AUR. */
+const PKGBUILD_TEMPLATE = readFileSync(join(ROOT, "packaging/arch/PKGBUILD.in"), "utf8");
+
+/** The image makepkg runs in when the host has none (CI is Ubuntu, not Arch). */
+const MAKEPKG_IMAGE = "archlinux:base-devel";
 
 /** The release facts every consumer reads (repository, branch, assets, glibc floor). */
 export const RELEASE = JSON.parse(
@@ -32,6 +58,9 @@ export const RELEASE = JSON.parse(
 
 /** Platforms a release must carry, by the key `latest.json` uses. */
 export const REQUIRED_PLATFORMS = [...new Set(RELEASE.assets.map((a) => a.platform))];
+
+/** The shared file's assets by id (the `deb` one is the pacman package's source). */
+export const RELEASE_ASSETS = Object.fromEntries(RELEASE.assets.map((a) => [a.id, a]));
 
 /**
  * Per platform: the files that become release assets, as [bundle folder, suffix] and which of them
@@ -44,7 +73,7 @@ export const PLATFORM_ASSETS = Object.fromEntries(
     return [
       platform,
       {
-        files: mine.map((a) => [a.folder, a.suffix]),
+        files: mine.map((a) => [a.folder, a.suffix, a.id]),
         updater: [updater.folder, updater.suffix],
       },
     ];
@@ -62,6 +91,23 @@ export function parseTag(tag) {
     );
   }
   return { version: m[1], prerelease: m[2] !== undefined };
+}
+
+/** -1, 0 or 1: two dotted versions compared part by part, as numbers and not text. */
+export function compareVersions(a, b) {
+  const [x, y] = [a, b].map((v) => v.split(".").map(Number));
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (x[i] ?? 0) - (y[i] ?? 0);
+    if (d) return Math.sign(d);
+  }
+  return 0;
+}
+
+/** A version's `-rc.1` style suffix, or null. makepkg forbids a hyphen in pkgver, so a version
+ *  with one is a prerelease the pacman package skips — the AUR gets stable releases only. */
+export function prereleaseSuffix(version) {
+  const m = /-(.+)/.exec(version);
+  return m ? m[1] : null;
 }
 
 /** The `[package] version` of a Cargo.toml text. */
@@ -122,6 +168,264 @@ export function changelogNotes(changelog, version) {
   return notes;
 }
 
+/** Fill the one PKGBUILD template. `source` is a URL (the AUR) or the local .deb's name. */
+export function renderPkgbuild({ version, deb, source, sha256 }) {
+  const values = { "@VERSION@": version, "@DEB@": deb, "@SOURCE@": source, "@SHA256@": sha256 };
+  let text = PKGBUILD_TEMPLATE;
+  for (const [placeholder, value] of Object.entries(values)) {
+    text = text.replaceAll(placeholder, () => value);
+  }
+  const left = /@[A-Z]+@/.exec(text);
+  if (left) throw new Error(`The PKGBUILD template still has ${left[0]} after rendering.`);
+  return text;
+}
+
+/** The SHA-256 of a file's bytes or a Buffer, hex: what the PKGBUILD's sha256sums carries. */
+export function sha256(data) {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+/** The `Version:` line of a .deb control file. */
+export function parseControlVersion(control) {
+  const m = /^Version:\s*(\S+)\s*$/m.exec(control);
+  if (!m) throw new Error("The .deb's control file has no Version.");
+  return m[1];
+}
+
+/** The `Version:` of a .deb, read through ar and tar (on Ubuntu and Arch alike). */
+export function debVersion(debPath) {
+  const members = execFileSync("ar", ["t", debPath], { encoding: "utf8" }).trim().split("\n");
+  const control = members.find((m) => m.startsWith("control.tar."));
+  if (!control) throw new Error(`${debPath} has no control.tar.*: is it a .deb?`);
+  const flag = { ".gz": "-z", ".xz": "-J", ".bz2": "-j", ".zst": "--zstd" }[
+    control.slice(control.lastIndexOf("."))
+  ];
+  if (!flag) throw new Error(`Unsupported control compression in ${debPath}: ${control}`);
+  const tar = execFileSync("ar", ["p", debPath, control]);
+  return parseControlVersion(
+    execFileSync("tar", [flag, "-xO", "control"], { input: tar, encoding: "utf8" }),
+  );
+}
+
+/** The one release asset whose name ends in `suffix`; zero or several is an error. */
+export function pickReleaseAsset(assets, suffix) {
+  const found = (Array.isArray(assets) ? assets : []).filter(
+    (a) => typeof a?.name === "string" && a.name.endsWith(suffix),
+  );
+  if (found.length !== 1) {
+    throw new Error(`Expected exactly one *${suffix} release asset, found ${found.length}.`);
+  }
+  const asset = found[0];
+  if (typeof asset.browser_download_url !== "string" || !asset.browser_download_url) {
+    throw new Error(`The *${suffix} release asset has no download URL.`);
+  }
+  return asset;
+}
+
+/** Whether `name` is on PATH. */
+function hasCommand(name) {
+  try {
+    execFileSync("sh", ["-c", `command -v ${name}`], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Run makepkg in `dir`: natively where it exists (Arch), else in archlinux:base-devel with the
+ * caller's uid so the mounted folder stays writable. makepkg refuses root, so neither do we.
+ */
+function makepkg(dir, args, { capture = false } = {}) {
+  if (typeof process.getuid !== "function") {
+    throw new Error("Building the Arch package needs Linux (makepkg) or Docker on Linux.");
+  }
+  if (process.getuid() === 0) {
+    throw new Error("makepkg refuses to run as root: run this as your user.");
+  }
+  const opts = capture ? { encoding: "utf8" } : { stdio: "inherit" };
+  if (hasCommand("makepkg")) {
+    return execFileSync("makepkg", args, { cwd: dir, ...opts });
+  }
+  if (!hasCommand("docker")) {
+    throw new Error(
+      "makepkg is not installed and Docker is not available: run this on Arch or install Docker.",
+    );
+  }
+  const docker = [
+    "run",
+    "--rm",
+    "-v",
+    `${dir}:/work`,
+    "-w",
+    "/work",
+    "--user",
+    `${process.getuid()}:${process.getgid()}`,
+    "-e",
+    "HOME=/tmp",
+    MAKEPKG_IMAGE,
+    "makepkg",
+    ...args,
+  ];
+  return execFileSync("docker", docker, opts);
+}
+
+/** Repack `debPath` (version `version`) into `outDir`; returns the .pkg.tar.zst's name. */
+function buildPacman(debPath, version, outDir) {
+  const deb = basename(debPath);
+  const work = mkdtempSync(join(tmpdir(), "writer-pacman-"));
+  try {
+    writeFileSync(
+      join(work, "PKGBUILD"),
+      renderPkgbuild({ version, deb, source: deb, sha256: sha256(readFileSync(debPath)) }),
+    );
+    copyFileSync(debPath, join(work, deb));
+    makepkg(work, ["--noconfirm", "--clean", "--nodeps"]);
+    const built = only(work, ".pkg.tar.zst");
+    rmSync(outDir, { recursive: true, force: true });
+    mkdirSync(outDir, { recursive: true });
+    copyFileSync(built, join(outDir, basename(built)));
+    return basename(built);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
+/** A published release's JSON, with the workflow token when there is one. */
+async function githubRelease(repo, tag, token) {
+  const url = `https://api.github.com/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`;
+  const response = await fetch(url, {
+    headers: {
+      Accept: "application/vnd.github+json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+  });
+  if (!response.ok) throw new Error(`GitHub answered ${response.status} for ${url}.`);
+  return response.json();
+}
+
+/** An asset's bytes. */
+async function downloadAsset(url) {
+  const response = await fetch(url, { redirect: "follow" });
+  if (!response.ok) throw new Error(`GitHub answered ${response.status} downloading ${url}.`);
+  return Buffer.from(await response.arrayBuffer());
+}
+
+/** aur.archlinux.org's ed25519 host key, pinned rather than trusted on first contact. Its
+ *  fingerprint (SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4) is published on the AUR home
+ *  page and archlinux.org/news/aur-migration-new-ssh-hostkeys; a rotated or substituted key fails
+ *  the run, and the constant changes only on purpose. */
+const AUR_HOST_KEY =
+  "aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN";
+
+/** The ssh command for the AUR: the workflow's key, and only the pinned AUR host key trusted. */
+function aurSsh(work, key) {
+  const keyFile = join(work, "aur-key");
+  writeFileSync(keyFile, key.endsWith("\n") ? key : `${key}\n`, { mode: 0o600 });
+  const knownHosts = join(work, "known_hosts");
+  writeFileSync(knownHosts, `${AUR_HOST_KEY}\n`);
+  return {
+    ...process.env,
+    GIT_SSH_COMMAND:
+      `ssh -i "${keyFile}" -o IdentitiesOnly=yes -o BatchMode=yes ` +
+      `-o UserKnownHostsFile="${knownHosts}" -o StrictHostKeyChecking=yes`,
+  };
+}
+
+/** Throws when the AUR's current pkgver is newer than `version`: a rerun of an older tag must
+ *  not downgrade the package. An empty PKGBUILD (first publish) has nothing to compare. */
+export function noDowngrade(pkgbuild, version) {
+  const published = /^pkgver=(\S+)/m.exec(pkgbuild ?? "")?.[1];
+  if (published && compareVersions(published, version) > 0) {
+    throw new Error(
+      `The AUR already has writer-bin ${published}; refusing to downgrade it to ${version}.`,
+    );
+  }
+}
+
+/** Render writer-bin from the published release's .deb and push it to the AUR. */
+async function publishAur({ tag, repo, token, key }) {
+  const { version, prerelease } = parseTag(tag);
+  if (repo !== RELEASE.repo) {
+    throw new Error(`writer-bin belongs to ${RELEASE.repo}; refusing to publish from ${repo}.`);
+  }
+  if (prerelease) throw new Error(`The AUR gets stable releases only: ${tag} is a prerelease.`);
+  if (!key) throw new Error("AUR_SSH_PRIVATE_KEY is not set (docs/releasing.md).");
+  const release = await githubRelease(repo, tag, token);
+  if (release.draft) throw new Error(`${tag} is still a draft: publish it on GitHub first.`);
+  if (release.prerelease)
+    throw new Error(`The AUR gets stable releases only: ${tag} is a prerelease.`);
+  const debSuffix = RELEASE_ASSETS.deb?.suffix;
+  if (!debSuffix) throw new Error("apps/desktop/shared/release.json has no 'deb' asset.");
+  const deb = pickReleaseAsset(release.assets, debSuffix);
+  const work = mkdtempSync(join(tmpdir(), "writer-aur-"));
+  try {
+    // The published .deb is the payload: hash it and pin the recipe to the version inside it, so a
+    // replaced or misplaced asset cannot advertise the tag's version.
+    const debBytes = await downloadAsset(deb.browser_download_url);
+    const debFile = join(work, deb.name);
+    writeFileSync(debFile, debBytes);
+    const payloadVersion = debVersion(debFile);
+    if (payloadVersion !== version) {
+      throw new Error(
+        `The release's ${deb.name} is version ${payloadVersion}, not ${version}: ${tag} has the wrong .deb attached.`,
+      );
+    }
+    const recipe = renderPkgbuild({
+      version,
+      deb: deb.name,
+      source: deb.browser_download_url,
+      sha256: sha256(debBytes),
+    });
+    const PKGBUILD = join(work, "PKGBUILD");
+    writeFileSync(PKGBUILD, recipe);
+    writeFileSync(join(work, ".SRCINFO"), makepkg(work, ["--printsrcinfo"], { capture: true }));
+    const aur = join(work, "aur");
+    const env = aurSsh(work, key);
+    try {
+      execFileSync(
+        "git",
+        [
+          "-c",
+          "init.defaultBranch=master",
+          "clone",
+          "ssh://aur@aur.archlinux.org/writer-bin.git",
+          aur,
+        ],
+        { stdio: "inherit", env },
+      );
+    } catch {
+      throw new Error(
+        "Could not clone ssh://aur@aur.archlinux.org/writer-bin.git: check that the AUR_SSH_PRIVATE_KEY " +
+          "public half is on the aur.archlinux.org account that owns writer-bin (docs/releasing.md).",
+      );
+    }
+    copyFileSync(PKGBUILD, join(aur, "PKGBUILD"));
+    copyFileSync(join(work, ".SRCINFO"), join(aur, ".SRCINFO"));
+    const cloned = join(aur, "PKGBUILD");
+    noDowngrade(existsSync(cloned) ? readFileSync(cloned, "utf8") : "", version);
+    if (!execFileSync("git", ["status", "--porcelain"], { cwd: aur, encoding: "utf8" }).trim()) {
+      console.log(`writer-bin ${version}-1 is already on the AUR.`);
+      return;
+    }
+    const git = (...args) => execFileSync("git", args, { cwd: aur, stdio: "inherit", env });
+    git("add", "PKGBUILD", ".SRCINFO");
+    git(
+      "-c",
+      "user.name=Writer Release",
+      "-c",
+      "user.email=writer@writer.computer",
+      "commit",
+      "-m",
+      `writer-bin ${version}-1`,
+    );
+    git("push", "origin", "master");
+    console.log(`published writer-bin ${version}-1 to the AUR.`);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
 /** The one file in `dir` ending in `suffix`; zero or several is an error naming the folder. */
 function only(dir, suffix) {
   let names = [];
@@ -136,13 +440,16 @@ function only(dir, suffix) {
   return join(dir, names[0]);
 }
 
-/** Copy `platform`'s assets from `bundleDir` into `outDir`; returns the platform descriptor. */
-export function collect(platform, bundleDir, outDir) {
+/** Copy `platform`'s assets from `bundleDir` into `outDir`; returns the platform descriptor.
+ *  A prerelease skips the assets marked `skipPrerelease` (the pacman package: makepkg allows no
+ *  hyphen in pkgver, and the AUR gets stable releases only). */
+export function collect(platform, bundleDir, outDir, { prerelease = false } = {}) {
   const spec = PLATFORM_ASSETS[platform];
   if (!spec)
     throw new Error(`Unknown platform "${platform}" (${Object.keys(PLATFORM_ASSETS).join(", ")}).`);
   mkdirSync(outDir, { recursive: true });
-  for (const [folder, suffix] of spec.files) {
+  for (const [folder, suffix, id] of spec.files) {
+    if (prerelease && RELEASE_ASSETS[id]?.skipPrerelease) continue;
     const file = only(join(bundleDir, folder), suffix);
     copyFileSync(file, join(outDir, basename(file)));
   }
@@ -163,22 +470,14 @@ export function collect(platform, bundleDir, outDir) {
 export function maxGlibc(objdump) {
   const versions = [...objdump.matchAll(/GLIBC_(\d+(?:\.\d+)*)/g)].map((m) => m[1]);
   if (!versions.length) return null;
-  const cmp = (a, b) => {
-    const [x, y] = [a, b].map((v) => v.split(".").map(Number));
-    for (let i = 0; i < Math.max(x.length, y.length); i++) {
-      const d = (x[i] ?? 0) - (y[i] ?? 0);
-      if (d) return d;
-    }
-    return 0;
-  };
-  return versions.reduce((hi, v) => (cmp(v, hi) > 0 ? v : hi));
+  return versions.reduce((hi, v) => (compareVersions(v, hi) > 0 ? v : hi));
 }
 
 /** Throws when the binary's `objdump -T` text needs a glibc newer than `floor`. */
 export function checkGlibc(objdump, floor = RELEASE.glibcFloor) {
   const top = maxGlibc(objdump);
   if (top === null) throw new Error("objdump -T listed no GLIBC_ symbol: is this a Linux binary?");
-  if (maxGlibc(`GLIBC_${floor} GLIBC_${top}`) !== floor) {
+  if (compareVersions(top, floor) > 0) {
     throw new Error(
       `The binary needs glibc ${top}, above the floor ${floor} (apps/desktop/shared/release.json). ` +
         "Raise the floor and the docs that quote it (docs/releasing.md, README) on purpose, or build on an older base.",
@@ -250,7 +549,7 @@ function need(a, ...names) {
   for (const n of names) if (!a[n]) throw new Error(`Missing --${n}`);
 }
 
-function main(argv) {
+async function main(argv) {
   const [cmd, ...rest] = argv;
   const a = args(rest);
   const read = (p) => readFileSync(join(ROOT, p), "utf8");
@@ -268,11 +567,9 @@ function main(argv) {
     process.stdout.write(changelogNotes(read("CHANGELOG.md"), a.version));
   } else if (cmd === "collect") {
     need(a, "platform", "out");
-    const bundle = join(
-      process.env.CARGO_TARGET_DIR ?? join(TAURI_DIR, "target"),
-      "release/bundle",
-    );
-    const d = collect(a.platform, bundle, resolve(a.out));
+    const d = collect(a.platform, BUNDLE_DIR, resolve(a.out), {
+      prerelease: a.tag ? parseTag(a.tag).prerelease : false,
+    });
     console.log(`collected ${a.platform}: updater asset ${d.asset}`);
   } else if (cmd === "manifest") {
     need(a, "dir", "tag", "repo", "notes");
@@ -287,18 +584,37 @@ function main(argv) {
     need(a, "binary");
     const top = checkGlibc(execFileSync("objdump", ["-T", a.binary], { encoding: "utf8" }));
     console.log(`glibc: the binary needs ${top}, floor ${RELEASE.glibcFloor}`);
+  } else if (cmd === "pacman") {
+    const deb = a.deb ? resolve(a.deb) : only(join(BUNDLE_DIR, "deb"), ".deb");
+    const version = debVersion(deb);
+    if (prereleaseSuffix(version)) {
+      console.log(
+        `pacman: skipped, ${version} is a prerelease (makepkg allows no hyphen in pkgver; ` +
+          "the AUR gets stable releases only)",
+      );
+    } else {
+      console.log(
+        `pacman: ${buildPacman(deb, version, resolve(a.out ?? join(BUNDLE_DIR, "pacman")))}`,
+      );
+    }
+  } else if (cmd === "aur") {
+    need(a, "tag", "repo");
+    await publishAur({
+      tag: a.tag,
+      repo: a.repo,
+      token: a.token ?? process.env.GITHUB_TOKEN,
+      key: process.env.AUR_SSH_PRIVATE_KEY,
+    });
   } else {
     throw new Error(
-      "Usage: release.mjs check|notes|collect|manifest|glibc (see the header of this file)",
+      "Usage: release.mjs check|notes|collect|manifest|glibc|pacman|aur (see the header of this file)",
     );
   }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try {
-    main(process.argv.slice(2));
-  } catch (err) {
+  main(process.argv.slice(2)).catch((err) => {
     console.error(`error: ${err.message}`);
-    process.exit(1);
-  }
+    process.exitCode = 1;
+  });
 }

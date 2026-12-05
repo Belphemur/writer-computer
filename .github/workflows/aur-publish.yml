@@ -1,0 +1,59 @@
+name: AUR
+
+# writer-bin, the Arch package, follows a published release: its recipe is rendered from the
+# release's .deb (never a second Writer build) and pushed to the AUR. A draft has no download URL,
+# so this runs on `release: published`, not on the tag. Prereleases are not published to the AUR.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag to publish (v0.13.0)
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  # One group for every tag: two releases publishing at once would race the same AUR clone and
+  # push, and the loser would die on a non-fast-forward. Serialized, the second run re-clones and
+  # sees the first's commit.
+  group: aur
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish writer-bin
+    # A fork has no AUR package and no secret; a prerelease is not published to the AUR; a
+    # workflow_dispatch runs only from the release branch, so the code that holds the key is
+    # always the repository's own release path, never a collaborator's branch.
+    if: >-
+      github.repository == 'Belphemur/writer-computer'
+      && !github.event.release.prerelease
+      && (github.event_name == 'release' || github.ref_name == 'writer-computer-agents')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: actions/setup-node@v4.4.0
+        with:
+          node-version: 22
+      - name: The AUR key is configured
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "::error::The secret AUR_SSH_PRIVATE_KEY is not set (docs/releasing.md)."
+            exit 1
+          fi
+      - name: Publish
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: node scripts/release.mjs aur --tag "$TAG" --repo "$GITHUB_REPOSITORY" --token "$GITHUB_TOKEN"

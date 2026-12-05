@@ -32,31 +32,32 @@ The workflow rejects a tag that is not `v<version>` of the version files, or who
 
 ## 4. Review the draft
 
-The workflow's jobs: **Check the tag** (tag, version files, branch, changelog section, signing key secret), **Build** for each platform in parallel, **Draft release**. Expect roughly an hour. Open the draft URL from the run summary and confirm the assets: one file per entry of `assets` in [`apps/desktop/shared/release.json`](../apps/desktop/shared/release.json) (the updater ones with a `.sig`), and `latest.json` naming `darwin-aarch64` and `linux-x86_64`. Nothing else should be there.
+The workflow's jobs: **Check the tag** (tag, version files, branch, changelog section, signing key secret), **Build** for each platform in parallel, **Draft release**. Expect roughly an hour. Open the draft URL from the run summary and confirm the assets: one file per entry of `assets` in [`apps/desktop/shared/release.json`](../apps/desktop/shared/release.json) (the updater ones with a `.sig`; the `pacman` one is the `.deb` repacked, never a second build), and `latest.json` naming `darwin-aarch64` and `linux-x86_64`. Nothing else should be there.
 
 Edit the notes on GitHub if you want, then **Publish release**. Until you do, the in-app updater and the website's download button do not see it (the `latest` endpoint skips drafts and pre-releases).
 
 ## 5. Verify
 
 - `https://github.com/Belphemur/writer-computer/releases/latest/download/latest.json` resolves to the new version.
-- An installed older build (AppImage or macOS app) offers the update at next launch and verifies its signature. A macOS `writer` link made before 0.9.0 is broken (the binary is now `writer-desktop`): Settings > Command line says so, and Install repairs it. A `.deb`/`.rpm` install shows "Update available" with a download link instead of installing.
+- An installed older build (AppImage or macOS app) offers the update at next launch and verifies its signature. A macOS `writer` link made before 0.9.0 is broken (the binary is now `writer-desktop`): Settings > Command line says so, and Install repairs it. A `.deb`/`.rpm`/`pacman` install shows "Update available" with a download link instead of installing. Publishing the release also triggers [`aur-publish.yml`](../.github/workflows/aur-publish.yml), which pushes `writer-bin` to the AUR (see "Arch package" below); check that run is green.
 
 ## Secrets and settings
 
 Repository secrets (Settings > Secrets and variables > Actions); no secret ever appears in the repository or a log:
 
-| Secret                                                                                                                     | Needed             | What                                                                                                                             |
-| -------------------------------------------------------------------------------------------------------------------------- | ------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
-| `TAURI_SIGNING_PRIVATE_KEY`                                                                                                | yes                | The updater key (`~/.tauri/` on the maintainer's machine); its public half is `plugins.updater.pubkey` in `tauri.conf.json`.     |
-| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`                                                                                       | if the key has one | Its password; leave unset for a passwordless key.                                                                                |
-| `WRITER_POSTHOG_KEY`                                                                                                       | no                 | Without it the build has telemetry off ([telemetry.md](./telemetry.md)).                                                         |
-| `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | no                 | All six together switch macOS from ad-hoc signing to Developer ID signing and notarization. Any missing and the build is ad-hoc. |
+| Secret                                                                                                                     | Needed             | What                                                                                                                                                                        |
+| -------------------------------------------------------------------------------------------------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TAURI_SIGNING_PRIVATE_KEY`                                                                                                | yes                | The updater key (`~/.tauri/` on the maintainer's machine); its public half is `plugins.updater.pubkey` in `tauri.conf.json`.                                                |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`                                                                                       | if the key has one | Its password; leave unset for a passwordless key.                                                                                                                           |
+| `WRITER_POSTHOG_KEY`                                                                                                       | no                 | Without it the build has telemetry off ([telemetry.md](./telemetry.md)).                                                                                                    |
+| `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | no                 | All six together switch macOS from ad-hoc signing to Developer ID signing and notarization. Any missing and the build is ad-hoc.                                            |
+| `AUR_SSH_PRIVATE_KEY`                                                                                                      | for the AUR        | The private key whose public half is on the maintainer's aur.archlinux.org account (see "Arch package"). Without it the AUR workflow fails, after the release is published. |
 
 **Ad-hoc macOS.** Until the Developer ID secrets exist the DMG is not notarized: the first launch needs right-click > Open (or `xattr -d com.apple.quarantine /Applications/Writer.app`). Say so in the release notes.
 
 ## Linux requirements
 
-Every Linux package (AppImage, `.deb`, `.rpm`) is built on Ubuntu 26.04, so the binary links that release's glibc: it runs on glibc 2.43 or newer (the Ubuntu 26.04 era) and needs WebKitGTK 2.40 or newer at run time. An older distribution cannot use any of them: the `.deb`/`.rpm` do not help, they carry the same binary. A build step prints the highest `GLIBC_` symbol the binary needs (`scripts/release.mjs glibc`, `objdump -T`) and fails when it is above `glibcFloor` in [`apps/desktop/shared/release.json`](../apps/desktop/shared/release.json), the one place the floor is kept; raising it is a decision, and this section and the README's Install list change with it. Supporting older distributions means building on an older base, which is not planned.
+Every Linux package (AppImage, `.deb`, `.rpm`, `pacman`) is built on Ubuntu 26.04, so the binary links that release's glibc: it runs on glibc 2.43 or newer (the Ubuntu 26.04 era) and needs WebKitGTK 2.40 or newer at run time. An older distribution cannot use any of them: the `.deb`/`.rpm`/`pacman` do not help, they carry the same binary. A build step prints the highest `GLIBC_` symbol the binary needs (`scripts/release.mjs glibc`, `objdump -T`) and fails when it is above `glibcFloor` in [`apps/desktop/shared/release.json`](../apps/desktop/shared/release.json), the one place the floor is kept; raising it is a decision, and this section and the README's Install list change with it. Supporting older distributions means building on an older base, which is not planned.
 
 ## The shared release file
 
@@ -64,7 +65,20 @@ Every Linux package (AppImage, `.deb`, `.rpm`) is built on Ubuntu 26.04, so the 
 
 ## Package scripts
 
-The `.deb`/`.rpm` post-install script (`src-tauri/linux/post-install.sh`) links `/usr/bin/writer` to `writer-desktop` only when that name is free or already our link; `apps/desktop/tests/linux-package-scripts.test.ts` runs it against a temporary folder. CI checks that the built packages carry it. Installing a real package on a real distribution (including over a foreign `writer`) is a manual check: `bash scripts/linux-container.sh bundle`, then `dpkg -i` in a container.
+The `.deb`/`.rpm` post-install script (`src-tauri/linux/post-install.sh`) links `/usr/bin/writer` to `writer-desktop` only when that name is free or already our link; `apps/desktop/tests/linux-package-scripts.test.ts` runs it against a temporary folder. CI checks that the built packages carry it. The pacman package recreates the same link in its `package()` (no install script). Installing a real package on a real distribution (including over a foreign `writer`) is a manual check: `bash scripts/linux-container.sh bundle`, then `dpkg -i` in a container.
+
+## Arch package (pacman and the AUR)
+
+`writer-bin` is the Arch package: a repack of the release's `.deb`, never a second Writer build (ADR [2026-12-04](./decisions/2026-12-04-ship-a-pacman-package-and-publish-writer-bin-to-the-aur.md)). One recipe, [`packaging/arch/PKGBUILD.in`](../packaging/arch/PKGBUILD.in), is rendered by `scripts/release.mjs` for both consumers.
+
+- **Release asset.** The Linux job runs `node scripts/release.mjs pacman` after `tauri build`. It reads the `.deb`'s `Version:` (through `ar` and `tar`), copies the `.deb` beside the recipe, runs `makepkg --noconfirm --clean --nodeps` (natively on Arch, else in `archlinux:base-devel` with Docker) and leaves `writer-bin-<version>-1-x86_64.pkg.tar.zst` in `target/release/bundle/pacman/`, which `collect` uploads. Arch users download it on the website ("Arch Linux").
+- **AUR.** `aur-publish.yml` runs on `release: published` (a draft has no downloadable `.deb`) and from `workflow_dispatch` with a `tag` input — dispatch it from `writer-computer-agents`; other refs are skipped. One concurrency group serializes AUR publishes. `node scripts/release.mjs aur` checks the release's `.deb` is the tag's version, hashes it, renders `PKGBUILD` with the asset URL as `source`, writes `.SRCINFO` with `makepkg --printsrcinfo`, clones `ssh://aur@aur.archlinux.org/writer-bin.git` (host key pinned to the AUR's published ed25519 fingerprint), refuses to downgrade a newer published package, and pushes `master` only when something changed. Prereleases and forks are skipped.
+- **One-time setup** (before the first automated push; the workflow fails with this guidance until it is done):
+  1. Generate a dedicated, passphrase-less key (CI cannot type one): `ssh-keygen -t ed25519 -C writer-aur -f ~/.ssh/writer-aur`.
+  2. Add the `.pub` to your [aur.archlinux.org](https://aur.archlinux.org) account's SSH keys.
+  3. Put the private key in the `AUR_SSH_PRIVATE_KEY` repository secret.
+
+  The first push creates the `writer-bin` package (cloning a package that does not exist yet returns an empty repository). Re-running `aur-publish.yml` is safe: an unchanged package makes no commit.
 
 ## When things go wrong
 
@@ -88,4 +102,4 @@ Pre-flight: it refuses unless you are on `writer-computer-agents` with a clean t
 
 ## Not covered
 
-Windows, aarch64 Linux (the website sends such visitors to the releases page), Flatpak, an apt/dnf repository, rolling back a published release (escalate to the maintainer).
+Windows, aarch64 Linux (the website sends such visitors to the releases page), Flatpak, an apt/dnf repository, an official Arch repository (only the AUR), rolling back a published release (escalate to the maintainer).
