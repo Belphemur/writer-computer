@@ -263,9 +263,10 @@ export function buildTabMenuItemsSpec(
 export async function showTabContextMenu(
   spec: TabMenuItemSpec[],
   filePath: string | null,
+  at?: MenuPoint,
 ): Promise<void> {
   const extra = filePath ? await contributedMenuItems("editor-tab", filePath) : [];
-  await showNativeContextMenu(withContributedItems(spec, extra));
+  await showNativeContextMenu(withContributedItems(spec, extra), at);
 }
 
 // -- Document title menu --
@@ -297,6 +298,25 @@ export function buildTitleMenuItemsSpec(
 }
 
 // -- Shared popup helper --
+
+/** Where a native menu opens, in window (client) coordinates. GTK cannot report the pointer on
+ *  Wayland, so every context menu passes where it was opened; a menu with no point opens mid-window
+ *  there. */
+export interface MenuPoint {
+  x: number;
+  y: number;
+}
+
+/** The point of a click: a right click opens its menu exactly under the pointer. */
+export function menuPointFromEvent(event: { clientX: number; clientY: number }): MenuPoint {
+  return { x: event.clientX, y: event.clientY };
+}
+
+/** The point under an element: a menu opened by a button hangs off its bottom-left corner. */
+export function menuPointBelow(el: Element): MenuPoint {
+  const rect = el.getBoundingClientRect();
+  return { x: rect.left, y: rect.bottom };
+}
 
 export type MenuItemSpec =
   | {
@@ -342,10 +362,7 @@ async function buildMenuItems(
   );
 }
 
-export async function showNativeContextMenu(
-  spec: MenuItemSpec[],
-  at?: { x: number; y: number },
-): Promise<void> {
+export async function showNativeContextMenu(spec: MenuItemSpec[], at?: MenuPoint): Promise<void> {
   const items = await buildMenuItems(spec);
   const menu = await Menu.new({ items });
   if (at) {

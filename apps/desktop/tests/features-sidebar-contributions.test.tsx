@@ -13,9 +13,9 @@ vi.mock("@/lib/logger", () => ({
   logger: { error: vi.fn(), log: vi.fn() },
   describeError: (e: unknown) => ({ message: String(e) }),
 }));
-const showNativeContextMenu = vi.fn(async (_spec: unknown) => {});
+const showNativeContextMenu = vi.fn(async (_spec: unknown, _at?: unknown) => {});
 vi.mock("../src/components/editor-area/editor-context-menu", () => ({
-  showNativeContextMenu: (spec: unknown) => showNativeContextMenu(spec),
+  showNativeContextMenu: (spec: unknown, at?: unknown) => showNativeContextMenu(spec, at),
 }));
 vi.mock("../src/components/sidebar/file-browser", () => ({
   FileBrowser: () => <div data-testid="files-panel">files</div>,
@@ -270,6 +270,31 @@ describe("sidebar menus", () => {
       [{ kind: "separator" }, expect.objectContaining({ text: "Folder docs" })],
       [{ kind: "separator" }, expect.objectContaining({ text: "Bulk 2" })],
     ]);
+  });
+
+  it("opens every core menu at the point it was given, so Wayland does not centre it", async () => {
+    const handlers = new Proxy({}, { get: () => () => {} }) as never;
+    const at = { x: 40, y: 60 };
+    await showFileContextMenu(handlers, entry("a.md"), at);
+    await showFolderContextMenu(handlers, entry("docs", true), at);
+    await showBulkContextMenu(handlers, ["/v/a", "/v/b"], at);
+    await showSidebarSurfaceContextMenu(
+      {
+        showSearch: true,
+        showRecents: true,
+        onToggleSearch: () => {},
+        onToggleRecents: () => {},
+        workspaceActions: {
+          ...(handlers as object),
+          root: "/v",
+          sortMode: "name-asc",
+          foldersFirst: true,
+        } as never,
+      },
+      at,
+    );
+
+    expect(showNativeContextMenu.mock.calls.map(([, point]) => point)).toEqual([at, at, at, at]);
   });
 
   it("puts the create items after New Note and New Folder, for the folder and the vault root", async () => {

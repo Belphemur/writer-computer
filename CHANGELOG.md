@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Linux: right-click menus open at the pointer instead of the middle of the window on Wayland — files, folders, the sidebar, tabs, the editor, the footer, Git history and the language picker.
+
 ## 0.13.0 - 2026-12-04
 
 - Python runs on Linux: the sandbox's system folders are read-only, so a write outside the granted folders fails instead of vanishing, and a run that allows sockets in one folder but not in another is refused before anything installs, with a message saying to grant them in separate runs.

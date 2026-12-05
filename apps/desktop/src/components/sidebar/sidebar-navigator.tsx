@@ -19,6 +19,7 @@ import {
 } from "@/hooks/use-sidebar-files";
 import * as tauri from "@/lib/tauri";
 import { getFileStem, getParentDir, getRelativePath } from "@/lib/paths";
+import { menuPointFromEvent } from "@/components/editor-area/editor-context-menu";
 import { duplicateFile } from "./duplicate-file";
 import { useMoveEntry } from "./use-move-entry";
 import { FileTree } from "./file-tree";
@@ -109,7 +110,7 @@ export function SidebarNavigator({
   );
 
   const handleFileContextMenu = useCallback(
-    (_event: MouseEvent<HTMLElement>, entry: DirEntry) => {
+    (event: MouseEvent<HTMLElement>, entry: DirEntry) => {
       if (!enableContextMenus || !root) return;
       const parent = getParentDir(entry.path);
       const relative = getRelativePath(entry.path, root);
@@ -182,6 +183,7 @@ export function SidebarNavigator({
           },
         },
         entry,
+        menuPointFromEvent(event),
       );
     },
     [

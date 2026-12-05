@@ -7,10 +7,15 @@ vi.mock("@tauri-apps/api/menu/predefinedMenuItem", () => ({
 vi.mock("@tauri-apps/api/menu/menuItem", () => ({ MenuItem: { new: vi.fn() } }));
 vi.mock("@tauri-apps/api/menu/submenu", () => ({ Submenu: { new: vi.fn() } }));
 
+import { Menu } from "@tauri-apps/api/menu/menu";
+import { MenuItem } from "@tauri-apps/api/menu/menuItem";
 import {
   buildEditorBodyMenuItemsSpec,
   buildTabMenuItemsSpec,
   buildTitleMenuItemsSpec,
+  menuPointBelow,
+  menuPointFromEvent,
+  showNativeContextMenu,
   type EditorBodyMenuHandlers,
   type TabMenuHandlers,
   type TitleMenuHandlers,
@@ -52,6 +57,44 @@ function makeTitleHandlers(): TitleMenuHandlers & { calls: string[] } {
     onCopyPath: () => calls.push("copy-path"),
   };
 }
+
+describe("menu points", () => {
+  test("a click's point is its client position", () => {
+    expect(menuPointFromEvent({ clientX: 321, clientY: 654 })).toEqual({ x: 321, y: 654 });
+  });
+
+  test("an element's point is its bottom-left corner", () => {
+    const el = {
+      getBoundingClientRect: () => ({ left: 12, bottom: 36 }),
+    } as unknown as Element;
+    expect(menuPointBelow(el)).toEqual({ x: 12, y: 36 });
+  });
+});
+
+describe("showNativeContextMenu", () => {
+  test("opens at the given point, never at the window centre on Wayland", async () => {
+    const popup = vi.fn(async () => {});
+    vi.mocked(Menu.new).mockResolvedValue({ popup } as never);
+    vi.mocked(MenuItem.new).mockResolvedValue({} as never);
+
+    await showNativeContextMenu([{ kind: "item", id: "open", text: "Open", action: () => {} }], {
+      x: 120,
+      y: 34,
+    });
+
+    expect(popup).toHaveBeenCalledWith(expect.objectContaining({ x: 120, y: 34 }));
+  });
+
+  test("without a point it keeps the pointer placement (X11 and macOS)", async () => {
+    const popup = vi.fn(async () => {});
+    vi.mocked(Menu.new).mockResolvedValue({ popup } as never);
+    vi.mocked(MenuItem.new).mockResolvedValue({} as never);
+
+    await showNativeContextMenu([{ kind: "item", id: "open", text: "Open", action: () => {} }]);
+
+    expect(popup).toHaveBeenCalledWith();
+  });
+});
 
 describe("buildEditorBodyMenuItemsSpec", () => {
   test("emits base items without link actions when hasLink is false", () => {

@@ -1,6 +1,6 @@
 import { showNativeContextMenu } from "@/components/editor-area/editor-context-menu";
 import { contributedMenuItems, withContributedItems } from "@/lib/features/menus";
-import type { MenuItemSpec } from "@/components/editor-area/editor-context-menu";
+import type { MenuItemSpec, MenuPoint } from "@/components/editor-area/editor-context-menu";
 import { contributedCreateItems, createMenuItems } from "./create-menu-items";
 import type { DirEntry } from "@/types/fs";
 import { detectPlatform, type Platform } from "@/lib/platform";
@@ -67,6 +67,7 @@ export function buildFolderMenuItemsSpec(
 export async function showFolderContextMenu(
   handlers: FolderContextMenuHandlers,
   entry: DirEntry,
+  at?: MenuPoint,
 ): Promise<void> {
   const [create, extra] = await Promise.all([
     contributedCreateItems(entry.path),
@@ -74,5 +75,6 @@ export async function showFolderContextMenu(
   ]);
   await showNativeContextMenu(
     withContributedItems(buildFolderMenuItemsSpec(handlers, detectPlatform(), create), extra),
+    at,
   );
 }

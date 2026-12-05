@@ -23,6 +23,7 @@ import { useOpenFile } from "@/hooks/use-tabs";
 import { useBooleanSetting, useSetting } from "@/hooks/use-settings";
 import { useWorkspaceRoot } from "@/hooks/use-workspace";
 import * as tauri from "@/lib/tauri";
+import { menuPointFromEvent } from "@/components/editor-area/editor-context-menu";
 import { getFileStem, getParentDir } from "@/lib/paths";
 import { useMoveEntry } from "./use-move-entry";
 import { useTreeDrag } from "./use-tree-drag";
@@ -267,13 +268,14 @@ export function FileTree({
     });
 
   const handleContextMenu = useCallback(
-    (_event: MouseEvent<HTMLElement>, entry: DirEntry) => {
+    (event: MouseEvent<HTMLElement>, entry: DirEntry) => {
       if (!enableContextMenus) return;
+      const at = menuPointFromEvent(event);
 
       // If multiple items are selected and the right-clicked item is in the selection,
       // show the bulk menu
       if (selectedPaths.size >= 2 && selectedPaths.has(entry.path)) {
-        handleBulkContextMenu(selectedPaths);
+        handleBulkContextMenu(selectedPaths, at);
         return;
       }
 
@@ -281,9 +283,9 @@ export function FileTree({
       clearSelection();
 
       if (entry.is_dir) {
-        handleFolderContextMenu(entry);
+        handleFolderContextMenu(entry, at);
       } else {
-        handleFileContextMenu(entry);
+        handleFileContextMenu(entry, at);
       }
     },
     [

@@ -33,7 +33,11 @@ import { useWheelScrollX } from "@/hooks/use-wheel-scroll-x";
 import { getParentDir, getRelativePath } from "@/lib/paths";
 import { useHoverTooltip } from "@/components/hover-tooltip";
 import { pageKind } from "./page-kinds";
-import { buildTabMenuItemsSpec, showTabContextMenu } from "./editor-context-menu";
+import {
+  buildTabMenuItemsSpec,
+  menuPointFromEvent,
+  showTabContextMenu,
+} from "./editor-context-menu";
 import { noteLabel } from "@/lib/note-title";
 import { useFileIcon } from "@/lib/file-icons";
 import { IconGlyph } from "@/components/icon-picker/icon-glyph";
@@ -232,7 +236,7 @@ export function EditorTabs() {
   const unpinnedTabs = tabs.filter((tab) => !isTabPinned(tab));
 
   const handleTabContextMenu = useCallback(
-    (_event: MouseEvent<HTMLElement>, tab: Tab) => {
+    (event: MouseEvent<HTMLElement>, tab: Tab) => {
       const kind = pageKind(tab.location);
       const pinned = isTabPinned(tab);
       const filePath = kind.supportsFileContextMenu ? kind.primaryPath(tab.location) : null;
@@ -269,6 +273,7 @@ export function EditorTabs() {
           },
         ),
         filePath,
+        menuPointFromEvent(event),
       );
     },
     [

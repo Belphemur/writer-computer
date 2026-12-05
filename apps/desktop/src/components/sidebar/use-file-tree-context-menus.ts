@@ -2,6 +2,7 @@ import { isMarkdownPath, openNoteTitleDialog } from "@/stores/note-title-dialog-
 import { useCallback } from "react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { openPath } from "@/lib/link-activation";
+import type { MenuPoint } from "@/components/editor-area/editor-context-menu";
 import {
   getOpenFile,
   getOpenFiles,
@@ -68,7 +69,7 @@ export function useFileTreeContextMenus({
   );
 
   const handleFileContextMenu = useCallback(
-    (entry: DirEntry) => {
+    (entry: DirEntry, at?: MenuPoint) => {
       const parent = getParentDir(entry.path);
       const relative = workspaceRoot ? getRelativePath(entry.path, workspaceRoot) : entry.path;
 
@@ -143,6 +144,7 @@ export function useFileTreeContextMenus({
           },
         },
         entry,
+        at,
       );
     },
     [
@@ -157,7 +159,7 @@ export function useFileTreeContextMenus({
   );
 
   const handleFolderContextMenu = useCallback(
-    (entry: DirEntry) => {
+    (entry: DirEntry, at?: MenuPoint) => {
       const parent = getParentDir(entry.path);
       const relative = workspaceRoot ? getRelativePath(entry.path, workspaceRoot) : entry.path;
 
@@ -220,6 +222,7 @@ export function useFileTreeContextMenus({
           },
         },
         entry,
+        at,
       );
     },
     [
@@ -233,7 +236,7 @@ export function useFileTreeContextMenus({
   );
 
   const handleBulkContextMenu = useCallback(
-    (paths: Set<string>) => {
+    (paths: Set<string>, at?: MenuPoint) => {
       const pathArray = [...paths];
 
       void showBulkContextMenu(
@@ -290,6 +293,7 @@ export function useFileTreeContextMenus({
           },
         },
         pathArray,
+        at,
       );
     },
     [

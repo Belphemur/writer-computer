@@ -3,7 +3,11 @@ import type { Extension } from "@codemirror/state";
 import { writeText, readText } from "@tauri-apps/plugin-clipboard-manager";
 import { contributedMenuItems } from "@/lib/features/menus";
 import { logger } from "@/lib/logger";
-import { buildEditorBodyMenuItemsSpec, showNativeContextMenu } from "./editor-context-menu";
+import {
+  buildEditorBodyMenuItemsSpec,
+  menuPointFromEvent,
+  showNativeContextMenu,
+} from "./editor-context-menu";
 import { followLink, linkHrefAtPos } from "./link-navigation";
 import { runEditorCommand } from "./markdown-formatting";
 
@@ -76,6 +80,7 @@ export function editorBodyContextMenuExtension(
             hasLink,
             extra,
           ),
+          menuPointFromEvent(event),
         ),
       );
 
