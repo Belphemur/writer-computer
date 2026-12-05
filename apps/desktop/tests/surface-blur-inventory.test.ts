@@ -54,6 +54,12 @@ describe("surface blur inventory", () => {
     // A card sits on the modal scrim, not on the page: a tint mixed with `transparent` shows the
     // note's text through the card, and without vibrancy there is no blur to hide it.
     expect(css).toMatch(/--surface-card:\s*color-mix\([^;]*var\(--surface-card-base\)/);
+    // The light theme is its own override, so it needs its own assertion: a drift back to
+    // `transparent` there would keep the line above green while Linux light-theme modal cards
+    // stay see-through.
+    expect(css).toMatch(
+      /\[data-theme="light"\]\s*{[^}]*--surface-card:\s*var\(--surface-card-base\)/,
+    );
     const linux = css.slice(css.indexOf(':root[data-platform="linux"]'));
     expect(linux).toMatch(/--surface-card-base:\s*var\(--bg-base\)/);
   });
