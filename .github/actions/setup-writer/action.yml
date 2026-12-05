@@ -1,6 +1,11 @@
 name: Set up Writer
 description: Node, pnpm, Rust, the Linux build packages and the workspace's dependencies. Run after actions/checkout; shared by ci.yml and release.yml.
 
+inputs:
+  rust:
+    description: "Install the Rust toolchain, its cache and the Linux build packages. Set false for a frontend-only job (vitest needs neither)."
+    default: true
+
 runs:
   using: composite
   steps:
@@ -10,18 +15,20 @@ runs:
         node-version: lts/*
         cache: pnpm
     - name: Linux build packages
-      if: runner.os == 'Linux'
+      if: runner.os == 'Linux' && inputs.rust == 'true'
       shell: bash
       # The same list scripts/linux-container.sh and the README use.
       run: |
         sudo apt-get update
         xargs -a scripts/linux-build-deps.txt sudo apt-get install -y --no-install-recommends
     - name: Rust toolchain
+      if: inputs.rust == 'true'
       shell: bash
       run: |
         rustup toolchain install stable --profile minimal --component clippy --component rustfmt
         rustup default stable
     - uses: Swatinem/rust-cache@v2.7.8
+      if: inputs.rust == 'true'
       with:
         workspaces: apps/desktop/src-tauri
         # The automatic key already scopes per job and per platform (the checks, bundle and

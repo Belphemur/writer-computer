@@ -24,38 +24,50 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # The same checks on both platforms Writer ships for (ADR 2026-11-23).
+  # The same checks on both platforms Writer ships for (ADR 2026-11-23), the frontend
+  # (vp check + vitest) and Rust (cargo) suites split through the matrix into parallel jobs;
+  # the setup action skips the toolchain a suite does not need.
   checks:
-    name: Checks (${{ matrix.name }})
+    name: Checks (${{ matrix.name }} / ${{ matrix.suite }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        include:
+        suite: [frontend, rust]
+        os:
           - { name: Linux, os: ubuntu-26.04 }
           - { name: macOS, os: macos-latest }
     steps:
       - uses: actions/checkout@v4.2.2
       - uses: ./.github/actions/setup-writer
+        with:
+          rust: ${{ matrix.suite == 'rust' }}
       - name: vp check
+        if: matrix.suite == 'frontend'
         run: pnpm exec vp check
       - name: vp test
+        if: matrix.suite == 'frontend'
         working-directory: apps/desktop
         run: ../../node_modules/.bin/vp test run
       - name: cargo test
+        if: matrix.suite == 'rust'
         working-directory: apps/desktop/src-tauri
         run: cargo test
       - name: cargo clippy
+        if: matrix.suite == 'rust'
         working-directory: apps/desktop/src-tauri
         run: cargo clippy --all-targets -- -D warnings
       - name: cargo clippy (e2e build)
+        if: matrix.suite == 'rust'
         working-directory: apps/desktop/src-tauri
         run: cargo clippy --all-targets --features e2e -- -D warnings
       - name: cargo test (e2e secrets)
+        if: matrix.suite == 'rust'
         working-directory: apps/desktop/src-tauri
         run: cargo test --lib --features e2e plugin_secrets
       - name: cargo fmt
+        if: matrix.suite == 'rust'
         working-directory: apps/desktop/src-tauri
         run: cargo fmt --check
 
