@@ -33,11 +33,13 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
+      # Dimension entries must be scalars; the suite x os combinations live in `include`.
       matrix:
-        suite: [frontend, rust]
-        os:
-          - { name: Linux, os: ubuntu-26.04 }
-          - { name: macOS, os: macos-latest }
+        include:
+          - { name: Linux, os: ubuntu-26.04, suite: frontend }
+          - { name: Linux, os: ubuntu-26.04, suite: rust }
+          - { name: macOS, os: macos-latest, suite: frontend }
+          - { name: macOS, os: macos-latest, suite: rust }
     steps:
       - uses: actions/checkout@v4.2.2
       - uses: ./.github/actions/setup-writer
