@@ -33,7 +33,7 @@ const DEPENDENCIES: Param = p(
     "dependencies",
     "packages, one per line, installed with uv before the run (numpy>=1.26); needs uv",
 );
-const FILES: Param = p("files", "vault-relative files or folders the script may read, one per line; they appear read-only under vault/ in its working directory. Paths outside the vault are invisible until named: a line that starts with ~/ names a folder or one file of the user's home folder (~/.aws, ~/.aws/config). Ask for the narrowest path, read-only unless the tool must write (~/.aws/sso/cache rw). Writer shows it on a card and the user approves every run, or for this chat. Keys, tokens and passwords are secrets, not files: name them in secrets=");
+const FILES: Param = p("files", "files or folders of the vault the script may read, one per line; paths are relative to the VAULT ROOT, never to your working directory (a chat running in a project folder writes Notes/x.csv, never ../Notes/x.csv: ../ is refused). They appear read-only under vault/ in its working directory. Paths outside the vault are invisible until named: a line that starts with ~/ names a folder or one file of the user's home folder (~/.aws, ~/.aws/config). Ask for the narrowest path, read-only unless the tool must write (~/.aws/sso/cache rw). Writer shows it on a card and the user approves every run, or for this chat. Keys, tokens and passwords are secrets, not files: name them in secrets=");
 const TIMEOUT: Param = p(
     "timeout",
     "seconds the script may run, default 30, at most 300",

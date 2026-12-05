@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Agent: `run_python` and `skill_run` say in their `files=` description (and the writer-python skill says in its own) that vault paths are relative to the vault root, never the folder the chat runs in, and that `../` is refused; a refused `../` path now says that itself instead of a bare "must stay inside the vault". Agents were writing project-relative paths like `../../Notes/x.csv` for a tool that reads them from the vault root.
 - Linux: right-click menus open at the pointer instead of the middle of the window on Wayland — files, folders, the sidebar, tabs, the editor, the footer, Git history and the language picker.
 - Linux: a modal card is solid, so dialogs such as New project no longer show the note's text through them.
 
