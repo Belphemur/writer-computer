@@ -3,7 +3,7 @@ use crate::error::AppError;
 use crate::ignore::WorkspaceIgnore;
 use crate::index::names::NameCache;
 use crate::open_target::PendingOpenPayload;
-use notify::RecommendedWatcher;
+use crate::watcher::WatcherHandle;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -24,7 +24,9 @@ pub struct WorkspaceState {
     /// read it. The `files` table stays the source of truth; see
     /// `index/names.rs`.
     pub names: NameCache,
-    pub watcher_handle: RwLock<Option<RecommendedWatcher>>,
+    /// The workspace's watcher, shared with its event thread so the Linux
+    /// re-arm can borrow it (see `watcher::rearm_directory_watches`).
+    pub watcher_handle: RwLock<Option<WatcherHandle>>,
     /// Tracks recently written paths to avoid echo from file watcher.
     /// Maps path -> time of write. Entries older than 2s are stale.
     pub recent_writes: RwLock<HashMap<PathBuf, Instant>>,
@@ -78,7 +80,7 @@ pub struct WorkspaceState {
 }
 
 pub type WorkspaceRuntimeDrop = (
-    Option<RecommendedWatcher>,
+    Option<WatcherHandle>,
     HashMap<PathBuf, Instant>,
     Option<Arc<WorkspaceIgnore>>,
 );

@@ -3,7 +3,7 @@
 ## In Progress
 
 - Live feature start and stop ([ADR](docs/decisions/2026-11-20-start-and-stop-features-live-through-an-owning-scope-with-leak-guardrails.md)): steps 1 and 2 are done (`features/scope.rs`, `features/lifecycle.rs`, the `started` handshake, the escape-hatch scans, the cycle tests; `agent`, `obsidian-host`, `icons`, `spellcheck` and `git` run on the scope). Open: step 3 (every other feature onto the scope, emptying both allowlists), step 4 (the busy dialog and wait state), step 5 (skills, prompt and help liveness).
-- Reveal in sidebar and the residual external-watcher misses ([`SPECs/reveal-in-sidebar-and-external-watcher-spec.md`](SPECs/reveal-in-sidebar-and-external-watcher-spec.md)): keep the tab-context-menu "Reveal in sidebar" working, leave ordinary file opens from expanding the Everything tree, and characterize the remaining watcher misses with a logging and manual-repro pass before patching.
+- Reveal in sidebar and the residual external-watcher misses ([`SPECs/reveal-in-sidebar-and-external-watcher-spec.md`](SPECs/reveal-in-sidebar-and-external-watcher-spec.md)): keep the tab-context-menu "Reveal in sidebar" working, leave ordinary file opens from expanding the Everything tree, and characterize the remaining watcher misses with a logging and manual-repro pass before patching. The characterization and the fix (re-arm the recursive watch after the agent's directory surgery, Linux-only, spec section of 2026-12-05) are done in code with tests, pending the real-window check below.
 
 ## Check in a real window
 
@@ -67,6 +67,8 @@ Done in code and tested (Rust and jsdom). Not yet seen in a running app. One lin
 - CLI on real vaults: concurrent CLI and app on one index database; `--copy` and trash on Linux and Windows; `move` and `rename` link rewriting on real-world vaults.
 
 **Linux** (spec [`SPECs/linux-support-spec.md`](SPECs/linux-support-spec.md)): 0.9.0 in a real session: frameless window, the ☰ popup and Alt, Ctrl+, and Ctrl+Q, opaque surfaces, terminals, the sticky watch-limit notice, the `.deb` and `.rpm` `/usr/bin/writer` link, AppImage self-update and the `ARGV0` CLI.
+
+- Watcher directory surgery ([`SPECs/reveal-in-sidebar-and-external-watcher-spec.md`](SPECs/reveal-in-sidebar-and-external-watcher-spec.md), 2026-12-05 fix): with an agent chat open (OpenCode, Code Mode), have it `mkdir` a folder and write notes, `mv` a folder, and `rm -rf` + rebuild one; new files must appear in the sidebar live.
 
 ## Up Next
 

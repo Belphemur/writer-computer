@@ -6,7 +6,9 @@
 - Agent: `run_python` and `skill_run` say in their `files=` description (and the writer-python skill says in its own) that vault paths are relative to the vault root, never the folder the chat runs in, and that `../` is refused; a refused `../` path now says that itself instead of a bare "must stay inside the vault". Agents were writing project-relative paths like `../../Notes/x.csv` for a tool that reads them from the vault root.
 - Linux: right-click menus open at the pointer instead of the middle of the window on Wayland — files, folders, the sidebar, tabs, the editor, the footer, Git history and the language picker.
 - Linux: a modal card is solid, so dialogs such as New project no longer show the note's text through them.
+<<<<<<< HEAD
 - Linux: Writer has an Arch Linux package, `writer-bin` (a `.pkg.tar.zst` repacked from the release `.deb`, not a second build). Install it with `sudo pacman -U writer-bin-*.pkg.tar.zst`, or `yay -S writer-bin` from the AUR. Publishing a release now keeps the AUR package up to date, and the website offers it as "Arch Linux".
+- Linux: files written into a folder an agent just created, renamed, moved in or deleted-and-rebuilt (an agent doing bulk work, say) now appear in the sidebar and search as they happen, instead of staying invisible until the vault is reopened.
 
 ## 0.13.0 - 2026-12-04
 
