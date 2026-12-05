@@ -448,7 +448,17 @@ pub fn start_watcher(
         move |res| {
             let _ = tx.send(res);
         },
-        notify::Config::default().with_poll_interval(Duration::from_millis(DEBOUNCE_MS)),
+        // Never follow symlinks in the walks (the startup walk and the re-arms): notify's
+        // default config walks THROUGH in-vault symlinks and registers watches for whatever
+        // they point at, even outside the vault — against the watcher's own policy (the index
+        // and watcher never follow links; a link's target inside the vault is watched directly
+        // as the ordinary directory it is). A watch ROOT is always dereferenced regardless
+        // (inotify's walk resolves the asked-for root even without follow_links), which is fine:
+        // the workspace root is canonicalized at open and `rearm_targets` admits real
+        // directories only.
+        notify::Config::default()
+            .with_poll_interval(Duration::from_millis(DEBOUNCE_MS))
+            .with_follow_symlinks(false),
     )?;
 
     watcher.watch(&root_path, RecursiveMode::Recursive)?;
