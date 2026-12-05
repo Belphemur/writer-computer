@@ -6,6 +6,10 @@
   $schema: "https://docs.renovatebot.com/renovate-schema.json",
   extends: ["config:best-practices"],
 
+  // Renovate renames options between majors. This asks it to open a config-migration PR
+  // when the names here fall behind its current release, instead of migrating silently.
+  configMigration: true,
+
   // Every merge waits for the green "CI gate" check (the ruleset) and macOS runners are
   // often starved, so keep the open-PR queue short enough to actually finish.
   prConcurrentLimit: 4,
@@ -15,15 +19,27 @@
   schedule: ["after 5am and before 9am on monday"],
   packageRules: [
     {
+      // pnpm-lock.yaml and Cargo.lock get their own Monday PRs, and merge themselves.
+      matchUpdateTypes: ["lockFileMaintenance"],
+      automerge: true,
+      automergeType: "pr",
+      platformAutomerge: true,
+    },
+    {
+      // Safe auto-merge: non-major updates of stable (1.0+) packages merge themselves once
+      // the "CI gate" check is green — GitHub's native auto-merge, gated by the same ruleset
+      // as a human merge. A 0.x package's minor can break (and half the Rust crates are 0.x),
+      // and a major deserves a read, so neither automerges.
       groupName: "non-major updates",
       matchUpdateTypes: ["minor", "patch", "pin", "digest"],
+      matchCurrentVersion: "!/^0/",
+      automerge: true,
+      automergeType: "pr",
+      platformAutomerge: true,
     },
   ],
 
-  // pnpm-lock.yaml and Cargo.lock get their own Monday PRs instead of riding an update.
-  lockFileMaintenance: { enabled: true },
-
   // The managers are Renovate's defaults (npm/pnpm, cargo, github-actions) and need no extra
   // configuration: Tauri rides cargo (`tauri`, `tauri-build`, the plugin crates) and
-  // `@tauri-apps/*` rides npm. pinDigests (in best-practices) pins every action to its SHA.
+  // `@tauri-apps/*` rides npm. best-practices pins every action to its commit SHA.
 }

@@ -10,7 +10,7 @@ runs:
   using: composite
   steps:
     - uses: pnpm/action-setup@v4.1.0
-    - uses: actions/setup-node@v4.4.0
+    - uses: actions/setup-node@v7.2.0
       with:
         node-version: lts/*
         cache: pnpm
@@ -27,7 +27,7 @@ runs:
       run: |
         rustup toolchain install stable --profile minimal --component clippy --component rustfmt
         rustup default stable
-    - uses: Swatinem/rust-cache@v2.7.8
+    - uses: Swatinem/rust-cache@v2.9.3
       if: inputs.rust == 'true'
       with:
         workspaces: apps/desktop/src-tauri
