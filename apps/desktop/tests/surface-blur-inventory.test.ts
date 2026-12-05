@@ -48,4 +48,13 @@ describe("surface blur inventory", () => {
     expect(linux).toMatch(/--surface-plate-mix:\s*100%/);
     expect(linux).toMatch(/--surface-plate-floor:\s*100%/);
   });
+
+  it("Linux makes the card tint solid, so a modal card is not see-through over the scrim", () => {
+    const css = readFileSync(join(DESKTOP, "src/App.css"), "utf8");
+    // A card sits on the modal scrim, not on the page: a tint mixed with `transparent` shows the
+    // note's text through the card, and without vibrancy there is no blur to hide it.
+    expect(css).toMatch(/--surface-card:\s*color-mix\([^;]*var\(--surface-card-base\)/);
+    const linux = css.slice(css.indexOf(':root[data-platform="linux"]'));
+    expect(linux).toMatch(/--surface-card-base:\s*var\(--bg-base\)/);
+  });
 });

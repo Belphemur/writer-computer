@@ -74,7 +74,14 @@
   --sidebar-divider-right: var(--line-subtler);
 
   --surface-primary: var(--bg-base);
-  --surface-card: color-mix(in srgb, var(--fg-base) calc(var(--contrast) * 16%), transparent);
+  /* What a card's tint mixes into: `transparent` lets the OS vibrancy through on macOS, and Linux
+     replaces it with the base colour, so a card is solid even where it sits on the modal scrim. */
+  --surface-card-base: transparent;
+  --surface-card: color-mix(
+    in srgb,
+    var(--fg-base) calc(var(--contrast) * 16%),
+    var(--surface-card-base)
+  );
   --surface-subtle: color-mix(in srgb, var(--fg-base) calc(var(--contrast) * 18%), transparent);
   --surface-subtle-strong: color-mix(
     in srgb,
@@ -163,7 +170,7 @@
    since dark-on-light overlays read denser than light-on-dark at the same
    alpha. */
 [data-theme="light"] {
-  --surface-card: transparent;
+  --surface-card: var(--surface-card-base);
   --surface-input: color-mix(in srgb, var(--fg-base) calc(var(--contrast) * 20%), transparent);
 }
 
@@ -1075,4 +1082,7 @@ button.agent-pill:hover {
   --surface-blur-tab: none;
   --surface-plate-mix: 100%;
   --surface-plate-floor: 100%;
+  /* The card sits on the modal scrim, not on the page, so a tint mixed with `transparent` would
+     let the note's text read through it; without vibrancy there is no blur to hide it. */
+  --surface-card-base: var(--bg-base);
 }

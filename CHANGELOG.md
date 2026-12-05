@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Linux: right-click menus open at the pointer instead of the middle of the window on Wayland — files, folders, the sidebar, tabs, the editor, the footer, Git history and the language picker.
+- Linux: a modal card is solid, so dialogs such as New project no longer show the note's text through them.
 
 ## 0.13.0 - 2026-12-04
 
