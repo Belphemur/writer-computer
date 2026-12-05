@@ -415,7 +415,7 @@ describe("startup chunk", () => {
   it("the app bundle keeps pdf.js out of the entry chunk and emits its worker as an asset", () => {
     const out = mkdtempSync(join(tmpdir(), "pdf-build-"));
     try {
-      execFileSync("pnpm", ["exec", "vp", "build", "--outDir", out], {
+      execFileSync("pnpm", ["exec", "vp", "build", "--bypass-lock", "--outDir", out], {
         cwd: DESKTOP,
         stdio: "pipe",
         timeout: 170_000,

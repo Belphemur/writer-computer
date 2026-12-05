@@ -63,6 +63,7 @@ pub mod tasks;
 mod telemetry;
 pub mod terminals;
 pub mod text_diff;
+mod tls;
 #[cfg(desktop)]
 mod updater;
 pub mod url_value;

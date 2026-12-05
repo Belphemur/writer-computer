@@ -9,7 +9,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: pnpm/action-setup@v4.1.0
+    - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1 (first line with pnpm 12 support)
     - uses: actions/setup-node@v7.2.0
       with:
         node-version: lts/*

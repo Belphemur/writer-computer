@@ -178,8 +178,7 @@ pub struct HttpClient {
 
 impl HttpClient {
     pub fn new(use_system_proxy: bool) -> Result<Self, String> {
-        // reqwest is built with `rustls-no-provider`; make sure one is installed.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_default_provider();
         let mut b = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)

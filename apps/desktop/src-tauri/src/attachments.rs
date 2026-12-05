@@ -509,8 +509,7 @@ fn is_generic_stem(stem: &str) -> bool {
 }
 
 fn http_client(use_system_proxy: bool) -> Result<reqwest::Client, AttachmentError> {
-    // reqwest is built with `rustls-no-provider`; make sure one is installed.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_default_provider();
     let policy = reqwest::redirect::Policy::custom(|attempt| {
         // Every hop passes the same gate as the first URL (http(s) only, no metadata hosts).
         if attempt.previous().len() >= MAX_REDIRECTS

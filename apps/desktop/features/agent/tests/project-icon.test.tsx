@@ -305,7 +305,7 @@ describe("the icon set is lazy", () => {
   it("in the built app the entry holds no icon, one icon loads one letter's chunk, the picker all", () => {
     const out = mkdtempSync(join(tmpdir(), "icons-build-"));
     try {
-      execFileSync("pnpm", ["exec", "vp", "build", "--outDir", out], {
+      execFileSync("pnpm", ["exec", "vp", "build", "--bypass-lock", "--outDir", out], {
         cwd: DESKTOP,
         stdio: "pipe",
         timeout: 150_000,
