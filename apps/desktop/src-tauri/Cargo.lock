@@ -8155,9 +8155,9 @@ dependencies = [
 
 [[package]]
 name = "rumdl"
-version = "0.3.6"
+version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "26e990eed24cb7b5c8c1e0c6d2efa0d8073ad5a876e63acc9296ddc3a56c8089"
+checksum = "2d65b90b803d39ba987c1193b566172c2f4d5483a0177ad2a44a7826c12e9d4c"
 dependencies = [
  "aho-corasick",
  "clap",
