@@ -153,6 +153,9 @@ fn plain_parts<'a>(input: &str, p: &'a Path) -> Result<Vec<&'a str>, VaultOpErro
             Component::Normal(n) => n
                 .to_str()
                 .ok_or_else(|| VaultOpError::Invalid(format!("{input} is not valid UTF-8"))),
+            Component::ParentDir => Err(VaultOpError::Invalid(format!(
+                "{input} has ..: paths are relative to the vault root, never the working directory"
+            ))),
             _ => Err(VaultOpError::Invalid(format!(
                 "{input} must stay inside the vault"
             ))),
@@ -443,6 +446,18 @@ mod tests {
         assert!(confine(&r, abs_out.to_str().unwrap()).is_err());
         assert!(confine(&r, r.to_str().unwrap()).is_err());
         drop(d);
+    }
+
+    /// A `..` refusal must say the rule (paths are vault-root-relative), not just "inside the
+    /// vault": the agent that wrote it was working from its project folder and reads the error.
+    #[test]
+    fn a_dot_dot_refusal_says_paths_are_vault_root_relative() {
+        let (_d, r) = root();
+        for bad in ["../x.md", "a/../../x.md"] {
+            let err = confine(&r, bad).unwrap_err().to_string();
+            assert!(err.contains(".."), "{bad:?}: {err}");
+            assert!(err.contains("vault root"), "{bad:?}: {err}");
+        }
     }
 
     #[cfg(unix)]
