@@ -1,17 +1,17 @@
-import { describe, expect, test, vi } from "vite-plus/test";
+import { beforeEach, describe, expect, test, vi } from "vite-plus/test";
 
-// The Tauri menu modules pull in `@tauri-apps/api/core` at import time, so we
-// stub them up front. The pure helper under test (`buildFooterMenuItemsSpec`)
-// never touches these stubs.
-vi.mock("@tauri-apps/api/menu/menu", () => ({ Menu: { new: vi.fn() } }));
-vi.mock("@tauri-apps/api/menu/checkMenuItem", () => ({ CheckMenuItem: { new: vi.fn() } }));
+const showNativeContextMenu = vi.hoisted(() => vi.fn(async (_spec: unknown, _at?: unknown) => {}));
+vi.mock("../src/components/editor-area/editor-context-menu", () => ({ showNativeContextMenu }));
 
 import {
   buildFooterMenuItemsSpec,
   FOOTER_METRICS,
+  showFooterContextMenu,
   type FooterContextMenuState,
   type FooterMetricSettingKey,
 } from "../src/components/editor-area/footer-context-menu";
+
+beforeEach(() => showNativeContextMenu.mockClear());
 
 function makeState(
   visibility: Record<FooterMetricSettingKey, boolean>,
@@ -56,6 +56,19 @@ describe("buildFooterMenuItemsSpec", () => {
       ["statusbar.show-characters", true],
       ["statusbar.show-paragraphs", false],
     ]);
+  });
+
+  test("opens at the click point, never the window centre on Wayland", async () => {
+    await showFooterContextMenu(
+      makeState({
+        "statusbar.show-words": true,
+        "statusbar.show-characters": true,
+        "statusbar.show-paragraphs": true,
+      }),
+      { x: 640, y: 980 },
+    );
+
+    expect(showNativeContextMenu).toHaveBeenCalledWith(expect.any(Array), { x: 640, y: 980 });
   });
 
   test("registry stat keys stay aligned with the DocumentStats shape", () => {

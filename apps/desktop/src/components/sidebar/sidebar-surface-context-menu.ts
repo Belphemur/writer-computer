@@ -1,6 +1,7 @@
 import {
   showNativeContextMenu,
   type MenuItemSpec,
+  type MenuPoint,
 } from "@/components/editor-area/editor-context-menu";
 import { detectPlatform, type Platform } from "@/lib/platform";
 import { openFolderLabelForPlatform } from "@/lib/platform-labels";
@@ -113,10 +114,16 @@ export function buildSidebarSurfaceMenuItemsSpec(
   ];
 }
 
-/** Pop up the sidebar surface menu at the cursor (the OS dismisses it). */
-export async function showSidebarSurfaceContextMenu(state: SidebarSurfaceMenuState): Promise<void> {
+/** Pop up the sidebar surface menu at `at` (the OS dismisses it). */
+export async function showSidebarSurfaceContextMenu(
+  state: SidebarSurfaceMenuState,
+  at?: MenuPoint,
+): Promise<void> {
   const create = state.workspaceActions
     ? await contributedCreateItems(state.workspaceActions.root)
     : [];
-  await showNativeContextMenu(buildSidebarSurfaceMenuItemsSpec(state, detectPlatform(), create));
+  await showNativeContextMenu(
+    buildSidebarSurfaceMenuItemsSpec(state, detectPlatform(), create),
+    at,
+  );
 }

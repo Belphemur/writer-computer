@@ -1,10 +1,12 @@
 // The footer item that shows the language of the paragraph at the cursor and lets the user set
 // the note's language (ADR point 5): the list holds English and every installed dictionary, a pick
 // applies at once, then asks whether to write it into the note's `lang:` property.
-import { useCallback } from "react";
+import { useCallback, type MouseEvent } from "react";
 import {
+  menuPointBelow,
   showNativeContextMenu,
   type MenuItemSpec,
+  type MenuPoint,
 } from "@/components/editor-area/editor-context-menu";
 import { openSettings } from "@/hooks/editor-api";
 import { findEditorView } from "@/lib/editor-views";
@@ -32,7 +34,11 @@ async function chooseLanguage(path: string, tag: string): Promise<void> {
   if (save && writeLanguageProperty(path, tag)) useSpellStore.getState().setOverride(path, null);
 }
 
-async function showLanguageMenu(path: string, current: string | null): Promise<void> {
+async function showLanguageMenu(
+  path: string,
+  current: string | null,
+  at?: MenuPoint,
+): Promise<void> {
   const list = await dictionaries();
   const mark = (tag: string, name: string) => (tag === current ? `${name} (current)` : name);
   const items: MenuItemSpec[] = [
@@ -65,18 +71,21 @@ async function showLanguageMenu(path: string, current: string | null): Promise<v
       action: () => openSettings("spellcheck"),
     },
   ];
-  await showNativeContextMenu(items);
+  await showNativeContextMenu(items, at);
 }
 
 export default function LanguageStatus({ filePath }: StatusItemProps) {
   const result = useSpellStore((s) => s.results[filePath]);
   const cursor = useEditorStore((s) => s.openFiles.get(filePath)?.cursorPos ?? 0);
   const block = blockAt(result?.blocks, cursor);
-  const onClick = useCallback(() => {
-    showLanguageMenu(filePath, block?.lang ?? null).catch((e: unknown) =>
-      logger.warn("spellcheck", `the language menu failed: ${String(e)}`),
-    );
-  }, [filePath, block?.lang]);
+  const onClick = useCallback(
+    (event: MouseEvent<HTMLButtonElement>) => {
+      showLanguageMenu(filePath, block?.lang ?? null, menuPointBelow(event.currentTarget)).catch(
+        (e: unknown) => logger.warn("spellcheck", `the language menu failed: ${String(e)}`),
+      );
+    },
+    [filePath, block?.lang],
+  );
   if (!block || !anyKindEnabled()) return null;
   const missing = result?.missing.includes(block.lang) ?? false;
   return (

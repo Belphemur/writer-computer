@@ -12,6 +12,7 @@ import {
   showFooterContextMenu,
   type FooterMetricSettingKey,
 } from "./footer-context-menu";
+import { menuPointFromEvent } from "./editor-context-menu";
 
 function FooterMetric({ label, value }: { label: string; value: number }) {
   return (
@@ -38,12 +39,15 @@ export function DocumentFooter({ filePath }: { filePath: string }) {
 
   const handleContextMenu = (event: MouseEvent<HTMLDivElement>) => {
     event.preventDefault();
-    void showFooterContextMenu({
-      visibility,
-      onToggle: (key, visible) => {
-        void setSetting(key, visible);
+    void showFooterContextMenu(
+      {
+        visibility,
+        onToggle: (key, visible) => {
+          void setSetting(key, visible);
+        },
       },
-    });
+      menuPointFromEvent(event),
+    );
   };
 
   return (

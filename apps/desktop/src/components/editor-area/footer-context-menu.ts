@@ -1,6 +1,5 @@
-import { Menu } from "@tauri-apps/api/menu/menu";
-import { CheckMenuItem } from "@tauri-apps/api/menu/checkMenuItem";
 import type { DocumentStats } from "@/lib/document-stats";
+import { showNativeContextMenu, type MenuItemSpec, type MenuPoint } from "./editor-context-menu";
 
 /**
  * Registry of the footer metrics: which stat each one shows, the label
@@ -49,10 +48,11 @@ export interface FooterContextMenuState {
  * re-shown from the same menu. Pulled out from `showFooterContextMenu` so it
  * can be unit-tested without the Tauri runtime.
  */
-export function buildFooterMenuItemsSpec(
-  state: FooterContextMenuState,
-): Array<{ id: FooterMetricSettingKey; text: string; checked: boolean; action: () => void }> {
+type FooterMenuEntry = Extract<MenuItemSpec, { kind: "check" }>;
+
+export function buildFooterMenuItemsSpec(state: FooterContextMenuState): FooterMenuEntry[] {
   return FOOTER_METRICS.map(({ settingKey, menuLabel }) => ({
+    kind: "check" as const,
     id: settingKey,
     text: menuLabel,
     checked: state.visibility[settingKey],
@@ -61,23 +61,12 @@ export function buildFooterMenuItemsSpec(
 }
 
 /**
- * Build a Tauri native menu of check items and pop it up at the cursor.
+ * Build a Tauri native menu of check items and pop it up at `at` (the right-click's point).
  * The menu dismisses through the OS, not via JS.
  */
-export async function showFooterContextMenu(state: FooterContextMenuState): Promise<void> {
-  const spec = buildFooterMenuItemsSpec(state);
-
-  const items = await Promise.all(
-    spec.map((entry) =>
-      CheckMenuItem.new({
-        id: entry.id,
-        text: entry.text,
-        checked: entry.checked,
-        action: entry.action,
-      }),
-    ),
-  );
-
-  const menu = await Menu.new({ items });
-  await menu.popup();
+export async function showFooterContextMenu(
+  state: FooterContextMenuState,
+  at?: MenuPoint,
+): Promise<void> {
+  await showNativeContextMenu(buildFooterMenuItemsSpec(state), at);
 }

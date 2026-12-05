@@ -1,4 +1,7 @@
-import { showNativeContextMenu } from "@/components/editor-area/editor-context-menu";
+import {
+  showNativeContextMenu,
+  type MenuPoint,
+} from "@/components/editor-area/editor-context-menu";
 import { contributedMenuItems, withContributedItems } from "@/lib/features/menus";
 
 export type BulkMenuActionId = "delete" | "copy-relative-paths" | "copy-absolute-paths";
@@ -43,9 +46,11 @@ export function buildBulkMenuItemsSpec(
 export async function showBulkContextMenu(
   handlers: BulkContextMenuHandlers,
   paths: readonly string[],
+  at?: MenuPoint,
 ): Promise<void> {
   const extra = await contributedMenuItems("sidebar-bulk", paths);
   await showNativeContextMenu(
     withContributedItems(buildBulkMenuItemsSpec(handlers, paths.length), extra),
+    at,
   );
 }

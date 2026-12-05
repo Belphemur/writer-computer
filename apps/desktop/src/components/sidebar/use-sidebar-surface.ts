@@ -4,6 +4,7 @@ import { useBooleanSetting, useSetSetting, useSetting } from "@/hooks/use-settin
 import { useWorkspaceRoot } from "@/hooks/use-workspace";
 import { getWorkspaceIdentity, isCurrentWorkspaceIdentity } from "@/hooks/workspace-api";
 import * as tauri from "@/lib/tauri";
+import { menuPointFromEvent } from "@/components/editor-area/editor-context-menu";
 import { createSidebarEntryAndRename } from "./create-sidebar-entry-and-rename";
 import { showSidebarSurfaceContextMenu } from "./sidebar-surface-context-menu";
 import { openSidebarDirectoryInTerminal } from "./sidebar-terminal-action";
@@ -45,39 +46,42 @@ export function useSidebarSurface() {
 
   const onContextMenu: MouseEventHandler<HTMLDivElement> = (event) => {
     event.preventDefault();
-    void showSidebarSurfaceContextMenu({
-      showSearch,
-      showRecents,
-      workspaceActions: root
-        ? {
-            root,
-            sortMode,
-            foldersFirst,
-            onNewFile: () => createRootEntry("file"),
-            onNewFolder: () => createRootEntry("folder"),
-            onOpenInTerminal: () => {
-              void openSidebarDirectoryInTerminal(null);
-            },
-            onOpenInFileManager: () =>
-              runWorkspaceAction(
-                "Failed to open workspace folder",
-                tauri.openWorkspaceInFileManager,
-              ),
-            onSortModeChange: (mode) => {
-              void setSetting("appearance.sidebar-sort", mode);
-            },
-            onFoldersFirstChange: (value) => {
-              void setSetting("appearance.sidebar-folders-first", value);
-            },
-          }
-        : null,
-      onToggleSearch: (visible) => {
-        void setSetting("appearance.sidebar-show-search", visible);
+    void showSidebarSurfaceContextMenu(
+      {
+        showSearch,
+        showRecents,
+        workspaceActions: root
+          ? {
+              root,
+              sortMode,
+              foldersFirst,
+              onNewFile: () => createRootEntry("file"),
+              onNewFolder: () => createRootEntry("folder"),
+              onOpenInTerminal: () => {
+                void openSidebarDirectoryInTerminal(null);
+              },
+              onOpenInFileManager: () =>
+                runWorkspaceAction(
+                  "Failed to open workspace folder",
+                  tauri.openWorkspaceInFileManager,
+                ),
+              onSortModeChange: (mode) => {
+                void setSetting("appearance.sidebar-sort", mode);
+              },
+              onFoldersFirstChange: (value) => {
+                void setSetting("appearance.sidebar-folders-first", value);
+              },
+            }
+          : null,
+        onToggleSearch: (visible) => {
+          void setSetting("appearance.sidebar-show-search", visible);
+        },
+        onToggleRecents: (visible) => {
+          void setSetting("appearance.sidebar-show-recents", visible);
+        },
       },
-      onToggleRecents: (visible) => {
-        void setSetting("appearance.sidebar-show-recents", visible);
-      },
-    });
+      menuPointFromEvent(event),
+    );
   };
 
   return {

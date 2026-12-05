@@ -1,4 +1,7 @@
-import { showNativeContextMenu } from "@/components/editor-area/editor-context-menu";
+import {
+  showNativeContextMenu,
+  type MenuPoint,
+} from "@/components/editor-area/editor-context-menu";
 import { contributedMenuItems, withContributedItems } from "@/lib/features/menus";
 import type { DirEntry } from "@/types/fs";
 import { detectPlatform, type Platform } from "@/lib/platform";
@@ -105,7 +108,8 @@ export function buildFileMenuItemsSpec(
 export async function showFileContextMenu(
   handlers: FileContextMenuHandlers,
   entry: DirEntry,
+  at?: MenuPoint,
 ): Promise<void> {
   const extra = await contributedMenuItems("sidebar-file", entry);
-  await showNativeContextMenu(withContributedItems(buildFileMenuItemsSpec(handlers), extra));
+  await showNativeContextMenu(withContributedItems(buildFileMenuItemsSpec(handlers), extra), at);
 }

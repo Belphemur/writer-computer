@@ -1,7 +1,10 @@
 // The sidebar panel: the files changed since the last version, when the last version was saved,
 // "Commit now" and "Pause". Local mode only (no remote yet). Terse: no prose.
 import { useEffect, useState } from "react";
-import { showNativeContextMenu } from "@/components/editor-area/editor-context-menu";
+import {
+  menuPointFromEvent,
+  showNativeContextMenu,
+} from "@/components/editor-area/editor-context-menu";
 import { openLocationTab, openSettings } from "@/hooks/editor-api";
 import { linkHandlers } from "@/lib/link-activation";
 import { useWorkspaceStore } from "@/stores/workspace-store";
@@ -70,7 +73,7 @@ function DeletedFiles() {
                 {...handlers}
                 onContextMenu={(e) => {
                   e.preventDefault();
-                  void showNativeContextMenu(showHistoryItems(path));
+                  void showNativeContextMenu(showHistoryItems(path), menuPointFromEvent(e));
                 }}
                 className="flex w-full items-baseline justify-between gap-2 rounded px-1 py-0.5 text-left hover:bg-[var(--surface-subtle)] focus-visible:bg-[var(--surface-subtle)] focus-visible:outline-none"
               >
