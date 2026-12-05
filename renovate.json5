@@ -14,28 +14,39 @@
   // often starved, so keep the open-PR queue short enough to actually finish.
   prConcurrentLimit: 4,
 
-  // One batch a week: routine updates land as one grouped PR early Monday (UTC). Major
-  // updates still arrive inside the window, but as their own PRs so they get read alone.
+  // One batch a week: routine updates land as two grouped PRs early Monday (UTC) — one for
+  // the pnpm workspace, one for Cargo. Major updates still arrive inside the window, but as
+  // their own PRs so they can be read alone.
   schedule: ["after 5am and before 9am on monday"],
+
+  // Everything merges itself once the gate is green — patch to major, GitHub's native
+  // auto-merge, gated by the same ruleset as a human merge. The tests and e2e are the
+  // human in the loop.
+  automerge: true,
+  automergeType: "pr",
+  platformAutomerge: true,
+
   packageRules: [
     {
-      // pnpm-lock.yaml and Cargo.lock get their own Monday PRs, and merge themselves.
-      matchUpdateTypes: ["lockFileMaintenance"],
+      // Majors arrive as their own PR inside the window and merge the same way; the rule
+      // exists so preset package rules cannot quietly turn the auto-merge off for them.
+      matchUpdateTypes: ["major"],
       automerge: true,
       automergeType: "pr",
       platformAutomerge: true,
     },
     {
-      // Safe auto-merge: non-major updates of stable (1.0+) packages merge themselves once
-      // the "CI gate" check is green — GitHub's native auto-merge, gated by the same ruleset
-      // as a human merge. A 0.x package's minor can break (and half the Rust crates are 0.x),
-      // and a major deserves a read, so neither automerges.
-      groupName: "non-major updates",
+      // The pnpm workspace's non-major updates share one grouped Monday PR.
+      groupName: "npm non-major updates",
+      matchManagers: ["npm"],
       matchUpdateTypes: ["minor", "patch", "pin", "digest"],
-      matchCurrentVersion: "!/^0/",
-      automerge: true,
-      automergeType: "pr",
-      platformAutomerge: true,
+    },
+    {
+      // Cargo's non-major updates share their own grouped Monday PR, kept separate from
+      // the npm one so a rustc/toolchain issue can never hold the npm batch hostage.
+      groupName: "cargo non-major updates",
+      matchManagers: ["cargo"],
+      matchUpdateTypes: ["minor", "patch", "pin", "digest"],
     },
   ],
 
