@@ -6441,7 +6441,7 @@ snapshots:
 
   '@jest/pattern@30.5.0':
     dependencies:
-      '@types/node': 26.6.11
+      '@types/node': 22.20.7
       jest-regex-util: 30.5.0
 
   '@jest/schemas@30.5.0':
@@ -6454,7 +6454,7 @@ snapshots:
       '@jest/schemas': 30.5.0
       '@types/istanbul-lib-coverage': 2.0.6
       '@types/istanbul-reports': 3.0.4
-      '@types/node': 26.6.11
+      '@types/node': 22.20.7
       '@types/yargs': 17.0.35
       chalk: 4.1.2
 
@@ -7963,7 +7963,7 @@ snapshots:
 
   '@types/split2@4.2.3':
     dependencies:
-      '@types/node': 26.6.11
+      '@types/node': 22.20.7
 
   '@types/stack-utils@2.0.3': {}
 
@@ -7972,7 +7972,7 @@ snapshots:
 
   '@types/ws@8.18.2':
     dependencies:
-      '@types/node': 26.6.11
+      '@types/node': 22.20.7
 
   '@types/yargs-parser@21.0.3': {}
 
@@ -9424,7 +9424,7 @@ snapshots:
     dependencies:
       '@jest/expect-utils': 30.5.2
       '@jest/types': 30.5.1
-      '@types/node': 26.6.11
+      '@types/node': 22.20.7
       jest-util: 30.5.1
 
   jest-regex-util@30.5.0: {}
@@ -9432,7 +9432,7 @@ snapshots:
   jest-util@30.5.1:
     dependencies:
       '@jest/types': 30.5.1
-      '@types/node': 26.6.11
+      '@types/node': 22.20.7
       chalk: 4.1.2
       ci-info: 4.5.0
       graceful-fs: 4.2.12
