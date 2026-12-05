@@ -75,8 +75,9 @@ fn launch_label() -> &'static str {
 /// `mcp.servers` (a fragment the config builder merges), with codemode off (U4 amended
 /// 2026-12-04: the model wrapped single reads and edits in scripts, chained nothing and spent
 /// more tokens; the tools are direct `writer_<tool>` calls), and lets a tool run without a
-/// prompt through an allow rule of that name. The config also denies the codemode tool
-/// (`config::deny_codemode`: denying `execute` removes Code Mode), so a user-enabled MCP
+/// prompt through an allow rule of that name. The config also denies the ungated tools
+/// (`config::deny_ungated`: denying `execute` removes Code Mode, and `opencode_worktree_create`
+/// runs the project's start command with no permission assert of its own), so a user-enabled MCP
 /// server's tools are direct calls as well, whatever its own codemode setting.
 impl ToolsAdapter for OpencodeAdapter {
     fn tool_table(&self) -> &'static ToolTable {
