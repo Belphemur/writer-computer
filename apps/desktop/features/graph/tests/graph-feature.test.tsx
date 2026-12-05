@@ -175,7 +175,7 @@ describe("libraries", () => {
   it("the app bundle has the layout worker as its own file and the entry chunk holds no graph library", () => {
     const out = mkdtempSync(join(tmpdir(), "graph-build-"));
     try {
-      execFileSync("pnpm", ["exec", "vp", "build", "--outDir", out], {
+      execFileSync("pnpm", ["exec", "vp", "build", "--bypass-lock", "--outDir", out], {
         cwd: DESKTOP,
         stdio: "pipe",
         timeout: 150_000,
