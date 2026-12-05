@@ -28,7 +28,7 @@ catalog:
   "@tanstack/devtools-vite": ^0.8.7
   "@tanstack/react-virtual": ^3.14.28
   "@tauri-apps/plugin-clipboard-manager": ^2.5.0
-  "@tauri-apps/plugin-dialog": ^2.8.4
+  "@tauri-apps/plugin-dialog": ^2.9.0
   "@tauri-apps/plugin-store": ^2.5.1
   "@types/katex": ^0.16.8
   "@types/node": ^26.6.7
@@ -75,3 +75,22 @@ peerDependencyRules:
     - vite
   allowedVersions:
     vite: "*"
+# pnpm 12 fails an install that leaves build scripts unreviewed (strictDepBuilds is on by
+# default); pnpm 10 only warned about the same four. Deny each by name: core-js' script
+# prints a funding notice, esbuild ships its binary as an optional dependency, and the e2e
+# suite drives the app through tauri-driver, never the wdio geckodriver/edgedriver downloads.
+allowBuilds:
+  core-js: false
+  edgedriver: false
+  esbuild: false
+  geckodriver: false
+# The TanStack packages bundle agent skills for coding agents. Writer manages its own
+# .agents/skills and .claude/skills — record the denial so pnpm never links theirs in and
+# stops offering them on every install.
+permissions:
+  "@tanstack/devtools-vite":
+    skills: false
+  "@tanstack/react-router":
+    skills: false
+  "@tanstack/react-start":
+    skills: false
