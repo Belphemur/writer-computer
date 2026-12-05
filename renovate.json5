@@ -1,0 +1,29 @@
+// Renovate (docs.renovatebot.com) keeps the dependencies fresh: the pnpm workspace, the Rust
+// workspace (Tauri and every cargo crate), the GitHub Actions and both lockfiles. It runs
+// through the Mend Renovate GitHub app — no token or secret lives in the repo — and this file
+// is read from the default branch once the app is installed.
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: ["config:best-practices"],
+
+  // Every merge waits for the green "CI gate" check (the ruleset) and macOS runners are
+  // often starved, so keep the open-PR queue short enough to actually finish.
+  prConcurrentLimit: 4,
+
+  // One batch a week: routine updates land as one grouped PR early Monday (UTC). Major
+  // updates still arrive inside the window, but as their own PRs so they get read alone.
+  schedule: ["after 5am and before 9am on monday"],
+  packageRules: [
+    {
+      groupName: "non-major updates",
+      matchUpdateTypes: ["minor", "patch", "pin", "digest"],
+    },
+  ],
+
+  // pnpm-lock.yaml and Cargo.lock get their own Monday PRs instead of riding an update.
+  lockFileMaintenance: { enabled: true },
+
+  // The managers are Renovate's defaults (npm/pnpm, cargo, github-actions) and need no extra
+  // configuration: Tauri rides cargo (`tauri`, `tauri-build`, the plugin crates) and
+  // `@tauri-apps/*` rides npm. pinDigests (in best-practices) pins every action to its SHA.
+}
