@@ -441,11 +441,8 @@ fn needs_unix_socket_filter(policy: &Policy) -> Result<bool, String> {
     if policy.grants.is_empty() {
         return Ok(false);
     }
-    let lifted = policy.grants.iter().any(|g| g.sockets);
-    if lifted && policy.grants.iter().any(|g| g.has_socket && !g.sockets) {
-        return Err("a folder is allowed unix sockets and another holds a socket it is not allowed: grant them in separate runs".into());
-    }
-    Ok(!lifted)
+    super::grants::check_socket_mix(&policy.grants).map_err(String::from)?;
+    Ok(!policy.grants.iter().any(|g| g.sockets))
 }
 
 fn bwrap_args(policy: &Policy) -> Result<Vec<OsString>, String> {
@@ -493,6 +490,16 @@ fn bwrap_args(policy: &Policy) -> Result<Vec<OsString>, String> {
         } else {
             push(&["--ro-bind", "/dev/null", path]);
         }
+    }
+    // The run's root is bubblewrap's own in-memory folder, writable unless told otherwise, and the
+    // folders above each bind (a home folder above a grant) are made in it. Left writable, a
+    // script could "write" a file in a home folder that exists only for the run and vanishes with
+    // it; read-only, that fails as it does on macOS. Only the root: the binds, `/tmp` and the
+    // run's folder are their own mounts. It applies to every run that is not an install and must
+    // stay after every mount operation (`--bind`, `--ro-bind`, `--tmpfs`), which cannot make its
+    // mount point in a read-only root: the argv test pins the order.
+    if matches!(policy.reads, Reads::Only(_)) {
+        push(&["--remount-ro", "/"]);
     }
     if needs_unix_socket_filter(policy)? {
         push(&["--seccomp", SECCOMP_FD]);
@@ -764,6 +771,22 @@ mod tests {
         assert!(joined.contains("--ro-bind /py/prefix /py/prefix"));
         assert!(joined.contains("--bind /data/runs/r1 /data/runs/r1"));
         assert!(joined.ends_with("--chdir /data/runs/r1 --"));
+        // the root, where the folders above a bind are made, is read-only, set after every mount
+        let remount = a
+            .iter()
+            .position(|s| s == "--remount-ro")
+            .expect("--remount-ro");
+        assert_eq!(a[remount + 1], "/");
+        let last_mount = a
+            .iter()
+            .rposition(|s| {
+                matches!(
+                    s.as_str(),
+                    "--bind" | "--ro-bind" | "--ro-bind-try" | "--tmpfs"
+                )
+            })
+            .unwrap();
+        assert!(remount > last_mount, "{joined}");
         // the home folder is never bound; only the one writable bind exists
         assert_eq!(a.iter().filter(|s| *s == "--bind").count(), 1);
         assert!(!joined.contains("--ro-bind / /"));
@@ -781,7 +804,7 @@ mod tests {
             ..run_policy(false)
         };
         let a = strings(bwrap_args(&everything).unwrap()).join(" ");
-        assert!(a.contains("--ro-bind / /"));
+        assert!(a.contains("--ro-bind / /") && !a.contains("--remount-ro"));
     }
 
     #[test]

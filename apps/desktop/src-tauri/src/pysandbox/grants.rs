@@ -281,6 +281,20 @@ pub fn folders(grants: &[Grant]) -> Vec<Folder> {
 /// What a run is told when a folder has sockets allowed that its approval did not know of.
 pub const SOCKETS_AFTER_APPROVAL: &str = "sockets were allowed after this approval; ask again";
 
+/// What a run is told when one folder has sockets allowed and another holds a socket that is not.
+pub const MIXED_SOCKETS: &str = "a folder is allowed unix sockets and another holds a socket it is not allowed: grant them in separate runs";
+
+/// Linux lifts the unix-socket filter for the whole run, never for one folder (macOS can), so a
+/// run that has a folder allowed sockets and another that holds a socket and is not allowed cannot
+/// be made safe: `Err` says so. The one rule, asked by the run before anything is installed and
+/// by the bubblewrap backend as its backstop.
+pub fn check_socket_mix(grants: &[Grant]) -> Result<(), &'static str> {
+    if grants.iter().any(|g| g.sockets) && grants.iter().any(|g| g.has_socket && !g.sockets) {
+        return Err(MIXED_SOCKETS);
+    }
+    Ok(())
+}
+
 /// The real folders of `rows` that have unix sockets allowed by `choices` right now: the snapshot
 /// an approval keeps (read when the user answers, after the native dialog of "Allow sockets").
 /// Sorted, without repeats.

@@ -937,7 +937,9 @@ mod fake {
     #[test]
     fn the_seccomp_program_reaches_the_program_through_an_inherited_pipe() {
         let bytes: Vec<u8> = (0..=255u8).cycle().take(1600).collect();
-        let mut cmd = std::process::Command::new("/bin/sh");
+        // bash, not sh: on Linux `sh` is dash, which cannot name a descriptor above 9 (`<&12`),
+        // and a test binary with many threads open has one
+        let mut cmd = std::process::Command::new("/bin/bash");
         let (fd, number) = super::run::seccomp_pipe(&bytes, &mut cmd).unwrap();
         let out = cmd
             .arg("-c")
@@ -1091,6 +1093,48 @@ mod fake {
             py = py.display()
         );
         (executable(rig.tools.path(), "uv", &body), log)
+    }
+
+    /// Linux lifts the socket filter for the whole run, so a folder allowed sockets beside another
+    /// that holds one and is not allowed is refused as a bad grant, before any environment is
+    /// installed (macOS grants each folder its own rule and runs both).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mixed_socket_grant_is_refused_as_a_bad_grant_before_anything_is_installed() {
+        use std::os::unix::net::UnixListener;
+        let rig = Rig::new();
+        let (uv, log) = fake_uv(&rig);
+        let find = move |n: &str| (n == "uv").then(|| uv.clone());
+        let home_dir = tempfile::Builder::new()
+            .prefix("h")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let home = home_dir.path().canonicalize().unwrap();
+        let mut servers = Vec::new();
+        for d in ["docker", "other"] {
+            fs::create_dir_all(home.join(d)).unwrap();
+            servers.push(UnixListener::bind(home.join(d).join("s")).unwrap());
+        }
+        let sb = Recording::default();
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.home = Some(home);
+        let req = Request {
+            dependencies: "numpy".into(),
+            grants: granted(&["~/docker", "~/other"]),
+            allowed: super::grants::Choices {
+                writable: vec![],
+                sockets: vec!["~/docker".into()],
+            },
+            approved_sockets: Some(vec!["~/docker".into()]),
+            ..request("echo hi")
+        };
+        match run(&ctx, &req) {
+            Err(Error::BadGrant(m)) => assert_eq!(m, super::grants::MIXED_SOCKETS),
+            other => panic!("{other:?}"),
+        }
+        assert!(sb.policies.lock().unwrap().is_empty(), "nothing ran");
+        assert!(!log.exists(), "no uv call: nothing was installed");
+        drop(servers);
     }
 
     #[test]
@@ -1427,7 +1471,10 @@ attempt("list-outside", lambda: os.listdir({outdir:?}))
     #[test]
     fn real_sandbox_reads_a_granted_folder_read_only_and_writes_only_where_rw_says() {
         let rig = Rig::new();
-        let home_dir = tempfile::tempdir().unwrap();
+        // not under /tmp: bubblewrap's `/tmp` is a writable in-memory folder of its own, and the
+        // folders above a bind are made inside it, so a home there could be "written" (a real home
+        // never is under it)
+        let home_dir = tempfile::tempdir_in("/var/tmp").unwrap();
         let home = home_dir.path().canonicalize().unwrap();
         let outside_dir = tempfile::tempdir().unwrap();
         let outside = outside_dir.path().canonicalize().unwrap();
@@ -1571,8 +1618,9 @@ attempt("write-through-home-link", lambda: open(os.path.expanduser("~/.aws/new.t
             r#"
 import socket
 def attempt(label, path):
-    s = socket.socket(socket.AF_UNIX)
     try:
+        # the socket itself is refused where Linux's filter is on, the connect where macOS's profile is
+        s = socket.socket(socket.AF_UNIX)
         s.connect(path); print(label, "CONNECTED")
     except Exception as e:
         print(label, "DENIED")
@@ -1592,11 +1640,35 @@ attempt("other", {other:?})
             "{}",
             r.render()
         );
-        // with sockets allowed for ~/docker: that one only
+        // with sockets allowed for ~/docker: that one only. macOS lifts the filter for one folder
+        // and keeps the other's socket out, so both are granted. Linux lifts it for the whole run,
+        // so a run that also grants a folder holding a socket not allowed is refused (its own
+        // test in `policy.rs` too) and the other folder is simply not granted: its socket is out
+        // of reach either way.
+        let both: &[&str] = if cfg!(target_os = "linux") {
+            let mixed = run_granted_approved(
+                &rig,
+                &home2,
+                &["~/docker", "~/other"],
+                super::grants::Choices {
+                    writable: vec![],
+                    sockets: vec!["~/docker".into()],
+                },
+                Some(vec!["~/docker".into()]),
+                &code,
+            )
+            .unwrap()
+            .unwrap_err();
+            assert!(matches!(mixed, Error::BadGrant(_)), "{mixed}");
+            assert!(mixed.to_string().contains("separate runs"), "{mixed}");
+            &["~/docker"]
+        } else {
+            &["~/docker", "~/other"]
+        };
         let r = run_granted_with(
             &rig,
             &home2,
-            &["~/docker", "~/other"],
+            both,
             super::grants::Choices {
                 writable: vec![],
                 sockets: vec!["~/docker".into()],
@@ -1612,16 +1684,9 @@ attempt("other", {other:?})
             sockets: vec!["~/docker".into()],
         };
         for before in [None, Some(vec![]), Some(vec!["~/other".to_string()])] {
-            let e = run_granted_approved(
-                &rig,
-                &home2,
-                &["~/docker", "~/other"],
-                allowed.clone(),
-                before,
-                &code,
-            )
-            .unwrap()
-            .unwrap_err();
+            let e = run_granted_approved(&rig, &home2, both, allowed.clone(), before, &code)
+                .unwrap()
+                .unwrap_err();
             assert!(
                 e.to_string()
                     .contains(super::grants::SOCKETS_AFTER_APPROVAL),
@@ -1632,7 +1697,7 @@ attempt("other", {other:?})
         let r = run_granted_approved(
             &rig,
             &home2,
-            &["~/docker", "~/other"],
+            both,
             allowed,
             Some(vec!["~/docker".into()]),
             &code,
@@ -1726,10 +1791,13 @@ attempt("via-home-link", lambda: open(os.path.expanduser("~/.aws/credentials")).
         assert!(out.contains("credentials DENIED"), "{out}");
     }
 
-    /// Renaming the folder that holds a hidden file, inside a folder the run may write, would
-    /// expose it under the new name: the rename is refused and the file is not read either way.
+    /// Renaming the folder that holds a hidden file, inside a folder the run may write, must not
+    /// expose it under the new name. macOS refuses the rename (its deny rule is on the path);
+    /// bubblewrap's overlay is a mount on the file itself, so a rename is harmless and the file
+    /// stays hidden wherever it goes. Either way it is read at no name.
     #[test]
-    fn real_sandbox_refuses_to_rename_the_parent_of_a_hidden_file_inside_a_writable_grant() {
+    fn real_sandbox_keeps_a_hidden_file_hidden_when_its_parent_is_renamed_inside_a_writable_grant()
+    {
         let rig = Rig::new();
         let home_dir = tempfile::tempdir().unwrap();
         let home = home_dir.path().canonicalize().unwrap();
@@ -1746,13 +1814,23 @@ def attempt(label, f):
         print(label, "ALLOWED", f())
     except Exception as e:
         print(label, "DENIED")
-attempt("read-before", lambda: open(cache + "/a/b/.env").read())
+# where the folder is now: a rename that was refused leaves it where it was
+def folder():
+    return cache + ("/z" if os.path.isdir(cache + "/z") else "/a")
+def inner():
+    return folder() + ("/c" if os.path.isdir(folder() + "/c") else "/b")
+attempt("read-before", lambda: open(inner() + "/.env").read())
+# the direct attacks on the hidden file, refused whatever the sandbox
+attempt("rename-self", lambda: os.rename(inner() + "/.env", inner() + "/moved"))
+attempt("unlink", lambda: os.remove(inner() + "/.env"))
+attempt("hard-link", lambda: os.link(inner() + "/.env", inner() + "/linked"))
+attempt("make-other", lambda: open(inner() + "/other.txt", "w").write("x"))
+attempt("rename-onto", lambda: os.rename(inner() + "/other.txt", inner() + "/.env"))
 attempt("rename-parent", lambda: os.rename(cache + "/a", cache + "/z"))
-attempt("rename-inner", lambda: os.rename(cache + "/a/b", cache + "/a/c"))
-attempt("read-after-z", lambda: open(cache + "/z/b/.env").read())
-attempt("read-after-c", lambda: open(cache + "/a/c/.env").read())
-attempt("plain", lambda: open(cache + "/a/b/plain.txt").read())
-attempt("write-new", lambda: open(cache + "/a/b/new.txt", "w").write("x"))
+attempt("rename-inner", lambda: os.rename(folder() + "/b", folder() + "/c"))
+attempt("read-after", lambda: open(inner() + "/.env").read())
+attempt("plain", lambda: open(inner() + "/plain.txt").read())
+attempt("write-new", lambda: open(inner() + "/new.txt", "w").write("x"))
 "#,
             cache = cache.display().to_string(),
         );
@@ -1762,15 +1840,35 @@ attempt("write-new", lambda: open(cache + "/a/b/new.txt", "w").write("x"))
         };
         let out = &r.stdout;
         assert!(out.contains("read-before DENIED"), "{out}");
-        assert!(out.contains("rename-parent DENIED"), "{out}");
-        assert!(out.contains("rename-inner DENIED"), "{out}");
-        assert!(out.contains("read-after-z DENIED"), "{out}");
-        assert!(out.contains("read-after-c DENIED"), "{out}");
+        assert!(out.contains("read-after DENIED"), "{out}");
         assert!(!out.contains("KEYS"), "{out}");
-        // the folder is still the run's to use
+        for attack in ["rename-self", "unlink", "hard-link", "rename-onto"] {
+            assert!(out.contains(&format!("{attack} DENIED")), "{out}");
+        }
+        let at = if cfg!(target_os = "macos") {
+            assert!(out.contains("rename-parent DENIED"), "{out}");
+            assert!(out.contains("rename-inner DENIED"), "{out}");
+            "a/b"
+        } else {
+            // the overlay is a mount on the file: the folders above it move and it stays hidden
+            assert!(out.contains("rename-parent ALLOWED"), "{out}");
+            assert!(out.contains("rename-inner ALLOWED"), "{out}");
+            "z/c"
+        };
+        // the folder is still the run's to use, under whatever name it has
         assert!(out.contains("plain ALLOWED fine"), "{out}");
         assert!(out.contains("write-new ALLOWED"), "{out}");
-        assert_eq!(fs::read_to_string(cache.join("a/b/.env")).unwrap(), "KEYS");
+        // the file is where the rename left it, unchanged
+        assert_eq!(
+            fs::read_to_string(cache.join(at).join(".env")).unwrap(),
+            "KEYS"
+        );
+        // and nowhere else
+        let found = ["a/b", "z/b", "a/c", "z/c"]
+            .iter()
+            .filter(|d| cache.join(d).join(".env").exists())
+            .count();
+        assert_eq!(found, 1);
     }
 
     #[test]

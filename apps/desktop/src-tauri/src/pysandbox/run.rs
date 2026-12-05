@@ -702,6 +702,19 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     // is made on the same downgraded set
     grants::make_read_only(&mut grants, &read_only);
 
+    // before an environment is installed: what cannot be made safe, or is not allowed, stops here
+    if cfg!(target_os = "linux") {
+        grants::check_socket_mix(&grants).map_err(|e| Error::BadGrant(e.into()))?;
+    }
+    // writing is the user's to allow, per folder (`grants::Choices`): a run that still asks
+    // for it where it is not allowed does not start, whatever else was approved
+    if let Some(g) = grants.iter().find(|g| g.write_pending) {
+        return Err(Error::BadGrant(format!(
+            "{} is not allowed to write yet: allow it on the card, or ask for read-only",
+            g.real
+        )));
+    }
+
     // Built once: every text this run returns, a report or an error, goes through it.
     let scrub = super::secrets::Scrubber::new(&values.0);
     let launch = || -> Result<Report, Error> {
@@ -745,14 +758,6 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             .chain([work.script().into()])
             .chain(req.args.iter().map(OsString::from))
             .collect();
-        // writing is the user's to allow, per folder (`grants::Choices`): a run that still asks
-        // for it where it is not allowed does not start, whatever else was approved
-        if let Some(g) = grants.iter().find(|g| g.write_pending) {
-            return Err(Error::BadGrant(format!(
-                "{} is not allowed to write yet: allow it on the card, or ask for read-only",
-                g.real
-            )));
-        }
         link_grants(&work, &grants)?;
         let wrapped = ctx
             .sandbox

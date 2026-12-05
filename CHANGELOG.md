@@ -4,6 +4,7 @@
 
 ## 0.13.0 - 2026-12-04
 
+- Python runs on Linux: the sandbox's system folders are read-only, so a write outside the granted folders fails instead of vanishing, and a run that allows sockets in one folder but not in another is refused before anything installs, with a message saying to grant them in separate runs.
 - Skills: when the agent creates or updates a skill it can say the skill uses the network. The review card shows it with an Online / Offline choice, only your choice is written, and the card says when online runs are off in Settings > Agent. A skill that newly asks for the network always shows its card.
 - Files: with Settings > Code files > Show agent folders on, a project's own `.agents/skills` and `.claude/skills` show in the sidebar and search, not only the vault's. Only the `skills` folder shows; Claude's settings files stay hidden, also through a symlink.
 - Agent: Writer's shell check no longer tells the agent to use `skill_run` for a command that only calls a `writer` tool with a skill's folder as files; a command it can't read is refused with what it couldn't read (a substitution, fish syntax, an unknown `cd`) and how to write it instead.
