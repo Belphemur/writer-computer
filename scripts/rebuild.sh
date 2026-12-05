@@ -77,8 +77,9 @@ fi
 # Local speed (shipped artifacts come from CI, not this script): thin LTO with parallel codegen
 # units instead of the repo's fat-LTO single-unit release profile, whose final crate runs one
 # single-threaded LTO pass for minutes. Thin keeps the profile's opt-level=s and strip; the cost
-# is some binary size. The updater path builds what CI signs, so it keeps the repo profile.
-if [ "$UPDATER" = 0 ]; then
+# is some binary size. The updater path builds what CI signs, and CI itself (the e2e's
+# build:app) must reuse the fat-LTO artifacts the bundle step just made — override locally only.
+if [ "$UPDATER" = 0 ] && [ -z "${CI:-}" ]; then
   export CARGO_PROFILE_RELEASE_LTO=thin
   export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
 fi

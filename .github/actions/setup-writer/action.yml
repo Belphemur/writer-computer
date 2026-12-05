@@ -7,7 +7,7 @@ runs:
     - uses: pnpm/action-setup@v4.1.0
     - uses: actions/setup-node@v4.4.0
       with:
-        node-version: 22
+        node-version: lts/*
         cache: pnpm
     - name: Linux build packages
       if: runner.os == 'Linux'
@@ -24,6 +24,10 @@ runs:
     - uses: Swatinem/rust-cache@v2.7.8
       with:
         workspaces: apps/desktop/src-tauri
+        # The automatic key already scopes per job and per platform (the checks, bundle and
+        # release jobs never share one cache). Failed runs cache too, so a red PR's next run
+        # is warm.
+        cache-on-failure: true
     - name: Install dependencies
       shell: bash
       run: pnpm install --frozen-lockfile
