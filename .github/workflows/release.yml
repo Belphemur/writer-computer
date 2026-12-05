@@ -15,7 +15,9 @@ defaults:
     shell: bash
 
 concurrency:
-  group: release-${{ github.ref_name }}
+  # A release never cancels a running one (each build is an hour): the next release waits.
+  # CI is the opposite — ci.yml cancels its superseded runs.
+  group: release
   cancel-in-progress: false
 
 jobs:

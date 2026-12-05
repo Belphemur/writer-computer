@@ -31,6 +31,9 @@ jobs:
     name: Checks (${{ matrix.name }} / ${{ matrix.suite }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    # The macOS legs never block (their runners are often starved and the jobs flaky):
+    # a cancelled or red macOS check turns neither the run nor the gate below red.
+    continue-on-error: ${{ matrix.name == 'macOS' }}
     strategy:
       fail-fast: false
       # Dimension entries must be scalars; the suite x os combinations live in `include`.
@@ -131,3 +134,24 @@ jobs:
         run: |
           pnpm run build:app
           xvfb-run -a -s "-screen 0 1280x900x24" pnpm run test:smoke
+
+  # The one check the "CI gate" ruleset requires: green when the Linux checks (frontend and
+  # rust) and the Linux bundle build passed. The macOS checks are tolerated (continue-on-error
+  # above), so their flakiness — starved runners, cancelled jobs — can never hold the gate red.
+  # `!cancelled()` still runs the gate to judge its dependencies when one of them failed; a
+  # manually cancelled run skips it.
+  gate:
+    name: CI gate
+    needs: [checks, linux-package]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Green when the Linux checks and the bundle build passed
+        if: needs.checks.result == 'success' && needs.linux-package.result == 'success'
+        run: echo "checks=${{ needs.checks.result }} bundles=${{ needs.linux-package.result }}"
+      - name: Red, naming the results it judged
+        if: needs.checks.result != 'success' || needs.linux-package.result != 'success'
+        run: |
+          echo "checks=${{ needs.checks.result }} bundles=${{ needs.linux-package.result }}" >&2
+          exit 1

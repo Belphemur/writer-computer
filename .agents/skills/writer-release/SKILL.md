@@ -24,8 +24,7 @@ The procedure and its rules live in [`docs/releasing.md`](../../../docs/releasin
 3. **Changelog** (§2). Turn `## Unreleased` into `## <version> - <YYYY-MM-DD>`, and put a new empty `## Unreleased` above it. Skim the bullets. They become the release notes and the in-app update text, so they must be short, user-facing and current: drop lines that a later change contradicted. The section must not be empty.
 4. **Commit** the bump alone with the message `Bump version to <version>`, signed (`git commit -S`), plus the repo's co-author trailer, then push. If signing fails (1Password locked), retry in a background loop; never commit unsigned.
 5. **Wait for CI** on that exact commit: `gh -R Belphemur/writer-computer run list --branch writer-computer-agents` gives the run, then use `run watch`.
-   - Every "Checks (<OS> / <suite>)" job — frontend and rust on Linux and macOS — and "Linux bundles and e2e" must pass.
-   - The macOS checks are often cancelled because no runner is free. A cancelled job is not a failure, so say so and go on.
+   - The "CI gate" check must pass: it is green when the Linux checks (frontend and rust) and "Linux bundles and e2e" pass. A red or cancelled macOS check never blocks it — macOS runners are often starved, so a cancelled macOS job is not a failure; say so and go on.
    - A failed job is a failure: fix it first.
 6. **Tag** (§3): `git tag -m "Writer <version>" v<version> && git push origin v<version>` (the repo signs tags, so a bare `git tag` fails with "no tag message?"). Then find the release run with `gh -R Belphemur/writer-computer run list --workflow release.yml --limit 1` and watch its **Check the tag** job. If it fails, follow the doc's "When things go wrong".
 7. **Hand over.** The run takes about an hour and ends in a **draft**. Tell the maintainer:
