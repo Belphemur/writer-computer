@@ -44,7 +44,7 @@ jobs:
           - { name: macOS, os: macos-latest, suite: frontend }
           - { name: macOS, os: macos-latest, suite: rust }
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-writer
         with:
           rust: ${{ matrix.suite == 'rust' }}
@@ -86,7 +86,7 @@ jobs:
       NO_STRIP: true
       APPIMAGE_EXTRACT_AND_RUN: 1
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-writer
       - name: Bundles (AppImage, deb, rpm)
         run: pnpm --filter desktop exec tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'
@@ -119,7 +119,7 @@ jobs:
           fi
       - name: The Linux binary's glibc floor
         run: node scripts/release.mjs glibc --binary apps/desktop/src-tauri/target/release/writer-desktop
-      - uses: actions/cache@v6.1.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: webdriver
         with:
           path: ~/.cargo/bin/tauri-webdriver
