@@ -115,8 +115,7 @@ impl Io {
     /// Builds the runtime and starts its thread on `spawner`; the thread ends with the spawner's
     /// token or with [`Io::stop`].
     pub fn start(spawner: &Spawner) -> Result<Arc<Io>, String> {
-        // reqwest is built with `rustls-no-provider`: make sure one is installed
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_default_provider();
         let http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
