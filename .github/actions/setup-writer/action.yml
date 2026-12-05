@@ -24,11 +24,9 @@ runs:
     - uses: Swatinem/rust-cache@v2.7.8
       with:
         workspaces: apps/desktop/src-tauri
-        # Jobs must not thrash one cache: the checks job builds the dev/test target while the
-        # bundle jobs build the fat-LTO release target, and the two fingerprints are
-        # incompatible. Runner OS scopes the key because compiled artifacts are not portable.
-        # Failed runs cache too, so the next run of a red PR is warm.
-        prefix-key: cache-${{ runner.os }}-${{ github.job }}
+        # The automatic key already scopes per job and per platform (the checks, bundle and
+        # release jobs never share one cache). Failed runs cache too, so a red PR's next run
+        # is warm.
         cache-on-failure: true
     - name: Install dependencies
       shell: bash
