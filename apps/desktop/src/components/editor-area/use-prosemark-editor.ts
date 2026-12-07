@@ -2,6 +2,7 @@ import { useRef, useCallback, useEffect } from "react";
 import { EditorView } from "@codemirror/view";
 import { Compartment, EditorSelection, EditorState, Transaction } from "@codemirror/state";
 import { history } from "@codemirror/commands";
+import { katexLibrary } from "./katex-loader";
 import { closeEditorSearch } from "./editor-search-store";
 import { findOuterScroller, scrollPosToSafeTop } from "./editor-scroll";
 import { createEditorExtensions } from "./editor-extensions";
@@ -34,16 +35,24 @@ function restoreCursorPosition(view: EditorView, cursorPos: number) {
 }
 
 function restoreScrollPosition(
+  view: EditorView,
   scrollContainer: HTMLElement,
   scrollPos: number,
   isDisposed: () => boolean,
 ) {
-  requestAnimationFrame(() => {
-    if (isDisposed()) return;
+  const apply = () =>
+    requestAnimationFrame(() => {
+      if (isDisposed()) return;
 
-    // Always apply the initial scroll so a new file can reset a reused container back to the top.
-    scrollContainer.scrollTo(0, Math.max(0, scrollPos));
-  });
+      // Always apply the initial scroll so a new file can reset a reused container back to the top.
+      scrollContainer.scrollTo(0, Math.max(0, scrollPos));
+    });
+  // Display math changes height when KaTeX lands, and the scroll anchoring that would absorb it
+  // runs only while the editor is focused or just scrolled (docs/editor.md). So a restore that
+  // needs the layout as it will be waits for the library; a failed load restores anyway.
+  if (scrollPos > 0 && !katexLibrary.loaded() && view.state.doc.toString().includes("$$")) {
+    void katexLibrary.load().then(apply, apply);
+  } else apply();
 }
 
 export function useProsemarkEditor(
@@ -133,7 +142,12 @@ export function useProsemarkEditor(
     if (scrollContainer) {
       // A content-search hit asked for a line; otherwise restore where the user left off.
       if (!applyPendingLine(view, currentPath, scrollContainer)) {
-        restoreScrollPosition(scrollContainer, file?.scrollPos ?? 0, () => disposedRef.current);
+        restoreScrollPosition(
+          view,
+          scrollContainer,
+          file?.scrollPos ?? 0,
+          () => disposedRef.current,
+        );
       }
 
       const handleScroll = () => {
@@ -212,7 +226,12 @@ export function useProsemarkEditor(
             }
           }
         } else {
-          restoreScrollPosition(scrollContainer, file?.scrollPos ?? 0, () => disposedRef.current);
+          restoreScrollPosition(
+            view,
+            scrollContainer,
+            file?.scrollPos ?? 0,
+            () => disposedRef.current,
+          );
         }
       }
     }

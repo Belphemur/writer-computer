@@ -2,9 +2,11 @@
 // with rumdl in a built-in lint feature, safe fixes on save"): warnings in the editor with a Fix
 // action, safe fixes when a note is saved, the "Fix Markdown formatting" command and the
 // Settings > Lint page. The linting is the Rust half (`../rust/`, the engine in `crate::lint`).
-// This file is loaded at startup, so it imports only `defineFeature`, the manifest and `import()`
-// thunks: the linter, the fix code and the page are lazy chunks.
-import { openSettings } from "@/hooks/editor-api";
+// This file is loaded at startup, so it imports only light core modules (`defineFeature`, the
+// editor API and view registry), the manifest and `import()` thunks: the linter, the fix code and
+// the page are lazy chunks.
+import { getActiveFilePath, openSettings } from "@/hooks/editor-api";
+import { findEditorView } from "@/lib/editor-views";
 import { defineFeature } from "@/lib/features/registry";
 import type { CommandContribution } from "@/lib/features/types";
 import manifest from "../feature.json";
@@ -30,11 +32,7 @@ export default defineFeature({
           hasNote(ctx) &&
           /\.(md|markdown)$/i.test(ctx.activeFilePath),
         run: async () => {
-          const [{ findEditorView }, { getActiveFilePath }, { fixView }] = await Promise.all([
-            import("@/lib/editor-views"),
-            import("@/hooks/editor-api"),
-            fixModule(),
-          ]);
+          const { fixView } = await fixModule();
           const view = findEditorView(getActiveFilePath());
           if (view) await fixView(view, "all");
         },

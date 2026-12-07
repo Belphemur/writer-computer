@@ -17,7 +17,7 @@ The user-facing widget is unchanged: a fixed-height canvas with pan and zoom, th
 
 - Pele's own zoom (`mount()`, `enableZoom()`) and adaptive layout (`maxWidth`, `autoDirection`). The canvas keeps its pan/zoom, see below.
 - Diagram links, icon packs (`fa:fa-car`), custom diagram configuration from the app.
-- Code-splitting Pele into a lazy chunk (`pele/lazy`). The renderer must stay synchronous for `toDOM` (docs/editor.md, "Synchronous render in `toDOM`"), and the bundle got smaller anyway.
+- Pele's own `pele/lazy` entry. Writer lazy-loads the whole library instead ("Lazy loading" below); the renderer stays synchronous once it is in.
 
 ## Design
 
@@ -87,6 +87,10 @@ Left at Pele's defaults: `--pele-font`, `--pele-font-mono` (see above), the weig
 - The regex script/`on*=` stripper (DOMPurify covers it).
 - The `svg[data-xychart-colors]` override of beautiful-mermaid's `--xychart-color-N` defaults.
 - `measureNatural`'s viewBox/bounding-box probing and the comment about keeping beautiful-mermaid's inline style.
+
+## Lazy loading
+
+Pele is not in the startup chunk: `pele-loader.ts` (over `lib/lazy-library.ts`) imports it on the first diagram a note shows, once per session. `renderMermaid` stays synchronous and returns `null` until Pele is in; `renderMermaidAsync` loads it first (a failed load is logged and shown as the frame's error). The inline widget mounts its fixed-height frame empty and fills it in place when the render lands, so nothing shifts; a newer edit supersedes a load still in flight. Pele is also fetched once the app is idle after first paint (`warm-libraries.ts`, called from `main.tsx`), so the empty frame is rare. Expand works on a frame still waiting: fullscreen mounts empty and fills in the same way.
 
 ## Files
 

@@ -20,3 +20,8 @@
   border-radius: 0.4rem;
   padding: 0.1rem 0.3rem;
 }
+
+/* The source stands in until KaTeX has loaded. */
+.cm-math-pending {
+  opacity: 0.5;
+}

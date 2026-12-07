@@ -39,7 +39,11 @@ Style `mathDelimiterTag` (muted, like other marks) and `mathFormulaTag` (code fo
 
 ### Styling
 
-`katex/dist/katex.min.css` imported from `math-decorations.ts` (Vite bundles the fonts). Small `math-widget.css` for widget-frame styling (error state, display-math margins).
+`katex/dist/katex.min.css`, imported next to `katex` in `katex-loader.ts` (Vite bundles the fonts; `vite-katex-fonts.ts` drops the woff and ttf copies, the webviews read woff2). Small `math-widget.css` for widget-frame styling (error state, display-math margins).
+
+### Lazy loading
+
+KaTeX and its stylesheet are not in the startup chunk: `katex-loader.ts` (over `lib/lazy-library.ts`) imports them on the first formula a note shows, once per session. `renderMath` stays synchronous and returns `null` until the library is in; `renderMathAsync` loads it first (a failed load is logged and returns `{ error }`). Until then a widget shows its source dimmed (`cm-math-pending`), then swaps the render in place and calls `view.requestMeasure()` because the height changes. Both libraries are also fetched once the app is idle after first paint (`warm-libraries.ts`, called from `main.tsx`), and a scroll restore on a note with display math (`$$`) waits for KaTeX first, because display math changes height when it lands and CodeMirror's scroll anchoring only runs with focus or a recent wheel. A formula whose load failed shows the error; the load retries when its widget is rebuilt. `tests/lazy-render.test.ts` pins that the startup graph reaches neither `katex` nor `pele`.
 
 ## Non-goals
 

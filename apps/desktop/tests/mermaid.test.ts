@@ -14,8 +14,16 @@ vi.mock("pele", async (importOriginal) => {
 });
 
 const pele = await import("pele");
-const { renderMermaid, clearMermaidCache, sanitizeSvg } =
-  await import("../src/components/editor-area/mermaid-renderer");
+const {
+  renderMermaid: renderMermaidMaybe,
+  clearMermaidCache,
+  sanitizeSvg,
+} = await import("../src/components/editor-area/mermaid-renderer");
+const { peleLibrary } = await import("../src/components/editor-area/pele-loader");
+
+// Pele loads lazily; these tests render once it is in (tests/lazy-render.test.ts covers before).
+await peleLibrary.load();
+const renderMermaid = (source: string) => renderMermaidMaybe(source)!;
 
 // One small source per diagram type Pele supports that Writer's notes are
 // likely to hold, keyed by the class Pele puts on the root `<svg>`.

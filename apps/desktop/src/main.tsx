@@ -2,6 +2,7 @@ import "./wdyr";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import { warmEditorLibraries } from "./components/editor-area/warm-libraries";
 import { AppRoot } from "./components/app-root";
 import { installGlobalLogging } from "./lib/logger";
 import { detectPlatform, installPlatformAttribute } from "./lib/platform";
@@ -27,4 +28,5 @@ if (oldWebview) {
       </AppRoot>
     </React.StrictMode>,
   );
+  warmEditorLibraries();
 }

@@ -1,10 +1,14 @@
-import { describe, expect, test, beforeEach } from "vite-plus/test";
+import { describe, expect, test, beforeAll, beforeEach } from "vite-plus/test";
 import { EditorState, EditorSelection } from "@codemirror/state";
 import { markdown } from "@codemirror/lang-markdown";
 import { GFM } from "@lezer/markdown";
 import { syntaxTree } from "@codemirror/language";
 import { foldExtension, prosemarkMarkdownSyntaxExtensions } from "../src/lib/prosemark-core/main";
-import { renderMath, clearMathCache } from "../src/components/editor-area/math-renderer";
+import {
+  renderMath as renderMathMaybe,
+  clearMathCache,
+} from "../src/components/editor-area/math-renderer";
+import { katexLibrary } from "../src/components/editor-area/katex-loader";
 import { mathDecorations } from "../src/components/editor-area/math-decorations";
 
 function parseState(doc: string) {
@@ -62,7 +66,14 @@ describe("math markdown parsing", () => {
   });
 });
 
+// KaTeX loads lazily; these tests render once it is in (tests/lazy-render.test.ts covers before).
+const renderMath = (formula: string, display: boolean) => renderMathMaybe(formula, display)!;
+
 describe("renderMath", () => {
+  beforeAll(async () => {
+    await katexLibrary.load();
+  });
+
   beforeEach(() => {
     clearMathCache();
   });

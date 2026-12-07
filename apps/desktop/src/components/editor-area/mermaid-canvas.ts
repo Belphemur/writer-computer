@@ -46,7 +46,8 @@ const CODE_ICON_PATHS = ["m16 18 6-6-6-6", "m8 6-6 6 6 6", "m13 4-2 16"] as cons
 const RESET_ICON_PATHS = ["M3 12a9 9 0 1 0 2.64-6.36L3 8", "M3 3v5h5"] as const;
 
 export type MermaidCanvasOptions = {
-  diagram: RenderResult | RenderError;
+  // `null` while Pele is still loading: the frame is empty until `updateSource` delivers it.
+  diagram: RenderResult | RenderError | null;
   ariaLabel: string;
   // Pass `source` + `onSourceChange` together to enable the Edit-code toggle
   // and the inline source editor. Omit both in fullscreen mode (read-only).
@@ -64,7 +65,7 @@ export type MermaidCanvasOptions = {
 export type MermaidCanvasHandle = {
   // Replace the rendered diagram (or error) when the source has changed and
   // re-fit it into the viewport.
-  updateSource(diagram: RenderResult | RenderError, sourceText: string): void;
+  updateSource(diagram: RenderResult | RenderError | null, sourceText: string): void;
   destroy(): void;
 };
 
@@ -444,12 +445,13 @@ export function mountMermaidCanvas(
     });
   }
 
-  function show(diagram: RenderResult | RenderError): void {
-    if (diagram.error !== undefined) showError(diagram.error);
+  function show(diagram: RenderResult | RenderError | null): void {
+    if (diagram === null) stage.replaceChildren();
+    else if (diagram.error !== undefined) showError(diagram.error);
     else showDiagram(diagram);
   }
 
-  function updateSource(diagram: RenderResult | RenderError, sourceText: string): void {
+  function updateSource(diagram: RenderResult | RenderError | null, sourceText: string): void {
     // Always sync inner editor if source diverges (handles external doc
     // edits — undo, multi-cursor edits, collaborators, etc.). When the
     // change originated *here* from the inline editor, the strings already
