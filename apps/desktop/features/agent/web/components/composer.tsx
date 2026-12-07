@@ -116,7 +116,6 @@ export function Composer({
   const listId = useId();
   const [menu, setMenu] = useState<Menu | null>(null);
   const searchSeq = useRef(0);
-  const composing = useRef(false);
   const dismissed = useRef<string | null>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   /** Tokens whose "not attached" hint the user closed (the hint never blocks sending). */
@@ -256,7 +255,7 @@ export function Composer({
     const onPill = pillRanges(value, pills).some(
       (p) => p.model.attached && caret >= p.from && caret <= p.to,
     );
-    const trigger = onPill ? null : findTrigger(value, caret, composing.current || isComposing);
+    const trigger = onPill ? null : findTrigger(value, caret, isComposing);
     if (!trigger || dismissed.current === tokenKey(trigger)) {
       if (!trigger) dismissed.current = null;
       searchSeq.current++;
@@ -539,7 +538,6 @@ export function Composer({
       onImageFiles: (files) =>
         void attachFiles(files.map((file) => ({ kind: "file" as const, file }))),
       onCompositionStart: () => {
-        composing.current = true;
         closeMenu();
       },
       // Not when the whole window lost focus (switching apps): the menu is there on return.
@@ -547,7 +545,6 @@ export function Composer({
         if (document.hasFocus()) closeMenu();
       },
       onCompositionEnd: () => {
-        composing.current = false;
         dismissed.current = null;
         const v = view.current;
         if (v) refresh(v.state.doc.toString(), v.state.selection.main.head);

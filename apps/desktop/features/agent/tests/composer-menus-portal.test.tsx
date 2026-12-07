@@ -271,6 +271,24 @@ describe("composer popovers escape the page scroller", () => {
         expect(menu.parentElement).toBe(document.body);
         expect(document.querySelector("[data-agent-chat-body]")!.contains(menu)).toBe(false);
       });
+
+      it("a composition that never ends (Escape cancels a dead key) does not block the menus", async () => {
+        act(() => {
+          ta().contentDOM.dispatchEvent(
+            new CompositionEvent("compositionstart", { bubbles: true }),
+          );
+        });
+        typeInComposer(ta(), "/");
+        await flush(5);
+        expect(listbox()).not.toBeNull();
+        pressKey(ta(), "Escape");
+        await flush();
+        expect(listbox()).toBeNull();
+        typeInComposer(ta(), "");
+        typeInComposer(ta(), "@");
+        await flush(5);
+        expect(listbox()).not.toBeNull();
+      });
     });
   }
 });
