@@ -15,6 +15,7 @@ python3 .agents/skills/writer-pr-review/scripts/pr_review.py threads <pr> --all 
 python3 .agents/skills/writer-pr-review/scripts/pr_review.py reply <thread-id> <body-file>
 python3 .agents/skills/writer-pr-review/scripts/pr_review.py resolve <thread-id>
 python3 .agents/skills/writer-pr-review/scripts/pr_review.py comment <pr> <body-file>
+python3 .agents/skills/writer-pr-review/scripts/pr_review.py merge <pr>              # squash, only when clean
 ```
 
 The repo defaults to `Belphemur/writer-computer` (`--repo owner/name` otherwise). Write bodies to a file in the scratchpad and pass its path (or `-` for stdin), so quotes and backticks survive.
@@ -37,11 +38,12 @@ The repo defaults to `Belphemur/writer-computer` (`--repo owner/name` otherwise)
      A thread opened by a human is resolved by you only when you fixed exactly what they asked; otherwise answer and let them resolve it.
 5. **Top-level reviews and comments** have no thread. Bot summaries (Qodo's "PR Summary", CodeRabbit's walkthrough or "skip review" notice) need no answer. A top-level comment that asks or claims something gets one `comment` that answers all of them together.
 6. **Re-check.** `threads <pr>` must show no unresolved thread except the ones you deliberately left open. A push may trigger a new bot review: run it again after a few minutes if one is expected, and handle the new threads the same way.
-7. **Report** to the user: each thread, its verdict (fixed / not real / deferred / open), the commits, and what still waits on someone.
+7. **Squash-merge** once the review is done and fixed, when the maintainer has asked for merging (they did on 2026-12-07 for PRs handled with this skill): `merge <pr>`. It refuses while any thread is unresolved or any check is pending or failing, then runs `gh pr merge --squash` with the PR's title as the subject. A thread you deliberately left open (a question to the maintainer, a human's deferred thread) blocks the merge: that is the point. A failing check that also fails on the base branch is still a failure: re-run a known flaky job once (`gh run rerun --failed`), otherwise report it and wait. After the merge, pull the base branch in the main checkout and remove the lane's worktree (delete its `node_modules` symlinks first).
+8. **Report** to the user: each thread, its verdict (fixed / not real / deferred / open), the commits, the merge commit, and what still waits on someone.
 
 ## Rules
 
-- Never merge, close, approve or request changes on the PR, and never dismiss someone's review.
+- Merge only through `merge` (squash, every thread resolved, every check green). Never close, approve or request changes on the PR, never dismiss someone's review, never merge with `--admin`.
 - Answers are written by the agent, so they say so through the content, not a signature: plain facts, no claims of having tested what you did not run.
 - Never quote note contents, local absolute paths or secrets in a comment; repo-relative paths are fine.
 - Never push to `master` or upstream; the PR branch only (see `docs/workflows/subagents.md`).

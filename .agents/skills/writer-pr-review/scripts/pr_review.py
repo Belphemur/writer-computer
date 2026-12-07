@@ -171,6 +171,52 @@ def cmd_comment(args: argparse.Namespace) -> None:
     print(done.stdout.strip())
 
 
+def unresolved_threads(repo: str, pr: int) -> list[dict]:
+    owner, name = split_repo(repo)
+    threads, after = [], None
+    while True:
+        page = gh_graphql(THREADS_QUERY, owner=owner, name=name, pr=pr, after=after)[
+            "repository"
+        ]["pullRequest"]["reviewThreads"]
+        threads += page["nodes"]
+        if not page["pageInfo"]["hasNextPage"]:
+            return [t for t in threads if not t["isResolved"]]
+        after = page["pageInfo"]["endCursor"]
+
+
+def cmd_merge(args: argparse.Namespace) -> None:
+    """Squash-merge only a clean PR: every thread resolved, every check passed or skipped."""
+    open_threads = unresolved_threads(args.repo, args.pr)
+    if open_threads:
+        sys.exit("Refusing to merge, unresolved threads:\n" + "\n".join(
+            f"  {t['id']} {t['path']}:{t['line'] or t['originalLine']}" for t in open_threads))
+    done = subprocess.run(
+        ["gh", "pr", "checks", str(args.pr), "-R", args.repo, "--json", "name,bucket"],
+        capture_output=True, text=True,
+    )
+    if done.returncode not in (0, 8):  # 8: some checks pending
+        sys.exit(f"gh pr checks failed: {done.stderr.strip()}")
+    blocking = [c for c in json.loads(done.stdout or "[]") if c["bucket"] not in ("pass", "skipping")]
+    if blocking:
+        sys.exit("Refusing to merge, checks not green:\n" + "\n".join(
+            f"  {c['bucket']}: {c['name']}" for c in blocking))
+    view = subprocess.run(
+        ["gh", "pr", "view", str(args.pr), "-R", args.repo, "--json", "title,number,state"],
+        capture_output=True, text=True, check=True,
+    )
+    pr = json.loads(view.stdout)
+    if pr["state"] != "OPEN":
+        sys.exit(f"PR #{args.pr} is {pr['state']}, nothing to merge")
+    merged = subprocess.run(
+        ["gh", "pr", "merge", str(args.pr), "-R", args.repo, "--squash",
+         "--subject", f"{pr['title']} (#{pr['number']})"],
+        capture_output=True, text=True,
+    )
+    if merged.returncode != 0:
+        sys.exit(f"gh pr merge failed: {merged.stderr.strip()}")
+    print(merged.stdout.strip() or f"PR #{args.pr} squash-merged")
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--repo", default=DEFAULT_REPO)
@@ -195,6 +241,10 @@ def main() -> None:
     c.add_argument("pr", type=int)
     c.add_argument("body_file")
     c.set_defaults(fn=cmd_comment)
+
+    m = sub.add_parser("merge")
+    m.add_argument("pr", type=int)
+    m.set_defaults(fn=cmd_merge)
 
     args = p.parse_args()
     args.fn(args)
