@@ -196,7 +196,10 @@ def cmd_merge(args: argparse.Namespace) -> None:
     )
     if done.returncode not in (0, 8):  # 8: some checks pending
         sys.exit(f"gh pr checks failed: {done.stderr.strip()}")
-    blocking = [c for c in json.loads(done.stdout or "[]") if c["bucket"] not in ("pass", "skipping")]
+    # With --validated-locally the lead ran the full suite on the PR head: pending checks may still
+    # be running, but a check that already failed always blocks.
+    allowed = ("pass", "skipping", "pending") if args.validated_locally else ("pass", "skipping")
+    blocking = [c for c in json.loads(done.stdout or "[]") if c["bucket"] not in allowed]
     if blocking:
         sys.exit("Refusing to merge, checks not green:\n" + "\n".join(
             f"  {c['bucket']}: {c['name']}" for c in blocking))
@@ -207,14 +210,26 @@ def cmd_merge(args: argparse.Namespace) -> None:
     pr = json.loads(view.stdout)
     if pr["state"] != "OPEN":
         sys.exit(f"PR #{args.pr} is {pr['state']}, nothing to merge")
-    merged = subprocess.run(
-        ["gh", "pr", "merge", str(args.pr), "-R", args.repo, "--squash",
-         "--subject", f"{pr['title']} (#{pr['number']})"],
-        capture_output=True, text=True,
-    )
+    command = ["gh", "pr", "merge", str(args.pr), "-R", args.repo, "--squash",
+               "--subject", f"{pr['title']} (#{pr['number']})"]
+    # Branch protection requires the checks: with local validation, auto-merge lets GitHub squash
+    # it the moment they pass instead of the agent waiting. Never `--admin` around the policy.
+    if args.validated_locally:
+        command.append("--auto")
+    merged = subprocess.run(command, capture_output=True, text=True)
     if merged.returncode != 0:
         sys.exit(f"gh pr merge failed: {merged.stderr.strip()}")
-    print(merged.stdout.strip() or f"PR #{args.pr} squash-merged")
+    state = subprocess.run(
+        ["gh", "pr", "view", str(args.pr), "-R", args.repo, "--json", "state,autoMergeRequest"],
+        capture_output=True, text=True, check=True,
+    )
+    after = json.loads(state.stdout)
+    if after["state"] == "MERGED":
+        print(f"PR #{args.pr} squash-merged")
+    elif after.get("autoMergeRequest"):
+        print(f"PR #{args.pr}: auto-merge (squash) armed, GitHub merges it when the required checks pass")
+    else:
+        sys.exit(f"PR #{args.pr} is {after['state']} and no auto-merge is armed: {merged.stdout.strip()}")
 
 
 def main() -> None:
@@ -244,6 +259,8 @@ def main() -> None:
 
     m = sub.add_parser("merge")
     m.add_argument("pr", type=int)
+    m.add_argument("--validated-locally", action="store_true",
+                   help="the full validation ran locally on the PR head: do not wait for pending checks")
     m.set_defaults(fn=cmd_merge)
 
     args = p.parse_args()
