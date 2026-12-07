@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Read and answer the review threads of a GitHub pull request through `gh`.
+
+Subcommands:
+  threads <pr> [--all] [--full]   list review threads (unresolved by default) and the
+                                  top-level reviews and comments, as readable text
+  reply <thread-id> <body-file>   answer a review thread (body from a file, `-` for stdin)
+  resolve <thread-id>             mark a review thread resolved
+  comment <pr> <body-file>        post one top-level comment on the pull request
+
+The repository defaults to Belphemur/writer-computer; pass --repo owner/name to change it.
+Only `gh` talks to GitHub (its own auth); this script never reads a token.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import re
+import subprocess
+import sys
+
+DEFAULT_REPO = "Belphemur/writer-computer"
+PREVIEW = 1200
+
+THREADS_QUERY = """
+query($owner: String!, $name: String!, $pr: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $pr) {
+      title state url headRefName
+      reviewThreads(first: 50, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id isResolved isOutdated path line originalLine
+          comments(first: 50) { nodes { author { login } body createdAt url } }
+        }
+      }
+      reviews(first: 50) { nodes { author { login } state body } }
+      comments(first: 100) { nodes { author { login } body url } }
+    }
+  }
+}
+"""
+
+REPLY = """
+mutation($id: ID!, $body: String!) {
+  addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $id, body: $body}) {
+    comment { url }
+  }
+}
+"""
+
+RESOLVE = """
+mutation($id: ID!) {
+  resolveReviewThread(input: {threadId: $id}) { thread { id isResolved } }
+}
+"""
+
+
+def gh_graphql(query: str, **variables: object) -> dict:
+    args = ["gh", "api", "graphql", "-f", f"query={query}"]
+    for key, value in variables.items():
+        if value is None:
+            continue
+        # -F types numbers; -f keeps strings as strings (a body that looks like a number stays text).
+        flag = "-F" if isinstance(value, int) else "-f"
+        args += [flag, f"{key}={value}"]
+    done = subprocess.run(args, capture_output=True, text=True)
+    if done.returncode != 0:
+        sys.exit(f"gh api graphql failed: {done.stderr.strip()}")
+    data = json.loads(done.stdout)
+    if data.get("errors"):
+        sys.exit(f"GraphQL errors: {json.dumps(data['errors'], indent=2)}")
+    return data["data"]
+
+
+def readable(body: str, full: bool) -> str:
+    """Bot reviews (Qodo, CodeRabbit) are HTML soup: keep the words, drop the markup."""
+    text = re.sub(r"<!--.*?-->", "", body, flags=re.S)
+    text = re.sub(r"<img[^>]*alt=\"([^\"]*)\"[^>]*>", r"[\1]", text)
+    text = re.sub(r"<br\s*/?>|</p>|</pre>|</summary>|</li>|</h\d>", "\n", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if not full and len(text) > PREVIEW:
+        text = text[:PREVIEW].rstrip() + f"\n… ({len(text) - PREVIEW} more chars, --full to see)"
+    return text
+
+
+def indent(text: str, by: str = "    ") -> str:
+    return "\n".join(by + line if line else line for line in text.splitlines())
+
+
+def split_repo(repo: str) -> tuple[str, str]:
+    owner, _, name = repo.partition("/")
+    if not owner or not name:
+        sys.exit(f"--repo must be owner/name, got {repo!r}")
+    return owner, name
+
+
+def cmd_threads(args: argparse.Namespace) -> None:
+    owner, name = split_repo(args.repo)
+    threads: list[dict] = []
+    after = None
+    pr = None
+    while True:
+        data = gh_graphql(THREADS_QUERY, owner=owner, name=name, pr=args.pr, after=after)
+        pr = data["repository"]["pullRequest"]
+        if pr is None:
+            sys.exit(f"No pull request #{args.pr} in {args.repo}")
+        page = pr["reviewThreads"]
+        threads += page["nodes"]
+        if not page["pageInfo"]["hasNextPage"]:
+            break
+        after = page["pageInfo"]["endCursor"]
+
+    shown = [t for t in threads if args.all or not t["isResolved"]]
+    print(f"#{args.pr} {pr['title']} [{pr['state']}] {pr['url']} (branch {pr['headRefName']})")
+    print(f"Review threads: {len(threads)} total, {sum(not t['isResolved'] for t in threads)} unresolved\n")
+    for t in shown:
+        flags = [f for f, on in (("resolved", t["isResolved"]), ("outdated", t["isOutdated"])) if on]
+        line = t["line"] or t["originalLine"]
+        print(f"== THREAD {t['id']}  {t['path']}:{line}" + (f"  ({', '.join(flags)})" if flags else ""))
+        for c in t["comments"]["nodes"]:
+            who = (c["author"] or {}).get("login", "ghost")
+            print(f"  -- {who} {c['createdAt']} {c['url']}")
+            print(indent(readable(c["body"], args.full)))
+        print()
+
+    reviews = [r for r in pr["reviews"]["nodes"] if r["body"].strip()]
+    comments = [c for c in pr["comments"]["nodes"] if c["body"].strip()]
+    if reviews or comments:
+        print("== TOP-LEVEL (no thread to resolve; answer with `comment` only when it asks something)")
+    for r in reviews:
+        who = (r["author"] or {}).get("login", "ghost")
+        print(f"  -- review by {who} [{r['state']}]")
+        print(indent(readable(r["body"], args.full)))
+    for c in comments:
+        who = (c["author"] or {}).get("login", "ghost")
+        print(f"  -- comment by {who} {c['url']}")
+        print(indent(readable(c["body"], args.full)))
+
+
+def read_body(path: str) -> str:
+    body = sys.stdin.read() if path == "-" else open(path, encoding="utf-8").read()
+    if not body.strip():
+        sys.exit("Refusing to post an empty body")
+    return body
+
+
+def cmd_reply(args: argparse.Namespace) -> None:
+    data = gh_graphql(REPLY, id=args.thread, body=read_body(args.body_file))
+    print(data["addPullRequestReviewThreadReply"]["comment"]["url"])
+
+
+def cmd_resolve(args: argparse.Namespace) -> None:
+    thread = gh_graphql(RESOLVE, id=args.thread)["resolveReviewThread"]["thread"]
+    print(f"{thread['id']} resolved={thread['isResolved']}")
+
+
+def cmd_comment(args: argparse.Namespace) -> None:
+    body = read_body(args.body_file)
+    done = subprocess.run(
+        ["gh", "pr", "comment", str(args.pr), "-R", args.repo, "--body-file", "-"],
+        input=body, capture_output=True, text=True,
+    )
+    if done.returncode != 0:
+        sys.exit(f"gh pr comment failed: {done.stderr.strip()}")
+    print(done.stdout.strip())
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--repo", default=DEFAULT_REPO)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    t = sub.add_parser("threads")
+    t.add_argument("pr", type=int)
+    t.add_argument("--all", action="store_true", help="include resolved threads")
+    t.add_argument("--full", action="store_true", help="do not shorten long bodies")
+    t.set_defaults(fn=cmd_threads)
+
+    r = sub.add_parser("reply")
+    r.add_argument("thread")
+    r.add_argument("body_file")
+    r.set_defaults(fn=cmd_reply)
+
+    s = sub.add_parser("resolve")
+    s.add_argument("thread")
+    s.set_defaults(fn=cmd_resolve)
+
+    c = sub.add_parser("comment")
+    c.add_argument("pr", type=int)
+    c.add_argument("body_file")
+    c.set_defaults(fn=cmd_comment)
+
+    args = p.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

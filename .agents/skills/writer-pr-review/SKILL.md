@@ -1,0 +1,48 @@
+---
+name: writer-pr-review
+description: Work through the review comments on a Writer pull request - list every thread (human and bot reviewers like Qodo or CodeRabbit), check each claim against the code, fix what is real, answer every thread with the evidence, and resolve it. Use when asked to review, handle, answer or resolve PR comments, review threads or bot findings on a GitHub pull request of this repo.
+---
+
+# Handling review comments on a pull request
+
+Every thread gets three things: a verdict you checked yourself, an answer that shows the evidence, and the right end state. A reviewer (human or bot) is a lead, never an authority: a finding is real only once the code, a test or the library's source says so.
+
+The script `scripts/pr_review.py` (Python, stdlib only, talks to GitHub only through `gh`) does the GitHub side. Run it from the repo root:
+
+```
+python3 .agents/skills/writer-pr-review/scripts/pr_review.py threads <pr>            # unresolved threads + top-level reviews/comments
+python3 .agents/skills/writer-pr-review/scripts/pr_review.py threads <pr> --all --full
+python3 .agents/skills/writer-pr-review/scripts/pr_review.py reply <thread-id> <body-file>
+python3 .agents/skills/writer-pr-review/scripts/pr_review.py resolve <thread-id>
+python3 .agents/skills/writer-pr-review/scripts/pr_review.py comment <pr> <body-file>
+```
+
+The repo defaults to `Belphemur/writer-computer` (`--repo owner/name` otherwise). Write bodies to a file in the scratchpad and pass its path (or `-` for stdin), so quotes and backticks survive.
+
+## Steps
+
+1. **Read everything.** `threads <pr> --full`. Note the PR's branch and its worktree (`git worktree list`); fixes go there, never in the main checkout unless the branch lives there.
+2. **Assess each thread** before writing anything. For each one, decide:
+   - **Real**: you can show the failure (a test that fails, a code path you traced, the library source). Fix it.
+   - **Not real**: the claim is wrong. Find the evidence that says so: the line that handles the case, the library code (`node_modules/...`, `~/.cargo/registry/src/...`) with its line number, an existing test.
+   - **Real but out of scope or a design call**: say so, file it in `TODOS.md` or ask the maintainer (`writer-decisions` first). Do not silently widen the PR.
+   - **Unclear**: say what you need. Leave it open.
+     Apply the repo's rules while judging (`engineering-philosophy`, the governing spec and ADR). A bot's "suggested fix" is often a second source of truth or a fallback that hides an error: do not take it as written.
+3. **Fix the real ones** in the PR's worktree, add a regression test that fails without the fix, run the validation (`vp check`, `vp test run`, and `cargo test` / `cargo clippy` / `cargo fmt --check` when Rust changed), then commit signed (`git commit -S`, the co-author trailer) and push the PR's branch. One commit per finding or one for the round, conventional message naming what changed.
+4. **Answer every thread**, then resolve it:
+   - Fixed: what was wrong, what changed, the commit hash, the test that covers it. Then `resolve`.
+   - Not real: the reasoning with file:line or library evidence, short and civil. Then `resolve`.
+   - Deferred: why, and where it is tracked. Resolve only if the reviewer is a bot; a human's thread waits for them.
+   - Unclear or a question to the maintainer: answer, and leave it open.
+     A thread opened by a human is resolved by you only when you fixed exactly what they asked; otherwise answer and let them resolve it.
+5. **Top-level reviews and comments** have no thread. Bot summaries (Qodo's "PR Summary", CodeRabbit's walkthrough or "skip review" notice) need no answer. A top-level comment that asks or claims something gets one `comment` that answers all of them together.
+6. **Re-check.** `threads <pr>` must show no unresolved thread except the ones you deliberately left open. A push may trigger a new bot review: run it again after a few minutes if one is expected, and handle the new threads the same way.
+7. **Report** to the user: each thread, its verdict (fixed / not real / deferred / open), the commits, and what still waits on someone.
+
+## Rules
+
+- Never merge, close, approve or request changes on the PR, and never dismiss someone's review.
+- Answers are written by the agent, so they say so through the content, not a signature: plain facts, no claims of having tested what you did not run.
+- Never quote note contents, local absolute paths or secrets in a comment; repo-relative paths are fine.
+- Never push to `master` or upstream; the PR branch only (see `docs/workflows/subagents.md`).
+- If the bot keeps re-raising a finding you already answered, answer once more with a pointer to the first answer and resolve; do not loop on it.
