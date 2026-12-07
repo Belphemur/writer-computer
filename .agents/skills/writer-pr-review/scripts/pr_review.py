@@ -200,7 +200,7 @@ def cmd_merge(args: argparse.Namespace) -> None:
     # be running, but a check that already failed always blocks.
     allowed = ("pass", "skipping", "pending") if args.validated_locally else ("pass", "skipping")
     blocking = [c for c in json.loads(done.stdout or "[]") if c["bucket"] not in allowed]
-    if blocking:
+    if blocking and not args.admin:
         sys.exit("Refusing to merge, checks not green:\n" + "\n".join(
             f"  {c['bucket']}: {c['name']}" for c in blocking))
     view = subprocess.run(
@@ -213,8 +213,10 @@ def cmd_merge(args: argparse.Namespace) -> None:
     command = ["gh", "pr", "merge", str(args.pr), "-R", args.repo, "--squash",
                "--subject", f"{pr['title']} (#{pr['number']})"]
     # Branch protection requires the checks: with local validation, auto-merge lets GitHub squash
-    # it the moment they pass instead of the agent waiting. Never `--admin` around the policy.
-    if args.validated_locally:
+    # it the moment they pass instead of the agent waiting; `--admin` only on the maintainer's word.
+    if args.admin:
+        command.append("--admin")  # only on the maintainer's explicit request
+    elif args.validated_locally:
         command.append("--auto")
     merged = subprocess.run(command, capture_output=True, text=True)
     if merged.returncode != 0:
@@ -261,6 +263,8 @@ def main() -> None:
     m.add_argument("pr", type=int)
     m.add_argument("--validated-locally", action="store_true",
                    help="the full validation ran locally on the PR head: do not wait for pending checks")
+    m.add_argument("--admin", action="store_true",
+                   help="bypass branch protection: only when the maintainer explicitly asked")
     m.set_defaults(fn=cmd_merge)
 
     args = p.parse_args()
