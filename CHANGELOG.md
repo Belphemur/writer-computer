@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Agent: the `/` and `@` menus open again after a cancelled accent or dead key (for example pressing Escape during press-and-hold). The composer had kept treating the text as mid-composition, so no menu ever opened again in that chat.
+
 ## 0.14.0 - 2026-12-05
 
 - Agent (OpenCode): Writer's tools are offered to the model directly instead of through one JavaScript `execute` tool (Code Mode): the model was wrapping single reads and edits in scripts, chained nothing, and it cost more tokens. MCP servers you enable yourself are listed as direct tools too, without rewriting their entries, and creating a worktree from the chat is refused (its creation runs the project's start script with no approval of its own).
