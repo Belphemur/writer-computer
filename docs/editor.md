@@ -179,6 +179,8 @@ The StateFields (`hideExtension`, `foldExtension`, `listDecorationsField`) and t
 
 ## Synchronous render in `toDOM` beats IntersectionObserver-deferred
 
+(KaTeX and Pele load lazily and are fetched at idle after first paint, so the first math or Mermaid widget of a session usually paints synchronously like every later one. If it does not, it paints a placeholder and fills in when the library lands. A late height change is not absorbed by scroll anchoring unless the editor has focus or a recent wheel (see "Heightmap-shifting transitions"), so keep the placeholder's height fixed, call `view.requestMeasure()` when it settles, and make a scroll restore wait for the library as `restoreScrollPosition` does for display math. See `SPECs/latex-math-spec.md` "Lazy loading".)
+
 If your renderer is sync and cache-backed (or cheap to call), paint in `toDOM`. The async-deferred path adds a "Loading…" gap users see, can re-fire after a toggle (producing a visible flash), and has no real benefit when the cache makes repeat renders O(map lookup). CM only calls `toDOM` for widgets in its viewport buffer anyway.
 
 Reference: `mermaid-decorations.ts` mounts the canvas synchronously in `toDOM`; the SVG cache is bounded LRU and the output is sanitised before reaching `innerHTML`.

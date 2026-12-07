@@ -8,7 +8,8 @@
 // off" page, task lines keep core's plain checkbox, and `getService("tasks.rows")` is empty (a
 // task row's checkbox in a base is then read-only).
 import { TASKS_ICON } from "@/components/editor-area/page-kinds/tasks";
-import { openTasksTab } from "@/hooks/editor-api";
+import { getActiveFilePath, openTasksTab } from "@/hooks/editor-api";
+import { findEditorView } from "@/lib/editor-views";
 import { defineFeature } from "@/lib/features/registry";
 import manifest from "../feature.json";
 import { TASKS_ROWS, type TasksRowsService } from "./api";
@@ -36,8 +37,6 @@ const RUN: Record<string, () => void> = {
   "tasks.edit": () => void actions().then((m) => m.editTaskAtCaret()),
   "tasks.convert-block": () =>
     void actions().then(async (m) => {
-      const { findEditorView } = await import("@/lib/editor-views");
-      const { getActiveFilePath } = await import("@/hooks/editor-api");
       const view = findEditorView(getActiveFilePath());
       if (view) await m.convertTasksBlock(view);
     }),

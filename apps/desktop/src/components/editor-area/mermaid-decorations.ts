@@ -3,7 +3,7 @@ import { syntaxTree } from "@codemirror/language";
 import { foldableSyntaxFacet } from "@/lib/prosemark-core/main";
 import { parseFencedCode } from "./fenced-code";
 import { codeBlockText } from "@/lib/prosemark-core/codeBlockText";
-import { renderMermaid } from "./mermaid-renderer";
+import { renderMermaid, renderMermaidAsync } from "./mermaid-renderer";
 import { MERMAID_CANVAS_HEIGHT, MermaidCanvasHandle, mountMermaidCanvas } from "./mermaid-canvas";
 import { openMermaidFullscreen } from "./mermaid-fullscreen";
 import "./mermaid-canvas.css";
@@ -16,6 +16,20 @@ const WIDGET_VERTICAL_PADDING = 16;
 // live canvas handle without round-tripping through CodeMirror state. Weak so
 // disposed wrappers don't leak.
 const widgetHandles = new WeakMap<HTMLElement, MermaidCanvasHandle>();
+
+// The fence text each wrapper last asked for: a load that lands after a newer edit drops its result.
+const latestFence = new WeakMap<HTMLElement, string>();
+
+// Pele is not loaded yet: wait for it, then fill the frame in place (the source text still
+// updates now, so the inline editor stays in step).
+function renderInto(wrapper: HTMLElement, body: string, fenceText: string): void {
+  latestFence.set(wrapper, fenceText);
+  widgetHandles.get(wrapper)?.updateSource(null, fenceText);
+  void renderMermaidAsync(body).then((diagram) => {
+    if (latestFence.get(wrapper) !== fenceText) return;
+    widgetHandles.get(wrapper)?.updateSource(diagram, fenceText);
+  });
+}
 
 /**
  * Mermaid widget. Identity is the fence text: it determines both the body
@@ -55,12 +69,14 @@ class MermaidWidget extends WidgetType {
     const onExpand = () => openMermaidFullscreen(this.body, ariaLabel);
     const onSourceChange = (next: string) => writeFenceText(view, host, next);
 
-    // Synchronous render. Pele is sync and the SVG cache makes repeat calls
-    // O(map lookup), so the wrapper paints with its final SVG in the same
-    // frame it enters the DOM — no IntersectionObserver, no async gap that
-    // can leave the user stuck on a placeholder.
+    // Synchronous render once Pele is loaded (and the SVG cache makes repeat
+    // calls O(map lookup)): the wrapper paints with its final SVG in the same
+    // frame it enters the DOM. The first diagram of a session finds Pele not
+    // loaded and mounts an empty frame that `renderInto` fills in. The frame
+    // is a fixed height, so the late render shifts nothing.
+    const diagram = renderMermaid(this.body);
     const handle = mountMermaidCanvas(host, {
-      diagram: renderMermaid(this.body),
+      diagram,
       ariaLabel,
       source: this.fenceText,
       onSourceChange,
@@ -72,6 +88,7 @@ class MermaidWidget extends WidgetType {
       onExpand,
     });
     widgetHandles.set(wrapper, handle);
+    if (diagram === null) renderInto(wrapper, this.body, this.fenceText);
 
     return wrapper;
   }
@@ -82,7 +99,12 @@ class MermaidWidget extends WidgetType {
   updateDOM(dom: HTMLElement, _view: EditorView): boolean {
     const handle = widgetHandles.get(dom);
     if (!handle) return false;
-    handle.updateSource(renderMermaid(this.body), this.fenceText);
+    const diagram = renderMermaid(this.body);
+    if (diagram === null) renderInto(dom, this.body, this.fenceText);
+    else {
+      latestFence.set(dom, this.fenceText);
+      handle.updateSource(diagram, this.fenceText);
+    }
     return true;
   }
 

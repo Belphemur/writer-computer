@@ -7,6 +7,7 @@
 // `excalidrawAssets` Vite plugin, `vite.config.ts`); it is set before the package is imported.
 // Collaboration and the online library are never wired up, and the view turns the UI for them off.
 import type { ComponentType } from "react";
+import { lazyLibrary } from "@/lib/lazy-library";
 import type { SceneElement, SceneFile } from "./excalidraw-md";
 
 export const ASSET_PATH = "/excalidraw-assets/";
@@ -47,16 +48,15 @@ export interface ExcalidrawLib {
   CaptureUpdateAction: { NEVER: unknown; IMMEDIATELY: unknown };
 }
 
-let loading: Promise<ExcalidrawLib> | null = null;
+const excalidrawLibrary = lazyLibrary("excalidraw", async () => {
+  const [lib] = await Promise.all([
+    import("@excalidraw/excalidraw"),
+    import("@excalidraw/excalidraw/index.css"),
+  ]);
+  return lib as unknown as ExcalidrawLib;
+});
 
 export function loadExcalidraw(): Promise<ExcalidrawLib> {
   (window as unknown as { EXCALIDRAW_ASSET_PATH?: string }).EXCALIDRAW_ASSET_PATH = ASSET_PATH;
-  loading ??= Promise.all([
-    import("@excalidraw/excalidraw"),
-    import("@excalidraw/excalidraw/index.css"),
-  ]).then(([lib]) => lib as unknown as ExcalidrawLib);
-  loading.catch(() => {
-    loading = null; // a failed load may be tried again
-  });
-  return loading;
+  return excalidrawLibrary.load();
 }

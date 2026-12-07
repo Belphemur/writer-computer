@@ -1,6 +1,6 @@
-import { PeleError, render } from "pele";
 import DOMPurify from "dompurify";
 import { LruCache } from "@/lib/lru";
+import { peleLibrary } from "./pele-loader";
 
 export interface RenderResult {
   // Sanitised `<svg class="pele …">` markup, safe for `innerHTML`.
@@ -90,35 +90,43 @@ function idPrefix(source: string): string {
   return `pele-${(hash >>> 0).toString(36)}`;
 }
 
-// Synchronous on purpose: Pele renders synchronously and the cache makes
-// repeat renders O(map lookup). Calling this from `toDOM` lets the widget
-// paint with its rendered SVG in the same frame the wrapper enters the DOM —
-// there's no async gap that can leave the user stuck on a placeholder.
-export function renderMermaid(source: string): RenderResult | RenderError {
+// Synchronous once Pele is loaded: it renders synchronously and the cache makes repeat renders
+// O(map lookup). Calling this from `toDOM` lets the widget paint with its rendered SVG in the
+// same frame the wrapper enters the DOM. `null` means Pele is not loaded yet (and the source is
+// not cached): mount the frame empty and use `renderMermaidAsync`.
+export function renderMermaid(source: string): RenderResult | RenderError | null {
   const fonts = diagramFonts();
   const key = `${fonts.fontFamily}\0${fonts.fontFamilyMono}\0${source}`;
   const cached = svgCache.get(key);
   if (cached !== undefined) return cached;
 
-  const result = renderUncached(source, fonts);
+  const pele = peleLibrary.loaded();
+  if (!pele) return null;
+  const result = renderUncached(pele, source, fonts);
   svgCache.set(key, result);
   return result;
 }
 
+/** Loads Pele first. A failed load is a `RenderError` (the loader logged it). */
+export async function renderMermaidAsync(source: string): Promise<RenderResult | RenderError> {
+  const { error } = await peleLibrary.loadOrError();
+  return error === undefined ? renderMermaid(source)! : { error };
+}
+
 function renderUncached(
+  pele: typeof import("pele"),
   source: string,
   fonts: ReturnType<typeof diagramFonts>,
 ): RenderResult | RenderError {
-  let rendered: ReturnType<typeof render>;
+  let rendered: ReturnType<typeof pele.render>;
   try {
-    rendered = render(source, { ...RENDER_OPTIONS, ...fonts, idPrefix: idPrefix(source) });
+    rendered = pele.render(source, { ...RENDER_OPTIONS, ...fonts, idPrefix: idPrefix(source) });
   } catch (err) {
-    if (err instanceof PeleError) return { error: err.message };
-    // Not a problem with the diagram: a bug in the renderer. Surface it in
-    // the console as well as in the widget, which must not take the editor
-    // down with it.
-    console.error("Mermaid diagram failed to render", err);
+    if (err instanceof pele.PeleError) return { error: err.message };
+    // Not a problem with the diagram: a bug in the renderer. Log it as well as
+    // showing it in the widget, which must not take the editor down with it.
     const message = err instanceof Error ? err.message : String(err);
+    console.error("Mermaid diagram failed to render", err);
     return { error: `Unexpected error: ${message}` };
   }
   return {

@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Agent: the `/` and `@` menus open again after a cancelled accent or dead key (for example pressing Escape during press-and-hold). The composer had kept treating the text as mid-composition, so no menu ever opened again in that chat.
+- Faster start: the math (KaTeX) and Mermaid diagram renderers load just after the app opens instead of with it, so the code the app loads at start is about a third smaller. A note reopened scrolled past formulas waits for math to render before restoring its position, so it doesn't jump. Only the woff2 math fonts ship now.
 
 ## 0.14.0 - 2026-12-05
 

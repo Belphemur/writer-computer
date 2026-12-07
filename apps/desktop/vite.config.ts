@@ -2,6 +2,7 @@ import { defineConfig } from "vite-plus";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { staticAssets } from "./vite-static-assets";
+import { katexWoff2Only } from "./vite-katex-fonts";
 import { pdfjsAssets } from "./features/pdf/vite-assets";
 import { excalidrawAssets } from "./features/excalidraw/vite-assets";
 
@@ -14,6 +15,7 @@ export default defineConfig(async () => ({
       jsxImportSource: "@welldone-software/why-did-you-render",
     }),
     tailwindcss(),
+    katexWoff2Only(),
     staticAssets(excalidrawAssets()),
     staticAssets(pdfjsAssets()),
   ],
