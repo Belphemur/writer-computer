@@ -77,7 +77,8 @@ pub trait Policy: Send + Sync {
     }
     /// Writer answers this request `once` itself, no card (the mode accepts it: edits under
     /// accept-edits; the chat's own memory folder; a shell command that only reads; the calls of
-    /// a codemode script in `auto`). A sub-agent's request only when the policy says so for that
+    /// a codemode script in `auto`; in `auto`, everything else but the real-risk cards the
+    /// policy names). A sub-agent's request only when the policy says so for that
     /// agent (a worker's confined edit under accept-edits), never as an OpenCode session rule: a
     /// session-level allow beats a role's own deny (spec 10.9).
     fn auto_allow(&self, ask: &Ask<'_>) -> bool;

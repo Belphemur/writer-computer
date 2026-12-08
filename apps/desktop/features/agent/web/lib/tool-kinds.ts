@@ -224,6 +224,9 @@ export function baseName(path: string): string {
 export function toolLabel(tool: string, input: unknown, running: boolean): string {
   const spec = toolSpec(tool);
   const verb = running ? spec.present : spec.past;
+  // A codemode `execute` row is the script's header: its exact code and its inner calls are
+  // the expanded body, never a truncated first line of code in the label.
+  if (toolRole(tool) === "codemode") return verb;
   const arg = primaryArg(tool, input);
   const shown = spec.kind === "read" || spec.kind === "edit" ? baseName(arg) : arg;
   if (spec.kind === "other") return `${verb} ${tool}${shown ? `: ${truncate(shown, 80)}` : ""}`;
@@ -368,6 +371,12 @@ export function editPreview(tool: string, input: unknown): string | null {
   if (typeof from === "string" && typeof to === "string")
     return cap(`- ${from.split("\n").join("\n- ")}\n+ ${to.split("\n").join("\n+ ")}`);
   return null;
+}
+
+/** The exact script of a codemode `execute` call (`input.code`), when the call's input is known. */
+export function executeCode(input: unknown): string | null {
+  const code = asRecord(input)?.code;
+  return typeof code === "string" && code ? code : null;
 }
 
 /** Pretty JSON of a tool input for the expanded row (or the raw partial text while streaming). */

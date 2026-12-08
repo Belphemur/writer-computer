@@ -74,11 +74,13 @@ fn launch_label() -> &'static str {
 /// `<server>_<tool>` (the table's `mcp.prefix`), takes the server in its config file under
 /// `mcp.servers` (a fragment the config builder merges), with codemode off (U4 amended
 /// 2026-12-04: the model wrapped single reads and edits in scripts, chained nothing and spent
-/// more tokens; the tools are direct `writer_<tool>` calls), and lets a tool run without a
-/// prompt through an allow rule of that name. The config also denies the ungated tools
-/// (`config::deny_ungated`: denying `execute` removes Code Mode, and `opencode_worktree_create`
-/// runs the project's start command with no permission assert of its own), so a user-enabled MCP
-/// server's tools are direct calls as well, whatever its own codemode setting.
+/// more tokens; kept 2026-12-07 when Code Mode returned for the other servers and the core
+/// catalog: Writer's tools stay direct `writer_<tool>` calls), and lets a tool run without a
+/// prompt through an allow rule of that name. The config also denies the ungated tool
+/// (`config::deny_ungated`: `opencode_worktree_create` runs the project's start command with no
+/// permission assert of its own). A user-enabled MCP server keeps its own codemode setting:
+/// on, its tools are inner calls of `execute` scripts; off, direct calls — both paths are
+/// answered and shown (`modes.rs`, the pane's nested `execute` rows).
 impl ToolsAdapter for OpencodeAdapter {
     fn tool_table(&self) -> &'static ToolTable {
         table()
@@ -98,8 +100,8 @@ impl ToolsAdapter for OpencodeAdapter {
             json!({
                 "mcp": {"servers": {mcp::SERVER_NAME: {
                     "type": "local",
-                    // U4 amended (ADR 2026-11-23, 2026-12-04): the tools are direct calls
-                    // (`writer_<tool>`), not inner calls of a codemode `execute` script.
+                    // Writer's tools stay direct calls (`writer_<tool>`); Code Mode is for
+                    // codemode-enabled servers and the core catalog (2026-12-07).
                     "codemode": false,
                     "command": command,
                     "environment": server.env.iter().cloned().collect::<BTreeMap<_, _>>(),

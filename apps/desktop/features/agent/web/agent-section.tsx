@@ -402,7 +402,10 @@ export function AgentSection() {
               .map(([k, v]) => `${k} (${v})`)
               .join(", ")}
             . <code>auto</code> is Claude Code&apos;s own auto mode: it lets a classifier approve
-            routine actions and still asks for risky ones. Writer never offers a mode that skips
+            routine actions and still asks for risky ones. Where the backend has no classifier of
+            its own, Writer answers in its place, asking Writer answers in its place and asks only
+            for risky calls (a destructive tool, an overwrite, an edit outside the vault, a shell
+            command its check refuses or cannot read). Writer never offers a mode that skips
             permission checks. The rules below are passed to every chat as{" "}
             <code>--allowedTools</code> and <code>--disallowedTools</code>; a deny rule always wins.
           </p>

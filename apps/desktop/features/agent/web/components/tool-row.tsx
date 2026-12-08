@@ -14,8 +14,10 @@ import {
 } from "@hugeicons/core-free-icons";
 import type { ToolBlock, ToolStatus } from "@features/agent/web/lib/transcript";
 import {
+  executeCode,
   inputJson,
   toolKind,
+  toolRole,
   toolLabel,
   writerCommandKind,
   type ToolKind,
@@ -95,7 +97,16 @@ export function CodeBlock({ text, label }: { text: string; label: string }) {
   );
 }
 
-export function ToolRow({ block, nested }: { block: ToolBlock; nested?: boolean }) {
+export function ToolRow({
+  block,
+  nested,
+  childrenBlocks,
+}: {
+  block: ToolBlock;
+  nested?: boolean;
+  /** The inner calls of a codemode `execute` call, shown in its expanded body. */
+  childrenBlocks?: readonly ToolBlock[];
+}) {
   const [open, setOpen] = useState(false);
   const bodyId = useId();
   const chatId = useChatId();
@@ -114,6 +125,7 @@ export function ToolRow({ block, nested }: { block: ToolBlock; nested?: boolean 
   const cardWaiting = found?.waitKey != null && answer === null;
   const cardInput = cardInputOf(block);
   const kind = viaShell ? writerCommandKind(viaShell.command) : toolKind(block.tool);
+  const code = toolRole(block.tool) === "codemode" ? executeCode(block.input) : null;
   return (
     <div data-agent-tool data-status={block.status} className={nested ? "pl-4" : undefined}>
       <button
@@ -136,7 +148,14 @@ export function ToolRow({ block, nested }: { block: ToolBlock; nested?: boolean 
       </button>
       {open && (
         <div id={bodyId} className="space-y-1.5 px-2 pb-2 pl-8">
-          {input && <CodeBlock text={input} label={`${block.tool} input`} />}
+          {code ? (
+            <CodeBlock text={code} label={`${block.tool} code`} />
+          ) : (
+            input && <CodeBlock text={input} label={`${block.tool} input`} />
+          )}
+          {childrenBlocks?.map((child) => (
+            <ToolRow key={child.id} block={child} nested />
+          ))}
           {block.output !== null && (
             <>
               <CodeBlock text={block.output || "(no output)"} label={`${block.tool} output`} />

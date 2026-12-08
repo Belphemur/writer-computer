@@ -2,6 +2,7 @@ import { useId, useState } from "react";
 import { ArrowDown01Icon, ArrowRight01Icon } from "@hugeicons/core-free-icons";
 import type { ThinkingBlock, ToolBlock } from "@features/agent/web/lib/transcript";
 import { groupHeader } from "@features/agent/web/lib/timeline";
+import { toolRole } from "@features/agent/web/lib/tool-kinds";
 import { Ico } from "./agent-icon";
 import { Spinner } from "@/components/spinner";
 import { ThinkingRow } from "./thinking-row";
@@ -23,6 +24,22 @@ export function TimelineGroup({
   const live =
     running &&
     blocks.some((b) => (b.kind === "tool" ? b.status === "running" : b.endedAt === null));
+  // A codemode `execute` call carries its inner calls under it (their `parentToolCallId` is the
+  // execute call): they render inside its expanded row — the exact code first, then each call
+  // with its own input and output — not as rows of their own here.
+  const childrenOf = new Map<string, ToolBlock[]>();
+  for (const b of blocks) {
+    if (b.kind !== "tool" || !b.parentToolCallId) continue;
+    const siblings = childrenOf.get(b.parentToolCallId) ?? [];
+    siblings.push(b);
+    childrenOf.set(b.parentToolCallId, siblings);
+  }
+  const nestedInExecute = new Set<string>();
+  for (const b of blocks) {
+    if (b.kind === "tool" && toolRole(b.tool) === "codemode") {
+      for (const child of childrenOf.get(b.id) ?? []) nestedInExecute.add(child.id);
+    }
+  }
   return (
     <section data-agent-group aria-label={groupHeader(blocks, false)}>
       <button
@@ -37,13 +54,18 @@ export function TimelineGroup({
       </button>
       {open && (
         <div id={bodyId} className="ml-2 border-l border-[var(--line-subtler)] pl-1.5">
-          {blocks.map((b) =>
-            b.kind === "thinking" ? (
-              <ThinkingRow key={b.id} block={b} />
-            ) : (
-              <ToolRow key={b.id} block={b} nested={b.parentToolCallId !== null} />
-            ),
-          )}
+          {blocks.map((b) => {
+            if (b.kind === "thinking") return <ThinkingRow key={b.id} block={b} />;
+            if (nestedInExecute.has(b.id)) return null;
+            return (
+              <ToolRow
+                key={b.id}
+                block={b}
+                nested={b.parentToolCallId !== null}
+                childrenBlocks={toolRole(b.tool) === "codemode" ? childrenOf.get(b.id) : undefined}
+              />
+            );
+          })}
         </div>
       )}
     </section>

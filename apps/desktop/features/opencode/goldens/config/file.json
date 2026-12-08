@@ -323,11 +323,6 @@
           "effect": "deny"
         },
         {
-          "action": "execute",
-          "resource": "*",
-          "effect": "deny"
-        },
-        {
           "action": "opencode_worktree_create",
           "resource": "*",
           "effect": "deny"
