@@ -86,21 +86,159 @@ pub fn reads_process_environment(command: &str) -> bool {
     if command.contains("/environ") {
         return true;
     }
-    let Some(segments) = scan(command) else {
+    match scan(command) {
+        Some(segments) => segments.iter().any(|seg| segment_reads_env(&seg.words)),
+        // unparseable by the readonly scanner (a substitution, a group): the risk is unknown
+        // only when nothing names it — look for a `ps` invocation in the tokens instead of
+        // answering unseen (2026-12-07 review)
+        None => tokens_read_env(command),
+    }
+}
+
+/// Whether one segment's words run `ps` with an environment flag, through the wrappers a
+/// shell command commonly puts in front of it (`env`, `command`, `sudo`, `timeout`) and
+/// through a shell's `-c` string, recursively.
+fn segment_reads_env(words: &[String]) -> bool {
+    let Some(mut i) = words.iter().position(|w| !is_assignment(w)) else {
         return false;
     };
-    segments.iter().any(|seg| {
-        let words = &seg.words;
-        let Some(i) = words.iter().position(|w| !is_assignment(w)) else {
+    for _ in 0..4 {
+        let Some(prog) = words.get(i).and_then(|w| w.rsplit('/').next()) else {
             return false;
         };
-        if words[i].rsplit('/').next() != Some("ps") {
-            return false;
+        match prog {
+            "ps" => {
+                return words[i + 1..].iter().enumerate().any(|(j, a)| {
+                    let prev = if j == 0 { &words[i] } else { &words[i + j] };
+                    ps_env_arg(a, prev)
+                });
+            }
+            "env" => {
+                let Some(next) = skip_env_options(words, i + 1) else {
+                    return false;
+                };
+                i = next;
+            }
+            "command" | "builtin" => {
+                let mut j = i + 1;
+                while j < words.len() && words[j].starts_with('-') && words[j].len() > 1 {
+                    j += 1;
+                }
+                if j >= words.len() {
+                    return false;
+                }
+                i = j;
+            }
+            "sudo" => {
+                let Some(next) = skip_sudo_options(words, i + 1) else {
+                    return false;
+                };
+                i = next;
+            }
+            "timeout" => {
+                let Some(next) = skip_timeout_options(words, i + 1) else {
+                    return false;
+                };
+                i = next;
+            }
+            "sh" | "bash" | "zsh" => {
+                // `-c` (alone or in a cluster like `-lc`) takes the script as its argument
+                return words[i + 1..]
+                    .iter()
+                    .position(|a| short_letters(a).is_some_and(|l| l.contains('c')))
+                    .and_then(|k| words.get(i + 1 + k + 1))
+                    .is_some_and(|script| reads_process_environment(script));
+            }
+            _ => return false,
         }
-        words[i + 1..].iter().enumerate().any(|(j, a)| {
-            let prev = if j == 0 { &words[i] } else { &words[i + j] };
-            ps_env_arg(a, prev)
-        })
+    }
+    false
+}
+
+/// Past `env`'s options and assignments (`env -i FOO=1 ps ...`): the index of its program.
+fn skip_env_options(words: &[String], mut i: usize) -> Option<usize> {
+    while i < words.len() {
+        let w = &words[i];
+        if w == "--" {
+            i += 1;
+            break;
+        }
+        if w == "-u" || w == "--unset" {
+            i += 2;
+            continue;
+        }
+        if w.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if is_assignment(w) {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    (i < words.len()).then_some(i)
+}
+
+/// Past `sudo`'s options (the ones taking a value consume the next word too).
+fn skip_sudo_options(words: &[String], mut i: usize) -> Option<usize> {
+    while i < words.len() {
+        let w = &words[i];
+        if w == "--" {
+            i += 1;
+            break;
+        }
+        if !w.starts_with('-') {
+            break;
+        }
+        i += if ["-u", "-g", "-h", "-p", "-t", "-C", "-T"].contains(&w.as_str()) {
+            2
+        } else {
+            1
+        };
+    }
+    (i < words.len()).then_some(i)
+}
+
+/// Past `timeout`'s options and its duration argument.
+fn skip_timeout_options(words: &[String], mut i: usize) -> Option<usize> {
+    while i < words.len() {
+        let w = &words[i];
+        if w == "--" {
+            i += 1;
+            break;
+        }
+        if !w.starts_with('-') {
+            break;
+        }
+        i += if ["-k", "-s", "--kill-after", "--signal"].contains(&w.as_str()) {
+            2
+        } else {
+            1
+        };
+    }
+    // the duration (`5`, `5s`): one word, whatever it is, when a program follows it
+    if i < words.len() && i + 1 < words.len() {
+        i += 1;
+    }
+    (i < words.len()).then_some(i)
+}
+
+/// The token fallback of [`reads_process_environment`] for a command the scanner cannot
+/// read: a `ps` word whose next few words name the environment, wrappers and substitutions
+/// (`"$(ps -E)"`) included as tokens.
+fn tokens_read_env(command: &str) -> bool {
+    let tokens: Vec<&str> = command
+        .split(|c: char| c.is_whitespace() || "'\"`$(){}<>|&;=,:".contains(c) || c == '\\')
+        .filter(|t| !t.is_empty())
+        .collect();
+    tokens.iter().enumerate().any(|(i, t)| {
+        t.rsplit('/').next() == Some("ps")
+            && tokens[i + 1..]
+                .iter()
+                .take(6)
+                .enumerate()
+                .any(|(j, a)| ps_env_arg(a, if j == 0 { t } else { tokens[i + j] }))
     })
 }
 
@@ -110,10 +248,8 @@ fn ps_env_arg(a: &str, prev: &str) -> bool {
     let columns = short_letters(prev).is_some_and(|l| l.contains('o'))
         || prev == "--format"
         || prev.starts_with("--format=");
-    if columns {
-        if a.split(',').any(|c| c == "e") {
-            return true;
-        }
+    if columns && a.split(',').any(|c| c == "e") {
+        return true;
     }
     if let Some(v) = a.strip_prefix("--format=") {
         if v.split(',').any(|c| c == "e") {
@@ -666,6 +802,15 @@ mod tests {
     fn a_command_reading_a_process_environment_is_named_and_a_plain_listing_is_not() {
         for c in [
             "ps e",
+            "env ps -E",
+            "env FOO=1 ps auxe",
+            "command ps -E",
+            "sudo ps -E",
+            "timeout 5 ps -E",
+            "sh -c 'ps -E'",
+            "bash -lc 'ps auxe'",
+            "echo \"$(ps -E)\"",
+            "echo `ps auxe`",
             "ps auxe",
             "ps -E",
             "ps -eo pid,e",
@@ -679,6 +824,10 @@ mod tests {
         }
         for c in [
             "ps aux",
+            "env ps aux",
+            "command -v ps",
+            "sh -c 'ps aux'",
+            "echo $(date)",
             "ps -ef",
             "ps -o pid,comm",
             "ls -la",

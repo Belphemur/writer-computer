@@ -1849,6 +1849,8 @@ mod tests {
         // a shell command that reads a process's environment cards in `auto` (the server
         // password); a plain listing does not
         assert!(!allows(&p, auto, "shell", "ps auxe"));
+        assert!(!allows(&p, auto, "shell", "env ps -E"));
+        assert!(!allows(&p, auto, "shell", r#"echo "$(ps -E)""#));
         assert!(!allows(&p, auto, "shell", "ps -E"));
         assert!(!allows(&p, auto, "shell", "cat /proc/123/environ"));
         assert!(allows(&p, auto, "shell", "ps aux"));
