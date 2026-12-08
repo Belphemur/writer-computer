@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Editor: zoom a note with a trackpad pinch or Cmd+scroll, toward the pointer and to any percent; the status bar shows the zoom with − and + and a click on the percent resets it (hide it from the status bar's right-click menu). Cmd+= and Cmd+- still step through the presets.
+- Drawings: an Excalidraw drawing open in another tab no longer shows its zoom and undo controls over the note you are on.
 - Agent: the Writer CLI written with a doubled `/` or a `./` in its path (`…/bin//writer`) is recognised again, so a skill file fed to it is still sent to `skill_run`.
 - Agent: a call to the Writer CLI by its full path (`"$HOME/Library/Application Support/…/bin/writer"`, `~/…`) is treated like plain `writer` instead of being refused as a secrets read. The shell gate also refuses token paths with different letter case and live redirects into Writer's data folder.
 - Tables: clicking a cell of a table whose columns are not lined up in the source puts the caret in that cell, not one below or diagonal to it.
