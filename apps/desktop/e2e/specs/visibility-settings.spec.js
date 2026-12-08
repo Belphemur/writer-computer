@@ -1,6 +1,7 @@
 import { ok, strictEqual } from "node:assert/strict";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { invoke } from "../tauri-invoke.mjs";
 
 const E2E_WORKSPACE = resolve(dirname(fileURLToPath(import.meta.url)), "../../../..");
 
@@ -11,23 +12,6 @@ const VISIBILITY_KEYS = [
   "appearance.sidebar-show-search",
   "appearance.sidebar-show-recents",
 ];
-
-async function invoke(cmd, args) {
-  const result = await browser.executeAsync(
-    (cmdName, cmdArgs, done) => {
-      window.__TAURI_INTERNALS__
-        .invoke(cmdName, cmdArgs)
-        .then((value) => done({ ok: true, value }))
-        .catch((error) =>
-          done({ ok: false, error: error && error.message ? error.message : String(error) }),
-        );
-    },
-    cmd,
-    args,
-  );
-  if (!result.ok) throw new Error(`${cmd} failed: ${result.error}`);
-  return result.value;
-}
 
 async function setSetting(key, value) {
   await invoke("set_setting", { key, value, scope: "global" });

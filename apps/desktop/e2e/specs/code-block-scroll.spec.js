@@ -1,4 +1,5 @@
 import { ok } from "node:assert/strict";
+import { invokeResult as invoke } from "../tauri-invoke.mjs";
 
 // Code block horizontal scrolling: seeds a markdown file with a fenced code
 // block whose one line is far wider than the editor column, opens it, and
@@ -28,19 +29,6 @@ describe("Code block horizontal scrolling", function () {
 
   let workspaceRestored = false;
   let filePath = null;
-
-  async function invoke(cmd, args) {
-    return browser.executeAsync(
-      (c, a, done) => {
-        window.__TAURI_INTERNALS__
-          .invoke(c, a)
-          .then((v) => done({ ok: true, value: v }))
-          .catch((e) => done({ ok: false, error: e && e.message ? e.message : String(e) }));
-      },
-      cmd,
-      args,
-    );
-  }
 
   /** Per-line geometry of the rendered code block, in DOM order. */
   async function codeLines() {

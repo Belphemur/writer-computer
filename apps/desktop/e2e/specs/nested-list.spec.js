@@ -1,6 +1,7 @@
 import { ok, equal } from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
+import { invokeResult as invoke } from "../tauri-invoke.mjs";
 
 // Nested list rendering verification: seeds a markdown file with a
 // hard-wrapped bullet (continuation lines indented under the marker) and
@@ -30,19 +31,6 @@ describe("Nested list rendering", function () {
 
   let workspaceRestored = false;
   let filePath = null;
-
-  async function invoke(cmd, args) {
-    return browser.executeAsync(
-      (c, a, done) => {
-        window.__TAURI_INTERNALS__
-          .invoke(c, a)
-          .then((v) => done({ ok: true, value: v }))
-          .catch((e) => done({ ok: false, error: e && e.message ? e.message : String(e) }));
-      },
-      cmd,
-      args,
-    );
-  }
 
   before(async function () {
     workspaceRestored = await $('[data-sidebar-surface][data-workspace-open="true"]')

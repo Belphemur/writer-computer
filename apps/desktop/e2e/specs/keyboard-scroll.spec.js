@@ -1,6 +1,7 @@
 import { ok } from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { invokeResult as invoke } from "../tauri-invoke.mjs";
 
 // Holding Down/Up in a long note: the outer editor scroller must keep
 // following the caret to the end of the document and back. The ProseMark
@@ -29,19 +30,6 @@ describe("Keyboard scrolling through a long note", function () {
   let filePath = null;
   const trace = [];
 
-  async function invoke(cmd, args) {
-    return browser.executeAsync(
-      (c, a, done) => {
-        window.__TAURI_INTERNALS__
-          .invoke(c, a)
-          .then((v) => done({ ok: true, value: v }))
-          .catch((e) => done({ ok: false, error: e && e.message ? e.message : String(e) }));
-      },
-      cmd,
-      args,
-    );
-  }
-
   async function shot(name) {
     if (!process.env.KEYBOARD_SCROLL_SHOT) return;
     mkdirSync(process.env.KEYBOARD_SCROLL_SHOT, { recursive: true });
@@ -51,67 +39,68 @@ describe("Keyboard scrolling through a long note", function () {
   /** Press Down or Up as a held key until the caret reaches the document
    *  boundary, failing as soon as the caret leaves the scroller's viewport. */
   async function holdArrow(direction, stepMs) {
-    return browser.executeAsync(
-      (dir, ms, done) => {
-        const content = document.querySelector(".cm-content");
-        const view = content.cmTile.root.view;
-        let scroller = view.dom.parentElement;
-        while (scroller && !["auto", "scroll"].includes(getComputedStyle(scroller).overflowY)) {
-          scroller = scroller.parentElement;
-        }
-        if (!scroller) return done({ failure: "no outer scroller" });
-        const down = dir === "down";
-        const key = down ? "ArrowDown" : "ArrowUp";
-        // A line, not a position: the heading guard keeps the caret after
-        // the hidden `# ` on the first line.
-        const boundary = down ? view.state.doc.lines : 1;
-        const original = view.state.doc.toString();
-        const startScroll = scroller.scrollTop;
-        let maxScroll = startScroll;
-        let step = 0;
-        const tick = () => {
-          content.dispatchEvent(
-            new KeyboardEvent("keydown", {
-              key,
-              code: key,
-              repeat: step > 0,
-              bubbles: true,
-              cancelable: true,
-            }),
-          );
-          // Measure once CodeMirror's scroll-into-view has run.
-          setTimeout(() => {
-            const head = view.state.selection.main.head;
-            const caret = view.coordsAtPos(head);
-            const bounds = scroller.getBoundingClientRect();
-            maxScroll = Math.max(maxScroll, scroller.scrollTop);
-            const state = {
-              step,
-              head,
-              line: view.state.doc.lineAt(head).number,
-              scrollTop: scroller.scrollTop,
-              caretTop: caret && caret.top,
-              viewportTop: bounds.top,
-              viewportBottom: bounds.bottom,
-            };
-            if (!caret || caret.bottom > bounds.bottom + 2 || caret.top < bounds.top - 2) {
-              return done({ failure: "caret left the visible viewport", ...state });
-            }
-            if (state.line === boundary) {
-              return done({
-                ...state,
-                startScroll,
-                maxScroll,
-                viewportHeight: scroller.clientHeight,
-                unchanged: view.state.doc.toString() === original,
-              });
-            }
-            if (++step > 400) return done({ failure: "never reached the boundary", ...state });
-            tick();
-          }, ms);
-        };
-        tick();
-      },
+    return browser.execute(
+      async (dir, ms) =>
+        new Promise((done) => {
+          const content = document.querySelector(".cm-content");
+          const view = content.cmTile.root.view;
+          let scroller = view.dom.parentElement;
+          while (scroller && !["auto", "scroll"].includes(getComputedStyle(scroller).overflowY)) {
+            scroller = scroller.parentElement;
+          }
+          if (!scroller) return done({ failure: "no outer scroller" });
+          const down = dir === "down";
+          const key = down ? "ArrowDown" : "ArrowUp";
+          // A line, not a position: the heading guard keeps the caret after
+          // the hidden `# ` on the first line.
+          const boundary = down ? view.state.doc.lines : 1;
+          const original = view.state.doc.toString();
+          const startScroll = scroller.scrollTop;
+          let maxScroll = startScroll;
+          let step = 0;
+          const tick = () => {
+            content.dispatchEvent(
+              new KeyboardEvent("keydown", {
+                key,
+                code: key,
+                repeat: step > 0,
+                bubbles: true,
+                cancelable: true,
+              }),
+            );
+            // Measure once CodeMirror's scroll-into-view has run.
+            setTimeout(() => {
+              const head = view.state.selection.main.head;
+              const caret = view.coordsAtPos(head);
+              const bounds = scroller.getBoundingClientRect();
+              maxScroll = Math.max(maxScroll, scroller.scrollTop);
+              const state = {
+                step,
+                head,
+                line: view.state.doc.lineAt(head).number,
+                scrollTop: scroller.scrollTop,
+                caretTop: caret && caret.top,
+                viewportTop: bounds.top,
+                viewportBottom: bounds.bottom,
+              };
+              if (!caret || caret.bottom > bounds.bottom + 2 || caret.top < bounds.top - 2) {
+                return done({ failure: "caret left the visible viewport", ...state });
+              }
+              if (state.line === boundary) {
+                return done({
+                  ...state,
+                  startScroll,
+                  maxScroll,
+                  viewportHeight: scroller.clientHeight,
+                  unchanged: view.state.doc.toString() === original,
+                });
+              }
+              if (++step > 400) return done({ failure: "never reached the boundary", ...state });
+              tick();
+            }, ms);
+          };
+          tick();
+        }),
       direction,
       stepMs,
     );

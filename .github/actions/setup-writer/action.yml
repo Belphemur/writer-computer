@@ -14,13 +14,68 @@ runs:
       with:
         node-version: lts/*
         cache: pnpm
-    - name: Linux build packages
+    # Linux build packages (the same list scripts/linux-container.sh and the README use), with the
+    # downloaded .deb files and the package lists cached: a warm run installs from the cache with
+    # no download, and dpkg still runs every package's scripts. The key changes with the package
+    # list and with the runner image (ImageOS/ImageVersion, rebuilt about weekly), so security
+    # updates arrive with the next image. apt gives up on a stuck mirror instead of hanging.
+    - name: Linux build packages cache key
+      id: apt-key
       if: runner.os == 'Linux' && inputs.rust == 'true'
       shell: bash
-      # The same list scripts/linux-container.sh and the README use.
+      run: echo "key=apt-${ImageOS:-linux}-${ImageVersion:-unknown}-$(sha256sum scripts/linux-build-deps.txt | cut -c1-16)" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      id: apt-cache
+      if: runner.os == 'Linux' && inputs.rust == 'true'
+      with:
+        path: ~/apt-cache
+        key: ${{ steps.apt-key.outputs.key }}
+    - name: Linux build packages
+      id: apt-install
+      if: runner.os == 'Linux' && inputs.rust == 'true'
+      shell: bash
+      env:
+        APT_CACHE_HIT: ${{ steps.apt-cache.outputs.cache-hit }}
       run: |
-        sudo apt-get update
-        xargs -a scripts/linux-build-deps.txt sudo apt-get install -y --no-install-recommends
+        apt=(sudo timeout 900 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30
+          -o Acquire::https::Timeout=30 -o APT::Keep-Downloaded-Packages=true
+          -o Binary::apt::APT::Keep-Downloaded-Packages=true)
+        install() { xargs -a scripts/linux-build-deps.txt "${apt[@]}" install -y --no-install-recommends "$@"; }
+        if [ "$APT_CACHE_HIT" = "true" ]; then
+          sudo cp -a ~/apt-cache/lists/. /var/lib/apt/lists/
+          sudo find ~/apt-cache/archives -name '*.deb' -exec cp -t /var/cache/apt/archives/ {} +
+          if install --no-download; then exit 0; fi
+          echo "::warning::the cached packages no longer install; downloading them"
+        fi
+        # apt-get update exits 0 after a failed fetch; such lists still install today but are
+        # never cached, so a later run refreshes them.
+        if "${apt[@]}" update --error-on=any; then
+          echo "fresh=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::apt index refresh had errors; installing without caching the lists"
+          "${apt[@]}" update
+        fi
+        install
+    - name: Linux build packages cache
+      if: runner.os == 'Linux' && inputs.rust == 'true' && steps.apt-cache.outputs.cache-hit != 'true' && steps.apt-install.outputs.fresh == 'true'
+      shell: bash
+      # Best effort: a cache that can't be filled only costs the next run its download.
+      run: |
+        mkdir -p ~/apt-cache/archives ~/apt-cache/lists
+        if ! {
+          sudo find /var/cache/apt/archives -maxdepth 1 -name '*.deb' -exec cp -t ~/apt-cache/archives/ {} + &&
+          sudo cp -a /var/lib/apt/lists/. ~/apt-cache/lists/ &&
+          sudo rm -rf ~/apt-cache/lists/lock ~/apt-cache/lists/partial &&
+          sudo chown -R "$(id -u):$(id -g)" ~/apt-cache
+        }; then
+          echo "::warning::could not fill the apt cache"
+        fi
+        echo "apt cache: $(find ~/apt-cache/archives -name '*.deb' | wc -l) packages, $(du -sh ~/apt-cache | cut -f1)"
+    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: runner.os == 'Linux' && inputs.rust == 'true' && steps.apt-cache.outputs.cache-hit != 'true' && steps.apt-install.outputs.fresh == 'true'
+      with:
+        path: ~/apt-cache
+        key: ${{ steps.apt-key.outputs.key }}
     - name: Rust toolchain
       if: inputs.rust == 'true'
       shell: bash

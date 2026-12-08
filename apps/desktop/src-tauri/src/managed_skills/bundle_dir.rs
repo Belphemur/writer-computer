@@ -591,24 +591,58 @@ mod tests {
         let (first, _) = ensure(data.path(), &[&A, &B], Sweep::Startup).unwrap();
         let dir = data.path().to_path_buf();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let writer = {
-            let (dir, stop) = (dir.clone(), stop.clone());
-            std::thread::spawn(move || {
-                let sets: [&[&BundledSkill]; 3] = [&[&A], &[&A, &B2], &[&A, &B]];
-                let mut n = 0;
-                while !stop.load(Ordering::Relaxed) {
-                    ensure(&dir, sets[n % 3], Sweep::Keep).unwrap();
-                    n += 1;
+        // rewrites the writer has finished: the reader waits on it, not on a fixed open count
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Stops and joins the writer on every exit, a failed assertion included, before `data`
+        // (declared earlier, dropped later) removes the folder it writes into.
+        struct Writer {
+            stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            handle: Option<std::thread::JoinHandle<usize>>,
+        }
+        impl Writer {
+            fn finish(&mut self) -> usize {
+                self.stop.store(true, Ordering::Relaxed);
+                self.handle.take().map_or(0, |h| h.join().unwrap())
+            }
+        }
+        impl Drop for Writer {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
                 }
-                n
-            })
+            }
+        }
+        let mut writer = Writer {
+            stop: stop.clone(),
+            handle: Some({
+                let (dir, stop, done) = (dir.clone(), stop.clone(), done.clone());
+                std::thread::spawn(move || {
+                    let sets: [&[&BundledSkill]; 3] = [&[&A], &[&A, &B2], &[&A, &B]];
+                    let mut n = 0;
+                    while !stop.load(Ordering::Relaxed) {
+                        ensure(&dir, sets[n % 3], Sweep::Keep).unwrap();
+                        n += 1;
+                        done.store(n, Ordering::Release);
+                    }
+                    n
+                })
+            }),
         };
-        for _ in 0..400 {
+        // at least 400 opens and at least 4 rewrites, however slow the runner
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut opens = 0;
+        while opens < 400 || done.load(Ordering::Acquire) <= 3 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "gave up after {opens} opens and {} rewrites",
+                done.load(Ordering::Acquire)
+            );
             let b = Bundle::open(&dir).expect("a bundle is always there");
             assert!(b.skills_dir().join("alpha/SKILL.md").is_file());
+            opens += 1;
         }
-        stop.store(true, Ordering::Relaxed);
-        assert!(writer.join().unwrap() > 3, "the writer ran");
+        assert!(writer.finish() > 3, "the writer ran");
         // the folder of the first bundle is still readable after all those switches ...
         assert!(first.skills_dir().join("beta/SKILL.md").is_file());
         // ... until a startup sweeps it (the first one keeps the folder the pointer named on entry)
