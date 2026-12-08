@@ -44,7 +44,7 @@
     {
       "key": "agent.permission-mode",
       "label": "Permission mode",
-      "description": "What the agent may do without asking. manual asks before edits and commands (labelled Ask before edit in the pane), acceptEdits auto-edits files in the project, plan only plans, auto approves routine actions and still asks for risky ones (Claude chats: its classifier decides; other backends: Writer answers except destructive tools, overwrites, edits outside the project, and shell commands its check refuses or cannot read), dontAsk asks like manual. bypassPermissions is never offered.",
+      "description": "What the agent may do without asking. manual asks before edits and commands (labelled Ask before edit in the pane), acceptEdits auto-edits files in the project, plan only plans, auto approves routine actions and still asks for risky ones (Claude chats: its classifier decides; other backends: Writer answers except destructive tools, overwrites, edits outside the vault, and shell commands its check refuses outright or cannot read), dontAsk asks like manual. bypassPermissions is never offered.",
       "category": "Agent",
       "type": "enum",
       "options": ["manual", "acceptEdits", "plan", "auto", "dontAsk"],
