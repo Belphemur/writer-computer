@@ -11,14 +11,14 @@ describe("Writer app", function () {
   it("mounts the React app", async function () {
     // App.tsx renders a fragment in both the welcome and editor branches, so
     // wait for any React-owned child under the static index.html root.
-    await $("#root > *").waitForExist({ timeout: 15_000 });
+    await $("#root > *:first-child").waitForExist({ timeout: 15_000 });
   });
 
   it("creates a file and writes hello world via the Tauri IPC bridge", async function () {
     // Wait for the React app to be mounted; the IPC bridge is reachable as
     // soon as the WebView's JS context is alive, but waiting for mount
     // matches what a real interaction would see.
-    await $("#root > *").waitForExist({ timeout: 15_000 });
+    await $("#root > *:first-child").waitForExist({ timeout: 15_000 });
 
     // Use a fresh temp directory so this test never touches the user's
     // recent workspaces or the dev install state.

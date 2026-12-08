@@ -27,6 +27,7 @@ const EXCLUDED: &[&str] = &[
     "skills:sync",
     "skills:bundle",
     "shell_gate",
+    "codemode_gate",
 ];
 /// The `native=` value that leaves the chat-bound tools out of the server (OpenCode serves them as
 /// its plugin's tools, `writer tool`).

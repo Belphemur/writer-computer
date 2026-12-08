@@ -21,14 +21,19 @@
 //!   of the tool's `asks_when` (`create overwrite`) and any other server's tool ask. `run_python`
 //!   is answered whatever it sets: the app asks for an online call (`approves_in_app`, ADR
 //!   2026-11-30 addendum 2026-12-03) (decided with the user, ADR 2026-11-30 amended 2026-12-01);
-//! - `auto` is accept-edits plus the **codemode** `execute` tool: the inner calls of a script
-//!   (`source` = the `execute` call) are answered `once`, whatever server they target; direct
-//!   shell, web and other tools still ask. Writer's config denies `execute` (Code Mode removed,
-//!   U4 amended 2026-12-04), so its tools and a user-enabled MCP server's are direct
-//!   `<server>_<tool>` calls and no script should arrive; if one did, the codemode answers
-//!   apply unchanged, and in `auto` that is permissive — the deny, not this policy, is what
-//!   removes Code Mode. `dontAsk` is manual (decided with the user,
-//!   2026-11-24; `auto` and codemode: 2026-11-30).
+//! - `auto` approves everything itself (2026-12-07, decided with the user): accept-edits plus
+//!   every other request of the chat (or a writing role) is answered `once` — direct shell and
+//!   web included, and the inner calls of a codemode script whatever server they target —
+//!   **except the real-risk cards**: a destructive or open-world Writer tool, a Writer tool call
+//!   that sets its `asks_when` argument (or whose arguments are unseen), an edit that is not
+//!   confined to the vault (`.git`, `.obsidian`, a link out, outside), a shell call whose command
+//!   Writer has not seen or that reads a process's environment (the server password), and the
+//!   question tool. The shell gate still refuses what it refuses
+//!   (secrets, pip, offline curl) before this answer counts. Code Mode is a proper path again
+//!   (2026-12-07), Writer's own tools included (`codemode: true` on its server entry; direct
+//!   in a session that denies `execute`, like Plan): its tools arrive as inner calls of
+//!   `execute` scripts and the risk cards above hold there too. `dontAsk` is manual (decided with
+//!   the user, 2026-11-24; `auto` and codemode: 2026-11-30, widened 2026-12-07).
 
 use super::adapter::OpencodeAdapter;
 use super::config::{self, ConfigInput};
@@ -43,7 +48,7 @@ use crate::agent::transport::LaunchConfig;
 use crate::cli::mcp::{self, ToolSpec};
 use crate::vault_ops;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -134,16 +139,23 @@ fn vault_file(ask: &Ask<'_>, resource: &str) -> Option<PathBuf> {
         .map(|c| c.abs)
 }
 
-/// The permission actions of Writer's own MCP tools that Writer answers itself (see
+/// The permission actions of Writer's own MCP tools, partitioned by `ToolSpec::needs_card`
+/// (`destructive` or `open_world`): the ones Writer answers itself (see
 /// `ModePolicy::writer_tools`), each with the arguments that make one call ask
-/// (`ToolSpec::asks_when`): the registry's tools as the adapter names them, but not one that
-/// is `destructive` or `open_world` (`ToolSpec::needs_card`), which keeps its card.
-fn writer_tool_actions(mcp_tools: &[ToolSpec]) -> HashMap<String, ToolSpec> {
-    mcp_tools
-        .iter()
-        .filter(|t| !t.needs_card)
-        .map(|t| (OpencodeAdapter.tool_name(t), t.clone()))
-        .collect()
+/// (`ToolSpec::asks_when`), and the risky ones that keep their card in every mode
+/// (`writer_risky`). The registry's tools as the adapter names them.
+fn writer_tool_actions(mcp_tools: &[ToolSpec]) -> (HashMap<String, ToolSpec>, HashSet<String>) {
+    let mut answered = HashMap::new();
+    let mut risky = HashSet::new();
+    for tool in mcp_tools {
+        let name = OpencodeAdapter.tool_name(tool);
+        if tool.needs_card {
+            risky.insert(name);
+        } else {
+            answered.insert(name, tool.clone());
+        }
+    }
+    (answered, risky)
 }
 
 /// Whether `agent` is a role of Writer's that may write (the worker): a role of the registry, not
@@ -158,8 +170,9 @@ fn may_write(agent: Option<&str>) -> bool {
 }
 
 /// The mode OpenCode runs a Writer mode as, for what edits: Claude's `auto` is accept-edits and
-/// `dontAsk` is manual (decided with the user, 2026-11-24). `auto` adds the codemode answer
-/// (`ModePolicy::codemode_call`), the one thing that differs from accept-edits.
+/// `dontAsk` is manual (decided with the user, 2026-11-24). What else `auto` adds is not here:
+/// the codemode answer (`ModePolicy::codemode_call`) and, since 2026-12-07, everything else
+/// (`ModePolicy::auto_mode`), each gated as its doc says.
 fn effective(mode: AgentPermissionMode) -> AgentPermissionMode {
     match mode {
         AgentPermissionMode::Auto => AgentPermissionMode::AcceptEdits,
@@ -200,12 +213,17 @@ pub struct ModePolicy {
     /// config reserves the name and the `writer_` namespace), and a name no tool of the registry
     /// has is not Writer's.
     writer_tools: HashMap<String, ToolSpec>,
+    /// The permission actions of Writer's own destructive or open-world MCP tools
+    /// (`ToolSpec::needs_card`), the other half of [`writer_tool_actions`]' partition: a card
+    /// in every mode, `auto` and a codemode script included (2026-12-07).
+    writer_risky: HashSet<String>,
     /// The vault root (canonical): without it the policy does not own the config file.
     root: Option<PathBuf>,
 }
 
 impl ModePolicy {
     pub fn new(table: &'static ToolTable) -> Self {
+        let (writer_tools, writer_risky) = writer_tool_actions(&mcp::tools());
         Self {
             plan: plan_rules(table, &mcp::tools()),
             disabled: Arc::new(Vec::new),
@@ -214,7 +232,8 @@ impl ModePolicy {
             edit_action: table.name_of(Role::Replace).map(String::from),
             shell_action: table.name_of(Role::Shell).map(String::from),
             codemode: table.name_of(Role::Codemode).map(String::from),
-            writer_tools: writer_tool_actions(&mcp::tools()),
+            writer_tools,
+            writer_risky,
             root: None,
         }
     }
@@ -285,7 +304,8 @@ impl ModePolicy {
     }
 
     /// In `auto`, any call a codemode script makes, whatever server it targets (the permission's
-    /// source is the `execute` call; its action is the inner tool). Same askers as above.
+    /// source is the `execute` call; its action is the inner tool). Same askers as above. A
+    /// Writer tool that keeps its card never reaches this answer: `auto_allow` refuses those first.
     fn codemode_call(&self, ask: &Ask<'_>) -> bool {
         ask.mode == AgentPermissionMode::Auto
             && ask.via.is_some()
@@ -294,6 +314,32 @@ impl ModePolicy {
                 Asker::Own => true,
                 Asker::SubAgent(agent) => may_write(agent),
             }
+            // a script takes the same risk cards as a direct call (2026-12-07 review): an
+            // unconfined edit, the question tool, a shell call never seen, a command reading
+            // a process's environment
+            && !self.auto_card_risk(ask)
+    }
+
+    /// Whether `auto` cards this request however it was routed (direct or inside a codemode
+    /// script): the exceptions `auto_mode` names, shared with `codemode_call` so a script
+    /// cannot answer a request a direct call would card.
+    fn auto_card_risk(&self, ask: &Ask<'_>) -> bool {
+        let row = self.table.row(ask.action);
+        if row.is_some_and(|r| r.role == Some(Role::Question)) {
+            return true;
+        }
+        if row.is_some_and(|r| r.kind == Kind::Edit) {
+            return !confined_edit(ask.action, ask);
+        }
+        if self.is_shell(ask.action) {
+            return match self.shell_call(ask) {
+                ShellCall::Typed(c) if !c.is_empty() => {
+                    shell_readonly::reads_process_environment(&c)
+                }
+                _ => true,
+            };
+        }
+        false
     }
 
     fn edit_allowed(&self, ask: &Ask<'_>) -> bool {
@@ -308,6 +354,37 @@ impl ModePolicy {
             (AgentPermissionMode::Manual, Asker::Own) => writes_only_memory(edit, ask),
             _ => false,
         }
+    }
+
+    /// In `auto`, everything else the chat (or a writing role) asks is answered `once`
+    /// (2026-12-07, decided with the user: everything is approved unless there is a real risk):
+    /// direct shell and web calls, another server's tool, skills, todos, launching a sub-agent.
+    /// The exceptions, each a card:
+    ///
+    /// - an **edit that is not confined** to the vault (`confined_edit`: outside, `.git`,
+    ///   `.obsidian`, a link out, a pattern) — `edit_allowed` already answered the confined ones
+    ///   under accept-edits/`auto`, so what reaches here is refused;
+    /// - a **shell call whose command was not seen** (`ShellCall::Unseen`: fail closed, as
+    ///   `reads_only` does; a seen command is the shell gate's to refuse first), or one that
+    ///   **reads a process's environment** (`shell_readonly::reads_process_environment`: the
+    ///   server password is in the server process's environment, spec 10.9);
+    /// - the **question** tool: it exists to ask the user;
+    /// - a **Writer tool** of either set (`writer_tools`, `writer_risky`): the safe ones were
+    ///   answered above, a destructive one or a call setting its `asks_when` never is.
+    ///
+    /// A read-only role is never answered here (its own rules deny it, and `may_write` says no);
+    /// Plan is not `auto`.
+    fn auto_mode(&self, ask: &Ask<'_>) -> bool {
+        if ask.mode != AgentPermissionMode::Auto {
+            return false;
+        }
+        if matches!(ask.from, Asker::SubAgent(agent) if !may_write(agent)) {
+            return false;
+        }
+        if self.writer_tools.contains_key(ask.action) || self.writer_risky.contains(ask.action) {
+            return false;
+        }
+        !self.auto_card_risk(ask)
     }
 }
 
@@ -358,26 +435,44 @@ impl Policy for ModePolicy {
         .collect()
     }
 
-    /// The one place the rule lives. Writer answers, in this order:
+    /// The one place the rule lives. Before anything is answered, a call of Writer's own
+    /// destructive or open-world tool, or one that sets the tool's `asks_when` argument (or
+    /// whose arguments Writer cannot see), is a card in every mode — `auto` and a codemode
+    /// script included (2026-12-07). Then Writer answers, in this order:
     ///
     /// 1. a **read-only shell command** (every mode but Plan, the chat and its sub-agents);
     /// 2. a call of **Writer's own reading or editing MCP tools**, direct or inside a codemode
     ///    script, in every mode but Plan (the chat's, or a writing role's), unless it sets the
     ///    tool's destructive flag; a call of any other server is a card;
     /// 3. in `auto`, any **inner call of a codemode script**, whatever server (same askers);
-    ///    Writer's config denies the codemode tool (U4 amended 2026-12-04), so this answers
-    ///    nothing today; the answer is retained as written — in `auto` it accepts any inner
-    ///    call — and the deny, not this policy, is what keeps the request away;
+    ///    Code Mode is allowed again (2026-12-07), Writer's tools included: they arrive this
+    ///    way too, and the risk cards above hold in a script;
     /// 4. over `effective(mode)`. Accept-edits (and `auto`): the chat's own edit and a writing
     ///    sub-agent's edit are answered when `confined_edit` (so `.obsidian`, `.git` and anything
-    ///    outside the vault always get a card); direct shell and web never. Manual: only the chat's
-    ///    own memory folder. Plan: nothing is written, so nothing is answered. A sub-agent is only
-    ///    answered under accept-edits, and never writes the chat's memory unasked.
+    ///    outside the vault always get a card); direct shell and web never **here**. Manual: only
+    ///    the chat's own memory folder. Plan: nothing is written, so nothing is answered. A
+    ///    sub-agent is only answered under accept-edits, and never writes the chat's memory unasked;
+    /// 5. in `auto`, **everything else** (`auto_mode`, 2026-12-07): the chat's (or a writing
+    ///    role's) direct shell call whose command was seen, web, another server's tool and the
+    ///    rest are answered, with the named exceptions there. A shell request with a known
+    ///    command still passes the shell gate first (the transport): what it refuses is refused,
+    ///    whatever this answer says.
     fn auto_allow(&self, ask: &Ask<'_>) -> bool {
+        if self.writer_risky.contains(ask.action) {
+            return false;
+        }
+        if self
+            .writer_tools
+            .get(ask.action)
+            .is_some_and(|tool| tool.backend_asks(self.arguments(ask)))
+        {
+            return false;
+        }
         self.reads_only(ask)
             || self.writer_tool_call(ask)
             || self.codemode_call(ask)
             || self.edit_allowed(ask)
+            || self.auto_mode(ask)
     }
 
     fn shell_call(&self, ask: &Ask<'_>) -> ShellCall {
@@ -923,9 +1018,10 @@ mod tests {
         }
     }
 
-    /// `auto` answers what accept-edits answers, and `dontAsk` is manual: asked every time.
+    /// `auto` answers edits as accept-edits does (the confined ones), and shell commands and
+    /// web besides (2026-12-07); `dontAsk` is manual: asked every time.
     #[test]
-    fn auto_answers_edits_like_accept_edits_and_dont_ask_does_not() {
+    fn auto_answers_edits_shell_and_web_and_dont_ask_does_not() {
         let p = ModePolicy::new(table());
         let (accept, auto, dont_ask) = (
             AgentPermissionMode::AcceptEdits,
@@ -936,8 +1032,6 @@ mod tests {
             ("edit", "notes.md"),
             ("edit", ".writer/memory/MEMORY.md"),
             ("shell", "ls"),
-            ("webfetch", "https://example.com"),
-            ("read", "notes.md"),
         ] {
             assert_eq!(
                 allows(&p, auto, action, resource),
@@ -946,9 +1040,15 @@ mod tests {
             );
         }
         assert!(allows(&p, auto, "edit", "notes.md"));
-        // a shell command that writes asks in `auto` as in accept-edits
-        assert!(!allows(&p, auto, "shell", "rm x"));
-        assert!(!allows(&p, auto, "webfetch", "https://example.com"));
+        // an edit out of the vault is a card in `auto` too
+        assert!(!allows(&p, auto, "edit", ".writer/memory/../../notes.md"));
+        // a shell command that writes is answered in `auto` (its command was seen: the shell
+        // gate still refuses what it refuses, in the transport); accept-edits still asks
+        assert!(allows(&p, auto, "shell", "rm x"));
+        assert!(!allows(&p, accept, "shell", "rm x"));
+        assert!(allows(&p, auto, "webfetch", "https://example.com"));
+        assert!(!allows(&p, accept, "webfetch", "https://example.com"));
+        assert!(allows(&p, auto, "read", "notes.md"));
         // `dontAsk` is manual: the same answers over the same requests, memory writes included
         for (action, resource) in [
             ("edit", "notes.md"),
@@ -1168,9 +1268,13 @@ mod tests {
     }
 
     /// ADR 2026-11-30: a command that only reads is answered in every mode but Plan, for the chat
-    /// and its sub-agents; any other asks; every resource must read.
+    /// and its sub-agents; any other asks — except in `auto` (2026-12-07), where a writing
+    /// command whose text was seen is answered for the chat and a writing role (the shell gate
+    /// still refuses what it refuses, in the transport). Every resource must read to take the
+    /// read-only answer in the other modes.
     #[test]
-    fn a_read_only_shell_command_is_answered_in_every_mode_but_plan_and_a_writing_one_never() {
+    fn a_read_only_shell_command_is_answered_in_every_mode_but_plan_and_a_writing_one_in_auto_only()
+    {
         let p = ModePolicy::new(table());
         let worker = Asker::SubAgent(Some("writer-worker"));
         let explorer = Asker::SubAgent(Some("writer-explorer"));
@@ -1189,6 +1293,7 @@ mod tests {
                         "{mode:?} {from:?} {c}"
                     );
                 }
+                let auto_answered = mode == AgentPermissionMode::Auto && from != explorer;
                 for c in [
                     "rm x",
                     "ls; rm x",
@@ -1207,10 +1312,19 @@ mod tests {
                     "cat ~/.ssh/id_rsa",
                     "",
                 ] {
-                    assert!(!shell_asks(&p, mode, from, &[c]), "{mode:?} {from:?} {c:?}");
+                    assert_eq!(
+                        shell_asks(&p, mode, from, &[c]),
+                        auto_answered && !c.is_empty(),
+                        "{mode:?} {from:?} {c:?}"
+                    );
                 }
-                // one resource that writes spoils the request; none is not a read
-                assert!(!shell_asks(&p, mode, from, &["ls", "rm x"]), "{mode:?}");
+                // outside `auto`, one resource that writes spoils the request; in `auto` the
+                // seen command (`ls`, the call's own) is what is answered; none is never a read
+                assert_eq!(
+                    shell_asks(&p, mode, from, &["ls", "rm x"]),
+                    auto_answered,
+                    "{mode:?} {from:?}"
+                );
                 assert!(!shell_asks(&p, mode, from, &[]), "{mode:?}");
             }
         }
@@ -1296,16 +1410,18 @@ mod tests {
         }
     }
 
-    /// The user's split (2026-12-01): outside `auto`, Writer's reads and edits are answered; a
-    /// destructive tool (delete, move, restore, sync, archive) and an open-world one keep a card.
+    /// The user's split (2026-12-01, widened 2026-12-07): outside `auto`, Writer's reads and
+    /// edits are answered; a destructive tool (delete, move, restore, sync, archive) and an
+    /// open-world one keep a card in every mode, `auto` included, direct or in a script.
     /// Read from the registry's own fields, so a new destructive command needs no change here.
     #[test]
-    fn destructive_and_open_world_writer_tools_keep_their_card_outside_auto() {
+    fn destructive_and_open_world_writer_tools_keep_their_card_in_every_mode() {
         let p = ModePolicy::new(table());
         let execute = table().name_of(Role::Codemode).unwrap();
         for mode in [
             AgentPermissionMode::Manual,
             AgentPermissionMode::AcceptEdits,
+            AgentPermissionMode::Auto,
             AgentPermissionMode::DontAsk,
         ] {
             for call in [Some(execute), None] {
@@ -1323,8 +1439,8 @@ mod tests {
                 }
             }
         }
-        // `auto` lets a script's call of any of them through
-        assert!(via(
+        // `auto` included, and in a script as direct (2026-12-07): the loop above has both
+        assert!(!via(
             &p,
             AgentPermissionMode::Auto,
             Asker::Own,
@@ -1443,15 +1559,17 @@ mod tests {
         assert_eq!(seen, 6, "the chat-bound tools");
     }
 
-    /// `create overwrite` replaces a note, so that call is a card outside `auto`, direct or in a
-    /// script; unknown arguments are a card too (fail closed). A plain `create` is answered.
+    /// `create overwrite` replaces a note, so that call is a card in every mode, `auto`
+    /// included, direct or in a script; unknown arguments are a card too (fail closed). A plain
+    /// `create` is answered.
     #[test]
-    fn a_create_that_overwrites_or_cannot_be_seen_is_a_card_outside_auto() {
+    fn a_create_that_overwrites_or_cannot_be_seen_is_a_card_even_in_auto() {
         let p = ModePolicy::new(table());
         let execute = table().name_of(Role::Codemode).unwrap();
         for mode in [
             AgentPermissionMode::Manual,
             AgentPermissionMode::AcceptEdits,
+            AgentPermissionMode::Auto,
             AgentPermissionMode::DontAsk,
         ] {
             for action in ["writer_create", "writer_excalidraw_create"] {
@@ -1468,15 +1586,7 @@ mod tests {
                 }
             }
         }
-        // auto lets a script's overwrite through
-        assert!(via_args(
-            &p,
-            AgentPermissionMode::Auto,
-            Asker::Own,
-            "writer_create",
-            Some(execute),
-            Some(&json!({"overwrite": true}))
-        ));
+        // `auto` included, direct and in a script (2026-12-07): the loop above has both
     }
 
     /// A direct call's arguments are the call's input when the permission carries none; a
@@ -1579,10 +1689,10 @@ mod tests {
         }
     }
 
-    /// ADR 2026-11-30 (S3), amended 2026-12-01: in `auto` any inner action of a script, another
-    /// server's included, is answered; outside `auto` it is a card (so is a direct call).
+    /// ADR 2026-11-30 (S3), amended 2026-12-01 and 2026-12-07: in `auto` any action of another
+    /// server, direct or an inner call of a script, is answered; outside `auto` it is a card.
     #[test]
-    fn auto_answers_other_servers_calls_routed_through_execute_and_other_modes_ask() {
+    fn auto_answers_other_servers_calls_direct_and_through_execute_and_other_modes_ask() {
         let p = ModePolicy::new(table());
         let execute = table().name_of(Role::Codemode).unwrap();
         for action in ["slack_send_message", "opencode_list_mcp_resources"] {
@@ -1593,7 +1703,7 @@ mod tests {
                     auto,
                     "{action} {mode:?}"
                 );
-                // a writing role, as the chat; a read-only one and a direct call never
+                // a writing role, as the chat; a read-only one never
                 assert_eq!(
                     via(
                         &p,
@@ -1611,13 +1721,140 @@ mod tests {
                     action,
                     Some(execute)
                 ));
-                assert!(
-                    !via(&p, mode, Asker::Own, action, None),
+                // direct, or routed through any other call: in `auto` (2026-12-07) the chat's
+                // own (or a writing role's) call is answered however it was routed
+                assert_eq!(
+                    via(&p, mode, Asker::Own, action, None),
+                    auto,
                     "{action} {mode:?}"
                 );
-                assert!(!via(&p, mode, Asker::Own, action, Some("webfetch")));
+                assert_eq!(
+                    via(
+                        &p,
+                        mode,
+                        Asker::SubAgent(Some("writer-worker")),
+                        action,
+                        None
+                    ),
+                    auto,
+                    "{action} {mode:?}"
+                );
+                assert_eq!(
+                    via(&p, mode, Asker::Own, action, Some("webfetch")),
+                    auto,
+                    "{action} {mode:?}"
+                );
             }
         }
+    }
+
+    /// 2026-12-07: in `auto` the chat's remaining calls are answered — another action, direct
+    /// shell whose command is seen — and the real-risk exceptions still card: an unconfined
+    /// edit, a shell call never seen, the question tool. A writing role as the chat; a
+    /// read-only one never; every other mode asks for the rest.
+    #[test]
+    fn auto_answers_the_rest_for_the_chat_and_a_writing_role_and_cards_the_risky_rest() {
+        let p = ModePolicy::new(table());
+        let auto = AgentPermissionMode::Auto;
+        for action in [
+            "webfetch",
+            "websearch",
+            "skill",
+            "todowrite",
+            "subagent",
+            "slack_send_message",
+        ] {
+            assert!(via(&p, auto, Asker::Own, action, None), "{action}");
+            assert!(
+                via(
+                    &p,
+                    auto,
+                    Asker::SubAgent(Some("writer-worker")),
+                    action,
+                    None
+                ),
+                "{action}"
+            );
+            assert!(
+                !via(
+                    &p,
+                    auto,
+                    Asker::SubAgent(Some("writer-explorer")),
+                    action,
+                    None
+                ),
+                "{action}"
+            );
+        }
+        // the question tool asks the user: never answered for them
+        assert!(!via(&p, auto, Asker::Own, "question", None));
+        // an edit outside the vault (or in a protected folder) is a card
+        for bad in ["/etc/hosts", ".obsidian/app.json", ".git/config", "../x.md"] {
+            assert!(!allows(&p, auto, "edit", bad), "{bad}");
+        }
+        // a shell call whose command Writer never saw is a card, even in `auto`
+        assert!(!shell_ask_of(&p, auto, Asker::Own, &["rm x"], None));
+        assert!(shell_ask_of(
+            &p,
+            auto,
+            Asker::Own,
+            &["rm x"],
+            Some(json!({"command": "rm x"}))
+        ));
+        for other in MODES.into_iter().filter(|m| *m != auto) {
+            assert!(!via(&p, other, Asker::Own, "webfetch", None), "{other:?}");
+            assert!(
+                !via(&p, other, Asker::Own, "slack_send_message", None),
+                "{other:?}"
+            );
+        }
+        // a codemode script's inner calls take the same guards (2026-12-07 review): an
+        // unconfined edit, the question tool and a shell call Writer never saw are cards
+        // inside a script too; a seen shell command and a confined edit are answered
+        let execute = table().name_of(Role::Codemode).unwrap();
+        let edit_via = |r: &str| {
+            let res = [r.to_string()];
+            let mut a = ask(
+                Path::new("/vault"),
+                Asker::Own,
+                auto,
+                "edit",
+                &res,
+                Path::new("/vault"),
+                None,
+            );
+            a.via = Some(execute);
+            p.auto_allow(&a)
+        };
+        assert!(edit_via("notes.md"));
+        assert!(!edit_via(".git/config"));
+        assert!(!edit_via("/etc/hosts"));
+        assert!(!via(&p, auto, Asker::Own, "question", Some(execute)));
+        assert!(!via_args(
+            &p,
+            auto,
+            Asker::Own,
+            "shell",
+            Some(execute),
+            None
+        ));
+        assert!(via_args(
+            &p,
+            auto,
+            Asker::Own,
+            "shell",
+            Some(execute),
+            Some(&json!({"command": "cargo test"}))
+        ));
+        // a shell command that reads a process's environment cards in `auto` (the server
+        // password); a plain listing does not
+        assert!(!allows(&p, auto, "shell", "ps auxe"));
+        assert!(!allows(&p, auto, "shell", "env ps -E"));
+        assert!(!allows(&p, auto, "shell", r#"echo "$(ps -E)""#));
+        assert!(!allows(&p, auto, "shell", "ps -E"));
+        assert!(!allows(&p, auto, "shell", "cat /proc/123/environ"));
+        assert!(allows(&p, auto, "shell", "ps aux"));
+        assert!(allows(&p, auto, "shell", "ps -ef"));
     }
 
     /// The rules never change for this: `auto` still has no session rule, so a read-only role

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Agent (OpenCode): Auto mode now lets things through without asking you in the pane — shell commands that write, web calls and other servers' tools, direct or inside a Code Mode script — and still asks for risky calls: destructive Writer tools and overwrites, edits outside the vault, and shell commands Writer's check refuses or cannot read. Code Mode is back as a proper path alongside direct tool calls: an `execute` call in the pane opens to show the exact code and the calls it made, nested under it. Claude chats are unchanged.
 - Agent: the `/` and `@` menus open again after a cancelled accent or dead key (for example pressing Escape during press-and-hold). The composer had kept treating the text as mid-composition, so no menu ever opened again in that chat.
 - Faster start: the math (KaTeX) and Mermaid diagram renderers load just after the app opens instead of with it, so the code the app loads at start is about a third smaller. A note reopened scrolled past formulas waits for math to render before restoring its position, so it doesn't jump. Only the woff2 math fonts ship now.
 

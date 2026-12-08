@@ -54,11 +54,6 @@
       "parentToolCallId": "call-fake-0001"
     },
     {
-      "type": "tool-call-input",
-      "toolCallId": "call-fake-0001:0",
-      "input": {}
-    },
-    {
       "type": "permission-request",
       "requestId": "per_fake0001",
       "toolCallId": "call-fake-0001:0",
