@@ -237,7 +237,7 @@ What the token is worth, checked in the code:
   - **excalidraw** (when the feature is on): `excalidraw:export` writes an SVG or PNG beside a vault drawing, and `excalidraw:preview` writes a PNG of a vault drawing to the OS temp folder, the only write outside the vault;
   - **git** (when the feature is on): `git:sync` fetches, replays, pushes to the configured remote and updates the working tree. That is the same run the app makes by itself every `git.sync-interval`, and its writes are confined (`git/sync.rs`). `git:resolve` settles a sync conflict by taking one side; the other side stays in the Git history.
     The agent's shell can do the equivalent of each (`git push`, `git checkout`, writing a file) through the backend's permission flow.
-- Everything with power is chat-bound and does not rest on the token. That covers `run_python`, `list_secrets`, `ask_user_for_secret`, the skills commands and every agent tool. Each needs the chat's key and a peer whose process descends from that chat's backend (`ipc/peer.rs`, D5), with OpenCode's plugin calls also bound to a tool call the app saw running (D6). Every Writer card it reaches still shows (a standing "Always allow" never covers it, D4).
+- Everything with power is chat-bound and does not rest on the token. That covers `run_python`, `list_secrets`, `ask_user_for_secret`, the skills commands and every agent tool. Each needs the chat's key and a peer whose process descends from that chat's backend (`ipc/peer.rs`, D5), with OpenCode's plugin calls also bound to a tool call the app saw running (D6). Its approvals are Writer's own: a card, or a grant the user gave earlier for that scope (a trusted, unchanged skill; a "For this chat" allowance), never the token.
 
 Decision:
 
