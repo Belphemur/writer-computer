@@ -1,6 +1,7 @@
 import { ok } from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
+import { invokeResult as invoke } from "../tauri-invoke.mjs";
 
 // Ending a list with Enter in the real app: seeds a note with a list, puts
 // the caret at the end of a middle item, presses Enter twice (new empty item,
@@ -29,19 +30,6 @@ describe("Ending a list with Enter", function () {
   let workspaceRestored = false;
   let filePath = null;
   const trace = [];
-
-  async function invoke(cmd, args) {
-    return browser.executeAsync(
-      (c, a, done) => {
-        window.__TAURI_INTERNALS__
-          .invoke(c, a)
-          .then((v) => done({ ok: true, value: v }))
-          .catch((e) => done({ ok: false, error: e && e.message ? e.message : String(e) }));
-      },
-      cmd,
-      args,
-    );
-  }
 
   // Lines 5..9 of the document (the item, whatever follows it, the next item).
   async function docWindow() {

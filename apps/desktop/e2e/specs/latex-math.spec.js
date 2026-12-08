@@ -1,4 +1,5 @@
 import { ok } from "node:assert/strict";
+import { invokeResult as invoke } from "../tauri-invoke.mjs";
 
 // LaTeX math rendering verification: seeds a markdown file containing inline
 // `$...$` and display `$$...$$` math into the restored workspace, opens it
@@ -26,19 +27,6 @@ describe("LaTeX math rendering", function () {
 
   let workspaceRestored = false;
   let filePath = null;
-
-  async function invoke(cmd, args) {
-    return browser.executeAsync(
-      (c, a, done) => {
-        window.__TAURI_INTERNALS__
-          .invoke(c, a)
-          .then((v) => done({ ok: true, value: v }))
-          .catch((e) => done({ ok: false, error: e && e.message ? e.message : String(e) }));
-      },
-      cmd,
-      args,
-    );
-  }
 
   before(async function () {
     workspaceRestored = await $('[data-sidebar-surface][data-workspace-open="true"]')

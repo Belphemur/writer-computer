@@ -44,11 +44,9 @@ describe("telemetry consent dialog", function () {
     ok(detailsText.includes("Sent"), "the popover lists what is sent");
     ok(detailsText.includes("Never sent"), "the popover lists what is never sent");
 
-    const enabledBefore = await browser.executeAsync((done) => {
-      void (async () => {
-        const { invoke } = window.__TAURI_INTERNALS__;
-        done(await invoke("get_setting", { key: "telemetry.enabled" }));
-      })();
+    const enabledBefore = await browser.execute(async () => {
+      const { invoke } = window.__TAURI_INTERNALS__;
+      return invoke("get_setting", { key: "telemetry.enabled" });
     });
     strictEqual(enabledBefore, false, "telemetry is off while the prompt is open");
 
@@ -67,15 +65,13 @@ describe("telemetry consent dialog", function () {
 
     await dialog.waitForExist({ timeout: 5_000, reverse: true });
 
-    const after = await browser.executeAsync((done) => {
-      void (async () => {
-        const { invoke } = window.__TAURI_INTERNALS__;
-        done({
-          enabled: await invoke("get_setting", { key: "telemetry.enabled" }),
-          email: await invoke("get_setting", { key: "telemetry.email" }),
-          shouldPrompt: await invoke("telemetry_should_prompt"),
-        });
-      })();
+    const after = await browser.execute(async () => {
+      const { invoke } = window.__TAURI_INTERNALS__;
+      return {
+        enabled: await invoke("get_setting", { key: "telemetry.enabled" }),
+        email: await invoke("get_setting", { key: "telemetry.email" }),
+        shouldPrompt: await invoke("telemetry_should_prompt"),
+      };
     });
 
     strictEqual(after.enabled, false, "an unchecked box leaves usage data off");

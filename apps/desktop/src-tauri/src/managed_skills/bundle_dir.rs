@@ -591,21 +591,33 @@ mod tests {
         let (first, _) = ensure(data.path(), &[&A, &B], Sweep::Startup).unwrap();
         let dir = data.path().to_path_buf();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // rewrites the writer has finished: the reader waits on it, not on a fixed open count
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let writer = {
-            let (dir, stop) = (dir.clone(), stop.clone());
+            let (dir, stop, done) = (dir.clone(), stop.clone(), done.clone());
             std::thread::spawn(move || {
                 let sets: [&[&BundledSkill]; 3] = [&[&A], &[&A, &B2], &[&A, &B]];
                 let mut n = 0;
                 while !stop.load(Ordering::Relaxed) {
                     ensure(&dir, sets[n % 3], Sweep::Keep).unwrap();
                     n += 1;
+                    done.store(n, Ordering::Release);
                 }
                 n
             })
         };
-        for _ in 0..400 {
+        // at least 400 opens and at least 4 rewrites, however slow the runner
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut opens = 0;
+        while opens < 400 || done.load(Ordering::Acquire) <= 3 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "gave up after {opens} opens and {} rewrites",
+                done.load(Ordering::Acquire)
+            );
             let b = Bundle::open(&dir).expect("a bundle is always there");
             assert!(b.skills_dir().join("alpha/SKILL.md").is_file());
+            opens += 1;
         }
         stop.store(true, Ordering::Relaxed);
         assert!(writer.join().unwrap() > 3, "the writer ran");

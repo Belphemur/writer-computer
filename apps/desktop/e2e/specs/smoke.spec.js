@@ -32,24 +32,22 @@ describe("Writer app", function () {
       // bridge — the same primitive `@tauri-apps/api/core`'s `invoke` wraps —
       // regardless of the `withGlobalTauri` setting in tauri.conf.json.
       //
-      // We use `executeAsync` (W3C `execute/async`) instead of `execute`
-      // because the IPC calls are async; `execute/sync` cannot serialize a
-      // Promise return value. The injected `done` callback receives `null`
-      // on success or an error message string on failure.
-      const error = await browser.executeAsync(
-        (workspace, path, content, done) => {
-          void (async () => {
-            try {
-              const { invoke } = window.__TAURI_INTERNALS__;
-              // File commands only touch the window's workspace, so open the temp dir as one.
-              await invoke("open_workspace", { path: workspace });
-              await invoke("create_file", { path });
-              await invoke("write_file", { path, content });
-              done(null);
-            } catch (e) {
-              done(e && e.message ? e.message : String(e));
-            }
-          })();
+      // The IPC calls are async, and `execute/sync` cannot serialize a
+      // Promise return value. WebdriverIO 10 runs a literal `async` function
+      // through W3C `execute/async` and resolves with its return value: it
+      // returns `null` on success or an error message string on failure.
+      const error = await browser.execute(
+        async (workspace, path, content) => {
+          try {
+            const { invoke } = window.__TAURI_INTERNALS__;
+            // File commands only touch the window's workspace, so open the temp dir as one.
+            await invoke("open_workspace", { path: workspace });
+            await invoke("create_file", { path });
+            await invoke("write_file", { path, content });
+            return null;
+          } catch (e) {
+            return e && e.message ? e.message : String(e);
+          }
         },
         workspace,
         filePath,
@@ -66,24 +64,22 @@ describe("Writer app", function () {
       // outlast the test on a slow runner, so wait (under the 30 s WebDriver request timeout)
       // until the migration is recorded or a check-only sync has nothing left to write, then
       // close the workspace and delete it.
-      await browser.executeAsync((root, done) => {
-        void (async () => {
-          const { invoke } = window.__TAURI_INTERNALS__;
-          const writes = new Set(["installed", "updated", "restored", "removed"]);
-          const deadline = Date.now() + 20_000;
-          while (Date.now() < deadline) {
-            try {
-              if ((await invoke("skills_migration")) != null) break;
-              const report = await invoke("sync_managed_skills", { check: true });
-              if (!report.outcomes.some((o) => writes.has(o.action))) break;
-            } catch {
-              break;
-            }
-            await new Promise((r) => setTimeout(r, 250));
+      await browser.execute(async (root) => {
+        const { invoke } = window.__TAURI_INTERNALS__;
+        const writes = new Set(["installed", "updated", "restored", "removed"]);
+        const deadline = Date.now() + 20_000;
+        while (Date.now() < deadline) {
+          try {
+            if ((await invoke("skills_migration")) != null) break;
+            const report = await invoke("sync_managed_skills", { check: true });
+            if (!report.outcomes.some((o) => writes.has(o.action))) break;
+          } catch {
+            break;
           }
-          await invoke("close_workspace", { root }).catch(() => {});
-          done(null);
-        })();
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        await invoke("close_workspace", { root }).catch(() => {});
+        return null;
       }, realpathSync(workspace));
       rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     }
