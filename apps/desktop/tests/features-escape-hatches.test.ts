@@ -78,6 +78,11 @@ const ALLOWED: [string, string, string][] = [
   ["lint/web/editor/linter.ts", "subscribe", MIGRATE],
   ["lint/web/lib/fix.ts", "setTimeout", DEBOUNCE],
   ["spellcheck/web/editor/linter.ts", "subscribe", MIGRATE],
+  [
+    "tables/web/table-cells.ts",
+    "setTimeout",
+    "ends a press right after the focus it causes: a zero-delay one-shot that holds no state",
+  ],
   ["tables/web/table-commands.ts", "setTimeout", DEBOUNCE],
   ["obsidian-host/web/host/", "setTimeout", OBSIDIAN_API],
   ["obsidian-host/web/host/", "listen", OBSIDIAN_API],

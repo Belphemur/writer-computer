@@ -37,6 +37,11 @@ function parseHeaderAt(
   return header ? { header, paragraph: child } : null;
 }
 
+/** The callout header of the `Blockquote` node `quote`, or null when it is a plain quote. */
+export function calloutHeaderOf(state: EditorState, quote: SyntaxNode): CalloutHeader | null {
+  return parseHeaderAt(state, quote)?.header ?? null;
+}
+
 /** All callouts in reading order (outer before inner). */
 export function scanCallouts(state: EditorState): CalloutInfo[] {
   const { doc } = state;

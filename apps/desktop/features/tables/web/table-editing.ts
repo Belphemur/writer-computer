@@ -4,6 +4,7 @@
 // only the changed span of the table, so each is one undo step. Parsing/formatting is
 // `markdown-table.ts` (same folder); spec: `SPECs/table-editing-spec.md`.
 import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
+import type { SyntaxNode } from "@lezer/common";
 import {
   EditorSelection,
   Prec,
@@ -23,7 +24,6 @@ import {
   duplicateRow,
   emptyTable,
   escapeCell,
-  findTableBounds,
   insertColumn,
   insertRow,
   layoutTable,
@@ -112,32 +112,60 @@ export function isInCode(state: EditorState, pos: number): boolean {
   return false;
 }
 
+/**
+ * The lines of the `Table` node that holds `pos`'s line, with where its header's cells start: the
+ * one answer to "where does this table end" that rendering (`table-decorations.ts`) and editing
+ * share, so a quoted heading with a pipe or a nested quote right after a table is never taken for
+ * one of its rows, and a row the parser continues lazily (no `> `) is one.
+ */
+export function tableNodeLines(
+  state: EditorState,
+  node: { from: number; to: number },
+): { lines: string[]; startLine: number; endLine: number; headerStart: number } {
+  const first = state.doc.lineAt(node.from);
+  const last = state.doc.lineAt(node.to);
+  const lines: string[] = [];
+  for (let n = first.number; n <= last.number; n++) lines.push(state.doc.line(n).text);
+  return {
+    lines,
+    startLine: first.number,
+    endLine: last.number,
+    headerStart: node.from - first.from,
+  };
+}
+
+function tableNodeAt(state: EditorState, pos: number): { from: number; to: number } | null {
+  const tree =
+    ensureSyntaxTree(state, Math.min(state.doc.length, pos + 1), 25) ?? syntaxTree(state);
+  let table: { from: number; to: number } | null = null;
+  for (let n: SyntaxNode | null = tree.resolveInner(pos, 1); n; n = n.parent) {
+    if (CODE_NODES.has(n.name)) return null;
+    if (n.name === "Table" && !table) table = { from: n.from, to: n.to };
+  }
+  return table;
+}
+
 /** The table around `pos` (any position inside its lines), or null. */
 export function tableContextAtPos(state: EditorState, pos: number): TableContext | null {
   const { doc } = state;
   const line = doc.lineAt(pos);
   if (!line.text.includes("|")) return null;
-  const bounds = findTableBounds((i) => doc.line(i + 1).text, doc.lines, line.number - 1);
-  if (!bounds) return null;
+  // The syntax tree decides (and a code block or HTML that contains pipes is no table).
+  const node = tableNodeAt(state, line.from + line.text.indexOf("|"));
+  if (!node || node.from > line.to || node.to < line.from) return null;
 
-  // The syntax tree must agree this is a table (not a code block or HTML that contains pipes).
-  const probe = line.from + line.text.indexOf("|");
-  const names = ancestorNames(state, probe, 1);
-  if (!names.has("Table") || [...names].some((n) => CODE_NODES.has(n))) return null;
-
-  const lines: string[] = [];
-  for (let i = bounds.startLine; i <= bounds.endLine; i++) lines.push(doc.line(i + 1).text);
-  const table = parseTable(lines);
+  const { lines, startLine, endLine, headerStart } = tableNodeLines(state, node);
+  const table = parseTable(lines, headerStart);
   if (!table) return null;
 
-  const rel = line.number - 1 - bounds.startLine;
+  const rel = line.number - startLine;
   const row = rel === 0 ? HEADER_ROW : rel === 1 ? DELIMITER_ROW : rel - 2;
   const prefixLength = rel === 0 ? table.firstPrefix.length : splitPrefix(line.text).length;
   const { col, offsetInCell } = cellAtOffset(line.text, prefixLength, pos - line.from);
   return {
     table,
-    from: doc.line(bounds.startLine + 1).from,
-    to: doc.line(bounds.endLine + 1).to,
+    from: doc.line(startLine).from,
+    to: doc.line(endLine).to,
     cursor: { row, col: Math.min(col, columnCount(table) - 1) },
     offsetInCell,
   };

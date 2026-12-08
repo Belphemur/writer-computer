@@ -1,8 +1,12 @@
 import { type EditorState, type Range } from "@codemirror/state";
+import type { SyntaxNode, SyntaxNodeRef } from "@lezer/common";
 import { Decoration, EditorView, WidgetType } from "@codemirror/view";
 import { foldableSyntaxFacet } from "@/lib/prosemark-core/main";
 import { SETTINGS_SCHEMA } from "@/lib/settings-schema";
-import { buildTableDOM, inlineTableHost, syncTableDOM } from "./table-cells";
+import { calloutHeaderOf } from "@/lib/callouts/tree";
+import { buildTableDOM, inlineTableHost, syncTableDOM, type RenderTable } from "./table-cells";
+import { parseTable, splitPrefix } from "./markdown-table";
+import { tableNodeLines } from "./table-editing";
 import { openTableFullscreen } from "./table-fullscreen";
 import { isTableSource, tableSourceField } from "./table-state";
 import { LINK_SELECTOR } from "@/lib/link-dom";
@@ -25,74 +29,19 @@ function numericSettingDefault(key: string, fallback: number): number {
 
 const defaultEditorFontSizePx = numericSettingDefault("editor.font-size", 16);
 
-type Alignment = "left" | "center" | "right";
-
-interface ParsedTable {
-  headers: string[];
-  alignments: (Alignment | undefined)[];
-  rows: string[][];
+/** The rendered table of a `Table` node's lines: the one parser the editing code uses, so a quote
+ *  or list prefix on a line is understood the same way here and when a cell is written back. */
+function renderTableOf(lines: readonly string[], headerStart: number): RenderTable | undefined {
+  const table = parseTable(lines, headerStart);
+  if (!table) return undefined;
+  return {
+    headers: table.header,
+    alignments: table.align.map((a) => a ?? undefined),
+    rows: table.rows,
+  };
 }
 
-function isEscapedAt(text: string, index: number): boolean {
-  let backslashes = 0;
-  for (let i = index - 1; i >= 0 && text[i] === "\\"; i--) {
-    backslashes++;
-  }
-  return backslashes % 2 === 1;
-}
-
-function parseCells(line: string): string[] {
-  const trimmed = line.trim();
-  const start = trimmed.startsWith("|") ? 1 : 0;
-  const end =
-    trimmed.endsWith("|") && !isEscapedAt(trimmed, trimmed.length - 1)
-      ? trimmed.length - 1
-      : trimmed.length;
-  const cells: string[] = [];
-  let current = "";
-  let escaped = false;
-
-  for (let i = start; i < end; i++) {
-    const char = trimmed[i];
-    if (char === "|" && !escaped) {
-      cells.push(current.trim());
-      current = "";
-    } else {
-      current += char;
-    }
-    escaped = !escaped && char === "\\";
-  }
-
-  cells.push(current.trim());
-  return cells;
-}
-
-function parseAlignment(cell: string): Alignment | undefined {
-  const left = cell.startsWith(":");
-  const right = cell.endsWith(":");
-  if (left && right) return "center";
-  if (right) return "right";
-  if (left) return "left";
-  return undefined;
-}
-
-function parseMarkdownTable(text: string): ParsedTable | undefined {
-  const lines = text.split("\n").filter((l) => l.trim());
-  if (lines.length < 2) return undefined;
-
-  const headers = parseCells(lines[0]);
-  const delimiterCells = parseCells(lines[1]);
-
-  const isDelimiter = delimiterCells.every((c) => /^:?-+:?$/.test(c));
-  if (!isDelimiter) return undefined;
-
-  const alignments = delimiterCells.map(parseAlignment);
-  const rows = lines.slice(2).map(parseCells);
-
-  return { headers, alignments, rows };
-}
-
-function estimateTableWidgetHeight(table: ParsedTable): number {
+function estimateTableWidgetHeight(table: RenderTable): number {
   const visualRows = 1 + table.rows.length;
   const rowHeight = defaultEditorFontSizePx * (tableCellLineHeight + tableCellVerticalPaddingEm);
   const wrapperPadding = defaultEditorFontSizePx * tableWidgetVerticalPaddingEm;
@@ -133,19 +82,73 @@ function buildTableSourceLineDecorations(
   return decorations;
 }
 
+// --- Quote context ---
+
+/**
+ * A table inside a blockquote or callout is drawn by the widget instead of the quote's own lines, so
+ * the widget wears the classes those lines wear: the quote bar, and for a callout its tint and bar
+ * (`callouts.css`, keyed by `data-callout`).
+ */
+interface QuoteStyle {
+  /** The innermost callout's type, or null in a plain quote. */
+  callout: string | null;
+}
+
+function quoteStyleOf(state: EditorState, node: SyntaxNodeRef): QuoteStyle | null {
+  let quoted = false;
+  let callout: string | null = null;
+  for (let p: SyntaxNode | null = node.node.parent; p; p = p.parent) {
+    if (p.name !== "Blockquote") continue;
+    quoted = true;
+    // The editor does not decorate a callout that sits inside a list item (callouts-spec), so the
+    // table takes the next callout out, if any; a list inside the callout is no reason to skip it.
+    if (callout === null && !hasAncestor(p, "ListItem")) {
+      callout = calloutHeaderOf(state, p)?.type ?? null;
+    }
+  }
+  return quoted ? { callout } : null;
+}
+
+function hasAncestor(node: SyntaxNode, name: string): boolean {
+  for (let p: SyntaxNode | null = node.parent; p; p = p.parent) if (p.name === name) return true;
+  return false;
+}
+
+const sameQuote = (a: QuoteStyle | null, b: QuoteStyle | null) =>
+  a?.callout === b?.callout && (a === null) === (b === null);
+
+function applyQuoteStyle(dom: HTMLElement, quote: QuoteStyle | null) {
+  dom.classList.toggle("cm-blockquote-line", quote !== null);
+  dom.classList.toggle("cm-callout-line", quote?.callout != null);
+  dom.classList.toggle("callout", quote?.callout != null);
+  if (quote?.callout != null) dom.dataset.callout = quote.callout;
+  else delete dom.dataset.callout;
+}
+
+/** Where a table's block starts: its first line's start when only quote markers precede it, so the
+ *  widget replaces whole lines (a block replace is solid on whole lines), else the node's start. */
+function widgetFrom(state: EditorState, nodeFrom: number): number {
+  const line = state.doc.lineAt(nodeFrom);
+  const before = line.text.slice(0, nodeFrom - line.from);
+  return before.includes(">") && splitPrefix(before).length === before.length
+    ? line.from
+    : nodeFrom;
+}
+
 // --- Widget ---
 
 class TableWidget extends WidgetType {
   constructor(
-    readonly table: ParsedTable,
+    readonly table: RenderTable,
     readonly rawText: string,
     private readonly heightEstimate: number,
+    private readonly quote: QuoteStyle | null,
   ) {
     super();
   }
 
   eq(other: TableWidget): boolean {
-    return this.rawText === other.rawText;
+    return this.rawText === other.rawText && sameQuote(this.quote, other.quote);
   }
 
   // Cells and handles handle their own events. Links keep going to the editor so a click on one
@@ -159,12 +162,15 @@ class TableWidget extends WidgetType {
   }
 
   toDOM(view: EditorView): HTMLElement {
-    return buildTableDOM(this.table, (wrapper) =>
+    const dom = buildTableDOM(this.table, (wrapper) =>
       inlineTableHost(view, wrapper, (from) => openTableFullscreen(view, from)),
     );
+    applyQuoteStyle(dom, this.quote);
+    return dom;
   }
 
   updateDOM(dom: HTMLElement): boolean {
+    applyQuoteStyle(dom, this.quote);
     return syncTableDOM(dom, this.table);
   }
 }
@@ -177,19 +183,27 @@ const tableFoldExtension = foldableSyntaxFacet.of({
   // A rendered table stays rendered whatever the selection does (cells are edited in place); only
   // the explicit "Edit source" toggle shows its markdown.
   buildDecorations: (state, node) => {
-    const text = state.doc.sliceString(node.from, node.to);
-    const parsed = parseMarkdownTable(text);
+    // Whole lines, so a quote's `> ` markers on them are read like the editing code reads them.
+    const first = state.doc.lineAt(node.from);
+    const { lines, headerStart } = tableNodeLines(state, node);
+    const parsed = renderTableOf(lines, headerStart);
     if (!parsed) return undefined;
 
-    if (isTableSource(state, state.doc.lineAt(node.from).from)) {
+    if (isTableSource(state, first.from)) {
       return buildTableSourceLineDecorations(state, node);
     }
 
+    const text = state.doc.sliceString(node.from, node.to);
     return Decoration.replace({
-      widget: new TableWidget(parsed, text, estimateTableWidgetHeight(parsed)),
+      widget: new TableWidget(
+        parsed,
+        text,
+        estimateTableWidgetHeight(parsed),
+        quoteStyleOf(state, node),
+      ),
       block: true,
       inclusiveStart: true,
-    }).range(node.from, node.to);
+    }).range(widgetFrom(state, node.from), node.to);
   },
 });
 

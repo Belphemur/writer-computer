@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Skills: approving the first run of a skill that uses secrets or home folders remembers it until its `SKILL.md` or scripts change; later runs need no card, with any arguments or vault files. Allow once is still there.
+- Tables: a click in a cell puts the caret on the character clicked, not at the end of the cell's text.
+- Tables: a table inside a blockquote or a callout renders and edits as a table, keeping every row's `> `.
 - Agent: a `run_python` call that names a vault note by its home path (`files=~/...`) is told the vault-relative line to write instead, and the guidance says vault files are vault-relative.
 - Editor: zoom a note with a trackpad pinch or Cmd+scroll, toward the pointer and to any percent; the status bar shows the zoom with − and + and a click on the percent resets it (hide it from the status bar's right-click menu). Cmd+= and Cmd+- still step through the presets.
 - Drawings: an Excalidraw drawing open in another tab no longer shows its zoom and undo controls over the note you are on.
