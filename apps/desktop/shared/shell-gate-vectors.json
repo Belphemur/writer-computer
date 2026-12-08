@@ -3412,6 +3412,31 @@
         "kind": "deny",
         "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
       }
+    },
+    {
+      "name": "launcher: a doubled separator is the launcher",
+      "input": "/h/Library/Application\\ Support/computer.writer.app/bin//writer run_python code=- < .agents/skills/x/scripts/run.py",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "launcher: an interior . is the launcher",
+      "input": "/h/Library/Application\\ Support/computer.writer.app/bin/./writer run_python code=- < .agents/skills/x/scripts/run.py",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "launcher: not the launcher: .. is never normalised",
+      "input": "/h/Library/Application\\ Support/computer.writer.app/bin/../bin/writer run_python code=- < .agents/skills/x/scripts/run.py",
+      "expect": {
+        "kind": "ask"
+      }
     }
   ]
 }
