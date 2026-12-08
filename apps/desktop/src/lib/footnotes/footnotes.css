@@ -1,0 +1,155 @@
+/* Footnotes in the live editor (SPECs/footnotes-spec.md): the superscript number at a reference,
+   the styled source of a revealed definition, the Footnotes section widget and the hover card.
+   Theme tokens only. Class names are the contract in `dom.ts`. */
+
+.cm-footnote-ref {
+  font-size: 0.75em;
+  line-height: 0;
+  vertical-align: baseline;
+  position: relative;
+  top: -0.5em;
+  padding: 0 0.1em;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.cm-footnote-ref:hover {
+  text-decoration: underline;
+}
+
+/* A reference whose caret is on it: its source, kept quiet. */
+.cm-footnote-ref-source {
+  color: var(--text-muted);
+}
+
+.cm-footnote-broken {
+  color: var(--danger);
+}
+
+/* A definition shown as written (the caret is in it, or it cannot collapse). */
+.cm-footnote-def-line {
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+}
+
+.cm-footnote-def-first {
+  border-top-left-radius: 6px;
+  border-top-right-radius: 6px;
+}
+
+.cm-footnote-def-last {
+  border-bottom-left-radius: 6px;
+  border-bottom-right-radius: 6px;
+}
+
+.cm-footnotes {
+  /* Padding, not margin: CodeMirror measures a block widget's own box (docs/editor.md). */
+  padding: 1.25em 0 0.5em;
+  font-size: 0.9em;
+  color: var(--text-secondary);
+}
+
+.cm-footnotes-title {
+  padding-top: 0.75em;
+  border-top: 1px solid var(--border-color);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.cm-footnotes-list {
+  margin: 0.5em 0 0;
+  padding-left: 1.6em;
+}
+
+.cm-footnote-entry {
+  padding: 0.15em 0;
+  cursor: text;
+}
+
+.cm-footnote-entry .cm-footnote-text {
+  display: inline;
+}
+
+.cm-footnote-entry .cm-footnote-text p {
+  display: inline;
+  margin: 0;
+}
+
+/* Paragraphs after the first start their own line. */
+.cm-footnote-entry .cm-footnote-text p + p {
+  display: block;
+  margin-top: 0.4em;
+}
+
+.cm-footnote-raw {
+  white-space: pre-wrap;
+}
+
+.cm-footnote-backref {
+  margin-left: 0.4em;
+  color: var(--accent);
+  cursor: pointer;
+  user-select: none;
+}
+
+.cm-footnote-backref:hover {
+  text-decoration: underline;
+}
+
+.cm-footnotes-unused {
+  margin: 0.25em 0 0;
+  padding-left: 0;
+  list-style: none;
+}
+
+.cm-footnote-unused {
+  color: var(--text-muted);
+}
+
+.cm-footnote-duplicate {
+  color: var(--text-muted);
+}
+
+.cm-footnote-mark {
+  margin-left: 0.5em;
+  font-size: 0.85em;
+  color: var(--text-muted);
+}
+
+.cm-footnote-pending {
+  color: var(--text-muted);
+}
+
+.cm-footnote-label {
+  margin-right: 0.5em;
+  font-family: var(--font-mono, monospace);
+  font-size: 0.9em;
+  color: var(--danger);
+}
+
+/* The hover card: the opaque surface is in App.css (`.cm-tooltip:has(> .cm-tooltip-footnote)`). */
+.cm-tooltip-footnote {
+  max-height: 240px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 8px 10px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text-primary);
+}
+
+.cm-tooltip-footnote .cm-footnote-text p {
+  margin: 0;
+}
+
+.cm-tooltip-footnote .cm-footnote-text p + p {
+  margin-top: 0.4em;
+}
+
+.cm-footnote-math.cm-math-pending {
+  color: var(--text-muted);
+}
+
+.cm-footnote-math.cm-math-error {
+  color: var(--danger);
+}

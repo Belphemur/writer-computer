@@ -22,6 +22,8 @@ import { editorSelectionDragExtension } from "./editor-selection-drag";
 import { editorBodyContextMenuExtension } from "./editor-body-menu";
 import { editorClipboardExtension } from "./editor-clipboard";
 import { imageInsertExtension } from "./editor-image-insert";
+import { footnoteDecorations } from "./footnote-decorations";
+import { footnoteNavigation } from "./footnote-navigation";
 import { editorSearchExtensions } from "./editor-search-extensions";
 import { useEditorSearchStore } from "./editor-search-store";
 import { headingDecorations } from "./heading-decorations";
@@ -130,6 +132,8 @@ export function createEditorExtensions(
     // markdown processors, ...): loaded lazily, switchable live.
     featureEditorExtensions(),
     calloutDecorations(getFilePath),
+    footnoteDecorations(),
+    footnoteNavigation(),
     htmlBlockDecorations(),
     mermaidDecorations(),
     mathDecorations(),

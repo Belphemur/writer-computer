@@ -89,6 +89,28 @@ function extractWikiTarget(
 /** Stops the icon watch of a link widget's element once CodeMirror drops it. */
 const iconWatchers = new WeakMap<HTMLElement, () => void>();
 
+/** The rendered form of a wiki link (the one DOM of it: the editor's widget and the footnote text
+ *  both build it): the note's icon (`lib/file-icons.ts`; hidden, and empty, while the note has
+ *  none) then the display text, carrying its raw target for the link handlers (`wikiTargetOf`).
+ *  `dispose` stops the icon watch: call it when the element is dropped. */
+export function wikiLinkElement(
+  target: string,
+  sourcePath: string | null,
+): { el: HTMLElement; dispose: () => void } {
+  const el = document.createElement("span");
+  el.className = WIKI_LINK_CLASS;
+  el.dataset.wikiTarget = target;
+  const icon = document.createElement("span");
+  icon.className = LINK_ICON_CLASS;
+  icon.setAttribute("aria-hidden", "true");
+  icon.style.display = "none";
+  el.append(icon, document.createTextNode(parseWikiLink(target).displayText));
+  const dispose = watchLinkIcon(target, sourcePath, (entry) =>
+    fillIconElement(icon, entry?.icon, { color: entry?.color }),
+  );
+  return { el, dispose };
+}
+
 class WikiLinkWidget extends WidgetType {
   constructor(
     readonly target: string,
@@ -102,22 +124,9 @@ class WikiLinkWidget extends WidgetType {
   }
 
   toDOM(): HTMLElement {
-    const span = document.createElement("span");
-    span.className = WIKI_LINK_CLASS;
-    // The icon of the note the link points to (`lib/file-icons.ts`; hidden, and empty, while the
-    // note has none), before the text.
-    const icon = document.createElement("span");
-    icon.className = LINK_ICON_CLASS;
-    icon.setAttribute("aria-hidden", "true");
-    icon.style.display = "none";
-    span.append(icon, document.createTextNode(parseWikiLink(this.target).displayText));
-    iconWatchers.set(
-      span,
-      watchLinkIcon(this.target, this.sourcePath, (entry) =>
-        fillIconElement(icon, entry?.icon, { color: entry?.color }),
-      ),
-    );
-    return span;
+    const { el, dispose } = wikiLinkElement(this.target, this.sourcePath);
+    iconWatchers.set(el, dispose);
+    return el;
   }
 
   destroy(dom: HTMLElement): void {

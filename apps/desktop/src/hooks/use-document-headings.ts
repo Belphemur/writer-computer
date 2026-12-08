@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import { useFileContent } from "@/hooks/use-tabs";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
+import { stripReferences } from "@/lib/footnotes/syntax";
 import { createHeadingSlugger } from "@/lib/heading-slug";
 
 export interface DocumentHeading {
@@ -60,7 +61,7 @@ export function parseDocumentHeadings(
       const match = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
       if (match) {
         const level = match[1].length;
-        const text = match[2].trim();
+        const text = stripReferences(match[2]).trim();
         if (text && level <= slugDepth) {
           const slug = slugger(text);
           if (level <= maxDepth) {

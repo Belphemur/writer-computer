@@ -2,6 +2,7 @@ import { dashMarkdownSyntaxExtension, emojiMarkdownSyntaxExtension } from "../fo
 import { escapeMarkdownSyntaxExtension } from "../hide";
 import { additionalMarkdownSyntaxTags } from "../syntaxHighlighting";
 import { frontmatterMarkdownSyntaxExtension } from "./frontmatter";
+import { footnoteMarkdownSyntaxExtension } from "./footnotes";
 import { nestedLinkAsPlainText } from "./nestedLinkAsPlainText";
 import { mathMarkdownSyntaxExtension } from "./mathMarkdown";
 import { spaceDestinationLinksMarkdownSyntaxExtension } from "./spaceDestinationLinks";
@@ -13,6 +14,7 @@ export {
   isFrontmatterNode,
   frontmatterMarkdownSyntaxExtension,
 } from "./frontmatter";
+export { footnoteMarkdownSyntaxExtension } from "./footnotes";
 export { nestedLinkAsPlainText } from "./nestedLinkAsPlainText";
 export { escapeMarkdownSyntaxExtension } from "../hide";
 export { additionalMarkdownSyntaxTags } from "../syntaxHighlighting";
@@ -30,5 +32,6 @@ export const prosemarkMarkdownSyntaxExtensions = [
   emojiMarkdownSyntaxExtension,
   dashMarkdownSyntaxExtension,
   mathMarkdownSyntaxExtension,
+  footnoteMarkdownSyntaxExtension,
   setextDashUnderlineExtension,
 ];

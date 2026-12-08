@@ -74,6 +74,7 @@ const INSERT_SUBMENU: CommandMenuLayout = [
   ["ins.link", "format.link"],
   ["ins.table", "insert.table"],
   ["ins.hr", "insert.horizontalRule"],
+  ["ins.footnote", "insert.footnote"],
   "---",
   ["ins.date", "insert.today"],
   ["ins.time", "insert.now"],

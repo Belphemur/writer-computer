@@ -245,6 +245,17 @@ A note's frontmatter is not in the CodeMirror document: `OpenFile.frontmatter` (
 - lezer parses `[!type]` as a shortcut-reference `Link`; the hide extension's Link spec skips it (`isCalloutMarkerLink`) or the raw header would show without brackets.
 - Nested constructs push line decorations outer first; for equal-position line decorations the later one wins non-class attributes, so the inner type wins.
 
+## Footnotes: one field, indexes on widgets, one link-press extension
+
+`footnote-decorations.ts` (spec: `SPECs/footnotes-spec.md`, ADR 2026-12-07) is the pattern for syntax that is shown collapsed and rebuilt from elsewhere in the note. Rules it learned:
+
+- One `StateField` derives the model (`lib/footnotes/model.ts`, numbers by first use) from the Lezer tree and emits everything: a replace widget per reference, a **block** replace over each definition's whole lines (also `atomicRanges`), line decorations when a definition is shown as written, and a block widget at `doc.length` with `side: 1` for the end section. A block replace must start and end on line boundaries: a definition with something else on its line (a list bullet) is not collapsed, and blank lines up to the next definition are replaced with it so a run leaves no gaps.
+- Widgets hold indexes into the model, never positions, and their `eq` covers everything that decides what they show or where they point (a back arrow's reference index changes when a reference is added earlier, so it is part of the end section's signature). The end section keeps an immutable `EditorState` snapshot only to render its texts in `toDOM`; a click looks its target up live in the field.
+- Widgets that are targets of clicks use `ignoreEvent() { return false }` and no listeners of their own: one `linkActivationExtension` (`footnote-navigation.ts`, `Prec.highest`, registered before the wiki and tag handlers) answers the footnote markup and returns null for links inside an entry, so the editor's own handlers open them. Clicks, middle clicks and Cmd/Ctrl+clicks then go through `link-activation.ts` like every link.
+- The end section is not in the DOM while it is far off screen: a jump to an entry scrolls the note's end into view first, then looks for the entry on the next frame (`revealEntry`). A jump back to a reference uses `scrollPosToSafeTop` (the layout model).
+- Text rendered inside a widget (`lib/footnotes/render-inline.ts`) is built from the Lezer nodes, never `innerHTML`; links carry the markers the editor's handlers read (`data-wiki-target`, `data-href`, `.cm-tag-pill`). Late renders (KaTeX) call `view.requestMeasure()`.
+- A footnote definition is a Lezer composite block like a list item (`prosemark-core/markdown/footnotes.ts`): blank lines and lines indented by four columns belong to it, an unindented line ends it, and `endLeaf` lets `[^x]:` interrupt a paragraph.
+
 ## Async insertions follow the document, and land as one transaction
 
 Anything that inserts after an await (saving a pasted image) must not trust the position it read before: the user keeps typing. `editor-image-insert.ts` registers the point in a `StateField` (mapped through every change, removed when used), then inserts the whole result in one `dispatch`, so one undo step undoes it. Drags the webview never sees as HTML5 events (Finder files while the window's OS drag-drop is on, the sidebar's pointer drag) reach the editor through `previewImageDropAt` / `dropImagesAt`, which find the view with `elementFromPoint` + `EditorView.findFromDOM`; a view opts in by carrying `imageInsertExtension` (the host facet). Spec: `SPECs/image-insertion-spec.md`.
@@ -252,6 +263,7 @@ Anything that inserts after an await (saving a pasted image) must not trust the 
 ## File map
 
 - `callout-decorations.ts` + `lib/callouts/` — callouts: line decorations on real quote lines, icon/chevron widgets, session fold state; the renderer for plugin markdown shares `lib/callouts/`.
+- `footnote-decorations.ts` + `footnote-navigation.ts` + `lib/footnotes/` — footnotes: references as superscripts, collapsed definitions, the Footnotes section widget, jumps and the hover card (see "Footnotes" above); `lib/footnotes/insert.ts` is the Insert footnote edit.
 - `codeFenceExtension.ts` + `lib/code-copy-button.ts` — code blocks are line decorations; the copy button is an inline widget on each block's first line (`CodeCopyWidget`, absolutely placed so nothing shifts, shown by caret-in-block or hover, `ignoreEvent`, the `mousedown` rule above). It finds its block again from `posAtDOM` + the syntax tree at click time and reads it through `prosemark-core/codeBlockText.ts`. The button itself is the one shared with the agent chat; Mermaid's toolbar mounts the same one (`copySource`).
 - `mermaid-decorations.ts` — canonical replace-only block widget with in-widget editing. Reference for live position lookup (`findEnclosingFencedCode`) and writing the fence back from a nested editor.
 - `mermaid-renderer.ts` — `renderMermaid`, the one call into Pele: render options, DOMPurify, LRU cache, error messages. `mermaid-canvas.css` holds the `--pele-*` theme mapping.

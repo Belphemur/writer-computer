@@ -64,15 +64,20 @@ fn the_registry_agrees_with_rumdl() {
 
 #[test]
 fn the_default_rules_are_the_small_safe_set() {
-    // MD007 is not one: Obsidian indents lists with tabs, and saving must never surprise
-    let want: BTreeSet<String> = [
+    // MD007 is not one: Obsidian indents lists with tabs, and saving must never surprise.
+    // MD066 (footnote validation) is the one default that is not safe: it only reports, never fixes.
+    let safe: BTreeSet<String> = [
         "MD004", "MD009", "MD012", "MD018", "MD019", "MD022", "MD047",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
+    let mut want = safe.clone();
+    want.insert("MD066".to_string());
     assert_eq!(rules::defaults(), want);
-    assert!(want.iter().all(|id| rules::get(id).unwrap().safe));
+    assert!(safe.iter().all(|id| rules::get(id).unwrap().safe));
+    let report_only = rules::get("MD066").unwrap();
+    assert!(!report_only.safe && !report_only.fixable);
 }
 
 #[test]
@@ -181,6 +186,61 @@ fn only_enabled_rules_run_and_safe_scope_skips_unsafe_ones() {
     let found = check(heading, &o).unwrap();
     assert_eq!(found.len(), 1);
     assert!(!found[0].safe);
+}
+
+// ---- MD066 footnote validation (SPECs/footnotes-spec.md, "Lint") ------------------------------
+
+/// The messages MD066 gives a note, with only that rule on.
+fn footnote_findings(text: &str) -> Vec<(u32, String)> {
+    check(text, &options(&["MD066"]))
+        .unwrap()
+        .into_iter()
+        .map(|f| (f.line, f.message))
+        .collect()
+}
+
+#[test]
+fn md066_flags_a_reference_with_no_definition_and_an_unused_definition() {
+    assert!(footnote_findings("Claim[^1].\n\n[^1]: Smith 2020\n").is_empty());
+    // a label is any run without `]`, matched case-insensitively; a reused label is one footnote
+    assert!(footnote_findings(
+        "A[^Note] b[^note] c[^smith-2020].\n\n[^NOTE]: x\n[^smith-2020]: y\n"
+    )
+    .is_empty());
+
+    let missing = footnote_findings("Claim[^x] again[^x].\n");
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert_eq!(missing[0].0, 1);
+    assert!(missing[0].1.contains("[^x]") && missing[0].1.contains("no corresponding definition"));
+
+    let unused = footnote_findings("Text.\n\n[^z]: never used\n");
+    assert_eq!(unused.len(), 1, "{unused:?}");
+    assert_eq!(unused[0].0, 3);
+    assert!(unused[0].1.contains("never referenced"));
+
+    // the first definition wins, the second is flagged
+    let twice = footnote_findings("A[^1].\n\n[^1]: one\n[^1]: two\n");
+    assert_eq!(twice.len(), 1, "{twice:?}");
+    assert_eq!((twice[0].0, twice[0].1.contains("Duplicate")), (4, true));
+}
+
+#[test]
+fn md066_and_the_editor_disagree_only_where_the_spec_says() {
+    // Agree: a definition in a blockquote, an indented continuation line, an empty definition.
+    assert!(footnote_findings("A[^1].\n\n> [^1]: quoted\n").is_empty());
+    assert!(footnote_findings("A[^1].\n\n[^1]: first\n\n    second paragraph\n").is_empty());
+    assert!(footnote_findings("A[^1].\n\n[^1]:\n").is_empty());
+    // Agree: nothing in code.
+    assert!(footnote_findings("`[^1]` and\n\n```\n[^2]: x\n```\n").is_empty());
+    // Differ: an inline footnote `^[text]` is not a reference or a definition for MD066.
+    assert!(footnote_findings("A ^[an aside].\n").is_empty());
+    // Differ: a reference inside another footnote's text, in math, or a definition indented by four
+    // columns are read as MD066 reads plain text, not as the editor reads them.
+    assert!(footnote_findings("A[^1].\n\n[^1]: see [^2]\n[^2]: two\n").is_empty());
+    assert_eq!(footnote_findings("Math $[^m]$ here.\n").len(), 1);
+    assert!(footnote_findings("A[^1].\n\n[^1]: one\n\n    [^9]: indented\n").is_empty());
+    // Differ: MD066 accepts whitespace in a label, the editor does not.
+    assert!(footnote_findings("A[^two words].\n\n[^two words]: x\n").is_empty());
 }
 
 // ---- the Obsidian guard ---------------------------------------------------------------------

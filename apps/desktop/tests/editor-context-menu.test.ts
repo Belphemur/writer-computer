@@ -223,6 +223,7 @@ describe("buildEditorBodyMenuItemsSpec", () => {
     expect(items).toContain("ins.link");
     expect(items).toContain("ins.table");
     expect(items).toContain("ins.hr");
+    expect(items).toContain("ins.footnote");
     expect(items).toContain("ins.date");
     expect(items).toContain("ins.time");
   });

@@ -2,13 +2,14 @@
 
 ## In Progress
 
-- Footnotes ([ADR](docs/decisions/2026-12-07-render-obsidian-footnotes-in-the-editor-from-one-shared-footnote-syntax-module.md), [spec](SPECs/footnotes-spec.md)): phase 1 (parser, editor display and navigation, hover, Insert footnote, lint MD066) in progress; phase 2 (marked renderers, Obsidian API shim) next.
+- Footnotes ([ADR](docs/decisions/2026-12-07-render-obsidian-footnotes-in-the-editor-from-one-shared-footnote-syntax-module.md), [spec](SPECs/footnotes-spec.md)): phase 1 (parser, editor display and navigation, hover, Insert footnote, lint MD066) done; phase 2 next: the marked extension for plugin and agent-pane Markdown, the Obsidian API shim, and numbers inside table cells through a service the tables feature reads.
 - Live feature start and stop ([ADR](docs/decisions/2026-11-20-start-and-stop-features-live-through-an-owning-scope-with-leak-guardrails.md)): steps 1 and 2 are done (`features/scope.rs`, `features/lifecycle.rs`, the `started` handshake, the escape-hatch scans, the cycle tests; `agent`, `obsidian-host`, `icons`, `spellcheck` and `git` run on the scope). Open: step 3 (every other feature onto the scope, emptying both allowlists), step 4 (the busy dialog and wait state), step 5 (skills, prompt and help liveness).
 - Reveal in sidebar and the residual external-watcher misses ([`SPECs/reveal-in-sidebar-and-external-watcher-spec.md`](SPECs/reveal-in-sidebar-and-external-watcher-spec.md)): keep the tab-context-menu "Reveal in sidebar" working, leave ordinary file opens from expanding the Everything tree, and characterize the remaining watcher misses with a logging and manual-repro pass before patching. The characterization and the fix (re-arm the recursive watch after the agent's directory surgery, Linux-only, spec section of 2026-12-05) are done in code with tests, pending the real-window check below.
 
 ## Check in a real window
 
-Done in code and tested (Rust and jsdom). Not yet seen in a running app. One line per feature: try these.
+- Footnotes: editing a footnote's source from the end section (`editSource`, `scrollIntoView: true`) lands the caret clear of the editor's top fade; the hover card's scroll stays inside the card (`overscroll-behavior: contain`).
+  Done in code and tested (Rust and jsdom). Not yet seen in a running app. One line per feature: try these.
 
 **Agent**
 
@@ -73,6 +74,7 @@ Done in code and tested (Rust and jsdom). Not yet seen in a running app. One lin
 
 ## Up Next
 
+- Footnotes, review follow-ups from PR #38 ([spec](SPECs/footnotes-spec.md)): Insert footnote writes literally inside inline code, an unclosed fence or a definition's text (Obsidian does the same); decide whether it should refuse with a notice instead.
 - Review: existing `Archive/` folders are now left out of search by default (decided in auto mode, review)
 
 **Worth doing next (ranked)**
