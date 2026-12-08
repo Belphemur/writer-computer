@@ -377,3 +377,54 @@ describe("the one source of release facts", () => {
     );
   });
 });
+
+describe("CI: which pull requests build the Linux bundles", () => {
+  // The `linux-package` job of ci.yml builds the bundles on a pull request only when a changed
+  // path matches its `pattern`; this pins what that pattern covers.
+  const ci = readFileSync(join(ROOT, ".github/workflows/ci.yml"), "utf8");
+  const raw = /pattern='([^']+)'/.exec(ci)?.[1];
+  const pattern = new RegExp(raw ?? "(?!)");
+  const builds = (path: string) => pattern.test(path);
+
+  test("the pattern is in the workflow", () => {
+    expect(raw).toBeDefined();
+  });
+
+  test.each([
+    "Cargo.lock",
+    "apps/desktop/src-tauri/Cargo.toml",
+    "apps/desktop/src-tauri/Cargo.lock",
+    "apps/desktop/src-tauri/tauri.conf.json",
+    "apps/desktop/src-tauri/tauri.linux.conf.json",
+    "apps/desktop/src-tauri/build.rs",
+    "apps/desktop/src-tauri/icons/128x128.png",
+    "apps/desktop/src-tauri/linux/post-install.sh",
+    "apps/desktop/src-tauri/linux/deb-pre-remove.sh",
+    "apps/desktop/shared/release.json",
+    "apps/desktop/package.json",
+    "pnpm-lock.yaml",
+    "scripts/linux-build-deps.txt",
+    "scripts/release.mjs",
+    ".github/actions/setup-writer/action.yml",
+    ".github/workflows/ci.yml",
+    ".github/workflows/release.yml",
+  ])("%s builds them", (path) => {
+    expect(builds(path)).toBe(true);
+  });
+
+  test.each([
+    "apps/desktop/src/App.tsx",
+    "apps/desktop/src-tauri/src/lib.rs",
+    "apps/desktop/features/tables/web/table-cells.ts",
+    "docs/ci.md",
+    "CHANGELOG.md",
+    ".github/workflows/aur-publish.yml",
+    "apps/website/package.json",
+  ])("%s does not", (path) => {
+    expect(builds(path)).toBe(false);
+  });
+
+  test("a moved file is seen at its old path", () => {
+    expect(ci).toContain("git diff --no-renames --name-only");
+  });
+});

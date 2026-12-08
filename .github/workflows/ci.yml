@@ -120,8 +120,10 @@ jobs:
       # push to the release branch builds them, so a break a skipped PR let in is found before the
       # release tag. The job always runs (it is in the gate's `needs`): a skip is a green job with
       # its steps skipped. Packaging depends on: Rust dependencies (the glibc floor, the bundler),
-      # the Tauri and build config, the bundle icons, the Linux build packages, the release script,
-      # the setup action and the workflows. The production frontend build is not one: the e2e job
+      # the Tauri and build config, the bundle icons, the Linux package scripts, the Tauri CLI
+      # (apps/desktop/package.json, pnpm-lock.yaml), release.json (the glibc floor), the Linux
+      # build packages, the release script, the setup action and the workflows. The pattern is
+      # pinned by apps/desktop/tests/release-script.test.ts. The production frontend build is not one: the e2e job
       # builds it on every run.
       - name: Does this change touch packaging?
         id: paths
@@ -133,8 +135,9 @@ jobs:
             echo "bundle=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
           git fetch --no-tags --depth=1 origin "$BASE"
-          changed=$(git diff --name-only "$BASE" HEAD)
-          pattern='(^|/)Cargo\.(toml|lock)$|^apps/desktop/src-tauri/(tauri[^/]*\.json|build\.rs|icons/)|^scripts/(linux-build-deps\.txt|release\.mjs)$|^\.github/(workflows/(ci|release)\.yml|actions/)'
+          # --no-renames: a moved file is a deletion and an addition, so its old path is seen too
+          changed=$(git diff --no-renames --name-only "$BASE" HEAD)
+          pattern='(^|/)Cargo\.(toml|lock)$|^apps/desktop/src-tauri/(tauri[^/]*\.json|build\.rs|icons/|linux/)|^apps/desktop/(package\.json|shared/release\.json)$|^pnpm-lock\.yaml$|^scripts/(linux-build-deps\.txt|release\.mjs)$|^\.github/(workflows/(ci|release)\.yml|actions/)'
           if hits=$(grep -E "$pattern" <<< "$changed"); then
             echo "bundle=true" >> "$GITHUB_OUTPUT"
             echo "packaging inputs changed:"; echo "$hits"
