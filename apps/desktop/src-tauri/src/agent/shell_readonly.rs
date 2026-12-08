@@ -102,7 +102,7 @@ fn segment_reads_env(words: &[String]) -> bool {
     let Some(mut i) = words.iter().position(|w| !is_assignment(w)) else {
         return false;
     };
-    for _ in 0..4 {
+    for _ in 0..6 {
         let Some(prog) = words.get(i).and_then(|w| w.rsplit('/').next()) else {
             return false;
         };
@@ -120,6 +120,12 @@ fn segment_reads_env(words: &[String]) -> bool {
                 i = next;
             }
             "command" | "builtin" => {
+                // `command -v/-V ps` only looks a name up; it runs nothing
+                if words.get(i + 1).is_some_and(|a| {
+                    short_letters(a).is_some_and(|l| l.contains('v') || l.contains('V'))
+                }) {
+                    return false;
+                }
                 let mut j = i + 1;
                 while j < words.len() && words[j].starts_with('-') && words[j].len() > 1 {
                     j += 1;
@@ -141,6 +147,102 @@ fn segment_reads_env(words: &[String]) -> bool {
                 };
                 i = next;
             }
+            "nice" => {
+                let Some(next) = skip_options(words, i + 1, &["-n", "--adjustment"]) else {
+                    return false;
+                };
+                i = next;
+            }
+            "stdbuf" => {
+                let Some(next) = skip_options(
+                    words,
+                    i + 1,
+                    &["-i", "-o", "-e", "--input", "--output", "--error"],
+                ) else {
+                    return false;
+                };
+                i = next;
+            }
+            "ionice" => {
+                let Some(next) = skip_options(
+                    words,
+                    i + 1,
+                    &[
+                        "-c",
+                        "-n",
+                        "-p",
+                        "-u",
+                        "-P",
+                        "--class",
+                        "--classdata",
+                        "--data",
+                        "--pid",
+                        "--uid",
+                    ],
+                ) else {
+                    return false;
+                };
+                i = next;
+            }
+            "nohup" | "setsid" => {
+                let Some(next) = skip_options(words, i + 1, &[]) else {
+                    return false;
+                };
+                i = next;
+            }
+            "xargs" => {
+                let Some(next) = skip_options(
+                    words,
+                    i + 1,
+                    &[
+                        "-a",
+                        "-I",
+                        "-i",
+                        "-n",
+                        "-P",
+                        "-s",
+                        "-L",
+                        "-l",
+                        "-d",
+                        "-E",
+                        "-e",
+                        "--arg-file",
+                        "--replace",
+                        "--max-args",
+                        "--max-procs",
+                        "--max-chars",
+                        "--max-lines",
+                        "--delimiter",
+                        "--eof",
+                    ],
+                ) else {
+                    return false;
+                };
+                i = next;
+            }
+            "chrt" => {
+                let Some(next) = skip_options(
+                    words,
+                    i + 1,
+                    &[
+                        "-p",
+                        "-T",
+                        "-D",
+                        "-P",
+                        "--pid",
+                        "--sched-runtime",
+                        "--deadline",
+                        "--period",
+                    ],
+                ) else {
+                    return false;
+                };
+                // chrt's priority word comes before the program
+                if next + 1 >= words.len() {
+                    return false;
+                }
+                i = next + 1;
+            }
             "sh" | "bash" | "zsh" | "fish" => {
                 // `-c` (alone or in a cluster like `-lc`) takes the script as its argument
                 return words[i + 1..]
@@ -153,6 +255,27 @@ fn segment_reads_env(words: &[String]) -> bool {
         }
     }
     false
+}
+
+/// Past a wrapper's options (`nice -n 5 ps ...`): the index of its program, where an option
+/// named in `value_opts` also consumes the next word.
+fn skip_options(words: &[String], mut i: usize, value_opts: &[&str]) -> Option<usize> {
+    while i < words.len() {
+        let w = &words[i];
+        if w == "--" {
+            i += 1;
+            break;
+        }
+        if !w.starts_with('-') || w == "-" {
+            break;
+        }
+        i += if value_opts.contains(&w.as_str()) {
+            2
+        } else {
+            1
+        };
+    }
+    (i < words.len()).then_some(i)
 }
 
 /// Past `env`'s options and assignments (`env -i FOO=1 ps ...`): the index of its program.
@@ -809,6 +932,15 @@ mod tests {
             "timeout 5 ps -E",
             "sh -c 'ps -E'",
             "fish -c 'ps -E'",
+            "nice ps auxe",
+            "nice -n 5 ps -E",
+            "stdbuf -oL ps auxe",
+            "nohup ps -E",
+            "setsid ps auxe",
+            "xargs ps auxe",
+            "ionice -c2 -n4 ps auxe",
+            "chrt 80 ps auxe",
+            "env nice ps auxe",
             "bash -lc 'ps auxe'",
             "echo \"$(ps -E)\"",
             "echo `ps auxe`",
@@ -827,6 +959,9 @@ mod tests {
             "ps aux",
             "env ps aux",
             "command -v ps",
+            "command -v ps echo",
+            "nice ps aux",
+            "nohup ls",
             "sh -c 'ps aux'",
             "fish -c 'ps aux'",
             "echo $(date)",

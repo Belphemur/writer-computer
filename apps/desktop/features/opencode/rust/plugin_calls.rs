@@ -72,7 +72,7 @@ pub struct PluginCalls {
     /// `(session, call id)` of a running Writer tool part.
     running: Mutex<HashMap<(String, String), Entry>>,
     /// Permission request id to `(session, call id)`, to find the call a reply is for.
-    asked: Mutex<HashMap<String, (String, String)>>,
+    asked: Mutex<HashMap<String, Vec<(String, String)>>>,
     /// Signalled by every frame that changes a call, so a waiting call re-checks.
     changed: Notify,
 }
@@ -206,44 +206,55 @@ impl PluginCalls {
                         .filter(|src| s(src, "type") == Some("tool"))
                         .and_then(|src| s(src, "id"));
                     if let (Some(call), Some(request)) = (call, s(data, "id")) {
-                        let mut hit = false;
+                        // this request covers exactly one row: the part itself, or the first
+                        // still-unmarked inner row of its execute call (lowest suffix) — a
+                        // reply for it must never move a sibling row's state
+                        let mut keys: Vec<(String, String)> = Vec::new();
                         if let Some(e) = running.get_mut(&(session.into(), call.into())) {
                             e.permission = Permission::Asked;
-                            hit = true;
+                            keys.push((session.into(), call.into()));
                         } else {
-                            // an inner call of the execute call `call`: its rows wait together
                             let prefix = format!("{call}:");
-                            for ((sess, eid), e) in running.iter_mut() {
-                                if *sess == session && eid.starts_with(&prefix) && !e.served {
+                            let mut candidates: Vec<String> = running
+                                .iter()
+                                .filter(|((sess, eid), e)| {
+                                    *sess == session
+                                        && eid.starts_with(&prefix)
+                                        && !e.served
+                                        && e.permission == Permission::None
+                                })
+                                .map(|((_, eid), _)| eid.clone())
+                                .collect();
+                            candidates.sort_by_key(|eid| {
+                                eid.rsplit(':')
+                                    .next()
+                                    .and_then(|n| n.parse::<usize>().ok())
+                                    .unwrap_or(0)
+                            });
+                            if let Some(eid) = candidates.into_iter().next() {
+                                if let Some(e) = running.get_mut(&(session.into(), eid.clone())) {
                                     e.permission = Permission::Asked;
-                                    hit = true;
                                 }
+                                keys.push((session.into(), eid));
                             }
                         }
-                        if hit {
-                            self.asked
-                                .lock()
-                                .insert(request.into(), (session.into(), call.into()));
+                        if !keys.is_empty() {
+                            self.asked.lock().insert(request.into(), keys);
                         }
                     }
                 }
                 ("permission.replied", Some(session), _) => {
                     if let (Some(request), Some(reply)) = (s(data, "requestID"), s(data, "reply")) {
-                        if let Some((sess, call)) = self.asked.lock().remove(request) {
-                            if sess == session {
-                                let permission = if matches!(reply, "allow" | "once" | "always") {
-                                    Permission::Allowed
-                                } else {
-                                    Permission::Refused
-                                };
-                                if let Some(e) = running.get_mut(&(sess.clone(), call.clone())) {
-                                    e.permission = permission;
-                                } else {
-                                    let prefix = format!("{call}:");
-                                    for ((s2, eid), e) in running.iter_mut() {
-                                        if *s2 == sess && eid.starts_with(&prefix) && !e.served {
-                                            e.permission = permission;
-                                        }
+                        if let Some(keys) = self.asked.lock().remove(request) {
+                            let permission = if matches!(reply, "allow" | "once" | "always") {
+                                Permission::Allowed
+                            } else {
+                                Permission::Refused
+                            };
+                            for (sess, call) in keys {
+                                if sess == session {
+                                    if let Some(e) = running.get_mut(&(sess, call)) {
+                                        e.permission = permission;
                                     }
                                 }
                             }
@@ -310,7 +321,8 @@ impl PluginCalls {
             {
                 continue;
             }
-            let by_exec = eid.starts_with(&prefix);
+            let by_exec = eid.starts_with(&prefix)
+                && (e.digest.is_none() || e.digest.as_deref() == Some(digest));
             let by_digest = eid.contains(':') && e.digest.as_deref() == Some(digest);
             if !by_exec && !by_digest {
                 continue;
@@ -531,6 +543,75 @@ mod tests {
             &json!({"sessionID": "ses_a", "requestID": "per_1", "reply": "once"}),
         );
         assert!(p.serve("ses_a", "call-exec:0", "run_python", &d));
+    }
+
+    /// Two inner calls of one execute call, each with its own permission request: a reply
+    /// moves only its own row (2026-12-07 review).
+    #[test]
+    fn each_inner_permission_reply_moves_only_its_own_row() {
+        let p = PluginCalls::default();
+        p.observe(
+            "session.tool.progress",
+            &json!({"sessionID": "ses_a", "id": "call-exec", "metadata": {"toolCalls": [
+                {"tool": "writer.run_python", "status": "running", "input": {"code": "a"}},
+                {"tool": "writer.run_python", "status": "running", "input": {"code": "b"}},
+            ]}}),
+        );
+        for req in ["per_1", "per_2"] {
+            p.observe(
+                "permission.asked",
+                &json!({"sessionID": "ses_a", "id": req, "source": {"type": "tool", "id": "call-exec"}}),
+            );
+        }
+        let da = call_digest("run_python", &json!({"code": "a"}));
+        assert!(!p.serve("ses_a", "call-exec:0", "run_python", &da));
+        p.observe(
+            "permission.replied",
+            &json!({"sessionID": "ses_a", "requestID": "per_2", "reply": "reject"}),
+        );
+        // the refusal was row 1's alone: row 0 still waits on per_1
+        assert!(!p.serve("ses_a", "call-exec:0", "run_python", &da));
+        assert!(!p.serve(
+            "ses_a",
+            "call-exec:1",
+            "run_python",
+            &call_digest("run_python", &json!({"code": "b"}))
+        ));
+        p.observe(
+            "permission.replied",
+            &json!({"sessionID": "ses_a", "requestID": "per_1", "reply": "once"}),
+        );
+        assert!(p.serve("ses_a", "call-exec:0", "run_python", &da));
+        assert!(!p.serve(
+            "ses_a",
+            "call-exec:1",
+            "run_python",
+            &call_digest("run_python", &json!({"code": "b"}))
+        ));
+    }
+
+    /// The execute-id fallback never spends a row whose carried digest differs.
+    #[test]
+    fn the_execute_id_fallback_requires_the_digest_when_the_row_carries_one() {
+        let p = PluginCalls::default();
+        p.observe(
+            "session.tool.progress",
+            &json!({"sessionID": "ses_a", "id": "call-exec", "metadata": {"toolCalls": [
+                {"tool": "writer.run_python", "status": "running", "input": {"code": "x"}},
+            ]}}),
+        );
+        assert!(!p.serve(
+            "ses_a",
+            "call-exec",
+            "run_python",
+            &call_digest("run_python", &json!({"code": "y"}))
+        ));
+        assert!(p.serve(
+            "ses_a",
+            "call-exec",
+            "run_python",
+            &call_digest("run_python", &json!({"code": "x"}))
+        ));
     }
 
     #[test]

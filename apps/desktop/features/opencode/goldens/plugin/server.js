@@ -43,14 +43,16 @@ function run(name, session, call, input) {
       WRITER_CHAT_KEY: key,
     };
     const child = spawn(WRITER[0], [...WRITER.slice(1), "tool", `name=${name}`, `session=${session}`, `call=${call}`, "arguments=-"], { env });
-    let out = "";
-    let err = "";
-    child.stdout.on("data", (d) => (out += d));
-    child.stderr.on("data", (d) => (err += d));
+    const outChunks = [];
+    const errChunks = [];
+    child.stdout.on("data", (d) => outChunks.push(d));
+    child.stderr.on("data", (d) => errChunks.push(d));
     child.on("error", reject);
-    child.on("close", (code) =>
-      code === 0 ? resolve(out) : reject(new Error(err.trim().replace(/^writer: /, "") || `writer exited with ${code}`)),
-    );
+    child.on("close", (code) => {
+      const out = Buffer.concat(outChunks).toString("utf8");
+      const err = Buffer.concat(errChunks).toString("utf8");
+      return code === 0 ? resolve(out) : reject(new Error(err.trim().replace(/^writer: /, "") || `writer exited with ${code}`));
+    });
     child.stdin.end(JSON.stringify(input ?? {}));
   });
 }
@@ -72,7 +74,7 @@ function gateCall(argv, input, cwd) {
     const args = [...WRITER.slice(1), ...argv];
     if (cwd) args.push(`cwd=${cwd}`);
     const child = spawn(WRITER[0], args, { env, stdio: ["pipe", "pipe", "ignore"] });
-    let out = "";
+    const chunks = [];
     let done = false;
     const finish = (fn, value) => {
       if (done) return;
@@ -85,12 +87,12 @@ function gateCall(argv, input, cwd) {
       child.stdout.destroy(); // a grandchild may still hold the pipe
       finish(reject, new Error(GATE_FAILED));
     }, GATE_TIMEOUT_MS);
-    child.stdout.on("data", (d) => (out += d));
+    child.stdout.on("data", (d) => chunks.push(d));
     child.on("error", () => finish(reject, new Error(GATE_FAILED)));
     child.on("close", (code) => {
       try {
         if (code !== 0) throw new Error("exit");
-        const decision = JSON.parse(out);
+        const decision = JSON.parse(Buffer.concat(chunks).toString("utf8"));
         if (!["allow", "ask", "deny", "rewrite"].includes(decision?.kind)) throw new Error("kind");
         finish(resolve, decision);
       } catch {

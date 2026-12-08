@@ -523,13 +523,22 @@ impl ShellGate {
                     _ => {}
                 },
                 ShellSite::Dynamic => {
-                    if names_python(code) || names_curl(code) {
+                    if names_curl(code) || (self.python && names_python(code)) {
                         return CodemodeDecision::Deny {
                             reason: "Writer could not read this shell command inside the script (it is built dynamically); call the shell tool directly, or use run_python for Python".into(),
                         };
                     }
                 }
             }
+        }
+        // nested shell calls can attribute one literal to two calls: identical spans are
+        // one edit, partly overlapping spans are not a script Writer will rewrite
+        edits.sort_by_key(|(start, _, _)| *start);
+        edits.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        if edits.windows(2).any(|w| w[1].0 < w[0].1) {
+            return CodemodeDecision::Deny {
+                reason: "Writer could not read this shell command inside the script (nested shell calls); call the shell tool directly, or use run_python for Python".into(),
+            };
         }
         if edits.is_empty() {
             return CodemodeDecision::Allow;
@@ -766,6 +775,8 @@ enum JsCtx {
     Single,
     Double,
     Template,
+    LineComment,
+    BlockComment,
 }
 
 /// One `tools.shell(...)` call found in a script, in code position (never inside a string
@@ -794,6 +805,18 @@ fn codemode_shell_sites(code: &str) -> Vec<ShellSite> {
         let (pos, c) = chars[i];
         match ctx {
             JsCtx::Code => {
+                if c == '/' && chars.get(i + 1).is_some_and(|(_, n)| *n == '/') {
+                    ctx = JsCtx::LineComment;
+                    i += 1;
+                    i += 1;
+                    continue;
+                }
+                if c == '/' && chars.get(i + 1).is_some_and(|(_, n)| *n == '*') {
+                    ctx = JsCtx::BlockComment;
+                    i += 1;
+                    i += 1;
+                    continue;
+                }
                 if c == '.' && code[pos..].starts_with(".shell") {
                     let mut j = i + ".shell".len();
                     while j < chars.len() && chars[j].1.is_whitespace() {
@@ -822,6 +845,17 @@ fn codemode_shell_sites(code: &str) -> Vec<ShellSite> {
                         }
                     }
                     _ => {}
+                }
+            }
+            JsCtx::LineComment => {
+                if c == '\n' {
+                    ctx = JsCtx::Code;
+                }
+            }
+            JsCtx::BlockComment => {
+                if c == '*' && chars.get(i + 1).is_some_and(|(_, n)| *n == '/') {
+                    ctx = JsCtx::Code;
+                    i += 1;
                 }
             }
             JsCtx::Single | JsCtx::Double => {
@@ -860,7 +894,28 @@ fn matching_paren(chars: &[(usize, char)], open: usize) -> Option<usize> {
     let mut i = open;
     while i < chars.len() {
         let c = chars[i].1;
+        if ctx == JsCtx::Code && c == '/' && chars.get(i + 1).is_some_and(|(_, n)| *n == '/') {
+            ctx = JsCtx::LineComment;
+            i += 2;
+            continue;
+        }
+        if ctx == JsCtx::Code && c == '/' && chars.get(i + 1).is_some_and(|(_, n)| *n == '*') {
+            ctx = JsCtx::BlockComment;
+            i += 2;
+            continue;
+        }
         match ctx {
+            JsCtx::LineComment => {
+                if c == '\n' {
+                    ctx = JsCtx::Code;
+                }
+            }
+            JsCtx::BlockComment => {
+                if c == '*' && chars.get(i + 1).is_some_and(|(_, n)| *n == '/') {
+                    ctx = JsCtx::Code;
+                    i += 1;
+                }
+            }
             JsCtx::Code => match c {
                 '(' => depth += 1,
                 ')' => {
@@ -915,9 +970,22 @@ fn matching_paren(chars: &[(usize, char)], open: usize) -> Option<usize> {
 /// (a positional string counts), or `Dynamic` when the command is built at run time.
 fn shell_site(code: &str, chars: &[(usize, char)], open: usize, close: usize) -> ShellSite {
     let literal = |at: usize| {
-        parse_js_literal(code, chars, at)
-            .map(|(start, end, text)| ShellSite::Literal { start, end, text })
-            .unwrap_or(ShellSite::Dynamic)
+        match parse_js_literal(code, chars, at) {
+            // the literal must end the command value: what follows it inside the argument
+            // may only separate properties (`command: "ls" + suffix` is built, not read)
+            Some((start, end, next, text)) => {
+                let mut j = next;
+                while j < close && chars[j].1.is_whitespace() {
+                    j += 1;
+                }
+                if j < close && !matches!(chars[j].1, ',' | '}' | ')') {
+                    ShellSite::Dynamic
+                } else {
+                    ShellSite::Literal { start, end, text }
+                }
+            }
+            None => ShellSite::Dynamic,
+        }
     };
     let mut i = open + 1;
     while i < close && chars[i].1.is_whitespace() {
@@ -933,7 +1001,30 @@ fn shell_site(code: &str, chars: &[(usize, char)], open: usize, close: usize) ->
     while i < close {
         let c = chars[i].1;
         match ctx {
+            JsCtx::LineComment => {
+                if c == '\n' {
+                    ctx = JsCtx::Code;
+                }
+            }
+            JsCtx::BlockComment => {
+                if c == '*' && chars.get(i + 1).is_some_and(|(_, n)| *n == '/') {
+                    ctx = JsCtx::Code;
+                    i += 1;
+                }
+            }
             JsCtx::Code => {
+                if c == '/' && chars.get(i + 1).is_some_and(|(_, n)| *n == '/') {
+                    ctx = JsCtx::LineComment;
+                    ident.clear();
+                    i += 2;
+                    continue;
+                }
+                if c == '/' && chars.get(i + 1).is_some_and(|(_, n)| *n == '*') {
+                    ctx = JsCtx::BlockComment;
+                    ident.clear();
+                    i += 2;
+                    continue;
+                }
                 if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
                     ident.push(c);
                 } else {
@@ -1007,7 +1098,7 @@ fn parse_js_literal(
     _code: &str,
     chars: &[(usize, char)],
     start: usize,
-) -> Option<(usize, usize, String)> {
+) -> Option<(usize, usize, usize, String)> {
     let (start_byte, quote) = chars[start];
     let mut out = String::new();
     let mut i = start + 1;
@@ -1030,6 +1121,12 @@ fn parse_js_literal(
                 'f' => out.push('\u{c}'),
                 'v' => out.push('\u{b}'),
                 '0' => out.push('\0'),
+                '\n' => {}
+                '\r' => {
+                    if chars.get(i + 2).is_some_and(|(_, n)| *n == '\n') {
+                        i += 1;
+                    }
+                }
                 'x' => {
                     let v = hex(i + 2, 2)?;
                     out.push(char::from_u32(v).unwrap_or('\u{fffd}'));
@@ -1061,7 +1158,7 @@ fn parse_js_literal(
             return None;
         }
         if c == quote {
-            return Some((start_byte, chars[i].0 + c.len_utf8(), out));
+            return Some((start_byte, chars[i].0 + c.len_utf8(), i + 1, out));
         }
         out.push(c);
         i += 1;
@@ -2493,6 +2590,61 @@ mod tests {
         // a shell call inside a string the script carries is data, not a call
         assert!(matches!(
             g.codemode_decide("const s = \"tools.shell({command: 'python3 -c x'})\";"),
+            CodemodeDecision::Allow
+        ));
+    }
+
+    /// The script scanner's edges (2026-12-07 review): comments are not code, a
+    /// concatenated command is dynamic, a line continuation vanishes, nested shell calls
+    /// dedupe to one edit, and the dynamic guard stands down when Python routing is off.
+    #[test]
+    fn a_codemode_script_scan_handles_comments_concatenation_continuations_and_nesting() {
+        let g = gate_with(&[], &[]);
+        // an apostrophe in a comment does not start a string over the real call
+        assert!(matches!(
+            g.codemode_decide("// don't\nawait tools.shell({command: \"pip install requests\"});"),
+            CodemodeDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            g.codemode_decide(
+                "/* don't */ await tools.shell({command: \"python3 -c 'print(1)'\"});"
+            ),
+            CodemodeDecision::Rewrite { .. }
+        ));
+        // a concatenated command is built, not read
+        assert!(matches!(
+            g.codemode_decide(
+                "await tools.shell({command: \"python3 -c 'print(1)'\" + \" example\"});"
+            ),
+            CodemodeDecision::Deny { .. }
+        ));
+        // a JS line continuation inside the literal joins the digits, adds no newline
+        match g.codemode_decide("await tools.shell({command: \"python3 -c 'print(1\\\n2)'\"});") {
+            CodemodeDecision::Rewrite { code } => {
+                assert!(code.contains("print(12)"), "{code}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // a nested shell call attributes its literal once, not twice
+        match g.codemode_decide(
+            "await tools.shell(withCommand(await tools.shell({command: \"python3 -c 'print(1)'\"})));",
+        ) {
+            CodemodeDecision::Rewrite { code } => {
+                assert_eq!(code.matches("writer run_python").count(), 1, "{code}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // with Python routing off (`agent.python.shell=allowed`) a dynamic python command
+        // is the ordinary permission flow's, not the gate's
+        let off = ShellGate::new(
+            std::sync::Arc::new(NoGateData),
+            std::path::PathBuf::from("/v"),
+            std::path::PathBuf::from("/v"),
+            false,
+            Vec::new(),
+        );
+        assert!(matches!(
+            off.codemode_decide("const c = 'python3 -c x'; await tools.shell({command: c});"),
             CodemodeDecision::Allow
         ));
     }
