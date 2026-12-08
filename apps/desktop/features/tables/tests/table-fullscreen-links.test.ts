@@ -10,8 +10,16 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/tes
 
 const mocks = vi.hoisted(() => ({
   activateLink: vi.fn(),
-  wikiTarget: vi.fn((raw: string) => ({ kind: "custom", open: () => {}, tag: `wiki:${raw}` })),
-  hrefTarget: vi.fn((href: string) => ({ kind: "custom", open: () => {}, tag: `href:${href}` })),
+  wikiTarget: vi.fn((raw: string, ..._rest: unknown[]) => ({
+    kind: "custom",
+    open: () => {},
+    tag: `wiki:${raw}`,
+  })),
+  hrefTarget: vi.fn((href: string, ..._rest: unknown[]) => ({
+    kind: "custom",
+    open: () => {},
+    tag: `href:${href}`,
+  })),
 }));
 
 vi.mock("@/lib/link-activation", async (importOriginal) => ({
@@ -19,21 +27,21 @@ vi.mock("@/lib/link-activation", async (importOriginal) => ({
   activateLink: mocks.activateLink,
   wikiLinkTarget: mocks.wikiTarget,
 }));
-// The openers are the editor's (tested with it); here they are tagged stand-ins, and the element
-// readers are the real contract of the cell markup.
-vi.mock("@/components/editor-area/wiki-link-extension", async () => {
-  const { WIKI_LINK_CLASS } = await import("@/lib/link-dom");
-  return {
-    wikiTargetOf: (el: Element) =>
-      el.closest<HTMLElement>(`.${WIKI_LINK_CLASS}`)?.dataset.wikiTarget ?? null,
-  };
-});
+// The resolver is core's `renderedLinkTargetAt` (tested with it, `tests/rendered-link-target.test.ts`);
+// here it is a stand-in that reads the real cell markup and answers with tagged targets.
 vi.mock("@/components/editor-area/link-navigation", async () => {
-  const { RENDERED_LINK_CLASS } = await import("@/lib/link-dom");
+  const { RENDERED_LINK_CLASS, WIKI_LINK_CLASS } = await import("@/lib/link-dom");
+  const { isExternalHref } = await import("@/lib/external-url");
   return {
-    linkTargetFor: mocks.hrefTarget,
-    renderedLinkHrefOf: (el: Element) =>
-      el.closest<HTMLElement>(`.${RENDERED_LINK_CLASS}`)?.dataset.href ?? null,
+    renderedLinkTargetAt: (el: Element, view: unknown) => {
+      const noop = () => false;
+      const wiki = el.closest<HTMLElement>(`.${WIKI_LINK_CLASS}`)?.dataset.wikiTarget;
+      if (wiki) return { target: mocks.wikiTarget(wiki, noop, noop), external: false };
+      const href = el.closest<HTMLElement>(`.${RENDERED_LINK_CLASS}`)?.dataset.href;
+      return href
+        ? { target: mocks.hrefTarget(href, view, noop, noop), external: isExternalHref(href) }
+        : null;
+    },
   };
 });
 

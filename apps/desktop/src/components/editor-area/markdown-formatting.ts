@@ -7,6 +7,7 @@ import {
 } from "@codemirror/state";
 import { type EditorView, type KeyBinding, keymap } from "@codemirror/view";
 import { syntaxTree } from "@codemirror/language";
+import { insertFootnoteSpec } from "@/lib/footnotes/insert";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -375,6 +376,12 @@ export const insertHorizontalRule: StateCommand = ({ state, dispatch }) => {
   return true;
 };
 
+// Several ranges: acts on the main one (docs/editor.md). The footnote itself is `lib/footnotes/insert.ts`.
+export const insertFootnote: StateCommand = ({ state, dispatch }) => {
+  dispatch(state.update(insertFootnoteSpec(state)));
+  return true;
+};
+
 export const insertToday: StateCommand = ({ state, dispatch }) => {
   const pos = state.selection.main.head;
   const now = new Date();
@@ -443,6 +450,7 @@ export const editorCommands = {
   "format.paragraph": { run: setParagraph, label: "Paragraph", chord: "Mod-Alt-0" },
   "insert.table": { run: insertTable, label: "Table" },
   "insert.horizontalRule": { run: insertHorizontalRule, label: "Horizontal rule" },
+  "insert.footnote": { run: insertFootnote, label: "Footnote" },
   "insert.today": { run: insertToday, label: "Current date" },
   "insert.now": { run: insertNow, label: "Current time" },
 } as const satisfies Record<string, EditorCommand>;

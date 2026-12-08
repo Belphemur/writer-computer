@@ -327,7 +327,7 @@ describe("what switches it off", () => {
   it("having no safe rule on", async () => {
     useSettingsStore.setState({
       settings: {
-        "lint.rules-off": ["MD004", "MD009", "MD012", "MD018", "MD019", "MD022", "MD047"],
+        "lint.rules-off": ["MD004", "MD009", "MD012", "MD018", "MD019", "MD022", "MD047", "MD066"],
       },
     });
     const v = mount("a   \nb");

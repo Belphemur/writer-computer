@@ -114,7 +114,7 @@ describe("the lint source", () => {
     view!.destroy();
     useSettingsStore.setState({
       settings: {
-        "lint.rules-off": ["MD004", "MD009", "MD012", "MD018", "MD019", "MD022", "MD047"],
+        "lint.rules-off": ["MD004", "MD009", "MD012", "MD018", "MD019", "MD022", "MD047", "MD066"],
       },
     });
     mount("a   \nb");

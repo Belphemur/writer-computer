@@ -18,7 +18,11 @@ import { linkUrlAt, rawUrlAt } from "@/lib/prosemark-core/links";
 import * as tauri from "@/lib/tauri";
 import { findOuterScroller, scrollPosToSafeTop } from "./editor-scroll";
 import { showEditorNotice } from "./editor-notice-store";
-import { RENDERED_LINK_CLASS } from "@/lib/link-dom";
+import { isExternalHref } from "@/lib/external-url";
+import { RENDERED_LINK_CLASS, TAG_PILL_CLASS } from "@/lib/link-dom";
+import { editorNotePath } from "@/lib/editor-views";
+import { tagLinkTarget, wikiLinkTarget } from "@/lib/link-activation";
+import { wikiTargetOf } from "./wiki-link-extension";
 
 export function findHeadingBySlug(content: string, slug: string): DocumentHeading | undefined {
   return buildSlugIndex(parseDocumentHeadings(content, { maxDepth: 6, slugDepth: 6 })).get(slug);
@@ -133,6 +137,30 @@ export function linkTargetFor(
         if (!isDisposed()) console.error("[editor] Failed to open link:", error);
       }),
   };
+}
+
+/** What a rendered link, wiki link or tag pill inside `el` opens, for rendered text that lives
+ *  outside the editor's own DOM (the hover card, the fullscreen table): the editor's link
+ *  extensions do not see it, so this maps the same markers they read (`data-wiki-target`,
+ *  `data-href`, `data-tag`) onto the same openers. `external` is an http(s)/mailto URL: it opens in
+ *  the system browser and leaves the note where it is. Null when `el` is not in a link. */
+export function renderedLinkTargetAt(
+  el: Element,
+  view: EditorView,
+): { target: LinkTarget; external: boolean } | null {
+  const notePath = view.state.facet(editorNotePath);
+  const isDisposed = () => !view.dom.isConnected;
+  const wiki = wikiTargetOf(el);
+  if (wiki) return { target: wikiLinkTarget(wiki, notePath, isDisposed), external: false };
+  const href = renderedLinkHrefOf(el);
+  if (href) {
+    return {
+      target: linkTargetFor(href, view, notePath, isDisposed),
+      external: isExternalHref(href),
+    };
+  }
+  const tag = el.closest<HTMLElement>(`.${TAG_PILL_CLASS}`)?.dataset.tag;
+  return tag ? { target: tagLinkTarget(tag), external: false } : null;
 }
 
 /** Left, middle and Cmd/Ctrl clicks on a link in the document (`lib/link-activation.ts`): the
