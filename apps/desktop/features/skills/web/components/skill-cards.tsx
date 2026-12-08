@@ -291,7 +291,6 @@ function PendingReview({
     answerRef.current = onAnswer;
   });
   const [stored, setStored] = useState<ReadonlySet<string>>(new Set());
-  const [always, setAlways] = useState(false);
   // the user refuses the network a skill write asks for: the skill is written without it
   const [refuseNetwork, setRefuseNetwork] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -334,7 +333,7 @@ function PendingReview({
     }
   }
 
-  async function answer(allow: boolean) {
+  async function answer(allow: boolean, remember = false) {
     if (!preview) return;
     setBusy(true);
     setError(null);
@@ -343,12 +342,12 @@ function PendingReview({
         id: reviewId,
         chat: chatId,
         allow,
-        always: allow && always,
+        always: allow && remember,
         readOnly: allow ? modes.readOnly : [],
         offline: allow && refuseNetwork,
       });
-      // "Always allow" asked and not confirmed in the native dialog: the run is allowed this once
-      onAnswer(encodeAnswer(!allow ? "denied" : always && !recorded ? "once" : "approved", told));
+      // remembering asked and not confirmed in the native dialog: the run is allowed this once
+      onAnswer(encodeAnswer(!allow ? "denied" : remember && !recorded ? "once" : "approved", told));
     } catch (e) {
       if (isReviewGone(e)) {
         onAnswer("gone");
@@ -466,12 +465,6 @@ function PendingReview({
           </p>
         </div>
       )}
-      {card?.always && (
-        <label className="flex items-center gap-2 text-[12px]">
-          <input type="checkbox" checked={always} onChange={(e) => setAlways(e.target.checked)} />
-          Always allow this skill, with any arguments, until it changes
-        </label>
-      )}
       {error && (
         <p role="alert" className="text-[12px] text-[var(--danger)]">
           {error}
@@ -481,11 +474,23 @@ function PendingReview({
         <button
           type="button"
           disabled={busy}
-          onClick={() => void answer(true)}
+          // on a card that offers it, approving remembers the skill (the native dialog asks)
+          onClick={() => void answer(true, card?.always)}
           className="rounded-md bg-[var(--surface-subtle)] px-2.5 py-1 font-medium"
         >
           Approve
         </button>
+        {card?.always && (
+          <button
+            type="button"
+            data-skill-allow-once
+            disabled={busy}
+            onClick={() => void answer(true)}
+            className="rounded-md px-2.5 py-1 text-[var(--text-muted)]"
+          >
+            Allow once
+          </button>
+        )}
         <button
           type="button"
           disabled={busy}

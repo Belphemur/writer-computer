@@ -168,14 +168,15 @@ type Secrets = BTreeMap<String, String>;
 /// `secret id -> consumers` (grants) or `secret id -> project paths` (approvals).
 type Lists = BTreeMap<String, Vec<String>>;
 
-/// A skill's "Always allow" (feature `skills`, ADR 2026-12-02 addendum): the skill's script may run
-/// without a card while the skill is exactly what was approved. Typed, not a secret: it has its own
+/// A skill's remembered approval, shown in Settings as "Allowed to run" (feature `skills`, ADR
+/// 2026-12-02 addendum, 2026-12-08): the skill's script may run without a card while its `SKILL.md`
+/// and `scripts/` are exactly what was approved. Typed, not a secret: it has its own
 /// cap ([`MAX_SKILL_RUNS`]), is listed and revoked in Settings, follows a skill's move and delete,
 /// and goes when the agent is turned off for a secret the skill declares. No plugin API writes it;
 /// only [`PluginSecrets::skill_runs_edit`] does, through the document's one commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillRun {
-    /// What was approved (`skills_run::skill_hash`).
+    /// What was approved (`skills_run::content_hash`).
     pub hash: String,
     /// A hash of the vault's root, so the entries of one vault are told from another's without a
     /// path in the document.

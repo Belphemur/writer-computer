@@ -137,7 +137,7 @@ pub struct Preview {
     pub online_blocked: Option<String>,
     /// An update to a skill the user wrote: it always asks, in every mode.
     pub user_written: bool,
-    /// A run: why the card is there and whether it offers "Always allow".
+    /// A run: why the card is there and whether approving it can be remembered.
     pub run: Option<RunCard>,
 }
 

@@ -1219,7 +1219,7 @@ describe("the agent's cards", () => {
     expect(container.textContent).toContain("This review is gone");
   });
 
-  it("a run's review shows the script and arguments, offers Always allow and has no field for a value", async () => {
+  it("a run's review shows the script and arguments, approving remembers it, Allow once does not, and has no field for a value", async () => {
     ipc.skillsReviewGet.mockResolvedValue({
       ...preview,
       kind: "run",
@@ -1248,8 +1248,8 @@ describe("the agent's cards", () => {
       "jira-sprint uses your secrets JIRA_TOKEN, API_KEY: approve this run",
     );
     expect(container.querySelector('input[type="password"]')).toBeNull();
-    const always = container.querySelector('input[type="checkbox"]') as HTMLInputElement;
-    await act(async () => always.click());
+    // no tick any more: approving is the remember
+    expect(container.querySelector('input[type="checkbox"]')).toBeNull();
     const approve = [...container.querySelectorAll("button")].find(
       (b) => b.textContent === "Approve",
     ) as HTMLButtonElement;
@@ -1259,9 +1259,26 @@ describe("the agent's cards", () => {
       always: true,
     });
     expect(container.querySelector("[data-skill-review-done]")!.textContent).toContain("Approved");
+    // Allow once never asks to remember
+    useCardAnswers.setState({ answers: {} });
+    await remount(
+      <PaneCard
+        command="skill_run"
+        input={{}}
+        result={review({ tool: "skill_run" })}
+        chatId="chat-1"
+      />,
+    );
+    await act(async () =>
+      (container.querySelector("[data-skill-allow-once]") as HTMLButtonElement).click(),
+    );
+    expect(ipc.skillsReviewAnswer.mock.calls.at(-1)![0]).toMatchObject({
+      allow: true,
+      always: false,
+    });
   });
 
-  it("a changed skill's card says so and has no Always allow; a shell secrets card has none either", async () => {
+  it("a changed skill's card says so and offers no remember; a shell secrets card offers none either", async () => {
     const mountRun = async (run: unknown) => {
       ipc.skillsReviewGet.mockResolvedValue({ ...preview, kind: "run", run, args: [] });
       await remount(
@@ -1277,7 +1294,7 @@ describe("the agent's cards", () => {
     expect(container.querySelector("[data-skill-card-reason]")!.textContent).toBe(
       "jira-sprint changed since you approved it",
     );
-    expect(container.querySelector('input[type="checkbox"]')).toBeNull();
+    expect(container.querySelector("[data-skill-allow-once]")).toBeNull();
     await mountRun({ reason: { kind: "unapproved" }, always: false });
     expect(container.querySelector("[data-skill-card-reason]")!.textContent).toBe(
       "jira-sprint isn't approved yet",
@@ -1286,10 +1303,10 @@ describe("the agent's cards", () => {
     expect(container.querySelector("[data-skill-card-reason]")!.textContent).toContain(
       "uses your secrets A",
     );
-    expect(container.querySelector('input[type="checkbox"]')).toBeNull();
+    expect(container.querySelector("[data-skill-allow-once]")).toBeNull();
   });
 
-  it("a skill with folders shows a row for each with its mode, the keys sentence and Always allow (ADR 2026-12-04)", async () => {
+  it("a skill with folders shows a row for each with its mode, the keys sentence and a remembered approval (ADR 2026-12-04, 2026-12-08)", async () => {
     ipc.skillsReviewGet.mockResolvedValue({
       ...preview,
       kind: "run",
@@ -1316,9 +1333,9 @@ describe("the agent's cards", () => {
     expect(container.querySelector("[data-folder-grants-keys]")!.textContent).toBe(
       "The script can read every file in these folders, keys included; Writer can't hide them from its output.",
     );
-    // no secret rows, and Always allow is offered
+    // no secret rows, and approving can be remembered (Allow once is the alternative)
     expect(container.querySelector("[data-skill-card-secrets]")).toBeNull();
-    expect(container.querySelector('input[type="checkbox"]')).not.toBeNull();
+    expect(container.querySelector("[data-skill-allow-once]")).not.toBeNull();
   });
 
   it("the answer carries the folders the user made read-only, and Allow writing here frees a pending row (ADR 2026-12-04)", async () => {
@@ -1442,7 +1459,7 @@ describe("the agent's cards", () => {
     );
   });
 
-  it("says Allowed once when the native dialog did not confirm Always allow", async () => {
+  it("says Allowed once when the native dialog did not confirm remembering", async () => {
     ipc.skillsReviewGet.mockResolvedValue({
       ...preview,
       kind: "run",
@@ -1453,9 +1470,6 @@ describe("the agent's cards", () => {
     ipc.skillsReviewAnswer.mockResolvedValue({ recorded: false, told: true });
     await mount(
       <PaneCard command="skill_run" input={{}} result={review({ tool: "skill_run" })} chatId="c" />,
-    );
-    await act(async () =>
-      (container.querySelector('input[type="checkbox"]') as HTMLInputElement).click(),
     );
     const approve = [...container.querySelectorAll("button")].find(
       (b) => b.textContent === "Approve",
