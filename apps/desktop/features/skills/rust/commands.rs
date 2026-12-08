@@ -370,7 +370,6 @@ fn review_error(e: review::ReviewError) -> AppError {
 fn answer_error(e: core::AnswerError) -> AppError {
     match e {
         core::AnswerError::Review(r) => review_error(r),
-        core::AnswerError::Other(m) => invalid(m),
     }
 }
 
@@ -436,6 +435,7 @@ pub async fn skills_review_answer<R: Runtime>(
         );
         Ok(core::ReviewAnswered {
             recorded: answered.recorded,
+            not_saved: answered.not_saved,
             told,
         })
     })
@@ -634,9 +634,6 @@ mod review_error_tests {
             .to_string()
             .contains(REVIEW_GONE.as_str()));
         assert!(answer_error(core::AnswerError::Review(Gone))
-            .to_string()
-            .contains(REVIEW_GONE.as_str()));
-        assert!(!answer_error(core::AnswerError::Other("keychain".into()))
             .to_string()
             .contains(REVIEW_GONE.as_str()));
     }

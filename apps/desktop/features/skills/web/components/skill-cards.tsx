@@ -156,7 +156,7 @@ function Reason({ name, reason }: { name: string; reason: CardReason }) {
 
 /** The answer as the pane keeps it (one opaque word per wait): what the user chose and whether the
  *  app told the agent. */
-type AnswerKind = "approved" | "once" | "denied";
+type AnswerKind = "approved" | "once" | "unsaved" | "denied";
 const encodeAnswer = (kind: AnswerKind, told: boolean) => (told ? `${kind}:told` : kind);
 function decodeAnswer(answer: string): { kind: AnswerKind; told: boolean } {
   const [kind = "approved", told] = answer.split(":");
@@ -191,7 +191,13 @@ function ReviewCard({
     const { kind, told } = decodeAnswer(answer);
     return (
       <p data-skill-review-done className="ml-8 mt-1 text-[12px] text-[var(--text-muted)]">
-        {kind === "denied" ? "Not approved." : kind === "once" ? "Allowed once." : "Approved."}{" "}
+        {kind === "denied"
+          ? "Not approved."
+          : kind === "unsaved"
+            ? "Allowed once: it could not be saved, so it will ask again."
+            : kind === "once"
+              ? "Allowed once."
+              : "Approved."}{" "}
         {told
           ? "The agent was told."
           : kind === "denied"
@@ -338,7 +344,7 @@ function PendingReview({
     setBusy(true);
     setError(null);
     try {
-      const { recorded, told } = await skillsReviewAnswer({
+      const { recorded, notSaved, told } = await skillsReviewAnswer({
         id: reviewId,
         chat: chatId,
         allow,
@@ -347,7 +353,12 @@ function PendingReview({
         offline: allow && refuseNetwork,
       });
       // remembering asked and not confirmed in the native dialog: the run is allowed this once
-      onAnswer(encodeAnswer(!allow ? "denied" : remember && !recorded ? "once" : "approved", told));
+      onAnswer(
+        encodeAnswer(
+          !allow ? "denied" : notSaved ? "unsaved" : remember && !recorded ? "once" : "approved",
+          told,
+        ),
+      );
     } catch (e) {
       if (isReviewGone(e)) {
         onAnswer("gone");
@@ -464,6 +475,11 @@ function PendingReview({
             The agent never sees these values. Only Writer stores them, in your system keychain.
           </p>
         </div>
+      )}
+      {card?.always && (
+        <p data-skill-remember-hint className="text-[11.5px] text-[var(--text-muted)]">
+          Approve remembers this skill until its files change. Allow once doesn't.
+        </p>
       )}
       {error && (
         <p role="alert" className="text-[12px] text-[var(--danger)]">

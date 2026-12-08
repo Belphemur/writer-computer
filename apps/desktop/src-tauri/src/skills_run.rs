@@ -149,13 +149,9 @@ pub fn covered_files(skill_dir: &Path) -> Option<Covered> {
     let mut files = vec![skill_dir.join("SKILL.md")];
     walk(&skill_dir.join("scripts"), &mut files)?;
     let mut total = 0u64;
-    let mut out = Vec::new();
+    let mut out: Covered = Vec::new();
     for f in &files {
-        let rel = f
-            .strip_prefix(skill_dir)
-            .ok()?
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = lossless_rel(f.strip_prefix(skill_dir).ok()?)?;
         let bytes = fs::read(f).ok()?;
         total += bytes.len() as u64;
         if total > MAX_HASHED_BYTES {
@@ -163,7 +159,25 @@ pub fn covered_files(skill_dir: &Path) -> Option<Covered> {
         }
         out.push((rel, bytes));
     }
-    Some(out)
+    // two files can never share a key: a repeat would leave one of them out of the hash
+    let mut keys: Vec<&str> = out.iter().map(|(rel, _)| rel.as_str()).collect();
+    keys.sort_unstable();
+    keys.windows(2).all(|w| w[0] != w[1]).then_some(out)
+}
+
+/// A path under the skill as a key, built from its components and never rewritten: `None` for a
+/// name that is not UTF-8 or holds a separator character (a `\` in a Unix name would otherwise
+/// collide with a nested path), so such a skill has no hash and asks every time.
+fn lossless_rel(rel: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        let name = c.as_os_str().to_str()?;
+        if name.contains(['/', '\\']) {
+            return None;
+        }
+        parts.push(name);
+    }
+    Some(parts.join("/"))
 }
 
 /// A skill's covered files by path and digest (`plugin_store::digest32`): what the user approved,
@@ -718,6 +732,19 @@ mod tests {
         assert!(resolve_script(&d, "scripts/folder/run.py").is_err());
         // and a link in scripts/ means no hash at all, so no remembered approval
         assert_eq!(covered_files(&d), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_paths_that_would_share_a_key_leave_the_skill_unhashed() {
+        let t = tempfile::tempdir().unwrap();
+        let d = skill(t.path());
+        assert!(covered_files(&d).is_some());
+        // `a\b.py` (one file, a backslash in its name) and `a/b.py` normalised to the same key
+        fs::create_dir_all(d.join("scripts/a")).unwrap();
+        fs::write(d.join("scripts/a/b.py"), "print(1)").unwrap();
+        fs::write(d.join("scripts/a\\b.py"), "print(2)").unwrap();
+        assert_eq!(covered_files(&d), None, "fail closed: no hash");
     }
 
     #[test]

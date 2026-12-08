@@ -455,6 +455,15 @@ impl Reviews {
         })
     }
 
+    /// Every ticket is the agent's own retry's (no call is waiting on any card): the tests' form of
+    /// [`Reviews::release`].
+    #[cfg(test)]
+    pub fn release_all(&self) {
+        for t in self.lock().tickets.iter_mut() {
+            t.held = false;
+        }
+    }
+
     /// No call took the answer of review `id` (nobody waited, the chat is gone): its ticket is the
     /// agent's own retry's to spend.
     pub fn release(&self, id: &str) {

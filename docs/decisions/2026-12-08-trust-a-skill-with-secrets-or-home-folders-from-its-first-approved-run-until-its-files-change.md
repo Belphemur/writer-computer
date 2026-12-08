@@ -42,6 +42,13 @@ Chosen option: **3**.
 4. **Folders.** What the skill resolves to at run time must still match the recorded real folders and modes (a link re-pointed, a folder allowed sockets since, a wider mode): else a card.
 5. **Per-run binding stays.** Each approved card is bound to its own run digest (the ticket), which still holds the arguments, the staged files, the folders and the content hash. A card approved once covers exactly what it showed.
 
+6. **Review hardening (2026-12-08, PR review).**
+   - The manifest keys are built from path components and never rewritten: a name that is not UTF-8, holds `\` or `/`, or repeats a key leaves the skill unhashed, so it asks every time.
+   - The call that waited on a card (and a late continuation) spends that card's own ticket for the digest recomputed at that moment. An input edited while the card was open gets a new card, never the standing allowance. Independent calls use the allowance.
+   - A skill that names secrets or folders is satisfied only by an allowance whose recorded secrets equal its declaration (the folders are held by the folder rule): a plain trust entry never is. The declaration is read from the same `SKILL.md` bytes that were hashed; a listing that disagrees refuses the call.
+   - The dialog says the approval holds "with any arguments and any vault files". If the allowance cannot be saved (store full, write failed), the approval completes as a one-time run, the waiting call is told as usual, and the card says it could not be saved.
+   - Settings > "Allowed to run" marks an entry whose hash no longer matches the skill's files (an edit, or an entry from before this ADR) "Changed: asks on next run", with Revoke. A new approval replaces the entry (one entry per skill and vault).
+
 ### Unchanged
 
 - The shell route never honours an allowance and has no remember: its card offers Approve and Deny only, every time.
@@ -54,7 +61,7 @@ Chosen option: **3**.
 
 - Good: a skill the user approved once runs on any arguments and files, with no card, until its code changes.
 - Good: one hash for every skill, and one rule: files changed, card.
-- Bad: an approval now also covers runs on files the user never saw, since the staged files left the hash. The script can read every file the run stages and every folder it was approved with. The guard is the card's list of files, the secrets and folders it names, the native dialog, and the sandbox.
+- Bad: an approval now also covers runs on files the user never saw, since the staged files left the hash. A skill's script is trusted with whatever vault files it is handed, including code it chooses to load from them. The script can read every file the run stages and every folder it was approved with. The guard is the card's list of files, the secrets and folders it names, the native dialog, and the sandbox.
 - Bad: a trusted plugin in the webview can press Allow once, as before; it cannot press the dialog, so it cannot create an allowance.
 - Migration: an allowance recorded before this change hashed the staged files and will not match. The skill asks once, and the new approval replaces the entry.
 

@@ -130,6 +130,12 @@ export type Allowance = {
 	 *  is still in the keychain, so Settings lists it as Missing with Revoke, never hides it.
 	 */
 	missing: boolean,
+	/**
+	 *  The skill's files are no longer what the entry was approved with (an edit, or an entry
+	 *  recorded before ADR 2026-12-08 hashed the staged files too): it allows nothing and the next
+	 *  run asks. Revoke stays.
+	 */
+	changed: boolean,
 };
 
 /**  Why a run shows a card. */
@@ -499,6 +505,11 @@ export type ReviewAnswer = {
 export type ReviewAnswered = {
 	/**  The approval was remembered (declined in the dialog: approved once). */
 	recorded: boolean,
+	/**
+	 *  The user asked to remember it and the allowance could not be saved (the store is full or the
+	 *  write failed): the run is approved once, and the card says so.
+	 */
+	notSaved: boolean,
 	/**
 	 *  The agent of the chat was told what the user chose; `false` when the chat is gone (or the
 	 *  answer named none), and the user then tells the agent themselves.

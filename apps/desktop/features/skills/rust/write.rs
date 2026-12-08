@@ -590,8 +590,29 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     // what a remembered approval covers: the skill's files, never the arguments or the files a run
     // reads (`None`: the skill cannot be read whole, so it asks every time)
     let content = manifest.as_ref().map(skills_run::content_hash);
-    let md = std::fs::read_to_string(dir.join("SKILL.md")).map_err(|e| e.to_string())?;
-    let online = skills_run::skill_declares_online(&skill.name, &md);
+    // what the skill declares (secrets, folders, network) is read from the very SKILL.md bytes that
+    // were hashed, never from a second read: the listing the skill came from must say the same, or
+    // the file changed meanwhile and the call is refused
+    let online = match covered.as_ref().and_then(|c| c.first()) {
+        Some((rel, bytes)) if rel == "SKILL.md" => {
+            let md = std::str::from_utf8(bytes).map_err(|_| "SKILL.md is not UTF-8 text")?;
+            let parsed = crate::skills_spec::check(&skill.name, md, true)
+                .parsed
+                .unwrap_or_default();
+            if parsed.secrets() != skill.secrets || parsed.folders() != skill.folders {
+                return Err(format!(
+                    "{} changed while it was being read: call again",
+                    skill.name
+                ));
+            }
+            parsed.online()
+        }
+        // not readable whole: no hash, so every run asks, and the declaration is the listing's
+        _ => {
+            let md = std::fs::read_to_string(dir.join("SKILL.md")).map_err(|e| e.to_string())?;
+            skills_run::skill_declares_online(&skill.name, &md)
+        }
+    };
     let place = place_of(&skill);
     let outcome = |status, review_id| Outcome {
         status,
@@ -626,6 +647,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     );
     held_check(env, root, &digest)?;
     let key = run_allow::key(root, &skill.dir);
+    let skill_guarded = skill.guarded();
     let mut card = trust::needs_card(
         env.allow,
         &key,
@@ -634,22 +656,28 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
         content.as_deref(),
         env.route,
     );
-    // an "Always allow" holds the real folders and modes the user approved: what the skill resolves
-    // to now must be those (a link re-pointed, a folder allowed sockets since), else a card
-    if card.is_none() && !folders.is_empty() && !record_holds(env, &key, &folders) {
-        card = Some(if skill.secrets.is_empty() {
-            trust::CardReason::Folders
-        } else {
-            trust::CardReason::Secrets {
-                names: skill.secrets.clone(),
-            }
-        });
+    // a remembered approval holds the real folders and modes the user approved: what the skill
+    // resolves to now must be those (a link re-pointed, a folder allowed sockets since), else a card
+    if card.is_none() && skill_guarded && !record_holds(env, &key, &folders) {
+        card = Some(guarded_reason(&skill));
     }
-    // approved by a remembered approval (its record holds the modes the user chose) or by the ticket of
-    // a card (it holds the folders the user made read-only); `None`: the card is needed
-    let choice = match card {
-        None => Some(recorded_choice(env, &key, &folders)),
-        Some(_) => env.reviews.consume(root, &digest, Some(env.chat), env.now),
+    // the call that waited on a card (or its late continuation) spends that card's own ticket, for
+    // the digest as recomputed now: a staged file edited while the card was open makes another
+    // digest, so it gets a new card and never the standing allowance. An independent call is
+    // approved by a remembered approval (its record holds the modes the user chose) or by the
+    // ticket of a card (it holds the folders the user made read-only); `None`: a card is needed
+    let choice = if card.is_some() || env.owner {
+        let spent = env.reviews.consume(root, &digest, Some(env.chat), env.now);
+        if spent.is_none() && card.is_none() {
+            card = Some(if skill_guarded {
+                guarded_reason(&skill)
+            } else {
+                trust::CardReason::Changed
+            });
+        }
+        spent
+    } else {
+        Some(recorded_choice(env, &key, &folders))
     };
     if let (None, Some(reason)) = (&choice, card) {
         let guarded_card = reason.guarded();
@@ -702,7 +730,18 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     })))
 }
 
-/// Does the "Always allow" of the skill at `key` hold exactly the folders it resolves to now: the
+/// Why a skill with secrets or folders asks.
+fn guarded_reason(skill: &DiskSkill) -> trust::CardReason {
+    if skill.secrets.is_empty() {
+        trust::CardReason::Folders
+    } else {
+        trust::CardReason::Secrets {
+            names: skill.secrets.clone(),
+        }
+    }
+}
+
+/// Does the remembered approval of the skill at `key` hold exactly the folders it resolves to now: the
 /// same real folders, the same sockets, and for each a mode no wider than the skill's (the user
 /// may have chosen read-only for one that asks to write)?
 fn record_holds(env: &Env<'_>, key: &str, folders: &[crate::pysandbox::grants::Folder]) -> bool {
@@ -833,7 +872,10 @@ mod tests {
             self.env_in(auto, "c1")
         }
 
+        /// The environment of a call that owns no approval: an independent call, or the agent's own
+        /// retry (no call waits on any card, so every ticket is free to spend).
         fn env_in<'a>(&'a self, auto: bool, chat: &'a str) -> Env<'a> {
+            self.reviews.release_all();
             Env {
                 data_dir: Some(self.data.path()),
                 home: Some(self.home.path()),
@@ -844,8 +886,7 @@ mod tests {
                 route: crate::ipc::ToolRoute::Agent,
                 project: Path::new("/vault"),
                 prompt: &|| Ok(()),
-                // the tests that approve and call again are the call that owns the approval
-                owner: true,
+                owner: false,
                 auto,
                 now: Instant::now(),
             }
@@ -1522,6 +1563,15 @@ mod tests {
     /// The user approves the card through the app's own answer path (`core::answer_review`, which
     /// asks the native dialog when `remember`); whether it was remembered.
     fn answer_card(f: &Fixture, o: &Outcome, remember: bool, confirm: &Dialog) -> bool {
+        answered_card(f, o, remember, confirm).recorded
+    }
+
+    fn answered_card(
+        f: &Fixture,
+        o: &Outcome,
+        remember: bool,
+        confirm: &Dialog,
+    ) -> super::super::core::Answered {
         super::super::core::answer_review(
             &f.reviews,
             confirm,
@@ -1538,7 +1588,6 @@ mod tests {
             Instant::now(),
         )
         .unwrap()
-        .recorded
     }
 
     #[test]
@@ -1555,7 +1604,7 @@ mod tests {
         let asked = yes.asked.lock().unwrap().clone();
         assert_eq!(
             asked,
-            ["Allow \"tool\" to use \"API_KEY\" on every run until it changes?"]
+            ["Allow \"tool\" to use \"API_KEY\" on every run, with any arguments and any vault files, until it changes?"]
         );
         // the approved call itself runs on its ticket; then no card, for other arguments and files
         assert!(approved(&f, Agent, run_args("tool")));
@@ -1611,6 +1660,103 @@ mod tests {
         assert!(never.asked.lock().unwrap().is_empty());
         assert!(approved(&f, Agent, run_args("tool")), "the ticket");
         assert!(!approved(&f, Agent, run_args("tool")), "nothing remembered");
+    }
+
+    #[test]
+    fn the_call_that_waited_spends_its_own_ticket_and_an_edited_input_never_reaches_the_allowance()
+    {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", SECRETS, "print(1)\n");
+        fs::write(f.root.join("in.csv"), "1\n").unwrap();
+        let mut run = run_args("tool");
+        run.files = vec!["in.csv".into()];
+        let o = review_outcome(decision(&f, Agent, run.clone()));
+        assert!(answer_card(&f, &o, true, &dialog(true)), "remembered");
+        // a staged file is edited while the card was open: the waiting call's continuation gets a
+        // new card, not the standing allowance
+        fs::write(f.root.join("in.csv"), "edited\n").unwrap();
+        let owner = Env {
+            owner: true,
+            ..f.env(false)
+        };
+        let again = review_outcome(handle_run(&owner, &f.root, run.clone()).unwrap());
+        // answered, the continuation runs on its ticket; a later independent call uses the allowance
+        assert!(answer_card(&f, &again, true, &dialog(true)));
+        let owner = Env {
+            owner: true,
+            ..f.env(false)
+        };
+        assert!(matches!(
+            handle_run(&owner, &f.root, run.clone()).unwrap(),
+            RunDecision::Approved(_)
+        ));
+        assert!(approved(&f, Agent, run));
+    }
+
+    #[test]
+    fn a_plain_trust_entry_never_satisfies_a_skill_that_names_secrets_or_folders() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        for (name, extra) in [("keyed", SECRETS.to_string()), ("aws", folders("~/.aws"))] {
+            skill_with_script(&f, name, &extra, "print(1)\n");
+            let dir = f.root.join(".agents/skills").join(name);
+            let m = skills_run::manifest_of(&skills_run::covered_files(&dir).unwrap());
+            // a no-secret grant whose hash matches the skill's files exactly
+            f.allow
+                .allow(&run_allow::trust_grant(
+                    &f.root,
+                    &format!(".agents/skills/{name}"),
+                    &m,
+                ))
+                .unwrap();
+            assert!(!approved(&f, Agent, run_args(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_failed_save_of_the_allowance_still_approves_the_run_once_and_says_so() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", SECRETS, "print(1)\n");
+        // fill the store: the next entry is refused
+        for i in 0..crate::plugin_secrets::MAX_SKILL_RUNS {
+            let mut g = run_allow::grant(&f.root, &format!("other/{i}"), "h", &[]);
+            g.run.secrets = vec!["X".into()];
+            f.allow.allow(&g).unwrap();
+        }
+        let o = review_outcome(decision(&f, Agent, run_args("tool")));
+        let a = answered_card(&f, &o, true, &dialog(true));
+        assert!(!a.recorded && a.not_saved);
+        assert!(
+            approved(&f, Agent, run_args("tool")),
+            "run once, on its ticket"
+        );
+        assert!(!approved(&f, Agent, run_args("tool")), "nothing was saved");
+    }
+
+    #[test]
+    fn an_entry_hashed_the_old_way_is_listed_as_changed_and_a_new_approval_replaces_it() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", SECRETS, "print(1)\n");
+        let mut old = run_allow::grant(
+            &f.root,
+            ".agents/skills/tool",
+            "hashed-with-the-staged-files",
+            &[],
+        );
+        old.run.secrets = vec!["API_KEY".into()];
+        f.allow.allow(&old).unwrap();
+        let rows = f.allow.list(&f.root).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].changed && !rows[0].missing);
+        // it allows nothing: a card, and approving it replaces the record
+        let o = review_outcome(decision(&f, Agent, run_args("tool")));
+        assert!(answer_card(&f, &o, true, &dialog(true)));
+        let rows = f.allow.list(&f.root).unwrap();
+        assert_eq!(rows.len(), 1, "replaced, not added");
+        assert!(!rows[0].changed);
     }
 
     #[test]

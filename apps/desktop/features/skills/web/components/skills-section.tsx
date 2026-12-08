@@ -324,6 +324,9 @@ function AllowedToRun() {
                 {r.project === "" ? "in the vault" : `in ${r.project}`}
               </span>
               {r.missing && <span className="text-[var(--danger)]"> Missing</span>}
+              {!r.missing && r.changed && (
+                <span className="text-[var(--text-muted)]"> Changed: asks on next run</span>
+              )}
               {r.secrets.map((n) => (
                 <span key={n} data-skill-allowance-secret className={ALLOWED_PILL}>
                   {n}

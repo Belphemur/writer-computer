@@ -317,6 +317,9 @@ pub struct ReviewAnswer {
 pub struct ReviewAnswered {
     /// The approval was remembered (declined in the dialog: approved once).
     pub recorded: bool,
+    /// The user asked to remember it and the allowance could not be saved (the store is full or the
+    /// write failed): the run is approved once, and the card says so.
+    pub not_saved: bool,
     /// The agent of the chat was told what the user chose; `false` when the chat is gone (or the
     /// answer named none), and the user then tells the agent themselves.
     pub told: bool,
@@ -351,16 +354,17 @@ pub fn tell_agent(
 pub struct Answered {
     /// "Always allow" was recorded (declined in the dialog: approved once, `false`).
     pub recorded: bool,
+    /// Remembering was confirmed and failed to save (see [`ReviewAnswered::not_saved`]).
+    pub not_saved: bool,
     /// What the agent is told: the tool (`skill_update`) and the skill's name, with the outcome.
     pub note: crate::agent::card_note::CardNote,
 }
 
 /// Why a card could not be answered: the review itself (gone, another vault's or chat's), told
-/// apart so the card settles only on that, or any other failure (the allowance write).
+/// apart so the card settles only on that.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AnswerError {
     Review(super::review::ReviewError),
-    Other(String),
 }
 
 impl From<super::review::ReviewError> for AnswerError {
@@ -373,7 +377,6 @@ impl std::fmt::Display for AnswerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             AnswerError::Review(e) => e.fmt(f),
-            AnswerError::Other(m) => f.write_str(m),
         }
     }
 }
@@ -382,7 +385,7 @@ impl std::fmt::Display for AnswerError {
 /// reaches (`secret_confirm::reach`), for every run until its files change (ADR 2026-12-08).
 fn remember_text(name: &str, reach: &str, online: bool) -> String {
     format!(
-        "Allow \"{name}\" to {} on every run until it changes?{}",
+        "Allow \"{name}\" to {} on every run, with any arguments and any vault files, until it changes?{}",
         if reach.is_empty() { "run" } else { reach },
         if online { " It uses the network." } else { "" }
     )
@@ -437,6 +440,7 @@ pub fn answer_review(
         a.offline,
     )?;
     // whether "Always allow" was recorded, for the card to say "Allowed once" when it was not
+    let mut not_saved = false;
     let recorded = match recorded {
         // the trust an approval records is no choice of the user's: if it cannot be kept (the
         // store is full), the run was still approved and the skill asks once more
@@ -446,14 +450,22 @@ pub fn answer_review(
             }
             false
         }
-        Some(grant) => {
-            allow.allow(&grant).map_err(AnswerError::Other)?;
-            true
-        }
+        // the user confirmed remembering: if it cannot be saved the approval is not lost, it
+        // completes as a one-time run (the ticket is minted, the waiting call is told) and the
+        // card says that nothing was saved
+        Some(grant) => match allow.allow(&grant) {
+            Ok(()) => true,
+            Err(_) => {
+                log::warn!("skills: the approval of a skill could not be saved");
+                not_saved = true;
+                false
+            }
+        },
         None => false,
     };
     Ok(Answered {
         recorded,
+        not_saved,
         note: crate::agent::card_note::CardNote::Review {
             tool: shown.tool,
             name: shown.name,
@@ -1007,7 +1019,7 @@ mod tests {
         assert!(said.contains("network"), "{said}");
         assert!(
             said.starts_with(
-                "Allow \"jira-sprint\" to use \"JIRA_TOKEN\" on every run until it changes?"
+                "Allow \"jira-sprint\" to use \"JIRA_TOKEN\" on every run, with any arguments and any vault files, until it changes?"
             ),
             "{said}"
         );

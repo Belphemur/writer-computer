@@ -1480,6 +1480,30 @@ describe("the agent's cards", () => {
     );
   });
 
+  it("says so when the approval could not be saved, and tells Approve from Allow once", async () => {
+    ipc.skillsReviewGet.mockResolvedValue({
+      ...preview,
+      kind: "run",
+      run: { reason: { kind: "secrets", names: ["A"] }, always: true },
+      args: [],
+      online: false,
+    });
+    ipc.skillsReviewAnswer.mockResolvedValue({ recorded: false, notSaved: true, told: true });
+    await mount(
+      <PaneCard command="skill_run" input={{}} result={review({ tool: "skill_run" })} chatId="c" />,
+    );
+    expect(container.querySelector("[data-skill-remember-hint]")!.textContent).toContain(
+      "Allow once doesn't",
+    );
+    const approve = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent === "Approve",
+    ) as HTMLButtonElement;
+    await act(async () => approve.click());
+    expect(container.querySelector("[data-skill-review-done]")!.textContent).toContain(
+      "could not be saved",
+    );
+  });
+
   it("Skill created reads the folder from the structured outcome, with Open, Switch off and Delete", async () => {
     const written = RESULT(
       {

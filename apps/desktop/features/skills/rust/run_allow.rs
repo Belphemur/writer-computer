@@ -46,6 +46,10 @@ pub struct Allowance {
     /// The skill's folder is gone (moved or deleted outside Writer, which no event saw): the entry
     /// is still in the keychain, so Settings lists it as Missing with Revoke, never hides it.
     pub missing: bool,
+    /// The skill's files are no longer what the entry was approved with (an edit, or an entry
+    /// recorded before ADR 2026-12-08 hashed the staged files too): it allows nothing and the next
+    /// run asks. Revoke stays.
+    pub changed: bool,
 }
 
 /// What the callers know of the allowances: the keychain's (`PluginSecrets`), or a fake.
@@ -176,6 +180,10 @@ impl Allowances for PluginSecrets {
                 skill: r.folder.rsplit('/').next().unwrap_or("").to_string(),
                 project: r.project,
                 missing: !root.join(&r.folder).join("SKILL.md").is_file(),
+                // a skill that cannot be read whole has no hash: nothing matches it
+                changed: crate::skills_run::covered_files(&root.join(&r.folder))
+                    .map(|c| crate::skills_run::content_hash(&crate::skills_run::manifest_of(&c)))
+                    .is_none_or(|now| now != r.hash),
                 folder: r.folder,
                 secrets: r.secrets,
                 folders: r

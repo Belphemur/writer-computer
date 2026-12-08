@@ -107,7 +107,19 @@ pub fn needs_card(
     }
     // a skill that names secrets or folders is allowed only by the user's confirmed approval of its
     // files (ADR 2026-12-08), and never on the shell route
-    (route == ToolRoute::Shell || !allowed).then(|| {
+    // only an approval recorded for these very secrets: a plain trust entry (no secrets, no
+    // folders, however it matches the hash) is no approval of a skill that names some. The folders
+    // are held to the record by `write::record_holds`.
+    let approved = allowed
+        && allow.runs().is_ok_and(|r| {
+            r.get(key).is_some_and(|e| {
+                let (mut a, mut b) = (e.secrets.clone(), secrets.to_vec());
+                a.sort();
+                b.sort();
+                a == b && (!folders.is_empty() || e.folders.is_empty())
+            })
+        });
+    (route == ToolRoute::Shell || !approved).then(|| {
         if secrets.is_empty() {
             CardReason::Folders
         } else {
