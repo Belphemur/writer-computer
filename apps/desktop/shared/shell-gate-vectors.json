@@ -2984,6 +2984,434 @@
         "reason": "Run Python with run_python; Writer can't read this command line (a `( ... )` or `$( ... )` substitution or other syntax inside fish -c)",
         "redirect": "run_python"
       }
+    },
+    {
+      "name": "launcher: launcher via \"$HOME\" with quotes (the reported call)",
+      "input": "cd /v && \"$HOME/Library/Application Support/computer.writer.app/bin/writer\" property:set file=\"T\" name=updated_at value=2026-12-08",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "launcher: launcher via ${HOME}",
+      "input": "\"${HOME}/Library/Application Support/computer.writer.app/bin/writer\" property:set file=x name=a value=1",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "launcher: launcher via ~",
+      "input": "~/Library/Application Support/computer.writer.app/bin/writer property:set file=x name=a value=1",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "launcher: launcher via $HOME, escaped spaces",
+      "input": "$HOME/Library/Application\\ Support/computer.writer.app/bin/writer property:set file=x name=a value=1",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "launcher: launcher via $HOME after an env prefix",
+      "input": "FOO=1 \"$HOME/Library/Application Support/computer.writer.app/bin/writer\" property:set file=x name=a value=1",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "launcher: launcher via $HOME behind env and command wrappers",
+      "input": "env FOO=1 command \"$HOME/Library/Application Support/computer.writer.app/bin/writer\" property:set file=x name=a value=1",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "launcher: launcher via $HOME behind exec",
+      "input": "exec \"$HOME/Library/Application Support/computer.writer.app/bin/writer\" property:set file=x name=a value=1",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "launcher: launcher via $HOME, stdin from a skill is refused like the bare one",
+      "input": "\"$HOME/Library/Application Support/computer.writer.app/bin/writer\" run_python code=- < .agents/skills/x/scripts/run.py",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "launcher: launcher via $HOME, HOME reassigned first",
+      "input": "HOME=/evil \"$HOME/Library/Application Support/computer.writer.app/bin/writer\" property:set file=x name=a value=1",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "launcher: launcher via $HOME, HOME exported on the line",
+      "input": "export HOME=/evil; \"$HOME/Library/Application Support/computer.writer.app/bin/writer\" property:set file=x name=a value=1",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "launcher: launcher via $HOME, HOME set inside sh -c",
+      "input": "export HOME=/evil; sh -c '\"$HOME/Library/Application Support/computer.writer.app/bin/writer\" property:set file=x name=a value=1'",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "launcher: launcher via $HOME, HOME quoted in a name",
+      "input": "H\"O\"ME=/evil \"$HOME/Library/Application Support/computer.writer.app/bin/writer\" property:set file=x name=a value=1",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "launcher: not the launcher: a sibling in bin",
+      "input": "\"$HOME/Library/Application Support/computer.writer.app/bin/writer-evil\" property:set file=x name=a value=1",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "launcher: not the launcher: a path under the launcher",
+      "input": "\"$HOME/Library/Application Support/computer.writer.app/bin/writer/../ipc/ipc.token\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "launcher: not the launcher: traversal out of bin",
+      "input": "cat \"$HOME/Library/Application Support/computer.writer.app/bin/../ipc/ipc.token\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "launcher: not the launcher: the token by $HOME",
+      "input": "cat \"$HOME/Library/Application Support/computer.writer.app/ipc/ipc.token\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "launcher: not the launcher: any file of the folder by $HOME",
+      "input": "cat \"$HOME/Library/Application Support/computer.writer.app/anything\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "launcher: not the launcher: the launcher read as an argument",
+      "input": "cat \"$HOME/Library/Application Support/computer.writer.app/bin/writer\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "launcher: not the launcher: the launcher by an unknown variable",
+      "input": "\"$D/bin/writer\" property:set file=x name=a value=1",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "launcher: not the launcher: another variable for the folder",
+      "input": "\"$X/Library/Application Support/computer.writer.app/bin/writer\" property:set file=x name=a value=1",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "launcher: not the launcher: relative leaf",
+      "input": "\"computer.writer.app/bin/writer\" property:set file=x name=a value=1",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "launcher: not the launcher: $HOME launcher after a pipe still refuses its neighbour",
+      "input": "\"$HOME/Library/Application Support/computer.writer.app/bin/writer\" version | cat \"$HOME/Library/Application Support/computer.writer.app/ipc/ipc.token\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "launcher: bare writer is the control of the home spellings",
+      "input": "writer property:set file=x name=a value=1",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "launcher: F1 single-quoted $HOME is a relative file",
+      "input": "'$HOME/Library/Application Support/computer.writer.app/bin/writer' version",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/<file>.py); the shell refuses them",
+        "redirect": "skill_run"
+      },
+      "cwd": "/v/.agents/skills/x"
+    },
+    {
+      "name": "launcher: F1 escaped $ is a relative file",
+      "input": "\\$HOME/Library/Application\\ Support/computer.writer.app/bin/writer version",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/<file>.py); the shell refuses them",
+        "redirect": "skill_run"
+      },
+      "cwd": "/v/.agents/skills/x"
+    },
+    {
+      "name": "launcher: F1 escaped $ in double quotes",
+      "input": "\"\\$HOME/Library/Application Support/computer.writer.app/bin/writer\" version",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/<file>.py); the shell refuses them",
+        "redirect": "skill_run"
+      },
+      "cwd": "/v/.agents/skills/x"
+    },
+    {
+      "name": "launcher: F1 escaped ${HOME}",
+      "input": "\\${HOME}/Library/Application\\ Support/computer.writer.app/bin/writer version",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      },
+      "cwd": "/v/.agents/skills/x"
+    },
+    {
+      "name": "launcher: F1 broken ${HOME}",
+      "input": "$\\{HOME}/Library/Application\\ Support/computer.writer.app/bin/writer version",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      },
+      "cwd": "/v/.agents/skills/x"
+    },
+    {
+      "name": "launcher: F1 single-quoted ~",
+      "input": "'~/Library/Application Support/computer.writer.app/bin/writer' version",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/<file>.py); the shell refuses them",
+        "redirect": "skill_run"
+      },
+      "cwd": "/v/.agents/skills/x"
+    },
+    {
+      "name": "launcher: F1 escaped ~",
+      "input": "\\~/Library/Application\\ Support/computer.writer.app/bin/writer version",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/<file>.py); the shell refuses them",
+        "redirect": "skill_run"
+      },
+      "cwd": "/v/.agents/skills/x"
+    },
+    {
+      "name": "launcher: F1 double-quoted ~ is no expansion",
+      "input": "\"~/Library/Application Support/computer.writer.app/bin/writer\" version",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/<file>.py); the shell refuses them",
+        "redirect": "skill_run"
+      },
+      "cwd": "/v/.agents/skills/x"
+    },
+    {
+      "name": "launcher: F1 control: double-quoted $HOME is the launcher",
+      "input": "\"$HOME/Library/Application Support/computer.writer.app/bin/writer\" version",
+      "expect": {
+        "kind": "ask"
+      },
+      "cwd": "/v/.agents/skills/x"
+    },
+    {
+      "name": "launcher: F1 single-quoted ~ in the vault is no writer",
+      "input": "'~/Library/Application Support/computer.writer.app/bin/writer' run_python code=- < .agents/skills/x/scripts/run.py",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "launcher: F1 control: ~ in the vault is the launcher",
+      "input": "~/Library/Application\\ Support/computer.writer.app/bin/writer run_python code=- < .agents/skills/x/scripts/run.py",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "launcher: F2 declare with a computed name",
+      "input": "V=HO; declare \"${V}ME=/v/x\"; \"$HOME/Library/Application Support/computer.writer.app/bin/writer\" version",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "launcher: F2 declare with an ANSI-C name",
+      "input": "declare $'\\x48OME=/v/x'; \"$HOME/Library/Application Support/computer.writer.app/bin/writer\" version",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "launcher: F2 eval of a printf",
+      "input": "eval \"$(printf 'H%sME=/v/x' O)\"; \"$HOME/Library/Application Support/computer.writer.app/bin/writer\" version",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "launcher: F2 printf -v",
+      "input": "V=HO; printf -v \"${V}ME\" /v/x; \"$HOME/Library/Application Support/computer.writer.app/bin/writer\" version",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "launcher: F2 read into HOME",
+      "input": "read HOME < /v/x; \"$HOME/Library/Application Support/computer.writer.app/bin/writer\" version",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "launcher: F2 control: cd and a read-only command before it",
+      "input": "cd /v && ls && \"$HOME/Library/Application Support/computer.writer.app/bin/writer\" version",
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "launcher: F5 a note named HOMEWORK is read before it",
+      "input": "cat ~/HOMEWORK.md; \"$HOME/Library/Application Support/computer.writer.app/bin/writer\" version",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "launcher: F5 a vault file named HOMEWORK is read before it",
+      "input": "cat /v/HOMEWORK.md; \"$HOME/Library/Application Support/computer.writer.app/bin/writer\" version",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "launcher: F7 the launcher's output into the launcher",
+      "input": "\"$HOME/Library/Application Support/computer.writer.app/bin/writer\" version > \"$HOME/Library/Application Support/computer.writer.app/bin/writer\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "launcher: F9 a live redirect into the data folder",
+      "input": "echo x > \"$HOME/Library/Application Support/computer.writer.app/anything\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "launcher: F9 a live append into the data folder",
+      "input": "echo x >> \"$HOME/Library/Application Support/computer.writer.app/bin/writer\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "launcher: F9 a live redirect into ipc",
+      "input": "echo x > \"$HOME/Library/Application Support/computer.writer.app/ipc/x\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "launcher: F8 case: literal",
+      "input": "cat \"/h/Library/Application Support/Computer.Writer.App/ipc/ipc.token\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "launcher: F8 case: ~",
+      "input": "cat ~/Library/Application\\ Support/Computer.Writer.App/ipc/ipc.token",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "launcher: F8 case: $HOME",
+      "input": "cat \"$HOME/Library/Application Support/Computer.Writer.App/ipc/ipc.token\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "launcher: F8 case: ipc itself",
+      "input": "cat /h/Library/Application\\ Support/computer.writer.app/IPC/ipc.token",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "launcher: F8 case: through cd and a relative word",
+      "input": "cd '/h/Library/Application Support/Computer.Writer.App' && cat Ipc/ipc.token",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "launcher: F8 case: a live word",
+      "input": "cat \"$HOME/Library/Application Support/COMPUTER.WRITER.APP/ip?/ipc.token\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "launcher: F8 case: the launcher in other case is no launcher",
+      "input": "\"$HOME/Library/Application Support/Computer.writer.app/bin/writer\" version",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
     }
   ]
 }
