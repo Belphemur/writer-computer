@@ -105,7 +105,8 @@ function pushText(nodes: SourcedNode[], text: string, offsets: number[]) {
   const last = nodes[nodes.length - 1];
   if (last?.type === "text") {
     last.text += text;
-    last.offsets.push(...offsets);
+    // A loop, not `push(...offsets)`: a long run would exceed the engine's argument limit.
+    for (const offset of offsets) last.offsets.push(offset);
     return;
   }
   nodes.push({ type: "text", text, offsets });

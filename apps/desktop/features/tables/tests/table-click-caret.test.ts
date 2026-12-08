@@ -147,17 +147,24 @@ describe("clicking a cell", () => {
     expect(caretIn(text)).toBe("**401** then more".length);
   });
 
-  test("a keyboard focus after a press that never focused does not reuse it", () => {
+  test("a keyboard focus after a cancelled press (no mouseup) does not reuse it", async () => {
     const v = make();
     const text = cellText(v, 0);
     (document as unknown as { caretPositionFromPoint: unknown }).caretPositionFromPoint = () => ({
       offsetNode: text.firstChild,
       offset: 3,
     });
+    // The press happens but the focus it would cause is cancelled; no mouseup arrives.
     text.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
-    document.dispatchEvent(new MouseEvent("mouseup"));
+    await new Promise((resolve) => setTimeout(resolve, 5));
     text.focus();
     text.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
     expect(caretIn(text)).toBe("plain text here".length);
+  });
+
+  test("a long run of text maps without spreading it into a call", () => {
+    const md = `\\*${"a".repeat(200_000)}`;
+    expect(sourceOffsetForRendered(md, 5)).toBe(6);
+    expect(sourceOffsetForRendered(md, 200_000)).toBe(200_001);
   });
 });

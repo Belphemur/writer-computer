@@ -318,15 +318,13 @@ function recordPress(e: MouseEvent) {
   if (!text || !cell || cell.dataset.editing === "1" || e.button !== 0) return;
   const rendered = renderedOffsetAt(text, e.clientX, e.clientY);
   if (rendered === null) return;
-  press = { text, offset: sourceOffsetForRendered(cell.dataset.raw ?? "", rendered) };
-  // Only the focus this press causes may use it, not a later keyboard focus.
-  text.ownerDocument.addEventListener(
-    "mouseup",
-    () => {
-      press = null;
-    },
-    { once: true, capture: true },
-  );
+  const mine = { text, offset: sourceOffsetForRendered(cell.dataset.raw ?? "", rendered) };
+  press = mine;
+  // The focus this press causes follows the mousedown's default action, before any timer. After
+  // that the press is over, whether or not the focus happened (a link handler may cancel it).
+  setTimeout(() => {
+    if (press === mine) press = null;
+  }, 0);
 }
 
 /** The caret offset the press that focused `text` asked for, once. */

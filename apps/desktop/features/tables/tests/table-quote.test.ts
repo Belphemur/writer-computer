@@ -192,3 +192,56 @@ describe("a line without `> ` is not part of the quote", () => {
     expect(text(v)).toContain("\n\n| 5 | 6 |\n");
   });
 });
+
+describe("rendering and editing agree where a table ends", () => {
+  test("a quoted heading with a pipe under a quoted table is not a row", () => {
+    const v = make("> | A | B |\n> | --- | --- |\n> | 1 | 2 |\n> # Notes | Follow-up\n\nafter");
+    expect(widget(v)!.querySelectorAll("tbody tr")).toHaveLength(1);
+    typeInto(v, 0, 0, "one");
+    expect(text(v).split("\n")[3]).toBe("> # Notes | Follow-up");
+    expect(tableContextAtPos(v.state, v.state.doc.line(4).from + 2)).toBeNull();
+  });
+
+  test("a nested table right after an outer one stays its own table", () => {
+    const v = make(
+      "> | A | B |\n> | --- | --- |\n> | 1 | 2 |\n> > | C | D |\n> > | --- | --- |\n> > | 3 | 4 |\n\nafter",
+    );
+    const outer = tableContextAtPos(v.state, v.state.doc.line(1).from + 3)!;
+    expect(outer.table.rows).toEqual([["1", "2"]]);
+    const inner = tableContextAtPos(v.state, v.state.doc.line(4).from + 6)!;
+    expect(inner.table.prefix).toBe("> > ");
+    expect(inner.table.rows).toEqual([["3", "4"]]);
+    typeInto(v, 0, 0, "one");
+    expect(text(v).split("\n").slice(3)).toEqual([
+      "> > | C | D |",
+      "> > | --- | --- |",
+      "> > | 3 | 4 |",
+      "",
+      "after",
+    ]);
+  });
+});
+
+describe("a list table whose marker and delimiter indent differ in width", () => {
+  test("extra delimiter indentation still renders and edits", () => {
+    const v = make("- | A | B |\n   | --- | --- |\n   | 1 | 2 |\n\nafter");
+    expect(widget(v)).not.toBeNull();
+    typeInto(v, 0, 1, "two");
+    expect(text(v).split("\n")[0]).toBe("- | A   | B   |");
+    expect(text(v).split("\n")[2]).toBe("   | 1   | two |");
+  });
+
+  test("a tab after the marker", () => {
+    const v = make("-\t| A | B |\n    | --- | --- |\n    | 1 | 2 |\n\nafter");
+    expect(widget(v)).not.toBeNull();
+    expect(tableContextAtPos(v.state, v.state.doc.line(3).from + 6)?.table.firstPrefix).toBe("-\t");
+  });
+});
+
+describe("a callout around a list table", () => {
+  test("the table keeps the callout's tint", () => {
+    const v = make("> [!note]\n> - | A | B |\n>   | --- | --- |\n>   | 1 | 2 |\n\nafter", true);
+    const w = widget(v)!;
+    expect(w.dataset.callout).toBe("note");
+  });
+});

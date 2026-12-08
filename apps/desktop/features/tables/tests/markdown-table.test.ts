@@ -8,7 +8,6 @@ import {
   displayWidth,
   duplicateRow,
   escapeCell,
-  findTableBounds,
   formatTable,
   insertColumn,
   insertRow,
@@ -146,31 +145,6 @@ describe("parse and format", () => {
     expect(text.slice(r.from, r.to)).toBe("22");
     const h = layout.cellRange(HEADER_ROW, 1);
     expect(text.slice(h.from, h.to)).toBe("bb");
-  });
-});
-
-describe("findTableBounds", () => {
-  const find = (lines: string[], i: number) => findTableBounds((n) => lines[n], lines.length, i);
-  test("finds around any line", () => {
-    const lines = ["text", "", "| a | b |", "| - | - |", "| 1 | 2 |", "", "x | y"];
-    expect(find(lines, 2)).toEqual({ startLine: 2, endLine: 4 });
-    expect(find(lines, 4)).toEqual({ startLine: 2, endLine: 4 });
-    expect(find(lines, 0)).toBeNull();
-    expect(find(lines, 6)).toBeNull();
-  });
-  test("pipe line above the header is not in the table", () => {
-    const lines = ["x | y | z", "| a | b |", "| - | - |"];
-    expect(find(lines, 0)).toBeNull();
-    expect(find(lines, 2)).toEqual({ startLine: 1, endLine: 2 });
-  });
-  test("no delimiter row -> null", () => {
-    expect(find(["| a | b |", "| 1 | 2 |"], 0)).toBeNull();
-  });
-  test("quote and list prefixes", () => {
-    const lines = ["> | a |", "> | - |", "> | 1 |"];
-    expect(find(lines, 2)).toEqual({ startLine: 0, endLine: 2 });
-    const list = ["- | a | b |", "  | - | - |", "  | 1 | 2 |"];
-    expect(find(list, 1)).toEqual({ startLine: 0, endLine: 2 });
   });
 });
 

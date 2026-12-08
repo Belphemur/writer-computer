@@ -86,7 +86,7 @@ turned it into markdown source. The rendered table is now the editing surface.
   The widget replaces whole lines, so it wears the classes of the lines it replaces: the quote bar
   (`cm-blockquote-line`) and, in a callout, its tint and bar (`cm-callout-line callout`,
   `data-callout`; `SPECs/callouts-spec.md`). A row that lost its `> ` right under the table is
-  still a row for the editor's parser (a lazy continuation) and gets the marker on the next write;
+  still a row for the editor's parser (a lazy continuation of the node) and gets the marker on the next write;
   after a blank line it is plain text. Nested quote bars of the widget and the callout's rounded
   corners around it are not drawn.
 - Events: the widget ignores editor events except on links (so a click on a link still follows it).
@@ -103,8 +103,11 @@ transaction (one undo step).
   `|` splits cells (GFM). Column width uses display width (CJK and emoji 2, combining marks 0),
   minimum 3. Uneven rows are padded, never truncated. Prefixes (indent, `>` quotes, a list marker on
   the first line) are kept.
-- Detection: a table is a header row, a delimiter row with the same cell count and the pipe lines
-  after it, and the lezer tree must agree (`Table` ancestor, not inside code).
+- Detection: a table is the lezer `Table` node (not inside code): rendering and editing take its
+  lines from the same function (`tableNodeLines`), so a quoted heading with a pipe or a nested quote
+  right after a table is never one of its rows. The header's cells start where the node starts, which
+  keeps a list marker of any width apart from the delimiter row's indentation (`parseTable`'s
+  `headerStart`).
 - Keys (`Prec.high`, only when the selection is in a table, never in code): Tab, Shift+Tab, Enter,
   Shift+Enter / Alt+Enter (`<br>`), Escape / Cmd+Enter (format + exit below, adding the blank line
   GFM needs), Alt+ArrowUp/Down (move row), Cmd+Alt+ArrowLeft/Right (move column), Cmd+Alt+Enter

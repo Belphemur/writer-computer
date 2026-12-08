@@ -6,6 +6,7 @@ import { SETTINGS_SCHEMA } from "@/lib/settings-schema";
 import { calloutHeaderOf } from "@/lib/callouts/tree";
 import { buildTableDOM, inlineTableHost, syncTableDOM, type RenderTable } from "./table-cells";
 import { parseTable, splitPrefix } from "./markdown-table";
+import { tableNodeLines } from "./table-editing";
 import { openTableFullscreen } from "./table-fullscreen";
 import { isTableSource, tableSourceField } from "./table-state";
 import { LINK_SELECTOR } from "@/lib/link-dom";
@@ -30,8 +31,8 @@ const defaultEditorFontSizePx = numericSettingDefault("editor.font-size", 16);
 
 /** The rendered table of a `Table` node's lines: the one parser the editing code uses, so a quote
  *  or list prefix on a line is understood the same way here and when a cell is written back. */
-function renderTableOf(lines: readonly string[]): RenderTable | undefined {
-  const table = parseTable(lines);
+function renderTableOf(lines: readonly string[], headerStart: number): RenderTable | undefined {
+  const table = parseTable(lines, headerStart);
   if (!table) return undefined;
   return {
     headers: table.header,
@@ -96,16 +97,21 @@ interface QuoteStyle {
 function quoteStyleOf(state: EditorState, node: SyntaxNodeRef): QuoteStyle | null {
   let quoted = false;
   let callout: string | null = null;
-  let inList = false;
   for (let p: SyntaxNode | null = node.node.parent; p; p = p.parent) {
-    if (p.name === "ListItem") inList = true;
     if (p.name !== "Blockquote") continue;
     quoted = true;
-    if (callout === null) callout = calloutHeaderOf(state, p)?.type ?? null;
+    // The editor does not decorate a callout that sits inside a list item (callouts-spec), so the
+    // table takes the next callout out, if any; a list inside the callout is no reason to skip it.
+    if (callout === null && !hasAncestor(p, "ListItem")) {
+      callout = calloutHeaderOf(state, p)?.type ?? null;
+    }
   }
-  if (!quoted) return null;
-  // The editor does not decorate a callout inside a list item (callouts-spec): only the quote bar.
-  return { callout: inList ? null : callout };
+  return quoted ? { callout } : null;
+}
+
+function hasAncestor(node: SyntaxNode, name: string): boolean {
+  for (let p: SyntaxNode | null = node.parent; p; p = p.parent) if (p.name === name) return true;
+  return false;
 }
 
 const sameQuote = (a: QuoteStyle | null, b: QuoteStyle | null) =>
@@ -179,10 +185,8 @@ const tableFoldExtension = foldableSyntaxFacet.of({
   buildDecorations: (state, node) => {
     // Whole lines, so a quote's `> ` markers on them are read like the editing code reads them.
     const first = state.doc.lineAt(node.from);
-    const last = state.doc.lineAt(node.to);
-    const lines: string[] = [];
-    for (let n = first.number; n <= last.number; n++) lines.push(state.doc.line(n).text);
-    const parsed = renderTableOf(lines);
+    const { lines, headerStart } = tableNodeLines(state, node);
+    const parsed = renderTableOf(lines, headerStart);
     if (!parsed) return undefined;
 
     if (isTableSource(state, first.from)) {
