@@ -74,6 +74,7 @@
 
 ## Up Next
 
+- Shell gate follow-up (branch `shell-gate-globs`, on top of #42): globs in place of the data folder's name, the launcher compared like a `Path` (`bin//writer`), the `launcher via ~` vector, the token-glob reason; in security review.
 - Shell gate: a bash `~'/…'` word (quote right after the tilde) is a relative path, but the gate reads it as home; `unexpand_tildes` should rewrite unless the raw word starts with `~/` or is `~` (review of the launcher fix, N-B).
 - Test flake: `git::signing_tests::a_signer_that_does_not_answer_is_killed_and_makes_no_commit` reads the hung signer's pid file, which does not exist when the 4 s deadline kills the signer before its first line runs (seen under a loaded full `cargo test`).
 - Footnotes, review follow-ups from PR #38 ([spec](SPECs/footnotes-spec.md)): Insert footnote writes literally inside inline code, an unclosed fence or a definition's text (Obsidian does the same); decide whether it should refuse with a notice instead.
