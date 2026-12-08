@@ -13,6 +13,7 @@ import {
   ZOOM_SETTING_KEY,
   ZOOM_STEPS,
   normalizeZoom,
+  zoomByFactor,
   zoomInFrom,
   zoomOutFrom,
 } from "../src/lib/zoom";
@@ -37,7 +38,7 @@ describe("editor.zoom setting contract", () => {
       type: "range",
       min: 50,
       max: 300,
-      step: 5,
+      step: 1,
       scope: "global",
       cssVar: "--writer-editor-zoom",
       default: 100,
@@ -82,12 +83,34 @@ describe("zoom stepping", () => {
     expect(zoomInFrom(299)).toBe(300);
   });
 
+  test("goes to the next stop from a value between stops", () => {
+    expect(zoomInFrom(113)).toBe(125);
+    expect(zoomOutFrom(113)).toBe(110);
+  });
+
   test("treats unset or invalid values as the default", () => {
     expect(normalizeZoom(undefined)).toBe(DEFAULT_ZOOM);
     expect(normalizeZoom("150")).toBe(DEFAULT_ZOOM);
     expect(normalizeZoom(Number.NaN)).toBe(DEFAULT_ZOOM);
     expect(zoomInFrom(undefined)).toBe(110);
     expect(zoomOutFrom(undefined)).toBe(90);
+  });
+});
+
+describe("zoomByFactor", () => {
+  test("rounds to a whole percent", () => {
+    expect(zoomByFactor(100, 1.126)).toBe(113);
+    expect(zoomByFactor(100, 1.124)).toBe(112);
+    expect(zoomByFactor(113, 1)).toBe(113);
+  });
+
+  test("clamps at both bounds", () => {
+    expect(zoomByFactor(250, 10)).toBe(ZOOM_MAX);
+    expect(zoomByFactor(60, 0.1)).toBe(ZOOM_MIN);
+  });
+
+  test("starts from the default when the value is not a number", () => {
+    expect(zoomByFactor(undefined, 1.5)).toBe(150);
   });
 });
 

@@ -9,6 +9,7 @@ const VISIBILITY_KEYS = [
   "statusbar.show-words",
   "statusbar.show-characters",
   "statusbar.show-paragraphs",
+  "statusbar.show-zoom",
   "appearance.sidebar-show-search",
   "appearance.sidebar-show-recents",
 ];
@@ -82,6 +83,7 @@ describe("status bar and sidebar visibility settings", function () {
   it("removes the footer entirely when every metric is off", async function () {
     await setSetting("statusbar.show-words", false);
     await setSetting("statusbar.show-paragraphs", false);
+    await setSetting("statusbar.show-zoom", false);
     await browser.refresh();
     await waitForMount();
     // The document restores without a footer, so wait on the editor instead.

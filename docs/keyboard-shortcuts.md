@@ -46,8 +46,11 @@ Pinned tabs (right-click a tab, "Pin tab", or "Pin Tab" in the palette) stay at 
 
 <!-- Middle click and the Cmd+W rule are one store action (`closeTabByUser` / `closeActiveTab` in `editor-store.ts`); the tab strip's `onAuxClick` and `useKeyboardShortcuts` both go through it. -->
 
-Zoom scales the note text only, in preset stops (50–300%); the sidebar, tab
-strip, and status bar keep their size. The current zoom is also in
+Zoom scales the note text only (50–300%); the sidebar, tab strip, and status
+bar keep their size. A trackpad pinch or Cmd + scroll zooms the note text to any
+percent, toward the pointer (a plain scroll still scrolls); Cmd+= and Cmd+- step
+through preset stops, and Cmd+0 returns to 100%. The status bar shows the zoom
+with −, + and a reset (click the percent). The current zoom is also in
 Preferences → Editor → Zoom, is kept between launches, and applies on top of
 the editor font size, which it never changes. In an image tab the same chords zoom the image instead (Cmd+0 fits it to the page; double-click toggles Fit and 100%), and in a PDF tab they zoom the PDF (Cmd+0 fits the width; pinch or Cmd + scroll zooms toward the pointer). Cmd+F in a PDF tab opens its find bar: Enter and Shift+Enter step through the matches, Escape closes it.
 

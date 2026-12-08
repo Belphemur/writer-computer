@@ -5,6 +5,7 @@ import DOMPurify from "dompurify";
 import momentLib from "moment";
 import type { App } from "./app";
 import type { Component } from "./core";
+import { debounce as coreDebounce } from "@/lib/debounce";
 import { logger } from "@/lib/logger";
 import { BUILTIN_ICON_IDS, builtinIconMarkup } from "./icons";
 import { parse as yamlParse, stringify as yamlStringify } from "yaml";
@@ -31,39 +32,22 @@ export interface Debouncer<T extends unknown[], V> {
   run(): V | void;
 }
 
+/** Obsidian's `debounce`: the API shape (chaining, `run`) over the core helper `@/lib/debounce`. */
 export function debounce<T extends unknown[], V>(
   cb: (...args: T) => V,
   timeout = 0,
   resetTimer = false,
 ): Debouncer<T, V> {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let pending: T | null = null;
-  const fire = (): V | void => {
-    timer = null;
-    const args = pending;
-    pending = null;
-    if (args) return cb(...args);
-  };
+  const core = coreDebounce(cb, timeout, { reset: resetTimer });
   const debounced = ((...args: T) => {
-    pending = args;
-    if (timer !== null && resetTimer) {
-      clearTimeout(timer);
-      timer = null;
-    }
-    if (timer === null) timer = setTimeout(fire, timeout);
+    core(...args);
     return debounced;
   }) as Debouncer<T, V>;
   debounced.cancel = () => {
-    if (timer !== null) clearTimeout(timer);
-    timer = null;
-    pending = null;
+    core.cancel();
     return debounced;
   };
-  debounced.run = () => {
-    if (timer === null) return;
-    clearTimeout(timer);
-    return fire();
-  };
+  debounced.run = () => core.flush();
   return debounced;
 }
 

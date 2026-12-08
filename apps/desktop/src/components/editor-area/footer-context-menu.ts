@@ -1,57 +1,23 @@
-import type { DocumentStats } from "@/lib/document-stats";
+import { FOOTER_ITEMS, type FooterItemSettingKey } from "./footer-items";
 import { showNativeContextMenu, type MenuItemSpec, type MenuPoint } from "./editor-context-menu";
 
-/**
- * Registry of the footer metrics: which stat each one shows, the label
- * rendered in the footer, the label shown in the context menu, and the
- * setting key that controls its visibility. The footer and its context menu
- * both iterate this list — add a metric here and both stay in sync.
- */
-export const FOOTER_METRICS = [
-  {
-    settingKey: "statusbar.show-words",
-    statKey: "words",
-    footerLabel: "words",
-    menuLabel: "Words",
-  },
-  {
-    settingKey: "statusbar.show-characters",
-    statKey: "characters",
-    footerLabel: "characters",
-    menuLabel: "Characters",
-  },
-  {
-    settingKey: "statusbar.show-paragraphs",
-    statKey: "paragraphs",
-    footerLabel: "paragraphs",
-    menuLabel: "Paragraphs",
-  },
-] as const satisfies ReadonlyArray<{
-  settingKey: string;
-  statKey: keyof DocumentStats;
-  footerLabel: string;
-  menuLabel: string;
-}>;
-
-export type FooterMetricSettingKey = (typeof FOOTER_METRICS)[number]["settingKey"];
-
 export interface FooterContextMenuState {
-  /** Current visibility per metric setting key. */
-  visibility: Record<FooterMetricSettingKey, boolean>;
+  /** Current visibility per item setting key. */
+  visibility: Record<FooterItemSettingKey, boolean>;
   /** Called with the setting key and the new visibility value. */
-  onToggle: (key: FooterMetricSettingKey, visible: boolean) => void;
+  onToggle: (key: FooterItemSettingKey, visible: boolean) => void;
 }
 
 /**
- * Build the check-item entries for the footer context menu. Every metric is
- * always listed (checked = currently visible) so a hidden metric can be
+ * Build the check-item entries for the footer context menu. Every item is
+ * always listed (checked = currently visible) so a hidden item can be
  * re-shown from the same menu. Pulled out from `showFooterContextMenu` so it
  * can be unit-tested without the Tauri runtime.
  */
 type FooterMenuEntry = Extract<MenuItemSpec, { kind: "check" }>;
 
 export function buildFooterMenuItemsSpec(state: FooterContextMenuState): FooterMenuEntry[] {
-  return FOOTER_METRICS.map(({ settingKey, menuLabel }) => ({
+  return FOOTER_ITEMS.map(({ settingKey, menuLabel }) => ({
     kind: "check" as const,
     id: settingKey,
     text: menuLabel,

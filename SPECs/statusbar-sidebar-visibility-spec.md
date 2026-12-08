@@ -14,7 +14,7 @@ Five new boolean settings in `settings.schema.json`, all defaulting to `true`
 and persisted at global scope:
 
 - `statusbar.show-words`, `statusbar.show-characters`,
-  `statusbar.show-paragraphs` — category **Status Bar** (renders after the
+  `statusbar.show-paragraphs`, `statusbar.show-zoom` (the note zoom, `SPECs/note-zoom-spec.md`) — category **Status Bar** (renders after the
   Editor section in Preferences via the schema-driven panel).
 - `appearance.sidebar-show-search`, `appearance.sidebar-show-recents` —
   category **Appearance**.
