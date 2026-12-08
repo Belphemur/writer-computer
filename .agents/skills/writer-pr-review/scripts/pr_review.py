@@ -7,6 +7,9 @@ Subcommands:
   reply <thread-id> <body-file>   answer a review thread (body from a file, `-` for stdin)
   resolve <thread-id>             mark a review thread resolved
   comment <pr> <body-file>        post one top-level comment on the pull request
+  trigger <pr>                    ask CodeRabbit to review (it skips repos under 10 stars)
+  wait <pr> [--bot] [--after N]   block until the bot's next review lands
+  merge <pr> [--validated-locally] [--admin]   squash-merge a clean PR
 
 The repository defaults to Belphemur/writer-computer; pass --repo owner/name to change it.
 Only `gh` talks to GitHub (its own auth); this script never reads a token.
@@ -234,6 +237,50 @@ def cmd_merge(args: argparse.Namespace) -> None:
         sys.exit(f"PR #{args.pr} is {after['state']} and no auto-merge is armed: {merged.stdout.strip()}")
 
 
+BOTS = {"coderabbit": "coderabbitai", "qodo": "qodo-code-review"}
+
+
+def bot_activity(repo: str, pr: int, login: str) -> tuple[int, str | None]:
+    """How many reviews the bot has submitted on the PR, and the time of its latest one."""
+    done = subprocess.run(
+        ["gh", "pr", "view", str(pr), "-R", repo, "--json", "reviews,headRefOid"],
+        capture_output=True, text=True, check=True,
+    )
+    data = json.loads(done.stdout)
+    mine = [r for r in data["reviews"] if (r.get("author") or {}).get("login") == login]
+    return len(mine), (mine[-1].get("submittedAt") if mine else None)
+
+
+def cmd_trigger(args: argparse.Namespace) -> None:
+    """Ask CodeRabbit for a review. The repo has fewer than 10 stars, so it never reviews on its own."""
+    done = subprocess.run(
+        ["gh", "pr", "comment", str(args.pr), "-R", args.repo, "--body", "@coderabbitai review"],
+        capture_output=True, text=True,
+    )
+    if done.returncode != 0:
+        sys.exit(f"gh pr comment failed: {done.stderr.strip()}")
+    count, _ = bot_activity(args.repo, args.pr, BOTS["coderabbit"])
+    print(f"CodeRabbit asked to review #{args.pr} ({count} review(s) so far); "
+          f"then: wait {args.pr} --after {count}")
+
+
+def cmd_wait(args: argparse.Namespace) -> None:
+    """Block until the bot has more than `--after` reviews on the PR, or the deadline passes."""
+    import time
+
+    login = BOTS[args.bot]
+    deadline = time.monotonic() + args.timeout
+    while True:
+        count, at = bot_activity(args.repo, args.pr, login)
+        if count > args.after:
+            print(f"{login}: review {count} on #{args.pr} at {at}")
+            return
+        if time.monotonic() > deadline:
+            sys.exit(f"{login} posted no new review on #{args.pr} within {args.timeout}s "
+                     f"({count} so far); check its PR comment for a rate limit or error")
+        time.sleep(30)
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--repo", default=DEFAULT_REPO)
@@ -258,6 +305,17 @@ def main() -> None:
     c.add_argument("pr", type=int)
     c.add_argument("body_file")
     c.set_defaults(fn=cmd_comment)
+
+    tr = sub.add_parser("trigger", help="ask CodeRabbit for a review (it never reviews this repo on its own)")
+    tr.add_argument("pr", type=int)
+    tr.set_defaults(fn=cmd_trigger)
+
+    w = sub.add_parser("wait", help="block until a bot posts a new review")
+    w.add_argument("pr", type=int)
+    w.add_argument("--bot", choices=sorted(BOTS), default="coderabbit")
+    w.add_argument("--after", type=int, default=0, help="reviews already counted (from trigger)")
+    w.add_argument("--timeout", type=int, default=1200, help="seconds")
+    w.set_defaults(fn=cmd_wait)
 
     m = sub.add_parser("merge")
     m.add_argument("pr", type=int)
