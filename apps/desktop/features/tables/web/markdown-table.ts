@@ -179,53 +179,6 @@ function alignOf(cell: string): Align {
 }
 
 // ---------------------------------------------------------------------------
-// Finding a table
-// ---------------------------------------------------------------------------
-
-export interface TableBounds {
-  /** Inclusive line indexes. */
-  startLine: number;
-  endLine: number;
-}
-
-function hasPipe(line: string, prefixLen: number): boolean {
-  const body = line.slice(prefixLen);
-  return body.trim() !== "" && body.includes("|");
-}
-
-/**
- * The table that contains line `line`, as line indexes, or null. A table is a header row, a
- * delimiter row with the same number of cells, and the contiguous pipe lines after it.
- */
-export function findTableBounds(
-  lineAt: (index: number) => string,
-  lineCount: number,
-  line: number,
-): TableBounds | null {
-  const rowLike = (i: number) => hasPipe(lineAt(i), splitPrefix(lineAt(i)).length);
-  if (line < 0 || line >= lineCount || !rowLike(line)) return null;
-  let a = line;
-  while (a > 0 && rowLike(a - 1)) a--;
-  let b = line;
-  while (b + 1 < lineCount && rowLike(b + 1)) b++;
-
-  for (let d = a + 1; d <= b; d++) {
-    const delimText = lineAt(d).slice(splitPrefix(lineAt(d)).length);
-    const delim = delimiterCells(delimText);
-    if (!delim) continue;
-    const headerLine = lineAt(d - 1);
-    const counts = new Set([
-      scanRow(headerLine.slice(splitPrefix(headerLine).length)).length,
-      scanRow(headerLine.slice(splitPrefix(headerLine, true).length)).length,
-    ]);
-    if (!counts.has(delim.length)) continue;
-    // The first valid header + delimiter pair opens the table; a caret above it is not in it.
-    return line >= d - 1 ? { startLine: d - 1, endLine: b } : null;
-  }
-  return null;
-}
-
-// ---------------------------------------------------------------------------
 // Parse / format
 // ---------------------------------------------------------------------------
 
@@ -235,12 +188,22 @@ function padRow(cells: string[], n: number): string[] {
   return out;
 }
 
-/** Parses the lines of one table (header, delimiter, rows) or returns null. */
-export function parseTable(lines: readonly string[]): MarkdownTable | null {
+/**
+ * Parses the lines of one table (header, delimiter, rows) or returns null. `headerStart` is where
+ * the header's cells begin in its line when the syntax tree says so (the `Table` node's start, past
+ * a list marker or quote markers of any width); without it the first line's prefix is guessed from
+ * the delimiter line's. The literal prefixes are kept for writing the table back.
+ */
+export function parseTable(lines: readonly string[], headerStart?: number): MarkdownTable | null {
   if (lines.length < 2) return null;
   const prefix = splitPrefix(lines[1]);
-  let firstPrefix = splitPrefix(lines[0], true);
-  if (firstPrefix.length !== prefix.length) firstPrefix = splitPrefix(lines[0]);
+  let firstPrefix: string;
+  if (headerStart !== undefined) {
+    firstPrefix = lines[0].slice(0, headerStart);
+  } else {
+    firstPrefix = splitPrefix(lines[0], true);
+    if (firstPrefix.length !== prefix.length) firstPrefix = splitPrefix(lines[0]);
+  }
 
   const delim = delimiterCells(lines[1].slice(prefix.length));
   if (!delim) return null;
