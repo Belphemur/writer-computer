@@ -55,7 +55,7 @@ See [references/commands.md](references/commands.md) for every command with its 
 | Structure  | `outline`, `wordcount`                                                                                                                                                              |
 | App        | `status`, `open`, `reveal`, `active`                                                                                                                                                |
 | Skills     | `skills:sync`, `skills:bundle`, `skill_list`                                                                                                                                        |
-| Meta       | `mcp`, `tool`, `shell_gate`, `help`, `version`                                                                                                                                      |
+| Meta       | `mcp`, `tool`, `shell_gate`, `codemode_gate`, `help`, `version`                                                                                                                     |
 | Agent      | `project:archive`, `project:unarchive`                                                                                                                                              |
 | Bases      | `bases`, `base:views`, `base:create`, `base:query`                                                                                                                                  |
 | Dataview   | `dql`                                                                                                                                                                               |
