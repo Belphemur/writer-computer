@@ -13,6 +13,12 @@
 //! once. A shell has no such part, and a part of another tool or another input does not serve
 //! another call made with its id.
 //!
+//! A codemode inner call has no part of its own: the stream shows it only in its `execute`
+//! call's `metadata.toolCalls`. Those rows are tracked under the mapper's synthetic id
+//! (`<execute>:<n>`, the digest from the entry's input when carried — captures often carry
+//! none), and `serve` binds a presented call to such a row by that id, by the execute id when
+//! it is the only candidate, or by digest when carried. Nothing matching stays refused.
+//!
 //! Fail closed: a part the stream missed (a gap in it) is not served, and the tool fails with a
 //! refusal that says so; the model can call it again. Residuals, recorded in the ADR: who receives
 //! the output of a served call is not bound (a shell that wins the race against the plugin's own
@@ -75,6 +81,64 @@ fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
 
+/// Tracks the inner calls of one `execute` frame's `metadata.toolCalls` under their
+/// synthetic ids, the mapper's rows writ small: a `writer.`/`writer_` entry becomes a running
+/// entry for its short tool name, its digest taken from the entry's input when carried.
+fn track_inner(
+    running: &mut HashMap<(String, String), Entry>,
+    session: &str,
+    exec: &str,
+    data: &Value,
+) {
+    let Some(calls) = data
+        .get("metadata")
+        .and_then(|m| m.get("toolCalls"))
+        .and_then(|c| c.as_array())
+    else {
+        return;
+    };
+    for (n, entry) in calls.iter().enumerate() {
+        let Some(raw) = entry.get("tool").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(tool) = raw
+            .strip_prefix("writer.")
+            .or_else(|| raw.strip_prefix("writer_"))
+        else {
+            continue;
+        };
+        if tool.is_empty() {
+            continue;
+        }
+        let key = (session.to_string(), format!("{exec}:{n}"));
+        let digest = entry
+            .get("input")
+            .and_then(|input| digest_of_tool_input(tool, input));
+        match running.get_mut(&key) {
+            Some(e) => {
+                if e.digest.is_none() {
+                    e.digest = digest;
+                }
+            }
+            None => {
+                running.retain(|_, e| e.since.elapsed() < KEEP);
+                if running.len() < 4096 {
+                    running.insert(
+                        key,
+                        Entry {
+                            since: Instant::now(),
+                            tool: tool.to_string(),
+                            digest,
+                            permission: Permission::None,
+                            served: false,
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
 impl PluginCalls {
     /// Reads one frame of the stream.
     pub fn observe(&self, kind: &str, data: &Value) {
@@ -120,7 +184,13 @@ impl PluginCalls {
                         }
                     }
                 }
+                ("session.tool.progress", Some(session), Some(id)) => {
+                    track_inner(&mut running, session, id, data);
+                }
                 ("session.tool.success" | "session.tool.failed", Some(session), Some(id)) => {
+                    // the final metadata settles rows progress omitted; the rows themselves
+                    // stay until the execution ends, as a direct part's serve raced ahead of it
+                    track_inner(&mut running, session, id, data);
                     running.remove(&(session.into(), id.into()));
                 }
                 (
@@ -136,8 +206,21 @@ impl PluginCalls {
                         .filter(|src| s(src, "type") == Some("tool"))
                         .and_then(|src| s(src, "id"));
                     if let (Some(call), Some(request)) = (call, s(data, "id")) {
+                        let mut hit = false;
                         if let Some(e) = running.get_mut(&(session.into(), call.into())) {
                             e.permission = Permission::Asked;
+                            hit = true;
+                        } else {
+                            // an inner call of the execute call `call`: its rows wait together
+                            let prefix = format!("{call}:");
+                            for ((sess, eid), e) in running.iter_mut() {
+                                if *sess == session && eid.starts_with(&prefix) && !e.served {
+                                    e.permission = Permission::Asked;
+                                    hit = true;
+                                }
+                            }
+                        }
+                        if hit {
                             self.asked
                                 .lock()
                                 .insert(request.into(), (session.into(), call.into()));
@@ -148,12 +231,20 @@ impl PluginCalls {
                     if let (Some(request), Some(reply)) = (s(data, "requestID"), s(data, "reply")) {
                         if let Some((sess, call)) = self.asked.lock().remove(request) {
                             if sess == session {
-                                if let Some(e) = running.get_mut(&(sess, call)) {
-                                    e.permission = if matches!(reply, "allow" | "once" | "always") {
-                                        Permission::Allowed
-                                    } else {
-                                        Permission::Refused
-                                    };
+                                let permission = if matches!(reply, "allow" | "once" | "always") {
+                                    Permission::Allowed
+                                } else {
+                                    Permission::Refused
+                                };
+                                if let Some(e) = running.get_mut(&(sess.clone(), call.clone())) {
+                                    e.permission = permission;
+                                } else {
+                                    let prefix = format!("{call}:");
+                                    for ((s2, eid), e) in running.iter_mut() {
+                                        if *s2 == sess && eid.starts_with(&prefix) && !e.served {
+                                            e.permission = permission;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -168,10 +259,23 @@ impl PluginCalls {
     /// Is the call's part known and complete enough to decide (its input seen, no permission
     /// waiting)? Only then is waiting over: the answer is final yes or no.
     fn settled(&self, session: &str, call: &str) -> bool {
-        self.running
-            .lock()
-            .get(&(session.to_string(), call.to_string()))
-            .is_some_and(|e| e.digest.is_some() && e.permission != Permission::Asked)
+        let running = self.running.lock();
+        if let Some(e) = running.get(&(session.to_string(), call.to_string())) {
+            return e.digest.is_some() && e.permission != Permission::Asked;
+        }
+        // an inner call presented by its execute id: settled once its rows are seen and none
+        // waits on permission (their digest may never arrive; `serve` decides)
+        let prefix = format!("{call}:");
+        let mut any = false;
+        for ((sess, eid), e) in running.iter() {
+            if sess == session && eid.starts_with(&prefix) {
+                if e.permission == Permission::Asked {
+                    return false;
+                }
+                any = true;
+            }
+        }
+        any
     }
 
     /// Serves the call once: `true` when it is running in `session` as the tool `tool` with the
@@ -179,17 +283,52 @@ impl PluginCalls {
     /// served yet. Never waits.
     pub fn serve(&self, session: &str, call: &str, tool: &str, digest: &str) -> bool {
         let mut running = self.running.lock();
-        match running.get_mut(&(session.to_string(), call.to_string())) {
-            Some(e)
-                if !e.served
-                    && e.tool == tool
-                    && e.digest.as_deref() == Some(digest)
-                    && matches!(e.permission, Permission::None | Permission::Allowed) =>
-            {
+        let key = (session.to_string(), call.to_string());
+        // the direct part, or an inner row by its synthetic id: the digest must match when
+        // the stream carried an input; an inner row without one (the usual capture shape)
+        // binds by its exact id alone — one use, like every entry here
+        if let Some(e) = running.get_mut(&key) {
+            let ok = !e.served
+                && e.tool == tool
+                && (e.digest.as_deref() == Some(digest)
+                    || (key.1.contains(':') && e.digest.is_none()))
+                && matches!(e.permission, Permission::None | Permission::Allowed);
+            if ok {
                 e.served = true;
-                true
             }
-            _ => false,
+            return ok;
+        }
+        // no exact row: by the execute call's id, or by digest among inner rows — serve only
+        // when exactly one candidate could be this call, never guess between two
+        let prefix = format!("{call}:");
+        let mut found: Option<String> = None;
+        for ((sess, eid), e) in running.iter() {
+            if sess != session
+                || e.served
+                || e.tool != tool
+                || !matches!(e.permission, Permission::None | Permission::Allowed)
+            {
+                continue;
+            }
+            let by_exec = eid.starts_with(&prefix);
+            let by_digest = eid.contains(':') && e.digest.as_deref() == Some(digest);
+            if !by_exec && !by_digest {
+                continue;
+            }
+            if found.is_some() {
+                return false;
+            }
+            found = Some(eid.clone());
+        }
+        match found {
+            Some(eid) => match running.get_mut(&(session.to_string(), eid)) {
+                Some(e) => {
+                    e.served = true;
+                    true
+                }
+                None => false,
+            },
+            None => false,
         }
     }
 
@@ -323,6 +462,75 @@ mod tests {
         running(&p, "ses_a", "call-1");
         assert!(!p.serve("ses_b", "call-1", "skill_run", &dx()));
         assert!(p.serve("ses_a", "call-1", "skill_run", &dx()));
+    }
+
+    /// An inner call of a codemode script (2026-12-07): no part of its own, only its
+    /// execute call's progress metadata. Tracked under the synthetic id; served once by it
+    /// when the entry carried its input (digest checked), by the execute id when it is the
+    /// only candidate, and refused when two candidates compete for the execute id.
+    #[test]
+    fn an_inner_codemode_call_is_served_once_by_its_synthetic_id_or_uniquely_by_its_execute_id() {
+        let p = PluginCalls::default();
+        let prog = |calls: Value| {
+            p.observe(
+                "session.tool.progress",
+                &json!({"sessionID": "ses_a", "id": "call-exec", "metadata": {"toolCalls": calls}}),
+            );
+        };
+        prog(json!([{"tool": "writer.run_python", "status": "running", "input": {"code": "x"}}]));
+        let d = call_digest("run_python", &json!({"code": "x"}));
+        assert!(!p.serve(
+            "ses_a",
+            "call-exec:0",
+            "run_python",
+            &call_digest("run_python", &json!({"code": "y"}))
+        ));
+        assert!(p.serve("ses_a", "call-exec:0", "run_python", &d));
+        assert!(
+            !p.serve("ses_a", "call-exec:0", "run_python", &d),
+            "one use"
+        );
+
+        let q = PluginCalls::default();
+        q.observe(
+            "session.tool.progress",
+            &json!({"sessionID": "ses_a", "id": "call-exec", "metadata": {"toolCalls": [
+                {"tool": "writer.run_python", "status": "running"},
+                {"tool": "writer.run_python", "status": "running"},
+            ]}}),
+        );
+        assert!(
+            !q.serve("ses_a", "call-exec", "run_python", &d),
+            "two candidates for the execute id: refuse rather than guess"
+        );
+        assert!(q.serve("ses_a", "call-exec:1", "run_python", &d));
+        assert!(
+            q.serve("ses_a", "call-exec", "run_python", &d),
+            "one candidate left for the execute id"
+        );
+    }
+
+    /// An inner call's permission (asked on its execute call) holds serving until answered.
+    #[test]
+    fn an_inner_codemode_call_waits_for_its_permission() {
+        let p = PluginCalls::default();
+        p.observe(
+            "session.tool.progress",
+            &json!({"sessionID": "ses_a", "id": "call-exec", "metadata": {"toolCalls": [
+                {"tool": "writer.run_python", "status": "running", "input": {"code": "x"}},
+            ]}}),
+        );
+        p.observe(
+            "permission.asked",
+            &json!({"sessionID": "ses_a", "id": "per_1", "source": {"type": "tool", "id": "call-exec"}}),
+        );
+        let d = call_digest("run_python", &json!({"code": "x"}));
+        assert!(!p.serve("ses_a", "call-exec:0", "run_python", &d));
+        p.observe(
+            "permission.replied",
+            &json!({"sessionID": "ses_a", "requestID": "per_1", "reply": "once"}),
+        );
+        assert!(p.serve("ses_a", "call-exec:0", "run_python", &d));
     }
 
     #[test]

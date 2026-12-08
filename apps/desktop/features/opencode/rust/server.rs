@@ -1097,7 +1097,16 @@ impl OpencodeServer {
         let shell = super::adapter::table()
             .name_of(crate::agent::tool_table::Role::Shell)
             .unwrap_or("shell");
-        let text = plugin_tools::render(prefix, &plugin_tools::entries(&env), &key_file, shell);
+        let codemode = super::adapter::table()
+            .name_of(crate::agent::tool_table::Role::Codemode)
+            .unwrap_or("execute");
+        let text = plugin_tools::render(
+            prefix,
+            &plugin_tools::entries(&env),
+            &key_file,
+            shell,
+            codemode,
+        );
         let entry = json!({
             "package": plugin_tools::dir_of(&settings.config_file),
             "options": {"reloadKey": plugin_tools::reload_key(&text)},
