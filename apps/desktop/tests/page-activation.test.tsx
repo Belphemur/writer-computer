@@ -111,6 +111,15 @@ describe("only the active page is drawn", () => {
     expect(inFlow()).toEqual([a]);
   });
 
+  it("an inactive page hides every descendant too, so a child cannot set itself visible", () => {
+    // Excalidraw's footer sets `visibility: visible` (`.zen-mode-visibility`), which escapes an
+    // inherited `hidden`: the slot forces its whole subtree hidden (`**:invisible!`).
+    open(["tasks", "graph"], 1);
+    const slot = (kind: string) => host.querySelector<HTMLElement>(`[data-page-kind=${kind}]`)!;
+    expect(slot("tasks").className.split(" ")).toContain("**:invisible!");
+    expect(slot("graph").className.split(" ")).not.toContain("**:invisible!");
+  });
+
   it("a note between two kept-alive pages", () => {
     open(["tasks", "note", "graph"], 2);
     expect(drawn()).toEqual(["graph"]);

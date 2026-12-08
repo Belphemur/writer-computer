@@ -15,7 +15,10 @@ import { editorOsDropTarget } from "./editor-image-insert";
  * mounts every kept-alive tab, so each one sits in this slot, which takes an inactive page out of
  * the flow (`absolute inset-0 invisible pointer-events-none`, the active one `relative z-10 h-full` so it paints above) and out of focus and assistive
  * tech (`inert`) whatever the view does with `isActive` (which is only for its internals). A view that ignored
- * it (Tasks, Graph) once stayed drawn over the active tab.
+ * it (Tasks, Graph) once stayed drawn over the active tab. Every descendant is hidden too, with
+ * `!important` (`**:invisible!`): `visibility: hidden` is inherited but a child may set `visible`
+ * again, as Excalidraw's footer (`.zen-mode-visibility`) does, which once drew a drawing tab's
+ * zoom and undo controls over every other tab.
  */
 function PageSlot({
   kind,
@@ -30,7 +33,9 @@ function PageSlot({
     <div
       {...pageSlotProps(kind, isActive)}
       className={
-        isActive ? "relative z-10 h-full" : "absolute inset-0 invisible pointer-events-none"
+        isActive
+          ? "relative z-10 h-full"
+          : "absolute inset-0 invisible pointer-events-none **:invisible!"
       }
     >
       {children}
