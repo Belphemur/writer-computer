@@ -115,11 +115,16 @@ describe("Native agent pane + fake claude", function () {
       { timeout: 15_000, timeoutMsg: "the reply never reached the note" },
     );
     // Hidden folder: the vault index never lists it.
-    const files = await browser.executeAsync((done) => {
-      window.__TAURI_INTERNALS__
-        .invoke("fuzzy_search", { query: "writer-chat", limit: 20 })
-        .then((r) => done(JSON.stringify(r)))
-        .catch((e) => done(`error: ${e}`));
+    const files = await browser.execute(async () => {
+      try {
+        const r = await window.__TAURI_INTERNALS__.invoke("fuzzy_search", {
+          query: "writer-chat",
+          limit: 20,
+        });
+        return JSON.stringify(r);
+      } catch (e) {
+        return `error: ${e}`;
+      }
     });
     ok(!files.includes(".writer/chats"), `chat note leaked into search: ${files}`);
   });
