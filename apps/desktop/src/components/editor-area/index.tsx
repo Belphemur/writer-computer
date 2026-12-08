@@ -6,7 +6,7 @@ import { EditorSearchOverlay } from "./editor-search-overlay";
 import { EditorNoticeBanner } from "./editor-notice-banner";
 import { useEffect, useRef, type ReactNode, type RefObject } from "react";
 import { logger } from "@/lib/logger";
-import { PAGE_KIND_ATTR, isPaneShown, pageSlotProps } from "@/lib/page-visibility";
+import { PAGE_KIND_ATTR, PAGE_SLOT_CLASS, isPaneShown, pageSlotProps } from "@/lib/page-visibility";
 import { registerOsDropTarget, useOsDrop } from "@/lib/os-drop";
 import { editorOsDropTarget } from "./editor-image-insert";
 
@@ -15,10 +15,8 @@ import { editorOsDropTarget } from "./editor-image-insert";
  * mounts every kept-alive tab, so each one sits in this slot, which takes an inactive page out of
  * the flow (`absolute inset-0 invisible pointer-events-none`, the active one `relative z-10 h-full` so it paints above) and out of focus and assistive
  * tech (`inert`) whatever the view does with `isActive` (which is only for its internals). A view that ignored
- * it (Tasks, Graph) once stayed drawn over the active tab. Every descendant is hidden too, with
- * `!important` (`**:invisible!`): `visibility: hidden` is inherited but a child may set `visible`
- * again, as Excalidraw's footer (`.zen-mode-visibility`) does, which once drew a drawing tab's
- * zoom and undo controls over every other tab.
+ * it (Tasks, Graph) once stayed drawn over the active tab. The classes are `PAGE_SLOT_CLASS`
+ * (`lib/page-visibility.ts`), which also hides every descendant of an inactive page.
  */
 function PageSlot({
   kind,
@@ -32,11 +30,7 @@ function PageSlot({
   return (
     <div
       {...pageSlotProps(kind, isActive)}
-      className={
-        isActive
-          ? "relative z-10 h-full"
-          : "absolute inset-0 invisible pointer-events-none **:invisible!"
-      }
+      className={isActive ? PAGE_SLOT_CLASS.active : PAGE_SLOT_CLASS.inactive}
     >
       {children}
     </div>

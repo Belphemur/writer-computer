@@ -9,6 +9,17 @@ import type { Extension } from "@codemirror/state";
 /** The slot's attributes: its page kind and whether its tab is the active one. */
 export const PAGE_KIND_ATTR = "data-page-kind";
 export const PAGE_ACTIVE_ATTR = "data-active";
+
+/**
+ * The classes of a page slot (`PageSlot`, the one owner of page visibility). An inactive page is
+ * out of the flow and hidden, and so is every descendant, with `!important` (`**:invisible!`):
+ * `visibility: hidden` is inherited, but a child may set `visible` again, as Excalidraw's footer
+ * (`.zen-mode-visibility`) does. `tests/page-slot-css.test.ts` compiles these through Tailwind.
+ */
+export const PAGE_SLOT_CLASS = {
+  active: "relative z-10 h-full",
+  inactive: "absolute inset-0 invisible pointer-events-none **:invisible!",
+} as const;
 const SLOT = `[${PAGE_KIND_ATTR}]`;
 
 /** What `PageSlot` spreads onto its element. */
