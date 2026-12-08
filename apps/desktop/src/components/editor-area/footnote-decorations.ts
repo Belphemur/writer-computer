@@ -212,7 +212,7 @@ function signatureOf(state: EditorState, model: FootnoteModel): string {
   const parts: string[] = [];
   for (const e of model.entries) {
     parts.push(
-      `${e.number}|${e.refs.join(",")}|${state.sliceDoc(e.source.contentFrom, e.source.contentTo)}`,
+      `${e.number}|${e.source.kind}|${e.refs.join(",")}|${state.sliceDoc(e.source.contentFrom, e.source.contentTo)}`,
     );
   }
   for (const d of model.unused) {

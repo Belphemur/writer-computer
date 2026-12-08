@@ -40,19 +40,40 @@ export function matchDefinitionStart(text: string): DefinitionStart | null {
   return m ? { label: m[1]!, markLength: m[0].length } : null;
 }
 
-/** The inline footnote `^[text]` starting `src`: the characters it takes, or null. Brackets inside
- *  must balance (`^[see [[Note]]]` is one footnote) and `\]` does not close it; empty text is not
- *  a footnote. */
-export function matchInlineFootnoteAtStart(src: string): { length: number } | null {
-  if (!src.startsWith("^[")) return null;
-  let depth = 0;
-  for (let i = 1; i < src.length; i++) {
+/** For every `[` in `src` the index of the `]` that closes it, in one pass (`\\x` is skipped, an
+ *  unmatched bracket has no entry). A tokenizer asks it once per paragraph and then looks each
+ *  candidate up, so a paragraph of unfinished `^[` does not rescan its rest for every one. */
+export function bracketPairs(src: string): Map<number, number> {
+  const pairs = new Map<number, number>();
+  const open: number[] = [];
+  for (let i = 0; i < src.length; i++) {
     const c = src[i];
     if (c === "\\") i++;
-    else if (c === "[") depth++;
-    else if (c === "]" && --depth === 0) return i > 2 ? { length: i + 1 } : null;
+    else if (c === "[") open.push(i);
+    else if (c === "]") {
+      const from = open.pop();
+      if (from !== undefined) pairs.set(from, i);
+    }
   }
-  return null;
+  return pairs;
+}
+
+/** The inline footnote `^[text]` at `at` in `src`: the characters it takes, or null. Brackets
+ *  inside must balance (`^[see [[Note]]]` is one footnote) and `\]` does not close it; empty text
+ *  is not a footnote. `pairs` is `bracketPairs(src)`, passed when the caller has it already. */
+export function matchInlineFootnoteAt(
+  src: string,
+  at: number,
+  pairs: Map<number, number> = bracketPairs(src),
+): { length: number } | null {
+  if (!src.startsWith("^[", at)) return null;
+  const close = pairs.get(at + 1);
+  return close !== undefined && close > at + 2 ? { length: close + 1 - at } : null;
+}
+
+/** The inline footnote `^[text]` starting `src`. */
+export function matchInlineFootnoteAtStart(src: string): { length: number } | null {
+  return matchInlineFootnoteAt(src, 0);
 }
 
 /** The key two labels are compared by: labels match case-insensitively after trimming, like link
@@ -69,9 +90,12 @@ export function continuesDefinition(indent: number, blank: boolean): boolean {
   return blank || indent >= DEFINITION_INDENT;
 }
 
-/** `text` without its footnote references: for a heading's title in the outline and anchors. */
+/** `text` without its footnote references: for a heading's title in the outline and anchors. Code
+ *  spans and escaped brackets are kept: they are not references. */
 export function stripReferences(text: string): string {
-  return text.replace(/(?<!\[)\[\^[^\s\]]+\]/g, "").replace(/[ \t]{2,}/g, " ");
+  return text
+    .replace(/(`+)[^`]*?\1|(?<![[\\])\[\^[^\s\]]+\]/g, (m) => (m.startsWith("`") ? m : ""))
+    .replace(/[ \t]{2,}/g, " ");
 }
 
 /** Every label written in `text`, as keys, by a plain scan (no parse): what Insert footnote falls
@@ -88,11 +112,13 @@ export function writtenLabels(text: string): Set<string> {
 export function endsWithDefinition(text: string): boolean {
   const lines = text.split("\n");
   for (let i = lines.length - 1; i >= 0; i--) {
-    const body = lines[i]!.replace(/^[ >]+/, "");
+    // The quote's own marks (`>` and the one space after each) go; what is left is the line in the
+    // quote's block, whose indent is what continues a definition.
+    const body = lines[i]!.slice(/^(?: {0,3}>[ ]?)*/.exec(lines[i]!)![0].length);
     if (body.trim() === "") continue;
-    const indent = lines[i]!.length - lines[i]!.trimStart().length;
+    const indent = body.length - body.trimStart().length;
     if (continuesDefinition(indent, false)) continue;
-    return matchDefinitionStart(body) !== null;
+    return matchDefinitionStart(body.trimStart()) !== null;
   }
   return false;
 }

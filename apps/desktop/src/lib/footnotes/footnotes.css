@@ -131,6 +131,7 @@
 .cm-tooltip-footnote {
   max-height: 240px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 8px 10px;
   font-size: 13px;
   line-height: 1.4;

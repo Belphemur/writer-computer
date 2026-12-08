@@ -5,10 +5,10 @@
 import { afterEach, describe, expect, test, vi } from "vite-plus/test";
 import { EditorSelection, EditorState } from "@codemirror/state";
 import { markdown } from "@codemirror/lang-markdown";
-import { syntaxTree } from "@codemirror/language";
+import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import { history, undo } from "@codemirror/commands";
 import { EditorView } from "@codemirror/view";
-import { GFM } from "@lezer/markdown";
+import { GFM, parser } from "@lezer/markdown";
 import {
   defaultHideExtensions,
   prosemarkMarkdownSyntaxExtensions,
@@ -32,6 +32,7 @@ import {
   runEditorCommand,
 } from "../src/components/editor-area/markdown-formatting";
 import { insertFootnoteSpec } from "../src/lib/footnotes/insert";
+import { footnoteMarkdownSyntaxExtension } from "../src/lib/prosemark-core/markdown/footnotes";
 import { scanFootnotes } from "../src/lib/footnotes/scan";
 import { katexLibrary } from "../src/components/editor-area/katex-loader";
 import { withFullParse } from "./helpers/parsed-state";
@@ -122,6 +123,25 @@ describe("the parse", () => {
     const definition = items[2]!;
     // the continuation line belongs to the definition
     expect(view.state.sliceDoc(definition.from, definition.to)).toBe("[^1]: text\n\n    second");
+  });
+
+  test("a deeply nested inline footnote does not exhaust the stack and does not nest", () => {
+    const depth = 10_000;
+    const view = mount(`a ${"^[".repeat(depth)}x${"]".repeat(depth)}`);
+    const items = scanFootnotes(view.state);
+    expect(items.map((i) => i.kind)).toEqual(["inline"]);
+    let inlines = 0;
+    syntaxTree(view.state).iterate({
+      enter: (n) => void (n.name === "InlineFootnote" && inlines++),
+    });
+    expect(inlines).toBe(1);
+  });
+
+  test("a paragraph of unfinished `^[` is parsed in linear time", () => {
+    const started = performance.now();
+    parser.configure([GFM, footnoteMarkdownSyntaxExtension]).parse("^[a ".repeat(20_000));
+    // quadratic rescans took seconds; the margin is for a loaded runner
+    expect(performance.now() - started).toBeLessThan(1000);
   });
 
   test("`[^1]` in code, math, a wiki link or with a space in the label is not a footnote", () => {
@@ -460,12 +480,31 @@ describe("footnote text", () => {
     expect(text.textContent).toContain("*star*");
   });
 
+  test("an entity shows the character it stands for", () => {
+    const view = mount("A[^1].\n\n[^1]: a &amp; b &lt;i&gt; &#x41; &copy;");
+    const text = entries(view)[0]!.querySelector(".cm-footnote-text")!;
+    expect(text.textContent).toContain("a & b <i> A &copy;"); // an unknown name stays as written
+    expect(text.querySelector("i")).toBeNull();
+  });
+
   test("math shows its source until KaTeX is in, then the render", async () => {
     const view = mount("A[^1].\n\n[^1]: area $x^2$");
     const math = entries(view)[0]!.querySelector<HTMLElement>(".cm-footnote-math")!;
     await katexLibrary.load();
     await vi.waitFor(() => expect(math.querySelector(".katex")).not.toBeNull());
     expect(math.classList.contains("cm-math-pending")).toBe(false);
+  });
+});
+
+describe("the Footnotes section after an edit", () => {
+  test("an aside turned into a definition with the same text is rendered as the definition", () => {
+    const view = mount("A^[1. item]");
+    expect(entries(view)[0]!.querySelector(".cm-footnote-raw")).toBeNull();
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: "A[^1]\n\n[^1]: 1. item" },
+    });
+    // the definition's list is shown as its source text (a raw block), not the aside's inline text
+    expect(entries(view)[0]!.querySelector(".cm-footnote-raw")).not.toBeNull();
   });
 });
 
@@ -541,6 +580,18 @@ describe("a note that is only partly parsed", () => {
     // `[^1]` and `[^2]` are written (the second only past the parsed part)
     expect(spec.changes[0]!.insert).toBe("[^3]");
     expect(spec.changes[1]!.insert).toContain("[^3]: ");
+  });
+
+  test("Insert footnote uses the tree that finished in time, not the state's partial one", () => {
+    const state = longState();
+    expect(syntaxTree(state).length).toBeLessThan(state.doc.length);
+    // the parse completes (in the parse context) but the state keeps its partial tree
+    ensureSyntaxTree(state, state.doc.length, 60_000);
+    expect(syntaxTree(state).length).toBeLessThan(state.doc.length);
+    const spec = insertFootnoteSpec(state) as unknown as { changes: { insert: string }[] };
+    expect(spec.changes[0]!.insert).toBe("[^3]");
+    // the note ends with a definition (on its own line), so no blank line is added before the new one
+    expect(spec.changes[1]!.insert).toBe("[^3]: ");
   });
 
   test("a reference whose definition may be in the unparsed part is pending, not broken", () => {

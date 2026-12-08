@@ -11,6 +11,7 @@ import { katexLibrary } from "@/components/editor-area/katex-loader";
 import { wikiLinkElement } from "@/components/editor-area/wiki-link-extension";
 import { editorNotePath } from "@/lib/editor-views";
 import { RENDERED_LINK_CLASS, TAG_PILL_CLASS } from "@/lib/link-dom";
+import { decodeMarkdownEntity } from "@/lib/markdown-entity";
 import { normalizeMarkdownDestination } from "@/lib/paths";
 import { scanLineTags } from "@/lib/tags";
 import { FOOTNOTE_MATH_CLASS, FOOTNOTE_RAW_CLASS, FOOTNOTE_TEXT_CLASS } from "./dom";
@@ -171,6 +172,7 @@ const HANDLERS: Record<string, Handler> = {
     out.append(el);
   },
   Escape: (ctx, node, out) => out.append(text(ctx, node.from + 1, node.to)),
+  Entity: (ctx, node, out) => out.append(decodeMarkdownEntity(text(ctx, node.from, node.to))),
   HardBreak: (_ctx, _node, out) => out.append(document.createElement("br")),
   Math: (ctx, node, out) => {
     const formula = node.getChild("MathFormula");

@@ -8,7 +8,8 @@
 
 ## Check in a real window
 
-Done in code and tested (Rust and jsdom). Not yet seen in a running app. One line per feature: try these.
+- Footnotes: editing a footnote's source from the end section (`editSource`, `scrollIntoView: true`) lands the caret clear of the editor's top fade; the hover card's scroll stays inside the card (`overscroll-behavior: contain`).
+  Done in code and tested (Rust and jsdom). Not yet seen in a running app. One line per feature: try these.
 
 **Agent**
 
@@ -73,6 +74,7 @@ Done in code and tested (Rust and jsdom). Not yet seen in a running app. One lin
 
 ## Up Next
 
+- Footnotes, review follow-ups from PR #38 ([spec](SPECs/footnotes-spec.md)): Insert footnote writes literally inside inline code, an unclosed fence or a definition's text (Obsidian does the same); decide whether it should refuse with a notice instead.
 - Review: existing `Archive/` folders are now left out of search by default (decided in auto mode, review)
 
 **Worth doing next (ranked)**

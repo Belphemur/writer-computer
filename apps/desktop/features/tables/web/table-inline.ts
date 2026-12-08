@@ -9,6 +9,7 @@ import {
 } from "@lezer/markdown";
 import * as emoji from "node-emoji";
 import { prosemarkMarkdownSyntaxExtensions } from "@/lib/prosemark-core/main";
+import { decodeMarkdownEntity } from "@/lib/markdown-entity";
 import { parseWikiLink } from "@/lib/wiki-links";
 import { RENDERED_LINK_CLASS, WIKI_LINK_CLASS } from "@/lib/link-dom";
 
@@ -90,37 +91,6 @@ function pushNodes(nodes: TableCellInlineNode[], next: TableCellInlineNode[]) {
     } else {
       nodes.push(node);
     }
-  }
-}
-
-function decodeMarkdownEntity(entity: string): string {
-  const fromCodePoint = (codePoint: number): string =>
-    Number.isInteger(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff
-      ? String.fromCodePoint(codePoint)
-      : entity;
-
-  if (entity.startsWith("&#x") || entity.startsWith("&#X")) {
-    return fromCodePoint(Number.parseInt(entity.slice(3, -1), 16));
-  }
-  if (entity.startsWith("&#")) {
-    return fromCodePoint(Number.parseInt(entity.slice(2, -1), 10));
-  }
-
-  switch (entity) {
-    case "&amp;":
-      return "&";
-    case "&apos;":
-      return "'";
-    case "&gt;":
-      return ">";
-    case "&lt;":
-      return "<";
-    case "&nbsp;":
-      return "\u00a0";
-    case "&quot;":
-      return '"';
-    default:
-      return entity;
   }
 }
 

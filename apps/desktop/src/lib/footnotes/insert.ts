@@ -17,8 +17,10 @@ const PARSE_BUDGET_MS = 50;
  *  partial tree must not let a label be used twice. */
 function readNote(state: EditorState, lastContentEnd: number) {
   const { doc } = state;
-  if (ensureSyntaxTree(state, doc.length, PARSE_BUDGET_MS)) {
-    const model = footnoteModelOf(state);
+  // The tree it returns, not the state's: that one can still stop short of the end.
+  const tree = ensureSyntaxTree(state, doc.length, PARSE_BUDGET_MS);
+  if (tree) {
+    const model = footnoteModelOf(state, tree);
     return {
       labels: model.labels,
       endsWithDefinition: definitionsOf(model).some((d) => d.to === lastContentEnd),

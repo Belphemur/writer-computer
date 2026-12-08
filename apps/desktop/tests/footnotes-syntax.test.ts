@@ -7,6 +7,8 @@ import {
   endsWithDefinition,
   labelKey,
   matchDefinitionStart,
+  bracketPairs,
+  matchInlineFootnoteAt,
   matchInlineFootnoteAtStart,
   matchReferenceAtStart,
   stripReferences,
@@ -56,6 +58,15 @@ describe("inline footnotes", () => {
   test.each(["^[]", "^[open", "^x", "[^x]", "^[a [b]"])("%j is not one", (src) =>
     expect(matchInlineFootnoteAtStart(src)).toBeNull(),
   );
+
+  test("a precomputed bracket table gives the same answer at any position", () => {
+    const src = "x ^[a [b] c] y ^[open ^[late] z";
+    const pairs = bracketPairs(src);
+    expect(matchInlineFootnoteAt(src, 2, pairs)).toEqual({ length: 10 });
+    expect(matchInlineFootnoteAt(src, 15, pairs)).toBeNull(); // never closes
+    expect(matchInlineFootnoteAt(src, 22, pairs)).toEqual({ length: 7 }); // the later one does
+    expect(matchInlineFootnoteAt(src, 2)).toEqual(matchInlineFootnoteAt(src, 2, pairs));
+  });
 });
 
 test("labels match case-insensitively after trimming", () => {
@@ -201,6 +212,12 @@ describe("plain-text reads", () => {
     expect(stripReferences("A [[^b]] stays [^x y]")).toBe("A [[^b]] stays [^x y]");
   });
 
+  test("a code span or an escaped bracket in a title is not a reference", () => {
+    expect(stripReferences("Syntax `[^id]` here")).toBe("Syntax `[^id]` here");
+    expect(stripReferences("Syntax \\[^id] here")).toBe("Syntax \\[^id] here");
+    expect(stripReferences("`a` real[^1] `b`")).toBe("`a` real `b`");
+  });
+
   test("a heading in the outline has no footnote label", () => {
     const [h] = parseDocumentHeadings("# Title[^1] now\n\n[^1]: x\n", {
       maxDepth: 6,
@@ -217,6 +234,8 @@ describe("plain-text reads", () => {
     expect(endsWithDefinition("a[^1]\n\n[^1]: x\n")).toBe(true);
     expect(endsWithDefinition("a[^1]\n\n[^1]: x\n\n    more\n\n")).toBe(true);
     expect(endsWithDefinition("> [^1]: x")).toBe(true);
+    expect(endsWithDefinition("> [^1]: x\n>     more")).toBe(true); // indent past the quote mark
+    expect(endsWithDefinition("> [^1]: x\n>  after")).toBe(false); // one column: a new paragraph
     expect(endsWithDefinition("[^1]: x\n\nafter\n")).toBe(false);
     expect(endsWithDefinition("")).toBe(false);
   });

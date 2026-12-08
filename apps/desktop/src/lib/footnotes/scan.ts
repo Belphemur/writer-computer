@@ -3,7 +3,7 @@
 // other reader scans text with `syntax.ts` and feeds the same model.
 import { syntaxTree } from "@codemirror/language";
 import type { EditorState } from "@codemirror/state";
-import type { SyntaxNode } from "@lezer/common";
+import type { SyntaxNode, Tree } from "@lezer/common";
 import { buildFootnoteModel, type FootnoteItem, type FootnoteModel } from "./model";
 
 /** Where a definition's text starts: its first block, or just after `[^label]: ` when it has none. */
@@ -18,10 +18,10 @@ function definitionTextFrom(node: SyntaxNode): number {
 
 /** Every reference, inline footnote and definition in the note, in document order. Footnotes inside
  *  a footnote's own text are not listed (a footnote does not nest). */
-export function scanFootnotes(state: EditorState): FootnoteItem[] {
+export function scanFootnotes(state: EditorState, tree: Tree = syntaxTree(state)): FootnoteItem[] {
   const { doc } = state;
   const items: FootnoteItem[] = [];
-  syntaxTree(state).iterate({
+  tree.iterate({
     enter(ref) {
       switch (ref.name) {
         case "FootnoteReference": {
@@ -64,7 +64,8 @@ export function scanFootnotes(state: EditorState): FootnoteItem[] {
   return items;
 }
 
-/** The footnote model of the note in `state`. */
-export function footnoteModelOf(state: EditorState): FootnoteModel {
-  return buildFootnoteModel(scanFootnotes(state));
+/** The footnote model of the note in `state`, from `tree` when the caller holds a newer one than
+ *  the state's (`ensureSyntaxTree` returns it without storing it). */
+export function footnoteModelOf(state: EditorState, tree?: Tree): FootnoteModel {
+  return buildFootnoteModel(scanFootnotes(state, tree));
 }

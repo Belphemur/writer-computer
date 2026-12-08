@@ -3,7 +3,8 @@ import {
   continuesDefinition,
   DEFINITION_INDENT,
   matchDefinitionStart,
-  matchInlineFootnoteAtStart,
+  bracketPairs,
+  matchInlineFootnoteAt,
   matchReferenceAtStart,
 } from "@/lib/footnotes/syntax";
 
@@ -63,20 +64,37 @@ function parseReference(cx: InlineContext, next: number, pos: number): number {
   );
 }
 
+// The text and bracket pairs of each inline context, computed on first use (once per paragraph).
+const bracketsOf = new WeakMap<InlineContext, { src: string; pairs: Map<number, number> }>();
+// Set while an inline footnote's own text is parsed: a footnote does not nest, so `^[` inside one
+// is text (and a deeply nested note cannot recurse the parser out of stack).
+let inInlineFootnote = false;
+
 function parseInlineFootnote(cx: InlineContext, next: number, pos: number): number {
+  if (inInlineFootnote) return -1;
   if (next !== CARET || cx.char(pos + 1) !== OPEN_BRACKET) return -1;
-  const match = matchInlineFootnoteAtStart(cx.slice(pos, cx.end));
+  let brackets = bracketsOf.get(cx);
+  if (!brackets) {
+    const src = cx.slice(cx.offset, cx.end);
+    bracketsOf.set(cx, (brackets = { src, pairs: bracketPairs(src) }));
+  }
+  const match = matchInlineFootnoteAt(brackets.src, pos - cx.offset, brackets.pairs);
   if (!match) return -1;
   const end = pos + match.length;
-  return cx.addElement(
-    cx.elt("InlineFootnote", pos, end, [
-      cx.elt("FootnoteMark", pos, pos + 2),
-      // The text is inline Markdown of its own: parsed here so its marks, links and code are
-      // nodes like anywhere else.
-      ...cx.parser.parseInline(cx.slice(pos + 2, end - 1), pos + 2),
-      cx.elt("FootnoteMark", end - 1, end),
-    ]),
-  );
+  inInlineFootnote = true;
+  try {
+    return cx.addElement(
+      cx.elt("InlineFootnote", pos, end, [
+        cx.elt("FootnoteMark", pos, pos + 2),
+        // The text is inline Markdown of its own: parsed here so its marks, links and code are
+        // nodes like anywhere else.
+        ...cx.parser.parseInline(cx.slice(pos + 2, end - 1), pos + 2),
+        cx.elt("FootnoteMark", end - 1, end),
+      ]),
+    );
+  } finally {
+    inInlineFootnote = false;
+  }
 }
 
 /** Footnote references, inline footnotes and definitions. */
