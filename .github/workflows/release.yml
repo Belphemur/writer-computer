@@ -30,10 +30,10 @@ jobs:
       version: ${{ steps.check.outputs.version }}
       prerelease: ${{ steps.check.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: lts/*
       - name: Tag matches the version files
@@ -58,7 +58,7 @@ jobs:
             echo "::error::The secret TAURI_SIGNING_PRIVATE_KEY is not set: the updater artifacts cannot be signed."
             exit 1
           fi
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-notes
           path: release-notes.md
@@ -76,7 +76,7 @@ jobs:
           - { platform: darwin-aarch64, os: macos-latest }
           - { platform: linux-x86_64, os: ubuntu-26.04 }
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-writer
       - name: macOS signing mode
         if: runner.os == 'macOS'
@@ -133,7 +133,7 @@ jobs:
       - name: Collect the assets
         # The tag tells collect to skip prerelease-only assets (the pacman package) on a -rc run.
         run: node scripts/release.mjs collect --platform "${{ matrix.platform }}" --out release-assets --tag "$GITHUB_REF_NAME"
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: assets-${{ matrix.platform }}
           path: release-assets
@@ -147,16 +147,16 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-node@v7.2.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: lts/*
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: assets-*
           path: release-assets
           merge-multiple: true
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-notes
       - name: Merge latest.json
