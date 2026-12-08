@@ -24,7 +24,7 @@ The repo defaults to `Belphemur/writer-computer` (`--repo owner/name` otherwise)
 
 ## Steps
 
-1. **Get the bot reviews.** Qodo reviews every PR on its own. CodeRabbit does not: the repo has fewer than 10 stars, so its comment says "does not receive automatic reviews". Run `trigger <pr>` once the PR is open and after every push you want reviewed, then `wait <pr> --after N` with the count `trigger` printed (default timeout 20 minutes). A CodeRabbit comment about a rate limit or a failed run means no review is coming: say so in the report instead of waiting again. Also `wait <pr> --bot qodo` when Qodo has not posted yet. Handle both bots' threads in the steps below.
+1. **Get the bot reviews.** Qodo reviews every PR on its own. CodeRabbit does not: the repo has fewer than 10 stars, so its comment says "does not receive automatic reviews". Run `trigger <pr>` once the PR is open and after every push you want reviewed, then `wait <pr> --after N` with the count `trigger` printed (default timeout 20 minutes). A CodeRabbit comment about a rate limit ("Review limit reached", the free OSS quota) means no review is coming: `wait` stops at once and prints it. Go on with the other bot's review, say so in the report and in the PR, and do not wait for the reset unless the maintainer asks. Also `wait <pr> --bot qodo` when Qodo has not posted yet. Handle both bots' threads in the steps below.
 2. **Read everything.** `threads <pr> --full`. Note the PR's branch and its worktree (`git worktree list`); fixes go there, never in the main checkout unless the branch lives there.
 3. **Assess each thread** before writing anything. For each one, decide:
    - **Real**: you can show the failure (a test that fails, a code path you traced, the library source). Fix it.

@@ -251,6 +251,22 @@ def bot_activity(repo: str, pr: int, login: str) -> tuple[int, str | None]:
     return len(mine), (mine[-1].get("submittedAt") if mine else None)
 
 
+def bot_limit_notice(repo: str, pr: int, login: str) -> str | None:
+    """The bot's own "limit reached" line, when its latest PR comment says no review is coming."""
+    done = subprocess.run(
+        ["gh", "pr", "view", str(pr), "-R", repo, "--json", "comments"],
+        capture_output=True, text=True, check=True,
+    )
+    mine = [c for c in json.loads(done.stdout)["comments"] if (c.get("author") or {}).get("login") == login]
+    if not mine:
+        return None
+    text = readable(mine[-1]["body"], full=True)
+    if not re.search(r"review limit reached|rate limit", text, re.I):
+        return None
+    when = re.search(r"next included review available in [^.\n]*", text, re.I)
+    return when.group(0) if when else "review limit reached"
+
+
 def cmd_trigger(args: argparse.Namespace) -> None:
     """Ask CodeRabbit for a review. The repo has fewer than 10 stars, so it never reviews on its own."""
     done = subprocess.run(
@@ -275,6 +291,9 @@ def cmd_wait(args: argparse.Namespace) -> None:
         if count > args.after:
             print(f"{login}: review {count} on #{args.pr} at {at}")
             return
+        limit = bot_limit_notice(args.repo, args.pr, login)
+        if limit:
+            sys.exit(f"{login} will not review #{args.pr} now: {limit}")
         if time.monotonic() > deadline:
             sys.exit(f"{login} posted no new review on #{args.pr} within {args.timeout}s "
                      f"({count} so far); check its PR comment for a rate limit or error")
