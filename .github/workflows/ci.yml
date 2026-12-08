@@ -25,7 +25,7 @@ env:
 
 jobs:
   # Every check is its own job so they run side by side and the run takes as long as the slowest
-  # one (the Linux bundles). Measured on the Linux runner (run 48089369801): vp check is seconds,
+  # one (the Linux bundles, when a change needs them). Measured on the Linux runner (run 48089369801): vp check is seconds,
   # vp test 5.5 min (sharded below), cargo test 7.5 min, the two clippy passes 3 min, the e2e
   # secrets test 1.7 min. clippy and cargo test build different artifacts (check metadata against
   # test binaries), so one job with `cargo test --no-run` would save nothing: they stay two jobs.
@@ -116,10 +116,42 @@ jobs:
       APPIMAGE_EXTRACT_AND_RUN: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # A pull request builds the bundles only when it changes what packaging depends on; every
+      # push to the release branch builds them, so a break a skipped PR let in is found before the
+      # release tag. The job always runs (it is in the gate's `needs`): a skip is a green job with
+      # its steps skipped. Packaging depends on: Rust dependencies (the glibc floor, the bundler),
+      # the Tauri and build config, the bundle icons, the Linux package scripts, the Tauri CLI
+      # (apps/desktop/package.json, pnpm-lock.yaml), release.json (the glibc floor), the Linux
+      # build packages, the release script, the setup action and the workflows. The pattern is
+      # pinned by apps/desktop/tests/release-script.test.ts. The production frontend build is not one: the e2e job
+      # builds it on every run.
+      - name: Does this change touch packaging?
+        id: paths
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT" != "pull_request" ]; then
+            echo "bundle=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE"
+          # --no-renames: a moved file is a deletion and an addition, so its old path is seen too
+          changed=$(git diff --no-renames --name-only "$BASE" HEAD)
+          pattern='(^|/)Cargo\.(toml|lock)$|^apps/desktop/src-tauri/(tauri[^/]*\.json|build\.rs|icons/|linux/)|^apps/desktop/(package\.json|shared/release\.json)$|^pnpm-lock\.yaml$|^scripts/(linux-build-deps\.txt|release\.mjs)$|^\.github/(workflows/(ci|release)\.yml|actions/)'
+          if hits=$(grep -E "$pattern" <<< "$changed"); then
+            echo "bundle=true" >> "$GITHUB_OUTPUT"
+            echo "packaging inputs changed:"; echo "$hits"
+          else
+            echo "bundle=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::no packaging input changed: the Linux bundles are built on the push to the release branch"
+          fi
       - uses: ./.github/actions/setup-writer
+        if: steps.paths.outputs.bundle == 'true'
       - name: Bundles (AppImage, deb, rpm)
+        if: steps.paths.outputs.bundle == 'true'
         run: pnpm --filter desktop exec tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'
       - name: The packages link the writer command
+        if: steps.paths.outputs.bundle == 'true'
         # Each listing goes to a file first so a failure prints what the package really holds.
         # tauri-bundler tars the data folder with paths relative to it (`usr/bin/writer-desktop`,
         # no `./`), so the deb listing may or may not carry a `./` prefix: both are accepted.
@@ -147,6 +179,7 @@ jobs:
             exit 1
           fi
       - name: The Linux binary's glibc floor
+        if: steps.paths.outputs.bundle == 'true'
         run: node scripts/release.mjs glibc --binary apps/desktop/src-tauri/target/release/writer-desktop
 
   # The e2e smoke runs against the real WebKitGTK under a virtual display, on its own debug
