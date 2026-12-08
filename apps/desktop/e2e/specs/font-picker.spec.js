@@ -12,19 +12,27 @@ describe("Settings font selects", function () {
       .waitForExist({ timeout: 3_000 })
       .catch(() => false);
     if (!workspaceRestored) {
-      await browser.executeAsync((path, done) => {
-        window.__TAURI_INTERNALS__
-          .invoke("open_workspace", { path })
-          .then(() => done(null))
-          .catch((error) => done(error && error.message ? error.message : String(error)));
+      await browser.execute(async (path) => {
+        try {
+          await window.__TAURI_INTERNALS__.invoke("open_workspace", { path });
+          return null;
+        } catch (error) {
+          return error && error.message ? error.message : String(error);
+        }
       }, E2E_WORKSPACE);
     }
 
-    await browser.executeAsync((value, done) => {
-      window.__TAURI_INTERNALS__
-        .invoke("set_setting", { key: "fonts.mono", value, scope: "global" })
-        .then(() => done(null))
-        .catch((error) => done(error && error.message ? error.message : String(error)));
+    await browser.execute(async (value) => {
+      try {
+        await window.__TAURI_INTERNALS__.invoke("set_setting", {
+          key: "fonts.mono",
+          value,
+          scope: "global",
+        });
+        return null;
+      } catch (error) {
+        return error && error.message ? error.message : String(error);
+      }
     }, INITIAL_STACK);
     await browser.refresh();
     await $('button[aria-label="Hide sidebar"]').waitForExist({ timeout: 15_000 });
@@ -144,13 +152,12 @@ describe("Settings font selects", function () {
     let persisted;
     await browser.waitUntil(
       async () => {
-        persisted = await browser.executeAsync((key, done) => {
-          window.__TAURI_INTERNALS__
-            .invoke("get_setting", { key })
-            .then((value) => done(value))
-            .catch((error) =>
-              done(`ERROR: ${error && error.message ? error.message : String(error)}`),
-            );
+        persisted = await browser.execute(async (key) => {
+          try {
+            return await window.__TAURI_INTERNALS__.invoke("get_setting", { key });
+          } catch (error) {
+            return `ERROR: ${error && error.message ? error.message : String(error)}`;
+          }
         }, "fonts.mono");
         return persisted === SELECTED_STACK;
       },

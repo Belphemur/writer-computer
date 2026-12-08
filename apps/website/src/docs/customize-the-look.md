@@ -38,16 +38,16 @@ Each lists the fonts installed on your computer. A font you install while Writer
 
 In the **Editor** section:
 
-| Setting       | Range               | Default |
-| ------------- | ------------------- | ------- |
-| Font Size     | any size, in pixels | 16      |
-| Zoom          | 50 to 300%          | 100%    |
-| Line Height   | any multiplier      | 1.875   |
-| Content Width | 480 to 1600 pixels  | 734     |
+| Setting     | Range                        | Default  |
+| ----------- | ---------------------------- | -------- |
+| Font Size   | any size, in pixels          | 16       |
+| Zoom        | 50 to 300%                   | 100%     |
+| Line Height | any multiplier               | 1.875    |
+| Line Width  | readable, wide, full, custom | readable |
 
 **Zoom** scales the text of your notes on top of Font Size; the sidebar, tabs and status bar keep their size. ⌘= zooms in, ⌘- zooms out and ⌘0 goes back to 100%, stepping through 50, 60, 70, 80, 90, 100, 110, 125, 150, 175, 200, 250 and 300%. The command palette has **Zoom In**, **Zoom Out** and **Reset Zoom** too. Zoom applies to every window.
 
-**Content Width** is the widest the column of text gets; on a narrower window it fits the window.
+**Line Width** is how wide the column of text gets, in characters, so it grows with Font Size and Zoom: readable is about 80, wide about 120, full fills the window, and custom takes 40 to 240 characters. On a narrower window the column fits the window.
 
 ## Sidebar and status bar
 

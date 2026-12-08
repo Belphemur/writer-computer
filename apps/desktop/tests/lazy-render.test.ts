@@ -12,6 +12,10 @@ const { katexLibrary } = await import("@/components/editor-area/katex-loader");
 const { peleLibrary } = await import("@/components/editor-area/pele-loader");
 const { lazyLibrary } = await import("@/lib/lazy-library");
 
+import { allowColdImports, waitLoaded } from "@tests/helpers/cold-import";
+
+allowColdImports();
+
 describe("math before KaTeX has loaded", () => {
   test("a widget shows its source, then swaps in the render in place", async () => {
     const { __testMathDecorations } = await import("@/components/editor-area/math-decorations");
@@ -21,7 +25,7 @@ describe("math before KaTeX has loaded", () => {
     const span = widget.toDOM({ requestMeasure } as never);
     expect(span.classList.contains("cm-math-pending")).toBe(true);
     expect(span.textContent).toBe("$y^3$");
-    await vi.waitFor(() => expect(span.innerHTML).toContain("katex"));
+    await waitLoaded(() => expect(span.innerHTML).toContain("katex"));
     expect(span.classList.contains("cm-math-pending")).toBe(false);
     expect(requestMeasure).toHaveBeenCalledOnce();
   });

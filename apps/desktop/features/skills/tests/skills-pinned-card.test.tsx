@@ -4,7 +4,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), convertFileSrc: (p: string) => p }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}), emit: vi.fn() }));
@@ -33,6 +33,14 @@ import {
 } from "@features/agent/web/lib/reduce";
 import type { AgentEvent } from "@features/agent/web/lib/events";
 import skills from "../web/index";
+import { allowColdImports } from "@tests/helpers/cold-import";
+
+// The feature loads its card with `import()`; on a cold transform cache (every CI run) that first
+// load outlasts `mount`'s short settle, so load it once before any test mounts.
+allowColdImports();
+beforeAll(async () => {
+  await import("../web/components/skill-cards");
+});
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

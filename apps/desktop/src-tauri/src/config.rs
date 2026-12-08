@@ -253,7 +253,17 @@ pub struct SettingDef {
     /// The OS family the setting applies to; Settings lists it there only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<SettingPlatform>,
+    /// Show the row only while another setting has this value (Settings hides it otherwise).
+    #[serde(rename = "showWhen", default, skip_serializing_if = "Option::is_none")]
+    pub show_when: Option<SettingCondition>,
     pub default: ConfigValue,
+}
+
+/// `showWhen`: the key of another setting and the value that shows the row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingCondition {
+    pub key: String,
+    pub equals: ConfigValue,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -281,6 +291,10 @@ pub enum SettingScope {
 struct SettingsSchemaFile {
     settings: Vec<SettingDef>,
 }
+
+/// One character of the Line Width setting, in em of the editor font size: the factor in
+/// `App.css` (`--writer-editor-max-width`), which `tests/line-width.test.ts` pins.
+const CHAR_EM: f64 = 0.57;
 
 const SETTINGS_SCHEMA_JSON: &str = include_str!("../../shared/settings.schema.json");
 
@@ -442,6 +456,7 @@ impl Settings {
         settings.migrate_from_preferences(&global_config_dir)?;
         settings.migrate_theme_fonts()?;
         settings.migrate_editor_width()?;
+        settings.migrate_content_width()?;
         settings.migrate_agent_cheap_tier()?;
         settings.migrate_code_files_keys()?;
 
@@ -529,6 +544,51 @@ impl Settings {
             }
         }
         self.reset_global(OLD_KEY)
+    }
+
+    /// One-time migration: the pixel slider `editor.content-width` is now the Line Width setting in
+    /// characters (`editor.line-width`). The default 734px (or no value) is the new default;
+    /// 1600px, the old top end that stood for "fill the pane", is `full`; anything else becomes a
+    /// custom width of the same size at the current Font Size and Zoom. Unless the new key is
+    /// already set. The mode is written last and the old key dropped after it, so a failed write
+    /// leaves the old key for a later launch to retry.
+    fn migrate_content_width(&mut self) -> std::io::Result<()> {
+        const OLD_KEY: &str = "editor.content-width";
+        const MODE_KEY: &str = "editor.line-width";
+        const CUSTOM_KEY: &str = "editor.line-width-custom";
+        let Some(ConfigValue::Number(px)) = self.global.get(OLD_KEY).cloned() else {
+            return self.reset_global_if_set(OLD_KEY);
+        };
+        if !self.global.contains_key(MODE_KEY) {
+            if px >= 1600.0 {
+                self.set_global(MODE_KEY, ConfigValue::String("full".into()))?;
+            } else if px != 734.0 {
+                let number = |key: &str, fallback: f64| match self.get(key) {
+                    Some(ConfigValue::Number(n)) => *n,
+                    _ => fallback,
+                };
+                let em = number("editor.font-size", 16.0) * number("editor.zoom", 100.0) / 100.0;
+                let (min, max) = self.number_bounds(CUSTOM_KEY);
+                let chars = (px / (em * CHAR_EM)).round().clamp(min, max);
+                self.set_global(CUSTOM_KEY, ConfigValue::Number(chars))?;
+                self.set_global(MODE_KEY, ConfigValue::String("custom".into()))?;
+            }
+        }
+        self.reset_global(OLD_KEY)
+    }
+
+    fn reset_global_if_set(&mut self, key: &str) -> std::io::Result<()> {
+        if self.global.contains_key(key) {
+            self.reset_global(key)?;
+        }
+        Ok(())
+    }
+
+    /// The schema's `min`/`max` of a number setting.
+    fn number_bounds(&self, key: &str) -> (f64, f64) {
+        let def = settings_schema().into_iter().find(|d| d.key == key);
+        let def = def.expect("setting is in the schema");
+        (def.min.unwrap_or(f64::MIN), def.max.unwrap_or(f64::MAX))
     }
 
     /// One-time migration: the sub-agent model (`agent.subagent-model`) and the chat title model
@@ -951,6 +1011,93 @@ mod tests {
     }
 
     #[test]
+    fn test_content_width_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config");
+        let line_width = |raw: &str| {
+            std::fs::write(&config_path, raw).unwrap();
+            let settings = Settings::new(dir.path().to_path_buf()).unwrap();
+            let raw = std::fs::read_to_string(&config_path).unwrap();
+            assert!(!raw.contains("editor.content-width"));
+            (
+                settings.get("editor.line-width").cloned(),
+                settings.get("editor.line-width-custom").cloned(),
+            )
+        };
+
+        // The old default is the new default: nothing is written.
+        let (mode, _) = line_width("editor.content-width = 734\n");
+        assert_eq!(mode, settings_default("editor.line-width"));
+        // The old top end filled the pane.
+        let (mode, _) = line_width("editor.content-width = 1600\n");
+        assert_eq!(mode, Some(ConfigValue::String("full".into())));
+        // Anything else keeps its size in characters.
+        let (mode, chars) = line_width("editor.content-width = 912\n");
+        assert_eq!(mode, Some(ConfigValue::String("custom".into())));
+        assert_eq!(chars, Some(ConfigValue::Number(100.0)));
+        // The retry shape: the custom value landed, the mode did not.
+        let (mode, chars) =
+            line_width("editor.line-width-custom = 100\neditor.content-width = 912\n");
+        assert_eq!(mode, Some(ConfigValue::String("custom".into())));
+        assert_eq!(chars, Some(ConfigValue::Number(100.0)));
+        // The size is read at the user's font size and zoom: 1140px at 20px is 100 characters.
+        let (_, chars) = line_width("editor.font-size = 20\neditor.content-width = 1140\n");
+        assert_eq!(chars, Some(ConfigValue::Number(100.0)));
+        // A line width already chosen wins.
+        let (mode, _) = line_width("editor.line-width = wide\neditor.content-width = 912\n");
+        assert_eq!(mode, Some(ConfigValue::String("wide".into())));
+    }
+
+    /// What is wrong with a `showWhen` operand, judged against the setting it names: the web
+    /// compares with `===`, so the operand must be the target's own kind of value (an enum's
+    /// operand an option).
+    fn show_when_problem(target: &SettingDef, equals: &ConfigValue) -> Option<String> {
+        match (target.value_type.as_str(), equals) {
+            ("enum", ConfigValue::String(s)) => {
+                let options = target.options.as_deref().unwrap_or_default();
+                (!options.contains(s)).then(|| format!("{s} is not an option"))
+            }
+            ("boolean", ConfigValue::Bool(_)) | ("number", ConfigValue::Number(_)) => None,
+            (kind, _) => Some(format!("{equals:?} can never equal a {kind} setting")),
+        }
+    }
+
+    #[test]
+    fn show_when_names_a_real_setting_and_a_value_it_can_hold() {
+        let schema = settings_schema();
+        for def in schema.iter().filter(|d| d.show_when.is_some()) {
+            let cond = def.show_when.as_ref().unwrap();
+            let target = schema.iter().find(|d| d.key == cond.key);
+            let target =
+                target.unwrap_or_else(|| panic!("{} shows on unknown {}", def.key, cond.key));
+            if let Some(problem) = show_when_problem(target, &cond.equals) {
+                panic!("{}: {problem}", def.key);
+            }
+        }
+        assert!(schema.iter().any(|d| d.show_when.is_some()));
+    }
+
+    #[test]
+    fn show_when_rejects_an_operand_the_target_can_never_equal() {
+        let schema = settings_schema();
+        let width = schema
+            .iter()
+            .find(|d| d.key == "editor.line-width")
+            .unwrap();
+        assert!(show_when_problem(width, &ConfigValue::Number(80.0)).is_some());
+        assert!(show_when_problem(width, &ConfigValue::String("huge".into())).is_some());
+        assert!(show_when_problem(width, &ConfigValue::String("custom".into())).is_none());
+    }
+
+    fn settings_default(key: &str) -> Option<ConfigValue> {
+        Settings::new(tempfile::tempdir().unwrap().path().to_path_buf())
+            .unwrap()
+            .defaults
+            .get(key)
+            .cloned()
+    }
+
+    #[test]
     fn test_editor_width_migration() {
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join("config");
@@ -958,19 +1105,19 @@ mod tests {
         std::fs::write(&config_path, "appearance.editor-width = narrow\n").unwrap();
         let settings = Settings::new(dir.path().to_path_buf()).unwrap();
         assert_eq!(
-            settings.get("editor.content-width"),
-            Some(&ConfigValue::Number(720.0))
+            settings.get("editor.line-width-custom"),
+            Some(&ConfigValue::Number(79.0))
         );
         let raw = std::fs::read_to_string(&config_path).unwrap();
         assert!(!raw.contains("appearance.editor-width"));
         assert!(settings.get("appearance.editor-width").is_none());
 
-        // `full` maps onto the slider's top end.
+        // `full` maps onto the slider's top end, which is `full` line width.
         std::fs::write(&config_path, "appearance.editor-width = full\n").unwrap();
         let settings = Settings::new(dir.path().to_path_buf()).unwrap();
         assert_eq!(
-            settings.get("editor.content-width"),
-            Some(&ConfigValue::Number(1600.0))
+            settings.get("editor.line-width"),
+            Some(&ConfigValue::String("full".into()))
         );
 
         // An already-set new key wins; the old key is still removed.
@@ -981,8 +1128,8 @@ mod tests {
         .unwrap();
         let settings = Settings::new(dir.path().to_path_buf()).unwrap();
         assert_eq!(
-            settings.get("editor.content-width"),
-            Some(&ConfigValue::Number(900.0))
+            settings.get("editor.line-width-custom"),
+            Some(&ConfigValue::Number(99.0))
         );
         let raw = std::fs::read_to_string(&config_path).unwrap();
         assert!(!raw.contains("appearance.editor-width"));
@@ -991,8 +1138,8 @@ mod tests {
         std::fs::write(&config_path, "appearance.editor-width = wide\n").unwrap();
         let settings = Settings::new(dir.path().to_path_buf()).unwrap();
         assert_eq!(
-            settings.get("editor.content-width"),
-            settings.defaults.get("editor.content-width")
+            settings.get("editor.line-width"),
+            settings.defaults.get("editor.line-width")
         );
         let raw = std::fs::read_to_string(&config_path).unwrap();
         assert!(!raw.contains("appearance.editor-width"));

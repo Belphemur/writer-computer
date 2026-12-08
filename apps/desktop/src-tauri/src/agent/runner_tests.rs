@@ -4346,7 +4346,10 @@ fn a_steer_written_but_never_acknowledged_is_sent_again_once_to_the_replacing_pr
 
 #[test]
 fn a_burst_of_changes_is_one_restart() {
-    let mut h = Harness::new(&["ok-turn"], "normal");
+    // a debounce far longer than the burst takes to send, so a stalled runner cannot split it
+    let mut t = test_timing();
+    t.config_debounce = Duration::from_secs(2);
+    let mut h = Harness::with_timing(&["ok-turn"], "normal", t);
     first_turn(&mut h);
     for i in 0..5 {
         h.sessions.paths_changed(
@@ -4355,7 +4358,6 @@ fn a_burst_of_changes_is_one_restart() {
             vec![h.root.join(format!(".claude/skills/s{i}/SKILL.md"))],
             vec![],
         );
-        std::thread::sleep(Duration::from_millis(30));
     }
     reason(&mut h);
     h.wait_until("new process", || h.lines("argv.log").len() == 2);
