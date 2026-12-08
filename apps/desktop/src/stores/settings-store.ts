@@ -13,6 +13,11 @@ interface SettingsState {
   loadSettings: () => Promise<void>;
   getSetting: <K extends SettingKey>(key: K) => SettingsMap[K] | undefined;
   setSetting: (key: string, value: unknown, scope?: "global" | "workspace") => Promise<void>;
+  /** A draft: sets the value in memory and runs the side effects (the cssVar binding), queues no
+   *  disk write. A later `setSetting` for the key commits it; a draft that is never committed is
+   *  replaced by the next write's persisted value or by a reload. Not a write path: for a control
+   *  that changes a value many times a second (a pinch, a slider while it is dragged). */
+  previewSetting: (key: string, value: unknown) => void;
   resetSetting: (key: string, scope?: "global" | "workspace") => Promise<void>;
   /** Single entry point for hydrating settings from the backend. Sets
    *  `isLoaded`, replaces the store, and runs side effects (theme tokens,
@@ -43,13 +48,20 @@ interface SettingWriteQueue {
 // and CSS, but an older IPC write can never finish after a newer write.
 const settingWriteQueues = new Map<string, SettingWriteQueue>();
 
+// The persisted value a draft (`previewSetting`) started from, per key: the write queue a later
+// commit creates takes it as `lastPersisted`, so a failed write rolls back to the disk's value,
+// never to the draft.
+const draftBases = new Map<string, PersistedSettingValue>();
+
 function getWriteQueue(key: string, settings: Record<string, unknown>): SettingWriteQueue {
   const existing = settingWriteQueues.get(key);
   if (existing) return existing;
+  const base = draftBases.get(key);
+  draftBases.delete(key);
   const queue: SettingWriteQueue = {
     tail: Promise.resolve(),
     latestVersion: 0,
-    lastPersisted: {
+    lastPersisted: base ?? {
       exists: Object.prototype.hasOwnProperty.call(settings, key),
       value: settings[key],
     },
@@ -99,6 +111,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
 
   loadSettings: async () => {
     const settings = await tauri.getSettings();
+    draftBases.clear();
     set({ settings, isLoaded: true });
     applySettingsSideEffects(settings);
   },
@@ -161,6 +174,21 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     }
   },
 
+  previewSetting: (key: string, value: unknown) => {
+    const current = get().settings;
+    if (
+      Object.prototype.hasOwnProperty.call(current, key) &&
+      settingValuesEqual(current[key], value)
+    )
+      return;
+    // The first draft of a key with no write in flight remembers what is on disk.
+    if (!draftBases.has(key) && !settingWriteQueues.has(key)) {
+      draftBases.set(key, persistedValueFor(key, current));
+    }
+    set({ settings: { ...current, [key]: value } });
+    applySettingsSideEffects(get().settings);
+  },
+
   resetSetting: async (key: string, scope: "global" | "workspace" = "global") => {
     const queue = getWriteQueue(key, get().settings);
     const version = ++queue.latestVersion;
@@ -205,6 +233,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   },
 
   hydrateFromBackend: ({ settings }) => {
+    draftBases.clear();
     set({ settings, isLoaded: true });
     applySettingsSideEffects(settings);
   },

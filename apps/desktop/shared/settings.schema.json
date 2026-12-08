@@ -14,12 +14,12 @@
     {
       "key": "editor.zoom",
       "label": "Zoom",
-      "description": "Editor text zoom in percent, on top of Font Size. Cmd+= and Cmd+- step through presets; Cmd+0 returns to 100.",
+      "description": "Editor text zoom in percent, on top of Font Size. Pinch or Cmd+scroll zooms to any value; Cmd+= and Cmd+- step through presets; Cmd+0 returns to 100.",
       "category": "Editor",
       "type": "range",
       "min": 50,
       "max": 300,
-      "step": 5,
+      "step": 1,
       "scope": "global",
       "cssVar": "--writer-editor-zoom",
       "default": 100
@@ -91,6 +91,14 @@
       "key": "statusbar.show-paragraphs",
       "label": "Paragraphs",
       "description": "Show the paragraph count in the status bar",
+      "category": "Status Bar",
+      "type": "boolean",
+      "default": true
+    },
+    {
+      "key": "statusbar.show-zoom",
+      "label": "Zoom",
+      "description": "Show the note zoom in the status bar",
       "category": "Status Bar",
       "type": "boolean",
       "default": true

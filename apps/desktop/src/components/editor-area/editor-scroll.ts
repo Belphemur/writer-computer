@@ -13,9 +13,26 @@ export function findOuterScroller(root: HTMLElement): HTMLElement | null {
   return null;
 }
 
-/** Scroll `scroller` so the line block at `pos` lands at the top of the safe
- *  zone (below the fade mask). Uses the layout model, not `coordsAtPos`, so it
- *  works for positions outside the rendered viewport (see docs/editor.md). */
+/** Scroll `scroller` so the document height `docY` (a layout-model y, from the document's top)
+ *  lands `offset` px below the scroller's top. Uses the layout model, not `coordsAtPos`, so it
+ *  works outside the rendered viewport (see docs/editor.md). */
+export function scrollDocYToOffset(
+  view: EditorView,
+  scroller: HTMLElement,
+  docY: number,
+  offset: number,
+  behavior: ScrollBehavior,
+) {
+  const screenY = view.documentTop + docY;
+  const scrollerRect = scroller.getBoundingClientRect();
+  const delta = screenY - scrollerRect.top - offset;
+  const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  const next = Math.max(0, Math.min(scroller.scrollTop + delta, max));
+  scroller.scrollTo({ top: next, behavior });
+}
+
+/** Scroll `scroller` so the line block at `pos` lands at the top of the safe zone (below the
+ *  fade mask). */
 export function scrollPosToSafeTop(
   view: EditorView,
   scroller: HTMLElement,
@@ -23,10 +40,5 @@ export function scrollPosToSafeTop(
   behavior: ScrollBehavior,
 ) {
   const block = view.lineBlockAt(Math.min(pos, view.state.doc.length));
-  const screenY = view.documentTop + block.top;
-  const scrollerRect = scroller.getBoundingClientRect();
-  const delta = screenY - scrollerRect.top - EDITOR_SAFE_SCROLL_MARGIN;
-  const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-  const next = Math.max(0, Math.min(scroller.scrollTop + delta, max));
-  scroller.scrollTo({ top: next, behavior });
+  scrollDocYToOffset(view, scroller, block.top, EDITOR_SAFE_SCROLL_MARGIN, behavior);
 }
