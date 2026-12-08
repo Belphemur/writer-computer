@@ -29,9 +29,9 @@
 //!   confined to the vault (`.git`, `.obsidian`, a link out, outside), a shell call whose command
 //!   Writer has not seen, and the question tool. The shell gate still refuses what it refuses
 //!   (secrets, pip, offline curl) before this answer counts. Code Mode is a proper path again
-//!   (2026-12-07): Writer's own tools stay direct calls (`codemode: false` on its server entry),
-//!   a codemode-enabled server's tools arrive as inner calls of `execute` scripts and the risk
-//!   cards above hold there too. `dontAsk` is manual (decided with
+//!   (2026-12-07), Writer's own tools included (`codemode: true` on its server entry; direct
+//!   in a session that denies `execute`, like Plan): its tools arrive as inner calls of
+//!   `execute` scripts and the risk cards above hold there too. `dontAsk` is manual (decided with
 //!   the user, 2026-11-24; `auto` and codemode: 2026-11-30, widened 2026-12-07).
 
 use super::adapter::OpencodeAdapter;
@@ -426,8 +426,8 @@ impl Policy for ModePolicy {
     ///    script, in every mode but Plan (the chat's, or a writing role's), unless it sets the
     ///    tool's destructive flag; a call of any other server is a card;
     /// 3. in `auto`, any **inner call of a codemode script**, whatever server (same askers);
-    ///    Code Mode is allowed again (2026-12-07): Writer's tools stay direct, a
-    ///    codemode-enabled server's arrive this way, and the risk cards above hold in a script;
+    ///    Code Mode is allowed again (2026-12-07), Writer's tools included: they arrive this
+    ///    way too, and the risk cards above hold in a script;
     /// 4. over `effective(mode)`. Accept-edits (and `auto`): the chat's own edit and a writing
     ///    sub-agent's edit are answered when `confined_edit` (so `.obsidian`, `.git` and anything
     ///    outside the vault always get a card); direct shell and web never **here**. Manual: only

@@ -72,11 +72,11 @@ fn launch_label() -> &'static str {
 
 /// Writer's MCP server for OpenCode (ADR 2026-11-19): OpenCode names a server's tool
 /// `<server>_<tool>` (the table's `mcp.prefix`), takes the server in its config file under
-/// `mcp.servers` (a fragment the config builder merges), with codemode off (U4 amended
-/// 2026-12-04: the model wrapped single reads and edits in scripts, chained nothing and spent
-/// more tokens; kept 2026-12-07 when Code Mode returned for the other servers and the core
-/// catalog: Writer's tools stay direct `writer_<tool>` calls), and lets a tool run without a
-/// prompt through an allow rule of that name. The config also denies the ungated tool
+/// `mcp.servers` (a fragment the config builder merges), with codemode on (2026-12-07: Code
+/// Mode is a proper path for Writer's tools too, nested in the pane; U4's token observation of
+/// 2026-12-04 stands as the accepted cost, and a session that denies `execute` — Plan, a
+/// read-only role — gets these tools listed direct instead, per OpenCode), and lets a tool run
+/// without a prompt through an allow rule of that name. The config also denies the ungated tool
 /// (`config::deny_ungated`: `opencode_worktree_create` runs the project's start command with no
 /// permission assert of its own). A user-enabled MCP server keeps its own codemode setting:
 /// on, its tools are inner calls of `execute` scripts; off, direct calls — both paths are
@@ -100,9 +100,9 @@ impl ToolsAdapter for OpencodeAdapter {
             json!({
                 "mcp": {"servers": {mcp::SERVER_NAME: {
                     "type": "local",
-                    // Writer's tools stay direct calls (`writer_<tool>`); Code Mode is for
-                    // codemode-enabled servers and the core catalog (2026-12-07).
-                    "codemode": false,
+                    // Writer's tools are codemode inner calls too (`tools.writer.*` in an
+                    // `execute` script), like a codemode-enabled server's (2026-12-07).
+                    "codemode": true,
                     "command": command,
                     "environment": server.env.iter().cloned().collect::<BTreeMap<_, _>>(),
                 }}}

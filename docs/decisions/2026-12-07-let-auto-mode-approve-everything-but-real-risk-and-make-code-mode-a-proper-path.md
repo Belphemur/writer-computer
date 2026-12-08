@@ -24,7 +24,7 @@ Decisions needed: what `auto` still asks about; whether Code Mode returns and fo
 - Fail closed where Writer cannot see: an unseen shell command or unseen tool arguments still ask.
 - One owner for every risk signal that already exists: the registry's `destructive`/`open_world` and `asks_when` (`ToolSpec::needs_card`, `backend_asks`), `confined_edit` (vault confinement, protected folders), the shell gate's refusals, and `shell_call` (was the command seen). No new classifier, no name lists.
 - The 2026-11-30 invariant stands: Writer never writes a session-level allow, because one would beat a read-only role's own deny. `auto` stays Writer's own `once` answers in `Policy::auto_allow`, the one place the rule lives.
-- Keep the token saving that motivated U4 where it was earned: Writer's own tools (the busiest) stay direct calls.
+- Both paths stay usable: codemode where allowed, direct where a session denies `execute` (Plan, read-only roles) — one policy answers both.
 
 ## Considered Options
 
@@ -36,8 +36,8 @@ What `auto` still asks about:
 
 Code Mode:
 
-- A. Both paths: `execute` allowed again; Writer's server keeps `codemode: false` (its tools direct); a user-enabled MCP server keeps its own codemode setting (on by default: inner calls); core tools reachable both ways.
-- B. Full revert of U4: Writer's server also `codemode: true`, so Writer's tools are execute-only again.
+- A. Both paths: `execute` allowed again and Writer's server sets `codemode: true` too (its tools inner calls in the main session, direct in sessions that deny `execute`); a user-enabled MCP server keeps its own codemode setting (on by default: inner calls); core tools reachable both ways.
+- B. Keep Writer's server `codemode: false` (Writer's tools direct only, Code Mode for other servers): rejected 2026-12-07 — Writer tools can be codemode too, and the pane now shows scripts properly.
 - C. Keep `execute` denied; only render execute rows if one ever slipped through.
 
 ## Decision Outcome
@@ -51,7 +51,7 @@ Chosen: **A** and **A**. Decided with the user (2026-12-07), who picked the real
    - a Writer tool of either set (the safe ones were answered above; reaching this point is a card).
      A shell request with a known command still passes the shell gate first (the transport asks it before this answer counts): what the gate refuses — secrets and keychain tools, pip installs, offline `curl`, an unapplied rewrite — is refused in `auto` too. Plan is unchanged (the server denies; Writer answers nothing). `dontAsk` stays manual on both backends.
 2. **Claude is unchanged.** Its `auto` is Claude Code's classifier over `--permission-mode auto`; Writer's hook still decides only what it decided before (sandbox rewrites and their rest). This ADR is the OpenCode backend's counterpart of that classifier, written as the policy above.
-3. **Code Mode is a proper path again, beside direct calls.** `config::deny_ungated` no longer denies `execute` (the deny of `opencode_worktree_create` stays: it runs the project's start command with no permission assert). Writer's MCP server entry keeps `"codemode": false`, so `writer_<tool>` calls stay direct; a user-enabled MCP server keeps its own setting (default on: its tools are inner calls of `execute` scripts, answered and carded by the same policy, the risk cards included); OpenCode's core tools are reachable directly and inside a script. Plan still denies `execute` through its session rules, and roles keep their own lists.
+3. **Code Mode is a proper path again, beside direct calls.** `config::deny_ungated` no longer denies `execute` (the deny of `opencode_worktree_create` stays: it runs the project's start command with no permission assert). Writer's MCP server entry sets `"codemode": true`, so `writer_<tool>` calls arrive as inner calls of `execute` scripts — and are listed direct in a session that denies `execute` (Plan, read-only roles), per OpenCode's docs; a user-enabled MCP server keeps its own setting (default on: inner calls, answered and carded by the same policy, the risk cards included); OpenCode's core tools are reachable directly and inside a script. The chat-bound plugin tools stay direct: they are the app's card route (ADR 2026-12-02). Plan still denies `execute` through its session rules, and roles keep their own lists.
 4. **The pane shows a script as a script.** The mapper already emitted inner calls with the `execute` call as parent (2026-11-30). `TimelineGroup` now renders them inside the execute row's expanded body: `ToolRow` shows the exact code (`executeCode`, the input's `code` text, as a code block, not JSON) first, then each inner call as its own row with its own input and output. The execute label is its verb only ("Ran code"). Collapsed, only the execute row shows. Non-execute parents (a sub-agent's launch call) render as before.
 5. **No session-level allow, still.** `auto` has no session or child rules (pinned by the existing test); a read-only role below an `auto` chat stays denied by its own rules, and `auto_mode` answers a sub-agent only when its role may write.
 
@@ -63,14 +63,14 @@ This partly supersedes ADR [2026-11-30](2026-11-30-answer-read-only-shell-comman
 - Good: one policy place, existing risk signals only; a new destructive Writer tool cards in `auto` by registry metadata alone.
 - Bad: a shell command the gate does not refuse runs in `auto` even when it deletes or reads outside the vault (`rm x`, `cat ~/.ssh/id_rsa` are answered once their command was seen). That is the chosen meaning of the mode; `manual` remains the asking mode, and the Changes card and snapshots still show what changed. The rejected alternative (a destructive-shell classifier) was priced as more cards on ordinary work.
 - Bad: another server's direct tool in `auto` runs without a card, now as its scripted inner calls already did. Its own server-side denies still apply.
-- Bad: codemode-enabled servers cost tokens again when the model scripts single calls (the U4 observation). Writer's own tools are unaffected (direct), and scripting parallel independent calls is the saving Code Mode exists for.
+- Bad: codemode costs tokens again when the model scripts single calls (the U4 observation, now for Writer's own tools too — accepted with the pane showing scripts nested, and parallel independent calls are the saving Code Mode exists for).
 - Bad: a shell call whose input the mapper has not shown still cards in `auto` (fail closed). If that becomes common it is a mapper bug to fix, not a reason to answer unseen commands.
 
 ## Implementation Plan
 
 - `features/opencode/rust/modes.rs`: `writer_tool_actions` partitions the registry tools into answered and risky (`writer_risky`); `auto_allow` refuses the risky set and any `backend_asks` call first; `auto_mode` is point 1's remainder. Tests per mode, asker and role; the per-mode golden (`goldens/config/modes.json`) regenerated deliberately.
 - `features/opencode/rust/transport.rs`: `Policy::auto_allow` doc; the shell gate still runs before the covered answer. Transport tests: `auto` answers direct and inner calls and seen writing shell commands, cards unseen ones.
-- `features/opencode/rust/config.rs`: `deny_ungated` drops the codemode deny (worktree create stays); `adapter.rs` docs keep `codemode: false` on Writer's server. Config tests and `goldens/config/file.json` updated.
+- `features/opencode/rust/config.rs`: `deny_ungated` drops the codemode deny (worktree create stays); `adapter.rs` sets `codemode: true` on Writer's server. Config tests and `goldens/config/file.json` updated.
 - `features/agent/web/lib/tool-kinds.ts` (`executeCode`, the codemode label), `components/tool-row.tsx` (exact code + `childrenBlocks` in the expanded body), `components/timeline-group.tsx` (inner calls claimed by their execute parent). Test: `tests/agent-execute-row.test.tsx`.
 - Spec: `SPECs/opencode-backend-spec.md` (A1 amendment, U4 amendment, mode table, 10.9); Settings text (`agent.permission-mode` description, Agent settings section) and `CHANGELOG.md`.
 

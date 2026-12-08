@@ -13,9 +13,9 @@
 //!   `title.rs`, A5). Within one list no rule repeats an action and pattern, and the only denies
 //!   after the allows are the shell patterns a Writer tool replaces: a rule never depends on which
 //!   of two matches wins;
-//! - `mcp.servers.writer`, with codemode off so Writer's tools stay direct calls: the adapter's
-//!   fragment (Code Mode itself is allowed again since 2026-12-07, for codemode-enabled
-//!   servers and the core catalog; only the worktree create is denied, see `deny_ungated`);
+//! - `mcp.servers.writer`, with codemode on so Writer's tools are codemode inner calls too:
+//!   the adapter's fragment (Code Mode is allowed since 2026-12-07; only the worktree create
+//!   is denied, see `deny_ungated`);
 //! - `instructions` and `skills` as absolute paths: with the project's own config off the vault's
 //!   `AGENTS.md`, `CLAUDE.md` and skill folders load only when listed (spec 4.12).
 //!
@@ -160,13 +160,14 @@ const UNGATED: [&str; 1] = ["opencode_worktree_create"];
 /// Appends a deny on every resource of every [`UNGATED`] tool, to every agent whose list
 /// reaches the action by name or through the wildcard. The codemode tool (`execute`, the
 /// table's `Role::Codemode`) is not denied (2026-12-07, decided with the user): Code Mode is a
-/// proper path again alongside direct calls — Writer's own server entry sets `codemode: false`,
-/// so Writer's tools stay direct (`writer_<tool>`), while a user-enabled MCP server keeps its
-/// own codemode setting (on by default: its tools are inner calls of `execute` scripts,
-/// answered and carded as direct calls are, `modes.rs`) and the core tools are reachable both
-/// ways. (U4 amended 2026-12-04 denied `execute` because the model wrapped single reads and
-/// edits in scripts and spent more tokens; the direct path stays, so that cost is now the
-/// model's choice, and the pane shows a script's calls nested under it.) OpenCode keeps a
+/// proper path again, Writer's own tools included — its server entry sets `codemode: true`
+/// (2026-12-07), so `writer_<tool>` calls arrive as inner calls of `execute` scripts (and are
+/// listed direct in a session that denies `execute`, Plan and read-only roles, per OpenCode);
+/// a user-enabled MCP server keeps its own codemode setting (on by default), answered and
+/// carded as direct calls are (`modes.rs`), and the core tools are reachable both ways. (U4
+/// amended 2026-12-04 denied `execute` because the model wrapped single reads and edits in
+/// scripts and spent more tokens; that cost is accepted again now the pane shows a script's
+/// calls nested under it.) OpenCode keeps a
 /// denied tool from the model when the last matching rule is a deny with the wildcard pattern
 /// (`Permission.disabled`), which the appended position guarantees. An agent that denies the
 /// action already gets none.
@@ -1263,7 +1264,7 @@ mod tests {
     }
 
     #[test]
-    fn writers_server_has_codemode_off_and_the_vault_files_are_listed_by_absolute_path() {
+    fn writers_server_has_codemode_on_and_the_vault_files_are_listed_by_absolute_path() {
         let doc = fixture_doc();
         let server = &doc["mcp"]["servers"]["writer"];
         assert_eq!(server["type"], "local");
@@ -1274,10 +1275,10 @@ mod tests {
             server["environment"],
             json!({"WRITER_MCP_NATIVE": "chat-bound", "WRITER_VAULT": "/vault"})
         );
-        // Writer's tools are direct `writer_<tool>` calls (U4 amended 2026-12-04, kept
-        // 2026-12-07): Code Mode is allowed for codemode-enabled servers and the core
-        // catalog, but this server's tools stay direct.
-        assert_eq!(server["codemode"], json!(false));
+        // Writer's tools are codemode inner calls too (2026-12-07): the server entry sets
+        // `codemode: true`, so they arrive inside `execute` scripts (and direct in a session
+        // that denies `execute`, like Plan).
+        assert_eq!(server["codemode"], json!(true));
         for path in doc["instructions"]
             .as_array()
             .unwrap()

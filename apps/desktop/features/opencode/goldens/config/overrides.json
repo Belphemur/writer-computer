@@ -804,7 +804,7 @@
     "servers": {
       "writer": {
         "type": "local",
-        "codemode": false,
+        "codemode": true,
         "command": [
           "/app/bin/writer",
           "mcp"
