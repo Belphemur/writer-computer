@@ -54,11 +54,6 @@
       "parentToolCallId": "call-fake-0001"
     },
     {
-      "type": "tool-call-input",
-      "toolCallId": "call-fake-0001:0",
-      "input": {}
-    },
-    {
       "type": "tool-call-finished",
       "toolCallId": "call-fake-0001:0",
       "output": "",
@@ -72,11 +67,6 @@
       "messageId": "msg_fake0002",
       "tool": "writer_note_fail",
       "parentToolCallId": "call-fake-0001"
-    },
-    {
-      "type": "tool-call-input",
-      "toolCallId": "call-fake-0001:1",
-      "input": {}
     },
     {
       "type": "tool-call-finished",

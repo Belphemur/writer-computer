@@ -984,6 +984,23 @@ pub static COMMANDS: &[CommandSpec] = &[
         super::shell_gate::run
     ),
     cmd!(
+        "codemode_gate",
+        "Meta",
+        "Decide what to do with one codemode script of the agent (allow, deny, or the script to run instead) as JSON, for a backend plugin; not a tool itself",
+        &[
+            reqs("code", "the codemode script, or - for standard input"),
+            p(
+                "cwd",
+                "absolute directory the script's commands start in (the vault root when absent)"
+            ),
+        ],
+        NO_FLAGS,
+        NO_FORMATS,
+        None,
+        reads,
+        super::shell_gate::codemode_run
+    ),
+    cmd!(
         "help",
         "Meta",
         "List commands, or show help for one",

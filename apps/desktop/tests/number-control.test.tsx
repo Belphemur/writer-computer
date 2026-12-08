@@ -2,15 +2,21 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, test, vi } from "vite-plus/test";
-import { NumberControl } from "../src/components/settings-panel/setting-control";
+import { NumberControl, settledNumber } from "../src/components/settings-panel/setting-control";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-function mount(onChange: (v: number) => void, bounds: { min?: number; max?: number } = {}) {
+let unmount: () => void = () => {};
+
+function mount(
+  onChange: (v: number) => void,
+  bounds: { min?: number; max?: number; step?: number } = {},
+) {
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host);
   act(() => root.render(<NumberControl value={80} onChange={onChange} {...bounds} />));
+  unmount = () => act(() => root.unmount());
   return host.querySelector("input")!;
 }
 
@@ -57,4 +63,45 @@ test("a value outside min and max is clamped, shown and written", () => {
   act(() => input.dispatchEvent(new FocusEvent("focusout", { bubbles: true })));
   expect(onChange).toHaveBeenCalledExactlyOnceWith(40);
   expect(input.value).toBe("40");
+});
+
+test("a whole step rounds the entry, so the saved count is the one the layout uses", () => {
+  expect(settledNumber("80.5", { min: 40, max: 240, step: 1 })).toBe(81);
+  expect(settledNumber("1.5", { step: undefined })).toBe(1.5);
+  const onChange = vi.fn();
+  const input = mount(onChange, { min: 40, max: 240, step: 1 });
+  type(input, "90.4");
+  act(() => input.dispatchEvent(new FocusEvent("focusout", { bubbles: true })));
+  expect(onChange).toHaveBeenCalledExactlyOnceWith(90);
+});
+
+test("a draft still open when the field unmounts is written once", () => {
+  const onChange = vi.fn();
+  const input = mount(onChange, { min: 40, max: 240 });
+  type(input, "100");
+  unmount();
+  expect(onChange).toHaveBeenCalledExactlyOnceWith(100);
+});
+
+test("a committed draft is not written again by the remount that follows", () => {
+  const onChange = vi.fn();
+  const input = mount(onChange);
+  type(input, "100");
+  act(() => input.dispatchEvent(new FocusEvent("focusout", { bubbles: true })));
+  unmount();
+  expect(onChange).toHaveBeenCalledExactlyOnceWith(100);
+});
+
+test("the Enter that confirms an IME composition does not commit", () => {
+  const onChange = vi.fn();
+  const input = mount(onChange);
+  input.focus();
+  type(input, "1");
+  act(() => {
+    input.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true }),
+    );
+  });
+  expect(document.activeElement).toBe(input);
+  expect(onChange).not.toHaveBeenCalled();
 });

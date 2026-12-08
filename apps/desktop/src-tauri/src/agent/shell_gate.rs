@@ -274,6 +274,32 @@ impl Decision {
     }
 }
 
+/// What the gate decided for one codemode script (`execute` input `code`): run it as
+/// written, refuse it with the reason the agent reads, or run `code` instead (the python
+/// rewrites, substituted into the script's literal shell commands).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodemodeDecision {
+    Allow,
+    Deny { reason: String },
+    Rewrite { code: String },
+}
+
+impl CodemodeDecision {
+    /// The decision as the JSON a plugin copies (`writer codemode_gate`).
+    pub fn to_json(&self) -> String {
+        let v = match self {
+            CodemodeDecision::Allow => serde_json::json!({"kind": "allow"}),
+            CodemodeDecision::Deny { reason } => {
+                serde_json::json!({"kind": "deny", "reason": reason})
+            }
+            CodemodeDecision::Rewrite { code } => {
+                serde_json::json!({"kind": "rewrite", "code": code})
+            }
+        };
+        v.to_string()
+    }
+}
+
 /// The decision and what a log may say about it.
 struct Verdict {
     decision: Decision,
@@ -468,6 +494,60 @@ impl ShellGate {
                 }
             }
         }
+    }
+
+    /// Decides a whole codemode script (`execute` input) before it runs, through the same
+    /// one decision as a direct shell call: each literal `tools.shell({command: ...})` the
+    /// script makes is judged on its command text — a rewrite replaces that literal with
+    /// the rewritten shell line (which the script's own shell call then runs, reaching
+    /// `run_python` by the shell route), a refusal refuses the script with the gate's
+    /// reason. Allow/ask literals are left as written (the permission flow decides them,
+    /// in the transport, on the inner call). A shell call built dynamically (a variable, a
+    /// concatenation, a template interpolation) cannot be read: left alone unless the
+    /// script names Python or curl, in which case the script is refused with the way out
+    /// named. A `shell` reached other than as `tools.shell` (a destructured alias) is not
+    /// seen here — the residual the direct gate has for unreadable lines, documented.
+    pub fn codemode_decide(&self, code: &str) -> CodemodeDecision {
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        for site in codemode_shell_sites(code) {
+            match site {
+                ShellSite::Literal { start, end, text } => match self.decide(&text) {
+                    Decision::Deny { reason, .. } => return CodemodeDecision::Deny { reason },
+                    Decision::Rewrite { command, .. } => {
+                        edits.push((
+                            start,
+                            end,
+                            serde_json::to_string(&command).expect("a shell command serializes"),
+                        ));
+                    }
+                    _ => {}
+                },
+                ShellSite::Dynamic => {
+                    if names_curl(code) || (self.python && names_python(code)) {
+                        return CodemodeDecision::Deny {
+                            reason: "Writer could not read this shell command inside the script (it is built dynamically); call the shell tool directly, or use run_python for Python".into(),
+                        };
+                    }
+                }
+            }
+        }
+        // nested shell calls can attribute one literal to two calls: identical spans are
+        // one edit, partly overlapping spans are not a script Writer will rewrite
+        edits.sort_by_key(|(start, _, _)| *start);
+        edits.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        if edits.windows(2).any(|w| w[1].0 < w[0].1) {
+            return CodemodeDecision::Deny {
+                reason: "Writer could not read this shell command inside the script (nested shell calls); call the shell tool directly, or use run_python for Python".into(),
+            };
+        }
+        if edits.is_empty() {
+            return CodemodeDecision::Allow;
+        }
+        let mut out = code.to_string();
+        for (start, end, replacement) in edits.into_iter().rev() {
+            out.replace_range(start..end, &replacement);
+        }
+        CodemodeDecision::Rewrite { code: out }
     }
 
     /// Whether this gate rewrites shell Python.
@@ -679,6 +759,411 @@ fn names_python(text: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether `text` names `curl` as a word (the dynamic-shell guard's other signal).
+fn names_curl(text: &str) -> bool {
+    text.split(|c: char| {
+        c.is_whitespace() || "'\"`$(){}<>|&;=,:".contains(c) || c == '\\' || c == '!'
+    })
+    .any(|t| basename(t) == "curl")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsCtx {
+    Code,
+    Single,
+    Double,
+    Template,
+    LineComment,
+    BlockComment,
+}
+
+/// One `tools.shell(...)` call found in a script, in code position (never inside a string
+/// the script itself carries): its literal `command` with the span including its quotes, or
+/// `Dynamic` when the command is built at run time.
+enum ShellSite {
+    Literal {
+        start: usize,
+        end: usize,
+        text: String,
+    },
+    Dynamic,
+}
+
+/// The `tools.shell(...)` calls of a codemode script, by a small scan that knows JS strings
+/// and template interpolations well enough to tell code from data and to find each call's
+/// closing paren. A call whose parens do not balance is dynamic.
+fn codemode_shell_sites(code: &str) -> Vec<ShellSite> {
+    let chars: Vec<(usize, char)> = code.char_indices().collect();
+    let mut sites = Vec::new();
+    let mut ctx = JsCtx::Code;
+    let mut interp: Vec<usize> = Vec::new();
+    let mut brace = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (pos, c) = chars[i];
+        match ctx {
+            JsCtx::Code => {
+                if c == '/' && chars.get(i + 1).is_some_and(|(_, n)| *n == '/') {
+                    ctx = JsCtx::LineComment;
+                    i += 1;
+                    i += 1;
+                    continue;
+                }
+                if c == '/' && chars.get(i + 1).is_some_and(|(_, n)| *n == '*') {
+                    ctx = JsCtx::BlockComment;
+                    i += 1;
+                    i += 1;
+                    continue;
+                }
+                if c == '.' && code[pos..].starts_with(".shell") {
+                    let mut j = i + ".shell".len();
+                    while j < chars.len() && chars[j].1.is_whitespace() {
+                        j += 1;
+                    }
+                    if j < chars.len() && chars[j].1 == '(' {
+                        match matching_paren(&chars, j) {
+                            Some(close) => sites.push(shell_site(code, &chars, j, close)),
+                            None => sites.push(ShellSite::Dynamic),
+                        }
+                    }
+                }
+                match c {
+                    '\'' => ctx = JsCtx::Single,
+                    '"' => ctx = JsCtx::Double,
+                    '`' => ctx = JsCtx::Template,
+                    '{' => brace += 1,
+                    '}' => {
+                        if brace == 0 {
+                            if let Some(saved) = interp.pop() {
+                                brace = saved;
+                                ctx = JsCtx::Template;
+                            }
+                        } else {
+                            brace -= 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            JsCtx::LineComment => {
+                if c == '\n' {
+                    ctx = JsCtx::Code;
+                }
+            }
+            JsCtx::BlockComment => {
+                if c == '*' && chars.get(i + 1).is_some_and(|(_, n)| *n == '/') {
+                    ctx = JsCtx::Code;
+                    i += 1;
+                }
+            }
+            JsCtx::Single | JsCtx::Double => {
+                let quote = if ctx == JsCtx::Single { '\'' } else { '"' };
+                if c == '\\' {
+                    i += 1;
+                } else if c == quote {
+                    ctx = JsCtx::Code;
+                }
+            }
+            JsCtx::Template => {
+                if c == '\\' {
+                    i += 1;
+                } else if c == '`' {
+                    ctx = JsCtx::Code;
+                } else if c == '$' && chars.get(i + 1).is_some_and(|(_, n)| *n == '{') {
+                    interp.push(brace);
+                    brace = 0;
+                    i += 1;
+                    ctx = JsCtx::Code;
+                }
+            }
+        }
+        i += 1;
+    }
+    sites
+}
+
+/// The index (in `chars`) of the paren closing the one at `open`, strings and template
+/// interpolations skipped as in [`codemode_shell_sites`].
+fn matching_paren(chars: &[(usize, char)], open: usize) -> Option<usize> {
+    let mut ctx = JsCtx::Code;
+    let mut interp: Vec<usize> = Vec::new();
+    let mut brace = 0usize;
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < chars.len() {
+        let c = chars[i].1;
+        if ctx == JsCtx::Code && c == '/' && chars.get(i + 1).is_some_and(|(_, n)| *n == '/') {
+            ctx = JsCtx::LineComment;
+            i += 2;
+            continue;
+        }
+        if ctx == JsCtx::Code && c == '/' && chars.get(i + 1).is_some_and(|(_, n)| *n == '*') {
+            ctx = JsCtx::BlockComment;
+            i += 2;
+            continue;
+        }
+        match ctx {
+            JsCtx::LineComment => {
+                if c == '\n' {
+                    ctx = JsCtx::Code;
+                }
+            }
+            JsCtx::BlockComment => {
+                if c == '*' && chars.get(i + 1).is_some_and(|(_, n)| *n == '/') {
+                    ctx = JsCtx::Code;
+                    i += 1;
+                }
+            }
+            JsCtx::Code => match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                '\'' => ctx = JsCtx::Single,
+                '"' => ctx = JsCtx::Double,
+                '`' => ctx = JsCtx::Template,
+                '{' => brace += 1,
+                '}' => {
+                    if brace == 0 {
+                        if let Some(saved) = interp.pop() {
+                            brace = saved;
+                            ctx = JsCtx::Template;
+                        }
+                    } else {
+                        brace -= 1;
+                    }
+                }
+                _ => {}
+            },
+            JsCtx::Single | JsCtx::Double => {
+                let quote = if ctx == JsCtx::Single { '\'' } else { '"' };
+                if c == '\\' {
+                    i += 1;
+                } else if c == quote {
+                    ctx = JsCtx::Code;
+                }
+            }
+            JsCtx::Template => {
+                if c == '\\' {
+                    i += 1;
+                } else if c == '`' {
+                    ctx = JsCtx::Code;
+                } else if c == '$' && chars.get(i + 1).is_some_and(|(_, n)| *n == '{') {
+                    interp.push(brace);
+                    brace = 0;
+                    i += 1;
+                    ctx = JsCtx::Code;
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The one shell call whose argument spans `chars[open..=close]`: its literal `command`
+/// (a positional string counts), or `Dynamic` when the command is built at run time.
+fn shell_site(code: &str, chars: &[(usize, char)], open: usize, close: usize) -> ShellSite {
+    let literal = |at: usize| {
+        match parse_js_literal(code, chars, at) {
+            // the literal must end the command value: what follows it inside the argument
+            // may only separate properties (`command: "ls" + suffix` is built, not read)
+            Some((start, end, next, text)) => {
+                let mut j = next;
+                while j < close && chars[j].1.is_whitespace() {
+                    j += 1;
+                }
+                if j < close && !matches!(chars[j].1, ',' | '}' | ')') {
+                    ShellSite::Dynamic
+                } else {
+                    ShellSite::Literal { start, end, text }
+                }
+            }
+            None => ShellSite::Dynamic,
+        }
+    };
+    let mut i = open + 1;
+    while i < close && chars[i].1.is_whitespace() {
+        i += 1;
+    }
+    if i < close && matches!(chars[i].1, '\'' | '"' | '`') {
+        return literal(i);
+    }
+    let mut ctx = JsCtx::Code;
+    let mut interp: Vec<usize> = Vec::new();
+    let mut brace = 0usize;
+    let mut ident = String::new();
+    while i < close {
+        let c = chars[i].1;
+        match ctx {
+            JsCtx::LineComment => {
+                if c == '\n' {
+                    ctx = JsCtx::Code;
+                }
+            }
+            JsCtx::BlockComment => {
+                if c == '*' && chars.get(i + 1).is_some_and(|(_, n)| *n == '/') {
+                    ctx = JsCtx::Code;
+                    i += 1;
+                }
+            }
+            JsCtx::Code => {
+                if c == '/' && chars.get(i + 1).is_some_and(|(_, n)| *n == '/') {
+                    ctx = JsCtx::LineComment;
+                    ident.clear();
+                    i += 2;
+                    continue;
+                }
+                if c == '/' && chars.get(i + 1).is_some_and(|(_, n)| *n == '*') {
+                    ctx = JsCtx::BlockComment;
+                    ident.clear();
+                    i += 2;
+                    continue;
+                }
+                if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
+                    ident.push(c);
+                } else {
+                    let hit = ident == "command";
+                    ident.clear();
+                    if hit {
+                        let mut j = i;
+                        while j < close && chars[j].1.is_whitespace() {
+                            j += 1;
+                        }
+                        if j < close && chars[j].1 == ':' {
+                            j += 1;
+                            while j < close && chars[j].1.is_whitespace() {
+                                j += 1;
+                            }
+                            if j < close && matches!(chars[j].1, '\'' | '"' | '`') {
+                                return literal(j);
+                            }
+                            return ShellSite::Dynamic;
+                        }
+                    }
+                    match c {
+                        '\'' => ctx = JsCtx::Single,
+                        '"' => ctx = JsCtx::Double,
+                        '`' => ctx = JsCtx::Template,
+                        '{' => brace += 1,
+                        '}' => {
+                            if brace == 0 {
+                                if let Some(saved) = interp.pop() {
+                                    brace = saved;
+                                    ctx = JsCtx::Template;
+                                }
+                            } else {
+                                brace -= 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            JsCtx::Single | JsCtx::Double => {
+                let quote = if ctx == JsCtx::Single { '\'' } else { '"' };
+                if c == '\\' {
+                    i += 1;
+                } else if c == quote {
+                    ctx = JsCtx::Code;
+                }
+            }
+            JsCtx::Template => {
+                if c == '\\' {
+                    i += 1;
+                } else if c == '`' {
+                    ctx = JsCtx::Code;
+                } else if c == '$' && chars.get(i + 1).is_some_and(|(_, n)| *n == '{') {
+                    interp.push(brace);
+                    brace = 0;
+                    i += 1;
+                    ctx = JsCtx::Code;
+                }
+            }
+        }
+        i += 1;
+    }
+    ShellSite::Dynamic
+}
+
+/// The JS string literal starting at `chars[start]` (a quote): its span including the
+/// quotes and its decoded text, or `None` when it never ends or interpolates (`${` in a
+/// template). Escapes decode the common forms; an unrecognized one is the escaped char.
+fn parse_js_literal(
+    _code: &str,
+    chars: &[(usize, char)],
+    start: usize,
+) -> Option<(usize, usize, usize, String)> {
+    let (start_byte, quote) = chars[start];
+    let mut out = String::new();
+    let mut i = start + 1;
+    let hex = |at: usize, n: usize| -> Option<u32> {
+        let mut v = 0u32;
+        for k in 0..n {
+            v = v * 16 + chars.get(at + k)?.1.to_digit(16)?;
+        }
+        Some(v)
+    };
+    while i < chars.len() {
+        let c = chars[i].1;
+        if c == '\\' {
+            let n = chars.get(i + 1)?.1;
+            match n {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'b' => out.push('\u{8}'),
+                'f' => out.push('\u{c}'),
+                'v' => out.push('\u{b}'),
+                '0' => out.push('\0'),
+                '\n' => {}
+                '\r' => {
+                    if chars.get(i + 2).is_some_and(|(_, n)| *n == '\n') {
+                        i += 1;
+                    }
+                }
+                'x' => {
+                    let v = hex(i + 2, 2)?;
+                    out.push(char::from_u32(v).unwrap_or('\u{fffd}'));
+                    i += 2;
+                }
+                'u' => {
+                    if chars.get(i + 2).is_some_and(|(_, c)| *c == '{') {
+                        let mut j = i + 3;
+                        let mut digits = String::new();
+                        while j < chars.len() && chars[j].1 != '}' {
+                            digits.push(chars[j].1);
+                            j += 1;
+                        }
+                        let v = u32::from_str_radix(&digits, 16).ok()?;
+                        out.push(char::from_u32(v).unwrap_or('\u{fffd}'));
+                        i = j;
+                    } else {
+                        let v = hex(i + 2, 4)?;
+                        out.push(char::from_u32(v).unwrap_or('\u{fffd}'));
+                        i += 4;
+                    }
+                }
+                other => out.push(other),
+            }
+            i += 2;
+            continue;
+        }
+        if quote == '`' && c == '$' && chars.get(i + 1).is_some_and(|(_, n)| *n == '{') {
+            return None;
+        }
+        if c == quote {
+            return Some((start_byte, chars[i].0 + c.len_utf8(), i + 1, out));
+        }
+        out.push(c);
+        i += 1;
+    }
+    None
 }
 
 fn names_skill(text: &str, ctx: &GateCtx) -> bool {
@@ -2068,6 +2553,100 @@ mod tests {
         let g = gate_with(&["git status:*"], &[]);
         let typed = "writer run_python code=1; git status";
         assert_ne!(g.answer_ask(typed, &[]), Asked::Once);
+    }
+
+    /// A codemode script is gated whole (2026-12-07): a literal python shell call inside it
+    /// is rewritten to Writer's line, a refused literal (pip) refuses the script, a dynamic
+    /// python command the script cannot be read for is refused with the way out, a dynamic
+    /// ordinary command and an ordinary writing literal are left to the permission flow.
+    #[test]
+    fn a_codemode_script_is_gated_whole_through_the_same_decision() {
+        let g = gate_with(&[], &[]);
+        match g.codemode_decide(
+            "const r = await tools.shell({command: \"python3 -c 'print(1)'\"}); return r;",
+        ) {
+            CodemodeDecision::Rewrite { code } => {
+                assert!(code.contains("writer run_python"), "{code}");
+                assert!(!code.contains("python3 -c"), "{code}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            g.codemode_decide("await tools.shell({command: 'pip install requests'})"),
+            CodemodeDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            g.codemode_decide("const c = 'python3 -c x'; await tools.shell({command: c});"),
+            CodemodeDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            g.codemode_decide("await tools.shell({command: `ls ${dir}`});"),
+            CodemodeDecision::Allow
+        ));
+        assert!(matches!(
+            g.codemode_decide("await tools.shell({command: 'rm x'});"),
+            CodemodeDecision::Allow
+        ));
+        // a shell call inside a string the script carries is data, not a call
+        assert!(matches!(
+            g.codemode_decide("const s = \"tools.shell({command: 'python3 -c x'})\";"),
+            CodemodeDecision::Allow
+        ));
+    }
+
+    /// The script scanner's edges (2026-12-07 review): comments are not code, a
+    /// concatenated command is dynamic, a line continuation vanishes, nested shell calls
+    /// dedupe to one edit, and the dynamic guard stands down when Python routing is off.
+    #[test]
+    fn a_codemode_script_scan_handles_comments_concatenation_continuations_and_nesting() {
+        let g = gate_with(&[], &[]);
+        // an apostrophe in a comment does not start a string over the real call
+        assert!(matches!(
+            g.codemode_decide("// don't\nawait tools.shell({command: \"pip install requests\"});"),
+            CodemodeDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            g.codemode_decide(
+                "/* don't */ await tools.shell({command: \"python3 -c 'print(1)'\"});"
+            ),
+            CodemodeDecision::Rewrite { .. }
+        ));
+        // a concatenated command is built, not read
+        assert!(matches!(
+            g.codemode_decide(
+                "await tools.shell({command: \"python3 -c 'print(1)'\" + \" example\"});"
+            ),
+            CodemodeDecision::Deny { .. }
+        ));
+        // a JS line continuation inside the literal joins the digits, adds no newline
+        match g.codemode_decide("await tools.shell({command: \"python3 -c 'print(1\\\n2)'\"});") {
+            CodemodeDecision::Rewrite { code } => {
+                assert!(code.contains("print(12)"), "{code}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // a nested shell call attributes its literal once, not twice
+        match g.codemode_decide(
+            "await tools.shell(withCommand(await tools.shell({command: \"python3 -c 'print(1)'\"})));",
+        ) {
+            CodemodeDecision::Rewrite { code } => {
+                assert_eq!(code.matches("writer run_python").count(), 1, "{code}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // with Python routing off (`agent.python.shell=allowed`) a dynamic python command
+        // is the ordinary permission flow's, not the gate's
+        let off = ShellGate::new(
+            std::sync::Arc::new(NoGateData),
+            std::path::PathBuf::from("/v"),
+            std::path::PathBuf::from("/v"),
+            false,
+            Vec::new(),
+        );
+        assert!(matches!(
+            off.codemode_decide("const c = 'python3 -c x'; await tools.shell({command: c});"),
+            CodemodeDecision::Allow
+        ));
     }
 
     #[test]

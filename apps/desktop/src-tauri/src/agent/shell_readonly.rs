@@ -75,6 +75,320 @@ pub fn is_read_only(command: &str, root: Option<&Path>) -> bool {
     !segments.is_empty() && segments.iter().all(|g| segment_reads(g, root))
 }
 
+/// Whether `command` reads a process's environment (`ps` with its environment flags or
+/// columns, a `/proc/<pid>/environ` path): the OpenCode server's password is in the server
+/// process's environment, readable that way by any same-user shell (spec 10.9). Writer's
+/// `auto` mode cards such a command instead of answering it (review 2026-12-07); other modes
+/// already ask, and the gate is unchanged. Fail-closed for a card: a false positive costs one
+/// approval in `auto`, a miss hands over the credential. A plain `ps` listing and `ps -ef`
+/// (all processes, not the environment) do not match.
+pub fn reads_process_environment(command: &str) -> bool {
+    if command.contains("/environ") {
+        return true;
+    }
+    match scan(command) {
+        Some(segments) => segments.iter().any(|seg| segment_reads_env(&seg.words)),
+        // unparseable by the readonly scanner (a substitution, a group): the risk is unknown
+        // only when nothing names it — look for a `ps` invocation in the tokens instead of
+        // answering unseen (2026-12-07 review)
+        None => tokens_read_env(command),
+    }
+}
+
+/// Whether one segment's words run `ps` with an environment flag, through the wrappers a
+/// shell command commonly puts in front of it (`env`, `command`, `sudo`, `timeout`) and
+/// through a shell's `-c` string, recursively.
+fn segment_reads_env(words: &[String]) -> bool {
+    let Some(mut i) = words.iter().position(|w| !is_assignment(w)) else {
+        return false;
+    };
+    for _ in 0..6 {
+        let Some(prog) = words.get(i).and_then(|w| w.rsplit('/').next()) else {
+            return false;
+        };
+        match prog {
+            "ps" => {
+                return words[i + 1..].iter().enumerate().any(|(j, a)| {
+                    let prev = if j == 0 { &words[i] } else { &words[i + j] };
+                    ps_env_arg(a, prev)
+                });
+            }
+            "env" => {
+                let Some(next) = skip_env_options(words, i + 1) else {
+                    return false;
+                };
+                i = next;
+            }
+            "command" | "builtin" => {
+                // `command -v/-V ps` only looks a name up; it runs nothing
+                if words.get(i + 1).is_some_and(|a| {
+                    short_letters(a).is_some_and(|l| l.contains('v') || l.contains('V'))
+                }) {
+                    return false;
+                }
+                let mut j = i + 1;
+                while j < words.len() && words[j].starts_with('-') && words[j].len() > 1 {
+                    j += 1;
+                }
+                if j >= words.len() {
+                    return false;
+                }
+                i = j;
+            }
+            "sudo" => {
+                let Some(next) = skip_sudo_options(words, i + 1) else {
+                    return false;
+                };
+                i = next;
+            }
+            "timeout" => {
+                let Some(next) = skip_timeout_options(words, i + 1) else {
+                    return false;
+                };
+                i = next;
+            }
+            "nice" => {
+                let Some(next) = skip_options(words, i + 1, &["-n", "--adjustment"]) else {
+                    return false;
+                };
+                i = next;
+            }
+            "stdbuf" => {
+                let Some(next) = skip_options(
+                    words,
+                    i + 1,
+                    &["-i", "-o", "-e", "--input", "--output", "--error"],
+                ) else {
+                    return false;
+                };
+                i = next;
+            }
+            "ionice" => {
+                let Some(next) = skip_options(
+                    words,
+                    i + 1,
+                    &[
+                        "-c",
+                        "-n",
+                        "-p",
+                        "-u",
+                        "-P",
+                        "--class",
+                        "--classdata",
+                        "--data",
+                        "--pid",
+                        "--uid",
+                    ],
+                ) else {
+                    return false;
+                };
+                i = next;
+            }
+            "nohup" | "setsid" => {
+                let Some(next) = skip_options(words, i + 1, &[]) else {
+                    return false;
+                };
+                i = next;
+            }
+            "xargs" => {
+                let Some(next) = skip_options(
+                    words,
+                    i + 1,
+                    &[
+                        "-a",
+                        "-I",
+                        "-i",
+                        "-n",
+                        "-P",
+                        "-s",
+                        "-L",
+                        "-l",
+                        "-d",
+                        "-E",
+                        "-e",
+                        "--arg-file",
+                        "--replace",
+                        "--max-args",
+                        "--max-procs",
+                        "--max-chars",
+                        "--max-lines",
+                        "--delimiter",
+                        "--eof",
+                    ],
+                ) else {
+                    return false;
+                };
+                i = next;
+            }
+            "chrt" => {
+                let Some(next) = skip_options(
+                    words,
+                    i + 1,
+                    &[
+                        "-p",
+                        "-T",
+                        "-D",
+                        "-P",
+                        "--pid",
+                        "--sched-runtime",
+                        "--deadline",
+                        "--period",
+                    ],
+                ) else {
+                    return false;
+                };
+                // chrt's priority word comes before the program
+                if next + 1 >= words.len() {
+                    return false;
+                }
+                i = next + 1;
+            }
+            "sh" | "bash" | "zsh" | "fish" => {
+                // `-c` (alone or in a cluster like `-lc`) takes the script as its argument
+                return words[i + 1..]
+                    .iter()
+                    .position(|a| short_letters(a).is_some_and(|l| l.contains('c')))
+                    .and_then(|k| words.get(i + 1 + k + 1))
+                    .is_some_and(|script| reads_process_environment(script));
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Past a wrapper's options (`nice -n 5 ps ...`): the index of its program, where an option
+/// named in `value_opts` also consumes the next word.
+fn skip_options(words: &[String], mut i: usize, value_opts: &[&str]) -> Option<usize> {
+    while i < words.len() {
+        let w = &words[i];
+        if w == "--" {
+            i += 1;
+            break;
+        }
+        if !w.starts_with('-') || w == "-" {
+            break;
+        }
+        i += if value_opts.contains(&w.as_str()) {
+            2
+        } else {
+            1
+        };
+    }
+    (i < words.len()).then_some(i)
+}
+
+/// Past `env`'s options and assignments (`env -i FOO=1 ps ...`): the index of its program.
+fn skip_env_options(words: &[String], mut i: usize) -> Option<usize> {
+    while i < words.len() {
+        let w = &words[i];
+        if w == "--" {
+            i += 1;
+            break;
+        }
+        if w == "-u" || w == "--unset" {
+            i += 2;
+            continue;
+        }
+        if w.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if is_assignment(w) {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    (i < words.len()).then_some(i)
+}
+
+/// Past `sudo`'s options (the ones taking a value consume the next word too).
+fn skip_sudo_options(words: &[String], mut i: usize) -> Option<usize> {
+    while i < words.len() {
+        let w = &words[i];
+        if w == "--" {
+            i += 1;
+            break;
+        }
+        if !w.starts_with('-') {
+            break;
+        }
+        i += if ["-u", "-g", "-h", "-p", "-t", "-C", "-T"].contains(&w.as_str()) {
+            2
+        } else {
+            1
+        };
+    }
+    (i < words.len()).then_some(i)
+}
+
+/// Past `timeout`'s options and its duration argument.
+fn skip_timeout_options(words: &[String], mut i: usize) -> Option<usize> {
+    while i < words.len() {
+        let w = &words[i];
+        if w == "--" {
+            i += 1;
+            break;
+        }
+        if !w.starts_with('-') {
+            break;
+        }
+        i += if ["-k", "-s", "--kill-after", "--signal"].contains(&w.as_str()) {
+            2
+        } else {
+            1
+        };
+    }
+    // the duration (`5`, `5s`): one word, whatever it is, when a program follows it
+    if i < words.len() && i + 1 < words.len() {
+        i += 1;
+    }
+    (i < words.len()).then_some(i)
+}
+
+/// The token fallback of [`reads_process_environment`] for a command the scanner cannot
+/// read: a `ps` word whose next few words name the environment, wrappers and substitutions
+/// (`"$(ps -E)"`) included as tokens.
+fn tokens_read_env(command: &str) -> bool {
+    let tokens: Vec<&str> = command
+        .split(|c: char| c.is_whitespace() || "'\"`$(){}<>|&;=,:".contains(c) || c == '\\')
+        .filter(|t| !t.is_empty())
+        .collect();
+    tokens.iter().enumerate().any(|(i, t)| {
+        t.rsplit('/').next() == Some("ps")
+            && tokens[i + 1..]
+                .iter()
+                .take(6)
+                .enumerate()
+                .any(|(j, a)| ps_env_arg(a, if j == 0 { t } else { tokens[i + j] }))
+    })
+}
+
+/// One `ps` argument naming the environment: `-o`/`--format` columns with `e`, an `E` in a
+/// single-dash cluster, or BSD-style bare letters with an `e` (`ps auxe`, `ps e`).
+fn ps_env_arg(a: &str, prev: &str) -> bool {
+    let columns = short_letters(prev).is_some_and(|l| l.contains('o'))
+        || prev == "--format"
+        || prev.starts_with("--format=");
+    if columns && a.split(',').any(|c| c == "e") {
+        return true;
+    }
+    if let Some(v) = a.strip_prefix("--format=") {
+        if v.split(',').any(|c| c == "e") {
+            return true;
+        }
+    }
+    if !a.starts_with('-')
+        && !a.is_empty()
+        && a.chars().all(|c| c.is_ascii_alphabetic())
+        && a.contains('e')
+    {
+        return true;
+    }
+    short_letters(a).is_some_and(|l| l.contains('E'))
+}
+
 pub(super) fn segment_reads(segment: &Segment, root: Option<&Path>) -> bool {
     let words = &segment.words;
     if !segment.live.is_empty() {
@@ -605,6 +919,60 @@ mod tests {
         no("ls # fine");
         yes("echo 'a # b'");
         yes("echo \\#a");
+    }
+
+    #[test]
+    fn a_command_reading_a_process_environment_is_named_and_a_plain_listing_is_not() {
+        for c in [
+            "ps e",
+            "env ps -E",
+            "env FOO=1 ps auxe",
+            "command ps -E",
+            "sudo ps -E",
+            "timeout 5 ps -E",
+            "sh -c 'ps -E'",
+            "fish -c 'ps -E'",
+            "nice ps auxe",
+            "nice -n 5 ps -E",
+            "stdbuf -oL ps auxe",
+            "nohup ps -E",
+            "setsid ps auxe",
+            "xargs ps auxe",
+            "ionice -c2 -n4 ps auxe",
+            "chrt 80 ps auxe",
+            "env nice ps auxe",
+            "bash -lc 'ps auxe'",
+            "echo \"$(ps -E)\"",
+            "echo `ps auxe`",
+            "ps auxe",
+            "ps -E",
+            "ps -eo pid,e",
+            "ps -o pid,e",
+            "ps -o e",
+            "cat /proc/123/environ",
+            "ls; ps -E",
+            "for p in /proc/[0-9]*; do cat $p/environ; done",
+        ] {
+            assert!(reads_process_environment(c), "{c:?}");
+        }
+        for c in [
+            "ps aux",
+            "env ps aux",
+            "command -v ps",
+            "command -v ps echo",
+            "nice ps aux",
+            "nohup ls",
+            "sh -c 'ps aux'",
+            "fish -c 'ps aux'",
+            "echo $(date)",
+            "ps -ef",
+            "ps -o pid,comm",
+            "ls -la",
+            "grep environ notes.md",
+            "echo environ",
+        ] {
+            assert!(!reads_process_environment(c), "{c:?}");
+        }
     }
 
     #[test]

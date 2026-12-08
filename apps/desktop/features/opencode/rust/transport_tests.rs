@@ -751,8 +751,7 @@ fn codemode_asks(mode: AgentPermissionMode) -> Vec<&'static str> {
 }
 
 #[test]
-fn in_auto_every_inner_call_of_a_codemode_script_is_answered_once_and_a_direct_call_only_if_writers(
-) {
+fn in_auto_every_inner_and_direct_call_is_answered_once() {
     let (r, fake) = chat_in(AgentPermissionMode::Auto);
     tool_started(&fake, "call_exec", "execute");
     fake.emit(&asked_via("per_inner", "writer_create", "*", "call_exec"));
@@ -769,13 +768,16 @@ fn in_auto_every_inner_call_of_a_codemode_script_is_answered_once_and_a_direct_c
         .find("PATCH", "")
         .iter()
         .all(|q| q.body["permissions"] == json!([])));
+    // direct calls too (2026-12-07): a Writer tool direct, another server's direct tool and
+    // inner calls, and a web fetch are all answered in `auto`
     assert_eq!(
         codemode_asks(AgentPermissionMode::Auto),
         vec![
             "per_inner_write",
             "per_inner_other",
             "per_inner_slack",
-            "per_direct"
+            "per_direct",
+            "per_web"
         ]
     );
 }
@@ -849,31 +851,30 @@ fn tool_called(fake: &FakeServer, call: &str, name: &str, input: Value) {
 
 #[test]
 fn a_shell_command_that_only_reads_is_answered_once_in_every_mode_and_one_that_writes_is_a_card() {
+    // (request id, the request's resource, the command of the call)
+    let asks = [
+        ("per_ls", "ls -la", "ls -la"),
+        (
+            "per_git",
+            "git log --oneline | head -5",
+            "git log --oneline | head -5",
+        ),
+        ("per_rm", "rm -rf x", "rm -rf x"),
+        ("per_chain", "ls; rm x", "ls; rm x"),
+        ("per_redirect", "cat a.md > b.md", "cat a.md > b.md"),
+        ("per_subst", "echo $(rm x)", "echo $(rm x)"),
+        ("per_find", "find . -delete", "find . -delete"),
+        ("per_brace", "sort a.md {-o,b.md}", "sort a.md {-o,b.md}"),
+        ("per_glob", "ls *.md", "ls *.md"),
+        // the resource leaves out a part of the call's command
+        ("per_hidden", "ls", "cd ~; ls"),
+    ];
     for mode in [
         AgentPermissionMode::Manual,
         AgentPermissionMode::AcceptEdits,
-        AgentPermissionMode::Auto,
         AgentPermissionMode::DontAsk,
     ] {
         let (r, fake) = chat_in(mode);
-        // (request id, the request's resource, the command of the call)
-        let asks = [
-            ("per_ls", "ls -la", "ls -la"),
-            (
-                "per_git",
-                "git log --oneline | head -5",
-                "git log --oneline | head -5",
-            ),
-            ("per_rm", "rm -rf x", "rm -rf x"),
-            ("per_chain", "ls; rm x", "ls; rm x"),
-            ("per_redirect", "cat a.md > b.md", "cat a.md > b.md"),
-            ("per_subst", "echo $(rm x)", "echo $(rm x)"),
-            ("per_find", "find . -delete", "find . -delete"),
-            ("per_brace", "sort a.md {-o,b.md}", "sort a.md {-o,b.md}"),
-            ("per_glob", "ls *.md", "ls *.md"),
-            // the resource leaves out a part of the call's command
-            ("per_hidden", "ls", "cd ~; ls"),
-        ];
         for (n, (id, resource, command)) in asks.iter().enumerate() {
             let call = format!("call_{n}");
             tool_called(&fake, &call, "shell", json!({ "command": command }));
@@ -908,6 +909,36 @@ fn a_shell_command_that_only_reads_is_answered_once_in_every_mode_and_one_that_w
                 "once"
             );
         }
+    }
+    // In `auto` (2026-12-07) a writing command whose command was seen is answered too — the
+    // gate still refuses what it refuses before that answer — and only a call whose input was
+    // never shown is a card.
+    let (r, fake) = chat_in(AgentPermissionMode::Auto);
+    for (n, (id, resource, command)) in asks.iter().enumerate() {
+        let call = format!("call_{n}");
+        tool_called(&fake, &call, "shell", json!({ "command": command }));
+        fake.emit(&asked_via(id, "shell", resource, &call));
+    }
+    fake.emit(&asked_via("per_unknown", "shell", "ls", "call_unknown"));
+    settle(&r, &fake);
+    let answered: Vec<&str> = asks
+        .iter()
+        .map(|a| a.0)
+        .filter(|id| replied(&fake, id))
+        .collect();
+    assert_eq!(
+        answered,
+        asks.iter().map(|a| a.0).collect::<Vec<_>>(),
+        "auto"
+    );
+    assert!(has_card(&r, "per_unknown"), "auto per_unknown");
+    for (id, _, _) in asks {
+        assert!(!has_card(&r, id), "auto {id}");
+        assert_eq!(
+            fake.find("POST", &format!("/permission/{id}/reply"))[0].body["decision"],
+            "once",
+            "auto {id}"
+        );
     }
 }
 

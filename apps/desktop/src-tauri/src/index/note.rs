@@ -260,6 +260,34 @@ mod tests {
     }
 
     #[test]
+    fn links_inside_footnotes_are_body_links() {
+        // Footnote text is note text (ADR 2026-12-07, SPECs/footnotes-spec.md): a wiki link or a
+        // Markdown link in a definition or an inline footnote is indexed like any other body link,
+        // with its line and section, so backlinks, the graph and rename rewriting see it.
+        let n = parse_note(concat!(
+            "# Top\n",
+            "Claim[^1] and ^[aside [[Inline]]].\n",
+            "\n",
+            "[^1]: See [[Other note|label]] and [t](dir/Third.md).\n",
+            "    More in [[Second para]].\n",
+        ));
+        let got: Vec<_> = n
+            .links
+            .iter()
+            .map(|l| (l.link.raw.as_str(), l.in_fm, l.line, l.section.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("Inline", false, Some(2), Some("Top")),
+                ("Other note", false, Some(4), Some("Top")),
+                ("dir/Third.md", false, Some(4), Some("Top")),
+                ("Second para", false, Some(5), Some("Top")),
+            ]
+        );
+    }
+
+    #[test]
     fn broken_frontmatter_links_are_labelled_by_the_nearest_key() {
         let n = parse_note("---\nkey: [oops\nboss: : [[Boss]]\n---\n[[Body]]\n");
         assert!(n.fm_error.is_some());

@@ -72,13 +72,15 @@ fn launch_label() -> &'static str {
 
 /// Writer's MCP server for OpenCode (ADR 2026-11-19): OpenCode names a server's tool
 /// `<server>_<tool>` (the table's `mcp.prefix`), takes the server in its config file under
-/// `mcp.servers` (a fragment the config builder merges), with codemode off (U4 amended
-/// 2026-12-04: the model wrapped single reads and edits in scripts, chained nothing and spent
-/// more tokens; the tools are direct `writer_<tool>` calls), and lets a tool run without a
-/// prompt through an allow rule of that name. The config also denies the ungated tools
-/// (`config::deny_ungated`: denying `execute` removes Code Mode, and `opencode_worktree_create`
-/// runs the project's start command with no permission assert of its own), so a user-enabled MCP
-/// server's tools are direct calls as well, whatever its own codemode setting.
+/// `mcp.servers` (a fragment the config builder merges), with codemode on (2026-12-07: Code
+/// Mode is a proper path for Writer's tools too, nested in the pane; U4's token observation of
+/// 2026-12-04 stands as the accepted cost, and a session that denies `execute` — Plan, a
+/// read-only role — gets these tools listed direct instead, per OpenCode), and lets a tool run
+/// without a prompt through an allow rule of that name. The config also denies the ungated tool
+/// (`config::deny_ungated`: `opencode_worktree_create` runs the project's start command with no
+/// permission assert of its own). A user-enabled MCP server keeps its own codemode setting:
+/// on, its tools are inner calls of `execute` scripts; off, direct calls — both paths are
+/// answered and shown (`modes.rs`, the pane's nested `execute` rows).
 impl ToolsAdapter for OpencodeAdapter {
     fn tool_table(&self) -> &'static ToolTable {
         table()
@@ -98,9 +100,9 @@ impl ToolsAdapter for OpencodeAdapter {
             json!({
                 "mcp": {"servers": {mcp::SERVER_NAME: {
                     "type": "local",
-                    // U4 amended (ADR 2026-11-23, 2026-12-04): the tools are direct calls
-                    // (`writer_<tool>`), not inner calls of a codemode `execute` script.
-                    "codemode": false,
+                    // Writer's tools are codemode inner calls too (`tools.writer.*` in an
+                    // `execute` script), like a codemode-enabled server's (2026-12-07).
+                    "codemode": true,
                     "command": command,
                     "environment": server.env.iter().cloned().collect::<BTreeMap<_, _>>(),
                 }}}

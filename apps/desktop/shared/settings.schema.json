@@ -50,6 +50,7 @@
       "type": "number",
       "min": 40,
       "max": 240,
+      "step": 1,
       "default": 80,
       "showWhen": { "key": "editor.line-width", "equals": "custom" }
     },

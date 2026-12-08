@@ -335,6 +335,13 @@
       "safe": true,
       "default": false,
       "fixable": true
+    },
+    {
+      "id": "MD066",
+      "name": "Footnote validation",
+      "safe": false,
+      "default": true,
+      "fixable": false
     }
   ]
 }

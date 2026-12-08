@@ -133,6 +133,10 @@ These apply while you are typing in a note.
 | Cmd+Alt+1 ... Cmd+Alt+6 | Heading 1-6               |
 | Cmd+Alt+0               | Paragraph (strip heading) |
 
+"Insert footnote" (command palette, Insert in the right-click menu) has no default shortcut, as in Obsidian: bind one in Settings > Hotkeys.
+
+<!-- Footnotes: the command is `insert.footnote` in `editorCommands` (`markdown-formatting.ts`) and the palette entry `insert-footnote` (`command-palette/editor-commands.ts`), which is what gives it a place in Settings > Hotkeys. No chord on purpose (ADR 2026-12-07). Clicking a footnote number or its back arrow is a link press (SPECs/link-activation-spec.md), not a key. -->
+
 ## Tables
 
 A rendered table is edited in place: click a cell and type. Tab, Shift+Tab, Enter, Shift+Enter, Alt+Enter and Escape work in the cell as listed below, the arrow keys move to the next cell at the edge of a cell's text, and Cmd+Z undoes typing in the cell first. Arrow keys from the lines around a table land in its first or last cell. The other keys below (move row or column, format) apply in the table's source view: use the `</>` button on the table or "Table: Edit source / Done" in the command palette.

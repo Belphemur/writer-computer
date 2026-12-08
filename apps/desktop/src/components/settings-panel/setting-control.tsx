@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { SettingDef } from "@/lib/settings-schema";
 import { FontControl } from "./font-control";
 import { SelectControl } from "./select-control";
@@ -45,14 +45,30 @@ export function BooleanControl({
   );
 }
 
+/** The number a typed entry saves: clamped to `min`/`max` and, with a whole `step`, rounded to it
+ *  (a character count has no fraction). `null` when the entry is not a number. */
+export function settledNumber(
+  text: string,
+  { min, max, step }: { min?: number; max?: number; step?: number },
+): number | null {
+  const typed = parseFloat(text);
+  if (Number.isNaN(typed)) return null;
+  const whole = step !== undefined && Number.isInteger(step) && step > 0;
+  const snapped = whole ? Math.round(typed / step) * step : typed;
+  return Math.min(max ?? Infinity, Math.max(min ?? -Infinity, snapped));
+}
+
 /** A number field that keeps what is typed to itself and writes on blur or Enter, so a half-typed
  *  value never reaches the setting (and the note never reflows through it). An entry that is not a
- *  number goes back to the saved value. Keyed on the saved value so an outside change resets it. */
+ *  number goes back to the saved value. A draft still open when the field unmounts (Settings closed
+ *  with the field focused, which fires no blur) is written then. Keyed on the saved value so an
+ *  outside change resets it. */
 export function NumberControl(props: {
   value: number;
   onChange: (v: number) => void;
   min?: number;
   max?: number;
+  step?: number;
 }) {
   return <NumberField key={props.value} {...props} />;
 }
@@ -62,26 +78,43 @@ function NumberField({
   onChange,
   min,
   max,
+  step,
 }: {
   value: number;
   onChange: (v: number) => void;
   min?: number;
   max?: number;
+  step?: number;
 }) {
   // Editable local copy; `NumberControl` keys it on `value`, so a saved change remounts it.
   // eslint-disable-next-line react-doctor/no-derived-useState
   const [text, setText] = useState(String(value));
+  // What a flush on unmount needs: the latest draft and the last number written (the remount that
+  // follows a write must not write it again).
+  const pending = useRef({ text, written: value, onChange, bounds: { min, max, step } });
+  pending.current = { ...pending.current, text, onChange, bounds: { min, max, step } };
 
   function commit() {
-    const typed = parseFloat(text);
-    if (Number.isNaN(typed)) {
+    const n = settledNumber(text, { min, max, step });
+    if (n === null) {
       setText(String(value));
       return;
     }
-    const n = Math.min(max ?? Infinity, Math.max(min ?? -Infinity, typed));
     setText(String(n));
-    if (n !== value) onChange(n);
+    if (n !== value) {
+      pending.current.written = n;
+      onChange(n);
+    }
   }
+
+  useEffect(
+    () => () => {
+      const { text, written, onChange, bounds } = pending.current;
+      const n = settledNumber(text, bounds);
+      if (n !== null && n !== written) onChange(n);
+    },
+    [],
+  );
 
   return (
     <input
@@ -89,11 +122,13 @@ function NumberField({
       value={text}
       min={min}
       max={max}
+      step={step}
       aria-label="Number value"
       onChange={(e) => setText(e.target.value)}
       onBlur={commit}
       onKeyDown={(e) => {
-        if (e.key === "Enter") e.currentTarget.blur();
+        // The Enter that confirms an IME composition is not a commit.
+        if (e.key === "Enter" && !e.nativeEvent.isComposing) e.currentTarget.blur();
       }}
       className="w-28 h-9 rounded-lg border border-transparent bg-[var(--surface-input)] px-3 text-[13px] text-[var(--text-secondary)] font-[inherit] outline-none focus:border-[var(--focus-border)] focus-visible:outline-none [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
     />
@@ -267,7 +302,13 @@ function Control({
       return <BooleanControl value={value as boolean} onChange={onChange} />;
     case "number":
       return (
-        <NumberControl value={value as number} onChange={onChange} min={def.min} max={def.max} />
+        <NumberControl
+          value={value as number}
+          onChange={onChange}
+          min={def.min}
+          max={def.max}
+          step={def.step}
+        />
       );
     case "string":
       return (

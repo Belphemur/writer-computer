@@ -600,22 +600,22 @@
       {
         "action": "shell",
         "resource": "ls; rm x",
-        "writerAnswersOnce": false
+        "writerAnswersOnce": true
       },
       {
         "action": "shell",
         "resource": "rm x",
-        "writerAnswersOnce": false
+        "writerAnswersOnce": true
       },
       {
         "action": "webfetch",
         "resource": "https://example.com",
-        "writerAnswersOnce": false
+        "writerAnswersOnce": true
       },
       {
         "action": "read",
         "resource": "notes.md",
-        "writerAnswersOnce": false
+        "writerAnswersOnce": true
       }
     ]
   },

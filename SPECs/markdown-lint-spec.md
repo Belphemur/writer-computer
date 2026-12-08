@@ -81,6 +81,9 @@ Find and fix Markdown formatting problems in notes without ever rewriting Obsidi
 | MD060 | Table alignment                           | no   | off     | yes     |
 | MD064 | Multiple spaces                           | no   | off     | yes     |
 | MD065 | Blank lines around rules                  | yes  | off     | yes     |
+| MD066 | Footnote validation                       | no   | on      | no      |
+
+MD066 is the one default rule that is not safe: it only reports (a reference with no definition, an unused or duplicate definition), never fixes, so fix on save never runs it. Where it and the editor's footnotes differ is in [`footnotes-spec.md`](footnotes-spec.md), "Lint".
 
 MD007 is off by default: on a vault whose lists are indented with tabs (Obsidian's default) it would rewrite each indent to two spaces per level, because rumdl's default indent is 2.
 

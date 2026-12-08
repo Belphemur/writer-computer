@@ -29,6 +29,7 @@ const TOOLS = [
   }
 ];
 const SHELL_TOOL = "shell";
+const CODEMODE_TOOL = "execute";
 
 // `writer tool`: the registry's own validation, feature gate and handler. The arguments go in as
 // JSON on standard input; the output is the tool's text, a failure its error line.
@@ -42,14 +43,16 @@ function run(name, session, call, input) {
       WRITER_CHAT_KEY: key,
     };
     const child = spawn(WRITER[0], [...WRITER.slice(1), "tool", `name=${name}`, `session=${session}`, `call=${call}`, "arguments=-"], { env });
-    let out = "";
-    let err = "";
-    child.stdout.on("data", (d) => (out += d));
-    child.stderr.on("data", (d) => (err += d));
+    const outChunks = [];
+    const errChunks = [];
+    child.stdout.on("data", (d) => outChunks.push(d));
+    child.stderr.on("data", (d) => errChunks.push(d));
     child.on("error", reject);
-    child.on("close", (code) =>
-      code === 0 ? resolve(out) : reject(new Error(err.trim().replace(/^writer: /, "") || `writer exited with ${code}`)),
-    );
+    child.on("close", (code) => {
+      const out = Buffer.concat(outChunks).toString("utf8");
+      const err = Buffer.concat(errChunks).toString("utf8");
+      return code === 0 ? resolve(out) : reject(new Error(err.trim().replace(/^writer: /, "") || `writer exited with ${code}`));
+    });
     child.stdin.end(JSON.stringify(input ?? {}));
   });
 }
@@ -65,13 +68,13 @@ function run(name, session, call, input) {
 // directory the call starts in, so a relative path reads as the shell will read it.
 const GATE_TIMEOUT_MS = 8000;
 const GATE_FAILED = "Writer could not check this shell command";
-function gate(command, cwd) {
+function gateCall(argv, input, cwd) {
   return new Promise((resolve, reject) => {
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("OPENCODE_")));
-    const args = [...WRITER.slice(1), "shell_gate", "command=-"];
+    const args = [...WRITER.slice(1), ...argv];
     if (cwd) args.push(`cwd=${cwd}`);
     const child = spawn(WRITER[0], args, { env, stdio: ["pipe", "pipe", "ignore"] });
-    let out = "";
+    const chunks = [];
     let done = false;
     const finish = (fn, value) => {
       if (done) return;
@@ -84,21 +87,23 @@ function gate(command, cwd) {
       child.stdout.destroy(); // a grandchild may still hold the pipe
       finish(reject, new Error(GATE_FAILED));
     }, GATE_TIMEOUT_MS);
-    child.stdout.on("data", (d) => (out += d));
+    child.stdout.on("data", (d) => chunks.push(d));
     child.on("error", () => finish(reject, new Error(GATE_FAILED)));
     child.on("close", (code) => {
       try {
         if (code !== 0) throw new Error("exit");
-        const decision = JSON.parse(out);
+        const decision = JSON.parse(Buffer.concat(chunks).toString("utf8"));
         if (!["allow", "ask", "deny", "rewrite"].includes(decision?.kind)) throw new Error("kind");
         finish(resolve, decision);
       } catch {
         finish(reject, new Error(GATE_FAILED));
       }
     });
-    child.stdin.end(command);
+    child.stdin.end(input);
   });
 }
+function gate(command, cwd) { return gateCall(["shell_gate", "command=-"], command, cwd); }
+function codemodeGate(code, cwd) { return gateCall(["codemode_gate", "code=-"], code, cwd); }
 
 // The directory a session's commands start in: the session's own, else the server's.
 async function sessionDirectory(ctx, sessionID) {
@@ -116,6 +121,14 @@ export default {
   id: "writer-tools",
   setup(ctx) {
     ctx.tool.hook("execute.before", async (event) => {
+      if (event.tool === CODEMODE_TOOL && typeof event.input?.code === "string") {
+        // a codemode script is gated as a whole before it runs: python in a shell call inside
+        // it is rewritten to Writer's run_python, a refused command refuses the script
+        const decision = await codemodeGate(event.input.code, await sessionDirectory(ctx, event.sessionID));
+        if (decision.kind === "deny") throw new Error(decision.reason);
+        if (decision.kind === "rewrite") event.input.code = decision.code;
+        return;
+      }
       if (event.tool !== SHELL_TOOL || typeof event.input?.command !== "string") return;
       const decision = await gate(event.input.command, await sessionDirectory(ctx, event.sessionID));
       if (decision.kind === "deny") throw new Error(decision.reason);
@@ -141,7 +154,7 @@ export default {
           name: tool.name,
           description: tool.description,
           input: tool.input,
-          options: { namespace: NAMESPACE, codemode: false },
+          options: { namespace: NAMESPACE, codemode: true },
           execute: async (input, context) => {
             // the host's rules and Writer's answers decide, by the tool's name, as for any tool
             await ctx.permission.assert({

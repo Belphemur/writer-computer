@@ -9,6 +9,7 @@ import {
 import "@/lib/keybindings/core-bindings";
 import { keybindings } from "@/lib/keybindings/registry";
 import { settingsKind } from "@/components/editor-area/page-kinds/settings";
+import { EDITOR_PALETTE_COMMANDS } from "./editor-commands";
 import { TITLE_PALETTE_COMMANDS } from "./title-commands";
 
 /** Everything a built-in command may read or do. Supplied by the palette component. */
@@ -177,6 +178,7 @@ export const BUILTIN_COMMANDS: readonly BuiltinCommand[] = [
     run: (c) => c.openSettings(),
   },
   ...TITLE_PALETTE_COMMANDS,
+  ...EDITOR_PALETTE_COMMANDS,
 ];
 
 /**

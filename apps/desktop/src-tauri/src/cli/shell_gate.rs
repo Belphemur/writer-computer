@@ -1,4 +1,5 @@
-//! `writer shell_gate`: the shell gate's decision for one command, as JSON, for a backend plugin
+//! `writer shell_gate` / `writer codemode_gate`: the shell gate's decision for one command (or
+//! one codemode script), as JSON, for a backend plugin
 //! that cannot link Rust (OpenCode's `tool.execute.before`; ADR 2026-12-02, addendum 2026-12-03).
 //! The decision is `agent::shell_gate::decide`, the one both backends use; this reads the same
 //! facts the app does (`agent::gate_source`) from the disk and the global settings, so the plugin
@@ -13,6 +14,18 @@ use std::sync::Arc;
 
 pub fn run(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     let command = args.require("command")?;
+    Ok(gate(ctx, args)?.decide(command).to_json())
+}
+
+/// `writer codemode_gate`: the same gate's decision for a whole codemode script (`code=-`
+/// on stdin), as JSON for the plugin's `execute.before` hook: allow, deny with the reason,
+/// or rewrite with the script to run instead.
+pub fn codemode_run(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
+    let code = args.require("code")?;
+    Ok(gate(ctx, args)?.codemode_decide(code).to_json())
+}
+
+fn gate(ctx: &Ctx, args: &Args) -> Result<ShellGate, CliError> {
     let root = ctx.root()?.canonicalize()?;
     // where the command starts: the backend's session directory, so a relative path reads as the
     // shell will read it; never guessed (a relative or odd one is an error, the plugin denies)
@@ -34,14 +47,13 @@ pub fn run(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> 
         .map(|dir| crate::features::agent_guidance(dir, &super::mcp::mcp_finder()))
         .unwrap_or_default();
     let python = guidance.shell_denied.iter().any(|c| is_gated_pattern(c));
-    let gate = ShellGate::new(
+    Ok(ShellGate::new(
         Arc::new(DiskGateSource { data_dir }),
         root,
         cwd,
         python,
         guidance.shell_patterns(),
-    );
-    Ok(gate.decide(command).to_json())
+    ))
 }
 
 #[cfg(test)]

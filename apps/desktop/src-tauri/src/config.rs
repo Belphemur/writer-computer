@@ -1048,23 +1048,45 @@ mod tests {
         assert_eq!(mode, Some(ConfigValue::String("wide".into())));
     }
 
+    /// What is wrong with a `showWhen` operand, judged against the setting it names: the web
+    /// compares with `===`, so the operand must be the target's own kind of value (an enum's
+    /// operand an option).
+    fn show_when_problem(target: &SettingDef, equals: &ConfigValue) -> Option<String> {
+        match (target.value_type.as_str(), equals) {
+            ("enum", ConfigValue::String(s)) => {
+                let options = target.options.as_deref().unwrap_or_default();
+                (!options.contains(s)).then(|| format!("{s} is not an option"))
+            }
+            ("boolean", ConfigValue::Bool(_)) | ("number", ConfigValue::Number(_)) => None,
+            (kind, _) => Some(format!("{equals:?} can never equal a {kind} setting")),
+        }
+    }
+
     #[test]
-    fn show_when_names_a_real_setting_and_one_of_its_options() {
+    fn show_when_names_a_real_setting_and_a_value_it_can_hold() {
         let schema = settings_schema();
         for def in schema.iter().filter(|d| d.show_when.is_some()) {
             let cond = def.show_when.as_ref().unwrap();
             let target = schema.iter().find(|d| d.key == cond.key);
             let target =
                 target.unwrap_or_else(|| panic!("{} shows on unknown {}", def.key, cond.key));
-            if let (Some(options), ConfigValue::String(equals)) = (&target.options, &cond.equals) {
-                assert!(
-                    options.contains(equals),
-                    "{}: {equals} is not an option",
-                    def.key
-                );
+            if let Some(problem) = show_when_problem(target, &cond.equals) {
+                panic!("{}: {problem}", def.key);
             }
         }
         assert!(schema.iter().any(|d| d.show_when.is_some()));
+    }
+
+    #[test]
+    fn show_when_rejects_an_operand_the_target_can_never_equal() {
+        let schema = settings_schema();
+        let width = schema
+            .iter()
+            .find(|d| d.key == "editor.line-width")
+            .unwrap();
+        assert!(show_when_problem(width, &ConfigValue::Number(80.0)).is_some());
+        assert!(show_when_problem(width, &ConfigValue::String("huge".into())).is_some());
+        assert!(show_when_problem(width, &ConfigValue::String("custom".into())).is_none());
     }
 
     fn settings_default(key: &str) -> Option<ConfigValue> {

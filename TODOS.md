@@ -2,13 +2,14 @@
 
 ## In Progress
 
-- Footnotes ([ADR](docs/decisions/2026-12-07-render-obsidian-footnotes-in-the-editor-from-one-shared-footnote-syntax-module.md), [spec](SPECs/footnotes-spec.md)): phase 1 (parser, editor display and navigation, hover, Insert footnote, lint MD066) in progress; phase 2 (marked renderers, Obsidian API shim) next.
+- Footnotes ([ADR](docs/decisions/2026-12-07-render-obsidian-footnotes-in-the-editor-from-one-shared-footnote-syntax-module.md), [spec](SPECs/footnotes-spec.md)): phase 1 (parser, editor display and navigation, hover, Insert footnote, lint MD066) done; phase 2 next: the marked extension for plugin and agent-pane Markdown, the Obsidian API shim, and numbers inside table cells through a service the tables feature reads.
 - Live feature start and stop ([ADR](docs/decisions/2026-11-20-start-and-stop-features-live-through-an-owning-scope-with-leak-guardrails.md)): steps 1 and 2 are done (`features/scope.rs`, `features/lifecycle.rs`, the `started` handshake, the escape-hatch scans, the cycle tests; `agent`, `obsidian-host`, `icons`, `spellcheck` and `git` run on the scope). Open: step 3 (every other feature onto the scope, emptying both allowlists), step 4 (the busy dialog and wait state), step 5 (skills, prompt and help liveness).
 - Reveal in sidebar and the residual external-watcher misses ([`SPECs/reveal-in-sidebar-and-external-watcher-spec.md`](SPECs/reveal-in-sidebar-and-external-watcher-spec.md)): keep the tab-context-menu "Reveal in sidebar" working, leave ordinary file opens from expanding the Everything tree, and characterize the remaining watcher misses with a logging and manual-repro pass before patching. The characterization and the fix (re-arm the recursive watch after the agent's directory surgery, Linux-only, spec section of 2026-12-05) are done in code with tests, pending the real-window check below.
 
 ## Check in a real window
 
-Done in code and tested (Rust and jsdom). Not yet seen in a running app. One line per feature: try these.
+- Footnotes: editing a footnote's source from the end section (`editSource`, `scrollIntoView: true`) lands the caret clear of the editor's top fade; the hover card's scroll stays inside the card (`overscroll-behavior: contain`).
+  Done in code and tested (Rust and jsdom). Not yet seen in a running app. One line per feature: try these.
 
 **Agent**
 
@@ -73,6 +74,9 @@ Done in code and tested (Rust and jsdom). Not yet seen in a running app. One lin
 
 ## Up Next
 
+- Footnotes, review follow-ups from PR #38 ([spec](SPECs/footnotes-spec.md)): Insert footnote writes literally inside inline code, an unclosed fence or a definition's text (Obsidian does the same); decide whether it should refuse with a notice instead.
+- Line Width: migrate a vault's own `editor.content-width` (`.writer/config`) at workspace load, at the effective font size and zoom; today only the global layer migrates (PR #37 review).
+- Config: write the global and workspace config files atomically (temp file and rename) instead of `std::fs::write` (PR #37 review).
 - Review: existing `Archive/` folders are now left out of search by default (decided in auto mode, review)
 
 **Worth doing next (ranked)**
@@ -231,6 +235,8 @@ Previously-triaged work organized by phase. Pull into `Up Next` as capacity open
 ## Done
 
 See `CHANGELOG.md` and `git log` for shipped work. Newest first where dated.
+
+- [x] OpenCode `auto` approves everything but real risk, and Code Mode is a proper path again (landed 2026-12-07, [ADR](docs/decisions/2026-12-07-let-auto-mode-approve-everything-but-real-risk-and-make-code-mode-a-proper-path.md), [`SPECs/opencode-backend-spec.md`](SPECs/opencode-backend-spec.md) A1/U4 amendments): Writer answers direct shell, web and other servers' calls itself in `auto` (destructive Writer tools, overwrites, unconfined edits, unseen shell commands and the question tool still card; the shell gate still refuses first); `execute` is no longer denied (Writer's server entry sets `codemode: true`, its tools inner calls), and the pane nests a script's calls under its `execute` row with the exact code on click. Check in a real window: an `auto` OpenCode chat runs a build and a codemode script card-free, a delete still cards, and the execute row expands.
 
 - [x] OpenCode without Code Mode (landed 2026-12-04, branch `warm-trunk`, ADR 2026-11-23 amended 2026-12-04, U4): the config denies the codemode `execute` tool and the ungated `opencode_worktree_create` (resource `*`, `config::deny_ungated`), which removes Code Mode (OpenCode docs, Tools > Execute) and lists every reached tool as a direct `<server>_<tool>` call; the `writer` server entry sets `codemode: false`; a user-enabled MCP server's entry is untouched and its tools ask as direct calls in `auto` (tighter than the inner-call answer); the codemode answers of `modes.rs` stay as a fail-closed net; the config goldens regenerated. Check in a real window that Writer's tools show as plain rows and no `execute` is offered.
 - [x] Arch Linux package and AUR (landed 2026-12-04, lane `pacman-package-and-aur`, ADR [2026-12-04](docs/decisions/2026-12-04-ship-a-pacman-package-and-publish-writer-bin-to-the-aur.md)): `writer-bin` repacks the release `.deb` with `makepkg` in CI (`scripts/release.mjs pacman` over the one `packaging/arch/PKGBUILD.in`), the asset is in `shared/release.json` and on the website, and `aur-publish.yml` pushes the rendered recipe to the AUR when a release is published (one-time SSH key on the AUR account plus the `AUR_SSH_PRIVATE_KEY` secret; the first push creates the package).

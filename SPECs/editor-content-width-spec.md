@@ -13,8 +13,8 @@ Settings > Editor > **Line Width**:
 - `readable` (default): 80 characters, about 730px at 16px (the old 734px column).
 - `wide`: 120 characters.
 - `full`: fills the pane; the side padding stays.
-- `custom`: shows a **Characters** field (`editor.line-width-custom`, 40–240, default 80). Out-of-range
-  or garbage values clamp at apply time.
+- `custom`: shows a **Characters** field (`editor.line-width-custom`, 40–240, whole numbers (`step: 1`), default 80). The field
+  rounds and clamps on commit; hand-edited values clamp at apply time.
 
 One character is 0.57em of the editor font size (`--writer-editor-font-size`, which already folds in
 Font Size and Zoom; about the digit 0 of the default font), so the column grows with both. A pane
