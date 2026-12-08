@@ -1284,9 +1284,22 @@ fn data_dir_spellings(ctx: &GateCtx) -> Vec<Spelling> {
 /// the data folder? `raw` is the word as written (quotes included). Nothing else under the folder
 /// is: not `bin/writer-x`, not `bin/writer/../ipc`. A home form counts only when `pinned` (the
 /// line cannot have changed `HOME`) and the word is written as an expansion.
+/// Do `a` and `b` name the same path the way `Path` equality does: repeated separators and
+/// interior `.` components ignored, `..` never resolved, a leading `/` or `./` kept apart.
+fn same_path(a: &str, b: &str) -> bool {
+    let parts = |t: &str| -> Vec<String> {
+        t.split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .map(str::to_string)
+            .collect()
+    };
+    let lead = |t: &str| (t.starts_with('/'), t.starts_with("./"));
+    lead(a) == lead(b) && parts(a) == parts(b)
+}
+
 fn is_writer_launcher(word: &str, raw: &str, ctx: &GateCtx, pinned: bool) -> bool {
     data_dir_spellings(ctx).iter().any(|s| {
-        word == format!("{}/bin/writer", s.text)
+        same_path(word, &format!("{}/bin/writer", s.text))
             && s.raw_starts
                 .is_none_or(|starts| pinned && starts.iter().any(|p| raw.starts_with(p)))
     })

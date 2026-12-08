@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Agent: the Writer CLI written with a doubled `/` or a `./` in its path (`…/bin//writer`) is recognised again, so a skill file fed to it is still sent to `skill_run`.
 - Agent: a call to the Writer CLI by its full path (`"$HOME/Library/Application Support/…/bin/writer"`, `~/…`) is treated like plain `writer` instead of being refused as a secrets read. The shell gate also refuses token paths with different letter case and live redirects into Writer's data folder.
 - Tables: clicking a cell of a table whose columns are not lined up in the source puts the caret in that cell, not one below or diagonal to it.
 - Agent (OpenCode): Auto mode now lets things through without asking you in the pane — shell commands that write, web calls and other servers' tools, direct or inside a Code Mode script — and still asks for risky calls: destructive Writer tools and overwrites, edits outside the vault, and shell commands Writer's check refuses or cannot read. Code Mode is back as a proper path alongside direct tool calls: an `execute` call in the pane opens to show the exact code and the calls it made, nested under it. Claude chats are unchanged.
