@@ -2,6 +2,7 @@ import { strictEqual } from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { waitForAppMounted } from "../app-mounted.mjs";
 
 // Smoke tests: prove the full E2E pipeline (cargo build with `e2e` feature →
 // tauri-webdriver intermediary → embedded plugin → WKWebView → WebdriverIO)
@@ -11,14 +12,14 @@ describe("Writer app", function () {
   it("mounts the React app", async function () {
     // App.tsx renders a fragment in both the welcome and editor branches, so
     // wait for any React-owned child under the static index.html root.
-    await $("#root > *:first-child").waitForExist({ timeout: 15_000 });
+    await waitForAppMounted();
   });
 
   it("creates a file and writes hello world via the Tauri IPC bridge", async function () {
     // Wait for the React app to be mounted; the IPC bridge is reachable as
     // soon as the WebView's JS context is alive, but waiting for mount
     // matches what a real interaction would see.
-    await $("#root > *:first-child").waitForExist({ timeout: 15_000 });
+    await waitForAppMounted();
 
     // Use a fresh temp directory so this test never touches the user's
     // recent workspaces or the dev install state.

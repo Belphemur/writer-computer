@@ -24,62 +24,91 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # The same checks on both platforms Writer ships for (ADR 2026-11-23), the frontend
-  # (vp check + vitest) and Rust (cargo) suites split through the matrix into parallel jobs;
-  # the setup action skips the toolchain a suite does not need.
-  checks:
-    name: Checks (${{ matrix.name }} / ${{ matrix.suite }})
-    runs-on: ${{ matrix.os }}
+  # Every check is its own job so they run side by side and the run takes as long as the slowest
+  # one (the Linux bundles). Measured on the Linux runner (run 48089369801): vp check is seconds,
+  # vp test 5.5 min (sharded below), cargo test 7.5 min, the two clippy passes 3 min, the e2e
+  # secrets test 1.7 min. clippy and cargo test build different artifacts (check metadata against
+  # test binaries), so one job with `cargo test --no-run` would save nothing: they stay two jobs.
+
+  # cargo fmt reads source only: no toolchain setup, no build, no cache.
+  rust-fmt:
+    name: Rust fmt
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: cargo fmt
+        working-directory: apps/desktop/src-tauri
+        run: |
+          rustup component add rustfmt
+          cargo fmt --check
+
+  rust-test:
+    name: Rust tests
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
-    # The macOS legs never block (their runners are often starved and the jobs flaky):
-    # a cancelled or red macOS check turns neither the run nor the gate below red.
-    continue-on-error: ${{ matrix.name == 'macOS' }}
-    strategy:
-      fail-fast: false
-      # Dimension entries must be scalars; the suite x os combinations live in `include`.
-      matrix:
-        include:
-          - { name: Linux, os: ubuntu-26.04, suite: frontend }
-          - { name: Linux, os: ubuntu-26.04, suite: rust }
-          - { name: macOS, os: macos-latest, suite: frontend }
-          - { name: macOS, os: macos-latest, suite: rust }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-writer
+      - name: cargo test
+        working-directory: apps/desktop/src-tauri
+        run: cargo test
+
+  # Both feature sets (the e2e build embeds the WebDriver server), then the e2e secrets test,
+  # which compiles the same feature set.
+  rust-lint:
+    name: Rust clippy
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-writer
+      - name: cargo clippy
+        working-directory: apps/desktop/src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+      - name: cargo clippy (e2e build)
+        working-directory: apps/desktop/src-tauri
+        run: cargo clippy --all-targets --features e2e -- -D warnings
+      - name: cargo test (e2e secrets)
+        working-directory: apps/desktop/src-tauri
+        run: cargo test --lib --features e2e plugin_secrets
+
+  # The frontend needs neither the Rust toolchain nor the Linux packages.
+  frontend-check:
+    name: Frontend check
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-writer
         with:
-          rust: ${{ matrix.suite == 'rust' }}
+          rust: false
       - name: vp check
-        if: matrix.suite == 'frontend'
         run: pnpm exec vp check
-      - name: vp test
-        if: matrix.suite == 'frontend'
-        working-directory: apps/desktop
-        run: ../../node_modules/.bin/vp test run
-      - name: cargo test
-        if: matrix.suite == 'rust'
-        working-directory: apps/desktop/src-tauri
-        run: cargo test
-      - name: cargo clippy
-        if: matrix.suite == 'rust'
-        working-directory: apps/desktop/src-tauri
-        run: cargo clippy --all-targets -- -D warnings
-      - name: cargo clippy (e2e build)
-        if: matrix.suite == 'rust'
-        working-directory: apps/desktop/src-tauri
-        run: cargo clippy --all-targets --features e2e -- -D warnings
-      - name: cargo test (e2e secrets)
-        if: matrix.suite == 'rust'
-        working-directory: apps/desktop/src-tauri
-        run: cargo test --lib --features e2e plugin_secrets
-      - name: cargo fmt
-        if: matrix.suite == 'rust'
-        working-directory: apps/desktop/src-tauri
-        run: cargo fmt --check
 
-  # The three Linux bundles build (no signing: a pull request has no key) and the e2e smoke runs
-  # against the real WebKitGTK under a virtual display.
+  # vitest is the longest frontend step: three shards (`--shard i/n` splits the files). The count
+  # appears in the matrix and in the command: change both when a shard passes about 3 minutes.
+  frontend-test:
+    name: Frontend tests (shard ${{ matrix.shard }}/3)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-writer
+        with:
+          rust: false
+      - name: vp test
+        working-directory: apps/desktop
+        run: ../../node_modules/.bin/vp test run --shard=${{ matrix.shard }}/3
+
+  # The three Linux bundles build (no signing: a pull request has no key) and the packages are
+  # inspected. The slowest job, so everything else runs beside it, never before it.
   linux-package:
-    name: Linux bundles and e2e
+    name: Linux bundles
     runs-on: ubuntu-26.04
     timeout-minutes: 90
     env:
@@ -119,6 +148,16 @@ jobs:
           fi
       - name: The Linux binary's glibc floor
         run: node scripts/release.mjs glibc --binary apps/desktop/src-tauri/target/release/writer-desktop
+
+  # The e2e smoke runs against the real WebKitGTK under a virtual display, on its own debug
+  # build with the WebDriver server (not the bundles' release build), so it needs none of them.
+  e2e:
+    name: e2e smoke
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-writer
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: webdriver
         with:
@@ -135,23 +174,69 @@ jobs:
           pnpm run build:app
           xvfb-run -a -s "-screen 0 1280x900x24" pnpm run test:smoke
 
-  # The one check the "CI gate" ruleset requires: green when the Linux checks (frontend and
-  # rust) and the Linux bundle build passed. The macOS checks are tolerated (continue-on-error
-  # above), so their flakiness — starved runners, cancelled jobs — can never hold the gate red.
-  # `!cancelled()` still runs the gate to judge its dependencies when one of them failed; a
-  # manually cancelled run skips it.
+  # macOS (ADR 2026-11-23): the same checks, sequential in one job per suite so a starved runner
+  # is waited on once, not once per check. Never blocking and not in the gate's `needs`: a
+  # queued, cancelled or red macOS job turns neither the run nor the gate red, and the gate does
+  # not wait for it either.
+  macos:
+    name: Checks (macOS / ${{ matrix.suite }})
+    runs-on: macos-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [frontend, rust]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-writer
+        with:
+          rust: ${{ matrix.suite == 'rust' }}
+      - name: vp check
+        if: matrix.suite == 'frontend'
+        run: pnpm exec vp check
+      - name: vp test
+        if: matrix.suite == 'frontend'
+        working-directory: apps/desktop
+        run: ../../node_modules/.bin/vp test run
+      - name: cargo test
+        if: matrix.suite == 'rust'
+        working-directory: apps/desktop/src-tauri
+        run: cargo test
+      - name: cargo clippy
+        if: matrix.suite == 'rust'
+        working-directory: apps/desktop/src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+      - name: cargo clippy (e2e build)
+        if: matrix.suite == 'rust'
+        working-directory: apps/desktop/src-tauri
+        run: cargo clippy --all-targets --features e2e -- -D warnings
+      - name: cargo test (e2e secrets)
+        if: matrix.suite == 'rust'
+        working-directory: apps/desktop/src-tauri
+        run: cargo test --lib --features e2e plugin_secrets
+      - name: cargo fmt
+        if: matrix.suite == 'rust'
+        working-directory: apps/desktop/src-tauri
+        run: cargo fmt --check
+
+  # The one check the "CI gate" ruleset requires (the job name is the contract): green when every
+  # blocking job passed. `needs` is the list of blocking jobs; add a new one there and nowhere
+  # else. `!cancelled()` still runs the gate to judge a failed dependency; a manually cancelled
+  # run skips it. Every result is printed, so a red gate names what failed.
   gate:
     name: CI gate
-    needs: [checks, linux-package]
+    needs: [rust-fmt, rust-test, rust-lint, frontend-check, frontend-test, linux-package, e2e]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Green when the Linux checks and the bundle build passed
-        if: needs.checks.result == 'success' && needs.linux-package.result == 'success'
-        run: echo "checks=${{ needs.checks.result }} bundles=${{ needs.linux-package.result }}"
-      - name: Red, naming the results it judged
-        if: needs.checks.result != 'success' || needs.linux-package.result != 'success'
+      - name: Green when every blocking job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          echo "checks=${{ needs.checks.result }} bundles=${{ needs.linux-package.result }}" >&2
-          exit 1
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key)=\(.value.result)"'
+          echo "$NEEDS" | jq -e 'all(.[]; .result == "success")' > /dev/null || {
+            echo "::error::not green: $(echo "$NEEDS" | jq -r '[to_entries[] | select(.value.result != "success") | "\(.key)=\(.value.result)"] | join(", ")')"
+            exit 1
+          }

@@ -1,4 +1,5 @@
 import { ok, strictEqual } from "node:assert/strict";
+import { waitForAppMounted } from "../app-mounted.mjs";
 
 // First-run telemetry consent dialog.
 //
@@ -19,7 +20,7 @@ import { ok, strictEqual } from "node:assert/strict";
 // "off while the prompt is open" assertion below reads back.
 describe("telemetry consent dialog", function () {
   it("subscribes by email without switching usage data on", async function () {
-    await $("#root > *:first-child").waitForExist({ timeout: 15_000 });
+    await waitForAppMounted();
 
     const dialog = await $('[aria-labelledby="telemetry-consent-title"]');
     if (!(await dialog.isExisting())) {
