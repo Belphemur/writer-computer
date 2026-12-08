@@ -46,7 +46,7 @@ Chosen: **A** and **A**. Decided with the user (2026-12-07), who picked the real
 
 1. **`auto` approves everything itself, except the real-risk cards.** In `modes.rs`, `ModePolicy::auto_allow` answers first for a destructive/open-world Writer tool or a call setting its `asks_when` argument (or with unseen arguments): a card in every mode, `auto` and a codemode script included. Then the existing answers (read-only shell, Writer's read/edit tools, codemode inner calls, confined edits under accept-edits/`auto`). Then `auto_mode`: in `auto`, the chat's own request (or a writing role's) is answered — direct shell whose command was seen and non-empty, web, another server's tool direct or scripted, skills, todos, launching a sub-agent — except:
    - an edit that is not confined to the vault (outside, `.git`, `.obsidian`, through a link, a pattern);
-   - a shell call whose command Writer has not seen;
+   - a shell call whose command Writer has not seen, or that reads a process's environment (the server password is in the server process's environment, spec 10.9);
    - the question tool (it exists to ask the user);
    - a Writer tool of either set (the safe ones were answered above; reaching this point is a card).
      A shell request with a known command still passes the shell gate first (the transport asks it before this answer counts): what the gate refuses — secrets and keychain tools, pip installs, offline `curl`, an unapplied rewrite — is refused in `auto` too. Plan is unchanged (the server denies; Writer answers nothing). `dontAsk` stays manual on both backends.

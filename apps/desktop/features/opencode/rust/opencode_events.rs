@@ -673,11 +673,15 @@ impl MapState {
                     tool: tool.clone(),
                     parent_tool_call_id: Some(exec.to_string()),
                 });
-                out.events.push(AgentEvent::ToolCallInput {
-                    tool_call_id: id.clone(),
-                    input: entry.get("input").cloned().unwrap_or_else(|| json!({})),
-                    writer_command: None,
-                });
+                // only the input the server actually carried: a row the capture does not
+                // describe has no input to show, never an invented `{}`
+                if let Some(input) = entry.get("input") {
+                    out.events.push(AgentEvent::ToolCallInput {
+                        tool_call_id: id.clone(),
+                        input: input.clone(),
+                        writer_command: None,
+                    });
+                }
                 rows.push(Row {
                     id,
                     tool,

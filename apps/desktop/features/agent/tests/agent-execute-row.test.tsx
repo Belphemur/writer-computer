@@ -1,5 +1,5 @@
 // A codemode `execute` call in the pane (2026-12-07): the execute row is the script's header;
-// clicking it shows the exact code and its inner calls, each with its own input and output,
+// clicking it shows the exact code and its inner calls, each with its own input,
 // instead of flat rows and a JSON dump of the script. Direct calls are unchanged.
 // @vitest-environment jsdom
 import { act } from "react";
@@ -46,7 +46,7 @@ const blocks: ToolBlock[] = [
     parentToolCallId: "call_exec",
     input: { command: "ls" },
     hasInput: true,
-    output: "INNER-OUTPUT-LS",
+    output: null,
   }),
   tool({
     id: "call_exec:1",
@@ -54,7 +54,7 @@ const blocks: ToolBlock[] = [
     parentToolCallId: "call_exec",
     input: { path: "notes/a.md" },
     hasInput: true,
-    output: "INNER-OUTPUT-READ",
+    output: null,
   }),
 ];
 
@@ -115,7 +115,7 @@ describe("a codemode execute call in the pane", () => {
     // collapsed: only the execute row itself; no inner label, input or output anywhere
     expect(el.querySelectorAll("[data-agent-tool]")).toHaveLength(1);
     expect(el.textContent).toContain("Ran code");
-    expect(el.textContent).not.toContain("INNER-OUTPUT-LS");
+    expect(el.textContent).not.toContain("(no output)");
     expect(el.querySelector("pre")?.textContent ?? "").not.toContain("tools.shell");
     // click the execute row: the exact code, then each inner call as its own row
     click(el.querySelector("[data-agent-tool] button"));
@@ -128,7 +128,10 @@ describe("a codemode execute call in the pane", () => {
       .filter((r) => r.textContent?.includes("ls"))
       .at(-1);
     click(inner?.querySelector("button"));
-    expect(el.textContent).toContain("INNER-OUTPUT-LS");
+    // its input shows; there is no invented output (the script's result is the execute row's,
+    // and the mapper settles inner rows with none of their own)
+    expect(el.textContent).toContain('"ls"');
+    expect(el.textContent).not.toContain("(no output)");
     expect(el.textContent).toContain("script result");
   });
 });

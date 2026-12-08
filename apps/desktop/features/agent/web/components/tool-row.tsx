@@ -156,7 +156,7 @@ export function ToolRow({
           {childrenBlocks?.map((child) => (
             <ToolRow key={child.id} block={child} nested />
           ))}
-          {block.output !== null && (
+          {block.output !== null && (block.output !== "" || block.parentToolCallId === null) && (
             <>
               <CodeBlock text={block.output || "(no output)"} label={`${block.tool} output`} />
               {block.truncated && <p className="text-[11px] text-text-muted">Output truncated</p>}
