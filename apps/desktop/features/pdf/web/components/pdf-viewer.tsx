@@ -118,12 +118,15 @@ export function PdfViewer({ location, isActive }: PageViewProps<PdfLocation>) {
           />
           <ZoomControl
             scale={state.scale}
-            fitted={state.fitted}
-            fitTitle="Fit to width"
+            middle={{
+              kind: "fit",
+              fitted: state.fitted,
+              title: "Fit to width",
+              onFit: () => apiRef.current?.fit(),
+            }}
             testId="pdf-zoom"
             onZoomIn={() => apiRef.current?.zoomIn()}
             onZoomOut={() => apiRef.current?.zoomOut()}
-            onFit={() => apiRef.current?.fit()}
           />
         </div>
       ) : null}

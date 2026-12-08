@@ -7,6 +7,8 @@ import { SectionRail } from "./section-rail";
 import { useCloseEditorSearchWhenInactive } from "./use-close-editor-search-when-inactive";
 import { nonEmptyRanges, updateSelections } from "@/hooks/editor-api";
 import { useIsFileLoading } from "@/hooks/use-tabs";
+import { useZoomGestures } from "@/hooks/use-zoom-gestures";
+import { noteZoomGestures } from "@/hooks/zoom-api";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -37,6 +39,10 @@ export const EditorPane = memo(function EditorPane({ path, isActive }: EditorPan
     if (!isActive || !editorView) return;
     updateSelections(path, nonEmptyRanges(editorView.state.selection));
   }, [isActive, editorView, path]);
+
+  // Pinch and Cmd+scroll zoom the note text (no `scroll` handler: a plain wheel scrolls); the
+  // active note only. The zoom keeps the reading position itself (`./note-zoom.ts`).
+  useZoomGestures(scrollContainerRef, noteZoomGestures, isActive && !isLoading);
 
   const getScrollContainer = useCallback(() => scrollContainerRef.current, []);
 

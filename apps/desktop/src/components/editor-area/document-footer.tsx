@@ -1,41 +1,36 @@
-import type { MouseEvent } from "react";
+import { Fragment, type MouseEvent } from "react";
 import { useFileStats } from "@/hooks/use-tabs";
 import { FeaturePane } from "@/components/feature-pane";
-import { useBooleanSetting, useSetSetting } from "@/hooks/use-settings";
+import { useSetSetting } from "@/hooks/use-settings";
+import { useSettingsStore } from "@/stores/settings-store";
+import { useShallow } from "zustand/react/shallow";
 import { useRegistryItems } from "@/hooks/use-registry-items";
 import { FeatureDivider } from "@/components/feature-divider";
 import { byOrder } from "@/lib/features/order";
 import { withFeatureDivider } from "@/lib/features/origin";
 import { statusItemContributions } from "@/lib/features/status-items";
-import {
-  FOOTER_METRICS,
-  showFooterContextMenu,
-  type FooterMetricSettingKey,
-} from "./footer-context-menu";
+import { showFooterContextMenu } from "./footer-context-menu";
+import { FOOTER_ITEMS, type FooterItemSettingKey } from "./footer-items";
 import { menuPointFromEvent } from "./editor-context-menu";
-
-function FooterMetric({ label, value }: { label: string; value: number }) {
-  return (
-    <div className="flex items-center gap-1.5">
-      <span className="text-[var(--text-muted)]">{value.toLocaleString()}</span>
-      <span>{label}</span>
-    </div>
-  );
-}
 
 export function DocumentFooter({ filePath }: { filePath: string }) {
   const stats = useFileStats(filePath);
   const setSetting = useSetSetting();
-  const visibility: Record<FooterMetricSettingKey, boolean> = {
-    "statusbar.show-words": useBooleanSetting("statusbar.show-words"),
-    "statusbar.show-characters": useBooleanSetting("statusbar.show-characters"),
-    "statusbar.show-paragraphs": useBooleanSetting("statusbar.show-paragraphs"),
-  };
-  const visibleMetrics = FOOTER_METRICS.filter((metric) => visibility[metric.settingKey]);
+  // One selector over the table: an item shows unless its setting is false (the default of
+  // `useBooleanSetting`), so a new entry needs no line here.
+  const visibility = useSettingsStore(
+    useShallow(
+      (state) =>
+        Object.fromEntries(
+          FOOTER_ITEMS.map((item) => [item.settingKey, state.settings[item.settingKey] !== false]),
+        ) as Record<FooterItemSettingKey, boolean>,
+    ),
+  );
+  const visibleItems = FOOTER_ITEMS.filter((item) => visibility[item.settingKey]);
   // Items features add (`contributes.statusItems`), after the counts.
   const statusItems = byOrder(useRegistryItems(statusItemContributions));
 
-  if (visibleMetrics.length === 0 && statusItems.length === 0) return null;
+  if (visibleItems.length === 0 && statusItems.length === 0) return null;
 
   const handleContextMenu = (event: MouseEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -57,13 +52,7 @@ export function DocumentFooter({ filePath }: { filePath: string }) {
       className="flex absolute bottom-0 w-full z-10 h-11 shrink-0 items-center justify-end gap-5 px-6 text-[13px] leading-[1.15] text-[var(--text-muted)] md:px-8"
     >
       {withFeatureDivider(
-        visibleMetrics.map((metric) => (
-          <FooterMetric
-            key={metric.settingKey}
-            label={metric.footerLabel}
-            value={stats[metric.statKey]}
-          />
-        )),
+        visibleItems.map((item) => <Fragment key={item.settingKey}>{item.render(stats)}</Fragment>),
         statusItems.map((item) => (
           <FeaturePane key={item.id} contribution={item} filePath={filePath} />
         )),

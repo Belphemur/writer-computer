@@ -274,11 +274,10 @@ function Footer({
       {scale !== null ? (
         <ZoomControl
           scale={scale}
-          fitted={fitted}
+          middle={{ kind: "fit", fitted, onFit }}
           testId="image-zoom"
           onZoomIn={onZoomIn}
           onZoomOut={onZoomOut}
-          onFit={onFit}
         />
       ) : null}
     </div>

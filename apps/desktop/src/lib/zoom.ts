@@ -51,3 +51,8 @@ export function zoomOutFrom(current: unknown): number {
   }
   return ZOOM_MIN;
 }
+
+/** The zoom after a gesture scales `current` by `factor`: a whole percent inside the bounds. */
+export function zoomByFactor(current: unknown, factor: number): number {
+  return normalizeZoom(Math.round(normalizeZoom(current) * factor));
+}
