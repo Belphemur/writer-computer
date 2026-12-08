@@ -94,6 +94,24 @@ export function appliesHere(
   return def.platform === (platform === "macos" ? "macos" : "linux");
 }
 
+/** Does a row show for these values? An entry's `showWhen` names another setting and the value it
+ *  needs (the custom line width's characters only under "custom"); without one it always shows. */
+export function isShown(
+  def: { showWhen?: { key: string; equals: unknown } },
+  settings: Record<string, unknown>,
+): boolean {
+  return !def.showWhen || settings[def.showWhen.key] === def.showWhen.equals;
+}
+
+/** Whether a row is listed at all: it applies on this OS and its `showWhen` holds. */
+export function isVisible(
+  def: { platform?: string; showWhen?: { key: string; equals: unknown } },
+  settings: Record<string, unknown>,
+  platform: Platform = detectPlatform(),
+): boolean {
+  return appliesHere(def, platform) && isShown(def, settings);
+}
+
 // ---------- Theme primaries ----------
 
 export type ThemeMode = "light" | "dark";

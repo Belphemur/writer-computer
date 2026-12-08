@@ -79,8 +79,7 @@
   --writer-text-col-inset: max(
     var(--writer-editor-side-padding, 4rem),
     calc(
-      (100% - var(--writer-editor-outer-width, calc(734px + 4rem + 4rem))) / 2 +
-        var(--writer-editor-side-padding, 4rem)
+      (100% - var(--writer-editor-outer-width, 100%)) / 2 + var(--writer-editor-side-padding, 4rem)
     )
   );
   clip-path: inset(
@@ -130,7 +129,7 @@
 .cm-editor .cm-content {
   box-sizing: border-box;
   width: 100%;
-  max-width: var(--writer-editor-outer-width, calc(734px + 4rem + 4rem));
+  max-width: var(--writer-editor-outer-width, 100%);
   margin: 0 auto;
   padding: 0 var(--writer-editor-side-padding, 4rem) 40vh;
   font-family: var(

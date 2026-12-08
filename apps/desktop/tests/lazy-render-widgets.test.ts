@@ -4,6 +4,10 @@
 // and a failed load shows an error and is retried by the next widget.
 import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test";
 
+import { allowColdImports, waitLoaded } from "@tests/helpers/cold-import";
+
+allowColdImports();
+
 // The libraries are rebuilt for each test (`beforeEach`): the loaders under test are fakes over the
 // real `lazyLibrary`, whose importer the test sets.
 const ctl = vi.hoisted(() => ({
@@ -75,7 +79,7 @@ describe("Mermaid widget while Pele loads", () => {
     const from = view.state.doc.toString().indexOf("```mermaid");
     view.dispatch({ changes: { from, to: from + FLOW.length, insert: PIE } });
     g.open();
-    await vi.waitFor(() => expect(widget.querySelector("svg.pele")).not.toBeNull());
+    await waitLoaded(() => expect(widget.querySelector("svg.pele")).not.toBeNull());
     expect(widget.querySelector("svg.pele-pie")).not.toBeNull();
     expect(widget.querySelector("svg.pele-flowchart")).toBeNull();
     cleanup();
@@ -101,13 +105,13 @@ describe("Mermaid widget while Pele loads", () => {
     expect(overlay.querySelector("svg.pele")).toBeNull();
     expect(overlay.querySelector(".cm-mermaid-canvas-error")).toBeNull();
     g.open();
-    await vi.waitFor(() => expect(overlay.querySelector("svg.pele-flowchart")).not.toBeNull());
+    await waitLoaded(() => expect(overlay.querySelector("svg.pele-flowchart")).not.toBeNull());
   });
 
   test("a failed load shows the error, and the next widget retries", async () => {
     ctl.pele = () => Promise.reject(new Error("offline"));
     const first = await mountDoc(FLOW);
-    await vi.waitFor(() =>
+    await waitLoaded(() =>
       expect(first.view.dom.querySelector(".cm-mermaid-canvas-error-msg")?.textContent).toMatch(
         /pele failed to load/,
       ),
@@ -116,7 +120,7 @@ describe("Mermaid widget while Pele loads", () => {
 
     ctl.pele = () => import("pele");
     const second = await mountDoc(FLOW);
-    await vi.waitFor(() =>
+    await waitLoaded(() =>
       expect(second.view.dom.querySelector("svg.pele-flowchart")).not.toBeNull(),
     );
     second.cleanup();
@@ -130,12 +134,12 @@ describe("math widget while KaTeX loads", () => {
 
     ctl.katex = () => Promise.reject(new Error("offline"));
     const failed = new __testMathDecorations.MathWidget("x^2", false).toDOM(view);
-    await vi.waitFor(() => expect(failed.classList.contains("cm-math-error")).toBe(true));
+    await waitLoaded(() => expect(failed.classList.contains("cm-math-error")).toBe(true));
     expect(failed.title).toMatch(/katex failed to load/);
 
     ctl.katex = () => import("katex").then((m) => m.default);
     const retried = new __testMathDecorations.MathWidget("x^2", false).toDOM(view);
-    await vi.waitFor(() => expect(retried.innerHTML).toContain("katex"));
+    await waitLoaded(() => expect(retried.innerHTML).toContain("katex"));
   });
 });
 
