@@ -36,6 +36,7 @@ import {
   setAlignment,
   setCell,
   sortRows,
+  scanRow,
   splitPrefix,
   tableFromDelimited,
   tableFromGrid,
@@ -138,6 +139,26 @@ export function tableContextAtPos(state: EditorState, pos: number): TableContext
     cursor: { row, col: Math.min(col, columnCount(table) - 1) },
     offsetInCell,
   };
+}
+
+/**
+ * Where the content of cell (`row`, `col`) ends in the document as written. The text of a table
+ * is often not aligned, so this reads the real line (`layoutTable` offsets only describe the
+ * aligned text `replaceTable` writes).
+ */
+export function cellEndInDoc(
+  state: EditorState,
+  ctx: TableContext,
+  row: number,
+  col: number,
+): number {
+  const first = state.doc.lineAt(ctx.from).number;
+  const line = state.doc.line(first + (row === HEADER_ROW ? 0 : row + 2));
+  const prefixLength =
+    row === HEADER_ROW ? ctx.table.firstPrefix.length : splitPrefix(line.text).length;
+  const cells = scanRow(line.text.slice(prefixLength));
+  if (cells.length === 0) return line.to;
+  return line.from + prefixLength + cells[Math.min(col, cells.length - 1)].to;
 }
 
 /** The table the main selection is in (anchor and head both inside it), or null. */
@@ -371,7 +392,7 @@ export function toggleTableSourceAt(view: EditorView, from: number): void {
   const caret =
     current && current.from === ctx.from
       ? view.state.selection.main.head
-      : ctx.from + layoutTable(ctx.table).cellRange(HEADER_ROW, 0).to;
+      : cellEndInDoc(view.state, ctx, HEADER_ROW, 0);
   view.dispatch({
     effects: toggleTableSource.of(ctx.from),
     selection: EditorSelection.cursor(caret),
@@ -1095,8 +1116,11 @@ export function prepareTableContextMenu(view: EditorView, event: MouseEvent): bo
     if (dataRow === undefined || dataCol === undefined) return true; // gutter / handle cell
     const row = Number(dataRow);
     const col = Math.min(Number(dataCol), columnCount(ctx.table) - 1);
-    const range = layoutTable(ctx.table).cellRange(Math.max(row, HEADER_ROW), col);
-    view.dispatch({ selection: EditorSelection.cursor(ctx.from + range.to) });
+    view.dispatch({
+      selection: EditorSelection.cursor(
+        cellEndInDoc(view.state, ctx, Math.max(row, HEADER_ROW), col),
+      ),
+    });
     return true;
   }
   const current = tableContextAt(view.state);

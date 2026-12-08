@@ -8,6 +8,7 @@ import { redo, undo } from "@codemirror/commands";
 import { EditorSelection } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 import { bindLinkActivation, type LinkTarget } from "@/lib/link-activation";
+import { logger } from "@/lib/logger";
 import "./table-ui.css";
 import {
   HEADER_ROW,
@@ -15,7 +16,6 @@ import {
   deleteRow,
   escapeCell,
   insertRow,
-  layoutTable,
   parseDelimited,
   setCell,
   type TableCursor,
@@ -33,6 +33,7 @@ import {
   exitTable,
   gridFromClipboard,
   isBlankRow,
+  cellEndInDoc,
   isMultiCell,
   nextCursor,
   pasteIntoTable,
@@ -289,8 +290,7 @@ function focusCell(host: TableHost, from: number, row: number, col: number): boo
 
 /** Puts the editor's selection in the source of a cell, so palette commands act on it. */
 function selectCellSource(host: TableHost, ctx: TableContext, row: number, col: number) {
-  const range = layoutTable(ctx.table).cellRange(row, col);
-  const head = ctx.from + range.to;
+  const head = cellEndInDoc(host.view.state, ctx, row, col);
   const sel = host.view.state.selection.main;
   if (sel.head === head && sel.anchor === head) return;
   host.view.dispatch({ selection: EditorSelection.cursor(head) });
@@ -308,8 +308,10 @@ function onFocusIn(host: TableHost, e: FocusEvent) {
     try {
       const { row, col } = cursorOf(cell);
       selectCellSource(host, ctx, row, col);
-    } catch {
-      /* the editor is updating; the caret sync is only a convenience for palette commands */
+    } catch (error) {
+      // The caret sync is only a convenience for palette commands, but a failure here once hid a
+      // wrong cell offset: say so instead of swallowing it.
+      logger.warn("tables", `could not move the caret into the focused cell: ${String(error)}`);
     }
   }
 }
