@@ -1,5 +1,5 @@
 import { useAllSettings, useResetSetting, useSetSetting } from "@/hooks/use-settings";
-import type { SettingDef } from "@/lib/settings-schema";
+import { isVisible, type SettingDef } from "@/lib/settings-schema";
 import { SettingControl } from "./setting-control";
 
 /** What the user did to a row: wrote `value`, or reset it. */
@@ -26,9 +26,10 @@ export function SettingRows({
   const settings = useAllSettings();
   const setSetting = useSetSetting();
   const resetSetting = useResetSetting();
+  const shown = defs.filter((def) => isVisible(def, settings));
   return (
     <div className="overflow-hidden rounded-2xl border border-[var(--line-subtler)] bg-[var(--surface-card)]">
-      {defs.map((def, i) => (
+      {shown.map((def, i) => (
         <div
           key={def.key}
           className={i === 0 ? undefined : "border-t border-[var(--line-subtler)]"}
