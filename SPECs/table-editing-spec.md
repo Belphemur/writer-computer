@@ -40,8 +40,11 @@ turned it into markdown source. The rendered table is now the editing surface.
   only the editing extension) tables count as source, which keeps the source-mode tests as they were.
 - Cells are edited in place (`web/table-cells.ts`): a cell shows its rendered inline markdown, turns
   into its raw markdown text (`contenteditable="plaintext-only"`) when focused, and is written back
-  as one transaction (`input.table.cell`) when you leave it. The caret lands at the end of the text
-  (not under the click). The editor selection follows into that cell's source so the palette commands
+  as one transaction (`input.table.cell`) when you leave it. A click puts the caret at the character
+  it landed on: the press reads the point in the rendered text (`caretPositionFromPoint`, else
+  `caretRangeFromPoint`) and `sourceOffsetForRendered` (`table-inline.ts`, built from the same tree
+  that renders the cell, so hidden `**`, link targets and escapes are skipped) maps it to the raw
+  text the cell turns into; Tab, arrows and a click off the text land at the end. The editor selection follows into that cell's source so the palette commands
   and the context menu act on it. Keys in a cell: Tab / Shift+Tab (Tab in the last cell appends a
   row), Enter (down; adds a row at the end; on an empty last row removes it and leaves), Shift/Alt+Enter
   (`<br>`), Escape / Cmd+Enter (leave below, adding the blank line GFM needs), ArrowLeft/Right at the
@@ -76,6 +79,16 @@ turned it into markdown source. The rendered table is now the editing surface.
   edits it. A note opened in this tab or an active new tab closes the overlay first (it would
   otherwise cover the note you navigated to); a middle or Cmd/Ctrl click (background tab) and a URL
   in the system browser leave it open.
+- Quotes and callouts: a table inside a blockquote or a callout (any depth, `> > |`) renders and
+  edits like any other. The widget parses the table's whole lines with `parseTable`, the parser the
+  editing code uses, so the `> ` markers are the row prefix; every write (cell, row, column, sort,
+  format) puts each row back with the table's prefix (`prefix`/`firstPrefix` of `MarkdownTable`).
+  The widget replaces whole lines, so it wears the classes of the lines it replaces: the quote bar
+  (`cm-blockquote-line`) and, in a callout, its tint and bar (`cm-callout-line callout`,
+  `data-callout`; `SPECs/callouts-spec.md`). A row that lost its `> ` right under the table is
+  still a row for the editor's parser (a lazy continuation) and gets the marker on the next write;
+  after a blank line it is plain text. Nested quote bars of the widget and the callout's rounded
+  corners around it are not drawn.
 - Events: the widget ignores editor events except on links (so a click on a link still follows it).
   While the Advanced Tables plugin is active the built-in source-mode keys yield; the in-cell keys do
   not (they belong to the rendered DOM).
@@ -120,8 +133,7 @@ Tab stops indenting inside a table (also in a list item).
 ## Deferred
 
 - Formulas (`<!-- TBLFM -->`): later phase, not built.
-- Drag reorder of rows and columns, a sticky first column, the caret under the click when a cell
-  starts editing, and selecting a whole cell on Tab (today the caret goes to the end of the cell).
+- Drag reorder of rows and columns, a sticky first column, and selecting a whole cell on Tab (today the caret goes to the end of the cell).
 - Multi-cell selection operations, a size-picker for Insert table, CSV export, wrapping a bare
   `[[a|b]]` pipe automatically (type `[[a\|b]]` in tables).
 - Real-window verification.

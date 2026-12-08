@@ -20,7 +20,7 @@ import {
   setCell,
   type TableCursor,
 } from "./markdown-table";
-import { setCellMarkdownContent } from "./table-inline";
+import { setCellMarkdownContent, sourceOffsetForRendered } from "./table-inline";
 import {
   CELL_TEXT_CLASS,
   cellTextElement,
@@ -210,6 +210,7 @@ export function buildTableDOM(
   wrapper.addEventListener("paste", (e) => onPaste(host, e));
   wrapper.addEventListener("drop", (e) => e.preventDefault());
   wrapper.addEventListener("mousedown", (e) => {
+    recordPress(e);
     // Handles never take the focus: a cell being edited keeps it until the action commits it.
     if (e.target instanceof Element && e.target.closest("button")) e.preventDefault();
   });
@@ -265,14 +266,74 @@ function readCellText(text: HTMLElement): string {
   return escapeCell((text.textContent ?? "").replace(/ /g, " "));
 }
 
-function placeCaretAtEnd(text: HTMLElement) {
+/** Puts the caret `offset` characters into the cell's text (past its length: at the end). */
+function placeCaretAt(text: HTMLElement, offset: number | null = null) {
   const sel = text.ownerDocument.getSelection();
   if (!sel) return;
   const range = text.ownerDocument.createRange();
   range.selectNodeContents(text);
-  range.collapse(false);
+  const node = text.firstChild;
+  const inside = offset !== null && node?.nodeType === Node.TEXT_NODE;
+  if (inside) range.setStart(node, Math.min(Math.max(offset, 0), (node.textContent ?? "").length));
+  range.collapse(inside);
   sel.removeAllRanges();
   sel.addRange(range);
+}
+
+const placeCaretAtEnd = (text: HTMLElement) => placeCaretAt(text);
+
+/**
+ * Where a press landed in a cell that was showing its rendered markdown: the offset into its
+ * source, kept from the press until the focus it causes turns the cell into that source. The
+ * browser has already moved on to the raw text by then, so the point is read at the press.
+ */
+let press: { text: HTMLElement; offset: number } | null = null;
+
+/** The characters of `text`'s rendered content before the point (`x`, `y`), or null off the text. */
+function renderedOffsetAt(text: HTMLElement, x: number, y: number): number | null {
+  const doc = text.ownerDocument;
+  let node: Node | null | undefined;
+  let offset = 0;
+  if (typeof doc.caretPositionFromPoint === "function") {
+    const hit = doc.caretPositionFromPoint(x, y);
+    node = hit?.offsetNode;
+    offset = hit?.offset ?? 0;
+  } else if (typeof doc.caretRangeFromPoint === "function") {
+    const hit = doc.caretRangeFromPoint(x, y);
+    node = hit?.startContainer;
+    offset = hit?.startOffset ?? 0;
+  }
+  if (!node || !text.contains(node)) return null;
+  const before = doc.createRange();
+  before.selectNodeContents(text);
+  before.setEnd(node, offset);
+  return before.toString().length;
+}
+
+function recordPress(e: MouseEvent) {
+  press = null;
+  const text =
+    e.target instanceof Element ? e.target.closest<HTMLElement>(`.${CELL_TEXT_CLASS}`) : null;
+  const cell = text ? cellOf(text) : null;
+  if (!text || !cell || cell.dataset.editing === "1" || e.button !== 0) return;
+  const rendered = renderedOffsetAt(text, e.clientX, e.clientY);
+  if (rendered === null) return;
+  press = { text, offset: sourceOffsetForRendered(cell.dataset.raw ?? "", rendered) };
+  // Only the focus this press causes may use it, not a later keyboard focus.
+  text.ownerDocument.addEventListener(
+    "mouseup",
+    () => {
+      press = null;
+    },
+    { once: true, capture: true },
+  );
+}
+
+/** The caret offset the press that focused `text` asked for, once. */
+function takePress(text: HTMLElement): number | null {
+  const taken = press?.text === text ? press.offset : null;
+  press = null;
+  return taken;
 }
 
 function resolve(host: TableHost): TableContext | null {
@@ -299,7 +360,7 @@ function onFocusIn(host: TableHost, e: FocusEvent) {
   if (!cell || !text || e.target !== text || cell.dataset.editing === "1") return;
   cell.dataset.editing = "1";
   text.textContent = cell.dataset.raw ?? "";
-  placeCaretAtEnd(text);
+  placeCaretAt(text, takePress(text));
   const ctx = resolve(host);
   if (ctx) {
     try {

@@ -21,6 +21,7 @@ Folded markdown table previews should parse inline markdown inside header and bo
 
 - `table-decorations.ts` owns folded table preview rendering.
 - The folded table widget should create DOM nodes directly rather than using `innerHTML`.
+- The renderer's text nodes carry the source offset of every character (`table-inline.ts`), so a point in the rendered cell maps back to its markdown (`sourceOffsetForRendered`); `parseTableCellInlineMarkdown` still returns the plain tree.
 - Inline HTML in cells should remain text unless a future spec explicitly enables sanitized inline HTML rendering.
 
 ## Acceptance Criteria
