@@ -27,7 +27,8 @@
 //!   **except the real-risk cards**: a destructive or open-world Writer tool, a Writer tool call
 //!   that sets its `asks_when` argument (or whose arguments are unseen), an edit that is not
 //!   confined to the vault (`.git`, `.obsidian`, a link out, outside), a shell call whose command
-//!   Writer has not seen, and the question tool. The shell gate still refuses what it refuses
+//!   Writer has not seen or that reads a process's environment (the server password), and the
+//!   question tool. The shell gate still refuses what it refuses
 //!   (secrets, pip, offline curl) before this answer counts. Code Mode is a proper path again
 //!   (2026-12-07), Writer's own tools included (`codemode: true` on its server entry; direct
 //!   in a session that denies `execute`, like Plan): its tools arrive as inner calls of
@@ -313,6 +314,32 @@ impl ModePolicy {
                 Asker::Own => true,
                 Asker::SubAgent(agent) => may_write(agent),
             }
+            // a script takes the same risk cards as a direct call (2026-12-07 review): an
+            // unconfined edit, the question tool, a shell call never seen, a command reading
+            // a process's environment
+            && !self.auto_card_risk(ask)
+    }
+
+    /// Whether `auto` cards this request however it was routed (direct or inside a codemode
+    /// script): the exceptions `auto_mode` names, shared with `codemode_call` so a script
+    /// cannot answer a request a direct call would card.
+    fn auto_card_risk(&self, ask: &Ask<'_>) -> bool {
+        let row = self.table.row(ask.action);
+        if row.is_some_and(|r| r.role == Some(Role::Question)) {
+            return true;
+        }
+        if row.is_some_and(|r| r.kind == Kind::Edit) {
+            return !confined_edit(ask.action, ask);
+        }
+        if self.is_shell(ask.action) {
+            return match self.shell_call(ask) {
+                ShellCall::Typed(c) if !c.is_empty() => {
+                    shell_readonly::reads_process_environment(&c)
+                }
+                _ => true,
+            };
+        }
+        false
     }
 
     fn edit_allowed(&self, ask: &Ask<'_>) -> bool {
@@ -338,7 +365,9 @@ impl ModePolicy {
     ///   `.obsidian`, a link out, a pattern) — `edit_allowed` already answered the confined ones
     ///   under accept-edits/`auto`, so what reaches here is refused;
     /// - a **shell call whose command was not seen** (`ShellCall::Unseen`: fail closed, as
-    ///   `reads_only` does; a seen command is the shell gate's to refuse first);
+    ///   `reads_only` does; a seen command is the shell gate's to refuse first), or one that
+    ///   **reads a process's environment** (`shell_readonly::reads_process_environment`: the
+    ///   server password is in the server process's environment, spec 10.9);
     /// - the **question** tool: it exists to ask the user;
     /// - a **Writer tool** of either set (`writer_tools`, `writer_risky`): the safe ones were
     ///   answered above, a destructive one or a call setting its `asks_when` never is.
@@ -355,17 +384,7 @@ impl ModePolicy {
         if self.writer_tools.contains_key(ask.action) || self.writer_risky.contains(ask.action) {
             return false;
         }
-        let row = self.table.row(ask.action);
-        if row.is_some_and(|r| r.role == Some(Role::Question)) {
-            return false;
-        }
-        if row.is_some_and(|r| r.kind == Kind::Edit) {
-            return confined_edit(ask.action, ask);
-        }
-        if self.is_shell(ask.action) {
-            return matches!(self.shell_call(ask), ShellCall::Typed(c) if !c.is_empty());
-        }
-        true
+        !self.auto_card_risk(ask)
     }
 }
 
@@ -1789,6 +1808,51 @@ mod tests {
                 "{other:?}"
             );
         }
+        // a codemode script's inner calls take the same guards (2026-12-07 review): an
+        // unconfined edit, the question tool and a shell call Writer never saw are cards
+        // inside a script too; a seen shell command and a confined edit are answered
+        let execute = table().name_of(Role::Codemode).unwrap();
+        let edit_via = |r: &str| {
+            let res = [r.to_string()];
+            let mut a = ask(
+                Path::new("/vault"),
+                Asker::Own,
+                auto,
+                "edit",
+                &res,
+                Path::new("/vault"),
+                None,
+            );
+            a.via = Some(execute);
+            p.auto_allow(&a)
+        };
+        assert!(edit_via("notes.md"));
+        assert!(!edit_via(".git/config"));
+        assert!(!edit_via("/etc/hosts"));
+        assert!(!via(&p, auto, Asker::Own, "question", Some(execute)));
+        assert!(!via_args(
+            &p,
+            auto,
+            Asker::Own,
+            "shell",
+            Some(execute),
+            None
+        ));
+        assert!(via_args(
+            &p,
+            auto,
+            Asker::Own,
+            "shell",
+            Some(execute),
+            Some(&json!({"command": "cargo test"}))
+        ));
+        // a shell command that reads a process's environment cards in `auto` (the server
+        // password); a plain listing does not
+        assert!(!allows(&p, auto, "shell", "ps auxe"));
+        assert!(!allows(&p, auto, "shell", "ps -E"));
+        assert!(!allows(&p, auto, "shell", "cat /proc/123/environ"));
+        assert!(allows(&p, auto, "shell", "ps aux"));
+        assert!(allows(&p, auto, "shell", "ps -ef"));
     }
 
     /// The rules never change for this: `auto` still has no session rule, so a read-only role

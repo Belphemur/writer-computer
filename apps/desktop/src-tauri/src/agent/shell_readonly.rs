@@ -75,6 +75,61 @@ pub fn is_read_only(command: &str, root: Option<&Path>) -> bool {
     !segments.is_empty() && segments.iter().all(|g| segment_reads(g, root))
 }
 
+/// Whether `command` reads a process's environment (`ps` with its environment flags or
+/// columns, a `/proc/<pid>/environ` path): the OpenCode server's password is in the server
+/// process's environment, readable that way by any same-user shell (spec 10.9). Writer's
+/// `auto` mode cards such a command instead of answering it (review 2026-12-07); other modes
+/// already ask, and the gate is unchanged. Fail-closed for a card: a false positive costs one
+/// approval in `auto`, a miss hands over the credential. A plain `ps` listing and `ps -ef`
+/// (all processes, not the environment) do not match.
+pub fn reads_process_environment(command: &str) -> bool {
+    if command.contains("/environ") {
+        return true;
+    }
+    let Some(segments) = scan(command) else {
+        return false;
+    };
+    segments.iter().any(|seg| {
+        let words = &seg.words;
+        let Some(i) = words.iter().position(|w| !is_assignment(w)) else {
+            return false;
+        };
+        if words[i].rsplit('/').next() != Some("ps") {
+            return false;
+        }
+        words[i + 1..].iter().enumerate().any(|(j, a)| {
+            let prev = if j == 0 { &words[i] } else { &words[i + j] };
+            ps_env_arg(a, prev)
+        })
+    })
+}
+
+/// One `ps` argument naming the environment: `-o`/`--format` columns with `e`, an `E` in a
+/// single-dash cluster, or BSD-style bare letters with an `e` (`ps auxe`, `ps e`).
+fn ps_env_arg(a: &str, prev: &str) -> bool {
+    let columns = short_letters(prev).is_some_and(|l| l.contains('o'))
+        || prev == "--format"
+        || prev.starts_with("--format=");
+    if columns {
+        if a.split(',').any(|c| c == "e") {
+            return true;
+        }
+    }
+    if let Some(v) = a.strip_prefix("--format=") {
+        if v.split(',').any(|c| c == "e") {
+            return true;
+        }
+    }
+    if !a.starts_with('-')
+        && !a.is_empty()
+        && a.chars().all(|c| c.is_ascii_alphabetic())
+        && a.contains('e')
+    {
+        return true;
+    }
+    short_letters(a).is_some_and(|l| l.contains('E'))
+}
+
 pub(super) fn segment_reads(segment: &Segment, root: Option<&Path>) -> bool {
     let words = &segment.words;
     if !segment.live.is_empty() {
@@ -605,6 +660,33 @@ mod tests {
         no("ls # fine");
         yes("echo 'a # b'");
         yes("echo \\#a");
+    }
+
+    #[test]
+    fn a_command_reading_a_process_environment_is_named_and_a_plain_listing_is_not() {
+        for c in [
+            "ps e",
+            "ps auxe",
+            "ps -E",
+            "ps -eo pid,e",
+            "ps -o pid,e",
+            "ps -o e",
+            "cat /proc/123/environ",
+            "ls; ps -E",
+            "for p in /proc/[0-9]*; do cat $p/environ; done",
+        ] {
+            assert!(reads_process_environment(c), "{c:?}");
+        }
+        for c in [
+            "ps aux",
+            "ps -ef",
+            "ps -o pid,comm",
+            "ls -la",
+            "grep environ notes.md",
+            "echo environ",
+        ] {
+            assert!(!reads_process_environment(c), "{c:?}");
+        }
     }
 
     #[test]
