@@ -31,6 +31,7 @@ runs:
         path: ~/apt-cache
         key: ${{ steps.apt-key.outputs.key }}
     - name: Linux build packages
+      id: apt-install
       if: runner.os == 'Linux' && inputs.rust == 'true'
       shell: bash
       env:
@@ -46,10 +47,17 @@ runs:
           if install --no-download; then exit 0; fi
           echo "::warning::the cached packages no longer install; downloading them"
         fi
-        "${apt[@]}" update
+        # apt-get update exits 0 after a failed fetch; such lists still install today but are
+        # never cached, so a later run refreshes them.
+        if "${apt[@]}" update --error-on=any; then
+          echo "fresh=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::apt index refresh had errors; installing without caching the lists"
+          "${apt[@]}" update
+        fi
         install
     - name: Linux build packages cache
-      if: runner.os == 'Linux' && inputs.rust == 'true' && steps.apt-cache.outputs.cache-hit != 'true'
+      if: runner.os == 'Linux' && inputs.rust == 'true' && steps.apt-cache.outputs.cache-hit != 'true' && steps.apt-install.outputs.fresh == 'true'
       shell: bash
       # Best effort: a cache that can't be filled only costs the next run its download.
       run: |
@@ -64,7 +72,7 @@ runs:
         fi
         echo "apt cache: $(find ~/apt-cache/archives -name '*.deb' | wc -l) packages, $(du -sh ~/apt-cache | cut -f1)"
     - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      if: runner.os == 'Linux' && inputs.rust == 'true' && steps.apt-cache.outputs.cache-hit != 'true'
+      if: runner.os == 'Linux' && inputs.rust == 'true' && steps.apt-cache.outputs.cache-hit != 'true' && steps.apt-install.outputs.fresh == 'true'
       with:
         path: ~/apt-cache
         key: ${{ steps.apt-key.outputs.key }}
