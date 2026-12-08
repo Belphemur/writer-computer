@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Agent: a `run_python` call that names a vault note by its home path (`files=~/...`) is told the vault-relative line to write instead, and the guidance says vault files are vault-relative.
 - Editor: zoom a note with a trackpad pinch or Cmd+scroll, toward the pointer and to any percent; the status bar shows the zoom with − and + and a click on the percent resets it (hide it from the status bar's right-click menu). Cmd+= and Cmd+- still step through the presets.
 - Drawings: an Excalidraw drawing open in another tab no longer shows its zoom and undo controls over the note you are on.
 - Agent: the Writer CLI written with a doubled `/` or a `./` in its path (`…/bin//writer`) is recognised again, so a skill file fed to it is still sent to `skill_run`.

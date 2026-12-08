@@ -712,6 +712,9 @@ pub struct Resolver {
     /// Folders that are never granted wherever they are (Writer's own, the vault), as folded
     /// components, canonical when they exist.
     denied: Vec<Vec<String>>,
+    /// The vault, canonical when it exists (what staging strips), and its folded components.
+    vault_path: PathBuf,
+    vault: Vec<String>,
     /// The user's choices (folded): folders written, folders with sockets, beyond the table.
     writable: Vec<Vec<String>>,
     sockets: Vec<Vec<String>>,
@@ -737,9 +740,12 @@ impl Resolver {
             .chain(own.iter().map(PathBuf::as_path))
             .map(|p| comps_of_path(&p.canonicalize().unwrap_or_else(|_| p.to_path_buf())))
             .collect();
+        let vault_path = vault.canonicalize().unwrap_or_else(|_| vault.to_path_buf());
         Ok(Resolver {
             home,
             denied,
+            vault: comps_of_path(&vault_path),
+            vault_path,
             writable: chosen(&choices.writable),
             sockets: chosen(&choices.sockets),
         })
@@ -750,15 +756,57 @@ impl Resolver {
         self.denied.iter().any(|d| starts(&c, d) || starts(d, &c))
     }
 
+    /// What to tell a `~/` line that is a vault file, not a home grant (vault files go through
+    /// staging, with its own rules; they are never translated). `real` is the canonical path, `None`
+    /// when it does not exist: the hint then names no path. A real path outside the canonical vault
+    /// gets none (the generic refusal): a copyable path comes only from stripping the vault staging
+    /// uses. `None`: not a vault line.
+    fn vault_hint(&self, rel: &str, real: Option<&Path>, named: &Path) -> Option<String> {
+        const NEVER: &str = "never a `~/` grant";
+        let Some(real) = real else {
+            return starts(&comps_of_path(named), &self.vault).then(|| {
+                format!("{rel} does not exist; vault files are named vault-relative, {NEVER}")
+            });
+        };
+        let inside = real.strip_prefix(&self.vault_path).ok()?;
+        if inside.as_os_str().is_empty() {
+            return Some(format!(
+                "{rel} is the vault, {NEVER}: name its files or folders vault-relative instead"
+            ));
+        }
+        // the one parser must read the suggestion back as one vault input (a name that starts
+        // with `~` would be read as a grant)
+        let text = inside
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        let one_vault_input = matches!(
+            split_files(&text),
+            Ok((files, grants)) if files.len() == 1 && files[0] == text && grants.is_empty()
+        );
+        Some(if one_vault_input {
+            format!("{rel} is in the vault, {NEVER}: name the vault file instead, `{text}`")
+        } else {
+            format!("{rel} is in the vault, {NEVER}: name vault files vault-relative instead")
+        })
+    }
+
     /// The folder of `line` as it is on disk now.
     pub fn resolve(&self, line: &GrantLine) -> Result<Grant, String> {
         // the lexical rules again: a line may not have come through `parse_line`
         let checked = parse_line(&line.text())?;
         let rest = checked.rel.trim_start_matches("~/");
         let named = self.home.join(rest);
-        let real = named
-            .canonicalize()
-            .map_err(|_| format!("{} does not exist", checked.rel))?;
+        let Ok(real) = named.canonicalize() else {
+            return Err(self
+                .vault_hint(&checked.rel, None, &named)
+                .unwrap_or_else(|| format!("{} does not exist", checked.rel)));
+        };
+        // before the home rules: a vault on another volume is reached through a link
+        if let Some(why) = self.vault_hint(&checked.rel, Some(&real), &named) {
+            return Err(why);
+        }
         // a line names a folder or one file
         let file = real.is_file();
         if !file && !real.is_dir() {
@@ -1507,8 +1555,6 @@ mod tests {
         let h = home();
         let r = resolver(&h);
         for l in [
-            "~/Vault",
-            "~/Vault/sub",
             "~/Library/Application Support/app.writer",
             "~/Library/Application Support/app.writer/python",
             "~/Library/Application Support",
@@ -1526,6 +1572,104 @@ mod tests {
                 "{l}: {e}"
             );
         }
+    }
+
+    #[test]
+    fn a_home_line_inside_the_vault_says_what_to_write_instead() {
+        let h = home();
+        let r = resolver(&h);
+        fs::create_dir_all(h.vault.join("a/Sub")).unwrap();
+        fs::write(h.vault.join("a/Sub/Note.md"), "x").unwrap();
+        let e = r.resolve(&line("~/Vault/a/Sub/Note.md")).unwrap_err();
+        assert_eq!(
+            e,
+            "~/Vault/a/Sub/Note.md is in the vault, never a `~/` grant: name the vault file instead, `a/Sub/Note.md`"
+        );
+        let e = r.resolve(&line("~/Vault/a/Sub")).unwrap_err();
+        assert!(e.contains("instead, `a/Sub`"), "{e}");
+        let e = r.resolve(&line("~/Vault")).unwrap_err();
+        assert_eq!(
+            e,
+            "~/Vault is the vault, never a `~/` grant: name its files or folders vault-relative instead"
+        );
+        // Writer's data folder keeps its own message
+        let e = r
+            .resolve(&line("~/Library/Application Support/app.writer"))
+            .unwrap_err();
+        assert!(e.contains("Writer's own data"), "{e}");
+    }
+
+    /// Folding and the missing path are judged without the disk (a case-sensitive disk has no
+    /// `~/vault`).
+    #[test]
+    fn the_vault_hint_folds_the_name_and_copies_only_a_real_path() {
+        let h = home();
+        let r = resolver(&h);
+        let e = r
+            .vault_hint("~/vault/a", None, &h.home.join("vault/a"))
+            .unwrap();
+        assert_eq!(
+            e,
+            "~/vault/a does not exist; vault files are named vault-relative, never a `~/` grant"
+        );
+        assert!(r.vault_hint("~/x", None, &h.home.join("plain/a")).is_none());
+        // the name folds onto the vault, the real path is a sibling: the generic refusal
+        assert!(r
+            .vault_hint(
+                "~/vault/a",
+                Some(&h.home.join("plain")),
+                &h.home.join("vault/a")
+            )
+            .is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_from_home_into_the_vault_is_judged_by_its_real_path() {
+        use std::os::unix::fs::symlink;
+        let h = home();
+        let r = resolver(&h);
+        fs::write(h.vault.join("n.md"), "x").unwrap();
+        symlink(h.vault.join("n.md"), h.home.join("plain/link.md")).unwrap();
+        let e = r.resolve(&line("~/plain/link.md")).unwrap_err();
+        assert!(e.contains("instead, `n.md`"), "{e}");
+        // a link out of the vault is not the vault's: the name alone gives no suggestion
+        let out = h.home.join("plain/out");
+        symlink(&out, h.vault.join("leaves")).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        let e = r.resolve(&line("~/Vault/leaves")).unwrap_err();
+        assert!(e.contains("Writer's own data or the vault"), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_vault_on_another_volume_is_hinted_before_the_outside_home_refusal() {
+        use std::os::unix::fs::symlink;
+        let h = home();
+        let other = tempfile::tempdir().unwrap();
+        let vault = other.path().canonicalize().unwrap();
+        fs::write(vault.join("n.md"), "x").unwrap();
+        symlink(vault.join("n.md"), h.home.join("plain/v.md")).unwrap();
+        let r =
+            Resolver::new(&h.home, Some(h.data.as_path()), &vault, &Choices::default()).unwrap();
+        let e = r.resolve(&line("~/plain/v.md")).unwrap_err();
+        assert!(e.contains("instead, `n.md`"), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_suggestion_that_would_read_as_a_grant_names_no_path() {
+        use std::os::unix::fs::symlink;
+        let h = home();
+        let r = resolver(&h);
+        fs::create_dir_all(h.vault.join("~ drafts")).unwrap();
+        fs::write(h.vault.join("~ drafts/n.md"), "x").unwrap();
+        symlink(h.vault.join("~ drafts/n.md"), h.home.join("plain/d.md")).unwrap();
+        let e = r.resolve(&line("~/plain/d.md")).unwrap_err();
+        assert_eq!(
+            e,
+            "~/plain/d.md is in the vault, never a `~/` grant: name vault files vault-relative instead"
+        );
     }
 
     #[test]
