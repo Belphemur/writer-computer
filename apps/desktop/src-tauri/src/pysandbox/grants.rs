@@ -712,6 +712,9 @@ pub struct Resolver {
     /// Folders that are never granted wherever they are (Writer's own, the vault), as folded
     /// components, canonical when they exist.
     denied: Vec<Vec<String>>,
+    /// The vault, canonical when it exists, as folded components: what a `~/` line inside it is
+    /// told (the same file, named vault-relative).
+    vault: Vec<String>,
     /// The user's choices (folded): folders written, folders with sockets, beyond the table.
     writable: Vec<Vec<String>>,
     sockets: Vec<Vec<String>>,
@@ -737,9 +740,11 @@ impl Resolver {
             .chain(own.iter().map(PathBuf::as_path))
             .map(|p| comps_of_path(&p.canonicalize().unwrap_or_else(|_| p.to_path_buf())))
             .collect();
+        let vault = comps_of_path(&vault.canonicalize().unwrap_or_else(|_| vault.to_path_buf()));
         Ok(Resolver {
             home,
             denied,
+            vault,
             writable: chosen(&choices.writable),
             sockets: chosen(&choices.sockets),
         })
@@ -748,6 +753,27 @@ impl Resolver {
     fn in_writers_folders(&self, path: &Path) -> bool {
         let c = comps_of_path(path);
         self.denied.iter().any(|d| starts(&c, d) || starts(d, &c))
+    }
+
+    /// What to write instead when `path` is the vault or inside it: the line is a vault file, not
+    /// a home grant (vault files go through staging, with its own rules). `None`: not in the vault.
+    fn vault_refusal(&self, rel: &str, path: &Path) -> Option<String> {
+        if !starts(&comps_of_path(path), &self.vault) {
+            return None;
+        }
+        let inside: Vec<String> = path
+            .components()
+            .skip(self.vault.len())
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        Some(if inside.is_empty() {
+            format!("{rel} is the vault: name its files or folders vault-relative in `files=`")
+        } else {
+            format!(
+                "{rel} is in the vault: name it vault-relative, `files={}`",
+                inside.join("/")
+            )
+        })
     }
 
     /// The folder of `line` as it is on disk now.
@@ -803,6 +829,13 @@ impl Resolver {
                 "{} leads into a folder Writer never shares with a script",
                 checked.rel
             ));
+        }
+        // judged by the real path first (a link into the vault), then by the name given
+        if let Some(why) = self
+            .vault_refusal(&checked.rel, &real)
+            .or_else(|| self.vault_refusal(&checked.rel, &named))
+        {
+            return Err(why);
         }
         if self.in_writers_folders(&real) || self.in_writers_folders(&named) {
             return Err(format!(
@@ -1507,8 +1540,6 @@ mod tests {
         let h = home();
         let r = resolver(&h);
         for l in [
-            "~/Vault",
-            "~/Vault/sub",
             "~/Library/Application Support/app.writer",
             "~/Library/Application Support/app.writer/python",
             "~/Library/Application Support",
@@ -1526,6 +1557,43 @@ mod tests {
                 "{l}: {e}"
             );
         }
+    }
+
+    #[test]
+    fn a_home_line_inside_the_vault_says_what_to_write_instead() {
+        let h = home();
+        let r = resolver(&h);
+        fs::create_dir_all(h.vault.join("a/Sub")).unwrap();
+        fs::write(h.vault.join("a/Sub/Note.md"), "x").unwrap();
+        let e = r.resolve(&line("~/Vault/a/Sub/Note.md")).unwrap_err();
+        assert_eq!(
+            e,
+            "~/Vault/a/Sub/Note.md is in the vault: name it vault-relative, `files=a/Sub/Note.md`"
+        );
+        let e = r.resolve(&line("~/vault/a/sub")).unwrap_err();
+        assert!(e.contains("`files=a/Sub`"), "{e}");
+        let e = r.resolve(&line("~/Vault")).unwrap_err();
+        assert!(
+            e.contains("is the vault") && e.contains("vault-relative"),
+            "{e}"
+        );
+        // Writer's data folder keeps its own message
+        let e = r
+            .resolve(&line("~/Library/Application Support/app.writer"))
+            .unwrap_err();
+        assert!(e.contains("Writer's own data"), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_from_home_into_the_vault_is_judged_by_its_real_path() {
+        use std::os::unix::fs::symlink;
+        let h = home();
+        let r = resolver(&h);
+        fs::write(h.vault.join("n.md"), "x").unwrap();
+        symlink(h.vault.join("n.md"), h.home.join("plain/link.md")).unwrap();
+        let e = r.resolve(&line("~/plain/link.md")).unwrap_err();
+        assert!(e.contains("`files=n.md`"), "{e}");
     }
 
     #[test]

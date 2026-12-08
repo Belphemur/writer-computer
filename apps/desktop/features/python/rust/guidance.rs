@@ -21,7 +21,7 @@ pub(super) const RUN: &str = "Use the `run_python` tool (Writer's sandbox) for P
 pub(super) const SHELL_ROUTE: &str = "If `run_python` is not offered as a tool, call it as `writer run_python`, never python, pip, uv or uvx.";
 /// Outside the vault nothing is visible until named (ADR 2026-12-04); the `files=` description
 /// carries the rest, and the secrets are taught by their own tool.
-pub(super) const PATHS: &str = "Name `~/` paths in `files=`, read-only.";
+pub(super) const PATHS: &str = "`files=`: vault-relative; `~/` outside it.";
 pub(super) const ONLINE: &str = "For HTTP use `run_python` with `online=true`, not curl or wget.";
 
 /// The shell commands `run_python` replaces.
