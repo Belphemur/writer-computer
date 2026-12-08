@@ -36,6 +36,7 @@ import {
   setAlignment,
   setCell,
   sortRows,
+  scanRow,
   splitPrefix,
   tableFromDelimited,
   tableFromGrid,
@@ -47,7 +48,9 @@ import {
 import { isCommunityPluginRunning } from "@/lib/community-plugins";
 import { getTableEditorView, setTableContextProbe, setTableEditorView } from "./active";
 import {
+  cellColumnField,
   focusInlineCell,
+  setCellColumn,
   tableSourceField as tableSourceFieldRef,
   getFullscreenHooks,
   isTableSource,
@@ -140,11 +143,64 @@ export function tableContextAtPos(state: EditorState, pos: number): TableContext
   };
 }
 
+/**
+ * Where the content of cell (`row`, `col`) ends in the document as written, and whether the row
+ * has text for that column at all. The text of a table is often not aligned, so this reads the
+ * real line (`layoutTable` offsets only describe the aligned text `replaceTable` writes). A short
+ * row has no cell for a trailing column: the position is then the last written cell's.
+ */
+export function cellEndInDoc(
+  state: EditorState,
+  ctx: TableContext,
+  row: number,
+  col: number,
+): { pos: number; written: boolean } {
+  const first = state.doc.lineAt(ctx.from).number;
+  const line = state.doc.line(first + (row === HEADER_ROW ? 0 : row + 2));
+  const prefixLength =
+    row === HEADER_ROW ? ctx.table.firstPrefix.length : splitPrefix(line.text).length;
+  const cells = scanRow(line.text.slice(prefixLength));
+  if (cells.length === 0) return { pos: line.to, written: false };
+  return {
+    pos: line.from + prefixLength + cells[Math.min(col, cells.length - 1)].to,
+    written: col < cells.length,
+  };
+}
+
+/**
+ * Puts the editor caret in cell (`row`, `col`) of the table `ctx`, without touching the Markdown.
+ * A cell the row does not write keeps its own column through `cellColumnField`.
+ */
+export function placeCellCaret(view: EditorView, ctx: TableContext, row: number, col: number) {
+  const { pos, written } = cellEndInDoc(view.state, ctx, row, col);
+  const want = written ? null : { head: pos, col };
+  const have = view.state.field(cellColumnField, false) ?? null;
+  const sel = view.state.selection.main;
+  if (
+    sel.head === pos &&
+    sel.anchor === pos &&
+    have?.head === want?.head &&
+    have?.col === want?.col
+  )
+    return;
+  view.dispatch({
+    selection: EditorSelection.cursor(pos),
+    effects: setCellColumn.of(want),
+  });
+}
+
 /** The table the main selection is in (anchor and head both inside it), or null. */
 export function tableContextAt(state: EditorState): TableContext | null {
   const { anchor, head } = state.selection.main;
   const ctx = tableContextAtPos(state, head);
   if (!ctx || anchor < ctx.from || anchor > ctx.to) return null;
+  const override = state.field(cellColumnField, false);
+  if (override?.head === head) {
+    return {
+      ...ctx,
+      cursor: { ...ctx.cursor, col: Math.min(override.col, columnCount(ctx.table) - 1) },
+    };
+  }
   return ctx;
 }
 
@@ -371,7 +427,7 @@ export function toggleTableSourceAt(view: EditorView, from: number): void {
   const caret =
     current && current.from === ctx.from
       ? view.state.selection.main.head
-      : ctx.from + layoutTable(ctx.table).cellRange(HEADER_ROW, 0).to;
+      : cellEndInDoc(view.state, ctx, HEADER_ROW, 0).pos;
   view.dispatch({
     effects: toggleTableSource.of(ctx.from),
     selection: EditorSelection.cursor(caret),
@@ -1095,8 +1151,7 @@ export function prepareTableContextMenu(view: EditorView, event: MouseEvent): bo
     if (dataRow === undefined || dataCol === undefined) return true; // gutter / handle cell
     const row = Number(dataRow);
     const col = Math.min(Number(dataCol), columnCount(ctx.table) - 1);
-    const range = layoutTable(ctx.table).cellRange(Math.max(row, HEADER_ROW), col);
-    view.dispatch({ selection: EditorSelection.cursor(ctx.from + range.to) });
+    placeCellCaret(view, ctx, Math.max(row, HEADER_ROW), col);
     return true;
   }
   const current = tableContextAt(view.state);
@@ -1114,6 +1169,7 @@ export function tableEditing(): Extension {
     Prec.highest(keymap.of(arrowKeymap)),
     Prec.high(keymap.of(tableKeymap)),
     Prec.high(pasteHandler),
+    cellColumnField,
     tablePlugin,
     toolbarTheme,
   ];
