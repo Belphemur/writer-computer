@@ -34,17 +34,24 @@
       "cssVar": "--writer-editor-line-height"
     },
     {
-      "key": "editor.content-width",
-      "label": "Content Width",
-      "description": "Maximum width of the text column in pixels",
+      "key": "editor.line-width",
+      "label": "Line Width",
+      "description": "Width of the text column in characters: readable is about 80, wide about 120, full fills the pane. It follows Font Size and Zoom.",
       "category": "Editor",
-      "type": "range",
-      "min": 480,
-      "max": 1600,
-      "step": 10,
-      "default": 734,
-      "cssVar": "--writer-editor-max-width",
-      "cssFormat": "px"
+      "type": "enum",
+      "options": ["readable", "wide", "full", "custom"],
+      "default": "readable"
+    },
+    {
+      "key": "editor.line-width-custom",
+      "label": "Characters",
+      "description": "Characters per line when Line Width is custom",
+      "category": "Editor",
+      "type": "number",
+      "min": 40,
+      "max": 240,
+      "default": 80,
+      "showWhen": { "key": "editor.line-width", "equals": "custom" }
     },
     {
       "key": "editor.properties-default-collapsed",

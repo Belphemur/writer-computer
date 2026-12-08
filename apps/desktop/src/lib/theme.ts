@@ -1,4 +1,5 @@
 import projectColors from "@shared/project-colors.json";
+import { applyLineWidth } from "./line-width";
 import {
   getPrimaryDefs,
   SETTINGS_SCHEMA,
@@ -93,6 +94,7 @@ export function applyCssVarBindings(settings: Record<string, unknown>) {
     const formatted = formatCssValue(value, def.cssFormat);
     if (formatted !== null) root.style.setProperty(def.cssVar, formatted);
   }
+  applyLineWidth(root, settings);
 }
 
 /** The agent's project accent colors (`shared/project-colors.json`, the one list of names and

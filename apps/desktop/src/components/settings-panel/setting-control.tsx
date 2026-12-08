@@ -45,21 +45,55 @@ export function BooleanControl({
   );
 }
 
-export function NumberControl({
+/** A number field that keeps what is typed to itself and writes on blur or Enter, so a half-typed
+ *  value never reaches the setting (and the note never reflows through it). An entry that is not a
+ *  number goes back to the saved value. Keyed on the saved value so an outside change resets it. */
+export function NumberControl(props: {
+  value: number;
+  onChange: (v: number) => void;
+  min?: number;
+  max?: number;
+}) {
+  return <NumberField key={props.value} {...props} />;
+}
+
+function NumberField({
   value,
   onChange,
+  min,
+  max,
 }: {
   value: number;
   onChange: (v: number) => void;
+  min?: number;
+  max?: number;
 }) {
+  // Editable local copy; `NumberControl` keys it on `value`, so a saved change remounts it.
+  // eslint-disable-next-line react-doctor/no-derived-useState
+  const [text, setText] = useState(String(value));
+
+  function commit() {
+    const typed = parseFloat(text);
+    if (Number.isNaN(typed)) {
+      setText(String(value));
+      return;
+    }
+    const n = Math.min(max ?? Infinity, Math.max(min ?? -Infinity, typed));
+    setText(String(n));
+    if (n !== value) onChange(n);
+  }
+
   return (
     <input
       type="number"
-      value={value}
+      value={text}
+      min={min}
+      max={max}
       aria-label="Number value"
-      onChange={(e) => {
-        const n = parseFloat(e.target.value);
-        if (!Number.isNaN(n)) onChange(n);
+      onChange={(e) => setText(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") e.currentTarget.blur();
       }}
       className="w-28 h-9 rounded-lg border border-transparent bg-[var(--surface-input)] px-3 text-[13px] text-[var(--text-secondary)] font-[inherit] outline-none focus:border-[var(--focus-border)] focus-visible:outline-none [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
     />
@@ -232,7 +266,9 @@ function Control({
     case "boolean":
       return <BooleanControl value={value as boolean} onChange={onChange} />;
     case "number":
-      return <NumberControl value={value as number} onChange={onChange} />;
+      return (
+        <NumberControl value={value as number} onChange={onChange} min={def.min} max={def.max} />
+      );
     case "string":
       return (
         <StringControl value={value as string} placeholder={def.placeholder} onChange={onChange} />
