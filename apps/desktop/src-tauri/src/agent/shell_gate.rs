@@ -318,10 +318,28 @@ impl Verdict {
     }
 }
 
+/// What the judge works with: the facts, and whether a word spelled through `HOME` means the
+/// real home on this line (`home_pinned`). Passed down like `cwd` and `depth`, never stored.
+struct Cx<'a, 'b> {
+    ctx: &'a GateCtx<'b>,
+    pinned: bool,
+}
+
+impl<'b> std::ops::Deref for Cx<'_, 'b> {
+    type Target = GateCtx<'b>;
+    fn deref(&self) -> &GateCtx<'b> {
+        self.ctx
+    }
+}
+
 /// Decide what to do with the shell command `command`. Logs the rule and the program, never the
 /// text.
 pub fn decide(command: &str, ctx: &GateCtx) -> Decision {
-    let v = judge(command, ctx, &ctx.cwd, 0);
+    let cx = Cx {
+        ctx,
+        pinned: home_pinned(command, ctx),
+    };
+    let v = judge(command, &cx, &ctx.cwd, 0);
     if !matches!(v.decision, Decision::Allow | Decision::Ask) {
         log::info!(
             target: "agent",
@@ -701,7 +719,7 @@ pub fn quote(value: &str) -> String {
 }
 
 /// Where the word `word` points when the shell is in `cwd`, `None` when that is not known.
-fn resolve(word: &str, cwd: Option<&Path>, ctx: &GateCtx) -> Option<PathBuf> {
+fn resolve(word: &str, cwd: Option<&Path>, ctx: &Cx) -> Option<PathBuf> {
     if word.is_empty() || word.contains('\0') {
         return None;
     }
@@ -724,7 +742,7 @@ struct InSkill<'a> {
     rel: String,
 }
 
-fn in_skill<'a>(ctx: &'a GateCtx, path: &Path) -> Option<InSkill<'a>> {
+fn in_skill<'a>(ctx: &'a Cx, path: &Path) -> Option<InSkill<'a>> {
     ctx.skills.iter().find_map(|s| {
         std::iter::once(&s.dir)
             .chain(&s.links)
@@ -743,7 +761,7 @@ fn skill_name(s: &SkillFolder) -> String {
 
 /// Does the text name a program the gate replaces, or a skill folder? (For a command the scanner
 /// cannot read.)
-fn names_gated(text: &str, ctx: &GateCtx) -> bool {
+fn names_gated(text: &str, ctx: &Cx) -> bool {
     (ctx.python && names_python(text)) || names_skill(text, ctx)
 }
 
@@ -1166,7 +1184,7 @@ fn parse_js_literal(
     None
 }
 
-fn names_skill(text: &str, ctx: &GateCtx) -> bool {
+fn names_skill(text: &str, ctx: &Cx) -> bool {
     text.contains(".agents/skills") || text.contains(".claude/skills") || {
         let flat = unquote(text);
         ctx.skills
@@ -1185,6 +1203,13 @@ fn unquote(text: &str) -> String {
 
 // ---- the secret rules -------------------------------------------------------------------------
 
+/// How the data folder's names compare: without case, as macOS's default file system opens
+/// `Computer.Writer.App/IPC` as the real folder (the one fold of `touches_secrets`,
+/// `live_word_in_data_dir` and `word_in_ipc`; strict on Linux too, where it only over-refuses).
+fn fold(text: &str) -> String {
+    text.to_lowercase()
+}
+
 /// Writer's IPC folder or a keychain tool, named anywhere in the text.
 fn touches_secrets(text: &str, ctx: &GateCtx) -> bool {
     let flat = unquote(text)
@@ -1194,28 +1219,128 @@ fn touches_secrets(text: &str, ctx: &GateCtx) -> bool {
     if KEYCHAIN_CLI_DENIED.iter().any(|p| glob(p, &flat)) {
         return true;
     }
-    let Some(data) = &ctx.data_dir else {
-        return false;
+    let mut forms: Vec<String> = data_dir_spellings(ctx)
+        .into_iter()
+        .map(|s| format!("{}/ipc", s.text))
+        .collect();
+    // a relative form, once the shell has moved somewhere the gate cannot follow
+    if let Some(leaf) = data_dir_leaf(ctx) {
+        forms.push(format!("{leaf}/ipc"));
+    }
+    let flat = fold(&flat);
+    forms.iter().any(|f| flat.contains(&fold(f)))
+}
+
+/// The data folder's own name (`computer.writer.app`).
+fn data_dir_leaf<'a>(ctx: &'a GateCtx) -> Option<&'a str> {
+    ctx.data_dir
+        .as_ref()
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+}
+
+/// One way a shell word spells the app data folder.
+struct Spelling {
+    text: String,
+    /// What the word's own text, quotes included, must start with for the shell to expand it
+    /// through `HOME` (`None`: a literal path). A quoted or escaped `$` or `~` is no expansion:
+    /// the shell reads a file of the current folder.
+    raw_starts: Option<&'static [&'static str]>,
+}
+
+/// The one list of how a shell word spells the app data folder: its literal path, then the
+/// forms through the home folder (`~/rel`, `$HOME/rel`, `${HOME}/rel`). The secret rules refuse
+/// its `ipc/`, the Writer launcher is `<spelling>/bin/writer`.
+fn data_dir_spellings(ctx: &GateCtx) -> Vec<Spelling> {
+    let Some(data) = ctx.data_dir.as_ref().and_then(|d| d.to_str()) else {
+        return Vec::new();
     };
-    let Some(data) = data.to_str() else {
-        return false;
-    };
-    let mut forms = vec![format!("{data}/ipc")];
+    let mut forms = vec![Spelling {
+        text: data.to_string(),
+        raw_starts: None,
+    }];
     if let Some(rel) = ctx
         .home
         .as_ref()
         .and_then(|h| Path::new(data).strip_prefix(h).ok())
         .and_then(|r| r.to_str())
     {
-        for home in ["~", "$HOME", "${HOME}"] {
-            forms.push(format!("{home}/{rel}/ipc"));
+        let homes: [(&str, &'static [&'static str]); 3] = [
+            ("~", &["~/"]),
+            ("$HOME", &["$HOME/", "\"$HOME/"]),
+            ("${HOME}", &["${HOME}/", "\"${HOME}/"]),
+        ];
+        for (home, raw) in homes {
+            forms.push(Spelling {
+                text: format!("{home}/{rel}"),
+                raw_starts: Some(raw),
+            });
         }
     }
-    // a relative form, once the shell has moved somewhere the gate cannot follow
-    if let Some(leaf) = Path::new(data).file_name().and_then(|n| n.to_str()) {
-        forms.push(format!("{leaf}/ipc"));
+    forms
+}
+
+/// Is the word exactly the Writer launcher (`<app data>/bin/writer`), in one of the spellings of
+/// the data folder? `raw` is the word as written (quotes included). Nothing else under the folder
+/// is: not `bin/writer-x`, not `bin/writer/../ipc`. A home form counts only when `pinned` (the
+/// line cannot have changed `HOME`) and the word is written as an expansion.
+fn is_writer_launcher(word: &str, raw: &str, ctx: &GateCtx, pinned: bool) -> bool {
+    data_dir_spellings(ctx).iter().any(|s| {
+        word == format!("{}/bin/writer", s.text)
+            && s.raw_starts
+                .is_none_or(|starts| pinned && starts.iter().any(|p| raw.starts_with(p)))
+    })
+}
+
+/// A word that starts with `~` but is written quoted or escaped (`'~/x'`, `\\~/x`) is no tilde
+/// expansion: the shell reads a file of the current folder, which is what `./~/x` says.
+fn unexpand_tildes(segments: &mut [Segment], whole: &str) {
+    for seg in segments {
+        for i in 0..seg.words.len() {
+            if seg.words[i].starts_with('~') && !raw_word(seg, i, whole).starts_with('~') {
+                seg.words[i] = format!("./{}", seg.words[i]);
+            }
+        }
     }
-    forms.iter().any(|f| flat.contains(f.as_str()))
+}
+
+/// The word `i` of `seg` as it is written in `whole`.
+fn raw_word<'a>(seg: &Segment, i: usize, whole: &'a str) -> &'a str {
+    seg.spans
+        .get(i)
+        .and_then(|&(s, e)| whole.get(s..e))
+        .unwrap_or("")
+}
+
+/// Can a word spelled through `HOME` be read as the real home on this line? The line never
+/// writes `HOME` (its text, without quotes and escapes and with the plain reads `$HOME` and
+/// `${HOME}` taken out, has no `HOME`), and every segment is either a call of the launcher, a
+/// `cd` to a literal folder or a read-only command (`shell_readonly`): nothing in the line can
+/// assign a variable another way (`declare "${V}ME=..."`, `eval`, `printf -v`, `read`).
+fn home_pinned(command: &str, ctx: &GateCtx) -> bool {
+    if unquote(command)
+        .replace("${HOME}", "")
+        .replace("$HOME", "")
+        .contains("HOME")
+    {
+        return false;
+    }
+    let Some(segments) = super::bash_rules::scan_gate(command) else {
+        return false;
+    };
+    segments.iter().all(|seg| {
+        let p = program_index(seg);
+        let launcher = seg
+            .words
+            .get(p)
+            .is_some_and(|w| is_writer_launcher(w, raw_word(seg, p, command), ctx, true));
+        let literal_cd = seg.words.first().is_some_and(|w| w == "cd")
+            && seg.words.len() == 2
+            && !seg.word_live[1];
+        launcher
+            || literal_cd
+            || super::shell_readonly::segment_reads(seg, Some(ctx.root.as_path()))
+    })
 }
 
 /// The keychain tool's subcommands that read or hand out a secret.
@@ -1237,33 +1362,58 @@ fn is_interactive_keychain(seg: &Segment) -> bool {
         })
 }
 
-/// A word the shell expands that names the app data folder (`.../computer.writer.app/ip?/...`):
-/// it cannot be told from the token's folder.
-fn live_word_in_data_dir(seg: &Segment, ctx: &GateCtx) -> bool {
-    let Some(leaf) = ctx
-        .data_dir
-        .as_ref()
-        .and_then(|d| d.file_name())
-        .and_then(|n| n.to_str())
-    else {
-        return false;
-    };
-    seg.words
+/// The refusal of a word or line the gate cannot read that names the data folder.
+const DATA_FOLDER_LIVE: &str = "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`";
+
+/// What a live word of the data folder would reach.
+enum DataWord {
+    /// Its `ipc/` (`ip?/ipc.token`): the secrets rule.
+    Ipc,
+    Other,
+}
+
+/// A word or redirection target the shell expands that names the app data folder
+/// (`.../computer.writer.app/ip?/...`): it cannot be told from the token's folder. The Writer
+/// launcher by its exact path, as the program, is the one such word that is no secret.
+fn live_word_in_data_dir(seg: &Segment, whole: &str, ctx: &Cx) -> Option<DataWord> {
+    let leaf = fold(data_dir_leaf(ctx)?);
+    let launcher = program_index(seg);
+    let words = seg
+        .words
         .iter()
         .zip(&seg.word_live)
-        .any(|(w, live)| *live && w.contains(leaf))
+        .enumerate()
+        .filter(|&(i, (w, _))| {
+            !(i == launcher && is_writer_launcher(w, raw_word(seg, i, whole), ctx, ctx.pinned))
+        })
+        .map(|(_, (w, live))| (w, *live));
+    let targets = seg.redirects.iter().map(|r| (&r.target, r.live));
+    words
+        .chain(targets)
+        .filter(|(_, live)| *live)
+        .find_map(|(w, _)| {
+            let w = fold(w);
+            let rest = &w[w.find(&leaf)? + leaf.len()..];
+            Some(if rest.starts_with("/ip") {
+                DataWord::Ipc
+            } else {
+                DataWord::Other
+            })
+        })
 }
 
 /// Does a word, resolved from `cwd`, lead into Writer's IPC folder (`../ipc`, a relative form)?
-fn word_in_ipc(word: &str, cwd: Option<&Path>, ctx: &GateCtx) -> bool {
+fn word_in_ipc(word: &str, cwd: Option<&Path>, ctx: &Cx) -> bool {
     let Some(data) = &ctx.data_dir else {
         return false;
     };
     let ipc = data.join("ipc");
     let value = word.split_once('=').map_or(word, |(_, v)| v);
-    [word, value]
-        .iter()
-        .any(|w| resolve(w, cwd, ctx).is_some_and(|p| p.starts_with(&ipc)))
+    [word, value].iter().any(|w| {
+        resolve(w, cwd, ctx).is_some_and(|p| {
+            Path::new(&fold(&p.to_string_lossy())).starts_with(fold(&ipc.to_string_lossy()))
+        })
+    })
 }
 
 // ---- reading a segment ------------------------------------------------------------------------
@@ -1352,7 +1502,7 @@ fn replace_words(seg: &Segment, from: usize, to: usize, text: String) -> Vec<Edi
     edits
 }
 
-fn run_python_command(ctx: &GateCtx, params: &[String]) -> String {
+fn run_python_command(ctx: &Cx, params: &[String]) -> String {
     let mut c = String::from("writer run_python");
     if ctx.network_on {
         c.push_str(" online=true");
@@ -1364,7 +1514,7 @@ fn run_python_command(ctx: &GateCtx, params: &[String]) -> String {
     c
 }
 
-fn note_python(ctx: &GateCtx) -> String {
+fn note_python(ctx: &Cx) -> String {
     if ctx.network_on {
         "Ran in Writer's Python sandbox (online, asked in the app).".to_string()
     } else {
@@ -1602,11 +1752,7 @@ fn declared_packages(text: &str) -> Vec<String> {
 }
 
 /// The `code=` parameter (and the others) of a rewritten `run_python`, or the refusal.
-fn python_params(
-    call: &PyCall,
-    cwd: Option<&Path>,
-    ctx: &GateCtx,
-) -> Result<Vec<String>, Decision> {
+fn python_params(call: &PyCall, cwd: Option<&Path>, ctx: &Cx) -> Result<Vec<String>, Decision> {
     let refuse = |reason: &str| Decision::deny(reason, Some(Redirect::RunPython));
     let unreadable = || Unreadable::Script.python();
     let mut params = Vec::new();
@@ -1689,16 +1835,12 @@ fn skill_denied(skill: &InSkill) -> Decision {
 
 /// The refusal of a line about `text`: a line that names Python (while the gate rewrites it)
 /// points at `run_python`, any other says only what blocked it.
-fn unreadable_part(cause: Unreadable, text: &str, ctx: &GateCtx) -> Decision {
+fn unreadable_part(cause: Unreadable, text: &str, ctx: &Cx) -> Decision {
     cause.deny(ctx.python && names_python(text))
 }
 
 /// The `writer skill_run` call for a script run, with the note.
-fn skill_rewrite(
-    hit: &InSkill,
-    call: &PyCall,
-    ctx: &GateCtx,
-) -> Result<(String, String), Decision> {
+fn skill_rewrite(hit: &InSkill, call: &PyCall, ctx: &Cx) -> Result<(String, String), Decision> {
     let name = skill_name(hit.skill);
     let mut parts = vec![
         "writer".to_string(),
@@ -1757,7 +1899,7 @@ fn skill_rewrite(
 fn segment_part(
     seg: &Segment,
     whole: &str,
-    ctx: &GateCtx,
+    ctx: &Cx,
     cwd: Option<&Path>,
     depth: usize,
     feeds: Option<&InSkill>,
@@ -1796,8 +1938,8 @@ fn segment_part(
     let program = words[p].as_str();
     let base = basename(program);
 
-    if seg.word_live[p] {
-        // a variable as the program: only a problem when the line names Python or a skill
+    if seg.word_live[p] && !is_writer(seg, whole, ctx) {
+        // a variable as the program (the launcher's home spelling is no variable): only a problem when the line names Python or a skill
         return if names_gated(whole, ctx) {
             Part::Deny(unreadable_part(Unreadable::Expansion, whole, ctx))
         } else {
@@ -1831,7 +1973,7 @@ fn segment_part(
     if SHELLS.contains(&base) {
         return shell_part(seg, p, whole, ctx, cwd, depth, feeds);
     }
-    if is_writer(seg, ctx) {
+    if is_writer(seg, whole, ctx) {
         return writer_part(seg, p, whole, cwd, ctx, feeds);
     }
     // Python refusals only while the gate rewrites Python (`run_python` is there to take it)
@@ -1893,14 +2035,11 @@ fn segment_part(
 }
 
 /// Is the segment a call of Writer's own tools: its program (past wrappers) is `writer`, or the
-/// launcher by its exact path (`<app data>/bin/writer`)? A word `writer` anywhere else is not.
-fn is_writer(seg: &Segment, ctx: &GateCtx) -> bool {
-    seg.words.get(program_index(seg)).is_some_and(|w| {
-        w == "writer"
-            || ctx
-                .data_dir
-                .as_ref()
-                .is_some_and(|d| Path::new(w) == d.join("bin").join("writer"))
+/// launcher by its exact path (`<app data>/bin/writer`, in any spelling of the folder)? A word `writer` anywhere else is not.
+fn is_writer(seg: &Segment, whole: &str, ctx: &Cx) -> bool {
+    let p = program_index(seg);
+    seg.words.get(p).is_some_and(|w| {
+        w == "writer" || is_writer_launcher(w, raw_word(seg, p, whole), ctx, ctx.pinned)
     })
 }
 
@@ -1914,7 +2053,7 @@ fn writer_part(
     p: usize,
     whole: &str,
     cwd: Option<&Path>,
-    ctx: &GateCtx,
+    ctx: &Cx,
     feeds: Option<&InSkill>,
 ) -> Part {
     if !seg.words[p + 1..].iter().any(|w| {
@@ -1944,21 +2083,21 @@ fn writer_part(
 }
 
 /// Does a command of the line other than a `writer` call name a skill folder?
-fn names_skill_outside_writer(segments: &[Segment], whole: &str, ctx: &GateCtx) -> bool {
+fn names_skill_outside_writer(segments: &[Segment], whole: &str, ctx: &Cx) -> bool {
     segments
         .iter()
-        .filter(|s| !is_writer(s, ctx))
+        .filter(|s| !is_writer(s, whole, ctx))
         .filter_map(|s| segment_text(s, whole))
         .any(|t| names_skill(t, ctx))
 }
 
-fn resolve_hit<'a>(word: &str, cwd: Option<&Path>, ctx: &'a GateCtx) -> Option<InSkill<'a>> {
+fn resolve_hit<'a>(word: &str, cwd: Option<&Path>, ctx: &'a Cx) -> Option<InSkill<'a>> {
     in_skill(ctx, &resolve(word, cwd, ctx)?)
 }
 
 /// A wrapper the gate cannot read through: Python behind it is refused, anything else is judged
 /// by the other rules.
-fn opaque_part(seg: &Segment, from: usize, whole: &str, ctx: &GateCtx) -> Part {
+fn opaque_part(seg: &Segment, from: usize, whole: &str, ctx: &Cx) -> Part {
     let tail = seg.words[from..].join(" ");
     if names_gated(&tail, ctx)
         || (names_gated(whole, ctx) && seg.word_live[from..].iter().any(|l| *l))
@@ -1975,7 +2114,7 @@ fn shell_part(
     seg: &Segment,
     p: usize,
     whole: &str,
-    ctx: &GateCtx,
+    ctx: &Cx,
     cwd: Option<&Path>,
     depth: usize,
     feeds: Option<&InSkill>,
@@ -2061,7 +2200,7 @@ fn interpreter_on_skill(
     seg: &Segment,
     p: usize,
     cwd: Option<&Path>,
-    ctx: &GateCtx,
+    ctx: &Cx,
     feeds: Option<&InSkill>,
 ) -> Part {
     let hit = seg.words[p + 1..]
@@ -2083,7 +2222,7 @@ fn python_part(
     seg: &Segment,
     call: PyCall,
     whole: &str,
-    ctx: &GateCtx,
+    ctx: &Cx,
     cwd: Option<&Path>,
     feeds: Option<&InSkill>,
 ) -> Part {
@@ -2152,7 +2291,7 @@ fn skill_script_part(
     hit: &InSkill,
     args: Vec<String>,
     packages: Vec<String>,
-    ctx: &GateCtx,
+    ctx: &Cx,
 ) -> Part {
     let denied = skill_denied(hit);
     if seg.word_live.iter().any(|l| *l)
@@ -2197,7 +2336,7 @@ fn is_cd(seg: &Segment) -> bool {
 
 /// Where the shell is after `cd ...` (`None` when the target is not a plain word: `cd -`, `popd`,
 /// `cd $D`, two targets). Options (`-P`, `-L`, `--`) are skipped.
-fn after_cd(seg: &Segment, cwd: Option<&Path>, ctx: &GateCtx) -> Option<PathBuf> {
+fn after_cd(seg: &Segment, cwd: Option<&Path>, ctx: &Cx) -> Option<PathBuf> {
     if seg.words[0] == "popd" {
         return None;
     }
@@ -2259,7 +2398,7 @@ fn names_program(text: &str, program: &str) -> bool {
 
 /// What a here-document body that runs commands (`$(...)`, backticks) is refused for: it names
 /// a secret, Python, a skill folder or a program a feature replaces. `None`: it only asks.
-fn body_refusal(body: &str, ctx: &GateCtx, secrets: &dyn Fn() -> Decision) -> Option<Decision> {
+fn body_refusal(body: &str, ctx: &Cx, secrets: &dyn Fn() -> Decision) -> Option<Decision> {
     if touches_secrets(body, ctx) {
         return Some(secrets());
     }
@@ -2280,7 +2419,7 @@ fn replaced_reason(program: &str) -> String {
 }
 
 /// Is the program in the text the segment starts with (after wrappers) one the features replaced?
-fn denied_by_feature<'a>(seg: &Segment, ctx: &'a GateCtx) -> Option<&'a String> {
+fn denied_by_feature<'a>(seg: &Segment, ctx: &'a Cx) -> Option<&'a String> {
     let p = program_index(seg);
     let program = seg.words.get(p)?;
     let mut text = basename(program).to_string();
@@ -2294,7 +2433,7 @@ fn denied_by_feature<'a>(seg: &Segment, ctx: &'a GateCtx) -> Option<&'a String> 
         .find(|d| glob(d, &text))
 }
 
-fn judge(command: &str, ctx: &GateCtx, cwd: &Path, depth: usize) -> Verdict {
+fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
     let secrets = || {
         Decision::deny(
             "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)",
@@ -2305,17 +2444,23 @@ fn judge(command: &str, ctx: &GateCtx, cwd: &Path, depth: usize) -> Verdict {
         return Verdict::new(secrets(), "secrets", None);
     }
     let Some(segments) = scan_gate(command) else {
-        return if names_gated(command, ctx) {
+        return if data_dir_leaf(ctx).is_some_and(|l| fold(command).contains(&fold(l))) {
+            // a line the gate cannot read that names the data folder: not told from its token
+            Verdict::new(Decision::deny(DATA_FOLDER_LIVE, None), "secrets", None)
+        } else if names_gated(command, ctx) {
             let cause = if command.contains(['(', '`']) {
                 Unreadable::Substitution
             } else {
                 Unreadable::Syntax
             };
+
             Verdict::new(unreadable_part(cause, command, ctx), "unreadable", None)
         } else {
             Verdict::new(Decision::Ask, "ask", None)
         };
     };
+    let mut segments = segments;
+    unexpand_tildes(&mut segments, command);
     let mut at: Option<PathBuf> = Some(cwd.to_path_buf());
     let mut edits: Vec<Edit> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
@@ -2344,13 +2489,19 @@ fn judge(command: &str, ctx: &GateCtx, cwd: &Path, depth: usize) -> Verdict {
             .unwrap_or(false);
         if words_in_ipc
             || is_interactive_keychain(seg)
-            || live_word_in_data_dir(seg, ctx)
             || (program_live && KEYCHAIN_WORDS.iter().any(|k| command.contains(k)))
         {
             return Verdict::new(secrets(), "secrets", name);
         }
+        match live_word_in_data_dir(seg, command, ctx) {
+            Some(DataWord::Ipc) => return Verdict::new(secrets(), "secrets", name),
+            Some(DataWord::Other) => {
+                return Verdict::new(Decision::deny(DATA_FOLDER_LIVE, None), "secrets", name)
+            }
+            None => {}
+        }
         if at.is_none()
-            && !is_writer(seg, ctx)
+            && !is_writer(seg, command, ctx)
             && names_skill_outside_writer(&segments, command, ctx)
         {
             // the shell moved somewhere the gate cannot follow, and the line names a skill folder
@@ -2358,7 +2509,7 @@ fn judge(command: &str, ctx: &GateCtx, cwd: &Path, depth: usize) -> Verdict {
             // a word that is a skill's script (read from where the shell started) is that rule's
             let hit = segments
                 .iter()
-                .filter(|s| !is_writer(s, ctx))
+                .filter(|s| !is_writer(s, command, ctx))
                 .flat_map(|s| s.words.iter())
                 .find_map(|w| resolve_hit(w, Some(cwd), ctx));
             return match hit {
@@ -2778,6 +2929,26 @@ mod tests {
             slot["expect"] = e.into();
         }
         std::fs::write(FILE, serde_json::to_string_pretty(&doc).unwrap() + "\n").unwrap();
+    }
+
+    /// A home spelling of the launcher counts only when the line is pinned (`decide` decides).
+    #[test]
+    fn an_unpinned_home_launcher_is_refused() {
+        let v = vectors();
+        let ctx = GateCtx {
+            root: v.ctx.root.clone().into(),
+            cwd: v.ctx.cwd.clone().into(),
+            home: Some(v.ctx.home.clone().into()),
+            data_dir: Some(v.ctx.data_dir.clone().into()),
+            ..GateCtx::default()
+        };
+        let line = r#""$HOME/Library/Application Support/computer.writer.app/bin/writer" version"#;
+        let pinned = |pinned| {
+            let cx = Cx { ctx: &ctx, pinned };
+            judge(line, &cx, &ctx.cwd, 0).decision
+        };
+        assert!(matches!(pinned(false), Decision::Deny { .. }));
+        assert_eq!(pinned(true), Decision::Ask);
     }
 
     fn vectors() -> Vectors {
