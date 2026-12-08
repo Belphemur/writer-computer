@@ -34,6 +34,31 @@ export function isTableSource(state: EditorState, from: number): boolean {
   return field === undefined ? true : field.includes(from);
 }
 
+/** A cell the caret is "in" although its row has no text for it: `col` at selection head `head`. */
+export interface CellColumnOverride {
+  head: number;
+  col: number;
+}
+
+/** Sets (or, with null, clears) the logical column of the caret; see `cellColumnField`. */
+export const setCellColumn = StateEffect.define<CellColumnOverride | null>();
+
+/**
+ * A short row (`| a | b |` under a 3-column header) renders every column, but a document position
+ * cannot say "the cell after the last written one": it resolves to the last written cell. Placing
+ * the caret in such an empty cell therefore carries its column here. It holds only while the caret
+ * stays at that head and the document is untouched, so it can never outlive the position it
+ * qualifies.
+ */
+export const cellColumnField = StateField.define<CellColumnOverride | null>({
+  create: () => null,
+  update(value, tr) {
+    for (const effect of tr.effects) if (effect.is(setCellColumn)) return effect.value;
+    if (!value || tr.docChanged) return null;
+    return tr.newSelection.main.head === value.head ? value : null;
+  },
+});
+
 export const CELL_TEXT_CLASS = "cm-table-cell-text";
 
 /** The content element of a rendered cell (`td`/`th`). */

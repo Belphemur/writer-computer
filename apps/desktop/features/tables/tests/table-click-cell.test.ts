@@ -16,6 +16,7 @@ import {
   prepareTableContextMenu,
   tableContextAt,
   tableContextAtPos,
+  runTableCommand,
   tableEditing,
   toggleTableSourceAt,
 } from "../web/table-editing";
@@ -24,6 +25,7 @@ const T = [
   "| Bidder | Technical | Economic offer |",
   "| --- | --- | --- |",
   "| PBSC/Serveo | 26.89 | €21,200,627.82 |",
+  "| Cooltra | 19.47 |",
   "| Bixi | 25.1 | €9.5 |",
   "| Lime | 24 | €1 |",
   "| Dott | 3 | €2 |",
@@ -127,6 +129,33 @@ describe("the other caret placements use the document as written", () => {
     const line = v.state.doc.line(v.state.doc.lineAt(ctx.from).number + 2);
     v.dispatch({ changes: { from: line.from, to: line.to, insert: "" } });
     const edited = v.state.doc.line(line.number);
-    expect(cellEndInDoc(v.state, ctx, 0, 1)).toBe(edited.to);
+    expect(cellEndInDoc(v.state, ctx, 0, 1)).toEqual({ pos: edited.to, written: false });
+  });
+});
+
+describe("an empty trailing cell of a short row", () => {
+  test("clicking it keeps focus and the selection's cursor on that cell", async () => {
+    const v = make();
+    v.focus();
+    const t = textOf(v, 1, 2);
+    click(t);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(tableContextAt(v.state)?.cursor).toEqual({ row: 1, col: 2 });
+    expect(document.activeElement).toBe(t);
+  });
+
+  test("right-click then Delete column removes that column, not its neighbour", () => {
+    const v = make();
+    v.posAtCoords = () => tableFrom + 2;
+    const td = v.contentDOM.querySelector<HTMLElement>('td[data-row="1"][data-col="2"]')!;
+    const event = new MouseEvent("contextmenu", { bubbles: true });
+    Object.defineProperty(event, "target", { value: td });
+    expect(prepareTableContextMenu(v, event)).toBe(true);
+    expect(tableContextAt(v.state)?.cursor).toEqual({ row: 1, col: 2 });
+    runTableCommand(v, "table.deleteColumn");
+    const header = v.state.doc.lineAt(tableFrom).text;
+    expect(header).toContain("Technical");
+    expect(header).not.toContain("Economic offer");
   });
 });

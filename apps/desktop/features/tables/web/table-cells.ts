@@ -33,7 +33,7 @@ import {
   exitTable,
   gridFromClipboard,
   isBlankRow,
-  cellEndInDoc,
+  placeCellCaret,
   isMultiCell,
   nextCursor,
   pasteIntoTable,
@@ -290,10 +290,7 @@ function focusCell(host: TableHost, from: number, row: number, col: number): boo
 
 /** Puts the editor's selection in the source of a cell, so palette commands act on it. */
 function selectCellSource(host: TableHost, ctx: TableContext, row: number, col: number) {
-  const head = cellEndInDoc(host.view.state, ctx, row, col);
-  const sel = host.view.state.selection.main;
-  if (sel.head === head && sel.anchor === head) return;
-  host.view.dispatch({ selection: EditorSelection.cursor(head) });
+  placeCellCaret(host.view, ctx, row, col);
 }
 
 function onFocusIn(host: TableHost, e: FocusEvent) {
