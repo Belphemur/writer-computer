@@ -18,6 +18,12 @@ interface SettingsState {
    *  replaced by the next write's persisted value or by a reload. Not a write path: for a control
    *  that changes a value many times a second (a pinch, a slider while it is dragged). */
   previewSetting: (key: string, value: unknown) => void;
+  /** Whether a draft of `key` waits for its commit. */
+  hasDraft: (key: string) => boolean;
+  /** Commit the draft of `key`: one `setSetting` of the value shown now. Writes nothing when there
+   *  is no draft (another write or reset of the key, or a reload, dropped it) or the draft ended
+   *  where it started. */
+  commitDraft: (key: string) => Promise<void>;
   resetSetting: (key: string, scope?: "global" | "workspace") => Promise<void>;
   /** Single entry point for hydrating settings from the backend. Sets
    *  `isLoaded`, replaces the store, and runs side effects (theme tokens,
@@ -48,16 +54,36 @@ interface SettingWriteQueue {
 // and CSS, but an older IPC write can never finish after a newer write.
 const settingWriteQueues = new Map<string, SettingWriteQueue>();
 
-// The persisted value a draft (`previewSetting`) started from, per key: the write queue a later
-// commit creates takes it as `lastPersisted`, so a failed write rolls back to the disk's value,
-// never to the draft.
-const draftBases = new Map<string, PersistedSettingValue>();
+// A draft (`previewSetting`) per key: `start` is the value shown when it began (a draft that ends
+// there writes nothing); `base` is the value on disk (null while a write is still in flight, set
+// when it settles), which the write queue a later commit creates takes as `lastPersisted`, so a
+// failed write rolls back to the disk's value, never to the draft. Any write or reset of the key
+// and any reload drops the draft: it is replaced, so it is never committed after that.
+interface Draft {
+  start: PersistedSettingValue;
+  base: PersistedSettingValue | null;
+}
+const drafts = new Map<string, Draft>();
 
-function getWriteQueue(key: string, settings: Record<string, unknown>): SettingWriteQueue {
+function takeDraft(key: string): Draft | undefined {
+  const draft = drafts.get(key);
+  drafts.delete(key);
+  return draft;
+}
+
+/** A write settled: the draft that began during it now knows what is on disk. */
+function adoptDraftBase(key: string, persisted: PersistedSettingValue) {
+  const draft = drafts.get(key);
+  if (draft && draft.base === null) draft.base = persisted;
+}
+
+function getWriteQueue(
+  key: string,
+  settings: Record<string, unknown>,
+  base?: PersistedSettingValue | null,
+): SettingWriteQueue {
   const existing = settingWriteQueues.get(key);
   if (existing) return existing;
-  const base = draftBases.get(key);
-  draftBases.delete(key);
   const queue: SettingWriteQueue = {
     tail: Promise.resolve(),
     latestVersion: 0,
@@ -111,7 +137,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
 
   loadSettings: async () => {
     const settings = await tauri.getSettings();
-    draftBases.clear();
+    drafts.clear();
     set({ settings, isLoaded: true });
     applySettingsSideEffects(settings);
   },
@@ -121,7 +147,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   },
 
   setSetting: async (key: string, value: unknown, scope: "global" | "workspace" = "global") => {
-    const queue = getWriteQueue(key, get().settings);
+    const queue = getWriteQueue(key, get().settings, takeDraft(key)?.base);
     const version = ++queue.latestVersion;
 
     let didOptimisticallyChange = false;
@@ -148,6 +174,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     try {
       const persistedValue = await write;
       queue.lastPersisted = { exists: true, value: persistedValue };
+      adoptDraftBase(key, queue.lastPersisted);
       if (queue.latestVersion === version) {
         let didReconcile = false;
         set((state) => {
@@ -159,6 +186,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         if (didReconcile) applySettingsSideEffects(get().settings);
       }
     } catch (error) {
+      adoptDraftBase(key, queue.lastPersisted);
       if (queue.latestVersion === version) {
         let didRollBack = false;
         set((state) => {
@@ -181,16 +209,34 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       settingValuesEqual(current[key], value)
     )
       return;
-    // The first draft of a key with no write in flight remembers what is on disk.
-    if (!draftBases.has(key) && !settingWriteQueues.has(key)) {
-      draftBases.set(key, persistedValueFor(key, current));
+    const queue = settingWriteQueues.get(key);
+    if (!drafts.has(key)) {
+      const shown = persistedValueFor(key, current);
+      drafts.set(key, { start: shown, base: queue ? null : shown });
     }
+    // The draft supersedes a write in flight: its settle must not reconcile the old value over it.
+    if (queue) queue.latestVersion++;
     set({ settings: { ...current, [key]: value } });
     applySettingsSideEffects(get().settings);
   },
 
+  hasDraft: (key: string) => drafts.has(key),
+
+  commitDraft: (key: string) => {
+    const draft = drafts.get(key);
+    if (!draft) return Promise.resolve();
+    const current = get().settings;
+    // What the draft must end at to need no write: the disk's value once known (a write in flight
+    // when it began has settled, or failed), else the value shown when it began.
+    if (settingValueMatches(current, key, draft.base ?? draft.start)) {
+      drafts.delete(key);
+      return Promise.resolve();
+    }
+    return get().setSetting(key, current[key]);
+  },
+
   resetSetting: async (key: string, scope: "global" | "workspace" = "global") => {
-    const queue = getWriteQueue(key, get().settings);
+    const queue = getWriteQueue(key, get().settings, takeDraft(key)?.base);
     const version = ++queue.latestVersion;
     let resetValue = queue.lastPersisted;
 
@@ -233,7 +279,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   },
 
   hydrateFromBackend: ({ settings }) => {
-    draftBases.clear();
+    drafts.clear();
     set({ settings, isLoaded: true });
     applySettingsSideEffects(settings);
   },

@@ -74,6 +74,7 @@
 
 ## Up Next
 
+- Obsidian plugin status strip over the note footer: `PluginStatusBar` (`apps/desktop/features/obsidian-host/web/components/plugin-strips.tsx`, slot `editor-status`, placed in `apps/desktop/src/components/app-layout.tsx`) is `absolute right-3 bottom-1 z-20` over the editor column, so its clickable plugin items sit on the right end of the core footer (`apps/desktop/src/components/editor-area/document-footer.tsx`, `h-11`, `z-10`), where the note zoom buttons are. Give the strip its own row, or make the footer reserve its width ([note zoom spec](SPECs/note-zoom-spec.md)).
 - Debounce: `src/lib/debounce.ts` is the one helper (the Obsidian shim adapts it); move the remaining ad-hoc `setTimeout` debounces (stores, hooks, feature code) onto it.
 - Note zoom ([spec](SPECs/note-zoom-spec.md), [ADR](docs/decisions/2026-12-08-zoom-note-text-by-pinch-cmd-scroll-and-a-status-bar-control-through-the-one-editor-zoom-setting.md)): the real-window checks in the spec are open.
 - Shell gate: a bash `~'/…'` word (quote right after the tilde) is a relative path, but the gate reads it as home; `unexpand_tildes` should rewrite unless the raw word starts with `~/` or is `~` (review of the launcher fix, N-B).

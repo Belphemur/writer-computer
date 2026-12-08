@@ -46,10 +46,12 @@ let container: HTMLElement;
 beforeEach(() => {
   vi.useFakeTimers();
   vi.clearAllMocks();
-  mockedInvoke.mockImplementation((_command, args) =>
-    Promise.resolve((args as { value?: unknown } | undefined)?.value ?? null),
+  mockedInvoke.mockImplementation((command, args) =>
+    Promise.resolve(
+      command === "get_settings" ? {} : ((args as { value?: unknown } | undefined)?.value ?? null),
+    ),
   );
-  useSettingsStore.setState({ settings: { [KEY]: 100 }, isLoaded: true });
+  useSettingsStore.getState().hydrateFromBackend({ settings: { [KEY]: 100 } }); // drops drafts
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -76,6 +78,11 @@ function mountScroller(): HTMLDivElement {
   act(() => root.render(createElement(Harness)));
   return el!;
 }
+
+const flushIpc = () =>
+  act(async () => {
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+  });
 
 const settle = async () => {
   await act(async () => {
@@ -194,6 +201,56 @@ describe("write path", () => {
     expect(diskValues()).toEqual([140]);
   });
 
+  it("a Preferences write during the delay is not re-saved by the gesture's commit", async () => {
+    previewZoom(140);
+    await useSettingsStore.getState().setSetting(KEY, 120);
+    mockedInvoke.mockClear();
+    await settle();
+    expect(writes()).toHaveLength(0);
+    expect(zoom()).toBe(120);
+  });
+
+  it("a Preferences reset during the delay is not undone by the gesture's commit", async () => {
+    previewZoom(140);
+    await useSettingsStore.getState().resetSetting(KEY);
+    mockedInvoke.mockClear();
+    await settle();
+    expect(writes()).toHaveLength(0);
+  });
+
+  it("a close waits for a gesture write queued behind an earlier zoom write", async () => {
+    let release!: (value: unknown) => void;
+    mockedInvoke.mockImplementationOnce(() => new Promise((resolve) => (release = resolve)));
+    zoomIn(); // 110, its write is held open
+    await flushIpc();
+    noteZoomGestures.pinchStart();
+    noteZoomGestures.pinchTo(1.3, { x: 0, y: 0 });
+    await settle(); // the debounce fired: the gesture's write is queued behind the held one
+    let closed = false;
+    const closing = runBeforeWindowClose().then(() => (closed = true));
+    await act(async () => {});
+    expect(closed).toBe(false);
+    release(110);
+    await act(async () => {
+      await closing;
+    });
+    expect(closed).toBe(true);
+    expect(diskValues()).toEqual([110, 143]);
+  });
+
+  it("a zoom made while a save is in flight keeps its final value", async () => {
+    let release!: (value: unknown) => void;
+    mockedInvoke.mockImplementationOnce(() => new Promise((resolve) => (release = resolve)));
+    zoomIn(); // 110 in flight
+    await flushIpc();
+    noteZoomGestures.pinchStart();
+    noteZoomGestures.pinchTo(1.5, { x: 0, y: 0 }); // 165
+    release(110);
+    await settle();
+    expect(zoom()).toBe(165);
+    expect(diskValues()).toEqual([110, 165]);
+  });
+
   it("commitZoom resolves after the write", async () => {
     previewZoom(140);
     await commitZoom();
@@ -202,8 +259,11 @@ describe("write path", () => {
 });
 
 describe("reading position", () => {
-  // One wrapped paragraph: a single block that grows with the zoom.
-  function liveEditor(opts: { shown?: boolean } = {}) {
+  const tick = () => act(async () => {});
+
+  // A scroller at top 100 (left 20, width 600) scrolled 500px; the note is one block, which the
+  // test grows when the zoom is applied (`grow`).
+  function liveEditor(opts: { shown?: boolean; pos?: number | null } = {}) {
     const scroller = document.createElement("div");
     scroller.style.overflowY = "auto";
     const slot = document.createElement("div");
@@ -218,48 +278,123 @@ describe("reading position", () => {
     for (const [name, value] of Object.entries(geometry)) {
       Object.defineProperty(scroller, name, { value, configurable: true });
     }
-    Object.assign(scroller, { scrollTo, getBoundingClientRect: () => ({ top: 100 }) });
+    Object.assign(scroller, {
+      scrollTo,
+      getBoundingClientRect: () => ({ top: 100, left: 20, width: 600 }),
+    });
     const block = { from: 42, top: 300, height: 1000 };
     const view = {
       dom,
       documentTop: -400, // scrollTop 500 under a scroller at top 100
+      state: { doc: { length: 1_000_000 } },
+      posAtCoords: vi.fn(() => (opts.pos === undefined ? null : opts.pos)),
+      coordsAtPos: vi.fn(),
       lineBlockAtHeight: vi.fn(() => ({ ...block })),
       lineBlockAt: vi.fn(() => ({ ...block })),
       requestMeasure: vi.fn((spec: { write: () => void }) => spec.write()),
     };
     const unregister = registerEditorView(view as never, () => "/v/n.md");
-    return { scrollTo, view, block, scroller, cleanup: () => (unregister(), scroller.remove()) };
+    return { scrollTo, view, block, cleanup: () => (unregister(), scroller.remove()) };
   }
 
-  it("keeps the text under the pointer in place when the block grows", () => {
-    const { scrollTo, block, cleanup } = liveEditor();
-    // The anchor is 400px into the 1000px block (doc y 700), at offset 200 from the scroller top.
-    useSettingsStore.setState({ settings: { [KEY]: 100 }, isLoaded: true });
-    noteZoomGestures.pinchStart();
-    const grow = () => (block.height = 1500);
+  // The zoom reflows the text: `grow` runs inside the store's preview, as the CSS change would.
+  function pinchWith(grow: () => void, anchor = { x: 30, y: 200 }) {
     const original = useSettingsStore.getState().previewSetting;
-    useSettingsStore.setState({
-      previewSetting: (key, value) => (original(key, value), grow()),
-    });
-    noteZoomGestures.pinchTo(1.5, { x: 0, y: 200 });
-    // 40% into a block now 1500px: doc y 900, so scroll down by 200 to keep it at offset 200.
-    expect(scrollTo).toHaveBeenCalledWith({ top: 700, behavior: "auto" });
+    useSettingsStore.setState({ previewSetting: (key, value) => (original(key, value), grow()) });
+    noteZoomGestures.pinchStart();
+    noteZoomGestures.pinchTo(1.5, anchor);
     useSettingsStore.setState({ previewSetting: original });
+  }
+
+  it("puts the line under the pointer back at its screen offset, after the measure", async () => {
+    const { scrollTo, view, cleanup } = liveEditor({ pos: 77 });
+    // The pointer's line sat at client y 500; after the rewrap it is at 700: scroll down 200.
+    view.coordsAtPos.mockReturnValueOnce({ top: 500 }).mockReturnValueOnce({ top: 700 });
+    pinchWith(() => {});
+    expect(view.posAtCoords).toHaveBeenCalledWith({ x: 20 + 30, y: 100 + 200 }, false);
+    expect(scrollTo).not.toHaveBeenCalled(); // not inside CodeMirror's measure cycle
+    await tick();
+    expect(scrollTo).toHaveBeenCalledWith({ top: 700, behavior: "auto" });
     cleanup();
   });
 
-  it("holds the first visible line for a key press, through the registered editor", () => {
-    const { scrollTo, view, cleanup } = liveEditor();
+  it("falls back to the block fraction when the position has no line box", async () => {
+    const { scrollTo, block, cleanup } = liveEditor({ pos: null });
+    // 40% into a 1000px block that grows to 1500px: doc y 900, so scroll down 200 to hold offset 200.
+    pinchWith(() => (block.height = 1500));
+    await tick();
+    expect(scrollTo).toHaveBeenCalledWith({ top: 700, behavior: "auto" });
+    cleanup();
+  });
+
+  it("falls back too when the position left the rendered viewport", async () => {
+    const { scrollTo, view, block, cleanup } = liveEditor({ pos: 77 });
+    view.coordsAtPos.mockReturnValueOnce({ top: 500 }).mockReturnValueOnce(null);
+    pinchWith(() => (block.height = 1500));
+    await tick();
+    expect(scrollTo).toHaveBeenCalledWith({ top: 700, behavior: "auto" });
+    cleanup();
+  });
+
+  it("holds the first visible line for a key press, through the registered editor", async () => {
+    const { scrollTo, view, cleanup } = liveEditor({ pos: null });
     zoomIn();
     expect(zoom()).toBe(110);
-    expect(view.lineBlockAtHeight).toHaveBeenCalledWith(100 + 140 + 400);
+    expect(view.posAtCoords).toHaveBeenCalledWith({ x: 20 + 300, y: 100 + 140 }, false);
+    await tick();
     expect(scrollTo).toHaveBeenCalledTimes(1);
     cleanup();
   });
 
-  it("does not touch an editor whose pane is not shown", () => {
+  it("two zooms in one frame settle from the first capture", async () => {
+    const { scrollTo, view, cleanup } = liveEditor({ pos: 77 });
+    // Only the first call sees the corrected layout: coordsAtPos is read once before, once after.
+    view.coordsAtPos.mockReturnValueOnce({ top: 500 }).mockReturnValue({ top: 700 });
+    let run: Array<() => void> = [];
+    view.requestMeasure.mockImplementation(
+      (spec: { write: () => void }) => void run.push(spec.write),
+    );
+    zoomIn();
+    zoomIn();
+    expect(view.posAtCoords).toHaveBeenCalledTimes(1);
+    run.forEach((write) => write());
+    await tick();
+    expect(scrollTo).toHaveBeenCalledTimes(1);
+    expect(scrollTo).toHaveBeenCalledWith({ top: 700, behavior: "auto" });
+    // After the settle a new run captures afresh.
+    run = [];
+    zoomIn();
+    expect(view.posAtCoords).toHaveBeenCalledTimes(2);
+    cleanup();
+  });
+
+  it("a document that shrank before the settle does not throw", async () => {
+    const { scrollTo, view, cleanup } = liveEditor({ pos: 77 });
+    view.coordsAtPos.mockReturnValueOnce({ top: 500 }).mockReturnValueOnce({ top: 500 });
+    view.requestMeasure.mockImplementation((spec: { write: () => void }) => {
+      view.state.doc.length = 10;
+      spec.write();
+    });
+    zoomIn();
+    await tick();
+    expect(view.coordsAtPos).toHaveBeenLastCalledWith(10);
+    expect(scrollTo).toHaveBeenCalledTimes(1);
+    cleanup();
+  });
+
+  it("only the newest zoom settles, an older one is dropped", async () => {
+    const { scrollTo, cleanup } = liveEditor({ pos: null });
+    zoomIn();
+    zoomIn();
+    await tick();
+    expect(scrollTo).toHaveBeenCalledTimes(1);
+    cleanup();
+  });
+
+  it("does not touch an editor whose pane is not shown", async () => {
     const { scrollTo, cleanup } = liveEditor({ shown: false });
     zoomIn();
+    await tick();
     expect(zoom()).toBe(110);
     expect(scrollTo).not.toHaveBeenCalled();
     cleanup();
