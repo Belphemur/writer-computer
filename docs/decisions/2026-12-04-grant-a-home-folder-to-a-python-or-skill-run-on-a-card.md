@@ -6,6 +6,8 @@ decision-makers: Writer maintainers
 
 # Grant a home folder to a Python or skill run on a card
 
+Partly superseded 2026-12-08 by [trust a skill with secrets or home folders from its first approved run until its files change](2026-12-08-trust-a-skill-with-secrets-or-home-folders-from-its-first-approved-run-until-its-files-change.md): a skill with folders asking on every run unless ticked "Always allow".
+
 This ADR refines [Run agent Python in a sandbox through Writer's MCP server](2026-11-30-run-agent-python-in-a-sandbox-through-writers-mcp-server.md), where a run sees no part of the home folder. It sits next to two ADRs:
 
 - [Give each secret its own consumers…](2026-12-02-give-each-secret-its-own-consumers-and-hand-agent-secrets-to-online-python-runs-by-name.md), whose approval rules it reuses;

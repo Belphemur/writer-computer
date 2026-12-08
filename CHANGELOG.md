@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Skills: approving the first run of a skill that uses secrets or home folders remembers it until its `SKILL.md` or scripts change; later runs need no card, with any arguments or vault files. Allow once is still there.
 - Tables: a click in a cell puts the caret on the character clicked, not at the end of the cell's text.
 - Tables: a table inside a blockquote or a callout renders and edits as a table, keeping every row's `> `.
 - Agent: a `run_python` call that names a vault note by its home path (`files=~/...`) is told the vault-relative line to write instead, and the guidance says vault files are vault-relative.

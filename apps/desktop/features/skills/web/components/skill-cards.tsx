@@ -156,7 +156,7 @@ function Reason({ name, reason }: { name: string; reason: CardReason }) {
 
 /** The answer as the pane keeps it (one opaque word per wait): what the user chose and whether the
  *  app told the agent. */
-type AnswerKind = "approved" | "once" | "denied";
+type AnswerKind = "approved" | "once" | "unsaved" | "denied";
 const encodeAnswer = (kind: AnswerKind, told: boolean) => (told ? `${kind}:told` : kind);
 function decodeAnswer(answer: string): { kind: AnswerKind; told: boolean } {
   const [kind = "approved", told] = answer.split(":");
@@ -191,7 +191,13 @@ function ReviewCard({
     const { kind, told } = decodeAnswer(answer);
     return (
       <p data-skill-review-done className="ml-8 mt-1 text-[12px] text-[var(--text-muted)]">
-        {kind === "denied" ? "Not approved." : kind === "once" ? "Allowed once." : "Approved."}{" "}
+        {kind === "denied"
+          ? "Not approved."
+          : kind === "unsaved"
+            ? "Allowed once: it could not be saved, so it will ask again."
+            : kind === "once"
+              ? "Allowed once."
+              : "Approved."}{" "}
         {told
           ? "The agent was told."
           : kind === "denied"
@@ -291,7 +297,6 @@ function PendingReview({
     answerRef.current = onAnswer;
   });
   const [stored, setStored] = useState<ReadonlySet<string>>(new Set());
-  const [always, setAlways] = useState(false);
   // the user refuses the network a skill write asks for: the skill is written without it
   const [refuseNetwork, setRefuseNetwork] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -334,21 +339,26 @@ function PendingReview({
     }
   }
 
-  async function answer(allow: boolean) {
+  async function answer(allow: boolean, remember = false) {
     if (!preview) return;
     setBusy(true);
     setError(null);
     try {
-      const { recorded, told } = await skillsReviewAnswer({
+      const { recorded, notSaved, told } = await skillsReviewAnswer({
         id: reviewId,
         chat: chatId,
         allow,
-        always: allow && always,
+        always: allow && remember,
         readOnly: allow ? modes.readOnly : [],
         offline: allow && refuseNetwork,
       });
-      // "Always allow" asked and not confirmed in the native dialog: the run is allowed this once
-      onAnswer(encodeAnswer(!allow ? "denied" : always && !recorded ? "once" : "approved", told));
+      // remembering asked and not confirmed in the native dialog: the run is allowed this once
+      onAnswer(
+        encodeAnswer(
+          !allow ? "denied" : notSaved ? "unsaved" : remember && !recorded ? "once" : "approved",
+          told,
+        ),
+      );
     } catch (e) {
       if (isReviewGone(e)) {
         onAnswer("gone");
@@ -467,10 +477,9 @@ function PendingReview({
         </div>
       )}
       {card?.always && (
-        <label className="flex items-center gap-2 text-[12px]">
-          <input type="checkbox" checked={always} onChange={(e) => setAlways(e.target.checked)} />
-          Always allow this skill, with any arguments, until it changes
-        </label>
+        <p data-skill-remember-hint className="text-[11.5px] text-[var(--text-muted)]">
+          Approve remembers this skill until its files change. Allow once doesn't.
+        </p>
       )}
       {error && (
         <p role="alert" className="text-[12px] text-[var(--danger)]">
@@ -481,11 +490,23 @@ function PendingReview({
         <button
           type="button"
           disabled={busy}
-          onClick={() => void answer(true)}
+          // on a card that offers it, approving remembers the skill (the native dialog asks)
+          onClick={() => void answer(true, card?.always)}
           className="rounded-md bg-[var(--surface-subtle)] px-2.5 py-1 font-medium"
         >
           Approve
         </button>
+        {card?.always && (
+          <button
+            type="button"
+            data-skill-allow-once
+            disabled={busy}
+            onClick={() => void answer(true)}
+            className="rounded-md px-2.5 py-1 text-[var(--text-muted)]"
+          >
+            Allow once
+          </button>
+        )}
         <button
           type="button"
           disabled={busy}

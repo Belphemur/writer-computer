@@ -1,7 +1,7 @@
-//! "Always allow" for a skill's script (ADR 2026-12-02 Addendum point 2): per skill, bound to the
-//! hash of what runs (`skills_run::skill_hash`: `SKILL.md`, the scripts, the run file's bytes and
-//! every file the run stages), so editing any of them asks again. The arguments are not in it: a
-//! skill's arguments legitimately change from run to run. Tauri-free.
+//! A skill's remembered approval (ADR 2026-12-02 Addendum point 2, ADR 2026-12-08): per skill, bound
+//! to the hash of its files (`skills_run::content_hash`: `SKILL.md` and `scripts/`, the run file
+//! among them), so editing any of them asks again. The arguments and the files a run reads are not
+//! in it: a skill's arguments legitimately change from run to run. Tauri-free.
 //!
 //! An allowance lets a run start without the user, so it must not be a file the agent's shell can
 //! write: it lives in the secrets document of the system keychain, as a typed field of its own
@@ -13,7 +13,7 @@
 use crate::plugin_secrets::{PluginSecrets, SkillRun};
 use std::path::Path;
 
-/// What a card's "Always allow" records for a skill.
+/// What a card's remembered approval records for a skill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
     pub key: String,
@@ -46,6 +46,10 @@ pub struct Allowance {
     /// The skill's folder is gone (moved or deleted outside Writer, which no event saw): the entry
     /// is still in the keychain, so Settings lists it as Missing with Revoke, never hides it.
     pub missing: bool,
+    /// The skill's files are no longer what the entry was approved with (an edit, or an entry
+    /// recorded before ADR 2026-12-08 hashed the staged files too): it allows nothing and the next
+    /// run asks. Revoke stays.
+    pub changed: bool,
 }
 
 /// What the callers know of the allowances: the keychain's (`PluginSecrets`), or a fake.
@@ -106,7 +110,7 @@ pub fn project_of(folder: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The grant for a skill: what its card records when the user ticks "Always allow".
+/// The grant for a skill: what its card records when the user approves it and confirms in the native dialog.
 pub fn grant(vault: &Path, folder: &str, hash: &str, secrets: &[String]) -> Grant {
     guarded_grant(vault, folder, hash, secrets, &[])
 }
@@ -176,6 +180,10 @@ impl Allowances for PluginSecrets {
                 skill: r.folder.rsplit('/').next().unwrap_or("").to_string(),
                 project: r.project,
                 missing: !root.join(&r.folder).join("SKILL.md").is_file(),
+                // a skill that cannot be read whole has no hash: nothing matches it
+                changed: crate::skills_run::covered_files(&root.join(&r.folder))
+                    .map(|c| crate::skills_run::content_hash(&crate::skills_run::manifest_of(&c)))
+                    .is_none_or(|now| now != r.hash),
                 folder: r.folder,
                 secrets: r.secrets,
                 folders: r

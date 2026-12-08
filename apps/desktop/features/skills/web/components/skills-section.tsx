@@ -291,7 +291,7 @@ function Row({
 const ALLOWED_PILL =
   "ml-1.5 rounded-full bg-[var(--surface-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-muted)]";
 
-/** The skills allowed to run their scripts without a card ("Always allow"): the skill and its
+/** The skills allowed to run their scripts without a card (an approval remembered): the skill and its
  *  project, with Revoke. One whose folder is gone shows Missing: it is still allowed in the
  *  keychain until revoked. Nothing is shown while there are none. */
 function AllowedToRun() {
@@ -324,6 +324,9 @@ function AllowedToRun() {
                 {r.project === "" ? "in the vault" : `in ${r.project}`}
               </span>
               {r.missing && <span className="text-[var(--danger)]"> Missing</span>}
+              {!r.missing && r.changed && (
+                <span className="text-[var(--text-muted)]"> Changed: asks on next run</span>
+              )}
               {r.secrets.map((n) => (
                 <span key={n} data-skill-allowance-secret className={ALLOWED_PILL}>
                   {n}

@@ -6,6 +6,8 @@ decision-makers: Writer maintainers
 
 # Manage vault and project skills in a Skills feature under Agent
 
+Partly superseded 2026-12-08 by [trust a skill with secrets or home folders from its first approved run until its files change](2026-12-08-trust-a-skill-with-secrets-or-home-folders-from-its-first-approved-run-until-its-files-change.md): the "Always allow" of a skill with secrets, bound to the whole run's hash, and the card on every run of such a skill (addenda 2026-12-02 and 2026-12-03).
+
 Builds on:
 
 - [Give Writer's skills to every agent session through its backend adapter](2026-12-01-give-writers-skills-to-every-agent-session-through-its-backend-adapter-and-migrate-the-vault-copies-out.md): the session bundle and `SkillsAdapter`.

@@ -88,7 +88,7 @@ export function skillsReviewGet(id: string, chatId: string | null): Promise<Prev
 
 /** The user's answer on a card: Approve lets the agent's retried call through. It carries no
  *  value: a secret the card names is typed in the entry window (`skillsOpenSecretEntry`).
- *  `recorded`: "Always allow" was recorded (the native dialog confirmed it); `told`: the chat's
+ *  `recorded`: the approval was remembered (the native dialog confirmed it); `told`: the chat's
  *  agent heard the answer. */
 export async function skillsReviewAnswer(answer: ReviewAnswer): Promise<ReviewAnswered> {
   return await commands.skillsReviewAnswer(answer);

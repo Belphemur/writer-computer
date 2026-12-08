@@ -2,7 +2,7 @@
 //! `SPECs/agent-skills-spec.md` "Running a skill's script"). Tauri-free and pure over a skill's
 //! folder, so the later shell gate (ADR 2026-12-02 "Gate every agent shell call") asks the same
 //! questions: [`python_only`] (the finding both refuse a script with), [`within`] (does a path
-//! lie inside a skill folder, and which script is it) and [`skill_hash`] (what an "Always allow"
+//! lie inside a skill folder, and which script is it) and [`content_hash`] (what a remembered approval
 //! is bound to).
 //!
 //! The only state is a bounded process-wide cache (`DIGESTS`: at most [`MAX_DIGESTS`] script
@@ -143,19 +143,15 @@ pub fn is_covered(rel: &str) -> bool {
 }
 
 /// Every covered file of the skill at `skill_dir` with its bytes, `SKILL.md` first then `scripts/`
-/// in name order. `None` as for [`skill_hash`]: a link, too many files or bytes, an unreadable
+/// in name order. `None` when the folder cannot be read whole: a link, too many files or bytes, an unreadable
 /// file. One read, so what the card shows and what is hashed are the same bytes.
 pub fn covered_files(skill_dir: &Path) -> Option<Covered> {
     let mut files = vec![skill_dir.join("SKILL.md")];
     walk(&skill_dir.join("scripts"), &mut files)?;
     let mut total = 0u64;
-    let mut out = Vec::new();
+    let mut out: Covered = Vec::new();
     for f in &files {
-        let rel = f
-            .strip_prefix(skill_dir)
-            .ok()?
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = lossless_rel(f.strip_prefix(skill_dir).ok()?)?;
         let bytes = fs::read(f).ok()?;
         total += bytes.len() as u64;
         if total > MAX_HASHED_BYTES {
@@ -163,7 +159,25 @@ pub fn covered_files(skill_dir: &Path) -> Option<Covered> {
         }
         out.push((rel, bytes));
     }
-    Some(out)
+    // two files can never share a key: a repeat would leave one of them out of the hash
+    let mut keys: Vec<&str> = out.iter().map(|(rel, _)| rel.as_str()).collect();
+    keys.sort_unstable();
+    keys.windows(2).all(|w| w[0] != w[1]).then_some(out)
+}
+
+/// A path under the skill as a key, built from its components and never rewritten: `None` for a
+/// name that is not UTF-8 or holds a separator character (a `\` in a Unix name would otherwise
+/// collide with a nested path), so such a skill has no hash and asks every time.
+fn lossless_rel(rel: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        let name = c.as_os_str().to_str()?;
+        if name.contains(['/', '\\']) {
+            return None;
+        }
+        parts.push(name);
+    }
+    Some(parts.join("/"))
 }
 
 /// A skill's covered files by path and digest (`plugin_store::digest32`): what the user approved,
@@ -187,30 +201,6 @@ pub fn content_hash(manifest: &Manifest) -> String {
         buf.push_str(&format!("{rel}\0{digest}\n"));
     }
     crate::plugin_store::sha256_hex(buf.as_bytes())
-}
-
-/// The covered files as one buffer, by name and length: what [`skill_hash`] starts from.
-fn folder_bytes(skill_dir: &Path) -> Option<Vec<u8>> {
-    let mut buf: Vec<u8> = Vec::new();
-    for (rel, bytes) in covered_files(skill_dir)? {
-        buf.extend_from_slice(format!("{rel}\0{}\0", bytes.len()).as_bytes());
-        buf.extend_from_slice(&bytes);
-        buf.push(0);
-    }
-    Some(buf)
-}
-
-/// What an "Always allow" is bound to, and so what covers what runs: the skill's files
-/// ([`content_hash`]'s bytes), the exact bytes of the script being run, and the digest of every
-/// file the run stages (`staged`, `pysandbox::stage::inputs_digest`), by name and content. Editing
-/// any of them asks again. `None` when the folder cannot be read whole: such a skill gets no
-/// "Always allow", never a hash of part of it.
-pub fn skill_hash(skill_dir: &Path, script: &Script, staged: &str) -> Option<String> {
-    let mut buf = folder_bytes(skill_dir)?;
-    buf.extend_from_slice(format!("run\0{}\0{}\0", script.rel, script.text.len()).as_bytes());
-    buf.extend_from_slice(script.text.as_bytes());
-    buf.extend_from_slice(format!("\0staged\0{staged}").as_bytes());
-    Some(crate::plugin_store::sha256_hex(&buf))
 }
 
 /// Does `path` lie inside one of `skill_dirs` (the skill folders Writer lists), and which script
@@ -740,38 +730,21 @@ mod tests {
         let e = resolve_script(&d, "scripts/linked.py").unwrap_err();
         assert!(e.contains("is a link"), "{e}");
         assert!(resolve_script(&d, "scripts/folder/run.py").is_err());
-        // and a link in scripts/ means no hash at all, so no "Always allow"
-        let s = resolve_script(&d, "scripts/run.py").unwrap();
-        assert_eq!(skill_hash(&d, &s, ""), None);
+        // and a link in scripts/ means no hash at all, so no remembered approval
+        assert_eq!(covered_files(&d), None);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn the_hash_follows_the_skill_md_the_scripts_the_run_file_and_what_is_staged() {
+    fn two_paths_that_would_share_a_key_leave_the_skill_unhashed() {
         let t = tempfile::tempdir().unwrap();
         let d = skill(t.path());
-        let run = |d: &Path| resolve_script(d, "scripts/run.py").unwrap();
-        let h = skill_hash(&d, &run(&d), "s1").unwrap();
-        assert_eq!(h, skill_hash(&d, &run(&d), "s1").unwrap());
-        // a staged file changed
-        assert_ne!(h, skill_hash(&d, &run(&d), "s2").unwrap());
-        // the run file edited after approval
-        fs::write(d.join("scripts/run.py"), "print(2)\n").unwrap();
-        let h2 = skill_hash(&d, &run(&d), "s1").unwrap();
-        assert_ne!(h, h2);
-        fs::write(d.join("scripts/helper.py"), "x = 1\n").unwrap();
-        assert_ne!(h2, skill_hash(&d, &run(&d), "s1").unwrap());
-        let h3 = skill_hash(&d, &run(&d), "s1").unwrap();
-        fs::write(
-            d.join("SKILL.md"),
-            "---\nname: a-skill\ndescription: y\n---\n",
-        )
-        .unwrap();
-        assert_ne!(h3, skill_hash(&d, &run(&d), "s1").unwrap());
-        // a file outside scripts/ and SKILL.md is not part of it
-        let h4 = skill_hash(&d, &run(&d), "s1").unwrap();
-        fs::create_dir_all(d.join("references")).unwrap();
-        fs::write(d.join("references/n.md"), "n").unwrap();
-        assert_eq!(h4, skill_hash(&d, &run(&d), "s1").unwrap());
+        assert!(covered_files(&d).is_some());
+        // `a\b.py` (one file, a backslash in its name) and `a/b.py` normalised to the same key
+        fs::create_dir_all(d.join("scripts/a")).unwrap();
+        fs::write(d.join("scripts/a/b.py"), "print(1)").unwrap();
+        fs::write(d.join("scripts/a\\b.py"), "print(2)").unwrap();
+        assert_eq!(covered_files(&d), None, "fail closed: no hash");
     }
 
     #[test]
@@ -799,17 +772,6 @@ mod tests {
             fs::write(d.join(format!("scripts/s{i}.py")), "x").unwrap();
         }
         assert_eq!(covered_files(&d), None);
-    }
-
-    #[test]
-    fn a_skill_too_big_to_hash_whole_has_no_hash() {
-        let t = tempfile::tempdir().unwrap();
-        let d = skill(t.path());
-        for i in 0..=MAX_HASHED_FILES {
-            fs::write(d.join(format!("scripts/s{i}.py")), "x").unwrap();
-        }
-        let s = resolve_script(&d, "scripts/run.py").unwrap();
-        assert_eq!(skill_hash(&d, &s, ""), None, "never a partial hash");
     }
 
     #[test]

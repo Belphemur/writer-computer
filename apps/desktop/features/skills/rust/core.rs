@@ -298,7 +298,8 @@ pub struct ReviewAnswer {
     /// match it).
     pub chat: Option<String>,
     pub allow: bool,
-    /// A run's "Always allow" for the skill's current content.
+    /// The approval of a run is to be remembered for the skill's current files (the native dialog
+    /// asks); `false` is "Allow once".
     pub always: bool,
     /// The real folders the user made read-only on a run's card, stricter than the skill declares
     /// (anything that is not a folder of the card that asked to write is ignored).
@@ -314,8 +315,11 @@ pub struct ReviewAnswer {
 #[derive(Debug, Clone, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewAnswered {
-    /// "Always allow" was recorded (declined in the dialog: approved once).
+    /// The approval was remembered (declined in the dialog: approved once).
     pub recorded: bool,
+    /// The user asked to remember it and the allowance could not be saved (the store is full or the
+    /// write failed): the run is approved once, and the card says so.
+    pub not_saved: bool,
     /// The agent of the chat was told what the user chose; `false` when the chat is gone (or the
     /// answer named none), and the user then tells the agent themselves.
     pub told: bool,
@@ -350,16 +354,17 @@ pub fn tell_agent(
 pub struct Answered {
     /// "Always allow" was recorded (declined in the dialog: approved once, `false`).
     pub recorded: bool,
+    /// Remembering was confirmed and failed to save (see [`ReviewAnswered::not_saved`]).
+    pub not_saved: bool,
     /// What the agent is told: the tool (`skill_update`) and the skill's name, with the outcome.
     pub note: crate::agent::card_note::CardNote,
 }
 
 /// Why a card could not be answered: the review itself (gone, another vault's or chat's), told
-/// apart so the card settles only on that, or any other failure (the allowance write).
+/// apart so the card settles only on that.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AnswerError {
     Review(super::review::ReviewError),
-    Other(String),
 }
 
 impl From<super::review::ReviewError> for AnswerError {
@@ -372,12 +377,22 @@ impl std::fmt::Display for AnswerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             AnswerError::Review(e) => e.fmt(f),
-            AnswerError::Other(m) => f.write_str(m),
         }
     }
 }
 
-/// Answers a card: on Approve the one-shot ticket is minted; "Always allow" is recorded for a run.
+/// What the native dialog asks before a skill's approval is remembered: the skill and what it
+/// reaches (`secret_confirm::reach`), for every run until its files change (ADR 2026-12-08).
+fn remember_text(name: &str, reach: &str, online: bool) -> String {
+    format!(
+        "Allow \"{name}\" to {} on every run, with any arguments and any vault files, until it changes?{}",
+        if reach.is_empty() { "run" } else { reach },
+        if online { " It uses the network." } else { "" }
+    )
+}
+
+/// Answers a card: on Approve the one-shot ticket is minted; a run's approval is remembered when
+/// the card asked for it and the native dialog confirms.
 /// The answer carries no value: a secret the card names is entered in the entry window.
 pub fn answer_review(
     reviews: &super::review::Reviews,
@@ -396,27 +411,18 @@ pub fn answer_review(
         &crate::pysandbox::grants::with_read_only(&shown.folders, &read_only),
         &sockets_now,
     );
-    // "Always allow" outlives the card, and a plugin in the same webview can call this command, so
-    // it is confirmed in the native dialog a plugin cannot press (`secret_confirm`); declined, the
-    // run is still approved this once
+    // a remembered approval outlives the card, and a plugin in the same webview can call this
+    // command, so it is confirmed in the native dialog a plugin cannot press (`secret_confirm`);
+    // declined, the run is still approved this once
     let always = a.allow
         && a.always
         && shown.kind == "run"
         && confirm.confirm(
             "Writer skills",
-            &format!(
-                "Always allow the skill \"{}\", with any arguments, to run its scripts here until it changes?{}{}",
-                shown.name,
-                // the secrets and the folders it reaches, as the chat's dialog says them
-                match crate::secret_confirm::reach(&shown.secrets, &chosen).join(" and ") {
-                    r if r.is_empty() => String::new(),
-                    r => format!(" It will {r}."),
-                },
-                if shown.online {
-                    " It uses the network."
-                } else {
-                    ""
-                }
+            &remember_text(
+                &shown.name,
+                &crate::secret_confirm::reach(&shown.secrets, &chosen).join(" and "),
+                shown.online,
             ),
         );
     // the folders that have unix sockets allowed now, read after the user's native choice of "Allow
@@ -434,6 +440,7 @@ pub fn answer_review(
         a.offline,
     )?;
     // whether "Always allow" was recorded, for the card to say "Allowed once" when it was not
+    let mut not_saved = false;
     let recorded = match recorded {
         // the trust an approval records is no choice of the user's: if it cannot be kept (the
         // store is full), the run was still approved and the skill asks once more
@@ -443,14 +450,22 @@ pub fn answer_review(
             }
             false
         }
-        Some(grant) => {
-            allow.allow(&grant).map_err(AnswerError::Other)?;
-            true
-        }
+        // the user confirmed remembering: if it cannot be saved the approval is not lost, it
+        // completes as a one-time run (the ticket is minted, the waiting call is told) and the
+        // card says that nothing was saved
+        Some(grant) => match allow.allow(&grant) {
+            Ok(()) => true,
+            Err(_) => {
+                log::warn!("skills: the approval of a skill could not be saved");
+                not_saved = true;
+                false
+            }
+        },
         None => false,
     };
     Ok(Answered {
         recorded,
+        not_saved,
         note: crate::agent::card_note::CardNote::Review {
             tool: shown.tool,
             name: shown.name,
@@ -935,7 +950,7 @@ mod tests {
     }
 
     #[test]
-    fn always_allow_is_recorded_only_after_the_native_dialog_and_a_decline_still_approves_once() {
+    fn an_approval_is_remembered_only_after_the_native_dialog_and_a_decline_still_approves_once() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().canonicalize().unwrap();
         let allow = crate::plugin_secrets::PluginSecrets::new(Box::new(
@@ -952,7 +967,7 @@ mod tests {
                 place: "vault".into(),
                 folder: ".agents/skills/jira-sprint".into(),
                 files: vec![],
-                secrets: vec![],
+                secrets: vec!["JIRA_TOKEN".into()],
                 folders: Vec::new(),
                 hints: vec![],
                 args: vec![],
@@ -1000,7 +1015,14 @@ mod tests {
                 .recorded
         );
         assert!(allow.allowed(&key, "hash-1"));
-        assert!(yes.1.lock().unwrap()[0].contains("network"));
+        let said = yes.1.lock().unwrap()[0].clone();
+        assert!(said.contains("network"), "{said}");
+        assert!(
+            said.starts_with(
+                "Allow \"jira-sprint\" to use \"JIRA_TOKEN\" on every run, with any arguments and any vault files, until it changes?"
+            ),
+            "{said}"
+        );
     }
 
     /// The whole path of a secret a skill's review card names: the card opens the window for a

@@ -137,7 +137,7 @@ pub struct Preview {
     pub online_blocked: Option<String>,
     /// An update to a skill the user wrote: it always asks, in every mode.
     pub user_written: bool,
-    /// A run: why the card is there and whether it offers "Always allow".
+    /// A run: why the card is there and whether approving it can be remembered.
     pub run: Option<RunCard>,
 }
 
@@ -453,6 +453,15 @@ impl Reviews {
                 && t.digest == digest
                 && matches!((t.chat.as_deref(), chat), (Some(a), Some(b)) if a == b)
         })
+    }
+
+    /// Every ticket is the agent's own retry's (no call is waiting on any card): the tests' form of
+    /// [`Reviews::release`].
+    #[cfg(test)]
+    pub fn release_all(&self) {
+        for t in self.lock().tickets.iter_mut() {
+            t.held = false;
+        }
     }
 
     /// No call took the answer of review `id` (nobody waited, the chat is gone): its ticket is the

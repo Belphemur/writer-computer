@@ -130,6 +130,12 @@ export type Allowance = {
 	 *  is still in the keychain, so Settings lists it as Missing with Revoke, never hides it.
 	 */
 	missing: boolean,
+	/**
+	 *  The skill's files are no longer what the entry was approved with (an edit, or an entry
+	 *  recorded before ADR 2026-12-08 hashed the staged files too): it allows nothing and the next
+	 *  run asks. Revoke stays.
+	 */
+	changed: boolean,
 };
 
 /**  Why a run shows a card. */
@@ -138,11 +144,11 @@ export type CardReason =
 { kind: "unapproved" } | 
 /**  The skill uses no secret and its files are not what the user last approved. */
 { kind: "changed" } | 
-/**  The skill uses these secrets: the user approves the run (or "Always allow"s the skill). */
+/**  The skill uses these secrets: the user approves the run, which remembers the skill until its files change. */
 { kind: "secrets"; names: string[] } | 
 /**
  *  The skill uses no secret but declares folders of the home folder (`metadata.writer-files`,
- *  ADR 2026-12-04): the user approves the run (or "Always allow"s the skill), like a secret.
+ *  ADR 2026-12-04): the user approves the run, which remembers the skill, like a secret.
  */
 { kind: "folders" };
 
@@ -465,7 +471,7 @@ export type Preview = {
 	onlineBlocked: string | null,
 	/**  An update to a skill the user wrote: it always asks, in every mode. */
 	userWritten: boolean,
-	/**  A run: why the card is there and whether it offers "Always allow". */
+	/**  A run: why the card is there and whether approving it can be remembered. */
 	run: RunCard | null,
 };
 
@@ -478,7 +484,10 @@ export type ReviewAnswer = {
 	 */
 	chat: string | null,
 	allow: boolean,
-	/**  A run's "Always allow" for the skill's current content. */
+	/**
+	 *  The approval of a run is to be remembered for the skill's current files (the native dialog
+	 *  asks); `false` is "Allow once".
+	 */
 	always: boolean,
 	/**
 	 *  The real folders the user made read-only on a run's card, stricter than the skill declares
@@ -494,8 +503,13 @@ export type ReviewAnswer = {
 
 /**  What `skills_review_answer` tells the card. */
 export type ReviewAnswered = {
-	/**  "Always allow" was recorded (declined in the dialog: approved once). */
+	/**  The approval was remembered (declined in the dialog: approved once). */
 	recorded: boolean,
+	/**
+	 *  The user asked to remember it and the allowance could not be saved (the store is full or the
+	 *  write failed): the run is approved once, and the card says so.
+	 */
+	notSaved: boolean,
 	/**
 	 *  The agent of the chat was told what the user chose; `false` when the chat is gone (or the
 	 *  answer named none), and the user then tells the agent themselves.
@@ -518,9 +532,13 @@ export type ReviewFile = {
 	note: string | null,
 };
 
-/**  What a run's card says about itself: why it is there and whether "Always allow" is offered. */
+/**  What a run's card says about itself: why it is there and whether approving it is remembered. */
 export type RunCard = {
 	reason: CardReason,
+	/**
+	 *  Approving the card can be remembered (the native dialog asks): "Allow once" is its
+	 *  alternative. The name is the wire's, from when it was a tick.
+	 */
 	always: boolean,
 };
 
