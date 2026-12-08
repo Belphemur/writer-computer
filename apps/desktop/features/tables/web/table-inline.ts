@@ -227,8 +227,12 @@ function renderMarkdownNode(markdown: string, node: SyntaxNode): SourcedNode[] {
           offsets: run(node.from + 1, node.to - node.from - 1),
         },
       ];
-    case "Entity":
-      return [textAt(decodeMarkdownEntity(markdown.slice(node.from, node.to)), node.from)];
+    case "Entity": {
+      const raw = markdown.slice(node.from, node.to);
+      const decoded = decodeMarkdownEntity(raw);
+      // an unknown entity stays literal: each of its characters keeps its own source offset
+      return decoded === raw ? [literalNode(markdown, node)] : [textAt(decoded, node.from)];
+    }
     case "HardBreak":
       return [{ type: "break" }];
     case "Dash": {

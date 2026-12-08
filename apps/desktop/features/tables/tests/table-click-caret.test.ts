@@ -15,6 +15,10 @@ import { sourceOffsetForRendered } from "../web/table-inline";
 import { tableEditing } from "../web/table-editing";
 
 describe("sourceOffsetForRendered", () => {
+  test("an unknown entity stays literal, one source offset per character", () => {
+    // "a &zzz; z": the entity is not decoded, so rendered offset 4 is source offset 4
+    expect(sourceOffsetForRendered("a &zzz; z", 4)).toBe(4);
+  });
   test("plain text is the same offset", () => {
     expect(sourceOffsetForRendered("hello world", 0)).toBe(0);
     expect(sourceOffsetForRendered("hello world", 5)).toBe(5);
