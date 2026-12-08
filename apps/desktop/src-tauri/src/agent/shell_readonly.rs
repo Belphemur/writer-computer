@@ -141,7 +141,7 @@ fn segment_reads_env(words: &[String]) -> bool {
                 };
                 i = next;
             }
-            "sh" | "bash" | "zsh" => {
+            "sh" | "bash" | "zsh" | "fish" => {
                 // `-c` (alone or in a cluster like `-lc`) takes the script as its argument
                 return words[i + 1..]
                     .iter()
@@ -808,6 +808,7 @@ mod tests {
             "sudo ps -E",
             "timeout 5 ps -E",
             "sh -c 'ps -E'",
+            "fish -c 'ps -E'",
             "bash -lc 'ps auxe'",
             "echo \"$(ps -E)\"",
             "echo `ps auxe`",
@@ -827,6 +828,7 @@ mod tests {
             "env ps aux",
             "command -v ps",
             "sh -c 'ps aux'",
+            "fish -c 'ps aux'",
             "echo $(date)",
             "ps -ef",
             "ps -o pid,comm",
