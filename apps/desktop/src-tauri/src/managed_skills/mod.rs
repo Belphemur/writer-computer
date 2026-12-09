@@ -84,6 +84,15 @@ pub fn mcp_skills_view(bundle: &Bundle) -> Result<Option<Bundle>, String> {
             dir: bundle.skills_dir().join(s.name),
         })
         .collect();
+    if links.is_empty() {
+        // every skill-contributing feature can be off: an empty selection is a successful
+        // answer, not a failed view. Give OpenCode a real empty skills folder, never the full
+        // bundle with the CLI skills it was meant to leave out.
+        let root = bundle.path().parent().unwrap_or(data_dir).join("mcp-empty");
+        std::fs::create_dir_all(root.join("skills"))
+            .map_err(|e| format!("create the empty skill view: {e}"))?;
+        return Ok(Some(Bundle::view(root, Vec::new())));
+    }
     Ok(ensure_user_skills(data_dir, &links)?
         .map(|view| Bundle::view(view.path(), view.skills().to_vec())))
 }

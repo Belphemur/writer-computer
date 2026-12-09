@@ -898,6 +898,18 @@ fn the_mcp_skills_view_leaves_out_the_cli_route_skills_and_links_the_rest() {
     }
 }
 
+/// A bundle with only the two CLI skills (every skill-contributing feature off) gets an empty
+/// view, not the full bundle: the empty selection is a valid answer.
+#[test]
+fn the_mcp_skills_view_of_only_cli_skills_is_empty_and_real() {
+    let data = tempfile::tempdir().unwrap();
+    let core: Vec<&BundledSkill> = SKILLS.iter().collect();
+    let (bundle, _) = ensure_bundle(data.path(), &core, Sweep::Startup).unwrap();
+    let view = mcp_skills_view(&bundle).unwrap().unwrap();
+    assert!(view.skills().is_empty());
+    assert!(view.path().join("skills").is_dir());
+}
+
 /// A bundled skill whose front matter does not parse (an unquoted `: ` in the description is
 /// invalid YAML) would list as the bare fallback "Skill" in the slash menu and Skills chip.
 #[test]

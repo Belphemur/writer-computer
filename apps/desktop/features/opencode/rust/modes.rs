@@ -497,11 +497,8 @@ impl Policy for ModePolicy {
         // (2.4.5 does not for `shell`), and then `resources` is the command(s) it asks about and
         // will run. Reading it here is what lets `auto` answer the script's own calls instead of
         // carding every one of them as unseen.
-        if ask.via == self.codemode.as_deref() && !ask.resources.is_empty() {
-            return ShellCall::Typed(ask.resources.join(
-                "
-",
-            ));
+        if ask.via == self.codemode.as_deref() && ask.resources.len() == 1 {
+            return ShellCall::Typed(ask.resources[0].clone());
         }
         ShellCall::Unseen
     }
@@ -1864,6 +1861,8 @@ mod tests {
             Some(&json!({"command": "cargo test"}))
         ));
         assert!(!shell_via(&[], None));
+        // more than one resource is not one command the gate judged: card, fail closed
+        assert!(!shell_via(&["ls", "rm x"], None));
         assert!(!shell_via(&["ps -E -o command= -p 1"], None));
         // a shell command that reads a process's environment cards in `auto` (the server
         // password); a plain listing does not

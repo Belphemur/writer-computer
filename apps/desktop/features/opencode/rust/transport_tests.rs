@@ -914,6 +914,92 @@ fn an_execute_scripts_inner_calls_reach_the_chat_as_rows_under_it() {
     )));
 }
 
+/// An inner `write` is asked for as the `edit` action: its own row gets the card with the input
+/// the progress row carried, and the per-call results from the script's output land on the rows.
+#[test]
+fn an_inner_write_ask_marks_its_row_and_the_script_result_shows_on_the_rows() {
+    let (r, fake) = chat_in(AgentPermissionMode::Manual);
+    tool_started(&fake, "call_exec", "execute");
+    tool_called(
+        &fake,
+        "call_exec",
+        "execute",
+        json!({"code": "await tools.write({})"}),
+    );
+    fake.emit(
+        &json!({"id": "e", "created": 1, "type": "session.tool.progress",
+        "data": {"sessionID": SESSION, "id": "call_exec",
+                 "metadata": {"toolCalls": [
+                     {"tool": "write", "status": "running", "input": {"path": "A.md"}},
+                     {"tool": "read", "status": "running", "input": {"path": "B.md"}}
+                 ]}}})
+        .to_string(),
+    );
+    r.until("the rows", |l| {
+        l.iter().any(|i| matches!(&i.message, Message::Mapped(m) if m.events.iter().any(
+            |e| matches!(e, AgentEvent::ToolCallStarted { tool_call_id, .. } if tool_call_id == "call_exec:0"))))
+    });
+    fake.emit(
+        &json!({"id": "e", "created": 1, "type": "permission.asked", "data": {
+            "id": "per_write", "sessionID": SESSION, "action": "edit", "resources": ["A.md"],
+            "save": [], "source": {"type": "tool", "messageID": "msg_fake0002", "id": "call_exec"}}})
+        .to_string(),
+    );
+    r.until("the card", |l| carded(l, "per_write"));
+    let events = r.events();
+    let request = events.iter().find_map(|e| match e {
+        AgentEvent::PermissionRequest {
+            request_id,
+            tool_call_id,
+            input,
+            ..
+        } if request_id == "per_write" => Some((tool_call_id.clone(), input.clone())),
+        _ => None,
+    });
+    assert_eq!(
+        request.as_ref().and_then(|(c, _)| c.as_deref()),
+        Some("call_exec:0")
+    );
+    assert_eq!(
+        request.as_ref().and_then(|(_, i)| i["path"].as_str()),
+        Some("A.md")
+    );
+
+    fake.emit(
+        &json!({"id": "e", "created": 1, "type": "session.tool.success",
+        "data": {"sessionID": SESSION, "assistantMessageID": "msg_fake0002", "id": "call_exec",
+                 "content": [{"type": "text", "text": json!([
+                     {"tool": "write", "status": "completed", "result": "wrote A.md"},
+                     {"tool": "read", "status": "completed", "result": "file text"}
+                 ]).to_string()}],
+                 "metadata": {"toolCalls": [
+                     {"tool": "write", "status": "completed"},
+                     {"tool": "read", "status": "completed"}
+                 ]}}})
+        .to_string(),
+    );
+    r.until("the row outputs", |l| {
+        l.iter().any(|i| {
+            matches!(&i.message, Message::Mapped(m) if m.events.iter().any(|e| matches!(
+                e, AgentEvent::ToolCallFinished { tool_call_id, output, .. }
+                    if tool_call_id == "call_exec:0" && output == "wrote A.md")))
+        })
+    });
+
+    // a late ask never turns a finished row back into a waiting one
+    fake.emit(&asked_via("per_late", "read", "B.md", "call_exec"));
+    r.until("the late card", |l| carded(l, "per_late"));
+    let late = r.events().into_iter().find_map(|e| match e {
+        AgentEvent::PermissionRequest {
+            request_id,
+            tool_call_id,
+            ..
+        } if request_id == "per_late" => tool_call_id,
+        _ => None,
+    });
+    assert_eq!(late.as_deref(), Some("call_exec"));
+}
+
 /// Plan: Writer answers nothing (the server denies `execute` and Plan's own rules decide).
 #[test]
 fn in_plan_writer_answers_no_codemode_or_writer_tool_call() {

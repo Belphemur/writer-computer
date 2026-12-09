@@ -706,6 +706,25 @@ impl AgentSessions {
             None
         };
         let handed_bundle = mcp_view.as_ref().or(p.skills_bundle.as_ref());
+        // A view without a skill cannot shadow a vault copy of that name: refuse the CLI-route
+        // names too when the wired backend leaves them out, so the managed install cannot smuggle
+        // them back through `.claude/skills` (ADR 2026-12-08).
+        let mut denied_skills = p.denied_skills.clone();
+        if mcp_view.is_some() {
+            for name in crate::managed_skills::all_skills()
+                .filter(|s| {
+                    s.cli_route
+                        && p.skills_bundle
+                            .as_ref()
+                            .is_some_and(|b| b.skills().iter().any(|n| n == s.name))
+                })
+                .map(|s| s.name)
+            {
+                if !denied_skills.iter().any(|n| n == name) {
+                    denied_skills.push(name.to_string());
+                }
+            }
+        }
         let query_skills = crate::managed_skills::query_skills(handed_bundle.map(|b| b.skills()));
         // Writer's skills and the chat's user skills, apart: each transport orders them (the user
         // skills first, the bundle last: OpenCode keeps the last of two names)
@@ -877,7 +896,7 @@ impl AgentSessions {
                 mcp,
                 skills,
                 user_skills,
-                denied_skills: p.denied_skills.clone(),
+                denied_skills,
                 shell_gate: Some(shell_gate),
                 settings,
                 restart_on_config_change: backend.roles().restart_on_config_change(),
