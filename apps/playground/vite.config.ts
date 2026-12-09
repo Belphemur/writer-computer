@@ -10,6 +10,7 @@ export default defineConfig({
     alias: {
       "@": new URL("../desktop/src", import.meta.url).pathname,
       "@shared": new URL("../desktop/shared", import.meta.url).pathname,
+      "@features": new URL("../desktop/features", import.meta.url).pathname,
     },
   },
   server: { port: 1430, strictPort: true },

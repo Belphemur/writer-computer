@@ -101,6 +101,12 @@ function press(text: HTMLElement, hit: { node: Node; offset: number } | null) {
   text.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
 }
 
+/** The browser moving the focus from the cell to the editor (jsdom does not do it by itself). */
+function editorTakesFocus(view: EditorView, text: HTMLElement) {
+  text.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: view.contentDOM }));
+  text.blur();
+}
+
 /** The caret as (text before it) of the focused cell. */
 function caretIn(text: HTMLElement): number {
   const sel = document.getSelection()!;
@@ -135,6 +141,33 @@ describe("clicking a cell", () => {
     const tail = text.lastChild!; // " then more"
     press(text, { node: tail, offset: 6 }); // rendered 3 + 6 = 9: before "more"
     expect(caretIn(text)).toBe(text.textContent!.indexOf("more"));
+  });
+
+  test("the editor taking the focus and handing it back later keeps the caret", async () => {
+    // Syncing the editor's selection to the cell moves the DOM focus to the editor; the table
+    // plugin gives it back to the cell some 12 ms later, after the press is over. In a real
+    // browser the second entry is the one that stays, so it must land where the press did (seen
+    // in Chrome: the caret went to the end of the cell).
+    const v = make();
+    const text = cellText(v, 0);
+    press(text, { node: text.firstChild!, offset: 6 });
+    editorTakesFocus(v, text);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    text.focus();
+    text.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    expect(text.textContent).toBe("plain text here");
+    expect(caretIn(text)).toBe(6);
+  });
+
+  test("a cell entered long after the editor took the focus starts at its end", async () => {
+    const v = make();
+    const text = cellText(v, 0);
+    press(text, { node: text.firstChild!, offset: 6 });
+    editorTakesFocus(v, text);
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    text.focus();
+    text.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    expect(caretIn(text)).toBe("plain text here".length);
   });
 
   test("in empty space (no text under the point) goes to the end", () => {

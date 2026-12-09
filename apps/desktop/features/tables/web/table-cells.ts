@@ -289,6 +289,17 @@ const placeCaretAtEnd = (text: HTMLElement) => placeCaretAt(text);
  */
 let press: { text: HTMLElement; offset: number } | null = null;
 
+/**
+ * The caret a cell was entered with, and how long a bounce may hand it back. Entering a cell syncs
+ * the editor's selection to it, which makes the browser move the DOM focus to the editor; the
+ * table plugin gives it back to the cell a moment later (about 12 ms in Chrome, after the press
+ * is over). That second entry is the one that stays, so it resumes the first one's caret instead
+ * of falling to the end of the cell.
+ */
+let entered: { text: HTMLElement; offset: number | null } | null = null;
+let bounced: { text: HTMLElement; offset: number | null; at: number } | null = null;
+const BOUNCE_MS = 300;
+
 /** The characters of `text`'s rendered content before the point (`x`, `y`), or null off the text. */
 function renderedOffsetAt(text: HTMLElement, x: number, y: number): number | null {
   const doc = text.ownerDocument;
@@ -334,6 +345,15 @@ function takePress(text: HTMLElement): number | null {
   return taken;
 }
 
+/** The caret to enter `text` with: its press, else the entry the editor's focus bounce interrupted. */
+function entryOffset(text: HTMLElement): number | null {
+  const pressed = takePress(text);
+  const resumed =
+    bounced?.text === text && performance.now() - bounced.at < BOUNCE_MS ? bounced.offset : null;
+  bounced = null;
+  return pressed ?? resumed;
+}
+
 function resolve(host: TableHost): TableContext | null {
   const from = host.from();
   return from === null ? null : tableContextAtPos(host.view.state, from);
@@ -358,7 +378,9 @@ function onFocusIn(host: TableHost, e: FocusEvent) {
   if (!cell || !text || e.target !== text || cell.dataset.editing === "1") return;
   cell.dataset.editing = "1";
   text.textContent = cell.dataset.raw ?? "";
-  placeCaretAt(text, takePress(text));
+  const offset = entryOffset(text);
+  entered = { text, offset };
+  placeCaretAt(text, offset);
   const ctx = resolve(host);
   if (ctx) {
     try {
@@ -375,6 +397,9 @@ function onFocusIn(host: TableHost, e: FocusEvent) {
 function onFocusOut(host: TableHost, e: FocusEvent) {
   const cell = cellOf(e.target);
   if (!cell || cell.dataset.editing !== "1") return;
+  if (entered?.text === e.target && e.relatedTarget === host.view.contentDOM) {
+    bounced = { ...entered, at: performance.now() };
+  }
   try {
     commitCell(host, cell);
   } catch {
