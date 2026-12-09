@@ -22,7 +22,7 @@ export class Server extends EventEmitter {
   }
   listen(...args: unknown[]): this {
     const cb = args.find((a) => typeof a === "function") as (() => void) | undefined;
-    void cb; // never called: the server never listens
+    cb; // never called: the server never listens
     const port = typeof args[0] === "number" ? args[0] : undefined;
     const err = nodeError("EPERM", LISTEN_MESSAGE, {
       errno: -1,

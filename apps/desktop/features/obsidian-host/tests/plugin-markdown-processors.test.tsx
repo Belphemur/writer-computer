@@ -309,4 +309,4 @@ describe("inline code in the live editor", () => {
 });
 
 // Keep the linter honest about unused helpers.
-void vi;
+vi;

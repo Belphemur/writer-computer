@@ -47,7 +47,7 @@ describe(`live preview with plugins: ${PLUGINS}`, function () {
       view.dispatch({ selection: { anchor: end } });
       return null;
     });
-    void probe;
+    probe;
     await browser.pause(800);
     const dom = await browser.execute(() => ({
       headingLines: document.querySelectorAll(".cm-heading-line").length,

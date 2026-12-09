@@ -299,7 +299,7 @@ async function realTab(id: string, dir: string, data: Record<string, unknown>) {
     const script = `__writerPluginDefine(${JSON.stringify(pid)}, function (module, exports, require, process, global, Buffer) {\n${source}\n});`;
     // oxlint-disable-next-line typescript/no-implied-eval -- evaluates the wrapper like a script tag
     new Function(script)();
-    void g;
+    g;
   };
   const ipc = new FakeHostIpc({
     enabled: [id],

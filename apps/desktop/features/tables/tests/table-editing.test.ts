@@ -330,4 +330,4 @@ describe("toolbar and yielding", () => {
   });
 });
 
-void vi;
+vi;

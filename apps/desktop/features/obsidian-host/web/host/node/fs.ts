@@ -729,7 +729,7 @@ export function createFsModule(options: FsModuleOptions = {}) {
       const hit = probed(p);
       if (!hit) return missing("scandir", p);
       if (!hit.is_dir) throw errnoError("ENOTDIR", "scandir", toPathString(p));
-      void opts;
+      opts;
       return hit.entries ? [...hit.entries] : []; // only version roots are listed, see ipc.ts
     },
     readFileSync: (p: PathLike, opts?: unknown): string | Buffer => {

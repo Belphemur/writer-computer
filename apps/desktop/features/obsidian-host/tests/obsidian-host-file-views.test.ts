@@ -117,7 +117,7 @@ const plugin: Factory = (module, _e, require) => {
       this.register(() => {
         Workspace.prototype.getLeaf = getLeaf;
       });
-      void parseYaml;
+      parseYaml;
     }
     modes: Record<string, string> = {};
   };

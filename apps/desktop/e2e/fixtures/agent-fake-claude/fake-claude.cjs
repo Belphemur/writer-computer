@@ -569,7 +569,7 @@ async function runTurn(prompt) {
     }
     if (delay) await sleep(delay);
   }
-  void pendingTool;
+  pendingTool;
   return true;
 }
 

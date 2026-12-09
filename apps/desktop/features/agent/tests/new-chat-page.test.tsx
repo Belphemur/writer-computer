@@ -59,8 +59,8 @@ import { useWorkspaceStore } from "@/stores/workspace-store";
 import { dispatchMouse } from "@tests/helpers/events";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-void FIXTURE_ID;
-void registerFixtureBackend;
+FIXTURE_ID;
+registerFixtureBackend;
 
 const DAY = 24 * 60 * 60 * 1000;
 const NOW = Date.UTC(2026, 11, 1, 12);

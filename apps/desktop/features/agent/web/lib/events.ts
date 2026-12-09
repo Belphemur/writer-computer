@@ -148,7 +148,7 @@ export const AGENT_EVENT_TYPES = [
 // `satisfies` only checks one direction; this makes the list exhaustive.
 type _MissingEventTypes = Exclude<AgentEventType, (typeof AGENT_EVENT_TYPES)[number]>;
 const _exhaustive: [_MissingEventTypes] extends [never] ? true : never = true;
-void _exhaustive;
+_exhaustive;
 
 export function isAgentEvent(value: unknown): value is AgentEvent {
   if (typeof value !== "object" || value === null) return false;

@@ -160,7 +160,7 @@ describe("@activenote and the Skills chip", () => {
       send,
       listSkills: vi.fn(async () => DISK),
     } as typeof mock);
-    void starts;
+    starts;
     await act(async () => await useAgentStore.getState().sendMessage("check @activenote now"));
     await flush(5);
     expect(send.mock.calls[0]![0].context).toEqual([

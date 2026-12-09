@@ -100,7 +100,7 @@ function hasNativePrepareStackTrace(): boolean {
     return "";
   };
   try {
-    void new Error().stack;
+    new Error().stack;
   } finally {
     E.prepareStackTrace = previous;
   }

@@ -18,7 +18,7 @@ function writeStub(fd: number) {
     isTTY: false,
     writable: true,
     write(chunk: unknown, enc?: unknown, cb?: unknown): boolean {
-      void (chunk instanceof Uint8Array ? bytesToBinaryString(chunk) : chunk);
+      chunk instanceof Uint8Array ? bytesToBinaryString(chunk) : chunk;
       const done = typeof enc === "function" ? enc : cb;
       if (typeof done === "function") queueMicrotask(() => (done as Fn)());
       return true;

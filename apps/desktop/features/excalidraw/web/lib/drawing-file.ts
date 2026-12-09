@@ -120,7 +120,7 @@ async function saveNewImage(path: string, id: string, file: SceneFile): Promise<
   const saved = await tauri.saveAttachment(path, pastedImageName(ext), bytes);
   const root = getWorkspaceRoot();
   const dirRel = root ? vaultRelative(getParentDir(path), root) : null;
-  void id;
+  id;
   return attachmentLinkTarget(saved.relative_path, dirRel);
 }
 

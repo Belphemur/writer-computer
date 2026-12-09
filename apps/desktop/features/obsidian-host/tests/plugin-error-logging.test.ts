@@ -45,8 +45,8 @@ describe("plugin errors reach the local log", () => {
   it("logs a missing app member as a warn with the plugin id", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const app = wrapAppForDiagnostics({ vault: {} } as never, "needs-api");
-    void (app as unknown as { workspace: { nope: unknown } }).workspace;
-    void (app as unknown as { frobnicate: unknown }).frobnicate;
+    (app as unknown as { workspace: { nope: unknown } }).workspace;
+    (app as unknown as { frobnicate: unknown }).frobnicate;
     logger.flush();
     warn.mockRestore();
     expect(sent.at(-1)).toMatchObject({

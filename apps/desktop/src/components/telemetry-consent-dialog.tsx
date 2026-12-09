@@ -167,7 +167,7 @@ export function TelemetryConsentDialog() {
     const input = emailRef.current;
     if (!input) return;
     input.classList.remove("input-shake");
-    void input.offsetWidth;
+    input.offsetWidth;
     input.classList.add("input-shake");
     input.addEventListener("animationend", () => input.classList.remove("input-shake"), {
       once: true,
