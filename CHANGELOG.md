@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.15.0 - 2026-12-09
+
 - Skills: on the shell route, a skill with secrets or home folders now has an Approve split button with Allow for this chat and Allow for this project; switching a skill off or deleting it ends its chat allowance. The native dialog says the agent's shell can use a project allowance.
 - Tables: a click in the middle of a cell keeps the caret where you clicked; the cell's focus bounce no longer sends it to the end.
 - Agent (OpenCode): when Writer's MCP server is wired, the chat no longer receives the `writer-cli` and `writer-search` skills that teach shell commands — Writer's tools are used directly, as with Claude Code. If the launcher or server is missing, those skills come back as the fallback. Other skills are unchanged.
