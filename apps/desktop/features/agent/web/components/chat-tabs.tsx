@@ -167,7 +167,7 @@ export function ChatTabs() {
         aria-label="Chats"
         ref={scrollRef}
         data-tab-scroll
-        className="flex min-w-0 flex-1 gap-1 overflow-x-auto"
+        className="flex min-w-0 flex-1 gap-1 overflow-x-auto scrollbar-none"
       >
         {ids.map((id, i) => (
           <Tab key={id} id={id} index={i} count={ids.length} active={id === active} />
