@@ -26,6 +26,18 @@ import { ChatTabs } from "@features/agent/web/components/chat-tabs";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 describe("ChatTabs scroll", () => {
+  it("keeps wheel scrolling without drawing a horizontal scrollbar", () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    act(() => root.render(createElement(ChatTabs)));
+    const strip = host.querySelector<HTMLElement>("[data-tab-scroll]")!;
+    expect(strip.className).toContain("overflow-x-auto");
+    expect(strip.className).toContain("scrollbar-none");
+    act(() => root.unmount());
+    host.remove();
+  });
+
   it("scrolls an active tab beyond the visible width by the hidden amount", () => {
     const rect = (left: number, right: number) => () =>
       ({ left, right, top: 0, bottom: 0, width: right - left, height: 0 }) as DOMRect;

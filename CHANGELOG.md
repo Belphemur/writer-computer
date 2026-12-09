@@ -17,6 +17,7 @@
 - Settings: number fields save when you leave the field or press Enter, not on every keystroke, and keep to their allowed range.
 - Agent: the `/` and `@` menus open again after a cancelled accent or dead key (for example pressing Escape during press-and-hold). The composer had kept treating the text as mid-composition, so no menu ever opened again in that chat.
 - Faster start: the math (KaTeX) and Mermaid diagram renderers load just after the app opens instead of with it, so the code the app loads at start is about a third smaller. A note reopened scrolled past formulas waits for math to render before restoring its position, so it doesn't jump. Only the woff2 math fonts ship now.
+- Agent: the chat tab strip no longer shows a horizontal scrollbar on Linux. You can still scroll through chats with the wheel, and clicking a tab or the chat below it is no longer blocked by the bar.
 
 ## 0.14.0 - 2026-12-05
 
