@@ -129,12 +129,12 @@ describe("host methods Dataview, Tasks and Templater call on load", () => {
         workspace.iterateAllLeaves(() => {});
         workspace.getActiveViewOfType(class {} as never);
         workspace.getUnpinnedLeaf();
-        void workspace.layoutReady;
-        void metadataCache.resolvedLinks;
+        workspace.layoutReady;
+        metadataCache.resolvedLinks;
         void vault.getMarkdownFiles();
-        void vault.configDir;
-        void this.app.plugins.enabledPlugins;
-        void this.app.appId;
+        vault.configDir;
+        this.app.plugins.enabledPlugins;
+        this.app.appId;
         workspace.updateOptions();
         metadataCache.trigger("dataview:api-ready", {});
         workspace.trigger("dataview:api-ready", {});
@@ -156,7 +156,7 @@ describe("host methods Dataview, Tasks and Templater call on load", () => {
     const dispatch = vi.spyOn(view, "dispatch");
     const app = setup();
     // The real bridge is `reapplyPluginEditorExtensions`; assert through the editor-bridge directly.
-    void app;
+    app;
     setPluginEditorExtensions(getPluginEditorExtensions().slice(1));
     expect(dispatch).toHaveBeenCalled();
     seen.push(1);

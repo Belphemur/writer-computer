@@ -32,7 +32,11 @@ use std::collections::{HashMap, HashSet};
 struct Row {
     id: String,
     tool: String,
+    /// The input the progress row carried, for a card whose own permission has no arguments.
+    input: Option<Value>,
     finished: bool,
+    /// The outcome of the first finish, so a later output can be attached without changing it.
+    failed: bool,
     /// A permission card was attached to it already.
     asked: bool,
 }
@@ -141,8 +145,8 @@ impl MapState {
         }
     }
 
-    /// Names the codemode tool (`Role::Codemode` of the tool table).
-    #[cfg(test)]
+    /// Names the codemode tool (`Role::Codemode` of the tool table). The live transport needs
+    /// this too: without it none of an `execute` call's inner rows can be shown.
     pub fn with_codemode(mut self, tool: Option<&str>) -> Self {
         self.codemode = tool.map(String::from);
         self
@@ -388,7 +392,7 @@ impl MapState {
                 if self.shown.finished.contains(&t.id) {
                     return;
                 }
-                self.settle_rows(&t.id, &t.metadata, false, out);
+                self.settle_rows(&t.id, &t.metadata, false, &text_of(&t.content), out);
                 let truncated = t.metadata.get("truncated").and_then(Value::as_bool) == Some(true);
                 self.finished(t.id, text_of(&t.content), None, truncated, out);
             }
@@ -396,7 +400,7 @@ impl MapState {
                 if self.shown.finished.contains(&t.id) {
                     return;
                 }
-                self.settle_rows(&t.id, &Value::Null, true, out);
+                self.settle_rows(&t.id, &Value::Null, true, "", out);
                 self.finished(t.id, t.error.message, Some(&t.error.kind), false, out);
             }
             Event::PermissionAsked(p) => self.on_permission(session, p, out),
@@ -655,6 +659,18 @@ impl MapState {
     /// The rows of a codemode call's `metadata.toolCalls` that are not shown yet, finished where
     /// their status says so.
     fn show_rows(&mut self, exec: &str, calls: &[Value], out: &mut Mapped) {
+        self.show_rows_with(exec, calls, &[], out);
+    }
+
+    /// `outputs` is the script's result, one entry per row, when it is already known (the final
+    /// success); progress calls pass none and use only what the row itself carries.
+    fn show_rows_with(
+        &mut self,
+        exec: &str,
+        calls: &[Value],
+        outputs: &[String],
+        out: &mut Mapped,
+    ) {
         let Some((name, message)) = self.calls.get(exec).cloned() else {
             return;
         };
@@ -685,19 +701,26 @@ impl MapState {
                 rows.push(Row {
                     id,
                     tool,
+                    input: entry.get("input").cloned(),
                     finished: false,
+                    failed: false,
                     asked: false,
                 });
             }
             let Some(row) = rows.get_mut(n) else { continue };
             if status != "running" && !status.is_empty() && !row.finished {
                 row.finished = true;
-                let failed = matches!(status, "error" | "failed" | "denied");
+                row.failed = matches!(status, "error" | "failed" | "denied");
+                let output = outputs
+                    .get(n)
+                    .filter(|text| !text.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| row_result(entry));
                 out.events.push(AgentEvent::ToolCallFinished {
                     tool_call_id: row.id.clone(),
-                    output: String::new(),
-                    is_error: failed,
-                    outcome: if failed {
+                    output,
+                    is_error: row.failed,
+                    outcome: if row.failed {
                         ToolOutcome::Error
                     } else {
                         ToolOutcome::Ok
@@ -708,25 +731,38 @@ impl MapState {
         }
     }
 
-    /// The `execute` call ended: show and finish every row it still owes.
-    fn settle_rows(&mut self, exec: &str, metadata: &Value, failed: bool, out: &mut Mapped) {
+    /// The `execute` call ended: show and finish every row it still owes. The script's result
+    /// carries one entry per inner call, so attach that output to the row even when progress
+    /// finished it earlier (the pane then patches the row's output, never its outcome).
+    fn settle_rows(
+        &mut self,
+        exec: &str,
+        metadata: &Value,
+        failed: bool,
+        content: &str,
+        out: &mut Mapped,
+    ) {
+        let outputs = row_outputs(content);
         if let Some(calls) = metadata.get("toolCalls").and_then(Value::as_array) {
-            self.show_rows(exec, calls, out);
+            self.show_rows_with(exec, calls, &outputs, out);
         }
         for row in self.rows.remove(exec).into_iter().flatten() {
-            if !row.finished {
-                out.events.push(AgentEvent::ToolCallFinished {
-                    tool_call_id: row.id,
-                    output: String::new(),
-                    is_error: failed,
-                    outcome: if failed {
-                        ToolOutcome::Error
-                    } else {
-                        ToolOutcome::Ok
-                    },
-                    truncated: false,
-                });
+            // a row progress already finished keeps its one finish event; OpenCode puts that
+            // call's result in the script's aggregate output, not on its own row
+            if row.finished {
+                continue;
             }
+            out.events.push(AgentEvent::ToolCallFinished {
+                tool_call_id: row.id,
+                output: String::new(),
+                is_error: failed,
+                outcome: if failed {
+                    ToolOutcome::Error
+                } else {
+                    ToolOutcome::Ok
+                },
+                truncated: false,
+            });
         }
     }
 
@@ -741,19 +777,32 @@ impl MapState {
         // arguments, not about the JavaScript
         let inner = called.is_some() && called == self.codemode.as_deref();
         let (tool, call, input) = if inner {
-            let row = self
-                .rows
-                .get_mut(source)
-                .and_then(|rows| rows.iter_mut().find(|r| !r.asked && r.tool == p.action));
-            let call = row.map(|r| {
-                r.asked = true;
-                r.id.clone()
+            // OpenCode asks for the `edit` action when the inner tool is `write` (or
+            // `apply_patch`), and a row already finished must never be put back in its waiting
+            // state by an ask that arrives late.
+            let row = self.rows.get_mut(source).and_then(|rows| {
+                rows.iter_mut()
+                    .find(|r| !r.asked && !r.finished && same_inner_tool(&r.tool, &p.action))
             });
+            let call = row.as_ref().map(|r| r.id.clone());
+            let row_input = row.as_ref().and_then(|r| r.input.clone());
+            if let Some(row) = row {
+                row.asked = true;
+            }
             let input = p
                 .metadata
                 .get("input")
                 .cloned()
-                .unwrap_or_else(|| json!({}));
+                .or(row_input)
+                .unwrap_or_else(|| {
+                    // a core tool inside a script may come without `metadata.input` (2.4.5 sends
+                    // none for `shell`): show the command the server names in `resources`
+                    if p.action == "shell" && !p.resources.is_empty() {
+                        json!({ "command": p.resources.join("\n") })
+                    } else {
+                        json!({ "resources": p.resources })
+                    }
+                });
             (p.action.clone(), call.or(Some(source.to_string())), input)
         } else {
             let input = self
@@ -1054,7 +1103,13 @@ impl MapState {
         }
         if done {
             let error = status == "error";
-            self.settle_rows(id, &state["metadata"], error, out);
+            self.settle_rows(
+                id,
+                &state["metadata"],
+                error,
+                &text_of(state["content"].as_array().map_or(&[][..], Vec::as_slice)),
+                out,
+            );
             let (output, kind) = if error {
                 (
                     state["error"]["message"].as_str().unwrap_or("").to_string(),
@@ -1079,6 +1134,33 @@ impl MapState {
 /// (the spelling a direct call and a permission's action already use, and the table's MCP prefix).
 fn inner_tool_name(tool: &str) -> String {
     tool.replace('.', "_")
+}
+
+/// OpenCode asks for the `edit` action when the inner tool is `write` or `apply_patch`;
+/// the table's edit tools are the ones that can answer that action.
+fn same_inner_tool(tool: &str, action: &str) -> bool {
+    tool == action || (action == "edit" && matches!(tool, "write" | "edit" | "apply_patch"))
+}
+
+/// The result a progress row carries, when the server put one on the row itself.
+fn row_result(entry: &Value) -> String {
+    ["result", "error", "output"]
+        .into_iter()
+        .find_map(|k| entry.get(k).filter(|v| !v.is_null()))
+        .map(|v| {
+            v.as_str()
+                .map(String::from)
+                .unwrap_or_else(|| v.to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// The script's result is a JSON array with one entry per inner call, in row order. Only a
+/// parseable array is used: an arbitrary result stays with the parent call, never invented per row.
+fn row_outputs(content: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<Value>>(content.trim())
+        .map(|rows| rows.iter().map(row_result).collect())
+        .unwrap_or_default()
 }
 
 fn protocol(message: String) -> AgentEvent {

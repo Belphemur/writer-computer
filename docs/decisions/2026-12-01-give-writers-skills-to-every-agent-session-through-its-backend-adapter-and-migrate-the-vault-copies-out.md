@@ -215,3 +215,7 @@ Checked on `writer-computer-agents` at 759ccdbd. The targeted `cargo test --lib`
   - the startup, open and setting-write wiring;
   - a failed or safe-mode feature held out of the bundle;
   - `commands/skills.rs::log_report`, which still logs the vault root on sync problems (the install-on path).
+
+## Superseded in part (2026-12-08)
+
+The decision below to hand every backend the same full bundle is narrowed for OpenCode by [Give OpenCode MCP skills, not CLI skills, while Writer's MCP server is wired](2026-12-08-give-opencode-mcp-skills-instead-of-cli-skills-when-writers-server-is-wired.md). Claude and the no-MCP fallback keep the full bundle.

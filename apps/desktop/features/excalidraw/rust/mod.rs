@@ -40,6 +40,7 @@ static SKILLS: &[BundledSkill] = &[
     BundledSkill {
         name: "writer-excalidraw",
         query: false,
+        cli_route: false,
         files: &[
             BundledFile {
                 rel: "SKILL.md",
@@ -54,6 +55,7 @@ static SKILLS: &[BundledSkill] = &[
     BundledSkill {
         name: "writer-diagram",
         query: false,
+        cli_route: false,
         files: &[BundledFile {
             rel: "SKILL.md",
             content: include_str!("../skills/writer-diagram/SKILL.md"),

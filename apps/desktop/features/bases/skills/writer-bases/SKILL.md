@@ -5,7 +5,7 @@ description: Read, query, create and edit Obsidian Bases (`.base` files, databas
 
 # Bases in Writer
 
-A base is a YAML file ending in `.base`. It defines a filtered, sorted, optionally grouped view of the vault's files (usually notes) as rows, with properties as columns. Writer runs bases with the same engine in the app and in the CLI. See the `writer-cli` skill for the general grammar.
+A base is a YAML file ending in `.base`. It defines a filtered, sorted, optionally grouped view of the vault's files (usually notes) as rows, with properties as columns. Writer runs bases with the same engine in the app, in the CLI and in Writer's tools. In a chat, call the tools (`base_views`, `base_query`, `base_create`) with the same arguments as the commands below (`:` becomes `_` in a tool name); values are passed directly, not shell-quoted.
 
 ## Commands
 

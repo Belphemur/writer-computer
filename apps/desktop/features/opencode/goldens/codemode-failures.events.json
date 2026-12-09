@@ -56,7 +56,7 @@
     {
       "type": "tool-call-finished",
       "toolCallId": "call-fake-0001:0",
-      "output": "",
+      "output": "The fake vault holds 42 notes.",
       "isError": false,
       "outcome": "ok",
       "truncated": false
@@ -71,7 +71,7 @@
     {
       "type": "tool-call-finished",
       "toolCallId": "call-fake-0001:1",
-      "output": "",
+      "output": "Unknown tool 'writer.note_denied'. Did you mean tools.writer.note_count?",
       "isError": true,
       "outcome": "error",
       "truncated": false

@@ -5,7 +5,7 @@ description: Draw diagrams as Excalidraw files in a Markdown vault with the `exc
 
 # Draw with Excalidraw
 
-`excalidraw:create` makes a drawing from a spec of boxes, arrows, zones and a legend, `excalidraw:add` extends it, `excalidraw:update` changes, moves, restyles, re-labels or removes what is there, `excalidraw:read` prints it back as the spec `create` takes, `excalidraw:lint` finds layout faults, `excalidraw:preview` renders it to an image you can look at, `excalidraw:export` writes an SVG or PNG next to it. All but `preview` and `export` edit the file directly, so they work with Writer closed. A drawing that is open in Writer reloads by itself and each new box and arrow is drawn in, so the user watches it grow. For the command grammar (`key=value`, quoting, exit codes) see the `writer-cli` skill.
+`excalidraw:create` makes a drawing from a spec of boxes, arrows, zones and a legend, `excalidraw:add` extends it, `excalidraw:update` changes, moves, restyles, re-labels or removes what is there, `excalidraw:read` prints it back as the spec `create` takes, `excalidraw:lint` finds layout faults, `excalidraw:preview` renders it to an image you can look at, `excalidraw:export` writes an SVG or PNG next to it. All but `preview` and `export` edit the file directly, so they work with Writer closed. A drawing that is open in Writer reloads by itself and each new box and arrow is drawn in, so the user watches it grow. In a chat, call these as Writer's tools (`excalidraw_create`, `excalidraw_add`, ...): each `key=value` is an argument and a JSON `spec` is passed as written, with no shell quoting.
 
 ## The loop
 

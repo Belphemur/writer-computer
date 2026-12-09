@@ -24,6 +24,7 @@ impl<R: Runtime> Feature<R> for Daughter {
         &[BundledSkill {
             name: "nest-skill",
             query: false,
+            cli_route: false,
             files: &[],
         }]
     }

@@ -60,7 +60,7 @@ const blocks: ToolBlock[] = [
 
 const hosts: { root: ReturnType<typeof createRoot>; el: HTMLElement }[] = [];
 
-function renderGroup() {
+function renderGroup(bs: ToolBlock[] = blocks) {
   const el = document.createElement("div");
   document.body.append(el);
   const root = createRoot(el);
@@ -68,7 +68,7 @@ function renderGroup() {
   act(() =>
     root.render(
       <ChatIdContext.Provider value="chat-1">
-        <TimelineGroup blocks={blocks} running />
+        <TimelineGroup blocks={bs} running />
       </ChatIdContext.Provider>,
     ),
   );
@@ -116,10 +116,13 @@ describe("a codemode execute call in the pane", () => {
     expect(el.querySelectorAll("[data-agent-tool]")).toHaveLength(1);
     expect(el.textContent).toContain("Ran code");
     expect(el.textContent).not.toContain("(no output)");
-    expect(el.querySelector("pre")?.textContent ?? "").not.toContain("tools.shell");
+    expect(el.querySelector('[aria-label="execute code"]')).toBeNull();
     // click the execute row: the exact code, then each inner call as its own row
     click(el.querySelector("[data-agent-tool] button"));
-    expect(el.querySelector("pre")?.textContent).toContain(CODE);
+    const code = el.querySelector('[aria-label="execute code"]');
+    expect(code?.getAttribute("data-code-highlight")).toBe("true");
+    expect(code?.textContent).toContain("const r = await tools.shell({ command: 'ls' });");
+    expect(code?.textContent).toContain("return r.stdout;");
     expect(el.querySelectorAll("[data-agent-tool]")).toHaveLength(3);
     expect(rowWith(el, "ls")?.textContent).toContain("ls");
     // an inner call expands to its own input and output, like any row (the deepest row
@@ -133,5 +136,16 @@ describe("a codemode execute call in the pane", () => {
     expect(el.textContent).toContain('"ls"');
     expect(el.textContent).not.toContain("(no output)");
     expect(el.textContent).toContain("script result");
+  });
+
+  it("labels the script result and colours it when it is JSON", () => {
+    const output = JSON.stringify([{ exitCode: 0, output: "ok" }], null, 2);
+    const el = renderGroup([{ ...blocks[0]!, output }, ...blocks.slice(1)]);
+    click(el.querySelector("[data-agent-tool] button"));
+    expect(el.textContent).toContain("Output");
+    const shown = el.querySelector('[aria-label="execute output"]');
+    expect(shown?.getAttribute("data-code-highlight")).toBe("true");
+    expect(shown?.textContent).toContain("exitCode");
+    expect(shown?.textContent).toContain("ok");
   });
 });

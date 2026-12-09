@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Agent (OpenCode): when Writer's MCP server is wired, the chat no longer receives the `writer-cli` and `writer-search` skills that teach shell commands — Writer's tools are used directly, as with Claude Code. If the launcher or server is missing, those skills come back as the fallback. Other skills are unchanged.
+- Agent pane: expanding a Code Mode `execute` call now colours its JavaScript with the code editor's own colours and shows its result under a labelled Output block, coloured when it is JSON.
+- Agent (OpenCode): an `execute` call now shows the calls it made — reads, edits and shell commands — nested under it in the chat; the live event stream wasn't telling the mapper which tool was Code Mode, so every inner call was dropped. In `auto`, a shell call inside a script whose command OpenCode leaves out of the permission is read from the command the server asks about, so ordinary calls no longer show a card while a process-environment read still does.
 - Skills: approving the first run of a skill that uses secrets or home folders remembers it until its `SKILL.md` or scripts change; later runs need no card, with any arguments or vault files. Allow once is still there.
 - Tables: a click in a cell puts the caret on the character clicked, not at the end of the cell's text.
 - Tables: a table inside a blockquote or a callout renders and edits as a table, keeping every row's `> `.

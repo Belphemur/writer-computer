@@ -29,6 +29,13 @@ pub trait SkillsAdapter: std::fmt::Debug {
     /// the same name would make every call on a concrete adapter ambiguous.)
     fn launch_bundle(&self, bundle: &Bundle) -> SkillsLaunch;
 
+    /// Whether this backend has its own tool route for Writer's tools and so can leave the
+    /// CLI-route skills out when Writer's MCP server is wired (ADR 2026-12-01, addendum 2026-12-08).
+    /// Claude keeps them: its shell fallback needs both forms when the server is blocked.
+    fn leaves_out_cli_skills_with_mcp(&self) -> bool {
+        false
+    }
+
     /// How the backend names a bundled skill to the model and to the user (Claude:
     /// `writer:<name>`, the plugin's namespace; OpenCode: `<name>`).
     fn skill_name(&self, name: &str) -> String;

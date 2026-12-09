@@ -103,7 +103,7 @@ describe("preload", () => {
     const on = vi.fn(async () => ({ default: Page }));
     const off = vi.fn(async () => ({ default: Page }));
     // `fx-off` is a feature that is not on: it is not in the registry, so it contributes nothing
-    void off;
+    off;
     settingsSectionContributions.add("fx-on", {
       ...section(on),
       id: "fx-on",

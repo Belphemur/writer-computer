@@ -72,7 +72,7 @@ const q = (id: string) => host.querySelector<HTMLElement>(`[data-testid=${id}]`)
 async function mount(nested = false) {
   // install geometry before the effect measures: patch on first ref assignment via prototype hook
   const orig = HTMLDivElement.prototype.getAttribute;
-  void orig;
+  orig;
   await act(async () => {
     root.render(<Harness nested={nested} />);
   });
@@ -179,7 +179,7 @@ describe("the live tail stays inside the block it continues", () => {
     const more = liveHtml({ id: "t1", text: "Hello wor" }, 2);
     expect(more).toMatch(/<p[^>]*>Hello<span[^>]*> wor<\/span><\/p>/);
     const block = liveHtml({ id: "t2", text: "A" }, 0);
-    void block;
+    block;
     const next = liveHtml({ id: "t2", text: "A\n\nB" }, 1);
     expect(next).toMatch(/<\/p>\s*<span[^>]*>\n\nB<\/span>$/);
   });

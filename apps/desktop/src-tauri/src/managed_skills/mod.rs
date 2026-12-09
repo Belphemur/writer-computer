@@ -69,6 +69,34 @@ pub fn query_skills(present: Option<&[String]>) -> Vec<&'static str> {
         .collect()
 }
 
+/// A bundle-shaped view for a backend whose own MCP server is wired: the bundle's skills as links
+/// in one folder under the app data, without the skills whose owners declare them the shell route
+/// of Writer's tools (`cli_route`, ADR 2026-12-01 addendum 2026-12-08). Written with the same
+/// immutable link-folder writer as a chat's user skills, so a running session keeps its folder.
+pub fn mcp_skills_view(bundle: &Bundle) -> Result<Option<Bundle>, String> {
+    let Some(data_dir) = bundle.app_data_dir() else {
+        return Err("the skill bundle is not under the app data folder".into());
+    };
+    let links: Vec<UserSkillLink> = all_skills()
+        .filter(|s| !s.cli_route && bundle.skills().iter().any(|n| n == s.name))
+        .map(|s| UserSkillLink {
+            name: s.name.to_string(),
+            dir: bundle.skills_dir().join(s.name),
+        })
+        .collect();
+    if links.is_empty() {
+        // every skill-contributing feature can be off: an empty selection is a successful
+        // answer, not a failed view. Give OpenCode a real empty skills folder, never the full
+        // bundle with the CLI skills it was meant to leave out.
+        let root = bundle.path().parent().unwrap_or(data_dir).join("mcp-empty");
+        std::fs::create_dir_all(root.join("skills"))
+            .map_err(|e| format!("create the empty skill view: {e}"))?;
+        return Ok(Some(Bundle::view(root, Vec::new())));
+    }
+    Ok(ensure_user_skills(data_dir, &links)?
+        .map(|view| Bundle::view(view.path(), view.skills().to_vec())))
+}
+
 /// Where each agent family looks for skills, relative to the vault root.
 pub const SKILL_ROOTS: [&str; 2] = [".agents/skills", CLAUDE_SKILL_ROOT];
 

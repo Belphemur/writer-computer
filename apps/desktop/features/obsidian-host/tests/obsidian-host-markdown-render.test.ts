@@ -341,7 +341,7 @@ describe("markdown render: re-render", () => {
     const el = document.createElement("div");
     await MarkdownRenderer.renderMarkdown("[[Note]]", el, "", new Component());
     expect(el.querySelector("a.internal-link")).not.toBeNull();
-    void rig;
+    rig;
   });
 });
 

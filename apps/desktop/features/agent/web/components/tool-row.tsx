@@ -26,6 +26,7 @@ import { viaShellLabel } from "@features/agent/web/lib/shell-writer";
 import { blockCard, cardInputOf } from "@features/agent/web/lib/block-card";
 import { selectCardAnswer, useCardAnswers } from "@features/agent/web/stores/card-answers-store";
 import { useChatId } from "@features/agent/web/lib/chat-id-context";
+import { CodeText } from "@/components/diff/code-text";
 import { Ico } from "./agent-icon";
 import { Spinner } from "@/components/spinner";
 
@@ -69,6 +70,17 @@ function StatusIcon({ status }: { status: ToolStatus }) {
 
 const MAX_LINES = 2000;
 const HEAD_LINES = 500;
+
+/** A script's result is often JSON: colour it with the same table as its code when it parses. */
+function isJson(text: string): boolean {
+  if (text.length > 64 * 1024) return false;
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /** Code block that shows the first 500 lines of a >2,000 line text with "Show all" (spec 3.5). */
 export function CodeBlock({ text, label }: { text: string; label: string }) {
@@ -149,7 +161,13 @@ export function ToolRow({
       {open && (
         <div id={bodyId} className="space-y-1.5 px-2 pb-2 pl-8">
           {code ? (
-            <CodeBlock text={code} label={`${block.tool} code`} />
+            // Code Mode is JavaScript: colour it with the same code editor styles the diff uses
+            <CodeText
+              text={code}
+              fileName="script.js"
+              label={`${block.tool} code`}
+              className="max-h-64"
+            />
           ) : (
             input && <CodeBlock text={input} label={`${block.tool} input`} />
           )}
@@ -158,7 +176,17 @@ export function ToolRow({
           ))}
           {block.output !== null && (block.output !== "" || block.parentToolCallId === null) && (
             <>
-              <CodeBlock text={block.output || "(no output)"} label={`${block.tool} output`} />
+              {code && <p className="text-[11px] text-text-muted">Output</p>}
+              {code && isJson(block.output) ? (
+                <CodeText
+                  text={block.output}
+                  fileName="output.json"
+                  label={`${block.tool} output`}
+                  className="max-h-64"
+                />
+              ) : (
+                <CodeBlock text={block.output || "(no output)"} label={`${block.tool} output`} />
+              )}
               {block.truncated && <p className="text-[11px] text-text-muted">Output truncated</p>}
             </>
           )}
