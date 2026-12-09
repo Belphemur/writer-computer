@@ -486,14 +486,24 @@ impl Policy for ModePolicy {
         // an inner call of a codemode script carries its own arguments; a direct call's are its
         // input (the permission's own `metadata.input` is not always there)
         let direct = ask.input.filter(|_| ask.via != self.codemode.as_deref());
-        match [ask.args, direct]
+        if let Some(command) = [ask.args, direct]
             .into_iter()
             .flatten()
             .find_map(|input| self.table.primary_arg(shell, input))
         {
-            Some(command) => ShellCall::Typed(command.to_string()),
-            None => ShellCall::Unseen,
+            return ShellCall::Typed(command.to_string());
         }
+        // a core tool called inside a codemode script: the server may send no `metadata.input`
+        // (2.4.5 does not for `shell`), and then `resources` is the command(s) it asks about and
+        // will run. Reading it here is what lets `auto` answer the script's own calls instead of
+        // carding every one of them as unseen.
+        if ask.via == self.codemode.as_deref() && !ask.resources.is_empty() {
+            return ShellCall::Typed(ask.resources.join(
+                "
+",
+            ));
+        }
+        ShellCall::Unseen
     }
 
     fn with_command(&self, input: Option<&Value>, command: &str) -> Option<Value> {
@@ -1830,22 +1840,31 @@ mod tests {
         assert!(!edit_via(".git/config"));
         assert!(!edit_via("/etc/hosts"));
         assert!(!via(&p, auto, Asker::Own, "question", Some(execute)));
-        assert!(!via_args(
-            &p,
-            auto,
-            Asker::Own,
-            "shell",
-            Some(execute),
-            None
-        ));
-        assert!(via_args(
-            &p,
-            auto,
-            Asker::Own,
-            "shell",
-            Some(execute),
+        // inside a script the server's own `resources` are the command it asks about (2.4.5
+        // sends no `metadata.input` for a core tool), so that is read like a typed command;
+        // nothing to read stays a card, and so does an environment read
+        let shell_via = |resources: &[&str], args: Option<&Value>| {
+            let res: Vec<String> = resources.iter().map(|r| r.to_string()).collect();
+            let mut a = ask(
+                Path::new("/vault"),
+                Asker::Own,
+                auto,
+                "shell",
+                &res,
+                Path::new("/vault"),
+                None,
+            );
+            a.via = Some(execute);
+            a.args = args;
+            p.auto_allow(&a)
+        };
+        assert!(shell_via(&["cargo test"], None));
+        assert!(shell_via(
+            &["cargo test"],
             Some(&json!({"command": "cargo test"}))
         ));
+        assert!(!shell_via(&[], None));
+        assert!(!shell_via(&["ps -E -o command= -p 1"], None));
         // a shell command that reads a process's environment cards in `auto` (the server
         // password); a plain listing does not
         assert!(!allows(&p, auto, "shell", "ps auxe"));

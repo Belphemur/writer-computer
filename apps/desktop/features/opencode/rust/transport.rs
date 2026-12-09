@@ -1084,7 +1084,11 @@ impl TInner {
             let mut st = self.st.lock();
             st.session = Some(session.to_string());
             if st.map.is_none() {
-                st.map = Some(MapState::new(session));
+                // the codemode tool's inner calls are rows of their own: the mapper needs the
+                // table's name for it, or it reads every `metadata.toolCalls` as a plain result
+                let codemode =
+                    super::adapter::table().name_of(crate::agent::tool_table::Role::Codemode);
+                st.map = Some(MapState::new(session).with_codemode(codemode));
             }
             st.key
         };

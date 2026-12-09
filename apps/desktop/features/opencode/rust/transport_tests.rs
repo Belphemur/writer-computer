@@ -832,6 +832,88 @@ fn an_inner_create_with_overwrite_is_a_card_in_manual() {
     assert!(has_card(&r, "per_over"));
 }
 
+/// A core tool inside a codemode script: the server may send no `metadata.input` (2.4.5 sends
+/// none for `shell`), and then `resources` is the command it asks about and will run. `auto`
+/// reads it like a typed command, so the script's own calls are answered; one that reads a
+/// process's environment keeps its card.
+#[test]
+fn an_inner_codemode_shell_call_is_read_from_its_resources() {
+    let (r, fake) = chat_in(AgentPermissionMode::Auto);
+    tool_started(&fake, "call_exec", "execute");
+    let asked = |id: &str, resources: &[&str]| {
+        json!({"id": "e", "created": 1, "type": "permission.asked", "data": {
+            "id": id, "sessionID": SESSION, "action": "shell", "resources": resources,
+            "save": [], "source": {"type": "tool", "messageID": "msg_fake0002", "id": "call_exec"}}})
+        .to_string()
+    };
+    fake.emit(&asked(
+        "per_shell",
+        &["/home/balor/.local/bin/llama-qwen4 start"],
+    ));
+    wait_for("the inner shell answered", 10, || {
+        replied(&fake, "per_shell")
+    });
+    assert_eq!(
+        fake.find("POST", "/permission/per_shell/reply")[0].body["decision"],
+        "once"
+    );
+    assert!(!has_card(&r, "per_shell"));
+    fake.emit(&asked("per_env", &["ps -E -o command= -p 1"]));
+    settle(&r, &fake);
+    assert!(!replied(&fake, "per_env"));
+    assert!(has_card(&r, "per_env"));
+}
+
+/// A codemode `execute` call's own rows (`metadata.toolCalls`) reach the pane as calls under
+/// it. The transport has to name the codemode tool to the mapper, or every row is dropped and the
+/// pane shows the script alone.
+#[test]
+fn an_execute_scripts_inner_calls_reach_the_chat_as_rows_under_it() {
+    let (r, fake) = chat_in(AgentPermissionMode::Manual);
+    tool_started(&fake, "call_exec", "execute");
+    tool_called(
+        &fake,
+        "call_exec",
+        "execute",
+        json!({"code": "await tools.write({})"}),
+    );
+    fake.emit(
+        &json!({"id": "e", "created": 1, "type": "session.tool.progress",
+        "data": {"sessionID": SESSION, "assistantMessageID": "msg_fake0002",
+                 "id": "call_exec",
+                 "metadata": {"toolCalls": [
+                     {"tool": "write", "status": "running", "input": {"path": "A.md"}},
+                     {"tool": "read", "status": "completed", "input": {"path": "B.md"}}
+                 ]}}})
+        .to_string(),
+    );
+    r.until("the inner rows", |l| {
+        l.iter().any(|i| {
+            matches!(&i.message, Message::Mapped(m) if m.events.iter().any(
+                |e| matches!(e, AgentEvent::ToolCallStarted { tool_call_id, .. } if tool_call_id == "call_exec:0")))
+        })
+    });
+    let events = r.events();
+    let started = |n: usize| {
+        let id = format!("call_exec:{n}");
+        events.iter().find_map(|e| match e {
+            AgentEvent::ToolCallStarted {
+                tool_call_id,
+                tool,
+                parent_tool_call_id,
+                ..
+            } if tool_call_id == &id => Some((tool.as_str(), parent_tool_call_id.as_deref())),
+            _ => None,
+        })
+    };
+    assert_eq!(started(0), Some(("write", Some("call_exec"))));
+    assert_eq!(started(1), Some(("read", Some("call_exec"))));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::ToolCallInput { tool_call_id, .. } if tool_call_id == "call_exec:0"
+    )));
+}
+
 /// Plan: Writer answers nothing (the server denies `execute` and Plan's own rules decide).
 #[test]
 fn in_plan_writer_answers_no_codemode_or_writer_tool_call() {

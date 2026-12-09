@@ -141,8 +141,8 @@ impl MapState {
         }
     }
 
-    /// Names the codemode tool (`Role::Codemode` of the tool table).
-    #[cfg(test)]
+    /// Names the codemode tool (`Role::Codemode` of the tool table). The live transport needs
+    /// this too: without it none of an `execute` call's inner rows can be shown.
     pub fn with_codemode(mut self, tool: Option<&str>) -> Self {
         self.codemode = tool.map(String::from);
         self
@@ -749,11 +749,15 @@ impl MapState {
                 r.asked = true;
                 r.id.clone()
             });
-            let input = p
-                .metadata
-                .get("input")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let input = p.metadata.get("input").cloned().unwrap_or_else(|| {
+                // a core tool inside a script may come without `metadata.input` (2.4.5 sends
+                // none for `shell`): show the command the server names in `resources`
+                if p.action == "shell" && !p.resources.is_empty() {
+                    json!({ "command": p.resources.join("\n") })
+                } else {
+                    json!({})
+                }
+            });
             (p.action.clone(), call.or(Some(source.to_string())), input)
         } else {
             let input = self
