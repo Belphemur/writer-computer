@@ -148,6 +148,12 @@ impl SkillsAdapter for OpencodeAdapter {
         Launch::Config(json!({"skills": [bundle.skills_dir()]}).to_string())
     }
 
+    /// OpenCode has no shell route for Writer's tools: with Writer's MCP server wired, the skills
+    /// that teach `writer …` commands are the fallback route and are not handed over.
+    fn leaves_out_cli_skills_with_mcp(&self) -> bool {
+        true
+    }
+
     fn skill_name(&self, name: &str) -> String {
         name.to_string()
     }
@@ -275,6 +281,12 @@ mod tests {
             .unwrap();
         assert_eq!(OpencodeAdapter.tool_name(&tool), "writer_search");
         assert_eq!(launch_label(), "subagent calls");
+    }
+
+    #[test]
+    fn a_wired_mcp_server_makes_the_cli_skills_redundant_here() {
+        // ADR 2026-12-01, addendum 2026-12-08: OpenCode has no shell route for these tools
+        assert!(OpencodeAdapter.leaves_out_cli_skills_with_mcp());
     }
 
     #[test]

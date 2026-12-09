@@ -215,3 +215,32 @@ Checked on `writer-computer-agents` at 759ccdbd. The targeted `cargo test --lib`
   - the startup, open and setting-write wiring;
   - a failed or safe-mode feature held out of the bundle;
   - `commands/skills.rs::log_report`, which still logs the vault root on sync problems (the install-on path).
+
+## Addendum (2026-12-08, decided with the maintainer): OpenCode uses MCP skills when Writer's MCP server is wired
+
+**Trigger.** The maintainer: "for opencode if we are able to register our mcp, we don't need to have opencode call our CLI so it shouldn't get injected the skills about our CLI and use the MCP directly like we do for claude code". In a real OpenCode chat, Writer's `writer` MCP server was connected, yet the session still received `writer-cli` and `writer-search`, whose text teaches `writer …` commands in a shell. That is the fallback route, used only when MCP is unavailable (ADR [2026-12-02](2026-12-02-deliver-writers-tools-as-each-backends-own-plugin-with-mcp-as-one-route.md), point 2).
+
+**Decision.**
+
+1. One bundle on disk, unchanged. Add one declarative bit beside `BundledSkill::query`, owned by each skill's owner: `cli_route: bool`, true only for the two core skills `writer-cli` and `writer-search`, false for every feature skill. No `SKILL.md` changes, so the bundle version and fingerprint do not change. The bit is metadata about _how the skill is delivered_, not another copy of its text.
+2. At a chat's start, when Writer can hand OpenCode its MCP server (the same `mcp_wiring::wiring_for_chat` fact that already drives the writer-CLI prompt line: launcher and adapter present, config entry registered and checked in force), give OpenCode a **filtered view** of the bundle: one folder of links to the bundle's individual skill directories, omitting the two `cli_route` skills. That folder is built with the existing immutable link-folder writer of `managed_skills::user_dir`, under the app data folder, and is the last `skills` path of OpenCode's config, as the full bundle is today. When there is no MCP wiring, hand the full bundle's `skills` folder instead, so the CLI skills remain available as the fallback.
+3. Claude is unchanged: `--plugin-dir <bundle>` with every skill. A Claude shell fallback still needs both forms in the skills, as ADR 2026-12-02 says. OpenCode has no shell route for these tools, so a connected session has no CLI fallback to preserve; if the server later fails, the plugin tools and the chat's error line remain.
+4. The route-driven CLI lines of the prompt and the roles are unchanged. The project block's query-skill sentence follows the skills actually handed over (`query_skills` reads the view), so it no longer names `writer-search` in a connected OpenCode chat; the retained feature skills stay route-neutral. Chat-bound plugin tools (secrets, skills, `run_python`) stay as ADR 2026-12-02 decides.
+
+**Alternatives considered.** A second bundle folder without the CLI skills was rejected: it duplicates the versioning and the content-addressed folder for one delivery difference, and two folders can drift. Adding a name deny to OpenCode's config was rejected: it suppresses the skills through a permission rule rather than not handing them over, and would also apply to a chat of the same server that needs the fallback. Rewriting the skills to say "MCP first" was rejected: it still injects the CLI route the maintainer asked to remove.
+
+**Non-goals.** No SKILL.md edits; no new dependency; no change to Claude, the plugin tools, the user/vault skills, or the feature skills; no per-chat MCP status polling after spawn (the wiring decision is made once, like the bundle itself).
+
+## Implementation Plan
+
+- **Affected paths:** `apps/desktop/src-tauri/src/managed_skills/bundle.rs` (the one `cli_route` field and the two entries), every other `BundledSkill` literal and test fixture, `apps/desktop/src-tauri/src/managed_skills/mod.rs` (one helper that builds the filtered view from `Bundle::skills()` and `Bundle::skills_dir()`), `apps/desktop/src-tauri/src/agent/session.rs` (choose the view after the MCP wiring is computed, before the skills launch), OpenCode config tests and their goldens.
+- **Pattern:** one declarative bit in the skill registry, one neutral link-folder helper, no per-backend text. Keep the view last in `config.rs`'s `skills` array and in `server.rs`'s override paths, so it still wins over vault copies of the same name.
+- **Avoid:** a second SKILL.md, a hand-written list of CLI commands, a name deny for a bundled skill, or moving the bundle write into the chat spawn.
+
+## Verification
+
+- [ ] A config built for an OpenCode chat with MCP wiring lists the filtered view's `skills` folder and not the full bundle's folder; without wiring it lists the full bundle.
+- [ ] The filtered view holds every bundled skill except `writer-cli` and `writer-search`; all other skill names and their files are links to the one bundle.
+- [ ] Claude's launch still carries the full bundle; the `SkillsAdapter` contract test still passes.
+- [ ] `cargo test`, `cargo clippy -- -D warnings`, `cargo fmt --check`, `vp check`, `vp test run`, `node scripts/check-adr.cjs --dir docs/decisions` pass.
+- [ ] Real chat: an OpenCode session reports `writer-cli`/`writer-search` absent from its skills and answers vault queries through Writer's tools; a session started without the launcher keeps the CLI skills.

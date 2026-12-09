@@ -670,19 +670,46 @@ impl AgentSessions {
         } else {
             Vec::new()
         };
+        // Writer's own MCP server (the search and vault tools), when the launcher exists and is a
+        // path the backend can be given. Built first: what the features tell every agent about
+        // their tools is only true while this server serves them, and a backend with its own tool
+        // route leaves the CLI skills out only while it is wired (ADR 2026-12-01, 2026-12-08).
+        let mcp = p.cli_dir.as_ref().and_then(|dir| {
+            mcp_wiring::wiring_for_chat(
+                backend.mcp(),
+                &dir.join(super::cli_launcher::LAUNCHER_NAME),
+                &p.root,
+                Some(&req.chat_id),
+            )
+        });
         // Named only when the command is really there: the skills are installed for the spawned
         // CLI AND the launcher directory is on its PATH (spec "Writer CLI for the agent").
-        // The bundle holds the skills for every chat; the vault copies serve only a backend that
-        // has no bundle.
+        // The full bundle decides this and the query-skill sentence; the skills handed to the
+        // backend may be a filtered view of it.
         let writer_cli = p.cli_dir.is_some()
             && (p.skills_bundle.is_some() || backend.writer_skills_installed(&p.root));
-        let query_skills =
-            crate::managed_skills::query_skills(p.skills_bundle.as_ref().map(|b| b.skills()));
-        // Writer's bundle and the chat's user skills, apart: each transport orders them (the user
+        let mcp_view = if mcp.is_some() && backend.skills().leaves_out_cli_skills_with_mcp() {
+            match p
+                .skills_bundle
+                .as_ref()
+                .map(crate::managed_skills::mcp_skills_view)
+            {
+                Some(Ok(view)) => view,
+                Some(Err(e)) => {
+                    // a view we cannot write is no reason to lose the skills: keep the full bundle
+                    log::warn!(target: "agent", "the filtered skill view failed: {e}");
+                    None
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let handed_bundle = mcp_view.as_ref().or(p.skills_bundle.as_ref());
+        let query_skills = crate::managed_skills::query_skills(handed_bundle.map(|b| b.skills()));
+        // Writer's skills and the chat's user skills, apart: each transport orders them (the user
         // skills first, the bundle last: OpenCode keeps the last of two names)
-        let skills: Vec<_> = p
-            .skills_bundle
-            .as_ref()
+        let skills: Vec<_> = handed_bundle
             .map(|bundle| backend.skills().launch_bundle(bundle))
             .into_iter()
             .collect();
@@ -714,17 +741,6 @@ impl AgentSessions {
             (Some(_), None) => Some(MemoryNote::Vault),
             (Some(_), Some(i)) => Some(MemoryNote::Project { vault_index: i }),
         };
-        // Writer's own MCP server (the search and vault tools), when the launcher exists and is a
-        // path the backend can be given. Built first: what the features tell every agent about
-        // their tools is only true while this server serves them.
-        let mcp = p.cli_dir.as_ref().and_then(|dir| {
-            mcp_wiring::wiring_for_chat(
-                backend.mcp(),
-                &dir.join(super::cli_launcher::LAUNCHER_NAME),
-                &p.root,
-                Some(&req.chat_id),
-            )
-        });
         // What the features on tell every agent about their tools and the shell commands those
         // tools replace (ADR 2026-12-01), read once per session start.
         let guidance = if mcp.is_some() {

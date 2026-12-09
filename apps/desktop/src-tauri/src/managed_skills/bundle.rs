@@ -28,6 +28,10 @@ pub struct BundledSkill {
     /// instructions names it, through the backend's `SkillsAdapter::skill_name`, when the bundle
     /// holds it. Declared by the skill's owner, core or feature.
     pub query: bool,
+    /// The skill documents the shell route of Writer's tools (`writer …` commands); a backend
+    /// with its own MCP route can leave it out (ADR 2026-12-01, addendum 2026-12-08). The owner
+    /// of the skill declares it; no skill text is duplicated to say so.
+    pub cli_route: bool,
     /// `SKILL.md` first, then references.
     pub files: &'static [BundledFile],
 }
@@ -51,6 +55,7 @@ pub static SKILLS: &[BundledSkill] = &[
     BundledSkill {
         name: "writer-cli",
         query: false,
+        cli_route: true,
         files: &[
             file!("writer-cli", "SKILL.md"),
             file!("writer-cli", "references/commands.md"),
@@ -59,6 +64,7 @@ pub static SKILLS: &[BundledSkill] = &[
     BundledSkill {
         name: "writer-search",
         query: true,
+        cli_route: true,
         files: &[file!("writer-search", "SKILL.md")],
     },
 ];

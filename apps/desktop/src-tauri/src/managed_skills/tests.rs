@@ -873,6 +873,31 @@ fn the_session_bundle_holds_every_bundled_skill_as_written_in_the_sources() {
     assert_eq!(stamp.version, BUNDLE_VERSION);
 }
 
+/// The view OpenCode gets while Writer's MCP server is wired: every skill of the one bundle as
+/// links, except the two whose owners declare them the shell route (ADR 2026-12-01, 2026-12-08).
+#[test]
+fn the_mcp_skills_view_leaves_out_the_cli_route_skills_and_links_the_rest() {
+    let data = tempfile::tempdir().unwrap();
+    let all: Vec<&BundledSkill> = all_skills().collect();
+    let (bundle, _) = ensure_bundle(data.path(), &all, Sweep::Startup).unwrap();
+    let view = mcp_skills_view(&bundle).unwrap().unwrap();
+    let kept: Vec<&str> = view.skills().iter().map(String::as_str).collect();
+    assert!(!kept.contains(&"writer-cli"));
+    assert!(!kept.contains(&"writer-search"));
+    assert!(kept.contains(&"writer-python"));
+    assert!(kept.contains(&"writer-bases"));
+    assert_eq!(kept.len(), all.len() - 2);
+    assert_eq!(view.path().parent(), bundle.path().parent());
+    for name in &kept {
+        let link = view.path().join("skills").join(name);
+        let target = fs::canonicalize(&link).unwrap();
+        assert_eq!(
+            target,
+            fs::canonicalize(bundle.skills_dir().join(name)).unwrap()
+        );
+    }
+}
+
 /// A bundled skill whose front matter does not parse (an unquoted `: ` in the description is
 /// invalid YAML) would list as the bare fallback "Skill" in the slash menu and Skills chip.
 #[test]

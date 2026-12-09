@@ -30,6 +30,7 @@ pub struct Python;
 static SKILLS: &[BundledSkill] = &[BundledSkill {
     name: "writer-python",
     query: false,
+    cli_route: false,
     files: &[BundledFile {
         rel: "SKILL.md",
         content: include_str!("../skills/writer-python/SKILL.md"),

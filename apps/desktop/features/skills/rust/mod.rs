@@ -63,6 +63,7 @@ pub(crate) const ID: &str = "skills";
 static SKILLS: &[BundledSkill] = &[BundledSkill {
     name: "writer-skills",
     query: false,
+    cli_route: false,
     files: &[BundledFile {
         rel: "SKILL.md",
         content: include_str!("../skills/writer-skills/SKILL.md"),

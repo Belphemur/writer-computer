@@ -37,6 +37,7 @@ pub struct Bases;
 static SKILLS: &[BundledSkill] = &[BundledSkill {
     name: "writer-bases",
     query: true,
+    cli_route: false,
     files: &[
         BundledFile {
             rel: "SKILL.md",

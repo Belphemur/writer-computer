@@ -224,6 +224,11 @@ impl RoleAdapter for ClaudeAdapter {
 mod tests {
     use super::*;
 
+    #[test]
+    fn claude_keeps_the_cli_skills_for_its_shell_fallback() {
+        assert!(!ClaudeAdapter.leaves_out_cli_skills_with_mcp());
+    }
+
     /// A real `claude` 2.1.333 run in a fresh HOME (no login, synthetic plugins, the file is scrubbed
     /// of paths) loaded a skill whose folder is a symlink inside a plugin named `skills`, beside a
     /// second `--plugin-dir` named `writer`, with no clash: the delivery of the user skills

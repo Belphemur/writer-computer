@@ -117,13 +117,25 @@ impl Bundle {
         current(&parent(data_dir))
     }
 
+    /// The app data folder this bundle was written under. A written bundle lives in
+    /// `<data dir>/agent-skills/writer-<fp8>`; a view keeps that same shape.
+    pub fn app_data_dir(&self) -> Option<&Path> {
+        self.root.parent()?.parent()
+    }
+
+    /// A bundle-shaped view of `root` holding `skills`, unchecked: a backend that leaves some
+    /// skills out still hands over the same shape (ADR 2026-12-01, addendum 2026-12-08).
+    pub fn view(root: impl Into<PathBuf>, skills: Vec<String>) -> Bundle {
+        Bundle {
+            root: root.into(),
+            skills,
+        }
+    }
+
     /// A bundle at `root` holding `skills`, unchecked: for the tests of a backend's launch.
     #[cfg(test)]
     pub(crate) fn at(root: impl Into<PathBuf>, skills: &[&str]) -> Bundle {
-        Bundle {
-            root: root.into(),
-            skills: skills.iter().map(|s| s.to_string()).collect(),
-        }
+        Bundle::view(root, skills.iter().map(|s| s.to_string()).collect())
     }
 }
 
@@ -372,6 +384,7 @@ mod tests {
     static A: BundledSkill = BundledSkill {
         name: "alpha",
         query: false,
+        cli_route: false,
         files: &[
             BundledFile {
                 rel: "SKILL.md",
@@ -386,6 +399,7 @@ mod tests {
     static B: BundledSkill = BundledSkill {
         name: "beta",
         query: false,
+        cli_route: false,
         files: &[BundledFile {
             rel: "SKILL.md",
             content: "---\nname: beta\ndescription: b\n---\n",
@@ -394,6 +408,7 @@ mod tests {
     static B2: BundledSkill = BundledSkill {
         name: "beta",
         query: false,
+        cli_route: false,
         files: &[BundledFile {
             rel: "SKILL.md",
             content: "---\nname: beta\ndescription: b\n---\ntwo\n",
@@ -723,6 +738,7 @@ mod tests {
         static BAD: BundledSkill = BundledSkill {
             name: "bad",
             query: false,
+            cli_route: false,
             files: &[
                 BundledFile {
                     rel: "SKILL.md",
