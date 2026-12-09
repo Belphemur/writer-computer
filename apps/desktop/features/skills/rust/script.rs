@@ -548,7 +548,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_skills_always_allow_applies_to_the_agents_route_and_never_to_the_shells() {
+    fn the_skills_always_allow_applies_to_the_agents_route_and_to_the_shells() {
         shared();
         let h = host(true, true);
         skill(
@@ -557,23 +557,23 @@ pub(crate) mod tests {
             "echo \"t=$JIRA_TOKEN\"\n",
         );
         let code = "echo \"t=$JIRA_TOKEN\"";
-        // the shell's card never offers the tick: nothing to record, one ticket
+        // the shell's card offers it (ADR 2026-12-09), and approved once it spends one ticket
         let shell = ask(&h, ToolRoute::Shell, code, &[], &[]);
         let id = review_id(&asked(&shell).unwrap().text).unwrap();
-        approve(&h, &id, true);
+        approve(&h, &id, false);
         let done = asked(&shell).unwrap();
         assert!(review_id(&done.text).is_none(), "{}", done.text);
         assert!(review_id(&asked(&shell).unwrap().text).is_some());
-        // the agent's own route offers it; ticked, it runs with no card every time
-        let a = ask(&h, ToolRoute::Agent, code, &[], &[]);
-        let id = review_id(&asked(&a).unwrap().text).unwrap();
+        // ticked on the shell, it runs with no card every time, there and on the agent's route
+        let id = review_id(&asked(&shell).unwrap().text).unwrap();
         approve(&h, &id, true);
+        let a = ask(&h, ToolRoute::Agent, code, &[], &[]);
         for _ in 0..2 {
-            let done = asked(&a).unwrap();
-            assert!(review_id(&done.text).is_none(), "{}", done.text);
+            for route in [&shell, &a] {
+                let done = asked(route).unwrap();
+                assert!(review_id(&done.text).is_none(), "{}", done.text);
+            }
         }
-        // the shell's key is readable by every process of the agent: its card opens again
-        assert!(review_id(&asked(&shell).unwrap().text).is_some());
         // an edited script is another hash: the standing approval no longer covers it
         fs::write(
             h.vault.join(".agents/skills/echoer/scripts/run.py"),
@@ -582,7 +582,7 @@ pub(crate) mod tests {
         .unwrap();
         let edited = ask(
             &h,
-            ToolRoute::Agent,
+            ToolRoute::Shell,
             "echo \"changed $JIRA_TOKEN\"",
             &[],
             &[],

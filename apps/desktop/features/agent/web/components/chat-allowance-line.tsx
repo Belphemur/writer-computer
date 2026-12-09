@@ -4,7 +4,7 @@ import { revokeAgentChatAllow } from "@features/agent/web/hooks/agent-api";
 import type { ChatAllowance } from "@features/agent/web/lib/events";
 
 /**
- * One quiet line for an "Allow for this chat" of a run's secrets and folders (ADR 2026-12-02,
+ * One quiet line for an "Allow for this chat" of a run's secrets and folders, or of a skill's script runs (ADR 2026-12-09; ADR 2026-12-02,
  * addendum D7; ADR 2026-12-04): the names and the folders, and Stop, which ends it so the next run
  * that names them asks again.
  */
@@ -21,6 +21,12 @@ export function ChatAllowanceLine({ allowance }: { allowance: ChatAllowance }) {
           <code data-agent-allowance-shell>{allowance.shell}</code>
         ) : (
           <>
+            {allowance.skill != null && (
+              <>
+                <code data-agent-allowance-skill>{allowance.skill}</code>
+                {": "}
+              </>
+            )}
             {allowance.secrets.map((n, i) => (
               <span key={n}>
                 {i > 0 && ", "}

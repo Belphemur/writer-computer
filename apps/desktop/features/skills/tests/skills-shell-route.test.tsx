@@ -143,6 +143,7 @@ describe("a skill card on the shell route", () => {
       chat: "chat-1",
       allow: true,
       always: false,
+      forChat: false,
       readOnly: [],
       offline: false,
     });

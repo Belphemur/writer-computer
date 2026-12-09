@@ -638,6 +638,28 @@ impl AgentSessions {
             .map_err(Rejected)
     }
 
+    /// "Allow for this chat" of a skill (ADR 2026-12-09), after the user confirmed it on the skill's
+    /// card: the chat's session holds `run` by `key` until it ends. `false` for a chat that is not
+    /// live or unknown (the run is then approved this once).
+    pub fn allow_skill_for_chat(
+        &self,
+        label: &str,
+        chat_id: &str,
+        key: &str,
+        run: &crate::plugin_secrets::SkillRun,
+    ) -> bool {
+        self.get(label, chat_id)
+            .is_ok_and(|s| s.allow_skill_for_chat(key, run))
+    }
+
+    /// A skill switched off, deleted or moved: every chat of every window drops its allowance for
+    /// it (`gone` names the skills), beside the keychain entry's revoke (ADR 2026-12-09).
+    pub fn revoke_skill_allowances(&self, gone: &dyn Fn(&crate::plugin_secrets::SkillRun) -> bool) {
+        for s in self.shared.all() {
+            s.revoke_skill_allowances(gone);
+        }
+    }
+
     /// Live agent processes of a window.
     pub fn live_count(&self, label: &str) -> usize {
         self.shared.live_in_window(label)

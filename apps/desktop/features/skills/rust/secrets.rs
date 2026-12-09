@@ -105,21 +105,54 @@ impl<R: Runtime> Allowances for AppAllow<R> {
     }
 }
 
-/// The allowances as a [`crate::vault_events::Follower`]: a failure is a warning without a path.
-pub struct AllowFollower(pub Arc<dyn Allowances>);
+/// The allowances as a [`crate::vault_events::Follower`]: a failure is a warning without a path. A
+/// skill that moves or is deleted also loses the chats' allowances for it (`drop_chat`: the chat
+/// holds the record by the skill's old key, so it could only go stale).
+/// Drops the chats' allowances for the skill folder `rel` of the vault at `root`.
+pub type DropChat = dyn Fn(&std::path::Path, &str) + Send + Sync;
+
+pub struct AllowFollower {
+    pub allow: Arc<dyn Allowances>,
+    pub drop_chat: Arc<DropChat>,
+}
 
 impl crate::vault_events::Follower for AllowFollower {
     fn moved(&self, root: &std::path::Path, from: &str, to: &str) {
-        if self.0.follow_move(root, from, to).is_err() {
+        (self.drop_chat)(root, from);
+        if self.allow.follow_move(root, from, to).is_err() {
             log::debug!("skills: the allowances were not re-keyed after a move");
         }
     }
 
     fn deleted(&self, root: &std::path::Path, rel: &str) {
-        if self.0.follow_delete(root, rel).is_err() {
+        (self.drop_chat)(root, rel);
+        if self.allow.follow_delete(root, rel).is_err() {
             log::debug!("skills: the allowances were not dropped after a delete");
         }
     }
+}
+
+/// Every chat drops its "Allow for this chat" of the skills `gone` names (a switch off, a delete, a
+/// move: ADR 2026-12-09), beside the keychain entry's revoke. With the agent feature off there are
+/// no chats.
+pub fn drop_chat_allowances<R: Runtime>(
+    app: &AppHandle<R>,
+    gone: &dyn Fn(&crate::plugin_secrets::SkillRun) -> bool,
+) {
+    if let Some(sessions) =
+        crate::features::state_of::<R, crate::agent::session::AgentSessions>(app, "agent")
+    {
+        sessions.revoke_skill_allowances(gone);
+    }
+}
+
+/// `gone` for the skill folder `rel` of the vault at `root` and what is under it.
+pub fn under(
+    root: &std::path::Path,
+    rel: &str,
+) -> impl Fn(&crate::plugin_secrets::SkillRun) -> bool {
+    let (vault, rel) = (super::run_allow::vault_id(root), rel.to_string());
+    move |r| r.vault == vault && crate::vault_events::moved_key(&r.folder, &rel, &rel).is_some()
 }
 
 pub fn allowances_of<R: Runtime>(app: &AppHandle<R>) -> Arc<dyn Allowances> {

@@ -17,6 +17,7 @@ use super::run_allow::{self, Allowances};
 use super::secrets::AgentSecrets;
 use super::trust;
 use crate::agent::skills::{self, DiskSkill};
+use crate::plugin_secrets::SkillRun;
 use crate::pysandbox::grants;
 use crate::skills_run::{self, Script};
 use crate::skills_spec;
@@ -39,7 +40,8 @@ pub struct Env<'a> {
     /// The chat the call comes from (resolved by the app, never taken from the arguments of a
     /// client): a ticket is spent only in the chat whose card approved it.
     pub chat: &'a str,
-    /// How the call reached the socket: the shell route never honours a skill's "Always allow".
+    /// How the call reached the socket: the card says so, and offers "Allow for this chat" on the
+    /// shell (ADR 2026-12-09). A skill's "Always allow" is honoured on every route.
     pub route: crate::ipc::ToolRoute,
     /// The chat's project: a secret granted only to other projects is not stored for this run.
     pub project: &'a Path,
@@ -47,6 +49,9 @@ pub struct Env<'a> {
     /// asked once when a review card that names secrets not stored yet is created, so a skill tool
     /// cannot open cards past the limits of a request card or into a muted chat.
     pub prompt: &'a dyn Fn() -> Result<(), String>,
+    /// The allowance the chat's session holds for the skill at a key ("Allow for this chat", ADR
+    /// 2026-12-09): in memory, never stored, gone with the chat (`ChatHandle::skill_chat_allowance`).
+    pub chat_run: &'a dyn Fn(&str) -> Option<crate::plugin_secrets::SkillRun>,
     /// The call owns the approval it waited for (its second pass, or its continuation): only it
     /// may spend a ticket a waiting call took; any other is told so (`HELD`).
     pub owner: bool,
@@ -629,7 +634,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     };
     // what the user approves, and what the digest covers: the exact bytes of the script, its
     // arguments, the bytes of the files it may read, the secrets it declares and the network, and
-    // whether it came by the shell (its card offers no remember, so it is another review)
+    // whether it came by the shell (its card offers another set of choices, so it is another review)
     let shell = env.route == crate::ipc::ToolRoute::Shell;
     let digest = crate::plugin_store::sha256_hex(
         format!(
@@ -648,19 +653,26 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     held_check(env, root, &digest)?;
     let key = run_allow::key(root, &skill.dir);
     let skill_guarded = skill.guarded();
-    let mut card = trust::needs_card(
-        env.allow,
-        &key,
-        &skill.secrets,
-        &skill.folders,
-        content.as_deref(),
-        env.route,
-    );
-    // a remembered approval holds the real folders and modes the user approved: what the skill
-    // resolves to now must be those (a link re-pointed, a folder allowed sockets since), else a card
-    if card.is_none() && skill_guarded && !record_holds(env, &key, &folders) {
-        card = Some(guarded_reason(&skill));
-    }
+    // a skill that names secrets or folders is approved only by a remembered approval (the keychain's
+    // entry, or the chat's allowance) that holds exactly what it resolves to now (ADR 2026-12-08 and
+    // 2026-12-09): `standing` is the one place that picks it; any other skill by `trust::needs_card`
+    let standing = if skill_guarded {
+        standing(
+            env,
+            &key,
+            (env.chat_run)(&key),
+            &skill,
+            content.as_deref(),
+            &folders,
+        )
+    } else {
+        None
+    };
+    let mut card = if skill_guarded {
+        standing.is_none().then(|| guarded_reason(&skill))
+    } else {
+        trust::needs_card(env.allow, &key, content.as_deref())
+    };
     // the call that waited on a card (or its late continuation) spends that card's own ticket, for
     // the digest as recomputed now: a staged file edited while the card was open makes another
     // digest, so it gets a new card and never the standing allowance. An independent call is
@@ -677,7 +689,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
         }
         spent
     } else {
-        Some(recorded_choice(env, &key, &folders))
+        Some(recorded_choice(standing.as_ref(), &folders))
     };
     if let (None, Some(reason)) = (&choice, card) {
         let guarded_card = reason.guarded();
@@ -700,7 +712,8 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
             run: Some(trust::RunCard::new(reason, env.route, content.as_deref())),
         };
         // what an approval records: for a skill without secrets, the trust of the files this card
-        // shows; for a skill with secrets or folders, the allowance its approval remembers (never on the shell)
+        // shows; for a skill with secrets or folders, the allowance its approval remembers (in the
+        // keychain, or for this chat on the shell)
         let always = preview.run.as_ref().is_some_and(|c| c.always);
         let grant = if guarded_card {
             content.filter(|_| always).map(|h| {
@@ -741,14 +754,29 @@ fn guarded_reason(skill: &DiskSkill) -> trust::CardReason {
     }
 }
 
-/// Does the remembered approval of the skill at `key` hold exactly the folders it resolves to now: the
-/// same real folders, the same sockets, and for each a mode no wider than the skill's (the user
-/// may have chosen read-only for one that asks to write)?
-fn record_holds(env: &Env<'_>, key: &str, folders: &[crate::pysandbox::grants::Folder]) -> bool {
+/// The remembered approval that lets a run of `skill` go ahead with no card: the chat's allowance
+/// or the keychain's entry, whichever approves these files and secrets AND holds exactly the folders
+/// the skill resolves to now (the same real folders, the same sockets, and for each a mode no wider
+/// than the skill's: the user may have chosen read-only for one that asks to write). `None`: a card.
+fn standing(
+    env: &Env<'_>,
+    key: &str,
+    chat_run: Option<SkillRun>,
+    skill: &DiskSkill,
+    content: Option<&str>,
+    folders: &[crate::pysandbox::grants::Folder],
+) -> Option<SkillRun> {
+    let hash = content?;
+    let kept = env.allow.runs().ok().and_then(|mut m| m.remove(key));
+    [chat_run, kept].into_iter().flatten().find(|run| {
+        trust::approves(run, hash, &skill.secrets, !skill.folders.is_empty())
+            && record_holds(run, folders)
+    })
+}
+
+/// Does `run`'s record hold exactly `folders` (see [`standing`])?
+fn record_holds(run: &SkillRun, folders: &[crate::pysandbox::grants::Folder]) -> bool {
     use crate::pysandbox::grants::{Folder, Mode};
-    let Some(run) = env.allow.runs().ok().and_then(|mut m| m.remove(key)) else {
-        return false;
-    };
     let kept: Vec<Folder> = run.folders.iter().map(|k| Folder::from_key(k)).collect();
     kept.len() == folders.len()
         && folders.iter().all(|f| {
@@ -762,17 +790,16 @@ fn record_holds(env: &Env<'_>, key: &str, folders: &[crate::pysandbox::grants::F
         })
 }
 
-/// What an "Always allow" of the skill at `key` holds beyond what the skill declares: the folders
-/// it holds as read-only though the skill declares them with write (the user chose that when they
-/// allowed it), and the folders that had unix sockets allowed when they did (the snapshot). The
-/// record's folders say both.
+/// What a remembered approval holds beyond what the skill declares: the folders it holds as
+/// read-only though the skill declares them with write (the user chose that when they allowed it),
+/// and the folders that had unix sockets allowed when they did (the snapshot). The record's
+/// folders say both. No record (a skill with no secret): nothing.
 fn recorded_choice(
-    env: &Env<'_>,
-    key: &str,
+    run: Option<&SkillRun>,
     folders: &[crate::pysandbox::grants::Folder],
 ) -> super::review::Choice {
     use crate::pysandbox::grants::{Folder, Mode};
-    let Some(run) = env.allow.runs().ok().and_then(|mut m| m.remove(key)) else {
+    let Some(run) = run else {
         return Default::default();
     };
     let kept: Vec<Folder> = run.folders.iter().map(|k| Folder::from_key(k)).collect();
@@ -832,6 +859,8 @@ mod tests {
     use serde_json::json;
     use std::fs;
 
+    type ChatRunFn = dyn Fn(&str) -> Option<crate::plugin_secrets::SkillRun>;
+
     struct Fixture {
         _t: tempfile::TempDir,
         root: std::path::PathBuf,
@@ -841,6 +870,10 @@ mod tests {
         reviews: Reviews,
         secrets: Recording,
         allow: super::super::manifests::WithManifests<crate::plugin_secrets::PluginSecrets>,
+        /// What the chat's session holds ("Allow for this chat"), by the skill's key.
+        chat_held:
+            std::rc::Rc<std::cell::RefCell<BTreeMap<String, crate::plugin_secrets::SkillRun>>>,
+        chat_run: Box<ChatRunFn>,
     }
 
     impl Fixture {
@@ -852,10 +885,14 @@ mod tests {
             for d in [".aws/sso/cache", ".kube"] {
                 fs::create_dir_all(home.path().join(d)).unwrap();
             }
+            let chat_held: std::rc::Rc<std::cell::RefCell<BTreeMap<_, _>>> = Default::default();
+            let held = chat_held.clone();
             Fixture {
                 _t: t,
                 home,
                 root,
+                chat_run: Box::new(move |k| held.borrow().get(k).cloned()),
+                chat_held,
                 reviews: Reviews::default(),
                 secrets: Recording::default(),
                 allow: super::super::manifests::WithManifests::new(
@@ -886,6 +923,7 @@ mod tests {
                 route: crate::ipc::ToolRoute::Agent,
                 project: Path::new("/vault"),
                 prompt: &|| Ok(()),
+                chat_run: &*self.chat_run,
                 owner: false,
                 auto,
                 now: Instant::now(),
@@ -1582,6 +1620,7 @@ mod tests {
                 chat: Some("c1".into()),
                 allow: true,
                 always: remember,
+                for_chat: false,
                 read_only: vec![],
                 offline: false,
             },
@@ -1604,7 +1643,7 @@ mod tests {
         let asked = yes.asked.lock().unwrap().clone();
         assert_eq!(
             asked,
-            ["Allow \"tool\" to use \"API_KEY\" on every run, with any arguments and any vault files, until it changes?"]
+            ["Allow \"tool\" to use \"API_KEY\" on every run, with any arguments and any vault files, until it changes? Programs the agent's shell starts can use it until the skill's files change."]
         );
         // the approved call itself runs on its ticket; then no card, for other arguments and files
         assert!(approved(&f, Agent, run_args("tool")));
@@ -1615,8 +1654,8 @@ mod tests {
         fs::write(f.root.join("two.csv"), "changed\n").unwrap();
         other.files = vec!["two.csv".into()];
         assert!(approved(&f, Agent, other.clone()));
-        // never on the shell route
-        assert!(!approved(&f, Shell, other.clone()));
+        // the shell route honours it too (ADR 2026-12-09)
+        assert!(approved(&f, Shell, other.clone()));
         // a script edited: a card again, whose approval trusts the new files
         let d = f.root.join(".agents/skills/tool");
         fs::write(d.join("scripts/run.py"), "print(2)\n").unwrap();
@@ -1951,7 +1990,7 @@ mod tests {
     }
 
     #[test]
-    fn a_skill_with_secrets_names_them_and_never_offers_to_remember_on_the_shell() {
+    fn a_skill_with_secrets_names_them_and_offers_the_shell_the_chat_and_the_project() {
         use super::super::trust::CardReason;
         use crate::ipc::ToolRoute::{Agent, Shell};
         let f = Fixture::new();
@@ -1963,23 +2002,26 @@ mod tests {
                 names: vec!["API_KEY".into()]
             }
         );
-        assert!(on_agent.always);
+        assert!(on_agent.always && !on_agent.shell && !on_agent.for_chat());
         assert_eq!(
             p.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
             ["scripts/run.py", "SKILL.md"],
             "a card for a skill with secrets shows every file the approval trusts"
         );
         let (_, on_shell) = card_of(&f, decision(&f, Shell, run_args("tool")));
-        assert!(!on_shell.always, "never offered on the shell route");
+        assert!(
+            on_shell.always && on_shell.shell && on_shell.for_chat(),
+            "the shell's card offers the project and the chat (ADR 2026-12-09)"
+        );
         // the trust of its files is no approval of its secrets
         let all = listed(&f.root, Some(f.data.path()), None).unwrap();
         trust::record_folders(&f.allow, &f.root, &all, None);
         assert!(!approved(&f, Agent, run_args("tool")));
-        // the tick on the agent's route keeps the card away there and not on the shell
+        // the tick keeps the card away on both routes
         let o = review_outcome(decision(&f, Agent, run_args("tool")));
         f.allow.allow(&always(&f, &o).unwrap()).unwrap();
         assert!(approved(&f, Agent, run_args("tool")));
-        assert!(!approved(&f, Shell, run_args("tool")));
+        assert!(approved(&f, Shell, run_args("tool")));
         // Settings lists it as an "Always allow"
         let listed_rows = f.allow.list(&f.root).unwrap();
         assert_eq!(listed_rows.len(), 1);
@@ -2678,14 +2720,285 @@ mod tests {
         );
         assert_eq!(card.reason, CardReason::Folders);
         assert!(card.always, "Always allow is offered on the agent's route");
-        // the shell's card has none, like a skill with secrets
+        // the shell's card offers it too, and the chat's (ADR 2026-12-09)
         let (_, shell) = card_of(&f, decision(&f, Shell, run_args("aws")));
-        assert!(!shell.always);
+        assert!(shell.always && shell.for_chat());
         // an approval of the card is for this run only: the next one asks again
         let o = review_outcome(decision(&f, Agent, run_args("aws")));
         approve(&f, &o);
         assert!(approved(&f, Agent, run_args("aws")), "the ticket");
         assert!(!approved(&f, Agent, run_args("aws")), "spent");
+    }
+
+    /// The user answers the card of `o` with "Allow for this chat" (`for_chat`) or "for this
+    /// project" (`!for_chat`) through the app's own answer path (`core::answer_review`).
+    fn answer_with_scope(
+        f: &Fixture,
+        o: &Outcome,
+        for_chat: bool,
+        confirm: &Dialog,
+    ) -> super::super::core::Answered {
+        super::super::core::answer_review(
+            &f.reviews,
+            confirm,
+            &f.allow,
+            &f.root,
+            &super::super::core::ReviewAnswer {
+                id: o.review_id.clone().unwrap(),
+                chat: Some("c1".into()),
+                allow: true,
+                always: !for_chat,
+                for_chat,
+                read_only: vec![],
+                offline: false,
+            },
+            Instant::now(),
+        )
+        .unwrap()
+    }
+
+    /// [`answer_with_scope`], and the chat's session holds what it handed over (the fixture's
+    /// `chat_held`, as `Session::allow_skill_for_chat` would).
+    fn answer_remembering(
+        f: &Fixture,
+        o: &Outcome,
+        for_chat: bool,
+        confirm: &Dialog,
+    ) -> super::super::core::Answered {
+        let answered = answer_with_scope(f, o, for_chat, confirm);
+        if let Some(g) = &answered.chat_grant {
+            f.chat_held
+                .borrow_mut()
+                .insert(g.key.clone(), g.run.clone());
+        }
+        answered
+    }
+
+    #[test]
+    fn allow_for_this_chat_covers_later_shell_runs_of_the_same_skill_only() {
+        use crate::ipc::ToolRoute::{Agent, Shell};
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", SECRETS, "print(1)\n");
+        let o = review_outcome(decision(&f, Shell, run_args("tool")));
+        let yes = dialog(true);
+        let answered = answer_remembering(&f, &o, true, &yes);
+        // held by the chat: nothing in the keychain, nothing "recorded"
+        assert!(answered.chat_grant.is_some() && !answered.recorded);
+        assert!(f.allow.list(&f.root).unwrap().is_empty());
+        let asked = yes.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1);
+        assert!(
+            asked[0].contains("until the chat ends") && asked[0].contains("shell"),
+            "{}",
+            asked[0]
+        );
+        // the answered call runs on its ticket; later runs, other arguments and either route, no card
+        assert!(approved(&f, Shell, run_args("tool")), "the ticket");
+        let mut other = run_args("tool");
+        other.args = vec!["--other".into()];
+        assert!(approved(&f, Shell, other.clone()));
+        assert!(approved(&f, Shell, other.clone()), "every time, not once");
+        assert!(approved(&f, Agent, other.clone()));
+        // the skill changed: asked again, and the old allowance covers nothing of the new files
+        let d = f.root.join(".agents/skills/tool");
+        fs::write(d.join("scripts/run.py"), "print(2)\n").unwrap();
+        assert!(!approved(&f, Shell, other.clone()));
+        // it declares another secret: asked again
+        fs::write(d.join("scripts/run.py"), "print(1)\n").unwrap();
+        assert!(
+            approved(&f, Shell, other.clone()),
+            "back to what was allowed"
+        );
+        skill_with_script(
+            &f,
+            "tool",
+            "metadata:\n  writer-secrets: \"API_KEY OTHER_KEY\"\n",
+            "print(1)\n",
+        );
+        assert!(!approved(&f, Shell, other.clone()));
+        // another chat holds nothing: the fixture's chat is the only one that has it
+        f.chat_held.borrow_mut().clear();
+        skill_with_script(&f, "tool", SECRETS, "print(1)\n");
+        assert!(!approved(&f, Shell, other));
+    }
+
+    #[test]
+    fn allow_for_this_chat_declined_in_the_dialog_is_approved_once_and_held_nowhere() {
+        use crate::ipc::ToolRoute::Shell;
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", SECRETS, "print(1)\n");
+        let o = review_outcome(decision(&f, Shell, run_args("tool")));
+        let answered = answer_remembering(&f, &o, true, &dialog(false));
+        assert!(answered.chat_grant.is_none() && !answered.recorded);
+        assert!(approved(&f, Shell, run_args("tool")), "this once");
+        assert!(!approved(&f, Shell, run_args("tool")), "then asks");
+    }
+
+    #[test]
+    fn allow_for_this_chat_is_only_taken_from_a_card_that_offered_it() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", SECRETS, "print(1)\n");
+        // the agent route's card offers the project, not the chat: a plugin's answer is not heard
+        let o = review_outcome(decision(&f, Agent, run_args("tool")));
+        let yes = dialog(true);
+        let answered = answer_remembering(&f, &o, true, &yes);
+        assert!(answered.chat_grant.is_none());
+        assert!(yes.asked.lock().unwrap().is_empty(), "no dialog either");
+        // a skill without secrets has no chat allowance on the shell either
+        skill_with_script(&f, "plain", "", "print(1)\n");
+        let (_, card) = card_of(
+            &f,
+            decision(&f, crate::ipc::ToolRoute::Shell, run_args("plain")),
+        );
+        assert!(!card.always && !card.for_chat() && card.shell);
+    }
+
+    #[test]
+    fn allow_for_this_project_on_the_shell_names_it_in_the_dialog_and_is_honoured_there() {
+        use crate::ipc::ToolRoute::{Agent, Shell};
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", SECRETS, "print(1)\n");
+        let o = review_outcome(decision(&f, Shell, run_args("tool")));
+        let yes = dialog(true);
+        let answered = answer_remembering(&f, &o, false, &yes);
+        assert!(answered.recorded && answered.chat_grant.is_none());
+        let asked = yes.asked.lock().unwrap().clone();
+        assert!(
+            asked[0].starts_with("Allow \"tool\" to use \"API_KEY\" on every run")
+                && asked[0].contains("shell"),
+            "{}",
+            asked[0]
+        );
+        assert!(approved(&f, Shell, run_args("tool")), "the ticket");
+        // then no card, on either route, until the skill's files change
+        assert!(approved(&f, Shell, run_args("tool")));
+        assert!(approved(&f, Agent, run_args("tool")));
+        fs::write(
+            f.root.join(".agents/skills/tool/scripts/run.py"),
+            "print(2)\n",
+        )
+        .unwrap();
+        assert!(!approved(&f, Shell, run_args("tool")));
+    }
+
+    #[test]
+    fn the_agent_routes_dialog_says_the_shell_can_use_the_allowance_too() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", SECRETS, "print(1)\n");
+        let o = review_outcome(decision(&f, Agent, run_args("tool")));
+        let yes = dialog(true);
+        answer_remembering(&f, &o, false, &yes);
+        // the allowance is honoured on the shell however it was made: the consent says so
+        let notes: serde_json::Value =
+            serde_json::from_str(include_str!("../../../shared/skill-allow-notes.json")).unwrap();
+        assert!(yes.asked.lock().unwrap()[0].ends_with(notes["project"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn the_dialogs_say_what_the_cards_say_from_one_file() {
+        use crate::ipc::ToolRoute::Shell;
+        let notes: serde_json::Value =
+            serde_json::from_str(include_str!("../../../shared/skill-allow-notes.json")).unwrap();
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", SECRETS, "print(1)\n");
+        for (for_chat, key) in [(true, "chat"), (false, "project")] {
+            let o = review_outcome(decision(&f, Shell, run_args("tool")));
+            let yes = dialog(true);
+            answer_remembering(&f, &o, for_chat, &yes);
+            let asked = yes.asked.lock().unwrap()[0].clone();
+            assert!(asked.ends_with(notes[key].as_str().unwrap()), "{asked}");
+            // never "secrets": a folders-only skill is asked with the same words
+            assert!(!notes[key].as_str().unwrap().contains("secret"));
+            // the chat holds nothing now; the answered call spends its ticket
+            f.chat_held.borrow_mut().clear();
+            assert!(approved(&f, Shell, run_args("tool")));
+        }
+    }
+
+    /// ADR 2026-12-09: a skill switched off, deleted or moved takes the chats' allowances for it
+    /// along, in every vault for a global skill; the next run asks.
+    #[test]
+    fn the_lifecycle_predicates_name_the_skills_whose_chat_allowance_goes() {
+        use super::super::secrets::under;
+        let f = Fixture::new();
+        let rec = |root: &Path, folder: &str| {
+            run_allow::guarded_grant(root, folder, "h", &["A".to_string()], &[]).run
+        };
+        let here = rec(&f.root, ".agents/skills/tool");
+        let other_skill = rec(&f.root, ".agents/skills/other");
+        let other_vault = rec(Path::new("/elsewhere"), ".agents/skills/tool");
+        let nested = rec(&f.root, "P/.agents/skills/tool");
+        let gone = under(&f.root, ".agents/skills/tool");
+        assert!(gone(&here));
+        assert!(!gone(&other_skill) && !gone(&other_vault) && !gone(&nested));
+        // a project folder deleted takes its skills
+        assert!(under(&f.root, "P")(&nested));
+        // a global skill's switch matches by folder in every vault (`commands.rs`)
+        let global = ".agents/skills/tool";
+        assert!(here.folder == global && other_vault.folder == global);
+    }
+
+    /// The glue the window's answer runs (`commands.rs`): a real answer's `chat_grant` reaches a live
+    /// session, and the next shell call opens no card; revoking the skill's allowances (a switch
+    /// off, a delete) in every session makes it ask again.
+    #[test]
+    fn a_real_answers_chat_grant_reaches_a_live_session_and_the_next_shell_call_opens_no_card() {
+        use crate::ipc::ToolRoute::Shell;
+        crate::agent::runner_tests::with_live_chat(|sessions, label, chat, session| {
+            let f = Fixture::new();
+            skill_with_script(&f, "tool", SECRETS, "print(1)\n");
+            let o = review_outcome(decision(&f, Shell, run_args("tool")));
+            let answered = answer_with_scope(&f, &o, true, &dialog(true));
+            // the card's ticket is the answered call's; the allowance is for later calls
+            assert!(super::super::core::hold_for_chat(
+                Some(sessions),
+                label,
+                Some(chat),
+                &answered
+            ));
+            let run = |f: &Fixture, owner: bool| {
+                let env = Env {
+                    route: Shell,
+                    owner,
+                    chat_run: &|k| session.skill_chat_allowance(k),
+                    ..f.env(false)
+                };
+                matches!(
+                    handle_run(&env, &f.root, run_args("tool")).unwrap(),
+                    RunDecision::Approved(_)
+                )
+            };
+            // the call that waited on the card spends its ticket; later calls are the allowance's
+            assert!(run(&f, true), "the answered call");
+            let next = |f: &Fixture| run(f, false);
+            assert!(next(&f), "no card for the next shell call");
+            assert!(next(&f), "and the one after");
+            // an answer that made no allowance hands nothing over
+            skill_with_script(&f, "other", SECRETS, "print(2)\n");
+            let o2 = review_outcome(decision(&f, Shell, run_args("other")));
+            let none = answer_with_scope(&f, &o2, false, &dialog(false));
+            assert!(!super::super::core::hold_for_chat(
+                Some(sessions),
+                label,
+                Some(chat),
+                &none
+            ));
+            // switched off (or deleted): every session drops it, and the next call asks
+            sessions.revoke_skill_allowances(&super::super::secrets::under(
+                &f.root,
+                ".agents/skills/tool",
+            ));
+            assert!(!next(&f), "a card again");
+            // a chat that is gone holds nothing
+            assert!(!super::super::core::hold_for_chat(
+                Some(sessions),
+                label,
+                Some("no-such-chat"),
+                &answered
+            ));
+        });
     }
 
     #[test]
@@ -2789,8 +3102,8 @@ mod tests {
             RunDecision::Review(_) => panic!("always allowed"),
         };
         assert_eq!(crate::pysandbox::grants::keys(&a.folders), ["~/.aws"]);
-        // never on the shell
-        assert!(!approved(&f, Shell, run_args("aws")));
+        // on the shell too
+        assert!(approved(&f, Shell, run_args("aws")));
         // another set of folders is another skill to the allowance: it asks again
         for changed in [
             folders("~/.aws\n~/.aws/sso/cache rw"),
@@ -2847,14 +3160,11 @@ mod tests {
         );
 
         // the record itself: the same real folders, sockets and no wider a mode, or it does not hold
-        let key = run_allow::key(&f.root, ".agents/skills/linked");
         let row = |k: &str| Folder::from_key(k);
-        let env = f.env(false);
         let hold = |kept: &[&str], now: &[Folder]| {
             let mut grant = rec.clone();
             grant.run.folders = kept.iter().map(|k| k.to_string()).collect();
-            f.allow.allow(&grant).unwrap();
-            record_holds(&env, &key, now)
+            record_holds(&grant.run, now)
         };
         assert!(hold(&["~/two"], &[row("~/two")]));
         assert!(!hold(&["~/one"], &[row("~/two")]), "another folder");

@@ -16,6 +16,7 @@ import { AgentWaiting } from "@/components/agent-waiting";
 import { CodeText } from "@/components/diff/code-text";
 import { TextDiffView } from "@/components/diff/text-diff-view";
 import { SecretRow } from "@/components/secret-row";
+import { SplitButton } from "@/components/split-button";
 import { FolderGrants, useFolderModes } from "@/components/folder-grants";
 import { onSecretEntryDone } from "@/stores/secrets-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
@@ -31,9 +32,14 @@ import {
   type Preview,
 } from "../ipc";
 import { parseOutcome, scopeOf, type Outcome } from "../lib/outcome";
+import { CHAT_NOTE, PROJECT_NOTE } from "../lib/allow-notes";
 import { isReviewGone } from "../lib/review-errors";
 
 const NO_FOLDERS: Preview["folders"] = [];
+
+const APPROVE = "rounded-md bg-[var(--surface-subtle)] px-2.5 py-1 font-medium";
+// the split half-buttons join into one control by their borders
+const APPROVE_SPLIT = `${APPROVE} border border-[var(--line-subtle)]`;
 
 const PRE =
   "max-h-56 overflow-auto rounded-md bg-[var(--surface-subtle)] px-2 py-1.5 font-mono text-[11.5px] whitespace-pre-wrap break-words";
@@ -45,6 +51,10 @@ const TITLE: Record<string, string> = {
 };
 
 const noop = () => {};
+
+/** What an approval is remembered for: this run only, the skill's current files in this project
+ *  (the keychain, behind the native dialog), or this chat (held in memory). */
+type RememberScope = "once" | "project" | "chat";
 
 /** What the card shows of its files: an update, each changed file as a diff against the disk and
  *  the unchanged ones by name; anything else (a create, a run, a changed file too large to diff)
@@ -156,7 +166,7 @@ function Reason({ name, reason }: { name: string; reason: CardReason }) {
 
 /** The answer as the pane keeps it (one opaque word per wait): what the user chose and whether the
  *  app told the agent. */
-type AnswerKind = "approved" | "once" | "unsaved" | "denied";
+type AnswerKind = "approved" | "once" | "chat" | "unsaved" | "denied";
 const encodeAnswer = (kind: AnswerKind, told: boolean) => (told ? `${kind}:told` : kind);
 function decodeAnswer(answer: string): { kind: AnswerKind; told: boolean } {
   const [kind = "approved", told] = answer.split(":");
@@ -197,7 +207,9 @@ function ReviewCard({
             ? "Allowed once: it could not be saved, so it will ask again."
             : kind === "once"
               ? "Allowed once."
-              : "Approved."}{" "}
+              : kind === "chat"
+                ? "Allowed for this chat."
+                : "Approved."}{" "}
         {told
           ? "The agent was told."
           : kind === "denied"
@@ -339,23 +351,35 @@ function PendingReview({
     }
   }
 
-  async function answer(allow: boolean, remember = false) {
+  async function answer(allow: boolean, scope: RememberScope = "once") {
     if (!preview) return;
+    const remember = scope === "project";
     setBusy(true);
     setError(null);
     try {
-      const { recorded, notSaved, told } = await skillsReviewAnswer({
+      const { recorded, notSaved, forChat, told } = await skillsReviewAnswer({
         id: reviewId,
         chat: chatId,
         allow,
         always: allow && remember,
+        forChat: allow && scope === "chat",
         readOnly: allow ? modes.readOnly : [],
         offline: allow && refuseNetwork,
       });
       // remembering asked and not confirmed in the native dialog: the run is allowed this once
       onAnswer(
         encodeAnswer(
-          !allow ? "denied" : notSaved ? "unsaved" : remember && !recorded ? "once" : "approved",
+          !allow
+            ? "denied"
+            : notSaved
+              ? "unsaved"
+              : scope === "chat"
+                ? forChat
+                  ? "chat"
+                  : "once"
+                : remember && !recorded
+                  ? "once"
+                  : "approved",
           told,
         ),
       );
@@ -476,7 +500,7 @@ function PendingReview({
           </p>
         </div>
       )}
-      {card?.always && (
+      {card?.always && !card.shell && (
         <p data-skill-remember-hint className="text-[11.5px] text-[var(--text-muted)]">
           Approve remembers this skill until its files change. Allow once doesn't.
         </p>
@@ -487,25 +511,51 @@ function PendingReview({
         </p>
       )}
       <div className="flex gap-2">
-        <button
-          type="button"
-          disabled={busy}
-          // on a card that offers it, approving remembers the skill (the native dialog asks)
-          onClick={() => void answer(true, card?.always)}
-          className="rounded-md bg-[var(--surface-subtle)] px-2.5 py-1 font-medium"
-        >
-          Approve
-        </button>
-        {card?.always && (
-          <button
-            type="button"
-            data-skill-allow-once
-            disabled={busy}
+        {card?.shell && card.always ? (
+          // the shell: Approve is this run only; the rest is remembered, and says who can use it
+          <SplitButton
+            data-skill-approve-split
+            label="Approve"
             onClick={() => void answer(true)}
-            className="rounded-md px-2.5 py-1 text-[var(--text-muted)]"
-          >
-            Allow once
-          </button>
+            menuLabel="More ways to allow"
+            disabled={busy}
+            className={APPROVE_SPLIT}
+            items={[
+              {
+                label: "Allow for this chat",
+                onSelect: () => void answer(true, "chat"),
+                note: CHAT_NOTE,
+              },
+              {
+                label: "Allow for this project",
+                onSelect: () => void answer(true, "project"),
+                note: PROJECT_NOTE,
+              },
+            ]}
+          />
+        ) : (
+          <>
+            <button
+              type="button"
+              disabled={busy}
+              // on a card that offers it, approving remembers the skill (the native dialog asks)
+              onClick={() => void answer(true, card?.always ? "project" : "once")}
+              className={APPROVE}
+            >
+              Approve
+            </button>
+            {card?.always && (
+              <button
+                type="button"
+                data-skill-allow-once
+                disabled={busy}
+                onClick={() => void answer(true)}
+                className="rounded-md px-2.5 py-1 text-[var(--text-muted)]"
+              >
+                Allow once
+              </button>
+            )}
+          </>
         )}
         <button
           type="button"

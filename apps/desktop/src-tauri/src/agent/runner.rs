@@ -300,6 +300,17 @@ enum AllowKind {
     Run(RunAllow),
     /// A shell rule (`bash_rules::covered_by`), read by the chat's gate.
     Shell(String),
+    /// A skill's script run (ADR 2026-12-09): the record of the skill's approval (its content hash,
+    /// secrets and folders), held in memory by `key`. The skills feature reads it
+    /// ([`Session::skill_chat_allowance`]) and treats it like the keychain's entry.
+    Skill(SkillAllow),
+}
+
+/// What "Allow for this chat" holds of a skill: its key (vault and folder, hashed) and the approval
+/// record, equal to what the keychain would hold for "Allow for this project".
+struct SkillAllow {
+    key: String,
+    run: crate::plugin_secrets::SkillRun,
 }
 
 /// The request a run's "For this chat" covers: `names` and `folders` sorted and without repeats,
@@ -328,7 +339,7 @@ impl ChatAllow {
     fn run(&self) -> Option<&RunAllow> {
         match &self.kind {
             AllowKind::Run(r) => Some(r),
-            AllowKind::Shell(_) => None,
+            AllowKind::Shell(_) | AllowKind::Skill(_) => None,
         }
     }
 
@@ -2307,12 +2318,21 @@ impl Session {
                     secrets: r.names.clone(),
                     folders: grants::with_read_only(&r.folders, &r.read_only),
                     shell: None,
+                    skill: None,
                 },
                 AllowKind::Shell(rule) => ChatAllowance {
                     id: a.id.clone(),
                     secrets: Vec::new(),
                     folders: Vec::new(),
                     shell: Some(rule.clone()),
+                    skill: None,
+                },
+                AllowKind::Skill(k) => ChatAllowance {
+                    id: a.id.clone(),
+                    secrets: k.run.secrets.clone(),
+                    folders: k.run.folders.iter().map(|f| Folder::from_key(f)).collect(),
+                    shell: None,
+                    skill: Some(k.run.skill_name().to_string()),
                 },
             })
             .collect()
@@ -2326,7 +2346,7 @@ impl Session {
             .iter()
             .filter_map(|a| match &a.kind {
                 AllowKind::Shell(r) => Some(r.clone()),
-                AllowKind::Run(_) => None,
+                AllowKind::Run(_) | AllowKind::Skill(_) => None,
             })
             .collect()
     }
@@ -3524,6 +3544,62 @@ impl Session {
             outcome,
         });
         Ok(())
+    }
+
+    /// "Allow for this chat" of a skill (ADR 2026-12-09): the chat holds `run`, the record of the
+    /// approval, by the skill's `key`, in memory until the chat ends. The skill's earlier allowance
+    /// is replaced (a changed skill is another approval). `false` when the chat is not live.
+    pub(crate) fn allow_skill_for_chat(
+        &self,
+        key: &str,
+        run: &crate::plugin_secrets::SkillRun,
+    ) -> bool {
+        let mut g = self.inner.lock();
+        if g.terminal || g.live_gen.is_none() {
+            return false;
+        }
+        g.chat_allows
+            .retain(|a| !matches!(&a.kind, AllowKind::Skill(k) if k.key == key));
+        g.chat_allows.push(ChatAllow {
+            id: uuid::Uuid::new_v4().to_string(),
+            kind: AllowKind::Skill(SkillAllow {
+                key: key.to_string(),
+                run: run.clone(),
+            }),
+        });
+        self.push_allowances(&g);
+        log::info!(target: "agent", "agent: allowed a skill's run for this chat");
+        true
+    }
+
+    /// Drops the chat's allowances of skills that `gone` names (a skill switched off, deleted or
+    /// moved: its allowance ends with it, like the keychain's entry). The line is told when any went.
+    pub(crate) fn revoke_skill_allowances(
+        &self,
+        gone: &dyn Fn(&crate::plugin_secrets::SkillRun) -> bool,
+    ) {
+        let mut g = self.inner.lock();
+        let before = g.chat_allows.len();
+        g.chat_allows
+            .retain(|a| !matches!(&a.kind, AllowKind::Skill(k) if gone(&k.run)));
+        if g.chat_allows.len() != before {
+            self.push_allowances(&g);
+        }
+    }
+
+    /// The record this chat holds for the skill at `key`, if the user allowed it for the chat.
+    pub(crate) fn skill_chat_allowance(
+        &self,
+        key: &str,
+    ) -> Option<crate::plugin_secrets::SkillRun> {
+        self.inner
+            .lock()
+            .chat_allows
+            .iter()
+            .find_map(|a| match &a.kind {
+                AllowKind::Skill(k) if k.key == key => Some(k.run.clone()),
+                _ => None,
+            })
     }
 
     /// The user's Stop on an allowance line (addendum D7): the next run that names those secrets

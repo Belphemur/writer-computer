@@ -1161,6 +1161,7 @@ describe("the agent's cards", () => {
       chat: "chat-1",
       allow: true,
       always: false,
+      forChat: false,
       readOnly: [],
       offline: false,
     });
@@ -1278,7 +1279,7 @@ describe("the agent's cards", () => {
     });
   });
 
-  it("a changed skill's card says so and offers no remember; a shell secrets card offers none either", async () => {
+  it("a changed skill's card says so and offers no remember; neither does a skill whose files cannot be hashed", async () => {
     const mountRun = async (run: unknown) => {
       ipc.skillsReviewGet.mockResolvedValue({ ...preview, kind: "run", run, args: [] });
       await remount(
@@ -1304,6 +1305,171 @@ describe("the agent's cards", () => {
       "uses your secrets A",
     );
     expect(container.querySelector("[data-skill-allow-once]")).toBeNull();
+  });
+
+  describe("a guarded skill's card that came by the shell (ADR 2026-12-09)", () => {
+    const shellCard = {
+      reason: { kind: "secrets", names: ["JIRA_TOKEN"] },
+      always: true,
+      shell: true,
+    };
+    const mountShell = async () => {
+      ipc.skillsReviewGet.mockResolvedValue({ ...preview, kind: "run", run: shellCard, args: [] });
+      ipc.skillsReviewAnswer.mockResolvedValue({
+        recorded: false,
+        notSaved: false,
+        forChat: false,
+        told: true,
+      });
+      await remount(
+        <PaneCard
+          command="skill_run"
+          input={{}}
+          result={review({ tool: "skill_run" })}
+          chatId="chat-1"
+        />,
+      );
+    };
+    const chevron = () =>
+      container.querySelector<HTMLButtonElement>(
+        "[data-skill-approve-split] [aria-haspopup=menu]",
+      )!;
+    const items = () => [...document.querySelectorAll<HTMLElement>("[role=menuitem]")];
+    const lastAnswer = () => ipc.skillsReviewAnswer.mock.calls.at(-1)![0];
+
+    it("is a split button: Approve is this run only, the dropdown has the chat and the project, and no Allow once button", async () => {
+      await mountShell();
+      expect(container.querySelector("[data-skill-allow-once]")).toBeNull();
+      expect(container.querySelector("[data-skill-remember-hint]")).toBeNull();
+      const approve = [...container.querySelectorAll("button")].find(
+        (b) => b.textContent === "Approve",
+      ) as HTMLButtonElement;
+      await act(async () => approve.click());
+      expect(lastAnswer()).toMatchObject({ allow: true, always: false, forChat: false });
+      expect(container.querySelector("[data-skill-review-done]")!.textContent).toContain(
+        "Approved",
+      );
+    });
+
+    it("the dropdown holds Allow for this chat and Allow for this project, each saying who can use it, by mouse", async () => {
+      await mountShell();
+      expect(items()).toEqual([]);
+      await act(async () => chevron().click());
+      expect(items().map((i) => i.textContent)).toEqual([
+        "Allow for this chat",
+        "Allow for this project",
+      ]);
+      expect(
+        [...document.querySelectorAll("[data-row-menu-note]")].map((n) => n.textContent),
+      ).toEqual([
+        "Programs the agent's shell starts in this chat can use it too.",
+        "Programs the agent's shell starts can use it until the skill's files change.",
+      ]);
+      ipc.skillsReviewAnswer.mockResolvedValue({
+        recorded: false,
+        notSaved: false,
+        forChat: true,
+        told: true,
+      });
+      await act(async () => items()[0]!.click());
+      expect(lastAnswer()).toMatchObject({ allow: true, always: false, forChat: true });
+      expect(container.querySelector("[data-skill-review-done]")!.textContent).toContain(
+        "Allowed for this chat",
+      );
+      // the project: the keychain's allowance, behind the native dialog
+      useCardAnswers.setState({ answers: {} });
+      await mountShell();
+      ipc.skillsReviewAnswer.mockResolvedValue({
+        recorded: true,
+        notSaved: false,
+        forChat: false,
+        told: true,
+      });
+      await act(async () => chevron().click());
+      await act(async () => items()[1]!.click());
+      expect(lastAnswer()).toMatchObject({ allow: true, always: true, forChat: false });
+      expect(container.querySelector("[data-skill-review-done]")!.textContent).toContain(
+        "Approved",
+      );
+    });
+
+    it("says the same on a folders-only skill's card, never 'secrets'", async () => {
+      ipc.skillsReviewGet.mockResolvedValue({
+        ...preview,
+        kind: "run",
+        secrets: [],
+        folders: [folderRow("~/.aws")],
+        run: { reason: { kind: "folders" }, always: true, shell: true },
+        args: [],
+      });
+      await remount(
+        <PaneCard
+          command="skill_run"
+          input={{}}
+          result={review({ tool: "skill_run" })}
+          chatId="chat-1"
+        />,
+      );
+      await act(async () => chevron().click());
+      const notes = [...document.querySelectorAll("[data-row-menu-note]")].map(
+        (n) => n.textContent,
+      );
+      expect(notes).toHaveLength(2);
+      expect(notes.join(" ")).not.toMatch(/secret/i);
+    });
+
+    it("works from the keyboard: the menu takes focus, arrows move it, Enter (a click on the focused item) picks, Escape closes without answering", async () => {
+      await mountShell();
+      ipc.skillsReviewAnswer.mockClear();
+      await act(async () => chevron().click());
+      const key = (el: Element, k: string) =>
+        el.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true }));
+      expect(document.activeElement).toBe(items()[0]);
+      await act(async () => key(document.activeElement!, "Escape"));
+      expect(items()).toEqual([]);
+      expect(ipc.skillsReviewAnswer).not.toHaveBeenCalled();
+      await act(async () => chevron().click());
+      await act(async () => key(document.activeElement!, "ArrowDown"));
+      expect(document.activeElement?.textContent).toContain("Allow for this project");
+      // a button answers Enter with a click
+      await act(async () => (document.activeElement as HTMLElement).click());
+      expect(lastAnswer()).toMatchObject({ allow: true, always: true, forChat: false });
+    });
+
+    it("says it was allowed once when the dialog was declined, and Deny is unchanged", async () => {
+      await mountShell();
+      await act(async () => chevron().click());
+      await act(async () => items()[0]!.click());
+      expect(container.querySelector("[data-skill-review-done]")!.textContent).toContain(
+        "Allowed once",
+      );
+      useCardAnswers.setState({ answers: {} });
+      await mountShell();
+      const deny = [...container.querySelectorAll("button")].find(
+        (b) => b.textContent === "Deny",
+      ) as HTMLButtonElement;
+      await act(async () => deny.click());
+      expect(lastAnswer()).toMatchObject({ allow: false, always: false, forChat: false });
+    });
+
+    it("an unguarded skill's card on the shell is unchanged: no split button", async () => {
+      ipc.skillsReviewGet.mockResolvedValue({
+        ...preview,
+        kind: "run",
+        run: { reason: { kind: "unapproved" }, always: false, shell: true },
+        args: [],
+      });
+      await remount(
+        <PaneCard
+          command="skill_run"
+          input={{}}
+          result={review({ tool: "skill_run" })}
+          chatId="chat-1"
+        />,
+      );
+      expect(container.querySelector("[data-skill-approve-split]")).toBeNull();
+      expect(container.querySelector("[data-skill-allow-once]")).toBeNull();
+    });
   });
 
   it("a skill with folders shows a row for each with its mode, the keys sentence and a remembered approval (ADR 2026-12-04, 2026-12-08)", async () => {

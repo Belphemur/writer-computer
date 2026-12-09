@@ -139,7 +139,7 @@ fn with_env<T>(
     chat: &str,
     route: crate::ipc::ToolRoute,
     project: &Path,
-    prompt: &dyn Fn() -> Result<(), String>,
+    handle: &dyn ChatHandle,
     owner: bool,
     f: impl FnOnce(&Env<'_>) -> T,
 ) -> Result<T, IpcError> {
@@ -158,7 +158,8 @@ fn with_env<T>(
         chat,
         route,
         project,
-        prompt,
+        prompt: &|| handle.count_secret_prompt(),
+        chat_run: &|key| handle.skill_chat_allowance(key),
         owner,
         auto,
         now: Instant::now(),
@@ -324,7 +325,7 @@ fn write(
         &chat,
         route,
         &project,
-        &|| handle.count_secret_prompt(),
+        handle.as_ref(),
         owner,
         |env| write::handle_write(env, &root, w),
     )?
@@ -353,7 +354,7 @@ async fn run(call: Call) -> Result<Value, IpcError> {
 /// `skill_run` for a chat the socket already resolved: what `skills:run` does after it has read
 /// its request, and what a `run_python` call that is a skill's script goes through
 /// (`script.rs`), so the two are one path: the same card, "Always allow" bound to the skill's
-/// hash (never on the shell route), its own secrets only and its own network, and the same wait
+/// hash (the shell route's too, ADR 2026-12-09), its own secrets only and its own network, and the same wait
 /// on the card (approved during it, the run happens here and its report is the answer).
 pub(crate) async fn run_checked(
     host: &Arc<dyn crate::ipc::Host>,
@@ -463,7 +464,7 @@ async fn decide_run(
             &handle.id(),
             route,
             &project,
-            &|| handle.count_secret_prompt(),
+            handle.as_ref(),
             owner,
             |env| write::handle_run(env, &root, run),
         )?

@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Key01Icon } from "@hugeicons/core-free-icons";
 import { answerAgentSecretRun } from "@features/agent/web/hooks/agent-api";
 import type { SecretRunView } from "@features/agent/web/lib/transcript";
-import { NEVER_SEES } from "@/lib/secret-copy";
+import { NEVER_SEES, SHELL_CHAT_NOTE } from "@/lib/secret-copy";
 import { FolderGrants, useFolderModes } from "@/components/folder-grants";
 import { SplitButton } from "@/components/split-button";
 import type { SecretRunAnswer } from "@features/agent/web/lib/events";
@@ -13,10 +13,6 @@ import { CodeBlock } from "./tool-row";
 
 const BUTTON =
   "rounded-md border border-[var(--line-subtle)] px-2.5 py-1 text-[12.5px] hover:bg-[var(--item-hover-bg)] disabled:opacity-50";
-
-/** Under "Allow for this chat" on the shell route only: what the allowance reaches there. */
-export const SHELL_CHAT_NOTE =
-  "Programs the agent's shell starts in this chat can use these secrets too.";
 
 /**
  * Writer's own approval of an online Python run, pinned above the composer: one that uses stored

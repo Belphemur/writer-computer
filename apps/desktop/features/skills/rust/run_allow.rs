@@ -177,7 +177,7 @@ impl Allowances for PluginSecrets {
             .filter(|(_, r)| r.vault == vault)
             .map(|(key, r)| Allowance {
                 key,
-                skill: r.folder.rsplit('/').next().unwrap_or("").to_string(),
+                skill: r.skill_name().to_string(),
                 project: r.project,
                 missing: !root.join(&r.folder).join("SKILL.md").is_file(),
                 // a skill that cannot be read whole has no hash: nothing matches it

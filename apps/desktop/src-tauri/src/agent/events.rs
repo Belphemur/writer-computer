@@ -80,6 +80,10 @@ pub struct ChatAllowance {
     /// The shell rule allowed for this chat, when it is one.
     #[serde(default)]
     pub shell: Option<String>,
+    /// The skill whose script runs are allowed for this chat, when it is one (ADR 2026-12-09): its
+    /// name; the secrets and folders are the skill's.
+    #[serde(default)]
+    pub skill: Option<String>,
     /// The folders of the home folder the allowance covers: the real folder and its mode.
     pub folders: Vec<crate::pysandbox::grants::Folder>,
 }
@@ -1329,6 +1333,7 @@ mod tests {
                     id: "a".into(),
                     secrets: vec!["JIRA_TOKEN".into()],
                     shell: None,
+                    skill: None,
                     folders: vec![crate::pysandbox::grants::Folder::from_key("~/.aws")],
                 }],
             },

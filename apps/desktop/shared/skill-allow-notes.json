@@ -1,0 +1,4 @@
+{
+  "chat": "Programs the agent's shell starts in this chat can use it too.",
+  "project": "Programs the agent's shell starts can use it until the skill's files change."
+}

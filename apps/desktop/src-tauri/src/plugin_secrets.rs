@@ -194,6 +194,13 @@ pub struct SkillRun {
     pub folders: Vec<String>,
 }
 
+impl SkillRun {
+    /// The skill's name: its folder's name.
+    pub fn skill_name(&self) -> &str {
+        self.folder.rsplit('/').next().unwrap_or("")
+    }
+}
+
 pub type SkillRuns = BTreeMap<String, SkillRun>;
 
 /// The most "Always allow" entries kept, outside [`MAX_SECRETS`].

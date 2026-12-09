@@ -301,6 +301,11 @@ pub struct ReviewAnswer {
     /// The approval of a run is to be remembered for the skill's current files (the native dialog
     /// asks); `false` is "Allow once".
     pub always: bool,
+    /// "Allow for this chat" on a run's card that came by the shell (ADR 2026-12-09): the approval
+    /// is held in memory by the chat's session until it ends, never stored (the native dialog
+    /// asks). Ignored when the card did not offer it, and when `always` is set.
+    #[serde(default)]
+    pub for_chat: bool,
     /// The real folders the user made read-only on a run's card, stricter than the skill declares
     /// (anything that is not a folder of the card that asked to write is ignored).
     #[serde(default)]
@@ -320,6 +325,8 @@ pub struct ReviewAnswered {
     /// The user asked to remember it and the allowance could not be saved (the store is full or the
     /// write failed): the run is approved once, and the card says so.
     pub not_saved: bool,
+    /// The approval is held for this chat (declined in the dialog: approved once, `false`).
+    pub for_chat: bool,
     /// The agent of the chat was told what the user chose; `false` when the chat is gone (or the
     /// answer named none), and the user then tells the agent themselves.
     pub told: bool,
@@ -349,6 +356,23 @@ pub fn tell_agent(
     told != Told::Gone
 }
 
+/// Hands an answer's "Allow for this chat" to the chat's live session, before the agent is told (the
+/// call that takes the answer, or its retry, then already finds it). `false` when the answer made
+/// none, or the chat is not live (the run is approved this once).
+pub fn hold_for_chat(
+    sessions: Option<&crate::agent::session::AgentSessions>,
+    label: &str,
+    chat: Option<&str>,
+    answered: &Answered,
+) -> bool {
+    match (&answered.chat_grant, sessions, chat) {
+        (Some(grant), Some(s), Some(chat)) => {
+            s.allow_skill_for_chat(label, chat, &grant.key, &grant.run)
+        }
+        _ => false,
+    }
+}
+
 /// What answering a card did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answered {
@@ -356,6 +380,9 @@ pub struct Answered {
     pub recorded: bool,
     /// Remembering was confirmed and failed to save (see [`ReviewAnswered::not_saved`]).
     pub not_saved: bool,
+    /// "Allow for this chat" was confirmed: the allowance for the chat's session to hold (the
+    /// caller hands it over with [`hold_for_chat`]; nothing is stored).
+    pub chat_grant: Option<super::run_allow::Grant>,
     /// What the agent is told: the tool (`skill_update`) and the skill's name, with the outcome.
     pub note: crate::agent::card_note::CardNote,
 }
@@ -381,13 +408,41 @@ impl std::fmt::Display for AnswerError {
     }
 }
 
+/// What a skill's allowance says about the agent's shell, one sentence per scope, from
+/// `shared/skill-allow-notes.json`: the native dialogs below say it, and the web card says it
+/// under the same choice (`web/lib/allow-notes.ts` reads the file). The file is the one source.
+#[derive(serde::Deserialize)]
+struct AllowNotes {
+    chat: String,
+    project: String,
+}
+
+static ALLOW_NOTES: std::sync::LazyLock<AllowNotes> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../shared/skill-allow-notes.json"))
+        .expect("shared/skill-allow-notes.json")
+});
+
 /// What the native dialog asks before a skill's approval is remembered: the skill and what it
-/// reaches (`secret_confirm::reach`), for every run until its files change (ADR 2026-12-08).
+/// reaches (`secret_confirm::reach`), for every run until its files change (ADR 2026-12-08). Always
+/// says the shell can use it: the allowance is honoured on every route (ADR 2026-12-09), however it
+/// was made.
 fn remember_text(name: &str, reach: &str, online: bool) -> String {
     format!(
-        "Allow \"{name}\" to {} on every run, with any arguments and any vault files, until it changes?{}",
+        "Allow \"{name}\" to {} on every run, with any arguments and any vault files, until it changes?{} {}",
         if reach.is_empty() { "run" } else { reach },
-        if online { " It uses the network." } else { "" }
+        if online { " It uses the network." } else { "" },
+        ALLOW_NOTES.project,
+    )
+}
+
+/// What the native dialog asks before a skill is allowed for this chat: until the chat ends,
+/// nothing stored (ADR 2026-12-09).
+fn chat_text(name: &str, reach: &str, online: bool) -> String {
+    format!(
+        "Allow \"{name}\" to {} on every run in this chat, with any arguments and any vault files, until the chat ends?{} {}",
+        if reach.is_empty() { "run" } else { reach },
+        if online { " It uses the network." } else { "" },
+        ALLOW_NOTES.chat,
     )
 }
 
@@ -414,16 +469,24 @@ pub fn answer_review(
     // a remembered approval outlives the card, and a plugin in the same webview can call this
     // command, so it is confirmed in the native dialog a plugin cannot press (`secret_confirm`);
     // declined, the run is still approved this once
+    let reach = crate::secret_confirm::reach(&shown.secrets, &chosen).join(" and ");
+    let card = shown.run.as_ref();
     let always = a.allow
         && a.always
         && shown.kind == "run"
         && confirm.confirm(
             "Writer skills",
-            &remember_text(
-                &shown.name,
-                &crate::secret_confirm::reach(&shown.secrets, &chosen).join(" and "),
-                shown.online,
-            ),
+            &remember_text(&shown.name, &reach, shown.online),
+        );
+    // "Allow for this chat": only a card that offered it (a guarded run that came by the shell),
+    // and never together with the keychain's; the same native dialog, the allowance held in memory
+    let for_chat = a.allow
+        && a.for_chat
+        && !a.always
+        && card.is_some_and(|c| c.for_chat())
+        && confirm.confirm(
+            "Writer skills",
+            &chat_text(&shown.name, &reach, shown.online),
         );
     // the folders that have unix sockets allowed now, read after the user's native choice of "Allow
     // sockets" (so Allow sockets then Approve is one card): what this approval covers
@@ -433,7 +496,7 @@ pub fn answer_review(
         root,
         a.chat.clone(),
         a.allow,
-        always,
+        always || for_chat,
         now,
         &read_only,
         &sockets,
@@ -441,7 +504,13 @@ pub fn answer_review(
     )?;
     // whether "Always allow" was recorded, for the card to say "Allowed once" when it was not
     let mut not_saved = false;
+    let mut chat_grant = None;
     let recorded = match recorded {
+        // held by the chat's session, never in the keychain
+        Some(grant) if for_chat => {
+            chat_grant = Some(grant);
+            false
+        }
         // the trust an approval records is no choice of the user's: if it cannot be kept (the
         // store is full), the run was still approved and the skill asks once more
         Some(grant) if grant.on_approval => {
@@ -466,6 +535,7 @@ pub fn answer_review(
     Ok(Answered {
         recorded,
         not_saved,
+        chat_grant,
         note: crate::agent::card_note::CardNote::Review {
             tool: shown.tool,
             name: shown.name,
@@ -772,6 +842,7 @@ mod tests {
             chat: Some("c1".into()),
             allow,
             always: false,
+            for_chat: false,
             read_only: vec![],
             offline: false,
         };
@@ -918,6 +989,7 @@ mod tests {
                 chat: Some("c1".into()),
                 allow: allow_it,
                 always: false,
+                for_chat: false,
                 read_only: vec![],
                 offline: false,
             };
@@ -991,6 +1063,7 @@ mod tests {
             chat: Some("c1".into()),
             allow: true,
             always: true,
+            for_chat: false,
             read_only: vec![],
             offline: false,
         };

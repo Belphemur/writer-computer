@@ -207,6 +207,12 @@ pub trait ChatHandle: Send + Sync {
     /// 10 a chat), and is refused with the words the agent reads once the chat is muted or over
     /// them. Counted when the card is created, not at each "Save…" the user presses.
     fn count_secret_prompt(&self) -> Result<(), String>;
+    /// The record of a skill's approval that this chat holds in memory ("Allow for this chat" on the
+    /// skill's card, ADR 2026-12-09), by the skill's key; `None` when the chat holds none. The
+    /// default, for a chat that holds nothing, is `None`.
+    fn skill_chat_allowance(&self, _key: &str) -> Option<crate::plugin_secrets::SkillRun> {
+        None
+    }
     /// Which route the key given to a process of this chat opens, or `None` for a key that is not
     /// the chat's (compared in constant time). The default, for a chat with no key, opens none.
     fn route_of_key(&self, _key: &str) -> Option<ToolRoute> {

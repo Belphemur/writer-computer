@@ -579,6 +579,11 @@ export type ChatAllowance = {
 	secrets: string[],
 	/**  The shell rule allowed for this chat, when it is one. */
 	shell?: string | null,
+	/**
+	 *  The skill whose script runs are allowed for this chat, when it is one (ADR 2026-12-09): its
+	 *  name; the secrets and folders are the skill's.
+	 */
+	skill?: string | null,
 	/**  The folders of the home folder the allowance covers: the real folder and its mode. */
 	folders: Folder[],
 };

@@ -161,7 +161,7 @@ impl DiskSkill {
     }
 
     /// Its run is guarded: it names secrets or folders of the home folder, so no silent trust
-    /// covers it; the user approves the run, or "Always allow"s the skill (never on the shell).
+    /// covers it; the user approves the run, or allows the skill for the chat or the project (ADR 2026-12-09).
     pub fn guarded(&self) -> bool {
         !self.secrets.is_empty() || !self.folders.is_empty()
     }

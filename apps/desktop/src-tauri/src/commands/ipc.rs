@@ -289,6 +289,10 @@ impl crate::ipc::ChatHandle for SessionChat {
         self.0.take_entry_prompt()
     }
 
+    fn skill_chat_allowance(&self, key: &str) -> Option<crate::plugin_secrets::SkillRun> {
+        self.0.skill_chat_allowance(key)
+    }
+
     fn route_of_key(&self, key: &str) -> Option<crate::ipc::ToolRoute> {
         self.0.tool_route(key)
     }

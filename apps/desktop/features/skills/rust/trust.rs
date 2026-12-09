@@ -8,7 +8,8 @@
 //! ([`skills_run::content_hash`]), never the arguments or the files a run reads. There is no second
 //! store, and nothing the agent's shell can write decides trust.
 //!
-//! [`needs_card`] is the one decision, asked by `skill_run` and, through it, by a `run_python` call
+//! [`needs_card`] (a skill with no secret) and `write::standing` (one that names secrets or folders,
+//! through [`approves`]) are the one decision, asked by `skill_run` and, through it, by a `run_python` call
 //! that is a skill's script (`script.rs` hands that call to the same `run_checked`). Trust is
 //! recorded:
 //!
@@ -24,8 +25,10 @@
 //! A skill that declares secrets or folders of the home folder is never trusted silently (a switch
 //! or a save in Writer trusts nothing): its card names them, and only the user's approval of that
 //! card, confirmed in a native dialog, remembers it (ADR 2026-12-08). What is remembered is the
-//! same hash of the skill's files as above, never the run's arguments or files; it is never
-//! honoured on the shell route.
+//! same hash of the skill's files as above, never the run's arguments or files. It is honoured on
+//! every route, the shell's included (ADR 2026-12-09, which reverses D4's "no standing approval on
+//! the shell" for skills at the maintainer's choice). On the shell the card also offers "Allow for
+//! this chat": the same record, held in memory by the chat's session until it ends, never stored.
 
 use super::run_allow::{self, Allowances};
 use super::write::listed;
@@ -59,74 +62,63 @@ impl CardReason {
     }
 }
 
-/// What a run's card says about itself: why it is there and whether approving it is remembered.
+/// What a run's card says about itself: why it is there and what approving it can remember.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RunCard {
     pub reason: CardReason,
-    /// Approving the card can be remembered (the native dialog asks): "Allow once" is its
-    /// alternative. The name is the wire's, from when it was a tick.
+    /// Approving the card can be remembered for the skill's current files (the native dialog asks):
+    /// "Allow once" is its alternative. The name is the wire's, from when it was a tick.
     pub always: bool,
+    /// The call came by the agent's shell: the card also offers "Allow for this chat" and says
+    /// that programs the shell starts can use what is allowed (ADR 2026-12-09).
+    pub shell: bool,
 }
 
 impl RunCard {
     /// A remembered approval is offered for a skill that uses secrets or folders of the home
-    /// folder, whose files can be hashed whole, and never on the shell route (ADR 2026-12-02, D4:
-    /// its key is readable by every process of the agent). An unapproved or changed no-secret skill
-    /// has nothing to choose: approving the card is what trusts it.
+    /// folder and whose files can be hashed whole, on every route. An unapproved or changed
+    /// no-secret skill has nothing to choose: approving the card is what trusts it.
     pub fn new(reason: CardReason, route: ToolRoute, content: Option<&str>) -> RunCard {
-        let always = reason.guarded() && route != ToolRoute::Shell && content.is_some();
-        RunCard { reason, always }
+        RunCard {
+            always: reason.guarded() && content.is_some(),
+            shell: route == ToolRoute::Shell,
+            reason,
+        }
+    }
+
+    /// The card offers "Allow for this chat" (a guarded run that came by the shell).
+    pub fn for_chat(&self) -> bool {
+        self.always && self.shell
     }
 }
 
-/// Does a run of the skill at `key` need the user's card, and why. `content` is
+/// Does `entry` approve a run of a skill whose files hash to `hash` and that declares `secrets`
+/// (and folders, `has_folders`)? An approval is of those very secrets: a plain trust entry (no
+/// secrets, no folders, however it matches the hash) approves nothing that names some. The folders
+/// are held to the record by `write::standing`, which is the one place that picks the record a
+/// guarded run is approved by (the keychain's entry or the chat's allowance).
+pub fn approves(entry: &SkillRun, hash: &str, secrets: &[String], has_folders: bool) -> bool {
+    let (mut a, mut b) = (entry.secrets.clone(), secrets.to_vec());
+    a.sort();
+    b.sort();
+    !hash.is_empty() && entry.hash == hash && a == b && (has_folders || entry.folders.is_empty())
+}
+
+/// Does a run of a skill that names NO secret and no folder need the user's card, and why. A
+/// guarded skill is decided by `write::standing` (it is never trusted silently). `content` is
 /// [`skills_run::content_hash`] of the skill (`None`: the folder cannot be read whole, so nothing
-/// is trusted). One hash for both kinds of skill: the arguments and the files a run reads are
-/// never part of it.
-pub fn needs_card(
-    allow: &dyn Allowances,
-    key: &str,
-    secrets: &[String],
-    folders: &[String],
-    content: Option<&str>,
-    route: ToolRoute,
-) -> Option<CardReason> {
-    let allowed = content.is_some_and(|h| allow.allowed(key, h));
-    if secrets.is_empty() && folders.is_empty() {
-        // nothing secret to guard, so the route does not matter
-        if allowed {
-            return None;
-        }
-        let approved_before = allow.runs().is_ok_and(|r| r.contains_key(key));
-        return Some(if approved_before {
-            CardReason::Changed
-        } else {
-            CardReason::Unapproved
-        });
+/// is trusted). The arguments and the files a run reads are never part of it, and neither is the
+/// route.
+pub fn needs_card(allow: &dyn Allowances, key: &str, content: Option<&str>) -> Option<CardReason> {
+    if content.is_some_and(|h| allow.allowed(key, h)) {
+        return None;
     }
-    // a skill that names secrets or folders is allowed only by the user's confirmed approval of its
-    // files (ADR 2026-12-08), and never on the shell route
-    // only an approval recorded for these very secrets: a plain trust entry (no secrets, no
-    // folders, however it matches the hash) is no approval of a skill that names some. The folders
-    // are held to the record by `write::record_holds`.
-    let approved = allowed
-        && allow.runs().is_ok_and(|r| {
-            r.get(key).is_some_and(|e| {
-                let (mut a, mut b) = (e.secrets.clone(), secrets.to_vec());
-                a.sort();
-                b.sort();
-                a == b && (!folders.is_empty() || e.folders.is_empty())
-            })
-        });
-    (route == ToolRoute::Shell || !approved).then(|| {
-        if secrets.is_empty() {
-            CardReason::Folders
-        } else {
-            CardReason::Secrets {
-                names: secrets.to_vec(),
-            }
-        }
+    let approved_before = allow.runs().is_ok_and(|r| r.contains_key(key));
+    Some(if approved_before {
+        CardReason::Changed
+    } else {
+        CardReason::Unapproved
     })
 }
 
@@ -482,80 +474,64 @@ mod tests {
         let s = store();
         let root = Path::new("/v");
         let key = run_allow::key(root, DIR);
-        for route in [ToolRoute::Agent, ToolRoute::Shell] {
-            assert_eq!(
-                needs_card(&s, &key, &[], &[], Some("c1"), route),
-                Some(CardReason::Unapproved)
-            );
-        }
+        assert_eq!(
+            needs_card(&s, &key, Some("c1")),
+            Some(CardReason::Unapproved)
+        );
         let m: Manifest = [("SKILL.md".to_string(), "d".to_string())].into();
         let g = run_allow::trust_grant(root, DIR, &m);
         s.allow(&g).unwrap();
         let ok = skills_run::content_hash(&m);
-        for route in [ToolRoute::Agent, ToolRoute::Shell] {
-            assert_eq!(needs_card(&s, &key, &[], &[], Some(&ok), route), None);
-            // edited, or a folder that cannot be read whole
-            for now in [Some("c2"), None] {
-                assert_eq!(
-                    needs_card(&s, &key, &[], &[], now, route),
-                    Some(CardReason::Changed)
-                );
-            }
+        assert_eq!(needs_card(&s, &key, Some(&ok)), None);
+        // edited, or a folder that cannot be read whole
+        for now in [Some("c2"), None] {
+            assert_eq!(needs_card(&s, &key, now), Some(CardReason::Changed));
         }
         // an entry of another hash (an earlier Writer's whole-run allowance) is not a trust of the files: one card, then trusted
         let t = store();
         t.allow(&run_allow::grant(root, DIR, "r1", &[])).unwrap();
-        assert_eq!(
-            needs_card(&t, &key, &[], &[], Some("c1"), ToolRoute::Agent),
-            Some(CardReason::Changed)
-        );
+        assert_eq!(needs_card(&t, &key, Some("c1")), Some(CardReason::Changed));
     }
 
     #[test]
-    fn a_skill_with_secrets_asks_with_its_secrets_until_approved_and_never_on_the_shell() {
-        let s = store();
+    fn a_record_approves_a_skill_with_secrets_only_for_its_hash_secrets_and_folders() {
         let root = Path::new("/v");
-        let key = run_allow::key(root, DIR);
         let secrets = names(&["A", "B"]);
-        let reason = || {
-            Some(CardReason::Secrets {
-                names: secrets.clone(),
-            })
-        };
-        let ask = |s: &Store, content: Option<&str>, route| {
-            needs_card(s, &key, &secrets, &[], content, route)
-        };
-        assert_eq!(ask(&s, Some("c1"), ToolRoute::Agent), reason());
-        // the trust of its files (a skill that had no secret) is not an approval of its secrets
-        s.allow(&run_allow::trust_grant(
-            root,
-            DIR,
-            &[("SKILL.md".to_string(), "d".to_string())].into(),
-        ))
-        .unwrap();
-        assert_eq!(ask(&s, Some("c1"), ToolRoute::Agent), reason());
-        // the user's confirmed approval: the hash of the skill's files, whatever the run
-        s.allow(&run_allow::grant(root, DIR, "c1", &secrets))
-            .unwrap();
-        assert_eq!(ask(&s, Some("c1"), ToolRoute::Agent), None);
-        assert_eq!(ask(&s, Some("c1"), ToolRoute::Shell), reason());
-        // the files changed, or cannot be read whole
-        assert_eq!(ask(&s, Some("c2"), ToolRoute::Agent), reason());
-        assert_eq!(ask(&s, None, ToolRoute::Agent), reason());
+        let rec = run_allow::grant(root, DIR, "c1", &secrets).run;
+        // the same files and the same secrets, in any order
+        assert!(approves(&rec, "c1", &names(&["B", "A"]), false));
+        // the files changed, none can be read whole, other or fewer secrets
+        assert!(!approves(&rec, "c2", &secrets, false));
+        assert!(!approves(&rec, "", &secrets, false));
+        assert!(!approves(&rec, "c1", &names(&["A"]), false));
+        assert!(!approves(&rec, "c1", &names(&["A", "B", "C"]), false));
+        // a plain trust entry (no secrets) approves nothing that names some, whatever its hash
+        let plain = run_allow::grant(root, DIR, "c1", &[]).run;
+        assert!(!approves(&plain, "c1", &secrets, false));
+        // an entry with folders approves only a skill that declares folders
+        let mut with_folders = rec.clone();
+        with_folders.folders = names(&["~/.aws"]);
+        assert!(approves(&with_folders, "c1", &secrets, true));
+        assert!(!approves(&with_folders, "c1", &secrets, false));
     }
 
     #[test]
-    fn approving_is_offered_as_remembered_for_secrets_off_the_shell_only() {
+    fn approving_is_offered_as_remembered_on_every_route_and_for_the_chat_on_the_shell() {
         let secrets = CardReason::Secrets {
             names: names(&["A"]),
         };
-        assert!(RunCard::new(secrets.clone(), ToolRoute::Agent, Some("h")).always);
-        assert!(!RunCard::new(secrets.clone(), ToolRoute::Shell, Some("h")).always);
-        assert!(!RunCard::new(secrets, ToolRoute::Agent, None).always);
-        assert!(RunCard::new(CardReason::Folders, ToolRoute::Agent, Some("h")).always);
-        for r in [CardReason::Changed, CardReason::Unapproved] {
-            assert!(!RunCard::new(r, ToolRoute::Agent, Some("h")).always);
+        for route in [ToolRoute::Agent, ToolRoute::Shell] {
+            assert!(RunCard::new(secrets.clone(), route, Some("h")).always);
+            assert!(RunCard::new(CardReason::Folders, route, Some("h")).always);
+            assert!(!RunCard::new(secrets.clone(), route, None).always);
+            for r in [CardReason::Changed, CardReason::Unapproved] {
+                let card = RunCard::new(r, route, Some("h"));
+                assert!(!card.always && !card.for_chat());
+            }
         }
+        assert!(RunCard::new(secrets.clone(), ToolRoute::Shell, Some("h")).for_chat());
+        assert!(!RunCard::new(secrets.clone(), ToolRoute::Agent, Some("h")).for_chat());
+        assert!(!RunCard::new(secrets, ToolRoute::Shell, None).for_chat());
     }
 
     #[test]

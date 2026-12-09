@@ -121,7 +121,15 @@ impl<R: Runtime> Feature<R> for Skills {
         // field), through the one place every per-path store follows a change
         crate::vault_events::follow(
             "skills.allowances",
-            std::sync::Arc::new(secrets::AllowFollower(secrets::allowances_of(app))),
+            std::sync::Arc::new(secrets::AllowFollower {
+                allow: secrets::allowances_of(app),
+                drop_chat: {
+                    let app = app.clone();
+                    std::sync::Arc::new(move |root, rel| {
+                        secrets::drop_chat_allowances(&app, &secrets::under(root, rel))
+                    })
+                },
+            }),
         );
         start_claude_folder(app, scope)?;
         start_trust(app, scope, data_dir.clone())?;

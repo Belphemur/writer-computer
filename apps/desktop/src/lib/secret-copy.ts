@@ -5,6 +5,11 @@
 /** The promise, in these words wherever a value is asked for or a secret is used. */
 export const NEVER_SEES = "The agent never sees this value. Only Writer stores it.";
 
+/** Under "Allow for this chat" on the shell route only: what the allowance reaches there (ADR
+ *  2026-12-02, addendum D7). A skill's card says it with `shared/skill-allow-notes.json`. */
+export const SHELL_CHAT_NOTE =
+  "Programs the agent's shell starts in this chat can use these secrets too.";
+
 /** Under the rows of the folders a run is granted (ADR 2026-12-04): what a grant gives the script. */
 export const FOLDERS_KEYS =
   "The script can read every file in these folders, keys included; Writer can't hide them from its output.";

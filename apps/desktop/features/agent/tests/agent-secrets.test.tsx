@@ -591,6 +591,21 @@ describe("Writer's own approval of an online run", () => {
     expect(hoisted.revoke).toHaveBeenCalledWith("a2");
   });
 
+  it("a skill allowed for this chat is the same line, naming the skill, with the same Stop", async () => {
+    await act(async () =>
+      root.render(
+        <ChatAllowanceLine
+          allowance={{ id: "a3", secrets: ["JIRA_API_TOKEN"], folders: [], skill: "jira-api" }}
+        />,
+      ),
+    );
+    expect($("[data-agent-chat-allowance]")?.textContent).toBe(
+      "jira-api: JIRA_API_TOKEN allowed for this chatStop",
+    );
+    await act(async () => button("Stop").click());
+    expect(hoisted.revoke).toHaveBeenCalledWith("a3");
+  });
+
   it("the line names the folders next to the secrets", async () => {
     await act(async () =>
       root.render(

@@ -490,6 +490,12 @@ export type ReviewAnswer = {
 	 */
 	always: boolean,
 	/**
+	 *  "Allow for this chat" on a run's card that came by the shell (ADR 2026-12-09): the approval
+	 *  is held in memory by the chat's session until it ends, never stored (the native dialog
+	 *  asks). Ignored when the card did not offer it, and when `always` is set.
+	 */
+	forChat?: boolean,
+	/**
 	 *  The real folders the user made read-only on a run's card, stricter than the skill declares
 	 *  (anything that is not a folder of the card that asked to write is ignored).
 	 */
@@ -510,6 +516,8 @@ export type ReviewAnswered = {
 	 *  write failed): the run is approved once, and the card says so.
 	 */
 	notSaved: boolean,
+	/**  The approval is held for this chat (declined in the dialog: approved once, `false`). */
+	forChat: boolean,
 	/**
 	 *  The agent of the chat was told what the user chose; `false` when the chat is gone (or the
 	 *  answer named none), and the user then tells the agent themselves.
@@ -532,14 +540,19 @@ export type ReviewFile = {
 	note: string | null,
 };
 
-/**  What a run's card says about itself: why it is there and whether approving it is remembered. */
+/**  What a run's card says about itself: why it is there and what approving it can remember. */
 export type RunCard = {
 	reason: CardReason,
 	/**
-	 *  Approving the card can be remembered (the native dialog asks): "Allow once" is its
-	 *  alternative. The name is the wire's, from when it was a tick.
+	 *  Approving the card can be remembered for the skill's current files (the native dialog asks):
+	 *  "Allow once" is its alternative. The name is the wire's, from when it was a tick.
 	 */
 	always: boolean,
+	/**
+	 *  The call came by the agent's shell: the card also offers "Allow for this chat" and says
+	 *  that programs the shell starts can use what is allowed (ADR 2026-12-09).
+	 */
+	shell: boolean,
 };
 
 export type Severity = 

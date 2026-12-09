@@ -47,7 +47,7 @@ pub mod route_memory;
 pub mod route_probe;
 pub mod runner;
 #[cfg(all(test, unix))]
-mod runner_tests;
+pub(crate) mod runner_tests;
 pub mod session;
 pub mod shell_gate;
 pub mod shell_readonly;

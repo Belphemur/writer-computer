@@ -211,6 +211,10 @@ pub async fn skills_set_enabled<R: Runtime>(
         let root = root.ok();
         return blocking(move || {
             skills_state::set_global(&data, &name, on).map_err(AppError::Io)?;
+            if !on {
+                // the chats' allowances for a global skill are in every vault
+                secrets::drop_chat_allowances(&app, &|r| r.folder == dir);
+            }
             if let Some(root) = root {
                 let home = crate::plugin_env::home_dir();
                 trust::switched(
@@ -245,6 +249,9 @@ pub async fn skills_set_enabled<R: Runtime>(
     blocking(move || {
         vault_ops::confine(&root, &dir).map_err(|e| invalid(e.to_string()))?;
         skills_state::set_vault(&root, &dir, on).map_err(AppError::Io)?;
+        if !on {
+            secrets::drop_chat_allowances(&app, &secrets::under(&root, &dir));
+        }
         let home = crate::plugin_env::home_dir();
         trust::switched(
             allow.as_ref(),
@@ -274,6 +281,7 @@ pub async fn skills_delete<R: Runtime>(
         // the folder's own entry goes to the trash: a skill that is a link costs the link only
         skills_store::delete(&root, &dir, |p| trash::delete(p).map_err(|e| e.to_string()))
             .map_err(|e| invalid(e.to_string()))?;
+        secrets::drop_chat_allowances(&app, &secrets::under(&root, &dir));
         skills_state::forget_vault(&root, &dir).map_err(AppError::Io)
     })
     .await
@@ -425,6 +433,10 @@ pub async fn skills_review_answer<R: Runtime>(
         // tell)
         let sessions =
             crate::features::state_of::<R, crate::agent::session::AgentSessions>(&app, "agent");
+        // "Allow for this chat": the chat's session holds it before the agent hears the answer, so
+        // the call that takes it (or its retry) already finds it. A chat that ended holds nothing:
+        // the run is approved this once
+        let for_chat = core::hold_for_chat(sessions.as_deref(), &label, chat.as_deref(), &answered);
         let told = core::tell_agent(
             sessions.as_deref(),
             &label,
@@ -436,6 +448,7 @@ pub async fn skills_review_answer<R: Runtime>(
         Ok(core::ReviewAnswered {
             recorded: answered.recorded,
             not_saved: answered.not_saved,
+            for_chat,
             told,
         })
     })

@@ -5305,6 +5305,24 @@ fn next_allowances(h: &mut Harness) -> Vec<(String, Vec<String>)> {
     }
 }
 
+/// A live, idle chat for the tests of other modules that must reach a real session (the skills'
+/// glue test): `f(sessions, window label, chat id, session)`.
+pub(crate) fn with_live_chat(
+    f: impl FnOnce(&AgentSessions, &str, &str, &Arc<super::runner::Session>),
+) {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    f(&h.sessions, "w", CHAT, &session);
+}
+
+/// The rows of the next allowance line, whole.
+fn next_rows(h: &mut Harness) -> Vec<crate::agent::events::ChatAllowance> {
+    match h.next(CHAT, "chat-secret-allowances", allowances_event) {
+        AgentEvent::ChatSecretAllowances { allowances } => allowances,
+        _ => unreachable!(),
+    }
+}
+
 /// A chat whose first turn is over (the answer's note then goes as a message of its own).
 fn idle_session(h: &mut Harness) -> Arc<super::runner::Session> {
     let session = started_session(h);
@@ -5481,6 +5499,69 @@ fn allow_for_this_chat_survives_a_reload_and_ends_with_stop_or_the_chat() {
     h.sessions.close("w", CHAT).unwrap();
     assert!(next_allowances(&mut h).is_empty());
     assert!(session.approve_run(&jira, "d", observed()).is_err());
+}
+
+/// "Allow for this chat" of a skill (ADR 2026-12-09): the chat's session holds the record by the
+/// skill's key, shows it as a line that names the skill, replaces it when the skill is allowed again,
+/// and it ends with Stop and with the chat. Another chat holds nothing.
+#[test]
+fn a_skills_chat_allowance_is_held_by_this_chat_only_and_ends_with_stop_or_the_chat() {
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    let record = |hash: &str| crate::plugin_secrets::SkillRun {
+        hash: hash.into(),
+        vault: "v".into(),
+        project: String::new(),
+        folder: ".agents/skills/jira-api".into(),
+        secrets: vec!["JIRA_API_TOKEN".into()],
+        folders: vec!["~/.aws".into()],
+    };
+    assert!(session.skill_chat_allowance("k").is_none());
+    assert!(session.allow_skill_for_chat("k", &record("h1")));
+    assert_eq!(session.skill_chat_allowance("k"), Some(record("h1")));
+    assert!(session.skill_chat_allowance("other-skill").is_none());
+    let line = next_rows(&mut h);
+    assert_eq!(line.len(), 1);
+    assert_eq!(line[0].skill.as_deref(), Some("jira-api"));
+    assert_eq!(line[0].secrets, ["JIRA_API_TOKEN"]);
+    assert_eq!(line[0].folders.len(), 1);
+    assert!(line[0].shell.is_none());
+    // allowed again (the skill changed): one line, the newest record
+    assert!(session.allow_skill_for_chat("k", &record("h2")));
+    assert_eq!(session.skill_chat_allowance("k"), Some(record("h2")));
+    let line = next_rows(&mut h);
+    assert_eq!(line.len(), 1);
+    // another chat holds nothing
+    h.start(OTHER_CHAT);
+    let other = h.sessions.by_chat(OTHER_CHAT).unwrap();
+    assert!(other.skill_chat_allowance("k").is_none());
+    // a skill switched off or deleted takes its allowance, and the line says so; another's stays
+    let mut other_skill = record("h1");
+    other_skill.folder = ".agents/skills/other".into();
+    assert!(session.allow_skill_for_chat("k2", &other_skill));
+    next_rows(&mut h);
+    h.sessions
+        .revoke_skill_allowances(&|r| r.skill_name() == "jira-api");
+    let line = next_rows(&mut h);
+    assert_eq!(line.len(), 1);
+    assert_eq!(line[0].skill.as_deref(), Some("other"));
+    assert!(session.skill_chat_allowance("k").is_none());
+    assert!(session.skill_chat_allowance("k2").is_some());
+    // Stop ends it
+    h.sessions
+        .revoke_chat_allow("w", CHAT, &line[0].id)
+        .unwrap();
+    assert!(next_allowances(&mut h).is_empty());
+    assert!(session.skill_chat_allowance("k2").is_none());
+    assert!(session.allow_skill_for_chat("k", &record("h2")));
+    next_rows(&mut h);
+    // the chat's end ends it, and a chat that is gone holds none
+    assert!(session.allow_skill_for_chat("k", &record("h3")));
+    next_allowances(&mut h);
+    h.sessions.close("w", CHAT).unwrap();
+    assert!(next_allowances(&mut h).is_empty());
+    assert!(session.skill_chat_allowance("k").is_none());
+    assert!(!session.allow_skill_for_chat("k", &record("h4")));
 }
 
 /// A project's folder move closes its chats (`stop_idle_in`), which ends their allowances; a
