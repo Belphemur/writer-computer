@@ -9,6 +9,9 @@
 #   bash scripts/rebuild.sh --bundles app   pass an explicit --bundles list through to tauri
 #   bash scripts/rebuild.sh --updater    keep updater artifacts (needs TAURI_SIGNING_PRIVATE_KEY)
 #
+# After a release build that made a .deb, the pacman package is rebuilt too when makepkg is
+# installed (scripts/release.mjs pacman, the one recipe in packaging/arch/PKGBUILD.in).
+#
 # Artifacts land under apps/desktop/src-tauri/target/{debug,release}/bundle/; the bare binary is
 # apps/desktop/src-tauri/target/{debug,release}/writer-desktop.
 set -euo pipefail
@@ -21,7 +24,7 @@ BUNDLES=""
 UPDATER=0
 
 usage() {
-  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -93,5 +96,25 @@ else
 fi
 vp exec tauri build "${BUNDLE_ARGS[@]}" "${CONFIG_ARGS[@]}"
 
+# The pacman package is the .deb repacked (scripts/release.mjs pacman), never a second build:
+# rebuild it when this build made a .deb (the default bundle set, or an explicit list with deb in
+# it). Without makepkg (Arch) it is skipped rather than pulling the archlinux image through Docker
+# on an everyday local build.
+BUNDLE_DIR="${CARGO_TARGET_DIR:-$DESKTOP_DIR/src-tauri/target}/release/bundle"
+DEB_BUNDLED=1
+if [ -n "$BUNDLES" ] && [[ ",$BUNDLES," != *",deb,"* ]]; then
+  DEB_BUNDLED=0
+fi
+if [ "$DEB_BUNDLED" = 1 ] && compgen -G "$BUNDLE_DIR/deb/*.deb" >/dev/null; then
+  echo
+  if command -v makepkg >/dev/null; then
+    echo "==> pacman package (scripts/release.mjs pacman)"
+    node "$ROOT_DIR/scripts/release.mjs" pacman
+  else
+    echo "==> pacman package skipped: makepkg not installed"
+    echo "    build it with: node scripts/release.mjs pacman   (uses Docker)"
+  fi
+fi
+
 echo
-echo "built: $DESKTOP_DIR/src-tauri/target/release/bundle"
+echo "built: $BUNDLE_DIR"
