@@ -5,7 +5,7 @@ description: Draw or update a diagram of how systems connect (an architecture, a
 
 # Diagram how systems connect
 
-The commands and the spec fields are in the `writer-excalidraw` skill; this is the workflow around them. Search with the `search`, `search_context` and `graph_*` tools (or the commands `writer search` and `writer graph:*` when no tools are offered).
+The commands and the spec fields are in the `writer-excalidraw` skill; this is the workflow around them. Search with the `search`, `search_context`, `graph_neighbors` and `graph_backlinks` tools (or the commands `writer search`, `writer graph:neighbors` and `writer graph:backlinks` when no tools are offered).
 
 ## Where it goes
 

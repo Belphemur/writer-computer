@@ -659,6 +659,18 @@ impl MapState {
     /// The rows of a codemode call's `metadata.toolCalls` that are not shown yet, finished where
     /// their status says so.
     fn show_rows(&mut self, exec: &str, calls: &[Value], out: &mut Mapped) {
+        self.show_rows_with(exec, calls, &[], out);
+    }
+
+    /// `outputs` is the script's result, one entry per row, when it is already known (the final
+    /// success); progress calls pass none and use only what the row itself carries.
+    fn show_rows_with(
+        &mut self,
+        exec: &str,
+        calls: &[Value],
+        outputs: &[String],
+        out: &mut Mapped,
+    ) {
         let Some((name, message)) = self.calls.get(exec).cloned() else {
             return;
         };
@@ -699,9 +711,14 @@ impl MapState {
             if status != "running" && !status.is_empty() && !row.finished {
                 row.finished = true;
                 row.failed = matches!(status, "error" | "failed" | "denied");
+                let output = outputs
+                    .get(n)
+                    .filter(|text| !text.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| row_result(entry));
                 out.events.push(AgentEvent::ToolCallFinished {
                     tool_call_id: row.id.clone(),
-                    output: row_result(entry),
+                    output,
                     is_error: row.failed,
                     outcome: if row.failed {
                         ToolOutcome::Error
@@ -725,25 +742,27 @@ impl MapState {
         content: &str,
         out: &mut Mapped,
     ) {
-        if let Some(calls) = metadata.get("toolCalls").and_then(Value::as_array) {
-            self.show_rows(exec, calls, out);
-        }
         let outputs = row_outputs(content);
-        for (n, row) in self.rows.remove(exec).into_iter().flatten().enumerate() {
-            let output = outputs.get(n).cloned().unwrap_or_default();
-            if !row.finished || !output.is_empty() {
-                out.events.push(AgentEvent::ToolCallFinished {
-                    tool_call_id: row.id,
-                    output,
-                    is_error: row.failed || (failed && !row.finished),
-                    outcome: if row.failed || (failed && !row.finished) {
-                        ToolOutcome::Error
-                    } else {
-                        ToolOutcome::Ok
-                    },
-                    truncated: false,
-                });
+        if let Some(calls) = metadata.get("toolCalls").and_then(Value::as_array) {
+            self.show_rows_with(exec, calls, &outputs, out);
+        }
+        for row in self.rows.remove(exec).into_iter().flatten() {
+            // a row progress already finished keeps its one finish event; OpenCode puts that
+            // call's result in the script's aggregate output, not on its own row
+            if row.finished {
+                continue;
             }
+            out.events.push(AgentEvent::ToolCallFinished {
+                tool_call_id: row.id,
+                output: String::new(),
+                is_error: failed,
+                outcome: if failed {
+                    ToolOutcome::Error
+                } else {
+                    ToolOutcome::Ok
+                },
+                truncated: false,
+            });
         }
     }
 
