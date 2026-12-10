@@ -165,6 +165,7 @@ export function FolderGrants({
  */
 function VaultWrites({ rows, modes }: { rows: readonly FolderRow[]; modes?: FolderModes }) {
   if (rows.length === 0) return null;
+  const writes = rows.some((r) => (modes ? modes.modeOf(r) : r.mode) === "readWrite");
   return (
     <div
       data-vault-writes
@@ -191,9 +192,11 @@ function VaultWrites({ rows, modes }: { rows: readonly FolderRow[]; modes?: Fold
           </li>
         ))}
       </ul>
-      <p data-vault-writes-allows className="mt-1 text-[12px] font-medium">
-        {VAULT_WRITES_ALLOWS}
-      </p>
+      {writes && (
+        <p data-vault-writes-allows className="mt-1 text-[12px] font-medium">
+          {VAULT_WRITES_ALLOWS}
+        </p>
+      )}
     </div>
   );
 }

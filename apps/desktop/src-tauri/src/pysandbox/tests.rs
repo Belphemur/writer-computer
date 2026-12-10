@@ -1218,6 +1218,8 @@ mod fake {
         .unwrap();
         assert!(r.timed_out && !r.succeeded());
         assert!(r.render().starts_with("timed out after 1 s"));
+        // no vault grant was asked for: no "vault writes" line, however the run ended
+        assert!(r.writes.is_none() && !r.render().contains("vault writes"));
         assert!(t.elapsed() < Duration::from_secs(15));
         let pid: i32 = fs::read_to_string(&pid_file)
             .unwrap()
@@ -1756,7 +1758,8 @@ attempt("write-real-vault", lambda: open({real:?}, "w").write("x"))
         let code = r#"
 import os
 print("count", len(os.listdir("vault/Notes")))
-print("obsidian", os.path.exists("vault/.obsidian"))
+# a hidden folder is covered, not removed: at most an empty folder is there (bubblewrap's tmpfs)
+print("obsidian", os.listdir("vault/.obsidian") if os.path.isdir("vault/.obsidian") else [])
 open("vault/Reports/a.md", "a").write("+")
 open("vault/Notes/n1.md", "w").write("SCRATCH")
 open("vault/Notes/new.md", "w").write("SCRATCH")
@@ -1771,7 +1774,7 @@ shutil.rmtree("vault/Notes/sub")
         let r = run(&ctx, &req).unwrap();
         assert!(r.succeeded(), "{}", r.render());
         assert!(r.stdout.contains("count 701"), "{}", r.stdout);
-        assert!(r.stdout.contains("obsidian False"), "{}", r.stdout);
+        assert!(r.stdout.contains("obsidian []"), "{}", r.stdout);
         // the approved path persisted
         assert_eq!(
             fs::read_to_string(rig.vault.join("Reports/a.md")).unwrap(),

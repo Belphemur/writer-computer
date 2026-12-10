@@ -71,10 +71,6 @@ pub struct Limits {
     pub memory: u64,
     /// The largest file the script can write.
     pub file: u64,
-    /// The most bytes and files of the vault paths a run may write that are staged for it (the
-    /// copy-back's caps, `writeback`). What a run only reads is mounted, with no limit.
-    pub stage_bytes: u64,
-    pub stage_files: usize,
     /// The most kept environments and the most bytes they take (least recently used go first).
     pub max_envs: usize,
     pub max_env_bytes: u64,
@@ -89,8 +85,6 @@ impl Default for Limits {
             max_out: 64 * 1024,
             memory: 4 << 30,
             file: 256 << 20,
-            stage_bytes: writeback::MAX_BYTES,
-            stage_files: writeback::MAX_FILES,
             max_envs: 8,
             max_env_bytes: 2 << 30,
             env_grace: Duration::from_secs(60),

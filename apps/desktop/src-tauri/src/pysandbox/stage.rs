@@ -4,7 +4,7 @@
 //! copied into `vault/` inside it, read-only: the script sees a copy at a relative path, never the
 //! vault itself, so no vault path or sibling file is reachable and nothing it does reaches a note.
 
-use super::{Error, Limits};
+use super::Error;
 use crate::fs_entry::{self, EntryKind};
 use crate::vault_ops;
 use std::collections::HashSet;
@@ -61,16 +61,19 @@ fn make_private(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// The folder the run folders of this boot are made in: `<base>/runs/<boot>`, canonical. Every other
-/// folder of `<base>/runs` is the run folders of an earlier boot (or of the layout before this one)
-/// and is deleted, so a crash or a restart never leaves a script's files behind (ADR 2026-12-10, 3).
-/// `boot` is [`super::boot::id`]; where it is unknown the folder is `unknown` and only the age sweep
-/// ([`sweep`]) clears it.
-pub fn runs_dir(base: &Path, boot: Option<&str>) -> Result<PathBuf, Error> {
-    let parent = base.join("runs");
-    fs::create_dir_all(&parent).map_err(Error::from)?;
-    let name: String = boot
-        .unwrap_or("unknown")
+/// The folder the run folders of this boot are made in: `<base>/runs/<boot>`, canonical (`kind`
+/// `runs`); the same for a run's overlay layers (`layers`). Made, never swept here: the folders of
+/// another boot are deleted by [`sweep_old_boots`] at startup only, so a boot id that changed under
+/// a live run can never remove its folder (ADR 2026-12-10, 3). `boot` is [`super::boot::id`]; where
+/// it is unknown the folder is `unknown` and only the age sweep ([`sweep`]) clears it.
+pub fn boot_dir(base: &Path, kind: &str, boot: Option<&str>) -> Result<PathBuf, Error> {
+    let dir = base.join(kind).join(boot_name(boot));
+    fs::create_dir_all(&dir).map_err(Error::from)?;
+    dir.canonicalize().map_err(Error::from)
+}
+
+fn boot_name(boot: Option<&str>) -> String {
+    boot.unwrap_or("unknown")
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
@@ -79,20 +82,29 @@ pub fn runs_dir(base: &Path, boot: Option<&str>) -> Result<PathBuf, Error> {
                 '_'
             }
         })
-        .collect();
-    for e in fs::read_dir(&parent).map_err(Error::from)?.flatten() {
-        if e.file_name().to_string_lossy() != name {
-            let p = e.path();
-            let _ = if e.file_type().is_ok_and(|t| t.is_dir()) {
-                fs::remove_dir_all(p)
-            } else {
-                fs::remove_file(p)
-            };
+        .collect()
+}
+
+/// At startup: every folder of `<base>/runs` and `<base>/layers` that is not this boot's (an earlier
+/// boot's, or the layout before this one) is deleted, so a crash or a restart never leaves a
+/// script's files, or the vault data of an overlay's upper layer, behind.
+pub fn sweep_old_boots(base: &Path, boot: Option<&str>) {
+    let keep = boot_name(boot);
+    for kind in ["runs", "layers"] {
+        let Ok(entries) = fs::read_dir(base.join(kind)) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            if e.file_name().to_string_lossy() != keep {
+                let p = e.path();
+                let _ = if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    fs::remove_dir_all(p)
+                } else {
+                    fs::remove_file(p)
+                };
+            }
         }
     }
-    let dir = parent.join(&name);
-    fs::create_dir_all(&dir).map_err(Error::from)?;
-    dir.canonicalize().map_err(Error::from)
 }
 
 /// Removes the entries of `runs` that `only` names and that are older than `max_age`: what a run that was killed
@@ -162,16 +174,13 @@ pub fn empty_dir(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// What staging counts against the limits.
-struct Budget<'a> {
-    limits: &'a Limits,
-    bytes: u64,
-    files: usize,
-    /// Clone instead of copy (the copy-on-write layer): where it goes and what each source was.
-    clone: Option<CloneLog>,
+/// What staging does: copy, or clone, and note what each source looked like.
+struct Staging {
+    /// Where it goes and what each source was; `None`: a plain copy that records nothing.
+    log: Option<CloneLog>,
 }
 
-/// What cloning a tree into `dest` saw of the vault: each source's size and time when it was cloned,
+/// What staging a tree into `dest` saw of the vault: each source's size and time when it was taken,
 /// the state the copy-back compares the vault with to find a conflict.
 struct CloneLog {
     /// Clone (blocks shared), else copy.
@@ -180,33 +189,24 @@ struct CloneLog {
     start: super::writeback::MetaTree,
 }
 
-impl Budget<'_> {
-    fn take(&mut self, bytes: u64) -> Result<(), Error> {
-        self.bytes += bytes;
-        self.files += 1;
-        if self.bytes > self.limits.stage_bytes || self.files > self.limits.stage_files {
-            return Err(Error::BadFile(format!(
-                "the listed files are too large for a run (at most {} MiB and {} files); list fewer",
-                self.limits.stage_bytes >> 20,
-                self.limits.stage_files
-            )));
-        }
-        Ok(())
-    }
-}
-
-/// The vault's own rule for what is not a file of the vault (hidden folders, the ignored list,
-/// `node_modules`: `code_files::rel_is_visible`) and its secret names; a script never gets either.
-fn shared(rel: &Path) -> bool {
+/// The one rule for what a script is shown of the vault, for explicit inputs, the mask over a folder
+/// and the clone alike: the vault's own rule for what is not a file of it (hidden folders, the
+/// ignored list, `node_modules`: `code_files::rel_is_visible`), no secret name on any component, and
+/// never a protected folder (`.agents/skills` among them, which the sidebar shows when "show agent
+/// folders" is on: that is a display choice, not a license to read).
+pub fn sandbox_visible(rel: &Path) -> bool {
     crate::code_files::rel_is_visible(rel)
         && !rel
-            .file_name()
-            .is_some_and(|n| crate::code_files::is_secret_name(&n.to_string_lossy()))
+            .components()
+            .any(|c| crate::code_files::is_secret_name(&c.as_os_str().to_string_lossy()))
+        && crate::vault_ops::rel_allowed(&rel.to_string_lossy(), &super::grants::VAULT_PROTECTED)
 }
 
-fn copy_file(src: &Path, dst: &Path, budget: &mut Budget, writable: bool) -> Result<(), Error> {
-    let len = fs::metadata(src).map_err(Error::from)?.len();
-    budget.take(len)?;
+fn shared(rel: &Path) -> bool {
+    sandbox_visible(rel)
+}
+
+fn copy_file(src: &Path, dst: &Path, budget: &mut Staging, writable: bool) -> Result<(), Error> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(Error::from)?;
     }
@@ -214,7 +214,7 @@ fn copy_file(src: &Path, dst: &Path, budget: &mut Budget, writable: bool) -> Res
     if dst.symlink_metadata().is_ok() {
         fs::remove_file(dst).map_err(Error::from)?;
     }
-    if let Some(log) = &mut budget.clone {
+    if let Some(log) = &mut budget.log {
         let seen = super::writeback::meta_of(src).map_err(Error::from)?;
         if log.cow {
             clone_file(src, dst).map_err(Error::from)?;
@@ -245,7 +245,7 @@ fn copy_dir(
     real: &Path,
     dst: &Path,
     root: &Path,
-    budget: &mut Budget,
+    budget: &mut Staging,
     seen: &mut HashSet<PathBuf>,
     writable: bool,
 ) -> Result<(), Error> {
@@ -253,7 +253,6 @@ fn copy_dir(
     if !seen.insert(real.to_path_buf()) {
         return Ok(());
     }
-    budget.take(0)?;
     let mut entries: Vec<_> = fs::read_dir(real).map_err(Error::from)?.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
@@ -292,17 +291,34 @@ pub struct WriteGrant {
     pub rel: String,
     /// A folder (or a folder to create); else one file.
     pub dir: bool,
+    /// Paths inside a folder the user made read-only though the folder is writable: never covered.
+    pub except: Vec<String>,
 }
 
 impl WriteGrant {
+    pub fn new(rel: impl Into<String>, dir: bool) -> WriteGrant {
+        WriteGrant {
+            rel: rel.into(),
+            dir,
+            except: Vec::new(),
+        }
+    }
+
     /// Does this grant cover the vault-relative file `rel`?
     pub fn covers(&self, rel: &str) -> bool {
-        if self.dir {
+        let inside = if self.dir {
             rel.strip_prefix(&self.rel)
                 .is_some_and(|rest| rest.starts_with('/'))
         } else {
             rel == self.rel
-        }
+        };
+        inside
+            && !self.except.iter().any(|e| {
+                rel == e
+                    || rel
+                        .strip_prefix(e.as_str())
+                        .is_some_and(|r| r.starts_with('/'))
+            })
     }
 }
 
@@ -319,15 +335,6 @@ pub fn stage_writable(
     stage_paths(root, dest, &paths, false)
 }
 
-/// No limit on what staging copies: the caps are on what a run WRITES back, not on what it sees.
-fn unlimited() -> Limits {
-    Limits {
-        stage_bytes: u64::MAX,
-        stage_files: usize::MAX,
-        ..Limits::default()
-    }
-}
-
 /// The vault paths (`rel`, a folder?; `""` the whole vault) copied, or cloned (`cow`), into `dest`
 /// with the visibility rules of [`shared`]: a folder that does not exist yet is made empty, the
 /// folder a new file goes in is made. Returns what each source looked like when it was taken.
@@ -337,12 +344,8 @@ fn stage_paths(
     paths: &[(String, bool)],
     cow: bool,
 ) -> Result<super::writeback::MetaTree, Error> {
-    let limits = unlimited();
-    let mut budget = Budget {
-        limits: &limits,
-        bytes: 0,
-        files: 0,
-        clone: Some(CloneLog {
+    let mut budget = Staging {
+        log: Some(CloneLog {
             cow,
             dest: dest.to_path_buf(),
             start: Default::default(),
@@ -371,7 +374,7 @@ fn stage_paths(
             }
         }
     }
-    Ok(budget.clone.map(|l| l.start).unwrap_or_default())
+    Ok(budget.log.map(|l| l.start).unwrap_or_default())
 }
 
 /// `clonefile(2)`: a copy that shares its blocks with the source until either is written. Only
@@ -499,8 +502,7 @@ fn hidden_in_vault(root: &Path, dir: &Path) -> Result<Vec<super::grants::Hidden>
             let path = e.path();
             let kind = e.file_type().map_err(|_| "unreadable".to_string())?;
             let rel = path.strip_prefix(root).unwrap_or(&path);
-            let secret = crate::code_files::is_secret_name(&e.file_name().to_string_lossy());
-            if secret || !crate::code_files::rel_is_visible(rel) {
+            if !sandbox_visible(rel) {
                 out.push(super::grants::Hidden {
                     dir: kind.is_dir(),
                     path,
@@ -549,16 +551,31 @@ pub fn link_mounts(
     writes: &[WriteGrant],
     copy_files: bool,
 ) -> Result<(), Error> {
-    for m in mounts {
+    // a file that a folder mount above it, or a staged copy, already provides is not placed again:
+    // a copy made through a folder's link would unlink the real vault file, and one made over a
+    // staged copy would replace the writable file with a read-only one
+    let provided = |m: &Mount| {
+        let under = |parent: &str| {
+            parent.is_empty()
+                || m.rel
+                    .strip_prefix(parent)
+                    .is_some_and(|r| r.starts_with('/'))
+        };
+        mounts
+            .iter()
+            .any(|o| !o.file && o.rel != m.rel && under(&o.rel))
+            || writes
+                .iter()
+                .any(|w| w.rel == m.rel || (w.dir && under(&w.rel)))
+    };
+    for m in mounts.iter().filter(|m| !(m.file && provided(m))) {
         if m.file && copy_files {
-            let limits = unlimited();
-            let mut b = Budget {
-                limits: &limits,
-                bytes: 0,
-                files: 0,
-                clone: None,
-            };
-            copy_file(&m.real, &vault_dir.join(&m.rel), &mut b, false)?;
+            copy_file(
+                &m.real,
+                &vault_dir.join(&m.rel),
+                &mut Staging { log: None },
+                false,
+            )?;
         } else {
             place(&m.real, &vault_dir.join(&m.rel), &m.rel, m, writes)?;
         }
@@ -681,10 +698,7 @@ mod tests {
     fn a_staged_copy_is_never_linked_over_and_a_folder_above_it_is_filled_entry_by_entry() {
         let (_v, root) = vault();
         let dest = tempfile::tempdir().unwrap();
-        let writes = [WriteGrant {
-            rel: "data/sub".into(),
-            dir: true,
-        }];
+        let writes = [WriteGrant::new("data/sub", true)];
         stage_writable(&root, dest.path(), &writes).unwrap();
         let m = mounts(&root, &["/".into()]).unwrap();
         link_mounts(dest.path(), &m, &writes, false).unwrap();
@@ -749,26 +763,78 @@ mod tests {
     }
 
     #[test]
-    fn run_folders_of_an_earlier_boot_are_deleted_and_this_boots_are_kept() {
+    fn the_folders_of_an_earlier_boot_go_at_startup_and_a_changed_id_never_removes_a_live_run() {
         let d = tempfile::tempdir().unwrap();
         let base = d.path().canonicalize().unwrap();
-        let first = runs_dir(&base, Some("boot-1")).unwrap();
+        let first = boot_dir(&base, "runs", Some("boot-1")).unwrap();
+        let layers = boot_dir(&base, "layers", Some("boot-1")).unwrap();
         let work = Work::create(&first).unwrap();
-        let kept = work.dir.clone();
-        // the same boot: nothing goes
-        assert_eq!(runs_dir(&base, Some("boot-1")).unwrap(), first);
-        assert!(kept.is_dir());
         // a legacy run folder sits beside the boot folders
         fs::create_dir_all(base.join("runs/legacy-run")).unwrap();
-        // a restart: the earlier boot's folders (and the legacy one) are gone
-        let second = runs_dir(&base, Some("boot-2")).unwrap();
+        // the id moved under a live run: making this boot's folder removes nothing
+        let second = boot_dir(&base, "runs", Some("boot-2")).unwrap();
         assert_ne!(first, second);
-        assert!(!kept.exists() && !first.exists() && !base.join("runs/legacy-run").exists());
+        assert!(work.dir.is_dir() && base.join("runs/legacy-run").is_dir());
+        // a start of the app: only the current boot's folders stay
+        sweep_old_boots(&base, Some("boot-2"));
+        assert!(!work.dir.exists() && !first.exists() && !layers.exists());
+        assert!(!base.join("runs/legacy-run").exists() && second.is_dir());
         std::mem::forget(work);
         // an unknown boot is a folder of its own, a name from outside never leaves the folder
-        assert!(runs_dir(&base, None).unwrap().ends_with("unknown"));
-        assert!(runs_dir(&base, Some("../x"))
+        assert!(boot_dir(&base, "runs", None).unwrap().ends_with("unknown"));
+        assert!(boot_dir(&base, "runs", Some("../x"))
             .unwrap()
             .starts_with(base.join("runs")));
+    }
+
+    #[test]
+    fn a_file_named_with_its_folder_is_not_copied_through_the_folders_link_in_either_order() {
+        let (_d, root) = vault();
+        for inputs in [["data", "data/a.csv"], ["data/a.csv", "data"]] {
+            let dest = tempfile::tempdir().unwrap();
+            let m = mounts(&root, &inputs.map(String::from)).unwrap();
+            // a sandbox that cannot mount one file (Landlock) copies it: not over the folder's link
+            link_mounts(dest.path(), &m, &[], true).unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join("data/a.csv")).unwrap(),
+                "x,y\n1,2\n"
+            );
+            assert_eq!(
+                fs::read_to_string(dest.path().join("data/a.csv")).unwrap(),
+                "x,y\n1,2\n",
+                "{inputs:?}"
+            );
+            assert!(dest.path().join("data/sub/b.txt").exists(), "{inputs:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_also_read_keeps_its_writable_staged_copy() {
+        let (_d, root) = vault();
+        let dest = tempfile::tempdir().unwrap();
+        let writes = [WriteGrant::new("data/a.csv", false)];
+        stage_writable(&root, dest.path(), &writes).unwrap();
+        let m = mounts(&root, &["data/a.csv".into()]).unwrap();
+        link_mounts(dest.path(), &m, &writes, true).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dest.path().join("data/a.csv"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o200, 0o200, "still writable");
+    }
+
+    #[test]
+    fn the_sandbox_never_shows_a_protected_folder_whatever_the_sidebar_shows() {
+        for hidden in [
+            ".agents/skills/x/SKILL.md",
+            ".claude/skills/x/SKILL.md",
+            ".obsidian/app.json",
+            "Notes/.env",
+            "Notes/credentials.md",
+        ] {
+            assert!(!sandbox_visible(Path::new(hidden)), "{hidden}");
+        }
+        assert!(sandbox_visible(Path::new("Notes/a.md")));
     }
 }

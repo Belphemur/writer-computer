@@ -428,22 +428,31 @@ pub fn with_read_only(rows: &[Folder], read_only: &[String]) -> Vec<Folder> {
 
 /// The lines of a skill's `metadata.writer-files` with what the user chose on its card: a line that
 /// asked to write and whose real folder (`rows`, resolved from the same lines) is in `read_only`
-/// becomes read-only. Never wider than the lines were; a line no row names stays as it was.
+/// becomes read-only. Never wider than the lines were; a line no row names stays as it was. A vault
+/// path has no read-only line (a vault path in `writer-files` is a write grant: what a skill only
+/// reads is named in `files=` of the run), so one made read-only is left out, and a folder is the same
+/// with or without its trailing slash.
 pub fn downgraded_lines(lines: &[String], rows: &[Folder], read_only: &[String]) -> Vec<String> {
+    let same = |a: &str, b: &str| a.trim_end_matches('/') == b.trim_end_matches('/');
     lines
         .iter()
-        .map(|l| match parse_line(l) {
+        .filter_map(|l| match parse_line(l) {
             Ok(g) if g.mode == Mode::ReadWrite => {
                 let chosen = rows
                     .iter()
-                    .any(|r| r.line().rel == g.rel && read_only.contains(&r.folder));
-                GrantLine {
-                    rel: g.rel.clone(),
-                    mode: if chosen { Mode::Read } else { g.mode },
+                    .any(|r| same(&r.line().rel, &g.rel) && read_only.contains(&r.folder));
+                if g.root() == Root::Vault {
+                    return (!chosen).then(|| l.clone());
                 }
-                .text()
+                Some(
+                    GrantLine {
+                        rel: g.rel.clone(),
+                        mode: if chosen { Mode::Read } else { g.mode },
+                    }
+                    .text(),
+                )
             }
-            _ => l.clone(),
+            _ => Some(l.clone()),
         })
         .collect()
 }
@@ -720,16 +729,16 @@ fn parse_home(path: &str, mode: Mode) -> Result<GrantLine, String> {
     Ok(GrantLine { rel, mode })
 }
 
-/// A vault path: relative, plain components, nothing protected, hidden or secret-named, never the
-/// vault itself. A trailing `/` says the path is a folder (kept, so a folder that does not exist
-/// yet is created empty); without it a path that does not exist is a file to create.
 /// A character that would let a path read as another in a card or a dialog: controls (a newline, a
 /// NUL) and the bidirectional marks and isolates.
-fn is_unsafe_char(c: char) -> bool {
+pub(super) fn is_unsafe_char(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
+/// A vault path: relative, plain components, nothing protected, hidden or secret-named, never the
+/// vault itself. A trailing `/` says the path is a folder (kept, so a folder that does not exist
+/// yet is created empty); without it a path that does not exist is a file to create.
 fn parse_vault(path: &str, mode: Mode) -> Result<GrantLine, String> {
     let folder = path.ends_with('/');
     let mut comps: Vec<&str> = Vec::new();
@@ -1206,6 +1215,23 @@ impl Resolver {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_vault_row_chosen_read_only_is_left_out_with_or_without_its_slash() {
+        let lines = vec!["Reports/ rw".to_string(), "Notes/q.md rw".to_string()];
+        let rows = vec![
+            Folder::from_key("vault:Reports/ rw"),
+            Folder::from_key("vault:Notes/q.md rw"),
+        ];
+        // nothing chosen: unchanged
+        assert_eq!(downgraded_lines(&lines, &rows, &[]), lines);
+        for chosen in ["vault:Reports/", "vault:Reports"] {
+            let mut rows = rows.clone();
+            rows[0].folder = chosen.to_string();
+            let out = downgraded_lines(&lines, &rows, &[chosen.to_string()]);
+            assert_eq!(out, vec!["Notes/q.md rw".to_string()], "{chosen}");
+        }
+    }
 
     #[test]
     fn a_vault_write_line_parses_and_everything_absolute_or_protected_is_refused() {

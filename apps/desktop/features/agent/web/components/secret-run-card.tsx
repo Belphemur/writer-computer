@@ -84,7 +84,7 @@ export function SecretRunCard({ run, waiting = false }: { run: SecretRunView; wa
             </>
           ) : run.online ? (
             "Run uses the network"
-          ) : run.folders.some(isVaultRow) ? (
+          ) : run.folders.some((r) => isVaultRow(r) && modes.modeOf(r) === "readWrite") ? (
             VAULT_WRITES_CARD_TITLE
           ) : (
             "Run reads your folders"

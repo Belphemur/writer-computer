@@ -1,4 +1,4 @@
-//! This machine's boot identity: Linux `boot_id`, macOS `kern.boottime`. A run folder is made under
+//! This machine's boot identity: Linux `boot_id`, macOS `kern.bootsessionuuid`. A run folder is made under
 //! a folder named for it, so a restart makes every earlier run folder dead (ADR 2026-12-10, 3).
 
 #[cfg(target_os = "linux")]
@@ -9,28 +9,45 @@ pub fn id() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// `kern.bootsessionuuid`: a string that names the boot and, unlike `kern.bootsessionuuid`, does not move
+/// when the clock is stepped (NTP, sleep and wake).
 #[cfg(target_os = "macos")]
 pub fn id() -> Option<String> {
-    let name = std::ffi::CString::new("kern.boottime").ok()?;
-    let mut tv = libc::timeval {
-        tv_sec: 0,
-        tv_usec: 0,
-    };
-    let mut len = std::mem::size_of::<libc::timeval>();
-    // SAFETY: the pointer and length describe the `timeval` we own.
+    let name = std::ffi::CString::new("kern.bootsessionuuid").ok()?;
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    // SAFETY: the pointer and length describe the buffer we own.
     let ok = unsafe {
         libc::sysctlbyname(
             name.as_ptr(),
-            (&mut tv as *mut libc::timeval).cast(),
+            buf.as_mut_ptr().cast(),
             &mut len,
             std::ptr::null_mut(),
             0,
         )
     };
-    (ok == 0).then(|| format!("{}.{}", tv.tv_sec, tv.tv_usec))
+    if ok != 0 || len == 0 {
+        return None;
+    }
+    let text = std::str::from_utf8(&buf[..len.min(buf.len())]).ok()?;
+    let text = text.trim_end_matches('\0').trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn id() -> Option<String> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn this_machine_has_a_stable_boot_id() {
+        // two reads agree, and a boot id is a short plain name
+        let (a, b) = (super::id(), super::id());
+        assert_eq!(a, b);
+        if let Some(id) = a {
+            assert!(!id.is_empty() && id.len() < 64, "{id}");
+        }
+    }
 }

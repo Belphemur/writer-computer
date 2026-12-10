@@ -86,6 +86,20 @@ describe("vault writes on a card", () => {
     expect(readOnly).toEqual(["vault:Reports/"]);
   });
 
+  it("drops the writes sentence once every vault row is made read-only", async () => {
+    await act(async () => root.render(<Card />));
+    expect(container.querySelector("[data-vault-writes-allows]")).not.toBeNull();
+    for (const r of container.querySelectorAll("[data-vault-write]")) {
+      await act(async () =>
+        r.querySelector<HTMLButtonElement>('[data-folder-mode-option="read"]')!.click(),
+      );
+      // one row still writes until the last is changed
+      const left = container.querySelector("[data-vault-writes-allows]");
+      if (r.nextElementSibling) expect(left).not.toBeNull();
+    }
+    expect(container.querySelector("[data-vault-writes-allows]")).toBeNull();
+  });
+
   it("says the same words as the native dialogs and names write rows in lists", () => {
     expect(vaultWrite.dialogClause).toContain("{paths}");
     expect(isVaultRow(ROWS[1]!)).toBe(true);

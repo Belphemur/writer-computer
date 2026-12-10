@@ -241,12 +241,7 @@ mod tests {
     fn an_overlay_is_for_folders_and_clones_and_mounts_are_as_offered() {
         let dir = [mount("Notes", false)];
         let file = [mount("a.md", true)];
-        let w = |dir: bool| {
-            [WriteGrant {
-                rel: "Reports".into(),
-                dir,
-            }]
-        };
+        let w = |dir: bool| [WriteGrant::new("Reports", dir)];
         assert_eq!(possible(Layer::Overlay, &dir, &w(true)), Layer::Overlay);
         assert_eq!(possible(Layer::Overlay, &file, &w(true)), Layer::Mounts);
         assert_eq!(possible(Layer::Overlay, &dir, &w(false)), Layer::Mounts);

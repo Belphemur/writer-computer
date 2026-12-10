@@ -220,25 +220,57 @@ fn link_grants(_: &Work, _: &[Grant]) -> Result<(), Error> {
 /// read and write after the user's choices; else every vault row (all are staged writable, a row the
 /// user made read-only is simply never applied).
 fn vault_grants(grants: &[Grant], writable_only: bool) -> Vec<stage::WriteGrant> {
-    grants
+    let rel_of = |g: &Grant| {
+        g.line
+            .rel
+            .strip_prefix(grants::VAULT_PREFIX)
+            .unwrap_or(&g.line.rel)
+            .trim_end_matches('/')
+            .to_string()
+    };
+    let vault: Vec<&Grant> = grants
         .iter()
-        .filter(|g| g.root() == grants::Root::Vault && (!writable_only || g.writable()))
-        .map(|g| stage::WriteGrant {
-            rel: g
-                .line
-                .rel
-                .strip_prefix(grants::VAULT_PREFIX)
-                .unwrap_or(&g.line.rel)
-                .trim_end_matches('/')
-                .to_string(),
-            dir: !g.file,
+        .filter(|g| g.root() == grants::Root::Vault)
+        .collect();
+    // a row the user made read-only inside a folder that stays writable is carved out of it
+    let read_only: Vec<String> = vault
+        .iter()
+        .filter(|g| !g.writable())
+        .map(|g| rel_of(g))
+        .collect();
+    vault
+        .into_iter()
+        .filter(|g| !writable_only || g.writable())
+        .map(|g| {
+            let rel = rel_of(g);
+            let mut grant = stage::WriteGrant::new(rel.clone(), !g.file);
+            if writable_only {
+                grant.except = read_only
+                    .iter()
+                    .filter(|r| {
+                        r.strip_prefix(rel.as_str())
+                            .is_some_and(|x| x.starts_with('/'))
+                    })
+                    .cloned()
+                    .collect();
+            }
+            grant
         })
         .collect()
 }
 
-/// Did the script end by itself (an exit code, not a timeout or a kill)?
-fn ended_by_itself(done: &Finished) -> bool {
-    !(done.timed_out || done.output.code.is_none())
+/// Did the script end by itself (an exit code, not a timeout or a kill)? Bubblewrap reports a child
+/// that a signal killed as the ordinary exit code `128 + signal`, which a script's own `exit(137)`
+/// cannot be told from: under it, a code that high is not taken as an ending by itself.
+fn ended_by_itself(done: &Finished, wrapper_hides_signals: bool) -> bool {
+    applies(done.timed_out, done.output.code, wrapper_hides_signals)
+}
+
+fn applies(timed_out: bool, code: Option<i32>, wrapper_hides_signals: bool) -> bool {
+    match code {
+        Some(c) => !timed_out && !(wrapper_hides_signals && c > 128),
+        None => false,
+    }
 }
 
 /// A read mount as the sandbox binds it: read-only at its real path, with what the vault hides
@@ -707,8 +739,10 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     let base = ctx.data_dir.join("python");
     fs::create_dir_all(&base).map_err(Error::from)?;
     let base = base.canonicalize().map_err(Error::from)?;
-    let runs = stage::runs_dir(&base, ctx.boot.as_deref())?;
+    let runs = stage::boot_dir(&base, "runs", ctx.boot.as_deref())?;
+    let layers = stage::boot_dir(&base, "layers", ctx.boot.as_deref())?;
     stage::sweep(&runs, Duration::from_secs(3600), |_| true);
+    stage::sweep(&layers, Duration::from_secs(3600), |_| true);
     stage::sweep(
         &base.join("envs"),
         ctx.limits.install_timeout,
@@ -845,7 +879,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             ctx.sandbox,
             &ctx.vault_root,
             &work,
-            &base.join("layers"),
+            &layers,
             &mounts,
             &write_rows,
         )? {
@@ -854,9 +888,18 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                 // no layer here: the written paths are staged (copied, no limit) and the rest is
                 // mounted read-only; the copy-back compares the staged tree with how it began
                 let start = stage::stage_writable(&ctx.vault_root, &work.vault(), &write_rows)?;
-                stage::link_mounts(&work.vault(), &mounts, &write_rows, landlock)?;
+                // what the vault hides is looked at again now, not as it was before the approval
+                // and the install: a secret-named file made meanwhile is hidden too
+                let fresh = stage::mounts(&ctx.vault_root, &req.files)?;
+                if stage::mounts_digest(&fresh) != stage::mounts_digest(&mounts) {
+                    return Err(Error::BadFile(
+                        "the files this run reads changed after they were approved; ask again"
+                            .into(),
+                    ));
+                }
+                stage::link_mounts(&work.vault(), &fresh, &write_rows, landlock)?;
                 again.extend(
-                    mounts
+                    fresh
                         .iter()
                         .filter(|m| !(m.file && landlock))
                         .map(mount_grant),
@@ -922,15 +965,21 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         let duration = started.elapsed();
         // copy-back (docs/decisions/2026-12-10-let-a-skill-script-or-a-python-run-write-to-the-vault-by-copy-back-and-to-tmp.md): only a run that ended by itself, any exit code, applies
         // anything; a timeout or a kill applies nothing
-        let writes = Some(if ended_by_itself(&done) {
-            active.finish(&ctx.vault_root, &work, &write_grants, &|paths| {
-                if let Some(a) = ctx.secrets {
-                    a.before_vault_writes(paths);
-                }
-            })
+        let writes = if ended_by_itself(&done, binds_tmp) {
+            Some(
+                active
+                    .finish(&ctx.vault_root, &work, &write_grants, &|paths| {
+                        if let Some(a) = ctx.secrets {
+                            a.before_vault_writes(paths);
+                        }
+                    })
+                    .scrubbed(&|t| scrub.text(t)),
+            )
         } else {
-            super::writeback::WriteReport::nothing(super::writeback::TIMED_OUT)
-        });
+            // a run that had no vault path to write has nothing to say about the vault
+            (!write_grants.is_empty())
+                .then(|| super::writeback::WriteReport::nothing(super::writeback::TIMED_OUT))
+        };
         log::info!(
         "python run: sandbox={} toolchain={} deps={} files={} secrets={} grants={} writable_grants={} exit={:?} timed_out={} ms={}",
         ctx.sandbox.name(),
@@ -972,4 +1021,20 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         })
     };
     launch().map_err(|e| e.scrubbed(&scrub))
+}
+
+#[cfg(test)]
+mod applies_tests {
+    use super::applies;
+
+    #[test]
+    fn only_a_real_exit_code_is_an_ending_by_itself() {
+        assert!(applies(false, Some(0), false));
+        assert!(applies(false, Some(137), false));
+        // bubblewrap reports a killed child as 128 + signal: not an ending by itself
+        assert!(!applies(false, Some(137), true));
+        assert!(applies(false, Some(3), true));
+        assert!(!applies(true, Some(0), false));
+        assert!(!applies(false, None, false));
+    }
 }
