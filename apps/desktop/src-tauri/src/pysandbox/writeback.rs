@@ -209,6 +209,8 @@ pub fn overlay_changes(upper: &Path, at: &str, start: &MetaTree) -> Result<Layer
     walk(upper, &mut |rel, path, m| {
         let name = join(&rel);
         if m.file_type().is_symlink() {
+            // the name is taken, so an original of it is kept, never reported as deleted
+            seen.insert(name.clone());
             refused.push((name, A_LINK.into()));
             false
         } else if whiteout(path, m) {
@@ -345,6 +347,8 @@ pub struct WriteReport {
 }
 
 /// Why a change outside the granted paths is thrown away, and what the agent does about it.
+/// Why a path was refused when the Changes card could not keep what it held.
+pub const NO_UNDO: &str = "its previous version could not be kept for Undo";
 pub const NOT_APPROVED: &str = "not approved for writing";
 pub const DISCARD_NOTE: &str = "Only the vault paths approved with ` rw` persist; every other change was discarded. To keep one, ask the user to approve that path for writing.";
 
@@ -565,7 +569,7 @@ pub fn apply(
     grants: &[WriteGrant],
     before: &Tree,
     after: &Tree,
-    will_write: &dyn Fn(&[String]),
+    will_write: &dyn Fn(&[String]) -> Vec<String>,
 ) -> WriteReport {
     apply_with(
         root,
@@ -584,7 +588,7 @@ pub fn apply_with(
     grants: &[WriteGrant],
     before: &Tree,
     after: &Tree,
-    will_write: &dyn Fn(&[String]),
+    will_write: &dyn Fn(&[String]) -> Vec<String>,
 ) -> WriteReport {
     let d = diff(before, after);
     let mut report = WriteReport::default();
@@ -616,7 +620,7 @@ pub fn finish(
     grants: &[WriteGrant],
     (changes, refused): LayerChanges,
     start: &dyn Fn(&str) -> Option<Meta>,
-    will_write: &dyn Fn(&[String]),
+    will_write: &dyn Fn(&[String]) -> Vec<String>,
 ) -> WriteReport {
     let mut report = WriteReport::default();
     let todo = judge(root, grants, changes, refused, &mut report);
@@ -715,7 +719,7 @@ fn commit(
     todo: Vec<(String, Kind)>,
     before: &Tree,
     after: &Tree,
-    will_write: &dyn Fn(&[String]),
+    will_write: &dyn Fn(&[String]) -> Vec<String>,
     report: &mut WriteReport,
 ) {
     let hash_in = |t: &Tree, rel: &str| match t.get(rel) {
@@ -739,8 +743,14 @@ fn commit(
     if apply_now.is_empty() {
         return;
     }
-    will_write(&apply_now.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>());
+    // the Changes card keeps what each file held; one it could not keep (over its budget, or not
+    // text) would have no Undo, so it is not written
+    let unkept = will_write(&apply_now.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>());
     for (rel, kind) in apply_now {
+        if unkept.contains(&rel) {
+            report.refused.push((rel, NO_UNDO.into()));
+            continue;
+        }
         // confined again right before the write, and never through a link, whatever happened
         // between the first check and now (including during `will_write`)
         let abs = match vault_ops::confine_with(root, &rel, &super::grants::VAULT_PROTECTED) {
@@ -821,7 +831,7 @@ mod tests {
 
     fn run(v: &V, grants: &[WriteGrant], before: &Tree) -> WriteReport {
         let after = snapshot(&v.staged).unwrap();
-        apply(&v.root, &v.staged, grants, before, &after, &|_| {})
+        apply(&v.root, &v.staged, grants, before, &after, &|_| Vec::new())
     }
 
     #[test]
@@ -973,6 +983,28 @@ mod tests {
     }
 
     #[test]
+    fn a_path_the_changes_card_could_not_keep_is_refused_and_the_rest_is_written() {
+        let v = vault();
+        let g = [dir("Reports")];
+        let before = stage_all(&v, &g);
+        fs::write(v.staged.join("Reports/a.md"), "A2").unwrap();
+        fs::remove_file(v.staged.join("Reports/b.md")).ok();
+        let after = snapshot(&v.staged).unwrap();
+        let r = apply(&v.root, &v.staged, &g, &before, &after, &|p| {
+            p.iter().filter(|r| r.ends_with("a.md")).cloned().collect()
+        });
+        assert_eq!(
+            fs::read_to_string(v.root.join("Reports/a.md")).unwrap(),
+            "a"
+        );
+        assert!(r
+            .refused
+            .iter()
+            .any(|(p, why)| p == "Reports/a.md" && why == NO_UNDO));
+        assert!(!r.written.iter().any(|(p, _)| p == "Reports/a.md"));
+    }
+
+    #[test]
     fn the_hook_hears_the_paths_before_the_first_write() {
         let v = vault();
         let g = [dir("Reports")];
@@ -987,6 +1019,7 @@ mod tests {
                 "a"
             );
             heard.lock().unwrap().extend(p.iter().cloned());
+            Vec::new()
         });
         assert_eq!(*heard.lock().unwrap(), ["Reports/a.md"]);
         assert_eq!(r.written.len(), 1);
@@ -1024,7 +1057,7 @@ mod tests {
             g,
             tree_changes(layer, b).unwrap(),
             &|r| start.get(r).copied(),
-            &|_| {},
+            &|_| Vec::new(),
         )
     }
 
@@ -1101,6 +1134,7 @@ mod tests {
         let source = |rel: &str| layer.join(rel);
         let plant = |_: &[String]| {
             std::os::unix::fs::symlink(&target, v.root.join("Reports/new.md")).unwrap();
+            Vec::new()
         };
         let r = finish(
             &v.root,
@@ -1235,7 +1269,10 @@ mod tests {
         let (layer, b, start) = layer_of(&v, &[("Reports/a.md", "a")]);
         fs::write(layer.join("Reports/a.md"), "script").unwrap();
         let source = |rel: &str| layer.join(rel);
-        let edit = |_: &[String]| fs::write(v.root.join("Reports/a.md"), "user, later").unwrap();
+        let edit = |_: &[String]| {
+            fs::write(v.root.join("Reports/a.md"), "user, later").unwrap();
+            Vec::new()
+        };
         let r = finish(
             &v.root,
             &source,
@@ -1334,5 +1371,37 @@ mod tests {
         let start: MetaTree = [("gone.md".to_string(), (1, 1))].into();
         let (changes, _) = overlay_changes(&upper, "", &start).unwrap();
         assert_eq!(changes, [("gone.md".to_string(), Kind::Deleted)]);
+    }
+
+    /// A folder recreated by the script is opaque; a link inside it named like an original file is
+    /// refused, and the original is kept, not deleted.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_link_in_an_opaque_folder_keeps_the_original_it_is_named_after() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = tempfile::tempdir().unwrap();
+        let upper = d.path().join("upper");
+        let dir = upper.join("Reports");
+        fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", dir.join("a.md")).unwrap();
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated names and a one-byte value.
+        let set = unsafe {
+            libc::lsetxattr(
+                path.as_ptr(),
+                c"user.overlay.opaque".as_ptr(),
+                b"y".as_ptr().cast(),
+                1,
+                0,
+            )
+        };
+        if set != 0 {
+            eprintln!("skipped: this file system keeps no user attributes");
+            return;
+        }
+        let start: MetaTree = [("Reports/a.md".to_string(), (1, 1))].into();
+        let (changes, refused) = overlay_changes(&upper, "", &start).unwrap();
+        assert!(refused.iter().any(|(n, _)| n == "Reports/a.md"));
+        assert!(!changes.contains(&("Reports/a.md".to_string(), Kind::Deleted)));
     }
 }

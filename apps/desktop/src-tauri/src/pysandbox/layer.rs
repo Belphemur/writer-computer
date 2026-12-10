@@ -161,7 +161,7 @@ impl Active {
         root: &Path,
         work: &Work,
         grants: &[WriteGrant],
-        will_write: &dyn Fn(&[String]),
+        will_write: &dyn Fn(&[String]) -> Vec<String>,
     ) -> WriteReport {
         let Ok((changes, source, start)) = self.changes(work) else {
             return WriteReport::nothing(

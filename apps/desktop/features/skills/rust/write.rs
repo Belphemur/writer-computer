@@ -300,8 +300,11 @@ pub fn handle_write(env: &Env<'_>, root: &Path, w: Write) -> Result<Outcome, Str
         // what the user left of what was asked: only a stricter mode, never a wider one, and the
         // network only as far as they left it
         let chosen = grants::chosen_read_only(&rows, &read_only);
-        let lines =
-            (!chosen.is_empty()).then(|| grants::downgraded_lines(&plan.folders, &rows, &chosen));
+        let lines = if chosen.is_empty() {
+            None
+        } else {
+            Some(grants::downgraded_lines(&plan.folders, &rows, &chosen)?)
+        };
         let online = (offline && plan.online).then_some(false);
         let plan = if lines.is_none() && online.is_none() {
             plan

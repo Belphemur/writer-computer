@@ -969,9 +969,9 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             Some(
                 active
                     .finish(&ctx.vault_root, &work, &write_grants, &|paths| {
-                        if let Some(a) = ctx.secrets {
-                            a.before_vault_writes(paths);
-                        }
+                        ctx.secrets
+                            .map(|a| a.before_vault_writes(paths))
+                            .unwrap_or_default()
                     })
                     .scrubbed(&|t| scrub.text(t)),
             )

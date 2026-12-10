@@ -1515,6 +1515,20 @@ fn only_a_command_file_with_a_vouched_before_says_before_known() {
 }
 
 #[test]
+fn a_copy_back_path_over_the_pre_image_budget_is_reported_so_it_is_not_written() {
+    let (_d, root) = vault();
+    let store = ChangeStore::with_cap(10);
+    std::fs::write(root.join("a.md"), "12345678\n").unwrap();
+    std::fs::write(root.join("b.md"), "12345678\n").unwrap();
+    let left = store.capture_paths(CHAT, &root, &["a.md".into(), "b.md".into()], None);
+    // the first fits the budget, the second keeps only a fingerprint: no Undo for it
+    assert_eq!(left, ["b.md".to_string()]);
+    // a path that does not exist yet needs no bytes and is always kept
+    let left = store.capture_paths(CHAT, &root, &["new.md".into()], None);
+    assert!(left.is_empty());
+}
+
+#[test]
 fn a_scripts_copy_back_lands_in_the_changes_card_and_undo_restores_it() {
     // ADR 2026-12-10: the pre-images are taken by path before the copy-back writes
     let (_d, root) = vault();

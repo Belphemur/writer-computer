@@ -571,9 +571,17 @@ impl ChangeStore {
     /// script's copy-back, ADR 2026-12-10), so they land in the turn's Changes card with Undo. `rels`
     /// are vault-relative; a path that is outside the vault, protected or the agent's memory is not
     /// tracked. A file that does not exist yet has "no text before", which Undo removes.
-    pub fn capture_paths(&self, chat_id: &str, root: &Path, rels: &[String], by: Option<&Author>) {
+    /// Returns the paths whose pre-image was not kept (it did not fit the store's budget, or the file
+    /// is not text), so Undo could not bring them back: the caller must not change those.
+    pub fn capture_paths(
+        &self,
+        chat_id: &str,
+        root: &Path,
+        rels: &[String],
+        by: Option<&Author>,
+    ) -> Vec<String> {
         let Ok(root) = root.canonicalize() else {
-            return;
+            return rels.to_vec();
         };
         let targets: Vec<vault_ops::Confined> = rels
             .iter()
@@ -581,6 +589,19 @@ impl ChangeStore {
             .filter(|c| !memory::is_memory_rel(&c.rel))
             .collect();
         self.track(chat_id, &root, targets, false, by, &|_, snap| snap);
+        let g = self.inner.lock();
+        let open = g.open.get(chat_id);
+        rels.iter()
+            .filter(|rel| {
+                let kept = open.is_some_and(|t| {
+                    t.files
+                        .iter()
+                        .any(|f| f.rel == **rel && matches!(f.pre, Snap::Text(_)))
+                });
+                !kept
+            })
+            .cloned()
+            .collect()
     }
 
     /// The part `capture_by` and `capture_paths` share: snapshots the targets the open turn does not

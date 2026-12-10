@@ -613,10 +613,11 @@ impl Approver for SkillApprover {
         app_run::values(self.host.as_ref(), &self.project, call.names, "skill_run")
     }
 
-    fn before_vault_writes(&self, paths: &[String]) {
-        if let Some(chat) = &self.chat {
-            chat.note_vault_writes(paths);
-        }
+    fn before_vault_writes(&self, paths: &[String]) -> Vec<String> {
+        self.chat
+            .as_ref()
+            .map(|chat| chat.note_vault_writes(paths))
+            .unwrap_or_default()
     }
 }
 

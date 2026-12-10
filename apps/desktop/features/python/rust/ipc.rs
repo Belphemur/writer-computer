@@ -212,8 +212,8 @@ impl Approver for AppApprover {
             .clone()
     }
 
-    fn before_vault_writes(&self, paths: &[String]) {
-        self.chat.note_vault_writes(paths);
+    fn before_vault_writes(&self, paths: &[String]) -> Vec<String> {
+        self.chat.note_vault_writes(paths)
     }
 
     fn approve(&self, call: &RunCall) -> Result<SecretPairs, Denied> {

@@ -314,8 +314,9 @@ mod fake {
         fn read_only(&self) -> Vec<String> {
             self.read_only.clone()
         }
-        fn before_vault_writes(&self, paths: &[String]) {
+        fn before_vault_writes(&self, paths: &[String]) -> Vec<String> {
             self.told.lock().unwrap().extend(paths.iter().cloned());
+            Vec::new()
         }
     }
 

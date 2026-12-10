@@ -431,30 +431,51 @@ pub fn with_read_only(rows: &[Folder], read_only: &[String]) -> Vec<Folder> {
 /// becomes read-only. Never wider than the lines were; a line no row names stays as it was. A vault
 /// path has no read-only line (a vault path in `writer-files` is a write grant: what a skill only
 /// reads is named in `files=` of the run), so one made read-only is left out, and a folder is the same
-/// with or without its trailing slash.
-pub fn downgraded_lines(lines: &[String], rows: &[Folder], read_only: &[String]) -> Vec<String> {
+/// with or without its trailing slash. A vault row made read-only inside a folder that is still
+/// declared for writing is an error: the exclusion cannot be written down, so the choice is refused.
+pub fn downgraded_lines(
+    lines: &[String],
+    rows: &[Folder],
+    read_only: &[String],
+) -> Result<Vec<String>, String> {
     let same = |a: &str, b: &str| a.trim_end_matches('/') == b.trim_end_matches('/');
-    lines
-        .iter()
-        .filter_map(|l| match parse_line(l) {
+    let (mut kept, mut dropped) = (Vec::new(), Vec::new());
+    for l in lines {
+        match parse_line(l) {
             Ok(g) if g.mode == Mode::ReadWrite => {
                 let chosen = rows
                     .iter()
                     .any(|r| same(&r.line().rel, &g.rel) && read_only.contains(&r.folder));
                 if g.root() == Root::Vault {
-                    return (!chosen).then(|| l.clone());
-                }
-                Some(
-                    GrantLine {
-                        rel: g.rel.clone(),
-                        mode: if chosen { Mode::Read } else { g.mode },
+                    if chosen {
+                        dropped.push(g.rel.clone());
+                    } else {
+                        kept.push((Some(g.rel.clone()), l.clone()));
                     }
-                    .text(),
-                )
+                } else {
+                    let mode = if chosen { Mode::Read } else { g.mode };
+                    kept.push((None, GrantLine { rel: g.rel, mode }.text()));
+                }
             }
-            _ => Some(l.clone()),
-        })
-        .collect()
+            _ => kept.push((None, l.clone())),
+        }
+    }
+    // a dropped vault line inside a folder that is still declared would be written through that
+    // folder on the next run, and there is no way to write the exclusion down: refuse the choice
+    for d in &dropped {
+        if let Some(parent) = kept.iter().filter_map(|(r, _)| r.as_deref()).find(|k| {
+            k.ends_with('/')
+                && d.starts_with(k)
+                && k.trim_end_matches('/') != d.trim_end_matches('/')
+        }) {
+            return Err(format!(
+                "{} is inside {} which is still declared for writing: make both read-only",
+                d.trim_start_matches(VAULT_PREFIX),
+                parent.trim_start_matches(VAULT_PREFIX)
+            ));
+        }
+    }
+    Ok(kept.into_iter().map(|(_, l)| l).collect())
 }
 
 /// Makes the grants whose real folder is in `real` read-only: what the user chose on the card
@@ -1217,6 +1238,29 @@ impl Resolver {
 mod tests {
 
     #[test]
+    fn a_vault_row_inside_a_folder_still_declared_for_writing_refuses_the_choice() {
+        let lines = vec!["Reports/ rw".to_string(), "Reports/Private/ rw".to_string()];
+        let rows = vec![
+            Folder::from_key("vault:Reports/ rw"),
+            Folder::from_key("vault:Reports/Private/ rw"),
+        ];
+        let child = ["vault:Reports/Private/".to_string()];
+        assert!(downgraded_lines(&lines, &rows, &child).is_err());
+        // both read-only: both left out
+        let both = [
+            "vault:Reports/".to_string(),
+            "vault:Reports/Private/".to_string(),
+        ];
+        assert!(downgraded_lines(&lines, &rows, &both).unwrap().is_empty());
+        // the parent alone: the child stays written, which is narrower than before
+        let parent = ["vault:Reports/".to_string()];
+        assert_eq!(
+            downgraded_lines(&lines, &rows, &parent).unwrap(),
+            ["Reports/Private/ rw".to_string()]
+        );
+    }
+
+    #[test]
     fn a_vault_row_chosen_read_only_is_left_out_with_or_without_its_slash() {
         let lines = vec!["Reports/ rw".to_string(), "Notes/q.md rw".to_string()];
         let rows = vec![
@@ -1224,11 +1268,11 @@ mod tests {
             Folder::from_key("vault:Notes/q.md rw"),
         ];
         // nothing chosen: unchanged
-        assert_eq!(downgraded_lines(&lines, &rows, &[]), lines);
+        assert_eq!(downgraded_lines(&lines, &rows, &[]).unwrap(), lines);
         for chosen in ["vault:Reports/", "vault:Reports"] {
             let mut rows = rows.clone();
             rows[0].folder = chosen.to_string();
-            let out = downgraded_lines(&lines, &rows, &[chosen.to_string()]);
+            let out = downgraded_lines(&lines, &rows, &[chosen.to_string()]).unwrap();
             assert_eq!(out, vec!["Notes/q.md rw".to_string()], "{chosen}");
         }
     }

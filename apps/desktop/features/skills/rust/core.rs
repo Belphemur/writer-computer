@@ -274,7 +274,7 @@ pub fn create(
     // what the user left of the lines they typed: a stricter mode only, never a wider one
     let chosen = grants::chosen_read_only(rows, &form.read_only);
     if !chosen.is_empty() {
-        draft.paths = grants::downgraded_lines(&draft.paths, rows, &chosen);
+        draft.paths = grants::downgraded_lines(&draft.paths, rows, &chosen)?;
     }
     let plan = skills_store::plan_create(root, &draft).map_err(|e| e.to_string())?;
     let done = skills_store::apply(&plan).map_err(|e| e.to_string())?;
