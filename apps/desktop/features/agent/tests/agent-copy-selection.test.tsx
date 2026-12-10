@@ -125,6 +125,14 @@ describe("copy from the agent transcript", () => {
     expect(writeText).toHaveBeenLastCalledWith(code);
   });
 
+  it("copies the selected text of a table cut in the middle, not a slice of the source", async () => {
+    render(["| x | y |\n| - | - |\n| a | b |"]);
+    const [x, y] = [...container.querySelectorAll("th")].map((th) => text(th)[0]!);
+    selectRange(x!, 0, y!, 1); // the header row, nothing of the body
+    await finish();
+    expect(writeText).toHaveBeenLastCalledWith("x\ny"); // the text drawn, not a slice of the source
+  });
+
   it("copies two messages separated by a blank line", async () => {
     render(["Second **answer**"], "First *question*");
     const hs = hosts();

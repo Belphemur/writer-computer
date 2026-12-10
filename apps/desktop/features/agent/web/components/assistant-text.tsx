@@ -1,31 +1,51 @@
-import { memo, useMemo, useRef } from "react";
-import { MD_RANGE_ATTR, mdRange, renderAgentMarkdown } from "@features/agent/web/lib/markdown";
+import { memo, useLayoutEffect, useMemo, useRef } from "react";
+import {
+  MD_RANGE_ATTR,
+  mdRange,
+  renderAgentMarkdownBlocks,
+} from "@features/agent/web/lib/markdown";
+import { syncBlocks } from "@features/agent/web/lib/sync-blocks";
 import type { TextBlock } from "@features/agent/web/lib/transcript";
 import { useMarkdownHost } from "./markdown-host";
 
 const THROTTLE_MS = 120;
 /** Live blocks: last markdown pass per block id (spec 3.5: at most one pass per 120 ms). */
-const live = new Map<string, { at: number; len: number; html: string }>();
+const live = new Map<string, { at: number; len: number; blocks: string[] }>();
+/** A finished block's rendered parts, kept for as long as the block object lives: leaving a chat
+ *  tab and coming back (or scrolling an old page out and in) renders no Markdown again. Only
+ *  sanitised output. */
+const finished = new WeakMap<object, string[]>();
+
+/** Empties the live-pass table: tests only. */
+export const resetLiveBlocks = () => live.clear();
 
 const escapeText = (s: string) =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-/** The pass for a streaming block: markdown up to the last pass, plain pre-wrapped tail after. */
-export function liveHtml(block: Pick<TextBlock, "id" | "text">, now: number): string {
+/** The pass for a streaming block, one sanitised string per top-level block (a finished block
+ *  keeps its string from pass to pass, so its node is kept): markdown up to the last pass, plain
+ *  pre-wrapped tail after. */
+export function liveParts(block: Pick<TextBlock, "id" | "text">, now: number): string[] {
   let entry = live.get(block.id);
   if (!entry || (now - entry.at >= THROTTLE_MS && entry.len !== block.text.length)) {
-    entry = { at: now, len: block.text.length, html: renderAgentMarkdown(block.text) };
+    entry = { at: now, len: block.text.length, blocks: renderAgentMarkdownBlocks(block.text) };
     live.set(block.id, entry);
   }
   const tail = block.text.slice(entry.len);
-  if (!tail) return entry.html;
+  if (!tail) return entry.blocks;
   const span = `<span ${MD_RANGE_ATTR}="${mdRange(entry.len, block.text.length)}" style="white-space:pre-wrap">${escapeText(tail)}</span>`;
+  const head = entry.blocks.slice(0, -1);
+  const last = entry.blocks[entry.blocks.length - 1] ?? "";
   if (endsInOpenFence(block.text.slice(0, entry.len))) {
-    const inCode = intoOpenCode(entry.html, block.text.slice(0, entry.len), escapeText(tail));
-    if (inCode !== null) return inCode;
+    const inCode = intoOpenCode(last, block.text.slice(0, entry.len), escapeText(tail));
+    if (inCode !== null) return [...head, inCode];
   }
-  return withTail(entry.html, tail, span);
+  return [...head, withTail(last, tail, span)];
 }
+
+/** [`liveParts`] as one string. */
+export const liveHtml = (block: Pick<TextBlock, "id" | "text">, now: number): string =>
+  liveParts(block, now).join("");
 
 const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 
@@ -79,19 +99,34 @@ function withTail(html: string, tail: string, span: string): string {
   return html + span;
 }
 
-/** The one markdown pass for a block of streamed text (assistant text, reasoning): throttled
- *  while it streams, rendered once and forgotten when it is final. */
-export function renderBlockHtml(block: Pick<TextBlock, "id" | "text">, final: boolean): string {
-  if (!final) return liveHtml(block, Date.now());
+/** The parts of a block of streamed text (assistant text, reasoning): throttled while it streams;
+ *  final ones are rendered once per block object and forgotten by the live table. */
+export function renderBlockParts(block: Pick<TextBlock, "id" | "text">, final: boolean): string[] {
+  if (!final) return liveParts(block, Date.now());
   live.delete(block.id);
-  return renderAgentMarkdown(block.text);
+  let parts = finished.get(block);
+  if (!parts) {
+    parts = renderAgentMarkdownBlocks(block.text);
+    finished.set(block, parts);
+  }
+  return parts;
 }
 
-/** Finished blocks render once and are memoised by (id, final text) through `memo`. */
+/** [`renderBlockParts`] as one string. */
+export const renderBlockHtml = (block: Pick<TextBlock, "id" | "text">, final: boolean): string =>
+  renderBlockParts(block, final).join("");
+
+/** Finished blocks render once per block object (`finished`) and are memoised through `memo`. The
+ *  host's children are kept by block while text streams (`syncBlocks`): only the last block's node
+ *  is replaced at each pass, so a table or code block above it is never rebuilt. */
 export const AssistantText = memo(function AssistantText({ block }: { block: TextBlock }) {
-  const html = useMemo(() => renderBlockHtml(block, block.final), [block]);
+  const parts = useMemo(() => renderBlockParts(block, block.final), [block]);
   const host = useRef<HTMLDivElement>(null);
-  const buttons = useMarkdownHost(host, block.text, html);
+  // before `useMarkdownHost`, which looks for the code blocks this puts in
+  useLayoutEffect(() => {
+    if (host.current) syncBlocks(host.current, parts);
+  }, [parts]);
+  const buttons = useMarkdownHost(host, block.text, parts);
   return (
     <>
       <div
@@ -99,8 +134,6 @@ export const AssistantText = memo(function AssistantText({ block }: { block: Tex
         data-agent-text
         data-streaming={!block.final || undefined}
         className="agent-markdown px-1 text-[14px] leading-relaxed text-text-primary"
-        // Sanitised by renderAgentMarkdown (shared strict DOMPurify allowlist).
-        dangerouslySetInnerHTML={{ __html: html }}
       />
       {buttons}
     </>

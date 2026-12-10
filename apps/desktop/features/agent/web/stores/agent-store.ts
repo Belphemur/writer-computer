@@ -82,6 +82,7 @@ import {
   type BranchRequest,
 } from "@features/agent/web/stores/branch-load-store";
 import { parseChatNote } from "@features/agent/web/lib/chat-note";
+import { beginOpenTrace, markOpen, traceIpc } from "@features/agent/web/lib/open-trace";
 import { hideSessionChanges } from "@features/agent/web/lib/session-changes";
 import { createChatSaver, type ChatSaver } from "@features/agent/web/lib/chat-saver";
 import { flushSave } from "@/lib/save";
@@ -1534,12 +1535,15 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (get().order.length === 0) get().newChat();
     },
     selectChat: (chatId) => {
-      if (get().chats[chatId])
-        set((s) => ({
-          activeChatId: chatId,
-          view: "chat",
-          focusComposerTick: s.focusComposerTick + 1,
-        }));
+      if (!get().chats[chatId]) return;
+      // a switch to another tab is traced to its first paint (`open-trace.ts`)
+      if (get().activeChatId !== chatId || get().view !== "chat") beginOpenTrace(chatId, "switch");
+      set((s) => ({
+        activeChatId: chatId,
+        view: "chat",
+        focusComposerTick: s.focusComposerTick + 1,
+      }));
+      markOpen(chatId, "store");
     },
     cycleChat: (delta) => {
       const { order, activeChatId } = get();
@@ -2051,9 +2055,12 @@ export const useAgentStore = create<AgentState>((set, get) => {
         return;
       }
       try {
-        const { summary, markdown } = await persistence.history.load(chatId);
+        if (!background) beginOpenTrace(chatId, "open");
+        const { summary, markdown } = await traceIpc("load chat", persistence.history.load(chatId));
+        markOpen(chatId, "read");
         const doc = parseChatNote(markdown);
         const chat = chatFromNote(doc, summary);
+        markOpen(chatId, "parse", chat.turns.length);
         const savedModel = doc.meta.model;
         const settingsEffort = settingsEffortFor(chat.backendId);
         set((s) => {
@@ -2090,9 +2097,10 @@ export const useAgentStore = create<AgentState>((set, get) => {
             focusComposerTick: s.focusComposerTick + 1,
           };
         });
+        markOpen(chatId, "store");
         usePaneStore.getState().setOpen(true);
         // its relatives (the "Branched" lines) come from the chats the vault lists
-        void refreshChatFamily();
+        void traceIpc("list chats", refreshChatFamily());
       } catch (e) {
         set({ historyError: `Could not open this chat: ${classifyStartError(e).message}` });
       }

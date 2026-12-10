@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import type { ChatId, RevertOutcome, TurnChanges } from "@features/agent/web/lib/events";
 import { getAgentClient } from "@features/agent/web/stores/agent-store";
+import { traceIpc } from "@features/agent/web/lib/open-trace";
 import { logger } from "@/lib/logger";
 
 /** Diff details and Undo state of the "Changes" cards, keyed `<chatId>:<turnId>`. The summary
@@ -47,7 +48,7 @@ export const useTurnChangesStore = create<State>()((set, get) => {
       patch(key, { status: "loading", error: null });
       try {
         const client = await getAgentClient();
-        const data = await client.turnChanges({ chatId, turnId });
+        const data = await traceIpc("turn changes", client.turnChanges({ chatId, turnId }));
         patch(key, data ? { status: "ready", data } : { status: "unavailable", data: null });
       } catch (e) {
         logger.warn("agent", "could not load turn changes");

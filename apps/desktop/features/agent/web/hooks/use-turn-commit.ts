@@ -3,6 +3,7 @@
 // with `import type`), so the link is absent while git is off or the vault is not set up. The card
 // shows the link once the commit resolves and asks again after each commit git announces, until git says the turn is settled (found, or committed past it without one).
 import { useEffect, useState, useSyncExternalStore } from "react";
+import { traceIpc } from "@features/agent/web/lib/open-trace";
 import { getService, serviceContributions } from "@/lib/features/services";
 import type { GitHistoryService } from "@features/git/web/api";
 
@@ -28,7 +29,7 @@ export function useTurnCommit(
     let current = true;
     let stop = () => {};
     const ask = () =>
-      git.commitForTurn(turn).then(
+      traceIpc("turn commit", git.commitForTurn(turn)).then(
         (r) => {
           if (!current) return;
           if (r.rev) setRev(r.rev);

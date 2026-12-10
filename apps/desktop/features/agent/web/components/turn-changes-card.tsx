@@ -13,6 +13,7 @@ import { changesKey, useTurnChangesStore } from "@features/agent/web/stores/turn
 import { useSettingsStore } from "@/stores/settings-store";
 import { getWorkspaceRoot } from "@/hooks/workspace-api";
 import { useGitHistory, useTurnCommit } from "@features/agent/web/hooks/use-turn-commit";
+import { useSeen } from "@features/agent/web/lib/visibility";
 import { revealSubagentCard } from "./subagent-card";
 import { Ico } from "./agent-icon";
 import { Counts, FileDiffBody, FileName, OriginMarker } from "./change-parts";
@@ -43,13 +44,16 @@ export function TurnChangesCard({ chatId, turn }: { chatId: string; turn: Turn }
   const revert = useTurnChangesStore((s) => s.revert);
   const git = useGitHistory();
   const finished = turn.status !== "running" && turn.finishedAt !== null;
+  // the turn's data (the diff, its commit) is fetched once the card was near the screen, not for
+  // every turn of a chat just opened
+  const [seen, watch] = useSeen();
   const commit = useTurnCommit(
     git,
-    finished && summary && summary.files.length > 0
+    seen && finished && summary && summary.files.length > 0
       ? { chatId, turnId: summary.turnId, finishedAt: turn.finishedAt }
       : null,
   );
-  const wantsDetail = open && summary !== undefined && turn.status !== "running";
+  const wantsDetail = seen && open && summary !== undefined && turn.status !== "running";
 
   useEffect(() => {
     if (wantsDetail && summary) void load(chatId, summary.turnId);
@@ -106,6 +110,7 @@ export function TurnChangesCard({ chatId, turn }: { chatId: string; turn: Turn }
     <section
       role="region"
       aria-label={`Changes: ${label}`}
+      ref={watch}
       data-agent-changes
       className="rounded-lg border border-border bg-[var(--surface-subtle)]/30 text-[12.5px]"
     >
@@ -181,7 +186,7 @@ export function TurnChangesCard({ chatId, turn }: { chatId: string; turn: Turn }
                           type="button"
                           data-agent-change-by={f.by}
                           title={`Edited by the ${f.by} sub-agent: show its card`}
-                          onClick={() => revealSubagentCard(f.byCall!)}
+                          onClick={() => void revealSubagentCard(chatId, f.byCall!)}
                           className="shrink-0 rounded-full bg-[var(--surface-subtle)] px-1.5 text-[10.5px] leading-4 text-text-muted underline-offset-2 hover:text-text-primary hover:underline"
                         >
                           {f.by}

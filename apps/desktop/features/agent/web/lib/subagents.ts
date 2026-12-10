@@ -180,6 +180,17 @@ const stringOf = (v: unknown): string => (typeof v === "string" ? v : "");
 /** A run of the tray: the run and the turn that launched it. */
 export type TrayRun = SubagentSegmentData & { state: SubagentState };
 
+/** A turn's runs, split once per turn object (a finished turn keeps its identity). */
+const runsByTurn = new WeakMap<object, SubagentSegmentData[]>();
+function runsOf(turn: Turn): SubagentSegmentData[] {
+  let runs = runsByTurn.get(turn);
+  if (!runs) {
+    runs = [...splitRuns(turn).runs.values()];
+    runsByTurn.set(turn, runs);
+  }
+  return runs;
+}
+
 /** The runs the tray shows (spec "Sub-agent tray"): every run still going, in any turn, and every
  *  run that ended since the user's last send (it goes at their next one). A run with no end time
  *  (a restored chat) is never shown. Pure, in launch order. */
@@ -189,7 +200,7 @@ export function trayRuns(chat: Pick<Chat, "turns">): TrayRun[] {
   const out: TrayRun[] = [];
   for (const turn of chat.turns) {
     if (!turn.subagents) continue;
-    for (const run of splitRuns(turn).runs.values()) {
+    for (const run of runsOf(turn)) {
       const state = subagentState(run);
       const endedAt = run.meta?.endedAt ?? null;
       if (state === "running" || (endedAt !== null && endedAt >= lastSend))

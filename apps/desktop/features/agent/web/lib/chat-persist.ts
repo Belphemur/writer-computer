@@ -158,6 +158,7 @@ export function recordEvents(
 ): { note: NoteState; finished: boolean } {
   let next = note;
   let finished = false;
+  let ownedPending: AgentEvent[] | null = null;
   for (const ev of events) {
     if (ev.type === "turn-changes") {
       // arrives right after `turn-finished` closed the assistant message: attach, write again
@@ -198,7 +199,10 @@ export function recordEvents(
         continue;
       }
     }
-    const pending = [...next.pending, ev];
+    // one copy of the pending events per call, then pushed to: a batch of N deltas is O(N)
+    if (ownedPending !== next.pending) ownedPending = [...next.pending];
+    ownedPending.push(ev);
+    const pending = ownedPending;
     if (ev.type !== "turn-finished") {
       next = { ...next, pending };
       continue;

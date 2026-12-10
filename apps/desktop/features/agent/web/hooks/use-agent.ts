@@ -97,6 +97,14 @@ export function useBranchOrigin(chatId: ChatId) {
 export function useChatNoteMessages(chatId: ChatId) {
   return useAgentStore((s) => s.notes[chatId]?.messages);
 }
+/** The note's messages now, without subscribing: for what is only needed when the user acts. */
+export function readChatNoteMessages(chatId: ChatId) {
+  return useAgentStore.getState().notes[chatId]?.messages;
+}
+/** The chat's turns now, without subscribing. */
+export function readChatTurns(chatId: ChatId) {
+  return useAgentStore.getState().chats[chatId]?.turns ?? [];
+}
 export function useChatTitle(chatId: ChatId) {
   return useAgentStore((s) => s.chats[chatId]?.title ?? "");
 }

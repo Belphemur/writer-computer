@@ -4,7 +4,7 @@
  * untrusted model output. `[[wikilinks]]` become `#wikilink:<target>` anchors that the pane
  * resolves through the vault index on click; `http(s)`/`mailto` links open in the system browser.
  */
-import { Lexer, Marked, Parser } from "marked";
+import { Lexer, Marked, Parser, type MarkedOptions, type Token } from "marked";
 import { externalOrAnchorUriRegExp } from "@/lib/external-url";
 import { SAFE_ATTR, SAFE_TAGS, sanitizeHtml } from "@/lib/safe-html";
 import { matchWikiLinkAtStart, parseWikiLink } from "@/lib/wiki-links";
@@ -67,32 +67,56 @@ export const mdRange = (start: number, end: number) => `#${start}-${end}`;
 export const parseMdRange = (value: string): [number, number] =>
   value.slice(1).split("-").map(Number) as [number, number];
 
-/** `breaks`: a single newline is a line break (the user's own messages, typed in a composer where
- *  Shift+Enter means "next line"); assistant text keeps CommonMark's soft breaks. */
-export function renderAgentMarkdown(
-  markdown: string,
-  opts: { breaks?: boolean; sourceOffset?: (offset: number) => number } = {},
-): string {
-  const source = markdown.length > MAX_CHARS ? markdown.slice(0, MAX_CHARS) : markdown;
-  const breaks = opts.breaks ?? false;
-  const map = opts.sourceOffset ?? ((n: number) => n);
-  // the static lexer and parser take the instance's options (renderer, extensions) explicitly
-  const options = { ...marked.defaults, breaks, async: false as const };
-  const tokens = Lexer.lex(source, options);
-  // one pass per top-level token (the same output as one pass over all) to stamp its range
-  let html = "";
-  let pos = 0;
-  for (const token of tokens) {
-    const out = Parser.parse([token], options);
-    const range = mdRange(map(pos), map(pos + token.raw.trimEnd().length));
-    pos += token.raw.length;
-    html +=
-      token.type === "space"
-        ? out
-        : out.replace(/^<([a-z][a-z0-9]*)/, `<$1 ${MD_RANGE_ATTR}="${range}"`);
+const TABLE_CLASS = "agent-md-table";
+
+/** A top-level block a selection is copied from as text, never aligned to its source: a code
+ *  block and a table (drawn inside its scrolling box). */
+export const isOpaqueBlock = (el: Element): boolean =>
+  el.tagName === "PRE" || el.classList.contains(TABLE_CLASS);
+
+/** Finished top-level blocks keep their sanitised HTML across passes and remounts, keyed by
+ *  `(breaks, start offset, raw)`: the output depends on nothing else (a document with reference
+ *  link definitions skips it, there a block's HTML depends on text after it). Only a token that a
+ *  later token follows is stored: the last one is still growing while text streams, and every pass
+ *  would add a near-copy. Bounded by the characters held (keys and HTML), least recently used
+ *  out first. Only sanitised output is stored. */
+const BLOCK_CACHE_CHARS = 4_000_000;
+const blockCache = new Map<string, string>();
+let blockCacheChars = 0;
+let blockCacheHits = 0;
+
+function cachedBlock(key: string, render: () => string, store: boolean): string {
+  const hit = blockCache.get(key);
+  if (hit !== undefined) {
+    blockCacheHits++;
+    blockCache.delete(key);
+    blockCache.set(key, hit);
+    return hit;
   }
-  if (pos !== source.length) html = marked.parse(source, { async: false, breaks }) as string;
-  return sanitizeHtml(
+  const html = render();
+  if (!store) return html;
+  blockCache.set(key, html);
+  blockCacheChars += key.length + html.length;
+  for (const [k, v] of blockCache) {
+    if (blockCacheChars <= BLOCK_CACHE_CHARS || k === key) break;
+    blockCache.delete(k);
+    blockCacheChars -= k.length + v.length;
+  }
+  return html;
+}
+
+/** What the block cache holds (entries and characters), and a way to empty it: tests only. */
+export const markdownBlockCache = {
+  stats: () => ({ entries: blockCache.size, chars: blockCacheChars, hits: blockCacheHits }),
+  reset() {
+    blockCache.clear();
+    blockCacheChars = 0;
+    blockCacheHits = 0;
+  },
+};
+
+const sanitizeBlock = (html: string) =>
+  sanitizeHtml(
     html,
     {
       tags: SAFE_TAGS,
@@ -101,6 +125,62 @@ export function renderAgentMarkdown(
     },
     hook,
   );
+
+/** The sanitised HTML of one top-level token, stamped with its source range. A table sits in a
+ *  scrolling wrapper (our markup, added after the sanitiser: it allows no `class`). */
+function renderToken(token: Token, options: MarkedOptions, range: string): string {
+  const out = Parser.parse([token], options);
+  if (token.type === "space") return out;
+  if (token.type === "table")
+    return `<div class="${TABLE_CLASS}" ${MD_RANGE_ATTR}="${range}">${sanitizeBlock(out)}</div>`;
+  return sanitizeBlock(out.replace(/^<([a-z][a-z0-9]*)/, `<$1 ${MD_RANGE_ATTR}="${range}"`));
+}
+
+/** `breaks`: a single newline is a line break (the user's own messages, typed in a composer where
+ *  Shift+Enter means "next line"); assistant text keeps CommonMark's soft breaks. Returns one
+ *  sanitised HTML string per top-level block (whitespace between blocks rides with the one before
+ *  it): the live message keeps a finished block's node and replaces only the last. */
+export function renderAgentMarkdownBlocks(
+  markdown: string,
+  opts: { breaks?: boolean; sourceOffset?: (offset: number) => number } = {},
+): string[] {
+  const source = markdown.length > MAX_CHARS ? markdown.slice(0, MAX_CHARS) : markdown;
+  const breaks = opts.breaks ?? false;
+  const map = opts.sourceOffset ?? ((n: number) => n);
+  // the static lexer and parser take the instance's options (renderer, extensions) explicitly
+  const options = { ...marked.defaults, breaks, async: false as const };
+  const tokens = Lexer.lex(source, options);
+  const cacheable = !opts.sourceOffset && Object.keys(tokens.links).length === 0;
+  // one pass per top-level token (the same output as one pass over all) to stamp its range
+  const blocks: string[] = [];
+  let pos = 0;
+  // the last token that is not whitespace: it may still grow, so it is not stored
+  let lastSolid = tokens.length - 1;
+  while (lastSolid >= 0 && tokens[lastSolid]!.type === "space") lastSolid--;
+  for (const [index, token] of tokens.entries()) {
+    const start = pos;
+    const range = mdRange(map(start), map(start + token.raw.trimEnd().length));
+    pos += token.raw.length;
+    const html = cacheable
+      ? cachedBlock(
+          `${breaks ? 1 : 0}|${start}|${token.raw}`,
+          () => renderToken(token, options, range),
+          index < lastSolid && token.type !== "space",
+        )
+      : renderToken(token, options, range);
+    if (token.type === "space" && blocks.length > 0) blocks[blocks.length - 1] += html;
+    else blocks.push(html);
+  }
+  if (pos !== source.length)
+    return [sanitizeBlock(marked.parse(source, { async: false, breaks }) as string)];
+  return blocks;
+}
+
+export function renderAgentMarkdown(
+  markdown: string,
+  opts: { breaks?: boolean; sourceOffset?: (offset: number) => number } = {},
+): string {
+  return renderAgentMarkdownBlocks(markdown, opts).join("");
 }
 
 /** `[[Note]]` target from an anchor href, or null for any other link. */

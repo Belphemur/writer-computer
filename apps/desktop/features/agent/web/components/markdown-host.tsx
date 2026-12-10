@@ -28,7 +28,7 @@ function CodeCopyButton({ pre }: { pre: HTMLElement }) {
 export function useMarkdownHost(
   host: RefObject<HTMLElement | null>,
   source: string,
-  html?: string,
+  html?: string | readonly string[],
 ): ReactNode {
   useMarkdownLinks(host);
   const [blocks, setBlocks] = useState<HTMLElement[]>([]);
@@ -37,7 +37,10 @@ export function useMarkdownHost(
     if (!el) return;
     setMarkdownSource(el, source);
     const found = [...el.querySelectorAll<HTMLElement>("pre")];
-    setBlocks((prev) => (prev.length === 0 && found.length === 0 ? prev : found));
+    // the same code blocks (a streaming message keeps its finished ones) keep their buttons
+    setBlocks((prev) =>
+      prev.length === found.length && prev.every((pre, i) => pre === found[i]) ? prev : found,
+    );
   }, [host, source, html]);
   return blocks.map((pre, i) => <CodeCopyButton key={i} pre={pre} />);
 }

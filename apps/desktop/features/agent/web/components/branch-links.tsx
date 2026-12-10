@@ -14,6 +14,7 @@ import {
   useBranchOrigin,
   useBranching,
   useChatNoteMessages,
+  readChatNoteMessages,
 } from "@features/agent/web/hooks/use-agent";
 import { useChatFamilyStore } from "@features/agent/web/stores/chat-family-store";
 import { RowMenu } from "@/components/row-menu";
@@ -118,10 +119,11 @@ export function BranchHereMenu({
   running: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  /** The branch point, read when the menu opens (not at every render, not subscribed: there is a
+   *  menu on every message); null: the message is not in the note yet, nothing to branch from. */
+  const [upTo, setUpTo] = useState<string | null>(null);
   const anchor = useRef<HTMLButtonElement>(null);
   const branching = useBranching();
-  const messages = useChatNoteMessages(chatId);
-  const upTo = messages ? branchPoint(messages, userMessageId, side) : null;
   return (
     <>
       <button
@@ -130,7 +132,13 @@ export function BranchHereMenu({
         aria-label={side === "user" ? "Message actions" : "Answer actions"}
         aria-expanded={open}
         data-agent-message-menu
-        onClick={() => setOpen((o) => !o)}
+        onClick={() => {
+          if (!open) {
+            const messages = readChatNoteMessages(chatId);
+            setUpTo(messages ? branchPoint(messages, userMessageId, side) : null);
+          }
+          setOpen((o) => !o);
+        }}
         className="rounded px-1.5 py-0.5 font-medium hover:bg-[var(--surface-selected)] hover:text-text-primary"
       >
         ···

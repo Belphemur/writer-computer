@@ -8,7 +8,7 @@
  * converter: the source is always at hand.
  */
 import { wikiLinkScanner } from "@/lib/wiki-links";
-import { MD_RANGE_ATTR, parseMdRange } from "./markdown";
+import { MD_RANGE_ATTR, isOpaqueBlock, parseMdRange } from "./markdown";
 
 const HOST_ATTR = "data-md-host";
 /** Never part of a copy (the code block's copy button). */
@@ -111,7 +111,7 @@ function blockPiece(block: Element, range: Range, source: string): Piece | null 
   const to = from + selected.length;
   const full = mdText(block).length;
   if (from === 0 && to >= full) return { a: s, b: e, whole, plain: null };
-  if (block.tagName === "PRE" || block.tagName === "TABLE") {
+  if (isOpaqueBlock(block)) {
     return { a: s, b: e, whole, plain: selected };
   }
   const found = align(mdText(block), from, to, source.slice(s, e));

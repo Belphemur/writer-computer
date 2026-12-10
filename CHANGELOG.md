@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Agent pane: a long chat opens and switches tabs much faster: the latest turns show first and older ones load as you scroll up, rendered messages are cached, a streaming reply re-renders only its own turn and keeps tables already written, and Changes cards load only when on screen. A chat no longer shows another chat's expanded cards after a tab switch, and wide tables scroll inside their own box.
+
 ## 0.15.0 - 2026-12-09
 
 - Skills: on the shell route, a skill with secrets or home folders now has an Approve split button with Allow for this chat and Allow for this project; switching a skill off or deleting it ends its chat allowance. The native dialog says the agent's shell can use a project allowance.

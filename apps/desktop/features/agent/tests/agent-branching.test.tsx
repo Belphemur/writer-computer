@@ -502,6 +502,40 @@ describe("the family on screen", () => {
     expect(item.disabled).toBe(true);
   });
 
+  it("'Branch from here' is disabled when the message has no branch point, read as the menu opens", async () => {
+    const history = fakeHistory({ parent: doc("parent") }, [mk("parent")]);
+    configureChatPersistenceForTests({ history, delayMs: 1000, reload: async () => false });
+    await get().openSavedChat("parent");
+    await act(async () => {});
+    const item = () =>
+      [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
+        (b) => b.textContent === "Branch from here",
+      )!;
+    // a message the note does not hold yet (not saved): nothing to branch from
+    await act(async () =>
+      root.render(
+        <UserTurnCard
+          chatId="parent"
+          message={{ messageId: "not-in-the-note", text: "q", context: [], ts: 1_000 }}
+        />,
+      ),
+    );
+    await act(async () => q("[data-agent-message-menu]")!.click());
+    expect(item().disabled).toBe(true);
+    // one the note holds: enabled, and it branches through it
+    await act(async () => q("[data-agent-message-menu]")!.click()); // closes
+    await act(async () =>
+      root.render(
+        <UserTurnCard
+          chatId="parent"
+          message={{ messageId: "u1", text: "q", context: [], ts: 1_000 }}
+        />,
+      ),
+    );
+    await act(async () => q("[data-agent-message-menu]")!.click());
+    expect(item().disabled).toBe(false);
+  });
+
   it("History nests a branch under its parent and offers Branch on a row", async () => {
     const summaries = [
       mk("solo"),

@@ -188,7 +188,7 @@ export function AgentPane() {
                 <EmptyState chatId={chat.chatId} />
               )
             ) : (
-              <Transcript chat={chat} />
+              <Transcript key={chat.chatId} chat={chat} />
             )}
             <PinnedStack chat={chat} queued={queued} />
             <SubagentTray chat={chat} />

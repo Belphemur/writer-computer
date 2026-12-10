@@ -23,7 +23,9 @@ import {
   type SubagentSegmentData,
   type SubagentState,
 } from "@features/agent/web/lib/subagents";
+import { readChatTurns } from "@features/agent/web/hooks/use-agent";
 import { Ico } from "./agent-icon";
+import { mountTurn } from "./transcript-window-registry";
 import { AssistantText } from "./assistant-text";
 import { roleIcon } from "./role-icons";
 import { QuestionCard } from "./question-card";
@@ -64,10 +66,15 @@ export function SegmentList({
 }
 
 /** Scrolls the card of a sub-agent run into view and focuses its header (the Changes card's link to
- *  the run that made an edit). Does nothing when the card is not on screen (a restored chat that
- *  kept no runs). */
-export function revealSubagentCard(callId: string): void {
-  const card = [...document.querySelectorAll<HTMLElement>("[data-agent-subagent]")].find(
+ *  the run that made an edit). The turn of the run may be in an older page the transcript has not
+ *  mounted: it is mounted first, and the card is looked for in that chat's own transcript. Does
+ *  nothing when the card is not there (a restored chat that kept no runs). */
+export async function revealSubagentCard(chatId: string, callId: string): Promise<void> {
+  const index = readChatTurns(chatId).findIndex(
+    (t) => t.subagents?.[callId] !== undefined || t.blocks.some((b) => b.id === callId),
+  );
+  const scroller = await mountTurn(chatId, index >= 0 ? index : Infinity);
+  const card = [...(scroller?.querySelectorAll<HTMLElement>("[data-agent-subagent]") ?? [])].find(
     (el) => el.dataset.agentSubagent === callId,
   );
   if (!card) return;

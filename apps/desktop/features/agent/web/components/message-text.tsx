@@ -66,6 +66,27 @@ export function renderUserMessage(text: string, context: readonly ContextRef[]):
   return { html, pills };
 }
 
+const USER_CACHE_MAX = 120;
+/** Rendered user messages, kept across remounts (a chat tab switched away and back): keyed by the
+ *  text and the refs it resolved against, sanitised output only, oldest out first. */
+const rendered = new Map<string, UserMessageHtml>();
+
+/** Empties the cache: tests only. */
+export const resetUserMessageCache = () => rendered.clear();
+
+export function renderUserMessageCached(
+  text: string,
+  context: readonly ContextRef[],
+): UserMessageHtml {
+  const key = `${JSON.stringify(context)}\u0000${text}`;
+  const hit = rendered.get(key);
+  if (hit) return hit;
+  const out = renderUserMessage(text, context);
+  if (rendered.size >= USER_CACHE_MAX) rendered.delete(rendered.keys().next().value!);
+  rendered.set(key, out);
+  return out;
+}
+
 /**
  * The user's message with Markdown rendered in the transcript's typography (`.agent-markdown`,
  * the editor's heading scale, code, quote, list and link looks) and its `@refs` and `/skills` as
@@ -75,7 +96,7 @@ export function renderUserMessage(text: string, context: readonly ContextRef[]):
  * without a note to open is not a button.
  */
 export function MessageText({ text, context }: { text: string; context: readonly ContextRef[] }) {
-  const { html, pills } = useMemo(() => renderUserMessage(text, context), [text, context]);
+  const { html, pills } = useMemo(() => renderUserMessageCached(text, context), [text, context]);
   const host = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     host.current?.querySelectorAll<HTMLElement>("[data-pill-slot]").forEach((slot) => {

@@ -245,7 +245,8 @@ describe("the Changes card links to the sub-agent that made the edit", () => {
     // a file without a run id (an older note) keeps the plain label
     expect(links).toHaveLength(1);
     expect($$("span[data-agent-change-by]")).toHaveLength(1);
-    act(() => links[0]!.click());
+    // the run's turn is mounted first (it may be in an older page), then its card is scrolled to
+    await act(async () => links[0]!.click());
     Element.prototype.getBoundingClientRect = rectOf;
     expect(domScroll).not.toHaveBeenCalled();
     expect(container.scrollTop).toBe(470); // the card's middle to the middle of the transcript
