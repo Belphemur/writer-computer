@@ -26,6 +26,14 @@ be flipped live with `document.documentElement.dataset.theme = "light"` (or
 `"dark"`), which is how Mermaid diagrams are checked to recolour without a
 re-render.
 
+Add `?scroll&lines=4000` (and `&spell` for thousands of underlines) to mount the
+editor as the app does, inside `EditorScrollContainer` (fade mask),
+over a long synthetic note (`src/synthetic-note.ts`). `node perf/scroll-perf.mjs
+[url] [--profile] [--delta=120 --every=16] [--variant=nowrap]` drives
+headless Chrome over CDP with wheel bursts and prints long tasks, frame gaps, blank
+frames and the CPU profile's top functions. Chrome numbers, not WKWebView: compare
+runs of the same script before and after a change.
+
 The editor view is on `window.__view` for scripted checks
 (`agent-browser eval "window.__view.state.doc.toString()"`), and the
 `EditorView` class on `window.__EditorView`, so a script can read facets

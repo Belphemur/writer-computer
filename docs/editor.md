@@ -32,7 +32,7 @@ CodeMirror's built-in scroll APIs assume the editor owns its scroll container (`
 
 These are correct when `view.scrollDOM` is the actual scrolling element.
 
-In Writer's editor, `.cm-scroller` has `overflow: visible !important` (see `prosemark-theme.css`) and the surrounding `EditorScrollContainer` is the real scroller. CodeMirror's default scroll walks up to scroll ancestors generically, but `scrollMargins` only applies to `view.scrollDOM`'s computation — so the match can still land under the outer container's fade.
+In Writer's editor, `.cm-scroller` has `overflow: visible !important` (see `prosemark-theme.css`) and the surrounding `EditorScrollContainer` is the real scroller (its fade `mask-image` sits on a wrapper around the scroller, never on the scroller: a mask on the scrolling layer cost frames in WKWebView, and there are no backdrop-filter overlays over it). CodeMirror's default scroll walks up to scroll ancestors generically, but `scrollMargins` only applies to `view.scrollDOM`'s computation — so the match can still land under the outer container's fade.
 
 When the scrollable element is an ancestor:
 
@@ -176,6 +176,16 @@ update(update: ViewUpdate) {
 ```
 
 The StateFields (`hideExtension`, `foldExtension`, `listDecorationsField`) and the ViewPlugins (`headingPlugin`, `codeBlockDecorationsExtension`, `blockQuoteExtension`) all carry it. Without it a region jumped into (Cmd+G, section rail, anchor) keeps stale decorations until the next scroll. Don't add a "tree sync" plugin that re-dispatches a selection to nudge a rebuild; that was the old workaround and it tripled the rebuild cost per parse commit.
+
+## Keep the scroll path empty
+
+A scroll must cost the main thread about one frame of CodeMirror's own viewport work and nothing else. Measured in the playground (`?scroll`, `apps/playground/perf/scroll-perf.mjs`: a 4,500-line note, wheel bursts, CPU profile), the whole editor extension set takes about 1 ms of script per frame, with or without thousands of spellcheck marks; keep it that way.
+
+- A scroll listener does no measuring (`getBoundingClientRect`, `documentTop`, `lineBlockAt` after a DOM write) and no store write per event. It schedules one `requestAnimationFrame` and reads there. `recordScrollPerFrame` (`editor-scroll.ts`) is the one writer of the saved scroll position: one `updateScrollPos` per frame, the path read when the event fires, the pending position sent on stop.
+- Decoration plugins rebuild on `renderedRangesChanged`, `docChanged` and `treeChanged`, over `renderedRanges(view)` only; never over the whole document on a viewport change.
+- The spellchecker is off the update path: `@codemirror/lint` asks for a check only after an edit and a pause (`CHECK_DELAY_MS`), the Rust command runs in `commands::blocking`, and the answer is drawn later with ranges mapped through changes. Scrolling, caret moves and measures request nothing. Enforced by: `features/spellcheck/tests/spellcheck-async.test.tsx`.
+- The fade mask is on the wrapper of the scroller, and nothing blurs the content behind it (`backdrop-filter`): both together over a scrolling layer dropped frames in WKWebView.
+- Nothing writes the scroller's `scrollTop` during a user scroll; restores and jumps run once, on mount, swap or request.
 
 ## Synchronous render in `toDOM` beats IntersectionObserver-deferred
 

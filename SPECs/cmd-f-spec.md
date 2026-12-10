@@ -25,12 +25,12 @@ Three follow-ups to the existing in-document find overlay (`editor-search-overla
 
 ## Background
 
-`apps/desktop/src/components/editor-area/editor-scroll-container.tsx` wraps the editor in a vertical fade mask plus two `ProgressiveBlur` overlays at the top and bottom:
+`apps/desktop/src/components/editor-area/editor-scroll-container.tsx` wraps the editor scroller in a vertical fade mask (on a wrapper element, not on the scroller):
 
-- The scroll container has `mask-image: linear-gradient(to bottom, transparent 5%, black 15%, black 85%, transparent)`. So content in the top ~15% and bottom ~15% is partially or fully transparent.
-- Each `ProgressiveBlur` is a `pointer-events-none` overlay 120px tall pinned to the top or bottom edge with a backdrop blur.
+- The wrapper has `mask-image: linear-gradient(to bottom, transparent 5%, black 15%, black 85%, transparent)`. So content in the top ~15% and bottom ~15% is partially or fully transparent.
+- There is no blur overlay: it was removed because a masked scroller plus backdrop-filter overlays cost frames while scrolling in WKWebView.
 
-CodeMirror's default `findNext` / `findPrevious` (`@codemirror/search`) scrolls the match into view but only guarantees it is within the scrollable bounds — it does not know about our mask. A match that lands within ~120px of the top or bottom edge appears faded or blurred and is easy to miss.
+CodeMirror's default `findNext` / `findPrevious` (`@codemirror/search`) scrolls the match into view but only guarantees it is within the scrollable bounds — it does not know about our mask. A match that lands within ~120px of the top or bottom edge appears faded and is easy to miss.
 
 `Cmd+F` is wired in `apps/desktop/src/components/editor-area/use-prosemark-editor.ts` at `Prec.highest` via `keymap.of([{ key: "Mod-f", run: ... }])`. There is no entry for `Mod-g` or `Mod-Shift-g`, so the keystroke either falls through to CodeMirror's default (currently mapped to "Go to line" per `docs/keyboard-shortcuts.md`) or is unhandled.
 

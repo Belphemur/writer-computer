@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { EditorView, drawSelection } from "@codemirror/view";
-import { Compartment, EditorState, type Extension } from "@codemirror/state";
+import { Decoration, EditorView, drawSelection } from "@codemirror/view";
+import { Compartment, EditorState, StateEffect, type Extension } from "@codemirror/state";
 import { history } from "@codemirror/commands";
 import { markdown } from "@codemirror/lang-markdown";
 import { GFM } from "@lezer/markdown";
@@ -13,13 +13,21 @@ import { headingDecorations } from "@/components/editor-area/heading-decorations
 import { markdownFormatting } from "@/components/editor-area/markdown-formatting";
 import { viewportParsePlugin } from "@/components/editor-area/viewport-parse";
 import { createEditorExtensions } from "@/components/editor-area/editor-extensions";
+import { EditorScrollContainer } from "@/components/editor-area/editor-scroll-container";
+import { syntheticNote } from "./synthetic-note";
 import "@/components/editor-area/prosemark-theme.css";
 
 // `?full` mounts the desktop app's complete extension set (tables, math,
 // Mermaid, HTML blocks, wiki links, search, clipboard) instead of the core
 // subset; its Tauri-backed actions (link opening, native clipboard menu,
 // image file URLs) fail when triggered, but editing and rendering work.
-const FULL = new URLSearchParams(location.search).has("full");
+const PARAMS = new URLSearchParams(location.search);
+const SCROLL = PARAMS.has("scroll");
+const FULL = PARAMS.has("full") || SCROLL;
+
+// `?scroll` (implies `full`) mounts the editor the way the app does, inside
+// `EditorScrollContainer` (the real scroller, with its fade mask), over a long synthetic note (`&lines=4000`): the scroll perf check
+// (`apps/playground/perf/scroll-perf.mjs`). `window.__scroller` is that scroller.
 
 // `?dark` renders with the app's dark theme tokens. Flip it live with
 // `document.documentElement.dataset.theme = "light" | "dark"`.
@@ -104,6 +112,7 @@ function SourceView({ doc, head }: { doc: string; head: number }) {
 
 export function App() {
   const host = useRef<HTMLDivElement>(null);
+  const scroller = useRef<HTMLDivElement>(null);
   const [doc, setDoc] = useState(SAMPLE);
   const [head, setHead] = useState(0);
 
@@ -112,7 +121,7 @@ export function App() {
     const view = new EditorView({
       parent: host.current,
       state: EditorState.create({
-        doc: SAMPLE,
+        doc: SCROLL ? syntheticNote(Number(PARAMS.get("lines") ?? 4000)) : SAMPLE,
         extensions: [
           ...editorExtensions(),
           EditorView.updateListener.of((update) => {
@@ -127,9 +136,37 @@ export function App() {
     // Exposed for browser automation: `window.__view.state.doc.toString()`.
     (window as unknown as { __view: EditorView; __EditorView: typeof EditorView }).__view = view;
     (window as unknown as { __EditorView: typeof EditorView }).__EditorView = EditorView;
-    view.focus();
+    (window as unknown as { __scroller: HTMLElement | null }).__scroller = scroller.current;
+    // `&spell`: underline every "recieve" / "definately" the way a finished spellcheck pass
+    // does (`@codemirror/lint` draws diagnostics as mark decorations; the playground has no
+    // lint package), so the scroll cost of thousands of marks shows up in a trace.
+    if (SCROLL && PARAMS.has("spell")) {
+      const mark = Decoration.mark({ class: "cm-lintRange cm-lintRange-warning" });
+      const ranges = [...view.state.doc.toString().matchAll(/recieve|definately/g)].map((m) =>
+        mark.range(m.index, m.index + m[0].length),
+      );
+      view.dispatch({
+        effects: StateEffect.appendConfig.of(EditorView.decorations.of(Decoration.set(ranges))),
+      });
+    }
+    if (!SCROLL) view.focus();
     return () => view.destroy();
   }, []);
+
+  if (SCROLL) {
+    return (
+      <div style={{ height: "100vh" }}>
+        <EditorScrollContainer ref={scroller}>
+          <div
+            className="mx-auto"
+            style={{ maxWidth: "var(--writer-editor-outer-width)", padding: "0 2rem" }}
+          >
+            <div ref={host} data-testid="editor" className="min-h-full" />
+          </div>
+        </EditorScrollContainer>
+      </div>
+    );
+  }
 
   return (
     <div className="pg">

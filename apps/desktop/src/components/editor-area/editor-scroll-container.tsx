@@ -7,44 +7,33 @@ const FADE_MASK_GUTTER = `linear-gradient(to right, black ${SCROLLBAR_GUTTER}, t
 const FADE_MASK = `${FADE_MASK_VERTICAL}, ${FADE_MASK_GUTTER}`;
 
 // Vertical inset to keep content (e.g. the active search match) clear of both
-// the FADE_MASK_VERTICAL gradient and the ProgressiveBlur overlay.
+// the FADE_MASK_VERTICAL gradient.
 export const EDITOR_SAFE_SCROLL_MARGIN = FADE_DISTANCE + 20;
 export const EDITOR_SCROLLBAR_GUTTER = SCROLLBAR_GUTTER;
-
-function ProgressiveBlur({ position }: { position: "top" | "bottom" }) {
-  const isTop = position === "top";
-
-  const topFade = `linear-gradient(to bottom, black 40%, transparent 80%)`;
-  const bottomFade = `linear-gradient(to top, black 20%, transparent 60%)`;
-  // Static styles below mirror FADE_DISTANCE (120) and SCROLLBAR_GUTTER (18px).
-  return (
-    <div
-      className="pointer-events-none absolute z-10 h-[120px] left-[18px] right-[18px] [backdrop-filter:var(--surface-blur-fade)] [-webkit-backdrop-filter:var(--surface-blur-fade)]"
-      style={{
-        [isTop ? "top" : "bottom"]: 0,
-        maskImage: isTop ? topFade : bottomFade,
-        WebkitMaskImage: isTop ? topFade : bottomFade,
-      }}
-    />
-  );
-}
 
 interface EditorScrollContainerProps {
   ref?: Ref<HTMLDivElement>;
   children: ReactNode;
 }
 
+// The fade mask sits on a wrapper around the scroller, never on the scroller itself: a mask on
+// the scrolling layer made WebKit re-composite it on every scroll step (measured in WKWebView,
+// docs/editor.md "Keep the scroll path empty"). The wrapper is the same box, so the look is the same.
 export function EditorScrollContainer({ ref, children }: EditorScrollContainerProps) {
   return (
-    <div className="relative h-full">
+    <div
+      className="relative h-full"
+      style={{
+        maskImage: FADE_MASK,
+        WebkitMaskImage: FADE_MASK,
+        maskComposite: "add",
+        WebkitMaskComposite: "source-over",
+      }}
+    >
       <div
         ref={ref}
         className="h-full overflow-y-auto [scrollbar-gutter:stable_both-edges]"
         style={{
-          maskImage: FADE_MASK,
-          WebkitMaskImage: FADE_MASK,
-          maskComposite: "add",
-          WebkitMaskComposite: "source-over",
           borderTop: "12px solid transparent",
           borderBottom: "12px solid transparent",
           boxSizing: "border-box",
@@ -52,8 +41,6 @@ export function EditorScrollContainer({ ref, children }: EditorScrollContainerPr
       >
         {children}
       </div>
-      <ProgressiveBlur position="top" />
-      <ProgressiveBlur position="bottom" />
     </div>
   );
 }

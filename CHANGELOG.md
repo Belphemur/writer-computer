@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Agent pane: a long chat opens and switches tabs much faster: the latest turns show first and older ones load as you scroll up, rendered messages are cached, a streaming reply re-renders only its own turn and keeps tables already written, and Changes cards load only when on screen. A chat no longer shows another chat's expanded cards after a tab switch, and wide tables scroll inside their own box.
+- Editor: fast scrolling is lighter: the scroll position is saved once per frame, heading tracking no longer reads layout on every scroll, and the blur under the top and bottom fade is gone (the fade stays).
 
 ## 0.15.0 - 2026-12-09
 

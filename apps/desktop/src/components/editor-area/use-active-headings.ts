@@ -52,23 +52,29 @@ export function useActiveHeadings(
   useEffect(() => {
     const scroller = scrollContainerRef.current;
     if (!view || !scroller) return;
-    let frame = 0;
-    const update = () => {
-      frame = 0;
-      const next = computeActive(view, scroller, headings);
-      if (stateRef.current.activeIndex !== next.activeIndex) setState(next);
+    // The read goes through CodeMirror's measure phase (`requestMeasure`): it runs before
+    // CodeMirror writes its viewport DOM in the same frame, so reading `documentTop` and the
+    // scroller's rect forces no layout. One request is pending at a time.
+    let queued = false;
+    let live = true;
+    const request = () => {
+      if (queued) return;
+      queued = true;
+      view.requestMeasure({
+        read: () => computeActive(view, scroller, headings),
+        write: (next) => {
+          queued = false;
+          if (live && stateRef.current.activeIndex !== next.activeIndex) setState(next);
+        },
+      });
     };
-    const schedule = () => {
-      if (frame) return;
-      frame = requestAnimationFrame(update);
-    };
-    update();
-    scroller.addEventListener("scroll", schedule, { passive: true });
-    window.addEventListener("resize", schedule);
+    request();
+    scroller.addEventListener("scroll", request, { passive: true });
+    window.addEventListener("resize", request);
     return () => {
-      if (frame) cancelAnimationFrame(frame);
-      scroller.removeEventListener("scroll", schedule);
-      window.removeEventListener("resize", schedule);
+      live = false;
+      scroller.removeEventListener("scroll", request);
+      window.removeEventListener("resize", request);
     };
   }, [view, scrollContainerRef, headings]);
 

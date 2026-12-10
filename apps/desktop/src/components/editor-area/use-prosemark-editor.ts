@@ -4,7 +4,7 @@ import { Compartment, EditorSelection, EditorState, Transaction } from "@codemir
 import { history } from "@codemirror/commands";
 import { katexLibrary } from "./katex-loader";
 import { closeEditorSearch } from "./editor-search-store";
-import { findOuterScroller, scrollPosToSafeTop } from "./editor-scroll";
+import { findOuterScroller, recordScrollPerFrame, scrollPosToSafeTop } from "./editor-scroll";
 import { createEditorExtensions } from "./editor-extensions";
 import { findHeadingBySlug } from "./link-navigation";
 import { advanceViewportParse } from "./viewport-parse";
@@ -150,11 +150,11 @@ export function useProsemarkEditor(
         );
       }
 
-      const handleScroll = () => {
-        editorApi.updateScrollPos(filePathRef.current, scrollContainer.scrollTop);
-      };
-      scrollContainer.addEventListener("scroll", handleScroll, { passive: true });
-      scrollCleanupRef.current = () => scrollContainer.removeEventListener("scroll", handleScroll);
+      scrollCleanupRef.current = recordScrollPerFrame(
+        scrollContainer,
+        () => filePathRef.current,
+        editorApi.updateScrollPos,
+      );
     }
 
     if (autoFocusRef.current) view.focus();
