@@ -1,6 +1,14 @@
 import { useState } from "react";
 import { folderChoiceAllow, folderChoiceProblem } from "@/lib/folder-choices-client";
-import { FOLDERS_KEYS, MODE_WORDS, type FolderRow } from "@/lib/secret-copy";
+import {
+  FOLDERS_KEYS,
+  MODE_WORDS,
+  VAULT_WRITES_ALLOWS,
+  VAULT_WRITES_TITLE,
+  isVaultRow,
+  vaultPath,
+  type FolderRow,
+} from "@/lib/secret-copy";
 
 type Mode = FolderRow["mode"];
 
@@ -140,6 +148,57 @@ export function FolderGrants({
   folders: readonly FolderRow[];
   modes?: FolderModes;
 }) {
+  const vault = folders.filter(isVaultRow);
+  const home = folders.filter((r) => !isVaultRow(r));
+  return (
+    <>
+      <VaultWrites rows={vault} modes={modes} />
+      <HomeFolders folders={home} modes={modes} />
+    </>
+  );
+}
+
+/**
+ * "Writes to the vault" (ADR 2026-12-10): the vault paths a run may create, change and delete, each
+ * with its Read-only / Read and write picker (the user can only make a row stricter). Loud on
+ * purpose: a bordered block with its own title, never a quiet line; renders nothing without rows.
+ */
+function VaultWrites({ rows, modes }: { rows: readonly FolderRow[]; modes?: FolderModes }) {
+  if (rows.length === 0) return null;
+  return (
+    <div
+      data-vault-writes
+      className="mb-2 rounded-md border border-[var(--link-color)] p-2 text-[12.5px]"
+    >
+      <p data-vault-writes-title className="mb-1 text-[13px] font-semibold">
+        {VAULT_WRITES_TITLE}
+      </p>
+      <ul className="space-y-0.5">
+        {rows.map((row) => (
+          <li
+            key={`${row.folder}\u0000${row.mode}`}
+            data-vault-write
+            className="flex flex-wrap items-baseline gap-x-2"
+          >
+            <code className="break-all font-medium">{vaultPath(row)}</code>
+            {modes && row.mode === "readWrite" ? (
+              <ModePicker row={row} modes={modes} />
+            ) : (
+              <span data-vault-write-mode className={MUTED}>
+                {MODE_WORDS[row.mode]}
+              </span>
+            )}
+          </li>
+        ))}
+      </ul>
+      <p data-vault-writes-allows className="mt-1 text-[12px] font-medium">
+        {VAULT_WRITES_ALLOWS}
+      </p>
+    </div>
+  );
+}
+
+function HomeFolders({ folders, modes }: { folders: readonly FolderRow[]; modes?: FolderModes }) {
   if (folders.length === 0) return null;
   return (
     <div data-folder-grants>

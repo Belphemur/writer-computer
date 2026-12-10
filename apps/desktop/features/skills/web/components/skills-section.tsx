@@ -1,7 +1,7 @@
 // Settings > Agent > Skills (ADR 2026-12-02, the agreed mockup): one list of every skill a chat can
 // see, grouped by where it lives, with a switch per skill and the problems the validator found. The
 // rules are Rust's; this page shows them. Terse on purpose: names, switches, one line per problem.
-import { MODE_WORDS } from "@/lib/secret-copy";
+import { folderLabel } from "@/lib/secret-copy";
 import {
   Delete02Icon,
   File01Icon,
@@ -334,8 +334,7 @@ function AllowedToRun() {
               ))}
               {r.folders.map((f) => (
                 <span key={f.folder + f.mode} data-skill-allowance-folder className={ALLOWED_PILL}>
-                  {f.folder}
-                  {f.mode === "readWrite" && ` (${MODE_WORDS.readWrite})`}
+                  {folderLabel(f)}
                 </span>
               ))}
             </span>

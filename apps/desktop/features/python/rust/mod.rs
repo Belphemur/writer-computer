@@ -10,7 +10,8 @@
 //! - `guidance.rs`: the instruction to use `run_python` and the shell commands denied for it
 //!   (`Feature::agent_guidance`, ADR 2026-12-01).
 //!
-//! There is no state, no Tauri command and no hook. Switch off (`features.python.enabled`):
+//! One hook, `start` (ADR 2026-12-10): the run folders of an earlier boot (a crash left them, with
+//! the run's own `/tmp` inside) are deleted at startup. There is no state and no Tauri command. Switch off (`features.python.enabled`):
 //! `writer run_python` answers that the feature is off (so the tool is not listed), and the skill is
 //! not installed.
 
@@ -20,6 +21,7 @@ mod guidance;
 pub(crate) mod ipc;
 
 use crate::cli::registry::CommandSpec;
+use crate::features::scope::FeatureScope;
 use crate::features::Feature;
 use crate::managed_skills::{BundledFile, BundledSkill};
 use std::path::Path;
@@ -40,6 +42,17 @@ static SKILLS: &[BundledSkill] = &[BundledSkill {
 impl<R: Runtime> Feature<R> for Python {
     fn manifest_source(&self) -> &'static str {
         include_str!("../feature.json")
+    }
+
+    /// A crash leaves a run's folder behind: the ones of an earlier boot go at startup.
+    fn start(&self, app: &tauri::AppHandle<R>, scope: &FeatureScope) -> Result<(), String> {
+        use tauri::Manager;
+        if let Ok(data_dir) = app.path().app_data_dir() {
+            let _ = scope.spawner().spawn("python-runs-sweep", move |_| {
+                crate::pysandbox::sweep_old_runs(&data_dir)
+            });
+        }
+        Ok(())
     }
 
     fn settings_source(&self) -> Option<&'static str> {

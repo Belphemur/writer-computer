@@ -35,6 +35,9 @@ pub enum Reads {
     Everything,
 }
 
+/// The size of a run's own `/tmp` under bubblewrap (ADR 2026-12-10, 3).
+pub const TMP_BYTES: u64 = 256 << 20;
+
 /// What a confined process may do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
@@ -48,9 +51,51 @@ pub struct Policy {
     pub network: bool,
     /// The working directory of the process.
     pub cwd: PathBuf,
+    /// Copy-on-write layers of the vault (ADR 2026-12-10, 3b): bubblewrap only, empty elsewhere.
+    pub overlays: Vec<Overlay>,
+}
+
+/// One vault folder shown to the script as a writable overlay: the real folder below, what the run
+/// changes in `upper`, never in the folder itself (`bwrap --overlay-src`, `--overlay`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Overlay {
+    /// The real folder, canonical.
+    pub lower: PathBuf,
+    /// The layer's own folders, outside the run's folder so the script cannot reach them.
+    pub upper: PathBuf,
+    pub work: PathBuf,
+    /// Where the script sees it: `vault/<rel>` of the run's folder.
+    pub dest: PathBuf,
+    /// What inside it the script must not see (real paths under `lower`).
+    pub hidden: Vec<Hidden>,
+}
+
+/// How a run sees the vault paths it named (ADR 2026-12-10, 3b), best first: a copy-on-write layer
+/// where the machine has one, else the read-only mounts with only the written paths staged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layer {
+    /// macOS on APFS: each named path cloned (blocks shared until written) into the run's folder.
+    Clone,
+    /// bubblewrap with overlay support (probed once per session).
+    Overlay,
+    /// The fallback.
+    Mounts,
 }
 
 impl Policy {
+    /// A policy that reads `reads`, writes nothing, has no grants, no network, and no overlay, run in `cwd`. Code that is built on one OS only (the Landlock check) uses this and
+    /// struct update, so a field added here cannot leave it behind.
+    pub fn new(reads: Reads, cwd: PathBuf) -> Policy {
+        Policy {
+            reads,
+            writes: Vec::new(),
+            grants: Vec::new(),
+            network: false,
+            cwd,
+            overlays: Vec::new(),
+        }
+    }
+
     /// The folders a [`Reads::Only`] policy adds to the system's.
     fn reads_roots(&self) -> impl Iterator<Item = &PathBuf> {
         match &self.reads {
@@ -80,6 +125,15 @@ pub trait Sandbox: Send + Sync {
     fn check(&self) -> Result<(), String>;
     /// `program args` confined by `policy`. `Err`: a path the OS's rules cannot carry.
     fn wrap(&self, policy: &Policy, program: &Path, args: &[OsString]) -> Result<Wrapped, String>;
+    /// The best layer this sandbox can give the vault on this machine; [`Layer::Mounts`] when none.
+    fn layer(&self) -> Layer {
+        Layer::Mounts
+    }
+    /// Would this very overlay mount (these folders on these file systems)? Tried before the run
+    /// that needs it, so a failure there is a run on the mounts, not a failed run.
+    fn overlay_usable(&self, _: &Overlay) -> bool {
+        true
+    }
 }
 
 /// The file descriptor number bubblewrap's `--seccomp` is given: replaced by the real one when the
@@ -228,6 +282,8 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
                 .collect();
             let listed = roots.join(" ");
             p.push_str("(deny default)\n(import \"bsd.sb\")\n(allow process-fork)\n");
+            // the machine's shared temp folders are never the run's: its own is `<run folder>/tmp` (`TMPDIR`)
+            p.push_str("(deny file-write* file-read* (subpath \"/private/tmp\") (subpath \"/tmp\") (subpath \"/private/var/tmp\"))\n");
             // `bsd.sb` allows metadata everywhere; take that back, then give it to the allowed paths
             p.push_str("(deny file-read-metadata)\n");
             // metadata (stat) only of the allowed paths and the folders above them, enough for a
@@ -344,6 +400,14 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
 }
 
 impl Sandbox for SandboxExec {
+    fn layer(&self) -> Layer {
+        if cfg!(target_os = "macos") {
+            Layer::Clone
+        } else {
+            Layer::Mounts
+        }
+    }
+
     fn name(&self) -> &'static str {
         "sandbox-exec"
     }
@@ -445,7 +509,49 @@ fn needs_unix_socket_filter(policy: &Policy) -> Result<bool, String> {
     Ok(!policy.grants.iter().any(|g| g.sockets))
 }
 
+/// Does this bubblewrap (and kernel) give an unprivileged overlay? One trivial run, made once per
+/// session by the caller: `--overlay` needs bubblewrap 0.11 and overlayfs in a user namespace.
+fn overlay_works(tool: &Path) -> bool {
+    let base = std::env::temp_dir().join(format!(
+        "writer-overlay-probe-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let dirs = ["lower", "upper", "work", "dest"].map(|d| base.join(d));
+    let ok = dirs.iter().all(|d| std::fs::create_dir_all(d).is_ok())
+        && overlay_mounts(tool, &dirs[0], &dirs[1], &dirs[2], &dirs[3]);
+    let _ = std::fs::remove_dir_all(&base);
+    ok
+}
+
+/// One run of `true` with `lower` shown at `dest` as an overlay over `upper` and `work`.
+fn overlay_mounts(tool: &Path, lower: &Path, upper: &Path, work: &Path, dest: &Path) -> bool {
+    let mut cmd = Command::new(tool);
+    crate::host_env::apply(&mut cmd);
+    cmd.args([
+        "--unshare-all",
+        "--die-with-parent",
+        "--ro-bind",
+        "/",
+        "/",
+        "--overlay-src",
+    ]);
+    cmd.arg(lower)
+        .arg("--overlay")
+        .arg(upper)
+        .arg(work)
+        .arg(dest);
+    cmd.args(["/bin/sh", "-c", ":"]);
+    probe(cmd).is_ok()
+}
+
+#[cfg(test)]
 fn bwrap_args(policy: &Policy) -> Result<Vec<OsString>, String> {
+    bwrap_args_with(policy, false)
+}
+
+/// `sized`: this bubblewrap takes `--size` (0.9 and later), so the run's `/tmp` is capped at
+/// [`TMP_BYTES`]; else a plain tmpfs bounded by the memory limits and `RLIMIT_FSIZE` per file.
+fn bwrap_args_with(policy: &Policy, sized: bool) -> Result<Vec<OsString>, String> {
     let mut a: Vec<OsString> = Vec::new();
     let mut push = |parts: &[&str]| a.extend(parts.iter().map(OsString::from));
     push(&["--die-with-parent", "--new-session", "--unshare-all"]);
@@ -468,7 +574,12 @@ fn bwrap_args(policy: &Policy) -> Result<Vec<OsString>, String> {
             }
         }
     }
-    push(&["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
+    push(&["--proc", "/proc", "--dev", "/dev"]);
+    // the run's own `/tmp`: a tmpfs of its own, in memory, gone with the sandbox (ADR 2026-12-10, 3)
+    if sized {
+        push(&["--size", &TMP_BYTES.to_string()]);
+    }
+    push(&["--tmpfs", "/tmp"]);
     for w in &policy.writes {
         let w = text(w)?;
         push(&["--bind", w, w]);
@@ -481,6 +592,29 @@ fn bwrap_args(policy: &Policy) -> Result<Vec<OsString>, String> {
             path,
             path,
         ]);
+    }
+    // the vault's copy-on-write layers, then what each must not show
+    for o in &policy.overlays {
+        let (lower, upper, work, dest) = (
+            text(&o.lower)?,
+            text(&o.upper)?,
+            text(&o.work)?,
+            text(&o.dest)?,
+        );
+        push(&["--overlay-src", lower, "--overlay", upper, work, dest]);
+        for h in &o.hidden {
+            let inside = h
+                .path
+                .strip_prefix(&o.lower)
+                .map_err(|_| "a hidden path outside its folder")?;
+            let at = o.dest.join(inside);
+            let at = text(&at)?.to_string();
+            if h.dir {
+                push(&["--tmpfs", &at]);
+            } else {
+                push(&["--ro-bind", "/dev/null", &at]);
+            }
+        }
     }
     // credential files and login tokens inside a granted folder: an empty file or folder over them
     for h in hidden_of(policy) {
@@ -508,9 +642,48 @@ fn bwrap_args(policy: &Policy) -> Result<Vec<OsString>, String> {
     Ok(a)
 }
 
+impl Bubblewrap {
+    /// Does this bubblewrap take `--size` before `--tmpfs`? One trial run per session.
+    fn tmpfs_size(&self) -> bool {
+        static SIZED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SIZED.get_or_init(|| {
+            let mut cmd = Command::new(&self.tool);
+            crate::host_env::apply(&mut cmd);
+            cmd.args([
+                "--unshare-all",
+                "--die-with-parent",
+                "--ro-bind",
+                "/",
+                "/",
+                "--size",
+                "1048576",
+                "--tmpfs",
+                "/tmp",
+                "/bin/sh",
+                "-c",
+                ":",
+            ]);
+            probe(cmd).is_ok()
+        })
+    }
+}
+
 impl Sandbox for Bubblewrap {
     fn name(&self) -> &'static str {
         "bwrap"
+    }
+
+    fn overlay_usable(&self, o: &Overlay) -> bool {
+        overlay_mounts(&self.tool, &o.lower, &o.upper, &o.work, &o.dest)
+    }
+
+    fn layer(&self) -> Layer {
+        static OVERLAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OVERLAY.get_or_init(|| overlay_works(&self.tool)) {
+            Layer::Overlay
+        } else {
+            Layer::Mounts
+        }
     }
 
     fn check(&self) -> Result<(), String> {
@@ -533,7 +706,7 @@ impl Sandbox for Bubblewrap {
 
     fn wrap(&self, policy: &Policy, program: &Path, args: &[OsString]) -> Result<Wrapped, String> {
         script_with_network(policy)?;
-        let mut out = bwrap_args(policy)?;
+        let mut out = bwrap_args_with(policy, self.tmpfs_size())?;
         out.push(text(program)?.into());
         out.extend(args.iter().cloned());
         let seccomp = if needs_unix_socket_filter(policy)? {
@@ -576,7 +749,7 @@ impl Sandbox for Landlock {
         }
         // hiding credential files inside a folder is bubblewrap's to do (Landlock only adds)
         if !hidden_of(policy).is_empty() {
-            return Err("hiding credential files inside a granted folder needs bubblewrap on this machine (install it)".into());
+            return Err("hiding what a mounted or granted folder must not show (credential files, or the vault's .git, .obsidian, hidden and secret files) needs bubblewrap on this machine (install it)".into());
         }
         // a rule on one file is bubblewrap's to make
         if policy.grants.iter().any(|g| g.file) {
@@ -661,6 +834,8 @@ mod tests {
             grants: vec![],
             network,
             cwd: "/data/runs/r1".into(),
+
+            overlays: Vec::new(),
         }
     }
 
@@ -708,6 +883,8 @@ mod tests {
             grants: vec![],
             network: true,
             cwd: "/cache".into(),
+
+            overlays: Vec::new(),
         };
         let (p, _) = sbpl(&install).unwrap();
         assert!(p.contains("(allow default)\n(deny file-write*)"));
@@ -1272,5 +1449,79 @@ mod tests {
         assert_eq!(w.args, ["-I"]);
         let plan = w.confine.unwrap();
         assert!(plan.deny_network && plan.read_write.contains(&"/data/runs/r1".into()));
+    }
+
+    /// ADR 2026-12-10, 3b: a vault folder is an overlay whose lower layer is the real folder, with
+    /// what the vault hides covered inside the run's view of it.
+    #[test]
+    fn bwrap_shows_a_vault_folder_as_an_overlay_with_the_hidden_entries_covered() {
+        use super::super::grants::Hidden;
+        let policy = Policy {
+            reads: Reads::Only(vec![]),
+            writes: vec![PathBuf::from("/run/w")],
+            grants: vec![],
+            network: false,
+            cwd: PathBuf::from("/run/w"),
+            overlays: vec![Overlay {
+                lower: PathBuf::from("/v"),
+                upper: PathBuf::from("/l/0/upper"),
+                work: PathBuf::from("/l/0/work"),
+                dest: PathBuf::from("/run/w/vault"),
+                hidden: vec![
+                    Hidden {
+                        dir: true,
+                        path: PathBuf::from("/v/.git"),
+                        token: false,
+                    },
+                    Hidden {
+                        dir: false,
+                        path: PathBuf::from("/v/.env"),
+                        token: false,
+                    },
+                ],
+            }],
+        };
+        let joined = bwrap_args(&policy)
+            .unwrap()
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let at = joined
+            .find("--overlay-src /v --overlay /l/0/upper /l/0/work /run/w/vault")
+            .expect(&joined);
+        assert!(
+            joined[at..].contains("--tmpfs /run/w/vault/.git"),
+            "{joined}"
+        );
+        assert!(
+            joined[at..].contains("--ro-bind /dev/null /run/w/vault/.env"),
+            "{joined}"
+        );
+        // after the run folder it sits in, before the root is made read-only
+        assert!(joined.find("--bind /run/w /run/w").unwrap() < at);
+        assert!(at < joined.find("--remount-ro /").unwrap());
+    }
+
+    #[test]
+    fn the_throw_away_tmp_is_capped_where_bubblewrap_has_the_flag() {
+        let p = Policy {
+            reads: Reads::Only(vec![]),
+            writes: vec![],
+            grants: vec![],
+            network: false,
+            cwd: PathBuf::from("/run/w"),
+            overlays: vec![],
+        };
+        let joined = |sized| {
+            bwrap_args_with(&p, sized)
+                .unwrap()
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert!(joined(true).contains(&format!("--size {} --tmpfs /tmp", TMP_BYTES)));
+        assert!(!joined(false).contains("--size"));
     }
 }

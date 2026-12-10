@@ -169,6 +169,11 @@ pub trait Approver: Sync {
     fn sockets(&self) -> Vec<String> {
         Vec::new()
     }
+
+    /// The vault-relative paths the run is about to create, change or delete (copy-back, ADR
+    /// 2026-12-10), told once before the first write: the app keeps their pre-images for the turn's
+    /// Changes card. The default: nothing to tell.
+    fn before_vault_writes(&self, _paths: &[String]) {}
 }
 
 /// `[NAME]`, what a scrubbed value becomes.

@@ -3,7 +3,12 @@ import { useState } from "react";
 import { Key01Icon } from "@hugeicons/core-free-icons";
 import { answerAgentSecretRun } from "@features/agent/web/hooks/agent-api";
 import type { SecretRunView } from "@features/agent/web/lib/transcript";
-import { NEVER_SEES, SHELL_CHAT_NOTE } from "@/lib/secret-copy";
+import {
+  NEVER_SEES,
+  SHELL_CHAT_NOTE,
+  VAULT_WRITES_CARD_TITLE,
+  isVaultRow,
+} from "@/lib/secret-copy";
 import { FolderGrants, useFolderModes } from "@/components/folder-grants";
 import { SplitButton } from "@/components/split-button";
 import type { SecretRunAnswer } from "@features/agent/web/lib/events";
@@ -79,6 +84,8 @@ export function SecretRunCard({ run, waiting = false }: { run: SecretRunView; wa
             </>
           ) : run.online ? (
             "Run uses the network"
+          ) : run.folders.some(isVaultRow) ? (
+            VAULT_WRITES_CARD_TITLE
           ) : (
             "Run reads your folders"
           )}

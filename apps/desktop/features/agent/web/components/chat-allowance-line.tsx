@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { MODE_WORDS } from "@/lib/secret-copy";
+import { folderLabel } from "@/lib/secret-copy";
 import { revokeAgentChatAllow } from "@features/agent/web/hooks/agent-api";
 import type { ChatAllowance } from "@features/agent/web/lib/events";
 
@@ -36,8 +36,7 @@ export function ChatAllowanceLine({ allowance }: { allowance: ChatAllowance }) {
             {allowance.folders.map((f, i) => (
               <span key={`${f.folder}\u0000${f.mode}`}>
                 {(i > 0 || allowance.secrets.length > 0) && ", "}
-                <code>{f.folder}</code>
-                {f.mode === "readWrite" && ` (${MODE_WORDS.readWrite})`}
+                <code>{folderLabel(f)}</code>
               </span>
             ))}
           </>

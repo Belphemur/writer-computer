@@ -5277,6 +5277,53 @@ fn allow_for_this_chat_of_a_run_with_folders_is_keyed_on_the_folders_modes_and_n
     }
 }
 
+/// ADR 2026-12-10: the vault write set is part of what an allowance is keyed on. An allowance made
+/// without a write (or with a narrower set) never covers a run that writes more; it asks again.
+#[test]
+fn a_chat_allowance_never_covers_a_run_that_writes_more_to_the_vault() {
+    use crate::ipc::ToolRoute::Agent;
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let port = Arc::new(FakeApprovals::default());
+    h.sessions.ports().set_approvals(port.clone());
+    let session = idle_session(&mut h);
+    // allowed with one read-only vault row
+    let read = ["vault:Reports/"];
+    assert_eq!(
+        run_with_grants(&session, Agent, &[], &read, false, "first"),
+        Ok(false)
+    );
+    let (id, _) = run_request_id(&mut h);
+    answer(&h, &id, SecretRunAnswer::ForChat).unwrap();
+    assert_eq!(
+        port.chat_asked_grants.lock().as_slice(),
+        [(names(&read), false)]
+    );
+    h.turn_finished(CHAT);
+    // the same set covers; a write, another path or one row more each ask
+    assert_eq!(
+        run_with_grants(&session, Agent, &[], &read, false, "again"),
+        Ok(true)
+    );
+    let _ = h.next(CHAT, "secret-run-covered", covered_event);
+    for more in [
+        &["vault:Reports/ rw"][..],
+        &["vault:Other/"][..],
+        &["vault:Reports/", "vault:Notes/q4.md rw"][..],
+        &[][..],
+    ] {
+        if more.is_empty() {
+            continue;
+        }
+        assert_eq!(
+            run_with_grants(&session, Agent, &[], more, false, "any"),
+            Ok(false),
+            "{more:?}"
+        );
+        let (id, _) = run_request_id(&mut h);
+        answer(&h, &id, SecretRunAnswer::Deny).unwrap();
+    }
+}
+
 /// "Allow for this chat" needs secrets or folders: a run with neither has only the project's choice.
 #[test]
 fn allow_for_this_chat_of_a_run_with_neither_secrets_nor_folders_is_refused() {

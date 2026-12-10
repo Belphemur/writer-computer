@@ -14,6 +14,38 @@ export const SHELL_CHAT_NOTE =
 export const FOLDERS_KEYS =
   "The script can read every file in these folders, keys included; Writer can't hide them from its output.";
 
+import vaultWrite from "@shared/vault-write-copy.json";
+
+/** The vault-write section of every approval (ADR 2026-12-10): the same words the native dialogs
+ *  say (`shared/vault-write-copy.json`, read by `secret_confirm.rs` too). */
+export const VAULT_WRITES_TITLE: string = vaultWrite.title;
+export const VAULT_WRITES_ALLOWS: string = vaultWrite.allows;
+export const VAULT_WRITES_CARD_TITLE: string = vaultWrite.cardTitle;
+export const VAULT_WRITES_DIALOG_CLAUSE: string = vaultWrite.dialogClause;
+
+/** How a vault row is spelled in a folder row (the Rust `grants::VAULT_PREFIX`, pinned to this file
+ *  by a test). */
+const VAULT_PREFIX: string = vaultWrite.rowPrefix;
+
+/** Is this row a path of the vault (a vault write grant), not a folder of the home folder? */
+export const isVaultRow = (row: { folder: string }): boolean => row.folder.startsWith(VAULT_PREFIX);
+
+/** The vault-relative path of a vault row, as the person wrote it. */
+export const vaultPath = (row: { folder: string }): string =>
+  row.folder.startsWith(VAULT_PREFIX) ? row.folder.slice(VAULT_PREFIX.length) : row.folder;
+
+/** A folder row as a list line says it (Settings > Skills "Allowed to run", the chat allowance
+ *  line): a vault path says it writes ("writes vault: Reports/"), a home folder its mode only when
+ *  it is read and write. */
+export function folderLabel(row: { folder: string; mode: "read" | "readWrite" }): string {
+  if (isVaultRow(row)) {
+    return row.mode === "readWrite"
+      ? `writes vault: ${vaultPath(row)}`
+      : `vault: ${vaultPath(row)}`;
+  }
+  return row.mode === "readWrite" ? `${row.folder} (${MODE_WORDS.readWrite})` : row.folder;
+}
+
 /** One folder of a run as the app sends it (`Folder` of the generated bindings, the Rust
  *  `pysandbox::grants::Folder`): the real folder, the name it was asked for when that was a link,
  *  and the mode. The rules about which folders may be granted are Rust's; this only renders. */

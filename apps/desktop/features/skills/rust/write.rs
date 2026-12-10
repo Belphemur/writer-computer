@@ -568,14 +568,8 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     let folders = resolve_folders(env, root, &skill)?;
     let folder_keys = crate::pysandbox::grants::keys(&folders);
     let script: Script = skills_run::resolve_script(&dir, &run.script)?;
-    // the bytes of every file the run reads, as the run will stage them
-    let staged = crate::pysandbox::inputs_digest(
-        env.data_dir.ok_or("Writer has no data folder here")?,
-        root,
-        &run.files,
-        &crate::pysandbox::Limits::default(),
-    )
-    .map_err(|e| e.to_string())?;
+    // the paths the run reads, as the run will mount them (never their bytes: ADR 2026-12-10)
+    let staged = crate::pysandbox::inputs_digest(root, &run.files).map_err(|e| e.to_string())?;
     // the skill's files once, as the card will show them and as the trust will be minted from them
     let covered = skills_run::covered_files(&dir);
     // the script on the card is the one hashed: one read, or the call is refused
@@ -1712,9 +1706,10 @@ mod tests {
         run.files = vec!["in.csv".into()];
         let o = review_outcome(decision(&f, Agent, run.clone()));
         assert!(answer_card(&f, &o, true, &dialog(true)), "remembered");
-        // a staged file is edited while the card was open: the waiting call's continuation gets a
-        // new card, not the standing allowance
-        fs::write(f.root.join("in.csv"), "edited\n").unwrap();
+        // the staged set changes while the card was open (the approval is keyed on paths, not
+        // bytes): the waiting call's continuation gets a new card, not the standing allowance
+        fs::write(f.root.join("more.csv"), "2\n").unwrap();
+        run.files = vec!["in.csv".into(), "more.csv".into()];
         let owner = Env {
             owner: true,
             ..f.env(false)
@@ -3180,6 +3175,25 @@ mod tests {
         assert!(hold(&["~/two"], &[row("~/two rw")]));
         assert!(!hold(&["~/two rw"], &[row("~/two")]));
         assert_eq!(row("~/two rw").mode, Mode::ReadWrite);
+        // vault writes (ADR 2026-12-10): a record made before the skill declared them, or with
+        // another path, holds nothing of them; one that kept the row read-only runs read-only
+        assert!(
+            !hold(&["~/two"], &[row("~/two"), row("vault:Reports/ rw")]),
+            "no write set"
+        );
+        assert!(!hold(
+            &["~/two", "vault:Other/ rw"],
+            &[row("~/two"), row("vault:Reports/ rw")]
+        ));
+        assert!(hold(&["vault:Reports/ rw"], &[row("vault:Reports/ rw")]));
+        assert!(
+            hold(&["vault:Reports/"], &[row("vault:Reports/ rw")]),
+            "stricter only"
+        );
+        assert!(!hold(
+            &["vault:Reports/ rw"],
+            &[row("vault:Reports/ rw"), row("vault:More/ rw")]
+        ));
         // allowing sockets since is another approval
         assert!(!hold(&["~/two"], &[row("~/two +sockets")]));
         assert!(hold(&["~/two +sockets"], &[row("~/two +sockets")]));

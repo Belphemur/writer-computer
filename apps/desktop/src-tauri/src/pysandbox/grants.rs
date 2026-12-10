@@ -69,11 +69,44 @@ pub struct GrantLine {
 }
 
 impl GrantLine {
-    /// The line as declared: `~/.aws` or `~/.aws rw`.
+    /// The line as declared: `~/.aws` or `~/.aws rw`, `/tmp/out rw`, `Reports/ rw` (a vault line
+    /// without its internal [`VAULT_PREFIX`]).
     pub fn text(&self) -> String {
-        line_text(&self.rel, self.mode)
+        line_text(
+            self.rel.strip_prefix(VAULT_PREFIX).unwrap_or(&self.rel),
+            self.mode,
+        )
+    }
+
+    pub fn root(&self) -> Root {
+        root_of(&self.rel)
     }
 }
+
+/// Where a grant's path is rooted (ADR 2026-12-10): the user's home folder (bound in the
+/// sandbox) or the vault (never bound: staged and copied back). Never `/tmp`: a run's `/tmp` is its
+/// own for the run (`policy::TMP_BYTES`, `<run folder>/tmp`), not a grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Root {
+    Home,
+    Vault,
+}
+
+/// How a vault row is spelled in a [`Folder`] key and a [`GrantLine::rel`] (`vault:Reports/`): the
+/// declared line has no prefix. `~/` rows are the home folder's.
+pub const VAULT_PREFIX: &str = "vault:";
+
+pub fn root_of(rel: &str) -> Root {
+    if rel.starts_with(VAULT_PREFIX) {
+        Root::Vault
+    } else {
+        Root::Home
+    }
+}
+
+/// Vault-relative prefixes a vault write never reaches, besides `.git` at any depth and every
+/// hidden segment (which already covers them): the explicit list of the ADR.
+pub const VAULT_PROTECTED: [&str; 4] = [".obsidian", ".writer", ".agents/skills", ".claude"];
 
 fn line_text(rel: &str, mode: Mode) -> String {
     match mode {
@@ -139,6 +172,10 @@ const TOO_LARGE: &str = "too large to check for keys: name a narrower folder";
 impl Grant {
     pub fn writable(&self) -> bool {
         self.line.mode == Mode::ReadWrite
+    }
+
+    pub fn root(&self) -> Root {
+        self.line.root()
     }
 
     /// The row a card shows and an approval binds.
@@ -222,7 +259,16 @@ impl Folder {
         } else {
             ""
         };
-        format!("{} ({}{sockets})", self.folder, self.mode.label())
+        let name = match root_of(&self.folder) {
+            Root::Vault => format!(
+                "the vault: {}",
+                self.folder
+                    .strip_prefix(VAULT_PREFIX)
+                    .unwrap_or(&self.folder)
+            ),
+            _ => self.folder.clone(),
+        };
+        format!("{name} ({}{sockets})", self.mode.label())
     }
 
     /// The row of a key (`~/.aws`, `~/.aws/sso/cache rw`) a record kept: what Settings shows of an
@@ -391,7 +437,11 @@ pub fn downgraded_lines(lines: &[String], rows: &[Folder], read_only: &[String])
                 let chosen = rows
                     .iter()
                     .any(|r| r.line().rel == g.rel && read_only.contains(&r.folder));
-                line_text(&g.rel, if chosen { Mode::Read } else { g.mode })
+                GrantLine {
+                    rel: g.rel.clone(),
+                    mode: if chosen { Mode::Read } else { g.mode },
+                }
+                .text()
             }
             _ => l.clone(),
         })
@@ -599,17 +649,57 @@ fn components_of(rest: &str) -> Result<Vec<String>, String> {
 /// with `~` and no slash (`~$draft.docx`) is a file.
 pub fn is_grant_line(line: &str) -> bool {
     let t = line.trim();
-    t == "~" || t.starts_with("~/") || t.starts_with("~ ")
+    t == "~" || t.starts_with("~/") || t.starts_with("~ ") || ends_with_rw(t)
 }
 
-/// One grant line: the shape and the lexical rules, no disk.
-pub fn parse_line(line: &str) -> Result<GrantLine, String> {
-    let t = line.trim();
-    let (path, mode) = match t.rsplit_once(char::is_whitespace) {
+/// A line that ends with whitespace and `rw`: a vault write grant (`Reports/ rw`), or a refused
+/// absolute path.
+fn ends_with_rw(t: &str) -> bool {
+    matches!(t.rsplit_once(char::is_whitespace), Some((p, "rw")) if !p.trim().is_empty())
+}
+
+/// The path of a line and its mode: a trailing ` rw` or ` ro`, else read-only.
+fn split_mode(t: &str) -> (&str, Mode) {
+    match t.rsplit_once(char::is_whitespace) {
         Some((p, "rw")) => (p.trim_end(), Mode::ReadWrite),
         Some((p, "ro")) => (p.trim_end(), Mode::Read),
         _ => (t, Mode::Read),
-    };
+    }
+}
+
+/// One grant line as declared: the shape and the lexical rules, no disk. `~/...` is the home
+/// folder's, every other absolute path is refused (`/tmp` included: a run's `/tmp` is private, never
+/// granted), and a relative
+/// path is a vault write grant, which must say ` rw` (a vault file read-only is named in `files=`
+/// without it).
+pub fn parse_line(line: &str) -> Result<GrantLine, String> {
+    let (path, mode) = split_mode(line.trim());
+    if path.starts_with('~') {
+        parse_home(path, mode)
+    } else if path.starts_with('/') {
+        Err("only the vault and ~/ can be granted: a vault path is relative, like Reports/ rw; a run's /tmp is its own".into())
+    } else if mode != Mode::ReadWrite {
+        Err(format!(
+            "{path}: a vault path is granted with rw, like `Reports/ rw`; read-only files go in files= without it"
+        ))
+    } else {
+        parse_vault(path, mode)
+    }
+}
+
+/// [`parse_line`] for a line already in its internal form (`GrantLine::rel` and a mode): the one
+/// a resolver and a re-check use, where a vault line may have been narrowed to read-only.
+fn check_line(line: &GrantLine) -> Result<GrantLine, String> {
+    match line.root() {
+        Root::Home => parse_home(&line.rel, line.mode),
+        Root::Vault => parse_vault(
+            line.rel.strip_prefix(VAULT_PREFIX).unwrap_or(&line.rel),
+            line.mode,
+        ),
+    }
+}
+
+fn parse_home(path: &str, mode: Mode) -> Result<GrantLine, String> {
     let Some(rest) = path
         .strip_prefix('~')
         .filter(|r| r.is_empty() || r.starts_with('/'))
@@ -628,6 +718,49 @@ pub fn parse_line(line: &str) -> Result<GrantLine, String> {
         ));
     }
     Ok(GrantLine { rel, mode })
+}
+
+/// A vault path: relative, plain components, nothing protected, hidden or secret-named, never the
+/// vault itself. A trailing `/` says the path is a folder (kept, so a folder that does not exist
+/// yet is created empty); without it a path that does not exist is a file to create.
+/// A character that would let a path read as another in a card or a dialog: controls (a newline, a
+/// NUL) and the bidirectional marks and isolates.
+fn is_unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+fn parse_vault(path: &str, mode: Mode) -> Result<GrantLine, String> {
+    let folder = path.ends_with('/');
+    let mut comps: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return Err(format!("{path}: a vault path has no `..`")),
+            p if p.chars().any(is_unsafe_char) => {
+                return Err("a vault path is plain text: no control or direction characters".into())
+            }
+            p => comps.push(p),
+        }
+    }
+    if comps.is_empty() {
+        return Err("the vault itself is never granted: name a folder or a file in it".into());
+    }
+    let rel = comps.join("/");
+    let hidden = crate::vault_ops::has_hidden_segment(&rel)
+        || comps.iter().any(|c| crate::code_files::is_secret_name(c));
+    if hidden
+        || !crate::vault_ops::rel_allowed(&rel, &VAULT_PROTECTED)
+        || crate::vault_ops::is_protected_rel(&rel)
+    {
+        return Err(format!(
+            "{rel} is protected, hidden or secret-named: a script never writes there"
+        ));
+    }
+    Ok(GrantLine {
+        rel: format!("{VAULT_PREFIX}{rel}{}", if folder { "/" } else { "" }),
+        mode,
+    })
 }
 
 /// The lines of `text`, parsed: sorted, a folder named twice once (read and write wins), at most
@@ -795,7 +928,11 @@ impl Resolver {
     /// The folder of `line` as it is on disk now.
     pub fn resolve(&self, line: &GrantLine) -> Result<Grant, String> {
         // the lexical rules again: a line may not have come through `parse_line`
-        let checked = parse_line(&line.text())?;
+        let checked = check_line(line)?;
+        match checked.root() {
+            Root::Home => {}
+            Root::Vault => return self.resolve_vault(checked),
+        }
         let rest = checked.rel.trim_start_matches("~/");
         let named = self.home.join(rest);
         let Ok(real) = named.canonicalize() else {
@@ -879,6 +1016,47 @@ impl Resolver {
             has_socket,
             file,
             hidden,
+        })
+    }
+
+    /// A vault write line as it is on disk: confined to the vault with Writer's own rules for a
+    /// write (`vault_ops::confine_with`: `.git` anywhere, the protected prefixes, no link on the
+    /// way), a folder or one file, or a path that does not exist yet (a folder when declared with a
+    /// trailing `/`, else a file the run creates). Never bound in the sandbox: the run stages it
+    /// and Writer copies the changes back.
+    fn resolve_vault(&self, checked: GrantLine) -> Result<Grant, String> {
+        let declared = checked
+            .rel
+            .strip_prefix(VAULT_PREFIX)
+            .unwrap_or(&checked.rel);
+        let folder_said = declared.ends_with('/');
+        let rel = declared.trim_end_matches('/');
+        let confined = crate::vault_ops::confine_with(&self.vault_path, rel, &VAULT_PROTECTED)
+            .map_err(|e| format!("{rel}: {e}"))?;
+        let file = match std::fs::metadata(&confined.abs) {
+            Ok(m) if m.is_dir() => false,
+            Ok(m) if m.is_file() => true,
+            Ok(_) => return Err(format!("{rel} is not a file or a folder")),
+            Err(_) => !folder_said,
+        };
+        if file && folder_said {
+            return Err(format!("{rel} is a file, not a folder"));
+        }
+        // keyed on what it resolves to: `Reports` and `Reports/` are one folder, one key
+        let canon = format!("{VAULT_PREFIX}{rel}{}", if file { "" } else { "/" });
+        let checked = GrantLine {
+            rel: canon.clone(),
+            ..checked
+        };
+        Ok(Grant {
+            real: canon,
+            line: checked,
+            path: confined.abs,
+            write_pending: false,
+            sockets: false,
+            has_socket: false,
+            file,
+            hidden: Vec::new(),
         })
     }
 
@@ -1028,6 +1206,84 @@ impl Resolver {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_vault_write_line_parses_and_everything_absolute_or_protected_is_refused() {
+        let g = parse_line("Reports/ rw").unwrap();
+        assert_eq!(
+            (g.rel.as_str(), g.mode),
+            ("vault:Reports/", Mode::ReadWrite)
+        );
+        assert_eq!(g.text(), "Reports/ rw");
+        assert_eq!(
+            parse_line("Reports/q4.md rw").unwrap().rel,
+            "vault:Reports/q4.md"
+        );
+        assert_eq!(parse_line("./a//b/ rw").unwrap().rel, "vault:a/b/");
+        // a read-only vault path is a file of `files=`, never a grant
+        assert!(parse_line("Reports/").is_err());
+        for bad in [
+            "/tmp rw",
+            "/tmp/x rw",
+            "/private/tmp rw",
+            "/etc/passwd rw",
+            "../x rw",
+            "a/../../x rw",
+            ".git/config rw",
+            ".obsidian/app.json rw",
+            ".writer/x rw",
+            ".agents/skills/s rw",
+            ".claude/x rw",
+            "Notes/.hidden rw",
+            "Notes/.env rw",
+            "Notes/credentials.md rw",
+            "./ rw",
+        ] {
+            assert!(parse_line(bad).is_err(), "{bad}");
+        }
+        // `files=`: a plain name stays a vault file, an rw line is a grant, /tmp is no grant
+        let (files, grants) = split_files("a.md\nReports/ rw\n~/.aws").unwrap();
+        assert_eq!(files, ["a.md"]);
+        assert_eq!(grants.len(), 2);
+        assert!(split_files("/tmp/x rw").is_err());
+        assert!(
+            !is_grant_line("/tmp/x"),
+            "a bare absolute path is a vault file, refused by staging"
+        );
+    }
+
+    #[test]
+    fn a_vault_line_resolves_through_the_vaults_own_confinement() {
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path().canonicalize().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.join("Reports")).unwrap();
+        std::fs::write(root.join("a.md"), "a").unwrap();
+        let r = Resolver::new(home.path(), None, &root, &Choices::default()).unwrap();
+        let one = |l: &str| r.resolve(&parse_line(l).unwrap());
+        let dir = one("Reports rw").unwrap();
+        assert!(!dir.file && dir.real == "vault:Reports/" && !dir.write_pending);
+        assert_eq!(dir.path, root.join("Reports"));
+        // `Reports` and `Reports/` are one folder: one key
+        assert_eq!(one("Reports/ rw").unwrap().line, dir.line);
+        assert!(one("a.md rw").unwrap().file);
+        // a path that does not exist yet: a folder with a slash, else a file
+        assert!(!one("Fresh/ rw").unwrap().file);
+        assert!(one("Fresh/new.md rw").unwrap().file);
+        assert!(one("a.md/ rw").is_err());
+        #[cfg(unix)]
+        {
+            let out = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(out.path(), root.join("Leak")).unwrap();
+            assert!(
+                one("Leak/x.md rw").is_err(),
+                "a link is never written through"
+            );
+        }
+        let f = dir.folder();
+        assert_eq!(f.key(), "vault:Reports/ rw");
+        assert_eq!(f.describe(), "the vault: Reports/ (read and write)");
+    }
     use super::*;
     use std::fs;
 

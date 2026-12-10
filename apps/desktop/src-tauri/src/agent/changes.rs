@@ -562,6 +562,38 @@ impl ChangeStore {
                 break;
             }
         }
+        self.track(chat_id, &root, targets, shell, by, &|c, snap| {
+            settled_pre(tools, tool, input, &c.abs, snap)
+        });
+    }
+
+    /// Records the pre-image of vault files a run is about to create, change or delete itself (a
+    /// script's copy-back, ADR 2026-12-10), so they land in the turn's Changes card with Undo. `rels`
+    /// are vault-relative; a path that is outside the vault, protected or the agent's memory is not
+    /// tracked. A file that does not exist yet has "no text before", which Undo removes.
+    pub fn capture_paths(&self, chat_id: &str, root: &Path, rels: &[String], by: Option<&Author>) {
+        let Ok(root) = root.canonicalize() else {
+            return;
+        };
+        let targets: Vec<vault_ops::Confined> = rels
+            .iter()
+            .filter_map(|r| vault_ops::confine(&root, r).ok())
+            .filter(|c| !memory::is_memory_rel(&c.rel))
+            .collect();
+        self.track(chat_id, &root, targets, false, by, &|_, snap| snap);
+    }
+
+    /// The part `capture_by` and `capture_paths` share: snapshots the targets the open turn does not
+    /// track yet (`settle` may reconstruct a pre-image that raced its tool) and adds them.
+    fn track(
+        &self,
+        chat_id: &str,
+        root: &Path,
+        targets: Vec<vault_ops::Confined>,
+        shell: bool,
+        by: Option<&Author>,
+        settle: &dyn Fn(&vault_ops::Confined, Snap) -> Snap,
+    ) {
         let fresh: Vec<&vault_ops::Confined> = {
             let g = self.inner.lock();
             let known = g.open.get(chat_id);
@@ -576,7 +608,7 @@ impl ChangeStore {
             .into_iter()
             .map(|c| {
                 let snap = read_snap(&c.abs, true);
-                (c, settled_pre(tools, tool, input, &c.abs, snap))
+                (c, settle(c, snap))
             })
             .collect();
         let mut g = self.inner.lock();
@@ -603,7 +635,7 @@ impl ChangeStore {
             return;
         }
         for f in &kept {
-            g.track_in_session(chat_id, &root, f, self.max_total);
+            g.track_in_session(chat_id, root, f, self.max_total);
         }
         let stamp = g.next_turn_id();
         let open = g
@@ -611,7 +643,7 @@ impl ChangeStore {
             .entry(chat_id.to_string())
             .or_insert_with(|| OpenTurn {
                 id: stamp,
-                root: root.clone(),
+                root: root.to_path_buf(),
                 files: Vec::new(),
                 bash: false,
                 bytes: 0,

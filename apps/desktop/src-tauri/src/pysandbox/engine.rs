@@ -91,8 +91,17 @@ impl Engine {
             limits: Limits::default(),
             secrets: approver,
             ask,
+            boot: super::boot::id(),
         };
         run(&ctx, req)
+    }
+}
+
+/// At startup: the run folders of an earlier boot (a crash left them) are deleted.
+pub fn sweep_old_runs(data_dir: &std::path::Path) {
+    let base = data_dir.join("python");
+    if let Ok(()) = std::fs::create_dir_all(&base) {
+        let _ = super::stage::runs_dir(&base, super::boot::id().as_deref());
     }
 }
 

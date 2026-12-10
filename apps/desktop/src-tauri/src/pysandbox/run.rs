@@ -38,6 +38,8 @@ pub struct Context<'a> {
     /// card, no value). Asked for explicitly, never inferred from the approver or the network; with
     /// no approver such a run is refused.
     pub ask: bool,
+    /// Which boot this is ([`super::boot::id`]): run folders are made under it. `None` in a test.
+    pub boot: Option<String>,
 }
 
 /// The result of a script that ran.
@@ -57,6 +59,9 @@ pub struct Report {
     /// A line for the agent when the run failed on a path outside the vault that it never named
     /// (`PATHS_HINT`): rendered after the output.
     pub hint: Option<&'static str>,
+    /// What the copy-back did with the vault paths the run may write (ADR 2026-12-10); `None` for
+    /// a run that had none.
+    pub writes: Option<super::writeback::WriteReport>,
 }
 
 /// Said after a failed run that looked for a path of the home folder it was not given.
@@ -133,6 +138,9 @@ impl Report {
                 self.cut
             ));
         }
+        if let Some(w) = self.writes.as_ref().filter(|w| !w.is_empty()) {
+            out.push_str(&w.render());
+        }
         out
     }
 }
@@ -177,7 +185,10 @@ fn link_grants(work: &Work, grants: &[Grant]) -> Result<(), Error> {
         .collect();
     let mut ordered: Vec<&Grant> = grants.iter().collect();
     ordered.sort_by_key(|g| g.line.rel.len());
-    for g in ordered {
+    for g in ordered
+        .into_iter()
+        .filter(|g| g.root() == grants::Root::Home)
+    {
         let rel = PathBuf::from(g.line.rel.trim_start_matches("~/"));
         if done.iter().any(|d| rel.starts_with(d)) {
             continue;
@@ -203,6 +214,49 @@ fn link_grants(work: &Work, grants: &[Grant]) -> Result<(), Error> {
 #[cfg(not(unix))]
 fn link_grants(_: &Work, _: &[Grant]) -> Result<(), Error> {
     Ok(())
+}
+
+/// The vault paths of `grants` as staging and copy-back see them. `writable` only: the rows still
+/// read and write after the user's choices; else every vault row (all are staged writable, a row the
+/// user made read-only is simply never applied).
+fn vault_grants(grants: &[Grant], writable_only: bool) -> Vec<stage::WriteGrant> {
+    grants
+        .iter()
+        .filter(|g| g.root() == grants::Root::Vault && (!writable_only || g.writable()))
+        .map(|g| stage::WriteGrant {
+            rel: g
+                .line
+                .rel
+                .strip_prefix(grants::VAULT_PREFIX)
+                .unwrap_or(&g.line.rel)
+                .trim_end_matches('/')
+                .to_string(),
+            dir: !g.file,
+        })
+        .collect()
+}
+
+/// Did the script end by itself (an exit code, not a timeout or a kill)?
+fn ended_by_itself(done: &Finished) -> bool {
+    !(done.timed_out || done.output.code.is_none())
+}
+
+/// A read mount as the sandbox binds it: read-only at its real path, with what the vault hides
+/// inside it hidden the way a granted folder's credential files are.
+fn mount_grant(m: &stage::Mount) -> Grant {
+    Grant {
+        line: GrantLine {
+            rel: format!("{}{}", grants::VAULT_PREFIX, m.rel),
+            mode: grants::Mode::Read,
+        },
+        path: m.real.clone(),
+        real: format!("{}{}", grants::VAULT_PREFIX, m.rel),
+        write_pending: false,
+        sockets: false,
+        has_socket: false,
+        file: m.file,
+        hidden: m.hidden.clone(),
+    }
 }
 
 /// The names of the agent's environment a run keeps: the locale and the time zone.
@@ -240,9 +294,14 @@ fn lossy(p: &Path) -> String {
 
 /// The home of everything a run does: its folder is `HOME`, `TMPDIR` and every cache.
 fn home_vars(work: &Work) -> Vec<(String, String)> {
+    home_vars_in(work, &work.tmp())
+}
+
+/// [`home_vars`] with the folder `TMPDIR` names: the run's private `/tmp` when it has one.
+fn home_vars_in(work: &Work, tmpdir: &Path) -> Vec<(String, String)> {
     vec![
         pair("HOME", lossy(&work.dir)),
-        pair("TMPDIR", lossy(&work.tmp())),
+        pair("TMPDIR", lossy(tmpdir)),
         pair("XDG_CACHE_HOME", lossy(&work.dir.join("cache"))),
         pair("XDG_CONFIG_HOME", lossy(&work.dir.join("config"))),
         pair("MPLCONFIGDIR", lossy(&work.dir.join("mpl"))),
@@ -545,6 +604,8 @@ fn build_env(
         grants: Vec::new(),
         network: true,
         cwd: work.dir.clone(),
+
+        overlays: Vec::new(),
     };
     let path = ctx
         .env
@@ -624,6 +685,16 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     // before anything is made: a grant that breaks a rule or is gone leaves nothing behind
     let (mut grants, grant_env) = resolve_grants(ctx, &req.grants, &req.allowed)?;
     let folders = grants::folders(&grants);
+    // vault writes are the app's to approve (a card, a Changes record): a run nobody can ask
+    // never writes the vault (a person's own run at a plain shell)
+    let write_requested = grants
+        .iter()
+        .any(|g| g.root() == grants::Root::Vault && g.writable());
+    if write_requested && ctx.secrets.is_none() {
+        return Err(Error::BadGrant(
+            "writing to the vault needs Writer's approval, which only the app can give: run it from the agent".into(),
+        ));
+    }
     if req
         .approved_folders
         .as_ref()
@@ -636,7 +707,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     let base = ctx.data_dir.join("python");
     fs::create_dir_all(&base).map_err(Error::from)?;
     let base = base.canonicalize().map_err(Error::from)?;
-    let runs = base.join("runs");
+    let runs = stage::runs_dir(&base, ctx.boot.as_deref())?;
     stage::sweep(&runs, Duration::from_secs(3600), |_| true);
     stage::sweep(
         &base.join("envs"),
@@ -645,11 +716,25 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     );
     let work = Work::create(&runs)?;
     fs::write(work.script(), &req.code).map_err(Error::from)?;
-    let staged = stage::stage(&ctx.vault_root, &work.vault(), &req.files, &ctx.limits)?;
-    // a run approved on the bytes of its files runs on exactly those bytes: a file that changed
-    // between the approval and this staging stops the run before anything executes
+    // what the run reads is mounted, never copied (ADR 2026-12-10, 3b): no file or size limit, the
+    // approval is of the paths. What it may write is staged writable, before the approval is asked
+    let mounts = stage::mounts(&ctx.vault_root, &req.files)?;
+    let staged: Vec<String> = mounts
+        .iter()
+        .map(|m| {
+            if m.rel.is_empty() {
+                "/".into()
+            } else {
+                m.rel.clone()
+            }
+        })
+        .collect();
+    // the layer this run's vault paths are in: copy-on-write where the machine has it, else the
+    // read-only mounts with the written paths staged (ADR 2026-12-10, 3b)
+    let layer = super::layer::possible(ctx.sandbox.layer(), &mounts, &vault_grants(&grants, false));
+    // a run approved on its paths runs on exactly those paths
     if let Some(approved) = &req.staged_digest {
-        if stage::content_digest(&work.vault())? != *approved {
+        if stage::mounts_digest(&mounts) != *approved {
             return Err(Error::BadFile(
                 "the files this run reads changed after they were approved; ask again".into(),
             ));
@@ -678,7 +763,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             &req.secrets,
             &grants::keys(&folders),
             ctx.settings.network,
-            &stage::content_digest(&work.vault())?,
+            &stage::mounts_digest(&mounts),
             req.timeout.as_secs(),
         );
         let values = approver
@@ -701,6 +786,9 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     // what the user made read-only on the card, before the policy is built; the comparison below
     // is made on the same downgraded set
     grants::make_read_only(&mut grants, &read_only);
+
+    // what the user left writable: the vault paths copied back after the run
+    let write_grants = vault_grants(&grants, true);
 
     // before an environment is installed: what cannot be made safe, or is not allowed, stops here
     if cfg!(target_os = "linux") {
@@ -745,12 +833,45 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         {
             return Err(Error::BadGrant(grants::SOCKETS_AFTER_APPROVAL.into()));
         }
+        let binds_tmp = ctx.sandbox.name() == "bwrap";
+        let writes = vec![work.dir.clone()];
+        // the vault's write rows are staged and copied back, never bound; what it reads is mounted
+        // read-only from the real vault (hidden entries hidden), laid out under `vault/`
+        again.retain(|g| g.root() == grants::Root::Home);
+        let landlock = ctx.sandbox.name() == "landlock";
+        let write_rows = vault_grants(&grants, false);
+        let (active, overlays) = match super::layer::start(
+            layer,
+            ctx.sandbox,
+            &ctx.vault_root,
+            &work,
+            &base.join("layers"),
+            &mounts,
+            &write_rows,
+        )? {
+            Some((active, overlays)) => (active, overlays),
+            None => {
+                // no layer here: the written paths are staged (copied, no limit) and the rest is
+                // mounted read-only; the copy-back compares the staged tree with how it began
+                let start = stage::stage_writable(&ctx.vault_root, &work.vault(), &write_rows)?;
+                stage::link_mounts(&work.vault(), &mounts, &write_rows, landlock)?;
+                again.extend(
+                    mounts
+                        .iter()
+                        .filter(|m| !(m.file && landlock))
+                        .map(mount_grant),
+                );
+                let baseline = super::writeback::baseline_of(&work.vault())?;
+                (super::layer::Active::Tree { baseline, start }, Vec::new())
+            }
+        };
         let policy = Policy {
             reads: Reads::Only(roots),
-            writes: vec![work.dir.clone()],
+            writes,
             grants: again,
             network: ctx.settings.network,
             cwd: work.dir.clone(),
+            overlays,
         };
         let args: Vec<OsString> = ["-I", "-B", "-u", "-X", "utf8"]
             .iter()
@@ -764,7 +885,14 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             .wrap(&policy, &python, &args)
             .map_err(Error::NoSandbox)?;
         let mut env = narrow(&ctx.env);
-        env.extend(home_vars(&work));
+        // TMPDIR: the run's own `/tmp` under bubblewrap (a tmpfs of its own), else its folder's `tmp/`
+        // (mode 0700, deleted with the run folder); the machine's temp folders are in no rule
+        let tmpdir = if binds_tmp {
+            PathBuf::from("/tmp")
+        } else {
+            work.tmp()
+        };
+        env.extend(home_vars_in(&work, &tmpdir));
         env.push(pair("MPLBACKEND", "Agg"));
         env.push(pair("PYTHONUNBUFFERED", "1"));
         // the tool's own variable for each granted folder (the run's HOME is its own folder)
@@ -792,6 +920,17 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             Some(&ctx.limits),
         )?;
         let duration = started.elapsed();
+        // copy-back (docs/decisions/2026-12-10-let-a-skill-script-or-a-python-run-write-to-the-vault-by-copy-back-and-to-tmp.md): only a run that ended by itself, any exit code, applies
+        // anything; a timeout or a kill applies nothing
+        let writes = Some(if ended_by_itself(&done) {
+            active.finish(&ctx.vault_root, &work, &write_grants, &|paths| {
+                if let Some(a) = ctx.secrets {
+                    a.before_vault_writes(paths);
+                }
+            })
+        } else {
+            super::writeback::WriteReport::nothing(super::writeback::TIMED_OUT)
+        });
         log::info!(
         "python run: sandbox={} toolchain={} deps={} files={} secrets={} grants={} writable_grants={} exit={:?} timed_out={} ms={}",
         ctx.sandbox.name(),
@@ -829,6 +968,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             cut: done.cut,
             installed,
             hint,
+            writes,
         })
     };
     launch().map_err(|e| e.scrubbed(&scrub))

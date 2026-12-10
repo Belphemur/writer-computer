@@ -436,7 +436,7 @@ pub(crate) async fn run_checked(
             RunDecision::Approved(approved) => {
                 // from here the run is going on: a caller that ends now loses its output
                 late = Some(crate::ipc::LateRun::for_chat(&handle));
-                execute(host, root.clone(), project.clone(), *approved).await
+                execute(host, root.clone(), project.clone(), *approved, Some(handle.clone())).await
             }
         }
     }
@@ -485,8 +485,8 @@ async fn late_run_text(
     route: crate::ipc::ToolRoute,
 ) -> String {
     let skill = run.skill.clone();
-    let ran = match decide_run(app, root.clone(), project.clone(), run, handle, route, true).await {
-        Ok(RunDecision::Approved(approved)) => execute(&host, root, project, *approved).await,
+    let ran = match decide_run(app, root.clone(), project.clone(), run, handle.clone(), route, true).await {
+        Ok(RunDecision::Approved(approved)) => execute(&host, root, project, *approved, Some(handle)).await,
         Ok(RunDecision::Review(_)) => {
             return format!(
                 "The user approved the run of `{skill}` but it changed and needs a new review: call skill_run again."
@@ -536,6 +536,7 @@ async fn execute(
     root: PathBuf,
     project: PathBuf,
     approved: Approved,
+    chat: Option<Arc<dyn crate::ipc::ChatHandle>>,
 ) -> Result<Value, IpcError> {
     let request = crate::pysandbox::Request {
         code: approved.code.clone(),
@@ -556,12 +557,19 @@ async fn execute(
         timeout: Duration::from_secs(crate::pysandbox::DEFAULT_TIMEOUT_SECS),
         secrets: approved.secrets.clone(),
     };
-    let approver: Option<Box<dyn Approver + Send>> = (!approved.secrets.is_empty()).then(|| {
-        Box::new(SkillApprover {
-            host: host.clone(),
-            project,
-        }) as Box<dyn Approver + Send>
+    // an approver for secrets (their values) and for vault writes (the chat's Changes record)
+    let writes = approved.folders.iter().any(|f| {
+        crate::pysandbox::grants::root_of(&f.folder) == crate::pysandbox::grants::Root::Vault
+            && f.mode == crate::pysandbox::grants::Mode::ReadWrite
     });
+    let approver: Option<Box<dyn Approver + Send>> =
+        (!approved.secrets.is_empty() || writes).then(|| {
+            Box::new(SkillApprover {
+                host: host.clone(),
+                project,
+                chat,
+            }) as Box<dyn Approver + Send>
+        });
     let report = app_run::run_in_app(
         host,
         app_run::AppRun {
@@ -593,11 +601,22 @@ struct SkillApprover {
     host: Arc<dyn crate::ipc::Host>,
     /// The chat's project: where a secret limited to some projects may be used.
     project: PathBuf,
+    /// The chat that asked: it keeps the pre-images of the vault files the run writes.
+    chat: Option<Arc<dyn crate::ipc::ChatHandle>>,
 }
 
 impl Approver for SkillApprover {
     fn approve(&self, call: &RunCall) -> Result<SecretPairs, Denied> {
+        if call.names.is_empty() {
+            return Ok(SecretPairs::default());
+        }
         app_run::values(self.host.as_ref(), &self.project, call.names, "skill_run")
+    }
+
+    fn before_vault_writes(&self, paths: &[String]) {
+        if let Some(chat) = &self.chat {
+            chat.note_vault_writes(paths);
+        }
     }
 }
 
@@ -1361,13 +1380,7 @@ pub(crate) mod tests {
 
         /// The digest the card approved for these files, as `handle_run` computes it.
         fn digest_of(h: &SkillHost, files: &[String]) -> String {
-            crate::pysandbox::inputs_digest(
-                &h.engine.data_dir,
-                &h.vault,
-                files,
-                &crate::pysandbox::Limits::default(),
-            )
-            .unwrap()
+            crate::pysandbox::inputs_digest(&h.vault, files).unwrap()
         }
 
         fn go(h: &Arc<SkillHost>, mut a: Approved) -> Result<Value, IpcError> {
@@ -1376,7 +1389,7 @@ pub(crate) mod tests {
             }
             let host: Arc<dyn Host> = h.clone();
             let root = h.vault.clone();
-            tauri::async_runtime::block_on(execute(&host, root, PathBuf::from("/vault"), a))
+            tauri::async_runtime::block_on(execute(&host, root, PathBuf::from("/vault"), a, None))
         }
 
         #[test]
@@ -1433,11 +1446,17 @@ pub(crate) mod tests {
             let v = tauri::async_runtime::block_on(async {
                 tokio::time::timeout(
                     run.timeout,
-                    execute(&host, root, PathBuf::from("/vault"), {
-                        let mut a = approved("sleep 11; echo late", &[], false);
-                        a.staged = digest_of(&h, &[]);
-                        a
-                    }),
+                    execute(
+                        &host,
+                        root,
+                        PathBuf::from("/vault"),
+                        {
+                            let mut a = approved("sleep 11; echo late", &[], false);
+                            a.staged = digest_of(&h, &[]);
+                            a
+                        },
+                        None,
+                    ),
                 )
                 .await
             })
@@ -1450,7 +1469,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn a_run_goes_on_only_with_the_bytes_that_were_approved() {
+        fn a_run_goes_on_only_with_the_files_that_were_approved() {
             let h = host(false, true);
             std::fs::write(h.vault.join("data.txt"), "approved").unwrap();
             let mut a = approved("cat vault/data.txt", &[], false);
@@ -1461,6 +1480,8 @@ pub(crate) mod tests {
             assert!(v.to_string().contains("approved"), "{v}");
             // the file changed between the card and the run: nothing executes
             std::fs::write(h.vault.join("data.txt"), "changed").unwrap();
+            std::fs::write(h.vault.join("extra.txt"), "new").unwrap();
+            a.files.push("extra.txt".into());
             let e = go(&h, a).unwrap_err();
             assert!(
                 e.message.contains("changed after they were approved"),

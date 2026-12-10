@@ -1513,3 +1513,58 @@ fn only_a_command_file_with_a_vouched_before_says_before_known() {
     assert!(file(&s, "n.md").before_known);
     assert!(!file(&s, "a.md").before_known, "an edit is not marked");
 }
+
+#[test]
+fn a_scripts_copy_back_lands_in_the_changes_card_and_undo_restores_it() {
+    // ADR 2026-12-10: the pre-images are taken by path before the copy-back writes
+    let (_d, root) = vault();
+    let store = ChangeStore::default();
+    std::fs::create_dir(root.join("Reports")).unwrap();
+    std::fs::write(root.join("Reports/a.md"), "old\n").unwrap();
+    std::fs::write(root.join("Reports/b.md"), "bye\n").unwrap();
+    store.capture_paths(
+        CHAT,
+        &root,
+        &[
+            "Reports/a.md".into(),
+            "Reports/b.md".into(),
+            "Reports/new.md".into(),
+            // never tracked: outside the vault
+            "../escape.md".into(),
+        ],
+        None,
+    );
+    std::fs::write(root.join("Reports/a.md"), "new\n").unwrap();
+    std::fs::remove_file(root.join("Reports/b.md")).unwrap();
+    std::fs::write(root.join("Reports/new.md"), "made\n").unwrap();
+    let s = finish(&store).unwrap();
+    assert_eq!(s.files.len(), 3);
+    assert_eq!(file(&s, "Reports/a.md").status, ChangeStatus::Modified);
+    assert_eq!(file(&s, "Reports/b.md").status, ChangeStatus::Deleted);
+    assert_eq!(file(&s, "Reports/new.md").status, ChangeStatus::Added);
+    let out = store
+        .revert(
+            CHAT,
+            &s.turn_id,
+            &root,
+            &[
+                "Reports/a.md".into(),
+                "Reports/b.md".into(),
+                "Reports/new.md".into(),
+            ],
+        )
+        .unwrap();
+    assert!(
+        out.iter().all(|o| o.result == RevertResult::Reverted),
+        "{out:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("Reports/a.md")).unwrap(),
+        "old\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("Reports/b.md")).unwrap(),
+        "bye\n"
+    );
+    assert!(!root.join("Reports/new.md").exists());
+}
