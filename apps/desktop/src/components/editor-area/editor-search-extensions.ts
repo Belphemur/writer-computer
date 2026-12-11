@@ -8,7 +8,10 @@ import {
   openEditorSearch,
   useEditorSearchStore,
 } from "./editor-search-store";
-import { EDITOR_SAFE_SCROLL_MARGIN } from "./editor-scroll-container";
+import {
+  EDITOR_SAFE_SCROLL_MARGIN,
+  EDITOR_SAFE_SCROLL_MARGIN_BOTTOM,
+} from "./editor-scroll-container";
 import { findOuterScroller } from "./editor-scroll";
 
 // Invisible CodeMirror search panel: returning a hidden DOM here flips
@@ -56,7 +59,7 @@ const searchScrollHandler = EditorView.scrollHandler.of((view, range) => {
   const scrollerRect = scroller.getBoundingClientRect();
   const contentTop = scrollerRect.top + scroller.clientTop;
   const safeTop = contentTop + EDITOR_SAFE_SCROLL_MARGIN;
-  const safeBottom = contentTop + scroller.clientHeight - EDITOR_SAFE_SCROLL_MARGIN;
+  const safeBottom = contentTop + scroller.clientHeight - EDITOR_SAFE_SCROLL_MARGIN_BOTTOM;
   // Top edge wins if the line is taller than the safe zone, so the
   // match (anchored at the line's top) stays visible instead of being
   // pushed above the fade by a bottom-align scroll.

@@ -58,7 +58,7 @@ export const EditorPane = memo(function EditorPane({ path, isActive }: EditorPan
 
   return (
     <div data-pane className="relative h-full">
-      <EditorScrollContainer ref={scrollContainerRef}>
+      <EditorScrollContainer ref={scrollContainerRef} footer>
         <div
           className="mx-auto w-full"
           style={{
