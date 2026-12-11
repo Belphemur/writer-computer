@@ -2,15 +2,15 @@
 //! `docs/decisions/2026-11-30-keep-each-devices-open-tabs-in-its-own-file-in-the-vault.md`).
 //!
 //! Each device writes only its own list, `.writer/sessions/<device-id>.json`: the device name, the
-//! time it was last seen (a change, or a heartbeat every [`heartbeat_secs`]) and the open tabs
+//! time of its last change (to the list, the name or the active tab) and the open tabs
 //! (vault-relative paths, titles, which one is active, pinned), never note contents. One writer per
 //! file means a synced vault (Git, iCloud, Syncthing) never conflicts. The device's id and name are
 //! `crate::device`'s.
 //!
 //! Tauri-free. The gate and the name are `crate::device`'s process-wide state, fed from the
 //! settings: with sharing off ([`device::sharing_open_tabs`] false) [`publish`] and [`list`] return
-//! before any IO: nothing is written, read or created. A device not seen for [`stale_secs`] is no longer listed; its file is pruned by
-//! the next device that publishes only once it is also [`prune_secs`] old and untouched locally. Files written by other devices are untrusted input:
+//! before any IO: nothing is written, read or created. Every other device is listed, whatever its age; its file is pruned by
+//! the next device that publishes only once both its `updated_at` and its local mtime are older than [`prune_secs`]. Files written by other devices are untrusted input:
 //! ids, names, titles and paths are re-validated on read, a file that does not parse is skipped and
 //! counted (and logged without its path), never an error for the rest. The folder is reached in one
 //! place ([`dir`]) that refuses any symlink on the way.
@@ -25,12 +25,10 @@ use std::path::{Path, PathBuf};
 pub const REL_DIR: &str = ".writer/sessions";
 const VERSION: u32 = 1;
 
-/// The timing of the lists, one value each for Rust and the web side (`shared/device-tabs.json`).
+/// The timing of the lists (`shared/device-tabs.json`).
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Timing {
-    heartbeat_secs: u64,
-    stale_secs: u64,
     prune_secs: u64,
 }
 
@@ -42,23 +40,11 @@ fn timing() -> &'static Timing {
     &TIMING
 }
 
-/// A device not seen for this long is not listed: "a long time is one hour". An `updated_at` in
-/// the future (a clock ahead) counts as now.
-pub fn stale_secs() -> u64 {
-    timing().stale_secs
-}
-
 /// Deleting another device's file is destructive: it needs `updated_at` older than this (a clock
-/// that is behind must not hide a live device for good) AND a file this device has not touched for
-/// [`stale_secs`] (the local mtime, which a Git pull that brought a fresh copy moves).
+/// that is behind must not delete a live device's file) AND a file this device has not touched for
+/// as long (the local mtime, which a Git pull that brought a copy moves).
 pub fn prune_secs() -> u64 {
     timing().prune_secs
-}
-
-/// An open device refreshes its `updated_at` this often even when its tabs did not change (the
-/// web side only ticks at this rate; Rust decides whether a write is due).
-pub fn heartbeat_secs() -> u64 {
-    timing().heartbeat_secs
 }
 
 /// The one writer at a time: [`publish`] and [`remove_own`] both hold it, so turning sharing off
@@ -204,10 +190,10 @@ fn clean_tabs(tabs: Vec<Tab>, active: Option<usize>) -> (Vec<Tab>, Option<usize>
     (kept, new_active)
 }
 
-/// Writes this device's list into the vault and prunes the devices not seen for [`stale_secs`].
-/// `Ok(true)` when the file was written; `Ok(false)` when sharing is off, or the list is what the
-/// file already says and it was seen less than [`heartbeat_secs`] ago (no write: a quiet device
-/// costs nothing, and an open one refreshes its time every heartbeat). `now` is unix seconds.
+/// Writes this device's list into the vault and prunes the devices gone for [`prune_secs`].
+/// `Ok(true)` when the file was written; `Ok(false)` when sharing is off, or the list, the name and
+/// the active tab are what the file already says (no write, whatever the file's age: `updated_at`
+/// is the time of the last change). `now` is unix seconds.
 pub fn publish(
     root: &Path,
     app_dir: &Path,
@@ -236,7 +222,6 @@ pub fn publish(
             && old.device_name == name
             && old.active == active
             && old.tabs == tabs
-            && now.saturating_sub(old.updated_at) < heartbeat_secs()
         {
             return Ok(false);
         }
@@ -256,10 +241,6 @@ pub fn publish(
     Ok(true)
 }
 
-fn is_stale(updated_at: u64, now: u64) -> bool {
-    now.saturating_sub(updated_at) > stale_secs()
-}
-
 /// The device id a file in the folder is named after (`<valid id>.json`), `None` for any other
 /// name (a temp file, another extension). The one reader of that naming.
 fn device_id_of(path: &Path) -> Option<&str> {
@@ -270,8 +251,8 @@ fn device_id_of(path: &Path) -> Option<&str> {
 }
 
 /// Deletes the other devices' files that are both `updated_at` more than [`prune_secs`] ago and
-/// untouched on this disk for [`stale_secs`] (clock skew, and a heartbeat that rode in with a Git
-/// pull, never delete a live device's file). A device that comes back writes its file again; in Git
+/// untouched on this disk for as long (clock skew, and a copy that rode in with a Git pull, never
+/// delete a live device's file). A device that comes back writes its file again; in Git
 /// the delete against that new edit resolves to the edit, as for every file (no conflict). A file
 /// that does not parse is left alone (it may be mid-sync).
 fn prune(dir: &Path, own_id: &str, now: u64) {
@@ -290,7 +271,7 @@ fn prune(dir: &Path, own_id: &str, now: u64) {
             .map_or(now, |d| d.as_secs());
         let old_content =
             read_file(&path).is_some_and(|f| now.saturating_sub(f.updated_at) > prune_secs());
-        if old_content && now.saturating_sub(touched) > stale_secs() {
+        if old_content && now.saturating_sub(touched) > prune_secs() {
             if let Err(e) = std::fs::remove_file(&path) {
                 log::debug!("device tabs: could not prune a stale device file: {e}");
             }
@@ -363,10 +344,10 @@ fn read_device(root: &Path, entry: &Path) -> Result<Option<Device>, ()> {
 
 static LAST_SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The other devices' lists seen in the last [`stale_secs`], newest first. Sharing off: empty,
+/// The other devices' lists, every valid one whatever its age, newest first. Sharing off: empty,
 /// nothing read. This device's own file is left out; a file that cannot be read is skipped,
-/// counted, and logged (never its path) when the count changes. `now` is unix seconds.
-pub fn list(root: &Path, app_dir: &Path, now: u64) -> Result<Listing, DeviceTabsError> {
+/// counted, and logged (never its path) when the count changes.
+pub fn list(root: &Path, app_dir: &Path) -> Result<Listing, DeviceTabsError> {
     if !device::sharing_open_tabs() {
         return Ok(Listing::default());
     }
@@ -385,9 +366,7 @@ pub fn list(root: &Path, app_dir: &Path, now: u64) -> Result<Listing, DeviceTabs
     let mut listing = Listing::default();
     for entry in entries.flatten() {
         match read_device(&canonical, &entry.path()) {
-            Ok(Some(d)) if !ours(&d.device_id) && !is_stale(d.updated_at, now) => {
-                listing.devices.push(d)
-            }
+            Ok(Some(d)) if !ours(&d.device_id) => listing.devices.push(d),
             Ok(_) => {}
             Err(()) => listing.skipped += 1,
         }
@@ -469,8 +448,8 @@ mod tests {
         std::fs::read_dir(dir).map(|d| d.count()).unwrap_or(0)
     }
 
-    fn list_now(r: &Rig, app: &TempDir, now: u64) -> Listing {
-        list(r.vault.path(), app.path(), now).unwrap()
+    fn list_now(r: &Rig, app: &TempDir) -> Listing {
+        list(r.vault.path(), app.path()).unwrap()
     }
 
     #[test]
@@ -486,7 +465,7 @@ mod tests {
         ];
         assert!(publish(r.vault.path(), r.a.path(), tabs, Some(1), 100).unwrap());
 
-        let listing = list_now(&r, &r.b, 100);
+        let listing = list_now(&r, &r.b);
         assert_eq!(listing.skipped, 0);
         let [d] = listing.devices.as_slice() else {
             panic!("one device")
@@ -503,7 +482,7 @@ mod tests {
     fn the_own_file_is_left_out() {
         let r = rig();
         publish(r.vault.path(), r.a.path(), vec![tab("a.md")], None, 1).unwrap();
-        assert!(list_now(&r, &r.a, 1).devices.is_empty());
+        assert!(list_now(&r, &r.a).devices.is_empty());
     }
 
     #[test]
@@ -512,7 +491,7 @@ mod tests {
         let c = TempDir::new().unwrap();
         publish(r.vault.path(), r.a.path(), vec![tab("a.md")], None, 10).unwrap();
         publish(r.vault.path(), c.path(), vec![tab("c.md")], None, 30).unwrap();
-        let times: Vec<u64> = list_now(&r, &r.b, 40)
+        let times: Vec<u64> = list_now(&r, &r.b)
             .devices
             .iter()
             .map(|d| d.updated_at)
@@ -521,7 +500,7 @@ mod tests {
     }
 
     #[test]
-    fn a_write_that_changes_nothing_leaves_the_file_alone_until_the_heartbeat() {
+    fn a_write_that_changes_nothing_leaves_the_file_alone_however_old_it_is() {
         let r = rig();
         let tabs = || vec![tab("a.md"), tab("b.md")];
         assert!(publish(r.vault.path(), r.a.path(), tabs(), Some(0), 5).unwrap());
@@ -537,10 +516,15 @@ mod tests {
         let changed = std::fs::read(&file).unwrap();
         assert_ne!(changed, before);
 
-        // The same list a heartbeat later: the file says the device is still here.
-        let later = 100 + heartbeat_secs();
-        assert!(publish(r.vault.path(), r.a.path(), tabs(), Some(1), later).unwrap());
-        assert_eq!(list_now(&r, &r.b, later).devices[0].updated_at, later);
+        // The same list days later: still nothing to write, `updated_at` stays the last change.
+        let days = 100 + 5 * 86_400;
+        assert!(!publish(r.vault.path(), r.a.path(), tabs(), Some(1), days).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), changed);
+        assert_eq!(list_now(&r, &r.b).devices[0].updated_at, 100);
+
+        // A change days later rewrites it with the new time.
+        assert!(publish(r.vault.path(), r.a.path(), tabs(), Some(0), days).unwrap());
+        assert_eq!(list_now(&r, &r.b).devices[0].updated_at, days);
     }
 
     #[test]
@@ -568,7 +552,7 @@ mod tests {
         device::apply_settings(&settings);
         assert!(!publish(r.vault.path(), r.a.path(), vec![tab("a.md")], None, 1).unwrap());
         assert_eq!(
-            list(r.vault.path(), r.a.path(), 1).unwrap(),
+            list(r.vault.path(), r.a.path()).unwrap(),
             Listing::default()
         );
         assert_eq!(entries(r.vault.path()), 0, "no .writer folder made");
@@ -591,7 +575,7 @@ mod tests {
         std::fs::write(dir.join("notes.txt"), "hi").unwrap();
         std::fs::write(dir.join(".hidden.json.tmp"), "hi").unwrap();
 
-        let listing = list_now(&r, &r.b, 1);
+        let listing = list_now(&r, &r.b);
         assert_eq!(listing.devices.len(), 1, "the good file still lists");
         assert_eq!(listing.skipped, 2);
     }
@@ -611,7 +595,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let listing = list_now(&r, &r.b, 1);
+        let listing = list_now(&r, &r.b);
         let tabs = &listing.devices[0].tabs;
         assert_eq!(tabs.len(), 1);
         assert_eq!(tabs[0].path, "ok.md");
@@ -628,7 +612,7 @@ mod tests {
             1,
         )
         .unwrap();
-        let mine = list_now(&r, &r.b, 1);
+        let mine = list_now(&r, &r.b);
         let mine = mine
             .devices
             .iter()
@@ -644,41 +628,28 @@ mod tests {
         publish(r.vault.path(), r.a.path(), vec![tab("a.md")], None, 1).unwrap();
         device::set_configured("Desk");
         assert!(publish(r.vault.path(), r.a.path(), vec![tab("a.md")], None, 2).unwrap());
-        assert_eq!(list_now(&r, &r.b, 2).devices[0].device_name, "Desk");
+        assert_eq!(list_now(&r, &r.b).devices[0].device_name, "Desk");
     }
 
     #[test]
-    fn a_device_not_seen_for_an_hour_is_hidden_but_never_deleted_for_that() {
+    fn a_device_two_days_old_is_listed_and_kept() {
         let r = rig();
-        let c = TempDir::new().unwrap();
         let now = unix_now();
         publish(
             r.vault.path(),
             r.a.path(),
             vec![tab("a.md")],
             None,
-            now - 2 * 3600,
+            now - 2 * 86_400,
         )
         .unwrap();
-        publish(
-            r.vault.path(),
-            c.path(),
-            vec![tab("c.md")],
-            None,
-            now - stale_secs(),
-        )
-        .unwrap();
-
-        // exactly an hour: listed; past it: hidden, and the file stays (a fresh mtime too)
-        assert_eq!(list_now(&r, &r.b, now).devices.len(), 1);
-        assert_eq!(list_now(&r, &r.b, now - stale_secs()).devices.len(), 2);
+        assert_eq!(list_now(&r, &r.b).devices.len(), 1);
         publish(r.vault.path(), r.b.path(), vec![tab("b.md")], None, now).unwrap();
-        assert!(file_of(&r, &r.a).exists(), "2h old is hidden, not pruned");
-        assert!(file_of(&r, &c).exists());
+        assert!(file_of(&r, &r.a).exists());
     }
 
     #[test]
-    fn a_clock_ahead_counts_as_now() {
+    fn a_clock_ahead_is_still_listed() {
         let r = rig();
         let now = unix_now();
         publish(
@@ -689,7 +660,7 @@ mod tests {
             now + 10 * 3600,
         )
         .unwrap();
-        assert_eq!(list_now(&r, &r.b, now).devices.len(), 1);
+        assert_eq!(list_now(&r, &r.b).devices.len(), 1);
     }
 
     #[test]
@@ -701,16 +672,59 @@ mod tests {
         publish(r.vault.path(), r.a.path(), vec![tab("a.md")], None, old).unwrap();
         let file = file_of(&r, &r.a);
 
-        // older than 24h inside, but this disk touched it a moment ago (a Git pull, a heartbeat
-        // that rode in): kept
+        // old inside, but this disk touched it a moment ago (a Git pull): kept
         publish(r.vault.path(), c.path(), vec![tab("c.md")], None, now).unwrap();
         assert!(file.exists(), "a fresh mtime protects it");
 
-        // untouched here for an hour as well: pruned, and the publisher's own file never
-        set_mtime(&file, stale_secs() + 60);
+        // untouched here for a while, but not past the prune age: kept
+        set_mtime(&file, prune_secs() / 2);
         publish(r.vault.path(), c.path(), vec![tab("c.md")], None, now + 1).unwrap();
+        assert!(file.exists(), "a recent mtime alone protects it");
+
+        // untouched here for as long as well: pruned, and the publisher's own file never
+        set_mtime(&file, prune_secs() + 3600);
+        publish(r.vault.path(), c.path(), vec![tab("c.md")], None, now + 2).unwrap();
         assert!(!file.exists());
         assert!(file_of(&r, &c).exists());
+    }
+
+    #[test]
+    fn a_file_recent_in_content_is_kept_even_when_untouched_on_this_disk() {
+        let r = rig();
+        let c = TempDir::new().unwrap();
+        let now = unix_now();
+        publish(
+            r.vault.path(),
+            r.a.path(),
+            vec![tab("a.md")],
+            None,
+            now - prune_secs() / 2,
+        )
+        .unwrap();
+        set_mtime(&file_of(&r, &r.a), prune_secs() + 3600);
+        publish(r.vault.path(), c.path(), vec![tab("c.md")], None, now).unwrap();
+        assert!(
+            file_of(&r, &r.a).exists(),
+            "a recent updated_at alone protects it"
+        );
+    }
+
+    #[test]
+    fn the_own_file_is_never_pruned() {
+        let r = rig();
+        let now = unix_now();
+        publish(
+            r.vault.path(),
+            r.a.path(),
+            vec![tab("a.md")],
+            None,
+            now - prune_secs() - 3600,
+        )
+        .unwrap();
+        set_mtime(&file_of(&r, &r.a), prune_secs() + 3600);
+        // an unchanged list writes nothing, but the prune pass runs and must spare the own file
+        publish(r.vault.path(), r.a.path(), vec![tab("a.md")], None, now).unwrap();
+        assert!(file_of(&r, &r.a).exists());
     }
 
     #[test]
@@ -726,12 +740,12 @@ mod tests {
             now - prune_secs() / 2,
         )
         .unwrap();
-        set_mtime(&file_of(&r, &r.a), 3 * stale_secs());
+        set_mtime(&file_of(&r, &r.a), 3 * prune_secs());
         let dir = r.vault.path().join(REL_DIR);
         std::fs::write(dir.join("half-synced.json"), "{ ").unwrap();
         set_mtime(&dir.join("half-synced.json"), 3 * prune_secs());
         publish(r.vault.path(), c.path(), vec![tab("c.md")], None, now).unwrap();
-        assert!(file_of(&r, &r.a).exists(), "under 24h inside: kept");
+        assert!(file_of(&r, &r.a).exists(), "under 30 days inside: kept");
         assert!(dir.join("half-synced.json").exists());
     }
 
@@ -761,14 +775,11 @@ mod tests {
         let old = change_host(&r.a);
         let old_file = |vault: &Path| vault.join(format!("{REL_DIR}/{old}.json"));
         for vault in [r.vault.path(), v2.path()] {
-            set_mtime(&old_file(vault), stale_secs() + 60);
+            set_mtime(&old_file(vault), prune_secs() + 60);
         }
         // a read first: it never makes the id (the id file is as it was) and lists no one
         let before = std::fs::read(r.a.path().join(device::ID_FILE)).unwrap();
-        assert!(list(r.vault.path(), r.a.path(), unix_now())
-            .unwrap()
-            .devices
-            .is_empty());
+        assert!(list(r.vault.path(), r.a.path()).unwrap().devices.is_empty());
         assert_eq!(
             std::fs::read(r.a.path().join(device::ID_FILE)).unwrap(),
             before
@@ -793,12 +804,12 @@ mod tests {
         publish(r.vault.path(), r.a.path(), vec![tab("a.md")], None, now).unwrap();
         let old_file = r.vault.path().join(format!("{REL_DIR}/{old}.json"));
         assert!(old_file.exists(), "updated now: kept");
-        let from_a: Vec<_> = list_now(&r, &r.a, now).devices;
+        let from_a: Vec<_> = list_now(&r, &r.a).devices;
         assert!(
             from_a.iter().all(|d| d.device_id != old),
             "the previous id is not another device"
         );
-        let from_b: Vec<_> = list_now(&r, &r.b, now).devices;
+        let from_b: Vec<_> = list_now(&r, &r.b).devices;
         assert!(
             from_b.iter().any(|d| d.device_id == old),
             "another device still sees it"
@@ -864,7 +875,7 @@ mod tests {
         assert!(matches!(err, Err(DeviceTabsError::Invalid(_))));
         assert_eq!(entries(outside.path()), 1, "nothing written outside");
         assert!(matches!(
-            list(r.vault.path(), r.b.path(), 1),
+            list(r.vault.path(), r.b.path()),
             Err(DeviceTabsError::Invalid(_))
         ));
         assert!(remove_own(r.vault.path(), r.a.path()).is_err());
@@ -896,7 +907,7 @@ mod tests {
             1,
         )
         .unwrap();
-        let listing = list_now(&r, &r.b, 1);
+        let listing = list_now(&r, &r.b);
         assert!(!listing.devices[0].tabs[0].exists, "it leaves the vault");
     }
 

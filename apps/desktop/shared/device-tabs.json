@@ -1,6 +1,4 @@
 {
-  "$comment": "The timing of the open-tab lists of a vault's devices (SPECs/device-tabs-spec.md), read by src-tauri/src/device_tabs.rs and src/lib/device-tabs.ts: one value each.",
-  "heartbeatSecs": 900,
-  "staleSecs": 3600,
-  "pruneSecs": 86400
+  "$comment": "The one timing value of the open-tab lists of a vault's devices (SPECs/device-tabs-spec.md), read by src-tauri/src/device_tabs.rs: another device's file is pruned only when both its updated_at and its local mtime are older than this. Nothing else ages out of the list.",
+  "pruneSecs": 2592000
 }

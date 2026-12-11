@@ -33,12 +33,7 @@ const ipc = vi.hoisted(() => ({
 vi.mock("@/lib/tauri", async (orig) => ({ ...(await orig<object>()), ...ipc }));
 
 import { DeviceTabsList } from "@/components/editor-area/device-tabs-list";
-import {
-  deviceTabsFromSession,
-  HEARTBEAT_MS,
-  installDeviceTabsSync,
-  shareDeviceTabs,
-} from "@/lib/device-tabs";
+import { deviceTabsFromSession, installDeviceTabsSync, shareDeviceTabs } from "@/lib/device-tabs";
 import { persistTabs } from "@/lib/session";
 import type { DeviceTabsOfDevice, SessionTabData } from "@/lib/tauri";
 import { DEVICE_TABS_CHANGED_EVENT, useDeviceTabsStore } from "@/stores/device-tabs-store";
@@ -270,7 +265,7 @@ describe("the setting listener", () => {
     expect(ipc.deviceTabsPublish).not.toHaveBeenCalled();
   });
 
-  it("publishes a new device name, and beats every 15 minutes while sharing", async () => {
+  it("publishes a new device name, and sends nothing as time passes with no tab change", async () => {
     setSharing(true);
     await vi.advanceTimersByTimeAsync(0);
     ipc.deviceTabsPublish.mockClear();
@@ -279,12 +274,7 @@ describe("the setting listener", () => {
     expect(ipc.deviceTabsPublish).toHaveBeenCalledOnce();
 
     ipc.deviceTabsPublish.mockClear();
-    await vi.advanceTimersByTimeAsync(HEARTBEAT_MS);
-    expect(ipc.deviceTabsPublish).toHaveBeenCalledOnce();
-
-    setSharing(false);
-    ipc.deviceTabsPublish.mockClear();
-    await vi.advanceTimersByTimeAsync(HEARTBEAT_MS);
+    await vi.advanceTimersByTimeAsync(2 * 24 * 3600 * 1000);
     expect(ipc.deviceTabsPublish).not.toHaveBeenCalled();
   });
 });

@@ -84,8 +84,7 @@ pub async fn device_tabs_list(
     app: tauri::AppHandle,
 ) -> Result<Listing, AppError> {
     let (root, app_dir) = context(&app, webview.label(), None)?;
-    blocking(move || device_tabs::list(&root, &app_dir, super::recents::now_secs()).map_err(err))
-        .await
+    blocking(move || device_tabs::list(&root, &app_dir).map_err(err)).await
 }
 
 /// Sharing was turned off: deletes this device's own file (only if it exists).

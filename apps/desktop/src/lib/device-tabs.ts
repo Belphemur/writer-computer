@@ -3,7 +3,6 @@
 // are read back and opened here through the one link-activation path. Rust owns the file, the
 // validation and the gate (nothing is read or written while the setting is off); this module only
 // maps the session snapshot to the tab list and the list to a link target.
-import timing from "@shared/device-tabs.json";
 import { deserializeLocation, pageKind } from "@/components/editor-area/page-kinds";
 import type { LinkTarget } from "@/lib/link-activation";
 import { relativeInVault } from "@/lib/paths";
@@ -13,11 +12,6 @@ import { useSettingsStore } from "@/stores/settings-store";
 
 export const SYNC_OPEN_TABS_SETTING = "workspace.sync-open-tabs";
 export const DEVICE_NAME_SETTING = "workspace.device-name";
-/** An open window ticks this often; Rust decides whether a write is due. The one value is
- *  `shared/device-tabs.json`, which Rust reads too: a device not seen for an hour drops off the
- *  other devices' lists. */
-export const HEARTBEAT_MS = timing.heartbeatSecs * 1000;
-
 /** On by default: only an explicit `false` turns it off (the settings may not have loaded yet). */
 export function isSharingOpenTabs(settings = useSettingsStore.getState().settings): boolean {
   return settings[SYNC_OPEN_TABS_SETTING] !== false;
@@ -79,8 +73,8 @@ interface SyncDeps {
 }
 
 /** Keeps the shared list true to the settings, from one listener: turning sharing on publishes
- *  the tabs open now, turning it off deletes this device's own file, a new device name is
- *  published, and an open window refreshes its list every [`HEARTBEAT_MS`]. Returns the stop. */
+ *  the tabs open now, turning it off deletes this device's own file, and a new device name is
+ *  published. Nothing is sent on a timer: a list is written only when it changes. Returns the stop. */
 let stopInstalled: (() => void) | null = null;
 
 export function installDeviceTabsSync(deps: SyncDeps): () => void {
@@ -109,12 +103,8 @@ export function installDeviceTabsSync(deps: SyncDeps): () => void {
     }
     if (nowSharing && nowName !== wasName) publishNow();
   });
-  const timer = setInterval(() => {
-    if (isSharingOpenTabs()) publishNow();
-  }, HEARTBEAT_MS);
   const stop = () => {
     stopSettings();
-    clearInterval(timer);
     if (stopInstalled === stop) stopInstalled = null;
   };
   stopInstalled = stop;
