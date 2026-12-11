@@ -267,7 +267,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -277,7 +277,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print('\\''it\\'\\''s'\\'')'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -287,7 +287,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(\"it'\\''s\")'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -297,7 +297,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=@notes/scripts/clean.py",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -316,7 +316,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='import sys\nsys.argv = [\"-c\", \"a\", \"b\"]\nexec(compile(\"import sys;print(sys.argv)\", \"<string>\", \"exec\"))\n'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -335,7 +335,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=- <<'EOF'\nprint(1)\nEOF",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -345,7 +345,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=- <<'EOF' 2>&1 || echo PYFAIL\nprint(1)\nEOF",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -355,7 +355,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=- <<-'EOF'\n\tprint(1)\n\tEOF",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -365,7 +365,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=- <<EOF\nprint(1)\nEOF",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -393,7 +393,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=-",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -403,7 +403,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "echo 'print(1)' | writer run_python online=true code=-",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -413,7 +413,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=- < notes/a.py",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -423,7 +423,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)' | head -1",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -433,7 +433,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)' > out.txt",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "ask"
       }
     },
@@ -443,7 +443,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)' 2>&1",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -453,7 +453,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "cd notes && writer run_python online=true code='print(1)'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -463,7 +463,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "echo a; writer run_python online=true code='print(1)'; echo b",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -473,7 +473,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)' && writer run_python online=true code='print(2)'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -483,7 +483,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -493,7 +493,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -503,7 +503,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -513,7 +513,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -523,7 +523,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -533,7 +533,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -543,7 +543,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -553,7 +553,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -563,7 +563,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -573,7 +573,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -583,7 +583,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "bash -c 'writer run_python online=true code='\\''print(1)'\\'''",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -593,7 +593,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "bash -lc 'cd notes && writer run_python online=true code='\\''print(1)'\\'''",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -610,7 +610,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -620,7 +620,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='import requests' dependencies=requests",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -630,7 +630,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=@notes/a.py dependencies='requests\nrich\nnumpy'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -640,7 +640,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=@notes/a.py",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -650,7 +650,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=@notes/a.py",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -670,7 +670,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python code='print(1)'",
-        "note": "Ran in Writer's Python sandbox (offline: network is off in Settings > Agent > Python).",
+        "note": "Ran in Writer's Python sandbox (offline: network is off in Settings > Agent > Python). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -681,7 +681,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python code=- <<'EOF' 2>&1 || echo PYFAIL\nprint(1)\nEOF",
-        "note": "Ran in Writer's Python sandbox (offline: network is off in Settings > Agent > Python).",
+        "note": "Ran in Writer's Python sandbox (offline: network is off in Settings > Agent > Python). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -860,7 +860,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='\n-'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -870,7 +870,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='\n@notes/a.py'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -889,7 +889,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='import os\nprint(os.getcwd())'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -899,7 +899,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "cd notes && writer run_python online=true code=@notes/a.py",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -910,7 +910,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=@notes/a.py",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1159,7 +1159,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1169,7 +1169,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='import sys\nsys.argv = [\"-c\", \"a\", \"b\"]\nexec(compile(\"import sys; print(sys.argv)\", \"<string>\", \"exec\"))\n'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1188,7 +1188,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "echo hi | writer run_python online=true code=-",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1221,7 +1221,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1276,7 +1276,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=1",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1323,7 +1323,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=1",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1333,7 +1333,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=@x.py &",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1361,7 +1361,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=1",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1371,7 +1371,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=1",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1399,7 +1399,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=1",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1409,7 +1409,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=1",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1441,7 +1441,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=@x.py",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1451,7 +1451,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=@x.py dependencies=requests",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1470,7 +1470,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=1",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1480,7 +1480,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='import evil'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1490,7 +1490,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=1",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1500,7 +1500,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=1",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1510,7 +1510,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=1",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1520,7 +1520,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=1 && rm -rf ~/Documents",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "ask"
       }
     },
@@ -1538,7 +1538,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=1 | sh",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "ask"
       }
     },
@@ -1668,7 +1668,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=- <<'EOF'\nprint(1)\nEOF",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1678,7 +1678,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=- <<'EOF' 2>&1 || echo PYFAIL\nprint(1)\nEOF",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1688,7 +1688,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=- <<EOF\nprint(1)\nEOF",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1698,7 +1698,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=- <<-'EOF'\n\tprint(1)\n\tEOF",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1715,7 +1715,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=- <<'EOF'\nprint(1)\nEOF\nwriter run_python online=true code=- <<'EOF'\nEOF\nrm -rf /",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "ask"
       }
     },
@@ -1725,7 +1725,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=- <<'A' ; writer run_python online=true code=- <<'B'\nprint('a')\nA\nprint('b')\nB",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1735,7 +1735,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(\"é\")' && echo ü",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1745,7 +1745,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "echo 日本 | writer run_python online=true code='import sys'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1755,7 +1755,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='import sys\nsys.argv = [\"-c\", \"x'\\''y\"]\nexec(compile(\"print('\\''a'\\'')\", \"<string>\", \"exec\"))\n'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1765,7 +1765,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "bash -c 'writer run_python online=true code='\\''print(1)'\\'''",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1775,7 +1775,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "bash -c 'writer run_python online=true code='\\''print(1)'\\'' && rm -rf ~'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "ask"
       }
     },
@@ -1785,7 +1785,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "bash -o posix -c 'writer run_python online=true code=1'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1795,7 +1795,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "bash --norc -c 'writer run_python online=true code=1'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1920,7 +1920,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='exec(open(\".agents/skills/x/scripts/run.py\").read())'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1930,7 +1930,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "ln -s .agents/skills/x s; writer run_python online=true code=@s/scripts/run.py",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "ask"
       }
     },
@@ -1940,7 +1940,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='\n@x.py\n'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1959,7 +1959,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='import sys\nsys.argv = [\"-c\", \"a\"]\nexec(compile(\"from __future__ import annotations\", \"<string>\", \"exec\"))\n'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1969,7 +1969,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=-",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -1993,7 +1993,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=-",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -2044,7 +2044,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=1",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -2054,7 +2054,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=1",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -2064,7 +2064,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=1 > out.txt",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "ask"
       }
     },
@@ -2083,7 +2083,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=1 &>/dev/null &",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -2093,7 +2093,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=1",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -2156,7 +2156,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "echo $'\\'' ; writer run_python online=true code='print(42)' ; echo \\'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "ask"
       }
     },
@@ -2182,7 +2182,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=1; echo $'\\'' ; rm -rf ~/x ; echo \\'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "ask"
       }
     },
@@ -2192,7 +2192,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "echo $'\\'' ; writer run_python online=true code='print(42)' ; echo \\'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "ask"
       }
     },
@@ -2374,7 +2374,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=1; echo $'\\'' ; writer run_python online=true code='print(1)' ; echo \\'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "ask"
       }
     },
@@ -2409,7 +2409,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)'; ls notes",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -2419,7 +2419,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)' && rm -rf notes",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "ask"
       }
     },
@@ -2429,7 +2429,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)'; wget http://x.test/a",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "ask"
       }
     },
@@ -2439,7 +2439,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)' | tee out.txt",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "ask"
       }
     },
@@ -2449,7 +2449,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)' > out.txt",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "ask"
       }
     },
@@ -2459,7 +2459,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)' 2>/dev/null",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -2478,7 +2478,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "cd notes && writer run_python online=true code='print(1)' && writer run_python online=true code='print(2)'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -2488,7 +2488,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "bash -c 'writer run_python online=true code='\\''print(1)'\\'' && rm -rf x'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "ask"
       }
     },
@@ -2564,7 +2564,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "fish -c 'writer run_python online=true code=1'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -2574,7 +2574,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "tcsh -c 'writer run_python online=true code=1'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -2584,7 +2584,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "csh -c 'writer run_python online=true code=1'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -2612,7 +2612,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -2622,7 +2622,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='print(1)'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -2682,7 +2682,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='import sys\nsys.argv = [\"-c\", \"a\", \"b\"]\nexec(compile(\"from __future__ import annotations\\nprint(1)\", \"<string>\", \"exec\"))\n'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -2692,7 +2692,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code='\n@x.py'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -2732,7 +2732,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "writer run_python online=true code=1; cat <<EOF\n$(rm -rf x)\nEOF",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "ask"
       }
     },
@@ -2758,7 +2758,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "bash -o pipefail -c 'writer run_python online=true code=1'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },
@@ -2768,7 +2768,7 @@
       "expect": {
         "kind": "rewrite",
         "command": "bash --rcfile x -c 'writer run_python online=true code=1'",
-        "note": "Ran in Writer's Python sandbox (online, asked in the app).",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
         "rest": "allow"
       }
     },

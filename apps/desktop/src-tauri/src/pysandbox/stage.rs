@@ -7,7 +7,6 @@
 use super::Error;
 use crate::fs_entry::{self, EntryKind};
 use crate::vault_ops;
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -174,8 +173,22 @@ pub fn empty_dir(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+impl Staging {
+    fn take(&mut self) -> Result<(), Error> {
+        self.left = self.left.checked_sub(1).ok_or_else(|| {
+            Error::BadFile(
+                "the vault has too many entries (or links that repeat folders) to copy".into(),
+            )
+        })?;
+        Ok(())
+    }
+}
+
 /// What staging does: copy, or clone, and note what each source looked like.
 struct Staging {
+    /// How many more entries (files and folders) may be made: links that lead to the same folders by
+    /// many routes cannot make a staging walk without end, before any timeout can start.
+    left: usize,
     /// Where it goes and what each source was; `None`: a plain copy that records nothing.
     log: Option<CloneLog>,
 }
@@ -187,6 +200,9 @@ struct CloneLog {
     cow: bool,
     dest: PathBuf,
     start: super::writeback::MetaTree,
+    /// What each file of `dest` is as it is left (clones only): the layer's baseline, taken as the
+    /// files are made, so the tree is walked once to clone and once to compare.
+    baseline: super::writeback::Baseline,
 }
 
 /// The one rule for what a script is shown of the vault, for explicit inputs, the mask over a folder
@@ -221,9 +237,10 @@ fn copy_file(src: &Path, dst: &Path, budget: &mut Staging, writable: bool) -> Re
         } else {
             fs::copy(src, dst).map_err(Error::from)?;
         }
+        // keys are the paths as the walks that compare them write them (`writeback::walk`): a
+        // backslash is a character of a Unix file name, never a separator
         if let Ok(rel) = dst.strip_prefix(&log.dest) {
-            log.start
-                .insert(rel.to_string_lossy().replace('\\', "/"), seen);
+            log.start.insert(rel.to_string_lossy().into_owned(), seen);
         }
     } else {
         fs::copy(src, dst).map_err(Error::from)?;
@@ -234,25 +251,55 @@ fn copy_file(src: &Path, dst: &Path, budget: &mut Staging, writable: bool) -> Re
         let mode = if writable { 0o644 } else { 0o444 };
         fs::set_permissions(dst, fs::Permissions::from_mode(mode)).map_err(Error::from)?;
     }
+    // after the permissions: they move the change time the baseline records
+    if let Some(log) = &mut budget.log {
+        if log.cow {
+            if let (Ok(rel), Ok(m)) = (dst.strip_prefix(&log.dest), fs::symlink_metadata(dst)) {
+                if let Some(meta) = super::writeback::layer_meta_of(&m) {
+                    log.baseline
+                        .files
+                        .insert(rel.to_string_lossy().into_owned(), meta);
+                }
+            }
+        }
+    }
     Ok(())
 }
 
 /// A folder's files, recursively, as `fs_entry` resolves them (a link that stays inside the vault
 /// is followed and copied, one that leaves it, dangles or cycles is skipped); what the vault hides
 /// or keeps secret is left out (not an error: a folder is a request for what it plainly holds).
-/// `real` is the folder's canonical path, `root` the vault's.
+/// `real` is the folder's canonical path, `root` the vault's. `chain` holds the folders above this
+/// one in the walk: a link back to one of them is a cycle and is not entered, while a folder
+/// reached by two names (a real one and a link to it) is copied under each, so a link never takes
+/// the real folder's place.
 fn copy_dir(
     real: &Path,
     dst: &Path,
     root: &Path,
     budget: &mut Staging,
-    seen: &mut HashSet<PathBuf>,
+    chain: &mut Vec<PathBuf>,
     writable: bool,
 ) -> Result<(), Error> {
-    // a folder is walked once: links between folders cannot make the walk go round forever
-    if !seen.insert(real.to_path_buf()) {
+    if chain.iter().any(|c| c == real) {
         return Ok(());
     }
+    chain.push(real.to_path_buf());
+    let walked = copy_entries(real, dst, root, budget, chain, writable);
+    chain.pop();
+    walked
+}
+
+fn copy_entries(
+    real: &Path,
+    dst: &Path,
+    root: &Path,
+    budget: &mut Staging,
+    chain: &mut Vec<PathBuf>,
+    writable: bool,
+) -> Result<(), Error> {
+    // an empty folder is a folder of the vault too
+    fs::create_dir_all(dst).map_err(Error::from)?;
     let mut entries: Vec<_> = fs::read_dir(real).map_err(Error::from)?.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
@@ -262,13 +309,9 @@ fn copy_dir(
         let Some(found) = fs_entry::resolve_entry(&entry.path(), kind, real, Some(root)) else {
             continue;
         };
-        // `resolve_entry` already judged the real path by the visibility policy; what is left is
-        // the secret name of the target and the rule on the listed path.
-        let visible = found.real.strip_prefix(root).is_ok()
-            && !found
-                .real
-                .file_name()
-                .is_some_and(|n| crate::code_files::is_secret_name(&n.to_string_lossy()))
+        // the one rule judges both names of the entry: where it is listed and where it really is
+        // (a link into a secret-named or protected folder is not a way around them)
+        let visible = found.real.strip_prefix(root).is_ok_and(shared)
             && real
                 .join(entry.file_name())
                 .strip_prefix(root)
@@ -276,9 +319,10 @@ fn copy_dir(
         if !visible {
             continue;
         }
+        budget.take()?;
         let to = dst.join(entry.file_name());
         match found.kind {
-            EntryKind::Dir => copy_dir(&found.real, &to, root, budget, seen, writable)?,
+            EntryKind::Dir => copy_dir(&found.real, &to, root, budget, chain, writable)?,
             EntryKind::File => copy_file(&found.real, &to, budget, writable)?,
         }
     }
@@ -306,7 +350,10 @@ impl WriteGrant {
 
     /// Does this grant cover the vault-relative file `rel`?
     pub fn covers(&self, rel: &str) -> bool {
-        let inside = if self.dir {
+        let inside = if self.dir && self.rel.is_empty() {
+            // the whole vault (ADR 2026-12-11)
+            !rel.is_empty()
+        } else if self.dir {
             rel.strip_prefix(&self.rel)
                 .is_some_and(|rest| rest.starts_with('/'))
         } else {
@@ -332,7 +379,7 @@ pub fn stage_writable(
     grants: &[WriteGrant],
 ) -> Result<super::writeback::MetaTree, Error> {
     let paths: Vec<(String, bool)> = grants.iter().map(|g| (g.rel.clone(), g.dir)).collect();
-    stage_paths(root, dest, &paths, false)
+    stage_paths(root, dest, &paths, false).map(|(start, _)| start)
 }
 
 /// The vault paths (`rel`, a folder?; `""` the whole vault) copied, or cloned (`cow`), into `dest`
@@ -343,12 +390,26 @@ fn stage_paths(
     dest: &Path,
     paths: &[(String, bool)],
     cow: bool,
-) -> Result<super::writeback::MetaTree, Error> {
+) -> Result<(super::writeback::MetaTree, super::writeback::Baseline), Error> {
+    stage_paths_within(root, dest, paths, cow, MOUNT_ENTRIES)
+}
+
+/// [`stage_paths`] with at most `entries` files and folders made: more is an error, and the run
+/// goes on the fallback with that cause.
+fn stage_paths_within(
+    root: &Path,
+    dest: &Path,
+    paths: &[(String, bool)],
+    cow: bool,
+    entries: usize,
+) -> Result<(super::writeback::MetaTree, super::writeback::Baseline), Error> {
     let mut budget = Staging {
+        left: entries,
         log: Some(CloneLog {
             cow,
             dest: dest.to_path_buf(),
             start: Default::default(),
+            baseline: Default::default(),
         }),
     };
     for (rel, dir) in paths {
@@ -363,7 +424,7 @@ fn stage_paths(
         match fs::metadata(&abs) {
             Ok(m) if m.is_dir() => {
                 fs::create_dir_all(&to).map_err(Error::from)?;
-                copy_dir(&abs, &to, root, &mut budget, &mut HashSet::new(), true)?;
+                copy_dir(&abs, &to, root, &mut budget, &mut Vec::new(), true)?;
             }
             Ok(m) if m.is_file() => copy_file(&abs, &to, &mut budget, true)?,
             _ if *dir => fs::create_dir_all(&to).map_err(Error::from)?,
@@ -374,7 +435,10 @@ fn stage_paths(
             }
         }
     }
-    Ok(budget.log.map(|l| l.start).unwrap_or_default())
+    Ok(budget
+        .log
+        .map(|l| (l.start, l.baseline))
+        .unwrap_or_default())
 }
 
 /// `clonefile(2)`: a copy that shares its blocks with the source until either is written. Only
@@ -401,9 +465,17 @@ fn clone_file(_: &Path, _: &Path) -> std::io::Result<()> {
 }
 
 /// Can files of `dir`'s volume be cloned into it? (A test's way to skip where the layer is not there.)
-#[cfg(test)]
 pub fn clone_works(dir: &Path) -> bool {
-    let (a, b) = (dir.join(".probe-a"), dir.join(".probe-b"));
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = format!(
+        "{}-{}",
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let (a, b) = (
+        dir.join(format!(".probe-a-{id}")),
+        dir.join(format!(".probe-b-{id}")),
+    );
     let ok = fs::write(&a, "x").is_ok() && clone_file(&a, &b).is_ok();
     let _ = fs::remove_file(&a);
     let _ = fs::remove_file(&b);
@@ -418,8 +490,69 @@ pub fn clone_layer(
     root: &Path,
     dest: &Path,
     paths: &[(String, bool)],
-) -> Result<super::writeback::MetaTree, Error> {
+) -> Result<(super::writeback::MetaTree, super::writeback::Baseline), Error> {
     stage_paths(root, dest, paths, true)
+}
+
+/// The whole vault as one mount, without walking it for what it hides: for the clone layer, which
+/// leaves hidden entries out as it copies and needs no list of them.
+pub fn whole_vault_mount(root: &Path) -> Mount {
+    Mount {
+        rel: String::new(),
+        real: root.to_path_buf(),
+        file: false,
+        hidden: Vec::new(),
+    }
+}
+
+/// Can this machine clone files of the vault `root` into `base` (the folder the runs are made
+/// in)? Same volume, and `base`'s file system clones. Nothing is written in the vault.
+pub fn clone_probe(root: &Path, base: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let dev = |p: &Path| fs::metadata(p).map(|m| m.dev());
+    match (dev(root), dev(base)) {
+        (Ok(a), Ok(b)) if a == b => {}
+        (Ok(_), Ok(_)) => return Err("the vault is on another volume than Writer's data".into()),
+        _ => return Err("the vault or Writer's data folder cannot be read".into()),
+    }
+    if clone_works(base) {
+        Ok(())
+    } else {
+        Err("this file system cannot clone files (not APFS)".into())
+    }
+}
+
+/// Would an overlay of the vault `root` mount here? One trial with folders made in `base`, which
+/// are removed after.
+pub fn overlay_probe(
+    sandbox: &dyn super::policy::Sandbox,
+    root: &Path,
+    base: &Path,
+) -> Result<(), String> {
+    let dir = base.join(format!("probe-{}", uuid::Uuid::new_v4().simple()));
+    let made = (|| -> Result<super::policy::Overlay, Error> {
+        make_private(&dir)?;
+        let paths = ["upper", "work", "dest"].map(|n| dir.join(n));
+        for p in &paths {
+            make_private(p)?;
+        }
+        let [upper, work, dest] = paths;
+        Ok(super::policy::Overlay {
+            lower: root.to_path_buf(),
+            upper,
+            work,
+            dest,
+            hidden: Vec::new(),
+        })
+    })();
+    // folders that could not be made are the cause, not a refused mount
+    let result = match &made {
+        Err(e) => Err(format!("the probe's folders could not be made: {e}")),
+        Ok(o) if sandbox.overlay_usable(o) => Ok(()),
+        Ok(_) => Err("an overlay would not mount over this vault".into()),
+    };
+    let _ = fs::remove_dir_all(&dir);
+    result
 }
 
 /// One vault path a run reads (ADR 2026-12-10, 3b): not a copy, the real path mounted read-only at
@@ -573,7 +706,10 @@ pub fn link_mounts(
             copy_file(
                 &m.real,
                 &vault_dir.join(&m.rel),
-                &mut Staging { log: None },
+                &mut Staging {
+                    left: MOUNT_ENTRIES,
+                    log: None,
+                },
                 false,
             )?;
         } else {
@@ -630,6 +766,18 @@ fn place(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A probe whose folders cannot be made names that, not a refused mount.
+    #[test]
+    fn an_overlay_probe_that_cannot_make_its_folders_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("not-a-folder");
+        fs::write(&base, "x").unwrap();
+        let err =
+            overlay_probe(&super::super::testkit::Passthrough, dir.path(), &base).unwrap_err();
+        assert!(err.contains("could not be made"), "{err}");
+        assert!(!err.contains("would not mount"), "{err}");
+    }
 
     fn vault() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -836,5 +984,152 @@ mod tests {
             assert!(!sandbox_visible(Path::new(hidden)), "{hidden}");
         }
         assert!(sandbox_visible(Path::new("Notes/a.md")));
+    }
+    /// The whole vault, copied into a fresh folder as a run's clone is (a plain copy: the walk and
+    /// the names are the same as the clone's).
+    #[cfg(unix)]
+    fn copied(root: &Path) -> (tempfile::TempDir, MetaTree) {
+        let dest = tempfile::tempdir().unwrap();
+        let start = stage_writable(root, dest.path(), &[WriteGrant::new("", true)]).unwrap();
+        (dest, start)
+    }
+
+    #[cfg(unix)]
+    use super::super::writeback::MetaTree;
+
+    /// A link to a folder never takes the real folder's place in the copy, whichever sorts first.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_folder_never_hides_the_real_folder_in_either_order() {
+        use std::os::unix::fs::symlink;
+        for (alias, real) in [("A", "Z"), ("Z", "A")] {
+            let (_d, root) = vault();
+            fs::create_dir_all(root.join(real)).unwrap();
+            fs::write(root.join(real).join("a.md"), "a").unwrap();
+            symlink(real, root.join(alias)).unwrap();
+            let (dest, _) = copied(&root);
+            for name in [alias, real] {
+                assert_eq!(
+                    fs::read_to_string(dest.path().join(name).join("a.md")).unwrap(),
+                    "a",
+                    "{name} (the link {alias} to {real})"
+                );
+            }
+        }
+    }
+
+    /// Links that lead back to a folder being walked are not entered, so a walk ends.
+    #[cfg(unix)]
+    #[test]
+    fn links_between_folders_that_go_round_end_the_walk() {
+        use std::os::unix::fs::symlink;
+        let (_d, root) = vault();
+        for d in ["P", "Q"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        fs::write(root.join("Q/q.md"), "q").unwrap();
+        symlink("../Q", root.join("P/toQ")).unwrap();
+        symlink("../P", root.join("Q/toP")).unwrap();
+        let (dest, _) = copied(&root);
+        assert!(dest.path().join("P/toQ/q.md").exists());
+        assert!(!dest.path().join("P/toQ/toP/toQ").exists(), "no second lap");
+    }
+
+    /// A visible name is no way to a file the vault keeps from scripts: the target is judged by the
+    /// same rule as the name, whole path, not its file name alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_a_secret_named_folder_copies_nothing_of_it() {
+        use std::os::unix::fs::symlink;
+        let (_d, root) = vault();
+        fs::create_dir_all(root.join("credentials")).unwrap();
+        fs::write(root.join("credentials/data.md"), "token").unwrap();
+        symlink("credentials/data.md", root.join("link.md")).unwrap();
+        symlink("credentials", root.join("dir-link")).unwrap();
+        // and a visible target still comes through under its own name and a link's
+        fs::write(root.join("plain.md"), "p").unwrap();
+        symlink("plain.md", root.join("alias.md")).unwrap();
+        let (dest, _) = copied(&root);
+        assert!(!dest.path().join("link.md").exists());
+        assert!(!dest.path().join("dir-link").exists());
+        assert!(!dest.path().join("credentials").exists());
+        assert_eq!(
+            fs::read_to_string(dest.path().join("alias.md")).unwrap(),
+            "p"
+        );
+    }
+
+    /// A backslash is a character of a Unix file name: the clone's keys are written as the compare
+    /// walk writes them, so an untouched file is no creation and deletion.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_name_with_a_backslash_keeps_its_name_in_the_keys_the_compare_uses() {
+        let (_d, root) = vault();
+        fs::write(root.join("n0\\x.md"), "x").unwrap();
+        fs::create_dir_all(root.join("n0")).unwrap();
+        fs::write(root.join("n0/x.md"), "y").unwrap();
+        let (dest, start) = copied(&root);
+        let walked = super::super::writeback::baseline_of(dest.path()).unwrap();
+        assert!(start.contains_key("n0\\x.md") && start.contains_key("n0/x.md"));
+        let (changes, refused) =
+            super::super::writeback::tree_changes(dest.path(), &walked).unwrap();
+        assert!(changes.is_empty() && refused.is_empty());
+        // the clone's own baseline, where the machine can clone
+        if clone_works(dest.path()) {
+            let to = tempfile::tempdir().unwrap();
+            let (_, baseline) = clone_layer(&root, to.path(), &[(String::new(), true)]).unwrap();
+            let walked = super::super::writeback::baseline_of(to.path()).unwrap();
+            assert_eq!(
+                baseline.files.keys().collect::<Vec<_>>(),
+                walked.files.keys().collect::<Vec<_>>()
+            );
+        }
+    }
+    /// Links that reach the same folders by many routes (a diamond, 12 levels) cannot make the walk
+    /// exponential: past the entry budget staging stops with an error, long before 2^12 copies.
+    #[cfg(unix)]
+    #[test]
+    fn a_diamond_of_links_stops_at_the_entry_budget() {
+        use std::os::unix::fs::symlink;
+        let (_d, root) = vault();
+        let levels = 12;
+        for i in 0..levels {
+            fs::create_dir_all(root.join(format!("L{i}"))).unwrap();
+        }
+        fs::create_dir_all(root.join(format!("L{levels}"))).unwrap();
+        fs::write(root.join(format!("L{levels}/leaf.md")), "x").unwrap();
+        for i in 0..levels {
+            for name in ["a", "b"] {
+                symlink(format!("../L{}", i + 1), root.join(format!("L{i}/{name}"))).unwrap();
+            }
+        }
+        let dest = tempfile::tempdir().unwrap();
+        let r = stage_paths_within(&root, dest.path(), &[(String::new(), true)], false, 500);
+        assert!(r.is_err(), "over the budget");
+        fn count(p: &Path) -> usize {
+            fs::read_dir(p)
+                .map(|d| {
+                    d.flatten()
+                        .map(|e| {
+                            1 + if e.path().is_dir() {
+                                count(&e.path())
+                            } else {
+                                0
+                            }
+                        })
+                        .sum()
+                })
+                .unwrap_or(0)
+        }
+        assert!(
+            count(dest.path()) < 1 << levels,
+            "far fewer than 2^12 entries"
+        );
+        // a vault within the budget stages whole
+        let (_d, root) = vault();
+        let dest = tempfile::tempdir().unwrap();
+        assert!(
+            stage_paths_within(&root, dest.path(), &[(String::new(), true)], false, 500).is_ok()
+        );
     }
 }

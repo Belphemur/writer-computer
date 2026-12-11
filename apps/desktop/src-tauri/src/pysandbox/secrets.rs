@@ -177,6 +177,13 @@ pub trait Approver: Sync {
     fn before_vault_writes(&self, _paths: &[String]) -> Vec<String> {
         Vec::new()
     }
+
+    /// Is there a Changes record (a chat) that keeps what a run changes in the vault, with Undo?
+    /// Where a script has a copy-on-write vault, a run applies its changes only when there is
+    /// (ADR 2026-12-11, 6). The default: no.
+    fn records_changes(&self) -> bool {
+        false
+    }
 }
 
 /// `[NAME]`, what a scrubbed value becomes.
@@ -528,6 +535,16 @@ impl Scrubber {
 
     pub fn is_empty(&self) -> bool {
         self.forms.is_empty()
+    }
+
+    /// Does `hay` hold any form of any value (the exact one or a shape of it)? The same forms as
+    /// every other channel's scrubbing, so what stdout would hide a file is not allowed to carry.
+    pub fn contains(&self, hay: &[u8]) -> bool {
+        (0..hay.len()).any(|at| {
+            self.by_first[hay[at] as usize]
+                .iter()
+                .any(|&i| self.forms[i].match_at(hay, at).is_some())
+        })
     }
 
     /// `text` with every form replaced by `[NAME]`. For a channel that is not a cut stream (an

@@ -22,19 +22,27 @@ pub const MAX_BYTES: u64 = 50 << 20;
 /// How many names a report lists of each kind before "and N more".
 const LIST_MAX: usize = 40;
 
-/// What the vault or a layer held of a file, cheap to read: size and modification time (ns).
-pub type Meta = (u64, u128);
+/// What the vault or a layer held of a file, cheap to read and hard to put back: size, modification
+/// time (ns), change time (ns) and inode. A script, an editor or a sync tool that rewrites a file and
+/// restores its size and modification time still moves the change time, and one that replaces it
+/// moves the inode: a file that is not as it was is a conflict, never overwritten.
+pub type Meta = (u64, u128, i128, u64);
 /// Files of a tree by relative path with their [`Meta`].
 pub type MetaTree = BTreeMap<String, Meta>;
 
 pub fn meta_of(path: &Path) -> std::io::Result<Meta> {
-    let m = fs::metadata(path)?;
+    meta_from(&fs::metadata(path)?)
+}
+
+fn meta_from(m: &fs::Metadata) -> std::io::Result<Meta> {
+    use std::os::unix::fs::MetadataExt;
     let ns = m
         .modified()?
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    Ok((m.len(), ns))
+    let ctime = i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec());
+    Ok((m.len(), ns, ctime, m.ino()))
 }
 
 /// The one walk of a tree: `visit(relative path, path, metadata)` for every entry under `dir`, never
@@ -57,35 +65,25 @@ pub fn walk(
     Ok(())
 }
 
-/// A file of a tree layer: its [`Meta`] and its change time. The change time cannot be put back by
-/// a script (`utimes` restores only the modification time), so a rewrite with the same size and
-/// the old time is still seen.
-pub type LayerMeta = (Meta, i128);
-
-/// What a layer held when the run started: its files with their [`LayerMeta`] and the links it had.
+/// What a layer held when the run started: its files with their [`Meta`] and the links it had.
 #[derive(Debug, Clone, Default)]
 pub struct Baseline {
-    pub files: BTreeMap<String, LayerMeta>,
+    pub files: BTreeMap<String, Meta>,
     pub links: BTreeSet<String>,
 }
 
-fn layer_meta_of(path: &Path, m: &fs::Metadata) -> Option<LayerMeta> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = meta_of(path).ok()?;
-    Some((
-        meta,
-        i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec()),
-    ))
+pub(super) fn layer_meta_of(m: &fs::Metadata) -> Option<Meta> {
+    meta_from(m).ok()
 }
 
 /// Every file under `dir` with size and times, and every link, no file read.
 pub fn baseline_of(dir: &Path) -> Result<Baseline, Error> {
     let mut b = Baseline::default();
-    walk(dir, &mut |rel, path, m| {
+    walk(dir, &mut |rel, _, m| {
         if m.file_type().is_symlink() {
             b.links.insert(rel);
         } else if m.is_file() {
-            if let Some(meta) = layer_meta_of(path, m) {
+            if let Some(meta) = layer_meta_of(m) {
                 b.files.insert(rel, meta);
             }
         }
@@ -99,6 +97,7 @@ pub fn baseline_of(dir: &Path) -> Result<Baseline, Error> {
 pub type LayerChanges = (Vec<(String, Kind)>, Vec<(String, String)>);
 
 const A_LINK: &str = "a link";
+const CHANGED_UNDER: &str = "changed under the run";
 const REPLACED: &str = "replaced by a folder, link or special file";
 
 /// A tree layer's changes (the clone, or the staged copies): its files now against its baseline.
@@ -348,6 +347,7 @@ pub struct WriteReport {
 
 /// Why a change outside the granted paths is thrown away, and what the agent does about it.
 /// Why a path was refused when the Changes card could not keep what it held.
+pub const SECRET_VALUE: &str = "contains a secret value";
 pub const NO_UNDO: &str = "its previous version could not be kept for Undo";
 pub const NOT_APPROVED: &str = "not approved for writing";
 pub const DISCARD_NOTE: &str = "Only the vault paths approved with ` rw` persist; every other change was discarded. To keep one, ask the user to approve that path for writing.";
@@ -364,6 +364,42 @@ fn clean(name: &str) -> String {
             }
         })
         .collect()
+}
+
+/// Said when the machine offers a copy-on-write layer but none could be made for this vault (a
+/// vault on a file system that cannot clone): the run had the fallback's read-only mounts.
+pub fn no_layer(cause: &str) -> String {
+    format!("Writer could not make a copy-on-write copy of this vault ({cause}), so the vault was read-only for this run: only the files named in files= were visible and nothing was written.")
+}
+
+/// Said when the machine offers a copy-on-write layer but this vault cannot have one (the probe
+/// refused): the run followed the older rules, and the cause is the real one.
+pub fn older_rules_note(cause: &str) -> String {
+    format!("Writer could not make a copy-on-write copy of this vault ({cause}), so this run followed the older rules: only the vault files named in files= (read-only) and the folders or files named with ` rw` and approved (writable) were visible.")
+}
+
+/// The cause of a vault that could not be looked through for what it hides (see `no_layer`).
+pub fn unscanned(why: &str) -> String {
+    format!("the vault could not be checked for hidden files: {why}")
+}
+
+/// The note for vault ` rw` lines a run ignored (ADR 2026-12-11): a script sees the whole vault from
+/// its root and every change is applied after the run, so the line is not needed. Paths are shown
+/// the way the rest of the answer shows a name (`clean`).
+pub fn ignored_note(lines: &[String]) -> String {
+    let shown: Vec<String> = lines.iter().map(|l| format!("`{}`", clean(l))).collect();
+    format!(
+        "{} {} ignored. {}",
+        shown.join(", "),
+        if lines.len() == 1 { "was" } else { "were" },
+        super::grants::vault_copy().vault_line_rule
+    )
+}
+
+/// Said when the run has no Changes record to write into (a plain terminal's `writer run_python`,
+/// an agent Writer did not start): the run saw the vault, its `n` changes were thrown away.
+pub fn no_record(n: usize) -> String {
+    format!("{n} change{} to the vault {} NOT applied: nothing here can keep them for Undo. Run it from Writer's agent to apply changes.", if n == 1 { "" } else { "s" }, if n == 1 { "was" } else { "were" })
 }
 
 pub const TIMED_OUT: &str = "The run timed out or was stopped: nothing was written to the vault.";
@@ -454,7 +490,7 @@ impl WriteReport {
         }
         if !self.conflicts.is_empty() {
             out.push_str(&format!(
-                "conflict (changed in the vault since the run started, not overwritten): {}\n",
+                "conflict (changed in the vault since the run started, not overwritten; an editor, a sync tool or a change of the file's extended attributes counts as a change): {}\n",
                 listed(self.conflicts.iter().map(|c| clean(c)).collect())
             ));
         }
@@ -494,25 +530,137 @@ thread_local! {
 }
 
 fn hash_of(path: &Path) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    #[cfg(test)]
-    HASHED.with(|h| h.set(h.get() + 1));
-    let mut file = fs::File::open(path).ok()?;
-    // a regular file only, read in fixed-size pieces: a large original costs time, never memory
+    let file = fs::File::open(path).ok()?;
+    // a regular file only
     if !file.metadata().ok()?.is_file() {
         return None;
     }
+    hash_reader(file)
+}
+
+/// The hash of an open file, read in fixed-size pieces: a large original costs time, never memory.
+fn hash_reader(file: fs::File) -> Option<String> {
+    hash_read(file).map(|(hash, _)| hash)
+}
+
+/// The hash of everything `reader` gives, and how many bytes that was.
+fn hash_read(mut reader: impl std::io::Read) -> Option<(String, u64)> {
+    use sha2::{Digest, Sha256};
+    #[cfg(test)]
+    HASHED.with(|h| h.set(h.get() + 1));
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
     loop {
-        match file.read(&mut buf) {
+        match reader.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => hasher.update(&buf[..n]),
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                total += n as u64;
+            }
             Err(_) => return None,
         }
     }
-    Some(crate::hash::hex(&hasher.finalize()))
+    Some((crate::hash::hex(&hasher.finalize()), total))
+}
+
+/// Where a changed file of a layer is: the folder the layer's files are under, and the path inside it.
+pub type Source = (PathBuf, String);
+
+/// Opens the file `rel` under `base` with no link in any component, `base` itself included: each
+/// component is opened relative to the one before it with `O_NOFOLLOW`, so a link planted by anything
+/// the script left running can never lead the app out of the layer. Only a regular file is returned;
+/// its size and hash are to be taken from this open file, never from the path again (ADR 2026-12-11,
+/// 6). A step-by-step walk instead of `openat2` or `O_NOFOLLOW_ANY` because it is the same on macOS
+/// and on every Linux kernel.
+#[cfg(unix)]
+pub fn open_source(base: &Path, rel: &str) -> std::io::Result<fs::File> {
+    use std::ffi::CString;
+    use std::io::{Error, ErrorKind};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let bad = || Error::from(ErrorKind::InvalidInput);
+    let open = |dirfd: Option<&OwnedFd>, name: &std::ffi::OsStr, flags: libc::c_int| {
+        let c = CString::new(name.as_bytes()).map_err(|_| bad())?;
+        // SAFETY: `c` is a valid NUL-terminated string and `dirfd`, when given, an open descriptor.
+        let fd = unsafe {
+            match dirfd {
+                Some(d) => libc::openat(d.as_raw_fd(), c.as_ptr(), flags | libc::O_CLOEXEC),
+                None => libc::open(c.as_ptr(), flags | libc::O_CLOEXEC),
+            }
+        };
+        if fd < 0 {
+            return Err(Error::last_os_error());
+        }
+        // SAFETY: a fresh descriptor that only this call owns.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    };
+    let comps: Vec<&str> = rel.split('/').collect();
+    if comps
+        .iter()
+        .any(|c| c.is_empty() || *c == "." || *c == "..")
+    {
+        return Err(bad());
+    }
+    let mut dir = open(
+        None,
+        base.as_os_str(),
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+    )?;
+    let (last, parents) = comps.split_last().ok_or_else(bad)?;
+    for c in parents {
+        dir = open(
+            Some(&dir),
+            std::ffi::OsStr::new(c),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )?;
+    }
+    // non-blocking so a pipe planted in the name is refused below, not waited on
+    let fd = open(
+        Some(&dir),
+        std::ffi::OsStr::new(last),
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    )?;
+    let file = fs::File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(bad());
+    }
+    Ok(file)
+}
+
+/// The size of a layer's file, from one open of it with no link on the way. No byte is read: the
+/// caps are judged on sizes before any file is hashed.
+fn source_len(src: &Source) -> Option<u64> {
+    Some(open_source(&src.0, &src.1).ok()?.metadata().ok()?.len())
+}
+
+/// The hash of a layer's file that was accepted at `len` bytes, from one open with no link on the
+/// way. The read stops one byte past `len`, so a file that grew since (a process the script left
+/// behind) is refused here, not read to its end; so is one that shrank.
+fn source_hash(src: &Source, len: u64) -> Option<String> {
+    use std::io::Read;
+    let file = open_source(&src.0, &src.1).ok()?;
+    if file.metadata().ok()?.len() != len {
+        return None;
+    }
+    let (hash, read) = hash_read(file.take(len + 1))?;
+    (read == len).then_some(hash)
+}
+
+/// The bytes of a layer's file, read from one open with no link on the way, only when they are
+/// `len` bytes (what the caps were judged on, never more) and hash to `expect` (what the conflict
+/// check was judged on).
+fn read_source(src: &Source, expect: Option<&String>, len: u64) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let file = open_source(&src.0, &src.1).ok()?;
+    let mut bytes = Vec::new();
+    file.take(len + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 != len {
+        return None;
+    }
+    let got = crate::hash::hex(&Sha256::digest(&bytes));
+    expect.is_none_or(|e| *e == got).then_some(bytes)
 }
 
 /// Can Undo put this file back? The Changes card keeps a pre-image of a text file up to
@@ -573,7 +721,7 @@ pub fn apply(
 ) -> WriteReport {
     apply_with(
         root,
-        &|rel| staged.join(rel),
+        &|rel| (staged.to_path_buf(), rel.to_string()),
         grants,
         before,
         after,
@@ -584,7 +732,7 @@ pub fn apply(
 #[cfg(test)]
 pub fn apply_with(
     root: &Path,
-    source: &dyn Fn(&str) -> PathBuf,
+    source: &dyn Fn(&str) -> Source,
     grants: &[WriteGrant],
     before: &Tree,
     after: &Tree,
@@ -605,7 +753,16 @@ pub fn apply_with(
         report.nothing = Some(why);
         return report;
     }
-    commit(root, source, todo, before, after, will_write, &mut report);
+    commit(
+        root,
+        source,
+        todo,
+        before,
+        after,
+        will_write,
+        &|_| false,
+        &mut report,
+    );
     report
 }
 
@@ -616,25 +773,63 @@ pub fn apply_with(
 /// copy-back is decided, whatever the layer.
 pub fn finish(
     root: &Path,
-    source: &dyn Fn(&str) -> PathBuf,
+    source: &dyn Fn(&str) -> Source,
     grants: &[WriteGrant],
     (changes, refused): LayerChanges,
     start: &dyn Fn(&str) -> Option<Meta>,
     will_write: &dyn Fn(&[String]) -> Vec<String>,
+    leaks: &dyn Fn(&[u8]) -> bool,
 ) -> WriteReport {
     let mut report = WriteReport::default();
     let todo = judge(root, grants, changes, refused, &mut report);
-    let bytes = todo
-        .iter()
-        .filter(|(_, k)| *k != Kind::Deleted)
-        .map(|(rel, _)| fs::metadata(source(rel)).map(|m| m.len()).unwrap_or(0))
-        .sum();
-    if let Some(why) = over_caps(todo.len(), bytes) {
+    // the count first: no file is opened for a run that is over it
+    if let Some(why) = over_caps(todo.len(), 0) {
         report.nothing = Some(why);
         return report;
     }
-    // a change Undo could not take back is not made
+    // every source is opened with no link on the way and measured from that open file, no byte
+    // read; one that is a link, or has one in its path, or is not a regular file, is refused
+    let mut lens: BTreeMap<String, u64> = BTreeMap::new();
     let mut todo = todo;
+    todo.retain(|(rel, kind)| {
+        if *kind == Kind::Deleted {
+            return true;
+        }
+        match source_len(&source(rel)) {
+            Some(len) => {
+                lens.insert(rel.clone(), len);
+                true
+            }
+            None => {
+                report.refused.push((rel.clone(), CHANGED_UNDER.into()));
+                false
+            }
+        }
+    });
+    // the size cap, before any file is hashed: a run over it costs no read
+    if let Some(why) = over_caps(todo.len(), lens.values().sum()) {
+        report.nothing = Some(why);
+        return report;
+    }
+    // each file is hashed once, and only up to the size that was accepted
+    let mut facts: BTreeMap<String, (u64, String)> = BTreeMap::new();
+    todo.retain(|(rel, kind)| {
+        if *kind == Kind::Deleted {
+            return true;
+        }
+        let len = lens[rel];
+        match source_hash(&source(rel), len) {
+            Some(hash) => {
+                facts.insert(rel.clone(), (len, hash));
+                true
+            }
+            None => {
+                report.refused.push((rel.clone(), CHANGED_UNDER.into()));
+                false
+            }
+        }
+    });
+    // a change Undo could not take back is not made
     todo.retain(|(rel, kind)| {
         let ok = *kind == Kind::Created || undoable(&root.join(rel));
         if !ok {
@@ -658,14 +853,20 @@ pub fn finish(
             };
             before.insert(rel.clone(), Entry::File { len: 0, hash });
         }
-        if *kind != Kind::Deleted {
-            let src = source(rel);
-            let len = fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
-            let hash = hash_of(&src).unwrap_or_default();
+        if let Some((len, hash)) = facts.remove(rel) {
             after.insert(rel.clone(), Entry::File { len, hash });
         }
     }
-    commit(root, source, todo, &before, &after, will_write, &mut report);
+    commit(
+        root,
+        source,
+        todo,
+        &before,
+        &after,
+        will_write,
+        leaks,
+        &mut report,
+    );
     report
 }
 
@@ -713,18 +914,24 @@ fn now_of(abs: &Path) -> Option<String> {
 /// The conflict check and the writes of what is to be applied. Each write goes to the path as it is
 /// confined at that moment, never a link, and is judged again on the file as it is then, after the
 /// Changes card has taken its pre-images: an edit made in between is a conflict, not overwritten.
+#[allow(clippy::too_many_arguments)] // the copy-back's flat context, one line each
 fn commit(
     root: &Path,
-    source: &dyn Fn(&str) -> PathBuf,
+    source: &dyn Fn(&str) -> Source,
     todo: Vec<(String, Kind)>,
     before: &Tree,
     after: &Tree,
     will_write: &dyn Fn(&[String]) -> Vec<String>,
+    leaks: &dyn Fn(&[u8]) -> bool,
     report: &mut WriteReport,
 ) {
     let hash_in = |t: &Tree, rel: &str| match t.get(rel) {
         Some(Entry::File { hash, .. }) => Some(hash.clone()),
         _ => None,
+    };
+    let len_in = |t: &Tree, rel: &str| match t.get(rel) {
+        Some(Entry::File { len, .. }) => *len,
+        _ => 0,
     };
     let mut apply_now: Vec<(String, Kind)> = Vec::new();
     for (rel, kind) in todo {
@@ -743,6 +950,14 @@ fn commit(
     if apply_now.is_empty() {
         return;
     }
+    // a path that itself carries a value of one of the run's secrets is never created or removed:
+    // a name is as readable as a file's text (the same forms stdout is scrubbed of)
+    let (leaking, apply_now): (Vec<_>, Vec<_>) = apply_now
+        .into_iter()
+        .partition(|(r, _)| leaks(r.as_bytes()));
+    for (rel, _) in leaking {
+        report.refused.push((rel, SECRET_VALUE.into()));
+    }
     // the Changes card keeps what each file held; one it could not keep (over its budget, or not
     // text) would have no Undo, so it is not written
     let unkept = will_write(&apply_now.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>());
@@ -751,6 +966,26 @@ fn commit(
             report.refused.push((rel, NO_UNDO.into()));
             continue;
         }
+        // what is written is read and checked first (as it was judged, free of secret values), so
+        // the destination's last check stands right before the write and nothing slow sits between
+        let bytes = match kind {
+            Kind::Deleted => None,
+            _ => match read_source(
+                &source(&rel),
+                hash_in(after, &rel).as_ref(),
+                len_in(after, &rel),
+            ) {
+                Some(b) if leaks(&b) => {
+                    report.refused.push((rel, SECRET_VALUE.into()));
+                    continue;
+                }
+                Some(b) => Some(b),
+                None => {
+                    report.refused.push((rel, CHANGED_UNDER.into()));
+                    continue;
+                }
+            },
+        };
         // confined again right before the write, and never through a link, whatever happened
         // between the first check and now (including during `will_write`)
         let abs = match vault_ops::confine_with(root, &rel, &super::grants::VAULT_PROTECTED) {
@@ -763,7 +998,7 @@ fn commit(
                 c.abs
             }
             _ => {
-                report.refused.push((rel, "changed under the run".into()));
+                report.refused.push((rel, CHANGED_UNDER.into()));
                 continue;
             }
         };
@@ -781,11 +1016,9 @@ fn commit(
             Verdict::Done => continue,
             Verdict::Apply => {}
         }
-        let done = match kind {
-            Kind::Deleted => vault_ops::remove_file(&abs),
-            _ => fs::read(source(&rel))
-                .map_err(Into::into)
-                .and_then(|b| vault_ops::write_bytes_creating(&abs, &b)),
+        let done = match &bytes {
+            None => vault_ops::remove_file(&abs),
+            Some(b) => vault_ops::write_bytes_creating(&abs, b),
         };
         match done {
             Ok(()) => report.written.push((rel, kind)),
@@ -832,6 +1065,41 @@ mod tests {
     fn run(v: &V, grants: &[WriteGrant], before: &Tree) -> WriteReport {
         let after = snapshot(&v.staged).unwrap();
         apply(&v.root, &v.staged, grants, before, &after, &|_| Vec::new())
+    }
+
+    /// ADR 2026-12-11, 6: a process that outlives the run and writes through a descriptor it kept
+    /// (the same file, no new path) while the copy-back is going is caught by the hash re-check:
+    /// what was judged is what is applied, or nothing.
+    #[test]
+    fn a_write_through_a_kept_descriptor_during_copy_back_is_refused() {
+        use std::io::{Seek, Write};
+        let v = vault();
+        let g = [dir("Reports")];
+        let before = stage_all(&v, &g);
+        let kept = fs::OpenOptions::new()
+            .write(true)
+            .open(v.staged.join("Reports/a.md"))
+            .unwrap();
+        fs::write(v.staged.join("Reports/a.md"), "A2").unwrap();
+        let after = snapshot(&v.staged).unwrap();
+        let r = apply(&v.root, &v.staged, &g, &before, &after, &|_| {
+            // the survivor writes after the judgment and before the bytes are read
+            (&kept).rewind().unwrap();
+            (&kept).write_all(b"EV").unwrap();
+            Vec::new()
+        });
+        assert_eq!(
+            fs::read_to_string(v.root.join("Reports/a.md")).unwrap(),
+            "a"
+        );
+        assert!(r.written.is_empty(), "{}", r.render());
+        assert!(
+            r.refused
+                .iter()
+                .any(|(p, why)| p == "Reports/a.md" && why == CHANGED_UNDER),
+            "{}",
+            r.render()
+        );
     }
 
     #[test]
@@ -1050,7 +1318,7 @@ mod tests {
     }
 
     fn done(v: &V, layer: &Path, b: &Baseline, start: &MetaTree, g: &[WriteGrant]) -> WriteReport {
-        let source = |rel: &str| layer.join(rel);
+        let source = |rel: &str| (layer.to_path_buf(), rel.to_string());
         finish(
             &v.root,
             &source,
@@ -1058,6 +1326,7 @@ mod tests {
             tree_changes(layer, b).unwrap(),
             &|r| start.get(r).copied(),
             &|_| Vec::new(),
+            &|_| false,
         )
     }
 
@@ -1123,6 +1392,143 @@ mod tests {
         assert_eq!(HASHED.with(|h| h.get()), 0, "nothing was hashed");
     }
 
+    /// The byte cap is judged on sizes taken from the open files, before any is hashed: a few huge
+    /// sparse files cost a run no read.
+    #[test]
+    fn over_the_byte_cap_no_file_is_hashed() {
+        let v = vault();
+        let (layer, b, start) = layer_of(&v, &[("Reports/a.md", "A"), ("Reports/b.md", "B")]);
+        for n in ["Reports/a.md", "Reports/b.md"] {
+            let f = fs::OpenOptions::new()
+                .write(true)
+                .open(layer.join(n))
+                .unwrap();
+            f.set_len(MAX_BYTES / 2 + 1).unwrap();
+        }
+        HASHED.with(|h| h.set(0));
+        let r = done(&v, &layer, &b, &start, &[dir("Reports")]);
+        assert!(r.nothing.is_some() && r.written.is_empty(), "{r:?}");
+        assert_eq!(HASHED.with(|h| h.get()), 0, "nothing was hashed");
+        assert_eq!(
+            fs::read_to_string(v.root.join("Reports/a.md")).unwrap(),
+            "a"
+        );
+    }
+
+    /// What was accepted is what is read: a file that grew or shrank since its size was judged is
+    /// refused, and a read goes one byte past the size at most.
+    #[test]
+    fn a_file_that_changed_size_after_it_was_accepted_is_never_hashed_or_read_whole() {
+        let v = vault();
+        let layer = v.root.join("_layer");
+        fs::create_dir_all(&layer).unwrap();
+        fs::write(layer.join("f.md"), "12345").unwrap();
+        let src = (layer.clone(), "f.md".to_string());
+        assert_eq!(source_len(&src), Some(5));
+        let hash = source_hash(&src, 5).unwrap();
+        assert_eq!(read_source(&src, Some(&hash), 5).unwrap(), b"12345");
+        // it grew after the size was taken
+        fs::write(layer.join("f.md"), "1234567890").unwrap();
+        assert!(source_hash(&src, 5).is_none());
+        assert!(read_source(&src, None, 5).is_none());
+        // it shrank
+        fs::write(layer.join("f.md"), "12").unwrap();
+        assert!(source_hash(&src, 5).is_none());
+        assert!(read_source(&src, None, 5).is_none());
+        // the same size with other bytes is for the hash to catch
+        fs::write(layer.join("f.md"), "54321").unwrap();
+        assert!(read_source(&src, Some(&hash), 5).is_none());
+    }
+
+    /// A rewrite that keeps the size and puts the modification time back is still a change of the
+    /// vault's file: the change time says so, and the file is a conflict, never overwritten.
+    #[test]
+    fn a_vault_file_rewritten_with_its_size_and_time_restored_is_a_conflict() {
+        let v = vault();
+        fs::write(v.root.join("Reports/a.md"), "aaa").unwrap();
+        let (layer, b, start) = layer_of(&v, &[("Reports/a.md", "aaa")]);
+        fs::write(layer.join("Reports/a.md"), "script").unwrap();
+        // another tool rewrites the vault's file, same length, and restores its time
+        let path = v.root.join("Reports/a.md");
+        let was = fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&path, "bbb").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(was)
+            .unwrap();
+        assert_eq!(
+            meta_of(&path).unwrap().0,
+            start["Reports/a.md"].0,
+            "the size is the same"
+        );
+        assert_eq!(meta_of(&path).unwrap().1, start["Reports/a.md"].1);
+        let r = done(&v, &layer, &b, &start, &[dir("Reports")]);
+        assert_eq!(r.conflicts, ["Reports/a.md"], "{}", r.render());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "bbb");
+    }
+
+    /// A file that carries a value of one of the run's secrets (in a form stdout would hide too) is
+    /// refused for that file alone, and the rest of the run is applied.
+    #[test]
+    fn a_file_carrying_a_secret_value_is_refused_and_the_others_are_written() {
+        let v = vault();
+        let (layer, b, start) = layer_of(&v, &[("Reports/a.md", "A"), ("Reports/b.md", "B")]);
+        fs::write(layer.join("Reports/a.md"), "token: sk-live-123456\n").unwrap();
+        fs::write(layer.join("Reports/b.md"), "fine").unwrap();
+        // a derived form the scrubber knows (base64), and a name that carries the value
+        {
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD.encode("sk-live-123456");
+            fs::write(layer.join("Reports/c.md"), format!("in base64: {b64}")).unwrap();
+        }
+        fs::write(layer.join("Reports/sk-live-123456.md"), "named").unwrap();
+        let scrub = super::super::secrets::Scrubber::new(&[(
+            "API_KEY".to_string(),
+            "sk-live-123456".to_string(),
+        )]);
+        let source = |rel: &str| (layer.to_path_buf(), rel.to_string());
+        let r = finish(
+            &v.root,
+            &source,
+            &[dir("Reports")],
+            tree_changes(&layer, &b).unwrap(),
+            &|r| start.get(r).copied(),
+            &|_| Vec::new(),
+            &|bytes| scrub.contains(bytes),
+        );
+        assert!(
+            r.refused
+                .iter()
+                .any(|(p, why)| p == "Reports/a.md" && why == SECRET_VALUE),
+            "{}",
+            r.render()
+        );
+        assert_eq!(
+            fs::read_to_string(v.root.join("Reports/a.md")).unwrap(),
+            "a"
+        );
+        assert_eq!(
+            fs::read_to_string(v.root.join("Reports/b.md")).unwrap(),
+            "fine"
+        );
+        for gone in ["Reports/c.md", "Reports/sk-live-123456.md"] {
+            assert!(
+                r.refused
+                    .iter()
+                    .any(|(p, why)| p == gone && why == SECRET_VALUE),
+                "{gone}: {}",
+                r.render()
+            );
+            assert!(!v.root.join(gone).exists(), "{gone} was written");
+        }
+        // the exact value only is certain; a derived shape the scrubber knows is caught too
+        assert!(scrub.contains(b"x sk-live-123456 y"));
+        assert!(!scrub.contains(b"nothing here"));
+    }
+
     #[test]
     fn a_link_planted_after_the_check_is_never_written_through() {
         let v = vault();
@@ -1131,7 +1537,7 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let target = outside.path().join("victim.md");
         fs::write(&target, "mine").unwrap();
-        let source = |rel: &str| layer.join(rel);
+        let source = |rel: &str| (layer.to_path_buf(), rel.to_string());
         let plant = |_: &[String]| {
             std::os::unix::fs::symlink(&target, v.root.join("Reports/new.md")).unwrap();
             Vec::new()
@@ -1143,6 +1549,7 @@ mod tests {
             tree_changes(&layer, &b).unwrap(),
             &|r| start.get(r).copied(),
             &plant,
+            &|_| false,
         );
         assert_eq!(fs::read_to_string(&target).unwrap(), "mine");
         assert!(
@@ -1160,7 +1567,7 @@ mod tests {
         fs::write(upper.join("a.md"), "new a").unwrap();
         fs::write(upper.join("sub/fresh.md"), "f").unwrap();
         // shown at Reports: a.md was there at the start (modified), sub/fresh.md was not (created)
-        let start: MetaTree = [("Reports/a.md".to_string(), (1, 1))].into();
+        let start: MetaTree = [("Reports/a.md".to_string(), (1, 1, 0, 0))].into();
         let (changes, links) = overlay_changes(&upper, "Reports", &start).unwrap();
         assert!(links.is_empty());
         assert_eq!(
@@ -1183,11 +1590,11 @@ mod tests {
     #[test]
     fn a_removed_or_replaced_folder_deletes_every_file_the_start_had_below_it() {
         let start: MetaTree = [
-            ("D/a.md", (1, 1)),
-            ("D/sub/b.md", (1, 1)),
-            ("D-other.md", (1, 1)),
-            ("D/kept.md", (1, 1)),
-            ("E/c.md", (1, 1)),
+            ("D/a.md", (1, 1, 0, 0)),
+            ("D/sub/b.md", (1, 1, 0, 0)),
+            ("D-other.md", (1, 1, 0, 0)),
+            ("D/kept.md", (1, 1, 0, 0)),
+            ("E/c.md", (1, 1, 0, 0)),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
@@ -1268,7 +1675,7 @@ mod tests {
         let v = vault();
         let (layer, b, start) = layer_of(&v, &[("Reports/a.md", "a")]);
         fs::write(layer.join("Reports/a.md"), "script").unwrap();
-        let source = |rel: &str| layer.join(rel);
+        let source = |rel: &str| (layer.to_path_buf(), rel.to_string());
         let edit = |_: &[String]| {
             fs::write(v.root.join("Reports/a.md"), "user, later").unwrap();
             Vec::new()
@@ -1280,6 +1687,7 @@ mod tests {
             tree_changes(&layer, &b).unwrap(),
             &|r| start.get(r).copied(),
             &edit,
+            &|_| false,
         );
         assert_eq!(r.conflicts, ["Reports/a.md"], "{r:?}");
         assert_eq!(
@@ -1368,7 +1776,7 @@ mod tests {
             eprintln!("skipped: this file system keeps no user attributes");
             return;
         }
-        let start: MetaTree = [("gone.md".to_string(), (1, 1))].into();
+        let start: MetaTree = [("gone.md".to_string(), (1, 1, 0, 0))].into();
         let (changes, _) = overlay_changes(&upper, "", &start).unwrap();
         assert_eq!(changes, [("gone.md".to_string(), Kind::Deleted)]);
     }
@@ -1399,9 +1807,58 @@ mod tests {
             eprintln!("skipped: this file system keeps no user attributes");
             return;
         }
-        let start: MetaTree = [("Reports/a.md".to_string(), (1, 1))].into();
+        let start: MetaTree = [("Reports/a.md".to_string(), (1, 1, 0, 0))].into();
         let (changes, refused) = overlay_changes(&upper, "", &start).unwrap();
         assert!(refused.iter().any(|(n, _)| n == "Reports/a.md"));
         assert!(!changes.contains(&("Reports/a.md".to_string(), Kind::Deleted)));
+    }
+
+    /// ADR 2026-12-11, 6: a source with a link in its path, or that is one, is never read.
+    #[test]
+    fn a_source_that_is_a_link_or_has_one_on_the_way_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().canonicalize().unwrap().join("layer");
+        let outside = d.path().canonicalize().unwrap().join("outside");
+        fs::create_dir_all(base.join("Notes")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(base.join("Notes/a.md"), "a").unwrap();
+        fs::write(outside.join("hosts.yml"), "token").unwrap();
+        std::os::unix::fs::symlink(outside.join("hosts.yml"), base.join("Notes/leak.md")).unwrap();
+        std::os::unix::fs::symlink(&outside, base.join("Linked")).unwrap();
+        assert!(open_source(&base, "Notes/a.md").is_ok());
+        for bad in [
+            "Notes/leak.md",
+            "Linked/hosts.yml",
+            "Notes",
+            "Notes/../x",
+            "missing",
+        ] {
+            assert!(open_source(&base, bad).is_err(), "{bad}");
+        }
+        // the base itself is no link either
+        let link = d.path().canonicalize().unwrap().join("base-link");
+        std::os::unix::fs::symlink(&base, &link).unwrap();
+        assert!(open_source(&link, "Notes/a.md").is_err());
+        // `finish` refuses such a change and reports it
+        let v = vault();
+        let (b2, _) = (base.clone(), 0);
+        let report = finish(
+            &v.root,
+            &|rel: &str| (b2.clone(), rel.to_string()),
+            &[WriteGrant::new("", true)],
+            (
+                vec![
+                    ("Notes/leak.md".into(), Kind::Created),
+                    ("Linked/hosts.yml".into(), Kind::Created),
+                ],
+                vec![],
+            ),
+            &|_| None,
+            &|_| Vec::new(),
+            &|_| false,
+        );
+        assert!(report.written.is_empty());
+        assert_eq!(report.refused.len(), 2, "{report:?}");
+        assert!(!v.root.join("Notes/leak.md").exists() && !v.root.join("Linked").exists());
     }
 }

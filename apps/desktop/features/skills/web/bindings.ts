@@ -150,7 +150,13 @@ export type CardReason =
  *  The skill uses no secret but declares folders of the home folder (`metadata.writer-files`,
  *  ADR 2026-12-04): the user approves the run, which remembers the skill, like a secret.
  */
-{ kind: "folders" };
+{ kind: "folders" } | 
+/**
+ *  The skill uses no secret and no folder of the home folder but the network, and a script
+ *  reads the whole vault: it can send what it reads out (ADR 2026-12-11, 6), so the user
+ *  approves the run.
+ */
+{ kind: "vault" };
 
 /**
  *  What the New skill form holds, for the live check and for Create: a secret is a name here,
@@ -553,6 +559,11 @@ export type RunCard = {
 	 *  that programs the shell starts can use what is allowed (ADR 2026-12-09).
 	 */
 	shell: boolean,
+	/**
+	 *  What the card offers to remember is for the chat only, never for the project: the run reads
+	 *  the whole vault and can send it out (ADR 2026-12-11, 6). The keychain is not offered or used.
+	 */
+	chatOnly: boolean,
 };
 
 export type Severity = 

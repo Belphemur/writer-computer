@@ -184,6 +184,49 @@ pub fn engine_of(host: &dyn Host) -> Result<Arc<Engine>, IpcError> {
         .map_err(|e| IpcError::new(ErrorCode::Unavailable, e.to_string()))
 }
 
+/// Does the vault `vault` get a copy-on-write layer for scripts (ADR 2026-12-11, 6)? The engine's
+/// one decision ([`Engine::layer_for`]) for this host, taken where a vault line is read or a card is
+/// built so it agrees with the run. Blocking: it may probe the machine once per vault.
+pub fn layered(host: &dyn Host, vault: &std::path::Path) -> bool {
+    layer_of(host.python_engine(), host.data_dir(), vault) != super::Layer::Mounts
+}
+
+/// The layer of `vault`: the host's own engine (a test's fake) when it gives one, else this
+/// machine's, built once per data folder and kept (building it looks the sandbox up, which a
+/// debounced form must not do on every keystroke). The engine's settings are never read from it.
+pub fn layer_of(
+    engine: Option<Arc<Engine>>,
+    data_dir: Option<PathBuf>,
+    vault: &std::path::Path,
+) -> super::Layer {
+    static SYSTEM: std::sync::Mutex<Option<(PathBuf, Arc<Engine>)>> = std::sync::Mutex::new(None);
+    if let Some(e) = engine {
+        return e.layer_for(vault);
+    }
+    let Some(dir) = data_dir else {
+        return super::Layer::Mounts;
+    };
+    let cached = SYSTEM.lock().ok().and_then(|m| {
+        m.as_ref()
+            .filter(|(d, _)| *d == dir)
+            .map(|(_, e)| e.clone())
+    });
+    let engine = match cached {
+        Some(e) => e,
+        None => match Engine::system(dir.clone()) {
+            Ok(e) => {
+                let e = Arc::new(e);
+                if let Ok(mut m) = SYSTEM.lock() {
+                    *m = Some((dir, e.clone()));
+                }
+                e
+            }
+            Err(_) => return super::Layer::Mounts,
+        },
+    };
+    engine.layer_for(vault)
+}
+
 /// One run the app makes.
 pub struct AppRun {
     /// The vault root (canonical).

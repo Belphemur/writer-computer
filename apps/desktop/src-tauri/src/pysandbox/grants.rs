@@ -316,6 +316,39 @@ impl Folder {
     }
 }
 
+/// The words of the vault in every approval (`shared/vault-write-copy.json`, read by the cards too).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultCopy {
+    /// The row of a run that reads the whole vault and can send data out, as a [`Folder`] key.
+    pub whole_vault_row: String,
+    /// What the card and the dialog say for it.
+    pub whole_vault_text: String,
+    /// What the native dialog says (`reach the whole vault`).
+    pub whole_vault_dialog: String,
+    /// The rule for the vault lines (` rw`), one sentence for the answer, the hint and the tool text.
+    pub vault_line_rule: String,
+}
+
+pub fn vault_copy() -> &'static VaultCopy {
+    static COPY: OnceLock<VaultCopy> = OnceLock::new();
+    COPY.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../shared/vault-write-copy.json"))
+            .expect("shared/vault-write-copy.json")
+    })
+}
+
+/// The row an approval carries when the run reads the whole vault and can send data out (ADR
+/// 2026-12-11, 6): part of the digest, the ticket, the chat allowance and a skill's record, so an
+/// approval given without it never covers a run with it.
+pub fn whole_vault_folder() -> Folder {
+    Folder::from_key(&vault_copy().whole_vault_row)
+}
+
+pub fn is_whole_vault(f: &Folder) -> bool {
+    f.folder == vault_copy().whole_vault_row
+}
+
 /// The rows of `grants`, sorted by key, one per folder.
 pub fn folders(grants: &[Grant]) -> Vec<Folder> {
     let mut v: Vec<Folder> = grants.iter().map(Grant::folder).collect();
@@ -814,6 +847,34 @@ pub fn parse_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> Result<Vec<G
     Ok(out)
 }
 
+/// The lines a run is held to where the machine gives scripts a copy-on-write vault (ADR
+/// 2026-12-11): the whole vault is theirs and every change is applied, so a vault ` rw` line is a
+/// no-op. Returns the lines that count and the text of those ignored (for the note the run says).
+/// With `layer` false (the fallback) every line counts, as in the 2026-12-10 ADR. `layer` is the
+/// engine's decision for the vault ([`super::Engine::layer_for`]), handed to whoever reads a line.
+pub fn drop_vault_lines(lines: Vec<GrantLine>, layer: bool) -> (Vec<GrantLine>, Vec<String>) {
+    if !layer {
+        return (lines, Vec::new());
+    }
+    let (vault, rest): (Vec<_>, Vec<_>) = lines.into_iter().partition(|l| l.root() == Root::Vault);
+    (rest, vault.iter().map(GrantLine::text).collect())
+}
+
+/// The text lines of a skill's `writer-files` split where a copy-on-write vault makes the vault ` rw`
+/// ones a no-op ([`drop_vault_lines`] over text): the lines that count, and the ones ignored (for
+/// the note the run says).
+pub fn split_vault_texts(lines: &[String], layered: bool) -> (Vec<String>, Vec<String>) {
+    lines
+        .iter()
+        .cloned()
+        .partition(|l| !layered || !parse_line(l).is_ok_and(|g| g.root() == Root::Vault))
+}
+
+/// The lines that count of [`split_vault_texts`].
+pub fn drop_vault_texts(lines: &[String], layered: bool) -> Vec<String> {
+    split_vault_texts(lines, layered).0
+}
+
 /// A list parameter that holds vault files and grants (`files=`): the vault's lines as they were
 /// (the one list parser, `file_list`) and the grants, parsed.
 pub fn split_files(text: &str) -> Result<(Vec<String>, Vec<GrantLine>), String> {
@@ -1275,6 +1336,29 @@ mod tests {
             let out = downgraded_lines(&lines, &rows, &[chosen.to_string()]).unwrap();
             assert_eq!(out, vec!["Notes/q.md rw".to_string()], "{chosen}");
         }
+    }
+
+    #[test]
+    fn the_whole_vault_row_is_one_key_that_is_no_grant() {
+        let row = whole_vault_folder();
+        assert!(is_whole_vault(&row));
+        assert_eq!(Folder::from_key(&row.key()), row);
+        assert_eq!(root_of(&row.folder), Root::Home);
+        assert!(!row.key().starts_with(VAULT_PREFIX));
+    }
+
+    #[test]
+    fn a_vault_line_is_a_no_op_where_there_is_a_layer_and_counts_on_the_fallback() {
+        let lines = parse_lines(["Reports/ rw", "~/.aws", "Notes/q.md rw"]).unwrap();
+        let (kept, ignored) = drop_vault_lines(lines.clone(), true);
+        assert_eq!(texts(&kept), ["~/.aws"]);
+        assert_eq!(ignored, ["Notes/q.md rw", "Reports/ rw"]);
+        // the fallback keeps every line, as in ADR 2026-12-10
+        let (kept, ignored) = drop_vault_lines(lines.clone(), false);
+        assert_eq!(kept, lines);
+        assert!(ignored.is_empty());
+        // a line that breaks a rule is still refused when it is read, layer or not
+        assert!(parse_lines([".obsidian/x rw"]).is_err());
     }
 
     #[test]

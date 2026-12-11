@@ -1337,6 +1337,52 @@ describe("the agent's cards", () => {
     const items = () => [...document.querySelectorAll<HTMLElement>("[role=menuitem]")];
     const lastAnswer = () => ipc.skillsReviewAnswer.mock.calls.at(-1)![0];
 
+    // ADR 2026-12-11, 6: a run that reads the whole vault and can send it out is allowed once or for
+    // the chat, never remembered for the project
+    const mountVault = async (shell: boolean) => {
+      ipc.skillsReviewGet.mockResolvedValue({
+        ...preview,
+        kind: "run",
+        run: { reason: { kind: "vault" }, always: true, shell, chatOnly: true },
+        online: true,
+        args: [],
+      });
+      ipc.skillsReviewAnswer.mockResolvedValue({
+        recorded: false,
+        notSaved: false,
+        forChat: false,
+        told: true,
+      });
+      await remount(
+        <PaneCard
+          command="skill_run"
+          input={{}}
+          result={review({ tool: "skill_run" })}
+          chatId="chat-1"
+        />,
+      );
+    };
+
+    it("a run that reads the whole vault offers the chat and never the project on the shell", async () => {
+      await mountVault(true);
+      expect(container.querySelector("[data-skill-card-reason]")!.textContent).toBe(
+        "jira-sprint reads your whole vault and uses the network: approve this run",
+      );
+      await act(async () => chevron().click());
+      expect(items().map((i) => i.textContent)).toEqual(["Allow for this chat"]);
+    });
+
+    it("a run that reads the whole vault has only Approve, for this run, on the agent's route", async () => {
+      await mountVault(false);
+      expect(container.querySelector("[data-skill-allow-once]")).toBeNull();
+      expect(container.querySelector("[data-skill-remember-hint]")).toBeNull();
+      const approve = [...container.querySelectorAll("button")].find(
+        (b) => b.textContent === "Approve",
+      ) as HTMLButtonElement;
+      await act(async () => approve.click());
+      expect(lastAnswer()).toMatchObject({ allow: true, always: false, forChat: false });
+    });
+
     it("is a split button: Approve is this run only, the dropdown has the chat and the project, and no Allow once button", async () => {
       await mountShell();
       expect(container.querySelector("[data-skill-allow-once]")).toBeNull();

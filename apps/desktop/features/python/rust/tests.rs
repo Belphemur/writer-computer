@@ -722,7 +722,7 @@ mod secrets {
         let (h, _home) = host_with_home();
         std::fs::write(h.vault.join("a.csv"), "1,2\n").unwrap();
         let args = json!({
-            "code": "echo \"cfg=$AWS_CONFIG_FILE\"; ls vault",
+            "code": "echo \"cfg=$AWS_CONFIG_FILE\"; ls",
             "files": "a.csv\n~/.aws/sso/cache rw\n~/.aws",
             "online": false,
             "chat": "chat-1",
@@ -807,6 +807,35 @@ mod secrets {
         )
         .unwrap_err();
         assert_eq!(e.code, ErrorCode::InvalidArgs);
+    }
+
+    /// ADR 2026-12-11: an offline run that uses only the vault is the app's run with no card, even
+    /// with an old vault ` rw` line; a `~/` folder still opens one.
+    #[test]
+    fn an_offline_run_in_the_vault_alone_opens_no_card_and_a_home_folder_still_does() {
+        let (h, _home) = host_with_home();
+        std::fs::write(h.vault.join("a.md"), "a").unwrap();
+        for files in ["", "a.md"] {
+            let out = call(
+                &h,
+                ipc::RUN_ONLINE,
+                json!({"code": "echo hi", "files": files, "online": false, "chat": "chat-1"}),
+            )
+            .unwrap();
+            assert_eq!(out["ok"], true, "{out}");
+        }
+        assert!(
+            h.chat.folders.lock().unwrap().is_empty(),
+            "no card for the vault"
+        );
+        let e = call(
+            &h,
+            ipc::RUN_ONLINE,
+            json!({"code": "cat a.md", "files": "~/.kube", "online": false, "chat": "chat-1"}),
+        )
+        .unwrap_err();
+        assert_eq!(e.message, crate::pysandbox::secrets::WAITING);
+        assert_eq!(h.chat.folders.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -2036,6 +2065,9 @@ mod secrets {
             if code.contains("FOUND") {
                 return Ok(json!({"found": true, "ok": false, "text": "the app refused it"}));
             }
+            if code.contains("APP-RUNS-IT") {
+                return Ok(json!({"ok": true, "text": "the app ran it"}));
+            }
             Ok(json!({"found": false}))
         })
     }
@@ -2107,6 +2139,34 @@ mod secrets {
             .unwrap()
             .iter()
             .any(|c| c.contains("offline-asks")));
+    }
+
+    /// Where the vault is copy-on-write, a Writer chat's offline run is one request to the app
+    /// (which looks for a skill's script itself), not a lookup and then a run: a plugin call's
+    /// registration is spent once.
+    #[test]
+    fn a_layered_offline_agent_run_is_one_request_to_the_app() {
+        let (out, ran) = agent_run_against_app(|m| {
+            format!("open('{}', 'w')  # APP-RUNS-IT one-request", m.display())
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let layered = crate::pysandbox::Engine::system(data.path().to_path_buf())
+            .unwrap()
+            .layer_for(&dir.path().canonicalize().unwrap())
+            != crate::pysandbox::Layer::Mounts;
+        let seen = SEEN
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.contains("one-request"))
+            .count();
+        if layered {
+            assert_eq!(out.code, crate::cli::EXIT_OK, "{}", out.stderr);
+            assert!(out.stdout.contains("the app ran it"), "{}", out.stdout);
+            assert!(!ran);
+            assert_eq!(seen, 1, "one request, no separate look");
+        }
     }
 
     /// A request too large for the socket (by its code, not its text) is asked again as the
@@ -2304,7 +2364,7 @@ mod secrets {
         let out = execute_invocation(&inv, vault.path(), &env);
         assert_ne!(out.code, crate::cli::EXIT_OK);
         assert!(
-            out.stderr.contains("run by the Writer app"),
+            out.stderr.contains("need the app's approval"),
             "{}",
             out.stderr
         );
@@ -2313,9 +2373,9 @@ mod secrets {
 
     /// The routing line of `run_python`: with the network on, an agent's online call (the process
     /// knows its chat) is the app's to approve and run, and with the app not running nothing runs;
-    /// the same call from a plain shell (a person) runs where it is.
+    /// the same call from a plain shell (no chat) is no different.
     #[test]
-    fn an_agents_online_call_goes_to_the_app_and_a_persons_runs_locally() {
+    fn an_online_call_goes_to_the_app_with_a_chat_or_without_one() {
         if crate::platform::Os::current() != crate::platform::Os::MacOs {
             return; // the network is not available on Linux
         }
@@ -2356,18 +2416,127 @@ mod secrets {
         let (out, ran) = run(Some(agent));
         assert_ne!(out.code, crate::cli::EXIT_OK);
         assert!(
-            out.stderr.contains("run by the Writer app"),
+            out.stderr.contains("need the app's approval"),
             "{}",
             out.stderr
         );
         assert!(!ran, "an agent's online call never runs in this process");
-        // a person's shell has no chat to ask: it is not sent to the app
-        let (out, _) = run(None);
+        // no chat (a person's shell, or an agent that cleared its variables) is no way round: the
+        // network is the app's to approve for anyone, and nothing runs here
+        let (out, ran) = run(None);
+        assert_ne!(out.code, crate::cli::EXIT_OK);
         assert!(
-            !out.stderr.contains("run by the Writer app"),
+            out.stderr.contains("need the app's approval"),
             "{}",
             out.stderr
         );
+        assert!(!ran, "an online call never runs in this process");
+    }
+
+    /// With no chat and no app, a call that asks for the network, a folder outside the vault or a
+    /// secret is refused and never runs here; the same call offline in the vault alone still runs.
+    #[test]
+    fn a_call_with_no_chat_that_needs_the_apps_approval_is_refused_and_never_runs_here() {
+        let vault = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(data.path().join("config"), "agent.python.network = true\n").unwrap();
+        let marker = vault.path().join("ran-here");
+        let code = format!("code=open('{}', 'w')", marker.display());
+        for (what, extra) in [
+            ("online", "online"),
+            ("a home folder", "files=~/.kube"),
+            ("a secret", "secrets=JIRA_TOKEN"),
+        ] {
+            let env = Env {
+                app_data_dir: Some(data.path().to_path_buf()),
+                clipboard: Box::new(crate::cli::SystemClipboard),
+                utc_offset_minutes: 0,
+                launcher: Box::new(crate::writer_cli::SystemLauncher),
+                launch_wait: std::time::Duration::ZERO,
+                read_stdin: || Ok(String::new()),
+                mcp: std::sync::OnceLock::new(),
+            };
+            let argv = vec![
+                format!("vault={}", vault.path().display()),
+                "run_python".to_string(),
+                code.clone(),
+                extra.to_string(),
+            ];
+            let inv = crate::cli::args::parse(&argv).unwrap();
+            let out = execute_invocation(&inv, vault.path(), &env);
+            assert_ne!(out.code, crate::cli::EXIT_OK, "{what}: {}", out.stderr);
+            assert!(!marker.exists(), "{what} ran here");
+            // refused for the network setting on Linux, else for the app's approval: never run
+            assert!(
+                out.stderr.contains("need the app's approval")
+                    || out.stderr.contains("Network is not available"),
+                "{what}: {}",
+                out.stderr
+            );
+        }
+    }
+
+    /// What an offline call with no folder and no secret does when the app cannot take it: it runs
+    /// where it is (and applies nothing, the run's own note); a call that needs the app is told why
+    /// it did not run.
+    #[test]
+    fn a_call_the_app_cannot_take_runs_here_only_when_it_asks_for_nothing() {
+        use crate::ipc::client::ClientError;
+        use crate::ipc::protocol::RemoteError;
+        let remote = |code: &str| {
+            ClientError::Remote(RemoteError {
+                code: code.into(),
+                message: "x".into(),
+            })
+        };
+        let too_large = || remote(crate::ipc::ErrorCode::TooLarge.as_str());
+        // the app's answer is the result either way
+        let ok = json!({"ok": true, "text": "fine"});
+        assert_eq!(
+            cli::from_app(Ok(ok.clone()), true).unwrap().as_deref(),
+            Some("fine")
+        );
+        assert_eq!(
+            cli::from_app(Ok(ok), false).unwrap().as_deref(),
+            Some("fine")
+        );
+        assert!(cli::from_app(Ok(json!({"ok": false, "text": "bad"})), true).is_err());
+        // no app, or a script past its socket: here when it asks for nothing
+        assert_eq!(
+            cli::from_app(Err(ClientError::NotRunning), true).unwrap(),
+            None
+        );
+        assert_eq!(cli::from_app(Err(too_large()), true).unwrap(), None);
+        // and said, never run, when it needs the app
+        let e = cli::from_app(Err(ClientError::NotRunning), false).unwrap_err();
+        assert!(e.text().contains("not running"), "{e:?}");
+        let e = cli::from_app(Err(too_large()), false).unwrap_err();
+        assert!(e.text().contains("64 KiB"), "{e:?}");
+        // any other refusal of the app is the call's answer, here or not
+        assert!(cli::from_app(Err(remote("unavailable")), true).is_err());
+    }
+
+    /// A tool server nothing in Writer started (`writer mcp` on its own, no chat) and an agent whose
+    /// app is not running both run an offline call where they are: only the app's own approval or
+    /// record keeps a call from running, never the route.
+    #[test]
+    fn an_offline_call_with_no_writer_chat_or_no_app_still_runs() {
+        let code = "code=print(1)";
+        let bound = AgentCall {
+            chat: Some("chat-1".into()),
+            session: None,
+            call: None,
+            key: Some(TEST_KEY.into()),
+            native_chat_bound: false,
+        };
+        for agent in [AgentCall::default(), bound] {
+            let out = run_cli(&["run_python", code], Some(agent.clone()));
+            assert!(
+                !out.stderr.contains("need the app's approval"),
+                "{agent:?}: {}",
+                out.stderr
+            );
+        }
     }
 
     #[test]
@@ -2422,21 +2591,84 @@ mod secrets {
         assert!(!skill.contains("request_secret"));
     }
 
-    /// ADR 2026-12-10, 3b: both guides and both tools' parameter text say up front that the vault
-    /// is a working copy and only ` rw` paths persist, in the words the answer uses.
+    /// A sandbox that offers a copy-on-write vault the machine then cannot make (the probe fails).
+    struct OffersButCannot;
+
+    impl crate::pysandbox::Sandbox for OffersButCannot {
+        fn name(&self) -> &'static str {
+            "offers-but-cannot"
+        }
+        fn check(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn wrap(
+            &self,
+            _: &crate::pysandbox::Policy,
+            program: &Path,
+            args: &[std::ffi::OsString],
+        ) -> Result<crate::pysandbox::Wrapped, String> {
+            Ok(crate::pysandbox::Wrapped {
+                program: program.to_path_buf(),
+                args: args.to_vec(),
+                confine: None,
+                seccomp: None,
+            })
+        }
+        fn layer(&self) -> crate::pysandbox::Layer {
+            crate::pysandbox::Layer::Overlay
+        }
+        fn overlay_usable(&self, _: &crate::pysandbox::Overlay) -> bool {
+            false
+        }
+    }
+
+    /// ADR 2026-12-11, 6: where the probe says the machine cannot make the layer, the run is on the
+    /// 2026-12-10 rules through the app's card: a vault ` rw` line is a row, and the approved run
+    /// writes that path (and the failure is not kept, so a later call asks again).
     #[test]
-    fn the_guidance_says_only_approved_paths_persist_and_changes_elsewhere_are_discarded() {
+    fn a_failed_layer_probe_keeps_the_vault_rw_line_in_the_card_and_the_run_writes_it() {
+        let (mut h, _home) = host_with_home();
+        Arc::get_mut(&mut Arc::get_mut(&mut h).unwrap().engine)
+            .unwrap()
+            .sandbox = Box::new(OffersButCannot);
+        std::fs::write(h.vault.join("a.md"), "a").unwrap();
+        let args = json!({
+            "code": "echo b > a.md", "files": "a.md rw", "online": false, "chat": "chat-1"
+        });
+        let e = call(&h, ipc::RUN_ONLINE, args.clone()).unwrap_err();
+        assert_eq!(e.message, crate::pysandbox::secrets::WAITING);
+        assert_eq!(
+            h.chat.folders.lock().unwrap().as_slice(),
+            [(vec!["vault:a.md rw".to_string()], false)]
+        );
+        *h.chat.approved.lock().unwrap() = true;
+        let out = call(&h, ipc::RUN_ONLINE, args).unwrap();
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(
+            std::fs::read_to_string(h.vault.join("a.md")).unwrap(),
+            "b\n"
+        );
+        assert_eq!(
+            h.engine.layer_for(&h.vault),
+            crate::pysandbox::Layer::Mounts
+        );
+    }
+
+    /// ADR 2026-12-11: both guides say up front that a script starts at the vault root, sees the
+    /// whole vault and has every change applied with no approval, and say what the fallback is.
+    #[test]
+    fn the_guidance_says_scripts_start_at_the_vault_root_and_every_change_is_applied() {
         let python = include_str!("../skills/writer-python/SKILL.md");
         let skills = include_str!("../../skills/skills/writer-skills/SKILL.md");
         for (name, text) in [("writer-python", python), ("writer-skills", skills)] {
-            assert!(
-                text.contains("persist") && text.contains("discarded"),
-                "{name}"
-            );
-            assert!(text.contains("rw"), "{name}");
+            assert!(text.contains("vault root"), "{name}");
+            assert!(text.contains("applies every change"), "{name}");
+            assert!(text.contains("Undo") || text.contains("undo"), "{name}");
+            assert!(text.contains("no copy-on-write layer"), "{name}");
+            assert!(text.contains("200 files or 50 MiB"), "{name}");
         }
-        assert!(python.contains("Only the paths you name with ` rw` persist"));
-        // the answer's own words
+        assert!(python.contains("open(\"Management/Team Time Away.md\")"));
+        // the fallback's own words in the answer
         assert!(crate::pysandbox::writeback::DISCARD_NOTE
             .contains("Only the vault paths approved with ` rw` persist"));
     }

@@ -38,6 +38,9 @@ pub enum Reads {
 /// The size of a run's own `/tmp` under bubblewrap (ADR 2026-12-10, 3).
 pub const TMP_BYTES: u64 = 256 << 20;
 
+/// The size of the empty folder bubblewrap puts over a hidden folder of the vault (`.git`...).
+pub const HIDDEN_TMP_BYTES: u64 = 1 << 20;
+
 /// What a confined process may do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
@@ -610,6 +613,11 @@ fn bwrap_args_with(policy: &Policy, sized: bool) -> Result<Vec<OsString>, String
             let at = o.dest.join(inside);
             let at = text(&at)?.to_string();
             if h.dir {
+                // a hidden folder stays empty: its memory is capped where bubblewrap can, so a
+                // script cannot fill it (what it writes there is discarded anyway)
+                if sized {
+                    push(&["--size", &HIDDEN_TMP_BYTES.to_string()]);
+                }
                 push(&["--tmpfs", &at]);
             } else {
                 push(&["--ro-bind", "/dev/null", &at]);
@@ -668,13 +676,39 @@ impl Bubblewrap {
     }
 }
 
+/// `trial()` for `key`, remembering only a success in `worked`: a failure may be the machine's
+/// passing state (a full disk, a busy kernel), so the next call tries again (`Engine::layer_for`
+/// keeps no failure either).
+fn succeeded_once(
+    worked: &std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    key: &Path,
+    trial: impl FnOnce() -> bool,
+) -> bool {
+    if worked.lock().is_ok_and(|w| w.contains(key)) {
+        return true;
+    }
+    let ok = trial();
+    if ok {
+        if let Ok(mut w) = worked.lock() {
+            w.insert(key.to_path_buf());
+        }
+    }
+    ok
+}
+
 impl Sandbox for Bubblewrap {
     fn name(&self) -> &'static str {
         "bwrap"
     }
 
     fn overlay_usable(&self, o: &Overlay) -> bool {
-        overlay_mounts(&self.tool, &o.lower, &o.upper, &o.work, &o.dest)
+        // a trial is a program run, and what decides it is the file system of the folder, so a
+        // success is kept per vault folder for the process (ADR 2026-12-11, 6)
+        static WORKED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+            std::sync::LazyLock::new(Default::default);
+        succeeded_once(&WORKED, &o.lower, || {
+            overlay_mounts(&self.tool, &o.lower, &o.upper, &o.work, &o.dest)
+        })
     }
 
     fn layer(&self) -> Layer {
@@ -837,6 +871,28 @@ mod tests {
 
             overlays: Vec::new(),
         }
+    }
+
+    /// A failed overlay trial is tried again; a success is not tried twice.
+    #[test]
+    fn only_a_successful_overlay_trial_is_remembered() {
+        let worked = std::sync::Mutex::new(std::collections::HashSet::new());
+        let key = Path::new("/vault");
+        let calls = std::cell::Cell::new(0);
+        let trial = |ok: bool| {
+            let calls = &calls;
+            move || {
+                calls.set(calls.get() + 1);
+                ok
+            }
+        };
+        assert!(!succeeded_once(&worked, key, trial(false)));
+        assert!(!succeeded_once(&worked, key, trial(false)));
+        assert_eq!(calls.get(), 2, "a failure is tried again");
+        assert!(succeeded_once(&worked, key, trial(true)));
+        assert!(succeeded_once(&worked, key, trial(false)));
+        assert_eq!(calls.get(), 3, "a success is kept");
+        assert!(!succeeded_once(&worked, Path::new("/other"), trial(false)));
     }
 
     #[test]

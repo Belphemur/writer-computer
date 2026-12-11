@@ -10,7 +10,7 @@
 
 use super::policy::{Layer, Overlay, Sandbox};
 use super::stage::{self, LayerDir, Mount, Work, WriteGrant};
-use super::writeback::{self, Baseline, LayerChanges, MetaTree, WriteReport};
+use super::writeback::{self, Baseline, LayerChanges, MetaTree, Source, WriteReport};
 use super::Error;
 use std::path::{Path, PathBuf};
 
@@ -28,8 +28,15 @@ pub fn possible(offered: Layer, mounts: &[Mount], writes: &[WriteGrant]) -> Laye
 /// A started layer: what to compare after the run.
 pub enum Active {
     /// The clone, or the fallback's staged copies: the tree as it was when the run began, and what
-    /// the vault held of each file it copied.
-    Tree { baseline: Baseline, start: MetaTree },
+    /// the vault held of each file it copied. `identity` is the folder's device and inode when the
+    /// run began: copy-back refuses a folder that is not that one (the script could have swapped it
+    /// for a link), then moves it out of the run's writable folder into `dir` before reading it.
+    Tree {
+        baseline: Baseline,
+        start: MetaTree,
+        identity: (u64, u64),
+        dir: LayerDir,
+    },
     Overlay {
         /// (vault folder it is shown at, its upper folder)
         uppers: Vec<(String, PathBuf)>,
@@ -37,6 +44,9 @@ pub enum Active {
         _dir: LayerDir,
     },
 }
+
+/// A started layer, or why there is none here (for the answer: the real cause).
+pub type Started = Result<(Active, Vec<Overlay>), String>;
 
 /// The paths a layer holds: what the run reads and what it may write.
 fn named(mounts: &[Mount], writes: &[WriteGrant]) -> Vec<(String, bool)> {
@@ -49,7 +59,7 @@ fn named(mounts: &[Mount], writes: &[WriteGrant]) -> Vec<(String, bool)> {
     out
 }
 
-/// Makes the layer `layer` of the vault `root` for the run `work`. `Ok(None)` when the machine
+/// Makes the layer `layer` of the vault `root` for the run `work`. `Ok(Err(cause))` when the machine
 /// cannot (a clone across volumes or on a file system without them, an overlay that does not mount
 /// over these very folders): nothing is left behind and the caller uses the mounts. The overlays are
 /// what the policy must carry (bubblewrap).
@@ -61,19 +71,19 @@ pub fn start(
     layers_base: &Path,
     mounts: &[Mount],
     writes: &[WriteGrant],
-) -> Result<Option<(Active, Vec<Overlay>)>, Error> {
+) -> Result<Started, Error> {
     match layer {
-        Layer::Mounts => Ok(None),
+        Layer::Mounts => Ok(Err("this machine has no copy-on-write layer".into())),
         Layer::Clone => {
             let vault = work.vault();
             match stage::clone_layer(root, &vault, &named(mounts, writes)) {
-                Ok(start) => {
-                    let baseline = writeback::baseline_of(&vault)?;
-                    Ok(Some((Active::Tree { baseline, start }, Vec::new())))
-                }
-                Err(_) => {
+                Ok((start, baseline)) => Ok(Ok((
+                    Active::tree(baseline, start, work, layers_base)?,
+                    Vec::new(),
+                ))),
+                Err(e) => {
                     stage::empty_dir(&vault)?;
-                    Ok(None)
+                    Ok(Err(format!("the clone failed: {e}")))
                 }
             }
         }
@@ -93,13 +103,18 @@ pub fn start(
             });
             // a folder the vault does not have yet cannot be a lower layer
             if dirs.iter().any(|d| !root.join(d).is_dir()) {
-                return Ok(None);
+                return Ok(Err("a folder to show is not in the vault".into()));
             }
             let inputs: Vec<String> = dirs
                 .iter()
                 .map(|d| if d.is_empty() { "/".into() } else { d.clone() })
                 .collect();
-            let shown = stage::mounts(root, &inputs)?;
+            let shown = match stage::mounts(root, &inputs) {
+                Ok(shown) => shown,
+                // a vault that cannot be looked through for what it hides cannot be shown: the run
+                // is read-only, with the cause, like a layer that could not be made
+                Err(e) => return Ok(Err(writeback::unscanned(&e.to_string()))),
+            };
             let id = work.dir.file_name().unwrap_or_default();
             let layer_dir = LayerDir::create(layers_base, id)?;
             let (mut overlays, mut uppers) = (Vec::new(), Vec::new());
@@ -119,7 +134,7 @@ pub fn start(
                 // or upper layer is found here, not in the run
                 if !sandbox.overlay_usable(&overlay) {
                     stage::empty_dir(&work.vault())?;
-                    return Ok(None);
+                    return Ok(Err("an overlay would not mount over this vault".into()));
                 }
                 writeback::walk(&m.real, &mut |rel, path, meta| {
                     let full = if m.rel.is_empty() {
@@ -141,7 +156,7 @@ pub fn start(
                 uppers.push((m.rel.clone(), upper));
                 overlays.push(overlay);
             }
-            Ok(Some((
+            Ok(Ok((
                 Active::Overlay {
                     uppers,
                     start,
@@ -154,20 +169,57 @@ pub fn start(
 }
 
 impl Active {
-    /// After a run that ended by itself: what the layer changed, applied inside `grants` and the
-    /// rest discarded, as the report for the agent (`writeback::finish`).
+    /// A tree layer (the clone, or the fallback's staged copies and links) over the run's `vault/`:
+    /// its identity is taken now, before the script can touch it.
+    pub fn tree(
+        baseline: Baseline,
+        start: MetaTree,
+        work: &Work,
+        layers_base: &Path,
+    ) -> Result<Active, Error> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(work.vault()).map_err(Error::from)?;
+        let id = work.dir.file_name().unwrap_or_default();
+        Ok(Active::Tree {
+            baseline,
+            start,
+            identity: (m.dev(), m.ino()),
+            dir: LayerDir::create(layers_base, id)?,
+        })
+    }
+
+    /// After a run that ended by itself: what the layer changed, applied everywhere `grants` covers
+    /// and the rest discarded, as the report for the agent (`writeback::finish`). With `apply` false
+    /// (nobody to record the changes for Undo) nothing is applied and the answer says so.
     pub fn finish(
         &self,
         root: &Path,
         work: &Work,
         grants: &[WriteGrant],
+        apply: bool,
         will_write: &dyn Fn(&[String]) -> Vec<String>,
+        leaks: &dyn Fn(&[u8]) -> bool,
     ) -> WriteReport {
-        let Ok((changes, source, start)) = self.changes(work) else {
-            return WriteReport::nothing(
-                "The run's changes could not be read back: nothing was written to the vault.",
-            );
-        };
+        let (changes, source, start) =
+            match self.changes(work) {
+                Ok(c) => c,
+                Err(Error::BadFile(why)) => {
+                    return WriteReport::nothing(format!(
+                        "The run's changes were not read: {why}. Nothing was written to the vault."
+                    ))
+                }
+                Err(_) => return WriteReport::nothing(
+                    "The run's changes could not be read back: nothing was written to the vault.",
+                ),
+            };
+        if !apply {
+            let n = changes.0.len();
+            return if n == 0 {
+                WriteReport::default()
+            } else {
+                WriteReport::nothing(writeback::no_record(n))
+            };
+        }
         writeback::finish(
             root,
             &*source,
@@ -175,6 +227,7 @@ impl Active {
             changes,
             &|rel| start.get(rel).copied(),
             will_write,
+            leaks,
         )
     }
 
@@ -182,12 +235,42 @@ impl Active {
     fn changes(
         &self,
         work: &Work,
-    ) -> Result<(LayerChanges, Box<dyn Fn(&str) -> PathBuf + '_>, &MetaTree), Error> {
+    ) -> Result<(LayerChanges, Box<dyn Fn(&str) -> Source + '_>, &MetaTree), Error> {
         match self {
-            Active::Tree { baseline, start } => {
+            Active::Tree {
+                baseline,
+                start,
+                identity,
+                dir,
+            } => {
+                use std::os::unix::fs::MetadataExt;
+                let same = |p: &Path| {
+                    std::fs::symlink_metadata(p).is_ok_and(|m| {
+                        m.is_dir() && !m.file_type().is_symlink() && (m.dev(), m.ino()) == *identity
+                    })
+                };
+                // the folder the script was given must still be that folder, not a link or another
+                // folder in its place; it is then moved where nothing the script left running can
+                // reach it, and checked again there
                 let vault = work.vault();
-                let changes = writeback::tree_changes(&vault, baseline)?;
-                Ok((changes, Box::new(move |rel| vault.join(rel)), start))
+                let moved = dir.dir.join("clone");
+                if !same(&vault) {
+                    return Err(Error::BadFile(
+                        "the run replaced its copy of the vault".into(),
+                    ));
+                }
+                std::fs::rename(&vault, &moved).map_err(Error::from)?;
+                if !same(&moved) {
+                    return Err(Error::BadFile(
+                        "the run replaced its copy of the vault".into(),
+                    ));
+                }
+                let changes = writeback::tree_changes(&moved, baseline)?;
+                Ok((
+                    changes,
+                    Box::new(move |rel| (moved.clone(), rel.to_string())),
+                    start,
+                ))
             }
             Active::Overlay { uppers, start, .. } => {
                 let (mut changes, mut links) = (Vec::new(), Vec::new());
@@ -210,12 +293,14 @@ impl Active {
                         })
                         .max_by_key(|(at, _)| at.len());
                     match best {
-                        Some((at, upper)) => upper.join(
+                        Some((at, upper)) => (
+                            upper.clone(),
                             rel.strip_prefix(at.as_str())
                                 .unwrap_or(rel)
-                                .trim_start_matches('/'),
+                                .trim_start_matches('/')
+                                .to_string(),
                         ),
-                        None => PathBuf::from(rel),
+                        None => (PathBuf::from("/nonexistent"), rel.to_string()),
                     }
                 };
                 Ok(((changes, links), Box::new(source), start))
@@ -293,7 +378,8 @@ mod tests {
             &mounts,
             &[],
         )
-        .unwrap();
+        .unwrap()
+        .ok();
         let dest = work.vault();
         std::mem::forget(work);
         (d, got, dest)

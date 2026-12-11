@@ -53,12 +53,19 @@ pub enum CardReason {
     /// The skill uses no secret but declares folders of the home folder (`metadata.writer-files`,
     /// ADR 2026-12-04): the user approves the run, which remembers the skill, like a secret.
     Folders,
+    /// The skill uses no secret and no folder of the home folder but the network, and a script
+    /// reads the whole vault: it can send what it reads out (ADR 2026-12-11, 6), so the user
+    /// approves the run.
+    Vault,
 }
 
 impl CardReason {
     /// The skill names secrets or folders: the run is approved by the user, never trusted silently.
     pub fn guarded(&self) -> bool {
-        matches!(self, CardReason::Secrets { .. } | CardReason::Folders)
+        matches!(
+            self,
+            CardReason::Secrets { .. } | CardReason::Folders | CardReason::Vault
+        )
     }
 }
 
@@ -73,6 +80,9 @@ pub struct RunCard {
     /// The call came by the agent's shell: the card also offers "Allow for this chat" and says
     /// that programs the shell starts can use what is allowed (ADR 2026-12-09).
     pub shell: bool,
+    /// What the card offers to remember is for the chat only, never for the project: the run reads
+    /// the whole vault and can send it out (ADR 2026-12-11, 6). The keychain is not offered or used.
+    pub chat_only: bool,
 }
 
 impl RunCard {
@@ -83,8 +93,14 @@ impl RunCard {
         RunCard {
             always: reason.guarded() && content.is_some(),
             shell: route == ToolRoute::Shell,
+            chat_only: false,
             reason,
         }
+    }
+
+    /// This card's approval may be remembered for the chat only (see [`RunCard::chat_only`]).
+    pub fn limited_to_chat(self, chat_only: bool) -> RunCard {
+        RunCard { chat_only, ..self }
     }
 
     /// The card offers "Allow for this chat" (a guarded run that came by the shell).
@@ -133,9 +149,22 @@ pub enum Trust {
     Unapproved,
 }
 
-/// The trust of a skill that can run a script and uses no secret, `None` for any other row. `runs`
-/// is one read of the store for the whole page.
-pub fn status(runs: &BTreeMap<String, SkillRun>, root: &Path, skill: &DiskSkill) -> Option<Trust> {
+/// The one rule of the whole-vault row (ADR 2026-12-11, 6), read by the run (`write::handle_run`)
+/// and by the Settings label alike: on a vault with a layer, a run with a way out (secrets or the
+/// network) reads the whole vault, so only the user's approval covers it, never a trust of its files.
+pub fn reads_vault_out(layered: bool, has_secrets: bool, online: bool) -> bool {
+    layered && (has_secrets || online)
+}
+
+/// The trust of a skill that can run a script and uses no secret, `None` for any other row (a run
+/// that [`reads_vault_out`] is one: it is approved by the user, so no file trust is shown). `runs`
+/// is one read of the store for the whole page; `layered` is the engine's decision for the vault.
+pub fn status(
+    runs: &BTreeMap<String, SkillRun>,
+    root: &Path,
+    skill: &DiskSkill,
+    layered: bool,
+) -> Option<Trust> {
     if !skill.handed() || skill.guarded() {
         return None;
     }
@@ -143,8 +172,19 @@ pub fn status(runs: &BTreeMap<String, SkillRun>, root: &Path, skill: &DiskSkill)
     if !target.join("scripts").is_dir() {
         return None;
     }
-    let now = skills_run::covered_files(target)
-        .map(|c| skills_run::content_hash(&skills_run::manifest_of(&c)));
+    let covered = skills_run::covered_files(target);
+    let online = covered
+        .as_ref()
+        .and_then(|c| c.first())
+        .filter(|(rel, _)| rel == "SKILL.md")
+        .and_then(|(_, bytes)| std::str::from_utf8(bytes).ok())
+        .is_some_and(|md| skills_run::skill_declares_online(&skill.name, md));
+    if reads_vault_out(layered, false, online) {
+        return None;
+    }
+    let now = covered
+        .as_ref()
+        .map(|c| skills_run::content_hash(&skills_run::manifest_of(c)));
     Some(match runs.get(&run_allow::key(root, &skill.dir)) {
         None => Trust::Unapproved,
         Some(e) if now.as_deref() == Some(e.hash.as_str()) => Trust::Trusted,
@@ -438,7 +478,35 @@ mod tests {
 
     fn status_of(s: &dyn Allowances, root: &Path) -> Option<Trust> {
         let runs = s.runs().unwrap();
-        status(&runs, root, &skills(root)[0])
+        status(&runs, root, &skills(root)[0], false)
+    }
+
+    /// The Settings label and the run read one rule: on a vault with a layer an online skill (or one
+    /// with secrets) reads the whole vault, so no file trust is shown for it; offline, or with no
+    /// layer, the label is as it was.
+    #[test]
+    fn the_row_shows_no_file_trust_where_a_run_of_it_would_ask() {
+        assert!(reads_vault_out(true, false, true));
+        assert!(reads_vault_out(true, true, false));
+        assert!(!reads_vault_out(true, false, false));
+        assert!(!reads_vault_out(false, true, true));
+        let (_t, root) = vault();
+        let store = store();
+        trust_now(&store, &root);
+        let runs = store.runs().unwrap();
+        let one = || skills(&root).remove(0);
+        assert_eq!(status(&runs, &root, &one(), true), Some(Trust::Trusted));
+        let md = root.join(DIR).join("SKILL.md");
+        fs::write(
+            &md,
+            SKILL_MD.replace(
+                "---\n\nbody",
+                "metadata:\n  writer-network: \"online\"\n---\n\nbody",
+            ),
+        )
+        .unwrap();
+        assert_eq!(status(&runs, &root, &one(), true), None);
+        assert_eq!(status(&runs, &root, &one(), false), Some(Trust::Changed));
     }
 
     fn trust_now(s: &dyn Allowances, root: &Path) {
@@ -824,7 +892,7 @@ mod tests {
             .find(|s| s.name == "later")
             .unwrap();
         assert_eq!(
-            status(&old.runs().unwrap(), &root, &later),
+            status(&old.runs().unwrap(), &root, &later, false),
             Some(Trust::Unapproved)
         );
     }

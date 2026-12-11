@@ -117,3 +117,7 @@ Chosen option: **1, copy-back**, because it keeps the one write path, lets Write
 - [ ] A ticket, a chat allowance and a skill's remembered approval without write (or with a narrower set) do not cover a run that writes more: a card opens.
 - [ ] The cards show "Writes to the vault"; the native dialogs name the paths; Settings and the allowance line list them.
 - [ ] The MCP and shell routes behave the same.
+
+## More Information
+
+- 2026-12-11: the approval half (points 1, 3b "only approved paths persist", 4 and 5) is replaced by [Let Python runs and skill scripts change the whole vault through copy-on-write](2026-12-11-let-scripts-change-the-whole-vault-through-copy-on-write-without-approval.md): the whole vault, from its root, every change applied without approval; copy-back, /tmp, the layer and the fallback stand.

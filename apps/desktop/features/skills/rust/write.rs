@@ -57,6 +57,10 @@ pub struct Env<'a> {
     pub owner: bool,
     /// `agent.skills.auto-create` is `automatic`.
     pub auto: bool,
+    /// The vault gets a copy-on-write layer for scripts (`Engine::layer_for`, ADR 2026-12-11, 6): a
+    /// vault ` rw` line of a skill counts for nothing, and a run that can send data out says it
+    /// reads the whole vault.
+    pub layered: bool,
     pub now: Instant,
 }
 
@@ -465,6 +469,10 @@ pub struct Approved {
     pub sockets: Vec<String>,
     /// The skill declares `metadata.writer-network: online`.
     pub online: bool,
+    /// The vault ` rw` lines of the skill that count for nothing where scripts get a copy-on-write
+    /// vault: told in the answer, never a grant or part of any approval.
+    #[serde(default)]
+    pub ignored_vault_lines: Vec<String>,
 }
 
 pub enum RunDecision {
@@ -568,8 +576,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     // the skill's folders of the home folder, as they are on disk now: refused here, before a
     // card, when one breaks a rule or is gone (the run checks them again). The card, the digest
     // and an "Always allow" are of these real folders, so a link re-pointed asks again.
-    let folders = resolve_folders(env, root, &skill)?;
-    let folder_keys = crate::pysandbox::grants::keys(&folders);
+    let mut folders = resolve_folders(env, root, &skill)?;
     let script: Script = skills_run::resolve_script(&dir, &run.script)?;
     // the paths the run reads, as the run will mount them (never their bytes: ADR 2026-12-10)
     let staged = crate::pysandbox::inputs_digest(root, &run.files).map_err(|e| e.to_string())?;
@@ -615,6 +622,26 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
             skills_run::skill_declares_online(&skill.name, &md)
         }
     };
+    // ADR 2026-12-11, 6: a vault ` rw` line of the skill counts for nothing where scripts get a
+    // copy-on-write vault (the folders above already left it out), and a run that can send data out
+    // says it reads the whole vault, in the card, the digest and the remembered approval
+    let (kept, ignored_vault_lines) =
+        crate::pysandbox::grants::split_vault_texts(&skill.folders, env.layered);
+    let skill = DiskSkill {
+        folders: kept,
+        ..skill
+    };
+    let vault_row = trust::reads_vault_out(env.layered, !skill.secrets.is_empty(), online);
+    if vault_row {
+        folders.push(crate::pysandbox::grants::whole_vault_folder());
+        folders.sort_by_key(crate::pysandbox::grants::Folder::key);
+    }
+    // the row makes the run one only the user's approval covers (an older trust of the skill's files
+    // never does: it knew nothing of the vault), and an online one can be allowed for the chat at
+    // most, never for the project (ADR 2026-12-11, 6)
+    let guarded = skill.guarded() || vault_row;
+    let chat_only = vault_row && online;
+    let folder_keys = crate::pysandbox::grants::keys(&folders);
     let place = place_of(&skill);
     let outcome = |status, review_id| Outcome {
         status,
@@ -649,7 +676,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     );
     held_check(env, root, &digest)?;
     let key = run_allow::key(root, &skill.dir);
-    let skill_guarded = skill.guarded();
+    let skill_guarded = guarded;
     // a skill that names secrets or folders is approved only by a remembered approval (the keychain's
     // entry, or the chat's allowance) that holds exactly what it resolves to now (ADR 2026-12-08 and
     // 2026-12-09): `standing` is the one place that picks it; any other skill by `trust::needs_card`
@@ -661,6 +688,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
             &skill,
             content.as_deref(),
             &folders,
+            chat_only,
         )
     } else {
         None
@@ -706,7 +734,10 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
             was_online: false,
             online_blocked: online.then(|| online_blocked(env)).flatten(),
             user_written: false,
-            run: Some(trust::RunCard::new(reason, env.route, content.as_deref())),
+            run: Some(
+                trust::RunCard::new(reason, env.route, content.as_deref())
+                    .limited_to_chat(chat_only),
+            ),
         };
         // what an approval records: for a skill without secrets, the trust of the files this card
         // shows; for a skill with secrets or folders, the allowance its approval remembers (in the
@@ -737,17 +768,20 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
         folders: crate::pysandbox::grants::with_read_only(&folders, &choice.read_only),
         sockets: choice.sockets,
         online,
+        ignored_vault_lines,
     })))
 }
 
-/// Why a skill with secrets or folders asks.
+/// Why a skill with secrets, folders or the whole vault and the network asks.
 fn guarded_reason(skill: &DiskSkill) -> trust::CardReason {
-    if skill.secrets.is_empty() {
-        trust::CardReason::Folders
-    } else {
+    if !skill.secrets.is_empty() {
         trust::CardReason::Secrets {
             names: skill.secrets.clone(),
         }
+    } else if !skill.folders.is_empty() {
+        trust::CardReason::Folders
+    } else {
+        trust::CardReason::Vault
     }
 }
 
@@ -755,6 +789,8 @@ fn guarded_reason(skill: &DiskSkill) -> trust::CardReason {
 /// or the keychain's entry, whichever approves these files and secrets AND holds exactly the folders
 /// the skill resolves to now (the same real folders, the same sockets, and for each a mode no wider
 /// than the skill's: the user may have chosen read-only for one that asks to write). `None`: a card.
+/// `chat_only`: the run may be allowed for the chat at most, so the keychain's entry (the project's)
+/// is not looked at, whatever it holds.
 fn standing(
     env: &Env<'_>,
     key: &str,
@@ -762,11 +798,18 @@ fn standing(
     skill: &DiskSkill,
     content: Option<&str>,
     folders: &[crate::pysandbox::grants::Folder],
+    chat_only: bool,
 ) -> Option<SkillRun> {
     let hash = content?;
-    let kept = env.allow.runs().ok().and_then(|mut m| m.remove(key));
+    let kept = if chat_only {
+        None
+    } else {
+        env.allow.runs().ok().and_then(|mut m| m.remove(key))
+    };
+    // `folders` are the effective ones (the whole-vault row included): a record holds those, so
+    // the secrets-only skill that reads the whole vault is matched by its own record
     [chat_run, kept].into_iter().flatten().find(|run| {
-        trust::approves(run, hash, &skill.secrets, !skill.folders.is_empty())
+        trust::approves(run, hash, &skill.secrets, !folders.is_empty())
             && record_holds(run, folders)
     })
 }
@@ -846,6 +889,7 @@ fn resolve_lines(
         env.data_dir,
         &env.allow.folder_choices(),
         lines,
+        env.layered,
     )
 }
 
@@ -871,6 +915,8 @@ mod tests {
         chat_held:
             std::rc::Rc<std::cell::RefCell<BTreeMap<String, crate::plugin_secrets::SkillRun>>>,
         chat_run: Box<ChatRunFn>,
+        /// The vault has a copy-on-write layer for scripts (`Env::layered`).
+        layered: bool,
     }
 
     impl Fixture {
@@ -890,6 +936,7 @@ mod tests {
                 root,
                 chat_run: Box::new(move |k| held.borrow().get(k).cloned()),
                 chat_held,
+                layered: false,
                 reviews: Reviews::default(),
                 secrets: Recording::default(),
                 allow: super::super::manifests::WithManifests::new(
@@ -923,6 +970,7 @@ mod tests {
                 chat_run: &*self.chat_run,
                 owner: false,
                 auto,
+                layered: self.layered,
                 now: Instant::now(),
             }
         }
@@ -3305,6 +3353,161 @@ mod tests {
         assert!(!approved(&f, Agent, run_args("aws")));
         let (p, _) = card_of(&f, decision(&f, Agent, run_args("aws")));
         assert_eq!(p.folders[0].folder, "~/second");
+    }
+
+    // ---- the whole vault of a run that can send data out (ADR 2026-12-11, 6) ----
+
+    const ONLINE: &str = "metadata:\n  writer-network: \"online\"\n";
+    const ONLINE_SECRETS: &str =
+        "metadata:\n  writer-secrets: \"API_KEY\"\n  writer-network: \"online\"\n";
+
+    /// The hash a remembered approval of the skill `name` is bound to.
+    fn content_of(f: &Fixture, name: &str) -> String {
+        let dir = f.root.join(".agents/skills").join(name);
+        crate::skills_run::content_hash(&crate::skills_run::manifest_of(
+            &crate::skills_run::covered_files(&dir).unwrap(),
+        ))
+    }
+
+    /// A trust of the skill's files from before the whole-vault row existed knew nothing of the vault:
+    /// an online run on a vault with a layer asks again, one that stays offline does not.
+    #[test]
+    fn an_old_trust_never_covers_an_online_run_that_reads_the_whole_vault() {
+        use super::super::trust::CardReason;
+        use crate::ipc::ToolRoute::Agent;
+        let mut f = Fixture::new();
+        skill_with_script(&f, "net", ONLINE, "print(1)\n");
+        skill_with_script(&f, "local", "", "print(1)\n");
+        // trusted with no layer: no card from then on
+        for name in ["net", "local"] {
+            let o = review_outcome(decision(&f, Agent, run_args(name)));
+            approve(&f, &o);
+            assert!(approved(&f, Agent, run_args(name)), "{name}");
+        }
+        f.layered = true;
+        // an offline skill that uses only the vault asks nothing
+        assert!(approved(&f, Agent, run_args("local")));
+        // an online one reads the whole vault and can send it out: a card, whose answer is for the
+        // chat at most
+        let (p, card) = card_of(&f, decision(&f, Agent, run_args("net")));
+        assert_eq!(card.reason, CardReason::Vault);
+        assert!(card.chat_only && card.always);
+        assert!(
+            p.folders
+                .iter()
+                .any(crate::pysandbox::grants::is_whole_vault),
+            "the card says it reads the whole vault"
+        );
+    }
+
+    /// "Always allow" for the project is never minted or honoured for a run that can send the vault
+    /// out: the keychain stays empty, a record that somehow holds the row is not looked at, and the
+    /// chat's allowance still works.
+    #[test]
+    fn a_run_that_can_send_the_vault_out_is_never_remembered_for_the_project() {
+        use crate::ipc::ToolRoute::{Agent, Shell};
+        let mut f = Fixture::new();
+        f.layered = true;
+        skill_with_script(&f, "net", ONLINE, "print(1)\n");
+        let o = review_outcome(decision(&f, Shell, run_args("net")));
+        let yes = dialog(true);
+        // asking for the project: approved this once, nothing asked in the dialog, nothing stored
+        let answered = answered_card(&f, &o, true, &yes);
+        assert!(!answered.recorded && answered.chat_grant.is_none());
+        assert!(
+            yes.asked.lock().unwrap().is_empty(),
+            "no dialog to remember"
+        );
+        assert!(f.allow.list(&f.root).unwrap().is_empty());
+        assert!(approved(&f, Shell, run_args("net")), "its own ticket");
+        assert!(
+            !approved(&f, Shell, run_args("net")),
+            "and nothing after it"
+        );
+        // a record forged into the keychain, holding the row, covers nothing
+        let (_, card) = card_of(&f, decision(&f, Shell, run_args("net")));
+        assert!(card.chat_only);
+        let row = crate::pysandbox::grants::whole_vault_folder();
+        f.allow
+            .allow(&run_allow::guarded_grant(
+                &f.root,
+                ".agents/skills/net",
+                &content_of(&f, "net"),
+                &[],
+                &[row.key()],
+            ))
+            .unwrap();
+        assert!(!approved(&f, Agent, run_args("net")));
+        assert!(!approved(&f, Shell, run_args("net")));
+        // the chat's allowance holds, with any arguments
+        let o = review_outcome(decision(&f, Shell, run_args("net")));
+        let answered = answer_remembering(&f, &o, true, &dialog(true));
+        assert!(answered.chat_grant.is_some());
+        let mut other = run_args("net");
+        other.args = vec!["--other".into()];
+        assert!(approved(&f, Shell, other.clone()));
+        assert!(approved(&f, Agent, other));
+    }
+
+    /// A skill with secrets and no folder of the home folder gets the row: what it remembers holds
+    /// that row, and the remembered approval matches it run after run; an approval from before the
+    /// row asks once more.
+    #[test]
+    fn a_secrets_only_skill_on_a_vault_with_a_layer_is_remembered_with_the_row() {
+        use crate::ipc::ToolRoute::{Agent, Shell};
+        let mut f = Fixture::new();
+        skill_with_script(&f, "tool", SECRETS, "print(1)\n");
+        // remembered before the row existed
+        let o = review_outcome(decision(&f, Agent, run_args("tool")));
+        assert!(answer_card(&f, &o, true, &dialog(true)));
+        assert!(approved(&f, Agent, run_args("tool")), "its ticket");
+        assert!(approved(&f, Agent, run_args("tool")));
+        // the vault gets a layer: the old record never held the row, so it asks once
+        f.layered = true;
+        assert!(!approved(&f, Agent, run_args("tool")));
+        let (p, card) = card_of(&f, decision(&f, Agent, run_args("tool")));
+        assert!(p
+            .folders
+            .iter()
+            .any(crate::pysandbox::grants::is_whole_vault));
+        // offline: the project's approval is still on offer
+        assert!(card.always && !card.chat_only);
+        let o = review_outcome(decision(&f, Agent, run_args("tool")));
+        assert!(answer_card(&f, &o, true, &dialog(true)));
+        assert!(approved(&f, Agent, run_args("tool")), "its ticket");
+        for route in [Agent, Shell, Agent] {
+            assert!(
+                approved(&f, route, run_args("tool")),
+                "remembered with the row"
+            );
+        }
+        // and the chat's allowance of a skill that also reaches the network holds across runs
+        skill_with_script(&f, "chatty", ONLINE_SECRETS, "print(1)\n");
+        let o = review_outcome(decision(&f, Shell, run_args("chatty")));
+        assert!(answer_remembering(&f, &o, true, &dialog(true))
+            .chat_grant
+            .is_some());
+        assert!(approved(&f, Shell, run_args("chatty")), "its ticket");
+        for _ in 0..2 {
+            assert!(approved(&f, Shell, run_args("chatty")));
+        }
+    }
+
+    /// A vault ` rw` line the skill still has counts for nothing on a vault with a layer, and the run
+    /// is told which ones, only to say so in the answer.
+    #[test]
+    fn an_ignored_vault_line_is_carried_to_the_run_and_is_no_part_of_its_approval() {
+        use crate::ipc::ToolRoute::Agent;
+        let mut f = Fixture::new();
+        f.layered = true;
+        skill_with_script(&f, "old", &folders("Reports/ rw"), "print(1)\n");
+        let o = review_outcome(decision(&f, Agent, run_args("old")));
+        approve(&f, &o);
+        let RunDecision::Approved(a) = decision(&f, Agent, run_args("old")) else {
+            panic!("an offline skill with only a vault line is trusted by its files");
+        };
+        assert_eq!(a.ignored_vault_lines, ["Reports/ rw"]);
+        assert!(a.folders.is_empty(), "no grant and no row");
     }
 
     #[test]
