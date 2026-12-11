@@ -53,12 +53,19 @@ pub enum CardReason {
     /// The skill uses no secret but declares folders of the home folder (`metadata.writer-files`,
     /// ADR 2026-12-04): the user approves the run, which remembers the skill, like a secret.
     Folders,
+    /// The skill uses no secret and no folder of the home folder but the network, and a script
+    /// reads the whole vault: it can send what it reads out (ADR 2026-12-11, 6), so the user
+    /// approves the run.
+    Vault,
 }
 
 impl CardReason {
     /// The skill names secrets or folders: the run is approved by the user, never trusted silently.
     pub fn guarded(&self) -> bool {
-        matches!(self, CardReason::Secrets { .. } | CardReason::Folders)
+        matches!(
+            self,
+            CardReason::Secrets { .. } | CardReason::Folders | CardReason::Vault
+        )
     }
 }
 
@@ -73,6 +80,9 @@ pub struct RunCard {
     /// The call came by the agent's shell: the card also offers "Allow for this chat" and says
     /// that programs the shell starts can use what is allowed (ADR 2026-12-09).
     pub shell: bool,
+    /// What the card offers to remember is for the chat only, never for the project: the run reads
+    /// the whole vault and can send it out (ADR 2026-12-11, 6). The keychain is not offered or used.
+    pub chat_only: bool,
 }
 
 impl RunCard {
@@ -83,8 +93,14 @@ impl RunCard {
         RunCard {
             always: reason.guarded() && content.is_some(),
             shell: route == ToolRoute::Shell,
+            chat_only: false,
             reason,
         }
+    }
+
+    /// This card's approval may be remembered for the chat only (see [`RunCard::chat_only`]).
+    pub fn limited_to_chat(self, chat_only: bool) -> RunCard {
+        RunCard { chat_only, ..self }
     }
 
     /// The card offers "Allow for this chat" (a guarded run that came by the shell).

@@ -2399,6 +2399,69 @@ mod secrets {
         );
     }
 
+    /// What an offline call with no folder and no secret does when the app cannot take it: it runs
+    /// where it is (and applies nothing, the run's own note); a call that needs the app is told why
+    /// it did not run.
+    #[test]
+    fn a_call_the_app_cannot_take_runs_here_only_when_it_asks_for_nothing() {
+        use crate::ipc::client::ClientError;
+        use crate::ipc::protocol::RemoteError;
+        let remote = |code: &str| {
+            ClientError::Remote(RemoteError {
+                code: code.into(),
+                message: "x".into(),
+            })
+        };
+        let too_large = || remote(crate::ipc::ErrorCode::TooLarge.as_str());
+        // the app's answer is the result either way
+        let ok = json!({"ok": true, "text": "fine"});
+        assert_eq!(
+            cli::from_app(Ok(ok.clone()), true).unwrap().as_deref(),
+            Some("fine")
+        );
+        assert_eq!(
+            cli::from_app(Ok(ok), false).unwrap().as_deref(),
+            Some("fine")
+        );
+        assert!(cli::from_app(Ok(json!({"ok": false, "text": "bad"})), true).is_err());
+        // no app, or a script past its socket: here when it asks for nothing
+        assert_eq!(
+            cli::from_app(Err(ClientError::NotRunning), true).unwrap(),
+            None
+        );
+        assert_eq!(cli::from_app(Err(too_large()), true).unwrap(), None);
+        // and said, never run, when it needs the app
+        let e = cli::from_app(Err(ClientError::NotRunning), false).unwrap_err();
+        assert!(e.text().contains("not running"), "{e:?}");
+        let e = cli::from_app(Err(too_large()), false).unwrap_err();
+        assert!(e.text().contains("64 KiB"), "{e:?}");
+        // any other refusal of the app is the call's answer, here or not
+        assert!(cli::from_app(Err(remote("unavailable")), true).is_err());
+    }
+
+    /// A tool server nothing in Writer started (`writer mcp` on its own, no chat) and an agent whose
+    /// app is not running both run an offline call where they are: only the app's own approval or
+    /// record keeps a call from running, never the route.
+    #[test]
+    fn an_offline_call_with_no_writer_chat_or_no_app_still_runs() {
+        let code = "code=print(1)";
+        let bound = AgentCall {
+            chat: Some("chat-1".into()),
+            session: None,
+            call: None,
+            key: Some(TEST_KEY.into()),
+            native_chat_bound: false,
+        };
+        for agent in [AgentCall::default(), bound] {
+            let out = run_cli(&["run_python", code], Some(agent.clone()));
+            assert!(
+                !out.stderr.contains("run by the Writer app"),
+                "{agent:?}: {}",
+                out.stderr
+            );
+        }
+    }
+
     #[test]
     fn a_tool_that_names_a_secret_says_the_agent_never_sees_its_value() {
         let find = |n: &str| cli::COMMANDS.iter().find(|c| c.name == n).unwrap();

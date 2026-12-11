@@ -424,7 +424,7 @@ pub fn check(folder: &str, text: &str, has_scripts: bool) -> Report {
                 code: "vault-write-line",
                 field: Some("metadata"),
                 message: format!(
-                    "writer-files: {}. Remove the line.",
+                    "writer-files: {}. Keep the line only for a machine without that layer, where it still grants the write.",
                     crate::pysandbox::grants::vault_copy().vault_line_rule
                 ),
             })
@@ -739,7 +739,22 @@ mod tests {
         );
         let r = check("x", &text, true);
         assert!(!r.has_errors(), "{:?}", r.findings);
-        assert!(r.findings.iter().any(|f| f.code == "vault-write-line"));
+        let hint = r
+            .findings
+            .iter()
+            .find(|f| f.code == "vault-write-line")
+            .unwrap();
+        // not advice to delete: where there is no layer the line still grants the write
+        assert!(
+            hint.message.contains("still grants the write"),
+            "{}",
+            hint.message
+        );
+        assert!(
+            !hint.message.contains("Remove the line"),
+            "{}",
+            hint.message
+        );
         assert_eq!(r.parsed.unwrap().folders(), ["Reports/ rw", "~/.kube"]);
     }
 

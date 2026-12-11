@@ -55,6 +55,30 @@ impl Sandbox for Layered {
     }
 }
 
+/// Runs the program as it is and offers an overlay it never mounts: a run on it meets the vault-wide
+/// look for hidden entries (the overlay's lower folder) and nothing else of the layer.
+struct OverlayOffer;
+
+impl Sandbox for OverlayOffer {
+    fn name(&self) -> &'static str {
+        "overlay-offer"
+    }
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn wrap(&self, _: &Policy, program: &Path, args: &[OsString]) -> Result<Wrapped, String> {
+        Ok(Wrapped {
+            program: program.to_path_buf(),
+            args: args.to_vec(),
+            confine: None,
+            seccomp: None,
+        })
+    }
+    fn layer(&self) -> policy::Layer {
+        policy::Layer::Overlay
+    }
+}
+
 /// A real sandbox with its copy-on-write layer taken away: the fallback of ADR 2026-12-10.
 struct NoLayer(Box<dyn Sandbox>);
 
@@ -145,6 +169,7 @@ impl Rig {
             boot: None,
             // what the sandbox offers, with no probe of this machine: a test says it outright
             layer: sandbox.layer(),
+            layer_cause: None,
         }
     }
 }
@@ -792,6 +817,58 @@ mod fake {
         assert!(offline_rows.is_empty());
     }
 
+    /// A vault that cannot be looked through for what it hides (an unreadable folder) cannot be given
+    /// to the overlay: the run still starts, read-only on the named files, and the answer says why.
+    #[test]
+    fn a_vault_that_cannot_be_scanned_for_hidden_entries_runs_read_only_with_the_cause() {
+        use std::os::unix::fs::PermissionsExt;
+        let rig = Rig::new();
+        let locked = rig.vault.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(rig.vault.join("small.md"), "s").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let restore = || fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        if fs::read_dir(&locked).is_ok() {
+            restore();
+            eprintln!("skipped: this user reads a folder with no permissions");
+            return;
+        }
+        let (sb, find) = (OverlayOffer, python_only(&rig));
+        let mut req = request("cat small.md");
+        req.files = vec!["small.md".into()];
+        let ctx = rig.context(&sb, &find, Settings::default());
+        let r = run(&ctx, &req);
+        restore();
+        let r = r.unwrap();
+        assert!(r.succeeded(), "{}", r.render());
+        assert!(
+            r.stdout.contains('s'),
+            "the named file is read: {}",
+            r.stdout
+        );
+        assert!(
+            r.render().contains("could not be checked for hidden files"),
+            "{}",
+            r.render()
+        );
+    }
+
+    /// A vault the probe refused (another volume) runs on the older rules, and the answer names why.
+    #[test]
+    fn a_probe_that_refused_the_layer_is_named_in_the_answer_of_the_run_on_the_older_rules() {
+        let rig = Rig::new();
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.layer_cause = Some("the vault is on another volume than Writer's data".into());
+        let r = run(&ctx, &request("echo hi")).unwrap();
+        assert!(r.render().contains("on another volume"), "{}", r.render());
+        assert!(r.render().contains("older rules"), "{}", r.render());
+        // no cause, no note
+        let ctx = rig.context(&sb, &find, Settings::default());
+        let r = run(&ctx, &request("echo hi")).unwrap();
+        assert!(!r.render().contains("older rules"), "{}", r.render());
+    }
+
     #[test]
     fn a_failure_that_mentions_the_old_vault_prefix_gets_the_hint() {
         let rig = Rig::new();
@@ -814,15 +891,15 @@ mod fake {
         // nothing offered: the probe is never asked
         assert_eq!(
             decide_layer(Mounts, |_| panic!("no probe for the fallback")),
-            Mounts
+            (Mounts, None)
         );
         // offered and possible
-        assert_eq!(decide_layer(Clone, |_| Ok(())), Clone);
-        assert_eq!(decide_layer(Overlay, |_| Ok(())), Overlay);
-        // offered, but this vault cannot (another volume): the 2026-12-10 rules
+        assert_eq!(decide_layer(Clone, |_| Ok(())), (Clone, None));
+        assert_eq!(decide_layer(Overlay, |_| Ok(())), (Overlay, None));
+        // offered, but this vault cannot (another volume): the 2026-12-10 rules, and the real cause
         assert_eq!(
             decide_layer(Clone, |_| Err("another volume".into())),
-            Mounts
+            (Mounts, Some("another volume".into()))
         );
         // the same line is read both ways with no host asked: counted on the fallback only
         let lines = super::grants::parse_lines(["Reports/ rw"]).unwrap();

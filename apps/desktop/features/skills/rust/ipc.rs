@@ -568,7 +568,8 @@ async fn execute(
         staged_digest: Some(approved.staged.clone()),
         timeout: Duration::from_secs(crate::pysandbox::DEFAULT_TIMEOUT_SECS),
         secrets: approved.secrets.clone(),
-        ignored_vault_lines: Vec::new(),
+        // the skill's vault lines that were ignored, only to say so in the answer
+        ignored_vault_lines: approved.ignored_vault_lines.clone(),
     };
     // an approver for secrets (their values) and for the vault's changes (the chat's Changes
     // record): always, where a script has a copy-on-write vault (ADR 2026-12-11), else only for a
@@ -1396,6 +1397,7 @@ pub(crate) mod tests {
                 secrets: secrets.iter().map(|s| s.to_string()).collect(),
                 folders: Vec::new(),
                 online,
+                ignored_vault_lines: Vec::new(),
             }
         }
 
@@ -1525,6 +1527,27 @@ pub(crate) mod tests {
                 line.contains("[JIRA_TOKEN]"),
                 "scrubbed to its name: {line}"
             );
+        }
+
+        /// ADR 2026-12-11: the vault ` rw` lines a skill still declares are ignored, and the answer of
+        /// its run says so (they travel with the approval, never as a grant).
+        #[test]
+        fn the_answer_of_a_skill_run_says_which_vault_lines_were_ignored() {
+            let h = host(false, true);
+            let mut a = approved("echo hello", &[], false);
+            a.ignored_vault_lines = vec!["Reports/ rw".into()];
+            let v = go(&h, a).unwrap();
+            let Reply::Ran { ok, text, .. } = reply_of(&v).unwrap() else {
+                panic!("a run");
+            };
+            assert!(ok, "{text}");
+            assert!(text.contains("`Reports/ rw` was ignored"), "{text}");
+            // none declared, none said
+            let v = go(&h, approved("echo hello", &[], false)).unwrap();
+            let Reply::Ran { text, .. } = reply_of(&v).unwrap() else {
+                panic!("a run");
+            };
+            assert!(!text.contains("was ignored"), "{text}");
         }
 
         #[test]

@@ -157,6 +157,9 @@ function Reason({ name, reason }: { name: string; reason: CardReason }) {
   if (reason.kind === "folders") {
     return <>{skill} reads folders of your home folder: approve this run</>;
   }
+  if (reason.kind === "vault") {
+    return <>{skill} reads your whole vault and uses the network: approve this run</>;
+  }
   return (
     <>
       {skill} {reason.kind === "changed" ? "changed since you approved it" : "isn't approved yet"}
@@ -500,7 +503,7 @@ function PendingReview({
           </p>
         </div>
       )}
-      {card?.always && !card.shell && (
+      {card?.always && !card.chatOnly && !card.shell && (
         <p data-skill-remember-hint className="text-[11.5px] text-[var(--text-muted)]">
           Approve remembers this skill until its files change. Allow once doesn't.
         </p>
@@ -526,11 +529,16 @@ function PendingReview({
                 onSelect: () => void answer(true, "chat"),
                 note: CHAT_NOTE,
               },
-              {
-                label: "Allow for this project",
-                onSelect: () => void answer(true, "project"),
-                note: PROJECT_NOTE,
-              },
+              // a run that reads the whole vault and can send it out is never allowed for the project
+              ...(card.chatOnly
+                ? []
+                : [
+                    {
+                      label: "Allow for this project",
+                      onSelect: () => void answer(true, "project"),
+                      note: PROJECT_NOTE,
+                    },
+                  ]),
             ]}
           />
         ) : (
@@ -539,12 +547,12 @@ function PendingReview({
               type="button"
               disabled={busy}
               // on a card that offers it, approving remembers the skill (the native dialog asks)
-              onClick={() => void answer(true, card?.always ? "project" : "once")}
+              onClick={() => void answer(true, card?.always && !card.chatOnly ? "project" : "once")}
               className={APPROVE}
             >
               Approve
             </button>
-            {card?.always && (
+            {card?.always && !card.chatOnly && (
               <button
                 type="button"
                 data-skill-allow-once

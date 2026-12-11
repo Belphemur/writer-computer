@@ -43,6 +43,9 @@ pub struct Context<'a> {
     /// The layer this vault gets (`Engine::layer_for`, decided once per vault and handed to every
     /// place that reads a line or builds a card): [`Layer::Mounts`] is the 2026-12-10 fallback.
     pub layer: Layer,
+    /// Why the vault has none though the sandbox offers one (a vault on another volume, a file
+    /// system that cannot clone): the answer names it.
+    pub layer_cause: Option<String>,
 }
 
 /// The result of a script that ran.
@@ -806,11 +809,21 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     let file_mounts = stage::mounts(&ctx.vault_root, &req.files)?;
     // what the run sees of the vault: all of it where there is a layer, else the named paths
     // (read-only mounts, ADR 2026-12-10, 3b: no file or size limit)
+    // a vault the overlay cannot be made for because it could not be looked through for what it
+    // hides (an unreadable folder, too many entries) is read-only for this run, like a clone that
+    // fails: the named files are mounted, and the answer says why
+    let mut unscanned: Option<String> = None;
     let mounts = if ctx.layer == Layer::Clone {
         // the clone leaves hidden entries out as it copies: no walk for a list of them
         vec![stage::whole_vault_mount(&ctx.vault_root)]
     } else if layered {
-        stage::mounts(&ctx.vault_root, &["/".to_string()])?
+        match stage::mounts(&ctx.vault_root, &["/".to_string()]) {
+            Ok(m) => m,
+            Err(e) => {
+                unscanned = Some(super::writeback::unscanned(&e.to_string()));
+                file_mounts.clone()
+            }
+        }
     } else {
         file_mounts.clone()
     };
@@ -826,7 +839,11 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         .collect();
     // the layer this run's vault paths are in: copy-on-write where the machine has it, else the
     // read-only mounts with the written paths staged (ADR 2026-12-10, 3b)
-    let layer = super::layer::possible(ctx.layer, &mounts, &vault_rows(layered, &grants, false));
+    let layer = if unscanned.is_some() {
+        Layer::Mounts
+    } else {
+        super::layer::possible(ctx.layer, &mounts, &vault_rows(layered, &grants, false))
+    };
     // a run approved on its paths runs on exactly those paths
     if let Some(approved) = &req.staged_digest {
         if stage::mounts_digest(&file_mounts) != *approved {
@@ -953,7 +970,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             Err(cause) => {
                 // no layer here: the written paths are staged (copied, no limit) and the rest is
                 // mounted read-only; the copy-back compares the staged tree with how it began
-                degraded = layered.then_some(cause);
+                degraded = layered.then(|| unscanned.clone().unwrap_or(cause));
                 let write_rows = if layered { Vec::new() } else { write_rows };
                 let start = stage::stage_writable(&ctx.vault_root, &work.vault(), &write_rows)?;
                 // what the vault hides is looked at again now, not as it was before the approval
@@ -1104,10 +1121,17 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             installed,
             hint,
             writes,
-            notes: if ignored.is_empty() || degraded.is_some() {
-                Vec::new()
-            } else {
-                vec![super::writeback::ignored_note(&ignored)]
+            notes: {
+                let mut notes = Vec::new();
+                if degraded.is_none() && !ignored.is_empty() {
+                    notes.push(super::writeback::ignored_note(&ignored));
+                }
+                // the vault could not be given a layer on this machine (the probe said so): the
+                // older rules applied, and the real cause is named
+                if let (false, Some(cause)) = (layered, &ctx.layer_cause) {
+                    notes.push(super::writeback::older_rules_note(cause));
+                }
+                notes
             },
         })
     };

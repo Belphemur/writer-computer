@@ -860,14 +860,19 @@ pub fn drop_vault_lines(lines: Vec<GrantLine>, layer: bool) -> (Vec<GrantLine>, 
     (rest, vault.iter().map(GrantLine::text).collect())
 }
 
-/// The text lines of a skill's `writer-files` without the vault ` rw` ones where a copy-on-write
-/// vault makes them a no-op ([`drop_vault_lines`] over text).
-pub fn drop_vault_texts(lines: &[String], layered: bool) -> Vec<String> {
+/// The text lines of a skill's `writer-files` split where a copy-on-write vault makes the vault ` rw`
+/// ones a no-op ([`drop_vault_lines`] over text): the lines that count, and the ones ignored (for
+/// the note the run says).
+pub fn split_vault_texts(lines: &[String], layered: bool) -> (Vec<String>, Vec<String>) {
     lines
         .iter()
-        .filter(|l| !layered || !parse_line(l).is_ok_and(|g| g.root() == Root::Vault))
         .cloned()
-        .collect()
+        .partition(|l| !layered || !parse_line(l).is_ok_and(|g| g.root() == Root::Vault))
+}
+
+/// The lines that count of [`split_vault_texts`].
+pub fn drop_vault_texts(lines: &[String], layered: bool) -> Vec<String> {
+    split_vault_texts(lines, layered).0
 }
 
 /// A list parameter that holds vault files and grants (`files=`): the vault's lines as they were

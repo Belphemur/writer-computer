@@ -479,6 +479,8 @@ pub fn answer_review(
     let always = a.allow
         && a.always
         && shown.kind == "run"
+        // an approval that reads the whole vault and can send it out is never the project's
+        && !card.is_some_and(|c| c.chat_only)
         && confirm.confirm(
             "Writer skills",
             &remember_text(&shown.name, &reach, shown.online),

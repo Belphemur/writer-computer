@@ -45,13 +45,17 @@ type Decided = std::sync::Mutex<std::collections::HashMap<(PathBuf, &'static str
 
 /// The one decision of the layer (ADR 2026-12-11, 6): what the sandbox offers, and only when `probe`
 /// says the machine can do it for this vault (the clone from the vault to the runs' folder, an
-/// overlay over the vault). Pure over `probe`, so a test says both answers without a host.
-pub fn decide_layer(offered: Layer, probe: impl FnOnce(Layer) -> Result<(), String>) -> Layer {
+/// overlay over the vault). With it, why not when the sandbox offered one and the probe refused: the
+/// real cause, for the answer. Pure over `probe`, so a test says both answers without a host.
+pub fn decide_layer(
+    offered: Layer,
+    probe: impl FnOnce(Layer) -> Result<(), String>,
+) -> (Layer, Option<String>) {
     match offered {
-        Layer::Mounts => Layer::Mounts,
+        Layer::Mounts => (Layer::Mounts, None),
         other => match probe(other) {
-            Ok(()) => other,
-            Err(_) => Layer::Mounts,
+            Ok(()) => (other, None),
+            Err(why) => (Layer::Mounts, Some(why)),
         },
     }
 }
@@ -61,17 +65,23 @@ impl Engine {
     /// place that reads a vault line, builds a card or runs the script, so they always agree. A
     /// vault the machine cannot clone (another volume) is on the 2026-12-10 rules.
     pub fn layer_for(&self, vault: &Path) -> Layer {
+        self.layer_decision(vault).0
+    }
+
+    /// [`Self::layer_for`] and, for a vault the machine cannot give a layer though the sandbox
+    /// offers one, the cause the answer names.
+    pub fn layer_decision(&self, vault: &Path) -> (Layer, Option<String>) {
         let offered = self.sandbox.layer();
         if offered == Layer::Mounts {
-            return Layer::Mounts;
+            return (Layer::Mounts, None);
         }
         static DECIDED: std::sync::LazyLock<Decided> = std::sync::LazyLock::new(Default::default);
         let key = (vault.to_path_buf(), self.sandbox.name());
         if let Some(l) = DECIDED.lock().ok().and_then(|m| m.get(&key).copied()) {
-            return l;
+            return (l, None);
         }
         let base = self.data_dir.join("python");
-        let layer = decide_layer(offered, |l| {
+        let (layer, cause) = decide_layer(offered, |l| {
             std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
             let base = base.canonicalize().map_err(|e| e.to_string())?;
             match l {
@@ -86,7 +96,7 @@ impl Engine {
                 m.insert(key, layer);
             }
         }
-        layer
+        (layer, cause)
     }
 
     /// This machine's engine: the real lookup, the host's sandbox and the agent's environment.
@@ -128,7 +138,7 @@ impl Engine {
         let mut settings = self.settings.clone();
         settings.network = network;
         let find = |name: &str| (self.find)(name);
-        let layer = self.layer_for(&vault_root);
+        let (layer, layer_cause) = self.layer_decision(&vault_root);
         let ctx = Context {
             settings,
             data_dir: self.data_dir.clone(),
@@ -143,6 +153,7 @@ impl Engine {
             ask,
             boot: super::boot::id(),
             layer,
+            layer_cause,
         };
         run(&ctx, req)
     }

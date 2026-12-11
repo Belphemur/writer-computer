@@ -40,7 +40,7 @@ Chosen option: 3, decided by the maintainer on 2026-12-11.
 3. **Every change is applied, with no approval.** When the run ends by itself (any exit code), every change to the vault copy goes through copy-back (2026-12-10, point 2): creates, edits and deletes. The rules stay:
    - protected, hidden, secret-named and symlink paths are refused and reported;
    - more than 200 files or 50 MiB changed in one run applies nothing, and the answer says the run was too large;
-   - a file changed in the vault since the run started is a conflict and is never overwritten;
+   - a file changed in the vault since the run started (its size, modification time, change time or inode, then its hash) is a conflict and is never overwritten;
    - a timeout or a stopped run applies nothing.
    - Applied changes are the agent's changes: they show in the turn's Changes card with Undo. The answer lists what was written, refused and in conflict.
 4. **No vault approval anywhere.**
@@ -58,11 +58,11 @@ Chosen option: 3, decided by the maintainer on 2026-12-11.
    - **A run nobody can undo applies nothing.** A run with no Changes record to write into sees the whole vault, but its changes are discarded. That covers `writer run_python` from a plain terminal, and an agent Writer did not start. The answer says to run it from Writer's agent to apply changes.
    - **Copy-back reads only the layer.**
      - The clone's root is checked to be the same directory, not a link, before the scan.
-     - Every source file is opened with no link in any path component (macOS `O_NOFOLLOW_ANY`, Linux `openat2` `RESOLVE_NO_SYMLINKS`), and its size and hash come from that open file.
-     - The clone is moved out of the run's writable folder before it is compared, so a process the script left behind cannot change it.
+     - Every source file is opened with no link in any path component: a descriptor-relative walk, one `openat` with `O_NOFOLLOW` per component from the clone's root (the same on macOS and on every Linux kernel), and its size comes from that open file. The caps are judged on those sizes before any file is hashed, and each hash and read is bounded to the size that was accepted.
+     - The clone is moved out of the run's writable folder before it is compared, so a process the script left behind cannot reach it by path. A write through a descriptor it opened before the move may still change the bytes; the hash taken from the open file and checked again before the bytes are read refuses a changed file.
    - **The layer is decided once per vault and run, by the engine.** It is injected where lines are read and cards are built, so the card, the lines kept and the run always agree. A vault the machine cannot clone, such as another volume, falls back to the 2026-12-10 ` rw` rules with their card, and the answer names the real cause.
-   - **No project-wide approval for a run that can send the vault out.** Because of the whole-vault row, an online run on a machine with a layer is no longer covered by a project-wide "Always allow". At most it is allowed for the chat. Project grants made before this change stop applying to such runs.
-   - **A clone that fails during a run** (for example an iCloud file not downloaded), after the per-vault probe said the vault can be cloned, makes that run read-only. The answer names the cause.
+   - **No project-wide approval for a run that can send the vault out.** Because of the whole-vault row, an online run on a machine with a layer is no longer covered by a project-wide "Always allow". At most it is allowed for the chat. Project grants made before this change stop applying to such runs. A skill's own "Always allow" follows the same rule: a skill that reads the whole vault and uses the network is allowed once or for the chat, never for the project, and a trust of its files from before this change does not cover it.
+   - **A clone that fails during a run** (for example an iCloud file not downloaded), after the per-vault probe said the vault can be cloned, or a vault the run cannot look through for what it hides (an unreadable folder), makes that run read-only. The answer names the cause.
    - **Old `vault/...` paths:** a script that fails with `vault/` in its error gets a hint that scripts now start at the vault root.
 
 ### Non-goals

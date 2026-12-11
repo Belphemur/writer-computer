@@ -34,7 +34,7 @@ const DEPENDENCIES: Param = p(
     "dependencies",
     "packages, one per line, installed with uv before the run (numpy>=1.26); needs uv",
 );
-const FILES: Param = p("files", "folders of the user's home folder the script needs, one per line (the vault is not listed: the script starts at the VAULT ROOT, whatever folder your shell is in, and sees all of it as a private copy: open(\"Notes/x.csv\"), vault-relative like your own tools' paths, never ../; every change it makes is applied to the vault after it ends by itself, up to 200 files or 50 MiB, with no approval, and shows in the Changes card with Undo; hidden, secret and protected entries are invisible and never written). A line that starts with ~/ names a folder or one file of the user's home folder OUTSIDE the vault (~/.aws, ~/.aws/config); a vault file is never ~/. Ask for the narrowest path, read-only unless the tool must write (~/.aws/sso/cache rw). A vault ` rw` line is ignored, and the answer says so. Where the machine has no copy-on-write layer the answer says that instead: the script then still starts at the vault root but sees only the vault files and folders named here, read-only, and writes only paths named with ` rw` on a card. The script's temp folder (tempfile, $TMPDIR; not the literal /tmp) is private to it, never a grant. Writer shows a home folder on a card and the user approves every such run, or for this chat. Keys, tokens and passwords are secrets, not files: name them in secrets=");
+const FILES: Param = p("files", "folders of the user's home folder the script needs, one per line (the vault is not listed: the script starts at the VAULT ROOT, whatever folder your shell is in, and sees all of it as a private copy: open(\"Notes/x.csv\"), vault-relative like your own tools' paths, never ../; when Writer's agent runs it, every change it makes is applied to the vault after it ends by itself, up to 200 files or 50 MiB, with no approval, and shows in the Changes card with Undo; run from a plain terminal it sees the vault and applies nothing; hidden, secret and protected entries are invisible and never written). A line that starts with ~/ names a folder or one file of the user's home folder OUTSIDE the vault (~/.aws, ~/.aws/config); a vault file is never ~/. Ask for the narrowest path, read-only unless the tool must write (~/.aws/sso/cache rw). A vault ` rw` line is ignored, and the answer says so. Where the machine has no copy-on-write layer the answer says that instead: the script then still starts at the vault root but sees only the vault files and folders named here, read-only, and writes only paths named with ` rw` on a card. The script's temp folder (tempfile, $TMPDIR; not the literal /tmp) is private to it, never a grant. Writer shows a home folder on a card and the user approves every such run, or for this chat. Keys, tokens and passwords are secrets, not files: name them in secrets=");
 const TIMEOUT: Param = p(
     "timeout",
     "seconds the script may run, default 30, at most 300",
@@ -71,7 +71,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         ..cmd!(
             "run_python",
             "Python",
-            "Run a Python script in a sandbox and return its exit code, stdout and stderr: starts at the vault root with a private copy of the whole vault and applies its changes after it ends, no network unless online is set. Prefer it to shell commands for calculations and data work, and to curl for HTTP",
+            "Run a Python script in a sandbox and return its exit code, stdout and stderr: starts at the vault root with a private copy of the whole vault and, when Writer's agent runs it, applies its changes after it ends, no network unless online is set. Prefer it to shell commands for calculations and data work, and to curl for HTTP",
             PARAMS,
             FLAGS,
             NO_FORMATS,
@@ -272,10 +272,14 @@ fn run_python(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
         if let Some((ok, text)) = ask_skill_script(ctx, args)? {
             return render(ok, text);
         }
-        // every other run of an agent where the vault is copy-on-write is the app's too, with no
-        // card: what it changes reaches the chat's Changes record and Undo (ADR 2026-12-11)
-        if layer != pysandbox::Layer::Mounts {
-            return run_in_app(ctx, args, &[], online);
+        // every other run of Writer's own agent where the vault is copy-on-write is the app's too,
+        // with no card: what it changes reaches the chat's Changes record and Undo (ADR
+        // 2026-12-11). A tool server no Writer chat started (`writer mcp` on its own), no app, or a
+        // call too large for the app's socket runs here instead, and applies nothing
+        if layer != pysandbox::Layer::Mounts && writer_bound(ctx) {
+            if let Some(text) = from_app(send_run(ctx, args, &[], online)?, true)? {
+                return Ok(text);
+            }
         }
     }
     let request = Request {
@@ -423,29 +427,73 @@ pub(super) fn found_of(answer: &serde_json::Value) -> Option<(bool, String)> {
     ))
 }
 
+/// Is the process an agent Writer started for a chat (or a backend's session of one)? A tool server
+/// that nothing in Writer started has the agent's shape but no chat to record changes in.
+fn writer_bound(ctx: &Ctx) -> bool {
+    ctx.env
+        .mcp
+        .get()
+        .is_some_and(|a| a.chat.is_some() || a.session.is_some())
+}
+
+/// The call sent to the app (`python:run_online`), to run it or only to look.
+fn send_run(
+    ctx: &Ctx,
+    args: &Args,
+    names: &[String],
+    online: bool,
+) -> Result<Result<serde_json::Value, ClientError>, CliError> {
+    let call = app_call(ctx, args, names, online);
+    Ok(crate::cli::cmd_app::send(
+        ctx,
+        super::ipc::RUN_ONLINE,
+        Some(ctx.root()?),
+        call,
+    ))
+}
+
+const NOT_RUNNING: &str = "run_python was not run: an agent's run is approved, or recorded for Undo, and run by the Writer app, which is not running";
+const TOO_LARGE: &str = "run_python was not run: the script is larger than the 64 KiB one call to the Writer app can carry; keep the script small and read bigger data from a vault file";
+
+/// What the app's answer to a run comes to: its report (a failed script is a failed call), or, when
+/// `here` (an offline call that asks for nothing, so it can run where it is), `None` for an app that
+/// is not running or a call too large for its socket. A call that needs the app is told why it did
+/// not run, so nothing runs without the approval or the record it needs.
+pub(super) fn from_app(
+    sent: Result<serde_json::Value, ClientError>,
+    here: bool,
+) -> Result<Option<String>, CliError> {
+    match sent {
+        Ok(answer) => {
+            let text = answer
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            render(
+                answer.get("ok").and_then(serde_json::Value::as_bool) == Some(true),
+                text,
+            )
+            .map(Some)
+        }
+        Err(ClientError::NotRunning) if here => Ok(None),
+        Err(ClientError::NotRunning) => Err(CliError::fail(NOT_RUNNING)),
+        Err(ClientError::Remote(r)) if r.code == ErrorCode::TooLarge.as_str() => {
+            if here {
+                Ok(None)
+            } else {
+                Err(CliError::fail(TOO_LARGE))
+            }
+        }
+        Err(e) => Err(crate::cli::cmd_app::map_error(e)),
+    }
+}
+
 /// An online call of an agent runs in the running Writer app, never here: this process cannot read
 /// the Keychain and is never handed a value. It sends the call (script, dependencies, files, timeout,
 /// secret names) and gets back the scrubbed report. The app grants, shows the user what will run,
 /// reads the Keychain and runs the sandbox; without the user's approval of this exact call it
 /// answers at once that it is waiting, and nothing runs.
 fn run_in_app(ctx: &Ctx, args: &Args, names: &[String], online: bool) -> Result<String, CliError> {
-    let call = app_call(ctx, args, names, online);
-    let answer = match crate::cli::cmd_app::call_app(ctx, super::ipc::RUN_ONLINE, Some(ctx.root()?), call) {
-        Ok(a) => a,
-        Err(CliError::NotRunning) => {
-            return Err(CliError::fail(
-                "run_python was not run: an agent's run is approved, or recorded for Undo, and run by the Writer app, which is not running",
-            ))
-        }
-        Err(e) => return Err(e),
-    };
-    let text = answer
-        .get("text")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    render(
-        answer.get("ok").and_then(serde_json::Value::as_bool) == Some(true),
-        text,
-    )
+    from_app(send_run(ctx, args, names, online)?, false).map(Option::unwrap_or_default)
 }

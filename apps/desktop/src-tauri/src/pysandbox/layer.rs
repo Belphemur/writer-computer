@@ -109,7 +109,12 @@ pub fn start(
                 .iter()
                 .map(|d| if d.is_empty() { "/".into() } else { d.clone() })
                 .collect();
-            let shown = stage::mounts(root, &inputs)?;
+            let shown = match stage::mounts(root, &inputs) {
+                Ok(shown) => shown,
+                // a vault that cannot be looked through for what it hides cannot be shown: the run
+                // is read-only, with the cause, like a layer that could not be made
+                Err(e) => return Ok(Err(writeback::unscanned(&e.to_string()))),
+            };
             let id = work.dir.file_name().unwrap_or_default();
             let layer_dir = LayerDir::create(layers_base, id)?;
             let (mut overlays, mut uppers) = (Vec::new(), Vec::new());
