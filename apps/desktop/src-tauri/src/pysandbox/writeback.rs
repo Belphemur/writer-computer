@@ -347,6 +347,7 @@ pub struct WriteReport {
 
 /// Why a change outside the granted paths is thrown away, and what the agent does about it.
 /// Why a path was refused when the Changes card could not keep what it held.
+pub const SECRET_VALUE: &str = "contains a secret value";
 pub const NO_UNDO: &str = "its previous version could not be kept for Undo";
 pub const NOT_APPROVED: &str = "not approved for writing";
 pub const DISCARD_NOTE: &str = "Only the vault paths approved with ` rw` persist; every other change was discarded. To keep one, ask the user to approve that path for writing.";
@@ -489,7 +490,7 @@ impl WriteReport {
         }
         if !self.conflicts.is_empty() {
             out.push_str(&format!(
-                "conflict (changed in the vault since the run started, not overwritten): {}\n",
+                "conflict (changed in the vault since the run started, not overwritten; an editor, a sync tool or a change of the file's extended attributes counts as a change): {}\n",
                 listed(self.conflicts.iter().map(|c| clean(c)).collect())
             ));
         }
@@ -752,7 +753,16 @@ pub fn apply_with(
         report.nothing = Some(why);
         return report;
     }
-    commit(root, source, todo, before, after, will_write, &mut report);
+    commit(
+        root,
+        source,
+        todo,
+        before,
+        after,
+        will_write,
+        &|_| false,
+        &mut report,
+    );
     report
 }
 
@@ -768,6 +778,7 @@ pub fn finish(
     (changes, refused): LayerChanges,
     start: &dyn Fn(&str) -> Option<Meta>,
     will_write: &dyn Fn(&[String]) -> Vec<String>,
+    leaks: &dyn Fn(&[u8]) -> bool,
 ) -> WriteReport {
     let mut report = WriteReport::default();
     let todo = judge(root, grants, changes, refused, &mut report);
@@ -846,7 +857,16 @@ pub fn finish(
             after.insert(rel.clone(), Entry::File { len, hash });
         }
     }
-    commit(root, source, todo, &before, &after, will_write, &mut report);
+    commit(
+        root,
+        source,
+        todo,
+        &before,
+        &after,
+        will_write,
+        leaks,
+        &mut report,
+    );
     report
 }
 
@@ -894,6 +914,7 @@ fn now_of(abs: &Path) -> Option<String> {
 /// The conflict check and the writes of what is to be applied. Each write goes to the path as it is
 /// confined at that moment, never a link, and is judged again on the file as it is then, after the
 /// Changes card has taken its pre-images: an edit made in between is a conflict, not overwritten.
+#[allow(clippy::too_many_arguments)] // the copy-back's flat context, one line each
 fn commit(
     root: &Path,
     source: &dyn Fn(&str) -> Source,
@@ -901,6 +922,7 @@ fn commit(
     before: &Tree,
     after: &Tree,
     will_write: &dyn Fn(&[String]) -> Vec<String>,
+    leaks: &dyn Fn(&[u8]) -> bool,
     report: &mut WriteReport,
 ) {
     let hash_in = |t: &Tree, rel: &str| match t.get(rel) {
@@ -973,6 +995,12 @@ fn commit(
                 hash_in(after, &rel).as_ref(),
                 len_in(after, &rel),
             ) {
+                // a file that carries a value of one of the run's secrets is never written to the
+                // vault: the same forms stdout is scrubbed of
+                Some(b) if leaks(&b) => {
+                    report.refused.push((rel, SECRET_VALUE.into()));
+                    continue;
+                }
                 Some(b) => vault_ops::write_bytes_creating(&abs, &b),
                 None => {
                     report.refused.push((rel, CHANGED_UNDER.into()));
@@ -1286,6 +1314,7 @@ mod tests {
             tree_changes(layer, b).unwrap(),
             &|r| start.get(r).copied(),
             &|_| Vec::new(),
+            &|_| false,
         )
     }
 
@@ -1429,6 +1458,53 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "bbb");
     }
 
+    /// A file that carries a value of one of the run's secrets (in a form stdout would hide too) is
+    /// refused for that file alone, and the rest of the run is applied.
+    #[test]
+    fn a_file_carrying_a_secret_value_is_refused_and_the_others_are_written() {
+        let v = vault();
+        let (layer, b, start) = layer_of(&v, &[("Reports/a.md", "A"), ("Reports/b.md", "B")]);
+        fs::write(layer.join("Reports/a.md"), "token: sk-live-123456\n").unwrap();
+        fs::write(layer.join("Reports/b.md"), "fine").unwrap();
+        fs::write(
+            layer.join("Reports/c.md"),
+            "sk%2Dlive%2D123456 in percent form",
+        )
+        .unwrap();
+        let scrub = super::super::secrets::Scrubber::new(&[(
+            "API_KEY".to_string(),
+            "sk-live-123456".to_string(),
+        )]);
+        let source = |rel: &str| (layer.to_path_buf(), rel.to_string());
+        let r = finish(
+            &v.root,
+            &source,
+            &[dir("Reports")],
+            tree_changes(&layer, &b).unwrap(),
+            &|r| start.get(r).copied(),
+            &|_| Vec::new(),
+            &|bytes| scrub.contains(bytes),
+        );
+        assert!(
+            r.refused
+                .iter()
+                .any(|(p, why)| p == "Reports/a.md" && why == SECRET_VALUE),
+            "{}",
+            r.render()
+        );
+        assert_eq!(
+            fs::read_to_string(v.root.join("Reports/a.md")).unwrap(),
+            "a"
+        );
+        assert_eq!(
+            fs::read_to_string(v.root.join("Reports/b.md")).unwrap(),
+            "fine"
+        );
+        // the exact value only is certain; a derived shape the scrubber knows is caught too
+        assert!(scrub.contains(b"x sk-live-123456 y"));
+        assert!(!scrub.contains(b"nothing here"));
+    }
+
     #[test]
     fn a_link_planted_after_the_check_is_never_written_through() {
         let v = vault();
@@ -1449,6 +1525,7 @@ mod tests {
             tree_changes(&layer, &b).unwrap(),
             &|r| start.get(r).copied(),
             &plant,
+            &|_| false,
         );
         assert_eq!(fs::read_to_string(&target).unwrap(), "mine");
         assert!(
@@ -1586,6 +1663,7 @@ mod tests {
             tree_changes(&layer, &b).unwrap(),
             &|r| start.get(r).copied(),
             &edit,
+            &|_| false,
         );
         assert_eq!(r.conflicts, ["Reports/a.md"], "{r:?}");
         assert_eq!(
@@ -1753,6 +1831,7 @@ mod tests {
             ),
             &|_| None,
             &|_| Vec::new(),
+            &|_| false,
         );
         assert!(report.written.is_empty());
         assert_eq!(report.refused.len(), 2, "{report:?}");

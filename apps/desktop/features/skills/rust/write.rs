@@ -631,7 +631,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
         folders: kept,
         ..skill
     };
-    let vault_row = env.layered && (!skill.secrets.is_empty() || online);
+    let vault_row = trust::reads_vault_out(env.layered, !skill.secrets.is_empty(), online);
     if vault_row {
         folders.push(crate::pysandbox::grants::whole_vault_folder());
         folders.sort_by_key(crate::pysandbox::grants::Folder::key);

@@ -537,6 +537,16 @@ impl Scrubber {
         self.forms.is_empty()
     }
 
+    /// Does `hay` hold any form of any value (the exact one or a shape of it)? The same forms as
+    /// every other channel's scrubbing, so what stdout would hide a file is not allowed to carry.
+    pub fn contains(&self, hay: &[u8]) -> bool {
+        (0..hay.len()).any(|at| {
+            self.by_first[hay[at] as usize]
+                .iter()
+                .any(|&i| self.forms[i].match_at(hay, at).is_some())
+        })
+    }
+
     /// `text` with every form replaced by `[NAME]`. For a channel that is not a cut stream (an
     /// error, a file's text, a rendered table).
     pub fn text(&self, text: &str) -> String {

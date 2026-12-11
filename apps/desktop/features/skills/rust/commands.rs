@@ -86,6 +86,9 @@ pub async fn skills_inventory<R: Runtime>(
     blocking(move || {
         // one read of the allowances for every row
         let runs = allow.runs().unwrap_or_default();
+        // decided once for the page: the same decision a run is made on
+        let layered = crate::pysandbox::app_run::layer_of(None, data.clone(), &root)
+            != crate::pysandbox::Layer::Mounts;
         let bundle = data
             .as_deref()
             .and_then(crate::managed_skills::Bundle::open);
@@ -96,7 +99,7 @@ pub async fn skills_inventory<R: Runtime>(
             bundle.as_ref(),
             &owner_of::<R>,
             &|all, bundled| backend.skills().refusals(all, bundled),
-            &|skill| trust::status(&runs, &root, skill),
+            &|skill| trust::status(&runs, &root, skill, layered),
         )
         .map_err(AppError::Io)
     })

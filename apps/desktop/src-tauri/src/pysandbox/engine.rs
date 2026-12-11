@@ -43,6 +43,26 @@ pub fn settings_from_config(data_dir: &Path) -> Settings {
 /// What a vault's copy-on-write layer is on this machine, tried once per vault and sandbox.
 type Decided = std::sync::Mutex<std::collections::HashMap<(PathBuf, &'static str), Layer>>;
 
+/// How long a refused probe is remembered: a vault that can never get a layer (another volume, a
+/// file system with no overlays) does not run the probe, or start `bwrap`, on every run, while a
+/// passing state (a full disk) is tried again soon.
+const FAILURE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+type Failed = std::sync::Mutex<
+    std::collections::HashMap<(PathBuf, &'static str), (std::time::Instant, String)>,
+>;
+
+/// The cause of a probe that was refused less than [`FAILURE_TTL`] before `now`.
+fn failed_recently(
+    failed: &Failed,
+    key: &(PathBuf, &'static str),
+    now: std::time::Instant,
+) -> Option<String> {
+    let map = failed.lock().ok()?;
+    let (at, cause) = map.get(key)?;
+    (now.saturating_duration_since(*at) < FAILURE_TTL).then(|| cause.clone())
+}
+
 /// The one decision of the layer (ADR 2026-12-11, 6): what the sandbox offers, and only when `probe`
 /// says the machine can do it for this vault (the clone from the vault to the runs' folder, an
 /// overlay over the vault). With it, why not when the sandbox offered one and the probe refused: the
@@ -80,6 +100,10 @@ impl Engine {
         if let Some(l) = DECIDED.lock().ok().and_then(|m| m.get(&key).copied()) {
             return (l, None);
         }
+        static FAILED: std::sync::LazyLock<Failed> = std::sync::LazyLock::new(Default::default);
+        if let Some(cause) = failed_recently(&FAILED, &key, std::time::Instant::now()) {
+            return (Layer::Mounts, Some(cause));
+        }
         let base = self.data_dir.join("python");
         let (layer, cause) = decide_layer(offered, |l| {
             std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
@@ -89,12 +113,14 @@ impl Engine {
                 _ => super::stage::overlay_probe(self.sandbox.as_ref(), vault, &base),
             }
         });
-        // only a success is kept: a failure may be the machine's passing state (a full disk), and
-        // the next call asks again
+        // a success is kept for good; a failure for a minute only, for it may be the machine's
+        // passing state (a full disk)
         if layer != Layer::Mounts {
             if let Ok(mut m) = DECIDED.lock() {
                 m.insert(key, layer);
             }
+        } else if let (Some(cause), Ok(mut m)) = (&cause, FAILED.lock()) {
+            m.insert(key, (std::time::Instant::now(), cause.clone()));
         }
         (layer, cause)
     }
@@ -182,4 +208,29 @@ pub fn parse_timeout(text: Option<&str>) -> Result<std::time::Duration, String> 
             })?,
     };
     Ok(std::time::Duration::from_secs(secs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_refused_probe_is_remembered_for_a_minute_and_then_asked_again() {
+        let failed = Failed::default();
+        let key = (PathBuf::from("/vault"), "bwrap");
+        let t0 = Instant::now();
+        assert_eq!(failed_recently(&failed, &key, t0), None);
+        failed
+            .lock()
+            .unwrap()
+            .insert(key.clone(), (t0, "no overlays here".into()));
+        assert_eq!(
+            failed_recently(&failed, &key, t0 + Duration::from_secs(30)).as_deref(),
+            Some("no overlays here")
+        );
+        assert_eq!(failed_recently(&failed, &key, t0 + FAILURE_TTL), None);
+        let other = (PathBuf::from("/other"), "bwrap");
+        assert_eq!(failed_recently(&failed, &other, t0), None);
+    }
 }

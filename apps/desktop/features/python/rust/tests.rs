@@ -2333,7 +2333,7 @@ mod secrets {
         let out = execute_invocation(&inv, vault.path(), &env);
         assert_ne!(out.code, crate::cli::EXIT_OK);
         assert!(
-            out.stderr.contains("run by the Writer app"),
+            out.stderr.contains("need the app's approval"),
             "{}",
             out.stderr
         );
@@ -2342,9 +2342,9 @@ mod secrets {
 
     /// The routing line of `run_python`: with the network on, an agent's online call (the process
     /// knows its chat) is the app's to approve and run, and with the app not running nothing runs;
-    /// the same call from a plain shell (a person) runs where it is.
+    /// the same call from a plain shell (no chat) is no different.
     #[test]
-    fn an_agents_online_call_goes_to_the_app_and_a_persons_runs_locally() {
+    fn an_online_call_goes_to_the_app_with_a_chat_or_without_one() {
         if crate::platform::Os::current() != crate::platform::Os::MacOs {
             return; // the network is not available on Linux
         }
@@ -2385,18 +2385,64 @@ mod secrets {
         let (out, ran) = run(Some(agent));
         assert_ne!(out.code, crate::cli::EXIT_OK);
         assert!(
-            out.stderr.contains("run by the Writer app"),
+            out.stderr.contains("need the app's approval"),
             "{}",
             out.stderr
         );
         assert!(!ran, "an agent's online call never runs in this process");
-        // a person's shell has no chat to ask: it is not sent to the app
-        let (out, _) = run(None);
+        // no chat (a person's shell, or an agent that cleared its variables) is no way round: the
+        // network is the app's to approve for anyone, and nothing runs here
+        let (out, ran) = run(None);
+        assert_ne!(out.code, crate::cli::EXIT_OK);
         assert!(
-            !out.stderr.contains("run by the Writer app"),
+            out.stderr.contains("need the app's approval"),
             "{}",
             out.stderr
         );
+        assert!(!ran, "an online call never runs in this process");
+    }
+
+    /// With no chat and no app, a call that asks for the network, a folder outside the vault or a
+    /// secret is refused and never runs here; the same call offline in the vault alone still runs.
+    #[test]
+    fn a_call_with_no_chat_that_needs_the_apps_approval_is_refused_and_never_runs_here() {
+        let vault = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(data.path().join("config"), "agent.python.network = true\n").unwrap();
+        let marker = vault.path().join("ran-here");
+        let code = format!("code=open('{}', 'w')", marker.display());
+        for (what, extra) in [
+            ("online", "online"),
+            ("a home folder", "files=~/.kube"),
+            ("a secret", "secrets=JIRA_TOKEN"),
+        ] {
+            let env = Env {
+                app_data_dir: Some(data.path().to_path_buf()),
+                clipboard: Box::new(crate::cli::SystemClipboard),
+                utc_offset_minutes: 0,
+                launcher: Box::new(crate::writer_cli::SystemLauncher),
+                launch_wait: std::time::Duration::ZERO,
+                read_stdin: || Ok(String::new()),
+                mcp: std::sync::OnceLock::new(),
+            };
+            let argv = vec![
+                format!("vault={}", vault.path().display()),
+                "run_python".to_string(),
+                code.clone(),
+                extra.to_string(),
+            ];
+            let inv = crate::cli::args::parse(&argv).unwrap();
+            let out = execute_invocation(&inv, vault.path(), &env);
+            assert_ne!(out.code, crate::cli::EXIT_OK, "{what}: {}", out.stderr);
+            assert!(!marker.exists(), "{what} ran here");
+            // refused for the network setting on Linux, else for the app's approval: never run
+            assert!(
+                out.stderr.contains("need the app's approval")
+                    || out.stderr.contains("Network is not available"),
+                "{what}: {}",
+                out.stderr
+            );
+        }
     }
 
     /// What an offline call with no folder and no secret does when the app cannot take it: it runs
@@ -2455,7 +2501,7 @@ mod secrets {
         for agent in [AgentCall::default(), bound] {
             let out = run_cli(&["run_python", code], Some(agent.clone()));
             assert!(
-                !out.stderr.contains("run by the Writer app"),
+                !out.stderr.contains("need the app's approval"),
                 "{agent:?}: {}",
                 out.stderr
             );

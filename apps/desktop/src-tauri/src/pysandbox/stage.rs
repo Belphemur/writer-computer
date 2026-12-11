@@ -173,8 +173,22 @@ pub fn empty_dir(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+impl Staging {
+    fn take(&mut self) -> Result<(), Error> {
+        self.left = self.left.checked_sub(1).ok_or_else(|| {
+            Error::BadFile(
+                "the vault has too many entries (or links that repeat folders) to copy".into(),
+            )
+        })?;
+        Ok(())
+    }
+}
+
 /// What staging does: copy, or clone, and note what each source looked like.
 struct Staging {
+    /// How many more entries (files and folders) may be made: links that lead to the same folders by
+    /// many routes cannot make a staging walk without end, before any timeout can start.
+    left: usize,
     /// Where it goes and what each source was; `None`: a plain copy that records nothing.
     log: Option<CloneLog>,
 }
@@ -305,6 +319,7 @@ fn copy_entries(
         if !visible {
             continue;
         }
+        budget.take()?;
         let to = dst.join(entry.file_name());
         match found.kind {
             EntryKind::Dir => copy_dir(&found.real, &to, root, budget, chain, writable)?,
@@ -376,7 +391,20 @@ fn stage_paths(
     paths: &[(String, bool)],
     cow: bool,
 ) -> Result<(super::writeback::MetaTree, super::writeback::Baseline), Error> {
+    stage_paths_within(root, dest, paths, cow, MOUNT_ENTRIES)
+}
+
+/// [`stage_paths`] with at most `entries` files and folders made: more is an error, and the run
+/// goes on the fallback with that cause.
+fn stage_paths_within(
+    root: &Path,
+    dest: &Path,
+    paths: &[(String, bool)],
+    cow: bool,
+    entries: usize,
+) -> Result<(super::writeback::MetaTree, super::writeback::Baseline), Error> {
     let mut budget = Staging {
+        left: entries,
         log: Some(CloneLog {
             cow,
             dest: dest.to_path_buf(),
@@ -677,7 +705,10 @@ pub fn link_mounts(
             copy_file(
                 &m.real,
                 &vault_dir.join(&m.rel),
-                &mut Staging { log: None },
+                &mut Staging {
+                    left: MOUNT_ENTRIES,
+                    log: None,
+                },
                 false,
             )?;
         } else {
@@ -1040,5 +1071,52 @@ mod tests {
                 walked.files.keys().collect::<Vec<_>>()
             );
         }
+    }
+    /// Links that reach the same folders by many routes (a diamond, 12 levels) cannot make the walk
+    /// exponential: past the entry budget staging stops with an error, long before 2^12 copies.
+    #[cfg(unix)]
+    #[test]
+    fn a_diamond_of_links_stops_at_the_entry_budget() {
+        use std::os::unix::fs::symlink;
+        let (_d, root) = vault();
+        let levels = 12;
+        for i in 0..levels {
+            fs::create_dir_all(root.join(format!("L{i}"))).unwrap();
+        }
+        fs::create_dir_all(root.join(format!("L{levels}"))).unwrap();
+        fs::write(root.join(format!("L{levels}/leaf.md")), "x").unwrap();
+        for i in 0..levels {
+            for name in ["a", "b"] {
+                symlink(format!("../L{}", i + 1), root.join(format!("L{i}/{name}"))).unwrap();
+            }
+        }
+        let dest = tempfile::tempdir().unwrap();
+        let r = stage_paths_within(&root, dest.path(), &[(String::new(), true)], false, 500);
+        assert!(r.is_err(), "over the budget");
+        fn count(p: &Path) -> usize {
+            fs::read_dir(p)
+                .map(|d| {
+                    d.flatten()
+                        .map(|e| {
+                            1 + if e.path().is_dir() {
+                                count(&e.path())
+                            } else {
+                                0
+                            }
+                        })
+                        .sum()
+                })
+                .unwrap_or(0)
+        }
+        assert!(
+            count(dest.path()) < 1 << levels,
+            "far fewer than 2^12 entries"
+        );
+        // a vault within the budget stages whole
+        let (_d, root) = vault();
+        let dest = tempfile::tempdir().unwrap();
+        assert!(
+            stage_paths_within(&root, dest.path(), &[(String::new(), true)], false, 500).is_ok()
+        );
     }
 }

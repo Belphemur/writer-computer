@@ -258,12 +258,13 @@ fn run_python(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
     let layer = engine.layer_for(&ctx.root()?.canonicalize()?);
     let (grants, ignored_vault_lines) =
         pysandbox::grants::drop_vault_lines(grants, layer != pysandbox::Layer::Mounts);
-    // an online run of an agent is approved by the app, which runs it (a card, a ticket or the
-    // project's "Always allow", whatever the backend's permission mode), and so is any run that
-    // names secrets or a folder of the home folder; a person at a plain shell has no chat to ask
-    // and runs it here
+    // what leaves the vault's protection (the network, a folder outside the vault, a secret) is
+    // approved by the app, which runs it (a card, a ticket or the project's "Always allow", the
+    // native dialog), for anyone: this process never grants it by itself, so an agent that cleared
+    // its chat variables gains nothing (`cli::mod`, `AgentCall::from_vars`). A plain terminal keeps
+    // the offline vault-only run, which applies nothing
     let agent = ctx.env.mcp.get().is_some();
-    if !names.is_empty() || (agent && (online || !grants.is_empty())) {
+    if !names.is_empty() || online || !grants.is_empty() {
         return run_in_app(ctx, args, &names, online);
     }
     // a call of an agent that is a skill's script is `skill_run`'s, on every route (ADR
@@ -452,7 +453,7 @@ fn send_run(
     ))
 }
 
-const NOT_RUNNING: &str = "run_python was not run: an agent's run is approved, or recorded for Undo, and run by the Writer app, which is not running";
+const NOT_RUNNING: &str = "run_python was not run: run it from Writer: network, home folders and secrets need the app's approval, and the Writer app is not running";
 const TOO_LARGE: &str = "run_python was not run: the script is larger than the 64 KiB one call to the Writer app can carry; keep the script small and read bigger data from a vault file";
 
 /// What the app's answer to a run comes to: its report (a failed script is a failed call), or, when

@@ -1066,11 +1066,18 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             let apply = ctx.secrets.is_some_and(|a| a.records_changes()) || !layered;
             Some(
                 active
-                    .finish(&ctx.vault_root, &work, &write_grants, apply, &|paths| {
-                        ctx.secrets
-                            .map(|a| a.before_vault_writes(paths))
-                            .unwrap_or_default()
-                    })
+                    .finish(
+                        &ctx.vault_root,
+                        &work,
+                        &write_grants,
+                        apply,
+                        &|paths| {
+                            ctx.secrets
+                                .map(|a| a.before_vault_writes(paths))
+                                .unwrap_or_default()
+                        },
+                        &|bytes| scrub.contains(bytes),
+                    )
                     .scrubbed(&|t| scrub.text(t)),
             )
         } else {

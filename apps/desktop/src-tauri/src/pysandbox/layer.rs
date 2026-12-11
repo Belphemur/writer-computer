@@ -198,6 +198,7 @@ impl Active {
         grants: &[WriteGrant],
         apply: bool,
         will_write: &dyn Fn(&[String]) -> Vec<String>,
+        leaks: &dyn Fn(&[u8]) -> bool,
     ) -> WriteReport {
         let (changes, source, start) =
             match self.changes(work) {
@@ -226,6 +227,7 @@ impl Active {
             changes,
             &|rel| start.get(rel).copied(),
             will_write,
+            leaks,
         )
     }
 
