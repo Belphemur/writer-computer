@@ -2563,11 +2563,12 @@ fn memory_modes_set_the_spawn_argv_env_and_prompt() {
         }
         // the memory line of the Writer block only in `vault` mode, naming the right folder
         assert_eq!(
-            argv.contains("Durable memory for this vault"),
+            argv.contains("Memory: `.writer/memory/MEMORY.md` is this vault's index"),
             mode == AgentMemory::Vault && project.is_none()
         );
         assert_eq!(
-            argv.contains("save in this project's `.memory/` folder, also read the vault memory `../../.writer/memory/MEMORY.md`"),
+            argv.contains("Memory: `.memory/MEMORY.md` is this project's index")
+                && argv.contains("the vault's index `../../.writer/memory/MEMORY.md`"),
             mode == AgentMemory::Vault && project.is_some()
         );
         // the env: only `off` sets the CLI's switch; the others keep what the app had

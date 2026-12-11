@@ -21,8 +21,11 @@ use crate::cli::mcp;
 /// 250 (python's worst case is about 190) to make room for the one `writer` shell-fallback line,
 /// then to 960 and the block to 4200 when the skills feature's paragraph (about 700 characters,
 /// the longest, Python's about 250 beside it) was counted: the worst case rendered without
-/// guidance is 3217). A test fails above it: grow the block only by replacing text.
-pub const MAX_CHARS_MCP: usize = 4200;
+/// guidance is 3217. It went to 4400 when the memory line gained the index layout and the save
+/// loop: OpenCode has no memory engine of its own to know them, and the worst case with a
+/// 200-character memory path is 4355. A test fails above it: grow the block only by replacing
+/// text.
+pub const MAX_CHARS_MCP: usize = 4400;
 
 /// The shell route's budget: its note stands where the one "if a tool is missing" line stood and
 /// names every command of the registry in the first message, and the features say their sentences
@@ -176,10 +179,17 @@ const BASH_AFTER_SEARCH: &str = "{shell} only for what the index does not hold."
 const ORCHESTRATE_OPEN: &str = "Orchestrate by default: split the work into independent parts, run sub-agents in parallel (several {launch} in one message).";
 const ORCHESTRATE_CLOSE: &str = "Do it yourself only when very simple and fast: a single read, a one-line edit, a direct answer.";
 
-/// Memory (setting `agent.memory` = `vault`, `memory.rs`): one neutral line naming the folder, no
-/// vendor or tool name; how the backend stores it is the adapter's business. Only sent in
-/// `vault` mode, so `default` and `off` chats never hear of a folder.
-const MEMORY_SAVE: &str = "save only stable facts or preferences the user asks you to remember or corrects, never note contents or secrets.";
+/// Memory (setting `agent.memory` = `vault`, `memory.rs`): one neutral line naming the folder,
+/// how its index works and the save loop, no vendor or tool name. It states the layout because
+/// not every backend has a memory engine that knows it (`SPECs/opencode-backend-spec.md` U3: an
+/// OpenCode chat only has this line and its own file tools). Only sent in `vault` mode, so
+/// `default` and `off` chats never hear of a folder.
+const MEMORY_SAVE: &str = "Save only stable facts or preferences the user asks you to remember or corrects, one short note per fact {where}, linked from the index and updating an existing note rather than duplicating it; never note contents or secrets.";
+
+/// The save loop with the scope's folder named, so the layout is told once.
+fn save_tail(place: &str) -> String {
+    MEMORY_SAVE.replace("{where}", place)
+}
 
 /// Where this chat's memory is, for the block's memory line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,13 +207,16 @@ pub enum MemoryNote<'a> {
 fn memory_line(note: MemoryNote<'_>) -> String {
     match note {
         MemoryNote::Vault => format!(
-            "Durable memory for this vault is the Markdown folder `{}/`: read `{}` first; {MEMORY_SAVE}",
+            "Memory: `{}/{}` is this vault's index (one line per fact, linking its note); read it at chat start. {}",
             memory::VAULT_MEMORY_REL,
             memory::INDEX_FILE,
+            save_tail("in that folder"),
         ),
         MemoryNote::Project { vault_index } => format!(
-            "Memory: save in this project's `{}/` folder, also read the vault memory `{vault_index}`; {MEMORY_SAVE}",
+            "Memory: `{}/{}` is this project's index (one line per fact, linking its note); read it at chat start, and the vault's index `{vault_index}`. {}",
             memory::PROJECT_MEMORY_DIR,
+            memory::INDEX_FILE,
+            save_tail("in `.memory/`"),
         ),
     }
 }
@@ -529,7 +542,7 @@ Vault: Notes. Working at the vault root.
         let full = with(true, Some(&rr), Some(VAULT));
         let at = |needle: &str| full.find(needle).unwrap();
         assert!(at("Use Bash only") < at(text) && at(text) < at("Orchestrate by default"));
-        assert!(at("Orchestrate by default") < at("Durable memory"));
+        assert!(at("Orchestrate by default") < at("Memory: `.writer/memory/MEMORY.md`"));
         assert_eq!(full.matches(text).count(), 1);
     }
 
@@ -761,8 +774,8 @@ Vault: Notes. Working at the vault root.
     /// The longest project folder the budget is verified for (the names are clipped at NAME_MAX).
     const LONG_FOLDER: usize = 100;
 
-    const MEMORY_VAULT_LINE: &str = "- Durable memory for this vault is the Markdown folder `.writer/memory/`: read `MEMORY.md` first; save only stable facts or preferences the user asks you to remember or corrects, never note contents or secrets.\n";
-    const MEMORY_PROJECT_LINE: &str = "- Memory: save in this project's `.memory/` folder, also read the vault memory `../../.writer/memory/MEMORY.md`; save only stable facts or preferences the user asks you to remember or corrects, never note contents or secrets.\n";
+    const MEMORY_VAULT_LINE: &str = "- Memory: `.writer/memory/MEMORY.md` is this vault's index (one line per fact, linking its note); read it at chat start. Save only stable facts or preferences the user asks you to remember or corrects, one short note per fact in that folder, linked from the index and updating an existing note rather than duplicating it; never note contents or secrets.\n";
+    const MEMORY_PROJECT_LINE: &str = "- Memory: `.memory/MEMORY.md` is this project's index (one line per fact, linking its note); read it at chat start, and the vault's index `../../.writer/memory/MEMORY.md`. Save only stable facts or preferences the user asks you to remember or corrects, one short note per fact in `.memory/`, linked from the index and updating an existing note rather than duplicating it; never note contents or secrets.\n";
 
     /// One line per scope, after everything else; no line at all without a memory note.
     #[test]

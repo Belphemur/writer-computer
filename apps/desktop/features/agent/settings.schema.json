@@ -186,7 +186,7 @@
     {
       "key": "agent.memory",
       "label": "Agent memory",
-      "description": "Where the agent keeps what it remembers across chats. Vault: plain Markdown files in the vault (.writer/memory/ for the whole vault, <project>/.memory/ for a project), readable and editable by anyone with the vault. Default: Claude Code's own folder in your home directory. Off: no memory. Applies to chats started or resumed after the change.",
+      "description": "Where the agent keeps what it remembers across chats. Vault: plain Markdown files in the vault (.writer/memory/ for the whole vault, <project>/.memory/ for a project), readable and editable by anyone with the vault. Default: the agent program's own folder where it has one (Claude Code's folder in your home directory); OpenCode has no memory of its own, so Default gives OpenCode chats no memory. Off: no memory. Applies to chats started or resumed after the change.",
       "category": "Agent",
       "type": "enum",
       "options": ["vault", "default", "off"],
