@@ -27,6 +27,8 @@ export type EditorBodyMenuActionId =
 export interface EditorBodyMenuHandlers {
   onCut: () => void;
   onCopy: () => void;
+  /** The selection (or the whole note) as rich text, the Markdown as its plain-text fallback. */
+  onCopyRich?: () => void;
   onPaste: () => void;
   onSelectAll: () => void;
   onOpenLink?: () => void;
@@ -112,8 +114,15 @@ export function buildEditorBodyMenuItemsSpec(
   const items: MenuItemSpec[] = [
     { kind: "item", id: "cut", text: "Cut", action: handlers.onCut },
     { kind: "item", id: "copy", text: "Copy", action: handlers.onCopy },
-    { kind: "item", id: "paste", text: "Paste", action: handlers.onPaste },
   ];
+  if (handlers.onCopyRich)
+    items.push({
+      kind: "item",
+      id: "copy-rich",
+      text: "Copy as rich text",
+      action: handlers.onCopyRich,
+    });
+  items.push({ kind: "item", id: "paste", text: "Paste", action: handlers.onPaste });
 
   if (handlers.onRunCommand) {
     const run = handlers.onRunCommand;

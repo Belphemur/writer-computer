@@ -8,6 +8,7 @@
     "opener:allow-reveal-item-in-dir",
     "dialog:default",
     "clipboard-manager:allow-write-text",
+    "clipboard-manager:allow-write-html",
     "clipboard-manager:allow-read-text",
     "store:default",
     "core:window:allow-show",

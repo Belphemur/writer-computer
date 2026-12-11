@@ -105,6 +105,18 @@ describe("buildEditorBodyMenuItemsSpec", () => {
     expect(summary).toEqual(["cut", "copy", "paste", "---", "select-all"]);
   });
 
+  test("offers Copy as rich text right after Copy when it is handled", () => {
+    const handlers = { ...makeBodyHandlers(), onCopyRich: () => {} };
+    const spec = buildEditorBodyMenuItemsSpec(handlers, false);
+    const items = spec.flatMap((e) => (e.kind === "item" ? [`${e.id}:${e.text}`] : []));
+    expect(items.slice(0, 4)).toEqual([
+      "cut:Cut",
+      "copy:Copy",
+      "copy-rich:Copy as rich text",
+      "paste:Paste",
+    ]);
+  });
+
   test("appends link actions when hasLink is true", () => {
     const spec = buildEditorBodyMenuItemsSpec(makeBodyHandlers(), true);
     const summary = spec.map((e) =>

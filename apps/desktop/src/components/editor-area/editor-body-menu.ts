@@ -3,6 +3,7 @@ import type { Extension } from "@codemirror/state";
 import { writeText, readText } from "@tauri-apps/plugin-clipboard-manager";
 import { contributedMenuItems } from "@/lib/features/menus";
 import { logger } from "@/lib/logger";
+import { copyMarkdownAsRichText } from "@/lib/rich-copy";
 import {
   buildEditorBodyMenuItemsSpec,
   menuPointFromEvent,
@@ -45,6 +46,15 @@ export function editorBodyContextMenuExtension(
                 const { from, to } = view.state.selection.main;
                 if (from === to) return;
                 void writeText(view.state.sliceDoc(from, to));
+              },
+              onCopyRich: () => {
+                const { from, to } = view.state.selection.main;
+                const markdown =
+                  from === to ? view.state.doc.toString() : view.state.sliceDoc(from, to);
+                if (!markdown.trim()) return;
+                copyMarkdownAsRichText(markdown).catch((e: unknown) =>
+                  logger.warn("app", `copy as rich text failed: ${String(e)}`),
+                );
               },
               onPaste: () => {
                 void readText().then((text) => {
