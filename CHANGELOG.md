@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Agent pane: a sub-agent that Claude resumes with `SendMessage` now shows as a card of its own ("Resumed …"), with its steps and its report, even when it runs in a later turn or after Writer restarts. A message to a sub-agent that resumes nothing shows as "Messaged subagent".
 - Editor: right-click > Copy as rich text puts the selection (or the whole note when nothing is selected) on the clipboard as formatted text, for mail, docs and chat, with the Markdown as the plain-text fallback. Front matter and `%%comments%%` are left out, highlights stay highlighted, a callout becomes a quote with its title in bold, and links into the vault become their text: only web links and web images are kept.
 - Agent: Python the agent runs as code in its shell now runs in the sandbox in more cases: a variable the same command line set to a plain value is read (`f="Notes/x.md" && python3 - "$f" <<'EOF'`), and code given on standard input takes arguments as `sys.argv`. Anything Writer can't be sure of is still refused.
 - Editor: the top of a note no longer fades, so its title and properties are always fully readable, and a heading you jump to lands nearer the top. At the bottom of a note the text now fades out fully before the status bar, so the word count, zoom and language read on a clear background; other scrolling pages keep a thin 24px fade.
