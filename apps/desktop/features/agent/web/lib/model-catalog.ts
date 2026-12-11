@@ -108,6 +108,13 @@ export function catalogModel(id: string): CatalogModel | undefined {
   return CLAUDE_MODEL_CATALOG.find((m) => m.id === id);
 }
 
+/** Is `id` the alias `alias` or a model of its family (`sonnet` covers `claude-sonnet-5-5`)?
+ *  The one rule for "an alias runs this model", used by the chip and the enabled list. */
+export function aliasCovers(alias: string, id: string): boolean {
+  if (alias === id) return true;
+  return alias !== DEFAULT_MODEL_ID && catalogModel(alias)?.alias === true && id.includes(alias);
+}
+
 /** Normalised enabled list: strings only, valid ids, no duplicates, `default` always present. */
 export function normalizeEnabled(value: unknown): string[] {
   const list = Array.isArray(value) ? value : [...DEFAULT_ENABLED_MODELS];
@@ -197,6 +204,10 @@ export function enabledModelChoices(
   opts: { currentModel?: string | null; sessionModel?: string | null } = {},
 ): ModelChoice[] {
   const current = opts.currentModel ? modelSettingToId(opts.currentModel) : null;
+  // a chat restored from its note holds the id the CLI reported (`claude-sonnet-5-5`): an enabled
+  // alias of its family (`sonnet`) keeps it on, so the chip never calls it switched off
+  const enabled = normalizeEnabled(enabledSetting);
+  const on = (r: ModelRow) => r.enabled || enabled.some((a) => aliasCovers(a, r.id));
   return buildModelRows(enabledSetting, opts)
     .filter((r) => r.enabled || r.id === current)
     .map((r) => ({
@@ -204,6 +215,6 @@ export function enabledModelChoices(
       label: r.label,
       value: r.id === DEFAULT_MODEL_ID ? null : r.id,
       supportsEffort: r.effort,
-      ...(r.enabled ? {} : { off: true }),
+      ...(on(r) ? {} : { off: true }),
     }));
 }

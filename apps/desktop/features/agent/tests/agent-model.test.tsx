@@ -167,6 +167,26 @@ describe("the model chip", () => {
     expect(chip().textContent).not.toContain("off");
   });
 
+  it("a chat restored with the id its alias runs is not called off", () => {
+    // the note saved what the CLI reported; Settings enables the alias of its family
+    act(() =>
+      useSettingsStore.setState({
+        settings: { "agent.enabled-models": ["default", "sonnet"] },
+      } as never),
+    );
+    act(() =>
+      useAgentStore.setState((s) => ({
+        chatModels: { ...s.chatModels, [chatId()]: { model: "claude-sonnet-5-5", effort: null } },
+      })),
+    );
+    expect(chip().textContent).toContain("Sonnet 5.5");
+    expect(chip().textContent).not.toContain("off");
+    act(() =>
+      useSettingsStore.setState({ settings: { "agent.enabled-models": ["default"] } } as never),
+    );
+    expect(chip().textContent).toContain("Sonnet 5.5, off");
+  });
+
   it("switching while idle before the first message sets the next start, no live call", async () => {
     await choose(/^Opus$/);
     expect(setModel).not.toHaveBeenCalled();
