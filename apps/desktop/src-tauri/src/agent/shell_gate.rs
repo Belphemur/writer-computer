@@ -21,7 +21,13 @@
 //!    redirections and a here-document stay as the agent wrote them. `pip`, `uvx`, `-m pip` and
 //!    `uv pip` are denied ("Declare packages in run_python"), and so is Python Writer cannot read
 //!    (a `$(...)`, `eval`, a variable as the program, a function or loop body, an expanded
-//!    argument, a here-document the shell expands).
+//!    argument, a here-document the shell expands). Two readings make a call runnable that looks
+//!    dynamic: a variable assigned a literal earlier on the line reads as that literal
+//!    (`f="a.md" && python3 - "$f"`, [`super::shell_vars`], run once over the scanned segments
+//!    so every rule judges the value as a written word); and `python3 - a b <<'EOF'` becomes a
+//!    `run_python` whose code is the here-document and whose `sys.argv` is `["-", "a", "b"]`
+//!    ([`inline_stdin`], [`with_argv`], the wrapping `-c` shares; the operator, body and delimiter
+//!    line are taken out of the line). `python3 file.py arg` stays refused.
 //! 3. **Secrets**: Writer's IPC folder, the keychain tools, and the shell commands a feature
 //!    replaces (`GateCtx::denied`) are denied. Checked on every command of a line, so a rewrite
 //!    never carries one through.
@@ -1318,7 +1324,7 @@ fn unexpand_tildes(segments: &mut [Segment], whole: &str) {
 }
 
 /// The word `i` of `seg` as it is written in `whole`.
-fn raw_word<'a>(seg: &Segment, i: usize, whole: &'a str) -> &'a str {
+pub(super) fn raw_word<'a>(seg: &Segment, i: usize, whole: &'a str) -> &'a str {
     seg.spans
         .get(i)
         .and_then(|&(s, e)| whole.get(s..e))
@@ -1433,7 +1439,7 @@ fn word_in_ipc(word: &str, cwd: Option<&Path>, ctx: &Cx) -> bool {
 
 /// Words that open a part of a compound command; what follows is a command inside a loop, an
 /// `if` or a function body.
-const KEYWORDS: &[&str] = &[
+pub(super) const KEYWORDS: &[&str] = &[
     "do", "then", "else", "elif", "if", "while", "until", "!", "{", "}", "time", "for", "case",
     "select", "function",
     // fish's, skipped in every shell: a word that is no keyword there only makes the gate stricter
@@ -1482,7 +1488,7 @@ struct SkillRun {
 }
 
 /// The first word index of the command: past assignments.
-fn first_command(seg: &Segment) -> usize {
+pub(super) fn first_command(seg: &Segment) -> usize {
     seg.words
         .iter()
         .take_while(|w| super::bash_rules::is_assignment(w))
@@ -1768,46 +1774,65 @@ fn declared_packages(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The `code=` parameter (and the others) of a rewritten `run_python`, or the refusal.
-fn python_params(call: &PyCall, cwd: Option<&Path>, ctx: &Cx) -> Result<Vec<String>, Decision> {
+/// `code` run with `sys.argv = [arg0, args...]`: through `exec(compile(...))`, so its line numbers
+/// stay its own and a `from __future__` import stays first in it. Python's own `-c code args` and
+/// `- args` (standard input) set `arg0` to `-c` and `-`.
+fn with_argv(arg0: &str, args: &[String], code: &str) -> String {
+    let json = |s: &str| serde_json::to_string(s).expect("a string is JSON");
+    let argv: Vec<String> = std::iter::once(arg0)
+        .chain(args.iter().map(String::as_str))
+        .map(json)
+        .collect();
+    format!(
+        "import sys\nsys.argv = [{}]\nexec(compile({}, \"<string>\", \"exec\"))\n",
+        argv.join(", "),
+        json(code)
+    )
+}
+
+/// The `code=` parameter that carries Python's text. A text the CLI would read as stdin (`-`) or
+/// a vault file (`@x.py`) gets a first line break: it is Python's own text again, and Python
+/// ignores it.
+fn code_param(mut code: String) -> String {
+    if crate::cli::verbatim_reference(&code).is_some() {
+        code.insert(0, '\n');
+    }
+    format!("code={}", quote(&code))
+}
+
+/// The `code=` parameter (and the others) of a rewritten `run_python`, or the refusal. `inline`
+/// is the here-document that feeds `python3 - args` ([`inline_stdin`]).
+fn python_params(
+    call: &PyCall,
+    inline: Option<&str>,
+    cwd: Option<&Path>,
+    ctx: &Cx,
+) -> Result<Vec<String>, Decision> {
     let refuse = |reason: &str| Decision::deny(reason, Some(Redirect::RunPython));
     let unreadable = || Unreadable::Script.python();
     let mut params = Vec::new();
+    // the text that is run with the call's arguments as `sys.argv`
+    let with_args = |arg0: &str, text: &str| {
+        if text.trim().is_empty() {
+            return Err(unreadable());
+        }
+        Ok(code_param(if call.args.is_empty() {
+            text.to_string()
+        } else {
+            with_argv(arg0, &call.args, text)
+        }))
+    };
     match &call.code {
-        Code::Stdin => {
-            if !call.args.is_empty() {
+        Code::Stdin if call.args.is_empty() => params.push("code=-".to_string()),
+        Code::Stdin => match inline {
+            Some(text) => params.push(with_args("-", text)?),
+            None => {
                 return Err(refuse(
                     "run_python takes no arguments: put them in the code",
-                ));
+                ))
             }
-            params.push("code=-".to_string());
-        }
-        Code::Text(text) => {
-            if text.trim().is_empty() {
-                return Err(unreadable());
-            }
-            let mut code = text.clone();
-            if !call.args.is_empty() {
-                // the code runs through `exec(compile(...))`: its line numbers stay its own and a
-                // `from __future__` import stays first in it
-                let json = |s: &str| serde_json::to_string(s).expect("a string is JSON");
-                let argv: Vec<String> = std::iter::once("-c")
-                    .chain(call.args.iter().map(String::as_str))
-                    .map(json)
-                    .collect();
-                code = format!(
-                    "import sys\nsys.argv = [{}]\nexec(compile({}, \"<string>\", \"exec\"))\n",
-                    argv.join(", "),
-                    json(&code)
-                );
-            }
-            // a text the CLI would read as stdin (`-`) or a vault file (`@x.py`) gets a first
-            // line break: it is Python's own text again, and Python ignores it
-            if crate::cli::verbatim_reference(&code).is_some() {
-                code.insert(0, '\n');
-            }
-            params.push(format!("code={}", quote(&code)));
-        }
+        },
+        Code::Text(text) => params.push(with_args("-c", text)?),
         Code::File(file) => {
             if !call.args.is_empty() {
                 return Err(refuse(
@@ -2235,6 +2260,47 @@ fn interpreter_on_skill(
     }
 }
 
+/// The here-document that is the only standard input of `seg` (`python3 - a b <<'EOF'`): its text
+/// as Python reads it, and the edits that take the operator and the body with its delimiter line
+/// out of the line (the rest of the opening line stays as the agent wrote it). `None` when the
+/// segment has no here-document, two, or another input beside it.
+fn inline_stdin(seg: &Segment, whole: &str) -> Option<(String, Vec<Edit>)> {
+    let mut docs = seg.redirects.iter().filter(|r| r.heredoc.is_some());
+    let op = docs.next()?;
+    if docs.next().is_some()
+        || seg.redirects.iter().any(|r| {
+            r.heredoc.is_none() && whole.get(r.start..r.end).is_none_or(|t| t.contains('<'))
+        })
+    {
+        return None;
+    }
+    let doc = op.heredoc.as_ref()?;
+    let body = whole.get(doc.body.0..doc.body.1)?;
+    let text = if doc.strip_tabs {
+        body.split_inclusive('\n')
+            .map(|l| l.trim_start_matches('\t'))
+            .collect()
+    } else {
+        body.to_string()
+    };
+    // the operator, with the blanks before it
+    let from = whole[..op.start].trim_end_matches([' ', '\t']).len();
+    // the body and the delimiter line after it; a delimiter that ends the text takes the line
+    // break before the body instead, so the line does not end in a new one
+    let delimiter_end = whole[doc.body.1..].find('\n').map(|i| doc.body.1 + i + 1);
+    let taken = match delimiter_end {
+        Some(end) => (doc.body.0, end),
+        None => (doc.body.0 - 1, whole.len()),
+    };
+    Some((
+        text,
+        vec![
+            (from, op.end, String::new()),
+            (taken.0, taken.1, String::new()),
+        ],
+    ))
+}
+
 fn python_part(
     seg: &Segment,
     call: PyCall,
@@ -2274,12 +2340,22 @@ fn python_part(
     if seg.redirects.iter().any(|r| r.live) {
         return Part::Deny(Unreadable::Expansion.python());
     }
-    let params = match python_params(&call, cwd, ctx) {
+    // `python3 - a b <<'EOF'`: the here-document becomes the code, which `code=-` could not run
+    // with arguments
+    let inline = match call.code {
+        Code::Stdin if !call.args.is_empty() => inline_stdin(seg, whole),
+        _ => None,
+    };
+    let params = match python_params(&call, inline.as_ref().map(|i| i.0.as_str()), cwd, ctx) {
         Ok(p) => p,
         Err(d) => return Part::Deny(d),
     };
+    let mut edits = replace_words(seg, 0, seg.words.len(), run_python_command(ctx, &params));
+    if let Some((_, taken)) = inline {
+        edits.extend(taken);
+    }
     Part::Python {
-        edits: replace_words(seg, 0, seg.words.len(), run_python_command(ctx, &params)),
+        edits,
         note: note_python(ctx),
         rest: writes_files(seg, whole),
     }
@@ -2369,7 +2445,7 @@ fn after_cd(seg: &Segment, cwd: Option<&Path>, ctx: &Cx) -> Option<PathBuf> {
 
 /// The word that is the program of a segment: past assignments, the plain wrappers, `env` (and its
 /// assignments) and the keywords of a compound command.
-fn program_index(seg: &Segment) -> usize {
+pub(super) fn program_index(seg: &Segment) -> usize {
     let words = &seg.words;
     let mut p = first_command(seg);
     while let Some(w) = words.get(p) {
@@ -2392,8 +2468,8 @@ fn program_index(seg: &Segment) -> usize {
     p.min(words.len())
 }
 
-/// The segment's own text in the line (words and redirections), for the read-only check.
-fn segment_text<'a>(seg: &Segment, whole: &'a str) -> Option<&'a str> {
+/// The byte range of the segment's own text in the line (words and redirections).
+fn segment_range(seg: &Segment) -> Option<(usize, usize)> {
     let starts = seg
         .spans
         .iter()
@@ -2404,7 +2480,21 @@ fn segment_text<'a>(seg: &Segment, whole: &'a str) -> Option<&'a str> {
         .iter()
         .map(|s| s.1)
         .chain(seg.redirects.iter().map(|r| r.end));
-    Some(&whole[starts.min()?..ends.max()?])
+    Some((starts.min()?, ends.max()?))
+}
+
+/// The segment's own text in the line (words and redirections), for the read-only check.
+fn segment_text<'a>(seg: &Segment, whole: &'a str) -> Option<&'a str> {
+    let (from, to) = segment_range(seg)?;
+    whole.get(from..to)
+}
+
+/// What the line holds between two segments: the operator (`&&`, `|`, `;`), spaces, a comment, or
+/// the line break that ends a here-document's opening line.
+pub(super) fn between<'a>(prev: &Segment, next: &Segment, whole: &'a str) -> Option<&'a str> {
+    let (_, from) = segment_range(prev)?;
+    let (to, _) = segment_range(next)?;
+    whole.get(from..to)
 }
 
 /// Does the text name `program` as a word (a command the line may run inside an expansion)?
@@ -2478,6 +2568,8 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
     };
     let mut segments = segments;
     unexpand_tildes(&mut segments, command);
+    // a variable the line assigned a literal reads as that literal (`shell_vars`)
+    let segments = super::shell_vars::resolve_literals(segments, command);
     let mut at: Option<PathBuf> = Some(cwd.to_path_buf());
     let mut edits: Vec<Edit> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
@@ -2657,12 +2749,7 @@ fn judge(command: &str, ctx: &Cx, cwd: &Path, depth: usize) -> Verdict {
 
 /// Is `next` the command a pipe from `prev` feeds (`prev | next`, `prev |& next`)?
 fn piped(prev: &Segment, next: &Segment, whole: &str) -> bool {
-    let (Some(p), Some(n)) = (segment_text(prev, whole), segment_text(next, whole)) else {
-        return false;
-    };
-    let from = p.as_ptr() as usize - whole.as_ptr() as usize + p.len();
-    let to = n.as_ptr() as usize - whole.as_ptr() as usize;
-    from <= to && matches!(whole[from..to].trim(), "|" | "|&")
+    between(prev, next, whole).is_some_and(|t| matches!(t.trim(), "|" | "|&"))
 }
 
 #[cfg(test)]

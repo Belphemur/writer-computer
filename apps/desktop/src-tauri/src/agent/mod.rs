@@ -51,6 +51,7 @@ pub(crate) mod runner_tests;
 pub mod session;
 pub mod shell_gate;
 pub mod shell_readonly;
+pub mod shell_vars;
 pub mod shell_writer;
 pub mod skills;
 pub mod skills_wiring;

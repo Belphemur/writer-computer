@@ -2275,7 +2275,8 @@
       "input": "D=.agents/skills/x; cd $D && ./scripts/run.py",
       "expect": {
         "kind": "deny",
-        "reason": "Writer can't read this command line (a cd to a place it cannot follow); run the command directly with plain arguments"
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
+        "redirect": "skill_run"
       }
     },
     {
@@ -3436,6 +3437,229 @@
       "input": "/h/Library/Application\\ Support/computer.writer.app/bin/../bin/writer run_python code=- < .agents/skills/x/scripts/run.py",
       "expect": {
         "kind": "ask"
+      }
+    },
+    {
+      "name": "vars: the self-reflection call, a literal path in a variable and arguments to a here-document",
+      "input": "cd /v && f=\"Management/Tasks/2026/11/W47/TASK - Do my self-reflection.md\" && python3 - \"$f\" <<'EOF'\nimport sys\np=sys.argv[1]; s=open(p).read()\ns=s.replace(\"status: in-progress\",\"status: done\",1)\nopen(p,\"w\").write(s)\nEOF",
+      "expect": {
+        "kind": "rewrite",
+        "command": "cd /v && f=\"Management/Tasks/2026/11/W47/TASK - Do my self-reflection.md\" && writer run_python online=true code='import sys\nsys.argv = [\"-\", \"Management/Tasks/2026/11/W47/TASK - Do my self-reflection.md\"]\nexec(compile(\"import sys\\np=sys.argv[1]; s=open(p).read()\\ns=s.replace(\\\"status: in-progress\\\",\\\"status: done\\\",1)\\nopen(p,\\\"w\\\").write(s)\\n\", \"<string>\", \"exec\"))\n'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
+        "rest": "ask"
+      }
+    },
+    {
+      "name": "vars: the same line with the path written in place",
+      "input": "cd /v && python3 - 'Management/Tasks/2026/11/W47/TASK - Do my self-reflection.md' <<'EOF'\nimport sys\np=sys.argv[1]; s=open(p).read()\ns=s.replace(\"status: in-progress\",\"status: done\",1)\nopen(p,\"w\").write(s)\nEOF",
+      "expect": {
+        "kind": "rewrite",
+        "command": "cd /v && writer run_python online=true code='import sys\nsys.argv = [\"-\", \"Management/Tasks/2026/11/W47/TASK - Do my self-reflection.md\"]\nexec(compile(\"import sys\\np=sys.argv[1]; s=open(p).read()\\ns=s.replace(\\\"status: in-progress\\\",\\\"status: done\\\",1)\\nopen(p,\\\"w\\\").write(s)\\n\", \"<string>\", \"exec\"))\n'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
+        "rest": "allow"
+      }
+    },
+    {
+      "name": "vars: python3 - a b with a here-document builds argv",
+      "input": "python3 - a 'b c' <<'EOF'\nimport sys\np=sys.argv[1]; s=open(p).read()\ns=s.replace(\"status: in-progress\",\"status: done\",1)\nopen(p,\"w\").write(s)\nEOF",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='import sys\nsys.argv = [\"-\", \"a\", \"b c\"]\nexec(compile(\"import sys\\np=sys.argv[1]; s=open(p).read()\\ns=s.replace(\\\"status: in-progress\\\",\\\"status: done\\\",1)\\nopen(p,\\\"w\\\").write(s)\\n\", \"<string>\", \"exec\"))\n'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
+        "rest": "allow"
+      }
+    },
+    {
+      "name": "vars: python3 - a b <<- strips the tabs and keeps the rest of the line",
+      "input": "python3 - a <<-'EOF' 2>&1 || echo FAIL\n\tprint(1)\n\tEOF\necho after",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='import sys\nsys.argv = [\"-\", \"a\"]\nexec(compile(\"print(1)\\n\", \"<string>\", \"exec\"))\n' 2>&1 || echo FAIL\necho after",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
+        "rest": "allow"
+      }
+    },
+    {
+      "name": "vars: python3 - a b with a here-document and no trailing line break",
+      "input": "python3 - a <<'EOF'\nprint(1)\nEOF",
+      "expect": {
+        "kind": "rewrite",
+        "command": "writer run_python online=true code='import sys\nsys.argv = [\"-\", \"a\"]\nexec(compile(\"print(1)\\n\", \"<string>\", \"exec\"))\n'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
+        "rest": "allow"
+      }
+    },
+    {
+      "name": "vars: arguments to standard input from a pipe stay refused",
+      "input": "echo hi | python3 - a",
+      "expect": {
+        "kind": "deny",
+        "reason": "run_python takes no arguments: put them in the code",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "vars: arguments to standard input from a file stay refused",
+      "input": "python3 - a < notes/x.py",
+      "expect": {
+        "kind": "deny",
+        "reason": "run_python takes no arguments: put them in the code",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "vars: two here-documents stay refused",
+      "input": "python3 - a <<'A' <<'B'\nprint(1)\nA\nprint(2)\nB",
+      "expect": {
+        "kind": "deny",
+        "reason": "run_python takes no arguments: put them in the code",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "vars: an expanding here-document with arguments is still refused",
+      "input": "python3 - a <<EOF\nprint('$HOME')\nEOF",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; Writer can't read this command line (a variable, glob or brace where the command is built)",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "vars: a variable assigned from a command substitution is refused",
+      "input": "f=$(pwd) && python3 - \"$f\" <<'EOF'\nprint(1)\nEOF",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; Writer can't read this command line (a `( ... )` group, a `$( ... )` substitution or a backtick)",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "vars: a variable assigned from another variable is refused",
+      "input": "g=a; f=$g && python3 -c 'print(1)' \"$f\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; Writer can't read this command line (a variable, glob or brace where the command is built)",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "vars: an unknown variable is refused",
+      "input": "python3 -c 'print(1)' \"$f\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; Writer can't read this command line (a variable, glob or brace where the command is built)",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "vars: an assignment after the python command is not used",
+      "input": "python3 -c 'print(1)' \"$f\"; f=notes/a.md",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; Writer can't read this command line (a variable, glob or brace where the command is built)",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "vars: a reassignment takes the latest literal",
+      "input": "f=notes/a.md && f=notes/b.md && python3 -c 'print(1)' \"$f\"",
+      "expect": {
+        "kind": "rewrite",
+        "command": "f=notes/a.md && f=notes/b.md && writer run_python online=true code='import sys\nsys.argv = [\"-c\", \"notes/b.md\"]\nexec(compile(\"print(1)\", \"<string>\", \"exec\"))\n'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
+        "rest": "ask"
+      }
+    },
+    {
+      "name": "vars: an assignment in an || branch is not used",
+      "input": "false || f=notes/a.md && python3 -c 'print(1)' \"$f\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; Writer can't read this command line (a variable, glob or brace where the command is built)",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "vars: an assignment in a pipe is not used",
+      "input": "echo | f=notes/a.md; python3 -c 'print(1)' \"$f\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; Writer can't read this command line (a variable, glob or brace where the command is built)",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "vars: an assignment before an && that a ; follows is not used",
+      "input": "cd notes && f=a.md; python3 -c 'print(1)' \"$f\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; Writer can't read this command line (a variable, glob or brace where the command is built)",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "vars: an export is not read",
+      "input": "export f=notes/a.md && python3 -c 'print(1)' \"$f\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; Writer can't read this command line (a variable, glob or brace where the command is built)",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "vars: a variable as the script path with arguments stays refused (a script takes none)",
+      "input": "s=notes/run.py && python3 \"$s\" x",
+      "expect": {
+        "kind": "deny",
+        "reason": "run_python takes no arguments: put them in the code",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "vars: a variable as the script path of a skill is that skill's rule",
+      "input": "s=.agents/skills/x/scripts/run.py && python3 \"$s\" a",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run skill scripts with skill_run (skill: x, script: scripts/run.py); the shell refuses them",
+        "redirect": "skill_run"
+      }
+    },
+    {
+      "name": "vars: a variable that names the secrets folder is refused like the literal",
+      "input": "f=\"/h/Library/Application Support/computer.writer.app/ipc\" && python3 -c 'print(1)' \"$f\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "vars: an unquoted variable with a blank in it is refused",
+      "input": "f='a b' && python3 -c 'print(1)' $f",
+      "expect": {
+        "kind": "deny",
+        "reason": "Run Python with run_python; Writer can't read this command line (a variable, glob or brace where the command is built)",
+        "redirect": "run_python"
+      }
+    },
+    {
+      "name": "vars: a quoted variable with a blank in it is one argument",
+      "input": "f='a b' && python3 -c 'print(1)' \"$f\"",
+      "expect": {
+        "kind": "rewrite",
+        "command": "f='a b' && writer run_python online=true code='import sys\nsys.argv = [\"-c\", \"a b\"]\nexec(compile(\"print(1)\", \"<string>\", \"exec\"))\n'",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
+        "rest": "ask"
+      }
+    },
+    {
+      "name": "vars: a variable as the script path",
+      "input": "s=notes/run.py && python3 \"$s\"",
+      "expect": {
+        "kind": "rewrite",
+        "command": "s=notes/run.py && writer run_python online=true code=@notes/run.py",
+        "note": "Ran in Writer's Python sandbox (online, asked in the app). The script runs from the vault root, not from the folder you were in: use vault-relative paths.",
+        "rest": "ask"
       }
     }
   ]

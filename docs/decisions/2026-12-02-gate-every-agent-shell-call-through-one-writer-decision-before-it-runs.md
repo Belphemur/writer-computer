@@ -248,3 +248,26 @@ Decision:
 - **Revisit** if a socket command that does more than the list above is ever served on the token alone: secrets, an approval without a card, a write outside the vault other than `excalidraw:preview`'s render of a vault drawing into the OS temp folder (accepted here), or a change that is not recoverable. Such a command must be chat-bound instead.
 
 The glob follow-up branch (`shell-gate-globs`) is dropped. From it only the `same_path` launcher comparison lands, because it fixes a regression PR #42 introduced: `bin//writer` and `bin/./writer` lost the `skill_run` redirect for a skill file on stdin. The vectors are `launcher: a doubled separator is the launcher`, `launcher: an interior . is the launcher` and `launcher: not the launcher: .. is never normalised`.
+
+## Addendum (2026-12-11, decided with the maintainer): Python given as code runs, with a literal variable and its arguments
+
+The maintainer: "if python is called without making a script, just with giving code we should be able to run it too." The trigger was a call the gate refused for two reasons:
+
+```sh
+cd <vault> && f="Management/Tasks/…/TASK - Do my self-reflection.md" && python3 - "$f" <<'EOF'
+…
+EOF
+```
+
+- **A variable set to a literal earlier on the line is read.** In one command line, an assignment `NAME=<literal>`, standing as its own command of an `&&` or `;` list before the Python command, makes a later `$NAME`, `"$NAME"` or `${NAME}` resolve to that literal. Order matters, and the latest assignment wins. The value then goes through every check a literal word gets (secret, skill and data folders, quoting).
+- **Everything the gate cannot be sure of stays refused, as before:**
+  - an unknown variable;
+  - an assignment from `$(...)` or from another variable;
+  - an assignment in a pipe, a subshell, a function, a conditional or an `||` branch;
+  - arrays and `$@`.
+    The text gate still never guesses a value.
+- **Code on standard input takes arguments.** `python3 - a b <<'EOF'`, a single-quoted here-document the shell does not expand, becomes one `run_python` whose code is the here-document's text and whose `sys.argv` is `["-", "a", "b"]`. It uses the same wrapping as `python3 -c CODE args`. Without arguments, `python3 - <<'EOF'` keeps `code=-`.
+- **No working-folder handling.** A `cd` before the call is not read into the run. Since ADR 2026-12-11 (`let-scripts-change-the-whole-vault-through-copy-on-write-without-approval`), every run starts at its copy of the vault root, so the agent's vault-relative paths work as written.
+- **Nothing else changes.** The approvals, the sandbox and the rule that network, home folders and secrets need the app's card are untouched. The line's other commands are judged as before.
+- **Pinned by** `shared/shell-gate-vectors.json`. It covers the failing call above, the refused forms listed here, and arguments to here-document code. Spec: `SPECs/agent-python-sandbox-spec.md`, the shell route.
+- **The assignment itself still asks (decided in auto mode, review).** In `cd X && f=… && python3 …` the Python part is rewritten, but the bare `f=…` command is not read-only today, so the rest of the line still shows its approval card. Allowing an assignment without a card needs a list of names that are always safe to set: it must refuse `PATH`, zsh's `path`, `LD_*`, `DYLD_*`, `PYTHON*` and the like. That is a security choice left to the maintainer.
