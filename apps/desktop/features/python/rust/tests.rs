@@ -2065,6 +2065,9 @@ mod secrets {
             if code.contains("FOUND") {
                 return Ok(json!({"found": true, "ok": false, "text": "the app refused it"}));
             }
+            if code.contains("APP-RUNS-IT") {
+                return Ok(json!({"ok": true, "text": "the app ran it"}));
+            }
             Ok(json!({"found": false}))
         })
     }
@@ -2136,6 +2139,34 @@ mod secrets {
             .unwrap()
             .iter()
             .any(|c| c.contains("offline-asks")));
+    }
+
+    /// Where the vault is copy-on-write, a Writer chat's offline run is one request to the app
+    /// (which looks for a skill's script itself), not a lookup and then a run: a plugin call's
+    /// registration is spent once.
+    #[test]
+    fn a_layered_offline_agent_run_is_one_request_to_the_app() {
+        let (out, ran) = agent_run_against_app(|m| {
+            format!("open('{}', 'w')  # APP-RUNS-IT one-request", m.display())
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let layered = crate::pysandbox::Engine::system(data.path().to_path_buf())
+            .unwrap()
+            .layer_for(&dir.path().canonicalize().unwrap())
+            != crate::pysandbox::Layer::Mounts;
+        let seen = SEEN
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.contains("one-request"))
+            .count();
+        if layered {
+            assert_eq!(out.code, crate::cli::EXIT_OK, "{}", out.stderr);
+            assert!(out.stdout.contains("the app ran it"), "{}", out.stdout);
+            assert!(!ran);
+            assert_eq!(seen, 1, "one request, no separate look");
+        }
     }
 
     /// A request too large for the socket (by its code, not its text) is asked again as the

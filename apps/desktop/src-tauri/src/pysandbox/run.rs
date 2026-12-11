@@ -1131,12 +1131,12 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             notes: {
                 let mut notes = Vec::new();
                 if degraded.is_none() && !ignored.is_empty() {
-                    notes.push(super::writeback::ignored_note(&ignored));
+                    notes.push(scrub.text(&super::writeback::ignored_note(&ignored)));
                 }
                 // the vault could not be given a layer on this machine (the probe said so): the
                 // older rules applied, and the real cause is named
                 if let (false, Some(cause)) = (layered, &ctx.layer_cause) {
-                    notes.push(super::writeback::older_rules_note(cause));
+                    notes.push(scrub.text(&super::writeback::older_rules_note(cause)));
                 }
                 notes
             },

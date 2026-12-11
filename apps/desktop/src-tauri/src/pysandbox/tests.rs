@@ -1007,6 +1007,37 @@ mod fake {
         );
     }
 
+    /// A note of the report (the ignored ` rw` lines) goes through the same scrub as the streams:
+    /// a line that carries a granted value is shown as `[NAME]`.
+    #[test]
+    fn a_note_naming_a_secret_value_is_scrubbed() {
+        let rig = Rig::new();
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let approver = Approves::default();
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.secrets = Some(&approver);
+        let r = run(
+            &ctx,
+            &Request {
+                ignored_vault_lines: vec![format!("notes/{SENTINEL}.md rw")],
+                ..with_secret("true")
+            },
+        )
+        .unwrap();
+        let text = r.render();
+        assert!(!text.contains(SENTINEL), "{text}");
+        assert!(
+            r.notes.iter().all(|n| !n.contains(SENTINEL)),
+            "{:?}",
+            r.notes
+        );
+        assert!(
+            r.notes.iter().any(|n| n.contains("[JIRA_TOKEN]")),
+            "{:?}",
+            r.notes
+        );
+    }
+
     /// ADR 2026-11-30 addendum 2026-12-03: whether the approver decides a run that names no secret
     /// is asked for (`Context::ask`), never inferred from the approver or the network.
     #[test]

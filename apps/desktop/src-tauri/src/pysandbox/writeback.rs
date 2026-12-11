@@ -375,7 +375,7 @@ pub fn no_layer(cause: &str) -> String {
 /// Said when the machine offers a copy-on-write layer but this vault cannot have one (the probe
 /// refused): the run followed the older rules, and the cause is the real one.
 pub fn older_rules_note(cause: &str) -> String {
-    format!("Writer could not make a copy-on-write copy of this vault ({cause}), so this run followed the older rules: only the files named in files= were visible, and only vault paths named with ` rw` and approved were written.")
+    format!("Writer could not make a copy-on-write copy of this vault ({cause}), so this run followed the older rules: only the vault files named in files= (read-only) and the folders or files named with ` rw` and approved (writable) were visible.")
 }
 
 /// The cause of a vault that could not be looked through for what it hides (see `no_layer`).
@@ -950,6 +950,14 @@ fn commit(
     if apply_now.is_empty() {
         return;
     }
+    // a path that itself carries a value of one of the run's secrets is never created or removed:
+    // a name is as readable as a file's text (the same forms stdout is scrubbed of)
+    let (leaking, apply_now): (Vec<_>, Vec<_>) = apply_now
+        .into_iter()
+        .partition(|(r, _)| leaks(r.as_bytes()));
+    for (rel, _) in leaking {
+        report.refused.push((rel, SECRET_VALUE.into()));
+    }
     // the Changes card keeps what each file held; one it could not keep (over its budget, or not
     // text) would have no Undo, so it is not written
     let unkept = will_write(&apply_now.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>());
@@ -958,6 +966,26 @@ fn commit(
             report.refused.push((rel, NO_UNDO.into()));
             continue;
         }
+        // what is written is read and checked first (as it was judged, free of secret values), so
+        // the destination's last check stands right before the write and nothing slow sits between
+        let bytes = match kind {
+            Kind::Deleted => None,
+            _ => match read_source(
+                &source(&rel),
+                hash_in(after, &rel).as_ref(),
+                len_in(after, &rel),
+            ) {
+                Some(b) if leaks(&b) => {
+                    report.refused.push((rel, SECRET_VALUE.into()));
+                    continue;
+                }
+                Some(b) => Some(b),
+                None => {
+                    report.refused.push((rel, CHANGED_UNDER.into()));
+                    continue;
+                }
+            },
+        };
         // confined again right before the write, and never through a link, whatever happened
         // between the first check and now (including during `will_write`)
         let abs = match vault_ops::confine_with(root, &rel, &super::grants::VAULT_PROTECTED) {
@@ -988,25 +1016,9 @@ fn commit(
             Verdict::Done => continue,
             Verdict::Apply => {}
         }
-        let done = match kind {
-            Kind::Deleted => vault_ops::remove_file(&abs),
-            _ => match read_source(
-                &source(&rel),
-                hash_in(after, &rel).as_ref(),
-                len_in(after, &rel),
-            ) {
-                // a file that carries a value of one of the run's secrets is never written to the
-                // vault: the same forms stdout is scrubbed of
-                Some(b) if leaks(&b) => {
-                    report.refused.push((rel, SECRET_VALUE.into()));
-                    continue;
-                }
-                Some(b) => vault_ops::write_bytes_creating(&abs, &b),
-                None => {
-                    report.refused.push((rel, CHANGED_UNDER.into()));
-                    continue;
-                }
-            },
+        let done = match &bytes {
+            None => vault_ops::remove_file(&abs),
+            Some(b) => vault_ops::write_bytes_creating(&abs, b),
         };
         match done {
             Ok(()) => report.written.push((rel, kind)),
@@ -1466,11 +1478,13 @@ mod tests {
         let (layer, b, start) = layer_of(&v, &[("Reports/a.md", "A"), ("Reports/b.md", "B")]);
         fs::write(layer.join("Reports/a.md"), "token: sk-live-123456\n").unwrap();
         fs::write(layer.join("Reports/b.md"), "fine").unwrap();
-        fs::write(
-            layer.join("Reports/c.md"),
-            "sk%2Dlive%2D123456 in percent form",
-        )
-        .unwrap();
+        // a derived form the scrubber knows (base64), and a name that carries the value
+        {
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD.encode("sk-live-123456");
+            fs::write(layer.join("Reports/c.md"), format!("in base64: {b64}")).unwrap();
+        }
+        fs::write(layer.join("Reports/sk-live-123456.md"), "named").unwrap();
         let scrub = super::super::secrets::Scrubber::new(&[(
             "API_KEY".to_string(),
             "sk-live-123456".to_string(),
@@ -1500,6 +1514,16 @@ mod tests {
             fs::read_to_string(v.root.join("Reports/b.md")).unwrap(),
             "fine"
         );
+        for gone in ["Reports/c.md", "Reports/sk-live-123456.md"] {
+            assert!(
+                r.refused
+                    .iter()
+                    .any(|(p, why)| p == gone && why == SECRET_VALUE),
+                "{gone}: {}",
+                r.render()
+            );
+            assert!(!v.root.join(gone).exists(), "{gone} was written");
+        }
         // the exact value only is certain; a derived shape the scrubber knows is caught too
         assert!(scrub.contains(b"x sk-live-123456 y"));
         assert!(!scrub.contains(b"nothing here"));

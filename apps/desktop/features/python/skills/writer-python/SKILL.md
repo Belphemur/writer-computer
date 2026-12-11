@@ -69,7 +69,7 @@ A run without `online` or `secrets` has no network, so no key is of use to it. I
 ## Limits to plan for
 
 - Output is capped: the first and last 32 KiB of each stream. Print summaries, not whole tables.
-- Nothing is returned except text. A file the script writes outside the vault (its temp folder) is gone when it ends; a note it creates or changes in the vault is applied after it ends (see above), so do not write it again. Print what you need.
+- Nothing is returned except text. A file the script writes outside the vault (its temp folder) is gone when it ends; a note it creates or changes in the vault is applied after it ends (see above), so do not write it again, but read the write report: a file it lists as refused or conflicting was not saved. Print what you need.
 - `run_python` has no network unless the call sets `online=true` (see above). For HTTP use that, never shell `curl` or `wget`. A failed install (offline, unknown package, no wheel) is reported with uv's own message.
 - Shell Python is blocked by default: the shell's Python, pip and uv commands are denied, so use `run_python`. The user can allow them in Settings (Shell Python).
 - If the tool says uv or Python is missing, or that there is no sandbox, tell the user what it says; do not try to install anything yourself.

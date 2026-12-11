@@ -545,13 +545,14 @@ pub fn overlay_probe(
             hidden: Vec::new(),
         })
     })();
-    let ok = made.as_ref().is_ok_and(|o| sandbox.overlay_usable(o));
+    // folders that could not be made are the cause, not a refused mount
+    let result = match &made {
+        Err(e) => Err(format!("the probe's folders could not be made: {e}")),
+        Ok(o) if sandbox.overlay_usable(o) => Ok(()),
+        Ok(_) => Err("an overlay would not mount over this vault".into()),
+    };
     let _ = fs::remove_dir_all(&dir);
-    if ok {
-        Ok(())
-    } else {
-        Err("an overlay would not mount over this vault".into())
-    }
+    result
 }
 
 /// One vault path a run reads (ADR 2026-12-10, 3b): not a copy, the real path mounted read-only at
@@ -765,6 +766,18 @@ fn place(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A probe whose folders cannot be made names that, not a refused mount.
+    #[test]
+    fn an_overlay_probe_that_cannot_make_its_folders_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("not-a-folder");
+        fs::write(&base, "x").unwrap();
+        let err =
+            overlay_probe(&super::super::testkit::Passthrough, dir.path(), &base).unwrap_err();
+        assert!(err.contains("could not be made"), "{err}");
+        assert!(!err.contains("would not mount"), "{err}");
+    }
 
     fn vault() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();

@@ -270,17 +270,20 @@ fn run_python(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
     // a call of an agent that is a skill's script is `skill_run`'s, on every route (ADR
     // 2026-12-02, addendum 2026-12-03); the app decides, here nothing is known of skills
     if agent {
-        if let Some((ok, text)) = ask_skill_script(ctx, args)? {
-            return render(ok, text);
-        }
-        // every other run of Writer's own agent where the vault is copy-on-write is the app's too,
-        // with no card: what it changes reaches the chat's Changes record and Undo (ADR
-        // 2026-12-11). A tool server no Writer chat started (`writer mcp` on its own), no app, or a
-        // call too large for the app's socket runs here instead, and applies nothing
+        // a Writer chat's run where the vault is copy-on-write goes to the app in one call, with no
+        // card: the app looks for a skill's script first, so a plugin call's one-use registration is
+        // spent once (ADR 2026-12-11), and what the run changes reaches the chat's Changes record and
+        // Undo. A tool server no Writer chat started (`writer mcp` on its own), no app, or a call too
+        // large for the app's socket is looked at and run here instead, and applies nothing
         if layer != pysandbox::Layer::Mounts && writer_bound(ctx) {
             if let Some(text) = from_app(send_run(ctx, args, &[], online)?, true)? {
                 return Ok(text);
             }
+        }
+        // a call of an agent that is a skill's script is `skill_run`'s, on every route (ADR
+        // 2026-12-02, addendum 2026-12-03); the app decides, here nothing is known of skills
+        if let Some((ok, text)) = ask_skill_script(ctx, args)? {
+            return render(ok, text);
         }
     }
     let request = Request {
