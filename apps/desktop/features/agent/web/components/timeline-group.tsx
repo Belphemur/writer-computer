@@ -25,8 +25,8 @@ export function TimelineGroup({
     running &&
     blocks.some((b) => (b.kind === "tool" ? b.status === "running" : b.endedAt === null));
   // A codemode `execute` call carries its inner calls under it (their `parentToolCallId` is the
-  // execute call): they render inside its expanded row — the exact code first, then each call
-  // with its own input and output — not as rows of their own here.
+  // execute call): they render under its row, always in view — each call opens to its own input
+  // and output — not as rows of their own here.
   const childrenOf = new Map<string, ToolBlock[]>();
   for (const b of blocks) {
     if (b.kind !== "tool" || !b.parentToolCallId) continue;

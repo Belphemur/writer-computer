@@ -1,6 +1,7 @@
-// A codemode `execute` call in the pane (2026-12-07): the execute row is the script's header;
-// clicking it shows the exact code and its inner calls, each with its own input,
-// instead of flat rows and a JSON dump of the script. Direct calls are unchanged.
+// A codemode `execute` call in the pane (2026-12-07; revised 2026-12-10): the execute row is
+// the script's header, and the calls it made always stay in view under it, each with a disclosure
+// arrow; clicking a call shows its input and output, clicking the execute row shows the exact code
+// and the script's result. Direct calls are unchanged.
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
@@ -81,10 +82,6 @@ function click(el: Element | null | undefined) {
   });
 }
 
-function rowWith(el: HTMLElement, text: string) {
-  return [...el.querySelectorAll("[data-agent-tool]")].find((r) => r.textContent?.includes(text));
-}
-
 let removeBackend: (() => void) | undefined;
 
 beforeEach(() => {
@@ -110,31 +107,40 @@ describe("a codemode execute call in the pane", () => {
     expect(executeCode(undefined)).toBeNull();
   });
 
-  it("keeps the inner calls under the execute row until it is clicked, then shows code and calls", () => {
+  it("keeps the calls it made in view under the row, each opening to its own input", () => {
     const el = renderGroup();
-    // collapsed: only the execute row itself; no inner label, input or output anywhere
-    expect(el.querySelectorAll("[data-agent-tool]")).toHaveLength(1);
+    // at rest: the execute row and its calls are all visible, with no script code yet
+    expect(el.querySelectorAll("[data-agent-tool]")).toHaveLength(3);
     expect(el.textContent).toContain("Ran code");
-    expect(el.textContent).not.toContain("(no output)");
     expect(el.querySelector('[aria-label="execute code"]')).toBeNull();
-    // click the execute row: the exact code, then each inner call as its own row
+    expect(el.textContent).not.toContain("(no output)");
+    const calls = el.querySelector("[data-agent-codemode-calls]");
+    expect(calls).not.toBeNull();
+    expect(calls!.querySelectorAll("[data-agent-tool]")).toHaveLength(2);
+    expect(calls!.textContent).toContain("Ran ls");
+    expect(calls!.textContent).toContain("Read a.md");
+
+    // clicking an inner call opens its input and output, like any row
+    const inner = calls!.querySelectorAll("[data-agent-tool]")[0]!;
+    const innerButton = inner.querySelector("button")!;
+    expect(innerButton.getAttribute("aria-expanded")).toBe("false");
+    click(innerButton);
+    expect(innerButton.getAttribute("aria-expanded")).toBe("true");
+    expect(inner.textContent).toContain('"ls"');
+    // there is no invented output (the script's result is the execute row's, and the mapper
+    // settles inner rows with none of their own)
+    expect(inner.textContent).not.toContain("(no output)");
+  });
+
+  it("opens the exact code and the script result on a click of the execute row", () => {
+    const el = renderGroup();
     click(el.querySelector("[data-agent-tool] button"));
     const code = el.querySelector('[aria-label="execute code"]');
     expect(code?.getAttribute("data-code-highlight")).toBe("true");
     expect(code?.textContent).toContain("const r = await tools.shell({ command: 'ls' });");
     expect(code?.textContent).toContain("return r.stdout;");
+    // the calls stay under the code, and the result reads under them
     expect(el.querySelectorAll("[data-agent-tool]")).toHaveLength(3);
-    expect(rowWith(el, "ls")?.textContent).toContain("ls");
-    // an inner call expands to its own input and output, like any row (the deepest row
-    // naming `ls`: the execute wrapper contains it and also matches)
-    const inner = [...el.querySelectorAll("[data-agent-tool]")]
-      .filter((r) => r.textContent?.includes("ls"))
-      .at(-1);
-    click(inner?.querySelector("button"));
-    // its input shows; there is no invented output (the script's result is the execute row's,
-    // and the mapper settles inner rows with none of their own)
-    expect(el.textContent).toContain('"ls"');
-    expect(el.textContent).not.toContain("(no output)");
     expect(el.textContent).toContain("script result");
   });
 

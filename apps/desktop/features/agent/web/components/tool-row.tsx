@@ -1,6 +1,8 @@
 import { useId, useState } from "react";
 import {
   Alert02Icon,
+  ArrowDown01Icon,
+  ArrowRight01Icon,
   CommandLineIcon,
   Edit02Icon,
   File02Icon,
@@ -116,7 +118,7 @@ export function ToolRow({
 }: {
   block: ToolBlock;
   nested?: boolean;
-  /** The inner calls of a codemode `execute` call, shown in its expanded body. */
+  /** The inner calls of a codemode `execute` call, always listed under its row. */
   childrenBlocks?: readonly ToolBlock[];
 }) {
   const [open, setOpen] = useState(false);
@@ -147,6 +149,11 @@ export function ToolRow({
         onClick={() => setOpen((v) => !v)}
         className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-[12.5px] text-text-secondary hover:bg-[var(--item-hover-bg)]"
       >
+        <Ico
+          icon={open ? ArrowDown01Icon : ArrowRight01Icon}
+          size={12}
+          className="shrink-0 text-text-icon-muted"
+        />
         <Ico icon={KIND_ICON[kind]} className="shrink-0 text-text-icon-muted" />
         <span className="min-w-0 flex-1 truncate font-[var(--mono-font)]" title={label}>
           {label}
@@ -158,38 +165,47 @@ export function ToolRow({
           </span>
         </span>
       </button>
-      {open && (
+      {(open || (childrenBlocks?.length ?? 0) > 0) && (
         <div id={bodyId} className="space-y-1.5 px-2 pb-2 pl-8">
-          {code ? (
-            // Code Mode is JavaScript: colour it with the same code editor styles the diff uses
-            <CodeText
-              text={code}
-              fileName="script.js"
-              label={`${block.tool} code`}
-              className="max-h-64"
-            />
-          ) : (
-            input && <CodeBlock text={input} label={`${block.tool} input`} />
+          {open &&
+            (code ? (
+              // Code Mode is JavaScript: colour it with the same code editor styles the diff uses
+              <CodeText
+                text={code}
+                fileName="script.js"
+                label={`${block.tool} code`}
+                className="max-h-64"
+              />
+            ) : (
+              input && <CodeBlock text={input} label={`${block.tool} input`} />
+            ))}
+          {/* A Code Mode script's calls stay in view under its row, whether it is open or not:
+              what ran, each opening to its own input and output on a click. */}
+          {childrenBlocks && childrenBlocks.length > 0 && (
+            <div data-agent-codemode-calls className="space-y-0.5">
+              {childrenBlocks.map((child) => (
+                <ToolRow key={child.id} block={child} nested />
+              ))}
+            </div>
           )}
-          {childrenBlocks?.map((child) => (
-            <ToolRow key={child.id} block={child} nested />
-          ))}
-          {block.output !== null && (block.output !== "" || block.parentToolCallId === null) && (
-            <>
-              {code && <p className="text-[11px] text-text-muted">Output</p>}
-              {code && isJson(block.output) ? (
-                <CodeText
-                  text={block.output}
-                  fileName="output.json"
-                  label={`${block.tool} output`}
-                  className="max-h-64"
-                />
-              ) : (
-                <CodeBlock text={block.output || "(no output)"} label={`${block.tool} output`} />
-              )}
-              {block.truncated && <p className="text-[11px] text-text-muted">Output truncated</p>}
-            </>
-          )}
+          {open &&
+            block.output !== null &&
+            (block.output !== "" || block.parentToolCallId === null) && (
+              <>
+                {code && <p className="text-[11px] text-text-muted">Output</p>}
+                {code && isJson(block.output) ? (
+                  <CodeText
+                    text={block.output}
+                    fileName="output.json"
+                    label={`${block.tool} output`}
+                    className="max-h-64"
+                  />
+                ) : (
+                  <CodeBlock text={block.output || "(no output)"} label={`${block.tool} output`} />
+                )}
+                {block.truncated && <p className="text-[11px] text-text-muted">Output truncated</p>}
+              </>
+            )}
         </div>
       )}
       {block.secretsUsed && block.secretsUsed.length > 0 && (
