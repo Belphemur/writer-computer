@@ -27,8 +27,16 @@ export function ModelChip({ chatId }: { chatId: ChatId }) {
   const current = models.find((m) => m.id === requestedId);
   const matches = reportedMatches(choice.model, reported);
   // Pending: the selection, at once. Applied: what the CLI says it runs (it wins over the request).
-  const off = current?.off === true;
-  const label = nameOf(pending ? requestedId : (reported ?? requestedId)) + (off ? ", off" : "");
+  const shownId = pending ? requestedId : (reported ?? requestedId);
+  // "off" is said of the model the chip names, never of a request the CLI did not run (after a
+  // restart the request falls back to the default model while the chat still reports its own)
+  const shown =
+    shownId === requestedId
+      ? current
+      : (models.find((m) => m.id === shownId) ??
+        models.find((m) => m.id !== DEFAULT_MODEL_ID && reportedMatches(m.id, shownId)));
+  const off = shown?.off === true;
+  const label = nameOf(shownId) + (off ? ", off" : "");
 
   return (
     <ChipMenu

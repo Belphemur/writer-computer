@@ -144,6 +144,29 @@ describe("the model chip", () => {
     expect(labels().some((l) => l.includes("Opus"))).toBe(true);
   });
 
+  it("says off only of the model it names, not of a default the chat does not run", () => {
+    // after a restart the chat has no own choice: the request is the default model (off here),
+    // while the chat still reports the model it runs (on)
+    act(() =>
+      useSettingsStore.setState({
+        settings: {
+          "agent.model": "opus",
+          "agent.enabled-models": ["default", "claude-sonnet-5-5"],
+        },
+      } as never),
+    );
+    act(() =>
+      useAgentStore.setState((s) => ({
+        chats: {
+          ...s.chats,
+          [chatId()]: { ...s.chats[chatId()]!, reportedModel: "claude-sonnet-5-5" },
+        },
+      })),
+    );
+    expect(chip().textContent).toContain("Sonnet 5.5");
+    expect(chip().textContent).not.toContain("off");
+  });
+
   it("switching while idle before the first message sets the next start, no live call", async () => {
     await choose(/^Opus$/);
     expect(setModel).not.toHaveBeenCalled();

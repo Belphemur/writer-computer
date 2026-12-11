@@ -27,6 +27,7 @@ import {
   zoomIn,
 } from "../src/hooks/zoom-api";
 import { registerEditorView } from "../src/lib/editor-views";
+import { EDITOR_SAFE_SCROLL_MARGIN } from "../src/components/editor-area/editor-scroll-container";
 import { runBeforeWindowClose } from "../src/lib/features/before-window-close";
 import { DocumentFooter } from "../src/components/editor-area/document-footer";
 import { pageKindView } from "../src/components/editor-area/page-kinds/views";
@@ -340,7 +341,10 @@ describe("reading position", () => {
     const { scrollTo, view, cleanup } = liveEditor({ pos: null });
     zoomIn();
     expect(zoom()).toBe(110);
-    expect(view.posAtCoords).toHaveBeenCalledWith({ x: 20 + 300, y: 100 + 140 }, false);
+    expect(view.posAtCoords).toHaveBeenCalledWith(
+      { x: 20 + 300, y: 100 + EDITOR_SAFE_SCROLL_MARGIN },
+      false,
+    );
     await tick();
     expect(scrollTo).toHaveBeenCalledTimes(1);
     cleanup();

@@ -1,13 +1,15 @@
 import type { ReactNode, Ref } from "react";
 
-const FADE_DISTANCE = 120;
+// The bottom edge fades over this many pixels; the top never fades, so the first lines of a
+// note (its title and properties) are always fully readable.
+const FADE_DISTANCE = 24;
 const SCROLLBAR_GUTTER = "18px";
-const FADE_MASK_VERTICAL = `linear-gradient(to bottom, transparent 5%, black 15%, black 85%, transparent)`;
+const FADE_MASK_VERTICAL = `linear-gradient(to bottom, black calc(100% - ${FADE_DISTANCE}px), transparent)`;
 const FADE_MASK_GUTTER = `linear-gradient(to right, black ${SCROLLBAR_GUTTER}, transparent ${SCROLLBAR_GUTTER}, transparent calc(100% - ${SCROLLBAR_GUTTER}), black calc(100% - ${SCROLLBAR_GUTTER}))`;
 const FADE_MASK = `${FADE_MASK_VERTICAL}, ${FADE_MASK_GUTTER}`;
 
-// Vertical inset to keep content (e.g. the active search match) clear of both
-// the FADE_MASK_VERTICAL gradient.
+// Vertical inset that keeps content (the active search match, a heading jumped to) clear of
+// the bottom fade and off the very edges.
 export const EDITOR_SAFE_SCROLL_MARGIN = FADE_DISTANCE + 20;
 export const EDITOR_SCROLLBAR_GUTTER = SCROLLBAR_GUTTER;
 
