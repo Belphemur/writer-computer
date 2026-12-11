@@ -239,6 +239,8 @@ Previously-triaged work organized by phase. Pull into `Up Next` as capacity open
 
 ## Done
 
+- [x] A skill's script or a `run_python` run may be approved to write the vault by copy-back and gets a private `/tmp` (2026-12-10, ADR [copy-back and /tmp](docs/decisions/2026-12-10-let-a-skill-script-or-a-python-run-write-to-the-vault-by-copy-back-and-to-tmp.md)): vault `rw` grants staged writable and applied through the one write path after a normal exit (caps 200 files / 50 MiB, conflicts kept, nothing after a timeout), in the turn's Changes card with Undo, keyed into the ticket, the chat allowance and the skill's record, shown in a "Writes to the vault" card section, the native dialogs and the lists; `/tmp` is a private per-chat or per-skill folder (tmpfs under `$XDG_RUNTIME_DIR` on Linux, the per-user temp dir on macOS), deleted after a reboot.
+
 See `CHANGELOG.md` and `git log` for shipped work. Newest first where dated.
 
 - [x] Agent chat tab switches no longer re-render the whole chat (2026-12-10, [spec 3.5](SPECs/native-agent-spec.md)): the transcript mounts the last page of turns (20, or about 150 KB of text) and older pages on scroll, rendered Markdown is cached across remounts, a streaming message keeps its finished blocks' DOM, one memoised view per turn, the Changes card and the turn commit ask their IPC when near the viewport, the transcript is keyed by chat, and a tab switch or open logs its stages (`agent-open`, info above 1 s). Real window to check: switch between two big chats, scroll to the top of a long one, jump from a Changes card to an old sub-agent run.

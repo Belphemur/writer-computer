@@ -154,24 +154,66 @@ pub fn approve_always(
     store.approve(project, names)
 }
 
+/// The words every approval says about a run's vault writes (`shared/vault-write-copy.json`): the
+/// cards read the same file, a test pins the two.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultWriteCopy {
+    /// With `{paths}`. (The file also holds the card's words, which only the web reads.)
+    pub dialog_clause: String,
+}
+
+pub fn vault_write_copy() -> &'static VaultWriteCopy {
+    static COPY: std::sync::OnceLock<VaultWriteCopy> = std::sync::OnceLock::new();
+    COPY.get_or_init(|| {
+        serde_json::from_str(include_str!("../../shared/vault-write-copy.json"))
+            .expect("shared/vault-write-copy.json")
+    })
+}
+
+/// `text` in quotes, with a quote or backslash inside it escaped, so a name cannot close the quotes.
+fn quoted(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 /// What a run reaches, as a native dialog says it: the secrets it uses and the folders of the home
 /// folder it reads, each with its mode (ADR 2026-12-04; the real folder, not a link's name). Empty
 /// when it reaches neither. The one wording of the chat dialog and of a skill's Always allow.
 pub fn reach(names: &[String], folders: &[crate::pysandbox::grants::Folder]) -> Vec<String> {
     let mut what = Vec::new();
     if !names.is_empty() {
-        let quoted: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
-        what.push(format!("use {}", quoted.join(", ")));
+        let names: Vec<String> = names.iter().map(|n| quoted(n)).collect();
+        what.push(format!("use {}", names.join(", ")));
     }
-    if !folders.is_empty() {
-        let described: Vec<String> = folders
-            .iter()
-            .map(|f| format!("\"{}\"", f.describe()))
-            .collect();
+    use crate::pysandbox::grants::{root_of, Mode, Root};
+    let (vault, home): (Vec<_>, Vec<_>) = folders
+        .iter()
+        .partition(|f| root_of(&f.folder) == Root::Vault);
+    if !home.is_empty() {
+        let described: Vec<String> = home.iter().map(|f| quoted(&f.describe())).collect();
         what.push(format!(
             "reach the folders {} (keys included)",
             described.join(", ")
         ));
+    }
+    // a run's writes to the vault (ADR 2026-12-10) get their own clause: the dialog says it plainly
+    let writes: Vec<String> = vault
+        .iter()
+        .filter(|f| f.mode == Mode::ReadWrite)
+        .map(|f| {
+            quoted(
+                f.folder
+                    .strip_prefix(crate::pysandbox::grants::VAULT_PREFIX)
+                    .unwrap_or(&f.folder),
+            )
+        })
+        .collect();
+    if !writes.is_empty() {
+        what.push(
+            vault_write_copy()
+                .dialog_clause
+                .replace("{paths}", &writes.join(", ")),
+        );
     }
     what
 }
@@ -394,6 +436,31 @@ mod tests {
         assert!(asked[0].contains("with the network"), "{}", asked[0]);
     }
 
+    /// The cards and the dialogs say one thing about vault writes: the shared file holds the words
+    /// the web reads, and the dialog's clause names its paths.
+    #[test]
+    fn the_vault_write_words_are_one_shared_file() {
+        let raw: serde_json::Value =
+            serde_json::from_str(include_str!("../../shared/vault-write-copy.json")).unwrap();
+        for key in ["title", "allows", "dialogClause", "cardTitle"] {
+            assert!(raw[key].as_str().is_some_and(|t| !t.is_empty()), "{key}");
+        }
+        assert_eq!(raw["title"], "Writes to the vault");
+        assert!(vault_write_copy().dialog_clause.contains("{paths}"));
+    }
+
+    #[test]
+    fn the_vault_row_prefix_is_the_shared_one() {
+        let raw: serde_json::Value =
+            serde_json::from_str(include_str!("../../shared/vault-write-copy.json")).unwrap();
+        assert_eq!(raw["rowPrefix"], crate::pysandbox::grants::VAULT_PREFIX);
+    }
+
+    #[test]
+    fn a_quote_in_a_name_cannot_close_the_dialogs_quotes() {
+        assert_eq!(quoted(r#"a"b\c"#), r#""a\"b\\c""#);
+    }
+
     #[test]
     fn allow_for_this_chat_names_each_folder_with_its_mode_and_the_network() {
         use crate::pysandbox::grants::{Folder, Mode};
@@ -414,6 +481,16 @@ mod tests {
         ];
         approve_for_chat(&yes, &["A_TOKEN".into()], &rows, false).unwrap();
         approve_for_chat(&yes, &[], &rows[..1], true).unwrap();
+        approve_for_chat(
+            &yes,
+            &[],
+            &[
+                row("vault:Reports/", Mode::ReadWrite),
+                row("vault:Notes/a.md", Mode::ReadWrite),
+            ],
+            false,
+        )
+        .unwrap();
         let asked = yes.asked.lock();
         // the real folders with their modes, the secrets too, and no network offline
         assert!(asked[0].contains("\"A_TOKEN\""), "{}", asked[0]);
@@ -429,6 +506,13 @@ mod tests {
             !asked[0].contains("alias"),
             "the real folder is what is allowed"
         );
+        // a vault write names its paths in a clause of its own
+        assert!(
+            asked[2].contains("WRITE to your vault in \"Reports/\", \"Notes/a.md\""),
+            "{}",
+            asked[2]
+        );
+        assert!(!asked[2].contains("keys included"), "{}", asked[2]);
         // online says so; folders alone name no secret
         assert!(asked[1].contains("with the network"), "{}", asked[1]);
         assert!(!asked[1].contains("use \""), "{}", asked[1]);

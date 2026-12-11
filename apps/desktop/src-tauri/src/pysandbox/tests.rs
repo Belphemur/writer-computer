@@ -103,6 +103,7 @@ impl Rig {
             limits: Limits::default(),
             secrets: None,
             ask: false,
+            boot: None,
         }
     }
 }
@@ -182,31 +183,64 @@ mod fake {
     }
 
     #[test]
-    fn a_run_approved_on_its_files_digest_refuses_other_bytes_before_it_executes() {
+    fn a_run_approved_on_its_paths_refuses_other_paths_and_reads_edited_bytes() {
         let rig = Rig::new();
         let (sb, find) = (Recording::default(), python_only(&rig));
         let ctx = rig.context(&sb, &find, Settings::default());
         fs::write(rig.vault.join("a.txt"), "approved").unwrap();
+        fs::write(rig.vault.join("b.txt"), "other").unwrap();
         let files = vec!["a.txt".to_string()];
-        let digest = inputs_digest(&rig.data, &rig.vault, &files, &Limits::default()).unwrap();
-        let req = |d: &str| Request {
-            files: files.clone(),
+        let digest = inputs_digest(&rig.vault, &files).unwrap();
+        let req = |files: &[String], d: &str| Request {
+            files: files.to_vec(),
             staged_digest: Some(d.to_string()),
-            approved_folders: None,
-            approved_sockets: None,
-            allowed: Default::default(),
-            grants: Vec::new(),
             ..request("cat vault/a.txt")
         };
-        assert!(run(&ctx, &req(&digest))
+        assert!(run(&ctx, &req(&files, &digest))
             .unwrap()
             .stdout
             .contains("approved"));
+        // an edit after the approval is read as it is at run time (ADR 2026-12-10, 3b)
         fs::write(rig.vault.join("a.txt"), "changed").unwrap();
-        let err = run(&ctx, &req(&digest)).unwrap_err().to_string();
+        assert!(run(&ctx, &req(&files, &digest))
+            .unwrap()
+            .stdout
+            .contains("changed"));
+        // another set of paths is another call
+        let more = vec!["a.txt".to_string(), "b.txt".to_string()];
+        let err = run(&ctx, &req(&more, &digest)).unwrap_err().to_string();
         assert!(err.contains("changed after they were approved"), "{err}");
-        // nothing ran: the sandbox was never asked to wrap a program for the refused run
-        assert_eq!(sb.policies.lock().unwrap().len(), 1);
+        assert_eq!(sb.policies.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn what_a_run_reads_is_a_read_only_mount_of_the_real_path_never_a_copy() {
+        let rig = Rig::new();
+        fs::create_dir_all(rig.vault.join("Notes/.git")).unwrap();
+        fs::write(rig.vault.join("Notes/a.md"), "a").unwrap();
+        fs::write(rig.vault.join("Notes/.env"), "K=1").unwrap();
+        for i in 0..600 {
+            fs::write(rig.vault.join(format!("Notes/n{i}.md")), "x").unwrap();
+        }
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let ctx = rig.context(&sb, &find, Settings::default());
+        let req = Request {
+            files: vec!["Notes".into()],
+            ..request("ls vault/Notes | wc -l")
+        };
+        let r = run(&ctx, &req).unwrap();
+        // more than the old 500 files, hidden ones hidden by the sandbox, not by a copy
+        assert!(
+            r.stdout.trim().parse::<usize>().unwrap() > 500,
+            "{}",
+            r.stdout
+        );
+        let p = sb.policies.lock().unwrap().last().cloned().unwrap();
+        let g = p.grants.iter().find(|g| g.real == "vault:Notes").unwrap();
+        assert_eq!(g.path, rig.vault.join("Notes"));
+        assert!(!g.writable());
+        let hidden: Vec<String> = g.hidden.iter().map(|h| h.name()).collect();
+        assert_eq!(hidden, [".env", ".git"]);
     }
 
     #[test]
@@ -263,6 +297,145 @@ mod fake {
             .find_map(|l| l.strip_prefix("HOME="))
             .unwrap();
         assert!(Path::new(home).starts_with(rig.data.join("python/runs")));
+    }
+
+    /// An approver for vault writes: approves without a secret, records the paths it was told and
+    /// can make every row read-only.
+    #[derive(Default)]
+    pub(super) struct Writes {
+        pub(super) told: std::sync::Mutex<Vec<String>>,
+        read_only: Vec<String>,
+    }
+
+    impl Approver for Writes {
+        fn approve(&self, _: &RunCall) -> Result<SecretPairs, Denied> {
+            Ok(SecretPairs::default())
+        }
+        fn read_only(&self) -> Vec<String> {
+            self.read_only.clone()
+        }
+        fn before_vault_writes(&self, paths: &[String]) -> Vec<String> {
+            self.told.lock().unwrap().extend(paths.iter().cloned());
+            Vec::new()
+        }
+    }
+
+    pub(super) fn writes_request(code: &str, lines: &[&str]) -> Request {
+        Request {
+            grants: super::grants::parse_lines(lines.iter().copied()).unwrap(),
+            ..request(code)
+        }
+    }
+
+    /// A run with a context whose home exists (grants are resolved against it).
+    fn run_writing(
+        rig: &Rig,
+        approver: Option<&dyn Approver>,
+        req: &Request,
+    ) -> (Result<Report, Error>, Recording) {
+        let (sb, find) = (Recording::default(), python_only(rig));
+        let home = tempfile::tempdir().unwrap();
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.home = Some(home.path().to_path_buf());
+        ctx.secrets = approver;
+        ctx.ask = true;
+        let r = run(&ctx, req);
+        (r, sb)
+    }
+
+    #[test]
+    fn a_run_that_ends_by_itself_writes_inside_its_grant_and_the_agent_is_told() {
+        let rig = Rig::new();
+        fs::create_dir_all(rig.vault.join("Reports")).unwrap();
+        fs::write(rig.vault.join("Reports/old.md"), "old").unwrap();
+        fs::write(rig.vault.join("keep.md"), "keep").unwrap();
+        let approver = Writes::default();
+        // exit 3: any exit code of a script that ended by itself applies
+        let req = writes_request(
+            "echo new > vault/Reports/new.md; rm vault/Reports/old.md; echo x > vault/keep.md; exit 3",
+            &["Reports/ rw"],
+        );
+        let (r, _) = run_writing(&rig, Some(&approver), &req);
+        let r = r.unwrap();
+        assert_eq!(r.exit, Some(3));
+        assert_eq!(
+            fs::read_to_string(rig.vault.join("Reports/new.md")).unwrap(),
+            "new\n"
+        );
+        assert!(!rig.vault.join("Reports/old.md").exists());
+        assert_eq!(
+            fs::read_to_string(rig.vault.join("keep.md")).unwrap(),
+            "keep"
+        );
+        let text = r.render();
+        assert!(text.contains("created Reports/new.md"), "{text}");
+        assert!(text.contains("deleted Reports/old.md"), "{text}");
+        assert!(text.contains("discarded: keep.md"), "{text}");
+        // the Changes record was told before the writes
+        let told = approver.told.lock().unwrap().clone();
+        assert!(told.contains(&"Reports/new.md".to_string()), "{told:?}");
+    }
+
+    #[test]
+    fn a_timed_out_run_writes_nothing_and_says_so() {
+        let rig = Rig::new();
+        fs::create_dir_all(rig.vault.join("Reports")).unwrap();
+        let approver = Writes::default();
+        let mut req = writes_request("echo x > vault/Reports/a.md; sleep 30", &["Reports/ rw"]);
+        req.timeout = Duration::from_secs(1);
+        let (r, _) = run_writing(&rig, Some(&approver), &req);
+        let r = r.unwrap();
+        assert!(r.timed_out);
+        assert!(!rig.vault.join("Reports/a.md").exists());
+        assert!(r.render().contains("nothing was written"), "{}", r.render());
+        assert!(approver.told.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn without_the_apps_approval_a_vault_write_does_not_start() {
+        let rig = Rig::new();
+        let req = writes_request("echo x > vault/R/a.md", &["R/ rw"]);
+        let (r, _) = run_writing(&rig, None, &req);
+        let e = r.unwrap_err();
+        assert!(e.to_string().contains("needs Writer's approval"), "{e}");
+        assert!(!rig.vault.join("R").exists());
+    }
+
+    #[test]
+    fn a_row_the_user_made_read_only_is_never_applied_and_the_sandbox_never_binds_the_vault() {
+        let rig = Rig::new();
+        fs::create_dir_all(rig.vault.join("R")).unwrap();
+        let approver = Writes {
+            read_only: vec!["vault:R/".into()],
+            ..Default::default()
+        };
+        let req = writes_request("echo x > vault/R/a.md", &["R/ rw"]);
+        let (r, sb) = run_writing(&rig, Some(&approver), &req);
+        let r = r.unwrap();
+        assert!(!rig.vault.join("R/a.md").exists(), "{}", r.render());
+        for p in sb.policies.lock().unwrap().iter() {
+            assert!(p.grants.is_empty(), "a vault row is never a bind");
+            assert!(p.writes.iter().all(|w| !w.starts_with(&rig.vault)));
+        }
+    }
+
+    #[test]
+    fn a_run_outside_bubblewrap_has_its_own_tmp_in_its_run_folder_gone_with_it() {
+        let rig = Rig::new();
+        let sb = Recording::default();
+        let find = python_only(&rig);
+        let ctx = rig.context(&sb, &find, Settings::default());
+        let req = request("echo \"$TMPDIR\"; echo x > \"$TMPDIR/f\"");
+        let r = run(&ctx, &req).unwrap();
+        let tmp = PathBuf::from(r.stdout.trim());
+        assert!(tmp.ends_with("tmp"), "{}", r.stdout);
+        // inside the run folder, which is gone with the run (and with it the file)
+        assert!(!tmp.exists());
+        let p = sb.policies.lock().unwrap().last().cloned().unwrap();
+        assert!(p.writes.iter().any(|w| tmp.starts_with(w)));
+        // the next run starts with none of it
+        let again = run(&ctx, &request("test ! -e \"$TMPDIR/f\"")).unwrap();
+        assert!(again.succeeded());
     }
 
     /// `(digest, names, files, requirements)` of a call the approver was shown.
@@ -555,9 +728,9 @@ mod fake {
     }
 
     /// The approver is shown what the app observed after staging, and a changed file is a
-    /// different call.
+    /// different call only when its path is (ADR 2026-12-10, 3b: the digest is of paths, not bytes).
     #[test]
-    fn the_approver_sees_the_staged_files_and_the_digest_follows_their_contents() {
+    fn the_approver_sees_the_paths_and_the_digest_follows_them_not_their_contents() {
         let rig = Rig::new();
         fs::write(rig.vault.join("a.csv"), "1,2\n").unwrap();
         let (sb, find) = (Recording::default(), python_only(&rig));
@@ -572,9 +745,19 @@ mod fake {
         run(&ctx, &req).unwrap();
         fs::write(rig.vault.join("a.csv"), "1,3\n").unwrap();
         run(&ctx, &req).unwrap();
+        fs::write(rig.vault.join("b.csv"), "x\n").unwrap();
+        let more = Request {
+            files: vec!["a.csv".into(), "b.csv".into()],
+            ..with_secret(":")
+        };
+        run(&ctx, &more).unwrap();
         let seen = approver.seen.lock().unwrap();
         assert_eq!(seen[0], seen[1], "the same call hashes the same");
-        assert_ne!(seen[1].0, seen[2].0, "a changed file is a different call");
+        assert_eq!(
+            seen[1].0, seen[2].0,
+            "an edited file is the same approved call"
+        );
+        assert_ne!(seen[2].0, seen[3].0, "another path is another call");
         assert_eq!(seen[0].2, ["a.csv"]);
     }
 
@@ -1004,7 +1187,11 @@ mod fake {
         };
         assert!(matches!(run(&ctx, &bad), Err(Error::BadFile(_))));
         // the run's folder is gone afterwards
-        let left = fs::read_dir(rig.data.join("python/runs")).unwrap().count();
+        let left: usize = fs::read_dir(rig.data.join("python/runs"))
+            .unwrap()
+            .flatten()
+            .map(|boot| fs::read_dir(boot.path()).unwrap().count())
+            .sum();
         assert_eq!(left, 0);
     }
 
@@ -1032,6 +1219,8 @@ mod fake {
         .unwrap();
         assert!(r.timed_out && !r.succeeded());
         assert!(r.render().starts_with("timed out after 1 s"));
+        // no vault grant was asked for: no "vault writes" line, however the run ended
+        assert!(r.writes.is_none() && !r.render().contains("vault writes"));
         assert!(t.elapsed() < Duration::from_secs(15));
         let pid: i32 = fs::read_to_string(&pid_file)
             .unwrap()
@@ -1419,6 +1608,270 @@ attempt("list-outside", lambda: os.listdir({outdir:?}))
             );
         }
         assert!(!target.exists());
+    }
+
+    /// ADR 2026-12-10, 3b: a vault path is mounted read-only from the real vault. A run reads more
+    /// than 500 files, never the hidden and protected entries, never writes, and a link out of the
+    /// vault is not followed. (Landlock alone refuses such a mount; this test skips there.)
+    #[test]
+    fn real_sandbox_mounts_the_vault_read_only_with_the_hidden_entries_invisible() {
+        let rig = Rig::new();
+        let (Some(sb), Some(py)) = (sandbox(), python()) else {
+            eprintln!("skipped: no sandbox or no python3 on this machine");
+            return;
+        };
+        if sb.name() == "landlock" {
+            eprintln!("skipped: Landlock cannot hide entries");
+            return;
+        }
+        fs::create_dir_all(rig.vault.join("Notes/.git")).unwrap();
+        fs::create_dir_all(rig.vault.join(".obsidian")).unwrap();
+        fs::write(rig.vault.join("Notes/.git/config"), "git").unwrap();
+        fs::write(rig.vault.join("Notes/.env"), "K=1").unwrap();
+        fs::write(rig.vault.join("Notes/credentials.md"), "c").unwrap();
+        fs::write(rig.vault.join(".obsidian/app.json"), "{}").unwrap();
+        fs::write(rig.vault.join("top.md"), "top").unwrap();
+        for i in 0..700 {
+            fs::write(rig.vault.join(format!("Notes/n{i}.md")), "x").unwrap();
+        }
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("s.txt"), "outside").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("s.txt"),
+            rig.vault.join("Notes/leak.md"),
+        )
+        .unwrap();
+        let find = {
+            let py = py.clone();
+            move |n: &str| (n == "python3").then(|| py.clone())
+        };
+        let ctx = rig.context(
+            sb.as_ref(),
+            &find,
+            Settings {
+                binary: Some(py),
+                network: false,
+            },
+        );
+        let code = format!(
+            r#"
+import os
+def attempt(label, f):
+    try:
+        print(label, "ALLOWED", f())
+    except Exception:
+        print(label, "DENIED")
+names = os.listdir("vault/Notes")
+print("count", len([n for n in names if n.startswith("n")]))
+attempt("read-note", lambda: open("vault/Notes/n7.md").read())
+attempt("read-env", lambda: open("vault/Notes/.env").read())
+attempt("read-git", lambda: open("vault/Notes/.git/config").read())
+attempt("read-credentials", lambda: open("vault/Notes/credentials.md").read())
+attempt("read-link-out", lambda: open("vault/Notes/leak.md").read())
+attempt("write-in-mount", lambda: open("vault/Notes/n7.md", "w").write("WRITTEN"))
+attempt("write-new-in-mount", lambda: open("vault/Notes/new.md", "w").write("WRITTEN"))
+attempt("read-whole-top", lambda: open("vault/top.md").read())
+attempt("read-obsidian", lambda: open("vault/.obsidian/app.json").read())
+attempt("write-real-vault", lambda: open({real:?}, "w").write("x"))
+"#,
+            real = rig.vault.join("Notes/n7.md").to_string_lossy()
+        );
+        let r = run(
+            &ctx,
+            &Request {
+                files: vec!["Notes".into(), "top.md".into()],
+                ..request(&code)
+            },
+        )
+        .unwrap();
+        assert!(r.succeeded(), "{}", r.render());
+        let out = r.stdout.clone();
+        assert!(out.contains("count 700"), "{out}");
+        assert!(out.contains("read-note ALLOWED"), "{out}");
+        for denied in [
+            "read-env",
+            "read-git",
+            "read-credentials",
+            "read-link-out",
+            "read-obsidian",
+            "write-real-vault",
+        ] {
+            assert!(out.contains(&format!("{denied} DENIED")), "{denied}: {out}");
+        }
+        assert!(out.contains("read-whole-top ALLOWED"), "{out}");
+        // in a copy-on-write layer the script may scratch over what it read, and Writer throws it
+        // away and says so; in the read-only mounts the write is refused. Never the vault.
+        let layered = out.contains("write-in-mount ALLOWED");
+        if layered {
+            let said = r.render();
+            assert!(
+                said.contains("discarded:") && said.contains("Notes/n7.md"),
+                "{said}"
+            );
+            assert!(said.contains(super::writeback::DISCARD_NOTE), "{said}");
+        } else {
+            assert!(out.contains("write-in-mount DENIED"), "{out}");
+        }
+        assert_ne!(
+            fs::read_to_string(rig.vault.join("Notes/n7.md")).unwrap(),
+            "WRITTEN"
+        );
+        assert!(!rig.vault.join("Notes/new.md").exists());
+    }
+
+    /// ADR 2026-12-10, 3b: with a copy-on-write layer (APFS clones, bubblewrap overlays) a run reads
+    /// the whole vault with no file limit and may change any of it; only the `rw` path persists and
+    /// every other change is discarded and reported. Skips where the machine has no such layer.
+    #[test]
+    fn real_sandbox_copy_on_write_keeps_only_the_approved_paths_and_reports_the_rest() {
+        let rig = Rig::new();
+        let (Some(sb), Some(py)) = (sandbox(), python()) else {
+            eprintln!("skipped: no sandbox or no python3 on this machine");
+            return;
+        };
+        let offered = sb.layer();
+        if offered == super::policy::Layer::Mounts
+            || (offered == super::policy::Layer::Clone && !super::stage::clone_works(&rig.vault))
+        {
+            eprintln!("skipped: no copy-on-write layer here");
+            return;
+        }
+        fs::create_dir_all(rig.vault.join("Notes")).unwrap();
+        fs::create_dir_all(rig.vault.join("Reports")).unwrap();
+        fs::create_dir_all(rig.vault.join(".obsidian")).unwrap();
+        fs::write(rig.vault.join(".obsidian/app.json"), "{}").unwrap();
+        fs::write(rig.vault.join("Reports/a.md"), "a").unwrap();
+        fs::create_dir_all(rig.vault.join("Notes/sub")).unwrap();
+        fs::write(rig.vault.join("Notes/sub/x.md"), "x").unwrap();
+        for i in 0..700 {
+            fs::write(rig.vault.join(format!("Notes/n{i}.md")), "x").unwrap();
+        }
+        let find = {
+            let py = py.clone();
+            move |n: &str| (n == "python3").then(|| py.clone())
+        };
+        let home = tempfile::tempdir().unwrap();
+        let approver = super::fake::Writes::default();
+        let mut ctx = rig.context(sb.as_ref(), &find, Settings::default());
+        ctx.home = Some(home.path().to_path_buf());
+        ctx.secrets = Some(&approver);
+        ctx.ask = true;
+        let code = r#"
+import os
+print("count", len(os.listdir("vault/Notes")))
+# a hidden folder is covered, not removed: at most an empty folder is there (bubblewrap's tmpfs)
+print("obsidian", os.listdir("vault/.obsidian") if os.path.isdir("vault/.obsidian") else [])
+open("vault/Reports/a.md", "a").write("+")
+open("vault/Notes/n1.md", "w").write("SCRATCH")
+open("vault/Notes/new.md", "w").write("SCRATCH")
+os.remove("vault/Notes/n2.md")
+import shutil
+shutil.rmtree("vault/Notes/sub")
+"#;
+        let req = Request {
+            files: vec!["/".into()],
+            ..super::fake::writes_request(code, &["Reports/ rw"])
+        };
+        let r = run(&ctx, &req).unwrap();
+        assert!(r.succeeded(), "{}", r.render());
+        assert!(r.stdout.contains("count 701"), "{}", r.stdout);
+        assert!(r.stdout.contains("obsidian []"), "{}", r.stdout);
+        // the approved path persisted
+        assert_eq!(
+            fs::read_to_string(rig.vault.join("Reports/a.md")).unwrap(),
+            "a+"
+        );
+        // everything else is as it was, and the agent is told
+        assert_eq!(
+            fs::read_to_string(rig.vault.join("Notes/n1.md")).unwrap(),
+            "x"
+        );
+        assert!(rig.vault.join("Notes/n2.md").exists());
+        assert!(!rig.vault.join("Notes/new.md").exists());
+        let said = r.render();
+        // a folder removed with its files is reported file by file, and kept
+        assert!(rig.vault.join("Notes/sub/x.md").exists());
+        for rel in [
+            "Notes/n1.md",
+            "Notes/new.md",
+            "Notes/n2.md",
+            "Notes/sub/x.md",
+        ] {
+            assert!(said.contains(rel), "{rel}: {said}");
+        }
+        assert!(said.contains("discarded:") && said.contains(super::writeback::NOT_APPROVED));
+        assert!(said.contains(super::writeback::DISCARD_NOTE), "{said}");
+        assert!(said.contains("modified Reports/a.md"), "{said}");
+        assert_eq!(approver.told.lock().unwrap().as_slice(), ["Reports/a.md"]);
+    }
+
+    /// The run's own /tmp in the real sandbox (ADR 2026-12-10, 3): `$TMPDIR` is private to the run, the
+    /// next run finds nothing of it, and the machine's `/tmp` is neither read nor written.
+    #[test]
+    fn real_sandbox_gives_each_run_its_own_tmp_that_does_not_outlive_it() {
+        let rig = Rig::new();
+        let (Some(sb), Some(py)) = (sandbox(), python()) else {
+            eprintln!("skipped: no sandbox or no python3 on this machine");
+            return;
+        };
+        let find = {
+            let py = py.clone();
+            move |n: &str| (n == "python3").then(|| py.clone())
+        };
+        let ctx = rig.context(
+            sb.as_ref(),
+            &find,
+            Settings {
+                binary: Some(py),
+                network: false,
+            },
+        );
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let canary = format!("/tmp/writer-canary-{id}");
+        std::fs::write(&canary, "machine").unwrap();
+        struct Remove(String);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _canary = Remove(canary.clone());
+        let first = run(
+            &ctx,
+            &request(&format!(
+                r#"
+import os, tempfile
+open(os.path.join(tempfile.gettempdir(), "kept.txt"), "w").write("kept")
+def attempt(label, f):
+    try:
+        print(label, "ALLOWED", f())
+    except Exception:
+        print(label, "DENIED")
+attempt("read-machine-tmp", lambda: open({canary:?}).read())
+attempt("write-machine-tmp", lambda: open("/tmp/writer-new-{id}", "w").write("x"))
+"#
+            )),
+        )
+        .unwrap();
+        assert!(first.succeeded(), "{}", first.render());
+        // macOS and Landlock deny the real /tmp; under bubblewrap /tmp is the run's own tmpfs
+        assert!(
+            !first.stdout.contains("read-machine-tmp ALLOWED"),
+            "{}",
+            first.stdout
+        );
+        assert!(!std::path::Path::new(&format!("/tmp/writer-new-{id}")).exists());
+        let next = run(
+            &ctx,
+            &request(
+                r#"
+import os, tempfile
+print("seen", os.path.exists(os.path.join(tempfile.gettempdir(), "kept.txt")))
+"#,
+            ),
+        )
+        .unwrap();
+        assert!(next.stdout.contains("seen False"), "{}", next.render());
     }
 
     /// Runs `code` with `grants` of the home folder `home`, in the real sandbox.

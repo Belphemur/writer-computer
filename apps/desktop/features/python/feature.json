@@ -14,6 +14,7 @@
   "rust": {
     "cliCommands": ["run_python", "list_secrets", "ask_user_for_secret"],
     "ipcCommands": ["python:run_online", "python:list_secrets", "python:ask_user_for_secret"],
-    "skills": ["writer-python"]
+    "skills": ["writer-python"],
+    "hooks": ["start"]
   }
 }

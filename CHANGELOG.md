@@ -7,6 +7,7 @@
 - Agent pane: a Code Mode `execute` call now always lists the commands it ran under "Ran code", each with a disclosure arrow that opens that command's input and output; clicking the row itself still shows the script's code and result. Previously every command was hidden until you clicked the script.
 - Agent pane: a long chat opens and switches tabs much faster: the latest turns show first and older ones load as you scroll up, rendered messages are cached, a streaming reply re-renders only its own turn and keeps tables already written, and Changes cards load only when on screen. A chat no longer shows another chat's expanded cards after a tab switch, and wide tables scroll inside their own box.
 - Editor: fast scrolling is lighter: the scroll position is saved once per frame, heading tracking no longer reads layout on every scroll, and the blur under the top and bottom fade is gone (the fade stays).
+- Python and skills: a script can be approved to write vault paths (`Reports/ rw`). It sees the vault copy-on-write, and after the run Writer applies only the changes inside the approved paths, shown in the Changes card with Undo; everything else is discarded and the agent is told. Cards and native dialogs name the write paths. Vault reads are no longer capped at 500 files. A script's `/tmp` is private to each run (in memory on Linux) and never the machine's.
 
 ## 0.15.0 - 2026-12-09
 

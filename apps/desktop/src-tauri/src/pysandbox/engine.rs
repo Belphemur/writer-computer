@@ -91,9 +91,16 @@ impl Engine {
             limits: Limits::default(),
             secrets: approver,
             ask,
+            boot: super::boot::id(),
         };
         run(&ctx, req)
     }
+}
+
+/// At startup: the run folders and overlay layers of an earlier boot (a crash left them) are deleted.
+pub fn sweep_old_runs(data_dir: &std::path::Path) {
+    let base = data_dir.join("python");
+    super::stage::sweep_old_boots(&base, super::boot::id().as_deref());
 }
 
 /// `timeout=` in seconds: absent is the default; anything else is a whole number in range.

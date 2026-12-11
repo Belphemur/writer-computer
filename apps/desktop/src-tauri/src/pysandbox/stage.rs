@@ -4,7 +4,7 @@
 //! copied into `vault/` inside it, read-only: the script sees a copy at a relative path, never the
 //! vault itself, so no vault path or sibling file is reachable and nothing it does reaches a note.
 
-use super::{Error, Limits};
+use super::Error;
 use crate::fs_entry::{self, EntryKind};
 use crate::vault_ops;
 use std::collections::HashSet;
@@ -61,6 +61,52 @@ fn make_private(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// The folder the run folders of this boot are made in: `<base>/runs/<boot>`, canonical (`kind`
+/// `runs`); the same for a run's overlay layers (`layers`). Made, never swept here: the folders of
+/// another boot are deleted by [`sweep_old_boots`] at startup only, so a boot id that changed under
+/// a live run can never remove its folder (ADR 2026-12-10, 3). `boot` is [`super::boot::id`]; where
+/// it is unknown the folder is `unknown` and only the age sweep ([`sweep`]) clears it.
+pub fn boot_dir(base: &Path, kind: &str, boot: Option<&str>) -> Result<PathBuf, Error> {
+    let dir = base.join(kind).join(boot_name(boot));
+    fs::create_dir_all(&dir).map_err(Error::from)?;
+    dir.canonicalize().map_err(Error::from)
+}
+
+fn boot_name(boot: Option<&str>) -> String {
+    boot.unwrap_or("unknown")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// At startup: every folder of `<base>/runs` and `<base>/layers` that is not this boot's (an earlier
+/// boot's, or the layout before this one) is deleted, so a crash or a restart never leaves a
+/// script's files, or the vault data of an overlay's upper layer, behind.
+pub fn sweep_old_boots(base: &Path, boot: Option<&str>) {
+    let keep = boot_name(boot);
+    for kind in ["runs", "layers"] {
+        let Ok(entries) = fs::read_dir(base.join(kind)) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            if e.file_name().to_string_lossy() != keep {
+                let p = e.path();
+                let _ = if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    fs::remove_dir_all(p)
+                } else {
+                    fs::remove_file(p)
+                };
+            }
+        }
+    }
+}
+
 /// Removes the entries of `runs` that `only` names and that are older than `max_age`: what a run that was killed
 /// before its `Drop` left behind. Errors are not interesting; the next sweep tries again.
 pub fn sweep(runs: &Path, max_age: Duration, only: impl Fn(&str) -> bool) {
@@ -83,48 +129,110 @@ pub fn sweep(runs: &Path, max_age: Duration, only: impl Fn(&str) -> bool) {
     }
 }
 
-/// What staging counts against the limits.
-struct Budget<'a> {
-    limits: &'a Limits,
-    bytes: u64,
-    files: usize,
+/// A copy-on-write layer's own folders (`upper`, `work` of each overlay), kept outside the run's
+/// folder so the script cannot reach them; removed when dropped.
+#[derive(Debug)]
+pub struct LayerDir {
+    pub dir: PathBuf,
 }
 
-impl Budget<'_> {
-    fn take(&mut self, bytes: u64) -> Result<(), Error> {
-        self.bytes += bytes;
-        self.files += 1;
-        if self.bytes > self.limits.stage_bytes || self.files > self.limits.stage_files {
-            return Err(Error::BadFile(format!(
-                "the listed files are too large for a run (at most {} MiB and {} files); list fewer",
-                self.limits.stage_bytes >> 20,
-                self.limits.stage_files
-            )));
-        }
-        Ok(())
+impl LayerDir {
+    pub fn create(base: &Path, id: &std::ffi::OsStr) -> Result<LayerDir, Error> {
+        fs::create_dir_all(base).map_err(Error::from)?;
+        let dir = base.join(id);
+        make_private(&dir)?;
+        Ok(LayerDir { dir })
+    }
+
+    /// The `upper` and `work` folders of overlay number `n`.
+    pub fn pair(&self, n: usize) -> Result<(PathBuf, PathBuf), Error> {
+        let at = self.dir.join(n.to_string());
+        make_private(&at)?;
+        let (upper, work) = (at.join("upper"), at.join("work"));
+        make_private(&upper)?;
+        make_private(&work)?;
+        Ok((upper, work))
     }
 }
 
-/// The vault's own rule for what is not a file of the vault (hidden folders, the ignored list,
-/// `node_modules`: `code_files::rel_is_visible`) and its secret names; a script never gets either.
-fn shared(rel: &Path) -> bool {
-    crate::code_files::rel_is_visible(rel)
-        && !rel
-            .file_name()
-            .is_some_and(|n| crate::code_files::is_secret_name(&n.to_string_lossy()))
+impl Drop for LayerDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
 }
 
-fn copy_file(src: &Path, dst: &Path, budget: &mut Budget) -> Result<(), Error> {
-    let len = fs::metadata(src).map_err(Error::from)?.len();
-    budget.take(len)?;
+/// Empties `dir` and keeps it (a clone that could not be made leaves a part behind).
+pub fn empty_dir(dir: &Path) -> Result<(), Error> {
+    for e in fs::read_dir(dir).map_err(Error::from)?.flatten() {
+        let p = e.path();
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            fs::remove_dir_all(&p).map_err(Error::from)?;
+        } else {
+            fs::remove_file(&p).map_err(Error::from)?;
+        }
+    }
+    Ok(())
+}
+
+/// What staging does: copy, or clone, and note what each source looked like.
+struct Staging {
+    /// Where it goes and what each source was; `None`: a plain copy that records nothing.
+    log: Option<CloneLog>,
+}
+
+/// What staging a tree into `dest` saw of the vault: each source's size and time when it was taken,
+/// the state the copy-back compares the vault with to find a conflict.
+struct CloneLog {
+    /// Clone (blocks shared), else copy.
+    cow: bool,
+    dest: PathBuf,
+    start: super::writeback::MetaTree,
+}
+
+/// The one rule for what a script is shown of the vault, for explicit inputs, the mask over a folder
+/// and the clone alike: the vault's own rule for what is not a file of it (hidden folders, the
+/// ignored list, `node_modules`: `code_files::rel_is_visible`), no secret name on any component, and
+/// never a protected folder (`.agents/skills` among them, which the sidebar shows when "show agent
+/// folders" is on: that is a display choice, not a license to read).
+pub fn sandbox_visible(rel: &Path) -> bool {
+    crate::code_files::rel_is_visible(rel)
+        && !rel
+            .components()
+            .any(|c| crate::code_files::is_secret_name(&c.as_os_str().to_string_lossy()))
+        && crate::vault_ops::rel_allowed(&rel.to_string_lossy(), &super::grants::VAULT_PROTECTED)
+}
+
+fn shared(rel: &Path) -> bool {
+    sandbox_visible(rel)
+}
+
+fn copy_file(src: &Path, dst: &Path, budget: &mut Staging, writable: bool) -> Result<(), Error> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(Error::from)?;
     }
-    fs::copy(src, dst).map_err(Error::from)?;
+    // a path named twice (read-only, then writable) replaces the first copy
+    if dst.symlink_metadata().is_ok() {
+        fs::remove_file(dst).map_err(Error::from)?;
+    }
+    if let Some(log) = &mut budget.log {
+        let seen = super::writeback::meta_of(src).map_err(Error::from)?;
+        if log.cow {
+            clone_file(src, dst).map_err(Error::from)?;
+        } else {
+            fs::copy(src, dst).map_err(Error::from)?;
+        }
+        if let Ok(rel) = dst.strip_prefix(&log.dest) {
+            log.start
+                .insert(rel.to_string_lossy().replace('\\', "/"), seen);
+        }
+    } else {
+        fs::copy(src, dst).map_err(Error::from)?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dst, fs::Permissions::from_mode(0o444)).map_err(Error::from)?;
+        let mode = if writable { 0o644 } else { 0o444 };
+        fs::set_permissions(dst, fs::Permissions::from_mode(mode)).map_err(Error::from)?;
     }
     Ok(())
 }
@@ -137,14 +245,14 @@ fn copy_dir(
     real: &Path,
     dst: &Path,
     root: &Path,
-    budget: &mut Budget,
+    budget: &mut Staging,
     seen: &mut HashSet<PathBuf>,
+    writable: bool,
 ) -> Result<(), Error> {
     // a folder is walked once: links between folders cannot make the walk go round forever
     if !seen.insert(real.to_path_buf()) {
         return Ok(());
     }
-    budget.take(0)?;
     let mut entries: Vec<_> = fs::read_dir(real).map_err(Error::from)?.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
@@ -170,96 +278,353 @@ fn copy_dir(
         }
         let to = dst.join(entry.file_name());
         match found.kind {
-            EntryKind::Dir => copy_dir(&found.real, &to, root, budget, seen)?,
-            EntryKind::File => copy_file(&found.real, &to, budget)?,
+            EntryKind::Dir => copy_dir(&found.real, &to, root, budget, seen, writable)?,
+            EntryKind::File => copy_file(&found.real, &to, budget, writable)?,
         }
     }
     Ok(())
 }
 
-/// The hash of everything staged under `dir` (`vault/` of a run's folder): each file's relative
-/// path and bytes, in sorted order. What an approval is tied to, so a file that changed between two
-/// calls is a different call.
-pub fn content_digest(dir: &Path) -> Result<String, Error> {
-    use sha2::{Digest, Sha256};
-    fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) -> std::io::Result<()> {
-        for e in fs::read_dir(dir)? {
-            let e = e?;
-            let name = format!("{rel}{}", e.file_name().to_string_lossy());
-            if e.file_type()?.is_dir() {
-                walk(&e.path(), &format!("{name}/"), out)?;
-            } else {
-                out.push((name, e.path()));
-            }
-        }
-        Ok(())
-    }
-    let mut files = Vec::new();
-    walk(dir, "", &mut files).map_err(Error::from)?;
-    files.sort();
-    let mut hasher = Sha256::new();
-    for (rel, path) in files {
-        let bytes = fs::read(&path).map_err(Error::from)?;
-        hasher.update(format!("{}:{rel};{}:", rel.len(), bytes.len()).as_bytes());
-        hasher.update(&bytes);
-    }
-    Ok(crate::hash::hex(&hasher.finalize()))
+/// One vault path a run may write (ADR 2026-12-10): vault-relative, without a trailing slash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteGrant {
+    pub rel: String,
+    /// A folder (or a folder to create); else one file.
+    pub dir: bool,
+    /// Paths inside a folder the user made read-only though the folder is writable: never covered.
+    pub except: Vec<String>,
 }
 
-/// Copies `inputs` (vault-relative files or folders) from the vault `root` (canonical) into
-/// `dest` at the same relative paths; returns those paths. A listed file that is missing, outside
-/// the vault, protected (`.obsidian`, `.git`), hidden or secret-named is an error that names it.
-pub fn stage(
+impl WriteGrant {
+    pub fn new(rel: impl Into<String>, dir: bool) -> WriteGrant {
+        WriteGrant {
+            rel: rel.into(),
+            dir,
+            except: Vec::new(),
+        }
+    }
+
+    /// Does this grant cover the vault-relative file `rel`?
+    pub fn covers(&self, rel: &str) -> bool {
+        let inside = if self.dir {
+            rel.strip_prefix(&self.rel)
+                .is_some_and(|rest| rest.starts_with('/'))
+        } else {
+            rel == self.rel
+        };
+        inside
+            && !self.except.iter().any(|e| {
+                rel == e
+                    || rel
+                        .strip_prefix(e.as_str())
+                        .is_some_and(|r| r.starts_with('/'))
+            })
+    }
+}
+
+/// Stages the vault paths a run may write, writable, at their relative paths in `dest`: what is
+/// there is copied (the visibility rules of [`stage`] apply: hidden and secret files are left
+/// out), a folder that does not exist yet is made empty, and the folder a new file goes in is made.
+/// `root` is the canonical vault.
+pub fn stage_writable(
     root: &Path,
     dest: &Path,
-    inputs: &[String],
-    limits: &Limits,
-) -> Result<Vec<String>, Error> {
-    let mut budget = Budget {
-        limits,
-        bytes: 0,
-        files: 0,
-    };
-    let mut staged = Vec::new();
-    for input in inputs {
-        let mut seen = HashSet::new();
-        let refuse = |why: &str| Error::BadFile(format!("{input}: {why}"));
-        let c = vault_ops::confine(root, input).map_err(|e| refuse(&e.to_string()))?;
-        if !shared(Path::new(&c.rel)) {
-            return Err(refuse(
-                "hidden, ignored and secret files are not shared with scripts",
-            ));
-        }
-        let meta = fs::metadata(&c.abs).map_err(|_| refuse("no such file"))?;
-        let to = dest.join(&c.rel);
-        if meta.is_dir() {
-            copy_dir(&c.abs, &to, root, &mut budget, &mut seen)?;
-        } else if meta.is_file() {
-            copy_file(&c.abs, &to, &mut budget)?;
-        } else {
-            return Err(refuse("not a file or folder"));
-        }
-        staged.push(c.rel);
-    }
-    Ok(staged)
+    grants: &[WriteGrant],
+) -> Result<super::writeback::MetaTree, Error> {
+    let paths: Vec<(String, bool)> = grants.iter().map(|g| (g.rel.clone(), g.dir)).collect();
+    stage_paths(root, dest, &paths, false)
 }
 
-/// The digest of what a run would stage from `inputs`, without running it: the files are copied
-/// to a scratch folder under the engine's `runs` (`<data dir>/python/runs`, removed after) with the
-/// one staging rules ([`stage`]) and hashed ([`content_digest`]). What an approval of a run that
-/// reads vault files is tied to, so the bytes it reads are the bytes the user approved. A listed
-/// file that cannot be staged is the same error a run would give.
-pub fn inputs_digest(
-    data_dir: &Path,
+/// The vault paths (`rel`, a folder?; `""` the whole vault) copied, or cloned (`cow`), into `dest`
+/// with the visibility rules of [`shared`]: a folder that does not exist yet is made empty, the
+/// folder a new file goes in is made. Returns what each source looked like when it was taken.
+fn stage_paths(
     root: &Path,
-    inputs: &[String],
-    limits: &Limits,
-) -> Result<String, Error> {
-    let runs = data_dir.join("python").join("runs");
-    fs::create_dir_all(&runs).map_err(Error::from)?;
-    let work = Work::create(&runs.canonicalize().map_err(Error::from)?)?;
-    stage(root, &work.vault(), inputs, limits)?;
-    content_digest(&work.vault())
+    dest: &Path,
+    paths: &[(String, bool)],
+    cow: bool,
+) -> Result<super::writeback::MetaTree, Error> {
+    let mut budget = Staging {
+        log: Some(CloneLog {
+            cow,
+            dest: dest.to_path_buf(),
+            start: Default::default(),
+        }),
+    };
+    for (rel, dir) in paths {
+        let (abs, to) = if rel.is_empty() {
+            (root.to_path_buf(), dest.to_path_buf())
+        } else {
+            let c =
+                vault_ops::confine(root, rel).map_err(|e| Error::BadFile(format!("{rel}: {e}")))?;
+            let to = dest.join(&c.rel);
+            (c.abs, to)
+        };
+        match fs::metadata(&abs) {
+            Ok(m) if m.is_dir() => {
+                fs::create_dir_all(&to).map_err(Error::from)?;
+                copy_dir(&abs, &to, root, &mut budget, &mut HashSet::new(), true)?;
+            }
+            Ok(m) if m.is_file() => copy_file(&abs, &to, &mut budget, true)?,
+            _ if *dir => fs::create_dir_all(&to).map_err(Error::from)?,
+            _ => {
+                if let Some(parent) = to.parent() {
+                    fs::create_dir_all(parent).map_err(Error::from)?;
+                }
+            }
+        }
+    }
+    Ok(budget.log.map(|l| l.start).unwrap_or_default())
+}
+
+/// `clonefile(2)`: a copy that shares its blocks with the source until either is written. Only
+/// APFS has it (an error elsewhere, and across volumes, which the caller takes as "no layer here").
+#[cfg(target_os = "macos")]
+fn clone_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let cstr = |p: &Path| {
+        std::ffi::CString::new(p.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+    };
+    let (s, d) = (cstr(src)?, cstr(dst)?);
+    // SAFETY: both are valid NUL-terminated paths for the call's duration.
+    if unsafe { libc::clonefile(s.as_ptr(), d.as_ptr(), 0) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clone_file(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
+/// Can files of `dir`'s volume be cloned into it? (A test's way to skip where the layer is not there.)
+#[cfg(test)]
+pub fn clone_works(dir: &Path) -> bool {
+    let (a, b) = (dir.join(".probe-a"), dir.join(".probe-b"));
+    let ok = fs::write(&a, "x").is_ok() && clone_file(&a, &b).is_ok();
+    let _ = fs::remove_file(&a);
+    let _ = fs::remove_file(&b);
+    ok
+}
+
+/// The vault paths of a run as the clone layer holds them (ADR 2026-12-10, 3b): every path it
+/// reads or may write, cloned writable into `dest` with no file or size limit, what the vault hides
+/// left out. `paths` are (vault-relative, a folder?), `""` the whole vault. Returns what each source
+/// looked like, or an error where the machine cannot clone (the caller then uses the mounts).
+pub fn clone_layer(
+    root: &Path,
+    dest: &Path,
+    paths: &[(String, bool)],
+) -> Result<super::writeback::MetaTree, Error> {
+    stage_paths(root, dest, paths, true)
+}
+
+/// One vault path a run reads (ADR 2026-12-10, 3b): not a copy, the real path mounted read-only at
+/// `vault/<rel>` of the run's folder. `rel` is empty for the whole vault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mount {
+    pub rel: String,
+    /// The real path, canonical.
+    pub real: PathBuf,
+    /// One file, not a folder.
+    pub file: bool,
+    /// What inside it the script must not see (hidden entries, secret names, protected folders):
+    /// the sandbox hides each with the mechanism that hides a granted home folder's credential files.
+    pub hidden: Vec<super::grants::Hidden>,
+}
+
+/// How many entries the look for hidden things inside a read mount may visit: past it the mount is
+/// refused (a hidden entry could be where it did not look).
+const MOUNT_ENTRIES: usize = 2_000_000;
+
+/// The mounts of `inputs` (vault-relative files or folders, `/` or `.` for the whole vault) of the
+/// vault `root` (canonical). A listed path that is missing, outside the vault, protected, hidden or
+/// secret-named is an error that names it; what a folder holds that the vault hides is listed in
+/// `hidden`, not an error. No file or size limit.
+pub fn mounts(root: &Path, inputs: &[String]) -> Result<Vec<Mount>, Error> {
+    let mut out: Vec<Mount> = Vec::new();
+    for input in inputs {
+        let refuse = |why: &str| Error::BadFile(format!("{input}: {why}"));
+        let whole = matches!(input.trim(), "/" | "." | "./");
+        let (rel, real) = if whole {
+            (String::new(), root.to_path_buf())
+        } else {
+            let c = vault_ops::confine(root, input).map_err(|e| refuse(&e.to_string()))?;
+            if !shared(Path::new(&c.rel)) {
+                return Err(refuse(
+                    "hidden, ignored and secret files are not shared with scripts",
+                ));
+            }
+            (c.rel, c.abs)
+        };
+        let meta = fs::metadata(&real).map_err(|_| refuse("no such file"))?;
+        let file = meta.is_file();
+        if !file && !meta.is_dir() {
+            return Err(refuse("not a file or folder"));
+        }
+        if out.iter().any(|m| m.rel == rel) {
+            continue;
+        }
+        let hidden = if file {
+            Vec::new()
+        } else {
+            hidden_in_vault(root, &real).map_err(|why| refuse(&why))?
+        };
+        out.push(Mount {
+            rel,
+            real,
+            file,
+            hidden,
+        });
+    }
+    Ok(out)
+}
+
+/// What the vault hides inside the folder `dir` (a path of the vault `root`): hidden and ignored
+/// entries, secret names, `.git`, `.obsidian`, `.writer`, `.agents/skills`, `.claude` (all dot
+/// entries), found by walking the visible part without following links.
+fn hidden_in_vault(root: &Path, dir: &Path) -> Result<Vec<super::grants::Hidden>, String> {
+    let mut out = Vec::new();
+    let mut seen = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(at) = stack.pop() {
+        let entries = fs::read_dir(&at)
+            .map_err(|_| "too large or unreadable to check for hidden files".to_string())?;
+        for e in entries {
+            let e = e.map_err(|_| "unreadable".to_string())?;
+            seen += 1;
+            if seen > MOUNT_ENTRIES {
+                return Err("too large to check for hidden files: name a narrower folder".into());
+            }
+            let path = e.path();
+            let kind = e.file_type().map_err(|_| "unreadable".to_string())?;
+            let rel = path.strip_prefix(root).unwrap_or(&path);
+            if !sandbox_visible(rel) {
+                out.push(super::grants::Hidden {
+                    dir: kind.is_dir(),
+                    path,
+                    token: false,
+                });
+            } else if kind.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+
+/// What an approval of the files a run reads is tied to: the paths (and whether each is a file),
+/// never their bytes, so a file edited after the approval is read as it is at run time.
+pub fn mounts_digest(mounts: &[Mount]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut keys: Vec<String> = mounts
+        .iter()
+        .map(|m| format!("{}:{}", if m.file { "f" } else { "d" }, m.rel))
+        .collect();
+    keys.sort();
+    let mut h = Sha256::new();
+    for k in keys {
+        h.update(format!("{}:{k};", k.len()).as_bytes());
+    }
+    crate::hash::hex(&h.finalize())
+}
+
+/// The digest of what a run would read from `inputs`, without running it: the one rule of
+/// [`mounts`] and [`mounts_digest`]. A listed path that cannot be mounted is the error a run gives.
+pub fn inputs_digest(root: &Path, inputs: &[String]) -> Result<String, Error> {
+    Ok(mounts_digest(&mounts(root, inputs)?))
+}
+
+/// Lays the read mounts out under `vault_dir` (the run's `vault/`): each visible entry of a mount is
+/// a link to its real path, so the script finds the same layout and the sandbox only has to allow
+/// reading the real path. Paths the run may write (`writes`: staged copies, already in `vault_dir`)
+/// are never linked over: a folder above one is made real and filled entry by entry, the path itself
+/// is left to its copy. On a sandbox that cannot mount a single file (`copy_files`) a file is copied
+/// read-only instead.
+pub fn link_mounts(
+    vault_dir: &Path,
+    mounts: &[Mount],
+    writes: &[WriteGrant],
+    copy_files: bool,
+) -> Result<(), Error> {
+    // a file that a folder mount above it, or a staged copy, already provides is not placed again:
+    // a copy made through a folder's link would unlink the real vault file, and one made over a
+    // staged copy would replace the writable file with a read-only one
+    let provided = |m: &Mount| {
+        let under = |parent: &str| {
+            parent.is_empty()
+                || m.rel
+                    .strip_prefix(parent)
+                    .is_some_and(|r| r.starts_with('/'))
+        };
+        mounts
+            .iter()
+            .any(|o| !o.file && o.rel != m.rel && under(&o.rel))
+            || writes
+                .iter()
+                .any(|w| w.rel == m.rel || (w.dir && under(&w.rel)))
+    };
+    for m in mounts.iter().filter(|m| !(m.file && provided(m))) {
+        if m.file && copy_files {
+            copy_file(
+                &m.real,
+                &vault_dir.join(&m.rel),
+                &mut Staging { log: None },
+                false,
+            )?;
+        } else {
+            place(&m.real, &vault_dir.join(&m.rel), &m.rel, m, writes)?;
+        }
+    }
+    Ok(())
+}
+
+fn place(
+    src: &Path,
+    dest: &Path,
+    rel: &str,
+    m: &Mount,
+    writes: &[WriteGrant],
+) -> Result<(), Error> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(Error::from)?;
+    }
+    let exact = writes.iter().any(|w| w.rel == rel);
+    let above = writes.iter().any(|w| {
+        w.rel
+            .strip_prefix(rel)
+            .is_some_and(|r| rel.is_empty() || r.starts_with('/'))
+    });
+    if exact {
+        // its staged copy is already there
+        return Ok(());
+    }
+    if m.hidden.iter().any(|h| h.path == src) {
+        return Ok(());
+    }
+    if (above || rel.is_empty()) && src.is_dir() {
+        fs::create_dir_all(dest).map_err(Error::from)?;
+        for e in fs::read_dir(src).map_err(Error::from)?.flatten() {
+            let name = e.file_name();
+            let child = if rel.is_empty() {
+                name.to_string_lossy().into_owned()
+            } else {
+                format!("{rel}/{}", name.to_string_lossy())
+            };
+            place(&e.path(), &dest.join(&name), &child, m, writes)?;
+        }
+        return Ok(());
+    }
+    if dest.symlink_metadata().is_ok() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(src, dest).map_err(Error::from)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -280,68 +645,78 @@ mod tests {
         (dir, root)
     }
 
-    fn limits() -> Limits {
-        Limits::default()
+    #[test]
+    fn the_digest_of_inputs_follows_their_paths_and_never_their_bytes() {
+        let (_v, root) = vault();
+        let one = |files: &[&str]| {
+            let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+            inputs_digest(&root, &files).unwrap()
+        };
+        let a = one(&["note.md", "data"]);
+        assert_eq!(a, one(&["data", "note.md"]));
+        assert_ne!(a, one(&["note.md"]));
+        // a file edited after the approval is read as it is at run time
+        fs::write(root.join("note.md"), "# changed").unwrap();
+        assert_eq!(a, one(&["note.md", "data"]));
+        assert!(inputs_digest(&root, &["../x".into()]).is_err());
     }
 
     #[test]
-    fn a_file_and_a_folder_are_copied_read_only_at_their_relative_paths() {
+    fn a_folder_is_mounted_not_copied_with_what_the_vault_hides_listed_and_no_limit() {
         let (_v, root) = vault();
-        let runs = tempfile::tempdir().unwrap();
-        let work = Work::create(&runs.path().canonicalize().unwrap()).unwrap();
-        let staged = stage(
-            &root,
-            &work.vault(),
-            &["note.md".into(), "data".into()],
-            &limits(),
-        )
-        .unwrap();
-        assert_eq!(staged, ["note.md", "data"]);
-        assert_eq!(
-            fs::read_to_string(work.vault().join("note.md")).unwrap(),
-            "# n"
-        );
-        assert!(work.vault().join("data/a.csv").is_file());
-        assert!(work.vault().join("data/sub/b.txt").is_file());
-        // hidden files and secrets of a listed folder are left out
-        assert!(!work.vault().join("data/.hidden").exists());
-        assert!(!work.vault().join("data/.env").exists());
+        fs::create_dir_all(root.join("big/.git")).unwrap();
+        fs::write(root.join("big/.git/config"), "x").unwrap();
+        fs::write(root.join("big/.env"), "SECRET=1").unwrap();
+        fs::write(root.join("big/credentials.md"), "x").unwrap();
+        for i in 0..700 {
+            fs::write(root.join(format!("big/f{i}.md")), "x").unwrap();
+        }
+        let m = mounts(&root, &["big".into(), "note.md".into(), "/".into()]).unwrap();
+        assert_eq!(m.len(), 3);
+        let big = &m[0];
+        assert!(!big.file && big.real == root.join("big"));
+        let hidden: Vec<String> = big.hidden.iter().map(|h| h.name()).collect();
+        assert_eq!(hidden, [".env", ".git", "credentials.md"]);
+        assert!(m[1].file && m[1].hidden.is_empty());
+        // the whole vault: its hidden top-level entries are listed too
+        assert!(m[2].rel.is_empty() && m[2].real == root);
+        assert!(m[2].hidden.iter().any(|h| h.name() == ".obsidian"));
+        // laid out as links under vault/, hidden entries left out
+        let dest = tempfile::tempdir().unwrap();
+        link_mounts(dest.path(), &m, &[], false).unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(work.vault().join("note.md"))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o222, 0, "copies are read-only");
+            assert!(dest.path().join("big").is_symlink() || dest.path().join("big").is_dir());
+            assert!(dest.path().join("big/f699.md").exists());
+            assert!(!dest.path().join(".obsidian").exists());
+            assert!(dest.path().join("note.md").exists());
         }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn the_digest_of_inputs_follows_their_bytes_and_names() {
+    fn a_staged_copy_is_never_linked_over_and_a_folder_above_it_is_filled_entry_by_entry() {
         let (_v, root) = vault();
-        let data = tempfile::tempdir().unwrap();
-        let one = |files: &[&str]| {
-            let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
-            inputs_digest(data.path(), &root, &files, &limits()).unwrap()
-        };
-        let a = one(&["note.md", "data"]);
-        assert_eq!(a, one(&["note.md", "data"]));
-        assert_ne!(a, one(&["note.md"]));
-        fs::write(root.join("note.md"), "# changed").unwrap();
-        assert_ne!(a, one(&["note.md", "data"]));
-        assert!(inputs_digest(data.path(), &root, &["../x".into()], &limits()).is_err());
-        // the scratch copy is gone
-        let left = fs::read_dir(data.path().join("python/runs"))
-            .unwrap()
-            .count();
-        assert_eq!(left, 0);
+        let dest = tempfile::tempdir().unwrap();
+        let writes = [WriteGrant::new("data/sub", true)];
+        stage_writable(&root, dest.path(), &writes).unwrap();
+        let m = mounts(&root, &["/".into()]).unwrap();
+        link_mounts(dest.path(), &m, &writes, false).unwrap();
+        // data is a real folder with the copy inside, its other entries are links
+        assert!(dest.path().join("data").is_dir() && !dest.path().join("data").is_symlink());
+        assert!(!dest.path().join("data/sub").is_symlink());
+        assert!(dest.path().join("data/a.csv").is_symlink());
+        // writing the copy does not reach the vault
+        fs::write(dest.path().join("data/sub/b.txt"), "changed").unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("data/sub/b.txt")).unwrap(),
+            "b"
+        );
     }
 
     #[test]
     fn a_file_outside_the_vault_or_protected_or_secret_is_refused_by_name() {
         let (_v, root) = vault();
-        let dest = tempfile::tempdir().unwrap();
         for bad in [
             "../outside.txt",
             "/etc/passwd",
@@ -350,81 +725,10 @@ mod tests {
             "data/.hidden",
             "missing.md",
         ] {
-            let e = stage(&root, dest.path(), &[bad.into()], &limits()).unwrap_err();
+            let e = mounts(&root, &[bad.into()]).unwrap_err();
             assert!(matches!(e, Error::BadFile(_)), "{bad}: {e}");
             assert!(e.to_string().contains(bad), "{bad}: {e}");
         }
-        assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn links_are_followed_inside_the_vault_and_never_out_of_it() {
-        let (_v, root) = vault();
-        let outside = tempfile::tempdir().unwrap();
-        fs::write(outside.path().join("s.txt"), "secret").unwrap();
-        std::os::unix::fs::symlink(outside.path().join("s.txt"), root.join("leak.txt")).unwrap();
-        std::os::unix::fs::symlink(outside.path().join("s.txt"), root.join("data/leak2.txt"))
-            .unwrap();
-        // a link inside the vault is a file of the vault
-        std::os::unix::fs::symlink(root.join("note.md"), root.join("data/alias.md")).unwrap();
-        let dest = tempfile::tempdir().unwrap();
-        assert!(stage(&root, dest.path(), &["leak.txt".into()], &limits()).is_err());
-        stage(&root, dest.path(), &["data".into()], &limits()).unwrap();
-        assert!(!dest.path().join("data/leak2.txt").exists());
-        assert_eq!(
-            fs::read_to_string(dest.path().join("data/alias.md")).unwrap(),
-            "# n"
-        );
-    }
-
-    #[test]
-    fn what_the_vault_ignores_is_not_shared_from_a_folder_and_refused_by_name() {
-        let (_v, root) = vault();
-        fs::create_dir_all(root.join("data/node_modules/pkg")).unwrap();
-        fs::write(root.join("data/node_modules/pkg/i.js"), "x").unwrap();
-        let dest = tempfile::tempdir().unwrap();
-        stage(&root, dest.path(), &["data".into()], &limits()).unwrap();
-        assert!(dest.path().join("data/a.csv").is_file());
-        assert!(!dest.path().join("data/node_modules").exists());
-        let e = stage(
-            &root,
-            dest.path(),
-            &["data/node_modules/pkg/i.js".into()],
-            &limits(),
-        );
-        assert!(matches!(e, Err(Error::BadFile(_))));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn folders_that_link_to_each_other_do_not_loop_the_walk() {
-        let (_v, root) = vault();
-        fs::create_dir_all(root.join("a")).unwrap();
-        fs::create_dir_all(root.join("b")).unwrap();
-        std::os::unix::fs::symlink(root.join("b"), root.join("a/to-b")).unwrap();
-        std::os::unix::fs::symlink(root.join("a"), root.join("b/to-a")).unwrap();
-        let dest = tempfile::tempdir().unwrap();
-        let t = std::time::Instant::now();
-        stage(&root, dest.path(), &["a".into(), "b".into()], &limits()).unwrap();
-        assert!(t.elapsed() < std::time::Duration::from_secs(5));
-    }
-
-    #[test]
-    fn the_size_and_count_limits_stop_staging() {
-        let (_v, root) = vault();
-        let dest = tempfile::tempdir().unwrap();
-        let small = Limits {
-            stage_bytes: 4,
-            ..Limits::default()
-        };
-        let e = stage(&root, dest.path(), &["data".into()], &small).unwrap_err();
-        assert!(e.to_string().contains("too large"), "{e}");
-        let few = Limits {
-            stage_files: 1,
-            ..Limits::default()
-        };
-        assert!(stage(&root, dest.path(), &["data".into()], &few).is_err());
     }
 
     #[test]
@@ -456,5 +760,81 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         sweep(&runs, Duration::from_millis(1), |_| true);
         assert!(!runs.join("fresh").exists());
+    }
+
+    #[test]
+    fn the_folders_of_an_earlier_boot_go_at_startup_and_a_changed_id_never_removes_a_live_run() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().canonicalize().unwrap();
+        let first = boot_dir(&base, "runs", Some("boot-1")).unwrap();
+        let layers = boot_dir(&base, "layers", Some("boot-1")).unwrap();
+        let work = Work::create(&first).unwrap();
+        // a legacy run folder sits beside the boot folders
+        fs::create_dir_all(base.join("runs/legacy-run")).unwrap();
+        // the id moved under a live run: making this boot's folder removes nothing
+        let second = boot_dir(&base, "runs", Some("boot-2")).unwrap();
+        assert_ne!(first, second);
+        assert!(work.dir.is_dir() && base.join("runs/legacy-run").is_dir());
+        // a start of the app: only the current boot's folders stay
+        sweep_old_boots(&base, Some("boot-2"));
+        assert!(!work.dir.exists() && !first.exists() && !layers.exists());
+        assert!(!base.join("runs/legacy-run").exists() && second.is_dir());
+        std::mem::forget(work);
+        // an unknown boot is a folder of its own, a name from outside never leaves the folder
+        assert!(boot_dir(&base, "runs", None).unwrap().ends_with("unknown"));
+        assert!(boot_dir(&base, "runs", Some("../x"))
+            .unwrap()
+            .starts_with(base.join("runs")));
+    }
+
+    #[test]
+    fn a_file_named_with_its_folder_is_not_copied_through_the_folders_link_in_either_order() {
+        let (_d, root) = vault();
+        for inputs in [["data", "data/a.csv"], ["data/a.csv", "data"]] {
+            let dest = tempfile::tempdir().unwrap();
+            let m = mounts(&root, &inputs.map(String::from)).unwrap();
+            // a sandbox that cannot mount one file (Landlock) copies it: not over the folder's link
+            link_mounts(dest.path(), &m, &[], true).unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join("data/a.csv")).unwrap(),
+                "x,y\n1,2\n"
+            );
+            assert_eq!(
+                fs::read_to_string(dest.path().join("data/a.csv")).unwrap(),
+                "x,y\n1,2\n",
+                "{inputs:?}"
+            );
+            assert!(dest.path().join("data/sub/b.txt").exists(), "{inputs:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_also_read_keeps_its_writable_staged_copy() {
+        let (_d, root) = vault();
+        let dest = tempfile::tempdir().unwrap();
+        let writes = [WriteGrant::new("data/a.csv", false)];
+        stage_writable(&root, dest.path(), &writes).unwrap();
+        let m = mounts(&root, &["data/a.csv".into()]).unwrap();
+        link_mounts(dest.path(), &m, &writes, true).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dest.path().join("data/a.csv"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o200, 0o200, "still writable");
+    }
+
+    #[test]
+    fn the_sandbox_never_shows_a_protected_folder_whatever_the_sidebar_shows() {
+        for hidden in [
+            ".agents/skills/x/SKILL.md",
+            ".claude/skills/x/SKILL.md",
+            ".obsidian/app.json",
+            "Notes/.env",
+            "Notes/credentials.md",
+        ] {
+            assert!(!sandbox_visible(Path::new(hidden)), "{hidden}");
+        }
+        assert!(sandbox_visible(Path::new("Notes/a.md")));
     }
 }

@@ -141,13 +141,7 @@ mod enforce {
         kernel_has_abi()?;
         // The shape of a real offline run (system folders, single files, `/dev/null`), so the check
         // cannot pass where a run would be refused.
-        let probe = Plan::from_policy(&super::Policy {
-            reads: super::Reads::Only(vec![]),
-            writes: vec![],
-            grants: vec![],
-            network: false,
-            cwd: "/".into(),
-        });
+        let probe = Plan::from_policy(&super::Policy::new(super::Reads::Only(vec![]), "/".into()));
         let mut cmd = Command::new("/bin/true");
         crate::host_env::apply(&mut cmd);
         confine(&mut cmd, &probe)?;
@@ -277,6 +271,8 @@ mod tests {
             grants: vec![],
             network,
             cwd: "/data/runs/r1".into(),
+
+            overlays: Vec::new(),
         }
     }
 
@@ -313,6 +309,8 @@ mod tests {
             grants: vec![],
             network: true,
             cwd: "/cache".into(),
+
+            overlays: Vec::new(),
         });
         assert_eq!(plan.read, [PathBuf::from("/")]);
         assert_eq!(&plan.read_write[..2], ["/cache", "/env"].map(PathBuf::from));
@@ -364,6 +362,8 @@ mod tests {
             grants: vec![],
             network: false,
             cwd: work.clone(),
+
+            overlays: Vec::new(),
         };
         let mut cmd = Command::new("/bin/bash");
         cmd.args(["-c", &script]).current_dir(&work);

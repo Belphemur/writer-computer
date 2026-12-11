@@ -212,6 +212,10 @@ impl Approver for AppApprover {
             .clone()
     }
 
+    fn before_vault_writes(&self, paths: &[String]) -> Vec<String> {
+        self.chat.note_vault_writes(paths)
+    }
+
     fn approve(&self, call: &RunCall) -> Result<SecretPairs, Denied> {
         // the grants first, reading no value: a run that can never go gets no card. Then Writer's
         // own approval of this exact call on the chat's card; the values are read only once it

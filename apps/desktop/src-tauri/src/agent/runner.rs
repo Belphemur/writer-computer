@@ -3770,6 +3770,13 @@ impl Session {
         true
     }
 
+    /// A script's copy-back is about to write `rels` in the vault (ADR 2026-12-10): their
+    /// pre-images go to the turn's Changes card, so the writes show there with Undo.
+    pub(crate) fn note_vault_writes(&self, rels: &[String]) -> Vec<String> {
+        self.changes
+            .capture_paths(&self.chat_id, self.root_dir(), rels, None)
+    }
+
     /// The run card `request_id`'s call gave up for good (a newer card of another call stays): the card is closed in the same step as the
     /// expiry note, so a later answer is refused as unknown and no fallback note is queued.
     pub(crate) fn expire_run_card(&self, request_id: &str) {

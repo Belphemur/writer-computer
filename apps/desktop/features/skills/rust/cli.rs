@@ -68,7 +68,7 @@ const RUN_PARAMS: &[ParamSpec] = &[
     reqv("script", "a Python file under that skill's scripts/, like scripts/run.py"),
     pj("args", "JSON list of strings: the script's command-line arguments, like [\"--dry-run\"]"),
     p("place", "vault, global or the project's folder, only when the skill's name is in more than one place"),
-    p("files", "files or folders of the vault the script may read, one per line; relative to the vault root, never your working directory (../ is refused); they appear read-only under vault/ in its working directory"),
+    p("files", "files or folders of the vault the script may read, one per line; relative to the vault root, never your working directory (../ is refused); they appear under vault/ in its working directory as a working copy; only paths named with ` rw` persist, any other change is discarded and listed in the answer"),
 ];
 
 const UPDATE_PARAMS: &[ParamSpec] = &[

@@ -26,11 +26,13 @@
 //! or a path.
 
 pub mod app_run;
+mod boot;
 mod deps;
 mod engine;
 mod envs;
 pub mod grants;
 mod landlock_sandbox;
+mod layer;
 mod policy;
 mod run;
 pub mod secrets;
@@ -40,9 +42,10 @@ mod seccomp;
 #[cfg(test)]
 pub(crate) mod testkit;
 mod toolchain;
+pub mod writeback;
 
 pub use deps::parse_list as file_list;
-pub use engine::{parse_timeout, settings_from_config, Engine};
+pub use engine::{parse_timeout, settings_from_config, sweep_old_runs, Engine};
 pub use policy::{
     host, install_hint, pick, Bubblewrap, Landlock, Policy, Reads, Sandbox, SandboxExec, Wrapped,
 };
@@ -68,9 +71,6 @@ pub struct Limits {
     pub memory: u64,
     /// The largest file the script can write.
     pub file: u64,
-    /// The most bytes and files of the vault staged for a run.
-    pub stage_bytes: u64,
-    pub stage_files: usize,
     /// The most kept environments and the most bytes they take (least recently used go first).
     pub max_envs: usize,
     pub max_env_bytes: u64,
@@ -85,8 +85,6 @@ impl Default for Limits {
             max_out: 64 * 1024,
             memory: 4 << 30,
             file: 256 << 20,
-            stage_bytes: 32 << 20,
-            stage_files: 500,
             max_envs: 8,
             max_env_bytes: 2 << 30,
             env_grace: Duration::from_secs(60),

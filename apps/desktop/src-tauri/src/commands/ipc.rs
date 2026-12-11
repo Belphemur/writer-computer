@@ -281,6 +281,10 @@ impl crate::ipc::ChatHandle for SessionChat {
         self.0.expire_run_card(request_id);
     }
 
+    fn note_vault_writes(&self, rels: &[String]) -> Vec<String> {
+        self.0.note_vault_writes(rels)
+    }
+
     fn note_late(&self, text: String) {
         self.0.note_late(text);
     }

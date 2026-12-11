@@ -685,15 +685,17 @@ mod secrets {
         assert_eq!(input["secrets"], "JIRA_TOKEN");
         assert!(!digest.is_empty());
         drop(runs);
-        // the digest is the app's: a client cannot send one, and a changed file changes it
+        // the digest is the app's: a client cannot send one, and a changed set of files changes it
         let mut forged = args.clone();
         forged["digest"] = json!("d1");
         assert_eq!(
             call(&h, ipc::RUN_ONLINE, forged).unwrap_err().code,
             ErrorCode::InvalidArgs
         );
-        std::fs::write(h.vault.join("a.csv"), "1,3\n").unwrap();
-        call(&h, ipc::RUN_ONLINE, args).unwrap_err();
+        std::fs::write(h.vault.join("b.csv"), "1,3\n").unwrap();
+        let mut more = args;
+        more["files"] = json!("a.csv\nb.csv");
+        call(&h, ipc::RUN_ONLINE, more).unwrap_err();
         let runs = h.chat.runs.lock().unwrap();
         assert_ne!(runs[0].1, runs[1].1);
     }
@@ -2418,5 +2420,24 @@ mod secrets {
             assert!(skill.contains(needed), "{needed}");
         }
         assert!(!skill.contains("request_secret"));
+    }
+
+    /// ADR 2026-12-10, 3b: both guides and both tools' parameter text say up front that the vault
+    /// is a working copy and only ` rw` paths persist, in the words the answer uses.
+    #[test]
+    fn the_guidance_says_only_approved_paths_persist_and_changes_elsewhere_are_discarded() {
+        let python = include_str!("../skills/writer-python/SKILL.md");
+        let skills = include_str!("../../skills/skills/writer-skills/SKILL.md");
+        for (name, text) in [("writer-python", python), ("writer-skills", skills)] {
+            assert!(
+                text.contains("persist") && text.contains("discarded"),
+                "{name}"
+            );
+            assert!(text.contains("rw"), "{name}");
+        }
+        assert!(python.contains("Only the paths you name with ` rw` persist"));
+        // the answer's own words
+        assert!(crate::pysandbox::writeback::DISCARD_NOTE
+            .contains("Only the vault paths approved with ` rw` persist"));
     }
 }
