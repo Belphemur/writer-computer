@@ -244,32 +244,15 @@ fn classify_directory_content(
     Ok(content)
 }
 
-/// Fast indexed-path check for a folder-only tree. Once the Markdown index is
-/// ready we already know this subtree has no Markdown, so the first visible
-/// file proves it is not empty and lets us stop without walking the remainder.
-fn directory_tree_is_empty(
-    walk: &Walk,
-    path: &Path,
-    real: &Path,
-    visited: &mut HashSet<PathBuf>,
-) -> Result<bool, AppError> {
-    for entry in fs::read_dir(path)? {
-        let Some(e) = walk.visible(entry, real)? else {
-            continue;
-        };
-        if e.resolved.is_file()
-            || (visited.insert(e.resolved.real.clone())
-                && !directory_tree_is_empty(walk, &e.path, &e.resolved.real, visited)?)
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// O(1) Markdown check via the pre-built set once available. Directories not
-/// in that set still need a recursive classification to distinguish durable
-/// empty folder trees from trees containing only non-Markdown files.
+/// Does a directory earn a sidebar row? One whose subtree holds a listed file
+/// does, and so does an empty folder tree (a fresh folder stays available for
+/// authoring); one holding only non-listed files does not. The name mirror
+/// answers the common case in O(1), but it trails the watcher: a note an agent
+/// just wrote into a new folder, or a scan still catching up on a restart,
+/// leaves the mirror saying "no listed file here" while the file is on disk.
+/// So a folder the mirror has no listed file for is judged from disk — never
+/// hidden on the mirror's word alone, or a fresh folder vanishes until its note
+/// is indexed (and stays gone until something refreshes its parent again).
 fn directory_is_sidebar_visible(
     path: &Path,
     state: Option<&WorkspaceState>,
@@ -282,10 +265,8 @@ fn directory_is_sidebar_visible(
         // path: asked lexically it is absent, which read as "no listed file here" and, with the
         // index ready, hid the folder as soon as it held a file.
         let real = Walk::new(None, walk_root).real_of(path);
-        // `Some` once the name mirror holds a finished index.
-        let has_listed = state.names.dir_has_listed(&real);
-        let index_ready = has_listed.is_some();
-        if has_listed == Some(true) {
+        // `Some(true)`: the mirror already holds a listed file below here.
+        if state.names.dir_has_listed(&real) == Some(true) {
             return Ok(true);
         }
         // Snapshot the `Arc<WorkspaceIgnore>` under a brief read lock and
@@ -296,9 +277,6 @@ fn directory_is_sidebar_visible(
             state.workspace_ignore.read().as_ref().map(Arc::clone);
         let walk = Walk::new(ignore_arc.as_deref(), walk_root);
         let mut visited = HashSet::from([real.clone()]);
-        if index_ready {
-            return directory_tree_is_empty(&walk, path, &real, &mut visited);
-        }
         return Ok(matches!(
             classify_directory_content(&walk, path, &real, &mut visited)?,
             DirectoryContent::Markdown | DirectoryContent::Empty
@@ -1500,6 +1478,35 @@ mod tests {
         }
         index.close();
         state
+    }
+
+    /// The reporter's bug: an agent wrote a note into a folder a moment ago; the watcher's
+    /// directory event refreshes the parent before the index has indexed the note, so the name
+    /// mirror still says "no listed file under this folder". The folder must come from disk, or
+    /// it vanishes from the sidebar until something else refreshes its parent — search finds the
+    /// note in the meantime because the index feed catches the directory's subtree.
+    #[test]
+    fn test_read_directory_keeps_a_folder_holding_a_note_the_index_has_not_seen() {
+        let dir = setup_test_dir();
+        let root = dir.path().canonicalize().unwrap();
+        let state = state_with_names(&root, &[]);
+        assert!(state.names.is_ready());
+
+        // Fresh content, after the mirror was built from the index.
+        fs::create_dir_all(root.join("fresh").join("deep")).unwrap();
+        fs::write(root.join("fresh").join("SiloServer.md"), "# s").unwrap();
+        fs::write(root.join("fresh").join("deep").join("nested.md"), "# n").unwrap();
+
+        let result = read_directory_impl(&dir.path().to_string_lossy(), Some(&state)).unwrap();
+        assert!(
+            result
+                .iter()
+                .any(|entry| entry.name == "fresh" && entry.is_dir),
+            "{:?}",
+            result.iter().map(|entry| &entry.name).collect::<Vec<_>>()
+        );
+        // A folder holding only unlisted files is still hidden.
+        assert!(!result.iter().any(|entry| entry.name == "empty"));
     }
 
     #[test]

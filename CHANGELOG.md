@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Sidebar: a folder an agent or another app creates, and the notes written straight into it, no longer vanish from the tree while the vault index catches up. The tree asked the index whether a folder was worth a row, so a fresh folder holding a note the index had not seen yet was hidden, and it stayed hidden after the index caught up (search found the note, the sidebar did not) until its parent was refreshed by hand. The on-disk listing now decides for such a folder, so it appears at once and keeps its note.
 - Agent pane: a Code Mode `execute` call now always lists the commands it ran under "Ran code", each with a disclosure arrow that opens that command's input and output; clicking the row itself still shows the script's code and result. Previously every command was hidden until you clicked the script.
 - Agent pane: a long chat opens and switches tabs much faster: the latest turns show first and older ones load as you scroll up, rendered messages are cached, a streaming reply re-renders only its own turn and keeps tables already written, and Changes cards load only when on screen. A chat no longer shows another chat's expanded cards after a tab switch, and wide tables scroll inside their own box.
 - Editor: fast scrolling is lighter: the scroll position is saved once per frame, heading tracking no longer reads layout on every scroll, and the blur under the top and bottom fade is gone (the fade stays).
