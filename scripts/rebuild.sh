@@ -87,6 +87,13 @@ if [ "$UPDATER" = 0 ] && [ -z "${CI:-}" ]; then
   export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
 fi
 
+# Tauri appends to the bundle folder and never clears it, so an older version's artifacts (a
+# second .deb, for one) stay beside the new build and `release.mjs pacman` then refuses two. Start
+# from an empty folder so a build always leaves exactly its own artifacts.
+BUNDLE_DIR="${CARGO_TARGET_DIR:-$DESKTOP_DIR/src-tauri/target}/release/bundle"
+echo "==> clean $BUNDLE_DIR"
+rm -rf -- "$BUNDLE_DIR"
+
 BUNDLE_ARGS=()
 if [ -n "$BUNDLES" ]; then
   BUNDLE_ARGS+=(--bundles "$BUNDLES")
@@ -100,7 +107,6 @@ vp exec tauri build "${BUNDLE_ARGS[@]}" "${CONFIG_ARGS[@]}"
 # rebuild it when this build made a .deb (the default bundle set, or an explicit list with deb in
 # it). Without makepkg (Arch) it is skipped rather than pulling the archlinux image through Docker
 # on an everyday local build.
-BUNDLE_DIR="${CARGO_TARGET_DIR:-$DESKTOP_DIR/src-tauri/target}/release/bundle"
 DEB_BUNDLED=1
 if [ -n "$BUNDLES" ] && [[ ",$BUNDLES," != *",deb,"* ]]; then
   DEB_BUNDLED=0
