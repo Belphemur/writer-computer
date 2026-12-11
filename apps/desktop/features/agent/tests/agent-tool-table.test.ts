@@ -83,6 +83,7 @@ describe("the Claude tool table", () => {
     expect(names((r) => "role" in r && r.role === "launch")).toEqual(OLD_LAUNCH_TOOLS);
     expect(names((r) => "role" in r && r.role === "shell")).toEqual(["Bash"]);
     expect(names((r) => "role" in r && r.role === "handback")).toEqual(["SubagentHandback"]);
+    expect(names((r) => "role" in r && r.role === "resume")).toEqual(["SendMessage"]);
     expect(toolNameOf("shell")).toBe("Bash");
   });
 

@@ -272,8 +272,15 @@
     }
   },
   {
+    "type": "subagent-started",
+    "toolCallId": "toolu_resume1",
+    "role": "worker",
+    "name": "writer-worker",
+    "model": null
+  },
+  {
     "type": "subagent-status",
-    "toolCallId": "toolu_real1",
+    "toolCallId": "toolu_resume1",
     "status": "running",
     "report": null
   },
@@ -294,14 +301,19 @@
   {
     "type": "subagent-message",
     "messageId": "msg_resume_c",
-    "parentToolCallId": "toolu_real1"
+    "parentToolCallId": "toolu_resume1"
+  },
+  {
+    "type": "subagent-model",
+    "toolCallId": "toolu_resume1",
+    "model": "claude-sonnet-5-5"
   },
   {
     "type": "tool-call-started",
     "toolCallId": "toolu_resume2",
     "messageId": "msg_resume_c",
     "tool": "Write",
-    "parentToolCallId": "toolu_real1"
+    "parentToolCallId": "toolu_resume1"
   },
   {
     "type": "tool-call-input",
@@ -342,14 +354,14 @@
   {
     "type": "subagent-message",
     "messageId": "msg_resume_d",
-    "parentToolCallId": "toolu_real1"
+    "parentToolCallId": "toolu_resume1"
   },
   {
     "type": "tool-call-started",
     "toolCallId": "toolu_resume3",
     "messageId": "msg_resume_d",
     "tool": "SubagentHandback",
-    "parentToolCallId": "toolu_real1"
+    "parentToolCallId": "toolu_resume1"
   },
   {
     "type": "tool-call-input",
@@ -368,7 +380,7 @@
   },
   {
     "type": "subagent-status",
-    "toolCallId": "toolu_real1",
+    "toolCallId": "toolu_resume1",
     "status": "completed",
     "report": null
   },

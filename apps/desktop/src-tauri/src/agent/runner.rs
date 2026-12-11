@@ -1238,6 +1238,7 @@ impl Session {
                                 if let Some(m) = launch.model.as_ref() {
                                     g.sub_models.tier(tool_call_id, m);
                                 }
+                                g.subs.note_started(tool_call_id, launch.clone());
                                 extra.push(AgentEvent::SubagentStarted {
                                     tool_call_id: tool_call_id.clone(),
                                     role: launch.role,

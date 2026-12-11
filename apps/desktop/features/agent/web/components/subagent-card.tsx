@@ -15,6 +15,7 @@ import {
   subagentElapsed,
   subagentIcon,
   subagentLabel,
+  subagentStartWord,
   subagentModel,
   runParts,
   subagentState,
@@ -101,7 +102,7 @@ function SubagentRun({ run }: { run: SubagentSegmentData }) {
   return (
     <>
       <p data-agent-subagent-start className="px-1 text-[12px] text-text-muted">
-        Started {label}
+        {subagentStartWord(run)} {label}
         {task ? `: ${task}` : ""}
       </p>
       {/* a run that works for the first time is in the tray; a resumed one keeps its card, which

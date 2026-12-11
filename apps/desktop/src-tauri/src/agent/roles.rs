@@ -105,13 +105,19 @@ pub fn backend_name(id: &str) -> String {
     format!("writer-{id}")
 }
 
-/// The label shown for a sub-agent: the role id of a `writer-<id>` name (the inverse of
-/// [`backend_name`]), else the name as the backend gave it; control characters dropped, cut to 40.
-pub fn role_label(sub_agent: &str) -> String {
-    let id = registry()
+/// The role of a sub-agent type as the backend names it (`writer-<id>`), if Writer defines it: the
+/// one lookup of a role by that name.
+pub fn registry_role(sub_agent: &str) -> Option<&'static Role> {
+    registry()
         .roles
         .iter()
         .find(|r| backend_name(&r.id) == sub_agent)
+}
+
+/// The label shown for a sub-agent: the role id of a `writer-<id>` name (the inverse of
+/// [`backend_name`]), else the name as the backend gave it; control characters dropped, cut to 40.
+pub fn role_label(sub_agent: &str) -> String {
+    let id = registry_role(sub_agent)
         .map(|r| r.id.as_str())
         .unwrap_or(sub_agent);
     id.chars().filter(|c| !c.is_control()).take(40).collect()

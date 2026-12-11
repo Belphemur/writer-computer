@@ -35,6 +35,7 @@ import {
 import type { Chat } from "@features/agent/web/lib/transcript";
 import { useSettingsStore } from "@/stores/settings-store";
 import { newNoteState, recordEvents, recordSend } from "@features/agent/web/lib/chat-persist";
+import { toolLabel } from "@features/agent/web/lib/tool-kinds";
 import { goldens } from "./helpers/agent-goldens";
 import { withRunnerStarts } from "./helpers/agent-subagents";
 
@@ -122,26 +123,6 @@ describe("a resumed sub-agent run in the reducer", () => {
   it("is in the tray again while it works", () => {
     expect(trayRuns(replay(6)).map((r) => r.state)).toEqual(["done"]);
     expect(trayRuns(replay(7)).map((r) => r.state)).toEqual(["running"]);
-  });
-
-  it("replays the golden resumed background run: running, done, running, done", () => {
-    let chat = appendUserTurn(
-      createChat("c"),
-      { messageId: "u", text: "go", context: [] },
-      0,
-      true,
-    );
-    const seen: string[] = [];
-    for (const [i, ev] of withRunnerStarts(goldens["subagent-resume"]!).entries()) {
-      chat = reduceEvent(chat, ev, 1000 + i * 10);
-      const run = splitRuns(chat.turns[0]!).runs.get("toolu_real1");
-      const s = run && subagentState(run);
-      if (s && seen[seen.length - 1] !== s) seen.push(s);
-    }
-    expect(seen).toEqual(["running", "done", "running", "done"]);
-    const run = splitRuns(chat.turns[0]!).runs.get("toolu_real1")!;
-    expect(run.meta!.resumes).toHaveLength(1);
-    expect(runParts(run)[1]!.blocks[0]).toMatchObject({ id: "toolu_resume2" });
   });
 });
 
@@ -304,29 +285,52 @@ describe("the card of a resumed run", () => {
   });
 });
 
-describe("the golden resumed background run through the real persist path", () => {
-  const events = () => withRunnerStarts(goldens["subagent-resume"]!);
+/** The runs of real claude 2.1.345 resumed with `SendMessage` (fixtures `subagent-resume-*`): the
+ *  resume call is the run, its steps are its children, in the turn where the user sees it. */
+describe("a run resumed with SendMessage, from the real streams", () => {
+  const CASES = [
+    // [golden, first launch, resume call, its steps, turn of the resume call (live)]
+    ["subagent-resume-real", "toolu_01", "toolu_05", ["toolu_06", "toolu_07"], 0],
+    ["subagent-resume-turns", "toolu_01", "toolu_05", ["toolu_06", "toolu_07"], 1],
+    ["subagent-resume-respawn", "toolu_01", "toolu_04", ["toolu_05", "toolu_06"], 1],
+  ] as const;
 
-  const live = () => {
-    let chat = appendUserTurn(
-      createChat("c"),
-      { messageId: "u", text: "go", context: [] },
-      0,
-      true,
-    );
-    for (const [i, e] of events().entries()) chat = reduceEvent(chat, e, 1000 + i * 10);
+  /** A user message before the first event, and one where the CLI opens the turn that resumes. */
+  const asEvents = (name: string) => {
+    const evs = withRunnerStarts(goldens[name]!);
+    const end = evs.findIndex((e) => e.type === "turn-finished");
+    const split =
+      name === "subagent-resume-real"
+        ? -1
+        : evs.findIndex((e, i) => i > end && e.type === "session-started");
+    return { evs, split };
+  };
+  const send = (chat: Chat, i: number) =>
+    appendUserTurn(chat, { messageId: `u${i}`, text: `go ${i}`, context: [] }, 0, true);
+
+  const live = (name: string) => {
+    const { evs, split } = asEvents(name);
+    let chat = createChat("c");
+    evs.forEach((e, i) => {
+      if (i === 0 || i === split) chat = send(chat, i);
+      chat = reduceEvent(chat, e, 1000 + i * 10);
+    });
     return chat;
   };
 
-  /** The events as the pane records them: a send, then every event, written at each turn end. */
-  const restored = () => {
-    let note = recordSend(newNoteState("c1", null, 0), {
-      messageId: "u",
-      text: "go",
-      context: [],
-      ts: 1,
-    } as never);
-    for (const e of events()) note = recordEvents(note, [e], 5).note;
+  const restored = (name: string) => {
+    const { evs, split } = asEvents(name);
+    let note = newNoteState("c1", null, 0);
+    evs.forEach((e, i) => {
+      if (i === 0 || i === split)
+        note = recordSend(note, {
+          messageId: `u${i}`,
+          text: `go ${i}`,
+          context: [],
+          ts: 1,
+        } as never);
+      note = recordEvents(note, [e], 5).note;
+    });
     const doc = parseChatNote(
       serializeChatNote({
         meta: note.meta,
@@ -338,33 +342,76 @@ describe("the golden resumed background run through the real persist path", () =
     return chatFromNote(doc, { projectPath: null });
   };
 
-  const runOfChat = (chat: Chat) => {
+  const runIn = (chat: Chat, id: string) => {
     for (const t of chat.turns) {
-      const r = splitRuns(t).runs.get("toolu_real1");
-      if (r) return r;
+      const r = splitRuns(t).runs.get(id);
+      if (r) return { run: r, turn: t };
     }
-    throw new Error("no run");
+    throw new Error(`no run ${id}`);
   };
-  const toolIds = (blocks: readonly { kind: string; id: string }[]) =>
+  const ids = (blocks: readonly { kind: string; id: string }[]) =>
     blocks.filter((b) => b.kind === "tool").map((b) => b.id);
 
-  it("restores the run's divider where the live one is, and its calls with the run", () => {
-    const liveParts = runParts(runOfChat(live()));
-    const backParts = runParts(runOfChat(restored()));
-    expect(liveParts).toHaveLength(2);
-    expect(backParts.map((p) => toolIds(p.blocks))).toEqual(
-      liveParts.map((p) => toolIds(p.blocks)),
-    );
-    expect(backParts[1]!.blocks.length).toBeGreaterThan(0);
-    expect(backParts.map((p) => p.resume !== null)).toEqual([false, true]);
+  for (const [name, first, resume, steps, turnIndex] of CASES) {
+    describe(name, () => {
+      it("shows the resume call as a run of its own, with its steps and its report", () => {
+        const chat = live(name);
+        const { run, turn } = runIn(chat, resume);
+        expect(chat.turns.indexOf(turn)).toBe(turnIndex);
+        expect(ids(run.children)).toEqual([...steps]);
+        expect(subagentState(run)).toBe("done");
+        expect(subagentSummary(run)).toMatch(/^again/);
+        // the first run is untouched: no step of the resumed one is its own
+        const firstRun = runIn(chat, first).run;
+        for (const s of steps) expect(ids(firstRun.children)).not.toContain(s);
+        expect(subagentState(firstRun)).toBe("done");
+        expect(firstRun.meta?.resumes).toBeUndefined();
+      });
+
+      it("keeps all of it after a reload from the chat note", () => {
+        const back = runIn(restored(name), resume).run;
+        expect(ids(back.children)).toEqual([...steps]);
+        expect(subagentState(back)).toBe("done");
+        expect(subagentSummary(back)).toMatch(/^again/);
+      });
+    });
+  }
+
+  describe("in the transcript", () => {
+    let container: HTMLElement;
+    let root: Root;
+    beforeEach(() => {
+      container = document.createElement("div");
+      document.body.appendChild(container);
+      root = createRoot(container);
+      useSettingsStore.setState({ settings: {} });
+    });
+    afterEach(() => {
+      act(() => root.unmount());
+      container.remove();
+    });
+
+    it("puts the resumed run's card where SendMessage is, and says what it was asked", async () => {
+      const chat = live("subagent-resume-turns");
+      await act(async () => root.render(<Transcript chat={chat} />));
+      const cards = [...container.querySelectorAll<HTMLElement>("[data-agent-subagent]")];
+      expect(cards.map((c) => c.dataset.agentSubagent)).toEqual(["toolu_01", "toolu_05"]);
+      const resumed = cards[1]!;
+      expect(resumed.querySelector("[data-agent-subagent-status]")!.textContent).toBe("Done");
+      expect(resumed.querySelector("[data-agent-subagent-summary]")!.textContent).toBe("again");
+      expect(container.textContent).toContain(
+        "Resumed general-purpose: Ask subagent to re-read a.txt and reply again",
+      );
+    });
   });
 
-  it("keeps no call of the run among the main agent's in the turns after", () => {
-    const chat = restored();
-    const runIds = new Set(toolIds(runOfChat(chat).children));
-    for (const t of chat.turns)
-      for (const b of splitRuns(t).main) expect(runIds.has(b.id)).toBe(false);
-    expect(runIds.has("toolu_resume2")).toBe(true);
+  it("leaves a SendMessage that started no run a plain row", () => {
+    let chat = send(createChat("c"), 0);
+    chat = reduceEvent(chat, call("m1", "SendMessage", null), 10);
+    expect(splitRuns(chat.turns[0]!).runs.size).toBe(0);
+    expect(splitRuns(chat.turns[0]!).main.map((b) => b.id)).toEqual(["m1"]);
+    expect(toolLabel("SendMessage", { summary: "hi" }, false)).toMatch(/^Messaged subagent/);
+    expect(toolLabel("SendMessage", { summary: "hi" }, true)).toMatch(/^Messaging subagent/);
   });
 });
 

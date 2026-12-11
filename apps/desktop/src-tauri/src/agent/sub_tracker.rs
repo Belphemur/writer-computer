@@ -19,7 +19,8 @@
 //!   notification can still add the report to a state `task_updated` already settled.
 
 use super::events::{AgentEvent, SubagentRunStatus, TaskSignal, ToolOutcome, TurnFinishReason};
-use super::subagents::launch_label;
+use super::roles::role_label;
+use super::subagents::{info_of_type, launch_label, LaunchInfo};
 use super::tool_table::ToolTable;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -50,6 +51,12 @@ struct Launch {
     /// Resumed by a message and not ended since: it keeps the turn open only while a task of the
     /// CLI is live (a resumed run the CLI never announced must not hold a turn open for good).
     revived: bool,
+    /// A resume call (`Role::Resume`): a run only once the CLI starts a task for it, and its own
+    /// result (the CLI says the message went) never says anything of that run's end.
+    resume: bool,
+    /// Who the run is, as `subagent-started` said (the runner reports it with
+    /// [`SubTracker::note_started`]): a resume copies it.
+    info: Option<LaunchInfo>,
 }
 
 /// What one step of a sub-agent says to the pane, whatever the backend: the message it belongs
@@ -145,8 +152,12 @@ impl SubTracker {
                 ..
             } => {
                 self.seen.insert(tool_call_id.clone());
-                if self.tools.is_launch(tool) {
-                    self.launches.entry(tool_call_id.clone()).or_default();
+                let resume = self.tools.is_resume(tool);
+                if self.tools.is_launch(tool) || resume {
+                    self.launches
+                        .entry(tool_call_id.clone())
+                        .or_default()
+                        .resume = resume;
                 }
                 let Some(p) = parent_tool_call_id else {
                     return Decided::default();
@@ -170,7 +181,8 @@ impl SubTracker {
                 input,
                 ..
             } => {
-                if let Some(launch) = self.launches.get_mut(tool_call_id) {
+                // a resume call names no type: its run takes its label from the run it continues
+                if let Some(launch) = self.launches.get_mut(tool_call_id).filter(|l| !l.resume) {
                     launch.label = launch_label(self.tools, input);
                     launch.background |= self
                         .tools
@@ -218,6 +230,9 @@ impl SubTracker {
             return Vec::new();
         };
         launch.finished = true;
+        if launch.resume {
+            return Vec::new();
+        }
         match outcome {
             // the run never started
             ToolOutcome::Error => self.settle(call, SubagentRunStatus::Failed, None),
@@ -254,6 +269,11 @@ impl SubTracker {
                 }
                 self.running(&call)
             }
+            TaskSignal::Resumed {
+                task,
+                call,
+                agent_type,
+            } => self.on_resumed(task, call, agent_type.as_deref()),
             TaskSignal::Updated { task, call, status } => {
                 self.tasks.remove(task);
                 let call = self.launch_of(task, call.as_deref());
@@ -276,6 +296,64 @@ impl SubTracker {
                 l.background = true;
                 self.running(call)
             }
+        }
+    }
+
+    /// The CLI started a task for a resume call: the call's own run starts, of the kind of the run
+    /// it continues (that run's label and `subagent-started`, or, when this process never saw it,
+    /// the type the task line names). A call that is not a resume call of this tracker is nothing.
+    fn on_resumed(&mut self, task: &str, call: &str, agent_type: Option<&str>) -> Vec<AgentEvent> {
+        self.tasks.insert(task.to_string());
+        if !self.launches.get(call).is_some_and(|l| l.resume) {
+            return Vec::new();
+        }
+        let before_call = self
+            .task_launch
+            .insert(task.to_string(), call.to_string())
+            .filter(|b| b != call);
+        let before = before_call.as_ref().and_then(|b| self.launches.get(b));
+        let label = before
+            .and_then(|l| l.label.clone())
+            .or_else(|| agent_type.map(role_label));
+        let info = before
+            .and_then(|l| l.info.clone())
+            .or_else(|| agent_type.map(info_of_type))
+            .unwrap_or(LaunchInfo {
+                role: None,
+                name: String::new(),
+                model: None,
+            });
+        // the run it continues cannot still be working: the CLI has restarted its task, so what
+        // that card showed was cut off (it never stays `running`)
+        let mut out = match before_call {
+            Some(b)
+                if self.launches.get(&b).and_then(|l| l.status)
+                    == Some(SubagentRunStatus::Running) =>
+            {
+                self.settle(&b, SubagentRunStatus::Interrupted, None)
+            }
+            _ => Vec::new(),
+        };
+        let Some(l) = self.launches.get_mut(call) else {
+            return out;
+        };
+        l.label = label;
+        l.background = true;
+        l.info = Some(info.clone());
+        out.push(AgentEvent::SubagentStarted {
+            tool_call_id: call.to_string(),
+            role: info.role,
+            name: info.name,
+            model: info.model,
+        });
+        out.extend(self.running(call));
+        out
+    }
+
+    /// The runner told the pane who a launch call's run is: kept for the resumes of that run.
+    pub fn note_started(&mut self, call: &str, info: LaunchInfo) {
+        if let Some(l) = self.launches.get_mut(call) {
+            l.info = Some(info);
         }
     }
 
@@ -963,6 +1041,30 @@ mod tests {
             [st("a1", Completed, Some("second"))]
         );
         assert!(!t.busy());
+    }
+
+    /// A resume of a run that still shows `running` cannot leave it so: its task was restarted.
+    #[test]
+    fn a_resume_settles_the_run_it_continues_when_that_still_runs() {
+        let mut t = SubTracker::default();
+        started(&mut t, "a1", "Agent", None);
+        t.on_task(&TaskSignal::Started {
+            task: "t".into(),
+            call: Some("a1".into()),
+            background: true,
+        });
+        started(&mut t, "r1", "SendMessage", None);
+        let out = t.on_task(&TaskSignal::Resumed {
+            task: "t".into(),
+            call: "r1".into(),
+            agent_type: Some("writer-worker".into()),
+        });
+        assert_eq!(out[0], st("a1", Interrupted, None));
+        assert!(
+            matches!(&out[1], AgentEvent::SubagentStarted { role: Some(r), .. } if r == "worker")
+        );
+        assert_eq!(out[2], st("r1", Running, None));
+        assert_eq!(t.status_of("a1"), Some(Interrupted));
     }
 
     #[test]

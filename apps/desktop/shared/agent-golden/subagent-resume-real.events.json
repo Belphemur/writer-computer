@@ -1,0 +1,505 @@
+[
+  {
+    "type": "session-started",
+    "sessionId": "00000000-0000-4000-8000-000823637789",
+    "model": "claude-sonnet-5-5",
+    "cwd": "/vault",
+    "permissionMode": "default",
+    "tools": [
+      "Agent",
+      "Edit",
+      "Read",
+      "Write",
+      "SendMessage"
+    ],
+    "slashCommands": [],
+    "skills": [],
+    "mcpServers": [],
+    "cliVersion": "2.1.345"
+  },
+  {
+    "type": "usage",
+    "scope": "message",
+    "inputTokens": 2,
+    "outputTokens": 8,
+    "cacheReadTokens": 12938,
+    "cacheCreationTokens": 16372,
+    "costUsd": null,
+    "contextWindow": null
+  },
+  {
+    "type": "tool-call-started",
+    "toolCallId": "toolu_01",
+    "messageId": "msg_787981",
+    "tool": "Agent",
+    "parentToolCallId": null
+  },
+  {
+    "type": "tool-call-input",
+    "toolCallId": "toolu_01",
+    "input": {
+      "description": "read a",
+      "prompt": "Read the file a.txt in /vault (use the Read tool on the full path). Reply with its exact content. If the file does not exist or cannot be read, say so plainly and include the error.",
+      "run_in_background": true
+    }
+  },
+  {
+    "type": "tool-call-started",
+    "toolCallId": "toolu_02",
+    "messageId": "msg_787981",
+    "tool": "ToolSearch",
+    "parentToolCallId": null
+  },
+  {
+    "type": "tool-call-input",
+    "toolCallId": "toolu_02",
+    "input": {
+      "query": "select:SendMessage"
+    }
+  },
+  {
+    "type": "tool-call-finished",
+    "toolCallId": "toolu_02",
+    "output": "[tool_reference]",
+    "isError": false,
+    "outcome": "ok",
+    "truncated": false
+  },
+  {
+    "type": "subagent-status",
+    "toolCallId": "toolu_01",
+    "status": "running",
+    "report": null
+  },
+  {
+    "type": "tool-call-finished",
+    "toolCallId": "toolu_01",
+    "output": "",
+    "isError": false,
+    "outcome": "ok",
+    "truncated": false
+  },
+  {
+    "type": "subagent-message",
+    "messageId": "msg_094561",
+    "parentToolCallId": "toolu_01"
+  },
+  {
+    "type": "subagent-model",
+    "toolCallId": "toolu_01",
+    "model": "claude-sonnet-5-5"
+  },
+  {
+    "type": "usage",
+    "scope": "message",
+    "inputTokens": 0,
+    "outputTokens": 16,
+    "cacheReadTokens": 0,
+    "cacheCreationTokens": 0,
+    "costUsd": null,
+    "contextWindow": null
+  },
+  {
+    "type": "tool-call-started",
+    "toolCallId": "toolu_03",
+    "messageId": "msg_094561",
+    "tool": "Read",
+    "parentToolCallId": "toolu_01"
+  },
+  {
+    "type": "tool-call-input",
+    "toolCallId": "toolu_03",
+    "input": {
+      "file_path": "/vault/a.txt"
+    }
+  },
+  {
+    "type": "tool-call-finished",
+    "toolCallId": "toolu_03",
+    "output": "1\tone\n2\t",
+    "isError": false,
+    "outcome": "ok",
+    "truncated": false
+  },
+  {
+    "type": "usage",
+    "scope": "message",
+    "inputTokens": 2,
+    "outputTokens": 5,
+    "cacheReadTokens": 29310,
+    "cacheCreationTokens": 11507,
+    "costUsd": null,
+    "contextWindow": null
+  },
+  {
+    "type": "text",
+    "messageId": "msg_047824",
+    "blockIndex": 0,
+    "text": "Step 1 is running: I started the background subagent (description \"read a\") with instructions to read `a.txt` in the probe directory and reply with its exact content. I've also loaded SendMessage, so it's available for step 3.\n\nI'll wait for the subagent's completion notification before resuming it with SendMessage. I'll report both answers once step 4 finishes."
+  },
+  {
+    "type": "subagent-message",
+    "messageId": "msg_210149",
+    "parentToolCallId": "toolu_01"
+  },
+  {
+    "type": "usage",
+    "scope": "message",
+    "inputTokens": 0,
+    "outputTokens": 24,
+    "cacheReadTokens": 0,
+    "cacheCreationTokens": 0,
+    "costUsd": null,
+    "contextWindow": null
+  },
+  {
+    "type": "tool-call-started",
+    "toolCallId": "toolu_04",
+    "messageId": "msg_210149",
+    "tool": "SubagentHandback",
+    "parentToolCallId": "toolu_01"
+  },
+  {
+    "type": "tool-call-input",
+    "toolCallId": "toolu_04",
+    "input": {
+      "message": "The file /vault/a.txt exists and was read without error. Its content is one line:\n\none"
+    }
+  },
+  {
+    "type": "tool-call-finished",
+    "toolCallId": "toolu_04",
+    "output": "{\"success\":true,\"message\":\"Report delivered to your caller.\"}",
+    "isError": false,
+    "outcome": "ok",
+    "truncated": false
+  },
+  {
+    "type": "subagent-status",
+    "toolCallId": "toolu_01",
+    "status": "completed",
+    "report": null
+  },
+  {
+    "type": "subagent-status",
+    "toolCallId": "toolu_01",
+    "status": "completed",
+    "report": "The file /vault/a.txt exists and was read without error. Its content is one line:\n\none"
+  },
+  {
+    "type": "session-started",
+    "sessionId": "00000000-0000-4000-8000-000823637789",
+    "model": "claude-sonnet-5-5",
+    "cwd": "/vault",
+    "permissionMode": "default",
+    "tools": [
+      "Agent",
+      "Edit",
+      "Read",
+      "Write",
+      "SendMessage"
+    ],
+    "slashCommands": [],
+    "skills": [],
+    "mcpServers": [],
+    "cliVersion": "2.1.345"
+  },
+  {
+    "type": "usage",
+    "scope": "message",
+    "inputTokens": 2,
+    "outputTokens": 6,
+    "cacheReadTokens": 40817,
+    "cacheCreationTokens": 674,
+    "costUsd": null,
+    "contextWindow": null
+  },
+  {
+    "type": "tool-call-started",
+    "toolCallId": "toolu_05",
+    "messageId": "msg_721547",
+    "tool": "SendMessage",
+    "parentToolCallId": null
+  },
+  {
+    "type": "tool-call-input",
+    "toolCallId": "toolu_05",
+    "input": {
+      "to": "a1f7799526eb439a0",
+      "summary": "Ask subagent to re-read a.txt and reply again",
+      "message": "Read a.txt again in /vault (use the Read tool on the full path), then reply with the single word: again",
+      "type": "message",
+      "recipient": "a1f7799526eb439a0",
+      "recipient_kind": "agent",
+      "content": "Read a.txt again in /vault/.tasks/out…"
+    }
+  },
+  {
+    "type": "subagent-started",
+    "toolCallId": "toolu_05",
+    "role": null,
+    "name": "general-purpose",
+    "model": null
+  },
+  {
+    "type": "subagent-status",
+    "toolCallId": "toolu_05",
+    "status": "running",
+    "report": null
+  },
+  {
+    "type": "tool-call-finished",
+    "toolCallId": "toolu_05",
+    "output": "{\"success\":true,\"message\":\"Resuming agent a1f7799\",\"resumedAgentId\":\"a1f7799526eb439a0\",\"pin\":{\"id\":\"a1f7799526eb439a0\",\"name\":\"a1f7799526eb439a0\",\"ref\":\"80fd7c\"}}",
+    "isError": false,
+    "outcome": "ok",
+    "truncated": false
+  },
+  {
+    "type": "subagent-message",
+    "messageId": "msg_827145",
+    "parentToolCallId": "toolu_05"
+  },
+  {
+    "type": "subagent-model",
+    "toolCallId": "toolu_05",
+    "model": "claude-sonnet-5-5"
+  },
+  {
+    "type": "usage",
+    "scope": "message",
+    "inputTokens": 0,
+    "outputTokens": 16,
+    "cacheReadTokens": 0,
+    "cacheCreationTokens": 0,
+    "costUsd": null,
+    "contextWindow": null
+  },
+  {
+    "type": "tool-call-started",
+    "toolCallId": "toolu_06",
+    "messageId": "msg_827145",
+    "tool": "Read",
+    "parentToolCallId": "toolu_05"
+  },
+  {
+    "type": "tool-call-input",
+    "toolCallId": "toolu_06",
+    "input": {
+      "file_path": "/vault/a.txt"
+    }
+  },
+  {
+    "type": "tool-call-finished",
+    "toolCallId": "toolu_06",
+    "output": "1\tone\n2\t",
+    "isError": false,
+    "outcome": "ok",
+    "truncated": false
+  },
+  {
+    "type": "subagent-message",
+    "messageId": "msg_679346",
+    "parentToolCallId": "toolu_05"
+  },
+  {
+    "type": "usage",
+    "scope": "message",
+    "inputTokens": 0,
+    "outputTokens": 24,
+    "cacheReadTokens": 0,
+    "cacheCreationTokens": 0,
+    "costUsd": null,
+    "contextWindow": null
+  },
+  {
+    "type": "tool-call-started",
+    "toolCallId": "toolu_07",
+    "messageId": "msg_679346",
+    "tool": "SubagentHandback",
+    "parentToolCallId": "toolu_05"
+  },
+  {
+    "type": "tool-call-input",
+    "toolCallId": "toolu_07",
+    "input": {
+      "message": "again"
+    }
+  },
+  {
+    "type": "tool-call-finished",
+    "toolCallId": "toolu_07",
+    "output": "{\"success\":true,\"message\":\"Report delivered to your caller.\"}",
+    "isError": false,
+    "outcome": "ok",
+    "truncated": false
+  },
+  {
+    "type": "subagent-status",
+    "toolCallId": "toolu_05",
+    "status": "completed",
+    "report": null
+  },
+  {
+    "type": "subagent-status",
+    "toolCallId": "toolu_05",
+    "status": "completed",
+    "report": "again"
+  },
+  {
+    "type": "usage",
+    "scope": "message",
+    "inputTokens": 2,
+    "outputTokens": 3,
+    "cacheReadTokens": 41491,
+    "cacheCreationTokens": 961,
+    "costUsd": null,
+    "contextWindow": null
+  },
+  {
+    "type": "text",
+    "messageId": "msg_242272",
+    "blockIndex": 0,
+    "text": "Step 3 is sent: I resumed the same subagent (`a1f7799…`) and asked it to read `a.txt` again and reply \"again\". Its second answer hasn't come back yet, so I'm waiting before I report step 4.\n\nThe notification that just arrived is for the first run finishing, not the resumed one. The first answer is already in: `a.txt` exists and contains one line, `one`."
+  },
+  {
+    "type": "usage",
+    "scope": "turn",
+    "inputTokens": 4,
+    "outputTokens": 788,
+    "cacheReadTokens": 42248,
+    "cacheCreationTokens": 27879,
+    "costUsd": 0.09243206,
+    "contextWindow": 1000000,
+    "model": "claude-haiku-5-5"
+  },
+  {
+    "type": "turn-finished",
+    "reason": "completed",
+    "durationMs": 4467,
+    "apiDurationMs": 11669,
+    "numTurns": 3,
+    "isError": false,
+    "result": "Step 1 is running: I started the background subagent (description \"read a\") with instructions to read `a.txt` in the probe directory and reply with its exact content. I've also loaded SendMessage, so it's available for step 3.\n\nI'll wait for the subagent's completion notification before resuming it with SendMessage. I'll report both answers once step 4 finishes.",
+    "sessionId": "00000000-0000-4000-8000-000823637789",
+    "errors": []
+  },
+  {
+    "type": "usage",
+    "scope": "turn",
+    "inputTokens": 4,
+    "outputTokens": 471,
+    "cacheReadTokens": 82308,
+    "cacheCreationTokens": 1635,
+    "costUsd": 0.09243206,
+    "contextWindow": 1000000,
+    "model": "claude-haiku-5-5"
+  },
+  {
+    "type": "turn-finished",
+    "reason": "completed",
+    "durationMs": 3373,
+    "apiDurationMs": 11669,
+    "numTurns": 2,
+    "isError": false,
+    "result": "Step 3 is sent: I resumed the same subagent (`a1f7799…`) and asked it to read `a.txt` again and reply \"again\". Its second answer hasn't come back yet, so I'm waiting before I report step 4.\n\nThe notification that just arrived is for the first run finishing, not the resumed one. The first answer is already in: `a.txt` exists and contains one line, `one`.",
+    "sessionId": "00000000-0000-4000-8000-000823637789",
+    "errors": []
+  },
+  {
+    "type": "session-started",
+    "sessionId": "00000000-0000-4000-8000-000823637789",
+    "model": "claude-sonnet-5-5",
+    "cwd": "/vault",
+    "permissionMode": "default",
+    "tools": [
+      "Agent",
+      "Edit",
+      "Read",
+      "Write",
+      "SendMessage"
+    ],
+    "slashCommands": [],
+    "skills": [],
+    "mcpServers": [],
+    "cliVersion": "2.1.345"
+  },
+  {
+    "type": "usage",
+    "scope": "message",
+    "inputTokens": 2,
+    "outputTokens": 4,
+    "cacheReadTokens": 42452,
+    "cacheCreationTokens": 591,
+    "costUsd": null,
+    "contextWindow": null
+  },
+  {
+    "type": "text",
+    "messageId": "msg_318107",
+    "blockIndex": 0,
+    "text": "Both answers are in:\n\n1. **First run (step 2):** The subagent read `a.txt` and replied `one`. The file exists and has one line.\n2. **Resumed run (step 4):** The same subagent replied `again`, as requested.\n\nThe reply to the second request was only the word \"again\", so the re-read isn't shown in what came back. The file was read once in the first run, and the second reply doesn't prove it was re-read."
+  },
+  {
+    "type": "usage",
+    "scope": "turn",
+    "inputTokens": 2,
+    "outputTokens": 229,
+    "cacheReadTokens": 42452,
+    "cacheCreationTokens": 591,
+    "costUsd": 0.09308948000000002,
+    "contextWindow": 1000000,
+    "model": "claude-haiku-5-5"
+  },
+  {
+    "type": "turn-finished",
+    "reason": "completed",
+    "durationMs": 1685,
+    "apiDurationMs": 13344,
+    "numTurns": 1,
+    "isError": false,
+    "result": "Both answers are in:\n\n1. **First run (step 2):** The subagent read `a.txt` and replied `one`. The file exists and has one line.\n2. **Resumed run (step 4):** The same subagent replied `again`, as requested.\n\nThe reply to the second request was only the word \"again\", so the re-read isn't shown in what came back. The file was read once in the first run, and the second reply doesn't prove it was re-read.",
+    "sessionId": "00000000-0000-4000-8000-000823637789",
+    "errors": []
+  },
+  {
+    "type": "session-started",
+    "sessionId": "00000000-0000-4000-8000-000823637789",
+    "model": "claude-sonnet-5-5",
+    "cwd": "/vault",
+    "permissionMode": "default",
+    "tools": [
+      "Agent",
+      "Edit",
+      "Read",
+      "Write",
+      "SendMessage"
+    ],
+    "slashCommands": [],
+    "skills": [],
+    "mcpServers": [],
+    "cliVersion": "2.1.345"
+  },
+  {
+    "type": "usage",
+    "scope": "turn",
+    "inputTokens": 0,
+    "outputTokens": 0,
+    "cacheReadTokens": 0,
+    "cacheCreationTokens": 0,
+    "costUsd": 0.09308948000000002,
+    "contextWindow": 1000000,
+    "model": "claude-haiku-5-5"
+  },
+  {
+    "type": "turn-finished",
+    "reason": "completed",
+    "durationMs": 2,
+    "apiDurationMs": 0,
+    "numTurns": 0,
+    "isError": false,
+    "result": "",
+    "sessionId": "00000000-0000-4000-8000-000823637789",
+    "errors": []
+  }
+]

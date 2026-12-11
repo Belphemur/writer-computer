@@ -3178,9 +3178,10 @@ fn a_real_background_sub_agent_write_after_the_result_updates_the_row_and_the_ca
 }
 
 /// A run that ended is resumed by the main agent in a LATER turn (`SendMessage`; the CLI starts
-/// its task again, then the run's calls follow). The tracker keeps its runs across turns: the run
-/// is `running` again and the calls of the resumed run are still the worker's (spec 3.14). The
-/// capture is synthetic (`subagent-resume`, built from a real claude 2.1.326 resume).
+/// its task again, then the run's calls follow, still naming the first launch call as their
+/// parent). The resumed run is the resume call's own, of the worker's kind: `running` again at
+/// that call, and its calls are still the worker's (spec 3.14). The capture is synthetic
+/// (`subagent-resume`, in the shape of the real ones, `subagent-resume-turns`).
 #[test]
 fn a_run_resumed_in_a_later_turn_runs_again_and_its_calls_are_still_the_workers() {
     let mut h = Harness::new(&["subagent-resume"], "normal");
@@ -3233,21 +3234,41 @@ fn a_run_resumed_in_a_later_turn_runs_again_and_its_calls_are_still_the_workers(
     assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
     h.drain();
 
-    // the run is running again in turn 3, then done again
-    let statuses: Vec<_> = h
+    // the resumed run is the resume call's: of the worker's kind, running in turn 3, then done;
+    // the first launch's run stays as it ended
+    let statuses = |call: &str| -> Vec<SubagentRunStatus> {
+        h.seen
+            .iter()
+            .filter_map(|e| match &e.event {
+                AgentEvent::SubagentStatus {
+                    tool_call_id,
+                    status,
+                    ..
+                } if tool_call_id == call => Some(*status),
+                _ => None,
+            })
+            .collect()
+    };
+    use SubagentRunStatus::{Completed, Running};
+    assert_eq!(statuses("toolu_real1"), [Running, Completed]);
+    assert_eq!(statuses("toolu_resume1"), [Running, Completed]);
+    let started = h
         .seen
         .iter()
-        .filter_map(|e| match &e.event {
-            AgentEvent::SubagentStatus {
+        .find_map(|e| match &e.event {
+            AgentEvent::SubagentStarted {
                 tool_call_id,
-                status,
+                role,
+                name,
                 ..
-            } if tool_call_id == "toolu_real1" => Some(*status),
+            } if tool_call_id == "toolu_resume1" => Some((role.clone(), name.clone())),
             _ => None,
         })
-        .collect();
-    use SubagentRunStatus::{Completed, Running};
-    assert_eq!(statuses, [Running, Completed, Running, Completed]);
+        .expect("the resume call's run says who it is");
+    assert_eq!(
+        started,
+        (Some("worker".to_string()), "writer-worker".to_string())
+    );
     let turn_ends: Vec<usize> = h
         .seen
         .iter()
@@ -3255,25 +3276,20 @@ fn a_run_resumed_in_a_later_turn_runs_again_and_its_calls_are_still_the_workers(
         .filter(|(_, e)| matches!(e.event, AgentEvent::TurnFinished { .. }))
         .map(|(i, _)| i)
         .collect();
-    let second_running = h
+    let resumed_running = h
         .seen
         .iter()
-        .enumerate()
-        .filter(|(_, e)| {
+        .position(|e| {
             matches!(
                 &e.event,
-                AgentEvent::SubagentStatus {
-                    status: Running,
-                    ..
-                }
+                AgentEvent::SubagentStatus { tool_call_id, status: Running, .. }
+                    if tool_call_id == "toolu_resume1"
             )
         })
-        .map(|(i, _)| i)
-        .nth(1)
         .unwrap();
     assert!(
-        turn_ends.len() >= 2 && second_running > turn_ends[1],
-        "resumed after the second turn closed: {turn_ends:?} {second_running}"
+        turn_ends.len() >= 2 && resumed_running > turn_ends[1],
+        "resumed after the second turn closed: {turn_ends:?} {resumed_running}"
     );
 }
 

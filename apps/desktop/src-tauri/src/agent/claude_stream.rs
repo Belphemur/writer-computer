@@ -104,6 +104,13 @@ pub struct ClaudeStreamMapper {
     /// The model each sub-agent run (by launch call) last reported on its own messages, so the
     /// event goes out once per run and again only when it changes.
     sub_models: HashMap<String, String>,
+    /// The calls of the tool that resumes a sub-agent (`Role::Resume`), this process's.
+    resume_calls: HashSet<String>,
+    /// The resume call of each sub-agent whose task it restarted, while the task runs, by the
+    /// agent id (`agent_id` of its lines, the task id): the CLI keeps naming the first launch
+    /// call as the `parent_tool_use_id` of the resumed run's steps (also in a later turn, and in
+    /// a new process that never saw it), so the agent id is what tells them apart.
+    active_resume: HashMap<String, String>,
 }
 
 /// The model an API message names, without the CLI's `<synthetic>` placeholder: the one filter
@@ -315,14 +322,27 @@ impl ClaudeStreamMapper {
                     if let Some(call) = &call {
                         self.task_calls.insert(id.to_string(), call.clone());
                     }
-                    out.tasks.push(TaskSignal::Started {
-                        task: id.to_string(),
-                        call,
-                        background: v
-                            .get("is_backgrounded")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                    });
+                    let resume = call.clone().filter(|c| self.resume_calls.contains(c));
+                    match resume {
+                        Some(resume) => {
+                            self.active_resume.insert(id.to_string(), resume.clone());
+                            out.tasks.push(TaskSignal::Resumed {
+                                task: id.to_string(),
+                                call: resume,
+                                agent_type: str_of(v, "subagent_type").map(String::from),
+                            });
+                        }
+                        None => {
+                            out.tasks.push(TaskSignal::Started {
+                                task: id.to_string(),
+                                call,
+                                background: v
+                                    .get("is_backgrounded")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                            });
+                        }
+                    }
                 }
             }
             Some("task_updated") => {
@@ -332,6 +352,7 @@ impl ClaudeStreamMapper {
                     .unwrap_or_default();
                 let status = SubagentRunStatus::from_cli(status);
                 if let (Some(id), true) = (str_of(v, "task_id"), status.is_final()) {
+                    self.active_resume.remove(id);
                     out.tasks.push(TaskSignal::Updated {
                         task: id.to_string(),
                         call: self.task_calls.get(id).cloned(),
@@ -341,6 +362,7 @@ impl ClaudeStreamMapper {
             }
             Some("task_notification") => {
                 if let Some(id) = str_of(v, "task_id") {
+                    self.active_resume.remove(id);
                     let call = str_of(v, "tool_use_id")
                         .map(String::from)
                         .or_else(|| self.task_calls.get(id).cloned());
@@ -414,6 +436,29 @@ impl ClaudeStreamMapper {
         str_of(v, "parent_tool_use_id").map(String::from)
     }
 
+    /// The call a line's events belong to: `parent_tool_use_id`, which the CLI keeps as the first
+    /// launch call of a sub-agent even once a message resumed it. While a resume call's task
+    /// runs (`Role::Resume`), the run is the resume call's: the steps of that agent (`agent_id`)
+    /// nest under that call, in the turn where the user sees it.
+    fn parent_call(&self, v: &Value) -> Option<String> {
+        let parent = Self::parent_tool(v)?;
+        Some(
+            str_of(v, "agent_id")
+                .and_then(|agent| self.active_resume.get(agent))
+                .cloned()
+                .unwrap_or(parent),
+        )
+    }
+
+    /// A tool call started: whether it is new, and whether it resumes a sub-agent.
+    fn tool_started(&mut self, id: &str, tool: &str) -> bool {
+        let new = self.started_tools.insert(id.to_string());
+        if new && super::backend::claude().tools().is_resume(tool) {
+            self.resume_calls.insert(id.to_string());
+        }
+        new
+    }
+
     /// The per-request usage of a message. A sub-agent's request is not the main conversation's
     /// context, so its input and cache counts are dropped (the output still counts for the live
     /// total): the reducer never lets a zero-input usage move the context ring.
@@ -450,7 +495,7 @@ impl ClaudeStreamMapper {
         message_id: &str,
         out: &mut MapOutput,
     ) {
-        let Some(parent) = Self::parent_tool(v) else {
+        let Some(parent) = self.parent_call(v) else {
             return;
         };
         let model = msg.and_then(message_model);
@@ -497,12 +542,13 @@ impl ClaudeStreamMapper {
                     Some("tool_use") | Some("server_tool_use") | Some("mcp_tool_use") => {
                         let id = str_of(&block, "id").unwrap_or_default().to_string();
                         self.blocks.insert(idx, BlockKind::Tool(id.clone()));
-                        if self.started_tools.insert(id.clone()) {
+                        let tool = str_of(&block, "name").unwrap_or("unknown").to_string();
+                        if self.tool_started(&id, &tool) {
                             out.events.push(AgentEvent::ToolCallStarted {
                                 tool_call_id: id,
                                 message_id: mid,
-                                tool: str_of(&block, "name").unwrap_or("unknown").to_string(),
-                                parent_tool_call_id: Self::parent_tool(v),
+                                tool,
+                                parent_tool_call_id: self.parent_call(v),
                             });
                         }
                     }
@@ -609,12 +655,13 @@ impl ClaudeStreamMapper {
                 }
                 Some("tool_use") | Some("server_tool_use") | Some("mcp_tool_use") => {
                     let tool_id = str_of(block, "id").unwrap_or_default().to_string();
-                    if self.started_tools.insert(tool_id.clone()) {
+                    let tool = str_of(block, "name").unwrap_or("unknown").to_string();
+                    if self.tool_started(&tool_id, &tool) {
                         out.events.push(AgentEvent::ToolCallStarted {
                             tool_call_id: tool_id.clone(),
                             message_id: id.clone(),
-                            tool: str_of(block, "name").unwrap_or("unknown").to_string(),
-                            parent_tool_call_id: Self::parent_tool(v),
+                            tool,
+                            parent_tool_call_id: self.parent_call(v),
                         });
                     }
                     out.events.push(AgentEvent::ToolCallInput {
@@ -1647,6 +1694,9 @@ mod tests {
                 include_str!("fixtures/subagent-auto-background.jsonl")
             }
             "subagent-resume" => include_str!("fixtures/subagent-resume.jsonl"),
+            "subagent-resume-real" => include_str!("fixtures/subagent-resume-real.jsonl"),
+            "subagent-resume-turns" => include_str!("fixtures/subagent-resume-turns.jsonl"),
+            "subagent-resume-respawn" => include_str!("fixtures/subagent-resume-respawn.jsonl"),
             "question-answered" => include_str!("fixtures/question-answered.jsonl"),
             "question-skipped" => include_str!("fixtures/question-skipped.jsonl"),
             "writer-connected-turn" => include_str!("fixtures/writer-connected-turn.jsonl"),
@@ -1658,11 +1708,24 @@ mod tests {
     /// The mapper's events with the tracker's `subagent-status` events in the order the runner
     /// applies them (a line's task signals first, then each event followed by what it decided, a resume before it).
     fn run(name: &str) -> (Vec<AgentEvent>, Vec<String>) {
+        run_text(fixture(name))
+    }
+
+    /// [`run`] over the lines of a capture.
+    fn run_text(text: &str) -> (Vec<AgentEvent>, Vec<String>) {
         let mut m = ClaudeStreamMapper::new();
         let mut subs = crate::agent::sub_tracker::SubTracker::default();
         let mut events = Vec::new();
         let mut unsupported = Vec::new();
-        for line in fixture(name).lines() {
+        for line in text.lines() {
+            // the process went away and a new one took over (`--resume`): nothing of the old
+            // one's state is known any more, as in the runner (`on_exit`)
+            if line.contains("\"fake_respawn\"") {
+                m = ClaudeStreamMapper::new();
+                events.extend(subs.end_running(SubagentRunStatus::Interrupted));
+                subs.clear();
+                continue;
+            }
             let out = m.map_line(line);
             events.extend(out.tasks.iter().flat_map(|t| subs.on_task(t)));
             for ev in out.events {
@@ -1705,41 +1768,194 @@ mod tests {
 
     /// The golden files are what the TypeScript side reads (`features/agent/tests/agent-events.test.ts`).
     /// Regenerate with `WRITER_UPDATE_GOLDEN=1 cargo test golden`.
-    #[test]
-    fn a_resumed_background_run_is_running_again_before_its_first_new_call() {
-        let (events, _) = run("subagent-resume");
-        let seq: Vec<_> = statuses(&events)
-            .into_iter()
-            .map(|(c, s, r)| (c, s, r.is_some()))
-            .collect();
+    /// The parent call of a tool call, as the events say it.
+    fn parent_of(events: &[AgentEvent], call: &str) -> Option<String> {
+        events.iter().find_map(|e| match e {
+            AgentEvent::ToolCallStarted {
+                tool_call_id,
+                parent_tool_call_id,
+                ..
+            } if tool_call_id == call => parent_tool_call_id.clone(),
+            _ => None,
+        })
+    }
+
+    /// A resume call's run (the CLI starts the task of the ended run again for it; the steps still
+    /// name the first launch call as their parent): it is the resume call's own, `running` before
+    /// its first step, its steps are its children, and its report is its result.
+    fn assert_resumed_run(
+        events: &[AgentEvent],
+        first: &str,
+        resume: &str,
+        steps: &[&str],
+        reported: bool,
+    ) {
         use SubagentRunStatus::{Completed, Running};
-        assert_eq!(
-            seq,
-            [
-                ("toolu_real1", Running, false),
-                ("toolu_real1", Completed, false),
-                ("toolu_real1", Running, false),
-                ("toolu_real1", Completed, false),
-            ]
+        let of = |call: &str| -> Vec<_> {
+            statuses(events)
+                .into_iter()
+                .filter(|(c, _, _)| *c == call)
+                .map(|(_, s, r)| (s, r.is_some()))
+                .collect()
+        };
+        // the first run ended once and says nothing more
+        let mut ended = vec![(Running, false), (Completed, false)];
+        if reported {
+            ended.push((Completed, true));
+        }
+        assert_eq!(of(first).len(), if reported { 3 } else { 2 });
+        // the resumed one: running, ended, then its own report
+        assert_eq!(of(resume), ended);
+        // who it is comes first
+        let pos = |f: &dyn Fn(&AgentEvent) -> bool| events.iter().position(f).unwrap();
+        let started = pos(
+            &|e| matches!(e, AgentEvent::SubagentStarted { tool_call_id, .. } if tool_call_id == resume),
         );
-        // the resume comes before the run's first new call (the line's first child event)
-        let at = events
+        let running = pos(
+            &|e| matches!(e, AgentEvent::SubagentStatus { tool_call_id, status: Running, .. } if tool_call_id == resume),
+        );
+        let first_step = pos(
+            &|e| matches!(e, AgentEvent::ToolCallStarted { tool_call_id, .. } if tool_call_id == steps[0]),
+        );
+        assert!(started < running && running < first_step);
+        // every step of the resumed run is the resume call's child, none the first launch's
+        for step in steps {
+            assert_eq!(parent_of(events, step).as_deref(), Some(resume), "{step}");
+        }
+        for e in events {
+            if let AgentEvent::SubagentMessage {
+                parent_tool_call_id,
+                ..
+            } = e
+            {
+                assert!(
+                    *parent_tool_call_id != first
+                        || events.iter().position(|x| x == e) < Some(running),
+                    "a step of the resumed run named the first call"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_resumed_background_run_is_the_resume_calls_own_run() {
+        let (events, _) = run("subagent-resume");
+        assert_resumed_run(
+            &events,
+            "toolu_real1",
+            "toolu_resume1",
+            &["toolu_resume2", "toolu_resume3"],
+            false,
+        );
+    }
+
+    /// Real claude 2.1.345, one process, one turn: the sub-agent runs in the background, ends, and
+    /// the same turn resumes it.
+    #[test]
+    fn a_run_resumed_in_the_same_turn_is_the_resume_calls_own() {
+        let (events, _) = run("subagent-resume-real");
+        assert_resumed_run(
+            &events,
+            "toolu_01",
+            "toolu_05",
+            &["toolu_06", "toolu_07"],
+            true,
+        );
+    }
+
+    /// Real claude 2.1.345, one process, a later user turn: the resumed run goes on after the
+    /// turn's `result` (its handback and notification come later).
+    #[test]
+    fn a_run_resumed_in_a_later_turn_is_the_resume_calls_own() {
+        let (events, _) = run("subagent-resume-turns");
+        assert_resumed_run(
+            &events,
+            "toolu_01",
+            "toolu_05",
+            &["toolu_06", "toolu_07"],
+            true,
+        );
+    }
+
+    /// Real claude 2.1.345, the process was restarted (`--resume`): the new process never saw the
+    /// first launch call, yet names it as the parent of the resumed run's steps. The run is still
+    /// the resume call's, of the type the task line names (its label is that role's).
+    #[test]
+    fn a_run_resumed_after_a_restart_is_the_resume_calls_own() {
+        let (events, _) = run("subagent-resume-respawn");
+        assert_resumed_run(
+            &events,
+            "toolu_01",
+            "toolu_04",
+            &["toolu_05", "toolu_06"],
+            true,
+        );
+        // the report is the sub-agent's own, from the notification
+        let report = events.iter().rev().find_map(|e| match e {
+            AgentEvent::SubagentStatus {
+                tool_call_id,
+                report: Some(r),
+                ..
+            } if tool_call_id == "toolu_04" => Some(r.as_str()),
+            _ => None,
+        });
+        assert!(report.is_some_and(|r| r.starts_with("again")));
+    }
+
+    /// A message to a sub-agent that is still working starts no task: it is no run (its result
+    /// settles nothing, and the run's steps stay its first launch's).
+    #[test]
+    fn a_resume_call_that_starts_no_task_is_no_run() {
+        let (events, _) = run_text(concat!(
+            r#"{"type":"assistant","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"toolu_m","name":"SendMessage","input":{"to":"x","message":"hi"}}]},"parent_tool_use_id":null}"#,
+            "\n",
+            r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_m","type":"tool_result","content":"{\"success\":true}"}]},"parent_tool_use_id":null}"#,
+        ));
+        assert!(statuses(&events).is_empty());
+        assert!(!events
             .iter()
-            .position(|e| matches!(e, AgentEvent::ToolCallStarted { tool_call_id, .. } if tool_call_id == "toolu_resume2"))
-            .unwrap();
-        let resume = events
-            .iter()
-            .rposition(|e| {
-                matches!(
-                    e,
-                    AgentEvent::SubagentStatus {
-                        status: Running,
-                        ..
-                    }
-                )
-            })
-            .unwrap();
-        assert!(resume < at);
+            .any(|e| matches!(e, AgentEvent::SubagentStarted { .. })));
+    }
+
+    /// After a restart, two sub-agents resumed at once: both tasks start before any step, the
+    /// steps interleave, and each names its own `agent_id` (the task id) while the parent is the
+    /// first launch call of a process that is gone. Every step goes to its own resume call.
+    #[test]
+    fn two_runs_resumed_at_once_after_a_restart_keep_their_own_steps() {
+        let call = |id: &str, agent: &str| {
+            format!(
+                r#"{{"type":"assistant","message":{{"id":"m_{id}","role":"assistant","content":[{{"type":"tool_use","id":"{id}","name":"Read","input":{{"file_path":"/vault/a.txt"}}}}]}},"parent_tool_use_id":"toolu_old_{agent}","agent_id":"{agent}"}}"#
+            )
+        };
+        let send = |id: &str| {
+            format!(
+                r#"{{"type":"assistant","message":{{"id":"m_{id}","role":"assistant","content":[{{"type":"tool_use","id":"{id}","name":"SendMessage","input":{{"to":"x","message":"go","summary":"go"}}}}]}},"parent_tool_use_id":null}}"#
+            )
+        };
+        let task = |task: &str, call: &str| {
+            format!(
+                r#"{{"type":"system","subtype":"task_started","task_id":"{task}","tool_use_id":"{call}","subagent_type":"general-purpose","is_backgrounded":true}}"#
+            )
+        };
+        let lines = [
+            send("toolu_a"),
+            send("toolu_b"),
+            task("agent_a", "toolu_a"),
+            task("agent_b", "toolu_b"),
+            call("r_a1", "agent_a"),
+            call("r_b1", "agent_b"),
+            call("r_a2", "agent_a"),
+            call("r_b2", "agent_b"),
+        ];
+        let (events, _) = run_text(&lines.join("\n"));
+        for (step, resume) in [
+            ("r_a1", "toolu_a"),
+            ("r_b1", "toolu_b"),
+            ("r_a2", "toolu_a"),
+            ("r_b2", "toolu_b"),
+        ] {
+            assert_eq!(parent_of(&events, step).as_deref(), Some(resume), "{step}");
+        }
     }
 
     #[test]
@@ -1764,6 +1980,9 @@ mod tests {
             "subagent-background",
             "subagent-auto-background",
             "subagent-resume",
+            "subagent-resume-real",
+            "subagent-resume-turns",
+            "subagent-resume-respawn",
             "question-answered",
             "question-skipped",
             // ADR 2026-12-02: the `init` that decides the route of Writer's tools, a recorded real

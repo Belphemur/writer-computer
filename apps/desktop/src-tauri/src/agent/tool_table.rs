@@ -45,6 +45,10 @@ pub enum Role {
     Launch,
     /// A sub-agent delivers its report.
     Handback,
+    /// Continues a sub-agent that ended, by its id (the CLI starts its task again): the run is this
+    /// call's own, with its own card, though the call names no type. Only a call whose task starts
+    /// is a run (a message to a sub-agent that is still working is not).
+    Resume,
     /// Runs a script that calls other tools: the calls are rows of their own, under this one.
     Codemode,
     /// Asks the user a question and waits for the answer.
@@ -188,6 +192,11 @@ impl ToolTable {
     /// A tool that starts a sub-agent.
     pub fn is_launch(&self, tool: &str) -> bool {
         self.role(tool) == Some(Role::Launch)
+    }
+
+    /// A call that continues an ended sub-agent (see [`Role::Resume`]).
+    pub fn is_resume(&self, tool: &str) -> bool {
+        self.role(tool) == Some(Role::Resume)
     }
 
     /// A sub-agent's delivery of its report.
@@ -412,6 +421,8 @@ mod tests {
         assert_eq!(t.names_of(Role::Shell), ["Bash"]);
         assert_eq!(t.names_of(Role::Launch), ["Agent", "Task"]);
         assert_eq!(t.names_of(Role::Handback), ["SubagentHandback"]);
+        assert_eq!(t.names_of(Role::Resume), ["SendMessage"]);
+        assert!(t.is_resume("SendMessage") && !t.is_launch("SendMessage"));
         let launch = t.launch_args().unwrap();
         assert_eq!(launch.agent_type.as_deref(), Some("subagent_type"));
         assert_eq!(launch.background.as_deref(), Some("run_in_background"));

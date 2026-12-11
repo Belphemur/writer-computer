@@ -15,7 +15,7 @@
 //! key": the sub-agent uses the chat's own model.
 
 use super::claude_stream::is_safe_value;
-use super::roles::backend_name;
+use super::roles::registry_role;
 use super::tool_table::ToolTable;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -98,10 +98,7 @@ pub fn resolve_launch(
     inherited: Option<&str>,
 ) -> Option<LaunchInfo> {
     let name = agent_type(tools, input)?.to_string();
-    let role = super::roles::registry()
-        .roles
-        .iter()
-        .find(|r| backend_name(&r.id) == name);
+    let role = registry_role(&name);
     let model =
         role.and_then(|r| role_model(r, tier_models).or_else(|| inherited.map(String::from)));
     Some(LaunchInfo {
@@ -109,6 +106,16 @@ pub fn resolve_launch(
         name,
         model,
     })
+}
+
+/// Who a sub-agent type is, from its name alone (no tier, so no model): for a run the CLI says
+/// only the type of (a resumed one after the process was restarted).
+pub fn info_of_type(name: &str) -> LaunchInfo {
+    LaunchInfo {
+        role: registry_role(name).map(|r| r.id.clone()),
+        name: name.to_string(),
+        model: None,
+    }
 }
 
 #[cfg(test)]

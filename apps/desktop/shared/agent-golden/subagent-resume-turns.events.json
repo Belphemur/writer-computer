@@ -1,0 +1,516 @@
+[
+  {
+    "type": "session-started",
+    "sessionId": "00000000-0000-4000-8000-000564120434",
+    "model": "claude-sonnet-5-5",
+    "cwd": "/vault",
+    "permissionMode": "default",
+    "tools": [
+      "Agent",
+      "Edit",
+      "Read",
+      "Write",
+      "SendMessage"
+    ],
+    "slashCommands": [],
+    "skills": [],
+    "mcpServers": [],
+    "cliVersion": "2.1.345"
+  },
+  {
+    "type": "usage",
+    "scope": "message",
+    "inputTokens": 2,
+    "outputTokens": 6,
+    "cacheReadTokens": 12496,
+    "cacheCreationTokens": 16900,
+    "costUsd": null,
+    "contextWindow": null
+  },
+  {
+    "type": "tool-call-started",
+    "toolCallId": "toolu_01",
+    "messageId": "msg_332535",
+    "tool": "Agent",
+    "parentToolCallId": null
+  },
+  {
+    "type": "tool-call-input",
+    "toolCallId": "toolu_01",
+    "input": {
+      "description": "read a",
+      "prompt": "Read the file a.txt and reply with its exact content. Start by looking for it in /vault (the working directory). If it is not there, search nearby under /vault for a file named a.txt. Do not modify or run anything in the file. Reply with the content only, and say so plainly if the file is missing.",
+      "run_in_background": false,
+      "subagent_type": "general-purpose"
+    }
+  },
+  {
+    "type": "subagent-status",
+    "toolCallId": "toolu_01",
+    "status": "running",
+    "report": null
+  },
+  {
+    "type": "subagent-message",
+    "messageId": "msg_196531",
+    "parentToolCallId": "toolu_01"
+  },
+  {
+    "type": "subagent-model",
+    "toolCallId": "toolu_01",
+    "model": "claude-sonnet-5-5"
+  },
+  {
+    "type": "usage",
+    "scope": "message",
+    "inputTokens": 0,
+    "outputTokens": 16,
+    "cacheReadTokens": 0,
+    "cacheCreationTokens": 0,
+    "costUsd": null,
+    "contextWindow": null
+  },
+  {
+    "type": "tool-call-started",
+    "toolCallId": "toolu_02",
+    "messageId": "msg_196531",
+    "tool": "Read",
+    "parentToolCallId": "toolu_01"
+  },
+  {
+    "type": "tool-call-input",
+    "toolCallId": "toolu_02",
+    "input": {
+      "file_path": "/vault/a.txt"
+    }
+  },
+  {
+    "type": "tool-call-finished",
+    "toolCallId": "toolu_02",
+    "output": "1\tone\n2\t",
+    "isError": false,
+    "outcome": "ok",
+    "truncated": false
+  },
+  {
+    "type": "subagent-message",
+    "messageId": "msg_037591",
+    "parentToolCallId": "toolu_01"
+  },
+  {
+    "type": "usage",
+    "scope": "message",
+    "inputTokens": 0,
+    "outputTokens": 24,
+    "cacheReadTokens": 0,
+    "cacheCreationTokens": 0,
+    "costUsd": null,
+    "contextWindow": null
+  },
+  {
+    "type": "tool-call-started",
+    "toolCallId": "toolu_03",
+    "messageId": "msg_037591",
+    "tool": "SubagentHandback",
+    "parentToolCallId": "toolu_01"
+  },
+  {
+    "type": "tool-call-input",
+    "toolCallId": "toolu_03",
+    "input": {
+      "message": "one"
+    }
+  },
+  {
+    "type": "tool-call-finished",
+    "toolCallId": "toolu_03",
+    "output": "{\"success\":true,\"message\":\"Report delivered to your caller.\"}",
+    "isError": false,
+    "outcome": "ok",
+    "truncated": false
+  },
+  {
+    "type": "subagent-status",
+    "toolCallId": "toolu_01",
+    "status": "completed",
+    "report": null
+  },
+  {
+    "type": "subagent-status",
+    "toolCallId": "toolu_01",
+    "status": "completed",
+    "report": "one"
+  },
+  {
+    "type": "tool-call-finished",
+    "toolCallId": "toolu_01",
+    "output": "  This agent's report was delivered to you as a message from \"a1f7799526eb439a0\" (its SubagentHandback call). Read it there; it is not repeated here.\n  \nagentId: a1f7799526eb439a0 (use SendMessage with to: 'a1f7799526eb439a0', summary: '<5-10 word recap>' to continue this agent)\n<usage>subagent_tokens: 31170\ntool_uses: 1\nduration_ms: 1743</usage>",
+    "isError": false,
+    "outcome": "ok",
+    "truncated": false
+  },
+  {
+    "type": "usage",
+    "scope": "message",
+    "inputTokens": 2,
+    "outputTokens": 3,
+    "cacheReadTokens": 29396,
+    "cacheCreationTokens": 9376,
+    "costUsd": null,
+    "contextWindow": null
+  },
+  {
+    "type": "text",
+    "messageId": "msg_069591",
+    "blockIndex": 0,
+    "text": "The file a.txt contains the word \"one\"."
+  },
+  {
+    "type": "usage",
+    "scope": "turn",
+    "inputTokens": 4,
+    "outputTokens": 514,
+    "cacheReadTokens": 41892,
+    "cacheCreationTokens": 26276,
+    "costUsd": 0.08764741999999999,
+    "contextWindow": 1000000,
+    "model": "claude-haiku-5-5"
+  },
+  {
+    "type": "turn-finished",
+    "reason": "completed",
+    "durationMs": 5441,
+    "apiDurationMs": 5308,
+    "numTurns": 2,
+    "isError": false,
+    "result": "The file a.txt contains the word \"one\".",
+    "sessionId": "00000000-0000-4000-8000-000564120434",
+    "errors": []
+  },
+  {
+    "type": "session-started",
+    "sessionId": "00000000-0000-4000-8000-000564120434",
+    "model": "claude-sonnet-5-5",
+    "cwd": "/vault",
+    "permissionMode": "default",
+    "tools": [
+      "Agent",
+      "Edit",
+      "Read",
+      "Write",
+      "SendMessage"
+    ],
+    "slashCommands": [],
+    "skills": [],
+    "mcpServers": [],
+    "cliVersion": "2.1.345"
+  },
+  {
+    "type": "usage",
+    "scope": "message",
+    "inputTokens": 2,
+    "outputTokens": 24,
+    "cacheReadTokens": 38772,
+    "cacheCreationTokens": 239,
+    "costUsd": null,
+    "contextWindow": null
+  },
+  {
+    "type": "tool-call-started",
+    "toolCallId": "toolu_04",
+    "messageId": "msg_542705",
+    "tool": "ToolSearch",
+    "parentToolCallId": null
+  },
+  {
+    "type": "tool-call-input",
+    "toolCallId": "toolu_04",
+    "input": {
+      "query": "select:SendMessage"
+    }
+  },
+  {
+    "type": "tool-call-finished",
+    "toolCallId": "toolu_04",
+    "output": "[tool_reference]",
+    "isError": false,
+    "outcome": "ok",
+    "truncated": false
+  },
+  {
+    "type": "usage",
+    "scope": "message",
+    "inputTokens": 2,
+    "outputTokens": 4,
+    "cacheReadTokens": 39011,
+    "cacheCreationTokens": 2274,
+    "costUsd": null,
+    "contextWindow": null
+  },
+  {
+    "type": "tool-call-started",
+    "toolCallId": "toolu_05",
+    "messageId": "msg_666265",
+    "tool": "SendMessage",
+    "parentToolCallId": null
+  },
+  {
+    "type": "tool-call-input",
+    "toolCallId": "toolu_05",
+    "input": {
+      "to": "a1f7799526eb439a0",
+      "message": "Read a.txt again (in /vault) and reply with just the word: again",
+      "summary": "Ask subagent to re-read a.txt and reply again",
+      "type": "message",
+      "recipient": "a1f7799526eb439a0",
+      "recipient_kind": "agent",
+      "content": "Read a.txt again (in /vault/.tasks/out…"
+    }
+  },
+  {
+    "type": "subagent-started",
+    "toolCallId": "toolu_05",
+    "role": null,
+    "name": "general-purpose",
+    "model": null
+  },
+  {
+    "type": "subagent-status",
+    "toolCallId": "toolu_05",
+    "status": "running",
+    "report": null
+  },
+  {
+    "type": "tool-call-finished",
+    "toolCallId": "toolu_05",
+    "output": "{\"success\":true,\"message\":\"Resuming agent a1f7799\",\"resumedAgentId\":\"a1f7799526eb439a0\",\"pin\":{\"id\":\"a1f7799526eb439a0\",\"name\":\"a1f7799526eb439a0\",\"ref\":\"c05c06\"}}",
+    "isError": false,
+    "outcome": "ok",
+    "truncated": false
+  },
+  {
+    "type": "subagent-message",
+    "messageId": "msg_150353",
+    "parentToolCallId": "toolu_05"
+  },
+  {
+    "type": "subagent-model",
+    "toolCallId": "toolu_05",
+    "model": "claude-sonnet-5-5"
+  },
+  {
+    "type": "usage",
+    "scope": "message",
+    "inputTokens": 0,
+    "outputTokens": 16,
+    "cacheReadTokens": 0,
+    "cacheCreationTokens": 0,
+    "costUsd": null,
+    "contextWindow": null
+  },
+  {
+    "type": "tool-call-started",
+    "toolCallId": "toolu_06",
+    "messageId": "msg_150353",
+    "tool": "Read",
+    "parentToolCallId": "toolu_05"
+  },
+  {
+    "type": "tool-call-input",
+    "toolCallId": "toolu_06",
+    "input": {
+      "file_path": "/vault/a.txt"
+    }
+  },
+  {
+    "type": "tool-call-finished",
+    "toolCallId": "toolu_06",
+    "output": "1\tone\n2\t",
+    "isError": false,
+    "outcome": "ok",
+    "truncated": false
+  },
+  {
+    "type": "usage",
+    "scope": "message",
+    "inputTokens": 2,
+    "outputTokens": 7,
+    "cacheReadTokens": 41285,
+    "cacheCreationTokens": 454,
+    "costUsd": null,
+    "contextWindow": null
+  },
+  {
+    "type": "text",
+    "messageId": "msg_192042",
+    "blockIndex": 0,
+    "text": "I sent the message to the subagent (a1f7799526eb439a0) asking it to re-read a.txt and reply \"again\". The send succeeded and the agent has resumed, but its reply hasn't arrived yet. Replies come back as a message to me, so I'll share it once it lands."
+  },
+  {
+    "type": "usage",
+    "scope": "turn",
+    "inputTokens": 6,
+    "outputTokens": 447,
+    "cacheReadTokens": 119068,
+    "cacheCreationTokens": 2967,
+    "costUsd": 0.0939928,
+    "contextWindow": 1000000,
+    "model": "claude-haiku-5-5"
+  },
+  {
+    "type": "turn-finished",
+    "reason": "completed",
+    "durationMs": 3429,
+    "apiDurationMs": 9552,
+    "numTurns": 3,
+    "isError": false,
+    "result": "I sent the message to the subagent (a1f7799526eb439a0) asking it to re-read a.txt and reply \"again\". The send succeeded and the agent has resumed, but its reply hasn't arrived yet. Replies come back as a message to me, so I'll share it once it lands.",
+    "sessionId": "00000000-0000-4000-8000-000564120434",
+    "errors": []
+  },
+  {
+    "type": "subagent-message",
+    "messageId": "msg_989531",
+    "parentToolCallId": "toolu_05"
+  },
+  {
+    "type": "usage",
+    "scope": "message",
+    "inputTokens": 0,
+    "outputTokens": 24,
+    "cacheReadTokens": 0,
+    "cacheCreationTokens": 0,
+    "costUsd": null,
+    "contextWindow": null
+  },
+  {
+    "type": "tool-call-started",
+    "toolCallId": "toolu_07",
+    "messageId": "msg_989531",
+    "tool": "SubagentHandback",
+    "parentToolCallId": "toolu_05"
+  },
+  {
+    "type": "tool-call-input",
+    "toolCallId": "toolu_07",
+    "input": {
+      "message": "again"
+    }
+  },
+  {
+    "type": "tool-call-finished",
+    "toolCallId": "toolu_07",
+    "output": "{\"success\":true,\"message\":\"Report delivered to your caller.\"}",
+    "isError": false,
+    "outcome": "ok",
+    "truncated": false
+  },
+  {
+    "type": "subagent-status",
+    "toolCallId": "toolu_05",
+    "status": "completed",
+    "report": null
+  },
+  {
+    "type": "subagent-status",
+    "toolCallId": "toolu_05",
+    "status": "completed",
+    "report": "again"
+  },
+  {
+    "type": "session-started",
+    "sessionId": "00000000-0000-4000-8000-000564120434",
+    "model": "claude-sonnet-5-5",
+    "cwd": "/vault",
+    "permissionMode": "default",
+    "tools": [
+      "Agent",
+      "Edit",
+      "Read",
+      "Write",
+      "SendMessage"
+    ],
+    "slashCommands": [],
+    "skills": [],
+    "mcpServers": [],
+    "cliVersion": "2.1.345"
+  },
+  {
+    "type": "usage",
+    "scope": "message",
+    "inputTokens": 2,
+    "outputTokens": 5,
+    "cacheReadTokens": 41739,
+    "cacheCreationTokens": 540,
+    "costUsd": null,
+    "contextWindow": null
+  },
+  {
+    "type": "text",
+    "messageId": "msg_824972",
+    "blockIndex": 0,
+    "text": "The subagent replied \"again\"."
+  },
+  {
+    "type": "usage",
+    "scope": "turn",
+    "inputTokens": 2,
+    "outputTokens": 11,
+    "cacheReadTokens": 41739,
+    "cacheCreationTokens": 540,
+    "costUsd": 0.09847759,
+    "contextWindow": 1000000,
+    "model": "claude-haiku-5-5"
+  },
+  {
+    "type": "turn-finished",
+    "reason": "completed",
+    "durationMs": 503,
+    "apiDurationMs": 10667,
+    "numTurns": 1,
+    "isError": false,
+    "result": "The subagent replied \"again\".",
+    "sessionId": "00000000-0000-4000-8000-000564120434",
+    "errors": []
+  },
+  {
+    "type": "session-started",
+    "sessionId": "00000000-0000-4000-8000-000564120434",
+    "model": "claude-sonnet-5-5",
+    "cwd": "/vault",
+    "permissionMode": "default",
+    "tools": [
+      "Agent",
+      "Edit",
+      "Read",
+      "Write",
+      "SendMessage"
+    ],
+    "slashCommands": [],
+    "skills": [],
+    "mcpServers": [],
+    "cliVersion": "2.1.345"
+  },
+  {
+    "type": "usage",
+    "scope": "turn",
+    "inputTokens": 0,
+    "outputTokens": 0,
+    "cacheReadTokens": 0,
+    "cacheCreationTokens": 0,
+    "costUsd": 0.09847759,
+    "contextWindow": 1000000,
+    "model": "claude-haiku-5-5"
+  },
+  {
+    "type": "turn-finished",
+    "reason": "completed",
+    "durationMs": 4,
+    "apiDurationMs": 0,
+    "numTurns": 0,
+    "isError": false,
+    "result": "",
+    "sessionId": "00000000-0000-4000-8000-000564120434",
+    "errors": []
+  }
+]

@@ -36,6 +36,7 @@ export type ToolRole =
   | "create"
   | "launch"
   | "handback"
+  | "resume"
   | "codemode"
   | "question"
   | "skill"

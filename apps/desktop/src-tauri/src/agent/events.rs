@@ -1137,6 +1137,15 @@ pub enum TaskSignal {
         call: Option<String>,
         background: bool,
     },
+    /// `task_started` of a task that continues a sub-agent which ended: the call is the resume
+    /// call's (`Role::Resume`), not a launch's. The run is the call's own (its card, its state,
+    /// its report), and it is of the same kind as the run it continues, which `agent_type` names
+    /// when the tracker does not know that run (the process was restarted since).
+    Resumed {
+        task: String,
+        call: String,
+        agent_type: Option<String>,
+    },
     /// `task_updated` with a final `patch.status`.
     Updated {
         task: String,
@@ -1163,6 +1172,7 @@ impl TaskSignal {
     pub fn task(&self) -> Option<&str> {
         match self {
             Self::Started { task, .. }
+            | Self::Resumed { task, .. }
             | Self::Updated { task, .. }
             | Self::Notified { task, .. } => Some(task),
             Self::AsyncLaunched { .. } => None,
