@@ -158,12 +158,17 @@ pub fn resolve_lines(
     data_dir: Option<&Path>,
     choices: &crate::pysandbox::grants::Choices,
     lines: &[String],
+    layered: bool,
 ) -> Result<Vec<crate::pysandbox::grants::Folder>, String> {
     use crate::pysandbox::grants;
     if lines.is_empty() {
         return Ok(Vec::new());
     }
-    let parsed = grants::parse_lines(lines.iter().map(String::as_str))?;
+    // a vault ` rw` line is a no-op where a script has a copy-on-write vault (ADR 2026-12-11): no row
+    let (parsed, _) = grants::drop_vault_lines(
+        grants::parse_lines(lines.iter().map(String::as_str))?,
+        layered,
+    );
     let home = home.ok_or_else(|| "Writer could not find the home folder".to_string())?;
     grants::Resolver::new(home, data_dir, root, choices)
         .and_then(|r| r.resolve_all(&parsed))
@@ -748,7 +753,7 @@ mod tests {
         }
         let choices = crate::pysandbox::grants::Choices::default();
         let lines = vec!["~/.aws/sso/cache rw".to_string(), "~/.kube".to_string()];
-        let rows = resolve_lines(&root, Some(&h), None, &choices, &lines).unwrap();
+        let rows = resolve_lines(&root, Some(&h), None, &choices, &lines, false).unwrap();
         assert_eq!(rows.len(), 2);
         let mut f = form("aws-report");
         f.secrets = vec![];
@@ -778,7 +783,7 @@ mod tests {
         );
         // a line the rules refuse, or one that is not there, is the error the form shows
         for bad in ["~/.ssh", "~/missing"] {
-            assert!(resolve_lines(&root, Some(&h), None, &choices, &[bad.into()]).is_err());
+            assert!(resolve_lines(&root, Some(&h), None, &choices, &[bad.into()], false).is_err());
         }
     }
 

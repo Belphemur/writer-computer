@@ -16,6 +16,12 @@ export const FOLDERS_KEYS =
 
 import vaultWrite from "@shared/vault-write-copy.json";
 
+/** The row of a run that reads the whole vault and can send data out, and its words (ADR
+ *  2026-12-11, 6; `shared/vault-write-copy.json`, read by `grants.rs` and `secret_confirm.rs`). */
+export const WHOLE_VAULT_TEXT: string = vaultWrite.wholeVaultText;
+const WHOLE_VAULT_ROW: string = vaultWrite.wholeVaultRow;
+export const isWholeVaultRow = (row: { folder: string }): boolean => row.folder === WHOLE_VAULT_ROW;
+
 /** The vault-write section of every approval (ADR 2026-12-10): the same words the native dialogs
  *  say (`shared/vault-write-copy.json`, read by `secret_confirm.rs` too). */
 export const VAULT_WRITES_TITLE: string = vaultWrite.title;
@@ -38,6 +44,7 @@ export const vaultPath = (row: { folder: string }): string =>
  *  line): a vault path says it writes ("writes vault: Reports/"), a home folder its mode only when
  *  it is read and write. */
 export function folderLabel(row: { folder: string; mode: "read" | "readWrite" }): string {
+  if (isWholeVaultRow(row)) return WHOLE_VAULT_TEXT.toLowerCase();
   if (isVaultRow(row)) {
     return row.mode === "readWrite"
       ? `writes vault: ${vaultPath(row)}`

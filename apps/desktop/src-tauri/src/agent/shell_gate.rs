@@ -1527,13 +1527,17 @@ fn run_python_command(ctx: &Cx, params: &[String]) -> String {
     c
 }
 
+/// Said after every rewritten Python call (ADR 2026-12-11): a `cd` before it does not move the script.
+const FROM_VAULT_ROOT: &str =
+    "The script runs from the vault root, not from the folder you were in: use vault-relative paths.";
+
 fn note_python(ctx: &Cx) -> String {
-    if ctx.network_on {
-        "Ran in Writer's Python sandbox (online, asked in the app).".to_string()
+    let how = if ctx.network_on {
+        "online, asked in the app"
     } else {
-        "Ran in Writer's Python sandbox (offline: network is off in Settings > Agent > Python)."
-            .to_string()
-    }
+        "offline: network is off in Settings > Agent > Python"
+    };
+    format!("Ran in Writer's Python sandbox ({how}). {FROM_VAULT_ROOT}")
 }
 
 /// Where a Python call's code comes from.

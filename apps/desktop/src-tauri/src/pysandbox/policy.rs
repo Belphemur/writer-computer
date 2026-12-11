@@ -38,6 +38,9 @@ pub enum Reads {
 /// The size of a run's own `/tmp` under bubblewrap (ADR 2026-12-10, 3).
 pub const TMP_BYTES: u64 = 256 << 20;
 
+/// The size of the empty folder bubblewrap puts over a hidden folder of the vault (`.git`...).
+pub const HIDDEN_TMP_BYTES: u64 = 1 << 20;
+
 /// What a confined process may do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
@@ -610,6 +613,11 @@ fn bwrap_args_with(policy: &Policy, sized: bool) -> Result<Vec<OsString>, String
             let at = o.dest.join(inside);
             let at = text(&at)?.to_string();
             if h.dir {
+                // a hidden folder stays empty: its memory is capped where bubblewrap can, so a
+                // script cannot fill it (what it writes there is discarded anyway)
+                if sized {
+                    push(&["--size", &HIDDEN_TMP_BYTES.to_string()]);
+                }
                 push(&["--tmpfs", &at]);
             } else {
                 push(&["--ro-bind", "/dev/null", &at]);
@@ -674,7 +682,19 @@ impl Sandbox for Bubblewrap {
     }
 
     fn overlay_usable(&self, o: &Overlay) -> bool {
-        overlay_mounts(&self.tool, &o.lower, &o.upper, &o.work, &o.dest)
+        // tried once per vault folder and process: a trial is a program run, and what decides it is
+        // the file system of the folder (ADR 2026-12-11, 6)
+        static TRIED: std::sync::LazyLock<
+            std::sync::Mutex<std::collections::HashMap<PathBuf, bool>>,
+        > = std::sync::LazyLock::new(Default::default);
+        if let Some(known) = TRIED.lock().ok().and_then(|m| m.get(&o.lower).copied()) {
+            return known;
+        }
+        let ok = overlay_mounts(&self.tool, &o.lower, &o.upper, &o.work, &o.dest);
+        if let Ok(mut m) = TRIED.lock() {
+            m.insert(o.lower.clone(), ok);
+        }
+        ok
     }
 
     fn layer(&self) -> Layer {

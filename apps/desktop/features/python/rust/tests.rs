@@ -722,7 +722,7 @@ mod secrets {
         let (h, _home) = host_with_home();
         std::fs::write(h.vault.join("a.csv"), "1,2\n").unwrap();
         let args = json!({
-            "code": "echo \"cfg=$AWS_CONFIG_FILE\"; ls vault",
+            "code": "echo \"cfg=$AWS_CONFIG_FILE\"; ls",
             "files": "a.csv\n~/.aws/sso/cache rw\n~/.aws",
             "online": false,
             "chat": "chat-1",
@@ -807,6 +807,35 @@ mod secrets {
         )
         .unwrap_err();
         assert_eq!(e.code, ErrorCode::InvalidArgs);
+    }
+
+    /// ADR 2026-12-11: an offline run that uses only the vault is the app's run with no card, even
+    /// with an old vault ` rw` line; a `~/` folder still opens one.
+    #[test]
+    fn an_offline_run_in_the_vault_alone_opens_no_card_and_a_home_folder_still_does() {
+        let (h, _home) = host_with_home();
+        std::fs::write(h.vault.join("a.md"), "a").unwrap();
+        for files in ["", "a.md"] {
+            let out = call(
+                &h,
+                ipc::RUN_ONLINE,
+                json!({"code": "echo hi", "files": files, "online": false, "chat": "chat-1"}),
+            )
+            .unwrap();
+            assert_eq!(out["ok"], true, "{out}");
+        }
+        assert!(
+            h.chat.folders.lock().unwrap().is_empty(),
+            "no card for the vault"
+        );
+        let e = call(
+            &h,
+            ipc::RUN_ONLINE,
+            json!({"code": "cat a.md", "files": "~/.kube", "online": false, "chat": "chat-1"}),
+        )
+        .unwrap_err();
+        assert_eq!(e.message, crate::pysandbox::secrets::WAITING);
+        assert_eq!(h.chat.folders.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -2422,21 +2451,84 @@ mod secrets {
         assert!(!skill.contains("request_secret"));
     }
 
-    /// ADR 2026-12-10, 3b: both guides and both tools' parameter text say up front that the vault
-    /// is a working copy and only ` rw` paths persist, in the words the answer uses.
+    /// A sandbox that offers a copy-on-write vault the machine then cannot make (the probe fails).
+    struct OffersButCannot;
+
+    impl crate::pysandbox::Sandbox for OffersButCannot {
+        fn name(&self) -> &'static str {
+            "offers-but-cannot"
+        }
+        fn check(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn wrap(
+            &self,
+            _: &crate::pysandbox::Policy,
+            program: &Path,
+            args: &[std::ffi::OsString],
+        ) -> Result<crate::pysandbox::Wrapped, String> {
+            Ok(crate::pysandbox::Wrapped {
+                program: program.to_path_buf(),
+                args: args.to_vec(),
+                confine: None,
+                seccomp: None,
+            })
+        }
+        fn layer(&self) -> crate::pysandbox::Layer {
+            crate::pysandbox::Layer::Overlay
+        }
+        fn overlay_usable(&self, _: &crate::pysandbox::Overlay) -> bool {
+            false
+        }
+    }
+
+    /// ADR 2026-12-11, 6: where the probe says the machine cannot make the layer, the run is on the
+    /// 2026-12-10 rules through the app's card: a vault ` rw` line is a row, and the approved run
+    /// writes that path (and the failure is not kept, so a later call asks again).
     #[test]
-    fn the_guidance_says_only_approved_paths_persist_and_changes_elsewhere_are_discarded() {
+    fn a_failed_layer_probe_keeps_the_vault_rw_line_in_the_card_and_the_run_writes_it() {
+        let (mut h, _home) = host_with_home();
+        Arc::get_mut(&mut Arc::get_mut(&mut h).unwrap().engine)
+            .unwrap()
+            .sandbox = Box::new(OffersButCannot);
+        std::fs::write(h.vault.join("a.md"), "a").unwrap();
+        let args = json!({
+            "code": "echo b > a.md", "files": "a.md rw", "online": false, "chat": "chat-1"
+        });
+        let e = call(&h, ipc::RUN_ONLINE, args.clone()).unwrap_err();
+        assert_eq!(e.message, crate::pysandbox::secrets::WAITING);
+        assert_eq!(
+            h.chat.folders.lock().unwrap().as_slice(),
+            [(vec!["vault:a.md rw".to_string()], false)]
+        );
+        *h.chat.approved.lock().unwrap() = true;
+        let out = call(&h, ipc::RUN_ONLINE, args).unwrap();
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(
+            std::fs::read_to_string(h.vault.join("a.md")).unwrap(),
+            "b\n"
+        );
+        assert_eq!(
+            h.engine.layer_for(&h.vault),
+            crate::pysandbox::Layer::Mounts
+        );
+    }
+
+    /// ADR 2026-12-11: both guides say up front that a script starts at the vault root, sees the
+    /// whole vault and has every change applied with no approval, and say what the fallback is.
+    #[test]
+    fn the_guidance_says_scripts_start_at_the_vault_root_and_every_change_is_applied() {
         let python = include_str!("../skills/writer-python/SKILL.md");
         let skills = include_str!("../../skills/skills/writer-skills/SKILL.md");
         for (name, text) in [("writer-python", python), ("writer-skills", skills)] {
-            assert!(
-                text.contains("persist") && text.contains("discarded"),
-                "{name}"
-            );
-            assert!(text.contains("rw"), "{name}");
+            assert!(text.contains("vault root"), "{name}");
+            assert!(text.contains("applies every change"), "{name}");
+            assert!(text.contains("Undo") || text.contains("undo"), "{name}");
+            assert!(text.contains("no copy-on-write layer"), "{name}");
+            assert!(text.contains("200 files or 50 MiB"), "{name}");
         }
-        assert!(python.contains("Only the paths you name with ` rw` persist"));
-        // the answer's own words
+        assert!(python.contains("open(\"Management/Team Time Away.md\")"));
+        // the fallback's own words in the answer
         assert!(crate::pysandbox::writeback::DISCARD_NOTE
             .contains("Only the vault paths approved with ` rw` persist"));
     }

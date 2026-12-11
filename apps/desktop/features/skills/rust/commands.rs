@@ -162,9 +162,17 @@ pub async fn skills_create<R: Runtime>(
     let choices = secrets::allowances_of(&app).folder_choices();
     blocking(move || {
         let home = crate::plugin_env::home_dir();
-        let rows =
-            core::resolve_lines(&root, home.as_deref(), Some(&data), &choices, &form.folders)
-                .map_err(AppError::InvalidPath)?;
+        let layered = crate::pysandbox::app_run::layer_of(None, Some(data.clone()), &root)
+            != crate::pysandbox::Layer::Mounts;
+        let rows = core::resolve_lines(
+            &root,
+            home.as_deref(),
+            Some(&data),
+            &choices,
+            &form.folders,
+            layered,
+        )
+        .map_err(AppError::InvalidPath)?;
         core::create(&root, &form, &rows).map_err(AppError::InvalidPath)
     })
     .await
@@ -184,8 +192,17 @@ pub async fn skills_form_folders<R: Runtime>(
     let choices = secrets::allowances_of(&app).folder_choices();
     blocking(move || {
         let home = crate::plugin_env::home_dir();
-        core::resolve_lines(&root, home.as_deref(), Some(&data), &choices, &lines)
-            .map_err(AppError::InvalidPath)
+        let layered = crate::pysandbox::app_run::layer_of(None, Some(data.clone()), &root)
+            != crate::pysandbox::Layer::Mounts;
+        core::resolve_lines(
+            &root,
+            home.as_deref(),
+            Some(&data),
+            &choices,
+            &lines,
+            layered,
+        )
+        .map_err(AppError::InvalidPath)
     })
     .await
 }

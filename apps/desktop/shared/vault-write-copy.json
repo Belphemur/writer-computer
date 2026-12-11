@@ -3,5 +3,9 @@
   "allows": "The script can create, change and delete files in these paths of your vault. Writer applies them after the run; undo them in Changes.",
   "dialogClause": "WRITE to your vault in {paths} (create, change and delete files there)",
   "cardTitle": "Run writes to your vault",
-  "rowPrefix": "vault:"
+  "rowPrefix": "vault:",
+  "wholeVaultRow": "vault-all:",
+  "wholeVaultText": "Reads your whole vault",
+  "wholeVaultDialog": "reach your whole vault (every note and file in it)",
+  "vaultLineRule": "A vault ` rw` line is not needed where scripts get a copy-on-write copy of the vault: a script starts at the vault root, sees all of it, and every change it makes is applied after the run"
 }

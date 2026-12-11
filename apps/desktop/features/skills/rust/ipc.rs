@@ -134,8 +134,10 @@ fn refused(e: String) -> IpcError {
     IpcError::invalid_args(e)
 }
 
+#[allow(clippy::too_many_arguments)] // the run's flat context, one line each
 fn with_env<T>(
     app: &App,
+    layered: bool,
     chat: &str,
     route: crate::ipc::ToolRoute,
     project: &Path,
@@ -162,6 +164,7 @@ fn with_env<T>(
         chat_run: &|key| handle.skill_chat_allowance(key),
         owner,
         auto,
+        layered,
         now: Instant::now(),
     };
     Ok(f(&env))
@@ -320,8 +323,10 @@ fn write(
     let chat = handle.id();
     let project = handle.project();
     let app = running()?;
+    let layered = crate::pysandbox::app_run::layered(call.host.as_ref(), &root);
     with_env(
         &app,
+        layered,
         &chat,
         route,
         &project,
@@ -369,6 +374,7 @@ pub(crate) async fn run_checked(
     let project = handle.project();
     let decide = |owner: bool| {
         decide_run(
+            Arc::clone(host),
             Arc::clone(&app),
             root.clone(),
             project.clone(),
@@ -449,7 +455,9 @@ pub(crate) async fn run_checked(
 
 /// The skill's check for a run, off the async threads: approved (a ticket or an allowance
 /// covers it) or a review to open.
+#[allow(clippy::too_many_arguments)] // the run's flat context, one line each
 async fn decide_run(
+    host: Arc<dyn crate::ipc::Host>,
     app: Arc<App>,
     root: PathBuf,
     project: PathBuf,
@@ -459,8 +467,10 @@ async fn decide_run(
     owner: bool,
 ) -> Result<RunDecision, IpcError> {
     off_thread(move || {
+        let layered = crate::pysandbox::app_run::layered(host.as_ref(), &root);
         with_env(
             &app,
+            layered,
             &handle.id(),
             route,
             &project,
@@ -485,7 +495,7 @@ async fn late_run_text(
     route: crate::ipc::ToolRoute,
 ) -> String {
     let skill = run.skill.clone();
-    let ran = match decide_run(app, root.clone(), project.clone(), run, handle.clone(), route, true).await {
+    let ran = match decide_run(host.clone(), app, root.clone(), project.clone(), run, handle.clone(), route, true).await {
         Ok(RunDecision::Approved(approved)) => execute(&host, root, project, *approved, Some(handle)).await,
         Ok(RunDecision::Review(_)) => {
             return format!(
@@ -544,9 +554,11 @@ async fn execute(
         files: approved.files.clone(),
         // the folders as the card resolved them: the run resolves them again and goes on only
         // when they are the same real folders
+        // (the whole-vault row is the card's fact, not a grant: the run adds it again itself)
         grants: approved
             .folders
             .iter()
+            .filter(|f| !crate::pysandbox::grants::is_whole_vault(f))
             .map(crate::pysandbox::grants::Folder::line)
             .collect(),
         approved_folders: Some(crate::pysandbox::grants::keys(&approved.folders)),
@@ -556,12 +568,16 @@ async fn execute(
         staged_digest: Some(approved.staged.clone()),
         timeout: Duration::from_secs(crate::pysandbox::DEFAULT_TIMEOUT_SECS),
         secrets: approved.secrets.clone(),
+        ignored_vault_lines: Vec::new(),
     };
-    // an approver for secrets (their values) and for vault writes (the chat's Changes record)
-    let writes = approved.folders.iter().any(|f| {
-        crate::pysandbox::grants::root_of(&f.folder) == crate::pysandbox::grants::Root::Vault
-            && f.mode == crate::pysandbox::grants::Mode::ReadWrite
-    });
+    // an approver for secrets (their values) and for the vault's changes (the chat's Changes
+    // record): always, where a script has a copy-on-write vault (ADR 2026-12-11), else only for a
+    // run that was approved to write the vault
+    let writes = crate::pysandbox::app_run::layered(host.as_ref(), &root)
+        || approved.folders.iter().any(|f| {
+            crate::pysandbox::grants::root_of(&f.folder) == crate::pysandbox::grants::Root::Vault
+                && f.mode == crate::pysandbox::grants::Mode::ReadWrite
+        });
     let approver: Option<Box<dyn Approver + Send>> =
         (!approved.secrets.is_empty() || writes).then(|| {
             Box::new(SkillApprover {
@@ -618,6 +634,10 @@ impl Approver for SkillApprover {
             .as_ref()
             .map(|chat| chat.note_vault_writes(paths))
             .unwrap_or_default()
+    }
+
+    fn records_changes(&self) -> bool {
+        self.chat.is_some()
     }
 }
 
@@ -1473,7 +1493,7 @@ pub(crate) mod tests {
         fn a_run_goes_on_only_with_the_files_that_were_approved() {
             let h = host(false, true);
             std::fs::write(h.vault.join("data.txt"), "approved").unwrap();
-            let mut a = approved("cat vault/data.txt", &[], false);
+            let mut a = approved("cat data.txt", &[], false);
             a.files = vec!["data.txt".into()];
             a.staged = digest_of(&h, &a.files);
             // the same bytes: it runs on them

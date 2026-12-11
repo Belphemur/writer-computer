@@ -7,8 +7,10 @@
 //!
 //! 1. the requirements (`deps`) and the toolchain (`toolchain`: `uv`, else `python3`) are decided,
 //!    and a sandbox is found (`policy::host`). With none, nothing runs.
-//! 2. a fresh private folder is made (`stage`), the script written to it and the listed vault
-//!    files copied in, read-only.
+//! 2. a fresh private folder is made (`stage`) and the script written to it. The whole vault is
+//!    laid out in its `vault/` as a copy-on-write layer (`layer`, ADR 2026-12-11: the script
+//!    starts there, at the vault root, and every change it makes is applied after it ends, with no
+//!    approval); on a machine with no layer only the listed vault files are, read-only.
 //! 3. with uv, a virtual environment holding the requirements is made once per requirement set
 //!    and kept (`run::ensure_env`): the only phase with network, run by `uv` alone, wheels only
 //!    (`--no-build`: no package code runs while installing), writing only to uv's cache and the
@@ -45,9 +47,10 @@ mod toolchain;
 pub mod writeback;
 
 pub use deps::parse_list as file_list;
-pub use engine::{parse_timeout, settings_from_config, sweep_old_runs, Engine};
+pub use engine::{decide_layer, parse_timeout, settings_from_config, sweep_old_runs, Engine};
 pub use policy::{
-    host, install_hint, pick, Bubblewrap, Landlock, Policy, Reads, Sandbox, SandboxExec, Wrapped,
+    host, install_hint, pick, Bubblewrap, Landlock, Layer, Overlay, Policy, Reads, Sandbox,
+    SandboxExec, Wrapped,
 };
 #[cfg(test)]
 pub use run::env_names_set_by_the_sandbox;
@@ -150,6 +153,9 @@ pub struct Request {
     /// set in the script's environment only, and are replaced by `[NAME]` in the output. Empty for
     /// an ordinary run.
     pub secrets: Vec<String>,
+    /// Vault ` rw` lines the caller dropped because this machine gives scripts a copy-on-write
+    /// vault (`grants::without_vault_lines`, ADR 2026-12-11): the run says they were ignored.
+    pub ignored_vault_lines: Vec<String>,
 }
 
 /// Why a run did not happen. The text is what the agent reads, so it says what to do.

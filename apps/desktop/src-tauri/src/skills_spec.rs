@@ -109,6 +109,8 @@ impl Parsed {
 }
 
 /// The grants of `metadata.writer-files`: one per line, the one grammar of `pysandbox::grants`.
+/// Read as written, never against the machine: whether a vault ` rw` line counts is the engine's
+/// decision for the vault (ADR 2026-12-11, 6), taken where the card and the run are made.
 fn files_of(
     metadata: &BTreeMap<String, String>,
 ) -> Result<Vec<crate::pysandbox::grants::GrantLine>, String> {
@@ -398,8 +400,8 @@ pub fn check(folder: &str, text: &str, has_scripts: bool) -> Report {
     }
     // the folders a script is granted: checked here, where they are declared, with the rules the
     // card and the run check again
-    if let Err(why) = files_of(&metadata) {
-        findings.push(Finding::error(
+    match files_of(&metadata) {
+        Err(why) => findings.push(Finding::error(
             "folder-grant",
             Some("metadata"),
             // the refusal names the folder as normalised; a long one is cut, never echoed whole
@@ -410,7 +412,24 @@ pub fn check(folder: &str, text: &str, has_scripts: bool) -> Report {
                     .collect::<String>()
                     .trim_end_matches('.')
             ),
-        ));
+        )),
+        // the skill still runs: where scripts get a copy-on-write vault the line is ignored
+        Ok(lines)
+            if lines
+                .iter()
+                .any(|l| l.root() == crate::pysandbox::grants::Root::Vault) =>
+        {
+            findings.push(Finding {
+                severity: Severity::Hint,
+                code: "vault-write-line",
+                field: Some("metadata"),
+                message: format!(
+                    "writer-files: {}. Remove the line.",
+                    crate::pysandbox::grants::vault_copy().vault_line_rule
+                ),
+            })
+        }
+        Ok(_) => {}
     }
     if !has_scripts && !findings.iter().any(Finding::is_error) {
         findings.push(Finding {
@@ -706,6 +725,22 @@ mod tests {
             .unwrap()
             .folders()
             .is_empty());
+    }
+
+    /// ADR 2026-12-11: an old vault ` rw` line loads and the skill says it is not needed; reading it
+    /// asks nothing of the machine (the engine decides, where the card and the run are made).
+    #[test]
+    fn an_old_vault_write_line_loads_with_a_hint_and_is_read_as_written() {
+        let text = render(
+            "x",
+            "Does a thing. Use when asked.",
+            &BTreeMap::from([(FILES_KEY.to_string(), "Reports/ rw\n~/.kube".to_string())]),
+            "Body.",
+        );
+        let r = check("x", &text, true);
+        assert!(!r.has_errors(), "{:?}", r.findings);
+        assert!(r.findings.iter().any(|f| f.code == "vault-write-line"));
+        assert_eq!(r.parsed.unwrap().folders(), ["Reports/ rw", "~/.kube"]);
     }
 
     #[test]

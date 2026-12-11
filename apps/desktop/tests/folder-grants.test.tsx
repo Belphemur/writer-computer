@@ -176,4 +176,14 @@ describe("the folder rows' picker", () => {
       "not allowed to write yet",
     );
   });
+
+  it("a run that reads the whole vault says so in the shared words, not as a folder", async () => {
+    const copy = (await import("@shared/vault-write-copy.json")).default;
+    await act(async () =>
+      root.render(<FolderGrants folders={[row(copy.wholeVaultRow), row("~/.aws")]} />),
+    );
+    expect(container.querySelector("[data-whole-vault]")?.textContent).toBe(copy.wholeVaultText);
+    // the row is no folder of the home folder
+    expect(rows().map((r) => r.querySelector("code")?.textContent)).toEqual(["~/.aws"]);
+  });
 });

@@ -69,7 +69,7 @@ pub struct Baseline {
     pub links: BTreeSet<String>,
 }
 
-fn layer_meta_of(path: &Path, m: &fs::Metadata) -> Option<LayerMeta> {
+pub(super) fn layer_meta_of(path: &Path, m: &fs::Metadata) -> Option<LayerMeta> {
     use std::os::unix::fs::MetadataExt;
     let meta = meta_of(path).ok()?;
     Some((
@@ -99,6 +99,7 @@ pub fn baseline_of(dir: &Path) -> Result<Baseline, Error> {
 pub type LayerChanges = (Vec<(String, Kind)>, Vec<(String, String)>);
 
 const A_LINK: &str = "a link";
+const CHANGED_UNDER: &str = "changed under the run";
 const REPLACED: &str = "replaced by a folder, link or special file";
 
 /// A tree layer's changes (the clone, or the staged copies): its files now against its baseline.
@@ -366,6 +367,31 @@ fn clean(name: &str) -> String {
         .collect()
 }
 
+/// Said when the machine offers a copy-on-write layer but none could be made for this vault (a
+/// vault on a file system that cannot clone): the run had the fallback's read-only mounts.
+pub fn no_layer(cause: &str) -> String {
+    format!("Writer could not make a copy-on-write copy of this vault ({cause}), so the vault was read-only for this run: only the files named in files= were visible and nothing was written.")
+}
+
+/// The note for vault ` rw` lines a run ignored (ADR 2026-12-11): a script sees the whole vault from
+/// its root and every change is applied after the run, so the line is not needed. Paths are shown
+/// the way the rest of the answer shows a name (`clean`).
+pub fn ignored_note(lines: &[String]) -> String {
+    let shown: Vec<String> = lines.iter().map(|l| format!("`{}`", clean(l))).collect();
+    format!(
+        "{} {} ignored. {}",
+        shown.join(", "),
+        if lines.len() == 1 { "was" } else { "were" },
+        super::grants::vault_copy().vault_line_rule
+    )
+}
+
+/// Said when the run has no Changes record to write into (a plain terminal's `writer run_python`,
+/// an agent Writer did not start): the run saw the vault, its `n` changes were thrown away.
+pub fn no_record(n: usize) -> String {
+    format!("{n} change{} to the vault {} NOT applied: nothing here can keep them for Undo. Run it from Writer's agent to apply changes.", if n == 1 { "" } else { "s" }, if n == 1 { "was" } else { "were" })
+}
+
 pub const TIMED_OUT: &str = "The run timed out or was stopped: nothing was written to the vault.";
 
 impl WriteReport {
@@ -494,15 +520,20 @@ thread_local! {
 }
 
 fn hash_of(path: &Path) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    // a regular file only
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    hash_reader(file)
+}
+
+/// The hash of an open file, read in fixed-size pieces: a large original costs time, never memory.
+fn hash_reader(mut file: fs::File) -> Option<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
     #[cfg(test)]
     HASHED.with(|h| h.set(h.get() + 1));
-    let mut file = fs::File::open(path).ok()?;
-    // a regular file only, read in fixed-size pieces: a large original costs time, never memory
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -513,6 +544,89 @@ fn hash_of(path: &Path) -> Option<String> {
         }
     }
     Some(crate::hash::hex(&hasher.finalize()))
+}
+
+/// Where a changed file of a layer is: the folder the layer's files are under, and the path inside it.
+pub type Source = (PathBuf, String);
+
+/// Opens the file `rel` under `base` with no link in any component, `base` itself included: each
+/// component is opened relative to the one before it with `O_NOFOLLOW`, so a link planted by anything
+/// the script left running can never lead the app out of the layer. Only a regular file is returned;
+/// its size and hash are to be taken from this open file, never from the path again (ADR 2026-12-11,
+/// 6). A step-by-step walk instead of `openat2` or `O_NOFOLLOW_ANY` because it is the same on macOS
+/// and on every Linux kernel.
+#[cfg(unix)]
+pub fn open_source(base: &Path, rel: &str) -> std::io::Result<fs::File> {
+    use std::ffi::CString;
+    use std::io::{Error, ErrorKind};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let bad = || Error::from(ErrorKind::InvalidInput);
+    let open = |dirfd: Option<&OwnedFd>, name: &std::ffi::OsStr, flags: libc::c_int| {
+        let c = CString::new(name.as_bytes()).map_err(|_| bad())?;
+        // SAFETY: `c` is a valid NUL-terminated string and `dirfd`, when given, an open descriptor.
+        let fd = unsafe {
+            match dirfd {
+                Some(d) => libc::openat(d.as_raw_fd(), c.as_ptr(), flags | libc::O_CLOEXEC),
+                None => libc::open(c.as_ptr(), flags | libc::O_CLOEXEC),
+            }
+        };
+        if fd < 0 {
+            return Err(Error::last_os_error());
+        }
+        // SAFETY: a fresh descriptor that only this call owns.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    };
+    let comps: Vec<&str> = rel.split('/').collect();
+    if comps
+        .iter()
+        .any(|c| c.is_empty() || *c == "." || *c == "..")
+    {
+        return Err(bad());
+    }
+    let mut dir = open(
+        None,
+        base.as_os_str(),
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+    )?;
+    let (last, parents) = comps.split_last().ok_or_else(bad)?;
+    for c in parents {
+        dir = open(
+            Some(&dir),
+            std::ffi::OsStr::new(c),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )?;
+    }
+    // non-blocking so a pipe planted in the name is refused below, not waited on
+    let fd = open(
+        Some(&dir),
+        std::ffi::OsStr::new(last),
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    )?;
+    let file = fs::File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(bad());
+    }
+    Ok(file)
+}
+
+/// Size and hash of a layer's file, from one open of it with no link on the way.
+fn source_facts(src: &Source) -> Option<(u64, String)> {
+    let file = open_source(&src.0, &src.1).ok()?;
+    let len = file.metadata().ok()?.len();
+    Some((len, hash_reader(file)?))
+}
+
+/// The bytes of a layer's file, read from one open with no link on the way, only when they hash to
+/// `expect` (what the caps and the conflict check were judged on).
+fn read_source(src: &Source, expect: Option<&String>) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = open_source(&src.0, &src.1).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let got = crate::hash::hex(&Sha256::digest(&bytes));
+    expect.is_none_or(|e| *e == got).then_some(bytes)
 }
 
 /// Can Undo put this file back? The Changes card keeps a pre-image of a text file up to
@@ -573,7 +687,7 @@ pub fn apply(
 ) -> WriteReport {
     apply_with(
         root,
-        &|rel| staged.join(rel),
+        &|rel| (staged.to_path_buf(), rel.to_string()),
         grants,
         before,
         after,
@@ -584,7 +698,7 @@ pub fn apply(
 #[cfg(test)]
 pub fn apply_with(
     root: &Path,
-    source: &dyn Fn(&str) -> PathBuf,
+    source: &dyn Fn(&str) -> Source,
     grants: &[WriteGrant],
     before: &Tree,
     after: &Tree,
@@ -616,7 +730,7 @@ pub fn apply_with(
 /// copy-back is decided, whatever the layer.
 pub fn finish(
     root: &Path,
-    source: &dyn Fn(&str) -> PathBuf,
+    source: &dyn Fn(&str) -> Source,
     grants: &[WriteGrant],
     (changes, refused): LayerChanges,
     start: &dyn Fn(&str) -> Option<Meta>,
@@ -624,17 +738,36 @@ pub fn finish(
 ) -> WriteReport {
     let mut report = WriteReport::default();
     let todo = judge(root, grants, changes, refused, &mut report);
-    let bytes = todo
-        .iter()
-        .filter(|(_, k)| *k != Kind::Deleted)
-        .map(|(rel, _)| fs::metadata(source(rel)).map(|m| m.len()).unwrap_or(0))
-        .sum();
+    // the count first: no file is opened for a run that is over it
+    if let Some(why) = over_caps(todo.len(), 0) {
+        report.nothing = Some(why);
+        return report;
+    }
+    // every source is opened with no link on the way and measured from that open file; one that is a
+    // link, or has one in its path, or is not a regular file, is refused
+    let mut facts: BTreeMap<String, (u64, String)> = BTreeMap::new();
+    let mut todo = todo;
+    todo.retain(|(rel, kind)| {
+        if *kind == Kind::Deleted {
+            return true;
+        }
+        match source_facts(&source(rel)) {
+            Some(f) => {
+                facts.insert(rel.clone(), f);
+                true
+            }
+            None => {
+                report.refused.push((rel.clone(), CHANGED_UNDER.into()));
+                false
+            }
+        }
+    });
+    let bytes = facts.values().map(|(len, _)| *len).sum();
     if let Some(why) = over_caps(todo.len(), bytes) {
         report.nothing = Some(why);
         return report;
     }
     // a change Undo could not take back is not made
-    let mut todo = todo;
     todo.retain(|(rel, kind)| {
         let ok = *kind == Kind::Created || undoable(&root.join(rel));
         if !ok {
@@ -658,10 +791,7 @@ pub fn finish(
             };
             before.insert(rel.clone(), Entry::File { len: 0, hash });
         }
-        if *kind != Kind::Deleted {
-            let src = source(rel);
-            let len = fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
-            let hash = hash_of(&src).unwrap_or_default();
+        if let Some((len, hash)) = facts.remove(rel) {
             after.insert(rel.clone(), Entry::File { len, hash });
         }
     }
@@ -715,7 +845,7 @@ fn now_of(abs: &Path) -> Option<String> {
 /// Changes card has taken its pre-images: an edit made in between is a conflict, not overwritten.
 fn commit(
     root: &Path,
-    source: &dyn Fn(&str) -> PathBuf,
+    source: &dyn Fn(&str) -> Source,
     todo: Vec<(String, Kind)>,
     before: &Tree,
     after: &Tree,
@@ -763,7 +893,7 @@ fn commit(
                 c.abs
             }
             _ => {
-                report.refused.push((rel, "changed under the run".into()));
+                report.refused.push((rel, CHANGED_UNDER.into()));
                 continue;
             }
         };
@@ -783,9 +913,13 @@ fn commit(
         }
         let done = match kind {
             Kind::Deleted => vault_ops::remove_file(&abs),
-            _ => fs::read(source(&rel))
-                .map_err(Into::into)
-                .and_then(|b| vault_ops::write_bytes_creating(&abs, &b)),
+            _ => match read_source(&source(&rel), hash_in(after, &rel).as_ref()) {
+                Some(b) => vault_ops::write_bytes_creating(&abs, &b),
+                None => {
+                    report.refused.push((rel, CHANGED_UNDER.into()));
+                    continue;
+                }
+            },
         };
         match done {
             Ok(()) => report.written.push((rel, kind)),
@@ -832,6 +966,41 @@ mod tests {
     fn run(v: &V, grants: &[WriteGrant], before: &Tree) -> WriteReport {
         let after = snapshot(&v.staged).unwrap();
         apply(&v.root, &v.staged, grants, before, &after, &|_| Vec::new())
+    }
+
+    /// ADR 2026-12-11, 6: a process that outlives the run and writes through a descriptor it kept
+    /// (the same file, no new path) while the copy-back is going is caught by the hash re-check:
+    /// what was judged is what is applied, or nothing.
+    #[test]
+    fn a_write_through_a_kept_descriptor_during_copy_back_is_refused() {
+        use std::io::{Seek, Write};
+        let v = vault();
+        let g = [dir("Reports")];
+        let before = stage_all(&v, &g);
+        let kept = fs::OpenOptions::new()
+            .write(true)
+            .open(v.staged.join("Reports/a.md"))
+            .unwrap();
+        fs::write(v.staged.join("Reports/a.md"), "A2").unwrap();
+        let after = snapshot(&v.staged).unwrap();
+        let r = apply(&v.root, &v.staged, &g, &before, &after, &|_| {
+            // the survivor writes after the judgment and before the bytes are read
+            (&kept).rewind().unwrap();
+            (&kept).write_all(b"EV").unwrap();
+            Vec::new()
+        });
+        assert_eq!(
+            fs::read_to_string(v.root.join("Reports/a.md")).unwrap(),
+            "a"
+        );
+        assert!(r.written.is_empty(), "{}", r.render());
+        assert!(
+            r.refused
+                .iter()
+                .any(|(p, why)| p == "Reports/a.md" && why == CHANGED_UNDER),
+            "{}",
+            r.render()
+        );
     }
 
     #[test]
@@ -1050,7 +1219,7 @@ mod tests {
     }
 
     fn done(v: &V, layer: &Path, b: &Baseline, start: &MetaTree, g: &[WriteGrant]) -> WriteReport {
-        let source = |rel: &str| layer.join(rel);
+        let source = |rel: &str| (layer.to_path_buf(), rel.to_string());
         finish(
             &v.root,
             &source,
@@ -1131,7 +1300,7 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let target = outside.path().join("victim.md");
         fs::write(&target, "mine").unwrap();
-        let source = |rel: &str| layer.join(rel);
+        let source = |rel: &str| (layer.to_path_buf(), rel.to_string());
         let plant = |_: &[String]| {
             std::os::unix::fs::symlink(&target, v.root.join("Reports/new.md")).unwrap();
             Vec::new()
@@ -1268,7 +1437,7 @@ mod tests {
         let v = vault();
         let (layer, b, start) = layer_of(&v, &[("Reports/a.md", "a")]);
         fs::write(layer.join("Reports/a.md"), "script").unwrap();
-        let source = |rel: &str| layer.join(rel);
+        let source = |rel: &str| (layer.to_path_buf(), rel.to_string());
         let edit = |_: &[String]| {
             fs::write(v.root.join("Reports/a.md"), "user, later").unwrap();
             Vec::new()
@@ -1403,5 +1572,53 @@ mod tests {
         let (changes, refused) = overlay_changes(&upper, "", &start).unwrap();
         assert!(refused.iter().any(|(n, _)| n == "Reports/a.md"));
         assert!(!changes.contains(&("Reports/a.md".to_string(), Kind::Deleted)));
+    }
+
+    /// ADR 2026-12-11, 6: a source with a link in its path, or that is one, is never read.
+    #[test]
+    fn a_source_that_is_a_link_or_has_one_on_the_way_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().canonicalize().unwrap().join("layer");
+        let outside = d.path().canonicalize().unwrap().join("outside");
+        fs::create_dir_all(base.join("Notes")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(base.join("Notes/a.md"), "a").unwrap();
+        fs::write(outside.join("hosts.yml"), "token").unwrap();
+        std::os::unix::fs::symlink(outside.join("hosts.yml"), base.join("Notes/leak.md")).unwrap();
+        std::os::unix::fs::symlink(&outside, base.join("Linked")).unwrap();
+        assert!(open_source(&base, "Notes/a.md").is_ok());
+        for bad in [
+            "Notes/leak.md",
+            "Linked/hosts.yml",
+            "Notes",
+            "Notes/../x",
+            "missing",
+        ] {
+            assert!(open_source(&base, bad).is_err(), "{bad}");
+        }
+        // the base itself is no link either
+        let link = d.path().canonicalize().unwrap().join("base-link");
+        std::os::unix::fs::symlink(&base, &link).unwrap();
+        assert!(open_source(&link, "Notes/a.md").is_err());
+        // `finish` refuses such a change and reports it
+        let v = vault();
+        let (b2, _) = (base.clone(), 0);
+        let report = finish(
+            &v.root,
+            &|rel: &str| (b2.clone(), rel.to_string()),
+            &[WriteGrant::new("", true)],
+            (
+                vec![
+                    ("Notes/leak.md".into(), Kind::Created),
+                    ("Linked/hosts.yml".into(), Kind::Created),
+                ],
+                vec![],
+            ),
+            &|_| None,
+            &|_| Vec::new(),
+        );
+        assert!(report.written.is_empty());
+        assert_eq!(report.refused.len(), 2, "{report:?}");
+        assert!(!v.root.join("Notes/leak.md").exists() && !v.root.join("Linked").exists());
     }
 }

@@ -177,6 +177,13 @@ pub trait Approver: Sync {
     fn before_vault_writes(&self, _paths: &[String]) -> Vec<String> {
         Vec::new()
     }
+
+    /// Is there a Changes record (a chat) that keeps what a run changes in the vault, with Undo?
+    /// Where a script has a copy-on-write vault, a run applies its changes only when there is
+    /// (ADR 2026-12-11, 6). The default: no.
+    fn records_changes(&self) -> bool {
+        false
+    }
 }
 
 /// `[NAME]`, what a scrubbed value becomes.

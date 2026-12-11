@@ -5,7 +5,9 @@ import {
   MODE_WORDS,
   VAULT_WRITES_ALLOWS,
   VAULT_WRITES_TITLE,
+  WHOLE_VAULT_TEXT,
   isVaultRow,
+  isWholeVaultRow,
   vaultPath,
   type FolderRow,
 } from "@/lib/secret-copy";
@@ -148,10 +150,19 @@ export function FolderGrants({
   folders: readonly FolderRow[];
   modes?: FolderModes;
 }) {
+  const whole = folders.some(isWholeVaultRow);
   const vault = folders.filter(isVaultRow);
-  const home = folders.filter((r) => !isVaultRow(r));
+  const home = folders.filter((r) => !isVaultRow(r) && !isWholeVaultRow(r));
   return (
     <>
+      {whole && (
+        <p
+          data-whole-vault
+          className="mb-2 rounded-md border border-[var(--link-color)] p-2 text-[13px] font-semibold"
+        >
+          {WHOLE_VAULT_TEXT}
+        </p>
+      )}
       <VaultWrites rows={vault} modes={modes} />
       <HomeFolders folders={home} modes={modes} />
     </>

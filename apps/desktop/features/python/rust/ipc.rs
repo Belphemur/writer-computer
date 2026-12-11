@@ -216,6 +216,10 @@ impl Approver for AppApprover {
         self.chat.note_vault_writes(paths)
     }
 
+    fn records_changes(&self) -> bool {
+        true
+    }
+
     fn approve(&self, call: &RunCall) -> Result<SecretPairs, Denied> {
         // the grants first, reading no value: a run that can never go gets no card. Then Writer's
         // own approval of this exact call on the chat's card; the values are read only once it
@@ -300,8 +304,20 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
     let (files, grants) =
         crate::pysandbox::grants::split_files(call.str_arg("files")?.unwrap_or(""))
             .map_err(IpcError::invalid_args)?;
+    // where a script has a copy-on-write vault, a vault ` rw` line is a no-op (ADR 2026-12-11): it
+    // is in no card, ticket or key, and the answer says it was ignored
+    let had_folders = !grants.is_empty();
+    let layered = {
+        let (host, vault) = (call.host.clone(), vault.clone());
+        tokio::task::spawn_blocking(move || {
+            crate::pysandbox::app_run::layered(host.as_ref(), &vault)
+        })
+        .await
+        .map_err(|_| IpcError::new(ErrorCode::Internal, "the lookup did not finish"))?
+    };
+    let (grants, ignored_vault_lines) = crate::pysandbox::grants::drop_vault_lines(grants, layered);
     let network = match call.args.get(ONLINE) {
-        None | Some(Value::Null) => grants.is_empty() || !names.is_empty(),
+        None | Some(Value::Null) => !had_folders || !names.is_empty(),
         Some(Value::Bool(online)) => *online,
         Some(_) => return Err(IpcError::invalid_args("online must be true or false")),
     };
@@ -338,6 +354,7 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
         grants,
         timeout,
         secrets: names,
+        ignored_vault_lines,
     };
     let count = request.secrets.len();
     let deadline = tokio::time::Instant::now() + chat.card_wait();
@@ -445,6 +462,10 @@ async fn run_pass(
     Option<CardWaiter>,
 ) {
     let parked: Parked = Parked::default();
+    // only what leaves the vault's protection asks (ADR 2026-12-11): the network, a secret, a folder
+    // of the home folder (or, on the fallback, a vault write); an offline run in the vault alone
+    // is the app's run with no card, so its changes reach the chat's Changes record
+    let ask = network || !request.secrets.is_empty() || !request.grants.is_empty();
     // the run is the app's own (`app_run`): owned by the Python feature's scope, the same refusals
     // as the tool, and the approver asks the chat's card
     let result = app_run::run_in_app(
@@ -453,7 +474,7 @@ async fn run_pass(
             vault,
             request,
             network,
-            ask: true,
+            ask,
             approver: Some(Box::new(AppApprover {
                 host: host.clone(),
                 chat,

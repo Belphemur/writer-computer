@@ -185,9 +185,15 @@ pub fn reach(names: &[String], folders: &[crate::pysandbox::grants::Folder]) -> 
         let names: Vec<String> = names.iter().map(|n| quoted(n)).collect();
         what.push(format!("use {}", names.join(", ")));
     }
-    use crate::pysandbox::grants::{root_of, Mode, Root};
-    let (vault, home): (Vec<_>, Vec<_>) = folders
-        .iter()
+    use crate::pysandbox::grants::{is_whole_vault, root_of, vault_copy, Mode, Root};
+    // a run that reads the whole vault and can send data out says so, in its own words
+    let (whole, folders): (Vec<&crate::pysandbox::grants::Folder>, Vec<_>) =
+        folders.iter().partition(|f| is_whole_vault(f));
+    if !whole.is_empty() {
+        what.push(vault_copy().whole_vault_dialog.clone());
+    }
+    let (vault, home): (Vec<&crate::pysandbox::grants::Folder>, Vec<_>) = folders
+        .into_iter()
         .partition(|f| root_of(&f.folder) == Root::Vault);
     if !home.is_empty() {
         let described: Vec<String> = home.iter().map(|f| quoted(&f.describe())).collect();

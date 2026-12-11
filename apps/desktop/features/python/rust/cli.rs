@@ -1,7 +1,8 @@
 //! `writer run_python`: the one tool, written once. The MCP server serves every registry command
 //! as a tool (`cli::mcp`), so this command is `run_python` for every agent backend; run by hand it
-//! is the same sandboxed run. `run_python` is declared as a read: an offline run leaves the vault, the
-//! network and the home folder out of reach, so it needs no permission prompt in any mode.
+//! is the same sandboxed run. `run_python` is declared as a read: an offline run leaves the network and
+//! the home folder out of reach and changes the vault only through a copy-on-write copy whose changes
+//! are applied and undoable (ADR 2026-12-11), so it needs no permission prompt in any mode.
 //! Tagged with the feature, so the CLI's one gate answers "turned off" while
 //! `features.python.enabled` is false and the tool is not listed.
 //!
@@ -33,7 +34,7 @@ const DEPENDENCIES: Param = p(
     "dependencies",
     "packages, one per line, installed with uv before the run (numpy>=1.26); needs uv",
 );
-const FILES: Param = p("files", "files or folders of the vault the script may read, one per line; paths are relative to the VAULT ROOT, never to your working directory (a chat running in a project folder writes Notes/x.csv, never ../Notes/x.csv: ../ is refused). They appear under vault/ in its working directory as a private working copy with no limit on files or size (`/` is the whole vault); hidden, secret and protected entries inside are invisible. Only paths named with rw persist: any other change the script makes is discarded and listed in the answer; ask the user to approve a path with rw to keep it. Paths outside the vault are invisible until named: a line that starts with ~/ names a folder or one file of the user's home folder OUTSIDE the vault (~/.aws, ~/.aws/config); a vault file is never ~/, name it vault-relative. Ask for the narrowest path, read-only unless the tool must write (~/.aws/sso/cache rw). A vault path followed by ` rw` (Reports/ rw, Reports/q4.md rw) lets the script create, change and delete files there: it writes into its copy under vault/ and, after it ends by itself, Writer applies the changes in those paths only (a conflict with the user's own edit is kept, not overwritten) and reports them; nothing is applied after a timeout. The script's temp folder (tempfile, $TMPDIR; not the literal /tmp) is private to it, never a grant. Writer shows it on a card and the user approves every run, or for this chat. Keys, tokens and passwords are secrets, not files: name them in secrets=");
+const FILES: Param = p("files", "folders of the user's home folder the script needs, one per line (the vault is not listed: the script starts at the VAULT ROOT, whatever folder your shell is in, and sees all of it as a private copy: open(\"Notes/x.csv\"), vault-relative like your own tools' paths, never ../; every change it makes is applied to the vault after it ends by itself, up to 200 files or 50 MiB, with no approval, and shows in the Changes card with Undo; hidden, secret and protected entries are invisible and never written). A line that starts with ~/ names a folder or one file of the user's home folder OUTSIDE the vault (~/.aws, ~/.aws/config); a vault file is never ~/. Ask for the narrowest path, read-only unless the tool must write (~/.aws/sso/cache rw). A vault ` rw` line is ignored, and the answer says so. Where the machine has no copy-on-write layer the answer says that instead: the script then still starts at the vault root but sees only the vault files and folders named here, read-only, and writes only paths named with ` rw` on a card. The script's temp folder (tempfile, $TMPDIR; not the literal /tmp) is private to it, never a grant. Writer shows a home folder on a card and the user approves every such run, or for this chat. Keys, tokens and passwords are secrets, not files: name them in secrets=");
 const TIMEOUT: Param = p(
     "timeout",
     "seconds the script may run, default 30, at most 300",
@@ -70,7 +71,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         ..cmd!(
             "run_python",
             "Python",
-            "Run a Python script in a sandbox and return its exit code, stdout and stderr: reads only the vault files listed in files, writes only a temporary folder deleted afterwards, no network unless online is set. Prefer it to shell commands for calculations and data work, and to curl for HTTP",
+            "Run a Python script in a sandbox and return its exit code, stdout and stderr: starts at the vault root with a private copy of the whole vault and applies its changes after it ends, no network unless online is set. Prefer it to shell commands for calculations and data work, and to curl for HTTP",
             PARAMS,
             FLAGS,
             NO_FORMATS,
@@ -251,6 +252,12 @@ fn run_python(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
     // folders are checked here too, so a refused one fails before the app is asked
     let (vault_files, grants) =
         pysandbox::grants::split_files(args.get("files").unwrap_or("")).map_err(CliError::Usage)?;
+    // where a script has a copy-on-write vault, a vault ` rw` line is a no-op (ADR 2026-12-11)
+    let engine = pysandbox::Engine::system(ctx.env.data_dir()?)
+        .map_err(|e| CliError::fail(e.to_string()))?;
+    let layer = engine.layer_for(&ctx.root()?.canonicalize()?);
+    let (grants, ignored_vault_lines) =
+        pysandbox::grants::drop_vault_lines(grants, layer != pysandbox::Layer::Mounts);
     // an online run of an agent is approved by the app, which runs it (a card, a ticket or the
     // project's "Always allow", whatever the backend's permission mode), and so is any run that
     // names secrets or a folder of the home folder; a person at a plain shell has no chat to ask
@@ -261,9 +268,14 @@ fn run_python(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
     }
     // a call of an agent that is a skill's script is `skill_run`'s, on every route (ADR
     // 2026-12-02, addendum 2026-12-03); the app decides, here nothing is known of skills
-    if ctx.env.mcp.get().is_some() {
+    if agent {
         if let Some((ok, text)) = ask_skill_script(ctx, args)? {
             return render(ok, text);
+        }
+        // every other run of an agent where the vault is copy-on-write is the app's too, with no
+        // card: what it changes reaches the chat's Changes record and Undo (ADR 2026-12-11)
+        if layer != pysandbox::Layer::Mounts {
+            return run_in_app(ctx, args, &[], online);
         }
     }
     let request = Request {
@@ -278,9 +290,8 @@ fn run_python(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
         grants,
         timeout,
         secrets: Vec::new(),
+        ignored_vault_lines,
     };
-    let engine = pysandbox::Engine::system(ctx.env.data_dir()?)
-        .map_err(|e| CliError::fail(e.to_string()))?;
     // the network only for a call that asked for it, and only past the refusal above
     let report = engine
         .run(
@@ -423,7 +434,7 @@ fn run_in_app(ctx: &Ctx, args: &Args, names: &[String], online: bool) -> Result<
         Ok(a) => a,
         Err(CliError::NotRunning) => {
             return Err(CliError::fail(
-                "run_python was not run: an online run is approved and run by the Writer app, which is not running",
+                "run_python was not run: an agent's run is approved, or recorded for Undo, and run by the Writer app, which is not running",
             ))
         }
         Err(e) => return Err(e),

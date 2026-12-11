@@ -2,6 +2,7 @@
 //! (`python:run_online`, which runs a call that names secrets) build one the same way and a test
 //! builds one with a fake interpreter and sandbox.
 
+use super::policy::Layer;
 use super::run::{run, Context, Report};
 use super::secrets::Approver;
 use super::{Error, Limits, Request, Settings};
@@ -39,7 +40,55 @@ pub fn settings_from_config(data_dir: &Path) -> Settings {
     }
 }
 
+/// What a vault's copy-on-write layer is on this machine, tried once per vault and sandbox.
+type Decided = std::sync::Mutex<std::collections::HashMap<(PathBuf, &'static str), Layer>>;
+
+/// The one decision of the layer (ADR 2026-12-11, 6): what the sandbox offers, and only when `probe`
+/// says the machine can do it for this vault (the clone from the vault to the runs' folder, an
+/// overlay over the vault). Pure over `probe`, so a test says both answers without a host.
+pub fn decide_layer(offered: Layer, probe: impl FnOnce(Layer) -> Result<(), String>) -> Layer {
+    match offered {
+        Layer::Mounts => Layer::Mounts,
+        other => match probe(other) {
+            Ok(()) => other,
+            Err(_) => Layer::Mounts,
+        },
+    }
+}
+
 impl Engine {
+    /// The layer a run of the vault `vault` gets: decided here once per vault, then handed to every
+    /// place that reads a vault line, builds a card or runs the script, so they always agree. A
+    /// vault the machine cannot clone (another volume) is on the 2026-12-10 rules.
+    pub fn layer_for(&self, vault: &Path) -> Layer {
+        let offered = self.sandbox.layer();
+        if offered == Layer::Mounts {
+            return Layer::Mounts;
+        }
+        static DECIDED: std::sync::LazyLock<Decided> = std::sync::LazyLock::new(Default::default);
+        let key = (vault.to_path_buf(), self.sandbox.name());
+        if let Some(l) = DECIDED.lock().ok().and_then(|m| m.get(&key).copied()) {
+            return l;
+        }
+        let base = self.data_dir.join("python");
+        let layer = decide_layer(offered, |l| {
+            std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+            let base = base.canonicalize().map_err(|e| e.to_string())?;
+            match l {
+                Layer::Clone => super::stage::clone_probe(vault, &base),
+                _ => super::stage::overlay_probe(self.sandbox.as_ref(), vault, &base),
+            }
+        });
+        // only a success is kept: a failure may be the machine's passing state (a full disk), and
+        // the next call asks again
+        if layer != Layer::Mounts {
+            if let Ok(mut m) = DECIDED.lock() {
+                m.insert(key, layer);
+            }
+        }
+        layer
+    }
+
     /// This machine's engine: the real lookup, the host's sandbox and the agent's environment.
     pub fn system(data_dir: PathBuf) -> Result<Engine, Error> {
         let find = |name: &str| crate::plugin_env::which(name).ok().flatten();
@@ -79,6 +128,7 @@ impl Engine {
         let mut settings = self.settings.clone();
         settings.network = network;
         let find = |name: &str| (self.find)(name);
+        let layer = self.layer_for(&vault_root);
         let ctx = Context {
             settings,
             data_dir: self.data_dir.clone(),
@@ -92,6 +142,7 @@ impl Engine {
             secrets: approver,
             ask,
             boot: super::boot::id(),
+            layer,
         };
         run(&ctx, req)
     }

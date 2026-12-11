@@ -1,7 +1,7 @@
 //! One run, from the request to the report (module doc in `mod.rs`).
 
 use super::grants::{self, Grant, GrantLine, Resolver};
-use super::policy::{Policy, Reads, Sandbox, Wrapped};
+use super::policy::{Layer, Policy, Reads, Sandbox, Wrapped};
 use super::stage::{self, Work};
 use super::{deps, envs, toolchain, Error, Limits, Request, Settings, Toolchain};
 use crate::features::scope::Spawner;
@@ -40,6 +40,9 @@ pub struct Context<'a> {
     pub ask: bool,
     /// Which boot this is ([`super::boot::id`]): run folders are made under it. `None` in a test.
     pub boot: Option<String>,
+    /// The layer this vault gets (`Engine::layer_for`, decided once per vault and handed to every
+    /// place that reads a line or builds a card): [`Layer::Mounts`] is the 2026-12-10 fallback.
+    pub layer: Layer,
 }
 
 /// The result of a script that ran.
@@ -59,9 +62,27 @@ pub struct Report {
     /// A line for the agent when the run failed on a path outside the vault that it never named
     /// (`PATHS_HINT`): rendered after the output.
     pub hint: Option<&'static str>,
-    /// What the copy-back did with the vault paths the run may write (ADR 2026-12-10); `None` for
-    /// a run that had none.
+    /// What the copy-back did with the run's changes to the vault (ADR 2026-12-10 and 2026-12-11);
+    /// `None` for a run that had no vault to write (the fallback with no ` rw` line).
     pub writes: Option<super::writeback::WriteReport>,
+    /// Lines for the agent about the call itself (a vault ` rw` line that was ignored): rendered
+    /// after the output.
+    pub notes: Vec<String>,
+}
+
+/// Said after a failed run whose error mentions `vault/`: the layout before ADR 2026-12-11.
+pub const VAULT_PREFIX_HINT: &str =
+    "Scripts now start at the vault root: drop the `vault/` prefix (open(\"Notes/a.md\"), not open(\"vault/Notes/a.md\"))";
+
+/// Does the error name a path that starts with `vault/` (at the start, or after a quote or
+/// whitespace), not `my-vault/` or `a/vault/`?
+pub(crate) fn names_vault_prefix(stderr: &str) -> bool {
+    stderr.match_indices("vault/").any(|(i, _)| {
+        stderr[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_whitespace() || c == '\'' || c == '"')
+    })
 }
 
 /// Said after a failed run that looked for a path of the home folder it was not given.
@@ -137,6 +158,9 @@ impl Report {
                 "[{} bytes were cut from the middle of the output]\n",
                 self.cut
             ));
+        }
+        for note in &self.notes {
+            out.push_str(&format!("note: {note}\n"));
         }
         if let Some(w) = self.writes.as_ref().filter(|w| !w.is_empty()) {
             out.push_str(&w.render());
@@ -257,6 +281,16 @@ fn vault_grants(grants: &[Grant], writable_only: bool) -> Vec<stage::WriteGrant>
             grant
         })
         .collect()
+}
+
+/// The vault paths copy-back covers: the whole vault where the machine has a layer (ADR 2026-12-11),
+/// else the rows of `grants` (see [`vault_grants`]).
+fn vault_rows(layered: bool, grants: &[Grant], writable_only: bool) -> Vec<stage::WriteGrant> {
+    if layered {
+        vec![stage::WriteGrant::new("", true)]
+    } else {
+        vault_grants(grants, writable_only)
+    }
 }
 
 /// Did the script end by itself (an exit code, not a timeout or a kill)? Bubblewrap reports a child
@@ -714,11 +748,28 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         ctx.find,
         !requirements.is_empty(),
     )?;
+    // ADR 2026-12-11: where the machine has a copy-on-write layer the whole vault is the run's and a
+    // vault ` rw` line is a no-op (said in the answer); else the 2026-12-10 rules stand
+    let layered = ctx.layer != Layer::Mounts;
+    let (lines, dropped) = grants::drop_vault_lines(req.grants.clone(), layered);
+    let ignored: Vec<String> = req
+        .ignored_vault_lines
+        .iter()
+        .cloned()
+        .chain(dropped)
+        .collect();
     // before anything is made: a grant that breaks a rule or is gone leaves nothing behind
-    let (mut grants, grant_env) = resolve_grants(ctx, &req.grants, &req.allowed)?;
-    let folders = grants::folders(&grants);
-    // vault writes are the app's to approve (a card, a Changes record): a run nobody can ask
-    // never writes the vault (a person's own run at a plain shell)
+    let (mut grants, grant_env) = resolve_grants(ctx, &lines, &req.allowed)?;
+    let mut folders = grants::folders(&grants);
+    // a run that can send data out (the network, a secret) and reads the whole vault says so on its
+    // card and in its approval key (ADR 2026-12-11, 6): an approval given without it never covers it
+    if layered && (ctx.settings.network || !req.secrets.is_empty()) {
+        folders.push(grants::whole_vault_folder());
+        folders.sort_by_key(grants::Folder::key);
+    }
+    // the fallback only (no layer): a vault write is the app's to approve (a card, a Changes record),
+    // so a run nobody can ask never writes the vault. Where there is a layer the app's absence means
+    // the changes are not applied (`apply` below), not that the run is refused
     let write_requested = grants
         .iter()
         .any(|g| g.root() == grants::Root::Vault && g.writable());
@@ -750,10 +801,20 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     );
     let work = Work::create(&runs)?;
     fs::write(work.script(), &req.code).map_err(Error::from)?;
-    // what the run reads is mounted, never copied (ADR 2026-12-10, 3b): no file or size limit, the
-    // approval is of the paths. What it may write is staged writable, before the approval is asked
-    let mounts = stage::mounts(&ctx.vault_root, &req.files)?;
-    let staged: Vec<String> = mounts
+    // `files=`: validated whatever the layer; the paths a run on the fallback reads, and what an
+    // approval of the files is tied to (`staged_digest`)
+    let file_mounts = stage::mounts(&ctx.vault_root, &req.files)?;
+    // what the run sees of the vault: all of it where there is a layer, else the named paths
+    // (read-only mounts, ADR 2026-12-10, 3b: no file or size limit)
+    let mounts = if ctx.layer == Layer::Clone {
+        // the clone leaves hidden entries out as it copies: no walk for a list of them
+        vec![stage::whole_vault_mount(&ctx.vault_root)]
+    } else if layered {
+        stage::mounts(&ctx.vault_root, &["/".to_string()])?
+    } else {
+        file_mounts.clone()
+    };
+    let staged: Vec<String> = file_mounts
         .iter()
         .map(|m| {
             if m.rel.is_empty() {
@@ -765,10 +826,10 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         .collect();
     // the layer this run's vault paths are in: copy-on-write where the machine has it, else the
     // read-only mounts with the written paths staged (ADR 2026-12-10, 3b)
-    let layer = super::layer::possible(ctx.sandbox.layer(), &mounts, &vault_grants(&grants, false));
+    let layer = super::layer::possible(ctx.layer, &mounts, &vault_rows(layered, &grants, false));
     // a run approved on its paths runs on exactly those paths
     if let Some(approved) = &req.staged_digest {
-        if stage::mounts_digest(&mounts) != *approved {
+        if stage::mounts_digest(&file_mounts) != *approved {
             return Err(Error::BadFile(
                 "the files this run reads changed after they were approved; ask again".into(),
             ));
@@ -797,7 +858,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             &req.secrets,
             &grants::keys(&folders),
             ctx.settings.network,
-            &stage::mounts_digest(&mounts),
+            &stage::mounts_digest(&file_mounts),
             req.timeout.as_secs(),
         );
         let values = approver
@@ -821,8 +882,9 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     // is made on the same downgraded set
     grants::make_read_only(&mut grants, &read_only);
 
-    // what the user left writable: the vault paths copied back after the run
-    let write_grants = vault_grants(&grants, true);
+    // what is copied back after the run: the whole vault where there is a layer, else the paths the
+    // user left writable
+    let write_grants = vault_rows(layered, &grants, true);
 
     // before an environment is installed: what cannot be made safe, or is not allowed, stops here
     if cfg!(target_os = "linux") {
@@ -854,7 +916,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         // since the card (or since the first look) is another folder. Unix sockets are the user's
         // choice at run time, so they are not compared: they are checked against the snapshot of
         // the approval, and the policy is built from this fresh look
-        let mut again = resolve_grants(ctx, &req.grants, &req.allowed)?.0;
+        let mut again = resolve_grants(ctx, &lines, &req.allowed)?.0;
         grants::make_read_only(&mut again, &read_only);
         if !same_but_sockets(&again, &grants) {
             return Err(Error::BadGrant(
@@ -873,7 +935,11 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         // read-only from the real vault (hidden entries hidden), laid out under `vault/`
         again.retain(|g| g.root() == grants::Root::Home);
         let landlock = ctx.sandbox.name() == "landlock";
-        let write_rows = vault_grants(&grants, false);
+        let write_rows = vault_rows(layered, &grants, false);
+        // a machine that offers a layer but could not make one for this vault (a clone that failed
+        // after the probe said it would work): the vault is read-only for this run, the named
+        // files only, and the answer says why
+        let mut degraded: Option<String> = None;
         let (active, overlays) = match super::layer::start(
             layer,
             ctx.sandbox,
@@ -883,15 +949,17 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             &mounts,
             &write_rows,
         )? {
-            Some((active, overlays)) => (active, overlays),
-            None => {
+            Ok((active, overlays)) => (active, overlays),
+            Err(cause) => {
                 // no layer here: the written paths are staged (copied, no limit) and the rest is
                 // mounted read-only; the copy-back compares the staged tree with how it began
+                degraded = layered.then_some(cause);
+                let write_rows = if layered { Vec::new() } else { write_rows };
                 let start = stage::stage_writable(&ctx.vault_root, &work.vault(), &write_rows)?;
                 // what the vault hides is looked at again now, not as it was before the approval
                 // and the install: a secret-named file made meanwhile is hidden too
                 let fresh = stage::mounts(&ctx.vault_root, &req.files)?;
-                if stage::mounts_digest(&fresh) != stage::mounts_digest(&mounts) {
+                if stage::mounts_digest(&fresh) != stage::mounts_digest(&file_mounts) {
                     return Err(Error::BadFile(
                         "the files this run reads changed after they were approved; ask again"
                             .into(),
@@ -905,7 +973,10 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                         .map(mount_grant),
                 );
                 let baseline = super::writeback::baseline_of(&work.vault())?;
-                (super::layer::Active::Tree { baseline, start }, Vec::new())
+                (
+                    super::layer::Active::tree(baseline, start, &work, &layers)?,
+                    Vec::new(),
+                )
             }
         };
         let policy = Policy {
@@ -913,7 +984,9 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             writes,
             grants: again,
             network: ctx.settings.network,
-            cwd: work.dir.clone(),
+            // the vault root, whatever folder the agent's shell is in (ADR 2026-12-11); the run's own
+            // entries (`tmp/`, the home links) are in the folder above it
+            cwd: work.vault(),
             overlays,
         };
         let args: Vec<OsString> = ["-I", "-B", "-u", "-X", "utf8"]
@@ -956,7 +1029,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         let done = exec(
             ctx.spawner,
             wrapped,
-            &work.dir,
+            &work.vault(),
             env,
             req.timeout,
             ctx.limits.max_out,
@@ -965,10 +1038,18 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         let duration = started.elapsed();
         // copy-back (docs/decisions/2026-12-10-let-a-skill-script-or-a-python-run-write-to-the-vault-by-copy-back-and-to-tmp.md): only a run that ended by itself, any exit code, applies
         // anything; a timeout or a kill applies nothing
-        let writes = if ended_by_itself(&done, binds_tmp) {
+        let writes = if let Some(cause) = &degraded {
+            Some(super::writeback::WriteReport::nothing(
+                super::writeback::no_layer(cause),
+            ))
+        } else if ended_by_itself(&done, binds_tmp) {
+            // with no Changes record for Undo (a plain terminal, an agent Writer did not start, a
+            // skill run with no chat) a layered run sees the vault but applies nothing (ADR
+            // 2026-12-11, 6); the fallback never gets this far without an approver (above)
+            let apply = ctx.secrets.is_some_and(|a| a.records_changes()) || !layered;
             Some(
                 active
-                    .finish(&ctx.vault_root, &work, &write_grants, &|paths| {
+                    .finish(&ctx.vault_root, &work, &write_grants, apply, &|paths| {
                         ctx.secrets
                             .map(|a| a.before_vault_writes(paths))
                             .unwrap_or_default()
@@ -1002,11 +1083,16 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         } else {
             (scrub.stream(out), scrub.stream(err))
         };
-        let hint = (grants.is_empty()
-            && !done.timed_out
-            && done.output.code != Some(0)
-            && missed_a_home_path(&stderr, ctx.home.as_deref(), &work.dir))
-        .then_some(PATHS_HINT);
+        let failed = !done.timed_out && done.output.code != Some(0);
+        let hint = if grants.is_empty()
+            && failed
+            && missed_a_home_path(&stderr, ctx.home.as_deref(), &work.dir)
+        {
+            Some(PATHS_HINT)
+        } else {
+            // a script written for the old `vault/<path>` layout
+            (failed && names_vault_prefix(&stderr)).then_some(VAULT_PREFIX_HINT)
+        };
         Ok(Report {
             exit: done.output.code,
             timed_out: done.timed_out,
@@ -1018,6 +1104,11 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             installed,
             hint,
             writes,
+            notes: if ignored.is_empty() || degraded.is_some() {
+                Vec::new()
+            } else {
+                vec![super::writeback::ignored_note(&ignored)]
+            },
         })
     };
     launch().map_err(|e| e.scrubbed(&scrub))

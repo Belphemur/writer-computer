@@ -187,6 +187,9 @@ struct CloneLog {
     cow: bool,
     dest: PathBuf,
     start: super::writeback::MetaTree,
+    /// What each file of `dest` is as it is left (clones only): the layer's baseline, taken as the
+    /// files are made, so the tree is walked once to clone and once to compare.
+    baseline: super::writeback::Baseline,
 }
 
 /// The one rule for what a script is shown of the vault, for explicit inputs, the mask over a folder
@@ -234,6 +237,18 @@ fn copy_file(src: &Path, dst: &Path, budget: &mut Staging, writable: bool) -> Re
         let mode = if writable { 0o644 } else { 0o444 };
         fs::set_permissions(dst, fs::Permissions::from_mode(mode)).map_err(Error::from)?;
     }
+    // after the permissions: they move the change time the baseline records
+    if let Some(log) = &mut budget.log {
+        if log.cow {
+            if let (Ok(rel), Ok(m)) = (dst.strip_prefix(&log.dest), fs::symlink_metadata(dst)) {
+                if let Some(meta) = super::writeback::layer_meta_of(dst, &m) {
+                    log.baseline
+                        .files
+                        .insert(rel.to_string_lossy().replace('\\', "/"), meta);
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -253,6 +268,8 @@ fn copy_dir(
     if !seen.insert(real.to_path_buf()) {
         return Ok(());
     }
+    // an empty folder is a folder of the vault too
+    fs::create_dir_all(dst).map_err(Error::from)?;
     let mut entries: Vec<_> = fs::read_dir(real).map_err(Error::from)?.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
@@ -306,7 +323,10 @@ impl WriteGrant {
 
     /// Does this grant cover the vault-relative file `rel`?
     pub fn covers(&self, rel: &str) -> bool {
-        let inside = if self.dir {
+        let inside = if self.dir && self.rel.is_empty() {
+            // the whole vault (ADR 2026-12-11)
+            !rel.is_empty()
+        } else if self.dir {
             rel.strip_prefix(&self.rel)
                 .is_some_and(|rest| rest.starts_with('/'))
         } else {
@@ -332,7 +352,7 @@ pub fn stage_writable(
     grants: &[WriteGrant],
 ) -> Result<super::writeback::MetaTree, Error> {
     let paths: Vec<(String, bool)> = grants.iter().map(|g| (g.rel.clone(), g.dir)).collect();
-    stage_paths(root, dest, &paths, false)
+    stage_paths(root, dest, &paths, false).map(|(start, _)| start)
 }
 
 /// The vault paths (`rel`, a folder?; `""` the whole vault) copied, or cloned (`cow`), into `dest`
@@ -343,12 +363,13 @@ fn stage_paths(
     dest: &Path,
     paths: &[(String, bool)],
     cow: bool,
-) -> Result<super::writeback::MetaTree, Error> {
+) -> Result<(super::writeback::MetaTree, super::writeback::Baseline), Error> {
     let mut budget = Staging {
         log: Some(CloneLog {
             cow,
             dest: dest.to_path_buf(),
             start: Default::default(),
+            baseline: Default::default(),
         }),
     };
     for (rel, dir) in paths {
@@ -374,7 +395,10 @@ fn stage_paths(
             }
         }
     }
-    Ok(budget.log.map(|l| l.start).unwrap_or_default())
+    Ok(budget
+        .log
+        .map(|l| (l.start, l.baseline))
+        .unwrap_or_default())
 }
 
 /// `clonefile(2)`: a copy that shares its blocks with the source until either is written. Only
@@ -401,9 +425,17 @@ fn clone_file(_: &Path, _: &Path) -> std::io::Result<()> {
 }
 
 /// Can files of `dir`'s volume be cloned into it? (A test's way to skip where the layer is not there.)
-#[cfg(test)]
 pub fn clone_works(dir: &Path) -> bool {
-    let (a, b) = (dir.join(".probe-a"), dir.join(".probe-b"));
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = format!(
+        "{}-{}",
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let (a, b) = (
+        dir.join(format!(".probe-a-{id}")),
+        dir.join(format!(".probe-b-{id}")),
+    );
     let ok = fs::write(&a, "x").is_ok() && clone_file(&a, &b).is_ok();
     let _ = fs::remove_file(&a);
     let _ = fs::remove_file(&b);
@@ -418,8 +450,68 @@ pub fn clone_layer(
     root: &Path,
     dest: &Path,
     paths: &[(String, bool)],
-) -> Result<super::writeback::MetaTree, Error> {
+) -> Result<(super::writeback::MetaTree, super::writeback::Baseline), Error> {
     stage_paths(root, dest, paths, true)
+}
+
+/// The whole vault as one mount, without walking it for what it hides: for the clone layer, which
+/// leaves hidden entries out as it copies and needs no list of them.
+pub fn whole_vault_mount(root: &Path) -> Mount {
+    Mount {
+        rel: String::new(),
+        real: root.to_path_buf(),
+        file: false,
+        hidden: Vec::new(),
+    }
+}
+
+/// Can this machine clone files of the vault `root` into `base` (the folder the runs are made
+/// in)? Same volume, and `base`'s file system clones. Nothing is written in the vault.
+pub fn clone_probe(root: &Path, base: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let dev = |p: &Path| fs::metadata(p).map(|m| m.dev());
+    match (dev(root), dev(base)) {
+        (Ok(a), Ok(b)) if a == b => {}
+        (Ok(_), Ok(_)) => return Err("the vault is on another volume than Writer's data".into()),
+        _ => return Err("the vault or Writer's data folder cannot be read".into()),
+    }
+    if clone_works(base) {
+        Ok(())
+    } else {
+        Err("this file system cannot clone files (not APFS)".into())
+    }
+}
+
+/// Would an overlay of the vault `root` mount here? One trial with folders made in `base`, which
+/// are removed after.
+pub fn overlay_probe(
+    sandbox: &dyn super::policy::Sandbox,
+    root: &Path,
+    base: &Path,
+) -> Result<(), String> {
+    let dir = base.join(format!("probe-{}", uuid::Uuid::new_v4().simple()));
+    let made = (|| -> Result<super::policy::Overlay, Error> {
+        make_private(&dir)?;
+        let paths = ["upper", "work", "dest"].map(|n| dir.join(n));
+        for p in &paths {
+            make_private(p)?;
+        }
+        let [upper, work, dest] = paths;
+        Ok(super::policy::Overlay {
+            lower: root.to_path_buf(),
+            upper,
+            work,
+            dest,
+            hidden: Vec::new(),
+        })
+    })();
+    let ok = made.as_ref().is_ok_and(|o| sandbox.overlay_usable(o));
+    let _ = fs::remove_dir_all(&dir);
+    if ok {
+        Ok(())
+    } else {
+        Err("an overlay would not mount over this vault".into())
+    }
 }
 
 /// One vault path a run reads (ADR 2026-12-10, 3b): not a copy, the real path mounted read-only at

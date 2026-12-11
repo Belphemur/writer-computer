@@ -57,6 +57,10 @@ pub struct Env<'a> {
     pub owner: bool,
     /// `agent.skills.auto-create` is `automatic`.
     pub auto: bool,
+    /// The vault gets a copy-on-write layer for scripts (`Engine::layer_for`, ADR 2026-12-11, 6): a
+    /// vault ` rw` line of a skill counts for nothing, and a run that can send data out says it
+    /// reads the whole vault.
+    pub layered: bool,
     pub now: Instant,
 }
 
@@ -568,8 +572,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     // the skill's folders of the home folder, as they are on disk now: refused here, before a
     // card, when one breaks a rule or is gone (the run checks them again). The card, the digest
     // and an "Always allow" are of these real folders, so a link re-pointed asks again.
-    let folders = resolve_folders(env, root, &skill)?;
-    let folder_keys = crate::pysandbox::grants::keys(&folders);
+    let mut folders = resolve_folders(env, root, &skill)?;
     let script: Script = skills_run::resolve_script(&dir, &run.script)?;
     // the paths the run reads, as the run will mount them (never their bytes: ADR 2026-12-10)
     let staged = crate::pysandbox::inputs_digest(root, &run.files).map_err(|e| e.to_string())?;
@@ -615,6 +618,18 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
             skills_run::skill_declares_online(&skill.name, &md)
         }
     };
+    // ADR 2026-12-11, 6: a vault ` rw` line of the skill counts for nothing where scripts get a
+    // copy-on-write vault (the folders above already left it out), and a run that can send data out
+    // says it reads the whole vault, in the card, the digest and the remembered approval
+    let skill = DiskSkill {
+        folders: crate::pysandbox::grants::drop_vault_texts(&skill.folders, env.layered),
+        ..skill
+    };
+    if env.layered && (!skill.secrets.is_empty() || online) {
+        folders.push(crate::pysandbox::grants::whole_vault_folder());
+        folders.sort_by_key(crate::pysandbox::grants::Folder::key);
+    }
+    let folder_keys = crate::pysandbox::grants::keys(&folders);
     let place = place_of(&skill);
     let outcome = |status, review_id| Outcome {
         status,
@@ -846,6 +861,7 @@ fn resolve_lines(
         env.data_dir,
         &env.allow.folder_choices(),
         lines,
+        env.layered,
     )
 }
 
@@ -923,6 +939,7 @@ mod tests {
                 chat_run: &*self.chat_run,
                 owner: false,
                 auto,
+                layered: false,
                 now: Instant::now(),
             }
         }
