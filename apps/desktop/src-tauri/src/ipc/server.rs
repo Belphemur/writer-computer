@@ -2,7 +2,7 @@
 //! connection. A connection carries exactly one request and one answer, then closes.
 //!
 //! The guards, in the order a request meets them: owner-only endpoint (see [`super::endpoint`]) and
-//! peer uid check, at most [`MAX_CONNECTIONS`] at once, a line of at most 64 KiB read within 5 s,
+//! peer uid check, at most [`MAX_CONNECTIONS`] at once, a line of at most [`MAX_MESSAGE_BYTES`] read within 5 s,
 //! a well-formed request, the token, the protocol version, an allowlisted command, its feature
 //! being live, the vault, then the command under its own deadline. Every refusal before the
 //! command is one generic error; none of them says which check failed beyond its code.

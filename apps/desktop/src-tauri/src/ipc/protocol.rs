@@ -16,8 +16,11 @@ use std::time::Duration;
 
 /// The protocol version both ends speak. An unknown `v` is refused.
 pub const VERSION: u32 = 1;
-/// The longest request or response line, newline excluded.
-pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+/// The longest request or response line, newline excluded. 512 KiB carries one skill write's
+/// 256 KiB of text (`skills_store::MAX_WRITE_CALL_BYTES`, ADR
+/// 2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit)
+/// plus JSON escaping and the envelope.
+pub const MAX_MESSAGE_BYTES: usize = 512 * 1024;
 /// How long the server waits for a request line to arrive.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// The default time a command may take (server deadline and client wait).

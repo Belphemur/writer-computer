@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Skills: a skill's script now runs with its whole `scripts/` folder in the sandbox, so it can import sibling modules; one `skill_create`/`skill_update` call can carry up to 256 KiB of text (a skill still holds at most 1 MiB, and `SKILL.md` at most 64 KiB). The run card shows every staged Python file in full.
+
 - Python on Linux: online runs (`online=true`, and skills that declare `network=online`) now work under bubblewrap, with unix sockets refused; a Linux machine with only Landlock refuses an online run naming bubblewrap. Unix socket access from an online run stays closed on Linux, but localhost services are reachable by an approved online script there (macOS denies them).
 - Agent (OpenCode): chat-bound tools work again in a chat reopened after restarting Writer (skill writes and runs, secrets). When the server started before the chat had written Writer's MCP entry, its plugin was declared later with an unchanged `server.js` and the key file kept the earlier run's key, so every call was refused with "this chat has no running agent". The key file now tracks the running server's key.
 - Diagnostics: a chat-bound call refused with "this chat has no running agent" now logs which check failed (a class such as "the session names no live chat" or "the chat is closed", never an id, key or call), so a reopened chat that cannot reach its agent is told apart from a wrong key.

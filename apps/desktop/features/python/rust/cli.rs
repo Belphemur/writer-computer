@@ -288,6 +288,8 @@ fn run_python(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
         }
     }
     let request = Request {
+        staged_scripts: Vec::new(),
+        staged_entry: None,
         code: code.to_string(),
         dependencies: args.get("dependencies").unwrap_or("").to_string(),
         files: vault_files,

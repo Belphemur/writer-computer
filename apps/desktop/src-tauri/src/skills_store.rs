@@ -29,6 +29,11 @@ pub const MAX_FILE_BYTES: usize = 256 * 1024;
 /// be, so a skill that grew past its limit can still be shortened by the update.
 const PLAN_READ_BYTES: u64 = 1024 * 1024;
 pub const MAX_TOTAL_BYTES: usize = 1024 * 1024;
+/// The most text one `skill_create` / `skill_update` call may carry (ADR
+/// 2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit):
+/// body and description when present, plus every file's text. One maximum-size file fits;
+/// a larger skill grows over several calls (files a call leaves out stay).
+pub const MAX_WRITE_CALL_BYTES: usize = 256 * 1024;
 
 /// Where a skill lives: the vault root or a project folder (vault-relative).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,6 +336,28 @@ fn check_file_path(rel: &str) -> Result<(), StoreError> {
     }
 }
 
+/// The one per-call limit (ADR 2026-12-12-...-write-limit): the UTF-8 lengths of `body` and
+/// `description` when present, plus every file's text. Enforced here, in the one plan path, so
+/// every route refuses identically before any card.
+fn check_write_call(
+    body: Option<&str>,
+    description: Option<&str>,
+    files: &BTreeMap<String, String>,
+) -> Result<(), StoreError> {
+    let total: usize = body.map_or(0, str::len)
+        + description.map_or(0, str::len)
+        + files.values().map(|t| t.len()).sum::<usize>();
+    if total > MAX_WRITE_CALL_BYTES {
+        return Err(StoreError::Invalid(format!(
+            "this call is {} bytes over the {} KiB one-call limit ({} bytes of text in one call): split into several files or several skill_update calls (files a call leaves out stay)",
+            total - MAX_WRITE_CALL_BYTES,
+            MAX_WRITE_CALL_BYTES / 1024,
+            total
+        )));
+    }
+    Ok(())
+}
+
 fn check_files(files: &BTreeMap<String, String>) -> Result<(), StoreError> {
     if files.len() > MAX_FILES {
         return Err(StoreError::Invalid(format!(
@@ -406,6 +433,7 @@ fn finish(b: Built<'_>) -> Result<Plan, StoreError> {
 /// Plans a new skill. Errors: a finding of the validator, a place or path that is not allowed, a
 /// skill of that name that exists already.
 pub fn plan_create(root: &Path, d: &Draft) -> Result<Plan, StoreError> {
+    check_write_call(Some(&d.body), Some(&d.description), &d.files)?;
     check_files(&d.files)?;
     let (base, prefix) = base_of(root, &d.place)?;
     let meta = skills_spec::metadata_with(
@@ -444,6 +472,7 @@ pub fn plan_create(root: &Path, d: &Draft) -> Result<Plan, StoreError> {
 
 /// Plans a change to an existing skill of Writer's storage.
 pub fn plan_update(root: &Path, u: &Update) -> Result<Plan, StoreError> {
+    check_write_call(u.body.as_deref(), u.description.as_deref(), &u.files)?;
     check_files(&u.files)?;
     let (base, prefix) = base_of(root, &u.place)?;
     if let Some(e) = skills_spec::name_problem(&u.name) {
@@ -1049,6 +1078,39 @@ mod tests {
         d.files = BTreeMap::from([("scripts/big.py".to_string(), "x".repeat(MAX_FILE_BYTES + 1))]);
         assert!(plan_create(&root, &d).is_err());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    /// ADR 2026-12-12-...-write-limit: one call carries at most MAX_WRITE_CALL_BYTES of text
+    /// (body + description + files), on create and update alike, refused before any write.
+    #[test]
+    fn one_call_carries_at_most_the_write_limit() {
+        let (_t, root) = vault();
+        // exactly one maximum-size file (body/description small but counted): over by the rest
+        let mut d = draft("ok");
+        let room = MAX_WRITE_CALL_BYTES - d.body.len() - d.description.len();
+        d.files = BTreeMap::from([("scripts/big.py".to_string(), "x".repeat(room + 1))]);
+        let e = plan_create(&root, &d).unwrap_err();
+        let text = e.to_string();
+        assert!(text.contains("one-call limit"), "{text}");
+        assert!(
+            text.contains(&format!("{} KiB", MAX_WRITE_CALL_BYTES / 1024)),
+            "{text}"
+        );
+        assert!(text.contains("split into several files"), "{text}");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        // at the limit it plans; and an update without body/description counts files only
+        d.files = BTreeMap::from([("scripts/big.py".to_string(), "x".repeat(room))]);
+        apply(&plan_create(&root, &d).unwrap()).unwrap();
+        let mut u = update_of(None, &[]);
+        u.name = "ok".into();
+        u.files = BTreeMap::from([(
+            "scripts/big.py".to_string(),
+            "y".repeat(MAX_WRITE_CALL_BYTES + 1),
+        )]);
+        assert!(plan_update(&root, &u)
+            .unwrap_err()
+            .to_string()
+            .contains("one-call limit"));
     }
 
     #[test]

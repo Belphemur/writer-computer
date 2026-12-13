@@ -346,7 +346,7 @@ fn an_oversized_message_is_refused_and_one_at_the_limit_is_read() {
             bytes.push(b'\n');
             bytes
         };
-        // exactly 64 KiB: past the size check; `status` takes no `pad`, so it is refused for that
+        // exactly at the limit: past the size check; `status` takes no `pad`, so refused for that
         let (answer, _) = exchange_bytes(&s, &line_of(protocol::MAX_MESSAGE_BYTES)).await;
         assert_eq!(code_of(&answer), "invalid_args");
         // one byte more

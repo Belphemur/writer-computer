@@ -4,8 +4,10 @@
 //! the user answers on a card in the chat. The backend's permission mode is never consulted; a
 //! call that carries no approval does nothing.
 //!
-//! The socket carries 64 KiB a request, so a skill whose files are larger than that is refused
-//! with a message that says so.
+//! One skill write carries at most `skills_store::MAX_WRITE_CALL_BYTES` of text (ADR
+//! 2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit),
+//! enforced in the store's plan path on every route; the socket carries more than that a
+//! request, so the refusal the agent sees is the store's, naming the remedy.
 
 use super::outcome::Outcome;
 use super::outcome::Status;
@@ -549,6 +551,10 @@ async fn execute(
     chat: Option<Arc<dyn crate::ipc::ChatHandle>>,
 ) -> Result<Value, IpcError> {
     let request = crate::pysandbox::Request {
+        // the whole staged `scripts/` tree from the one covered read (ADR 2026-12-12-...):
+        // the entry executes itself, so sibling imports resolve in the sandbox
+        staged_scripts: approved.staged_scripts.clone(),
+        staged_entry: (!approved.staged_scripts.is_empty()).then(|| approved.staged_entry.clone()),
         code: approved.code.clone(),
         dependencies: String::new(),
         files: approved.files.clone(),
@@ -1391,6 +1397,8 @@ pub(crate) mod tests {
                 },
                 sockets: vec![],
                 code: code.into(),
+                staged_scripts: Vec::new(),
+                staged_entry: String::new(),
                 args: vec![],
                 files: vec![],
                 staged: String::new(),

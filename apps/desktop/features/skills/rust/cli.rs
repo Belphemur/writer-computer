@@ -115,7 +115,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         ..cmd!(
             "skill_create",
             "Skills",
-            "Create a skill in .agents/skills of the vault or a project: SKILL.md plus optional scripts/, references/ and assets/ files. Validates first and writes nothing on a finding. The call shows the user the files in a card and waits for the answer: approved, the skill is written in that same call. If it says it is still waiting, do not call again: Writer writes it when they approve and tells you in a message. Put the work in a script and keep the instructions to when and how to run it. A call is at most 64 KiB in all: create the skill with its first files and add the rest with skill_update calls. Needs the Writer app",
+            "Create a skill in .agents/skills of the vault or a project: SKILL.md plus optional scripts/, references/ and assets/ files. Validates first and writes nothing on a finding. The call shows the user the files in a card and waits for the answer: approved, the skill is written in that same call. If it says it is still waiting, do not call again: Writer writes it when they approve and tells you in a message. Put the work in a script and keep the instructions to when and how to run it. One call carries at most 256 KiB of text in all (body, description and every file): create the skill with its first files and add the rest with skill_update calls. A script may import sibling files from its own scripts/ folder. Needs the Writer app",
             CREATE_PARAMS,
             NO_FLAGS,
             NO_FORMATS,
@@ -133,7 +133,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         ..cmd!(
             "skill_update",
             "Skills",
-            "Change a skill that exists: its description, instructions, files, secret names or network. Everything else in its SKILL.md stays as it is. Validates first. The call shows the user the resulting files in a card and waits for the answer: approved, the change is written in that same call. If it says it is still waiting, do not call again: Writer writes it when they approve and tells you in a message. paths (folders of the home folder) are a request: the user chooses on the card what is kept. A call is at most 64 KiB in all, so a large skill grows over several calls (files you leave out stay). You cannot delete a skill or switch it off",
+            "Change a skill that exists: its description, instructions, files, secret names or network. Everything else in its SKILL.md stays as it is. Validates first. The call shows the user the resulting files in a card and waits for the answer: approved, the change is written in that same call. If it says it is still waiting, do not call again: Writer writes it when they approve and tells you in a message. paths (folders of the home folder) are a request: the user chooses on the card what is kept. One call carries at most 256 KiB of text in all (body, description and every file), so a large skill grows over several calls (files you leave out stay). A script may import sibling files from its own scripts/ folder. You cannot delete a skill or switch it off",
             UPDATE_PARAMS,
             NO_FLAGS,
             NO_FORMATS,
@@ -151,7 +151,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         ..cmd!(
             "skill_run",
             "Skills",
-            "Run a skill's Python script in Writer's sandbox: the one way to run a skill's scripts (the shell refuses them). The call shows the user the script and its arguments in a card and waits for the answer: approved, it runs in that same call and returns its output. If it says it is still waiting, do not call again: Writer runs it when they approve and tells you in a message. The skill's own declared secrets are used by name, never ones you name. Only Python runs",
+            "Run a skill's Python script in Writer's sandbox: the one way to run a skill's scripts (the shell refuses them). The call shows the user the script and its arguments in a card and waits for the answer: approved, it runs in that same call and returns its output. If it says it is still waiting, do not call again: Writer runs it when they approve and tells you in a message. The skill's own declared secrets are used by name, never ones you name. A script may import sibling files from its own scripts/ folder: the whole folder runs with it. Only Python runs",
             RUN_PARAMS,
             NO_FLAGS,
             NO_FORMATS,
@@ -179,10 +179,12 @@ fn forwarded(tool: Option<&str>, args: &Args, keys: &[&str]) -> Map<String, Valu
 fn from_app(ctx: &Ctx, cmd: &str, map: Map<String, Value>) -> Result<Reply, CliError> {
     let root = ctx.root()?.canonicalize()?;
     let v = call_app(ctx, cmd, Some(&root), with_agent_call(ctx, map)).map_err(|e| match e {
-        // a request over the socket's 64 KiB cannot be sent at all
-        CliError::Fail(m) if m.contains("too large") => CliError::fail(
-            "this call is over 64 KiB, the most Writer takes at once: send the skill's files over several skill_update calls (what a call leaves out stays)",
-        ),
+        // a request over the socket's line limit cannot be sent at all: say the skills limit
+        // (ADR 2026-12-12-...-write-limit), from the one constant, never a literal
+        CliError::Fail(m) if m.contains("too large") => CliError::fail(format!(
+            "this call is over the {} KiB Writer takes at once for a skill write: send the skill's files over several skill_update calls (what a call leaves out stays)",
+            crate::skills_store::MAX_WRITE_CALL_BYTES / 1024
+        )),
         other => other,
     })?;
     reply_of(&v).map_err(CliError::fail)
@@ -330,6 +332,26 @@ mod tests {
         }
         let a = Args::new(vec![("name", "x"), ("network", "online")], vec![]);
         assert_eq!(forwarded(None, &a, WRITE_KEYS)["network"], "online");
+    }
+
+    /// The summaries are literals (a `&'static str`), so a test holds them to the one constant
+    /// (ADR 2026-12-12-...-write-limit): the limit and the module rule cannot drift from the store.
+    #[test]
+    fn the_descriptions_state_the_one_call_limit_and_the_module_rule() {
+        let kib = crate::skills_store::MAX_WRITE_CALL_BYTES / 1024;
+        let by = |n: &str| COMMANDS.iter().find(|c| c.name == n).unwrap();
+        for n in ["skill_create", "skill_update"] {
+            assert!(by(n).summary.contains(&format!("{kib} KiB")), "{n}");
+            assert!(!by(n).summary.contains("64 KiB"), "{n}");
+        }
+        for n in ["skill_create", "skill_update", "skill_run"] {
+            assert!(
+                by(n)
+                    .summary
+                    .contains("import sibling files from its own scripts/ folder"),
+                "{n}"
+            );
+        }
     }
 
     #[test]
