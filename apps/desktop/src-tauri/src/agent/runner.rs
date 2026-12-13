@@ -3177,7 +3177,12 @@ impl Session {
     pub(crate) fn ask_secrets(&self, rows: &[SecretRow]) -> Result<(String, CardWaiter), String> {
         let mut g = self.inner.lock();
         if g.terminal || g.live_gen.is_none() {
-            return Err("this chat has no running agent".into());
+            let why = if g.terminal {
+                "the chat is closed"
+            } else {
+                "the chat has no live process"
+            };
+            return Err(crate::ipc::no_running_agent(why));
         }
         if rows.is_empty() {
             return Err("no secret named".into());
@@ -3307,7 +3312,7 @@ impl Session {
         // a chat that is not live is refused before any approval is looked at: a remembered
         // "Always allow" never lets a dead session's call through
         if !self.is_live() {
-            return Err("this chat has no running agent".into());
+            return Err(crate::ipc::no_running_agent("the chat is not live"));
         }
         // A run that names a secret is allowed once at a time: no "Always allow" covers it (only a
         // skill's script, bound to its hash, is allowed for good: `skill_run`), whatever the store
@@ -3326,7 +3331,12 @@ impl Session {
         let key = run_key(names, digest);
         let mut g = self.inner.lock();
         if g.terminal || g.live_gen.is_none() {
-            return Err("this chat has no running agent".into());
+            let why = if g.terminal {
+                "the chat is closed"
+            } else {
+                "the chat has no live process"
+            };
+            return Err(crate::ipc::no_running_agent(why));
         }
         if !owner
             && g.tickets

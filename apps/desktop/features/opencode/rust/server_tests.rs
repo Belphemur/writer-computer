@@ -318,6 +318,37 @@ fn the_plugins_key_is_a_private_file_and_in_no_environment() {
     h.server.shutdown();
 }
 
+/// The plugin can be declared after the process is up (the chat's own MCP entry arrives with its
+/// first session). The key file must then hold THIS start's key: with unchanged plugin text the
+/// folder is already right, and leaving the earlier run's key there refused the call with "the
+/// key is not that chat's" (a chat reopened after Writer restarted).
+#[test]
+fn a_new_start_with_an_unchanged_plugin_replaces_the_key_in_the_folder() {
+    let h = harness("2.4.0");
+    h.server
+        .apply_config(
+            r#"{"mcp":{"servers":{"writer":{"type":"local","command":["/b/writer","mcp"],"environment":{"WRITER_VAULT":"/v"}}}}}"#,
+        )
+        .unwrap();
+    h.server.ensure_started().unwrap();
+    let key_file = plugin_tools::dir_of(&h.dir.path().join("opencode/opencode.json"))
+        .join(plugin_tools::KEY_FILE);
+    let first = std::fs::read_to_string(&key_file).unwrap();
+    assert!(h.server.owns_tool_key(&first));
+    // the process goes, the server does not: the next start makes a new key but writes the same
+    // plugin text, so the folder has nothing to fix
+    h.server.stop_process();
+    h.server.ensure_started().unwrap();
+    let second = std::fs::read_to_string(&key_file).unwrap();
+    assert_ne!(
+        second, first,
+        "the key file still holds the earlier start's key"
+    );
+    assert!(h.server.owns_tool_key(&second));
+    assert!(!h.server.owns_tool_key(&first));
+    h.server.shutdown();
+}
+
 #[test]
 fn a_wrapper_path_that_is_not_writers_own_is_never_written() {
     let mut h = harness("2.4.0");

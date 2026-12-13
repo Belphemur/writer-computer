@@ -33,6 +33,7 @@
 - OpenCode reports Writer's config path in a form that canonicalises to `config_file`; else Settings shows the fallback line and every start uses Writer's config alone. Keep one capture with the path.
 - The picker, the models table, a title, a delete, a sub-agent.
 - Capture C10 (a plugin's approval hook) stays inconclusive.
+- A skill create from a Code Mode script (OpenCode) shows its review card pinned while the call waits and after the 100 s wait gives up; approving it then writes the skill. Reopen a chat after restarting Writer and check that a skill call still reaches its chat (the "this chat has no running agent" refusal seen once: the log named the key check, and a test now pins that a new start replaces the plugin's key file; a new real-window pass is still wanted).
 
 **Tabs from other devices** ([`SPECs/device-tabs-spec.md`](SPECs/device-tabs-spec.md), [ADR](docs/decisions/2026-11-30-keep-each-devices-open-tabs-in-its-own-file-in-the-vault.md), issue #3): with Share Open Tabs on in two copies of one vault, tabs opened on one show on the other's new-tab page under its device name; click, middle click and Cmd/Ctrl+click open here; a deleted note greys out; the list refreshes after a Git sync; on by default; off deletes this device's file and writes nothing, on publishes at once; a device closed for an hour drops off the list; the look of the section in both themes.
 
