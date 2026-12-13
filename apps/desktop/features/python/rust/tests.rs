@@ -1610,74 +1610,43 @@ mod secrets {
     }
 
     #[test]
-    fn the_cli_forwards_an_ask_in_the_form_the_model_used() {
-        // the plugin-call digest is recomputed from the socket request and compared with the
-        // digest of the tool input the stream showed: forwarding must not rewrite the form
-        // (a name-form ask rewritten to the secrets list never matched and was refused)
+    fn both_ask_forms_digest_to_the_same_call() {
+        // the binding canonicalizes the ask (ipc call_digest): every form the model may use
+        // digests as the compact request the CLI forwards, whatever the whitespace, trimming
+        // or blank fields around it
         let cmd = ipc::COMMANDS.iter().find(|c| c.name == ipc::ASK).unwrap();
+        let compact = |asks: &[super::asks::Ask]| {
+            let mut m = serde_json::Map::new();
+            m.insert("secrets".into(), json!(super::asks::to_json(asks)));
+            m
+        };
         let cases = [
-            (
-                vec![("name", "K"), ("reason", "r"), ("hint", "h")],
-                json!({"name": "K", "reason": "r", "hint": "h"}),
-            ),
-            (
-                vec![("secrets", r#"[{"name":"K","reason":"r"}]"#)],
-                json!({"secrets": r#"[{"name":"K","reason":"r"}]"#}),
-            ),
-            // raw values as the model sent them: untrimmed reason, explicitly empty hint
-            (
-                vec![("name", "K"), ("reason", " r "), ("hint", "")],
-                json!({"name": "K", "reason": " r ", "hint": ""}),
-            ),
-            // a blank secrets field the parser treats as absent, beside a valid name form
-            (
-                vec![("secrets", "  "), ("name", "K"), ("reason", "r")],
-                json!({"secrets": "  ", "name": "K", "reason": "r"}),
-            ),
+            json!({"name": "K", "reason": " r ", "hint": ""}),
+            json!({"name": "K", "reason": "r"}),
+            json!({"secrets": "  ", "name": "K", "reason": "r"}),
+            json!({"secrets": "[{\"name\":\"K\",\"reason\":\"r\"}]"}),
         ];
-        for (params, model_input) in cases {
-            let args = crate::cli::args::Args::new(params, vec![]);
-            let asks = super::asks::parse(
-                args.get("secrets"),
-                args.get("name"),
-                args.get("reason"),
-                args.get("hint"),
-            )
-            .unwrap();
-            let forwarded = cli::forward_ask(&args, &asks);
-            let req = crate::ipc::call_digest::digest_of_request(cmd, &forwarded).unwrap();
-            let stream =
-                crate::ipc::call_digest::digest_of_tool_input("ask_user_for_secret", &model_input)
+        for model in cases {
+            let text = |k: &str| model.get(k).and_then(Value::as_str);
+            let asks =
+                super::asks::parse(text("secrets"), text("name"), text("reason"), text("hint"))
                     .unwrap();
+            let stream =
+                crate::ipc::call_digest::digest_of_tool_input("ask_user_for_secret", &model)
+                    .unwrap();
+            let req = crate::ipc::call_digest::digest_of_request(cmd, &compact(&asks)).unwrap();
             assert_eq!(req.0, "ask_user_for_secret");
-            assert_eq!(
-                req.1, stream,
-                "forwarded form digests as the model input did"
-            );
+            assert_eq!(req.1, stream, "{model}");
         }
-    }
-
-    #[test]
-    fn a_padded_secrets_list_compacts_instead_of_exceeding_the_socket() {
-        // a list padded past the socket limit forwards as the compact validated asks: the
-        // digest then differs from the stream's, but the card opens on undigested routes
-        let mut list = " ".repeat(300 * 1024);
-        list.push_str("[{\"name\":\"K\",\"reason\":\"r\"}]");
-        let args = crate::cli::args::Args::new(vec![("secrets", &list)], vec![]);
-        let asks = super::asks::parse(
-            args.get("secrets"),
-            args.get("name"),
-            args.get("reason"),
-            args.get("hint"),
-        )
-        .unwrap();
-        let forwarded = cli::forward_ask(&args, &asks);
-        let text = forwarded["secrets"].as_str().unwrap();
-        assert!(text.len() < 1024, "compacted: {} bytes", text.len());
-        assert_eq!(
-            super::asks::parse(Some(text), None, None, None).unwrap(),
-            asks
-        );
+        // a list padded past the socket limit digests as its compact form too
+        let mut padded = " ".repeat(300 * 1024);
+        padded.push_str("[{\"name\":\"K\",\"reason\":\"r\"}]");
+        let model = json!({"secrets": padded});
+        let asks = super::asks::parse(Some(&padded), None, None, None).unwrap();
+        let stream =
+            crate::ipc::call_digest::digest_of_tool_input("ask_user_for_secret", &model).unwrap();
+        let req = crate::ipc::call_digest::digest_of_request(cmd, &compact(&asks)).unwrap();
+        assert_eq!(req.1, stream);
     }
 
     /// No thread is held per waiting call: two hundred calls wait on a runtime of ONE thread (a

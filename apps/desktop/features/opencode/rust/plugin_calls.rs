@@ -25,7 +25,9 @@
 //! call, with the exact input, runs the same tool the model asked for); and a shell command that
 //! runs while one of the session's plugin calls runs could present that call's id, but it must
 //! learn the id and the exact input, and it must win the race against the plugin's own call, which
-//! is then refused.
+//! is then refused. An inner row the stream never carried an input for (a tool with no
+//! arguments, whose entry omits input) binds only as its tool's one unserved row in the
+//! session: still one use, still permission-bound, still never over a carried digest.
 
 use crate::ipc::call_digest::digest_of_tool_input;
 use parking_lot::Mutex;
@@ -286,7 +288,18 @@ impl PluginCalls {
                 any = true;
             }
         }
-        any
+        if any {
+            return true;
+        }
+        // a digest-less inner row presented by an id that is none of its keys: settled
+        // when the session holds exactly one such row (serve decides, as its fallback)
+        let mut rows = 0;
+        for ((sess, eid), e) in running.iter() {
+            if *sess == session && eid.contains(':') && e.permission != Permission::Asked {
+                rows += 1;
+            }
+        }
+        rows == 1
     }
 
     /// Serves the call once: `true` when it is running in `session` as the tool `tool` with the
@@ -340,7 +353,38 @@ impl PluginCalls {
                 }
                 None => false,
             },
-            None => false,
+            None => {
+                // No carried digest to bind to (the stream omits the input of a call that
+                // has none, as for list_secrets): serve only when exactly one unserved
+                // inner row for this tool stands in the session - never guess between
+                // two, and never override a carried digest that differs.
+                let mut only: Option<String> = None;
+                for ((sess, eid), e) in running.iter() {
+                    if *sess != session
+                        || e.served
+                        || e.tool != tool
+                        || e.digest.is_some()
+                        || !matches!(e.permission, Permission::None | Permission::Allowed)
+                        || !eid.contains(':')
+                    {
+                        continue;
+                    }
+                    if only.is_some() {
+                        return false;
+                    }
+                    only = Some(eid.clone());
+                }
+                match only {
+                    Some(eid) => match running.get_mut(&(session.to_string(), eid)) {
+                        Some(e) => {
+                            e.served = true;
+                            true
+                        }
+                        None => false,
+                    },
+                    None => false,
+                }
+            }
         }
     }
 
@@ -663,6 +707,46 @@ mod tests {
         );
         assert!(!p.serve("ses_a", "call-1", "skill_run", &dx()));
         assert!(p.serve("ses_b", "call-2", "skill_run", &dx()));
+    }
+
+    /// An inner row whose entry carries no input (list_secrets: the stream omits an empty
+    /// input) binds by elimination - exactly one unserved row for the tool in the session -
+    /// and never over a carried digest that differs.
+    #[test]
+    fn an_inner_row_without_an_input_binds_when_it_is_the_only_candidate() {
+        let p = PluginCalls::default();
+        p.observe(
+            "session.tool.progress",
+            &json!({"sessionID": "ses_a", "id": "call-exec", "metadata": {"toolCalls": [
+                {"tool": "writer.list_secrets", "status": "running"},
+            ]}}),
+        );
+        let d = call_digest("list_secrets", &json!({}));
+        assert!(p.serve("ses_a", "presented-id", "list_secrets", &d));
+        assert!(
+            !p.serve("ses_a", "presented-id", "list_secrets", &d),
+            "one use"
+        );
+        // two digest-less candidates for one tool: never guess
+        let p = PluginCalls::default();
+        p.observe(
+            "session.tool.progress",
+            &json!({"sessionID": "ses_a", "id": "call-exec", "metadata": {"toolCalls": [
+                {"tool": "writer.list_secrets", "status": "running"},
+                {"tool": "writer.list_secrets", "status": "running"},
+            ]}}),
+        );
+        assert!(!p.serve("ses_a", "presented-id", "list_secrets", &d));
+        // a carried digest that differs is never overridden by the fallback
+        let p = PluginCalls::default();
+        p.observe(
+            "session.tool.progress",
+            &json!({"sessionID": "ses_a", "id": "call-exec", "metadata": {"toolCalls": [
+                {"tool": "writer.list_secrets", "status": "running", "input": {}},
+            ]}}),
+        );
+        let other = call_digest("list_secrets", &json!({"name": "x"}));
+        assert!(!p.serve("ses_a", "presented-id", "list_secrets", &other));
     }
 
     #[tokio::test]

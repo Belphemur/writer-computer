@@ -49,12 +49,14 @@ const RUN: ToolBinding = ToolBinding {
     selector: None,
     keys: &["code", "secrets"],
     normalize: identity,
+    canonical: None,
 };
 const SKILL: ToolBinding = ToolBinding {
     tool: "test_skill",
     selector: None,
     keys: &["skill"],
     normalize: identity,
+    canonical: None,
 };
 /// Two chat-bound commands (each declares its tool) and one that is no tool's, local to the test:
 /// core names no feature's command.
