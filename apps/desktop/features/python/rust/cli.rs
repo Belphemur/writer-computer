@@ -178,6 +178,33 @@ fn list_secrets(ctx: &Ctx, _: &Args, _: &CommandSpec) -> Result<String, CliError
     Ok(out)
 }
 
+/// The socket arguments of an ask: every field the caller gave, as given (already validated
+/// by asks::parse). The plugin-call digest is recomputed from this request and compared with
+/// the digest of the tool input the stream showed, so values go raw (untrimmed reason, an
+/// explicitly empty hint, a blank secrets field the parser treats as absent): any rewrite
+/// here digest-mismatches the call it belongs to and the app refuses it before any card.
+/// The one exception is a secrets list padded past what the socket takes, which compacts to
+/// the validated asks (its digest then differs, but the card still opens, as it did before).
+pub(super) fn forward_ask(
+    args: &Args,
+    asks: &[super::asks::Ask],
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut call = serde_json::Map::new();
+    if args.get("secrets").is_some_and(|s| s.len() > 256 * 1024) {
+        call.insert(
+            "secrets".into(),
+            serde_json::json!(super::asks::to_json(asks)),
+        );
+        return call;
+    }
+    for key in ["secrets", "name", "reason", "hint"] {
+        if let Some(v) = args.get(key) {
+            call.insert(key.into(), serde_json::json!(v));
+        }
+    }
+    call
+}
+
 fn ask_user_for_secret(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     // checked here before the app is asked, and again by the app: one parser (`asks.rs`)
     let asks = super::asks::parse(
@@ -188,10 +215,11 @@ fn ask_user_for_secret(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String
     )
     .map_err(CliError::Usage)?;
     let mut call = with_agent_call(ctx, serde_json::Map::new());
-    call.insert(
-        "secrets".into(),
-        serde_json::json!(super::asks::to_json(&asks)),
-    );
+    // the caller's form goes to the app unchanged: the plugin-call digest is recomputed from
+    // this request and must equal the digest of the input the event stream showed, which is
+    // in the form the model used (name+reason, or the secrets list) - rewriting one form to
+    // the other here made every name-form ask unmatchable on the OpenCode route
+    call.extend(forward_ask(args, &asks));
     let reply = to_app(ctx, super::ipc::ASK, call)?;
     // the app waited for the user: their answer is the result (a stop or the chat's end is a
     // failed call, a line the agent reads)

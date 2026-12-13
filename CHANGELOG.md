@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Skills: a guarded skill's card now offers Allow for this chat on every route (OpenCode and Claude chats included), under its Approve split button, so a skill that reads the whole vault and uses the network no longer asks on every run; it is allowed until its files change or the chat ends. The run card now leads with the skill's name and arguments, with the reads, folders, files and secrets behind a Details spoiler. Asking for a secret the agent already has in this project answers at once, with no card.
+- Skills: a guarded skill's card now offers Allow for this chat on every route (OpenCode and Claude chats included), under its Approve split button, so a skill that reads the whole vault and uses the network no longer asks on every run; it can now also be allowed for the project, until its files change. The run card now leads with the skill's name and arguments, with the reads, folders, files and secrets behind a Details spoiler. Asking for a secret the agent already has in this project answers at once, with no card.
 - Skills: a skill's script now runs with its whole `scripts/` folder in the sandbox, so it can import sibling modules; one `skill_create`/`skill_update` call can carry up to 256 KiB of files (a skill still holds at most 1 MiB, and `SKILL.md` at most 64 KiB). The run card shows every staged Python file in full.
 
 - Python on Linux: online runs (`online=true`, and skills that declare `network=online`) now work under bubblewrap, with unix sockets refused; a Linux machine with only Landlock refuses an online run naming bubblewrap. Unix socket access from an online run stays closed on Linux, but localhost services are reachable by an approved online script there (macOS denies them).

@@ -232,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn the_json_the_cli_hands_over_parses_back_to_the_same_asks() {
+    fn the_secrets_json_parses_back_to_the_same_asks() {
         let asks = vec![
             Ask {
                 name: "A_KEY".into(),
@@ -245,6 +245,7 @@ mod tests {
                 hint: None,
             },
         ];
-        assert_eq!(p(Some(&to_json(&asks))).unwrap(), asks);
+        let text = r#"[{"name":"A_KEY","reason":"why","hint":"where"},{"name":"B_KEY","reason":"because"}]"#;
+        assert_eq!(p(Some(text)).unwrap(), asks);
     }
 }

@@ -536,9 +536,7 @@ function PendingReview({
       )}
       {card?.always && (
         <p data-skill-remember-hint className="text-[11.5px] text-[var(--text-muted)]">
-          {card.chatOnly
-            ? "Allow for this chat remembers this skill until its files change or the chat ends."
-            : "Allow for this chat or this project remembers this skill until its files change."}
+          Allow for this chat or this project remembers this skill until its files change.
         </p>
       )}
       {error && (
@@ -562,16 +560,11 @@ function PendingReview({
                 onSelect: () => void answer(true, "chat"),
                 note: CHAT_NOTE,
               },
-              // a run that reads the whole vault and can send it out is never allowed for the project
-              ...(card.chatOnly
-                ? []
-                : [
-                    {
-                      label: "Allow for this project",
-                      onSelect: () => void answer(true, "project"),
-                      note: PROJECT_NOTE,
-                    },
-                  ]),
+              {
+                label: "Allow for this project",
+                onSelect: () => void answer(true, "project"),
+                note: PROJECT_NOTE,
+              },
             ]}
           />
         ) : (

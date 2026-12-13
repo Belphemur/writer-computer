@@ -554,11 +554,6 @@ export type RunCard = {
 	 *  "Allow once" is its alternative. The name is the wire's, from when it was a tick.
 	 */
 	always: boolean,
-	/**
-	 *  What the card offers to remember is for the chat only, never for the project: the run reads
-	 *  the whole vault and can send it out (ADR 2026-12-11, 6). The keychain is not offered or used.
-	 */
-	chatOnly: boolean,
 };
 
 export type Severity = 
