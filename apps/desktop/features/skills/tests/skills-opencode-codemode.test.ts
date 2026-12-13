@@ -24,7 +24,7 @@ import type { AgentEvent } from "@features/agent/web/lib/events";
 import { createChat, reduceEvents } from "@features/agent/web/lib/reduce";
 import opencodeTools from "../../opencode/tools.json";
 import skills from "../web/index";
-import { registerFixtureBackend } from "../../agent/tests/helpers/fixture-backend";
+import { registerFixtureBackend } from "@features/agent/tests/helpers/fixture-backend";
 
 const REVIEW = "review-1-de7262a2";
 const marker = (o: object) => `Logs:\nstill waiting\nwriter-skill ${JSON.stringify(o)}`;
