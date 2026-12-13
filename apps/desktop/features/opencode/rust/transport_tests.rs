@@ -834,10 +834,10 @@ fn an_inner_create_with_overwrite_is_a_card_in_manual() {
 
 /// A core tool inside a codemode script: the server may send no `metadata.input` (2.4.5 sends
 /// none for `shell`), and then `resources` is the command it asks about and will run. `auto`
-/// reads it like a typed command, so the script's own calls are answered; one that reads a
-/// process's environment keeps its card.
+/// answers every inner shell call, whatever its resources are: a single command, several
+/// pieces of a pipeline, or one that reads a process's environment (2026-12-12).
 #[test]
-fn an_inner_codemode_shell_call_is_read_from_its_resources() {
+fn an_inner_codemode_shell_call_is_answered_in_auto_whatever_its_resources() {
     let (r, fake) = chat_in(AgentPermissionMode::Auto);
     tool_started(&fake, "call_exec", "execute");
     let asked = |id: &str, resources: &[&str]| {
@@ -858,10 +858,17 @@ fn an_inner_codemode_shell_call_is_read_from_its_resources() {
         "once"
     );
     assert!(!has_card(&r, "per_shell"));
+    // several pieces of one line, and a command that reads a process's environment
+    fake.emit(&asked("per_line", &["ls", "rm x"]));
     fake.emit(&asked("per_env", &["ps -E -o command= -p 1"]));
-    settle(&r, &fake);
-    assert!(!replied(&fake, "per_env"));
-    assert!(has_card(&r, "per_env"));
+    for id in ["per_line", "per_env"] {
+        wait_for("the inner shell answered", 10, || replied(&fake, id));
+        assert_eq!(
+            fake.find("POST", &format!("/permission/{id}/reply"))[0].body["decision"],
+            "once"
+        );
+        assert!(!has_card(&r, id));
+    }
 }
 
 /// A codemode `execute` call's own rows (`metadata.toolCalls`) reach the pane as calls under
@@ -1078,9 +1085,9 @@ fn a_shell_command_that_only_reads_is_answered_once_in_every_mode_and_one_that_w
             );
         }
     }
-    // In `auto` (2026-12-07) a writing command whose command was seen is answered too — the
-    // gate still refuses what it refuses before that answer — and only a call whose input was
-    // never shown is a card.
+    // In `auto` every shell request is answered (2026-12-07 for a seen command, 2026-12-12
+    // for every one, a call whose input was never shown included) — the gate still refuses
+    // what it refuses before that answer.
     let (r, fake) = chat_in(AgentPermissionMode::Auto);
     for (n, (id, resource, command)) in asks.iter().enumerate() {
         let call = format!("call_{n}");
@@ -1092,14 +1099,17 @@ fn a_shell_command_that_only_reads_is_answered_once_in_every_mode_and_one_that_w
     let answered: Vec<&str> = asks
         .iter()
         .map(|a| a.0)
+        .chain(["per_unknown"])
         .filter(|id| replied(&fake, id))
         .collect();
     assert_eq!(
         answered,
-        asks.iter().map(|a| a.0).collect::<Vec<_>>(),
+        asks.iter()
+            .map(|a| a.0)
+            .chain(["per_unknown"])
+            .collect::<Vec<_>>(),
         "auto"
     );
-    assert!(has_card(&r, "per_unknown"), "auto per_unknown");
     for (id, _, _) in asks {
         assert!(!has_card(&r, id), "auto {id}");
         assert_eq!(
@@ -1108,6 +1118,7 @@ fn a_shell_command_that_only_reads_is_answered_once_in_every_mode_and_one_that_w
             "auto {id}"
         );
     }
+    assert!(!has_card(&r, "per_unknown"), "auto per_unknown");
 }
 
 /// A chat in `mode`, its stream open and the mode on the session.
@@ -1153,10 +1164,10 @@ fn has_card(r: &Rig, id: &str) -> bool {
     carded(&r.log.lock(), id)
 }
 
-/// Everything emitted so far went through the chat's task: the chat's own shell request that
-/// writes (a card in every mode) comes back mapped, and the replies posted for what came before are in.
+/// Everything emitted so far went through the chat's task: a question request (a card in every
+/// mode, `auto` included) comes back mapped, and the replies posted for what came before are in.
 fn settle(r: &Rig, fake: &FakeServer) {
-    fake.emit(&asked_event("per_marker", SESSION, "shell", "touch marker"));
+    fake.emit(&asked_event("per_marker", SESSION, "question", "?"));
     r.until("the marker", |l| carded(l, "per_marker"));
     r.t.interrupt();
     wait_for("the marker's round trip", 10, || {

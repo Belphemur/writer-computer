@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Agent (OpenCode): Auto mode now accepts every shell command, direct or inside a Code Mode script, even one Writer cannot read or that reads a process's environment. Previously a command with several parts (a pipeline or a `;` list), or one whose call Writer had not linked to the script, still asked, so Code Mode scripts kept showing permission cards for ordinary commands like `getent hosts …`; the shell gate still refuses secrets, Python installs and offline `curl`.
 - Agent pane: a sub-agent that Claude resumes with `SendMessage` now shows as a card of its own ("Resumed …"), with its steps and its report, even when it runs in a later turn or after Writer restarts. A message to a sub-agent that resumes nothing shows as "Messaged subagent".
 - Editor: right-click > Copy as rich text puts the selection (or the whole note when nothing is selected) on the clipboard as formatted text, for mail, docs and chat, with the Markdown as the plain-text fallback. Front matter and `%%comments%%` are left out, highlights stay highlighted, a callout becomes a quote with its title in bold, and links into the vault become their text: only web links and web images are kept.
 - Agent: Python the agent runs as code in its shell now runs in the sandbox in more cases: a variable the same command line set to a plain value is read (`f="Notes/x.md" && python3 - "$f" <<'EOF'`), and code given on standard input takes arguments as `sys.argv`. Anything Writer can't be sure of is still refused.

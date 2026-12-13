@@ -26,10 +26,11 @@
 //!   web included, and the inner calls of a codemode script whatever server they target —
 //!   **except the real-risk cards**: a destructive or open-world Writer tool, a Writer tool call
 //!   that sets its `asks_when` argument (or whose arguments are unseen), an edit that is not
-//!   confined to the vault (`.git`, `.obsidian`, a link out, outside), a shell call whose command
-//!   Writer has not seen or that reads a process's environment (the server password), and the
-//!   question tool. The shell gate still refuses what it refuses
-//!   (secrets, pip, offline curl) before this answer counts. Code Mode is a proper path again
+//!   confined to the vault (`.git`, `.obsidian`, a link out, outside), and the question tool.
+//!   A shell call is never carded here (2026-12-12, decided with the user: `auto` accepts every
+//!   command, even one Writer has not seen or that reads a process's environment); the shell
+//!   gate still refuses what it refuses (secrets, pip, offline curl) before this answer counts.
+//!   Code Mode is a proper path again
 //!   (2026-12-07), Writer's own tools included (`codemode: true` on its server entry; direct
 //!   in a session that denies `execute`, like Plan): its tools arrive as inner calls of
 //!   `execute` scripts and the risk cards above hold there too. `dontAsk` is manual (decided with
@@ -315,14 +316,19 @@ impl ModePolicy {
                 Asker::SubAgent(agent) => may_write(agent),
             }
             // a script takes the same risk cards as a direct call (2026-12-07 review): an
-            // unconfined edit, the question tool, a shell call never seen, a command reading
-            // a process's environment
+            // unconfined edit and the question tool. A shell request is never one (2026-12-12):
+            // `auto` accepts every command, however it was routed.
             && !self.auto_card_risk(ask)
     }
 
     /// Whether `auto` cards this request however it was routed (direct or inside a codemode
     /// script): the exceptions `auto_mode` names, shared with `codemode_call` so a script
     /// cannot answer a request a direct call would card.
+    ///
+    /// A shell request is never a card here (2026-12-12, decided with the user: `auto` accepts
+    /// every command, even one whose text Writer has not seen or that reads a process's
+    /// environment). The shell gate still refuses what it refuses (secrets, pip, offline curl)
+    /// before this answer counts, for a command Writer can read.
     fn auto_card_risk(&self, ask: &Ask<'_>) -> bool {
         let row = self.table.row(ask.action);
         if row.is_some_and(|r| r.role == Some(Role::Question)) {
@@ -330,14 +336,6 @@ impl ModePolicy {
         }
         if row.is_some_and(|r| r.kind == Kind::Edit) {
             return !confined_edit(ask.action, ask);
-        }
-        if self.is_shell(ask.action) {
-            return match self.shell_call(ask) {
-                ShellCall::Typed(c) if !c.is_empty() => {
-                    shell_readonly::reads_process_environment(&c)
-                }
-                _ => true,
-            };
         }
         false
     }
@@ -359,15 +357,13 @@ impl ModePolicy {
     /// In `auto`, everything else the chat (or a writing role) asks is answered `once`
     /// (2026-12-07, decided with the user: everything is approved unless there is a real risk):
     /// direct shell and web calls, another server's tool, skills, todos, launching a sub-agent.
-    /// The exceptions, each a card:
+    /// A **shell call is always answered**, seen or not (2026-12-12, decided with the user:
+    /// `auto` accepts every command); a command Writer can read still passes the shell gate
+    /// first, and what the gate refuses is refused. The exceptions, each a card:
     ///
     /// - an **edit that is not confined** to the vault (`confined_edit`: outside, `.git`,
     ///   `.obsidian`, a link out, a pattern) — `edit_allowed` already answered the confined ones
     ///   under accept-edits/`auto`, so what reaches here is refused;
-    /// - a **shell call whose command was not seen** (`ShellCall::Unseen`: fail closed, as
-    ///   `reads_only` does; a seen command is the shell gate's to refuse first), or one that
-    ///   **reads a process's environment** (`shell_readonly::reads_process_environment`: the
-    ///   server password is in the server process's environment, spec 10.9);
     /// - the **question** tool: it exists to ask the user;
     /// - a **Writer tool** of either set (`writer_tools`, `writer_risky`): the safe ones were
     ///   answered above, a destructive one or a call setting its `asks_when` never is.
@@ -453,8 +449,8 @@ impl Policy for ModePolicy {
     ///    the chat's own memory folder. Plan: nothing is written, so nothing is answered. A
     ///    sub-agent is only answered under accept-edits, and never writes the chat's memory unasked;
     /// 5. in `auto`, **everything else** (`auto_mode`, 2026-12-07): the chat's (or a writing
-    ///    role's) direct shell call whose command was seen, web, another server's tool and the
-    ///    rest are answered, with the named exceptions there. A shell request with a known
+    ///    role's) direct shell call, seen or not (2026-12-12), web, another server's tool and
+    ///    the rest are answered, with the named exceptions there. A shell request with a known
     ///    command still passes the shell gate first (the transport): what it refuses is refused,
     ///    whatever this answer says.
     fn auto_allow(&self, ask: &Ask<'_>) -> bool {
@@ -1275,10 +1271,10 @@ mod tests {
     }
 
     /// ADR 2026-11-30: a command that only reads is answered in every mode but Plan, for the chat
-    /// and its sub-agents; any other asks — except in `auto` (2026-12-07), where a writing
-    /// command whose text was seen is answered for the chat and a writing role (the shell gate
-    /// still refuses what it refuses, in the transport). Every resource must read to take the
-    /// read-only answer in the other modes.
+    /// and its sub-agents; any other asks — except in `auto` (2026-12-07 for a seen command,
+    /// 2026-12-12 for every one), where a shell command is answered for the chat and a writing
+    /// role whether its text was seen or not (the shell gate still refuses what it refuses, in
+    /// the transport). Every resource must read to take the read-only answer in the other modes.
     #[test]
     fn a_read_only_shell_command_is_answered_in_every_mode_but_plan_and_a_writing_one_in_auto_only()
     {
@@ -1321,18 +1317,18 @@ mod tests {
                 ] {
                     assert_eq!(
                         shell_asks(&p, mode, from, &[c]),
-                        auto_answered && !c.is_empty(),
+                        auto_answered,
                         "{mode:?} {from:?} {c:?}"
                     );
                 }
-                // outside `auto`, one resource that writes spoils the request; in `auto` the
-                // seen command (`ls`, the call's own) is what is answered; none is never a read
+                // outside `auto`, one resource that writes spoils the request; in `auto` every
+                // shell command is answered, even with no command Writer can read
                 assert_eq!(
                     shell_asks(&p, mode, from, &["ls", "rm x"]),
                     auto_answered,
                     "{mode:?} {from:?}"
                 );
-                assert!(!shell_asks(&p, mode, from, &[]), "{mode:?}");
+                assert_eq!(shell_asks(&p, mode, from, &[]), auto_answered, "{mode:?}");
             }
         }
         // only the shell action: a read of the same text under another action is not this rule
@@ -1755,10 +1751,10 @@ mod tests {
         }
     }
 
-    /// 2026-12-07: in `auto` the chat's remaining calls are answered — another action, direct
-    /// shell whose command is seen — and the real-risk exceptions still card: an unconfined
-    /// edit, a shell call never seen, the question tool. A writing role as the chat; a
-    /// read-only one never; every other mode asks for the rest.
+    /// 2026-12-07: in `auto` the chat's remaining calls are answered — another action, every
+    /// shell command (2026-12-12, seen or not) — and the real-risk exceptions still card: an
+    /// unconfined edit, the question tool. A writing role as the chat; a read-only one never;
+    /// every other mode asks for the rest.
     #[test]
     fn auto_answers_the_rest_for_the_chat_and_a_writing_role_and_cards_the_risky_rest() {
         let p = ModePolicy::new(table());
@@ -1799,8 +1795,8 @@ mod tests {
         for bad in ["/etc/hosts", ".obsidian/app.json", ".git/config", "../x.md"] {
             assert!(!allows(&p, auto, "edit", bad), "{bad}");
         }
-        // a shell call whose command Writer never saw is a card, even in `auto`
-        assert!(!shell_ask_of(&p, auto, Asker::Own, &["rm x"], None));
+        // a shell call is answered in `auto` whether its command was seen or not (2026-12-12)
+        assert!(shell_ask_of(&p, auto, Asker::Own, &["rm x"], None));
         assert!(shell_ask_of(
             &p,
             auto,
@@ -1816,8 +1812,8 @@ mod tests {
             );
         }
         // a codemode script's inner calls take the same guards (2026-12-07 review): an
-        // unconfined edit, the question tool and a shell call Writer never saw are cards
-        // inside a script too; a seen shell command and a confined edit are answered
+        // unconfined edit and the question tool are cards inside a script too; a shell call
+        // (seen or not, 2026-12-12) and a confined edit are answered
         let execute = table().name_of(Role::Codemode).unwrap();
         let edit_via = |r: &str| {
             let res = [r.to_string()];
@@ -1838,8 +1834,8 @@ mod tests {
         assert!(!edit_via("/etc/hosts"));
         assert!(!via(&p, auto, Asker::Own, "question", Some(execute)));
         // inside a script the server's own `resources` are the command it asks about (2.4.5
-        // sends no `metadata.input` for a core tool), so that is read like a typed command;
-        // nothing to read stays a card, and so does an environment read
+        // sends no `metadata.input` for a core tool); every shell call is answered in `auto`,
+        // with or without `resources`, and whatever the command reads (2026-12-12)
         let shell_via = |resources: &[&str], args: Option<&Value>| {
             let res: Vec<String> = resources.iter().map(|r| r.to_string()).collect();
             let mut a = ask(
@@ -1860,19 +1856,22 @@ mod tests {
             &["cargo test"],
             Some(&json!({"command": "cargo test"}))
         ));
-        assert!(!shell_via(&[], None));
-        // more than one resource is not one command the gate judged: card, fail closed
-        assert!(!shell_via(&["ls", "rm x"], None));
-        assert!(!shell_via(&["ps -E -o command= -p 1"], None));
-        // a shell command that reads a process's environment cards in `auto` (the server
-        // password); a plain listing does not
-        assert!(!allows(&p, auto, "shell", "ps auxe"));
-        assert!(!allows(&p, auto, "shell", "env ps -E"));
-        assert!(!allows(&p, auto, "shell", r#"echo "$(ps -E)""#));
-        assert!(!allows(&p, auto, "shell", "ps -E"));
-        assert!(!allows(&p, auto, "shell", "cat /proc/123/environ"));
-        assert!(allows(&p, auto, "shell", "ps aux"));
-        assert!(allows(&p, auto, "shell", "ps -ef"));
+        assert!(shell_via(&[], None));
+        // more than one resource, or a command that reads a process's environment, is answered
+        // too (2026-12-12: `auto` accepts every command)
+        assert!(shell_via(&["ls", "rm x"], None));
+        assert!(shell_via(&["ps -E -o command= -p 1"], None));
+        for command in [
+            "ps auxe",
+            "env ps -E",
+            r#"echo "$(ps -E)""#,
+            "ps -E",
+            "cat /proc/123/environ",
+            "ps aux",
+            "ps -ef",
+        ] {
+            assert!(allows(&p, auto, "shell", command), "{command}");
+        }
     }
 
     /// The rules never change for this: `auto` still has no session rule, so a read-only role
