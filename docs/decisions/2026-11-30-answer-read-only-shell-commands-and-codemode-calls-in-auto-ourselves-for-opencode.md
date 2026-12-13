@@ -113,3 +113,7 @@ This partly supersedes item 4 of "Amended 2026-11-24 (later, decided with the us
 ### Amended 2026-12-07: `auto` widened, Code Mode a proper path again
 
 [ADR 2026-12-07](2026-12-07-let-auto-mode-approve-everything-but-real-risk-and-make-code-mode-a-proper-path.md) — decided with the user. In `auto` Writer now answers every request of the chat (or a writing role) itself, direct shell and web included, except the real-risk cards there (destructive/overwrite Writer tools, unconfined edits, unseen shell commands, the question tool; the shell gate still refuses first). The codemode answer above is therefore load-bearing again and no longer "whatever the inner action": a destructive Writer tool or an `asks_when` call keeps its card inside a script too. Code Mode itself is allowed again (`execute` no longer denied; Writer's tools stay direct through `codemode: false`), superseding the 2026-12-04 amendment below in that part. "Writer never writes a session-level allow" stands.
+
+### Amended 2026-12-12: `auto` answers every shell command
+
+[ADR 2026-12-12](2026-12-12-answer-every-shell-command-in-auto-in-the-opencode-backend.md) — decided with the user. The "unseen shell commands" exception of the 2026-12-07 amendment above is gone: in `auto` every shell request is answered `once`, direct or inside a script, seen or not, a process-environment read included. The read-only shell answer above is unchanged in the other modes, and the shell gate still refuses what it refuses first.
