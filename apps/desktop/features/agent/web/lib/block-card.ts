@@ -1,5 +1,5 @@
 import type { ToolBlock } from "@features/agent/web/lib/transcript";
-import { toolKind, writerCommandOf } from "@features/agent/web/lib/tool-kinds";
+import { toolKind, toolRole, writerCommandOf } from "@features/agent/web/lib/tool-kinds";
 import {
   agentToolCardContributions,
   resolveToolCard,
@@ -44,10 +44,10 @@ export function blockCard(block: ToolBlock): BlockCard | undefined {
   }
   const known =
     writerCommandOf(block.tool) ?? block.writerCommand?.command ?? block.waitingCard?.command;
-  const card = resolveToolCard(
-    known,
-    known !== undefined || toolKind(block.tool) === "execute" ? block.output : null,
-  );
+  // a codemode row is a script: its output aggregates the calls it made (OpenCode gives the
+  // inner rows none of their own), so a card can be answered there like an execute row's
+  const aggregate = toolKind(block.tool) === "execute" || toolRole(block.tool) === "codemode";
+  const card = resolveToolCard(known, known !== undefined || aggregate ? block.output : null);
   // a call still blocking waits on the card the app has pending (its id); once it has a result,
   // the result says what it waits on (the same id for a review that outlived the wait)
   const value = card && {

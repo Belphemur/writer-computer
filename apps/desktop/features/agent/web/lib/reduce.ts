@@ -140,7 +140,12 @@ function markWaiting(
 ): Chat {
   const next = { ...chat, cardWaits: { ...chat.cardWaits, [cardId]: true as const } };
   if (!command) return next;
-  const call = callFor(chat, toolCallId, (b) => commandOf(b) === command);
+  const isIt = (b: ToolBlock) => commandOf(b) === command;
+  // the route may name its call by the backend's own id (OpenCode's tool part), which is not the
+  // row's id when the call is an inner one of a script (the mapper makes `<execute>:<n>`): then
+  // the command is what finds the row
+  const call =
+    callFor(chat, toolCallId, isIt) ?? (toolCallId ? callFor(chat, null, isIt) : undefined);
   return call
     ? patchTool(next, call.id, (b) => ({ ...b, waitingCard: { key: cardId, command } }))
     : next;
