@@ -380,7 +380,7 @@ fn is_plugin_call(call: &serde_json::Map<String, serde_json::Value>) -> bool {
     call.contains_key(crate::ipc::SESSION_ARG) && call.contains_key(crate::ipc::CALL_ARG)
 }
 
-/// The most bytes of literals a large call is reduced to (well under the socket's 64 KiB).
+/// The most bytes of literals a large call is reduced to (well under the socket line limit).
 const LITERALS_MAX: usize = 32 * 1024;
 
 /// [`ask_skill_script`] over `send`, the one request of a call to the app.
@@ -460,7 +460,12 @@ fn send_run(
 }
 
 const NOT_RUNNING: &str = "run_python was not run: run it from Writer: network, home folders and secrets need the app's approval, and the Writer app is not running";
-const TOO_LARGE: &str = "run_python was not run: the script is larger than the 64 KiB one call to the Writer app can carry; keep the script small and read bigger data from a vault file";
+fn too_large() -> String {
+    format!(
+        "run_python was not run: the script is larger than the {} KiB one call to the Writer app can carry; keep the script small and read bigger data from a vault file",
+        crate::ipc::protocol::MAX_MESSAGE_BYTES / 1024
+    )
+}
 
 /// What the app's answer to a run comes to: its report (a failed script is a failed call), or, when
 /// `here` (an offline call that asks for nothing, so it can run where it is), `None` for an app that
@@ -489,7 +494,7 @@ pub(super) fn from_app(
             if here {
                 Ok(None)
             } else {
-                Err(CliError::fail(TOO_LARGE))
+                Err(CliError::fail(too_large()))
             }
         }
         Err(e) => Err(crate::cli::cmd_app::map_error(e)),

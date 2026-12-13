@@ -790,6 +790,20 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             "a folder changed after it was approved; ask again".into(),
         ));
     }
+    // a staged skill run puts its tree at ~/scripts in the sandbox home: a home grant rooted
+    // there would silently read the staged tree instead of the user's folder (and writes
+    // would vanish with the run), so it is refused instead (ADR 2026-12-12, review round)
+    if req.staged_entry.is_some() {
+        for g in &grants {
+            let rel = g.line.rel.trim_start_matches("~/");
+            if g.root() == grants::Root::Home && rel.split('/').next() == Some("scripts") {
+                return Err(Error::BadGrant(format!(
+                    "{}: a skill run stages its scripts/ folder at ~/scripts in the sandbox, so this folder grant cannot be honoured; remove the grant",
+                    g.line.text()
+                )));
+            }
+        }
+    }
     let base = ctx.data_dir.join("python");
     fs::create_dir_all(&base).map_err(Error::from)?;
     let base = base.canonicalize().map_err(Error::from)?;

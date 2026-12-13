@@ -582,14 +582,33 @@ fn shown_files(script: &Script, covered: Option<&skills_run::Covered>) -> Vec<Re
 
 /// A covered read's `scripts/` tree as the bytes a run stages: `scripts/`-relative paths,
 /// from the very read the card showed and the trust hashed (one read, ADR 2026-12-12-...).
-fn staged_scripts(covered: &skills_run::Covered) -> Vec<(String, Vec<u8>)> {
-    covered
-        .iter()
-        .filter_map(|(rel, bytes)| {
-            rel.strip_prefix("scripts/")
-                .map(|r| (r.to_string(), bytes.clone()))
-        })
-        .collect()
+/// Only what the card can show whole is staged: a hidden or secret-named file, or a file
+/// that is not text (an importable `.pyc`/`.so` would execute unseen), refuses the run
+/// before any card. `__pycache__` is generated cache, never staged and never a refusal.
+fn staged_scripts(covered: &skills_run::Covered) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut out = Vec::new();
+    for (rel, bytes) in covered {
+        let Some(r) = rel.strip_prefix("scripts/") else {
+            continue;
+        };
+        if r.split('/').any(|c| c == "__pycache__") {
+            continue;
+        }
+        if r.split('/')
+            .any(|c| c.starts_with('.') || crate::code_files::is_secret_name(c))
+        {
+            return Err(format!(
+                "{rel}: hidden or secret-named files under scripts/ are not staged with a skill run; remove it from scripts/"
+            ));
+        }
+        if std::str::from_utf8(bytes).is_err() {
+            return Err(format!(
+                "{rel}: not text, so it cannot be staged with a skill run (only Python files and text data files under scripts/ are staged); move binary files out of scripts/"
+            ));
+        }
+        out.push((r.to_string(), bytes.clone()));
+    }
+    Ok(out)
 }
 
 /// A `skill_run`: approved to run, or waiting for the user. The skill must be on and valid, the
@@ -625,6 +644,9 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
         ));
     }
     let manifest = skills_run::manifest_of(&covered);
+    // what a run stages, checked now: a hidden, secret-named or binary file under scripts/
+    // refuses the run before any card (ADR 2026-12-12, review round)
+    let staged_files = staged_scripts(&covered)?;
     // what a remembered approval covers: the skill's files, never the arguments or the files a run
     // reads; the hash is unchanged by staging (it already covered every file under scripts/)
     let content = skills_run::content_hash(&manifest);
@@ -789,7 +811,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     Ok(RunDecision::Approved(Box::new(Approved {
         outcome: outcome(Status::Ran, None),
         code: script.text.clone(),
-        staged_scripts: staged_scripts(&covered),
+        staged_scripts: staged_files,
         staged_entry: script
             .rel
             .strip_prefix("scripts/")
@@ -2129,6 +2151,30 @@ mod tests {
     }
 
     #[test]
+    fn a_run_refuses_to_stage_a_hidden_secret_or_binary_sibling_but_skips_pycache() {
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", "", "print(1)\n");
+        let dir = f.root.join(".agents/skills/tool/scripts");
+        // a credential file beside a hand-written script is never staged unseen
+        fs::write(dir.join(".env"), "TOKEN=x\n").unwrap();
+        let e = handle_run(&f.env(false), &f.root, run_args("tool"))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(e.contains("hidden or secret-named"), "{e}");
+        fs::remove_file(dir.join(".env")).unwrap();
+        // an importable binary would execute unseen: refused, not staged by size alone
+        fs::write(dir.join("blob.so"), [0xff, 0xfe, 0x00]).unwrap();
+        let e = handle_run(&f.env(false), &f.root, run_args("tool"))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(e.contains("not text"), "{e}");
+        fs::remove_file(dir.join("blob.so")).unwrap();
+        // generated cache is skipped, never a refusal
+        fs::create_dir_all(dir.join("__pycache__")).unwrap();
+        fs::write(dir.join("__pycache__/run.cpython-314.pyc"), [0xff, 0xfe]).unwrap();
+        assert!(handle_run(&f.env(false), &f.root, run_args("tool")).is_ok());
+    }
+    #[test]
     fn a_skill_with_secrets_names_them_and_offers_the_shell_the_chat_and_the_project() {
         use super::super::trust::CardReason;
         use crate::ipc::ToolRoute::{Agent, Shell};
@@ -2427,8 +2473,9 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_is_no_text_is_said_to_be_binary_on_the_card() {
-        use crate::ipc::ToolRoute::Agent;
+    fn a_file_that_is_no_text_refuses_the_run_before_a_card() {
+        // ADR 2026-12-12 review round: a binary under scripts/ would be staged unseen (and
+        // an importable one executed unseen), so the run is refused instead of carded
         let f = Fixture::new();
         skill_with_script(&f, "tool", "", "print(1)\n");
         fs::write(
@@ -2436,13 +2483,10 @@ mod tests {
             [0xff, 0xfe, 0x00, 0x80],
         )
         .unwrap();
-        let (p, _) = card_of(&f, decision(&f, Agent, run_args("tool")));
-        let blob = p
-            .files
-            .iter()
-            .find(|x| x.path == "scripts/blob.bin")
-            .unwrap();
-        assert_eq!(blob.text, "(binary, 4 bytes)");
+        let e = handle_run(&f.env(false), &f.root, run_args("tool"))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(e.contains("scripts/blob.bin: not text"), "{e}");
     }
 
     /// What the agent's shell can write decides nothing: forged files in the vault or the app data

@@ -2490,7 +2490,13 @@ mod secrets {
         let e = cli::from_app(Err(ClientError::NotRunning), false).unwrap_err();
         assert!(e.text().contains("not running"), "{e:?}");
         let e = cli::from_app(Err(too_large()), false).unwrap_err();
-        assert!(e.text().contains("64 KiB"), "{e:?}");
+        assert!(
+            e.text().contains(&format!(
+                "{} KiB",
+                crate::ipc::protocol::MAX_MESSAGE_BYTES / 1024
+            )),
+            "{e:?}"
+        );
         // any other refusal of the app is the call's answer, here or not
         assert!(cli::from_app(Err(remote("unavailable")), true).is_err());
     }

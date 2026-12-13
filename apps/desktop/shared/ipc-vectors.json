@@ -1,7 +1,7 @@
 {
   "description": "Request and response vectors of the CLI-to-app socket (ADR 2026-11-18). Read by the server tests (ipc::tests, through ipc::server::admit and protocol::response_line) and the client tests (ipc::client::encode_request and protocol::parse_response). `requests` are valid lines the client must produce byte-for-byte as JSON values and the server must admit; `refusals` are lines the server must refuse with the code; `responses` pin the answer shape both ways.",
   "version": 1,
-  "maxMessageBytes": 524288,
+  "maxMessageBytes": 1048576,
   "token": "T0KEN-0123456789",
   "requests": [
     {

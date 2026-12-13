@@ -115,7 +115,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         ..cmd!(
             "skill_create",
             "Skills",
-            "Create a skill in .agents/skills of the vault or a project: SKILL.md plus optional scripts/, references/ and assets/ files. Validates first and writes nothing on a finding. The call shows the user the files in a card and waits for the answer: approved, the skill is written in that same call. If it says it is still waiting, do not call again: Writer writes it when they approve and tells you in a message. Put the work in a script and keep the instructions to when and how to run it. One call carries at most 256 KiB of text in all (body, description and every file): create the skill with its first files and add the rest with skill_update calls. A script may import sibling files from its own scripts/ folder. Needs the Writer app",
+            "Create a skill in .agents/skills of the vault or a project: SKILL.md plus optional scripts/, references/ and assets/ files. Validates first and writes nothing on a finding. The call shows the user the files in a card and waits for the answer: approved, the skill is written in that same call. If it says it is still waiting, do not call again: Writer writes it when they approve and tells you in a message. Put the work in a script and keep the instructions to when and how to run it. One call carries at most 256 KiB of files: create the skill with its first files and add the rest with skill_update calls. A script may import sibling files from its own scripts/ folder. Needs the Writer app",
             CREATE_PARAMS,
             NO_FLAGS,
             NO_FORMATS,
@@ -133,7 +133,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         ..cmd!(
             "skill_update",
             "Skills",
-            "Change a skill that exists: its description, instructions, files, secret names or network. Everything else in its SKILL.md stays as it is. Validates first. The call shows the user the resulting files in a card and waits for the answer: approved, the change is written in that same call. If it says it is still waiting, do not call again: Writer writes it when they approve and tells you in a message. paths (folders of the home folder) are a request: the user chooses on the card what is kept. One call carries at most 256 KiB of text in all (body, description and every file), so a large skill grows over several calls (files you leave out stay). A script may import sibling files from its own scripts/ folder. You cannot delete a skill or switch it off",
+            "Change a skill that exists: its description, instructions, files, secret names or network. Everything else in its SKILL.md stays as it is. Validates first. The call shows the user the resulting files in a card and waits for the answer: approved, the change is written in that same call. If it says it is still waiting, do not call again: Writer writes it when they approve and tells you in a message. paths (folders of the home folder) are a request: the user chooses on the card what is kept. One call carries at most 256 KiB of files, so a large skill grows over several calls (files you leave out stay). A script may import sibling files from its own scripts/ folder. You cannot delete a skill or switch it off",
             UPDATE_PARAMS,
             NO_FLAGS,
             NO_FORMATS,
@@ -179,12 +179,19 @@ fn forwarded(tool: Option<&str>, args: &Args, keys: &[&str]) -> Map<String, Valu
 fn from_app(ctx: &Ctx, cmd: &str, map: Map<String, Value>) -> Result<Reply, CliError> {
     let root = ctx.root()?.canonicalize()?;
     let v = call_app(ctx, cmd, Some(&root), with_agent_call(ctx, map)).map_err(|e| match e {
-        // a request over the socket's line limit cannot be sent at all: say the skills limit
-        // (ADR 2026-12-12-...-write-limit), from the one constant, never a literal
-        CliError::Fail(m) if m.contains("too large") => CliError::fail(format!(
-            "this call is over the {} KiB Writer takes at once for a skill write: send the skill's files over several skill_update calls (what a call leaves out stays)",
-            crate::skills_store::MAX_WRITE_CALL_BYTES / 1024
-        )),
+        // a request over the socket's line limit cannot be sent at all: say the limit for
+        // this command (ADR 2026-12-12-...-write-limit), from the one constants, never literals
+        CliError::Fail(m) if m.contains("too large") => CliError::fail(if cmd == "skills:run" {
+            format!(
+                "this run call is over the {} KiB one call to Writer can carry: reduce its arguments or its files list",
+                crate::ipc::protocol::MAX_MESSAGE_BYTES / 1024
+            )
+        } else {
+            format!(
+                "this call is over the {} KiB of files Writer takes at once for a skill write: send the skill's files over several skill_update calls (what a call leaves out stays)",
+                crate::skills_store::MAX_WRITE_CALL_BYTES / 1024
+            )
+        }),
         other => other,
     })?;
     reply_of(&v).map_err(CliError::fail)
