@@ -1205,7 +1205,7 @@ mod secrets {
         call(
             &h,
             ipc::ASK,
-            json!({"chat": "chat-1", "name": "JIRA_TOKEN", "reason": reason, "hint": "go\u{2066}here\u{FEFF}"}),
+            json!({"chat": "chat-1", "name": "UNGRANTED_KEY", "reason": reason, "hint": "go\u{2066}here\u{FEFF}"}),
         )
         .unwrap();
         let asked = h.chat.asked.lock().unwrap();
@@ -1224,12 +1224,12 @@ mod secrets {
     #[test]
     fn a_request_opens_a_card_in_that_chat_only_and_carries_no_value() {
         let (h, _) = host();
-        let args = json!({"chat": "chat-1", "name": "JIRA_TOKEN", "reason": "to update the sprint", "hint": "Account settings"});
+        let args = json!({"chat": "chat-1", "name": "UNGRANTED_KEY", "reason": "to update the sprint", "hint": "Account settings"});
         call(&h, ipc::ASK, args).unwrap();
         assert_eq!(
             h.chat.asked.lock().unwrap().as_slice(),
             [(
-                "JIRA_TOKEN".to_string(),
+                "UNGRANTED_KEY".to_string(),
                 "to update the sprint".to_string(),
                 Some("Account settings".to_string()),
                 true
@@ -1266,14 +1266,14 @@ mod secrets {
     #[test]
     fn one_call_of_several_names_opens_one_card_and_bad_lists_open_none() {
         let (h, _) = host();
-        let list = r#"[{"name":"DD_API_KEY","reason":"queries"},{"name":"JIRA_TOKEN","reason":"sync","hint":"Account"}]"#;
+        let list = r#"[{"name":"DD_API_KEY","reason":"queries"},{"name":"UNGRANTED_KEY","reason":"sync","hint":"Account"}]"#;
         call(&h, ipc::ASK, json!({"chat": "chat-1", "secrets": list})).unwrap();
         assert_eq!(h.chat.cards.lock().unwrap().as_slice(), [2]);
         {
             let asked = h.chat.asked.lock().unwrap();
             assert_eq!(asked[0].0, "DD_API_KEY");
             assert!(!asked[0].3, "not stored");
-            assert_eq!(asked[1].0, "JIRA_TOKEN");
+            assert_eq!(asked[1].0, "UNGRANTED_KEY");
             assert!(asked[1].3, "stored: grant or replace");
             assert_eq!(asked[1].2.as_deref(), Some("Account"));
         }
@@ -1564,6 +1564,49 @@ mod secrets {
         .unwrap();
         assert!(out.get("answer").is_none(), "{out}");
         assert_eq!(out["asked"], json!(["NEW_KEY"]));
+    }
+
+    #[test]
+    fn ask_for_an_already_granted_secret_opens_no_card_and_succeeds() {
+        let (h, _) = host();
+        patient(&h);
+        // JIRA_TOKEN is granted to the agent consumer in the fixture host: answered at once
+        let out = call(
+            &h,
+            ipc::ASK,
+            json!({"chat": "chat-1", "name": "JIRA_TOKEN", "reason": "r"}),
+        )
+        .unwrap();
+        assert_eq!(out["ok"], true);
+        assert!(
+            out["answer"].as_str().unwrap().contains("already granted"),
+            "{out}"
+        );
+        assert_eq!(out["asked"], json!(["JIRA_TOKEN"]));
+        assert!(
+            h.chat.cards.lock().unwrap().is_empty(),
+            "no card was opened"
+        );
+        // mixed: the granted name needs no card, the new one gets one card with one row
+        let list = r#"[{"name":"JIRA_TOKEN","reason":"a"},{"name":"NEW_KEY","reason":"b"}]"#;
+        let waiting = spawn_call(&h, ipc::ASK, json!({"chat": "chat-1", "secrets": list}));
+        until_waiting(&h, 1);
+        let asked = h.chat.asked.lock().unwrap().clone();
+        assert_eq!(
+            asked.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+            ["NEW_KEY"],
+            "only the ungranted secret is asked for"
+        );
+        assert!(h.chat.answer(CardAnswer::Said {
+            text: "The user added `NEW_KEY`.".into(),
+            ok: true
+        }));
+        let out = waiting.join().unwrap().unwrap();
+        let answer = out["answer"].as_str().unwrap();
+        assert!(answer.contains("already granted"), "{answer}");
+        assert!(answer.contains("The user added "), "{answer}");
+        assert!(answer.contains("NEW_KEY"), "{answer}");
+        assert_eq!(out["asked"], json!(["JIRA_TOKEN", "NEW_KEY"]));
     }
 
     /// No thread is held per waiting call: two hundred calls wait on a runtime of ONE thread (a

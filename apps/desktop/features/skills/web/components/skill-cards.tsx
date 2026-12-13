@@ -418,6 +418,55 @@ function PendingReview({
   if (!preview) return null;
   const run = preview.kind === "run";
   const card = preview.run;
+  // a run's card leads with the skill's name and its arguments; the reads, the folder rows,
+  // the skill's files and its secrets are the details behind the spoiler (a write's card
+  // shows its diff where it is: the diff is the review)
+  const detailSections = (
+    <>
+      {run && preview.reads.length > 0 && (
+        <div data-skill-reads>
+          <div className="mb-0.5 text-[11.5px] text-[var(--text-muted)]">Reads</div>
+          <pre className={PRE}>{preview.reads.join("\n")}</pre>
+        </div>
+      )}
+      {preview.folders.length > 0 && (
+        <div data-skill-card-folders>
+          <div className="mb-0.5 text-[11.5px] text-[var(--text-muted)]">
+            {run ? "Folders this skill declares" : "Folders this skill asks for"}
+          </div>
+          <FolderGrants folders={preview.folders} modes={modes} />
+        </div>
+      )}
+      {!run && (preview.online || preview.wasOnline) && (
+        <NetworkChoice preview={preview} refuse={refuseNetwork} onRefuse={setRefuseNetwork} />
+      )}
+      <ReviewFiles preview={preview} />
+      {preview.hints.map((h) => (
+        <p key={h} className="text-[11.5px] text-[var(--text-muted)]">
+          {h}
+        </p>
+      ))}
+      {preview.secrets.length > 0 && (
+        <div data-skill-card-secrets>
+          <div className="mb-1 font-medium">
+            {run ? "Secrets this skill declares" : "Secrets the script needs"}
+          </div>
+          {preview.secrets.map((name) => (
+            <SecretRow
+              key={name}
+              name={name}
+              stored={stored.has(name)}
+              storedLabel="Already stored · granted to Agent"
+              onSave={() => void saveSecret(name)}
+            />
+          ))}
+          <p className="text-[11.5px] text-[var(--text-muted)]">
+            The agent never sees these values. Only Writer stores them, in your system keychain.
+          </p>
+        </div>
+      )}
+    </>
+  );
   return (
     <div
       data-skill-card
@@ -461,51 +510,24 @@ function PendingReview({
           <pre className={PRE}>{preview.args.join(" ")}</pre>
         </div>
       )}
-      {run && preview.reads.length > 0 && (
-        <div data-skill-reads>
-          <div className="mb-0.5 text-[11.5px] text-[var(--text-muted)]">Reads</div>
-          <pre className={PRE}>{preview.reads.join("\n")}</pre>
-        </div>
+      {run ? (
+        <details data-skill-card-details className="[&>summary]:cursor-pointer">
+          <summary className="text-[11.5px] text-[var(--text-muted)]">
+            Details
+            {preview.secrets.length > 0
+              ? " · secrets and folders this skill uses, and its files"
+              : " · folders this skill uses, and its files"}
+          </summary>
+          <div className="mt-2 space-y-2">{detailSections}</div>
+        </details>
+      ) : (
+        detailSections
       )}
-      {preview.folders.length > 0 && (
-        <div data-skill-card-folders>
-          <div className="mb-0.5 text-[11.5px] text-[var(--text-muted)]">
-            {run ? "Folders this skill declares" : "Folders this skill asks for"}
-          </div>
-          <FolderGrants folders={preview.folders} modes={modes} />
-        </div>
-      )}
-      {!run && (preview.online || preview.wasOnline) && (
-        <NetworkChoice preview={preview} refuse={refuseNetwork} onRefuse={setRefuseNetwork} />
-      )}
-      <ReviewFiles preview={preview} />
-      {preview.hints.map((h) => (
-        <p key={h} className="text-[11.5px] text-[var(--text-muted)]">
-          {h}
-        </p>
-      ))}
-      {preview.secrets.length > 0 && (
-        <div data-skill-card-secrets>
-          <div className="mb-1 font-medium">
-            {run ? "Secrets this skill declares" : "Secrets the script needs"}
-          </div>
-          {preview.secrets.map((name) => (
-            <SecretRow
-              key={name}
-              name={name}
-              stored={stored.has(name)}
-              storedLabel="Already stored · granted to Agent"
-              onSave={() => void saveSecret(name)}
-            />
-          ))}
-          <p className="text-[11.5px] text-[var(--text-muted)]">
-            The agent never sees these values. Only Writer stores them, in your system keychain.
-          </p>
-        </div>
-      )}
-      {card?.always && !card.chatOnly && !card.shell && (
+      {card?.always && (
         <p data-skill-remember-hint className="text-[11.5px] text-[var(--text-muted)]">
-          Approve remembers this skill until its files change. Allow once doesn't.
+          {card.chatOnly
+            ? "Allow for this chat remembers this skill until its files change or the chat ends."
+            : "Allow for this chat or this project remembers this skill until its files change."}
         </p>
       )}
       {error && (
@@ -514,8 +536,8 @@ function PendingReview({
         </p>
       )}
       <div className="flex gap-2">
-        {card?.shell && card.always ? (
-          // the shell: Approve is this run only; the rest is remembered, and says who can use it
+        {card?.always ? (
+          // every route: Approve is this run only; the rest is remembered, and says who can use it
           <SplitButton
             data-skill-approve-split
             label="Approve"
@@ -542,28 +564,14 @@ function PendingReview({
             ]}
           />
         ) : (
-          <>
-            <button
-              type="button"
-              disabled={busy}
-              // on a card that offers it, approving remembers the skill (the native dialog asks)
-              onClick={() => void answer(true, card?.always && !card.chatOnly ? "project" : "once")}
-              className={APPROVE}
-            >
-              Approve
-            </button>
-            {card?.always && !card.chatOnly && (
-              <button
-                type="button"
-                data-skill-allow-once
-                disabled={busy}
-                onClick={() => void answer(true)}
-                className="rounded-md px-2.5 py-1 text-[var(--text-muted)]"
-              >
-                Allow once
-              </button>
-            )}
-          </>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void answer(true)}
+            className={APPROVE}
+          >
+            Approve
+          </button>
         )}
         <button
           type="button"

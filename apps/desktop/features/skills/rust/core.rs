@@ -306,7 +306,7 @@ pub struct ReviewAnswer {
     /// The approval of a run is to be remembered for the skill's current files (the native dialog
     /// asks); `false` is "Allow once".
     pub always: bool,
-    /// "Allow for this chat" on a run's card that came by the shell (ADR 2026-12-09): the approval
+    /// "Allow for this chat" on a run's card, on every route (ADR 2026-12-13): the approval
     /// is held in memory by the chat's session until it ends, never stored (the native dialog
     /// asks). Ignored when the card did not offer it, and when `always` is set.
     #[serde(default)]
@@ -441,7 +441,7 @@ fn remember_text(name: &str, reach: &str, online: bool) -> String {
 }
 
 /// What the native dialog asks before a skill is allowed for this chat: until the chat ends,
-/// nothing stored (ADR 2026-12-09).
+/// nothing stored (ADR 2026-12-13).
 fn chat_text(name: &str, reach: &str, online: bool) -> String {
     format!(
         "Allow \"{name}\" to {} on every run in this chat, with any arguments and any vault files, until the chat ends?{} {}",
@@ -485,8 +485,8 @@ pub fn answer_review(
             "Writer skills",
             &remember_text(&shown.name, &reach, shown.online),
         );
-    // "Allow for this chat": only a card that offered it (a guarded run that came by the shell),
-    // and never together with the keychain's; the same native dialog, the allowance held in memory
+    // "Allow for this chat": only a card that offered it (a guarded run, on every route), and
+    // never together with the keychain's; the same native dialog, the allowance held in memory
     let for_chat = a.allow
         && a.for_chat
         && !a.always

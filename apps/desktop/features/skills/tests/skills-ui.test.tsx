@@ -1220,7 +1220,7 @@ describe("the agent's cards", () => {
     expect(container.textContent).toContain("This review is gone");
   });
 
-  it("a run's review shows the script and arguments, approving remembers it, Allow once does not, and has no field for a value", async () => {
+  it("a run's review shows the script and arguments, Approve is this run only and the dropdown remembers it, and has no field for a value", async () => {
     ipc.skillsReviewGet.mockResolvedValue({
       ...preview,
       kind: "run",
@@ -1249,7 +1249,7 @@ describe("the agent's cards", () => {
       "jira-sprint uses your secrets JIRA_TOKEN, API_KEY: approve this run",
     );
     expect(container.querySelector('input[type="password"]')).toBeNull();
-    // no tick any more: approving is the remember
+    // no tick any more: the dropdown remembers, Approve is this run only
     expect(container.querySelector('input[type="checkbox"]')).toBeNull();
     const approve = [...container.querySelectorAll("button")].find(
       (b) => b.textContent === "Approve",
@@ -1257,10 +1257,11 @@ describe("the agent's cards", () => {
     await act(async () => approve.click());
     expect(ipc.skillsReviewAnswer.mock.calls.at(-1)![0]).toMatchObject({
       allow: true,
-      always: true,
+      always: false,
+      forChat: false,
     });
     expect(container.querySelector("[data-skill-review-done]")!.textContent).toContain("Approved");
-    // Allow once never asks to remember
+    // the dropdown's project item remembers (the native dialog asks, in the app)
     useCardAnswers.setState({ answers: {} });
     await remount(
       <PaneCard
@@ -1271,12 +1272,58 @@ describe("the agent's cards", () => {
       />,
     );
     await act(async () =>
-      (container.querySelector("[data-skill-allow-once]") as HTMLButtonElement).click(),
+      container
+        .querySelector<HTMLButtonElement>("[data-skill-approve-split] [aria-haspopup=menu]")!
+        .click(),
     );
+    const item = [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].find((i) =>
+      i.textContent?.startsWith("Allow for this project"),
+    )!;
+    await act(async () => item.click());
     expect(ipc.skillsReviewAnswer.mock.calls.at(-1)![0]).toMatchObject({
       allow: true,
-      always: false,
+      always: true,
+      forChat: false,
     });
+  });
+
+  it("a run's card leads with the name and arguments; the reads, folders, files and secrets are behind a closed spoiler (ADR 2026-12-13)", async () => {
+    ipc.skillsReviewGet.mockResolvedValue({
+      ...preview,
+      kind: "run",
+      run: { reason: { kind: "secrets", names: ["JIRA_TOKEN"] }, always: true },
+      files: [{ path: "scripts/run.py", text: "print('go')", change: "shown" }],
+      folders: [folderRow("~/.aws")],
+      args: ["--dry-run"],
+      reads: ["data/a.csv"],
+    });
+    await mount(
+      <PaneCard
+        command="skill_run"
+        input={{}}
+        result={review({ tool: "skill_run" })}
+        chatId="chat-1"
+      />,
+    );
+    const details = container.querySelector<HTMLDetailsElement>("[data-skill-card-details]")!;
+    expect(details).not.toBeNull();
+    expect(details.open).toBe(false);
+    expect(details.querySelector("summary")!.textContent).toContain("secrets and folders");
+    // the name and the arguments are outside it; the details are inside it
+    const argsPre = [...container.querySelectorAll("pre")].find((p) =>
+      p.textContent?.includes("--dry-run"),
+    )!;
+    expect(argsPre).not.toBeNull();
+    expect(details.contains(argsPre)).toBe(false);
+    expect(details.contains(container.querySelector("[data-skill-reads]"))).toBe(true);
+    expect(details.contains(container.querySelector("[data-skill-card-folders]"))).toBe(true);
+    expect(details.contains(container.querySelector("[data-review-file]"))).toBe(true);
+    expect(details.contains(container.querySelector("[data-skill-card-secrets]"))).toBe(true);
+    // a write's card shows its files where they are: no spoiler
+    ipc.skillsReviewGet.mockResolvedValue(preview);
+    await remount(card(review()));
+    expect(container.querySelector("[data-skill-card-details]")).toBeNull();
+    expect(container.textContent).toContain("## Steps");
   });
 
   it("a changed skill's card says so and offers no remember; neither does a skill whose files cannot be hashed", async () => {
@@ -1307,11 +1354,10 @@ describe("the agent's cards", () => {
     expect(container.querySelector("[data-skill-allow-once]")).toBeNull();
   });
 
-  describe("a guarded skill's card that came by the shell (ADR 2026-12-09)", () => {
+  describe("a guarded skill's card, on every route (ADR 2026-12-09, extended 2026-12-13)", () => {
     const shellCard = {
       reason: { kind: "secrets", names: ["JIRA_TOKEN"] },
       always: true,
-      shell: true,
     };
     const mountShell = async () => {
       ipc.skillsReviewGet.mockResolvedValue({ ...preview, kind: "run", run: shellCard, args: [] });
@@ -1339,11 +1385,11 @@ describe("the agent's cards", () => {
 
     // ADR 2026-12-11, 6: a run that reads the whole vault and can send it out is allowed once or for
     // the chat, never remembered for the project
-    const mountVault = async (shell: boolean) => {
+    const mountVault = async () => {
       ipc.skillsReviewGet.mockResolvedValue({
         ...preview,
         kind: "run",
-        run: { reason: { kind: "vault" }, always: true, shell, chatOnly: true },
+        run: { reason: { kind: "vault" }, always: true, chatOnly: true },
         online: true,
         args: [],
       });
@@ -1363,8 +1409,8 @@ describe("the agent's cards", () => {
       );
     };
 
-    it("a run that reads the whole vault offers the chat and never the project on the shell", async () => {
-      await mountVault(true);
+    it("a run that reads the whole vault offers the chat and never the project", async () => {
+      await mountVault();
       expect(container.querySelector("[data-skill-card-reason]")!.textContent).toBe(
         "jira-sprint reads your whole vault and uses the network: approve this run",
       );
@@ -1372,21 +1418,31 @@ describe("the agent's cards", () => {
       expect(items().map((i) => i.textContent)).toEqual(["Allow for this chat"]);
     });
 
-    it("a run that reads the whole vault has only Approve, for this run, on the agent's route", async () => {
-      await mountVault(false);
-      expect(container.querySelector("[data-skill-allow-once]")).toBeNull();
-      expect(container.querySelector("[data-skill-remember-hint]")).toBeNull();
+    it("a run that reads the whole vault offers Allow for this chat on the agent's route too (ADR 2026-12-13)", async () => {
+      await mountVault();
+      expect(container.querySelector("[data-skill-approve-split]")).not.toBeNull();
+      expect(container.querySelector("[data-skill-remember-hint]")!.textContent).toContain(
+        "Allow for this chat remembers this skill",
+      );
       const approve = [...container.querySelectorAll("button")].find(
         (b) => b.textContent === "Approve",
       ) as HTMLButtonElement;
       await act(async () => approve.click());
       expect(lastAnswer()).toMatchObject({ allow: true, always: false, forChat: false });
+      useCardAnswers.setState({ answers: {} });
+      await mountVault();
+      await act(async () => chevron().click());
+      expect(items().map((i) => i.textContent)).toEqual(["Allow for this chat"]);
+      await act(async () => items()[0]!.click());
+      expect(lastAnswer()).toMatchObject({ allow: true, always: false, forChat: true });
     });
 
     it("is a split button: Approve is this run only, the dropdown has the chat and the project, and no Allow once button", async () => {
       await mountShell();
       expect(container.querySelector("[data-skill-allow-once]")).toBeNull();
-      expect(container.querySelector("[data-skill-remember-hint]")).toBeNull();
+      expect(container.querySelector("[data-skill-remember-hint]")!.textContent).toContain(
+        "Allow for this chat or this project remembers this skill",
+      );
       const approve = [...container.querySelectorAll("button")].find(
         (b) => b.textContent === "Approve",
       ) as HTMLButtonElement;
@@ -1445,7 +1501,7 @@ describe("the agent's cards", () => {
         kind: "run",
         secrets: [],
         folders: [folderRow("~/.aws")],
-        run: { reason: { kind: "folders" }, always: true, shell: true },
+        run: { reason: { kind: "folders" }, always: true },
         args: [],
       });
       await remount(
@@ -1498,11 +1554,11 @@ describe("the agent's cards", () => {
       expect(lastAnswer()).toMatchObject({ allow: false, always: false, forChat: false });
     });
 
-    it("an unguarded skill's card on the shell is unchanged: no split button", async () => {
+    it("an unguarded skill's card is unchanged: no split button", async () => {
       ipc.skillsReviewGet.mockResolvedValue({
         ...preview,
         kind: "run",
-        run: { reason: { kind: "unapproved" }, always: false, shell: true },
+        run: { reason: { kind: "unapproved" }, always: false },
         args: [],
       });
       await remount(
@@ -1545,9 +1601,9 @@ describe("the agent's cards", () => {
     expect(container.querySelector("[data-folder-grants-keys]")!.textContent).toBe(
       "The script can read every file in these folders, keys included; Writer can't hide them from its output.",
     );
-    // no secret rows, and approving can be remembered (Allow once is the alternative)
+    // no secret rows, and approving can be remembered from the split button's dropdown
     expect(container.querySelector("[data-skill-card-secrets]")).toBeNull();
-    expect(container.querySelector("[data-skill-allow-once]")).not.toBeNull();
+    expect(container.querySelector("[data-skill-approve-split]")).not.toBeNull();
   });
 
   it("the answer carries the folders the user made read-only, and Allow writing here frees a pending row (ADR 2026-12-04)", async () => {
@@ -1683,10 +1739,16 @@ describe("the agent's cards", () => {
     await mount(
       <PaneCard command="skill_run" input={{}} result={review({ tool: "skill_run" })} chatId="c" />,
     );
-    const approve = [...container.querySelectorAll("button")].find(
-      (b) => b.textContent === "Approve",
-    ) as HTMLButtonElement;
-    await act(async () => approve.click());
+    // remembering is asked for from the dropdown now; declining its dialog allows this run once
+    await act(async () =>
+      container
+        .querySelector<HTMLButtonElement>("[data-skill-approve-split] [aria-haspopup=menu]")!
+        .click(),
+    );
+    const item = [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].find((i) =>
+      i.textContent?.startsWith("Allow for this project"),
+    )!;
+    await act(async () => item.click());
     expect(container.querySelector("[data-skill-review-done]")!.textContent).toContain(
       "Allowed once",
     );
@@ -1705,7 +1767,7 @@ describe("the agent's cards", () => {
       <PaneCard command="skill_run" input={{}} result={review({ tool: "skill_run" })} chatId="c" />,
     );
     expect(container.querySelector("[data-skill-remember-hint]")!.textContent).toContain(
-      "Allow once doesn't",
+      "Allow for this chat or this project remembers this skill",
     );
     const approve = [...container.querySelectorAll("button")].find(
       (b) => b.textContent === "Approve",
