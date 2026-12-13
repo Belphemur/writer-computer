@@ -208,12 +208,12 @@ fn preview_of(
 }
 
 /// Why a skill that uses the network can't run online now (the card says it in a line), `None`
-/// when online runs are on: the setting `agent.python.network` and the OS, as `run_python` has them.
+/// when online runs are on: the setting `agent.python.network`, as `run_python` has it.
 fn online_blocked(env: &Env<'_>) -> Option<String> {
     let on = env
         .data_dir
         .is_some_and(|d| crate::pysandbox::settings_from_config(d).network);
-    crate::pysandbox::app_run::online_blocked_note(crate::platform::Os::current(), on)
+    crate::pysandbox::app_run::online_blocked_note(on)
 }
 
 fn outcome_of(w: &Write, plan: &Plan, status: Status, review_id: Option<String>) -> Outcome {

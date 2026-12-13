@@ -5,7 +5,7 @@
 //!
 //! Promised only when the tool can run: the sandbox and a runtime are found. HTTP through
 //! `run_python` (`online=true`) is named, and `curl` and `wget` denied, only while the network is
-//! available (the setting is on, not Linux).
+//! available (the setting is on).
 
 use super::cli;
 use crate::features::guidance::{Finder, Guidance};
@@ -90,10 +90,10 @@ pub(super) fn live(data_dir: &Path, find: &Finder<'_>) -> bool {
 }
 
 /// The facts the settings in `data_dir` decide, given whether the tool can run here.
-pub(super) fn facts(data_dir: &Path, os: crate::platform::Os, available: bool) -> Facts {
+pub(super) fn facts(data_dir: &Path, available: bool) -> Facts {
     Facts {
         available,
-        online: cli::online_refusal(os, cli::settings(data_dir).network).is_none(),
+        online: cli::online_refusal(cli::settings(data_dir).network).is_none(),
         shell_allowed: crate::config::read_global_string(data_dir, "agent.python.shell")
             .is_some_and(|v| v.trim() == SHELL_ALLOWED),
     }
@@ -102,6 +102,5 @@ pub(super) fn facts(data_dir: &Path, os: crate::platform::Os, available: bool) -
 /// [`guidance`] for this machine, from the global settings in `data_dir`; `find` looks programs up
 /// (the caller decides how, see [`Finder`]).
 pub(super) fn of(data_dir: &Path, find: &Finder<'_>) -> Option<Guidance> {
-    let os = crate::platform::Os::current();
-    guidance(&facts(data_dir, os, live(data_dir, find)))
+    guidance(&facts(data_dir, live(data_dir, find)))
 }

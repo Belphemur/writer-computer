@@ -29,7 +29,7 @@ writer run_python code='print(sum(range(10)))'
 
 For HTTP APIs, downloads and scraping a page. Same tool, same parameters, plus `online=true`. Shell `curl` and `wget` are denied while the network is available.
 
-- The tool's description says whether the network is available. The user turns it on in Settings > Agent > Python (Python network), and it is not available on Linux yet. A call with `online=true` while it is not is refused with one line and nothing runs: run without `online`, or tell the user.
+- The tool's description says whether the network is available. The user turns it on in Settings > Agent > Python (Python network). A call with `online=true` while it is not is refused with one line and nothing runs: run without `online`, or tell the user. On a Linux machine with no bubblewrap an online call is refused naming bubblewrap (install it, or run without `online`).
 - The user approves every call with `online=true` in Writer's own card; a call without it asks nothing. The call waits for the answer (about 100 seconds) and then runs in the same call and returns its result. If it comes back saying it is still waiting, stop and do not call again: when they answer, Writer runs it and tells you the output in a message. Batch the requests into one script, and say in the call what is fetched and why.
 - Reachable: the public internet and the local network. Localhost and the host's local sockets are blocked. Proxy settings are not passed to the script, only direct connections work.
 - The script gets no secrets or API keys from the environment, except the ones you name in `secrets` (see Secrets below).

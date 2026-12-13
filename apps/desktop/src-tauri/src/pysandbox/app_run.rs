@@ -29,50 +29,35 @@ pub fn worst_case(timeout: std::time::Duration, has_dependencies: bool) -> std::
     timeout + install
 }
 
-/// Why a run cannot have the network, or `None` when it can: not on Linux (its sandbox cannot keep
-/// a script from localhost and the host's local sockets while the network is on, ADR 2026-11-30),
-/// and not while the person has not turned it on. The refusal of a call that asks for it
+/// Why a run cannot have the network, or `None` when it can: not while the person has not turned
+/// it on. The refusal of a call that asks for it
 /// (`online=true`, `secrets`; ADR 2026-11-30 addendum 2026-12-03), and what decides the agent's
 /// guidance about HTTP.
-pub fn online_refusal(os: crate::platform::Os, network_on: bool) -> Option<String> {
-    online_unavailable(os, network_on).map(|why| {
-        match why {
-            OnlineUnavailable::Linux => {
-                "Network is not available for Python on Linux yet: run without online=true."
-            }
-            OnlineUnavailable::SettingOff => {
-                "Network is off for Python: turn it on in Settings > Agent > Python, or run without online=true."
-            }
+pub fn online_refusal(network_on: bool) -> Option<String> {
+    online_unavailable(network_on).map(|why| match why {
+        OnlineUnavailable::SettingOff => {
+            "Network is off for Python: turn it on in Settings > Agent > Python, or run without online=true."
         }
-        .into()
-    })
+    }
+    .to_string())
 }
 
 /// Why online runs are not available: the one decision, rendered by [`online_refusal`] (a call's
 /// error) and [`online_blocked_note`] (a card's line).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnlineUnavailable {
-    /// Linux never (its sandbox cannot keep a script from local sockets while the network is on).
-    Linux,
     /// `agent.python.network` is off.
     SettingOff,
 }
 
-pub fn online_unavailable(os: crate::platform::Os, network_on: bool) -> Option<OnlineUnavailable> {
-    if os == crate::platform::Os::Linux {
-        return Some(OnlineUnavailable::Linux);
-    }
+pub fn online_unavailable(network_on: bool) -> Option<OnlineUnavailable> {
     (!network_on).then_some(OnlineUnavailable::SettingOff)
 }
 
 /// The line a skill's card says when the skill uses the network and online runs are not available.
-pub fn online_blocked_note(os: crate::platform::Os, network_on: bool) -> Option<String> {
-    online_unavailable(os, network_on).map(|why| {
-        match why {
-            OnlineUnavailable::Linux => "Online runs are not available on Linux yet",
-            OnlineUnavailable::SettingOff => "Online runs are off in Settings > Agent",
-        }
-        .into()
+pub fn online_blocked_note(network_on: bool) -> Option<String> {
+    online_unavailable(network_on).map(|why| match why {
+        OnlineUnavailable::SettingOff => "Online runs are off in Settings > Agent".to_string(),
     })
 }
 
@@ -251,7 +236,7 @@ pub async fn run_in_app(host: &Arc<dyn Host>, run: AppRun) -> Result<Report, Ipc
         IpcError::new(ErrorCode::Unavailable, "the Python feature is not running")
     })?;
     if run.network {
-        if let Some(why) = online_refusal(engine.os, engine.settings.network) {
+        if let Some(why) = online_refusal(engine.settings.network) {
             return Err(IpcError::new(ErrorCode::Unavailable, why));
         }
     }
@@ -347,24 +332,16 @@ mod cap_tests {
 #[cfg(test)]
 mod online_tests {
     use super::*;
-    use crate::platform::Os;
 
     #[test]
     fn the_card_note_and_the_refusal_are_one_decision() {
-        for (os, on, why) in [
-            (Os::Linux, true, Some(OnlineUnavailable::Linux)),
-            (Os::Linux, false, Some(OnlineUnavailable::Linux)),
-            (Os::MacOs, false, Some(OnlineUnavailable::SettingOff)),
-            (Os::MacOs, true, None),
-        ] {
-            assert_eq!(online_unavailable(os, on), why);
-            assert_eq!(online_refusal(os, on).is_some(), why.is_some());
-            assert_eq!(online_blocked_note(os, on).is_some(), why.is_some());
+        for (on, why) in [(false, Some(OnlineUnavailable::SettingOff)), (true, None)] {
+            assert_eq!(online_unavailable(on), why);
+            assert_eq!(online_refusal(on).is_some(), why.is_some());
+            assert_eq!(online_blocked_note(on).is_some(), why.is_some());
         }
-        assert!(online_refusal(Os::MacOs, false)
-            .unwrap()
-            .contains("Settings > Agent"));
-        assert!(online_blocked_note(Os::MacOs, false)
+        assert!(online_refusal(false).unwrap().contains("Settings > Agent"));
+        assert!(online_blocked_note(false)
             .unwrap()
             .contains("Settings > Agent"));
     }

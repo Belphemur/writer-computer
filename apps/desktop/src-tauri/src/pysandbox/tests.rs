@@ -3016,6 +3016,57 @@ attempt("internet", lambda: socket.create_connection(("1.1.1.1", 443), 5))
         }
     }
 
+    /// Linux under bubblewrap: an online script reaches the internet (the host network is
+    /// shared) but no unix socket, filesystem or abstract (the seccomp filter an online run
+    /// gets even with no folder granted). Localhost TCP stays reachable there - the spec's
+    /// known limit, unlike macOS above.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_online_run_under_bubblewrap_reaches_the_internet_but_no_unix_socket() {
+        use std::os::unix::net::UnixListener;
+        let Some(sb) = sandbox() else {
+            eprintln!("skipped: no sandbox on this machine");
+            return;
+        };
+        if sb.name() != "bwrap" || python().is_none() {
+            eprintln!("skipped: not bubblewrap, or no python3");
+            return;
+        }
+        let rig = Rig::new();
+        let sock_dir = tempfile::tempdir().unwrap();
+        let sock = sock_dir.path().canonicalize().unwrap().join("agent.sock");
+        let _unix = UnixListener::bind(&sock).unwrap();
+        let online = std::net::TcpStream::connect_timeout(
+            &"1.1.1.1:443".parse().unwrap(),
+            Duration::from_secs(3),
+        )
+        .is_ok();
+        let code = format!(
+            r#"
+import socket
+def attempt(label, f):
+    try:
+        f(); print(label, "CONNECTED")
+    except OSError:
+        print(label, "BLOCKED")
+def unix():
+    s = socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect({sock:?})
+attempt("unix", unix)
+attempt("abstract", lambda: socket.socket(socket.AF_UNIX))
+attempt("internet", lambda: socket.create_connection(("1.1.1.1", 443), 5))
+"#,
+            sock = sock.display().to_string()
+        );
+        let r = run_real(&rig, &code, true).unwrap();
+        assert!(r.stdout.contains("unix BLOCKED"), "{}", r.render());
+        assert!(r.stdout.contains("abstract BLOCKED"), "{}", r.render());
+        if online {
+            assert!(r.stdout.contains("internet CONNECTED"), "{}", r.render());
+        } else {
+            eprintln!("skipped the internet check: this machine is offline");
+        }
+    }
+
     /// A Homebrew Python's own OpenSSL finds its certificates when the network is on.
     #[cfg(target_os = "macos")]
     #[test]

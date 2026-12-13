@@ -138,21 +138,13 @@ fn the_tool_is_always_listed_and_its_description_says_whether_the_network_is_ava
     assert!(feature_off(spec, &env).is_none() && listed(&env));
     let off = mcp::description(spec, &env);
     assert!(off.starts_with(spec.summary), "{off}");
-    assert!(
-        off.ends_with(NETWORK_OFF) || cfg!(target_os = "linux"),
-        "{off}"
-    );
+    assert!(off.ends_with(NETWORK_OFF), "{off}");
     assert!(!off.contains("run_python_online"));
     std::fs::write(dir.path().join("config"), "agent.python.network = true\n").unwrap();
     assert!(feature_off(spec, &env).is_none() && listed(&env));
     let on = mcp::description(spec, &env);
-    if crate::platform::Os::current() == crate::platform::Os::MacOs {
-        assert!(on.contains("The network is available"), "{on}");
-        assert!(!on.contains(NETWORK_OFF));
-    } else {
-        // Linux never has it, whatever the setting says
-        assert!(on.contains("Linux"), "{on}");
-    }
+    assert!(on.contains("The network is available"), "{on}");
+    assert!(!on.contains(NETWORK_OFF));
 }
 
 /// The exact line of a call that asks for the network while the setting is off.
@@ -306,20 +298,17 @@ mod guidance_tests {
     /// OS), the shell follows `agent.python.shell`; the same file read twice gives the same facts.
     #[test]
     fn the_facts_follow_the_settings() {
-        use crate::platform::Os;
         let dir = tempfile::tempdir().unwrap();
-        let blocked = settings_facts(dir.path(), Os::MacOs, true);
+        let blocked = settings_facts(dir.path(), true);
         assert!(blocked.available && !blocked.online && !blocked.shell_allowed);
         std::fs::write(
             dir.path().join("config"),
             "agent.python.shell = allowed\nagent.python.network = true\n",
         )
         .unwrap();
-        let on = settings_facts(dir.path(), Os::MacOs, true);
+        let on = settings_facts(dir.path(), true);
         assert!(on.online && on.shell_allowed);
-        // online is never served on Linux, whatever the setting says
-        assert!(!settings_facts(dir.path(), Os::Linux, true).online);
-        assert!(!settings_facts(dir.path(), Os::MacOs, false).available);
+        assert!(!settings_facts(dir.path(), false).available);
         // allowed drops the deny and keeps the text
         let g = guidance(&on).unwrap();
         assert!(g.shell_denied.is_empty() && g.text().is_some());
@@ -2322,11 +2311,7 @@ mod secrets {
         for extra in ["online", "secrets=JIRA_TOKEN"] {
             let out = run_cli_in(vault.path(), &["run_python", &code, extra], None);
             assert_ne!(out.code, crate::cli::EXIT_OK, "{extra}");
-            let want = if crate::platform::Os::current() == crate::platform::Os::Linux {
-                "Network is not available for Python on Linux yet"
-            } else {
-                NETWORK_OFF
-            };
+            let want = NETWORK_OFF;
             assert!(out.stderr.contains(want), "{extra}: {}", out.stderr);
             assert!(!marker.exists(), "{extra}");
         }
@@ -2338,9 +2323,6 @@ mod secrets {
     /// none running nothing runs and nothing is read.
     #[test]
     fn a_call_that_names_secrets_needs_the_running_app_and_never_runs_here() {
-        if crate::platform::Os::current() != crate::platform::Os::MacOs {
-            return; // the online tool is not served on Linux
-        }
         let data = tempfile::tempdir().unwrap();
         std::fs::write(data.path().join("config"), "agent.python.network = true\n").unwrap();
         let vault = tempfile::tempdir().unwrap();
@@ -2376,9 +2358,6 @@ mod secrets {
     /// the same call from a plain shell (no chat) is no different.
     #[test]
     fn an_online_call_goes_to_the_app_with_a_chat_or_without_one() {
-        if crate::platform::Os::current() != crate::platform::Os::MacOs {
-            return; // the network is not available on Linux
-        }
         let run = |agent: Option<AgentCall>| {
             let data = tempfile::tempdir().unwrap();
             std::fs::write(data.path().join("config"), "agent.python.network = true\n").unwrap();

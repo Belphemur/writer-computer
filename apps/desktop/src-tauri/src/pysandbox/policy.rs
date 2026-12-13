@@ -143,12 +143,15 @@ pub trait Sandbox: Send + Sync {
 /// filter's pipe is made (`run.rs`), since a fixed number could be the spawn's own.
 pub const SECCOMP_FD: &str = "{seccomp-fd}";
 
-/// A script that has the network on Linux would reach localhost and the abstract unix sockets of
-/// the host, which `--share-net` and Landlock cannot separate from the internet: the online tool
-/// is not available there (ADR 2026-11-30, a later phase). The install phase is `uv`, not a script.
+/// A script that has the network under Landlock would reach localhost and the host's local sockets,
+/// which Landlock cannot separate from the internet: an online script run needs bubblewrap there
+/// (ADR 2026-11-30 addendum 2026-12-12). Bubblewrap shares the host network and refuses
+/// `socket(AF_UNIX)` for such a run (see `needs_unix_socket_filter`); localhost TCP stays reachable
+/// there, the spec's known limit. The install phase is `uv`, not a script, and keeps the network
+/// under either sandbox.
 fn script_with_network(policy: &Policy) -> Result<(), String> {
     if policy.network && matches!(policy.reads, Reads::Only(_)) {
-        return Err("online runs are not available on Linux yet: its sandbox cannot keep a script from localhost and the host's local sockets while the network is on".into());
+        return Err("online runs need bubblewrap on Linux (install it): Landlock cannot keep a script from localhost and the host's local sockets while the network is on; run without online=true".into());
     }
     Ok(())
 }
@@ -506,7 +509,10 @@ fn hidden_parents(policy: &Policy) -> Vec<PathBuf> {
 /// allowed is refused: the filter cannot be lifted for one folder.
 fn needs_unix_socket_filter(policy: &Policy) -> Result<bool, String> {
     if policy.grants.is_empty() {
-        return Ok(false);
+        // an online script run shares the host network (`--share-net`), so abstract unix sockets
+        // would reach the host's agents even with no folder granted: refuse them too. An install
+        // (`Reads::Everything`, run by `uv` alone) needs none.
+        return Ok(policy.network && matches!(policy.reads, Reads::Only(_)));
     }
     super::grants::check_socket_mix(&policy.grants).map_err(String::from)?;
     Ok(!policy.grants.iter().any(|g| g.sockets))
@@ -739,7 +745,6 @@ impl Sandbox for Bubblewrap {
     }
 
     fn wrap(&self, policy: &Policy, program: &Path, args: &[OsString]) -> Result<Wrapped, String> {
-        script_with_network(policy)?;
         let mut out = bwrap_args_with(policy, self.tmpfs_size())?;
         out.push(text(program)?.into());
         out.extend(args.iter().cloned());
@@ -1029,6 +1034,9 @@ mod tests {
     fn bubblewrap_shares_the_network_and_the_resolver_only_when_asked() {
         let a = strings(bwrap_args(&run_policy(true)).unwrap());
         assert!(a.contains(&"--share-net".to_string()));
+        // an online script run shares the host network, so unix sockets are refused even with
+        // no folder granted (abstract sockets would reach the host's agents)
+        assert!(a.contains(&"--seccomp".to_string()), "{a:?}");
         assert!(a
             .join(" ")
             .contains("--ro-bind-try /etc/resolv.conf /etc/resolv.conf"));
@@ -1485,16 +1493,23 @@ mod tests {
     #[test]
     fn landlock_wraps_nothing_and_carries_the_plan_for_the_child() {
         // the rules are built the same on every OS; only enforcing them is Linux
-        // a script with the network is not available under Landlock or bwrap
-        for s in [
-            &Landlock as &dyn Sandbox,
-            &Bubblewrap {
-                tool: "/bwrap".into(),
-            },
-        ] {
-            let e = s.wrap(&run_policy(true), Path::new("/p"), &[]).unwrap_err();
-            assert!(e.contains("not available on Linux"), "{e}");
-        }
+        // a script with the network is refused under Landlock (it needs bubblewrap there) and
+        // allowed under bubblewrap, with the unix-socket filter on (it shares the host network)
+        let e = (&Landlock as &dyn Sandbox)
+            .wrap(&run_policy(true), Path::new("/p"), &[])
+            .unwrap_err();
+        assert!(e.contains("need bubblewrap"), "{e}");
+        let bw = Bubblewrap {
+            tool: "/bwrap".into(),
+        };
+        let w = bw.wrap(&run_policy(true), Path::new("/p"), &[]).unwrap();
+        assert!(w.seccomp.is_some(), "an online run refuses unix sockets");
+        assert!(strings(w.args).contains(&"--share-net".to_string()));
+        let offline = bw.wrap(&run_policy(false), Path::new("/p"), &[]).unwrap();
+        assert!(
+            offline.seccomp.is_none(),
+            "an offline run with no grants needs no filter"
+        );
         let w = Landlock.wrap(
             &run_policy(false),
             Path::new("/env/bin/python"),

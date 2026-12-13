@@ -212,10 +212,11 @@ fn ask_user_for_secret(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String
 pub(super) use crate::pysandbox::app_run::online_refusal;
 
 /// Why a call that asks for the network is refused here, `None` when it may have it: the setting
-/// `agent.python.network`, and the OS (Linux never).
+/// `agent.python.network`. (On Linux under Landlock alone the run itself is refused, naming
+/// bubblewrap; see `policy.rs`.)
 fn network_refusal(env: &Env) -> Option<String> {
     let on = env.data_dir().is_ok_and(|dir| settings(&dir).network);
-    online_refusal(crate::platform::Os::current(), on)
+    online_refusal(on)
 }
 
 /// The sentence the tool's description ends with: whether `online` works now.
