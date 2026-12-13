@@ -176,6 +176,8 @@ impl Rig {
 
 fn request(code: &str) -> Request {
     Request {
+        staged_scripts: Vec::new(),
+        staged_entry: None,
         code: code.into(),
         dependencies: String::new(),
         files: vec![],
@@ -235,6 +237,8 @@ mod fake {
         let sb = Recording::default();
         let ctx = rig.context(&sb, &find, Settings::default());
         let req = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             args: vec!["--dry-run".into(), "a b".into()],
             ..request("from __future__ import annotations\nprint(1)\n")
         };
@@ -249,6 +253,48 @@ mod fake {
         assert_eq!(&args[6..], ["--dry-run", "a b"]);
     }
 
+    /// ADR 2026-12-12-...: a staged run executes the staged entry itself, under `-E -s` (the
+    /// `-I` isolation minus safe-path, so the entry's folder is Python's `sys.path[0]`).
+    #[test]
+    fn a_staged_run_executes_the_staged_entry_with_isolation_flags() {
+        let rig = Rig::new();
+        fs::create_dir_all(rig.tools.path().join("bin")).unwrap();
+        let py = executable(
+            &rig.tools.path().join("bin"),
+            "python3",
+            "for a; do last_script=$a; done\nprintf 'ARG %s\\n' \"$@\"; printf 'SELF %s\\n' \"$last_script\"; cat \"$last_script\"",
+        );
+        let find = move |n: &str| (n == "python3").then(|| py.clone());
+        let sb = Recording::default();
+        let ctx = rig.context(&sb, &find, Settings::default());
+        let req = Request {
+            staged_scripts: vec![
+                (
+                    "sub/run.py".into(),
+                    b"import helper\nprint(helper.X)\n".to_vec(),
+                ),
+                ("sub/helper.py".into(), b"X = 41\n".to_vec()),
+            ],
+            staged_entry: Some("sub/run.py".into()),
+            ..request("import helper\nprint(helper.X)\n")
+        };
+        let r = run(&ctx, &req).unwrap();
+        let args: Vec<&str> = r
+            .stdout
+            .lines()
+            .filter_map(|l| l.strip_prefix("ARG "))
+            .collect();
+        assert_eq!(
+            &args[..6],
+            ["-E", "-s", "-B", "-u", "-X", "utf8"],
+            "{}",
+            r.stdout
+        );
+        assert!(args[6].ends_with("scripts/sub/run.py"), "{args:?}");
+        // the staged entry's own bytes are what ran
+        assert!(r.stdout.contains("import helper"), "{}", r.stdout);
+    }
+
     #[test]
     fn a_run_approved_on_its_paths_refuses_other_paths_and_reads_edited_bytes() {
         let rig = Rig::new();
@@ -259,6 +305,8 @@ mod fake {
         let files = vec!["a.txt".to_string()];
         let digest = inputs_digest(&rig.vault, &files).unwrap();
         let req = |files: &[String], d: &str| Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             files: files.to_vec(),
             staged_digest: Some(d.to_string()),
             ..request("cat a.txt")
@@ -292,6 +340,8 @@ mod fake {
         let (sb, find) = (Recording::default(), python_only(&rig));
         let ctx = rig.context(&sb, &find, Settings::default());
         let req = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             files: vec!["Notes".into()],
             ..request("ls Notes | wc -l")
         };
@@ -405,6 +455,8 @@ mod fake {
 
     pub(super) fn writes_request(code: &str, lines: &[&str]) -> Request {
         Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             grants: super::grants::parse_lines(lines.iter().copied()).unwrap(),
             ..request(code)
         }
@@ -599,6 +651,8 @@ mod fake {
         ctx.secrets = Some(&records);
         ctx.ask = true;
         let req = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             grants: super::grants::parse_lines(["~/.kube"]).unwrap(),
             ..request(":")
         };
@@ -673,6 +727,8 @@ mod fake {
         let req = writes_request("echo x > Reports/a.md", &["Reports/ rw"]);
         // the folder is made by the script: only a layer applies it without the line
         let req = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             code: "mkdir -p Reports; echo x > Reports/a.md".into(),
             ..req
         };
@@ -971,6 +1027,8 @@ mod fake {
 
     fn with_secret(code: &str) -> Request {
         Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             secrets: vec!["JIRA_TOKEN".into()],
             ..request(code)
         }
@@ -1019,6 +1077,8 @@ mod fake {
         let r = run(
             &ctx,
             &Request {
+                staged_scripts: Vec::new(),
+                staged_entry: None,
                 ignored_vault_lines: vec![format!("notes/{SENTINEL}.md rw")],
                 ..with_secret("true")
             },
@@ -1277,6 +1337,8 @@ mod fake {
         let mut ctx = rig.context(&sb, &find, Settings::default());
         ctx.secrets = Some(&approver);
         let req = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             files: vec!["a.csv".into()],
             ..with_secret(":")
         };
@@ -1286,6 +1348,8 @@ mod fake {
         run(&ctx, &req).unwrap();
         fs::write(rig.vault.join("b.csv"), "x\n").unwrap();
         let more = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             files: vec!["a.csv".into(), "b.csv".into()],
             ..with_secret(":")
         };
@@ -1338,6 +1402,8 @@ mod fake {
         let mut ctx = rig.context(&sb, &find, Settings::default());
         ctx.home = Some(home.clone());
         let req = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             grants: granted(&["~/.aws", "~/.aws/sso/cache rw", "~/plain"]),
             ..request("env")
         };
@@ -1401,6 +1467,8 @@ mod fake {
             line("/etc", Mode::Read),
         ] {
             let req = Request {
+                staged_scripts: Vec::new(),
+                staged_entry: None,
                 grants: vec![bad.clone()],
                 ..request(&code)
             };
@@ -1424,6 +1492,8 @@ mod fake {
         // no home folder at all: refused too, a run without grants does not need one
         ctx.home = None;
         let one = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             grants: granted(&["~/.aws"]),
             ..request(&code)
         };
@@ -1444,6 +1514,8 @@ mod fake {
         for g in ["~/Vault", "~/data", "~/data/python"] {
             fs::create_dir_all(home.join(g.trim_start_matches("~/"))).unwrap();
             let req = Request {
+                staged_scripts: Vec::new(),
+                staged_entry: None,
                 grants: granted(&[g]),
                 ..request(":")
             };
@@ -1481,6 +1553,8 @@ mod fake {
         ctx.secrets = Some(&approver);
         ctx.ask = true;
         let with = |lines: &[&str]| Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             grants: granted(lines),
             ..request(":")
         };
@@ -1539,6 +1613,8 @@ mod fake {
         ctx.secrets = Some(&approver);
         ctx.ask = true;
         let req = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             grants: granted(&["~/plain rw", "~/.aws/sso/cache rw", "~/.kube"]),
             ..request(":")
         };
@@ -1589,6 +1665,8 @@ mod fake {
         ctx.secrets = Some(&approver);
         ctx.ask = true;
         let req = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             grants: granted(&["~/alias"]),
             ..request(":")
         };
@@ -1614,6 +1692,8 @@ mod fake {
         ctx.home = Some(home.clone());
         // the card was of `first`; the link leads to `second` now
         let req = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             grants: granted(&["~/alias"]),
             approved_folders: Some(vec!["~/first".into()]),
             approved_sockets: None,
@@ -1623,6 +1703,8 @@ mod fake {
         assert!(matches!(run(&ctx, &req), Err(Error::BadGrant(_))));
         assert!(sb.policies.lock().unwrap().is_empty());
         let same = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             approved_folders: Some(vec!["~/second".into()]),
             approved_sockets: None,
             allowed: Default::default(),
@@ -1639,6 +1721,8 @@ mod fake {
         let mut ctx = rig.context(&sb, &find, Settings::default());
         ctx.home = Some(home.clone());
         let req = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             grants: granted(&["~/.aws", "~/.aws/sso/cache rw", "~/.aws/cli/cache rw"]),
             ..request("ls -la \"$HOME/.aws\" > out.txt; cat out.txt")
         };
@@ -1702,6 +1786,8 @@ mod fake {
         assert_eq!(run(&ctx, &request(":")).unwrap().hint, None);
         fs::write(home.join(".aws/config"), "x").unwrap();
         let granted = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             grants: granted(&["~/.aws/config"]),
             ..request("cat /nonexistent-in-the-home/x")
         };
@@ -1716,12 +1802,16 @@ mod fake {
         let (sb, find) = (Recording::default(), python_only(&rig));
         let ctx = rig.context(&sb, &find, Settings::default());
         let req = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             files: vec!["a.csv".into()],
             ..request("cat a.csv; ls")
         };
         let r = run(&ctx, &req).unwrap();
         assert_eq!(r.stdout, "1,2\na.csv\n");
         let bad = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             files: vec!["../x".into()],
             ..request(":")
         };
@@ -1746,6 +1836,8 @@ mod fake {
         let r = run(
             &ctx,
             &Request {
+                staged_scripts: Vec::new(),
+                staged_entry: None,
                 args: Vec::new(),
                 staged_digest: None,
                 approved_folders: None,
@@ -1798,6 +1890,8 @@ mod fake {
         let find = python_only(&rig);
         let ctx = rig.context(&sb, &find, Settings::default());
         let with_deps = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             dependencies: "numpy".into(),
             ..request("print(1)")
         };
@@ -1805,6 +1899,8 @@ mod fake {
         let inline = request("# /// script\n# dependencies = [\"numpy\"]\n# ///\n");
         assert!(matches!(run(&ctx, &inline), Err(Error::NeedsUv)));
         let bad = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             dependencies: "--index-url http://evil".into(),
             ..request("")
         };
@@ -1848,6 +1944,8 @@ mod fake {
         let mut ctx = rig.context(&sb, &find, Settings::default());
         ctx.home = Some(home);
         let req = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             dependencies: "numpy".into(),
             grants: granted(&["~/docker", "~/other"]),
             allowed: super::grants::Choices {
@@ -1877,6 +1975,8 @@ mod fake {
         let sb = Recording::default();
         let ctx = rig.context(&sb, &find, Settings::default());
         let req = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             dependencies: "numpy>=1.26\nrequests".into(),
             ..request("echo hello")
         };
@@ -1903,6 +2003,8 @@ mod fake {
         let again = run(
             &ctx,
             &Request {
+                staged_scripts: Vec::new(),
+                staged_entry: None,
                 dependencies: "requests\nnumpy>=1.26".into(),
                 ..request("echo again")
             },
@@ -1912,6 +2014,8 @@ mod fake {
         assert_eq!(fs::read_to_string(&log).unwrap(), calls);
         // another set builds its own
         let other = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             dependencies: "rich".into(),
             ..request(":")
         };
@@ -1930,6 +2034,8 @@ mod fake {
         let sb = Recording::default();
         let ctx = rig.context(&sb, &find, Settings::default());
         let req = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             dependencies: "nopkg".into(),
             ..request(":")
         };
@@ -1992,6 +2098,8 @@ mod fake {
         let sb = Recording::default();
         let ctx = rig.context(&sb, &find, Settings::default());
         let req = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             dependencies: "rich".into(),
             ..request(":")
         };
@@ -2025,6 +2133,8 @@ mod fake {
         ctx.limits.max_envs = 2;
         ctx.limits.env_grace = Duration::ZERO;
         let with = |dep: &str| Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             dependencies: dep.into(),
             ..request(":")
         };
@@ -2076,6 +2186,58 @@ mod real {
         Some(run(&ctx, &request(code)).unwrap())
     }
 
+    /// The real python resolves a sibling import from the staged entry's own folder, flat and
+    /// nested (ADR 2026-12-12-...): what the silo-api-setup skill needed live.
+    #[test]
+    fn a_real_staged_run_imports_its_siblings() {
+        let rig = Rig::new();
+        let (Some(sb), Some(py)) = (sandbox(), python()) else {
+            eprintln!("skipped: no sandbox or no python3 on this machine");
+            return;
+        };
+        let only_python = {
+            let py = py.clone();
+            move |n: &str| (n == "python3").then(|| py.clone())
+        };
+        let ctx = rig.context(
+            sb.as_ref(),
+            &only_python,
+            Settings {
+                binary: Some(py),
+                network: false,
+            },
+        );
+        for (entry, staged) in [
+            (
+                "run.py",
+                vec![
+                    ("run.py", "import helper\nprint('X', helper.X)\n"),
+                    ("helper.py", "X = 41\n"),
+                ],
+            ),
+            (
+                "sub/run.py",
+                vec![
+                    ("sub/run.py", "import helper\nprint('X', helper.X)\n"),
+                    ("sub/helper.py", "X = 42\n"),
+                ],
+            ),
+        ] {
+            let flat: Vec<(String, Vec<u8>)> = staged
+                .iter()
+                .map(|(r, t)| (r.to_string(), t.as_bytes().to_vec()))
+                .collect();
+            let req = Request {
+                staged_scripts: flat,
+                staged_entry: Some(entry.into()),
+                ..request("import helper\nprint('X', helper.X)\n")
+            };
+            let r = run(&ctx, &req).unwrap();
+            assert_eq!(r.exit, Some(0), "{entry}: {}", r.render());
+            assert!(r.stdout.contains("X 4"), "{entry}: {}", r.stdout);
+        }
+    }
+
     #[test]
     fn a_script_keeps_its_future_import_docstring_and_line_numbers_and_gets_its_arguments() {
         let rig = Rig::new();
@@ -2097,6 +2259,8 @@ mod real {
             },
         );
         let req = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             args: vec!["--dry-run".into(), "a b".into()],
             ..request(code)
         };
@@ -2220,6 +2384,8 @@ attempt("write-real-vault", lambda: open({real:?}, "w").write("x"))
         let r = run(
             &ctx,
             &Request {
+                staged_scripts: Vec::new(),
+                staged_entry: None,
                 files: vec!["Notes".into(), "top.md".into()],
                 ..request(&code)
             },
@@ -2467,6 +2633,8 @@ print("seen", os.path.exists(os.path.join(tempfile.gettempdir(), "kept.txt")))
         );
         ctx.home = Some(home.to_path_buf());
         let req = Request {
+            staged_scripts: Vec::new(),
+            staged_entry: None,
             grants: super::grants::parse_lines(grants.iter().copied()).unwrap(),
             allowed,
             approved_sockets,
@@ -2948,6 +3116,8 @@ except Exception:
         let r = run(
             &ctx,
             &Request {
+                staged_scripts: Vec::new(),
+                staged_entry: None,
                 args: Vec::new(),
                 staged_digest: None,
                 approved_folders: None,

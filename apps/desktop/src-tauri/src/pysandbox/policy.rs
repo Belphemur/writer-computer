@@ -1502,9 +1502,14 @@ mod tests {
         let bw = Bubblewrap {
             tool: "/bwrap".into(),
         };
-        let w = bw.wrap(&run_policy(true), Path::new("/p"), &[]).unwrap();
-        assert!(w.seccomp.is_some(), "an online run refuses unix sockets");
-        assert!(strings(w.args).contains(&"--share-net".to_string()));
+        // building the unix-socket seccomp program is Linux-only (seccomp::bytes refuses
+        // elsewhere), so the online bubblewrap wrap is asserted there; on macOS CI this
+        // test otherwise panicked on that refusal
+        if cfg!(target_os = "linux") {
+            let w = bw.wrap(&run_policy(true), Path::new("/p"), &[]).unwrap();
+            assert!(w.seccomp.is_some(), "an online run refuses unix sockets");
+            assert!(strings(w.args).contains(&"--share-net".to_string()));
+        }
         let offline = bw.wrap(&run_policy(false), Path::new("/p"), &[]).unwrap();
         assert!(
             offline.seccomp.is_none(),

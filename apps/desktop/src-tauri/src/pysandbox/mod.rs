@@ -123,6 +123,14 @@ pub struct Request {
     pub dependencies: String,
     /// Vault-relative files or folders the script may read.
     pub files: Vec<String>,
+    /// A skill run's whole `scripts/` tree (ADR
+    /// 2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit):
+    /// `scripts/`-relative paths and their bytes, from the one covered read the card and the
+    /// trust hash used. Empty for `run_python`, which writes `code` alone.
+    pub staged_scripts: Vec<(String, Vec<u8>)>,
+    /// The staged entry's `scripts/`-relative path: staged itself and executed itself, so its
+    /// folder is Python's `sys.path[0]` and sibling imports resolve. `None` for `run_python`.
+    pub staged_entry: Option<String>,
     /// The script's command-line arguments (`python -I <script> <args...>`): a skill's run. Empty
     /// for `run_python`.
     pub args: Vec<String>,

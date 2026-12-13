@@ -262,7 +262,7 @@ pub async fn run_in_app(host: &Arc<dyn Host>, run: AppRun) -> Result<Report, Ipc
     })
 }
 
-/// The largest answer line the socket carries is 64 KiB (`protocol::MAX_MESSAGE_BYTES`); the
+/// The largest answer line the socket carries is `protocol::MAX_MESSAGE_BYTES`; the
 /// run's text is capped well under it, after scrubbing, so a run that happened is never reported
 /// as "too large" once its approval was spent.
 const MAX_TEXT: usize = 40 * 1024;

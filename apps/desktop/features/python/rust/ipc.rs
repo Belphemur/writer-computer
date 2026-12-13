@@ -343,6 +343,8 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
         return Ok(json!({ "found": false }));
     }
     let request = crate::pysandbox::Request {
+        staged_scripts: Vec::new(),
+        staged_entry: None,
         code,
         dependencies: call.str_arg("dependencies")?.unwrap_or("").to_string(),
         files,

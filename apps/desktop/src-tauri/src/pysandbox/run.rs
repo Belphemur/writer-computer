@@ -790,6 +790,20 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             "a folder changed after it was approved; ask again".into(),
         ));
     }
+    // a staged skill run puts its tree at ~/scripts in the sandbox home: a home grant rooted
+    // there would silently read the staged tree instead of the user's folder (and writes
+    // would vanish with the run), so it is refused instead (ADR 2026-12-12, review round)
+    if req.staged_entry.is_some() {
+        for g in &grants {
+            let rel = g.line.rel.trim_start_matches("~/");
+            if g.root() == grants::Root::Home && rel.split('/').next() == Some("scripts") {
+                return Err(Error::BadGrant(format!(
+                    "{}: a skill run stages its scripts/ folder at ~/scripts in the sandbox, so this folder grant cannot be honoured; remove the grant",
+                    g.line.text()
+                )));
+            }
+        }
+    }
     let base = ctx.data_dir.join("python");
     fs::create_dir_all(&base).map_err(Error::from)?;
     let base = base.canonicalize().map_err(Error::from)?;
@@ -803,7 +817,16 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         envs::is_leftover,
     );
     let work = Work::create(&runs)?;
-    fs::write(work.script(), &req.code).map_err(Error::from)?;
+    // a skill run stages its whole `scripts/` tree and executes the staged entry itself (ADR
+    // 2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit);
+    // a plain run writes its code alone, as before
+    let staged_entry = match &req.staged_entry {
+        Some(entry) => Some(stage::write_scripts(&work, &req.staged_scripts, entry)?),
+        None => {
+            fs::write(work.script(), &req.code).map_err(Error::from)?;
+            None
+        }
+    };
     // `files=`: validated whatever the layer; the paths a run on the fallback reads, and what an
     // approval of the files is tied to (`staged_digest`)
     let file_mounts = stage::mounts(&ctx.vault_root, &req.files)?;
@@ -1006,10 +1029,18 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             cwd: work.vault(),
             overlays,
         };
-        let args: Vec<OsString> = ["-I", "-B", "-u", "-X", "utf8"]
+        // `-I` also takes the script's folder off `sys.path` (safe-path), which would hide a
+        // staged skill's siblings: a staged run keeps the same isolation as `-E -s` (no
+        // `PYTHON*` env, no user site) and lets Python's own rule put the entry's folder first,
+        // so `import helper` resolves with no custom path manipulation (ADR 2026-12-12-...).
+        let (flags, script_path): (&[&str], PathBuf) = match &staged_entry {
+            Some(p) => (&["-E", "-s", "-B", "-u", "-X", "utf8"], p.clone()),
+            None => (&["-I", "-B", "-u", "-X", "utf8"], work.script()),
+        };
+        let args: Vec<OsString> = flags
             .iter()
             .map(OsString::from)
-            .chain([work.script().into()])
+            .chain([script_path.into()])
             .chain(req.args.iter().map(OsString::from))
             .collect();
         link_grants(&work, &grants)?;

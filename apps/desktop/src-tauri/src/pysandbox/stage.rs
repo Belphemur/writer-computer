@@ -35,6 +35,13 @@ impl Work {
         self.dir.join("script.py")
     }
 
+    /// Where a skill run's `scripts/` tree is staged (ADR
+    /// 2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit):
+    /// its own folder, so a staged path can never collide with the run's `vault/` or `tmp/`.
+    pub fn staged_scripts(&self) -> PathBuf {
+        self.dir.join("scripts")
+    }
+
     pub fn vault(&self) -> PathBuf {
         self.dir.join("vault")
     }
@@ -48,6 +55,49 @@ impl Drop for Work {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Is `rel` a plain relative path: no leading `/`, no `..` or `.` component, no backslash or
+/// NUL. Defence in depth for staged scripts (ADR
+/// 2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit):
+/// the caller read them from a skill's covered walk, and nothing writes outside the run folder.
+fn plain_staged(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.starts_with('/')
+        && !rel.contains(['\\', '\0'])
+        && rel
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
+/// Writes a skill run's staged `scripts/` tree under the run folder, preserving each path
+/// relative to `scripts/`, and returns the staged entry's path: the entry itself is executed,
+/// so Python puts its folder on `sys.path` and sibling imports resolve by that rule alone.
+/// A path that is not plain refuses the run before anything is written for that file.
+pub fn write_scripts(
+    work: &Work,
+    staged: &[(String, Vec<u8>)],
+    entry: &str,
+) -> Result<PathBuf, Error> {
+    if !plain_staged(entry) {
+        return Err(Error::BadFile(format!(
+            "staged script path is not plain: {entry}"
+        )));
+    }
+    let root = work.staged_scripts();
+    for (rel, bytes) in staged {
+        if !plain_staged(rel) {
+            return Err(Error::BadFile(format!(
+                "staged script path is not plain: {rel}"
+            )));
+        }
+        let to = root.join(rel);
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).map_err(Error::from)?;
+        }
+        fs::write(&to, bytes).map_err(Error::from)?;
+    }
+    Ok(root.join(entry))
 }
 
 fn make_private(dir: &Path) -> Result<(), Error> {
@@ -877,6 +927,39 @@ mod tests {
             assert!(matches!(e, Error::BadFile(_)), "{bad}: {e}");
             assert!(e.to_string().contains(bad), "{bad}: {e}");
         }
+    }
+
+    /// ADR 2026-12-12-...: staged paths keep their `scripts/`-relative shape under the run
+    /// folder, and a path that is not plain is refused.
+    #[test]
+    fn staged_scripts_keep_their_relative_paths_and_unplain_ones_are_refused() {
+        let runs = tempfile::tempdir().unwrap();
+        let runs = runs.path().canonicalize().unwrap();
+        let work = Work::create(&runs).unwrap();
+        let staged = vec![
+            ("run.py".to_string(), b"import helper".to_vec()),
+            ("sub/helper.py".to_string(), b"X = 1".to_vec()),
+        ];
+        let entry = write_scripts(&work, &staged, "run.py").unwrap();
+        assert_eq!(entry, work.staged_scripts().join("run.py"));
+        assert_eq!(fs::read(&entry).unwrap(), b"import helper");
+        assert_eq!(
+            fs::read(work.staged_scripts().join("sub/helper.py")).unwrap(),
+            b"X = 1"
+        );
+        for bad in [
+            "../evil.py",
+            "/abs.py",
+            "a\\\\b.py",
+            "./x.py",
+            "a//b.py",
+            "",
+        ] {
+            let e =
+                write_scripts(&work, &[(bad.to_string(), b"x".to_vec())], "run.py").unwrap_err();
+            assert!(matches!(e, Error::BadFile(_)), "{bad}: {e}");
+        }
+        assert!(write_scripts(&work, &staged, "../run.py").is_err());
     }
 
     #[test]
