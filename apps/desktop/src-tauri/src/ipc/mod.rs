@@ -46,6 +46,14 @@ pub const CHAT_KEY_ARG: &str = "chat_key";
 /// 2026-12-02 D6): with `session` it must name a `writer_<tool>` part the app's own OpenCode event
 /// stream shows running for that session, and it is served once.
 pub const CALL_ARG: &str = "call";
+
+/// The one answer for a chat-bound call that cannot be tied to a live chat, and the one place it
+/// is logged: `why` is a class (never an id, a key or a call; SPECs/local-logging-spec.md "IPC"),
+/// so the client is told the same words whatever failed while the log says which check did.
+pub(crate) fn no_running_agent(why: &'static str) -> String {
+    log::warn!(target: "ipc", "chat-bound call refused: {why}");
+    "this chat has no running agent".into()
+}
 pub use card_wait::{
     finish_later, Budget, CardAnswer, CardWaiter, LateRun, Waited, CARD_COMMAND_TIMEOUT,
     CARD_EXPIRED_TEXT, CARD_HELD_TEXT, CARD_WAIT, CHAT_ENDED_TEXT, LATE_WAIT,

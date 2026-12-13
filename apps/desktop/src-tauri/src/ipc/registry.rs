@@ -89,26 +89,33 @@ impl Call {
         &self,
     ) -> Result<(Arc<dyn super::host::ChatHandle>, super::ToolRoute), IpcError> {
         let vault = self.vault()?.root.clone();
-        let refused = || IpcError::new(ErrorCode::NotFound, "this chat has no running agent");
+        let refused = |why| IpcError::new(ErrorCode::NotFound, super::no_running_agent(why));
         let key = self
             .str_arg(super::CHAT_KEY_ARG)?
             .filter(|k| !k.is_empty())
-            .ok_or_else(refused)?;
+            .ok_or_else(|| refused("no chat key"))?;
         let session = self.str_arg(super::SESSION_ARG)?.filter(|s| !s.is_empty());
         let chat = match (self.str_arg("chat")?.filter(|c| !c.is_empty()), session) {
-            (Some(id), None) => self.host.chat(id),
-            (None, Some(session)) => self.host.chat_for_session(session),
-            _ => None,
-        }
-        .ok_or_else(refused)?;
-        let route = chat.route_of_key(key).ok_or_else(refused)?;
-        // the process: the same words as a wrong key, so nothing says which check failed
+            (Some(id), None) => self
+                .host
+                .chat(id)
+                .ok_or_else(|| refused("the chat id names no live chat"))?,
+            (None, Some(session)) => self
+                .host
+                .chat_for_session(session)
+                .ok_or_else(|| refused("the session names no live chat"))?,
+            _ => return Err(refused("the request names no chat")),
+        };
+        let route = chat
+            .route_of_key(key)
+            .ok_or_else(|| refused("the key is not that chat's"))?;
+        // the process: the same words as a wrong key, so the client learns nothing; the log says
         if !self
             .peer
             .allowed(chat.backend_pid(), chat.agent_levels())
             .permits(route)
         {
-            return Err(refused());
+            return Err(refused("the call is not from the chat's process tree"));
         }
         if chat.root() != vault {
             return Err(IpcError::new(
@@ -133,7 +140,7 @@ impl Call {
             let call = self
                 .str_arg(super::CALL_ARG)?
                 .filter(|c| !c.is_empty())
-                .ok_or_else(refused)?;
+                .ok_or_else(|| refused("the plugin call is unnamed"))?;
             // what the call IS, recomputed here from the request's own command and arguments (a
             // client's claim decides nothing): the part's tool and input must give the same
             let matched = super::call_digest::digest_of_request(self.command, &self.args);
