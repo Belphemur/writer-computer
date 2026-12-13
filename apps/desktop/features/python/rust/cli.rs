@@ -178,21 +178,28 @@ fn list_secrets(ctx: &Ctx, _: &Args, _: &CommandSpec) -> Result<String, CliError
     Ok(out)
 }
 
-/// The socket arguments of an ask, in the form the caller used (already validated by
-/// asks::parse): the secrets list as given, or name/reason/hint as given.
+/// The socket arguments of an ask: every field the caller gave, as given (already validated
+/// by asks::parse). The plugin-call digest is recomputed from this request and compared with
+/// the digest of the tool input the stream showed, so values go raw (untrimmed reason, an
+/// explicitly empty hint, a blank secrets field the parser treats as absent): any rewrite
+/// here digest-mismatches the call it belongs to and the app refuses it before any card.
+/// The one exception is a secrets list padded past what the socket takes, which compacts to
+/// the validated asks (its digest then differs, but the card still opens, as it did before).
 pub(super) fn forward_ask(
     args: &Args,
     asks: &[super::asks::Ask],
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut call = serde_json::Map::new();
-    if let Some(secrets) = args.get("secrets") {
-        call.insert("secrets".into(), serde_json::json!(secrets));
-    } else {
-        for (key, a) in [("name", &asks[0].name), ("reason", &asks[0].reason)] {
-            call.insert(key.into(), serde_json::json!(a));
-        }
-        if let Some(hint) = &asks[0].hint {
-            call.insert("hint".into(), serde_json::json!(hint));
+    if args.get("secrets").is_some_and(|s| s.len() > 256 * 1024) {
+        call.insert(
+            "secrets".into(),
+            serde_json::json!(super::asks::to_json(asks)),
+        );
+        return call;
+    }
+    for key in ["secrets", "name", "reason", "hint"] {
+        if let Some(v) = args.get(key) {
+            call.insert(key.into(), serde_json::json!(v));
         }
     }
     call

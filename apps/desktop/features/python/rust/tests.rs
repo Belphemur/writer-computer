@@ -1624,6 +1624,16 @@ mod secrets {
                 vec![("secrets", r#"[{"name":"K","reason":"r"}]"#)],
                 json!({"secrets": r#"[{"name":"K","reason":"r"}]"#}),
             ),
+            // raw values as the model sent them: untrimmed reason, explicitly empty hint
+            (
+                vec![("name", "K"), ("reason", " r "), ("hint", "")],
+                json!({"name": "K", "reason": " r ", "hint": ""}),
+            ),
+            // a blank secrets field the parser treats as absent, beside a valid name form
+            (
+                vec![("secrets", "  "), ("name", "K"), ("reason", "r")],
+                json!({"secrets": "  ", "name": "K", "reason": "r"}),
+            ),
         ];
         for (params, model_input) in cases {
             let args = crate::cli::args::Args::new(params, vec![]);
@@ -1645,6 +1655,29 @@ mod secrets {
                 "forwarded form digests as the model input did"
             );
         }
+    }
+
+    #[test]
+    fn a_padded_secrets_list_compacts_instead_of_exceeding_the_socket() {
+        // a list padded past the socket limit forwards as the compact validated asks: the
+        // digest then differs from the stream's, but the card opens on undigested routes
+        let mut list = " ".repeat(300 * 1024);
+        list.push_str("[{\"name\":\"K\",\"reason\":\"r\"}]");
+        let args = crate::cli::args::Args::new(vec![("secrets", &list)], vec![]);
+        let asks = super::asks::parse(
+            args.get("secrets"),
+            args.get("name"),
+            args.get("reason"),
+            args.get("hint"),
+        )
+        .unwrap();
+        let forwarded = cli::forward_ask(&args, &asks);
+        let text = forwarded["secrets"].as_str().unwrap();
+        assert!(text.len() < 1024, "compacted: {} bytes", text.len());
+        assert_eq!(
+            super::asks::parse(Some(text), None, None, None).unwrap(),
+            asks
+        );
     }
 
     /// No thread is held per waiting call: two hundred calls wait on a runtime of ONE thread (a

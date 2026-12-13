@@ -128,6 +128,23 @@ pub fn parse(
     Ok(asks)
 }
 
+/// The asks as the one JSON text the `writer` process hands the app (and the app reads back with
+/// [`parse`]).
+pub fn to_json(asks: &[Ask]) -> String {
+    serde_json::Value::Array(
+        asks.iter()
+            .map(|a| {
+                let mut o = serde_json::json!({ "name": a.name, "reason": a.reason });
+                if let Some(h) = &a.hint {
+                    o["hint"] = serde_json::json!(h);
+                }
+                o
+            })
+            .collect(),
+    )
+    .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
