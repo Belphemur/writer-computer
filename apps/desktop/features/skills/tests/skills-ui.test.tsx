@@ -1383,13 +1383,13 @@ describe("the agent's cards", () => {
     const items = () => [...document.querySelectorAll<HTMLElement>("[role=menuitem]")];
     const lastAnswer = () => ipc.skillsReviewAnswer.mock.calls.at(-1)![0];
 
-    // ADR 2026-12-11, 6: a run that reads the whole vault and can send it out is allowed once or for
-    // the chat, never remembered for the project
+    // a run that reads the whole vault and can send it out is remembered like any guarded
+    // skill (chat or project, until its files change) since the 2026-12-13 addendum
     const mountVault = async () => {
       ipc.skillsReviewGet.mockResolvedValue({
         ...preview,
         kind: "run",
-        run: { reason: { kind: "vault" }, always: true, chatOnly: true },
+        run: { reason: { kind: "vault" }, always: true },
         online: true,
         args: [],
       });
@@ -1409,20 +1409,23 @@ describe("the agent's cards", () => {
       );
     };
 
-    it("a run that reads the whole vault offers the chat and never the project", async () => {
+    it("a run that reads the whole vault offers the chat and the project", async () => {
       await mountVault();
       expect(container.querySelector("[data-skill-card-reason]")!.textContent).toBe(
         "jira-sprint reads your whole vault and uses the network: approve this run",
       );
       await act(async () => chevron().click());
-      expect(items().map((i) => i.textContent)).toEqual(["Allow for this chat"]);
+      expect(items().map((i) => i.textContent)).toEqual([
+        "Allow for this chat",
+        "Allow for this project",
+      ]);
     });
 
     it("a run that reads the whole vault offers Allow for this chat on the agent's route too (ADR 2026-12-13)", async () => {
       await mountVault();
       expect(container.querySelector("[data-skill-approve-split]")).not.toBeNull();
       expect(container.querySelector("[data-skill-remember-hint]")!.textContent).toContain(
-        "Allow for this chat remembers this skill",
+        "Allow for this chat or this project remembers this skill",
       );
       const approve = [...container.querySelectorAll("button")].find(
         (b) => b.textContent === "Approve",
@@ -1432,7 +1435,10 @@ describe("the agent's cards", () => {
       useCardAnswers.setState({ answers: {} });
       await mountVault();
       await act(async () => chevron().click());
-      expect(items().map((i) => i.textContent)).toEqual(["Allow for this chat"]);
+      expect(items().map((i) => i.textContent)).toEqual([
+        "Allow for this chat",
+        "Allow for this project",
+      ]);
       await act(async () => items()[0]!.click());
       expect(lastAnswer()).toMatchObject({ allow: true, always: false, forChat: true });
     });

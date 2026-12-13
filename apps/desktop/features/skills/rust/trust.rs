@@ -77,9 +77,6 @@ pub struct RunCard {
     /// Approving the card can be remembered for the skill's current files (the native dialog asks):
     /// "Allow once" is its alternative. The name is the wire's, from when it was a tick.
     pub always: bool,
-    /// What the card offers to remember is for the chat only, never for the project: the run reads
-    /// the whole vault and can send it out (ADR 2026-12-11, 6). The keychain is not offered or used.
-    pub chat_only: bool,
 }
 
 impl RunCard {
@@ -89,14 +86,8 @@ impl RunCard {
     pub fn new(reason: CardReason, content: Option<&str>) -> RunCard {
         RunCard {
             always: reason.guarded() && content.is_some(),
-            chat_only: false,
             reason,
         }
-    }
-
-    /// This card's approval may be remembered for the chat only (see [`RunCard::chat_only`]).
-    pub fn limited_to_chat(self, chat_only: bool) -> RunCard {
-        RunCard { chat_only, ..self }
     }
 
     /// The card offers "Allow for this chat": the same remembered approval as the project's,
