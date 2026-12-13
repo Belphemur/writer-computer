@@ -15,6 +15,7 @@
 
 use crate::skills_spec::{Finding, Severity};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// What the agent reads when a script is not Python.
@@ -117,6 +118,13 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Option<()> {
     let mut entries: Vec<_> = rd.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
+        // generated cache and Finder junk are never covered, staged or counted: a local
+        // Python run's __pycache__ or a browsed folder's .DS_Store must not break every run
+        // or invalidate the remembered approval
+        let name = e.file_name();
+        if name == "__pycache__" || name == ".DS_Store" || name == ".gitkeep" {
+            continue;
+        }
         let t = e.file_type().ok()?;
         if t.is_symlink() {
             return None;
@@ -146,17 +154,33 @@ pub fn is_covered(rel: &str) -> bool {
 /// in name order. `None` when the folder cannot be read whole: a link, too many files or bytes, an unreadable
 /// file. One read, so what the card shows and what is hashed are the same bytes.
 pub fn covered_files(skill_dir: &Path) -> Option<Covered> {
-    let mut files = vec![skill_dir.join("SKILL.md")];
+    // SKILL.md is read by path like the scripts: it must be a plain file of the folder, never
+    // a link out of it (a linked target's bytes would become the preview, the hash and the
+    // declarations without ever being the file the folder holds)
+    let skill_md = skill_dir.join("SKILL.md");
+    let md = fs::symlink_metadata(&skill_md).ok()?;
+    if md.file_type().is_symlink() || !md.is_file() {
+        return None;
+    }
+    let mut files = vec![skill_md];
     walk(&skill_dir.join("scripts"), &mut files)?;
     let mut total = 0u64;
     let mut out: Covered = Vec::new();
     for f in &files {
         let rel = lossless_rel(f.strip_prefix(skill_dir).ok()?)?;
-        let bytes = fs::read(f).ok()?;
-        total += bytes.len() as u64;
-        if total > MAX_HASHED_BYTES {
+        // bounded by what the cap has left, read a byte past it at most: an oversized file is
+        // refused without ever being read (or allocated) whole
+        let room = MAX_HASHED_BYTES - total;
+        let mut bytes = Vec::new();
+        fs::File::open(f)
+            .ok()?
+            .take(room + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > room {
             return None;
         }
+        total += bytes.len() as u64;
         out.push((rel, bytes));
     }
     // two files can never share a key: a repeat would leave one of them out of the hash
@@ -735,6 +759,61 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn generated_cache_and_finder_junk_are_not_covered_measured_or_hashed() {
+        let t = tempfile::tempdir().unwrap();
+        let d = skill(t.path());
+        let before = manifest_of(&covered_files(&d).unwrap());
+        fs::create_dir_all(d.join("scripts/__pycache__")).unwrap();
+        fs::write(
+            d.join("scripts/__pycache__/run.cpython-312.pyc"),
+            vec![7u8; 9000],
+        )
+        .unwrap();
+        fs::write(d.join("scripts/.DS_Store"), vec![0u8; 9000]).unwrap();
+        fs::write(d.join("scripts/.gitkeep"), "").unwrap();
+        let m = manifest_of(&covered_files(&d).unwrap());
+        assert_eq!(
+            m, before,
+            "cache and junk change neither the files nor the hash"
+        );
+        assert!(m
+            .keys()
+            .all(|k| !k.contains("__pycache__") && !k.contains(".DS_Store")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_skill_md_is_not_read_whole() {
+        let t = tempfile::tempdir().unwrap();
+        let d = skill(t.path());
+        let out = tempfile::tempdir().unwrap();
+        fs::write(
+            out.path().join("SKILL.md"),
+            "---\nname: tool\ndescription: x\n---\n",
+        )
+        .unwrap();
+        fs::remove_file(d.join("SKILL.md")).unwrap();
+        std::os::unix::fs::symlink(out.path().join("SKILL.md"), d.join("SKILL.md")).unwrap();
+        assert_eq!(
+            covered_files(&d),
+            None,
+            "a link is never followed into the hash"
+        );
+    }
+
+    #[test]
+    fn an_oversized_file_is_refused_without_a_hash() {
+        let t = tempfile::tempdir().unwrap();
+        let d = skill(t.path());
+        fs::write(
+            d.join("scripts/big.bin"),
+            vec![0u8; (MAX_HASHED_BYTES + 1) as usize],
+        )
+        .unwrap();
+        assert_eq!(covered_files(&d), None);
+    }
+
     #[test]
     fn two_paths_that_would_share_a_key_leave_the_skill_unhashed() {
         let t = tempfile::tempdir().unwrap();

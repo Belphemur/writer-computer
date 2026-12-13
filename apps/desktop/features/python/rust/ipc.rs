@@ -199,6 +199,8 @@ async fn ask(call: Call) -> Result<Value, IpcError> {
             hint: a.hint,
         })
         .collect();
+    // what the card asks for: the pending answer names only these, never the already-granted
+    let pending: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
     let waiter = chat
         .ask_secrets(&rows)
         .map_err(|m| IpcError::new(ErrorCode::NotFound, m))?;
@@ -207,7 +209,9 @@ async fn ask(call: Call) -> Result<Value, IpcError> {
             json!({ "asked": names, "answer": format!("{already_text}{text}"), "ok": ok })
         }
         // a request card has no approval: its close is always a line
-        Waited::Answered(CardAnswer::Approved) | Waited::StillWaiting => json!({ "asked": names }),
+        Waited::Answered(CardAnswer::Approved) | Waited::StillWaiting => {
+            json!({ "asked": pending })
+        }
     })
 }
 

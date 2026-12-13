@@ -742,7 +742,9 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
         None
     };
     let mut card = if skill_guarded {
-        standing.is_none().then(|| guarded_reason(&skill))
+        standing
+            .is_none()
+            .then(|| guarded_reason(&skill, chat_only))
     } else {
         trust::needs_card(env.allow, &key, Some(&content))
     };
@@ -755,7 +757,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
         let spent = env.reviews.consume(root, &digest, Some(env.chat), env.now);
         if spent.is_none() && card.is_none() {
             card = Some(if skill_guarded {
-                guarded_reason(&skill)
+                guarded_reason(&skill, chat_only)
             } else {
                 trust::CardReason::Changed
             });
@@ -829,8 +831,13 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     })))
 }
 
-/// Why a skill with secrets, folders or the whole vault and the network asks.
-fn guarded_reason(skill: &DiskSkill) -> trust::CardReason {
+/// Why a skill with secrets, folders or the whole vault and the network asks. A run that may
+/// send the whole vault out (chat_only) says so first: its heading names the vault reach the
+/// chat allowance covers, and the secrets it also declares are rows on the card.
+fn guarded_reason(skill: &DiskSkill, chat_only: bool) -> trust::CardReason {
+    if chat_only {
+        return trust::CardReason::Vault;
+    }
     if !skill.secrets.is_empty() {
         trust::CardReason::Secrets {
             names: skill.secrets.clone(),

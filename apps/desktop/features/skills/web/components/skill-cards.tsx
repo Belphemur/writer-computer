@@ -314,6 +314,12 @@ function PendingReview({
   const [stored, setStored] = useState<ReadonlySet<string>>(new Set());
   // the user refuses the network a skill write asks for: the skill is written without it
   const [refuseNetwork, setRefuseNetwork] = useState(false);
+  // a run's details start open when a file carries hidden characters, so the warning on the
+  // card is always seen before approving (the spoiler is the user's to close after that)
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  useEffect(() => {
+    if (preview?.files.some((f) => hasHidden(f.text))) setDetailsOpen(true);
+  }, [preview]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -507,11 +513,16 @@ function PendingReview({
       {run && preview.args.length > 0 && (
         <div>
           <div className="mb-0.5 text-[11.5px] text-[var(--text-muted)]">Arguments</div>
-          <pre className={PRE}>{preview.args.join(" ")}</pre>
+          <pre className={PRE}>{preview.args.map((a) => JSON.stringify(a)).join("\n")}</pre>
         </div>
       )}
       {run ? (
-        <details data-skill-card-details className="[&>summary]:cursor-pointer">
+        <details
+          data-skill-card-details
+          className="[&>summary]:cursor-pointer"
+          open={detailsOpen}
+          onToggle={(e) => setDetailsOpen(e.currentTarget.open)}
+        >
           <summary className="text-[11.5px] text-[var(--text-muted)]">
             Details
             {preview.secrets.length > 0

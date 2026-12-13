@@ -415,6 +415,12 @@ impl Jobs {
             let _ = tx.send(job);
         }
     }
+
+    /// The feature stopped: the queue reaches no thread (the sender goes, like the claude
+    /// folder queue's), instead of sitting in app state until exit feeding a dead channel.
+    pub fn stop(&self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
 }
 
 /// The body of the trust thread: runs each job until every sender is dropped or `cancelled`.
