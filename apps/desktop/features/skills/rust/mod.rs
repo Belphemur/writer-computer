@@ -176,6 +176,9 @@ impl<R: Runtime> Feature<R> for Skills {
     /// says (nothing hands skills over while Skills is off), and no queued refresh runs after.
     /// Not called at app exit.
     fn stop(&self, app: &AppHandle<R>) {
+        if let Some(jobs) = app.try_state::<trust::Jobs>() {
+            jobs.stop();
+        }
         let (Ok(data_dir), Some(q)) = (
             app.path().app_data_dir(),
             app.try_state::<claude_folder::Queue>(),

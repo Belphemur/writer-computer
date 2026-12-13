@@ -36,11 +36,12 @@ query($owner: String!, $name: String!, $pr: Int!, $after: String) {
         pageInfo { hasNextPage endCursor }
         nodes {
           id isResolved isOutdated path line originalLine
-          comments(first: 50) { nodes { author { login } body createdAt url } }
+          comments(first: 50) {
+            pageInfo { hasNextPage endCursor }
+            nodes { author { login } body createdAt url }
+          }
         }
       }
-      reviews(first: 50) { nodes { author { login } state body } }
-      comments(first: 100) { nodes { author { login } body url } }
     }
   }
 }
@@ -50,6 +51,46 @@ REPLY = """
 mutation($id: ID!, $body: String!) {
   addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $id, body: $body}) {
     comment { url }
+  }
+}
+"""
+
+# reviews and top-level comments paginate on their own cursors, like the threads
+REVIEWS_QUERY = """
+query($owner: String!, $name: String!, $pr: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $pr) {
+      reviews(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { author { login } state body }
+      }
+    }
+  }
+}
+"""
+
+COMMENTS_QUERY = """
+query($owner: String!, $name: String!, $pr: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $pr) {
+      comments(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { author { login } body url }
+      }
+    }
+  }
+}
+"""
+
+THREAD_COMMENTS_QUERY = """
+query($id: ID!, $after: String) {
+  node(id: $id) {
+    ... on PullRequestReviewThread {
+      comments(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { author { login } body createdAt url }
+      }
+    }
   }
 }
 """
@@ -119,6 +160,15 @@ def cmd_threads(args: argparse.Namespace) -> None:
             break
         after = page["pageInfo"]["endCursor"]
 
+    # a thread's replies paginate too: fetch past the first page instead of dropping them
+    for t in threads:
+        page = t["comments"]
+        while page["pageInfo"]["hasNextPage"]:
+            page = gh_graphql(
+                THREAD_COMMENTS_QUERY, id=t["id"], after=page["pageInfo"]["endCursor"]
+            )["node"]["comments"]
+            t["comments"]["nodes"] += page["nodes"]
+
     shown = [t for t in threads if args.all or not t["isResolved"]]
     print(f"#{args.pr} {pr['title']} [{pr['state']}] {pr['url']} (branch {pr['headRefName']})")
     print(f"Review threads: {len(threads)} total, {sum(not t['isResolved'] for t in threads)} unresolved\n")
@@ -132,8 +182,20 @@ def cmd_threads(args: argparse.Namespace) -> None:
             print(indent(readable(c["body"], args.full)))
         print()
 
-    reviews = [r for r in pr["reviews"]["nodes"] if r["body"].strip()]
-    comments = [c for c in pr["comments"]["nodes"] if c["body"].strip()]
+    def fetch_all(query: str, field: str) -> list[dict]:
+        nodes: list[dict] = []
+        after = None
+        while True:
+            page = gh_graphql(query, owner=owner, name=name, pr=args.pr, after=after)[
+                "repository"
+            ]["pullRequest"][field]
+            nodes += page["nodes"]
+            if not page["pageInfo"]["hasNextPage"]:
+                return nodes
+            after = page["pageInfo"]["endCursor"]
+
+    reviews = [r for r in fetch_all(REVIEWS_QUERY, "reviews") if r["body"].strip()]
+    comments = [c for c in fetch_all(COMMENTS_QUERY, "comments") if c["body"].strip()]
     if reviews or comments:
         print("== TOP-LEVEL (no thread to resolve; answer with `comment` only when it asks something)")
     for r in reviews:
@@ -207,12 +269,24 @@ def cmd_merge(args: argparse.Namespace) -> None:
         sys.exit("Refusing to merge, checks not green:\n" + "\n".join(
             f"  {c['bucket']}: {c['name']}" for c in blocking))
     view = subprocess.run(
-        ["gh", "pr", "view", str(args.pr), "-R", args.repo, "--json", "title,number,state"],
+        ["gh", "pr", "view", str(args.pr), "-R", args.repo, "--json", "title,number,state,headRefOid"],
         capture_output=True, text=True, check=True,
     )
     pr = json.loads(view.stdout)
     if pr["state"] != "OPEN":
         sys.exit(f"PR #{args.pr} is {pr['state']}, nothing to merge")
+    # the checks above are for this head: a push landing after them must not ride along, so
+    # the head is read again immediately before merging and a change aborts (re-run then)
+    head = subprocess.run(
+        ["gh", "pr", "view", str(args.pr), "-R", args.repo, "--json", "headRefOid"],
+        capture_output=True, text=True, check=True,
+    )
+    current = json.loads(head.stdout)["headRefOid"]
+    if current != pr["headRefOid"]:
+        sys.exit(
+            f"PR #{args.pr} head moved ({pr['headRefOid']} -> {current}) after the checks: "
+            "re-run merge so the new head is checked"
+        )
     command = ["gh", "pr", "merge", str(args.pr), "-R", args.repo, "--squash",
                "--subject", f"{pr['title']} (#{pr['number']})"]
     # Branch protection requires the checks: with local validation, auto-merge lets GitHub squash

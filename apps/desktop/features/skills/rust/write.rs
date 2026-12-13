@@ -40,9 +40,6 @@ pub struct Env<'a> {
     /// The chat the call comes from (resolved by the app, never taken from the arguments of a
     /// client): a ticket is spent only in the chat whose card approved it.
     pub chat: &'a str,
-    /// How the call reached the socket: the card says so, and offers "Allow for this chat" on the
-    /// shell (ADR 2026-12-09). A skill's "Always allow" is honoured on every route.
-    pub route: crate::ipc::ToolRoute,
     /// The chat's project: a secret granted only to other projects is not stored for this run.
     pub project: &'a Path,
     /// Counts one prompt for a secret's value against the chat (`ChatHandle::count_secret_prompt`):
@@ -708,12 +705,12 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
         update: false,
     };
     // what the user approves, and what the digest covers: the exact bytes of the script, its
-    // arguments, the bytes of the files it may read, the secrets it declares and the network, and
-    // whether it came by the shell (its card offers another set of choices, so it is another review)
-    let shell = env.route == crate::ipc::ToolRoute::Shell;
+    // arguments, the bytes of the files it may read, the secrets it declares and the network. The
+    // route is not in it: the card offers the same choices on every route (ADR 2026-12-13), so one
+    // exact run is one review however it arrived.
     let digest = crate::plugin_store::sha256_hex(
         format!(
-            "run\0{}\0{}\0{}\0{}\0{staged}\0{}\0{online}\0{}\0{shell}\0{}\0{}",
+            "run\0{}\0{}\0{}\0{}\0{staged}\0{}\0{online}\0{}\0{}\0{}",
             skill.dir,
             script.rel,
             script.text.len(),
@@ -745,7 +742,9 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
         None
     };
     let mut card = if skill_guarded {
-        standing.is_none().then(|| guarded_reason(&skill))
+        standing
+            .is_none()
+            .then(|| guarded_reason(&skill, chat_only))
     } else {
         trust::needs_card(env.allow, &key, Some(&content))
     };
@@ -758,7 +757,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
         let spent = env.reviews.consume(root, &digest, Some(env.chat), env.now);
         if spent.is_none() && card.is_none() {
             card = Some(if skill_guarded {
-                guarded_reason(&skill)
+                guarded_reason(&skill, chat_only)
             } else {
                 trust::CardReason::Changed
             });
@@ -785,13 +784,11 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
             was_online: false,
             online_blocked: online.then(|| online_blocked(env)).flatten(),
             user_written: false,
-            run: Some(
-                trust::RunCard::new(reason, env.route, Some(&content)).limited_to_chat(chat_only),
-            ),
+            run: Some(trust::RunCard::new(reason, Some(&content)).limited_to_chat(chat_only)),
         };
         // what an approval records: for a skill without secrets, the trust of the files this card
         // shows; for a skill with secrets or folders, the allowance its approval remembers (in the
-        // keychain, or for this chat on the shell)
+        // keychain, or for this chat on any route)
         let always = preview.run.as_ref().is_some_and(|c| c.always);
         let grant = if guarded_card {
             always.then(|| {
@@ -800,6 +797,12 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
         } else {
             Some(run_allow::trust_grant(root, &skill.dir, &manifest))
         };
+        log::info!(
+            "skills: approval card shown for a run of {} (guarded={}, chat_only={})",
+            skill.name,
+            guarded_card,
+            chat_only
+        );
         let id = submit_review(env, root, &digest, preview, grant)?;
         return Ok(RunDecision::Review(Box::new(outcome(
             Status::Review,
@@ -828,8 +831,13 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     })))
 }
 
-/// Why a skill with secrets, folders or the whole vault and the network asks.
-fn guarded_reason(skill: &DiskSkill) -> trust::CardReason {
+/// Why a skill with secrets, folders or the whole vault and the network asks. A run that may
+/// send the whole vault out (chat_only) says so first: its heading names the vault reach the
+/// chat allowance covers, and the secrets it also declares are rows on the card.
+fn guarded_reason(skill: &DiskSkill, chat_only: bool) -> trust::CardReason {
+    if chat_only {
+        return trust::CardReason::Vault;
+    }
     if !skill.secrets.is_empty() {
         trust::CardReason::Secrets {
             names: skill.secrets.clone(),
@@ -1020,7 +1028,6 @@ mod tests {
                 allow: &self.allow,
                 reviews: &self.reviews,
                 chat,
-                route: crate::ipc::ToolRoute::Agent,
                 project: Path::new("/vault"),
                 prompt: &|| Ok(()),
                 chat_run: &*self.chat_run,
@@ -1965,16 +1972,10 @@ mod tests {
         ));
     }
 
-    fn decision(f: &Fixture, route: crate::ipc::ToolRoute, args: RunArgs) -> RunDecision {
-        handle_run(
-            &Env {
-                route,
-                ..f.env(false)
-            },
-            &f.root,
-            args,
-        )
-        .unwrap()
+    fn decision(f: &Fixture, _route: crate::ipc::ToolRoute, args: RunArgs) -> RunDecision {
+        // the route no longer changes a run's decision or its card (ADR 2026-12-13); the
+        // parameter stays so a test can ask both ways and get the one answer
+        handle_run(&f.env(false), &f.root, args).unwrap()
     }
 
     fn review_outcome(d: RunDecision) -> Outcome {
@@ -2175,7 +2176,7 @@ mod tests {
         assert!(handle_run(&f.env(false), &f.root, run_args("tool")).is_ok());
     }
     #[test]
-    fn a_skill_with_secrets_names_them_and_offers_the_shell_the_chat_and_the_project() {
+    fn a_skill_with_secrets_names_them_and_offers_the_chat_and_the_project_on_every_route() {
         use super::super::trust::CardReason;
         use crate::ipc::ToolRoute::{Agent, Shell};
         let f = Fixture::new();
@@ -2187,7 +2188,7 @@ mod tests {
                 names: vec!["API_KEY".into()]
             }
         );
-        assert!(on_agent.always && !on_agent.shell && !on_agent.for_chat());
+        assert!(on_agent.always && on_agent.for_chat());
         assert_eq!(
             p.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
             ["scripts/run.py", "SKILL.md"],
@@ -2195,8 +2196,8 @@ mod tests {
         );
         let (_, on_shell) = card_of(&f, decision(&f, Shell, run_args("tool")));
         assert!(
-            on_shell.always && on_shell.shell && on_shell.for_chat(),
-            "the shell's card offers the project and the chat (ADR 2026-12-09)"
+            on_shell.always && on_shell.for_chat(),
+            "the shell's card offers the project and the chat, like every route's (ADR 2026-12-13)"
         );
         // the trust of its files is no approval of its secrets
         let all = listed(&f.root, Some(f.data.path()), None).unwrap();
@@ -2958,7 +2959,7 @@ mod tests {
     }
 
     #[test]
-    fn allow_for_this_chat_covers_later_shell_runs_of_the_same_skill_only() {
+    fn allow_for_this_chat_covers_later_runs_of_the_same_skill_on_every_route() {
         use crate::ipc::ToolRoute::{Agent, Shell};
         let f = Fixture::new();
         skill_with_script(&f, "tool", SECRETS, "print(1)\n");
@@ -3018,23 +3019,31 @@ mod tests {
     }
 
     #[test]
-    fn allow_for_this_chat_is_only_taken_from_a_card_that_offered_it() {
+    fn allow_for_this_chat_is_taken_on_every_route_and_only_from_a_card_that_offered_it() {
         use crate::ipc::ToolRoute::Agent;
         let f = Fixture::new();
         skill_with_script(&f, "tool", SECRETS, "print(1)\n");
-        // the agent route's card offers the project, not the chat: a plugin's answer is not heard
+        // the agent route's card offers the chat too (ADR 2026-12-13): the same native dialog
+        // confirms it as on the shell, and later runs in the chat need no card, with any arguments
         let o = review_outcome(decision(&f, Agent, run_args("tool")));
         let yes = dialog(true);
         let answered = answer_remembering(&f, &o, true, &yes);
-        assert!(answered.chat_grant.is_none());
-        assert!(yes.asked.lock().unwrap().is_empty(), "no dialog either");
+        assert!(answered.chat_grant.is_some() && !answered.recorded);
+        assert_eq!(yes.asked.lock().unwrap().len(), 1, "the chat dialog");
+        let mut other = run_args("tool");
+        other.args = vec!["--other".into()];
+        assert!(
+            approved(&f, Agent, other.clone()),
+            "the ticket, then the allowance"
+        );
+        assert!(approved(&f, Agent, other), "and after the ticket is spent");
         // a skill without secrets has no chat allowance on the shell either
         skill_with_script(&f, "plain", "", "print(1)\n");
         let (_, card) = card_of(
             &f,
             decision(&f, crate::ipc::ToolRoute::Shell, run_args("plain")),
         );
-        assert!(!card.always && !card.for_chat() && card.shell);
+        assert!(!card.always && !card.for_chat());
     }
 
     #[test]
@@ -3143,7 +3152,6 @@ mod tests {
             ));
             let run = |f: &Fixture, owner: bool| {
                 let env = Env {
-                    route: Shell,
                     owner,
                     chat_run: &|k| session.skill_chat_allowance(k),
                     ..f.env(false)

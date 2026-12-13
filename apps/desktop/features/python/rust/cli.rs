@@ -202,7 +202,22 @@ fn ask_user_for_secret(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String
             Ok(format!("{text}\n"))
         };
     }
-    let names: Vec<&str> = asks.iter().map(|a| a.name.as_str()).collect();
+    // the app's pending names: a mixed request's already-granted secrets were never asked
+    // for, so the wait is not about them (falling back to the full list only if it sent none)
+    let from_reply: Vec<String> = reply
+        .get("asked")
+        .and_then(serde_json::Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let names: Vec<&str> = if from_reply.is_empty() {
+        asks.iter().map(|a| a.name.as_str()).collect()
+    } else {
+        from_reply.iter().map(String::as_str).collect()
+    };
     Ok(format!(
         "Asked the user to add {}; they have not answered yet. Stop and wait: you are told with their next message.\n",
         crate::agent::card_note::quoted(&names)

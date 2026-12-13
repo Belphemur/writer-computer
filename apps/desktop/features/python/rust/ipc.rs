@@ -131,11 +131,12 @@ async fn list(call: Call) -> Result<Value, IpcError> {
     Ok(json!({ "secrets": rows }))
 }
 
-/// `chat` and `secrets` (a JSON list), or `name`, `reason`, `hint` for one. Opens one card in that
-/// chat, one row per secret, and waits for the user to close it (ADR 2026-12-02, addendum D8): the
-/// answer names the secrets that were added and the ones that were not. Past the wait's bound it
-/// answers `{ "asked": [...] }` alone: the card stays, and the agent hears the answer with its
-/// next message.
+/// `chat` and `secrets` (a JSON list), or `name`, `reason`, `hint` for one. A secret the agent
+/// may already use in this chat's project is answered at once, with no card: asking for it again
+/// would prompt for a grant the project already has. The rest open one card in that chat, one row
+/// per secret, and wait for the user to close it (ADR 2026-12-02, addendum D8): the answer names
+/// the secrets that were added and the ones that were not. Past the wait's bound it answers
+/// `{ "asked": [...] }` alone: the card stays, and the agent hears the answer with its next message.
 async fn ask(call: Call) -> Result<Value, IpcError> {
     call.only_args(&["chat", "secrets", "name", "reason", "hint"])?;
     let chat = call.chat()?;
@@ -147,14 +148,48 @@ async fn ask(call: Call) -> Result<Value, IpcError> {
     )
     .map_err(IpcError::invalid_args)?;
     let host = call.host.clone();
-    let stored = tokio::task::spawn_blocking(move || {
+    let project = chat.project().to_string_lossy().into_owned();
+    let (stored, granted) = tokio::task::spawn_blocking(move || {
         let store = host.secrets().ok_or_else(|| "no store".to_string())?;
-        store.list_ids()
+        Ok::<_, String>((
+            store.list_ids()?,
+            store.names_granted_in(&engine::CONSUMER, Some(project.as_str()))?,
+        ))
     })
     .await
     .map_err(|_| IpcError::new(ErrorCode::Internal, "the lookup did not finish"))?
     .map_err(store_error)?;
     let names: Vec<String> = asks.iter().map(|a| a.name.clone()).collect();
+    // already granted to the agent in this project: no card for them, ever
+    let mut already: Vec<String> = Vec::new();
+    let asks: Vec<_> = asks
+        .into_iter()
+        .filter(|a| {
+            if granted.contains(&a.name) {
+                already.push(a.name.clone());
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    if !already.is_empty() {
+        log::info!(
+            "python: {} secret(s) asked for were already granted in this project",
+            already.len()
+        );
+    }
+    let already_text = if already.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "{} already granted to the agent in this project. ",
+            crate::agent::card_note::quoted(&already)
+        )
+    };
+    if asks.is_empty() {
+        return Ok(json!({ "asked": names, "answer": already_text, "ok": true }));
+    }
     let rows: Vec<SecretRow> = asks
         .into_iter()
         .map(|a| SecretRow {
@@ -164,15 +199,19 @@ async fn ask(call: Call) -> Result<Value, IpcError> {
             hint: a.hint,
         })
         .collect();
+    // what the card asks for: the pending answer names only these, never the already-granted
+    let pending: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
     let waiter = chat
         .ask_secrets(&rows)
         .map_err(|m| IpcError::new(ErrorCode::NotFound, m))?;
     Ok(match waiter.wait(chat.card_wait()).await {
         Waited::Answered(CardAnswer::Said { text, ok }) => {
-            json!({ "asked": names, "answer": text, "ok": ok })
+            json!({ "asked": names, "answer": format!("{already_text}{text}"), "ok": ok })
         }
         // a request card has no approval: its close is always a line
-        Waited::Answered(CardAnswer::Approved) | Waited::StillWaiting => json!({ "asked": names }),
+        Waited::Answered(CardAnswer::Approved) | Waited::StillWaiting => {
+            json!({ "asked": pending })
+        }
     })
 }
 

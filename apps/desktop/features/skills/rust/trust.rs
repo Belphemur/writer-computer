@@ -27,13 +27,13 @@
 //! card, confirmed in a native dialog, remembers it (ADR 2026-12-08). What is remembered is the
 //! same hash of the skill's files as above, never the run's arguments or files. It is honoured on
 //! every route, the shell's included (ADR 2026-12-09, which reverses D4's "no standing approval on
-//! the shell" for skills at the maintainer's choice). On the shell the card also offers "Allow for
-//! this chat": the same record, held in memory by the chat's session until it ends, never stored.
+//! the shell" for skills at the maintainer's choice). On every route the card also offers "Allow for
+//! this chat": the same record, held in memory by the chat's session until it ends, never stored
+//! (ADR 2026-12-13, which extends ADR 2026-12-09's shell-only chat allowance to the agent routes).
 
 use super::run_allow::{self, Allowances};
 use super::write::listed;
 use crate::agent::skills::{DiskSkill, AGENTS_DIR};
-use crate::ipc::ToolRoute;
 use crate::plugin_secrets::SkillRun;
 use crate::skills_run::{self, Manifest};
 use serde::Serialize;
@@ -77,9 +77,6 @@ pub struct RunCard {
     /// Approving the card can be remembered for the skill's current files (the native dialog asks):
     /// "Allow once" is its alternative. The name is the wire's, from when it was a tick.
     pub always: bool,
-    /// The call came by the agent's shell: the card also offers "Allow for this chat" and says
-    /// that programs the shell starts can use what is allowed (ADR 2026-12-09).
-    pub shell: bool,
     /// What the card offers to remember is for the chat only, never for the project: the run reads
     /// the whole vault and can send it out (ADR 2026-12-11, 6). The keychain is not offered or used.
     pub chat_only: bool,
@@ -89,10 +86,9 @@ impl RunCard {
     /// A remembered approval is offered for a skill that uses secrets or folders of the home
     /// folder and whose files can be hashed whole, on every route. An unapproved or changed
     /// no-secret skill has nothing to choose: approving the card is what trusts it.
-    pub fn new(reason: CardReason, route: ToolRoute, content: Option<&str>) -> RunCard {
+    pub fn new(reason: CardReason, content: Option<&str>) -> RunCard {
         RunCard {
             always: reason.guarded() && content.is_some(),
-            shell: route == ToolRoute::Shell,
             chat_only: false,
             reason,
         }
@@ -103,9 +99,10 @@ impl RunCard {
         RunCard { chat_only, ..self }
     }
 
-    /// The card offers "Allow for this chat" (a guarded run that came by the shell).
+    /// The card offers "Allow for this chat": the same remembered approval as the project's,
+    /// held by the chat instead of the keychain, on every route (ADR 2026-12-13).
     pub fn for_chat(&self) -> bool {
-        self.always && self.shell
+        self.always
     }
 }
 
@@ -418,6 +415,12 @@ impl Jobs {
             let _ = tx.send(job);
         }
     }
+
+    /// The feature stopped: the queue reaches no thread (the sender goes, like the claude
+    /// folder queue's), instead of sitting in app state until exit feeding a dead channel.
+    pub fn stop(&self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
 }
 
 /// The body of the trust thread: runs each job until every sender is dropped or `cancelled`.
@@ -584,22 +587,19 @@ mod tests {
     }
 
     #[test]
-    fn approving_is_offered_as_remembered_on_every_route_and_for_the_chat_on_the_shell() {
+    fn approving_is_offered_as_remembered_and_for_the_chat_on_every_route() {
         let secrets = CardReason::Secrets {
             names: names(&["A"]),
         };
-        for route in [ToolRoute::Agent, ToolRoute::Shell] {
-            assert!(RunCard::new(secrets.clone(), route, Some("h")).always);
-            assert!(RunCard::new(CardReason::Folders, route, Some("h")).always);
-            assert!(!RunCard::new(secrets.clone(), route, None).always);
-            for r in [CardReason::Changed, CardReason::Unapproved] {
-                let card = RunCard::new(r, route, Some("h"));
-                assert!(!card.always && !card.for_chat());
-            }
+        assert!(RunCard::new(secrets.clone(), Some("h")).always);
+        assert!(RunCard::new(CardReason::Folders, Some("h")).always);
+        assert!(!RunCard::new(secrets.clone(), None).always);
+        for r in [CardReason::Changed, CardReason::Unapproved] {
+            let card = RunCard::new(r, Some("h"));
+            assert!(!card.always && !card.for_chat());
         }
-        assert!(RunCard::new(secrets.clone(), ToolRoute::Shell, Some("h")).for_chat());
-        assert!(!RunCard::new(secrets.clone(), ToolRoute::Agent, Some("h")).for_chat());
-        assert!(!RunCard::new(secrets, ToolRoute::Shell, None).for_chat());
+        assert!(RunCard::new(secrets.clone(), Some("h")).for_chat());
+        assert!(!RunCard::new(secrets, None).for_chat());
     }
 
     #[test]

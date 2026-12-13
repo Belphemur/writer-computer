@@ -400,10 +400,12 @@ async function publishAur({ tag, repo, token, key }) {
           "public half is on the aur.archlinux.org account that owns writer-bin (docs/releasing.md).",
       );
     }
-    copyFileSync(PKGBUILD, join(aur, "PKGBUILD"));
-    copyFileSync(join(work, ".SRCINFO"), join(aur, ".SRCINFO"));
+    // the downgrade check reads the AUR's recipe as cloned, before ours overwrites it
+    // (after the copy it would compare the new version with itself and never refuse)
     const cloned = join(aur, "PKGBUILD");
     noDowngrade(existsSync(cloned) ? readFileSync(cloned, "utf8") : "", version);
+    copyFileSync(PKGBUILD, join(aur, "PKGBUILD"));
+    copyFileSync(join(work, ".SRCINFO"), join(aur, ".SRCINFO"));
     if (!execFileSync("git", ["status", "--porcelain"], { cwd: aur, encoding: "utf8" }).trim()) {
       console.log(`writer-bin ${version}-1 is already on the AUR.`);
       return;

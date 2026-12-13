@@ -314,6 +314,12 @@ function PendingReview({
   const [stored, setStored] = useState<ReadonlySet<string>>(new Set());
   // the user refuses the network a skill write asks for: the skill is written without it
   const [refuseNetwork, setRefuseNetwork] = useState(false);
+  // a run's details start open when a file carries hidden characters, so the warning on the
+  // card is always seen before approving (the spoiler is the user's to close after that)
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  useEffect(() => {
+    if (preview?.files.some((f) => hasHidden(f.text))) setDetailsOpen(true);
+  }, [preview]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -418,49 +424,11 @@ function PendingReview({
   if (!preview) return null;
   const run = preview.kind === "run";
   const card = preview.run;
-  return (
-    <div
-      data-skill-card
-      role="group"
-      aria-label="Review"
-      className={`${pinned ? "" : "ml-8 "}mt-1 space-y-2 rounded-xl border border-[var(--agent-warn)] bg-[var(--surface-card)] p-3 text-[12.5px]`}
-    >
-      {agentWaiting && <AgentWaiting />}
-      <div className="flex flex-wrap items-center gap-1.5">
-        {card ? (
-          <strong data-skill-card-reason className="font-medium">
-            <Reason name={preview.name} reason={card.reason} />
-          </strong>
-        ) : (
-          <strong className="font-medium">
-            {TITLE[preview.kind] ?? "Skill"} <span className="font-mono">{preview.name}</span>
-          </strong>
-        )}
-        <span className="rounded-full bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)]">
-          {preview.place === "vault" ? "Vault" : `Project · ${preview.place}`}
-        </span>
-        {run && preview.online && (
-          <span className="rounded-full bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)]">
-            Uses the network
-          </span>
-        )}
-        {preview.userWritten && (
-          <span className="rounded-full bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)]">
-            You wrote this skill
-          </span>
-        )}
-      </div>
-      {run && preview.online && preview.onlineBlocked && (
-        <p data-skill-network-blocked className="text-[11.5px] text-[var(--text-muted)]">
-          {preview.onlineBlocked}
-        </p>
-      )}
-      {run && preview.args.length > 0 && (
-        <div>
-          <div className="mb-0.5 text-[11.5px] text-[var(--text-muted)]">Arguments</div>
-          <pre className={PRE}>{preview.args.join(" ")}</pre>
-        </div>
-      )}
+  // a run's card leads with the skill's name and its arguments; the reads, the folder rows,
+  // the skill's files and its secrets are the details behind the spoiler (a write's card
+  // shows its diff where it is: the diff is the review)
+  const detailSections = (
+    <>
       {run && preview.reads.length > 0 && (
         <div data-skill-reads>
           <div className="mb-0.5 text-[11.5px] text-[var(--text-muted)]">Reads</div>
@@ -503,9 +471,74 @@ function PendingReview({
           </p>
         </div>
       )}
-      {card?.always && !card.chatOnly && !card.shell && (
+    </>
+  );
+  return (
+    <div
+      data-skill-card
+      role="group"
+      aria-label="Review"
+      className={`${pinned ? "" : "ml-8 "}mt-1 space-y-2 rounded-xl border border-[var(--agent-warn)] bg-[var(--surface-card)] p-3 text-[12.5px]`}
+    >
+      {agentWaiting && <AgentWaiting />}
+      <div className="flex flex-wrap items-center gap-1.5">
+        {card ? (
+          <strong data-skill-card-reason className="font-medium">
+            <Reason name={preview.name} reason={card.reason} />
+          </strong>
+        ) : (
+          <strong className="font-medium">
+            {TITLE[preview.kind] ?? "Skill"} <span className="font-mono">{preview.name}</span>
+          </strong>
+        )}
+        <span className="rounded-full bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)]">
+          {preview.place === "vault" ? "Vault" : `Project · ${preview.place}`}
+        </span>
+        {run && preview.online && (
+          <span className="rounded-full bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)]">
+            Uses the network
+          </span>
+        )}
+        {preview.userWritten && (
+          <span className="rounded-full bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)]">
+            You wrote this skill
+          </span>
+        )}
+      </div>
+      {run && preview.online && preview.onlineBlocked && (
+        <p data-skill-network-blocked className="text-[11.5px] text-[var(--text-muted)]">
+          {preview.onlineBlocked}
+        </p>
+      )}
+      {run && preview.args.length > 0 && (
+        <div>
+          <div className="mb-0.5 text-[11.5px] text-[var(--text-muted)]">Arguments</div>
+          <pre className={PRE}>{preview.args.map((a) => JSON.stringify(a)).join("\n")}</pre>
+        </div>
+      )}
+      {run ? (
+        <details
+          data-skill-card-details
+          className="[&>summary]:cursor-pointer"
+          open={detailsOpen}
+          onToggle={(e) => setDetailsOpen(e.currentTarget.open)}
+        >
+          <summary className="text-[11.5px] text-[var(--text-muted)]">
+            Details
+            {preview.secrets.length > 0
+              ? " · secrets and folders this skill uses, and its files"
+              : " · folders this skill uses, and its files"}
+          </summary>
+          <div className="mt-2 space-y-2">{detailSections}</div>
+        </details>
+      ) : (
+        detailSections
+      )}
+      {card?.always && (
         <p data-skill-remember-hint className="text-[11.5px] text-[var(--text-muted)]">
-          Approve remembers this skill until its files change. Allow once doesn't.
+          {card.chatOnly
+            ? "Allow for this chat remembers this skill until its files change or the chat ends."
+            : "Allow for this chat or this project remembers this skill until its files change."}
         </p>
       )}
       {error && (
@@ -514,8 +547,8 @@ function PendingReview({
         </p>
       )}
       <div className="flex gap-2">
-        {card?.shell && card.always ? (
-          // the shell: Approve is this run only; the rest is remembered, and says who can use it
+        {card?.always ? (
+          // every route: Approve is this run only; the rest is remembered, and says who can use it
           <SplitButton
             data-skill-approve-split
             label="Approve"
@@ -542,28 +575,14 @@ function PendingReview({
             ]}
           />
         ) : (
-          <>
-            <button
-              type="button"
-              disabled={busy}
-              // on a card that offers it, approving remembers the skill (the native dialog asks)
-              onClick={() => void answer(true, card?.always && !card.chatOnly ? "project" : "once")}
-              className={APPROVE}
-            >
-              Approve
-            </button>
-            {card?.always && !card.chatOnly && (
-              <button
-                type="button"
-                data-skill-allow-once
-                disabled={busy}
-                onClick={() => void answer(true)}
-                className="rounded-md px-2.5 py-1 text-[var(--text-muted)]"
-              >
-                Allow once
-              </button>
-            )}
-          </>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void answer(true)}
+            className={APPROVE}
+          >
+            Approve
+          </button>
         )}
         <button
           type="button"

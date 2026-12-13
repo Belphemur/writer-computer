@@ -141,7 +141,6 @@ fn with_env<T>(
     app: &App,
     layered: bool,
     chat: &str,
-    route: crate::ipc::ToolRoute,
     project: &Path,
     handle: &dyn ChatHandle,
     owner: bool,
@@ -160,7 +159,6 @@ fn with_env<T>(
         allow: app.allow.as_ref(),
         reviews: review::global(),
         chat,
-        route,
         project,
         prompt: &|| handle.count_secret_prompt(),
         chat_run: &|key| handle.skill_chat_allowance(key),
@@ -246,13 +244,13 @@ fn review_of(outcome: &Outcome) -> Option<&str> {
 /// during the wait, the write happens in this same call and its outcome is the answer.
 async fn write_waiting(call: Call) -> Result<Value, IpcError> {
     // resolved once: a plugin call is spent by the check
-    let (handle, route) = call.chat_routed()?;
+    let (handle, _) = call.chat_routed()?;
     let tool_call = call.tool_call_id()?;
     let root = call.vault()?.root.clone();
     let call = Arc::new(call);
     let pass = |owner: bool| {
         let (call, handle) = (Arc::clone(&call), Arc::clone(&handle));
-        off_thread(move || write(&call, &handle, route, owner))
+        off_thread(move || write(&call, &handle, owner))
     };
     let first = match pass(false).await {
         // a call that waited holds this approval and writes it: this one is told so
@@ -284,8 +282,7 @@ async fn write_waiting(call: Call) -> Result<Value, IpcError> {
                 Some((waiter, review::PENDING_TTL)),
                 || {},
                 move || async move {
-                    let wrote =
-                        off_thread(move || write(&call, &handle_for_write, route, true)).await;
+                    let wrote = off_thread(move || write(&call, &handle_for_write, true)).await;
                     late_write_text(&tool, &name, wrote)
                 },
             );
@@ -307,12 +304,7 @@ fn write_arg_names() -> Vec<&'static str> {
     [&["chat", "tool"][..], super::cli::WRITE_KEYS].concat()
 }
 
-fn write(
-    call: &Call,
-    handle: &Arc<dyn ChatHandle>,
-    route: crate::ipc::ToolRoute,
-    owner: bool,
-) -> Result<Outcome, IpcError> {
+fn write(call: &Call, handle: &Arc<dyn ChatHandle>, owner: bool) -> Result<Outcome, IpcError> {
     let args = args_of(call, &write_arg_names())?;
     let tool = args
         .get("tool")
@@ -330,7 +322,6 @@ fn write(
         &app,
         layered,
         &chat,
-        route,
         &project,
         handle.as_ref(),
         owner,
@@ -382,7 +373,6 @@ pub(crate) async fn run_checked(
             project.clone(),
             run.clone(),
             Arc::clone(&handle),
-            route,
             owner,
         )
     };
@@ -413,7 +403,7 @@ pub(crate) async fn run_checked(
                                 (host.clone(), root.clone(), project.clone(), run.clone());
                             let (app, chat) = (Arc::clone(&app), Arc::clone(&handle));
                             crate::ipc::finish_later(&handle, None, || {}, move || {
-                                late_run_text(host, app, root, project, run, chat, route)
+                                late_run_text(host, app, root, project, run, chat)
                             });
                             return Ok(said(
                                 true,
@@ -433,7 +423,7 @@ pub(crate) async fn run_checked(
                             &handle,
                             Some((waiter, review::PENDING_TTL)),
                 || {},
-                            move || late_run_text(host, app, root, project, run, chat, route),
+                            move || late_run_text(host, app, root, project, run, chat),
                         );
                     }
                 }
@@ -465,7 +455,6 @@ async fn decide_run(
     project: PathBuf,
     run: RunArgs,
     handle: Arc<dyn ChatHandle>,
-    route: crate::ipc::ToolRoute,
     owner: bool,
 ) -> Result<RunDecision, IpcError> {
     off_thread(move || {
@@ -474,7 +463,6 @@ async fn decide_run(
             &app,
             layered,
             &handle.id(),
-            route,
             &project,
             handle.as_ref(),
             owner,
@@ -494,10 +482,9 @@ async fn late_run_text(
     project: PathBuf,
     run: RunArgs,
     handle: Arc<dyn ChatHandle>,
-    route: crate::ipc::ToolRoute,
 ) -> String {
     let skill = run.skill.clone();
-    let ran = match decide_run(host.clone(), app, root.clone(), project.clone(), run, handle.clone(), route, true).await {
+    let ran = match decide_run(host.clone(), app, root.clone(), project.clone(), run, handle.clone(), true).await {
         Ok(RunDecision::Approved(approved)) => execute(&host, root, project, *approved, Some(handle)).await,
         Ok(RunDecision::Review(_)) => {
             return format!(

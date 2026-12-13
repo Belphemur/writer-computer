@@ -496,7 +496,7 @@ export type ReviewAnswer = {
 	 */
 	always: boolean,
 	/**
-	 *  "Allow for this chat" on a run's card that came by the shell (ADR 2026-12-09): the approval
+	 *  "Allow for this chat" on a run's card, on every route (ADR 2026-12-13): the approval
 	 *  is held in memory by the chat's session until it ends, never stored (the native dialog
 	 *  asks). Ignored when the card did not offer it, and when `always` is set.
 	 */
@@ -554,11 +554,6 @@ export type RunCard = {
 	 *  "Allow once" is its alternative. The name is the wire's, from when it was a tick.
 	 */
 	always: boolean,
-	/**
-	 *  The call came by the agent's shell: the card also offers "Allow for this chat" and says
-	 *  that programs the shell starts can use what is allowed (ADR 2026-12-09).
-	 */
-	shell: boolean,
 	/**
 	 *  What the card offers to remember is for the chat only, never for the project: the run reads
 	 *  the whole vault and can send it out (ADR 2026-12-11, 6). The keychain is not offered or used.
