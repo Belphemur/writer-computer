@@ -1609,6 +1609,44 @@ mod secrets {
         assert_eq!(out["asked"], json!(["JIRA_TOKEN", "NEW_KEY"]));
     }
 
+    #[test]
+    fn the_cli_forwards_an_ask_in_the_form_the_model_used() {
+        // the plugin-call digest is recomputed from the socket request and compared with the
+        // digest of the tool input the stream showed: forwarding must not rewrite the form
+        // (a name-form ask rewritten to the secrets list never matched and was refused)
+        let cmd = ipc::COMMANDS.iter().find(|c| c.name == ipc::ASK).unwrap();
+        let cases = [
+            (
+                vec![("name", "K"), ("reason", "r"), ("hint", "h")],
+                json!({"name": "K", "reason": "r", "hint": "h"}),
+            ),
+            (
+                vec![("secrets", r#"[{"name":"K","reason":"r"}]"#)],
+                json!({"secrets": r#"[{"name":"K","reason":"r"}]"#}),
+            ),
+        ];
+        for (params, model_input) in cases {
+            let args = crate::cli::args::Args::new(params, vec![]);
+            let asks = super::asks::parse(
+                args.get("secrets"),
+                args.get("name"),
+                args.get("reason"),
+                args.get("hint"),
+            )
+            .unwrap();
+            let forwarded = cli::forward_ask(&args, &asks);
+            let req = crate::ipc::call_digest::digest_of_request(cmd, &forwarded).unwrap();
+            let stream =
+                crate::ipc::call_digest::digest_of_tool_input("ask_user_for_secret", &model_input)
+                    .unwrap();
+            assert_eq!(req.0, "ask_user_for_secret");
+            assert_eq!(
+                req.1, stream,
+                "forwarded form digests as the model input did"
+            );
+        }
+    }
+
     /// No thread is held per waiting call: two hundred calls wait on a runtime of ONE thread (a
     /// blocked thread each would never let the others start), and all finish on their answers.
     #[test]
