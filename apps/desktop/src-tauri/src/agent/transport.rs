@@ -341,6 +341,7 @@ pub trait Transport: Send + Sync {
         &'a self,
         _session: &'a str,
         _call: &'a str,
+        _tool: Option<&'a str>,
     ) -> crate::ipc::BoxFuture<'a, ()> {
         Box::pin(async {})
     }

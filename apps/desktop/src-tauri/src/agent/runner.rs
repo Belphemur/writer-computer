@@ -1872,8 +1872,9 @@ impl Session {
         &'a self,
         session: &'a str,
         call: &'a str,
+        tool: Option<&'a str>,
     ) -> crate::ipc::BoxFuture<'a, ()> {
-        self.transport.plugin_call_ready(session, call)
+        self.transport.plugin_call_ready(session, call, tool)
     }
 
     /// Is the Writer server still given the benefit of the doubt (`init` said pending)? A shell

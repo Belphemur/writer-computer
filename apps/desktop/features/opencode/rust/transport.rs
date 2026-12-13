@@ -501,8 +501,9 @@ impl Transport for OpencodeTransport {
         &'a self,
         session: &'a str,
         call: &'a str,
+        tool: Option<&'a str>,
     ) -> crate::ipc::BoxFuture<'a, ()> {
-        Box::pin(self.inner.server.plugin_call_ready(session, call))
+        Box::pin(self.inner.server.plugin_call_ready(session, call, tool))
     }
 
     /// UNMEASURED (the probe of the real server has not been run): the plugin's `writer tool` may
