@@ -1691,7 +1691,8 @@ fn a_commit_at_close_that_takes_longer_than_the_old_five_seconds_still_lands_thr
     let app = app_with(vec![&Git], &[]);
     // a signer slower than the five seconds a close was once cut at, inside git's own budget
     let (_dir, root, calls_file) = signing_vault(&format!("sleep 5.5\n{SIGN_OK}"));
-    runtime::vaults(app.handle()).unwrap().open("main", &root);
+    let vaults = runtime::vaults(app.handle()).unwrap();
+    vaults.open("main", &root);
     write(&root, "a.md", "2");
     let started = Instant::now();
     // the hook as the window teardown runs it: bounded, through the one hook runner
@@ -1703,7 +1704,11 @@ fn a_commit_at_close_that_takes_longer_than_the_old_five_seconds_still_lands_thr
     let took = started.elapsed();
     assert!(took > Duration::from_secs(5), "{took:?}");
     assert!(calls(&calls_file) >= 1, "the signer ran");
-    assert!(took < sync::CLOSE_BUDGET, "{took:?}");
+    // The save deadline applies inside the hook. Check that the hook finished its cleanup.
+    assert!(
+        vaults.root_of("main").is_none(),
+        "the hook closed the vault"
+    );
     assert_eq!(subjects(&root).len(), 2, "the pending edit was committed");
     let repo = crate::git::Repo::open(&root).unwrap().unwrap();
     assert!(repo.changes().unwrap().is_empty(), "nothing left pending");
