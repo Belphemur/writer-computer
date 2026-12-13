@@ -128,23 +128,6 @@ pub fn parse(
     Ok(asks)
 }
 
-/// The asks as the one JSON text the `writer` process hands the app (and the app reads back with
-/// [`parse`]).
-pub fn to_json(asks: &[Ask]) -> String {
-    serde_json::Value::Array(
-        asks.iter()
-            .map(|a| {
-                let mut o = serde_json::json!({ "name": a.name, "reason": a.reason });
-                if let Some(h) = &a.hint {
-                    o["hint"] = serde_json::json!(h);
-                }
-                o
-            })
-            .collect(),
-    )
-    .to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn the_json_the_cli_hands_over_parses_back_to_the_same_asks() {
+    fn the_secrets_json_parses_back_to_the_same_asks() {
         let asks = vec![
             Ask {
                 name: "A_KEY".into(),
@@ -245,6 +228,7 @@ mod tests {
                 hint: None,
             },
         ];
-        assert_eq!(p(Some(&to_json(&asks))).unwrap(), asks);
+        let text = r#"[{"name":"A_KEY","reason":"why","hint":"where"},{"name":"B_KEY","reason":"because"}]"#;
+        assert_eq!(p(Some(text)).unwrap(), asks);
     }
 }
