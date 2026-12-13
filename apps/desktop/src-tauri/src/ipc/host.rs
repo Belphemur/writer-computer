@@ -77,9 +77,16 @@ pub trait Host: Send + Sync + 'static {
     }
     /// Waits for the plugin call `call` of `session` to show in its backend's stream (see
     /// [`ChatHandle::plugin_call_ready`]); nothing for a session of no live chat.
-    fn wait_plugin_call<'a>(&'a self, session: &'a str, call: &'a str) -> BoxFuture<'a, ()> {
+    fn wait_plugin_call<'a>(
+        &'a self,
+        session: &'a str,
+        call: &'a str,
+        presented: Option<(&'a str, &'a str)>,
+    ) -> BoxFuture<'a, ()> {
         match self.chat_for_session(session) {
-            Some(chat) => Box::pin(async move { chat.plugin_call_ready(session, call).await }),
+            Some(chat) => {
+                Box::pin(async move { chat.plugin_call_ready(session, call, presented).await })
+            }
             None => Box::pin(async {}),
         }
     }
@@ -242,7 +249,12 @@ pub trait ChatHandle: Send + Sync {
     /// Waits, without blocking a thread, for the backend's event stream to show the plugin call
     /// (its part, its input, its permission answered), for at most a moment. Decides nothing:
     /// [`ChatHandle::serve_plugin_call`] does. The default has nothing to wait for.
-    fn plugin_call_ready<'a>(&'a self, _session: &'a str, _call: &'a str) -> BoxFuture<'a, ()> {
+    fn plugin_call_ready<'a>(
+        &'a self,
+        _session: &'a str,
+        _call: &'a str,
+        _presented: Option<(&'a str, &'a str)>,
+    ) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
     /// How many levels below the backend process the agent's own tool process may sit: 1 (a direct

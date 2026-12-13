@@ -162,7 +162,17 @@ async fn run(shared: &Shared, admitted: Admitted, peer: Option<PeerId>) -> Resul
         request.args.get(super::SESSION_ARG).and_then(Value::as_str),
         request.args.get(super::CALL_ARG).and_then(Value::as_str),
     ) {
-        shared.host.wait_plugin_call(session, call).await;
+        let presented = super::call_digest::digest_of_request(command, &request.args);
+        shared
+            .host
+            .wait_plugin_call(
+                session,
+                call,
+                presented
+                    .as_ref()
+                    .map(|(tool, digest)| (*tool, digest.as_str())),
+            )
+            .await;
     }
     let call = Call {
         host: shared.host.clone(),

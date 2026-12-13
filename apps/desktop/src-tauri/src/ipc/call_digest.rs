@@ -81,13 +81,25 @@ fn scalar_text(v: &Value) -> Option<String> {
 /// The digest of the tool of `binding` with the argument text of each of its `keys` that `field`
 /// gives, as the binding's own `normalize` leaves it.
 fn digest_of(binding: &ToolBinding, field: impl Fn(&str) -> Option<String>) -> String {
-    let mut fields = Map::new();
+    let mut texts = std::collections::BTreeMap::new();
     for key in binding.keys {
         if let Some(text) = field(key) {
-            fields.insert((*key).into(), Value::String((binding.normalize)(key, text)));
+            texts.insert((*key).to_string(), text);
         }
     }
-    call_digest(binding.tool, &Value::Object(fields))
+    let value = match binding.canonical {
+        Some(canonical) => canonical(&texts),
+        None => Value::Object(
+            texts
+                .into_iter()
+                .map(|(k, v)| {
+                    let v = (binding.normalize)(&k, v);
+                    (k, Value::String(v))
+                })
+                .collect(),
+        ),
+    };
+    call_digest(binding.tool, &value)
 }
 
 /// The digest of the call the model asked for: the `input` of the tool part the app's own event
@@ -147,6 +159,7 @@ mod tests {
             selector: None,
             keys: &["code", "timeout", "names"],
             normalize: sorted_names,
+            canonical: None,
         }],
         ..IpcCommand::core("test:run", VaultRule::Optional, |_| {
             boxed(async { Ok(Value::Null) })
@@ -159,12 +172,14 @@ mod tests {
                 selector: Some("demo_create"),
                 keys: &["name"],
                 normalize: identity,
+                canonical: None,
             },
             ToolBinding {
                 tool: "demo_update",
                 selector: Some("demo_update"),
                 keys: &["name"],
                 normalize: identity,
+                canonical: None,
             },
         ],
         ..IpcCommand::core("test:write", VaultRule::Optional, |_| {

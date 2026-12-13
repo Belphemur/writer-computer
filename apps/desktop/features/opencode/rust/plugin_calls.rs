@@ -26,8 +26,14 @@
 //! runs while one of the session's plugin calls runs could present that call's id, but it must
 //! learn the id and the exact input, and it must win the race against the plugin's own call, which
 //! is then refused.
+//! An inner row the stream never carried an input for (a tool with no arguments, whose entry
+//! omits input) binds only an argument-free call, only as its tool's one unserved row
+//! in the session, and never once finished: still one use, still permission-bound, still
+//! never over a carried digest. An inner row the stream never carried an input for (a tool with no
+//! arguments, whose entry omits input) binds only as its tool's one unserved row in the
+//! session: still one use, still permission-bound, still never over a carried digest.
 
-use crate::ipc::call_digest::digest_of_tool_input;
+use crate::ipc::call_digest::{call_digest, digest_of_tool_input};
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -111,6 +117,15 @@ fn track_inner(
             continue;
         }
         let key = (session.to_string(), format!("{exec}:{n}"));
+        // a finished inner call is no longer running: its row goes, so it can neither
+        // authorize a later request nor make a live row ambiguous in the fallback below
+        if matches!(
+            entry.get("status").and_then(Value::as_str),
+            Some("completed" | "error" | "failed"),
+        ) {
+            running.remove(&key);
+            continue;
+        }
         let digest = entry
             .get("input")
             .and_then(|input| digest_of_tool_input(tool, input));
@@ -267,9 +282,37 @@ impl PluginCalls {
         self.changed.notify_waiters();
     }
 
+    /// When the stream omits an empty input, an argument-free call can bind to the
+    /// session's only unserved inner row for the tool. Count rows awaiting permission
+    /// and rows with a carried digest too, so we never guess between candidates.
+    fn argument_free_fallback<'a>(
+        running: &'a HashMap<(String, String), Entry>,
+        session: &str,
+        tool: &str,
+        digest: &str,
+    ) -> Option<&'a String> {
+        if digest != call_digest(tool, &serde_json::json!({})) {
+            return None;
+        }
+        let mut only = None;
+        for ((sess, eid), e) in running {
+            if sess != session || e.served || e.tool != tool || !eid.contains(':') {
+                continue;
+            }
+            if only.is_some()
+                || e.digest.is_some()
+                || !matches!(e.permission, Permission::None | Permission::Allowed)
+            {
+                return None;
+            }
+            only = Some(eid);
+        }
+        only
+    }
+
     /// Is the call's part known and complete enough to decide (its input seen, no permission
     /// waiting)? Only then is waiting over: the answer is final yes or no.
-    fn settled(&self, session: &str, call: &str) -> bool {
+    fn settled(&self, session: &str, call: &str, presented: Option<(&str, &str)>) -> bool {
         let running = self.running.lock();
         if let Some(e) = running.get(&(session.to_string(), call.to_string())) {
             return e.digest.is_some() && e.permission != Permission::Asked;
@@ -286,7 +329,12 @@ impl PluginCalls {
                 any = true;
             }
         }
-        any
+        if any {
+            return true;
+        }
+        presented.is_some_and(|(tool, digest)| {
+            Self::argument_free_fallback(&running, session, tool, digest).is_some()
+        })
     }
 
     /// Serves the call once: `true` when it is running in `session` as the tool `tool` with the
@@ -332,28 +380,33 @@ impl PluginCalls {
             }
             found = Some(eid.clone());
         }
-        match found {
-            Some(eid) => match running.get_mut(&(session.to_string(), eid)) {
-                Some(e) => {
-                    e.served = true;
-                    true
-                }
-                None => false,
-            },
+        let found = found
+            .or_else(|| Self::argument_free_fallback(&running, session, tool, digest).cloned());
+        match found.and_then(|eid| running.get_mut(&(session.to_string(), eid))) {
+            Some(e) => {
+                e.served = true;
+                true
+            }
             None => false,
         }
     }
 
     /// Waits, without blocking a thread, until the call is settled (see [`Self::settled`]) or
     /// `wait` has passed. It decides nothing: [`Self::serve`] does, once.
-    pub async fn ready(&self, session: &str, call: &str, wait: Duration) {
+    pub async fn ready(
+        &self,
+        session: &str,
+        call: &str,
+        presented: Option<(&str, &str)>,
+        wait: Duration,
+    ) {
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             // registered before the check, so a frame between them is not lost
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.settled(session, call) {
+            if self.settled(session, call, presented) {
                 return;
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -665,6 +718,88 @@ mod tests {
         assert!(p.serve("ses_b", "call-2", "skill_run", &dx()));
     }
 
+    /// An inner row whose entry carries no input (list_secrets: the stream omits an empty
+    /// input) binds by elimination - exactly one unserved row for the tool in the session -
+    /// but only an argument-free call: presented arguments are never verified by a
+    /// digest-less row, a parallel row makes the match ambiguous, and a finished row is gone.
+    #[test]
+    fn an_inner_row_without_an_input_binds_when_it_is_the_only_candidate() {
+        let p = PluginCalls::default();
+        p.observe(
+            "session.tool.progress",
+            &json!({"sessionID": "ses_a", "id": "call-exec", "metadata": {"toolCalls": [
+                {"tool": "writer.list_secrets", "status": "running"},
+            ]}}),
+        );
+        let d = call_digest("list_secrets", &json!({}));
+        assert!(p.settled("ses_a", "presented-id", Some(("list_secrets", &d))));
+        assert!(p.serve("ses_a", "presented-id", "list_secrets", &d));
+        assert!(
+            !p.serve("ses_a", "presented-id", "list_secrets", &d),
+            "one use"
+        );
+        // two digest-less candidates for one tool: never guess
+        let p = PluginCalls::default();
+        p.observe(
+            "session.tool.progress",
+            &json!({"sessionID": "ses_a", "id": "call-exec", "metadata": {"toolCalls": [
+                {"tool": "writer.list_secrets", "status": "running"},
+                {"tool": "writer.list_secrets", "status": "running"},
+            ]}}),
+        );
+        assert!(!p.serve("ses_a", "presented-id", "list_secrets", &d));
+        // a digest-less row never binds a call that carries arguments
+        let p = PluginCalls::default();
+        p.observe(
+            "session.tool.progress",
+            &json!({"sessionID": "ses_a", "id": "call-exec", "metadata": {"toolCalls": [
+                {"tool": "writer.skill_run", "status": "running"},
+            ]}}),
+        );
+        assert!(!p.serve(
+            "ses_a",
+            "presented-id",
+            "skill_run",
+            &call_digest("skill_run", &json!({"skill": "demo"})),
+        ));
+        // a finished row is gone: terminal metadata drops it, served or not
+        let p = PluginCalls::default();
+        p.observe(
+            "session.tool.progress",
+            &json!({"sessionID": "ses_a", "id": "call-exec", "metadata": {"toolCalls": [
+                {"tool": "writer.list_secrets", "status": "error"},
+            ]}}),
+        );
+        assert!(!p.serve("ses_a", "presented-id", "list_secrets", &d));
+    }
+
+    #[tokio::test]
+    async fn arguments_keep_a_call_waiting_past_an_unrelated_row_without_input() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let p = PluginCalls::default();
+        p.observe(
+            "session.tool.progress",
+            &json!({"sessionID": "ses_a", "id": "call-exec", "metadata": {"toolCalls": [
+                {"tool": "writer.skill_run", "status": "running"},
+            ]}}),
+        );
+        let d = dx();
+        let mut ready = std::pin::pin!(p.ready(
+            "ses_a",
+            "presented-id",
+            Some(("skill_run", &d)),
+            Duration::from_secs(5),
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(ready.as_mut().poll(&mut cx).is_pending());
+
+        running(&p, "ses_a", "presented-id");
+        assert!(ready.as_mut().poll(&mut cx).is_ready());
+        assert!(p.serve("ses_a", "presented-id", "skill_run", &d));
+    }
+
     #[tokio::test]
     async fn a_call_the_stream_has_not_shown_yet_is_waited_for() {
         let p = std::sync::Arc::new(PluginCalls::default());
@@ -673,11 +808,23 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(80)).await;
             running(&late, "ses_a", "call-1");
         });
-        p.ready("ses_a", "call-1", Duration::from_secs(5)).await;
+        p.ready(
+            "ses_a",
+            "call-1",
+            Some(("skill_run", &dx())),
+            Duration::from_secs(5),
+        )
+        .await;
         assert!(p.serve("ses_a", "call-1", "skill_run", &dx()));
         // never shown: the wait ends at the deadline and serves nothing
         let begun = Instant::now();
-        p.ready("ses_a", "call-x", Duration::from_millis(60)).await;
+        p.ready(
+            "ses_a",
+            "call-x",
+            Some(("skill_run", &dx())),
+            Duration::from_millis(60),
+        )
+        .await;
         assert!(begun.elapsed() >= Duration::from_millis(50));
         assert!(!p.serve("ses_a", "call-x", "skill_run", &dx()));
     }
@@ -691,13 +838,24 @@ mod tests {
         let waiting = std::sync::Arc::clone(&p);
         let slow = tokio::spawn(async move {
             waiting
-                .ready("ses_b", "never", Duration::from_secs(2))
+                .ready(
+                    "ses_b",
+                    "never",
+                    Some(("skill_run", &dx())),
+                    Duration::from_secs(2),
+                )
                 .await;
         });
         let begun = Instant::now();
         // let the waiting task start, then run the ready call
         tokio::task::yield_now().await;
-        p.ready("ses_ok", "call-ok", Duration::from_secs(2)).await;
+        p.ready(
+            "ses_ok",
+            "call-ok",
+            Some(("skill_run", &dx())),
+            Duration::from_secs(2),
+        )
+        .await;
         assert!(p.serve("ses_ok", "call-ok", "skill_run", &dx()));
         assert!(
             begun.elapsed() < Duration::from_millis(500),

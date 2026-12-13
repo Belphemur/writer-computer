@@ -252,6 +252,9 @@ pub struct IpcCommand {
     pub run: Handler,
 }
 
+/// How a tool's argument texts canonicalize before digesting (see ToolBinding::canonical).
+pub type CanonicalDigest = fn(&std::collections::BTreeMap<String, String>) -> Value;
+
 /// What one chat-bound tool is, as the socket command it ends in sees it.
 #[derive(Debug)]
 pub struct ToolBinding {
@@ -264,6 +267,10 @@ pub struct ToolBinding {
     /// What the command does to an argument's text before using it (trimming a name, ordering a
     /// list of names), applied to both sides of the comparison: `identity` when nothing.
     pub normalize: fn(&str, String) -> String,
+    /// How the call arguments canonicalize before digesting, for a tool whose several forms
+    /// mean the same call (ask_user_for_secret name form vs secrets list): given the argument
+    /// texts present, the value to digest. None: the texts as normalized fields.
+    pub canonical: Option<CanonicalDigest>,
 }
 
 /// [`ToolBinding::normalize`] for a command that uses its arguments as they are.

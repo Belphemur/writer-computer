@@ -52,6 +52,7 @@ pub static COMMANDS: &[IpcCommand] = &[
             selector: None,
             keys: RUN_KEYS,
             normalize: run_text,
+            canonical: None,
         }],
         ..IpcCommand::core(RUN_ONLINE, VaultRule::MustBeOpen, |c| boxed(run_online(c)))
     },
@@ -62,6 +63,7 @@ pub static COMMANDS: &[IpcCommand] = &[
             selector: None,
             keys: &[],
             normalize: identity,
+            canonical: None,
         }],
         ..IpcCommand::core(LIST, VaultRule::MustBeOpen, |c| boxed(list(c)))
     },
@@ -74,6 +76,7 @@ pub static COMMANDS: &[IpcCommand] = &[
             selector: None,
             keys: &["secrets", "name", "reason", "hint"],
             normalize: ask_text,
+            canonical: Some(ask_canonical),
         }],
         ..IpcCommand::core(ASK, VaultRule::MustBeOpen, |c| boxed(ask(c)))
     },
@@ -98,6 +101,24 @@ fn ask_text(key: &str, text: String) -> String {
         text.trim().to_string()
     } else {
         text
+    }
+}
+
+/// The ask canonicalized for its plugin digest (the binding's canonical form): the two
+/// forms a caller may use (the secrets list, or name+reason+hint) are one call, so both
+/// digest sides parse the asks (the one parser, asks::parse) and digest the validated list;
+/// an unparseable form falls back to its fields as normalized, on both sides alike.
+fn ask_canonical(texts: &std::collections::BTreeMap<String, String>) -> Value {
+    let get = |key: &str| texts.get(key).map(String::as_str);
+    match super::asks::parse(get("secrets"), get("name"), get("reason"), get("hint")) {
+        Ok(asks) => serde_json::from_str(&super::asks::to_json(&asks))
+            .unwrap_or_else(|_| Value::Object(Default::default())),
+        Err(_) => Value::Object(
+            texts
+                .iter()
+                .map(|(k, v)| (k.clone(), Value::String(ask_text(k, v.clone()))))
+                .collect(),
+        ),
     }
 }
 
