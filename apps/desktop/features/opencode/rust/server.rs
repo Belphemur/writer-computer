@@ -664,7 +664,10 @@ impl OpencodeServer {
     fn start_in(&self, mode: GlobalConfig) -> Result<Connection, ServerError> {
         let inner = &self.inner;
         let password = crate::agent::tool_keys::random_key();
-        let tool_key = crate::agent::tool_keys::random_key();
+        // this start's key goes to the plugin alone, through the file plugin_put_right writes
+        // whenever a plugin is declared: a start whose config names no plugin yet still has its
+        // key ready for the write that declares one later. In no process's environment.
+        *inner.tool_key.lock() = Some(crate::agent::tool_keys::random_key());
         // the config home is Writer's, empty, for the fallback alone; any other start removes it
         // (the first version kept one for every start). Never a folder that is not Writer's own
         if !inner.settings.config_home_is_ours() {
@@ -684,14 +687,6 @@ impl OpencodeServer {
         self.write_config(Reload::None)?;
         // and the plugin is checked again: a file the agent's shell changed is put right here
         self.verify_plugin()?;
-        // this start's key goes to the plugin alone, as a file it reads at load; the app keeps it
-        // in memory to check the plugin's calls against (never in the server's environment)
-        if inner.plugin.lock().is_some() {
-            let dir = plugin_tools::dir_of(&inner.settings.config_file);
-            plugin_tools::write_key(&dir, &tool_key)
-                .map_err(|e| ServerError::Failed(format!("OpenCode's {e}")))?;
-        }
-        *inner.tool_key.lock() = Some(tool_key);
         *inner.loaded.lock() = inner.written.lock().clone();
         let spec = LaunchSpec {
             program: inner.settings.program.clone(),
@@ -1140,12 +1135,12 @@ impl OpencodeServer {
         let dir = plugin_tools::dir_of(&settings.config_file);
         let fixed = plugin_tools::ensure(&dir, &settings.app_data, &text)
             .map_err(|e| ServerError::Failed(format!("OpenCode's {e}")))?;
-        // a folder put right was emptied: a running server's key goes back in
-        if fixed {
-            if let Some(key) = self.inner.tool_key.lock().clone() {
-                plugin_tools::write_key(&dir, &key)
-                    .map_err(|e| ServerError::Failed(format!("OpenCode's {e}")))?;
-            }
+        // the key is this start's, not whatever file an earlier start left: a config write can
+        // declare the plugin after the process is up (the chat's entry arrives with its session),
+        // and then the folder is already right but the old key still names a server that is gone
+        if let Some(key) = self.inner.tool_key.lock().clone() {
+            plugin_tools::write_key(&dir, &key)
+                .map_err(|e| ServerError::Failed(format!("OpenCode's {e}")))?;
         }
         Ok(fixed)
     }

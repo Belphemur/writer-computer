@@ -255,6 +255,10 @@ pub fn write_key(dir: &Path, key: &str) -> Result<(), String> {
     if std::fs::symlink_metadata(dir).map_or(true, |m| !m.is_dir()) {
         return Err("the plugin folder is not a plain folder".into());
     }
+    // the file holds this start's key already: do not touch it on every config write
+    if std::fs::read_to_string(dir.join(KEY_FILE)).is_ok_and(|now| now == key) {
+        return Ok(());
+    }
     crate::plugins::write_atomic_private(dir, KEY_FILE, key.as_bytes(), 0o600)
         .map_err(|_| "the plugin's key could not be written".to_string())
 }
