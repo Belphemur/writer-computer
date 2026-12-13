@@ -321,9 +321,9 @@ impl crate::ipc::ChatHandle for SessionChat {
         &'a self,
         session: &'a str,
         call: &'a str,
-        tool: Option<&'a str>,
+        presented: Option<(&'a str, &'a str)>,
     ) -> crate::ipc::BoxFuture<'a, ()> {
-        self.0.plugin_call_ready(session, call, tool)
+        self.0.plugin_call_ready(session, call, presented)
     }
 
     fn tools_starting(&self) -> bool {

@@ -1046,10 +1046,15 @@ impl OpencodeServer {
     }
 
     /// Waits for the event stream to show the plugin call, without holding a thread.
-    pub async fn plugin_call_ready(&self, session: &str, call: &str, tool: Option<&str>) {
+    pub async fn plugin_call_ready(
+        &self,
+        session: &str,
+        call: &str,
+        presented: Option<(&str, &str)>,
+    ) {
         self.inner
             .plugin_calls
-            .ready(session, call, tool, super::plugin_calls::WAIT)
+            .ready(session, call, presented, super::plugin_calls::WAIT)
             .await;
     }
 

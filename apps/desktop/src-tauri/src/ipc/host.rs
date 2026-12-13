@@ -81,11 +81,11 @@ pub trait Host: Send + Sync + 'static {
         &'a self,
         session: &'a str,
         call: &'a str,
-        tool: Option<&'a str>,
+        presented: Option<(&'a str, &'a str)>,
     ) -> BoxFuture<'a, ()> {
         match self.chat_for_session(session) {
             Some(chat) => {
-                Box::pin(async move { chat.plugin_call_ready(session, call, tool).await })
+                Box::pin(async move { chat.plugin_call_ready(session, call, presented).await })
             }
             None => Box::pin(async {}),
         }
@@ -253,7 +253,7 @@ pub trait ChatHandle: Send + Sync {
         &'a self,
         _session: &'a str,
         _call: &'a str,
-        _tool: Option<&'a str>,
+        _presented: Option<(&'a str, &'a str)>,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
