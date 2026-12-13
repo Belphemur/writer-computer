@@ -114,4 +114,117 @@ describe("a skill review of an OpenCode Code Mode call", () => {
     const waits = waitingCards(chat, {});
     expect(waits.map((w) => w.waitKey)).toEqual([REVIEW]);
   });
+
+  it("keeps the card when the aggregate result has no standalone marker to parse", () => {
+    const chat = reduceEvents(
+      chatNow(),
+      [
+        {
+          type: "tool-call-finished",
+          toolCallId: "exec",
+          output: JSON.stringify({ content: review(REVIEW) }),
+          isError: false,
+          outcome: "ok",
+          truncated: false,
+        },
+        { type: "card-waiting", cardId: REVIEW, waiting: false },
+      ] as unknown as AgentEvent[],
+      2,
+    );
+    // the inner row has no output of its own: its own wait key keeps the review pinned even when
+    // the script's aggregate text cannot be parsed (the app still accepts the late approval)
+    expect(waitingCards(chat, {}).map((w) => w.waitKey)).toEqual([REVIEW]);
+  });
+
+  it("never pins an unrelated working row for a named call that has no row of the command", () => {
+    const chat = reduceEvents(
+      createChat("chat-1", { backendId: "opencode" }),
+      [
+        {
+          type: "tool-call-started",
+          toolCallId: "exec",
+          messageId: "m1",
+          tool: "execute",
+          parentToolCallId: null,
+        },
+        {
+          type: "tool-call-started",
+          toolCallId: "shell",
+          messageId: "m1",
+          tool: "Bash",
+          parentToolCallId: null,
+        },
+        {
+          type: "card-waiting",
+          cardId: REVIEW,
+          waiting: true,
+          command: "skill_create",
+          toolCallId: "part_x",
+        },
+      ] as unknown as AgentEvent[],
+      1,
+    );
+    const rows = chat.turns[chat.turns.length - 1]!.blocks;
+    expect(rows.map((b) => (b.kind === "tool" ? b.waitingCard : undefined))).toEqual([
+      undefined,
+      undefined,
+    ]);
+    expect(chat.cardWaits).toEqual({ [REVIEW]: true });
+  });
+
+  it("keeps one card per review when a script waits on two skill writes", () => {
+    const two = [
+      ...events.slice(0, 4),
+      {
+        type: "tool-call-started",
+        toolCallId: "exec:1",
+        messageId: "m1",
+        tool: "writer_skill_create",
+        parentToolCallId: "exec",
+      },
+      { type: "tool-call-input", toolCallId: "exec:1", input: { name: "second" } },
+      {
+        type: "card-waiting",
+        cardId: "review-a",
+        waiting: true,
+        command: "skill_create",
+        toolCallId: "part_a",
+      },
+      {
+        type: "card-waiting",
+        cardId: "review-b",
+        waiting: true,
+        command: "skill_create",
+        toolCallId: "part_b",
+      },
+    ] as unknown as AgentEvent[];
+    let chat = reduceEvents(createChat("chat-1", { backendId: "opencode" }), two, 1);
+    const rows = chat.turns[chat.turns.length - 1]!.blocks;
+    expect(rows.map((b) => (b.kind === "tool" ? b.waitingCard?.key : undefined))).toEqual([
+      undefined,
+      "review-b",
+      "review-a",
+    ]);
+    chat = reduceEvents(
+      chat,
+      [
+        {
+          type: "tool-call-finished",
+          toolCallId: "exec",
+          output: [review("review-a"), review("review-b")].join("\n"),
+          isError: false,
+          outcome: "ok",
+          truncated: false,
+        },
+        { type: "card-waiting", cardId: "review-a", waiting: false },
+        { type: "card-waiting", cardId: "review-b", waiting: false },
+      ] as unknown as AgentEvent[],
+      2,
+    );
+    expect(
+      waitingCards(chat, {})
+        .map((w) => w.waitKey)
+        .sort(),
+    ).toEqual(["review-a", "review-b"]);
+  });
 });

@@ -143,9 +143,13 @@ function markWaiting(
   const isIt = (b: ToolBlock) => commandOf(b) === command;
   // the route may name its call by the backend's own id (OpenCode's tool part), which is not the
   // row's id when the call is an inner one of a script (the mapper makes `<execute>:<n>`): then
-  // the command is what finds the row
+  // the command finds that row. Only a row of THIS command may take the wait: a named call with no
+  // row of its own must not pin an unrelated working row, and one wait must not replace another
+  // on the same row (one script can hold several reviews at once)
+  const free = (b: ToolBlock) => !b.waitingCard || b.waitingCard.key === cardId;
   const call =
-    callFor(chat, toolCallId, isIt) ?? (toolCallId ? callFor(chat, null, isIt) : undefined);
+    callFor(chat, toolCallId, isIt) ??
+    (toolCallId ? workingCalls(chat).find((b) => isIt(b) && free(b)) : undefined);
   return call
     ? patchTool(next, call.id, (b) => ({ ...b, waitingCard: { key: cardId, command } }))
     : next;
@@ -164,10 +168,22 @@ export function withCardWaits(chat: Chat, rows: readonly CardWaitRow[]): Chat {
 const commandOf = (b: ToolBlock): string | undefined =>
   writerCommandOf(b.tool) ?? b.writerCommand?.command;
 
+/** The still-working tool rows of the last turn, newest first. */
+const workingCalls = (chat: Chat): ToolBlock[] => {
+  const blocks = chat.turns[chat.turns.length - 1]?.blocks ?? [];
+  return blocks
+    .filter(
+      (b): b is ToolBlock =>
+        b.kind === "tool" && (b.status === "running" || b.status === "waiting"),
+    )
+    .reverse();
+};
+
 /** The tool call of the last turn a card raised by a call belongs to: the one the route named
  *  (OpenCode's plugin), else the newest still-working call `isIt` accepts, else the newest working
- *  call that is no Writer tool (a shell call the pane could not read). One rule for every card
- *  that attaches to a row (`secret-run-covered`, `card-waiting`). */
+ *  call that is no Writer tool (a shell call the pane could not read). The last fallback is for a
+ *  call with NO id: a named id that is no row is never guessed onto another call. One rule for
+ *  every card that attaches to a row (`secret-run-covered`, `card-waiting`). */
 function callFor(
   chat: Chat,
   toolCallId: string | null | undefined,
@@ -176,7 +192,7 @@ function callFor(
   const blocks = chat.turns[chat.turns.length - 1]?.blocks ?? [];
   const tools = blocks.filter((b): b is ToolBlock => b.kind === "tool");
   if (toolCallId) return tools.find((b) => b.id === toolCallId);
-  const working = tools.filter((b) => b.status === "running" || b.status === "waiting").reverse();
+  const working = workingCalls(chat);
   return working.find(isIt) ?? working.find((b) => writerCommandOf(b.tool) === undefined);
 }
 
