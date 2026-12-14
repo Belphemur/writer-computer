@@ -152,19 +152,31 @@ fn flatten_tool_result(content: Option<&Value>) -> String {
             .iter()
             .map(|item| match item.get("type").and_then(Value::as_str) {
                 Some("text") => str_of(item, "text").unwrap_or("").to_string(),
-                Some(other) => format!("[{other}]"),
+                Some(other) => source_line(item).unwrap_or_else(|| format!("[{other}]")),
                 None => String::new(),
             })
             .collect::<Vec<_>>()
             .join("\n"),
         // a server tool's result is one object (`advisor_result`: `text`; its error variant:
-        // `error_code`); an encrypted or unknown one carries no text to show
+        // `error_code`; a fetched page: its source); an encrypted or unknown one carries no
+        // text to show
         Some(obj @ Value::Object(_)) => str_of(obj, "text")
             .or_else(|| str_of(obj, "error_code"))
-            .unwrap_or("")
-            .to_string(),
+            .map(str::to_string)
+            .or_else(|| source_line(obj))
+            .unwrap_or_default(),
         _ => String::new(),
     }
+}
+
+/// The public source a result item names (a web search hit, a fetched page): its title and URL
+/// on one line. Never its payload: a hit's content is encrypted and a page's is the document.
+fn source_line(item: &Value) -> Option<String> {
+    let url = str_of(item, "url").filter(|u| !u.is_empty())?;
+    Some(match str_of(item, "title").filter(|t| !t.is_empty()) {
+        Some(title) => format!("{title}\n{url}"),
+        None => url.to_string(),
+    })
 }
 
 /// A server tool's result block (`advisor_tool_result`, `web_search_tool_result`, `mcp_tool_result`):
@@ -3086,6 +3098,31 @@ mod tests {
             (output.as_str(), *outcome, *is_error),
             ("", ToolOutcome::Ok, false)
         );
+        assert!(!format!("{ev:?}").contains("SECRETBLOB123"));
+
+        // structured web results: the sources (title and URL) are the output, never the
+        // encrypted hit content or the fetched document
+        let mut m = ClaudeStreamMapper::new();
+        let web = json!({"type":"assistant","message":{"id":"m4","content":[
+            {"type":"web_search_tool_result","tool_use_id":"srv_6","content":[
+                {"type":"web_search_result","title":"A page","url":"https://a.example/x",
+                 "encrypted_content":"SECRETBLOB123","page_age":"1 day"},
+                {"type":"web_search_result","url":"https://b.example/"}]},
+            {"type":"web_fetch_tool_result","tool_use_id":"srv_7","content":
+                {"type":"web_fetch_result","url":"https://c.example/doc",
+                 "content":{"type":"document","source":{"type":"text","data":"SECRETBLOB123"}}}}]}})
+        .to_string();
+        let ev = m.map_line(&web).events;
+        assert!(matches!(
+            &ev[0],
+            AgentEvent::ToolCallFinished { output, outcome: ToolOutcome::Ok, .. }
+                if output == "A page\nhttps://a.example/x\nhttps://b.example/"
+        ));
+        assert!(matches!(
+            &ev[1],
+            AgentEvent::ToolCallFinished { output, outcome: ToolOutcome::Ok, .. }
+                if output == "https://c.example/doc"
+        ));
         assert!(!format!("{ev:?}").contains("SECRETBLOB123"));
     }
 

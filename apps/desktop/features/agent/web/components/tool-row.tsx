@@ -130,6 +130,7 @@ export function ToolRow({
   const chatId = useChatId();
   const running = block.status === "running" || block.status === "waiting";
   const input = isEmptyInput(block.input) ? "" : inputJson(block.input, block.inputText);
+  const emptyOutput = toolSpec(block.tool).emptyOutput;
   // a bare `writer <command>` in the shell is a call of Writer's tool by the other route (the MCP
   // server is not connected), as the backend read it: shown as that command, with its cards
   const viaShell = block.writerCommand;
@@ -192,9 +193,10 @@ export function ToolRow({
               ))}
             </div>
           )}
+          {/* a nested call's empty output is not shown, unless its tool has words for it */}
           {open &&
             block.output !== null &&
-            (block.output !== "" || block.parentToolCallId === null) && (
+            (block.output !== "" || block.parentToolCallId === null || emptyOutput) && (
               <>
                 {code && <p className="text-[11px] text-text-muted">Output</p>}
                 {code && isJson(block.output) ? (
@@ -206,7 +208,7 @@ export function ToolRow({
                   />
                 ) : (
                   <CodeBlock
-                    text={block.output || toolSpec(block.tool).emptyOutput || "(no output)"}
+                    text={block.output || emptyOutput || "(no output)"}
                     label={`${block.tool} output`}
                   />
                 )}

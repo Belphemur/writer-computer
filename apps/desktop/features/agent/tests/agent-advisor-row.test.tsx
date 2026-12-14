@@ -64,6 +64,21 @@ describe("the advisor row", () => {
     );
   });
 
+  it("says so under a sub-agent's call too, where an empty output is otherwise hidden", () => {
+    const open = (b: ToolBlock) => {
+      const host = render(b);
+      act(() => host.querySelector("button")!.click());
+      return host;
+    };
+    const nested = { output: "", parentToolCallId: "launch-1" };
+    expect(open(block(nested)).querySelector('pre[aria-label="advisor output"]')?.textContent).toBe(
+      "Advice not shown",
+    );
+    expect(
+      open(block({ ...nested, tool: "Read" })).querySelector('pre[aria-label="Read output"]'),
+    ).toBeNull();
+  });
+
   it("an empty object input is nothing to show, a real one still is", () => {
     expect(isEmptyInput({})).toBe(true);
     expect(isEmptyInput({ a: 1 })).toBe(false);
