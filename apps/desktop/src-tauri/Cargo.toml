@@ -47,14 +47,14 @@ tauri-plugin-single-instance = "2.5"
 # `links = "gtk-3"` rule allows one binding generation). Fixed upstream in
 # Choochmeque/tauri-plugin-webdriver#129, tracked for release in issue #134 — revert to
 # `version = "0.2"` when it ships.
-tauri-plugin-webdriver = { git = "https://github.com/Choochmeque/tauri-plugin-webdriver", rev = "9b1972c7fdbd9d27b15a8b7f1655693a9726824e", optional = true }
+tauri-plugin-webdriver = { git = "https://github.com/Choochmeque/tauri-plugin-webdriver", rev = "155eb969282a32aa82ab56d8feedcab2d4e205a7", optional = true }
 # Telemetry transport. Feature set mirrors tauri-plugin-updater's so the
 # dependency graph does not grow — both are already resolved in Cargo.lock.
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 url = "2"
 sha2 = "0.11"
 # Vault index (Bases phase 0): SQLite cache + lenient YAML event parser.
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 yaml-rust2 = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 # Bases regexp literals (`/abc/i`); was dev-only.
@@ -80,12 +80,14 @@ unicode-normalization = "0.1.26"
 petgraph = { version = "=0.8.3", default-features = false, features = ["std"] }
 # Typed commands, events and types for built-in features (ADR 2026-11-17, Q7; review in
 # SPECs/typegen-maintainer-review.md). Exact pins on purpose: the rc line breaks between releases.
+# Held at these (2026-12-14): tauri-specta rc.30 / specta rc.29 export every `Option` field as
+# `field?: T | null` under `disable_serde_phases()`, or split types without it.
 tauri-specta = { version = "=2.0.0-rc.29", features = ["derive", "typescript"] }
 specta = { version = "=2.0.0-rc.28", features = ["derive", "function"] }
 specta-typescript = { version = "=0.0.15" }
 harper-core = "=3.2.0"
 # Markdown lint engine (ADR 2026-11-19-lint-markdown-with-rumdl...). Beta API: exact pin, only src/lint/ names it.
-rumdl = { version = "=0.3.6", default-features = false }
+rumdl = { version = "=0.4.2", default-features = false }
 spellbook = "=0.4.2"
 lingua = { version = "=1.8.0", default-features = false, features = ["english", "french"] }
 # Local version history (ADR 2026-11-18 sync vaults with a built-in Git feature). Exact pin, minimal
@@ -114,9 +116,9 @@ e2e = ["dep:tauri-plugin-webdriver"]
 
 [dev-dependencies]
 tempfile = "=3.27.0"
-regex-lite = "0.1"
+regex-lite = "=0.1.9"
 # Empty cargo feature: `tauri::test::mock_builder` for the mock-runtime IPC/ACL and feature runner tests.
-tauri = { version = "2.12", features = ["test"] }
+tauri = { version = "=2.13.1", features = ["test"] }
 
 [profile.release]
 strip = true

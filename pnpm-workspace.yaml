@@ -14,10 +14,10 @@ catalog:
   "@codemirror/lint": ^6.9.8
   "@codemirror/search": ^6.7.3
   "@codemirror/state": ^6.7.6
-  "@codemirror/view": ^6.44.2
+  "@codemirror/view": ^6.44.3
   "@excalidraw/excalidraw": 0.18.1
-  "@hugeicons/core-free-icons": ^4.4.0
-  "@hugeicons/react": ^1.1.10
+  "@hugeicons/core-free-icons": ^4.5.0
+  "@hugeicons/react": ^1.1.11
   "@lezer/common": ^1.5.7
   "@lezer/highlight": ^1.2.5
   "@lezer/lr": ^1.4.13
@@ -26,34 +26,34 @@ catalog:
   "@react-sigma/core": 6.0.0
   "@tailwindcss/vite": ^4.3.5
   "@tanstack/devtools-vite": ^0.8.7
-  "@tanstack/react-virtual": ^3.14.32
+  "@tanstack/react-virtual": ^3.14.34
   "@tauri-apps/plugin-clipboard-manager": ^2.5.0
   "@tauri-apps/plugin-dialog": ^2.9.0
   "@tauri-apps/plugin-store": ^2.5.1
   "@types/katex": ^0.16.8
-  "@types/node": ^26.6.11
+  "@types/node": ^26.6.12
   "@welldone-software/why-did-you-render": ^10.0.1
   cmdk: ^1.1.1
   dompurify: ^3.5.1
   graphology: 0.26.0
   graphology-communities-louvain: 2.0.2
   graphology-layout-forceatlas2: 0.10.1
-  jsdom: ^31.0.1
+  jsdom: ^31.3.0
   katex: ^0.19.1
   lz-string: 1.5.0
-  marked: ^18.4.0
+  marked: ^18.4.1
   moment: ^2.31.0
   motion: ^15.0.1
   node-emoji: ^2.2.0
   pdfjs-dist: 6.5.438
   pele: ^1.13.0
-  posthog-js: ^1.457.11
+  posthog-js: ^1.458.9
   react-resizable-panels: ^4.27.1
   sigma: 4.0.6
   tailwindcss: ^4.3.5
   typescript: ^7.0.2
-  vite: npm:@voidzero-dev/vite-plus-core@8.4.0
-  vite-plus: 1.9.0
+  vite: npm:@voidzero-dev/vite-plus-core@8.4.2000
+  vite-plus: 1.10.0
   yaml: ^2.9.1
   zustand: ^5.1.0
 
@@ -66,10 +66,10 @@ overrides:
   lodash: 4.18.1
   picomatch: 4.0.7
   postcss: 8.5.34
-  serialize-javascript: 7.1.4
+  serialize-javascript: 7.1.5
   vite@*: "catalog:"
   "website>vite": "npm:vite@^8.0.16"
-  ws: 8.23.1
+  ws: 8.23.2
 peerDependencyRules:
   allowAny:
     - vite
