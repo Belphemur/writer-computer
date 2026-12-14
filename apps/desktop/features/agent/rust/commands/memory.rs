@@ -21,7 +21,6 @@ fn map_err(e: VaultOpError) -> AppError {
 
 /// The vault memory and, with `project_path` (vault-relative), that project's.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_memory_list<R: Runtime>(
     project_path: Option<String>,
     webview: tauri::Webview<R>,
@@ -33,7 +32,6 @@ pub async fn agent_memory_list<R: Runtime>(
 
 /// Deletes one memory file (a name, not a path) of the vault or the project memory.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_memory_delete<R: Runtime>(
     scope: MemoryScope,
     project_path: Option<String>,
@@ -52,7 +50,6 @@ pub async fn agent_memory_delete<R: Runtime>(
 
 /// Empties the vault memory or the project memory; returns how many entries went.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_memory_forget_all<R: Runtime>(
     scope: MemoryScope,
     project_path: Option<String>,
@@ -71,7 +68,6 @@ pub async fn agent_memory_forget_all<R: Runtime>(
 /// The user-clicked import of Claude Code's own memory for this vault and its projects (the only
 /// place the home folder is read, and only the matching `projects/<key>/memory/` folders).
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_memory_import_claude<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,

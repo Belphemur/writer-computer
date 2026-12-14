@@ -316,7 +316,7 @@ export function itemText(item: CellValue): string {
     case "date":
       return item.value;
     case "number":
-      return item.value === null ? "NaN" : String(item.value);
+      return item.value == null ? "NaN" : String(item.value);
     case "boolean":
       return String(item.value);
     case "link":

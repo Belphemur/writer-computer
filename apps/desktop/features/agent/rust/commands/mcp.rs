@@ -45,7 +45,6 @@ fn with_ctx<R: Runtime, T>(
 /// time per backend and vault; otherwise only what the chats and earlier reads have seen). `None`
 /// for a backend with no switches (no menu).
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_mcp_servers<R: Runtime>(
     backend: Option<String>,
     refresh: bool,
@@ -82,7 +81,6 @@ pub async fn agent_mcp_servers<R: Runtime>(
 /// where it must, then the backend's chats are marked stale, so they restart under
 /// `agent.auto-reload`.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_mcp_apply<R: Runtime>(
     backend: Option<String>,
     webview: Webview<R>,
@@ -112,7 +110,6 @@ pub async fn agent_mcp_apply<R: Runtime>(
 /// window's vault. `None` for a backend whose one server is shared by every chat, which no
 /// allowlist of the user's organization meets, and where there is no launcher.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_writer_server_entry<R: Runtime>(
     backend: Option<String>,
     webview: Webview<R>,

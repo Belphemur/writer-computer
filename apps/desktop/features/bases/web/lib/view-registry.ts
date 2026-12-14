@@ -12,7 +12,7 @@ import type { BaseDocument, BaseQueryResult, BaseView, Cell } from "./types";
  *  background for a middle or Cmd/Ctrl click (`LinkIntent`, `lib/link-activation.ts`). */
 export interface ViewActions {
   openFile: (relativePath: string, intent?: LinkIntent) => void;
-  openLink: (link: { target: string; resolved: string | null }, intent?: LinkIntent) => void;
+  openLink: (link: { target: string; resolved?: string | null }, intent?: LinkIntent) => void;
 }
 
 /** The config edits a view can request; each writes the `.base` and reloads (one write path). */

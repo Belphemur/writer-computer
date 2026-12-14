@@ -164,7 +164,7 @@ export default function GitPanel() {
       </div>
     );
   }
-  const linked = status.remote !== null;
+  const linked = status.remote != null;
   const last = linked
     ? lastSyncLabel(status.lastSync)
     : status.lastCommit

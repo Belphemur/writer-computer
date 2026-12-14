@@ -310,7 +310,6 @@ fn status_of<R: Runtime>(
 /// The window's vault state. `refresh` asks git for the commit identity again instead of using
 /// the remembered answer (the settings page does when it opens).
 #[tauri::command]
-#[specta::specta]
 pub async fn git_status<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -322,7 +321,6 @@ pub async fn git_status<R: Runtime>(
 
 /// Sets the window's vault up (the repository, the ignore block, the first version).
 #[tauri::command]
-#[specta::specta]
 pub async fn git_setup<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -347,7 +345,6 @@ pub async fn git_setup<R: Runtime>(
 
 /// Saves a version now.
 #[tauri::command]
-#[specta::specta]
 pub async fn git_commit_now<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -363,7 +360,6 @@ pub async fn git_commit_now<R: Runtime>(
 
 /// Pauses or resumes the automatic versions of the window's vault (device-local).
 #[tauri::command]
-#[specta::specta]
 pub async fn git_set_paused<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -381,7 +377,6 @@ pub async fn git_set_paused<R: Runtime>(
 
 /// The "Sign commits" switch of the window's vault: `commit.gpgsign` in its own git config.
 #[tauri::command]
-#[specta::specta]
 pub async fn git_set_signing<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -405,7 +400,6 @@ pub async fn git_set_signing<R: Runtime>(
 
 /// Stops version history for the window's vault (device-local; `.git` is never touched).
 #[tauri::command]
-#[specta::specta]
 pub async fn git_stop<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -517,7 +511,6 @@ fn history_target(
 
 /// The versions of a file, newest first, following renames.
 #[tauri::command]
-#[specta::specta]
 pub async fn git_history<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -541,7 +534,6 @@ pub async fn git_history<R: Runtime>(
 
 /// The files removed from the vault that are not there now, newest removal first.
 #[tauri::command]
-#[specta::specta]
 pub async fn git_deleted<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -571,7 +563,6 @@ pub async fn git_deleted<R: Runtime>(
 /// What a version changed: against its parent (`against` empty or `parent`), against the file
 /// now (`current`), or against another version (its id).
 #[tauri::command]
-#[specta::specta]
 pub async fn git_version_diff<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -594,7 +585,6 @@ pub async fn git_version_diff<R: Runtime>(
 
 /// The text of a version (to copy or to read), `None` for a deletion or a file that is not text.
 #[tauri::command]
-#[specta::specta]
 pub async fn git_version_text<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -613,7 +603,6 @@ pub async fn git_version_text<R: Runtime>(
 
 /// Restores a version as a new change, committed as `user(restore)`.
 #[tauri::command]
-#[specta::specta]
 pub async fn git_restore<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -657,7 +646,6 @@ pub struct TurnCommitRow {
 /// The commit of an agent turn, by its chat id and turn id (the `Writer-Chat` and `Writer-Turn`
 /// trailers). `finished_at` (seconds) lets the answer settle. The agent's Changes card asks.
 #[tauri::command]
-#[specta::specta]
 pub async fn git_turn_commit<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -692,7 +680,6 @@ pub async fn git_turn_commit<R: Runtime>(
 
 /// "Sync now": commits the pending changes, fetches, replays, pushes (the pause does not apply).
 #[tauri::command]
-#[specta::specta]
 pub async fn git_sync_now<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -711,7 +698,6 @@ pub async fn git_sync_now<R: Runtime>(
 
 /// Pauses or resumes the sync (device-local); versions go on.
 #[tauri::command]
-#[specta::specta]
 pub async fn git_set_sync_paused<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -748,7 +734,6 @@ fn transport_error(e: transport::TransportError) -> AppError {
 /// Links `url` as the vault's remote (SSH or HTTPS), then syncs once so the existing history is
 /// pushed. A password in the URL is refused: the token goes in Sign in.
 #[tauri::command]
-#[specta::specta]
 pub async fn git_remote_set<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -785,7 +770,6 @@ fn link_done<R: Runtime>(app: &tauri::AppHandle<R>, label: &str) -> Result<GitSt
 
 /// Unlinks the remote: back to local history (nothing is deleted anywhere).
 #[tauri::command]
-#[specta::specta]
 pub async fn git_remote_remove<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -859,7 +843,6 @@ fn forge_row(exec: &transport::Exec, f: &Forge) -> ForgeRow {
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn git_tools<R: Runtime>(app: tauri::AppHandle<R>) -> Result<Tools, AppError> {
     blocking(move || {
         let exec = super::sync::exec_of(&app)
@@ -881,7 +864,6 @@ pub async fn git_tools<R: Runtime>(app: tauri::AppHandle<R>) -> Result<Tools, Ap
 
 /// macOS: starts Apple's installer for the Command Line Tools (which include git).
 #[tauri::command]
-#[specta::specta]
 pub async fn git_install_git<R: Runtime>(app: tauri::AppHandle<R>) -> Result<(), AppError> {
     blocking(move || {
         if !cfg!(target_os = "macos") {
@@ -934,7 +916,6 @@ pub struct SignInResult {
 /// stopping it. `host` for a CLI signed in to several; `name` and `link_existing` after a taken
 /// name.
 #[tauri::command]
-#[specta::specta]
 pub async fn git_sign_in<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -1016,7 +997,6 @@ pub async fn git_sign_in<R: Runtime>(
 
 /// Chooses where HTTPS passwords come from for this vault: `token` (the secret) or a forge CLI.
 #[tauri::command]
-#[specta::specta]
 pub async fn git_set_credentials<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -1049,7 +1029,6 @@ pub async fn git_set_credentials<R: Runtime>(
 /// anyway": this file, until its token values change) or `never` (the file joins the managed
 /// `.gitignore` block).
 #[tauri::command]
-#[specta::specta]
 pub async fn git_plugin_decision<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -1080,7 +1059,6 @@ pub async fn git_plugin_decision<R: Runtime>(
 
 /// Forgets the notices about copies and restored files ("Dismiss").
 #[tauri::command]
-#[specta::specta]
 pub async fn git_dismiss_notices<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -1109,7 +1087,6 @@ pub struct MergedText {
 /// Merges `mine` and `theirs` against `base` with the engine's merge (front matter per property,
 /// body by lines): how an open note takes a fetched change without losing what the user typed.
 #[tauri::command]
-#[specta::specta]
 pub async fn git_merge_text<R: Runtime>(
     _app: tauri::AppHandle<R>,
     path: String,
@@ -1213,7 +1190,6 @@ pub(super) fn conflict_target(
 /// properties to choose. `mine` is the editor's buffer when the note is open (what the user sees);
 /// without it the file is read. Writes nothing.
 #[tauri::command]
-#[specta::specta]
 pub async fn git_conflict_open<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -1299,7 +1275,6 @@ pub(super) fn resolving<R: Runtime>(
 /// "Save" in the merge view: the result column (and the side taken for each conflicting property,
 /// and the name kept after a rename) is written, committed as `user(merge)` and the sync resumes.
 #[tauri::command]
-#[specta::specta]
 pub async fn git_conflict_save<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -1347,7 +1322,6 @@ pub async fn git_conflict_save<R: Runtime>(
 
 /// Settles a whole file by taking one side (`mine`, `theirs`, or `both` for a binary).
 #[tauri::command]
-#[specta::specta]
 pub async fn git_conflict_take<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -1371,7 +1345,6 @@ pub async fn git_conflict_take<R: Runtime>(
 /// the buffer `mine` written to disk, under the write lock, so the note bar shows and no automatic
 /// commit takes the user's text over the other device's.
 #[tauri::command]
-#[specta::specta]
 pub async fn git_conflict_record<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,

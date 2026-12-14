@@ -117,7 +117,6 @@ fn vault_err(e: VaultOpError) -> AppError {
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_list_chats<R: Runtime>(
     project_path: Option<String>,
     include_archived: Option<bool>,
@@ -154,7 +153,6 @@ pub struct LoadedChat {
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_load_chat<R: Runtime>(
     chat_id: String,
     webview: tauri::Webview<R>,
@@ -173,7 +171,6 @@ pub async fn agent_load_chat<R: Runtime>(
 /// A read that records nothing: the pane may decline the text (`agent_adopt_chat` is what it
 /// calls once it took it).
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_peek_chat<R: Runtime>(
     chat_id: String,
     webview: tauri::Webview<R>,
@@ -191,7 +188,6 @@ pub async fn agent_peek_chat<R: Runtime>(
 /// The pane took the note's text `markdown` (after a peek): that is what this window holds now,
 /// the baseline a later save carries outside link changes against.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_adopt_chat<R: Runtime>(
     chat_id: String,
     markdown: String,
@@ -208,7 +204,6 @@ pub async fn agent_adopt_chat<R: Runtime>(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_save_chat<R: Runtime>(
     chat_id: String,
     markdown: String,
@@ -253,7 +248,6 @@ impl From<ChatActionName> for ChatAction {
 
 /// Rename, pin, archive and delete (to the system Trash). `None` after a delete.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_chat_action<R: Runtime>(
     chat_id: String,
     action: ChatActionName,
@@ -343,7 +337,6 @@ fn session_of(root: &std::path::Path, chat_id: &str) -> Option<(String, String)>
 /// placeholder title stays. The note must already be saved (the pane flushes first): the title
 /// input is read from it, exactly as for "Regenerate title".
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_auto_title<R: Runtime>(
     chat_id: String,
     title_model: Option<String>,
@@ -423,7 +416,6 @@ pub enum RegenerateOutcome {
 /// the title (`/regenerate-title <hint>`), never logged. For an open chat the pane flushes
 /// its pending save first (the note is the input).
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_regenerate_title<R: Runtime>(
     chat_id: String,
     title_model: Option<String>,
@@ -507,7 +499,6 @@ pub async fn agent_regenerate_title<R: Runtime>(
 /// (the pane flushes its pending save first: the note is the input). `title_model` is the user's
 /// cheap-tier model, as for the title. `replay_only` skips the agent (the pane's Cancel).
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_branch_summary<R: Runtime>(
     chat_id: String,
     up_to: Option<String>,
@@ -591,7 +582,6 @@ pub async fn agent_branch_summary<R: Runtime>(
 /// The chat a chat note is, from its vault-relative path (a search hit): opened in the pane by the
 /// caller.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_chat_by_path<R: Runtime>(
     path: String,
     webview: tauri::Webview<R>,
@@ -604,7 +594,6 @@ pub async fn agent_chat_by_path<R: Runtime>(
 /// The capped replay text for a new CLI session when the old one is gone (spec section 9).
 /// Not in `AgentCommandMap` of the contract; added for the runner/store glue.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_chat_replay<R: Runtime>(
     chat_id: String,
     max_tokens: Option<usize>,
@@ -634,7 +623,6 @@ fn served<R: Runtime>(app: &AppHandle<R>, saved: crate::attachments::Saved) -> C
 /// Saves a pasted or browser-dropped image (bytes as base64) into the chat's hidden `assets/`
 /// folder; the composer then attaches the returned path (spec "Images in the composer").
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_save_chat_file<R: Runtime>(
     project_path: Option<String>,
     name: String,
@@ -658,7 +646,6 @@ pub async fn agent_save_chat_file<R: Runtime>(
 /// A file or folder dropped from Finder (absolute path), any type: copied into the chat's `assets/`
 /// folder, or, already in the vault, returned to be referenced in place (`files::import_path`).
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_import_chat_file<R: Runtime>(
     project_path: Option<String>,
     source_path: String,
@@ -684,7 +671,6 @@ pub async fn agent_import_chat_file<R: Runtime>(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_permission_rules<R: Runtime>(
     project_path: Option<String>,
     webview: tauri::Webview<R>,
@@ -698,7 +684,6 @@ pub async fn agent_permission_rules<R: Runtime>(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_remove_permission_rule<R: Runtime>(
     project_path: Option<String>,
     rule: String,
@@ -754,7 +739,6 @@ fn secrets_of<R: Runtime>(
 
 /// Writer's own saved shell rules of this vault's projects, both backends (ADR 2026-12-02, point 3).
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_shell_rules<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -769,7 +753,6 @@ pub async fn agent_shell_rules<R: Runtime>(
 
 /// Removes one saved shell rule (Settings' Remove): the next call that it covered asks again.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_remove_shell_rule<R: Runtime>(
     project: String,
     rule: String,

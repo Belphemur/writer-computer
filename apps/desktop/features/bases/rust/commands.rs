@@ -45,7 +45,6 @@ pub struct BaseListEntry {
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn base_list<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -93,7 +92,6 @@ fn parse_document(text: &str) -> (Json, Option<String>) {
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn base_read<R: Runtime>(
     path: String,
     webview: tauri::Webview<R>,
@@ -125,7 +123,6 @@ pub struct BaseParsed {
 /// Parse `.base` text that is not a file (an embedded ```base block) into the same document
 /// shape `base_read` returns. Pure: no index, no path, no I/O.
 #[tauri::command]
-#[specta::specta]
 pub async fn base_parse_text(text: String) -> Result<BaseParsed, AppError> {
     Ok(parse_text(&text))
 }
@@ -133,7 +130,6 @@ pub async fn base_parse_text(text: String) -> Result<BaseParsed, AppError> {
 /// The engine's function registry (name, receiver types, signature, doc, return
 /// type) for the formula editor's completion. Pure; the frontend caches it.
 #[tauri::command]
-#[specta::specta]
 pub async fn base_functions() -> Result<Vec<FunctionInfo>, AppError> {
     Ok(function_infos())
 }
@@ -167,7 +163,6 @@ fn run_query(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn base_query<R: Runtime>(
     path: String,
     view: Option<String>,
@@ -196,7 +191,6 @@ pub async fn base_query<R: Runtime>(
 
 /// Unsaved or embedded ```base blocks: the text is the document.
 #[tauri::command]
-#[specta::specta]
 pub async fn base_query_text<R: Runtime>(
     text: String,
     view: Option<String>,
@@ -223,7 +217,6 @@ pub async fn base_query_text<R: Runtime>(
 /// `formulas` the expression may reference. Returns the tagged value (`Cell`
 /// shape); an evaluation failure is a value of type `error`.
 #[tauri::command]
-#[specta::specta]
 pub async fn base_eval<R: Runtime>(
     expression: String,
     this_path: String,
@@ -260,7 +253,6 @@ pub async fn base_eval<R: Runtime>(
 pub struct AnyJson(#[specta(type = specta_typescript::Unknown)] pub Json);
 
 #[tauri::command]
-#[specta::specta]
 pub async fn note_property_set<R: Runtime>(
     path: String,
     name: String,
@@ -284,7 +276,6 @@ pub async fn note_property_set<R: Runtime>(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn note_property_remove<R: Runtime>(
     path: String,
     name: String,
@@ -325,7 +316,6 @@ pub struct NoteProperties {
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn note_properties<R: Runtime>(
     path: String,
     webview: tauri::Webview<R>,

@@ -6,98 +6,135 @@
 
 import { invoke as __TAURI_INVOKE } from "@tauri-apps/api/core";
 import type { InvokeOptions } from "@tauri-apps/api/core";
+import * as __TAURI_EVENT from "@tauri-apps/api/event";
 
 /** Commands */
 export const commands = {
 	/**
-	 *  The window's vault state. `refresh` asks git for the commit identity again instead of using
-	 *  the remembered answer (the settings page does when it opens).
+	 * The window's vault state. `refresh` asks git for the commit identity again instead of using
+	 * the remembered answer (the settings page does when it opens).
 	 */
 	gitStatus: (refresh: boolean, options?: InvokeOptions) => __TAURI_INVOKE<GitStatus>("plugin:git|git_status", { refresh }, options),
-	/**  Sets the window's vault up (the repository, the ignore block, the first version). */
+	/** Sets the window's vault up (the repository, the ignore block, the first version). */
 	gitSetup: (mode: Setup, options?: InvokeOptions) => __TAURI_INVOKE<GitStatus>("plugin:git|git_setup", { mode }, options),
-	/**  Saves a version now. */
+	/** Saves a version now. */
 	gitCommitNow: (options?: InvokeOptions) => __TAURI_INVOKE<GitStatus>("plugin:git|git_commit_now", undefined, options),
-	/**  Pauses or resumes the automatic versions of the window's vault (device-local). */
+	/** Pauses or resumes the automatic versions of the window's vault (device-local). */
 	gitSetPaused: (paused: boolean, options?: InvokeOptions) => __TAURI_INVOKE<GitStatus>("plugin:git|git_set_paused", { paused }, options),
-	/**  The "Sign commits" switch of the window's vault: `commit.gpgsign` in its own git config. */
+	/** The "Sign commits" switch of the window's vault: `commit.gpgsign` in its own git config. */
 	gitSetSigning: (on: boolean, options?: InvokeOptions) => __TAURI_INVOKE<GitStatus>("plugin:git|git_set_signing", { on }, options),
-	/**  Stops version history for the window's vault (device-local; `.git` is never touched). */
+	/** Stops version history for the window's vault (device-local; `.git` is never touched). */
 	gitStop: (options?: InvokeOptions) => __TAURI_INVOKE<GitStatus>("plugin:git|git_stop", undefined, options),
-	/**  The versions of a file, newest first, following renames. */
+	/** The versions of a file, newest first, following renames. */
 	gitHistory: (path: string, limit: number | null, options?: InvokeOptions) => __TAURI_INVOKE<VersionRow[]>("plugin:git|git_history", { path, limit }, options),
-	/**  The files removed from the vault that are not there now, newest removal first. */
+	/** The files removed from the vault that are not there now, newest removal first. */
 	gitDeleted: (options?: InvokeOptions) => __TAURI_INVOKE<DeletedRow[]>("plugin:git|git_deleted", undefined, options),
 	/**
-	 *  What a version changed: against its parent (`against` empty or `parent`), against the file
-	 *  now (`current`), or against another version (its id).
+	 * What a version changed: against its parent (`against` empty or `parent`), against the file
+	 * now (`current`), or against another version (its id).
 	 */
 	gitVersionDiff: (path: string, rev: string, against: string | null, options?: InvokeOptions) => __TAURI_INVOKE<FileDiff>("plugin:git|git_version_diff", { path, rev, against }, options),
-	/**  The text of a version (to copy or to read), `None` for a deletion or a file that is not text. */
+	/** The text of a version (to copy or to read), `None` for a deletion or a file that is not text. */
 	gitVersionText: (path: string, rev: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("plugin:git|git_version_text", { path, rev }, options),
-	/**  Restores a version as a new change, committed as `user(restore)`. */
+	/** Restores a version as a new change, committed as `user(restore)`. */
 	gitRestore: (path: string, rev: string, options?: InvokeOptions) => __TAURI_INVOKE<RestoredRow>("plugin:git|git_restore", { path, rev }, options),
 	/**
-	 *  The commit of an agent turn, by its chat id and turn id (the `Writer-Chat` and `Writer-Turn`
-	 *  trailers). `finished_at` (seconds) lets the answer settle. The agent's Changes card asks.
+	 * The commit of an agent turn, by its chat id and turn id (the `Writer-Chat` and `Writer-Turn`
+	 * trailers). `finished_at` (seconds) lets the answer settle. The agent's Changes card asks.
 	 */
 	gitTurnCommit: (chatId: string, turnId: string, finishedAt: number | null, options?: InvokeOptions) => __TAURI_INVOKE<TurnCommitRow>("plugin:git|git_turn_commit", { chatId, turnId, finishedAt }, options),
-	/**  "Sync now": commits the pending changes, fetches, replays, pushes (the pause does not apply). */
+	/** "Sync now": commits the pending changes, fetches, replays, pushes (the pause does not apply). */
 	gitSyncNow: (options?: InvokeOptions) => __TAURI_INVOKE<GitStatus>("plugin:git|git_sync_now", undefined, options),
-	/**  Pauses or resumes the sync (device-local); versions go on. */
+	/** Pauses or resumes the sync (device-local); versions go on. */
 	gitSetSyncPaused: (paused: boolean, options?: InvokeOptions) => __TAURI_INVOKE<GitStatus>("plugin:git|git_set_sync_paused", { paused }, options),
 	/**
-	 *  Links `url` as the vault's remote (SSH or HTTPS), then syncs once so the existing history is
-	 *  pushed. A password in the URL is refused: the token goes in Sign in.
+	 * Links `url` as the vault's remote (SSH or HTTPS), then syncs once so the existing history is
+	 * pushed. A password in the URL is refused: the token goes in Sign in.
 	 */
 	gitRemoteSet: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<GitStatus>("plugin:git|git_remote_set", { url }, options),
-	/**  Unlinks the remote: back to local history (nothing is deleted anywhere). */
+	/** Unlinks the remote: back to local history (nothing is deleted anywhere). */
 	gitRemoteRemove: (options?: InvokeOptions) => __TAURI_INVOKE<GitStatus>("plugin:git|git_remote_remove", undefined, options),
 	gitTools: (options?: InvokeOptions) => __TAURI_INVOKE<Tools>("plugin:git|git_tools", undefined, options),
-	/**  macOS: starts Apple's installer for the Command Line Tools (which include git). */
+	/** macOS: starts Apple's installer for the Command Line Tools (which include git). */
 	gitInstallGit: (options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:git|git_install_git", undefined, options),
 	/**
-	 *  "Sign in with GitHub" / "Sign in with Forgejo" ([`git::signin`]): the remote (reused, created
-	 *  or linked), the credential and the first push, one step after the other, the first failure
-	 *  stopping it. `host` for a CLI signed in to several; `name` and `link_existing` after a taken
-	 *  name.
+	 * "Sign in with GitHub" / "Sign in with Forgejo" ([`git::signin`]): the remote (reused, created
+	 * or linked), the credential and the first push, one step after the other, the first failure
+	 * stopping it. `host` for a CLI signed in to several; `name` and `link_existing` after a taken
+	 * name.
 	 */
 	gitSignIn: (forge: string, host: string | null, name: string | null, linkExisting: boolean, options?: InvokeOptions) => __TAURI_INVOKE<SignInResult>("plugin:git|git_sign_in", { forge, host, name, linkExisting }, options),
-	/**  Chooses where HTTPS passwords come from for this vault: `token` (the secret) or a forge CLI. */
+	/** Chooses where HTTPS passwords come from for this vault: `token` (the secret) or a forge CLI. */
 	gitSetCredentials: (source: string, options?: InvokeOptions) => __TAURI_INVOKE<GitStatus>("plugin:git|git_set_credentials", { source }, options),
 	/**
-	 *  The user's choice for a plugin whose settings look like they hold a token: `allow` ("Sync
-	 *  anyway": this file, until its token values change) or `never` (the file joins the managed
-	 *  `.gitignore` block).
+	 * The user's choice for a plugin whose settings look like they hold a token: `allow` ("Sync
+	 * anyway": this file, until its token values change) or `never` (the file joins the managed
+	 * `.gitignore` block).
 	 */
 	gitPluginDecision: (plugin: string, choice: string, options?: InvokeOptions) => __TAURI_INVOKE<GitStatus>("plugin:git|git_plugin_decision", { plugin, choice }, options),
-	/**  Forgets the notices about copies and restored files ("Dismiss"). */
+	/** Forgets the notices about copies and restored files ("Dismiss"). */
 	gitDismissNotices: (options?: InvokeOptions) => __TAURI_INVOKE<GitStatus>("plugin:git|git_dismiss_notices", undefined, options),
 	/**
-	 *  Merges `mine` and `theirs` against `base` with the engine's merge (front matter per property,
-	 *  body by lines): how an open note takes a fetched change without losing what the user typed.
+	 * Merges `mine` and `theirs` against `base` with the engine's merge (front matter per property,
+	 * body by lines): how an open note takes a fetched change without losing what the user typed.
 	 */
 	gitMergeText: (path: string, base: string, mine: string, theirs: string, options?: InvokeOptions) => __TAURI_INVOKE<MergedText>("plugin:git|git_merge_text", { path, base, mine, theirs }, options),
 	/**
-	 *  The three-column view of a file a sync could not merge: settled text and overlaps, the
-	 *  properties to choose. `mine` is the editor's buffer when the note is open (what the user sees);
-	 *  without it the file is read. Writes nothing.
+	 * The three-column view of a file a sync could not merge: settled text and overlaps, the
+	 * properties to choose. `mine` is the editor's buffer when the note is open (what the user sees);
+	 * without it the file is read. Writes nothing.
 	 */
 	gitConflictOpen: (path: string, mine: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ConflictViewRow>("plugin:git|git_conflict_open", { path, mine }, options),
 	/**
-	 *  "Save" in the merge view: the result column (and the side taken for each conflicting property,
-	 *  and the name kept after a rename) is written, committed as `user(merge)` and the sync resumes.
+	 * "Save" in the merge view: the result column (and the side taken for each conflicting property,
+	 * and the name kept after a rename) is written, committed as `user(merge)` and the sync resumes.
 	 */
 	gitConflictSave: (path: string, mine: string, body: string, picks: PickRow[], finalPath: string | null, options?: InvokeOptions) => __TAURI_INVOKE<GitStatus>("plugin:git|git_conflict_save", { path, mine, body, picks, finalPath }, options),
-	/**  Settles a whole file by taking one side (`mine`, `theirs`, or `both` for a binary). */
+	/** Settles a whole file by taking one side (`mine`, `theirs`, or `both` for a binary). */
 	gitConflictTake: (path: string, side: string, options?: InvokeOptions) => __TAURI_INVOKE<GitStatus>("plugin:git|git_conflict_take", { path, side }, options),
 	/**
-	 *  An open note whose unsaved text overlaps what a sync just wrote (the editor's apply found it,
-	 *  `web/lib/remote-apply.ts`): the conflict is recorded (base: the text the editor last saved) and
-	 *  the buffer `mine` written to disk, under the write lock, so the note bar shows and no automatic
-	 *  commit takes the user's text over the other device's.
+	 * An open note whose unsaved text overlaps what a sync just wrote (the editor's apply found it,
+	 * `web/lib/remote-apply.ts`): the conflict is recorded (base: the text the editor last saved) and
+	 * the buffer `mine` written to disk, under the write lock, so the note bar shows and no automatic
+	 * commit takes the user's text over the other device's.
 	 */
 	gitConflictRecord: (path: string, base: string, mine: string, options?: InvokeOptions) => __TAURI_INVOKE<GitStatus>("plugin:git|git_conflict_record", { path, base, mine }, options),
+};
+
+/** Built-in Tauri events */
+export const tauriEvents = {
+	/** A window was resized. Payload: the new inner size, in physical pixels. */
+	windowResized: makeEvent<{ width: number; height: number }>("tauri://resize"),
+	/** A window moved. Payload: the new outer position, in physical pixels. */
+	windowMoved: makeEvent<{ x: number; y: number }>("tauri://move"),
+	/** The user requested that a window close. */
+	windowCloseRequested: makeEvent<null>("tauri://close-requested"),
+	/** A window was destroyed. */
+	windowDestroyed: makeEvent<null>("tauri://destroyed"),
+	/** A window gained focus. */
+	windowFocus: makeEvent<null>("tauri://focus"),
+	/** A window lost focus. */
+	windowBlur: makeEvent<null>("tauri://blur"),
+	/** The scale factor of the monitor a window is on changed. Payload: the new scale factor and inner size, in physical pixels. */
+	windowScaleFactorChanged: makeEvent<{ scaleFactor: number; size: { width: number; height: number } }>("tauri://scale-change"),
+	/** The system or window theme changed. */
+	windowThemeChanged: makeEvent<"light" | "dark">("tauri://theme-changed"),
+	/** A window was created. */
+	windowCreated: makeEvent<{ label: string }>("tauri://window-created"),
+	/** A window's event loop was suspended. Mobile only. */
+	windowSuspended: makeEvent<null>("tauri://suspended"),
+	/** A window's event loop was resumed. Mobile only. */
+	windowResumed: makeEvent<null>("tauri://resumed"),
+	/** A webview was created. */
+	webviewCreated: makeEvent<{ label: string }>("tauri://webview-created"),
+	/** The user dragged files onto a window. Payload: the dragged paths and the pointer position. */
+	dragEnter: makeEvent<{ paths: string[]; position: { x: number; y: number } }>("tauri://drag-enter"),
+	/** The user is moving dragged files over a window. Payload: the pointer position. */
+	dragOver: makeEvent<{ position: { x: number; y: number } }>("tauri://drag-over"),
+	/** The user dropped files onto a window. Payload: the dropped paths and the pointer position. */
+	dragDrop: makeEvent<{ paths: string[]; position: { x: number; y: number } }>("tauri://drag-drop"),
+	/** The drag operation left a window or was cancelled. */
+	dragLeave: makeEvent<null>("tauri://drag-leave"),
 };
 
 /* Types */
@@ -106,7 +143,7 @@ export type ChangeRow = {
 	path: string,
 	/**  `add`, `edit`, `delete` or `move`. */
 	kind: string,
-	from: string | null,
+	from?: string | null,
 };
 
 export type ConflictRow = {
@@ -114,14 +151,14 @@ export type ConflictRow = {
 	hunks: number,
 	properties: string[],
 	/**  Where the other side's version is when it is not at `path` (a rename). */
-	theirsPath: string | null,
+	theirsPath?: string | null,
 };
 
 export type ConflictViewRow = {
 	/**  Vault-relative: where the user's version is. */
 	path: string,
 	/**  Where the other side's version is when it differs (a rename): the choice of name. */
-	theirsPath: string | null,
+	theirsPath?: string | null,
 	markdown: boolean,
 	/**  The user's version as the view opened; Save sends it back. */
 	mine: string,
@@ -167,16 +204,16 @@ export type DiffPart = {
 /**  One front matter property: `before` is `None` when it was added, `after` when it was removed. */
 export type DiffProp = {
 	name: string,
-	before: string | null,
-	after: string | null,
+	before?: string | null,
+	after?: string | null,
 };
 
 export type DiffRow = {
 	kind: DiffRowKind,
 	/**  1-based; None on an added row. */
-	oldLine: number | null,
+	oldLine?: number | null,
 	/**  1-based; None on a removed row. */
-	newLine: number | null,
+	newLine?: number | null,
 	text: string,
 };
 
@@ -185,9 +222,9 @@ export type DiffRowKind = "context" | "add" | "del";
 /**  What a version changed, in the form its kind of file shows. */
 export type FileDiff = 
 /**  A text file: the line diff, and for a note the rendered view. */
-{ kind: "text"; diff: TextDiff } | { kind: "image"; before: Preview | null; after: Preview | null } | 
+{ kind: "text"; diff: TextDiff } | { kind: "image"; before?: Preview | null; after?: Preview | null } | 
 /**  Any other file, or one too large to diff: the sizes, `None` for a side that is absent. */
-{ kind: "binary"; beforeSize: number | null; afterSize: number | null };
+{ kind: "binary"; beforeSize?: number | null; afterSize?: number | null };
 
 /**  One forge CLI for the setup page: its labels (written once, in the table) and its state. */
 export type ForgeRow = {
@@ -219,14 +256,14 @@ export type GitStatus = {
 	paused: boolean,
 	changes: ChangeRow[],
 	/**  Committer time of the last commit, seconds since the epoch. */
-	lastCommit: number | null,
+	lastCommit?: number | null,
 	/**  Git has no name and email: nothing can be committed. */
 	identityError: boolean,
 	/**
 	 *  A merge, rebase, cherry-pick, revert, bisect or a detached HEAD: nothing is committed
 	 *  until it is over (`merge in progress`, `detached HEAD`, ...).
 	 */
-	operation: string | null,
+	operation?: string | null,
 	/**  Files over the size Writer versions (LFS off), vault-relative: "Not versioned". */
 	tooLarge: string[],
 	/**  Large files (LFS): the setting, whether it applies, and how many files are in it. */
@@ -235,19 +272,19 @@ export type GitStatus = {
 	/**  A commit is being written. */
 	committing: boolean,
 	/**  The last failure, one line. */
-	error: string | null,
+	error?: string | null,
 	/**  git's sanitized message of that failure, when it has one. */
-	errorDetails: string | null,
+	errorDetails?: string | null,
 	/**  Commit signing: what git says and whether the repository suggests it. */
 	signing: SigningRow,
 	/**  The remote as `host/owner/repo` (no scheme, no credentials); `None` without one. */
-	remote: string | null,
+	remote?: string | null,
 	/**
 	 *  The host of an HTTPS remote as git's credential requests name it (`host[:port]`, lower
 	 *  case); `None` for no remote or an SSH one. What a forge CLI's login is matched against.
 	 */
-	remoteHost: string | null,
-	branch: string | null,
+	remoteHost?: string | null,
+	branch?: string | null,
 	/**  Commits not pushed, and commits of the remote not taken in. */
 	ahead: number,
 	behind: number,
@@ -255,11 +292,11 @@ export type GitStatus = {
 	syncPaused: boolean,
 	syncing: boolean,
 	/**  Seconds since the epoch of the last successful sync. */
-	lastSync: number | null,
+	lastSync?: number | null,
 	/**  What the last successful sync pushed and took in (commits). */
 	lastPushed: number,
 	lastPulled: number,
-	syncError: SyncErrorRow | null,
+	syncError?: SyncErrorRow | null,
 	/**  Files the last sync could not settle: their version stays on disk until resolved. */
 	conflicts: ConflictRow[],
 	/**  Binaries that changed on both sides: the remote's stays, mine is the copy. */
@@ -305,7 +342,7 @@ export type LfsRow = {
 /**  The result of merging a note's text three ways. */
 export type MergedText = {
 	/**  The merged text; `None` when the two sides overlap (the caller keeps what the user has). */
-	text: string | null,
+	text?: string | null,
 };
 
 export type NoteDiff = {
@@ -317,7 +354,7 @@ export type NoteDiff = {
 /**  A piece of the body in order: settled text (`conflict` is `None`) or an overlap (`text` empty). */
 export type PartRow = {
 	text: string,
-	conflict: HunkRow | null,
+	conflict?: HunkRow | null,
 };
 
 /**  A property decided in the merge view. */
@@ -331,16 +368,16 @@ export type PickRow = {
 export type Preview = {
 	mime: string,
 	/**  Base64 of the bytes, `None` over the size the view loads. */
-	data: string | null,
+	data?: string | null,
 	size: number,
 };
 
 /**  A front matter property both sides changed differently: its entry on each side (`None`: absent). */
 export type PropertyRow = {
 	name: string,
-	base: string | null,
-	mine: string | null,
-	theirs: string | null,
+	base?: string | null,
+	mine?: string | null,
+	theirs?: string | null,
 };
 
 export type RestoredRow = {
@@ -358,7 +395,7 @@ export type Setup =
 export type SignInResult = {
 	steps: StepRow[],
 	/**  The repository name the host already has: offer "Link existing <name>" or another name. */
-	taken: string | null,
+	taken?: string | null,
 	status: GitStatus,
 };
 
@@ -429,7 +466,7 @@ export type Tools = {
 
 /**  Where git is with an agent turn's commit (found by chat id and turn id). */
 export type TurnCommitRow = {
-	rev: string | null,
+	rev?: string | null,
 	/**  Nothing more to wait for: found, or git moved on without one. */
 	settled: boolean,
 };
@@ -444,15 +481,41 @@ export type VersionRow = {
 	kind: string,
 	/**  The file's path in this version (a rename shows the old name on older versions). */
 	path: string,
-	from: string | null,
+	from?: string | null,
 	/**  Who: `user`, `agent`, `chore`; `None` for a commit Writer did not make. */
-	type: string | null,
-	scope: string | null,
+	type?: string | null,
+	scope?: string | null,
 	subject: string,
-	device: string | null,
-	chat: string | null,
-	agent: string | null,
+	device?: string | null,
+	chat?: string | null,
+	agent?: string | null,
 	models: string[],
-	added: number | null,
-	removed: number | null,
+	added?: number | null,
+	removed?: number | null,
 };
+
+/* Tauri Specta runtime */
+type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>;
+
+type EventEmitTo<T> = [T] extends [null] ? (target: __TAURI_EVENT.EventTarget | string) => Promise<void> : (target: __TAURI_EVENT.EventTarget | string, payload: T) => Promise<void>;
+
+function makeEvent<TListen, TEmit = TListen>(name: string, serialize?: (payload: TEmit) => unknown, deserialize?: (payload: any) => TListen) {
+    const mapEvent = (cb: __TAURI_EVENT.EventCallback<TListen>) => (event: __TAURI_EVENT.Event<any>) => cb({ ...event, payload: deserialize ? deserialize(event.payload) : event.payload });
+    const mapPayload = (payload: TEmit) => serialize ? serialize(payload) : payload;
+
+    const base = {
+        listen: (cb: __TAURI_EVENT.EventCallback<TListen>) => __TAURI_EVENT.listen(name, mapEvent(cb)),
+        once: (cb: __TAURI_EVENT.EventCallback<TListen>) => __TAURI_EVENT.once(name, mapEvent(cb)),
+        emit: ((payload: TEmit) => __TAURI_EVENT.emit(name, mapPayload(payload)) as unknown) as EventEmit<TEmit>,
+        emitTo: ((to: __TAURI_EVENT.EventTarget | string, payload: TEmit) => __TAURI_EVENT.emitTo(to, name, mapPayload(payload)) as unknown) as EventEmitTo<TEmit>
+    };
+
+    const fn = (target: import("@tauri-apps/api/webview").Webview | import("@tauri-apps/api/window").Window) => ({
+        listen: (cb: __TAURI_EVENT.EventCallback<TListen>) => target.listen(name, mapEvent(cb)),
+        once: (cb: __TAURI_EVENT.EventCallback<TListen>) => target.once(name, mapEvent(cb)),
+        emit: ((payload: TEmit) => target.emit(name, mapPayload(payload)) as unknown) as EventEmit<TEmit>,
+        emitTo: ((to: __TAURI_EVENT.EventTarget | string, payload: TEmit) => target.emitTo(to, name, mapPayload(payload)) as unknown) as EventEmitTo<TEmit>
+    });
+
+    return Object.assign(fn, base);
+}

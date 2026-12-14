@@ -119,7 +119,7 @@ function ListItem({ item, actions }: { item: CellValue; actions: CellActions }) 
       <Chip>
         <Link
           label={item.value.display ?? item.value.target}
-          unresolved={item.value.resolved === null}
+          unresolved={item.value.resolved == null}
           path={item.value.resolved}
           onOpen={(intent) => actions.openLink(item.value, intent)}
         />
@@ -177,7 +177,7 @@ export function CellView({ cell, columnKey, rowPath, readOnlyReason, actions, on
       return (
         <Link
           label={cell.display}
-          unresolved={cell.value.resolved === null}
+          unresolved={cell.value.resolved == null}
           path={cell.value.resolved}
           onOpen={(intent) => actions.openLink(cell.value, intent)}
         />

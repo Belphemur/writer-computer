@@ -273,7 +273,7 @@ function SourceList({
           <span className="min-w-0 flex-1 truncate text-[var(--text-secondary)]" title={r.label}>
             {r.label}
           </span>
-          {r.count !== null ? (
+          {r.count != null ? (
             <span className="shrink-0 text-[12px] text-[var(--text-muted)]">
               {r.count} {r.count === 1 ? "note" : "notes"}
             </span>

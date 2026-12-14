@@ -111,7 +111,6 @@ fn user_skills<R: Runtime>(
 /// `{ binaryOverride?: string | null }` -> where `claude` is and its version. Without an override
 /// the `agent.binary-path` setting is used.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_detect_binary<R: Runtime>(
     binary_override: Option<String>,
     webview: tauri::Webview<R>,
@@ -126,7 +125,6 @@ pub async fn agent_detect_binary<R: Runtime>(
 // the chat, its project, resume id, settings, system prompt and backend, then the two handles
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_start<R: Runtime>(
     chat_id: ChatId,
     project_path: Option<String>,
@@ -175,7 +173,6 @@ pub async fn agent_start<R: Runtime>(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_send<R: Runtime>(
     chat_id: ChatId,
     message_id: MessageId,
@@ -200,7 +197,6 @@ pub async fn agent_send<R: Runtime>(
 /// running tool or text is aborted) instead of queued after it (spec 3.13). `message_id` is the
 /// receipt id the CLI echoes. With no running turn it is an ordinary send.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_steer<R: Runtime>(
     chat_id: ChatId,
     message_id: MessageId,
@@ -223,7 +219,6 @@ pub async fn agent_steer<R: Runtime>(
 /// it injects after the next tool result or runs after the turn (spec 3.13). `message_id` is the
 /// receipt id the CLI echoes (`message-received`). Where no turn can take it, an ordinary send.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_queue<R: Runtime>(
     chat_id: ChatId,
     message_id: MessageId,
@@ -245,7 +240,6 @@ pub async fn agent_queue<R: Runtime>(
 /// Takes a message written by `agent_queue` back before the CLI took it: `true` when it was still
 /// waiting and will never run, `false` when the CLI already took it.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_unqueue<R: Runtime>(
     chat_id: ChatId,
     message_id: MessageId,
@@ -262,7 +256,6 @@ pub async fn agent_unqueue<R: Runtime>(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_cancel<R: Runtime>(
     chat_id: ChatId,
     webview: tauri::Webview<R>,
@@ -273,7 +266,6 @@ pub async fn agent_cancel<R: Runtime>(
 }
 
 #[tauri::command]
-#[specta::specta]
 #[allow(clippy::too_many_arguments)] // the IPC command's flat arguments
 pub async fn agent_permission<R: Runtime>(
     chat_id: ChatId,
@@ -304,7 +296,6 @@ pub async fn agent_permission<R: Runtime>(
 
 /// Answers an open question card; `answers` `None` declines it.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_answer_question<R: Runtime>(
     chat_id: ChatId,
     request_id: PermissionRequestId,
@@ -340,7 +331,6 @@ pub enum SecretAnswer {
 /// card. Granting asks in a native dialog first (a plugin can call this command too) and is for this
 /// chat's project only.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_answer_secret<R: Runtime>(
     chat_id: ChatId,
     request_id: String,
@@ -406,7 +396,6 @@ pub async fn agent_answer_secret<R: Runtime>(
 /// confirmation. The card is told only by the request's own events (`secret-row-stored`,
 /// `secret-resolved`). Nothing about a value passes through this command.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_open_secret_entry<R: Runtime>(
     chat_id: ChatId,
     request_id: String,
@@ -468,7 +457,6 @@ pub async fn agent_open_secret_entry<R: Runtime>(
 /// the chat's project only. `project_path` is the chat's project (vault-relative), checked like
 /// the one a chat starts with.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_open_secret_entry_with_value<R: Runtime>(
     project_path: Option<String>,
     suggested_name: Option<String>,
@@ -510,7 +498,6 @@ pub async fn agent_open_secret_entry_with_value<R: Runtime>(
 /// `read_only` is the real folders the user made read-only on the card (stricter than the run
 /// asked; anything else in it is ignored).
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_answer_secret_run<R: Runtime>(
     chat_id: ChatId,
     request_id: String,
@@ -536,7 +523,6 @@ pub async fn agent_answer_secret_run<R: Runtime>(
 
 /// Stops one "allowed for this chat" of a run's secrets: the next run that names them asks again.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_revoke_chat_allow<R: Runtime>(
     chat_id: ChatId,
     allow_id: String,
@@ -553,7 +539,6 @@ pub async fn agent_revoke_chat_allow<R: Runtime>(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_set_permission_mode<R: Runtime>(
     chat_id: ChatId,
     mode: AgentPermissionMode,
@@ -570,7 +555,6 @@ pub async fn agent_set_permission_mode<R: Runtime>(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_set_model<R: Runtime>(
     chat_id: ChatId,
     model: Option<String>,
@@ -590,7 +574,6 @@ pub async fn agent_set_model<R: Runtime>(
 /// "Reload session": restart an idle chat's process with `--resume` so it re-reads skills, MCP
 /// servers and settings. `busy` (nothing done) while a turn or a permission card is open.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_reload<R: Runtime>(
     chat_id: ChatId,
     webview: tauri::Webview<R>,
@@ -601,7 +584,6 @@ pub async fn agent_reload<R: Runtime>(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_close<R: Runtime>(
     chat_id: ChatId,
     webview: tauri::Webview<R>,
@@ -614,7 +596,6 @@ pub async fn agent_close<R: Runtime>(
 /// Rebind an open chat to another CLI session; the next spawn `--resume`s it. (Opening a saved
 /// chat normally passes `resumeSessionId` to `agent_start` instead.)
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_resume<R: Runtime>(
     chat_id: ChatId,
     session_id: String,
@@ -643,7 +624,6 @@ pub struct SnapshotReply {
 
 /// Events with `seq > afterSeq` still in the ring (the last 2,000), plus the current state.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_snapshot<R: Runtime>(
     chat_id: ChatId,
     after_seq: u64,
@@ -669,7 +649,6 @@ pub async fn agent_snapshot<R: Runtime>(
 /// The diffs of one finished turn, or `null` when the in-memory snapshot is gone (the app was
 /// restarted, or the turn was dropped to stay under the memory cap). Spec "Turn changes".
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_turn_changes<R: Runtime>(
     chat_id: ChatId,
     turn_id: String,
@@ -683,7 +662,6 @@ pub async fn agent_turn_changes<R: Runtime>(
 /// The chat's session diff: every note it changed against its first-touch version since Writer
 /// started (`null`: the chat has touched no file since). Spec "Turn changes".
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_session_changes<R: Runtime>(
     chat_id: ChatId,
     webview: tauri::Webview<R>,
@@ -696,7 +674,6 @@ pub async fn agent_session_changes<R: Runtime>(
 /// Undo: restore the pre-turn content of `paths`. One outcome per path; a file that changed since
 /// the turn ended is refused, never overwritten. `null` when the snapshot is gone.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_revert_changes<R: Runtime>(
     chat_id: ChatId,
     turn_id: String,

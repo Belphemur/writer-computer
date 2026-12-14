@@ -57,7 +57,7 @@ export function useVersionDiff(path: string, rev: string, against: Against) {
   return state;
 }
 
-const bytes = (n: number | null) => (n === null ? "none" : `${n.toLocaleString()} bytes`);
+const bytes = (n?: number | null) => (n == null ? "none" : `${n.toLocaleString()} bytes`);
 
 function Side({ title, preview }: { title: string; preview: Preview | null }) {
   return (
@@ -83,8 +83,8 @@ export function DiffBody({ diff, label }: { diff: FileDiff; label: string }) {
   if (diff.kind === "image")
     return (
       <div className="flex gap-4">
-        <Side title="Before" preview={diff.before} />
-        <Side title="After" preview={diff.after} />
+        <Side title="Before" preview={diff.before ?? null} />
+        <Side title="After" preview={diff.after ?? null} />
       </div>
     );
   return (

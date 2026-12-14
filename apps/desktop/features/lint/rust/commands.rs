@@ -59,7 +59,6 @@ fn options_of<R: Runtime>(app: &tauri::AppHandle<R>, label: &str) -> Options {
 
 /// Lints a note's text with the enabled rules.
 #[tauri::command]
-#[specta::specta]
 pub async fn lint_check<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -77,7 +76,6 @@ pub async fn lint_check<R: Runtime>(
 /// Fixes a note's text with the enabled rules of the scope; the answer is the new text, the
 /// rules that changed something and the edits (UTF-16 offsets of the request's text).
 #[tauri::command]
-#[specta::specta]
 pub async fn lint_fix<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,

@@ -166,14 +166,14 @@ function attachWaits(chat: Chat): Chat {
     const placed = next.turns.some((t) =>
       t.blocks.some((b) => b.kind === "tool" && b.waitingCard?.key === cardId),
     );
-    if (!placed) next = markWaiting(next, cardId, wait.command, wait.toolCallId);
+    if (!placed) next = markWaiting(next, cardId, wait.command ?? null, wait.toolCallId);
   }
   return next;
 }
 
 /** The waits the app reports after a resync: session state, so it replaces what the events said. */
 export function withCardWaits(chat: Chat, rows: readonly CardWaitRow[]): Chat {
-  return rows.reduce((c, r) => markWaiting(c, r.cardId, r.command, r.toolCallId), {
+  return rows.reduce((c, r) => markWaiting(c, r.cardId, r.command ?? null, r.toolCallId ?? null), {
     ...chat,
     cardWaits: {},
   } as Chat);
@@ -430,14 +430,14 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
         banner: null,
         session: {
           sessionId: event.sessionId,
-          model: event.model,
+          model: event.model ?? null,
           cwd: event.cwd,
-          permissionMode: event.permissionMode,
+          permissionMode: event.permissionMode ?? null,
           tools: event.tools,
           slashCommands: event.slashCommands,
           skills: event.skills ?? [],
           mcpServers: event.mcpServers ?? [],
-          cliVersion: event.cliVersion,
+          cliVersion: event.cliVersion ?? null,
         },
       };
     }
@@ -529,7 +529,7 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
         id: event.toolCallId,
         messageId: event.messageId,
         tool: event.tool,
-        parentToolCallId: event.parentToolCallId,
+        parentToolCallId: event.parentToolCallId ?? null,
         inputText: "",
         input: undefined,
         hasInput: false,
@@ -540,7 +540,7 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
       };
       // a row that just arrived may be the one a wait announced before it (see `attachWaits`)
       return attachWaits(
-        inRunTurn(active(chat), now, event.parentToolCallId, (t) => addBlock(t, block)),
+        inRunTurn(active(chat), now, event.parentToolCallId ?? null, (t) => addBlock(t, block)),
       );
     }
 
@@ -596,9 +596,9 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
     case "subagent-started":
       return patchSubagent(chat, event.toolCallId, (meta) => ({
         ...(meta ?? blankSubagent()),
-        role: event.role,
+        role: event.role ?? null,
         name: event.name,
-        model: event.model,
+        model: event.model ?? null,
         startedAt: meta?.startedAt ?? now,
       }));
 
@@ -632,12 +632,12 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
       if (chat.pendingPermissions.some((p) => p.requestId === event.requestId)) return chat;
       const view: PermissionView = {
         requestId: event.requestId,
-        toolCallId: event.toolCallId,
+        toolCallId: event.toolCallId ?? null,
         tool: event.tool,
-        displayName: event.displayName,
+        displayName: event.displayName ?? null,
         input: event.input,
-        description: event.description,
-        decisionReason: event.decisionReason,
+        description: event.description ?? null,
+        decisionReason: event.decisionReason ?? null,
         // The wire type is `unknown[]` (opaque, as the CLI sent it); the view types what the label reads.
         suggestions: event.suggestions as PermissionSuggestion[],
         by: event.by,
@@ -798,7 +798,7 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
         outputTokens: event.outputTokens,
         cacheReadTokens: event.cacheReadTokens,
         cacheCreationTokens: event.cacheCreationTokens,
-        costUsd: event.costUsd,
+        costUsd: event.costUsd ?? null,
       };
       const base: Chat = {
         ...chat,
@@ -822,7 +822,7 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
       };
 
     case "rate-limit":
-      return { ...chat, rateLimit: { status: event.status, resetsAt: event.resetsAt } };
+      return { ...chat, rateLimit: { status: event.status, resetsAt: event.resetsAt ?? null } };
 
     case "turn-finished": {
       const finished = finishTurns(chat, now, event.reason, {
@@ -917,8 +917,8 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
         ...chat,
         retry: {
           attempt: event.attempt,
-          maxAttempts: event.maxAttempts,
-          at: event.delayMs === null ? null : now + event.delayMs,
+          maxAttempts: event.maxAttempts ?? null,
+          at: event.delayMs == null ? null : now + event.delayMs,
           cause: event.cause,
         },
       };

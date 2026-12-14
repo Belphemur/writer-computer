@@ -6,40 +6,77 @@
 
 import { invoke as __TAURI_INVOKE } from "@tauri-apps/api/core";
 import type { InvokeOptions } from "@tauri-apps/api/core";
+import * as __TAURI_EVENT from "@tauri-apps/api/event";
 
 /** Commands */
 export const commands = {
-	/**  Append a task to `path` (the `tasks.inbox` note when absent), creating the note on first use. */
+	/** Append a task to `path` (the `tasks.inbox` note when absent), creating the note on first use. */
 	taskAdd: (text: string, fields: FieldInput[], path: string | null, options?: InvokeOptions) => __TAURI_INVOKE<Change>("plugin:tasks|task_add", { text, fields, path }, options),
 	/**
-	 *  The parsed state of a task line, or null when the line is not a task. Pure: nothing is read
-	 *  from a file, so an unsaved editor line answers the same as a saved one.
+	 * The parsed state of a task line, or null when the line is not a task. Pure: nothing is read
+	 * from a file, so an unsaved editor line answers the same as a saved one.
 	 */
 	taskLineInfo: (line: string, options?: InvokeOptions) => __TAURI_INVOKE<LineInfo | null>("plugin:tasks|task_line_info", { line }, options),
-	/**  One editor line with a field set or cleared (value null). */
+	/** One editor line with a field set or cleared (value null). */
 	taskLineSet: (line: string, edit: FieldInput, options?: InvokeOptions) => __TAURI_INVOKE<string>("plugin:tasks|task_line_set", { line, edit }, options),
 	/**
-	 *  The lines a toggle of one editor line leaves: one, two for a recurring task (the next
-	 *  occurrence is above or below, per setting), none for `on completion: delete`.
+	 * The lines a toggle of one editor line leaves: one, two for a recurring task (the next
+	 * occurrence is above or below, per setting), none for `on completion: delete`.
 	 */
 	taskLineToggle: (line: string, today: string, options?: InvokeOptions) => __TAURI_INVOKE<string[]>("plugin:tasks|task_line_toggle", { line, today }, options),
-	/**  Set or clear one field of the task on `line` of `path`. */
+	/** Set or clear one field of the task on `line` of `path`. */
 	taskSetField: (path: string, line: number, expect: string | null, edit: FieldInput, options?: InvokeOptions) => __TAURI_INVOKE<Change>("plugin:tasks|task_set_field", { path, line, expect, edit }, options),
 	/**
-	 *  Toggle (to the next status of the cycle) or complete the task on `line` (1-based) of `path`.
-	 *  `expect` is the description the caller listed: a changed line is refused, not guessed.
-	 *  A recurring task writes its next occurrence (`Change.lines` has both lines).
+	 * Toggle (to the next status of the cycle) or complete the task on `line` (1-based) of `path`.
+	 * `expect` is the description the caller listed: a changed line is refused, not guessed.
+	 * A recurring task writes its next occurrence (`Change.lines` has both lines).
 	 */
 	taskToggle: (path: string, line: number, expect: string | null, today: string, options?: InvokeOptions) => __TAURI_INVOKE<Change>("plugin:tasks|task_toggle", { path, line, expect, today }, options),
 	/**
-	 *  Lower a ```` ```tasks ```` block to a base. Without `write` this is a dry run (the base text
-	 *  or the unmapped instructions); with it, and only when everything mapped, the base is written
-	 *  next to `path` and the embed to put in the note is returned. The note itself is the
-	 *  editor's to change.
+	 * Lower a ```` ```tasks ```` block to a base. Without `write` this is a dry run (the base text
+	 * or the unmapped instructions); with it, and only when everything mapped, the base is written
+	 * next to `path` and the embed to put in the note is returned. The note itself is the
+	 * editor's to change.
 	 */
 	tasksConvertBlock: (path: string, source: string, write: boolean, options?: InvokeOptions) => __TAURI_INVOKE<Converted>("plugin:tasks|tasks_convert_block", { path, source, write }, options),
-	/**  The built-in sections of the Tasks page (each a `rows: tasks` base). */
+	/** The built-in sections of the Tasks page (each a `rows: tasks` base). */
 	tasksSections: (options?: InvokeOptions) => __TAURI_INVOKE<Section[]>("plugin:tasks|tasks_sections", undefined, options),
+};
+
+/** Built-in Tauri events */
+export const tauriEvents = {
+	/** A window was resized. Payload: the new inner size, in physical pixels. */
+	windowResized: makeEvent<{ width: number; height: number }>("tauri://resize"),
+	/** A window moved. Payload: the new outer position, in physical pixels. */
+	windowMoved: makeEvent<{ x: number; y: number }>("tauri://move"),
+	/** The user requested that a window close. */
+	windowCloseRequested: makeEvent<null>("tauri://close-requested"),
+	/** A window was destroyed. */
+	windowDestroyed: makeEvent<null>("tauri://destroyed"),
+	/** A window gained focus. */
+	windowFocus: makeEvent<null>("tauri://focus"),
+	/** A window lost focus. */
+	windowBlur: makeEvent<null>("tauri://blur"),
+	/** The scale factor of the monitor a window is on changed. Payload: the new scale factor and inner size, in physical pixels. */
+	windowScaleFactorChanged: makeEvent<{ scaleFactor: number; size: { width: number; height: number } }>("tauri://scale-change"),
+	/** The system or window theme changed. */
+	windowThemeChanged: makeEvent<"light" | "dark">("tauri://theme-changed"),
+	/** A window was created. */
+	windowCreated: makeEvent<{ label: string }>("tauri://window-created"),
+	/** A window's event loop was suspended. Mobile only. */
+	windowSuspended: makeEvent<null>("tauri://suspended"),
+	/** A window's event loop was resumed. Mobile only. */
+	windowResumed: makeEvent<null>("tauri://resumed"),
+	/** A webview was created. */
+	webviewCreated: makeEvent<{ label: string }>("tauri://webview-created"),
+	/** The user dragged files onto a window. Payload: the dragged paths and the pointer position. */
+	dragEnter: makeEvent<{ paths: string[]; position: { x: number; y: number } }>("tauri://drag-enter"),
+	/** The user is moving dragged files over a window. Payload: the pointer position. */
+	dragOver: makeEvent<{ position: { x: number; y: number } }>("tauri://drag-over"),
+	/** The user dropped files onto a window. Payload: the dropped paths and the pointer position. */
+	dragDrop: makeEvent<{ paths: string[]; position: { x: number; y: number } }>("tauri://drag-drop"),
+	/** The drag operation left a window or was cancelled. */
+	dragLeave: makeEvent<null>("tauri://drag-leave"),
 };
 
 /* Types */
@@ -54,19 +91,19 @@ export type Change = {
 /**  What lowering a ```` ```tasks ```` block gave. */
 export type Converted = {
 	/**  The base text when every instruction mapped. */
-	base: string | null,
+	base?: string | null,
 	/**  Instructions that could not be expressed, by line. */
 	unmapped: Unmapped[],
 	/**  Vault-relative path of the base written (only with `write`). */
-	written: string | null,
+	written?: string | null,
 	/**  The `![[Name.base]]` to put where the block was (only with `write`). */
-	embed: string | null,
+	embed?: string | null,
 };
 
 /**  A task on a field edit: `value` null clears the field. */
 export type FieldInput = {
 	field: string,
-	value: string | null,
+	value?: string | null,
 };
 
 /**  What the editor needs to know about a task line. */
@@ -75,11 +112,11 @@ export type LineInfo = {
 	/**  `todo`, `in_progress`, `done`, `cancelled` or `non_task`. */
 	kind: string,
 	description: string,
-	due: string | null,
-	scheduled: string | null,
-	start: string | null,
-	priority: string | null,
-	recurrence: string | null,
+	due?: string | null,
+	scheduled?: string | null,
+	start?: string | null,
+	priority?: string | null,
+	recurrence?: string | null,
 };
 
 export type Section = {
@@ -96,3 +133,29 @@ export type Unmapped = {
 	text: string,
 	reason: string,
 };
+
+/* Tauri Specta runtime */
+type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>;
+
+type EventEmitTo<T> = [T] extends [null] ? (target: __TAURI_EVENT.EventTarget | string) => Promise<void> : (target: __TAURI_EVENT.EventTarget | string, payload: T) => Promise<void>;
+
+function makeEvent<TListen, TEmit = TListen>(name: string, serialize?: (payload: TEmit) => unknown, deserialize?: (payload: any) => TListen) {
+    const mapEvent = (cb: __TAURI_EVENT.EventCallback<TListen>) => (event: __TAURI_EVENT.Event<any>) => cb({ ...event, payload: deserialize ? deserialize(event.payload) : event.payload });
+    const mapPayload = (payload: TEmit) => serialize ? serialize(payload) : payload;
+
+    const base = {
+        listen: (cb: __TAURI_EVENT.EventCallback<TListen>) => __TAURI_EVENT.listen(name, mapEvent(cb)),
+        once: (cb: __TAURI_EVENT.EventCallback<TListen>) => __TAURI_EVENT.once(name, mapEvent(cb)),
+        emit: ((payload: TEmit) => __TAURI_EVENT.emit(name, mapPayload(payload)) as unknown) as EventEmit<TEmit>,
+        emitTo: ((to: __TAURI_EVENT.EventTarget | string, payload: TEmit) => __TAURI_EVENT.emitTo(to, name, mapPayload(payload)) as unknown) as EventEmitTo<TEmit>
+    };
+
+    const fn = (target: import("@tauri-apps/api/webview").Webview | import("@tauri-apps/api/window").Window) => ({
+        listen: (cb: __TAURI_EVENT.EventCallback<TListen>) => target.listen(name, mapEvent(cb)),
+        once: (cb: __TAURI_EVENT.EventCallback<TListen>) => target.once(name, mapEvent(cb)),
+        emit: ((payload: TEmit) => target.emit(name, mapPayload(payload)) as unknown) as EventEmit<TEmit>,
+        emitTo: ((to: __TAURI_EVENT.EventTarget | string, payload: TEmit) => target.emitTo(to, name, mapPayload(payload)) as unknown) as EventEmitTo<TEmit>
+    });
+
+    return Object.assign(fn, base);
+}

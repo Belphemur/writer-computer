@@ -781,7 +781,7 @@ export function foldAssistantEvents(
         break;
       case "subagent-started": {
         const t = tools.get(ev.toolCallId);
-        if (t) t.sub = { role: ev.role, name: ev.name, model: ev.model };
+        if (t) t.sub = { role: ev.role ?? null, name: ev.name, model: ev.model ?? null };
         break;
       }
       case "tool-call-input": {

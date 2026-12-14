@@ -63,7 +63,6 @@ pub struct FieldInput {
 /// `expect` is the description the caller listed: a changed line is refused, not guessed.
 /// A recurring task writes its next occurrence (`Change.lines` has both lines).
 #[tauri::command]
-#[specta::specta]
 pub async fn task_toggle<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -93,7 +92,6 @@ pub async fn task_toggle<R: Runtime>(
 
 /// Set or clear one field of the task on `line` of `path`.
 #[tauri::command]
-#[specta::specta]
 pub async fn task_set_field<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -124,7 +122,6 @@ pub async fn task_set_field<R: Runtime>(
 
 /// Append a task to `path` (the `tasks.inbox` note when absent), creating the note on first use.
 #[tauri::command]
-#[specta::specta]
 pub async fn task_add<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -167,7 +164,6 @@ pub struct LineInfo {
 /// The parsed state of a task line, or null when the line is not a task. Pure: nothing is read
 /// from a file, so an unsaved editor line answers the same as a saved one.
 #[tauri::command]
-#[specta::specta]
 pub async fn task_line_info<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -199,7 +195,6 @@ pub async fn task_line_info<R: Runtime>(
 /// The lines a toggle of one editor line leaves: one, two for a recurring task (the next
 /// occurrence is above or below, per setting), none for `on completion: delete`.
 #[tauri::command]
-#[specta::specta]
 pub async fn task_line_toggle<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -218,7 +213,6 @@ pub async fn task_line_toggle<R: Runtime>(
 
 /// One editor line with a field set or cleared (value null).
 #[tauri::command]
-#[specta::specta]
 pub async fn task_line_set<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -239,7 +233,6 @@ pub async fn task_line_set<R: Runtime>(
 
 /// The built-in sections of the Tasks page (each a `rows: tasks` base).
 #[tauri::command]
-#[specta::specta]
 pub async fn tasks_sections() -> Result<Vec<Section>, AppError> {
     Ok(SECTIONS.to_vec())
 }
@@ -286,7 +279,6 @@ fn free_base_name(root: &Path, note_rel: &str) -> Result<String, VaultOpError> {
 /// next to `path` and the embed to put in the note is returned. The note itself is the
 /// editor's to change.
 #[tauri::command]
-#[specta::specta]
 pub async fn tasks_convert_block<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,

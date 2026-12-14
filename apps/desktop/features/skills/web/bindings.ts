@@ -6,104 +6,141 @@
 
 import { invoke as __TAURI_INVOKE } from "@tauri-apps/api/core";
 import type { InvokeOptions } from "@tauri-apps/api/core";
+import * as __TAURI_EVENT from "@tauri-apps/api/event";
 
 /** Commands */
 export const commands = {
-	/**  Every skill Settings lists: the vault, each project, the home and Writer's own. */
+	/** Every skill Settings lists: the vault, each project, the home and Writer's own. */
 	skillsInventory: (options?: InvokeOptions) => __TAURI_INVOKE<Inventory>("plugin:skills|skills_inventory", undefined, options),
 	/**
-	 *  "Reveal" and "Open SKILL.md" of a row Settings lists (a global or Writer one included): the
-	 *  file manager shows the folder or its `SKILL.md`, found in the scan by (`scope`, `dir`) so
-	 *  nothing but a listed skill is reachable. Nothing is widened: no path from the page is used.
+	 * "Reveal" and "Open SKILL.md" of a row Settings lists (a global or Writer one included): the
+	 * file manager shows the folder or its `SKILL.md`, found in the scan by (`scope`, `dir`) so
+	 * nothing but a listed skill is reachable. Nothing is widened: no path from the page is used.
 	 */
 	skillsReveal: (scope: string, dir: string, file: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:skills|skills_reveal", { scope, dir, file }, options),
 	/**
-	 *  The findings of the form as it stands (the one validator) and the limits it shows; writes
-	 *  nothing, and is given names only, never a typed value.
+	 * The findings of the form as it stands (the one validator) and the limits it shows; writes
+	 * nothing, and is given names only, never a typed value.
 	 */
 	skillsCheck: (form: CheckDraft, options?: InvokeOptions) => __TAURI_INVOKE<Checked>("plugin:skills|skills_check", { form }, options),
-	/**  Create: writes the files and answers the `SKILL.md` to open. The secrets are names. */
+	/** Create: writes the files and answers the `SKILL.md` to open. The secrets are names. */
 	skillsCreate: (form: CheckDraft, options?: InvokeOptions) => __TAURI_INVOKE<Created>("plugin:skills|skills_create", { form }, options),
 	/**
-	 *  The form's folder lines resolved as a card would show them (the real folder, its mode, what is
-	 *  hidden), for the picker. Writes nothing; the first line that breaks a rule is the error.
+	 * The form's folder lines resolved as a card would show them (the real folder, its mode, what is
+	 * hidden), for the picker. Writes nothing; the first line that breaks a rule is the error.
 	 */
 	skillsFormFolders: (lines: string[], options?: InvokeOptions) => __TAURI_INVOKE<Folder[]>("plugin:skills|skills_form_folders", { lines }, options),
 	/**
-	 *  Switches a skill on or off. `scope` is `global` (then `name` is the key, in the app data
-	 *  folder) or anything else (then `dir` is the skill's folder, in `.writer/skills.json`).
+	 * Switches a skill on or off. `scope` is `global` (then `name` is the key, in the app data
+	 * folder) or anything else (then `dir` is the skill's folder, in `.writer/skills.json`).
 	 */
 	skillsSetEnabled: (scope: string, dir: string, name: string, on: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:skills|skills_set_enabled", { scope, dir, name, on }, options),
-	/**  Moves a skill's folder to the trash (only the user deletes) and forgets its switch. */
+	/** Moves a skill's folder to the trash (only the user deletes) and forgets its switch. */
 	skillsDelete: (dir: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:skills|skills_delete", { dir }, options),
 	/**
-	 *  A `.claude/skills` skill to `.agents/skills`: the row's "Move to .agents". Answers the new
-	 *  folder.
+	 * A `.claude/skills` skill to `.agents/skills`: the row's "Move to .agents". Answers the new
+	 * folder.
 	 */
 	skillsMoveToAgents: (dir: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("plugin:skills|skills_move_to_agents", { dir }, options),
 	/**
-	 *  The row's "Remove the .claude copy": the `.claude/skills` copy of a skill of `.agents/skills`
-	 *  to the trash, only while the two are separate folders (a linked pair is refused, so its target
-	 *  is never trashed). Answers whether the copies differed.
+	 * The row's "Remove the .claude copy": the `.claude/skills` copy of a skill of `.agents/skills`
+	 * to the trash, only while the two are separate folders (a linked pair is refused, so its target
+	 * is never trashed). Answers whether the copies differed.
 	 */
 	skillsRemoveClaudeCopy: (dir: string, options?: InvokeOptions) => __TAURI_INVOKE<TwinRelation>("plugin:skills|skills_remove_claude_copy", { dir }, options),
 	/**
-	 *  The names of the secrets stored and granted to Agent, for "Already stored". Without a chat (the
-	 *  New skill form) they are the ones granted in any project; for a review card in `chat_id` they
-	 *  are the ones the agent may use in that chat's project, the same check the card's prompt count
-	 *  uses (`write::names_unstored`): a secret granted only to another project is not stored here.
+	 * The names of the secrets stored and granted to Agent, for "Already stored". Without a chat (the
+	 * New skill form) they are the ones granted in any project; for a review card in `chat_id` they
+	 * are the ones the agent may use in that chat's project, the same check the card's prompt count
+	 * uses (`write::names_unstored`): a secret granted only to another project is not stored here.
 	 */
 	skillsSecretNames: (chatId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<string[]>("plugin:skills|skills_secret_names", { chatId }, options),
 	/**
-	 *  What the card of review `id` shows: every file the call would write or run, in full. Only for
-	 *  the chat the card is in.
+	 * What the card of review `id` shows: every file the call would write or run, in full. Only for
+	 * the chat the card is in.
 	 */
 	skillsReviewGet: (id: string, chatId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<Preview>("plugin:skills|skills_review_get", { id, chatId }, options),
 	/**
-	 *  The user's answer on a card. Approve mints the ticket the agent's retried call consumes. The
-	 *  answer has no value: a secret the card names is entered in the entry window. Answers whether
-	 *  "Always allow" was recorded and whether the agent was told.
+	 * The user's answer on a card. Approve mints the ticket the agent's retried call consumes. The
+	 * answer has no value: a secret the card names is entered in the entry window. Answers whether
+	 * "Always allow" was recorded and whether the agent was told.
 	 */
 	skillsReviewAnswer: (answer: ReviewAnswer, options?: InvokeOptions) => __TAURI_INVOKE<ReviewAnswered>("plugin:skills|skills_review_answer", { answer }, options),
 	/**
-	 *  The skills allowed to run their scripts without a card ("Always allow"), for this vault, with
-	 *  the project each is in. The skill and its project, never a hash.
+	 * The skills allowed to run their scripts without a card ("Always allow"), for this vault, with
+	 * the project each is in. The skill and its project, never a hash.
 	 */
 	skillsAllowances: (options?: InvokeOptions) => __TAURI_INVOKE<Allowance[]>("plugin:skills|skills_allowances", undefined, options),
 	/**
-	 *  Revokes one "Always allow": the skill asks on its next run, through the same write path as the
-	 *  grant.
+	 * Revokes one "Always allow": the skill asks on its next run, through the same write path as the
+	 * grant.
 	 */
 	skillsAllowanceRevoke: (key: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:skills|skills_allowance_revoke", { key }, options),
 	/**
-	 *  "Save…" on a secret a skill's review card names: opens the secret-entry window for that name,
-	 *  for the project of the chat the card is in. Only a name the card shows (`core::review_secret`).
-	 *  The card itself was counted against the chat's limits (3 a turn, 10 a chat, none once the user
-	 *  chose "Don't ask again in this chat") when the agent's call made it (`write::handle_write`), so
-	 *  a skill tool cannot open cards past them; pressing Save… is the user's own act and is not
-	 *  counted. The value is typed in that window, granted to the agent for this chat's project only,
-	 *  after the native dialog.
+	 * "Save…" on a secret a skill's review card names: opens the secret-entry window for that name,
+	 * for the project of the chat the card is in. Only a name the card shows (`core::review_secret`).
+	 * The card itself was counted against the chat's limits (3 a turn, 10 a chat, none once the user
+	 * chose "Don't ask again in this chat") when the agent's call made it (`write::handle_write`), so
+	 * a skill tool cannot open cards past them; pressing Save… is the user's own act and is not
+	 * counted. The value is typed in that window, granted to the agent for this chat's project only,
+	 * after the native dialog.
 	 */
 	skillsOpenSecretEntry: (reviewId: string, name: string, chatId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:skills|skills_open_secret_entry", { reviewId, name, chatId }, options),
 	/**
-	 *  "Save…" in the New skill form: the same window for a secret the user's own skill names,
-	 *  granted to the agent in every project (the user wrote the skill). The name must be the shape
-	 *  of a secret name; the window asks the person and nobody else can answer it.
+	 * "Save…" in the New skill form: the same window for a secret the user's own skill names,
+	 * granted to the agent in every project (the user wrote the skill). The name must be the shape
+	 * of a secret name; the window asks the person and nobody else can answer it.
 	 */
 	skillsFormSecretEntry: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:skills|skills_form_secret_entry", { name }, options),
 	/**
-	 *  What waits for the user in `.claude/skills` of this vault: the links to `.agents/skills`
-	 *  turning on would replace (the confirmation), the folders Writer may not change and the skills
-	 *  it did not link.
+	 * What waits for the user in `.claude/skills` of this vault: the links to `.agents/skills`
+	 * turning on would replace (the confirmation), the folders Writer may not change and the skills
+	 * it did not link.
 	 */
 	skillsClaudeFolderPlan: (options?: InvokeOptions) => __TAURI_INVOKE<Pending>("plugin:skills|skills_claude_folder_plan", undefined, options),
 	/**
-	 *  Brings `.claude/skills` to what the setting says, now, in every open vault (the page calls it
-	 *  right after writing the setting, a global one). `confirmed` are the folders of this vault the
-	 *  user agreed to replace (labels as the plan gave them); any other link stays. Answers this
-	 *  vault's pending.
+	 * Brings `.claude/skills` to what the setting says, now, in every open vault (the page calls it
+	 * right after writing the setting, a global one). `confirmed` are the folders of this vault the
+	 * user agreed to replace (labels as the plan gave them); any other link stays. Answers this
+	 * vault's pending.
 	 */
 	skillsClaudeFolderApply: (confirmed: string[], options?: InvokeOptions) => __TAURI_INVOKE<Pending>("plugin:skills|skills_claude_folder_apply", { confirmed }, options),
+};
+
+/** Built-in Tauri events */
+export const tauriEvents = {
+	/** A window was resized. Payload: the new inner size, in physical pixels. */
+	windowResized: makeEvent<{ width: number; height: number }>("tauri://resize"),
+	/** A window moved. Payload: the new outer position, in physical pixels. */
+	windowMoved: makeEvent<{ x: number; y: number }>("tauri://move"),
+	/** The user requested that a window close. */
+	windowCloseRequested: makeEvent<null>("tauri://close-requested"),
+	/** A window was destroyed. */
+	windowDestroyed: makeEvent<null>("tauri://destroyed"),
+	/** A window gained focus. */
+	windowFocus: makeEvent<null>("tauri://focus"),
+	/** A window lost focus. */
+	windowBlur: makeEvent<null>("tauri://blur"),
+	/** The scale factor of the monitor a window is on changed. Payload: the new scale factor and inner size, in physical pixels. */
+	windowScaleFactorChanged: makeEvent<{ scaleFactor: number; size: { width: number; height: number } }>("tauri://scale-change"),
+	/** The system or window theme changed. */
+	windowThemeChanged: makeEvent<"light" | "dark">("tauri://theme-changed"),
+	/** A window was created. */
+	windowCreated: makeEvent<{ label: string }>("tauri://window-created"),
+	/** A window's event loop was suspended. Mobile only. */
+	windowSuspended: makeEvent<null>("tauri://suspended"),
+	/** A window's event loop was resumed. Mobile only. */
+	windowResumed: makeEvent<null>("tauri://resumed"),
+	/** A webview was created. */
+	webviewCreated: makeEvent<{ label: string }>("tauri://webview-created"),
+	/** The user dragged files onto a window. Payload: the dragged paths and the pointer position. */
+	dragEnter: makeEvent<{ paths: string[]; position: { x: number; y: number } }>("tauri://drag-enter"),
+	/** The user is moving dragged files over a window. Payload: the pointer position. */
+	dragOver: makeEvent<{ position: { x: number; y: number } }>("tauri://drag-over"),
+	/** The user dropped files onto a window. Payload: the dropped paths and the pointer position. */
+	dragDrop: makeEvent<{ paths: string[]; position: { x: number; y: number } }>("tauri://drag-drop"),
+	/** The drag operation left a window or was cancelled. */
+	dragLeave: makeEvent<null>("tauri://drag-leave"),
 };
 
 /* Types */
@@ -196,7 +233,7 @@ export type ClaudeTwin = {
 	dir: string,
 	relation: TwinRelation,
 	/**  How a link sits in the `.claude` entry's path: its own folder, or `.claude/skills`. */
-	linked: LinkKind | null,
+	linked?: LinkKind | null,
 	/**
 	 *  What the validator found in the copy, filled when it differs (the other relations hold the
 	 *  same files, so the row's own findings are its findings).
@@ -237,16 +274,16 @@ export type DiffPart = {
 /**  One front matter property: `before` is `None` when it was added, `after` when it was removed. */
 export type DiffProp = {
 	name: string,
-	before: string | null,
-	after: string | null,
+	before?: string | null,
+	after?: string | null,
 };
 
 export type DiffRow = {
 	kind: DiffRowKind,
 	/**  1-based; None on an added row. */
-	oldLine: number | null,
+	oldLine?: number | null,
 	/**  1-based; None on a removed row. */
-	newLine: number | null,
+	newLine?: number | null,
 	text: string,
 };
 
@@ -282,7 +319,7 @@ export type DiskSkill = {
 	 */
 	dir: string,
 	/**  The project folder a `project` skill belongs to (vault-relative), else `None`. */
-	project: string | null,
+	project?: string | null,
 	/**
 	 *  Lives in `.claude/skills`: Claude loads it itself, so Writer refuses it by name at launch
 	 *  when it is off or invalid (`native_refusals`), and does not hand a skill of the same name.
@@ -300,7 +337,7 @@ export type DiskSkill = {
 	 *  copy of its name (a `.claude/skills` one) is off or invalid, and the name is refused
 	 *  ([`fill_held_back`], from the same [`Refusals`] a launch uses). `None` otherwise.
 	 */
-	heldBack: string | null,
+	heldBack?: string | null,
 	/**  The secrets it needs, by name (`metadata.writer-secrets`). */
 	secrets: string[],
 	/**
@@ -315,7 +352,7 @@ export type DiskSkill = {
 	 *  The `.claude/skills` entry of the same name in the same place, when this is a skill of
 	 *  `.agents/skills` that has one ([`pair_claude`]; Settings shows one row for the two).
 	 */
-	alsoInClaude: ClaudeTwin | null,
+	alsoInClaude?: ClaudeTwin | null,
 	/**
 	 *  Writer can change it with `skill_update`: a skill of `.agents/skills` in the vault or a
 	 *  project, with no link anywhere in its path. The one rule of `skills_store::plan_update`;
@@ -323,9 +360,9 @@ export type DiskSkill = {
 	 */
 	writable: boolean,
 	/**  How a link sits in the path of its folder, `None` for a plain folder. */
-	linked: LinkKind | null,
+	linked?: LinkKind | null,
 	/**  The folder once links are followed (vault-relative), set when `linked` is. */
-	realDir: string | null,
+	realDir?: string | null,
 };
 
 /**  How a file on the card stands against the disk. */
@@ -345,7 +382,7 @@ export type Finding = {
 	severity: Severity,
 	code: string,
 	/**  The front matter field it is about (`name`, `description`, ...), `None` for the file. */
-	field: string | null,
+	field?: string | null,
 	message: string,
 };
 
@@ -356,7 +393,7 @@ export type Finding = {
  */
 export type Folder = {
 	folder: string,
-	declared: string | null,
+	declared?: string | null,
 	mode: Mode,
 	/**
 	 *  Read and write was asked for and is not allowed for this folder yet: the card offers
@@ -474,11 +511,11 @@ export type Preview = {
 	 *  The network is asked for and online runs are not available: the line the card says
 	 *  ("Online runs are off in Settings > Agent").
 	 */
-	onlineBlocked: string | null,
+	onlineBlocked?: string | null,
 	/**  An update to a skill the user wrote: it always asks, in every mode. */
 	userWritten: boolean,
 	/**  A run: why the card is there and whether approving it can be remembered. */
-	run: RunCard | null,
+	run?: RunCard | null,
 };
 
 /**  The user's answer on a card. */
@@ -488,7 +525,7 @@ export type ReviewAnswer = {
 	 *  The chat the card is in, kept with the approval (a retried call that knows its chat must
 	 *  match it).
 	 */
-	chat: string | null,
+	chat?: string | null,
 	allow: boolean,
 	/**
 	 *  The approval of a run is to be remembered for the skill's current files (the native dialog
@@ -542,8 +579,8 @@ export type ReviewFile = {
 	path: string,
 	text: string,
 	change: FileChange,
-	diff: TextDiff | null,
-	note: string | null,
+	diff?: TextDiff | null,
+	note?: string | null,
 };
 
 /**  What a run's card says about itself: why it is there and what approving it can remember. */
@@ -566,12 +603,12 @@ export type Severity =
 export type SkillRow = {
 	skill: DiskSkill,
 	/**  The name of the feature a bundled skill follows (`Python sandbox`); `None` for the core's. */
-	owner: string | null,
+	owner?: string | null,
 	/**
 	 *  A skill that can run a script and uses no secret: whether its files are what the user
 	 *  approved (`trust.rs`); `None` for any other row.
 	 */
-	trust: Trust | null,
+	trust?: Trust | null,
 };
 
 /**  Both views of the difference between two texts. */
@@ -606,3 +643,29 @@ export type TwinRelation =
 "same" | 
 /**  Two folders that differ. */
 "differs";
+
+/* Tauri Specta runtime */
+type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>;
+
+type EventEmitTo<T> = [T] extends [null] ? (target: __TAURI_EVENT.EventTarget | string) => Promise<void> : (target: __TAURI_EVENT.EventTarget | string, payload: T) => Promise<void>;
+
+function makeEvent<TListen, TEmit = TListen>(name: string, serialize?: (payload: TEmit) => unknown, deserialize?: (payload: any) => TListen) {
+    const mapEvent = (cb: __TAURI_EVENT.EventCallback<TListen>) => (event: __TAURI_EVENT.Event<any>) => cb({ ...event, payload: deserialize ? deserialize(event.payload) : event.payload });
+    const mapPayload = (payload: TEmit) => serialize ? serialize(payload) : payload;
+
+    const base = {
+        listen: (cb: __TAURI_EVENT.EventCallback<TListen>) => __TAURI_EVENT.listen(name, mapEvent(cb)),
+        once: (cb: __TAURI_EVENT.EventCallback<TListen>) => __TAURI_EVENT.once(name, mapEvent(cb)),
+        emit: ((payload: TEmit) => __TAURI_EVENT.emit(name, mapPayload(payload)) as unknown) as EventEmit<TEmit>,
+        emitTo: ((to: __TAURI_EVENT.EventTarget | string, payload: TEmit) => __TAURI_EVENT.emitTo(to, name, mapPayload(payload)) as unknown) as EventEmitTo<TEmit>
+    };
+
+    const fn = (target: import("@tauri-apps/api/webview").Webview | import("@tauri-apps/api/window").Window) => ({
+        listen: (cb: __TAURI_EVENT.EventCallback<TListen>) => target.listen(name, mapEvent(cb)),
+        once: (cb: __TAURI_EVENT.EventCallback<TListen>) => target.once(name, mapEvent(cb)),
+        emit: ((payload: TEmit) => target.emit(name, mapPayload(payload)) as unknown) as EventEmit<TEmit>,
+        emitTo: ((to: __TAURI_EVENT.EventTarget | string, payload: TEmit) => target.emitTo(to, name, mapPayload(payload)) as unknown) as EventEmitTo<TEmit>
+    });
+
+    return Object.assign(fn, base);
+}

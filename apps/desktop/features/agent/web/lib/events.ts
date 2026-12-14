@@ -36,6 +36,7 @@ export type {
   ChatSummary,
   DiffRow,
   DiskSkill,
+  Effort,
   FileChange,
   FileChangeSummary,
   McpServerStatus,

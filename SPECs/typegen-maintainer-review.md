@@ -2,6 +2,8 @@
 
 Checked 2026-11-17 from public sources only. Scope: can the maintainers be trusted, and how do the two stacks compare on supply-chain hygiene. The technical comparison (shapes, bigint, commands) is already in the Q7 "Evidence" section of `docs/decisions/2026-11-17-build-first-party-features-as-built-in-plugins-with-one-manifest-one-rust-trait-and-one-registry-line.md` and is not repeated here.
 
+> Note 2026-12-14: Writer now pins `tauri-specta =2.0.0-rc.30`, `specta =2.0.0-rc.29`, `specta-typescript =0.0.16` (specta rc.29 released 2026-12-08, tauri-specta rc.30 2026-12-09; ADR 2026-11-17, addendum 2026-12-14). The tables below are the 2026-11-17 snapshot. Changes in our graph since: `Inflector` and `specta-util` are gone, `specta` no longer depends on `paste`, and `tauri-specta-pin` 0.1.1 (same maintainer, an empty crate pinning `tauri` 2) is new. This bump broke our build (`#[specta::specta]` removed) and changed the exported shape of `Option` fields.
+
 Legend: **[F]** verified fact with source; **[I]** inference (mine, can be wrong). Anything I could not verify is listed in "Unverified / limits".
 
 Method notes: crates.io API (`https://crates.io/api/v1/crates/<crate>`, `/owners`, `/reverse_dependencies`), GitHub REST API read-only calls (`gh api repos/...`), the crate sources in the local cargo registry, `cargo tree` in a scratch project outside the repo (`/private/tmp/claude-502/-Users-antoinea-repos/60ac003b-646c-4962-af90-f449c6cbef84/scratchpad/typegen-trust/`), raw files of cargo-vet registries. `cargo audit` and `cargo deny` are not installed (not installed, per instructions), so RustSec was checked by looking for crate directories in `rustsec/advisory-db`.

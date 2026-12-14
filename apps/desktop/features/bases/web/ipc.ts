@@ -54,13 +54,13 @@ export function baseList(): Promise<BaseFileEntry[]> {
  *  view model it follows is `BaseDocument` in `lib/types.ts`. */
 export async function baseRead(path: string): Promise<BaseReadResult> {
   const r = await commands.baseRead(path);
-  return { ...r, document: r.document as BaseDocument | null };
+  return { ...r, error: r.error ?? null, document: r.document as BaseDocument | null };
 }
 
 /** Parse `.base` text that is not a file (an embedded ```base block). Never rejects for bad YAML. */
 export async function baseParseText(text: string): Promise<BaseParsedResult> {
   const r = await commands.baseParseText(text);
-  return { ...r, document: r.document as BaseDocument | null };
+  return { ...r, error: r.error ?? null, document: r.document as BaseDocument | null };
 }
 
 export function baseQuery(args: BaseQueryArgs): Promise<BaseQueryResult> {

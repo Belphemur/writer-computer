@@ -42,7 +42,7 @@ export function summarize(status: GitStatus | null): Summary | null {
   if (status.operation) {
     return { label: "Paused", tone: "quiet", detail: `Paused: ${status.operation}` };
   }
-  const linked = status.remote !== null;
+  const linked = status.remote != null;
   if (linked) {
     if (status.syncing) return { label: "Syncing", tone: "pending" };
     // a file both devices changed (text or binary) waits for the user

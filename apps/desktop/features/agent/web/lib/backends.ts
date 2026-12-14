@@ -234,6 +234,6 @@ export function deriveBackendStatus(
       minVersion: min?.join(".") ?? "",
     };
   }
-  if (info.authenticated === false) return { kind: "needs-sign-in", path: info.path };
-  return { kind: "ready", path: info.path, version: info.version };
+  if (info.authenticated === false) return { kind: "needs-sign-in", path: info.path ?? null };
+  return { kind: "ready", path: info.path ?? null, version: info.version ?? null };
 }
