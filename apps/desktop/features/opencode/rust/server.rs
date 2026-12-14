@@ -1033,9 +1033,15 @@ impl OpencodeServer {
 
     /// Serves (and spends) the plugin tool call `call` of `session` when the event stream showed
     /// it running (ADR D6), waiting a moment for a part the stream has not delivered yet.
-    pub fn serve_plugin_call(&self, session: &str, call: &str, tool: &str, digest: &str) -> bool {
+    pub fn serve_plugin_call(
+        &self,
+        session: &str,
+        call: &str,
+        tool: &str,
+        digest: &str,
+    ) -> Option<String> {
         let served = self.inner.plugin_calls.serve(session, call, tool, digest);
-        if !served {
+        if served.is_none() {
             // no ids, no names: only that it happened (F2)
             log::warn!(
                 target: "opencode",

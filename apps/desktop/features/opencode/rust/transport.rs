@@ -491,7 +491,13 @@ impl Transport for OpencodeTransport {
 
     /// The server's key opens the plugin's route; the shell never has it (the wrapper unsets it), so
     /// there is no shell route for OpenCode.
-    fn serve_plugin_call(&self, session: &str, call: &str, tool: &str, digest: &str) -> bool {
+    fn serve_plugin_call(
+        &self,
+        session: &str,
+        call: &str,
+        tool: &str,
+        digest: &str,
+    ) -> Option<String> {
         self.inner
             .server
             .serve_plugin_call(session, call, tool, digest)

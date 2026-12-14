@@ -60,9 +60,9 @@ Dates are the page's own date when it states one; SQLite documentation pages car
 
 ### 3.1 What our SQLite is
 
-`apps/desktop/src-tauri/Cargo.toml` has `rusqlite = { version = "0.43", features = ["bundled"] }`; `Cargo.lock` pins `rusqlite 0.43.0` and `libsqlite3-sys 0.40.0`, whose vendored `sqlite3.h` says `SQLITE_VERSION "3.54.1"` (checked in the cargo registry source). The bundled build is the same on every user's machine. Consequences, all checked in the scratch benchmark:
+`apps/desktop/src-tauri/Cargo.toml` has `rusqlite = { version = "0.44", features = ["bundled"] }`; `Cargo.lock` pins `rusqlite 0.44.0` and `libsqlite3-sys 0.41.0`, whose vendored `sqlite3.h` says `SQLITE_VERSION "3.55.0"` (3.54.1 with rusqlite 0.43 until 2026-12-14; same compile options) (checked in the cargo registry source). The bundled build is the same on every user's machine. Consequences, all checked in the scratch benchmark:
 
-- Recursive CTEs (3.8.3, 2014), compound recursive selects (3.34.0, 2020-12-01), `STRICT` tables (3.37.0, 2021-11-27), `WITHOUT ROWID` (3.8.2, 2013-12-06), partial indexes, `RETURNING` are all available. The WAL-reset corruption bug is fixed in 3.51.3 and later ([WAL page](https://www.sqlite.org/wal.html)), so 3.54.1 is not affected.
+- Recursive CTEs (3.8.3, 2014), compound recursive selects (3.34.0, 2020-12-01), `STRICT` tables (3.37.0, 2021-11-27), `WITHOUT ROWID` (3.8.2, 2013-12-06), partial indexes, `RETURNING` are all available. The WAL-reset corruption bug is fixed in 3.51.3 and later ([WAL page](https://www.sqlite.org/wal.html)), so 3.55.0 is not affected.
 - The bundled build has **no SQL math functions**: `ln()` failed with "no such function: ln" (measured). Scoring formulas use `1.0 / (1 + degree)`, not `1 / ln(...)`; do not enable `SQLITE_ENABLE_MATH_FUNCTIONS` for this.
 - The `sqlite3` CLI on the dev machine is 3.54.0, close enough for `EXPLAIN QUERY PLAN` checks.
 

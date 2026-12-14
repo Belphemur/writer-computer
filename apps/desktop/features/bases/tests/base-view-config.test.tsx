@@ -5,6 +5,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { dispatchPointer } from "@tests/helpers/events";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
@@ -518,11 +519,9 @@ describe("column resize", () => {
     await mount();
     const handle = $$("[data-resize-handle]")[0]!;
     await act(async () => {
-      handle.dispatchEvent(
-        new MouseEvent("pointerdown", { bubbles: true, cancelable: true, clientX: 100 }),
-      );
-      handle.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 160 }));
-      handle.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 160 }));
+      dispatchPointer(handle, "pointerdown", { clientX: 100 });
+      dispatchPointer(handle, "pointermove", { clientX: 160 });
+      dispatchPointer(handle, "pointerup", { clientX: 160 });
     });
     await flush();
     expect(written()).toEqual([BASE_TEXT.replace("file.name: 300", "file.name: 360")]);
@@ -532,10 +531,8 @@ describe("column resize", () => {
     await mount();
     const handle = $$("[data-resize-handle]")[0]!;
     await act(async () => {
-      handle.dispatchEvent(
-        new MouseEvent("pointerdown", { bubbles: true, cancelable: true, clientX: 100 }),
-      );
-      handle.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 100 }));
+      dispatchPointer(handle, "pointerdown", { clientX: 100 });
+      dispatchPointer(handle, "pointerup", { clientX: 100 });
     });
     await flush();
     expect(m.baseWriteText).not.toHaveBeenCalled();
@@ -556,8 +553,8 @@ describe("column fit (double-click on the divider)", () => {
     const handle = $$("[data-resize-handle]")[0]!;
     await act(async () => {
       for (let i = 0; i < 2; i++) {
-        handle.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, cancelable: true }));
-        handle.dispatchEvent(new MouseEvent("pointerup", { bubbles: true }));
+        dispatchPointer(handle, "pointerdown");
+        dispatchPointer(handle, "pointerup");
         handle.dispatchEvent(new MouseEvent("click", { bubbles: true }));
       }
       handle.dispatchEvent(

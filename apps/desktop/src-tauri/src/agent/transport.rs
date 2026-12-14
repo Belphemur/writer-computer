@@ -330,10 +330,17 @@ pub trait Transport: Send + Sync {
     /// spawn (`Session::backend_pid`). The root of the process tree a chat-bound call must come
     /// from (`ipc::peer`).
     /// Serves (and spends) the plugin tool call `call` of the backend session `session` when this
-    /// backend's own event stream showed it running (ADR 2026-12-02 D6); `false` for a backend
-    /// without a plugin of its own.
-    fn serve_plugin_call(&self, _session: &str, _call: &str, _tool: &str, _digest: &str) -> bool {
-        false
+    /// backend's own event stream showed it running (ADR 2026-12-02 D6), answering the bound
+    /// call's id as the pane's rows carry it; `None` for a backend without a plugin of its own,
+    /// or when no running call matched.
+    fn serve_plugin_call(
+        &self,
+        _session: &str,
+        _call: &str,
+        _tool: &str,
+        _digest: &str,
+    ) -> Option<String> {
+        None
     }
 
     /// Waits, without blocking a thread, for this backend's stream to show the plugin call.

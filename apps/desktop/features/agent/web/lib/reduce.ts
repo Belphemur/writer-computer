@@ -138,21 +138,37 @@ function markWaiting(
   command: string | null,
   toolCallId: string | null,
 ): Chat {
-  const next = { ...chat, cardWaits: { ...chat.cardWaits, [cardId]: true as const } };
+  const next = { ...chat, cardWaits: { ...chat.cardWaits, [cardId]: { command, toolCallId } } };
   if (!command) return next;
   const isIt = (b: ToolBlock) => commandOf(b) === command;
-  // the route may name its call by the backend's own id (OpenCode's tool part), which is not the
-  // row's id when the call is an inner one of a script (the mapper makes `<execute>:<n>`): then
-  // the command finds that row. Only a row of THIS command may take the wait: a named call with no
-  // row of its own must not pin an unrelated working row, and one wait must not replace another
-  // on the same row (one script can hold several reviews at once)
-  const free = (b: ToolBlock) => !b.waitingCard || b.waitingCard.key === cardId;
-  const call =
-    callFor(chat, toolCallId, isIt) ??
-    (toolCallId ? workingCalls(chat).find((b) => isIt(b) && free(b)) : undefined);
-  return call
-    ? patchTool(next, call.id, (b) => ({ ...b, waitingCard: { key: cardId, command } }))
-    : next;
+  // A named wait lands only on its named row: the app spreads the bound id as the pane's rows
+  // carry it (a Code Mode inner call's synthetic `<execute>:<n>`, a direct part's own), so the
+  // row is exact once it exists, and `attachWaits` puts the wait there when it arrives. Guessing
+  // the newest free row of the command instead pinned parallel reviews on each other's rows. An
+  // unnamed wait (no call id on its route) still takes the newest working call of its command,
+  // as before. And no wait ever replaces another wait's hold on a row.
+  const call = callFor(chat, toolCallId, isIt);
+  if (!call || (call.waitingCard && call.waitingCard.key !== cardId)) return next;
+  return patchTool(next, call.id, (b) => ({ ...b, waitingCard: { key: cardId, command } }));
+}
+
+/** Puts every wait the app announced on its call's row, once the row is there to take it. A wait
+ *  can beat its row: a Code Mode script's first inner call opens its review before the stream
+ *  shows the inner row, so `markWaiting` found none and the card was never pinned (the call waited
+ *  out its bound unanswered). The wait is kept whole in `cardWaits`; each new row retries it, by
+ *  the same one rule as the first try. A wait already on a row is left alone, and so is one that
+ *  names no call: its row made the call before the wait was announced, so a later row is never
+ *  its own. */
+function attachWaits(chat: Chat): Chat {
+  let next = chat;
+  for (const [cardId, wait] of Object.entries(chat.cardWaits ?? {})) {
+    if (!wait.toolCallId) continue;
+    const placed = next.turns.some((t) =>
+      t.blocks.some((b) => b.kind === "tool" && b.waitingCard?.key === cardId),
+    );
+    if (!placed) next = markWaiting(next, cardId, wait.command, wait.toolCallId);
+  }
+  return next;
 }
 
 /** The waits the app reports after a resync: session state, so it replaces what the events said. */
@@ -522,7 +538,10 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
         truncated: false,
         permission: null,
       };
-      return inRunTurn(active(chat), now, event.parentToolCallId, (t) => addBlock(t, block));
+      // a row that just arrived may be the one a wait announced before it (see `attachWaits`)
+      return attachWaits(
+        inRunTurn(active(chat), now, event.parentToolCallId, (t) => addBlock(t, block)),
+      );
     }
 
     case "tool-call-input-delta":

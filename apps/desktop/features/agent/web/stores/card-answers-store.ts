@@ -9,6 +9,7 @@
 import { create } from "zustand";
 import type { Chat, ToolBlock } from "@features/agent/web/lib/transcript";
 import { blockCard, type BlockCard } from "@features/agent/web/lib/block-card";
+import { resolveToolCard } from "@/lib/features/agent-tool-cards";
 
 const key = (chatId: string, waitKey: string) => `${chatId}\u0000${waitKey}`;
 
@@ -41,15 +42,19 @@ export const selectCardAnswer =
     chatId === null || waitKey === null ? null : (s.answers[key(chatId, waitKey)] ?? null);
 
 export interface WaitingCard {
-  block: ToolBlock;
+  /** The row that carries the card; `null` for a wait no row took (see `waitingCards`). */
+  block: ToolBlock | null;
   card: BlockCard["card"];
   waitKey: string;
 }
 
 /** The unanswered waits of a chat, one per key (the oldest row carries the card), in transcript
- *  order. */
+ *  order; then the waits the app announced (`Chat.cardWaits`) that no row carries. A call blocked
+ *  on a card must always be answerable: when its row has not arrived, or the id the app named is
+ *  no row of the pane, the card is pinned from the wait itself (the card reads the review by its
+ *  key), and only the row's "waiting" line is missing. */
 export function waitingCards(
-  chat: Pick<Chat, "chatId" | "turns">,
+  chat: Pick<Chat, "chatId" | "turns" | "cardWaits">,
   answers: CardAnswersState["answers"],
 ): WaitingCard[] {
   const seen = new Set<string>();
@@ -63,6 +68,13 @@ export function waitingCards(
       if (answers[key(chat.chatId, found.waitKey)] === undefined) {
         out.push({ block, card: found.card, waitKey: found.waitKey });
       }
+    }
+  }
+  for (const [waitKey, wait] of Object.entries(chat.cardWaits ?? {})) {
+    if (!wait.command || seen.has(waitKey)) continue;
+    const card = resolveToolCard(wait.command, null);
+    if (card && answers[key(chat.chatId, waitKey)] === undefined) {
+      out.push({ block: null, card, waitKey });
     }
   }
   return out;

@@ -55,7 +55,7 @@ UI text: the section title is "Footnotes", the palette command is "Insert footno
 
 ## Lint
 
-MD066 (`footnote_validation`, rumdl 0.3.6) is registered and on by default (`features/lint/rules.json`, Settings > Lint). It flags a reference with no definition (once per label), a definition no one references and a duplicate definition (the second). Compared with the editor's syntax (ADR 2026-12-07), as pinned by `src-tauri/src/lint/tests.rs`:
+MD066 (`footnote_validation`, rumdl 0.4.2) is registered and on by default (`features/lint/rules.json`, Settings > Lint). It flags a reference with no definition (once per label), a definition no one references and a duplicate definition (the second). Compared with the editor's syntax (ADR 2026-12-07), as pinned by `src-tauri/src/lint/tests.rs`:
 
 | Case                                     | Editor                                  | MD066                                           |
 | ---------------------------------------- | --------------------------------------- | ----------------------------------------------- |

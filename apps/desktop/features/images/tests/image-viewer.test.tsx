@@ -5,6 +5,7 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { dispatchPointer } from "@tests/helpers/events";
 
 const host = vi.hoisted(() => ({
   files: {} as Record<string, string>,
@@ -177,9 +178,7 @@ describe("zoom and pan", () => {
     const fitX = tx();
     const down = (x: number, y: number, type: string) =>
       act(() => {
-        stage().dispatchEvent(
-          new MouseEvent(type, { bubbles: true, clientX: x, clientY: y, button: 0 }),
-        );
+        dispatchPointer(stage(), type, { clientX: x, clientY: y, button: 0 });
       });
     down(10, 10, "pointerdown");
     down(60, 10, "pointermove");
