@@ -7,6 +7,7 @@ import type { SessionChangesState } from "./session-changes";
 import type {
   AgentErrorKind,
   AgentSessionState,
+  CardWaitRow,
   ChatAllowance,
   ChatId,
   ContextRef,
@@ -103,11 +104,9 @@ export type ToolBlock = {
 };
 
 /** One card a running call waits on, as the app named it (`card-waiting`): carried whole so a
- *  wait that arrives before its call's row can still be put on that row when the row shows. */
-export interface CardWait {
-  command: string | null;
-  toolCallId: string | null;
-}
+ *  wait that arrives before its call's row can still be put on that row when the row shows. The
+ *  shape a resync reports, less the id it is kept under. */
+export type CardWait = Omit<CardWaitRow, "cardId">;
 
 /** A message the user sent into the running turn, at the point of the timeline where it landed: a
  *  steer (Cmd+Enter, it cut the step, shown with the "Steer" mark), or a plain line the CLI injected
