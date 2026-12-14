@@ -82,9 +82,9 @@ petgraph = { version = "=0.8.3", default-features = false, features = ["std"] }
 # SPECs/typegen-maintainer-review.md). Exact pins on purpose: the rc line breaks between releases.
 # Held at these (2026-12-14): tauri-specta rc.30 / specta rc.29 export every `Option` field as
 # `field?: T | null` under `disable_serde_phases()`, or split types without it.
-tauri-specta = { version = "=2.0.0-rc.29", features = ["derive", "typescript"] }
-specta = { version = "=2.0.0-rc.28", features = ["derive", "function"] }
-specta-typescript = { version = "=0.0.15" }
+tauri-specta = { version = "=2.0.0-rc.30", features = ["derive", "typescript"] }
+specta = { version = "=2.0.0-rc.29", features = ["derive", "function"] }
+specta-typescript = { version = "=0.0.16" }
 harper-core = "=3.2.0"
 # Markdown lint engine (ADR 2026-11-19-lint-markdown-with-rumdl...). Beta API: exact pin, only src/lint/ names it.
 rumdl = { version = "=0.4.2", default-features = false }
