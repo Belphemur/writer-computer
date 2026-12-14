@@ -170,6 +170,18 @@ describe("a skill review of an OpenCode Code Mode call", () => {
       undefined,
     ]);
     expect(chat.cardWaits).toEqual({ [REVIEW]: { command: "skill_create", toolCallId: "part_x" } });
+    // the call is blocked on the card all the same: it is pinned from the wait, with no row
+    expect(waitingCards(chat, {}).map((w) => [w.waitKey, w.block, w.card.command])).toEqual([
+      [REVIEW, null, "skill_create"],
+    ]);
+    // answered, or the wait over: nothing left to pin
+    expect(waitingCards(chat, { [`chat-1\u0000${REVIEW}`]: "approved" })).toEqual([]);
+    const over = reduceEvents(
+      chat,
+      [{ type: "card-waiting", cardId: REVIEW, waiting: false }] as unknown as AgentEvent[],
+      2,
+    );
+    expect(waitingCards(over, {})).toEqual([]);
   });
 
   it("keeps one card per review when a script waits on two skill writes", () => {

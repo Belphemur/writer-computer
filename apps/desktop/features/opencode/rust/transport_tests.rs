@@ -921,6 +921,45 @@ fn an_execute_scripts_inner_calls_reach_the_chat_as_rows_under_it() {
     )));
 }
 
+/// One progress event, read by both of its readers: the mapper (the pane's row) and the plugin
+/// call table (the id a served call is bound to, which its card names). The two must give the
+/// same id, or the card finds no row.
+#[test]
+fn an_inner_writer_call_is_bound_to_the_id_of_its_row_in_the_pane() {
+    let (r, fake) = chat_in(AgentPermissionMode::Manual);
+    tool_started(&fake, "call_exec", "execute");
+    tool_called(&fake, "call_exec", "execute", json!({"code": "run()"}));
+    let input = json!({"skill": "demo"});
+    fake.emit(
+        &json!({"id": "e", "created": 1, "type": "session.tool.progress",
+        "data": {"sessionID": SESSION, "assistantMessageID": "msg_fake0002",
+                 "id": "call_exec",
+                 "metadata": {"toolCalls": [
+                     {"tool": "read", "status": "completed", "input": {"path": "B.md"}},
+                     {"tool": "writer.skill_run", "status": "running", "input": input}
+                 ]}}})
+        .to_string(),
+    );
+    let row = || {
+        r.events().into_iter().find_map(|e| match e {
+            AgentEvent::ToolCallStarted {
+                tool_call_id, tool, ..
+            } if tool == "writer_skill_run" => Some(tool_call_id),
+            _ => None,
+        })
+    };
+    wait_for("the inner row", 10, || row().is_some());
+    // as the plugin calls: an id of its own, the call told by what it is
+    let digest = crate::ipc::call_digest::call_digest("skill_run", &input);
+    let mut bound = None;
+    wait_for("the call is served", 10, || {
+        bound =
+            r.t.serve_plugin_call(SESSION, "presented-id", "skill_run", &digest);
+        bound.is_some()
+    });
+    assert_eq!(bound, row());
+}
+
 /// An inner `write` is asked for as the `edit` action: its own row gets the card with the input
 /// the progress row carried, and the per-call results from the script's output land on the rows.
 #[test]

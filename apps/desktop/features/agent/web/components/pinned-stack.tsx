@@ -41,8 +41,8 @@ export function PinnedStack({ chat, queued }: { chat: Chat; queued: QueuedMessag
             <card.Card
               key={waitKey}
               command={card.command}
-              input={cardInputOf(block)}
-              result={block.output}
+              input={block ? cardInputOf(block) : undefined}
+              result={block?.output ?? null}
               chatId={chat.chatId}
               pinned
               waitKey={waitKey}
