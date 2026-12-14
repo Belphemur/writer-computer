@@ -13,7 +13,15 @@ import type { PermissionView } from "./transcript";
 
 /** The neutral kinds: `shared/agent-tools/kinds.json` is the list (the Rust `Kind` and its test read
  * it too); `TOOL_KIND_KEYS` below makes the compiler hold this union to it. */
-export type ToolKind = "execute" | "edit" | "read" | "search" | "fetch" | "agent" | "other";
+export type ToolKind =
+  | "execute"
+  | "edit"
+  | "read"
+  | "search"
+  | "fetch"
+  | "agent"
+  | "advise"
+  | "other";
 
 /** Every `ToolKind` once: a kind added to the union and not here (or the reverse) fails to compile,
  * and the table test compares the keys with the shared list. */
@@ -24,6 +32,7 @@ export const TOOL_KIND_KEYS: Record<ToolKind, true> = {
   search: true,
   fetch: true,
   agent: true,
+  advise: true,
   other: true,
 };
 
@@ -53,6 +62,8 @@ type ToolSpec = {
   noun: [singular: string, plural: string];
   /** The call opens one file (counted as a file read on a sub-agent card; a search is not). */
   readsFile?: boolean;
+  /** What the opened row says when the call returned no text ("Advice not shown"). */
+  emptyOutput?: string;
   role?: ToolRole;
   /** The input keys of an edit (`old`, `new`, `content`), when the table names them. */
   args?: { old?: string; new?: string; content?: string };
@@ -67,6 +78,7 @@ type TableRow = {
   present?: string;
   noun?: [string, string];
   readsFile?: boolean;
+  emptyOutput?: string;
   args?: { primary?: string[]; old?: string; new?: string; content?: string };
 };
 
@@ -89,6 +101,7 @@ function specOf(row: TableRow, fallback: TableRow): ToolSpec {
     primary: row.args?.primary ?? fallback.args?.primary ?? [],
     noun: row.noun ?? fallback.noun ?? ["tool", "tools"],
     ...(row.readsFile ? { readsFile: true } : {}),
+    ...(row.emptyOutput ? { emptyOutput: row.emptyOutput } : {}),
     ...(row.role ? { role: row.role } : {}),
     ...(row.args ? { args: row.args } : {}),
   };
@@ -187,6 +200,7 @@ export const KIND_LABEL: Record<ToolKind, string> = {
   search: "Search",
   fetch: "Fetch from the web",
   agent: "Run a subagent",
+  advise: "Consult the advisor",
   other: "Other",
 };
 
@@ -379,6 +393,12 @@ export function executeCode(input: unknown): string | null {
   const code = asRecord(input)?.code;
   return typeof code === "string" && code ? code : null;
 }
+
+/** A call with no arguments (`{}`, the advisor's): its row has no input to show. */
+export const isEmptyInput = (input: unknown): boolean => {
+  const rec = asRecord(input);
+  return rec !== null && Object.keys(rec).length === 0;
+};
 
 /** Pretty JSON of a tool input for the expanded row (or the raw partial text while streaming). */
 export function inputJson(input: unknown, partial: string): string {

@@ -198,7 +198,9 @@ jobs:
           key: tauri-webdriver-0.2.0-${{ runner.os }}
       - name: Install tauri-webdriver
         if: steps.webdriver.outputs.cache-hit != 'true'
-        run: cargo install tauri-webdriver --version 0.2.0 --locked
+        # --force: the Rust cache (setup-writer) also restores ~/.cargo/bin, so the binary can
+        # already be there when this cache missed; without it cargo refuses ("already exists").
+        run: cargo install tauri-webdriver --version 0.2.0 --locked --force
       - name: e2e smoke
         working-directory: apps/desktop/e2e
         env:

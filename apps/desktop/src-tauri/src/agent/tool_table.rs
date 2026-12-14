@@ -24,6 +24,7 @@ pub enum Kind {
     Search,
     Fetch,
     Agent,
+    Advise,
     Other,
 }
 
@@ -462,6 +463,7 @@ mod tests {
                 Kind::Search => "search",
                 Kind::Fetch => "fetch",
                 Kind::Agent => "agent",
+                Kind::Advise => "advise",
                 Kind::Other => "other",
             }
         }
@@ -472,6 +474,7 @@ mod tests {
             Kind::Search,
             Kind::Fetch,
             Kind::Agent,
+            Kind::Advise,
             Kind::Other,
         ];
         let list: Vec<String> =
