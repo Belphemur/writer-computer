@@ -156,10 +156,13 @@ function markWaiting(
  *  can beat its row: a Code Mode script's first inner call opens its review before the stream
  *  shows the inner row, so `markWaiting` found none and the card was never pinned (the call waited
  *  out its bound unanswered). The wait is kept whole in `cardWaits`; each new row retries it, by
- *  the same one rule as the first try. A wait already on a row is left alone. */
+ *  the same one rule as the first try. A wait already on a row is left alone, and so is one that
+ *  names no call: its row made the call before the wait was announced, so a later row is never
+ *  its own. */
 function attachWaits(chat: Chat): Chat {
   let next = chat;
   for (const [cardId, wait] of Object.entries(chat.cardWaits ?? {})) {
+    if (!wait.toolCallId) continue;
     const placed = next.turns.some((t) =>
       t.blocks.some((b) => b.kind === "tool" && b.waitingCard?.key === cardId),
     );
@@ -547,17 +550,13 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
       );
 
     case "tool-call-input":
-      // the input can name the row's Writer command (a shell call): a wait that found no row of
-      // its command before may find this one now
-      return attachWaits(
-        patchTool(chat, event.toolCallId, (b) => ({
-          ...b,
-          input: event.input,
-          hasInput: true,
-          inputText: "",
-          ...(event.writerCommand ? { writerCommand: event.writerCommand } : {}),
-        })),
-      );
+      return patchTool(chat, event.toolCallId, (b) => ({
+        ...b,
+        input: event.input,
+        hasInput: true,
+        inputText: "",
+        ...(event.writerCommand ? { writerCommand: event.writerCommand } : {}),
+      }));
 
     case "tool-call-finished": {
       const pending = chat.pendingPermissions.find((p) => p.toolCallId === event.toolCallId);

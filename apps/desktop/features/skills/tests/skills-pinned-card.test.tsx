@@ -418,6 +418,16 @@ describe("card-waiting in the reducer", () => {
     expect(tools(chat)[0]!.waitingCard).toEqual({ key: "r2", command: "skill_create" });
   });
 
+  it("a wait without a call id that found no row is never put on a row that starts later", () => {
+    const chat = reduceEvents(withTurn(), [
+      ev({ type: "card-waiting", cardId: "r1", waiting: true, command: "skill_update" }),
+      ...started("t1", "Bash"),
+      ...started("t2", "mcp__writer__skill_update"),
+    ]);
+    expect(tools(chat).map((b) => b.waitingCard)).toEqual([undefined, undefined]);
+    expect(chat.cardWaits).toEqual({ r1: { command: "skill_update", toolCallId: null } });
+  });
+
   it("a card that is not a feature's (no command) only records the wait", () => {
     const chat = reduceEvents(withTurn(), [
       ...started("t1", "mcp__writer__run_python"),

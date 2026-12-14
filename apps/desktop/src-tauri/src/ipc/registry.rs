@@ -50,6 +50,18 @@ pub struct Call {
     pub peer: super::peer::Peer,
 }
 
+/// What [`Call::chat_routed`] resolved: the chat, the route the call's key opened, and the tool
+/// call that makes the request.
+pub struct Routed {
+    pub chat: Arc<dyn super::host::ChatHandle>,
+    pub route: super::ToolRoute,
+    /// The id of the pane's row for the call, when the route binds one (OpenCode's plugin tool,
+    /// checked against the app's own stream: the synthetic id of a Code Mode inner call, the
+    /// part's own otherwise), so a card the call raises names its exact row. `None` on the other
+    /// routes: their card is shown by what the pane can tell.
+    pub tool_call: Option<String>,
+}
+
 impl Call {
     /// The vault of a command whose [`VaultRule`] guarantees one.
     pub fn vault(&self) -> Result<&Vault, IpcError> {
@@ -68,36 +80,13 @@ impl Call {
     /// from the process tree of the chat's own backend, by the process the route belongs to
     /// (`super::peer`), so a key that was read from a file or an environment is no use elsewhere.
     pub fn chat(&self) -> Result<Arc<dyn super::host::ChatHandle>, IpcError> {
-        self.chat_routed().map(|(chat, ..)| chat)
-    }
-
-    /// The backend's id of the tool call that makes this request, when the route carries it
-    /// (OpenCode's plugin tool: the session and the call; [`Call::chat_routed`] has checked it
-    /// against the app's own stream): what a card raised for the call names, so the pane shows it
-    /// under that call.
-    pub fn tool_call_id(&self) -> Result<Option<String>, IpcError> {
-        let session = self.str_arg(super::SESSION_ARG)?.filter(|s| !s.is_empty());
-        Ok(session
-            .and(self.str_arg(super::CALL_ARG)?)
-            .filter(|c| !c.is_empty())
-            .map(str::to_string))
+        self.chat_routed().map(|routed| routed.chat)
     }
 
     /// [`Call::chat`] with the route the call's key opened, for a command whose approval depends on
-    /// it (a standing "Always allow" never covers the shell route). The third element is a plugin
-    /// call's bound id as the pane's rows carry it (the synthetic id of a Code Mode inner call,
-    /// the part's own otherwise), for a card the call raises to name its exact row; `None` on the
-    /// other routes, whose call id (if any) [`Call::tool_call_id`] still reads from the request.
-    pub fn chat_routed(
-        &self,
-    ) -> Result<
-        (
-            Arc<dyn super::host::ChatHandle>,
-            super::ToolRoute,
-            Option<String>,
-        ),
-        IpcError,
-    > {
+    /// it (a standing "Always allow" never covers the shell route), and the tool call a card it
+    /// raises is shown under ([`Routed`]).
+    pub fn chat_routed(&self) -> Result<Routed, IpcError> {
         let vault = self.vault()?.root.clone();
         let refused = |why| IpcError::new(ErrorCode::NotFound, super::no_running_agent(why));
         let key = self
@@ -146,7 +135,7 @@ impl Call {
         // a plugin call (the shared server of a backend: one process runs every chat, and its own
         // shell is a launcher child of it too) is also bound to a tool call the app SAW running
         // for that session, and spent: the last check, so a refused call spends nothing (D6)
-        let mut bound_call = None;
+        let mut tool_call = None;
         if let Some(session) = session {
             let call = self
                 .str_arg(super::CALL_ARG)?
@@ -155,15 +144,19 @@ impl Call {
             // what the call IS, recomputed here from the request's own command and arguments (a
             // client's claim decides nothing): the part's tool and input must give the same
             let matched = super::call_digest::digest_of_request(self.command, &self.args);
-            bound_call = matched
+            tool_call = matched
                 .and_then(|(tool, digest)| chat.serve_plugin_call(session, call, tool, &digest));
-            if bound_call.is_none() {
+            if tool_call.is_none() {
                 // its own words: the plugin's tool fails with them and the model may try again
                 // (a call the stream did not show, or not yet; the backend logs it)
                 return Err(IpcError::new(ErrorCode::Unavailable, PLUGIN_CALL_UNMATCHED));
             }
         }
-        Ok((chat, route, bound_call))
+        Ok(Routed {
+            chat,
+            route,
+            tool_call,
+        })
     }
 
     /// Refuse an argument the command does not take.

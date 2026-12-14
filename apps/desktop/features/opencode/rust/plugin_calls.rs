@@ -90,6 +90,13 @@ fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
 /// Tracks the inner calls of one `execute` frame's `metadata.toolCalls` under their
 /// synthetic ids, the mapper's rows writ small: a `writer.`/`writer_` entry becomes a running
 /// entry for its short tool name, its digest taken from the entry's input when carried.
+/// The id of the `n`th inner call of the Code Mode script `exec`: the id the pane's row carries
+/// (the mapper starts the row under it) and the one a served call is bound to, so a card the
+/// call raises names that row. The one place that builds it.
+pub(super) fn inner_row_id(exec: &str, n: usize) -> String {
+    format!("{exec}:{n}")
+}
+
 fn track_inner(
     running: &mut HashMap<(String, String), Entry>,
     session: &str,
@@ -116,7 +123,7 @@ fn track_inner(
         if tool.is_empty() {
             continue;
         }
-        let key = (session.to_string(), format!("{exec}:{n}"));
+        let key = (session.to_string(), inner_row_id(exec, n));
         // a finished inner call is no longer running: its row goes, so it can neither
         // authorize a later request nor make a live row ambiguous in the fallback below
         if matches!(

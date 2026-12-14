@@ -682,7 +682,7 @@ impl MapState {
             let status = entry.get("status").and_then(Value::as_str).unwrap_or("");
             if n == rows.len() {
                 let tool = inner_tool_name(entry.get("tool").and_then(Value::as_str).unwrap_or(""));
-                let id = format!("{exec}:{n}");
+                let id = super::plugin_calls::inner_row_id(exec, n);
                 out.events.push(AgentEvent::ToolCallStarted {
                     tool_call_id: id.clone(),
                     message_id: message.clone(),
