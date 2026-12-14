@@ -13,11 +13,14 @@ import {
   Clock01Icon,
   Tick02Icon,
   ArtificialIntelligence01Icon,
+  Idea01Icon,
 } from "@hugeicons/core-free-icons";
 import type { ToolBlock, ToolStatus } from "@features/agent/web/lib/transcript";
 import {
   executeCode,
   inputJson,
+  isEmptyInput,
+  toolSpec,
   toolKind,
   toolRole,
   toolLabel,
@@ -39,6 +42,7 @@ const KIND_ICON: Record<ToolKind, typeof File02Icon> = {
   search: Search01Icon,
   fetch: Globe02Icon,
   agent: AiBrain01Icon,
+  advise: Idea01Icon,
   other: ArtificialIntelligence01Icon,
 };
 
@@ -125,7 +129,7 @@ export function ToolRow({
   const bodyId = useId();
   const chatId = useChatId();
   const running = block.status === "running" || block.status === "waiting";
-  const input = inputJson(block.input, block.inputText);
+  const input = isEmptyInput(block.input) ? "" : inputJson(block.input, block.inputText);
   // a bare `writer <command>` in the shell is a call of Writer's tool by the other route (the MCP
   // server is not connected), as the backend read it: shown as that command, with its cards
   const viaShell = block.writerCommand;
@@ -201,7 +205,10 @@ export function ToolRow({
                     className="max-h-64"
                   />
                 ) : (
-                  <CodeBlock text={block.output || "(no output)"} label={`${block.tool} output`} />
+                  <CodeBlock
+                    text={block.output || toolSpec(block.tool).emptyOutput || "(no output)"}
+                    label={`${block.tool} output`}
+                  />
                 )}
                 {block.truncated && <p className="text-[11px] text-text-muted">Output truncated</p>}
               </>

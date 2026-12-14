@@ -157,8 +157,35 @@ fn flatten_tool_result(content: Option<&Value>) -> String {
             })
             .collect::<Vec<_>>()
             .join("\n"),
+        // a server tool's result is one object (`advisor_result`: `text`; its error variant:
+        // `error_code`); an encrypted or unknown one carries no text to show
+        Some(obj @ Value::Object(_)) => str_of(obj, "text")
+            .or_else(|| str_of(obj, "error_code"))
+            .unwrap_or("")
+            .to_string(),
         _ => String::new(),
     }
+}
+
+/// A server tool's result block (`advisor_tool_result`, `web_search_tool_result`, `mcp_tool_result`):
+/// the Anthropic API puts it in the assistant message itself, next to the `server_tool_use` it
+/// answers, never in a `user` `tool_result`. Its id, content and whether it is an error (`is_error`
+/// or a content of type `*_error`).
+fn server_tool_result(block: &Value) -> Option<(&str, Option<&Value>, bool)> {
+    let kind = str_of(block, "type")?;
+    if kind == "tool_result" || !kind.ends_with("_tool_result") {
+        return None;
+    }
+    let id = str_of(block, "tool_use_id")?;
+    let content = block.get("content");
+    let is_error = block
+        .get("is_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || content
+            .and_then(|c| str_of(c, "type"))
+            .is_some_and(|t| t.ends_with("_error"));
+    Some((id, content, is_error))
 }
 
 /// A signed-out CLI ends the turn with `is_error`, `terminal_reason:"api_error"`, no
@@ -552,7 +579,9 @@ impl ClaudeStreamMapper {
                             });
                         }
                     }
-                    _ => {}
+                    _ => {
+                        self.server_result(&block, out);
+                    }
                 }
             }
             Some("content_block_delta") => {
@@ -670,9 +699,49 @@ impl ClaudeStreamMapper {
                         writer_command: None,
                     });
                 }
-                _ => {}
+                _ => {
+                    self.server_result(block, out);
+                }
             }
         }
+    }
+
+    /// Finishes the call a server tool's result block answers, once (the streamed block and the
+    /// final message both carry it).
+    fn server_result(&mut self, block: &Value, out: &mut MapOutput) {
+        let Some((id, content, is_error)) = server_tool_result(block) else {
+            return;
+        };
+        let (output, truncated) =
+            truncate_to_boundary(flatten_tool_result(content), MAX_TOOL_OUTPUT_BYTES);
+        self.finish_tool(id, output, truncated, is_error, false, out);
+    }
+
+    fn finish_tool(
+        &mut self,
+        id: &str,
+        output: String,
+        truncated: bool,
+        is_error: bool,
+        rejected: bool,
+        out: &mut MapOutput,
+    ) {
+        if !self.finished_tools.insert(id.to_string()) {
+            return;
+        }
+        out.events.push(AgentEvent::ToolCallFinished {
+            tool_call_id: id.to_string(),
+            output,
+            is_error,
+            outcome: if rejected {
+                ToolOutcome::Rejected
+            } else if is_error {
+                ToolOutcome::Error
+            } else {
+                ToolOutcome::Ok
+            },
+            truncated,
+        });
     }
 
     fn user(&mut self, v: &Value, out: &mut MapOutput) {
@@ -694,7 +763,7 @@ impl ClaudeStreamMapper {
             let Some(id) = str_of(block, "tool_use_id") else {
                 continue;
             };
-            if !self.finished_tools.insert(id.to_string()) {
+            if self.finished_tools.contains(id) {
                 continue;
             }
             let is_error = block
@@ -720,19 +789,7 @@ impl ClaudeStreamMapper {
                     MAX_TOOL_OUTPUT_BYTES,
                 )
             };
-            out.events.push(AgentEvent::ToolCallFinished {
-                tool_call_id: id.to_string(),
-                output,
-                is_error,
-                outcome: if rejected {
-                    ToolOutcome::Rejected
-                } else if is_error {
-                    ToolOutcome::Error
-                } else {
-                    ToolOutcome::Ok
-                },
-                truncated,
-            });
+            self.finish_tool(id, output, truncated, is_error, rejected, out);
         }
     }
 
@@ -2939,6 +2996,97 @@ mod tests {
         }
         // a repeated result for the same id is ignored
         assert!(m.map_line(&line).events.is_empty());
+    }
+
+    /// A server tool (the advisor, web search) answers inside the assistant message that called it,
+    /// by a `*_tool_result` block with the call's id: the row finishes there, whether the block
+    /// came streamed or in the final message, and once. The redacted advisor pair is the shape of
+    /// a real Claude Code transcript; the text and error variants are the Anthropic API's.
+    #[test]
+    fn a_server_tool_result_in_the_assistant_message_finishes_its_call() {
+        let call = json!({"type":"assistant","message":{"id":"m1","content":[
+            {"type":"server_tool_use","id":"srv_1","name":"advisor","input":{}}]}})
+        .to_string();
+        let ok = json!({"type":"assistant","message":{"id":"m1","content":[
+            {"type":"advisor_tool_result","tool_use_id":"srv_1",
+             "content":{"type":"advisor_result","text":"Split the change in two."}}]}})
+        .to_string();
+        let mut m = ClaudeStreamMapper::new();
+        let started = m.map_line(&call).events;
+        assert!(
+            matches!(&started[0], AgentEvent::ToolCallStarted { tool, .. } if tool == "advisor")
+        );
+        let done = m.map_line(&ok).events;
+        match &done[..] {
+            [AgentEvent::ToolCallFinished {
+                tool_call_id,
+                output,
+                outcome,
+                ..
+            }] => {
+                assert_eq!(tool_call_id, "srv_1");
+                assert_eq!(output, "Split the change in two.");
+                assert_eq!(*outcome, ToolOutcome::Ok);
+            }
+            other => panic!("{other:?}"),
+        }
+        // the same block again (final message after the streamed one) finishes nothing
+        assert!(m.map_line(&ok).events.is_empty());
+
+        // streamed: the block opens with its whole content
+        let mut m = ClaudeStreamMapper::new();
+        m.map_line(&call);
+        let streamed =
+            json!({"type":"stream_event","event":{"type":"content_block_start","index":1,
+            "content_block":{"type":"advisor_tool_result","tool_use_id":"srv_1",
+             "content":{"type":"advisor_result","text":"Advice."}}}})
+            .to_string();
+        assert!(matches!(
+            &m.map_line(&streamed).events[..],
+            [AgentEvent::ToolCallFinished { output, .. }] if output == "Advice."
+        ));
+
+        // the error variant, and a plain string / text-block array content
+        let mut m = ClaudeStreamMapper::new();
+        let err = json!({"type":"assistant","message":{"id":"m2","content":[
+            {"type":"advisor_tool_result","tool_use_id":"srv_2",
+             "content":{"type":"advisor_tool_result_error","error_code":"overloaded"}},
+            {"type":"web_search_tool_result","tool_use_id":"srv_3","content":"found"},
+            {"type":"mcp_tool_result","tool_use_id":"srv_4","content":[{"type":"text","text":"x"}]}]}})
+        .to_string();
+        let ev = m.map_line(&err).events;
+        assert!(matches!(
+            &ev[0],
+            AgentEvent::ToolCallFinished { output, outcome: ToolOutcome::Error, is_error: true, .. }
+                if output == "overloaded"
+        ));
+        assert!(matches!(&ev[1], AgentEvent::ToolCallFinished { output, .. } if output == "found"));
+        assert!(matches!(&ev[2], AgentEvent::ToolCallFinished { output, .. } if output == "x"));
+
+        // what the CLI really sends: the advice redacted, only an encrypted blob. The row
+        // finishes OK, and the blob is never the row's output
+        let mut m = ClaudeStreamMapper::new();
+        let redacted = json!({"type":"assistant","message":{"id":"m3","content":[
+            {"type":"server_tool_use","id":"srv_5","name":"advisor","input":{},"caller":{"type":"direct"}},
+            {"type":"advisor_tool_result","tool_use_id":"srv_5",
+             "content":{"type":"advisor_redacted_result","encrypted_content":"SECRETBLOB123"}}]}})
+        .to_string();
+        let ev = m.map_line(&redacted).events;
+        let done = ev.iter().find_map(|e| match e {
+            AgentEvent::ToolCallFinished {
+                output,
+                outcome,
+                is_error,
+                ..
+            } => Some((output, outcome, is_error)),
+            _ => None,
+        });
+        let (output, outcome, is_error) = done.expect("the row finishes");
+        assert_eq!(
+            (output.as_str(), *outcome, *is_error),
+            ("", ToolOutcome::Ok, false)
+        );
+        assert!(!format!("{ev:?}").contains("SECRETBLOB123"));
     }
 
     #[test]
