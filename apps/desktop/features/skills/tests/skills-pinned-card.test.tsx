@@ -318,7 +318,7 @@ describe("a call that waits on its review (D8)", () => {
       backendId: "claude",
       pendingPermissions: [],
       turns: [],
-      cardWaits: { r1: true },
+      cardWaits: { r1: { command: "skill_update", toolCallId: null } },
     };
     const blocks = [waiting("skill_update", "r1")];
     chat.turns = [{ id: "u1", blocks }] as never;
@@ -396,7 +396,7 @@ describe("card-waiting in the reducer", () => {
     ]);
     expect(tools(chat)[0]!.waitingCard).toEqual({ key: "r1", command: "skill_update" });
     expect(tools(chat)[1]!.waitingCard).toBeUndefined();
-    expect(chat.cardWaits).toEqual({ r1: true });
+    expect(chat.cardWaits).toEqual({ r1: { command: "skill_update", toolCallId: "t1" } });
     chat = reduceEvents(chat, [ev({ type: "card-waiting", cardId: "r1", waiting: false })]);
     expect(chat.cardWaits).toEqual({});
     // the card stays known: the call is still unanswered for the pane until its result
@@ -423,7 +423,7 @@ describe("card-waiting in the reducer", () => {
       ...started("t1", "mcp__writer__run_python"),
       ev({ type: "card-waiting", cardId: "s1", waiting: true }),
     ]);
-    expect(chat.cardWaits).toEqual({ s1: true });
+    expect(chat.cardWaits).toEqual({ s1: { command: null, toolCallId: null } });
     expect(tools(chat)[0]!.waitingCard).toBeUndefined();
   });
 
@@ -432,9 +432,9 @@ describe("card-waiting in the reducer", () => {
       ...started("t1", "mcp__writer__skill_update"),
       ev({ type: "card-waiting", cardId: "old", waiting: true }),
     ]);
-    expect(chat.cardWaits).toEqual({ old: true });
+    expect(chat.cardWaits).toEqual({ old: { command: null, toolCallId: null } });
     chat = withCardWaits(chat, [{ cardId: "r1", command: "skill_update", toolCallId: "t1" }]);
-    expect(chat.cardWaits).toEqual({ r1: true });
+    expect(chat.cardWaits).toEqual({ r1: { command: "skill_update", toolCallId: "t1" } });
     expect(tools(chat)[0]!.waitingCard).toEqual({ key: "r1", command: "skill_update" });
     expect(withCardWaits(chat, []).cardWaits).toEqual({});
   });
@@ -444,7 +444,7 @@ describe("card-waiting in the reducer", () => {
       ev({ type: "secret-request", requestId: "q1", secrets: [] }),
       ev({ type: "card-waiting", cardId: "q1", waiting: true }),
     ]);
-    expect(chat.cardWaits).toEqual({ q1: true });
+    expect(chat.cardWaits).toEqual({ q1: { command: null, toolCallId: null } });
     chat = reduceEvents(chat, [
       ev({ type: "secret-resolved", requestId: "q1", outcome: "declined" }),
     ]);

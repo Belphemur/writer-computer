@@ -46,7 +46,7 @@ export function PinnedStack({ chat, queued }: { chat: Chat; queued: QueuedMessag
               chatId={chat.chatId}
               pinned
               waitKey={waitKey}
-              agentWaiting={chat.cardWaits?.[waitKey] === true}
+              agentWaiting={chat.cardWaits?.[waitKey] !== undefined}
               answer={null}
               onAnswer={(a) => answered(chat.chatId, waitKey, a)}
             />
@@ -57,14 +57,14 @@ export function PinnedStack({ chat, queued }: { chat: Chat; queued: QueuedMessag
         <SecretCard
           key={secret.requestId}
           request={secret}
-          waiting={chat.cardWaits?.[secret.requestId] === true}
+          waiting={chat.cardWaits?.[secret.requestId] !== undefined}
         />
       )}
       {secretRun && (
         <SecretRunCard
           key={secretRun.requestId}
           run={secretRun}
-          waiting={chat.cardWaits?.[secretRun.requestId] === true}
+          waiting={chat.cardWaits?.[secretRun.requestId] !== undefined}
         />
       )}
       {first && (

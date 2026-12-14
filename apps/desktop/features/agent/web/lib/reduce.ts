@@ -138,7 +138,7 @@ function markWaiting(
   command: string | null,
   toolCallId: string | null,
 ): Chat {
-  const next = { ...chat, cardWaits: { ...chat.cardWaits, [cardId]: true as const } };
+  const next = { ...chat, cardWaits: { ...chat.cardWaits, [cardId]: { command, toolCallId } } };
   if (!command) return next;
   const isIt = (b: ToolBlock) => commandOf(b) === command;
   // the route may name its call by the backend's own id (OpenCode's tool part), which is not the
@@ -153,6 +153,22 @@ function markWaiting(
   return call
     ? patchTool(next, call.id, (b) => ({ ...b, waitingCard: { key: cardId, command } }))
     : next;
+}
+
+/** Puts every wait the app announced on its call's row, once the row is there to take it. A wait
+ *  can beat its row: a Code Mode script's first inner call opens its review before the stream
+ *  shows the inner row, so `markWaiting` found none and the card was never pinned (the call waited
+ *  out its bound unanswered). The wait is kept whole in `cardWaits`; each new row retries it, by
+ *  the same one rule as the first try. A wait already on a row is left alone. */
+function attachWaits(chat: Chat): Chat {
+  let next = chat;
+  for (const [cardId, wait] of Object.entries(chat.cardWaits ?? {})) {
+    const placed = next.turns.some((t) =>
+      t.blocks.some((b) => b.kind === "tool" && b.waitingCard?.key === cardId),
+    );
+    if (!placed) next = markWaiting(next, cardId, wait.command, wait.toolCallId);
+  }
+  return next;
 }
 
 /** The waits the app reports after a resync: session state, so it replaces what the events said. */
@@ -522,7 +538,10 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
         truncated: false,
         permission: null,
       };
-      return inRunTurn(active(chat), now, event.parentToolCallId, (t) => addBlock(t, block));
+      // a row that just arrived may be the one a wait announced before it (see `attachWaits`)
+      return attachWaits(
+        inRunTurn(active(chat), now, event.parentToolCallId, (t) => addBlock(t, block)),
+      );
     }
 
     case "tool-call-input-delta":
@@ -531,13 +550,17 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
       );
 
     case "tool-call-input":
-      return patchTool(chat, event.toolCallId, (b) => ({
-        ...b,
-        input: event.input,
-        hasInput: true,
-        inputText: "",
-        ...(event.writerCommand ? { writerCommand: event.writerCommand } : {}),
-      }));
+      // the input can name the row's Writer command (a shell call): a wait that found no row of
+      // its command before may find this one now
+      return attachWaits(
+        patchTool(chat, event.toolCallId, (b) => ({
+          ...b,
+          input: event.input,
+          hasInput: true,
+          inputText: "",
+          ...(event.writerCommand ? { writerCommand: event.writerCommand } : {}),
+        })),
+      );
 
     case "tool-call-finished": {
       const pending = chat.pendingPermissions.find((p) => p.toolCallId === event.toolCallId);

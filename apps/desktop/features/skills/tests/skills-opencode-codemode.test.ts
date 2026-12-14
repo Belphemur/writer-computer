@@ -169,7 +169,7 @@ describe("a skill review of an OpenCode Code Mode call", () => {
       undefined,
       undefined,
     ]);
-    expect(chat.cardWaits).toEqual({ [REVIEW]: true });
+    expect(chat.cardWaits).toEqual({ [REVIEW]: { command: "skill_create", toolCallId: "part_x" } });
   });
 
   it("keeps one card per review when a script waits on two skill writes", () => {
@@ -226,5 +226,86 @@ describe("a skill review of an OpenCode Code Mode call", () => {
         .map((w) => w.waitKey)
         .sort(),
     ).toEqual(["review-a", "review-b"]);
+  });
+
+  it("pins the first review when its card-waiting beats its inner row", () => {
+    // parallel inner calls race the stream that shows their rows: the first call's review can be
+    // announced before any inner row exists (seen live 2026-12-14: four parallel skill_runs, only
+    // the first -- never shown -- cards in the log, the other three pinned and approved). The wait
+    // is kept whole, so the row takes it when it arrives.
+    const raced = [
+      {
+        type: "tool-call-started",
+        toolCallId: "exec",
+        messageId: "m1",
+        tool: "execute",
+        parentToolCallId: null,
+      },
+      { type: "tool-call-input", toolCallId: "exec", input: { code: "run()" } },
+      {
+        type: "card-waiting",
+        cardId: REVIEW,
+        waiting: true,
+        command: "skill_run",
+        toolCallId: "part_0",
+      },
+      {
+        type: "tool-call-started",
+        toolCallId: "exec:0",
+        messageId: "m1",
+        tool: "writer_skill_run",
+        parentToolCallId: "exec",
+      },
+      { type: "tool-call-input", toolCallId: "exec:0", input: { skill: "authentik-users" } },
+    ] as unknown as AgentEvent[];
+    const chat = reduceEvents(createChat("chat-1", { backendId: "opencode" }), raced, 1);
+    expect(waitingCards(chat, {}).map((w) => w.waitKey)).toEqual([REVIEW]);
+    const rows = chat.turns[chat.turns.length - 1]!.blocks;
+    expect(rows.map((b) => (b.kind === "tool" ? b.waitingCard?.key : undefined))).toEqual([
+      undefined,
+      REVIEW,
+    ]);
+  });
+
+  it("pins every review of four parallel inner calls whose waits all beat their rows", () => {
+    const ids = [0, 1, 2, 3].map((n) => `review-${n}`);
+    const raced = [
+      {
+        type: "tool-call-started",
+        toolCallId: "exec",
+        messageId: "m1",
+        tool: "execute",
+        parentToolCallId: null,
+      },
+      ...ids.flatMap((id, n) => [
+        {
+          type: "card-waiting",
+          cardId: id,
+          waiting: true,
+          command: "skill_run",
+          toolCallId: `part_${n}`,
+        },
+      ]),
+      ...ids.flatMap((_, n) => [
+        {
+          type: "tool-call-started",
+          toolCallId: `exec:${n}`,
+          messageId: "m1",
+          tool: "writer_skill_run",
+          parentToolCallId: "exec",
+        },
+        {
+          type: "tool-call-input",
+          toolCallId: `exec:${n}`,
+          input: { skill: "authentik-users", args: `["--username","u${n}"]` },
+        },
+      ]),
+    ] as unknown as AgentEvent[];
+    const chat = reduceEvents(createChat("chat-1", { backendId: "opencode" }), raced, 1);
+    expect(
+      waitingCards(chat, {})
+        .map((w) => w.waitKey)
+        .sort(),
+    ).toEqual([...ids].sort());
   });
 });
