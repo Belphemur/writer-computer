@@ -60,5 +60,5 @@ pub use card_wait::{
 };
 pub use host::{Approval, BoxFuture, ChatHandle, Host, RunApproval, ToolRoute};
 pub use protocol::{ErrorCode, IpcError};
-pub use registry::{boxed, identity, Call, IpcCommand, Registry, ToolBinding, VaultRule};
+pub use registry::{boxed, identity, Call, IpcCommand, Registry, Routed, ToolBinding, VaultRule};
 pub use secret_request::SecretRow;

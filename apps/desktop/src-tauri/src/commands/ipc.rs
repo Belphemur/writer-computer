@@ -313,7 +313,13 @@ impl crate::ipc::ChatHandle for SessionChat {
         self.0.agent_levels()
     }
 
-    fn serve_plugin_call(&self, session: &str, call: &str, tool: &str, digest: &str) -> bool {
+    fn serve_plugin_call(
+        &self,
+        session: &str,
+        call: &str,
+        tool: &str,
+        digest: &str,
+    ) -> Option<String> {
         self.0.serve_plugin_call(session, call, tool, digest)
     }
 

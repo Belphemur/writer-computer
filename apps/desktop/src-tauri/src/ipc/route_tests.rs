@@ -145,7 +145,13 @@ impl ChatHandle for Chat {
     fn tools_starting(&self) -> bool {
         self.starting.load(Ordering::SeqCst)
     }
-    fn serve_plugin_call(&self, session: &str, call: &str, tool: &str, digest: &str) -> bool {
+    fn serve_plugin_call(
+        &self,
+        session: &str,
+        call: &str,
+        tool: &str,
+        digest: &str,
+    ) -> Option<String> {
         match self
             .calls
             .lock()
@@ -154,9 +160,10 @@ impl ChatHandle for Chat {
         {
             Some((t, d, served)) if !*served && t == tool && d == digest => {
                 *served = true;
-                true
+                // the pane's row id, which is not always the id the request presented
+                Some(format!("row:{call}"))
             }
-            _ => false,
+            _ => None,
         }
     }
 }
@@ -355,26 +362,28 @@ fn the_clients_wait_for_a_command_that_waits_on_a_card_is_longer_than_the_card_w
     }
 }
 
-/// Only the plugin route names the tool call (session and call together); the other routes have
-/// none, so a card raised for their call is shown by what the pane can tell.
+/// Only the plugin route names the tool call (session and call together), by the id the app
+/// bound it to and never the one the request presented; the other routes have none, so a card
+/// raised for their call is shown by what the pane can tell.
 #[test]
 fn only_the_plugin_route_carries_a_tool_call_id() {
+    let tool_call = |c: Call| c.chat_routed().map(|routed| routed.tool_call).unwrap();
     let plugin = call(false, |a, _| {
         a.running("ses_abc", "call-1");
-        json!({SESSION_ARG: "ses_abc", CALL_ARG: "call-1", CHAT_KEY_ARG: a.keys.agent})
+        json!({SESSION_ARG: "ses_abc", CALL_ARG: "call-1", "code": "print(1)", "secrets": "A_TOKEN", CHAT_KEY_ARG: a.keys.agent})
     });
-    assert_eq!(plugin.tool_call_id().unwrap().as_deref(), Some("call-1"));
+    assert_eq!(tool_call(plugin).as_deref(), Some("row:call-1"));
     let mcp = call(
         true,
         |a, _| json!({"chat": "chat-a", CHAT_KEY_ARG: a.keys.agent}),
     );
-    assert_eq!(mcp.tool_call_id().unwrap(), None);
+    assert_eq!(tool_call(mcp), None);
     // a call id with no session is nobody's
     let stray = call(
         true,
         |a, _| json!({"chat": "chat-a", CALL_ARG: "call-1", CHAT_KEY_ARG: a.keys.agent}),
     );
-    assert_eq!(stray.tool_call_id().unwrap(), None);
+    assert_eq!(tool_call(stray), None);
 }
 
 #[test]
@@ -696,7 +705,7 @@ fn always_allow_is_judged_by_the_route_of_the_real_peer() {
             move |a, _| json!({"chat": "chat-a", CHAT_KEY_ARG: key(a)}),
         )
         .chat_routed()
-        .map(|(_, route)| route)
+        .map(|routed| routed.route)
     };
     assert_eq!(
         routed(testkit::AGENT_PEER, |a| a.keys.agent.clone()),
@@ -715,8 +724,9 @@ fn always_allow_is_judged_by_the_route_of_the_real_peer() {
 /// call it reports is the one the route carried.
 async fn wait_on_a_card(call: Call) -> (Option<String>, crate::ipc::Waited, Duration) {
     let started = std::time::Instant::now();
-    let (chat, _route) = call.chat_routed().unwrap();
-    let tool_call = call.tool_call_id().unwrap();
+    let crate::ipc::Routed {
+        chat, tool_call, ..
+    } = call.chat_routed().unwrap();
     let waiter = chat.wait_card("card-1", "test", tool_call.clone());
     let waited = waiter.wait(Duration::from_secs(5)).await;
     (tool_call, waited, started.elapsed())
@@ -758,7 +768,7 @@ fn a_call_on_the_plugin_route_waits_for_the_answer_under_its_tool_call() {
         a.running("ses_abc", "call-1");
         json!({SESSION_ARG: "ses_abc", CALL_ARG: "call-1", "code": "print(1)", "secrets": "A_TOKEN", CHAT_KEY_ARG: a.keys.agent})
     });
-    waits_for_the_answer(c, Some("call-1"));
+    waits_for_the_answer(c, Some("row:call-1"));
 }
 
 /// The shell's `writer` command (the third route): the same wait.

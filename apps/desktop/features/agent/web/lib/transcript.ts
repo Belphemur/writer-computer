@@ -7,6 +7,7 @@ import type { SessionChangesState } from "./session-changes";
 import type {
   AgentErrorKind,
   AgentSessionState,
+  CardWaitRow,
   ChatAllowance,
   ChatId,
   ContextRef,
@@ -101,6 +102,11 @@ export type ToolBlock = {
   /** Set when the call is a question to the user: it renders as a question card, not a tool row. */
   question?: QuestionState;
 };
+
+/** One card a running call waits on, as the app named it (`card-waiting`): carried whole so a
+ *  wait that arrives before its call's row can still be put on that row when the row shows. The
+ *  shape a resync reports, less the id it is kept under. */
+export type CardWait = Omit<CardWaitRow, "cardId">;
 
 /** A message the user sent into the running turn, at the point of the timeline where it landed: a
  *  steer (Cmd+Enter, it cut the step, shown with the "Steer" mark), or a plain line the CLI injected
@@ -307,8 +313,9 @@ export type Chat = {
   /** The "allowed for this chat" lines (`chat-secret-allowances`): the latest event is the state.
    *  In memory in the session, so never saved to the chat note. */
   secretAllowances?: ChatAllowance[];
-  /** The cards a running call waits on (`card-waiting`), by id: the pane says so on the card. */
-  cardWaits?: Readonly<Record<string, true>>;
+  /** The cards a running call waits on (`card-waiting`), by id, with the command and call the app
+   *  named: what a wait whose row had not arrived yet still needs to find its row by. */
+  cardWaits?: Readonly<Record<string, CardWait>>;
   error: ChatError | null;
   /** Shown as a banner row ("Connection lost, resuming"). */
   banner: string | null;
