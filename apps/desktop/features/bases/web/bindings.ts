@@ -6,34 +6,71 @@
 
 import { invoke as __TAURI_INVOKE } from "@tauri-apps/api/core";
 import type { InvokeOptions } from "@tauri-apps/api/core";
+import * as __TAURI_EVENT from "@tauri-apps/api/event";
 
 /** Commands */
 export const commands = {
 	baseList: (options?: InvokeOptions) => __TAURI_INVOKE<BaseListEntry[]>("plugin:bases|base_list", undefined, options),
 	baseRead: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<BaseRead>("plugin:bases|base_read", { path }, options),
 	/**
-	 *  Parse `.base` text that is not a file (an embedded ```base block) into the same document
-	 *  shape `base_read` returns. Pure: no index, no path, no I/O.
+	 * Parse `.base` text that is not a file (an embedded ```base block) into the same document
+	 * shape `base_read` returns. Pure: no index, no path, no I/O.
 	 */
 	baseParseText: (text: string, options?: InvokeOptions) => __TAURI_INVOKE<BaseParsed>("plugin:bases|base_parse_text", { text }, options),
 	/**
-	 *  The engine's function registry (name, receiver types, signature, doc, return
-	 *  type) for the formula editor's completion. Pure; the frontend caches it.
+	 * The engine's function registry (name, receiver types, signature, doc, return
+	 * type) for the formula editor's completion. Pure; the frontend caches it.
 	 */
 	baseFunctions: (options?: InvokeOptions) => __TAURI_INVOKE<FunctionInfo[]>("plugin:bases|base_functions", undefined, options),
 	baseQuery: (path: string, view: string | null, thisPath: string | null, nowOffsetMinutes: number | null, options?: InvokeOptions) => __TAURI_INVOKE<BaseQueryResult>("plugin:bases|base_query", { path, view, thisPath, nowOffsetMinutes }, options),
-	/**  Unsaved or embedded ```base blocks: the text is the document. */
+	/** Unsaved or embedded ```base blocks: the text is the document. */
 	baseQueryText: (text: string, view: string | null, thisPath: string | null, nowOffsetMinutes: number | null, options?: InvokeOptions) => __TAURI_INVOKE<BaseQueryResult>("plugin:bases|base_query_text", { text, view, thisPath, nowOffsetMinutes }, options),
 	/**
-	 *  Evaluate one expression with `thisPath` as the current row and `this`
-	 *  (plugin `getEvaluatedFormula`). `text` is the `.base` source whose
-	 *  `formulas` the expression may reference. Returns the tagged value (`Cell`
-	 *  shape); an evaluation failure is a value of type `error`.
+	 * Evaluate one expression with `thisPath` as the current row and `this`
+	 * (plugin `getEvaluatedFormula`). `text` is the `.base` source whose
+	 * `formulas` the expression may reference. Returns the tagged value (`Cell`
+	 * shape); an evaluation failure is a value of type `error`.
 	 */
 	baseEval: (expression: string, thisPath: string, nowOffsetMinutes: number | null, text: string | null, options?: InvokeOptions) => __TAURI_INVOKE<CellWire>("plugin:bases|base_eval", { expression, thisPath, nowOffsetMinutes, text }, options),
 	noteProperties: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<NoteProperties>("plugin:bases|note_properties", { path }, options),
 	notePropertySet: (path: string, name: string, value: AnyJson, valueType: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:bases|note_property_set", { path, name, value, valueType }, options),
 	notePropertyRemove: (path: string, name: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:bases|note_property_remove", { path, name }, options),
+};
+
+/** Built-in Tauri events */
+export const tauriEvents = {
+	/** A window was resized. Payload: the new inner size, in physical pixels. */
+	windowResized: makeEvent<{ width: number; height: number }>("tauri://resize"),
+	/** A window moved. Payload: the new outer position, in physical pixels. */
+	windowMoved: makeEvent<{ x: number; y: number }>("tauri://move"),
+	/** The user requested that a window close. */
+	windowCloseRequested: makeEvent<null>("tauri://close-requested"),
+	/** A window was destroyed. */
+	windowDestroyed: makeEvent<null>("tauri://destroyed"),
+	/** A window gained focus. */
+	windowFocus: makeEvent<null>("tauri://focus"),
+	/** A window lost focus. */
+	windowBlur: makeEvent<null>("tauri://blur"),
+	/** The scale factor of the monitor a window is on changed. Payload: the new scale factor and inner size, in physical pixels. */
+	windowScaleFactorChanged: makeEvent<{ scaleFactor: number; size: { width: number; height: number } }>("tauri://scale-change"),
+	/** The system or window theme changed. */
+	windowThemeChanged: makeEvent<"light" | "dark">("tauri://theme-changed"),
+	/** A window was created. */
+	windowCreated: makeEvent<{ label: string }>("tauri://window-created"),
+	/** A window's event loop was suspended. Mobile only. */
+	windowSuspended: makeEvent<null>("tauri://suspended"),
+	/** A window's event loop was resumed. Mobile only. */
+	windowResumed: makeEvent<null>("tauri://resumed"),
+	/** A webview was created. */
+	webviewCreated: makeEvent<{ label: string }>("tauri://webview-created"),
+	/** The user dragged files onto a window. Payload: the dragged paths and the pointer position. */
+	dragEnter: makeEvent<{ paths: string[]; position: { x: number; y: number } }>("tauri://drag-enter"),
+	/** The user is moving dragged files over a window. Payload: the pointer position. */
+	dragOver: makeEvent<{ position: { x: number; y: number } }>("tauri://drag-over"),
+	/** The user dropped files onto a window. Payload: the dropped paths and the pointer position. */
+	dragDrop: makeEvent<{ paths: string[]; position: { x: number; y: number } }>("tauri://drag-drop"),
+	/** The drag operation left a window or was cancelled. */
+	dragLeave: makeEvent<null>("tauri://drag-leave"),
 };
 
 /* Types */
@@ -48,7 +85,7 @@ export type BaseListEntry = {
 export type BaseParsed = {
 	/**  The parsed `Document`, `null` when the text does not parse. */
 	document: unknown,
-	error: string | null,
+	error?: string | null,
 };
 
 export type BaseQueryResult = {
@@ -58,12 +95,12 @@ export type BaseQueryResult = {
 	columns: Column[],
 	/**  Flat rows in final order (group order when grouped, limit applied). */
 	rows: Row[],
-	groups: Group[] | null,
+	groups?: Group[] | null,
 	/**  Summaries over all shown rows, aligned with `columns`. */
 	summaries: (CellWire | null)[],
 	/**  Rows that passed the filters, before `limit`. */
 	totalMatched: number,
-	error: QueryError | null,
+	error?: QueryError | null,
 	warnings: string[],
 };
 
@@ -75,13 +112,13 @@ export type BaseRead = {
 	 *  narrows it to its one hand-kept mirror of `Document` (`lib/types.ts`).
 	 */
 	document: unknown,
-	error: string | null,
+	error?: string | null,
 };
 
 /**  A Bases value in its tagged JSON form (`Value::to_json`): `type` is the engine's type name. */
 export type CellValueWire = { type: "null" } | { type: "boolean"; value: boolean } | 
 /**  `null` for NaN and infinity (JSON has no such number). */
-{ type: "number"; value: number | null } | { type: "string"; value: string } | { type: "html"; value: string } | { type: "image"; value: string } | { type: "icon"; value: string } | 
+{ type: "number"; value?: number | null } | { type: "string"; value: string } | { type: "html"; value: string } | { type: "image"; value: string } | { type: "icon"; value: string } | 
 /**  An ISO string: `YYYY-MM-DD` or `YYYY-MM-DDTHH:mm:ss...`. */
 { type: "date"; value: string; hasTime: boolean } | { type: "duration"; value: DurationWire } | { type: "list"; value: CellValueWire[] } | { type: "object"; value: { [key in string]: CellValueWire } } | { type: "link"; value: LinkWire } | 
 /**  A vault-relative path. */
@@ -99,9 +136,9 @@ export type Column = {
 	key: string,
 	displayName: string,
 	/**  Summary configured for this column. */
-	summary: string | null,
+	summary?: string | null,
 	/**  Pixel width from the view's `columnSize`, matched on the canonical key. */
-	width: number | null,
+	width?: number | null,
 };
 
 export type DurationWire = {
@@ -129,7 +166,7 @@ export type FunctionInfo = {
 	returns: string,
 	minArgs: number,
 	/**  `null` when the function is variadic. */
-	maxArgs: number | null,
+	maxArgs?: number | null,
 };
 
 export type Group = {
@@ -144,9 +181,9 @@ export type Group = {
 export type LinkWire = {
 	/**  Link text without brackets, heading or alias. */
 	target: string,
-	display: string | null,
+	display?: string | null,
 	/**  Vault-relative path the link resolves to, `null` when unresolved. */
-	resolved: string | null,
+	resolved?: string | null,
 };
 
 /**
@@ -159,7 +196,7 @@ export type NoteProperties = {
 	properties: { [key in string]: AnyJson },
 	order: string[],
 	types: { [key in string]: string },
-	error: string | null,
+	error?: string | null,
 };
 
 /**  The explicit error state of a view (spec 7.5): shown instead of rows. */
@@ -167,9 +204,9 @@ export type QueryError = {
 	kind: QueryErrorKind,
 	message: string,
 	/**  The offending filter expression. */
-	expression: string | null,
+	expression?: string | null,
 	/**  The row on which evaluation failed. */
-	path: string | null,
+	path?: string | null,
 };
 
 export type QueryErrorKind = "viewNotFound" | "filterSyntax" | "filterEval" | "source" | 
@@ -194,5 +231,31 @@ export type ViewInfo = {
 	name: string,
 	type: string,
 	/**  Index in `views`, `None` for the implicit view of a base without views. */
-	index: number | null,
+	index?: number | null,
 };
+
+/* Tauri Specta runtime */
+type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>;
+
+type EventEmitTo<T> = [T] extends [null] ? (target: __TAURI_EVENT.EventTarget | string) => Promise<void> : (target: __TAURI_EVENT.EventTarget | string, payload: T) => Promise<void>;
+
+function makeEvent<TListen, TEmit = TListen>(name: string, serialize?: (payload: TEmit) => unknown, deserialize?: (payload: any) => TListen) {
+    const mapEvent = (cb: __TAURI_EVENT.EventCallback<TListen>) => (event: __TAURI_EVENT.Event<any>) => cb({ ...event, payload: deserialize ? deserialize(event.payload) : event.payload });
+    const mapPayload = (payload: TEmit) => serialize ? serialize(payload) : payload;
+
+    const base = {
+        listen: (cb: __TAURI_EVENT.EventCallback<TListen>) => __TAURI_EVENT.listen(name, mapEvent(cb)),
+        once: (cb: __TAURI_EVENT.EventCallback<TListen>) => __TAURI_EVENT.once(name, mapEvent(cb)),
+        emit: ((payload: TEmit) => __TAURI_EVENT.emit(name, mapPayload(payload)) as unknown) as EventEmit<TEmit>,
+        emitTo: ((to: __TAURI_EVENT.EventTarget | string, payload: TEmit) => __TAURI_EVENT.emitTo(to, name, mapPayload(payload)) as unknown) as EventEmitTo<TEmit>
+    };
+
+    const fn = (target: import("@tauri-apps/api/webview").Webview | import("@tauri-apps/api/window").Window) => ({
+        listen: (cb: __TAURI_EVENT.EventCallback<TListen>) => target.listen(name, mapEvent(cb)),
+        once: (cb: __TAURI_EVENT.EventCallback<TListen>) => target.once(name, mapEvent(cb)),
+        emit: ((payload: TEmit) => target.emit(name, mapPayload(payload)) as unknown) as EventEmit<TEmit>,
+        emitTo: ((to: __TAURI_EVENT.EventTarget | string, payload: TEmit) => target.emitTo(to, name, mapPayload(payload)) as unknown) as EventEmitTo<TEmit>
+    });
+
+    return Object.assign(fn, base);
+}

@@ -15,7 +15,6 @@ use tauri::{Manager, Runtime};
 /// the CLI reports those in `session-started`. `backend` is the chat's (`None`: the core's), whose
 /// adapter gives each bundled skill's `invoke` name. Logs counts only.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_list_skills<R: Runtime>(
     project_path: Option<String>,
     backend: Option<String>,

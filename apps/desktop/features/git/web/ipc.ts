@@ -2,6 +2,7 @@
 // through the generated `bindings.ts` (tauri-specta), which owns the route, the argument names
 // (camelCase, as Tauri reads them) and the types, so a key cannot drift from the Rust command; this
 // is its only importer. Tests mock this module.
+import type { TurnCommit } from "./api";
 import type * as wire from "./bindings";
 import { commands } from "./bindings";
 
@@ -54,8 +55,14 @@ export const versionText = (path: string, rev: string) => commands.gitVersionTex
 export const restore = (path: string, rev: string) => commands.gitRestore(path, rev);
 /** The commit of an agent turn (its `Writer-Chat` and `Writer-Turn` trailers); `finishedAt` in
  *  seconds, or `null` while unknown. */
-export const turnCommit = (chatId: string, turnId: string, finishedAt: number | null) =>
-  commands.gitTurnCommit(chatId, turnId, finishedAt);
+export const turnCommit = async (
+  chatId: string,
+  turnId: string,
+  finishedAt: number | null,
+): Promise<TurnCommit> => {
+  const r = await commands.gitTurnCommit(chatId, turnId, finishedAt);
+  return { rev: r.rev ?? null, settled: r.settled };
+};
 
 export const syncNow = () => commands.gitSyncNow();
 export const setSyncPaused = (paused: boolean) => commands.gitSetSyncPaused(paused);
@@ -80,7 +87,7 @@ export const pluginDecision = (plugin: string, choice: "allow" | "never") =>
 export const dismissNotices = () => commands.gitDismissNotices();
 /** The merge of an open note's text three ways (`text` is `null` when the two sides overlap). */
 export const mergeText = async (path: string, base: string, mine: string, theirs: string) =>
-  (await commands.gitMergeText(path, base, mine, theirs)).text;
+  (await commands.gitMergeText(path, base, mine, theirs)).text ?? null;
 
 /** The merge view's pieces for a conflicted file (`path` vault-relative or absolute). `mine` is the
  *  editor's buffer when the note is open; without it the file is read. Writes nothing. */

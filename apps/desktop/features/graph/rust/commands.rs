@@ -20,7 +20,6 @@ fn config_err(e: config_file::ConfigError) -> AppError {
 /// highest-degree notes (at most `limit`, default 10,000), with the edges among them. One
 /// request object, because a command takes at most 12 typed arguments.
 #[tauri::command]
-#[specta::specta]
 pub async fn graph_slice<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -35,7 +34,6 @@ pub async fn graph_slice<R: Runtime>(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn graph_stats<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -50,7 +48,6 @@ pub async fn graph_stats<R: Runtime>(
 
 /// The text of `.writer/graph.json`, or null when the vault has none.
 #[tauri::command]
-#[specta::specta]
 pub async fn graph_config_read<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -63,7 +60,6 @@ pub async fn graph_config_read<R: Runtime>(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn graph_config_write<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,

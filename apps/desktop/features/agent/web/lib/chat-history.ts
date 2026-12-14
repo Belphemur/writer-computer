@@ -47,7 +47,9 @@ export function recentChatsOf(
 ): ChatSummary[] {
   const since = now - RECENT_CHAT_DAYS * DAY_MS;
   return sortChats(
-    chats.filter((c) => c.projectPath === projectPath && !c.archived && c.updatedAt >= since),
+    chats.filter(
+      (c) => (c.projectPath ?? null) === projectPath && !c.archived && c.updatedAt >= since,
+    ),
     "updated",
     false,
   );
@@ -83,20 +85,21 @@ export function groupByProject(chats: readonly ChatSummary[], by: HistorySort): 
   const sorted = sortChats(chats, by);
   const groups = new Map<string | null, ChatGroup>();
   for (const c of sorted) {
-    const g = groups.get(c.projectPath) ?? {
-      projectPath: c.projectPath,
-      label: projectLabel(c.projectPath),
+    const projectPath = c.projectPath ?? null;
+    const g = groups.get(projectPath) ?? {
+      projectPath,
+      label: projectLabel(projectPath),
       chats: [],
     };
     g.chats.push(c);
-    groups.set(c.projectPath, g);
+    groups.set(projectPath, g);
   }
   return [...groups.values()];
 }
 
 /** Projects present in the list, for the filter menu. */
 export function projectsOf(chats: readonly ChatSummary[]): (string | null)[] {
-  return [...new Set(chats.map((c) => c.projectPath))].sort((a, b) =>
+  return [...new Set(chats.map((c) => c.projectPath ?? null))].sort((a, b) =>
     projectLabel(a).localeCompare(projectLabel(b)),
   );
 }

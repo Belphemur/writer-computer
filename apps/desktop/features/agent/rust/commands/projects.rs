@@ -33,7 +33,6 @@ fn root_of<R: Runtime>(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_list_projects<R: Runtime>(
     include_archived: Option<bool>,
     webview: tauri::Webview<R>,
@@ -45,7 +44,6 @@ pub async fn agent_list_projects<R: Runtime>(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_read_project<R: Runtime>(
     path: String,
     webview: tauri::Webview<R>,
@@ -56,7 +54,6 @@ pub async fn agent_read_project<R: Runtime>(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_create_project<R: Runtime>(
     name: String,
     parent: Option<String>,
@@ -83,7 +80,6 @@ pub async fn agent_create_project<R: Runtime>(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_make_project<R: Runtime>(
     path: String,
     create_agents_md: bool,
@@ -109,7 +105,6 @@ pub async fn agent_make_project<R: Runtime>(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_update_project<R: Runtime>(
     path: String,
     update: ProjectUpdate,
@@ -125,7 +120,6 @@ pub async fn agent_update_project<R: Runtime>(
 /// chats are closed (their processes run inside the folder that moves). Refused, nothing changed,
 /// while a chat of it runs a turn or waits on a permission. Returns the project at its new path.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_archive_project<R: Runtime>(
     path: String,
     archived: bool,
@@ -163,7 +157,6 @@ pub async fn agent_archive_project<R: Runtime>(
 /// the project is already inside the archive folder and Archive only marks it. Shown by the
 /// Archive dialog, so the web keeps no copy of the rule.
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_archive_destination<R: Runtime>(
     path: String,
     webview: tauri::Webview<R>,
@@ -192,7 +185,6 @@ pub struct FolderInspection {
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_inspect_folder<R: Runtime>(
     path: String,
     webview: tauri::Webview<R>,
@@ -229,7 +221,6 @@ pub struct ManifestPreview {
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn agent_project_manifest<R: Runtime>(
     path: String,
     webview: tauri::Webview<R>,

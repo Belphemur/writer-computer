@@ -52,7 +52,6 @@ fn root_of<R: Runtime>(
 
 /// Finds the program and asks it for its version (`opencode --version`); never starts a server.
 #[tauri::command]
-#[specta::specta]
 pub async fn opencode_status<R: Runtime>(
     binary_override: Option<String>,
     webview: tauri::Webview<R>,
@@ -82,7 +81,6 @@ pub async fn opencode_status<R: Runtime>(
 /// after a start can be empty (the server settles its providers a moment later), so it asks again
 /// for a few seconds before it gives an empty list.
 #[tauri::command]
-#[specta::specta]
 pub async fn opencode_models<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -128,7 +126,6 @@ pub async fn opencode_models<R: Runtime>(
 /// is the vault's when it holds the vault's folder (`models::project_of`); until the server knows
 /// one, the list is every project's and read-only.
 #[tauri::command]
-#[specta::specta]
 pub async fn opencode_saved_rules<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -198,7 +195,6 @@ pub(super) async fn vault_rules(
 /// an error. A rule of another project, or any rule while the vault's project is not known, is
 /// refused: Settings only lists what it may remove.
 #[tauri::command]
-#[specta::specta]
 pub async fn opencode_remove_saved_rule<R: Runtime>(
     id: String,
     webview: tauri::Webview<R>,
@@ -251,7 +247,6 @@ pub(super) async fn remove_rule(
 /// The provider tabs: `GET /api/provider` together with the names in
 /// `agent.opencode.disabled-providers`. Starts the window's server. Names only.
 #[tauri::command]
-#[specta::specta]
 pub async fn opencode_providers<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -265,7 +260,6 @@ pub async fn opencode_providers<R: Runtime>(
 /// A setting that changes what the server offers (a provider switch) was written: the server's
 /// configuration is rendered again and read again when no turn runs.
 #[tauri::command]
-#[specta::specta]
 pub async fn opencode_reconfigure<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,

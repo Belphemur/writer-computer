@@ -82,7 +82,6 @@ pub(crate) fn lower_text(text: &str) -> DqlLowered {
 
 /// Lower DQL text for the block renderer. Pure: no index, no path, no I/O.
 #[tauri::command]
-#[specta::specta]
 pub async fn dql_lower(text: String) -> Result<DqlLowered, AppError> {
     Ok(lower_text(&text))
 }
@@ -92,7 +91,6 @@ pub async fn dql_lower(text: String) -> Result<DqlLowered, AppError> {
 /// Bases form is refused, naming the first such clause; the note is not touched (the block is
 /// replaced by `![[...]]` in the editor, on the user's confirm).
 #[tauri::command]
-#[specta::specta]
 pub async fn dql_convert<R: Runtime>(
     text: String,
     note_path: String,

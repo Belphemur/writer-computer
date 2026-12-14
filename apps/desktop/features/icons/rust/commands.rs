@@ -72,7 +72,6 @@ fn confine_all(root: &std::path::Path, paths: &[String]) -> Result<Vec<String>, 
 /// Every icon of the vault after resolution (Writer's file over Iconize's), and how many
 /// Iconize icons are not shown.
 #[tauri::command]
-#[specta::specta]
 pub async fn icons_resolved<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -99,7 +98,6 @@ pub async fn icons_resolved<R: Runtime>(
 
 /// Give every path the same icon (and colour); one write.
 #[tauri::command]
-#[specta::specta]
 pub async fn icons_set<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -117,7 +115,6 @@ pub async fn icons_set<R: Runtime>(
 
 /// Remove the icon of every path (an Iconize icon is hidden, not revealed again).
 #[tauri::command]
-#[specta::specta]
 pub async fn icons_remove<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,

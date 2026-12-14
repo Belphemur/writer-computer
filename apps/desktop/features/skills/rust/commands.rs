@@ -74,7 +74,6 @@ fn default_backend<R: Runtime>(
 
 /// Every skill Settings lists: the vault, each project, the home and Writer's own.
 #[tauri::command]
-#[specta::specta]
 pub async fn skills_inventory<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -110,7 +109,6 @@ pub async fn skills_inventory<R: Runtime>(
 /// file manager shows the folder or its `SKILL.md`, found in the scan by (`scope`, `dir`) so
 /// nothing but a listed skill is reachable. Nothing is widened: no path from the page is used.
 #[tauri::command]
-#[specta::specta]
 pub async fn skills_reveal<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -142,7 +140,6 @@ pub async fn skills_reveal<R: Runtime>(
 /// The findings of the form as it stands (the one validator) and the limits it shows; writes
 /// nothing, and is given names only, never a typed value.
 #[tauri::command]
-#[specta::specta]
 pub async fn skills_check<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -154,7 +151,6 @@ pub async fn skills_check<R: Runtime>(
 
 /// Create: writes the files and answers the `SKILL.md` to open. The secrets are names.
 #[tauri::command]
-#[specta::specta]
 pub async fn skills_create<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -184,7 +180,6 @@ pub async fn skills_create<R: Runtime>(
 /// The form's folder lines resolved as a card would show them (the real folder, its mode, what is
 /// hidden), for the picker. Writes nothing; the first line that breaks a rule is the error.
 #[tauri::command]
-#[specta::specta]
 pub async fn skills_form_folders<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -213,7 +208,6 @@ pub async fn skills_form_folders<R: Runtime>(
 /// Switches a skill on or off. `scope` is `global` (then `name` is the key, in the app data
 /// folder) or anything else (then `dir` is the skill's folder, in `.writer/skills.json`).
 #[tauri::command]
-#[specta::specta]
 pub async fn skills_set_enabled<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -289,7 +283,6 @@ pub async fn skills_set_enabled<R: Runtime>(
 
 /// Moves a skill's folder to the trash (only the user deletes) and forgets its switch.
 #[tauri::command]
-#[specta::specta]
 pub async fn skills_delete<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -311,7 +304,6 @@ pub async fn skills_delete<R: Runtime>(
 /// to the trash, only while the two are separate folders (a linked pair is refused, so its target
 /// is never trashed). Answers whether the copies differed.
 #[tauri::command]
-#[specta::specta]
 pub async fn skills_remove_claude_copy<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -331,7 +323,6 @@ pub async fn skills_remove_claude_copy<R: Runtime>(
 /// A `.claude/skills` skill to `.agents/skills`: the row's "Move to .agents". Answers the new
 /// folder.
 #[tauri::command]
-#[specta::specta]
 pub async fn skills_move_to_agents<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -348,7 +339,6 @@ pub async fn skills_move_to_agents<R: Runtime>(
 /// are the ones the agent may use in that chat's project, the same check the card's prompt count
 /// uses (`write::names_unstored`): a secret granted only to another project is not stored here.
 #[tauri::command]
-#[specta::specta]
 pub async fn skills_secret_names<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -404,7 +394,6 @@ fn answer_error(e: core::AnswerError) -> AppError {
 /// What the card of review `id` shows: every file the call would write or run, in full. Only for
 /// the chat the card is in.
 #[tauri::command]
-#[specta::specta]
 pub async fn skills_review_get<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -424,7 +413,6 @@ pub async fn skills_review_get<R: Runtime>(
 /// answer has no value: a secret the card names is entered in the entry window. Answers whether
 /// "Always allow" was recorded and whether the agent was told.
 #[tauri::command]
-#[specta::specta]
 pub async fn skills_review_answer<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -478,7 +466,6 @@ pub async fn skills_review_answer<R: Runtime>(
 /// The skills allowed to run their scripts without a card ("Always allow"), for this vault, with
 /// the project each is in. The skill and its project, never a hash.
 #[tauri::command]
-#[specta::specta]
 pub async fn skills_allowances<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -502,7 +489,6 @@ pub async fn skills_allowances<R: Runtime>(
 /// Revokes one "Always allow": the skill asks on its next run, through the same write path as the
 /// grant.
 #[tauri::command]
-#[specta::specta]
 pub async fn skills_allowance_revoke<R: Runtime>(
     app: tauri::AppHandle<R>,
     key: String,
@@ -519,7 +505,6 @@ pub async fn skills_allowance_revoke<R: Runtime>(
 /// counted. The value is typed in that window, granted to the agent for this chat's project only,
 /// after the native dialog.
 #[tauri::command]
-#[specta::specta]
 pub async fn skills_open_secret_entry<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -572,7 +557,6 @@ const NOT_RUNNING: &str = "the skills feature is not running";
 /// turning on would replace (the confirmation), the folders Writer may not change and the skills
 /// it did not link.
 #[tauri::command]
-#[specta::specta]
 pub async fn skills_claude_folder_plan<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -591,7 +575,6 @@ pub async fn skills_claude_folder_plan<R: Runtime>(
 /// granted to the agent in every project (the user wrote the skill). The name must be the shape
 /// of a secret name; the window asks the person and nobody else can answer it.
 #[tauri::command]
-#[specta::specta]
 pub async fn skills_form_secret_entry<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -622,7 +605,6 @@ pub async fn skills_form_secret_entry<R: Runtime>(
 /// user agreed to replace (labels as the plan gave them); any other link stays. Answers this
 /// vault's pending.
 #[tauri::command]
-#[specta::specta]
 pub async fn skills_claude_folder_apply<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,

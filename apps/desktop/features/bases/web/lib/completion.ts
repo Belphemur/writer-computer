@@ -1062,7 +1062,7 @@ export function signatureHelp(
   // Of several overloads prefer one that can take this many arguments.
   const fn =
     candidates.find(
-      (f) => call.argIndex + 1 >= f.minArgs && (f.maxArgs === null || call.argIndex < f.maxArgs),
+      (f) => call.argIndex + 1 >= f.minArgs && (f.maxArgs == null || call.argIndex < f.maxArgs),
     ) ?? candidates[0]!;
   const params = signatureParams(fn.signature);
   const variadicAt = params.findIndex((p) => p.text.startsWith("..."));

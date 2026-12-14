@@ -58,7 +58,7 @@ export function folderLabel(row: { folder: string; mode: "read" | "readWrite" })
  *  and the mode. The rules about which folders may be granted are Rust's; this only renders. */
 export interface FolderRow {
   folder: string;
-  declared: string | null;
+  declared?: string | null;
   mode: "read" | "readWrite";
   /** Read and write was asked for and is not allowed for this folder yet. */
   writePending: boolean;

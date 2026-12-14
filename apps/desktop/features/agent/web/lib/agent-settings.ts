@@ -9,7 +9,7 @@ import { agentSettingDefault } from "./setting-default";
 export { agentSettingDefault };
 import { AGENT_TIERS } from "./agent-roles";
 import { backendOrDefault, DEFAULT_BACKEND_ID, type AgentBackendDescriptor } from "./backends";
-import type { AgentMemory, AgentPermissionMode, AgentSettings } from "./events";
+import type { AgentMemory, AgentPermissionMode, AgentSettings, Effort } from "./events";
 
 const MODES: readonly AgentPermissionMode[] = ["manual", "acceptEdits", "plan", "auto", "dontAsk"];
 const MEMORIES: readonly AgentMemory[] = ["vault", "default", "off"];
@@ -30,15 +30,17 @@ const list = (v: unknown): string[] =>
           .filter(Boolean)
       : [];
 
+const isEffort = (v: unknown): v is Effort => (EFFORT_LEVELS as readonly unknown[]).includes(v);
+
 /** A chat's own model and effort (null model: "Agent default", no `--model`). */
-export type ChatModelChoice = { model: string | null; effort: AgentSettings["effort"] };
+export type ChatModelChoice = { model: string | null; effort: Effort | null };
 
 /** `backend`: the descriptor of the chat's backend, whose keys hold the program, model, effort and
  *  tier models (the permission, memory and display settings are shared). Absent: Claude's. */
 export function agentSettingsFrom(
   settings: Record<string, unknown>,
   backend: AgentBackendDescriptor = backendOrDefault(DEFAULT_BACKEND_ID),
-): AgentSettings {
+): Required<AgentSettings> {
   const keys = backend.keys;
   const mode = read(settings, "agent.permission-mode");
   const effort = read(settings, keys.effort);
@@ -46,9 +48,7 @@ export function agentSettingsFrom(
   return {
     binaryPath: str(read(settings, keys.binaryPath)),
     model: str(read(settings, keys.model)),
-    effort: (EFFORT_LEVELS as readonly unknown[]).includes(effort)
-      ? (effort as AgentSettings["effort"])
-      : null,
+    effort: isEffort(effort) ? effort : null,
     permissionMode: (MODES as readonly unknown[]).includes(mode)
       ? (mode as AgentPermissionMode)
       : "manual",

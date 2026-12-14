@@ -616,7 +616,7 @@ async function saveActiveNoteBeforeSend(): Promise<void> {
 function refusedModelFrom(events: readonly AgentEvent[]): { using: string | null } | null {
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i]!;
-    if (e.type === "model-refused") return { using: e.using };
+    if (e.type === "model-refused") return { using: e.using ?? null };
   }
   return null;
 }
@@ -2206,6 +2206,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
       const chat = s.chats[childId];
       const note = s.notes[childId];
       if (!chat || !note) return s;
+      const projectPath = summary.projectPath ?? null;
       const ref: ContextRef = {
         kind: "branch-summary",
         chatId: summary.chatId,
@@ -2217,17 +2218,17 @@ export const useAgentStore = create<AgentState>((set, get) => {
       return {
         // a vault chat has no project, and `newChat(null)` would take the default one
         chats:
-          chat.projectPath === summary.projectPath || hasChatStarted(chat)
+          chat.projectPath === projectPath || hasChatStarted(chat)
             ? s.chats
-            : { ...s.chats, [childId]: { ...chat, projectPath: summary.projectPath } },
+            : { ...s.chats, [childId]: { ...chat, projectPath } },
         notes: {
           ...s.notes,
           [childId]: {
             ...note,
             meta: {
               ...note.meta,
-              ...(note.meta.projectPath !== summary.projectPath && !hasChatStarted(chat)
-                ? { projectPath: summary.projectPath }
+              ...(note.meta.projectPath !== projectPath && !hasChatStarted(chat)
+                ? { projectPath }
                 : {}),
               ...(summary.lastMessage ? { branchMessage: summary.lastMessage } : {}),
             },

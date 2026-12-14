@@ -73,7 +73,7 @@ function useMcpMenu(backendId: string) {
     void (async () => {
       const cached = await load(false);
       // never read yet: the first open reads once, so the list is not empty for no reason
-      if (cached && cached.checkedAtMs === null && !cached.error) await load(true);
+      if (cached && cached.checkedAtMs == null && !cached.error) await load(true);
     })();
     return () => {
       latest.current++;

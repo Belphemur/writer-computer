@@ -92,7 +92,7 @@ function PropertyRows({
               title={p[side] ?? ""}
               onClick={() => onPick(p.name, side)}
             >
-              {side === "mine" ? "Mine" : "Theirs"}: {p[side] === null ? "none" : valueOf(p[side])}
+              {side === "mine" ? "Mine" : "Theirs"}: {p[side] == null ? "none" : valueOf(p[side])}
             </button>
           ))}
         </div>

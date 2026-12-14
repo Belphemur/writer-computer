@@ -31,8 +31,9 @@ export function isProjectColor(color: string | null | undefined): color is strin
   return !!color && PROJECT_COLORS.includes(color);
 }
 
-export const appearanceOf = (p: Pick<ProjectDetail, "icon" | "color"> | undefined) =>
-  p ? { icon: p.icon, color: p.color } : NO_APPEARANCE;
+export const appearanceOf = (
+  p: Pick<ProjectDetail, "icon" | "color"> | undefined,
+): ProjectAppearance => (p ? { icon: p.icon ?? null, color: p.color ?? null } : NO_APPEARANCE);
 
 /** The icon for a stored name: the default until its file has loaded and for a name without one. */
 export function useProjectIcon(name: string | null | undefined): IconSvgElement {

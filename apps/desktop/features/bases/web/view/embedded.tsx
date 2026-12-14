@@ -222,7 +222,7 @@ function Body({
         result,
         shown: Math.min(state.shown, result.columns.length),
         view,
-        viewIndex: result.view.index,
+        viewIndex: result.view.index ?? null,
         document,
         label: filePath ? filePath : "base block",
         actions,

@@ -9,8 +9,10 @@ import { isSwitchOn } from "@/lib/switches";
 /** What a backend's program detection says (the agent's `AgentBinaryInfo` has these fields too). */
 export interface DetectedProgram {
   found: boolean;
-  path: string | null;
-  version: string | null;
+  /** `null` or absent: not found. */
+  path?: string | null;
+  /** `null` or absent: unknown. */
+  version?: string | null;
   /** `null` or absent: unknown. */
   authenticated?: boolean | null;
   /** The backend's own verdict on the version (OpenCode's: it knows its pinned range); `null` or

@@ -192,7 +192,7 @@ export function buildSpec(
   // Edges between kept nodes, one per (pair, kind, label).
   const edges = new Map<string, RawEdge>();
   for (const e of slice.edges) {
-    if (e.dst === null || e.src === e.dst) continue;
+    if (e.dst == null || e.src === e.dst) continue;
     const src = byId.get(e.src);
     const dst = byId.get(e.dst);
     if (!src || !dst || !edgeKindAllowed(e.kind, e.label, filters)) continue;

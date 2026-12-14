@@ -6,39 +6,76 @@
 
 import { invoke as __TAURI_INVOKE } from "@tauri-apps/api/core";
 import type { InvokeOptions } from "@tauri-apps/api/core";
+import * as __TAURI_EVENT from "@tauri-apps/api/event";
 
 /** Commands */
 export const commands = {
-	/**  Finds the program and asks it for its version (`opencode --version`); never starts a server. */
+	/** Finds the program and asks it for its version (`opencode --version`); never starts a server. */
 	opencodeStatus: (binaryOverride: string | null, options?: InvokeOptions) => __TAURI_INVOKE<OpencodeStatus>("plugin:opencode|opencode_status", { binaryOverride }, options),
 	/**
-	 *  The models of the server, live, with provider names, prices and capabilities. The first answer
-	 *  after a start can be empty (the server settles its providers a moment later), so it asks again
-	 *  for a few seconds before it gives an empty list.
+	 * The models of the server, live, with provider names, prices and capabilities. The first answer
+	 * after a start can be empty (the server settles its providers a moment later), so it asks again
+	 * for a few seconds before it gives an empty list.
 	 */
 	opencodeModels: (options?: InvokeOptions) => __TAURI_INVOKE<OpencodeModel[]>("plugin:opencode|opencode_models", undefined, options),
 	/**
-	 *  The rules the user saved with "Always allow" in OpenCode for this vault's project. A project
-	 *  is the vault's when it holds the vault's folder (`models::project_of`); until the server knows
-	 *  one, the list is every project's and read-only.
+	 * The rules the user saved with "Always allow" in OpenCode for this vault's project. A project
+	 * is the vault's when it holds the vault's folder (`models::project_of`); until the server knows
+	 * one, the list is every project's and read-only.
 	 */
 	opencodeSavedRules: (options?: InvokeOptions) => __TAURI_INVOKE<SavedRules>("plugin:opencode|opencode_saved_rules", undefined, options),
 	/**
-	 *  Removes one saved rule (`psv_...`) of this vault's project; a rule that is already gone is not
-	 *  an error. A rule of another project, or any rule while the vault's project is not known, is
-	 *  refused: Settings only lists what it may remove.
+	 * Removes one saved rule (`psv_...`) of this vault's project; a rule that is already gone is not
+	 * an error. A rule of another project, or any rule while the vault's project is not known, is
+	 * refused: Settings only lists what it may remove.
 	 */
 	opencodeRemoveSavedRule: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:opencode|opencode_remove_saved_rule", { id }, options),
 	/**
-	 *  The provider tabs: `GET /api/provider` together with the names in
-	 *  `agent.opencode.disabled-providers`. Starts the window's server. Names only.
+	 * The provider tabs: `GET /api/provider` together with the names in
+	 * `agent.opencode.disabled-providers`. Starts the window's server. Names only.
 	 */
 	opencodeProviders: (options?: InvokeOptions) => __TAURI_INVOKE<ProviderRow[]>("plugin:opencode|opencode_providers", undefined, options),
 	/**
-	 *  A setting that changes what the server offers (a provider switch) was written: the server's
-	 *  configuration is rendered again and read again when no turn runs.
+	 * A setting that changes what the server offers (a provider switch) was written: the server's
+	 * configuration is rendered again and read again when no turn runs.
 	 */
 	opencodeReconfigure: (options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:opencode|opencode_reconfigure", undefined, options),
+};
+
+/** Built-in Tauri events */
+export const tauriEvents = {
+	/** A window was resized. Payload: the new inner size, in physical pixels. */
+	windowResized: makeEvent<{ width: number; height: number }>("tauri://resize"),
+	/** A window moved. Payload: the new outer position, in physical pixels. */
+	windowMoved: makeEvent<{ x: number; y: number }>("tauri://move"),
+	/** The user requested that a window close. */
+	windowCloseRequested: makeEvent<null>("tauri://close-requested"),
+	/** A window was destroyed. */
+	windowDestroyed: makeEvent<null>("tauri://destroyed"),
+	/** A window gained focus. */
+	windowFocus: makeEvent<null>("tauri://focus"),
+	/** A window lost focus. */
+	windowBlur: makeEvent<null>("tauri://blur"),
+	/** The scale factor of the monitor a window is on changed. Payload: the new scale factor and inner size, in physical pixels. */
+	windowScaleFactorChanged: makeEvent<{ scaleFactor: number; size: { width: number; height: number } }>("tauri://scale-change"),
+	/** The system or window theme changed. */
+	windowThemeChanged: makeEvent<"light" | "dark">("tauri://theme-changed"),
+	/** A window was created. */
+	windowCreated: makeEvent<{ label: string }>("tauri://window-created"),
+	/** A window's event loop was suspended. Mobile only. */
+	windowSuspended: makeEvent<null>("tauri://suspended"),
+	/** A window's event loop was resumed. Mobile only. */
+	windowResumed: makeEvent<null>("tauri://resumed"),
+	/** A webview was created. */
+	webviewCreated: makeEvent<{ label: string }>("tauri://webview-created"),
+	/** The user dragged files onto a window. Payload: the dragged paths and the pointer position. */
+	dragEnter: makeEvent<{ paths: string[]; position: { x: number; y: number } }>("tauri://drag-enter"),
+	/** The user is moving dragged files over a window. Payload: the pointer position. */
+	dragOver: makeEvent<{ position: { x: number; y: number } }>("tauri://drag-over"),
+	/** The user dropped files onto a window. Payload: the dropped paths and the pointer position. */
+	dragDrop: makeEvent<{ paths: string[]; position: { x: number; y: number } }>("tauri://drag-drop"),
+	/** The drag operation left a window or was cancelled. */
+	dragLeave: makeEvent<null>("tauri://drag-leave"),
 };
 
 /* Types */
@@ -72,9 +109,9 @@ export type OpencodeModel = {
 	provider: string,
 	name: string,
 	/**  Context window in tokens, `None` when the server did not say. */
-	context: number | null,
-	inputCost: number | null,
-	outputCost: number | null,
+	context?: number | null,
+	inputCost?: number | null,
+	outputCost?: number | null,
 	/**  Costs nothing to use: both prices are zero. */
 	free: boolean,
 	/**  Takes images, PDFs and calls tools, as the server says. */
@@ -92,8 +129,8 @@ export type OpencodeModel = {
 /**  Where the program is and whether Writer can use it. */
 export type OpencodeStatus = {
 	found: boolean,
-	path: string | null,
-	version: string | null,
+	path?: string | null,
+	version?: string | null,
 	/**  The version is one Writer was built against (unknown counts as supported). */
 	supported: boolean,
 	/**  The oldest version Writer supports. */
@@ -102,7 +139,7 @@ export type OpencodeStatus = {
 	 *  Whether the user's own OpenCode config is loaded in this window's server (`None`: no server
 	 *  is up, so nothing is known yet).
 	 */
-	globalConfig: GlobalConfig | null,
+	globalConfig?: GlobalConfig | null,
 };
 
 /**
@@ -131,3 +168,29 @@ export type SavedRules = {
 	/**  `rules` are the vault's project's (they can be removed); `false`: every project's. */
 	projectScoped: boolean,
 };
+
+/* Tauri Specta runtime */
+type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>;
+
+type EventEmitTo<T> = [T] extends [null] ? (target: __TAURI_EVENT.EventTarget | string) => Promise<void> : (target: __TAURI_EVENT.EventTarget | string, payload: T) => Promise<void>;
+
+function makeEvent<TListen, TEmit = TListen>(name: string, serialize?: (payload: TEmit) => unknown, deserialize?: (payload: any) => TListen) {
+    const mapEvent = (cb: __TAURI_EVENT.EventCallback<TListen>) => (event: __TAURI_EVENT.Event<any>) => cb({ ...event, payload: deserialize ? deserialize(event.payload) : event.payload });
+    const mapPayload = (payload: TEmit) => serialize ? serialize(payload) : payload;
+
+    const base = {
+        listen: (cb: __TAURI_EVENT.EventCallback<TListen>) => __TAURI_EVENT.listen(name, mapEvent(cb)),
+        once: (cb: __TAURI_EVENT.EventCallback<TListen>) => __TAURI_EVENT.once(name, mapEvent(cb)),
+        emit: ((payload: TEmit) => __TAURI_EVENT.emit(name, mapPayload(payload)) as unknown) as EventEmit<TEmit>,
+        emitTo: ((to: __TAURI_EVENT.EventTarget | string, payload: TEmit) => __TAURI_EVENT.emitTo(to, name, mapPayload(payload)) as unknown) as EventEmitTo<TEmit>
+    };
+
+    const fn = (target: import("@tauri-apps/api/webview").Webview | import("@tauri-apps/api/window").Window) => ({
+        listen: (cb: __TAURI_EVENT.EventCallback<TListen>) => target.listen(name, mapEvent(cb)),
+        once: (cb: __TAURI_EVENT.EventCallback<TListen>) => target.once(name, mapEvent(cb)),
+        emit: ((payload: TEmit) => target.emit(name, mapPayload(payload)) as unknown) as EventEmit<TEmit>,
+        emitTo: ((to: __TAURI_EVENT.EventTarget | string, payload: TEmit) => target.emitTo(to, name, mapPayload(payload)) as unknown) as EventEmitTo<TEmit>
+    });
+
+    return Object.assign(fn, base);
+}

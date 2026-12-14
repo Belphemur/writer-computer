@@ -133,7 +133,6 @@ fn require_root<R: Runtime>(app: &tauri::AppHandle<R>, label: &str) -> Result<Pa
 
 /// Checks a note's text. Findings are in UTF-16 offsets from the start of `text`.
 #[tauri::command]
-#[specta::specta]
 pub async fn spellcheck_check<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -185,7 +184,6 @@ pub async fn spellcheck_check<R: Runtime>(
 
 /// Every dictionary of the catalog, installed or not.
 #[tauri::command]
-#[specta::specta]
 pub async fn spellcheck_dictionaries<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<Vec<DictionaryInfo>, AppError> {
@@ -213,7 +211,6 @@ pub async fn spellcheck_dictionaries<R: Runtime>(
 /// Downloads and installs a dictionary of the catalog: the feature's only network use, started by
 /// the user, through the plugin store's egress-checked fetcher (https, GitHub hosts, size caps).
 #[tauri::command]
-#[specta::specta]
 pub async fn spellcheck_install_dictionary<R: Runtime>(
     app: tauri::AppHandle<R>,
     id: String,
@@ -234,7 +231,6 @@ pub async fn spellcheck_install_dictionary<R: Runtime>(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn spellcheck_remove_dictionary<R: Runtime>(
     app: tauri::AppHandle<R>,
     id: String,
@@ -250,7 +246,6 @@ pub async fn spellcheck_remove_dictionary<R: Runtime>(
 
 /// The vault's personal dictionary, sorted.
 #[tauri::command]
-#[specta::specta]
 pub async fn spellcheck_personal_words<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -269,7 +264,6 @@ pub async fn spellcheck_personal_words<R: Runtime>(
 
 /// "Add to dictionary": the one write path of `.writer/dictionary.txt`. Returns the words.
 #[tauri::command]
-#[specta::specta]
 pub async fn spellcheck_add_word<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -286,7 +280,6 @@ pub async fn spellcheck_add_word<R: Runtime>(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn spellcheck_remove_word<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -305,7 +298,6 @@ pub async fn spellcheck_remove_word<R: Runtime>(
 /// "Ignore" on a misspelled word: stop flagging `word` in the note at `path` (vault-relative),
 /// remembered on this device only. The one write path of the store. Returns the note's words.
 #[tauri::command]
-#[specta::specta]
 pub async fn spellcheck_ignore_word<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
@@ -323,7 +315,6 @@ pub async fn spellcheck_ignore_word<R: Runtime>(
 }
 
 #[tauri::command]
-#[specta::specta]
 pub async fn spellcheck_unignore_word<R: Runtime>(
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,

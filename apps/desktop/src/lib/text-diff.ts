@@ -8,9 +8,9 @@
 export type DiffRow = {
   kind: "context" | "add" | "del";
   /** 1-based; null on an added row. */
-  oldLine: number | null;
+  oldLine?: number | null;
   /** 1-based; null on a removed row. */
-  newLine: number | null;
+  newLine?: number | null;
   text: string;
 };
 
@@ -25,7 +25,7 @@ export type DiffBlock = {
 };
 
 /** A changed front matter property: `before` null when added, `after` null when removed. */
-export type DiffProp = { name: string; before: string | null; after: string | null };
+export type DiffProp = { name: string; before?: string | null; after?: string | null };
 
 /** The rendered view of a note. */
 export type NoteDiff = { front: DiffProp[]; blocks: DiffBlock[] };

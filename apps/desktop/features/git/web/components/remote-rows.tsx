@@ -53,7 +53,7 @@ export function RemoteRows({ status, syncDefs }: { status: GitStatus; syncDefs: 
     forge: ForgeRow;
     host: string | null;
   } | null>(null);
-  const linked = status.remote !== null;
+  const linked = status.remote != null;
 
   useEffect(() => {
     void useFeatureSecretsStore.getState().refresh("git");

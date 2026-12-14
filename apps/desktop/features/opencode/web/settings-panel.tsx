@@ -127,7 +127,7 @@ export function OpencodeSettingsPanel() {
     if (!ready) return;
     let cancelled = false;
     status(binaryPath || null).then(
-      (s) => !cancelled && setGlobalConfig(s.globalConfig),
+      (s) => !cancelled && setGlobalConfig(s.globalConfig ?? null),
       () => {}, // the status card above already says why a program is unusable
     );
     return () => {

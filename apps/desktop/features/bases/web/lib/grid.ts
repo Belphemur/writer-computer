@@ -167,7 +167,7 @@ export function viewOfResult(
 ): BaseView | undefined {
   if (!document || !result) return undefined;
   const index = result.view.index;
-  return index === null ? undefined : document.views[index];
+  return index == null ? undefined : document.views[index];
 }
 
 /** Names for the toolbar tabs; an empty list (a base without views) shows no tabs. */

@@ -60,7 +60,7 @@ export function SyncError({ showLogs = false }: { showLogs?: boolean }) {
 }
 
 /** The last sync: "Synced 2 min ago". */
-export function lastSyncLabel(lastSync: number | null): string | null {
+export function lastSyncLabel(lastSync?: number | null): string | null {
   return lastSync ? `Synced ${formatRelativeTime(lastSync)}` : null;
 }
 

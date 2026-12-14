@@ -101,17 +101,17 @@ function PropertyRows({ rows }: { rows: NoteDiff["front"] }) {
         <div key={p.name} data-diff-property={p.name} className="contents">
           <dt className="text-text-muted">{p.name}</dt>
           <dd className="min-w-0 break-words">
-            {p.before !== null && (
+            {p.before != null && (
               <del className="bg-[var(--danger-soft)] text-[var(--danger)] line-through">
                 {p.before}
               </del>
             )}
-            {p.before !== null && p.after !== null && (
+            {p.before != null && p.after != null && (
               <span aria-hidden="true" className="px-1 text-text-muted">
                 →
               </span>
             )}
-            {p.after !== null && (
+            {p.after != null && (
               <ins className="bg-[var(--success-soft)] text-[var(--success)] underline">
                 {p.after}
               </ins>

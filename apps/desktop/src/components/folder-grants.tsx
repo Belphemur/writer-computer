@@ -223,7 +223,7 @@ function HomeFolders({ folders, modes }: { folders: readonly FolderRow[]; modes?
             data-folder-grant
             className="flex flex-wrap items-baseline gap-x-2 text-[12.5px]"
           >
-            {row.declared !== null && (
+            {row.declared != null && (
               <>
                 <code data-folder-declared className="break-all">
                   {row.declared}

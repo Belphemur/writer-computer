@@ -17,7 +17,7 @@ export function entryOfCell(cell: Cell): { entry: ScalarEntry } | { reason: stri
     case "boolean":
       return { entry: cell.value };
     case "number":
-      return cell.value === null
+      return cell.value == null
         ? { reason: "NaN and infinity cannot be listed" }
         : { entry: cell.value };
     default:
