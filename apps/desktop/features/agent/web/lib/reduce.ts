@@ -141,18 +141,15 @@ function markWaiting(
   const next = { ...chat, cardWaits: { ...chat.cardWaits, [cardId]: { command, toolCallId } } };
   if (!command) return next;
   const isIt = (b: ToolBlock) => commandOf(b) === command;
-  // the route may name its call by the backend's own id (OpenCode's tool part), which is not the
-  // row's id when the call is an inner one of a script (the mapper makes `<execute>:<n>`): then
-  // the command finds that row. Only a row of THIS command may take the wait: a named call with no
-  // row of its own must not pin an unrelated working row, and one wait must not replace another
-  // on the same row (one script can hold several reviews at once)
-  const free = (b: ToolBlock) => !b.waitingCard || b.waitingCard.key === cardId;
-  const call =
-    callFor(chat, toolCallId, isIt) ??
-    (toolCallId ? workingCalls(chat).find((b) => isIt(b) && free(b)) : undefined);
-  return call
-    ? patchTool(next, call.id, (b) => ({ ...b, waitingCard: { key: cardId, command } }))
-    : next;
+  // A named wait lands only on its named row: the app spreads the bound id as the pane's rows
+  // carry it (a Code Mode inner call's synthetic `<execute>:<n>`, a direct part's own), so the
+  // row is exact once it exists, and `attachWaits` puts the wait there when it arrives. Guessing
+  // the newest free row of the command instead pinned parallel reviews on each other's rows. An
+  // unnamed wait (no call id on its route) still takes the newest working call of its command,
+  // as before. And no wait ever replaces another wait's hold on a row.
+  const call = callFor(chat, toolCallId, isIt);
+  if (!call || (call.waitingCard && call.waitingCard.key !== cardId)) return next;
+  return patchTool(next, call.id, (b) => ({ ...b, waitingCard: { key: cardId, command } }));
 }
 
 /** Puts every wait the app announced on its call's row, once the row is there to take it. A wait

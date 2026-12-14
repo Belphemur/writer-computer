@@ -145,7 +145,13 @@ impl ChatHandle for Chat {
     fn tools_starting(&self) -> bool {
         self.starting.load(Ordering::SeqCst)
     }
-    fn serve_plugin_call(&self, session: &str, call: &str, tool: &str, digest: &str) -> bool {
+    fn serve_plugin_call(
+        &self,
+        session: &str,
+        call: &str,
+        tool: &str,
+        digest: &str,
+    ) -> Option<String> {
         match self
             .calls
             .lock()
@@ -154,9 +160,9 @@ impl ChatHandle for Chat {
         {
             Some((t, d, served)) if !*served && t == tool && d == digest => {
                 *served = true;
-                true
+                Some(call.to_string())
             }
-            _ => false,
+            _ => None,
         }
     }
 }
@@ -696,7 +702,7 @@ fn always_allow_is_judged_by_the_route_of_the_real_peer() {
             move |a, _| json!({"chat": "chat-a", CHAT_KEY_ARG: key(a)}),
         )
         .chat_routed()
-        .map(|(_, route)| route)
+        .map(|(_, route, _)| route)
     };
     assert_eq!(
         routed(testkit::AGENT_PEER, |a| a.keys.agent.clone()),
@@ -715,8 +721,8 @@ fn always_allow_is_judged_by_the_route_of_the_real_peer() {
 /// call it reports is the one the route carried.
 async fn wait_on_a_card(call: Call) -> (Option<String>, crate::ipc::Waited, Duration) {
     let started = std::time::Instant::now();
-    let (chat, _route) = call.chat_routed().unwrap();
-    let tool_call = call.tool_call_id().unwrap();
+    let (chat, _route, bound_call) = call.chat_routed().unwrap();
+    let tool_call = bound_call.or(call.tool_call_id().unwrap());
     let waiter = chat.wait_card("card-1", "test", tool_call.clone());
     let waited = waiter.wait(Duration::from_secs(5)).await;
     (tool_call, waited, started.elapsed())

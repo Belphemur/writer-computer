@@ -337,10 +337,12 @@ impl PluginCalls {
         })
     }
 
-    /// Serves the call once: `true` when it is running in `session` as the tool `tool` with the
-    /// arguments that digest to `digest`, its permission (if asked) was allowed, and it was not
-    /// served yet. Never waits.
-    pub fn serve(&self, session: &str, call: &str, tool: &str, digest: &str) -> bool {
+    /// Serves the call once: the bound entry's id when it is running in `session` as the tool
+    /// `tool` with the arguments that digest to `digest`, its permission (if asked) was allowed,
+    /// and it was not served yet; `None` otherwise. The id returned is the one the pane's rows
+    /// carry (a direct part's own, or an inner row's synthetic `<execute>:<n>`), so a card the
+    /// call raises can name its exact row instead of the presented id. Never waits.
+    pub fn serve(&self, session: &str, call: &str, tool: &str, digest: &str) -> Option<String> {
         let mut running = self.running.lock();
         let key = (session.to_string(), call.to_string());
         // the direct part, or an inner row by its synthetic id: the digest must match when
@@ -355,7 +357,7 @@ impl PluginCalls {
             if ok {
                 e.served = true;
             }
-            return ok;
+            return ok.then(|| key.1.clone());
         }
         // no exact row: by the execute call's id, or by digest among inner rows — serve only
         // when exactly one candidate could be this call, never guess between two
@@ -376,19 +378,16 @@ impl PluginCalls {
                 continue;
             }
             if found.is_some() {
-                return false;
+                return None;
             }
             found = Some(eid.clone());
         }
         let found = found
             .or_else(|| Self::argument_free_fallback(&running, session, tool, digest).cloned());
-        match found.and_then(|eid| running.get_mut(&(session.to_string(), eid))) {
-            Some(e) => {
-                e.served = true;
-                true
-            }
-            None => false,
-        }
+        let eid = found?;
+        let e = running.get_mut(&(session.to_string(), eid.clone()))?;
+        e.served = true;
+        Some(eid)
     }
 
     /// Waits, without blocking a thread, until the call is settled (see [`Self::settled`]) or
@@ -452,27 +451,30 @@ mod tests {
     fn a_running_call_is_served_once_and_the_second_is_refused() {
         let p = PluginCalls::default();
         running(&p, "ses_a", "call-1");
-        assert!(p.serve("ses_a", "call-1", "skill_run", &dx()));
+        assert!(p.serve("ses_a", "call-1", "skill_run", &dx()).is_some());
         assert!(
-            !p.serve("ses_a", "call-1", "skill_run", &dx()),
+            p.serve("ses_a", "call-1", "skill_run", &dx()).is_none(),
             "one use per call id"
         );
         p.observe(
             "session.tool.success",
             &json!({"sessionID": "ses_a", "id": "call-1"}),
         );
-        assert!(!p.serve("ses_a", "call-1", "skill_run", &dx()));
+        assert!(p.serve("ses_a", "call-1", "skill_run", &dx()).is_none());
     }
 
     #[test]
     fn a_call_nobody_saw_running_is_refused() {
         let p = PluginCalls::default();
-        assert!(!p.serve("ses_b", "call-9", "skill_run", &dx()));
+        assert!(p.serve("ses_b", "call-9", "skill_run", &dx()).is_none());
         // a part that is not Writer's plugin tool (the shell, a read) authorises nothing
         for (call, name) in [("call-2", "shell"), ("call-3", "read")] {
             started(&p, "ses_b", call, name);
             called(&p, "ses_b", call, X());
-            assert!(!p.serve("ses_b", call, "skill_run", &dx()), "{name}");
+            assert!(
+                p.serve("ses_b", call, "skill_run", &dx()).is_none(),
+                "{name}"
+            );
         }
     }
 
@@ -482,28 +484,34 @@ mod tests {
         let p = PluginCalls::default();
         running(&p, "ses_a", "call-1");
         // run_python with the very same input
-        assert!(!p.serve(
-            "ses_a",
-            "call-1",
-            "run_python",
-            &call_digest("run_python", &X())
-        ));
+        assert!(p
+            .serve(
+                "ses_a",
+                "call-1",
+                "run_python",
+                &call_digest("run_python", &X())
+            )
+            .is_none());
         // skill_run with input Y
-        assert!(!p.serve(
-            "ses_a",
-            "call-1",
-            "skill_run",
-            &call_digest("skill_run", &json!({"skill": "other"}))
-        ));
+        assert!(p
+            .serve(
+                "ses_a",
+                "call-1",
+                "skill_run",
+                &call_digest("skill_run", &json!({"skill": "other"}))
+            )
+            .is_none());
         // a tool name that claims skill_run but a digest of another tool
-        assert!(!p.serve(
-            "ses_a",
-            "call-1",
-            "skill_run",
-            &call_digest("run_python", &X())
-        ));
+        assert!(p
+            .serve(
+                "ses_a",
+                "call-1",
+                "skill_run",
+                &call_digest("run_python", &X())
+            )
+            .is_none());
         // none of those spent it: the exact call is still served
-        assert!(p.serve("ses_a", "call-1", "skill_run", &dx()));
+        assert!(p.serve("ses_a", "call-1", "skill_run", &dx()).is_some());
     }
 
     #[test]
@@ -511,22 +519,22 @@ mod tests {
         let p = PluginCalls::default();
         started(&p, "ses_a", "call-1", "writer_skill_run");
         assert!(
-            !p.serve("ses_a", "call-1", "skill_run", &dx()),
+            p.serve("ses_a", "call-1", "skill_run", &dx()).is_none(),
             "input not seen yet"
         );
         p.observe(
             "session.tool.input.ended",
             &json!({"sessionID": "ses_a", "id": "call-1", "text": "{ \"skill\" : \"demo\" }"}),
         );
-        assert!(p.serve("ses_a", "call-1", "skill_run", &dx()));
+        assert!(p.serve("ses_a", "call-1", "skill_run", &dx()).is_some());
     }
 
     #[test]
     fn a_running_part_of_another_session_does_not_authorise_this_one() {
         let p = PluginCalls::default();
         running(&p, "ses_a", "call-1");
-        assert!(!p.serve("ses_b", "call-1", "skill_run", &dx()));
-        assert!(p.serve("ses_a", "call-1", "skill_run", &dx()));
+        assert!(p.serve("ses_b", "call-1", "skill_run", &dx()).is_none());
+        assert!(p.serve("ses_a", "call-1", "skill_run", &dx()).is_some());
     }
 
     /// An inner call of a codemode script (2026-12-07): no part of its own, only its
@@ -544,15 +552,21 @@ mod tests {
         };
         prog(json!([{"tool": "writer.run_python", "status": "running", "input": {"code": "x"}}]));
         let d = call_digest("run_python", &json!({"code": "x"}));
-        assert!(!p.serve(
-            "ses_a",
-            "call-exec:0",
-            "run_python",
-            &call_digest("run_python", &json!({"code": "y"}))
-        ));
-        assert!(p.serve("ses_a", "call-exec:0", "run_python", &d));
+        assert!(p
+            .serve(
+                "ses_a",
+                "call-exec:0",
+                "run_python",
+                &call_digest("run_python", &json!({"code": "y"}))
+            )
+            .is_none());
+        assert_eq!(
+            p.serve("ses_a", "call-exec:0", "run_python", &d).as_deref(),
+            Some("call-exec:0"),
+            "bound by its synthetic id"
+        );
         assert!(
-            !p.serve("ses_a", "call-exec:0", "run_python", &d),
+            p.serve("ses_a", "call-exec:0", "run_python", &d).is_none(),
             "one use"
         );
 
@@ -565,13 +579,17 @@ mod tests {
             ]}}),
         );
         assert!(
-            !q.serve("ses_a", "call-exec", "run_python", &d),
+            q.serve("ses_a", "call-exec", "run_python", &d).is_none(),
             "two candidates for the execute id: refuse rather than guess"
         );
-        assert!(q.serve("ses_a", "call-exec:1", "run_python", &d));
-        assert!(
-            q.serve("ses_a", "call-exec", "run_python", &d),
-            "one candidate left for the execute id"
+        assert_eq!(
+            q.serve("ses_a", "call-exec:1", "run_python", &d).as_deref(),
+            Some("call-exec:1")
+        );
+        assert_eq!(
+            q.serve("ses_a", "call-exec", "run_python", &d).as_deref(),
+            Some("call-exec:0"),
+            "one candidate left for the execute id: bound to that row's synthetic id"
         );
     }
 
@@ -590,12 +608,12 @@ mod tests {
             &json!({"sessionID": "ses_a", "id": "per_1", "source": {"type": "tool", "id": "call-exec"}}),
         );
         let d = call_digest("run_python", &json!({"code": "x"}));
-        assert!(!p.serve("ses_a", "call-exec:0", "run_python", &d));
+        assert!(p.serve("ses_a", "call-exec:0", "run_python", &d).is_none());
         p.observe(
             "permission.replied",
             &json!({"sessionID": "ses_a", "requestID": "per_1", "reply": "once"}),
         );
-        assert!(p.serve("ses_a", "call-exec:0", "run_python", &d));
+        assert!(p.serve("ses_a", "call-exec:0", "run_python", &d).is_some());
     }
 
     /// Two inner calls of one execute call, each with its own permission request: a reply
@@ -617,30 +635,34 @@ mod tests {
             );
         }
         let da = call_digest("run_python", &json!({"code": "a"}));
-        assert!(!p.serve("ses_a", "call-exec:0", "run_python", &da));
+        assert!(p.serve("ses_a", "call-exec:0", "run_python", &da).is_none());
         p.observe(
             "permission.replied",
             &json!({"sessionID": "ses_a", "requestID": "per_2", "reply": "reject"}),
         );
         // the refusal was row 1's alone: row 0 still waits on per_1
-        assert!(!p.serve("ses_a", "call-exec:0", "run_python", &da));
-        assert!(!p.serve(
-            "ses_a",
-            "call-exec:1",
-            "run_python",
-            &call_digest("run_python", &json!({"code": "b"}))
-        ));
+        assert!(p.serve("ses_a", "call-exec:0", "run_python", &da).is_none());
+        assert!(p
+            .serve(
+                "ses_a",
+                "call-exec:1",
+                "run_python",
+                &call_digest("run_python", &json!({"code": "b"}))
+            )
+            .is_none());
         p.observe(
             "permission.replied",
             &json!({"sessionID": "ses_a", "requestID": "per_1", "reply": "once"}),
         );
-        assert!(p.serve("ses_a", "call-exec:0", "run_python", &da));
-        assert!(!p.serve(
-            "ses_a",
-            "call-exec:1",
-            "run_python",
-            &call_digest("run_python", &json!({"code": "b"}))
-        ));
+        assert!(p.serve("ses_a", "call-exec:0", "run_python", &da).is_some());
+        assert!(p
+            .serve(
+                "ses_a",
+                "call-exec:1",
+                "run_python",
+                &call_digest("run_python", &json!({"code": "b"}))
+            )
+            .is_none());
     }
 
     /// The execute-id fallback never spends a row whose carried digest differs.
@@ -653,18 +675,22 @@ mod tests {
                 {"tool": "writer.run_python", "status": "running", "input": {"code": "x"}},
             ]}}),
         );
-        assert!(!p.serve(
-            "ses_a",
-            "call-exec",
-            "run_python",
-            &call_digest("run_python", &json!({"code": "y"}))
-        ));
-        assert!(p.serve(
-            "ses_a",
-            "call-exec",
-            "run_python",
-            &call_digest("run_python", &json!({"code": "x"}))
-        ));
+        assert!(p
+            .serve(
+                "ses_a",
+                "call-exec",
+                "run_python",
+                &call_digest("run_python", &json!({"code": "y"}))
+            )
+            .is_none());
+        assert!(p
+            .serve(
+                "ses_a",
+                "call-exec",
+                "run_python",
+                &call_digest("run_python", &json!({"code": "x"}))
+            )
+            .is_some());
     }
 
     #[test]
@@ -690,7 +716,11 @@ mod tests {
                     &json!({"sessionID": "ses_a", "requestID": format!("per_{call}"), "reply": reply}),
                 );
             }
-            assert_eq!(p.serve("ses_a", call, "skill_run", &dx()), ok, "{call}");
+            assert_eq!(
+                p.serve("ses_a", call, "skill_run", &dx()).is_some(),
+                ok,
+                "{call}"
+            );
         }
         // a reply naming another session's request changes nothing
         running(&p, "ses_a", "c-x");
@@ -702,7 +732,7 @@ mod tests {
             "permission.replied",
             &json!({"sessionID": "ses_b", "requestID": "per_x", "reply": "allow"}),
         );
-        assert!(!p.serve("ses_a", "c-x", "skill_run", &dx()));
+        assert!(p.serve("ses_a", "c-x", "skill_run", &dx()).is_none());
     }
 
     #[test]
@@ -714,8 +744,8 @@ mod tests {
             "session.execution.interrupted",
             &json!({"sessionID": "ses_a"}),
         );
-        assert!(!p.serve("ses_a", "call-1", "skill_run", &dx()));
-        assert!(p.serve("ses_b", "call-2", "skill_run", &dx()));
+        assert!(p.serve("ses_a", "call-1", "skill_run", &dx()).is_none());
+        assert!(p.serve("ses_b", "call-2", "skill_run", &dx()).is_some());
     }
 
     /// An inner row whose entry carries no input (list_secrets: the stream omits an empty
@@ -733,9 +763,12 @@ mod tests {
         );
         let d = call_digest("list_secrets", &json!({}));
         assert!(p.settled("ses_a", "presented-id", Some(("list_secrets", &d))));
-        assert!(p.serve("ses_a", "presented-id", "list_secrets", &d));
+        assert!(p
+            .serve("ses_a", "presented-id", "list_secrets", &d)
+            .is_some());
         assert!(
-            !p.serve("ses_a", "presented-id", "list_secrets", &d),
+            p.serve("ses_a", "presented-id", "list_secrets", &d)
+                .is_none(),
             "one use"
         );
         // two digest-less candidates for one tool: never guess
@@ -747,7 +780,9 @@ mod tests {
                 {"tool": "writer.list_secrets", "status": "running"},
             ]}}),
         );
-        assert!(!p.serve("ses_a", "presented-id", "list_secrets", &d));
+        assert!(p
+            .serve("ses_a", "presented-id", "list_secrets", &d)
+            .is_none());
         // a digest-less row never binds a call that carries arguments
         let p = PluginCalls::default();
         p.observe(
@@ -756,12 +791,14 @@ mod tests {
                 {"tool": "writer.skill_run", "status": "running"},
             ]}}),
         );
-        assert!(!p.serve(
-            "ses_a",
-            "presented-id",
-            "skill_run",
-            &call_digest("skill_run", &json!({"skill": "demo"})),
-        ));
+        assert!(p
+            .serve(
+                "ses_a",
+                "presented-id",
+                "skill_run",
+                &call_digest("skill_run", &json!({"skill": "demo"})),
+            )
+            .is_none());
         // a finished row is gone: terminal metadata drops it, served or not
         let p = PluginCalls::default();
         p.observe(
@@ -770,7 +807,9 @@ mod tests {
                 {"tool": "writer.list_secrets", "status": "error"},
             ]}}),
         );
-        assert!(!p.serve("ses_a", "presented-id", "list_secrets", &d));
+        assert!(p
+            .serve("ses_a", "presented-id", "list_secrets", &d)
+            .is_none());
     }
 
     #[tokio::test]
@@ -797,7 +836,7 @@ mod tests {
 
         running(&p, "ses_a", "presented-id");
         assert!(ready.as_mut().poll(&mut cx).is_ready());
-        assert!(p.serve("ses_a", "presented-id", "skill_run", &d));
+        assert!(p.serve("ses_a", "presented-id", "skill_run", &d).is_some());
     }
 
     #[tokio::test]
@@ -815,7 +854,7 @@ mod tests {
             Duration::from_secs(5),
         )
         .await;
-        assert!(p.serve("ses_a", "call-1", "skill_run", &dx()));
+        assert!(p.serve("ses_a", "call-1", "skill_run", &dx()).is_some());
         // never shown: the wait ends at the deadline and serves nothing
         let begun = Instant::now();
         p.ready(
@@ -826,7 +865,7 @@ mod tests {
         )
         .await;
         assert!(begun.elapsed() >= Duration::from_millis(50));
-        assert!(!p.serve("ses_a", "call-x", "skill_run", &dx()));
+        assert!(p.serve("ses_a", "call-x", "skill_run", &dx()).is_none());
     }
 
     /// F3: a call that waits (and is then refused) holds no thread: on a runtime with ONE worker, a
@@ -856,7 +895,7 @@ mod tests {
             Duration::from_secs(2),
         )
         .await;
-        assert!(p.serve("ses_ok", "call-ok", "skill_run", &dx()));
+        assert!(p.serve("ses_ok", "call-ok", "skill_run", &dx()).is_some());
         assert!(
             begun.elapsed() < Duration::from_millis(500),
             "{:?}",

@@ -68,7 +68,7 @@ impl Call {
     /// from the process tree of the chat's own backend, by the process the route belongs to
     /// (`super::peer`), so a key that was read from a file or an environment is no use elsewhere.
     pub fn chat(&self) -> Result<Arc<dyn super::host::ChatHandle>, IpcError> {
-        self.chat_routed().map(|(chat, _)| chat)
+        self.chat_routed().map(|(chat, ..)| chat)
     }
 
     /// The backend's id of the tool call that makes this request, when the route carries it
@@ -84,10 +84,20 @@ impl Call {
     }
 
     /// [`Call::chat`] with the route the call's key opened, for a command whose approval depends on
-    /// it (a standing "Always allow" never covers the shell route).
+    /// it (a standing "Always allow" never covers the shell route). The third element is a plugin
+    /// call's bound id as the pane's rows carry it (the synthetic id of a Code Mode inner call,
+    /// the part's own otherwise), for a card the call raises to name its exact row; `None` on the
+    /// other routes, whose call id (if any) [`Call::tool_call_id`] still reads from the request.
     pub fn chat_routed(
         &self,
-    ) -> Result<(Arc<dyn super::host::ChatHandle>, super::ToolRoute), IpcError> {
+    ) -> Result<
+        (
+            Arc<dyn super::host::ChatHandle>,
+            super::ToolRoute,
+            Option<String>,
+        ),
+        IpcError,
+    > {
         let vault = self.vault()?.root.clone();
         let refused = |why| IpcError::new(ErrorCode::NotFound, super::no_running_agent(why));
         let key = self
@@ -136,6 +146,7 @@ impl Call {
         // a plugin call (the shared server of a backend: one process runs every chat, and its own
         // shell is a launcher child of it too) is also bound to a tool call the app SAW running
         // for that session, and spent: the last check, so a refused call spends nothing (D6)
+        let mut bound_call = None;
         if let Some(session) = session {
             let call = self
                 .str_arg(super::CALL_ARG)?
@@ -144,15 +155,15 @@ impl Call {
             // what the call IS, recomputed here from the request's own command and arguments (a
             // client's claim decides nothing): the part's tool and input must give the same
             let matched = super::call_digest::digest_of_request(self.command, &self.args);
-            let served = matched
-                .is_some_and(|(tool, digest)| chat.serve_plugin_call(session, call, tool, &digest));
-            if !served {
+            bound_call = matched
+                .and_then(|(tool, digest)| chat.serve_plugin_call(session, call, tool, &digest));
+            if bound_call.is_none() {
                 // its own words: the plugin's tool fails with them and the model may try again
                 // (a call the stream did not show, or not yet; the backend logs it)
                 return Err(IpcError::new(ErrorCode::Unavailable, PLUGIN_CALL_UNMATCHED));
             }
         }
-        Ok((chat, route))
+        Ok((chat, route, bound_call))
     }
 
     /// Refuse an argument the command does not take.

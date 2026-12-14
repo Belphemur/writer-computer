@@ -241,10 +241,17 @@ pub trait ChatHandle: Send + Sync {
     }
     /// May the plugin tool call `call` of the backend session `session` be served now? Only when
     /// the app's own event stream of that backend shows a running Writer tool part with exactly
-    /// that call id in that session that was not served yet; it is spent by answering `true`
-    /// (ADR 2026-12-02 D6). The default, for a chat whose backend has no plugin, serves none.
-    fn serve_plugin_call(&self, _session: &str, _call: &str, _tool: &str, _digest: &str) -> bool {
-        false
+    /// that call id in that session that was not served yet; it is spent by answering with the
+    /// bound call's id as the pane's rows carry it (ADR 2026-12-02 D6), so a card the call
+    /// raises names its own row. The default, for a chat whose backend has no plugin, serves none.
+    fn serve_plugin_call(
+        &self,
+        _session: &str,
+        _call: &str,
+        _tool: &str,
+        _digest: &str,
+    ) -> Option<String> {
+        None
     }
     /// Waits, without blocking a thread, for the backend's event stream to show the plugin call
     /// (its part, its input, its permission answered), for at most a moment. Decides nothing:

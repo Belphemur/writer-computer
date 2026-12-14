@@ -67,7 +67,7 @@ const events: AgentEvent[] = [
     cardId: REVIEW,
     waiting: true,
     command: "skill_create",
-    toolCallId: "part_x",
+    toolCallId: "exec:0",
   },
 ] as unknown as AgentEvent[];
 
@@ -188,22 +188,22 @@ describe("a skill review of an OpenCode Code Mode call", () => {
         cardId: "review-a",
         waiting: true,
         command: "skill_create",
-        toolCallId: "part_a",
+        toolCallId: "exec:0",
       },
       {
         type: "card-waiting",
         cardId: "review-b",
         waiting: true,
         command: "skill_create",
-        toolCallId: "part_b",
+        toolCallId: "exec:1",
       },
     ] as unknown as AgentEvent[];
     let chat = reduceEvents(createChat("chat-1", { backendId: "opencode" }), two, 1);
     const rows = chat.turns[chat.turns.length - 1]!.blocks;
     expect(rows.map((b) => (b.kind === "tool" ? b.waitingCard?.key : undefined))).toEqual([
       undefined,
-      "review-b",
       "review-a",
+      "review-b",
     ]);
     chat = reduceEvents(
       chat,
@@ -247,7 +247,7 @@ describe("a skill review of an OpenCode Code Mode call", () => {
         cardId: REVIEW,
         waiting: true,
         command: "skill_run",
-        toolCallId: "part_0",
+        toolCallId: "exec:0",
       },
       {
         type: "tool-call-started",
@@ -283,7 +283,7 @@ describe("a skill review of an OpenCode Code Mode call", () => {
           cardId: id,
           waiting: true,
           command: "skill_run",
-          toolCallId: `part_${n}`,
+          toolCallId: `exec:${n}`,
         },
       ]),
       ...ids.flatMap((_, n) => [

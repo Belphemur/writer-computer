@@ -356,8 +356,8 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
         .map_err(IpcError::invalid_args)?;
     let timeout = crate::pysandbox::parse_timeout(call.str_arg("timeout")?)
         .map_err(IpcError::invalid_args)?;
-    let (chat, route) = call.chat_routed()?;
-    let tool_call = call.tool_call_id()?;
+    let (chat, route, bound_call) = call.chat_routed()?;
+    let tool_call = bound_call.or(call.tool_call_id()?);
     let budget = crate::ipc::Budget::start(chat.tool_limit(route));
     // vault files and folders of the home folder, told apart and checked again here: the CLI's
     // check is not trusted

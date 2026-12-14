@@ -247,8 +247,8 @@ fn review_of(outcome: &Outcome) -> Option<&str> {
 /// during the wait, the write happens in this same call and its outcome is the answer.
 async fn write_waiting(call: Call) -> Result<Value, IpcError> {
     // resolved once: a plugin call is spent by the check
-    let (handle, _) = call.chat_routed()?;
-    let tool_call = call.tool_call_id()?;
+    let (handle, _, bound_call) = call.chat_routed()?;
+    let tool_call = bound_call.or(call.tool_call_id()?);
     let root = call.vault()?.root.clone();
     let call = Arc::new(call);
     let pass = |owner: bool| {
@@ -347,8 +347,8 @@ async fn run(call: Call) -> Result<Value, IpcError> {
     let root = call.vault()?.root.clone();
     let host = call.host.clone();
     // resolved once: a plugin call is spent by the check
-    let (handle, route) = call.chat_routed()?;
-    let tool_call = call.tool_call_id()?;
+    let (handle, route, bound_call) = call.chat_routed()?;
+    let tool_call = bound_call.or(call.tool_call_id()?);
     run_checked(&host, root, handle, route, tool_call, run).await
 }
 

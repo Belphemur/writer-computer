@@ -1862,7 +1862,7 @@ impl Session {
         call: &str,
         tool: &str,
         digest: &str,
-    ) -> bool {
+    ) -> Option<String> {
         self.transport
             .serve_plugin_call(session, call, tool, digest)
     }
