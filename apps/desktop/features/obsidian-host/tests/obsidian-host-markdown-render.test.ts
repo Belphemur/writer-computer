@@ -21,6 +21,7 @@ import {
 } from "../web/host/api/markdown-render";
 import { detachedBridge } from "../web/host/api/views";
 import { createMemoryVaultIo } from "../web/host/testing";
+import { logger } from "@/lib/logger";
 
 interface Rig {
   app: App;
@@ -238,13 +239,19 @@ describe("markdown render: clicks", () => {
     ]);
   });
 
-  it("an unresolved link shows a notice instead of throwing", async () => {
+  it("an unresolved link shows a notice and logs through the app logger, without the note's name", async () => {
     const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const logged = vi.spyOn(logger, "error").mockImplementation(() => {});
     const el = await rig.render("[[Missing]]");
     click(el.querySelector("a")!);
     await new Promise((r) => setTimeout(r, 0));
     expect(rig.tabs).toHaveLength(0);
     expect(document.body.textContent).toContain('Cannot open "Missing"');
+    expect(logged).toHaveBeenCalledWith("plugin", "openLinkText failed (Error)", {
+      phase: "link-open",
+    });
+    expect(err).not.toHaveBeenCalled();
+    logged.mockRestore();
     err.mockRestore();
   });
 

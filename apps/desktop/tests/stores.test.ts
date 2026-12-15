@@ -1918,6 +1918,77 @@ describe("new tabs and focus marks", () => {
     expect(restored.opener).toBe(expected);
     if (openerAt !== null) expect(store().tabs.findIndex((t) => t.id === expected)).toBe(openerAt);
   });
+
+  // A read that fails late undoes only its own open, never what the user did meanwhile.
+  describe("a failed load", () => {
+    let failSlow: () => void = () => {};
+    beforeEach(() => {
+      mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+        if (cmd !== "read_file") return undefined;
+        const path = (args as { path: string }).path;
+        if (path === "/missing.md") throw new Error("read failed");
+        if (path === "/slow.md") {
+          return new Promise((_resolve, reject) => {
+            failSlow = () => reject(new Error("read failed"));
+          });
+        }
+        return { path, content: path, modified_at: 1 };
+      });
+    });
+
+    test("from the new-tab page brings the new-tab page back in its place", async () => {
+      useEditorStore.setState({
+        tabs: [
+          makeFileTab("a", "/a.md"),
+          { id: "l", location: { kind: "launcher" }, back: [], forward: [] },
+          makeFileTab("b", "/b.md"),
+        ],
+        activeTabId: "l",
+        activeFilePath: null,
+      });
+      await expect(store().openFileFromLink("/missing.md")).rejects.toThrow();
+      expect(store().tabs.map((t) => t.id)).toEqual(["a", "l", "b"]);
+      expect(tab("l").location).toEqual({ kind: "launcher" });
+      expect(active()).toBe("l");
+      expect(store().activeFilePath).toBeNull();
+    });
+
+    test("of a new tab the user navigated meanwhile leaves the newer note open", async () => {
+      const open = store().openFileFromLink("/slow.md");
+      const opened = active()!;
+      await store().navigateToFile("/y.md");
+      failSlow();
+      await expect(open).rejects.toThrow();
+      expect(tab(opened).location).toEqual({ kind: "file", path: "/y.md" });
+      expect(active()).toBe(opened);
+    });
+
+    test.each([
+      ["a navigation", () => store().navigateToFile("/slow.md")],
+      ["a Navigate back", () => store().navigateBack()],
+      ["a Navigate forward", () => store().navigateForward()],
+    ])("of %s after the focus left does not bring back the tab's marks", async (_n, go) => {
+      // "old" was focused by a link from "src" and closing it would return there; its own
+      // history leads to the slow note both ways.
+      const slow = locationForPathOf("/slow.md");
+      useEditorStore.setState({
+        tabs: store().tabs.map((t) =>
+          t.id === "old" ? { ...t, back: [slow], forward: [slow], closeTo: "src" } : t,
+        ),
+        activeTabId: "old",
+        activeFilePath: "/old.md",
+      });
+      const pending = go();
+      store().setActiveTab("other"); // the marks go with the focus
+      failSlow();
+      await pending;
+      expect(tab("old").location).toEqual({ kind: "file", path: "/old.md" });
+      expect(tab("old").closeTo).toBeUndefined();
+      store().setActiveTab("old");
+      store().closeTabByUser("old");
+      expect(active()).toBe("other"); // a neighbour, not the expired close target
+    });
+  });
 });
 
 describe("tabs a plugin opens by itself (not a gesture)", () => {

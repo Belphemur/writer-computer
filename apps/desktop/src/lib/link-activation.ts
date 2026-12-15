@@ -148,11 +148,11 @@ export async function openPathAtAnchor(
   setPendingAnchor(path, anchor, opts);
   try {
     const opened = await openPath(path, intent, openOptions);
-    if (opened === "existing") {
-      // The note was already open: no editor mounts to take the parked anchor, so reveal it in
-      // the live view now and never leave it parked for a later open.
+    // The note was already open: no editor mounts to take the parked anchor, so its live view
+    // reveals it now. A view that cannot yet (a PDF whose tab was only revealed, or not rendered
+    // as active yet) leaves it parked and takes it when its tab shows.
+    if (opened === "existing" && revealAnchorInPlace(path, anchor, opts)) {
       consumePendingAnchor(path);
-      revealAnchorInPlace(path, anchor, opts);
     }
   } catch (e) {
     consumePendingAnchor(path); // never leave a stale anchor for a later open

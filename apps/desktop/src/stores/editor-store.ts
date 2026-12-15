@@ -475,12 +475,12 @@ function openSource(state: EditorState, options: TabOpenOptions) {
  *  its `closeTo` (closing it returns there while it kept the focus). An active launcher it comes
  *  from is replaced in place instead, with no opener. Not activated (`TabOpenOptions`): revealed
  *  in the strip. A plugin's main tab: appended at the end, shown, nothing remembered. Returns the
- *  state patch and the id the tab got. */
+ *  state patch, the id the tab got and the launcher it replaced, if any. */
 function placeNewTab(
   state: EditorState,
   tab: Tab,
   options: TabOpenOptions,
-): { patch: Partial<EditorState>; id: string } {
+): { patch: Partial<EditorState>; id: string; replaced?: Tab } {
   if (options.plugin === "main-tab") {
     const tabs = [...state.tabs, tab];
     return {
@@ -493,6 +493,7 @@ function placeNewTab(
     const tabs = state.tabs.map((t) => (t.id === source.id ? { ...tab, id: source.id } : t));
     return {
       id: source.id,
+      replaced: source,
       patch: {
         tabs,
         activeTabId: source.id,
@@ -756,23 +757,51 @@ async function ensureFileLoaded(
   await loadPromise;
 }
 
-/** Loads `path` for a tab that already holds it; a failed load closes the tab again (focusing
- *  the tab it came from, `closeTab`) and rethrows (the one cleanup behind the new-tab opens). */
-async function loadForTab(
+/** The one undo of an open whose first load of `path` failed in tab `tabId` (a new tab, or the
+ *  new-tab page `launcher` it turned into). Only while that load is still the tab's latest
+ *  navigation and the tab still shows `path`, so a late failure never undoes what the user did
+ *  meanwhile: the new-tab page comes back in its place, else the tab closes (focusing the tab it
+ *  came from, `closeTab`). */
+function undoFailedOpen(
   path: string,
   tabId: string,
+  version: number,
+  launcher: Tab | null,
   set: EditorStateSetter,
   get: () => EditorState,
 ) {
-  try {
-    await ensureFileLoaded(path, set, get);
-  } catch {
+  if (!isNavigationCurrent(tabId, version)) return;
+  const tab = openTabById(get().tabs, tabId);
+  if (!tab || locationPrimaryPath(tab.location) !== path) return;
+  if (!launcher) {
     get().closeTab(tabId, { remember: false });
-    throw new Error(`Failed to open ${path}`);
+    return;
   }
+  set((state) => {
+    const tabs = state.tabs.map((t) => (t.id === tabId ? launcher : t));
+    const files = maybePruneFiles(state, tabs, [path]);
+    return {
+      tabs,
+      activeFilePath: deriveActiveFilePath(tabs, state.activeTabId),
+      ...(files ? { openFiles: files } : {}),
+    };
+  });
 }
 
-/** Places `tab` for `path` (`placeNewTab`) with its loading entry in one write, then loads it. */
+/** `current` put back at `previous`'s page after a navigation that failed to load: its location
+ *  and history only. Its focus marks stay as they are now (the navigation took the jump marks, a
+ *  focus change since took the rest), so a failure never brings back a mark that expired. */
+function navigationUndone(current: Tab, previous: Tab): Tab {
+  return {
+    ...current,
+    location: previous.location,
+    back: previous.back,
+    forward: previous.forward,
+  };
+}
+
+/** Places `tab` for `path` (`placeNewTab`) with its loading entry in one write, then loads it; a
+ *  failed load undoes the open (`undoFailedOpen`) and rethrows. */
 async function openNewFileTab(
   tab: Tab,
   path: string,
@@ -782,13 +811,21 @@ async function openNewFileTab(
   asText = false,
 ) {
   let id = tab.id;
+  let replaced: Tab | null = null;
   set((state) => {
     const placed = placeNewTab(state, tab, options);
     id = placed.id;
+    replaced = placed.replaced ?? null;
     const openFiles = withLoadingEntry(state.openFiles, path, asText);
     return { ...placed.patch, ...(openFiles ? { openFiles } : {}) };
   });
-  await loadForTab(path, id, set, get);
+  const version = startNavigation(id);
+  try {
+    await ensureFileLoaded(path, set, get);
+  } catch {
+    undoFailedOpen(path, id, version, replaced, set, get);
+    throw new Error(`Failed to open ${path}`);
+  }
 }
 
 export const useEditorStore = create<EditorState>((rawSet, get) => {
@@ -1011,32 +1048,7 @@ export const useEditorStore = create<EditorState>((rawSet, get) => {
       try {
         await ensureFileLoaded(path, set as EditorStateSetter, get);
       } catch {
-        if (!isNavigationCurrent(tabId, version)) return;
-
-        set((state) => {
-          const index = getTabIndex(state.tabs, tabId);
-          if (index === -1) {
-            const files = maybePruneFiles(state, state.tabs, [path]);
-            return files ? { openFiles: files } : state;
-          }
-
-          const currentTab = state.tabs[index];
-          const currentLocation = currentTab?.location;
-          if (!currentLocation || locationPrimaryPath(currentLocation) !== path) {
-            const files = maybePruneFiles(state, state.tabs, [path]);
-            return files ? { openFiles: files } : state;
-          }
-
-          const tabs = [...state.tabs];
-          tabs[index] = targetTab;
-          const files = maybePruneFiles(state, tabs, [path]);
-
-          return {
-            tabs,
-            activeFilePath: state.activeTabId === tabId ? null : state.activeFilePath,
-            ...(files ? { openFiles: files } : {}),
-          };
-        });
+        undoFailedOpen(path, tabId, version, targetTab, set as EditorStateSetter, get);
       }
     },
 
@@ -1289,7 +1301,7 @@ export const useEditorStore = create<EditorState>((rawSet, get) => {
           const index = getTabIndex(currentState.tabs, activeTab.id);
           if (index === -1) return currentState;
           const tabs = [...currentState.tabs];
-          tabs[index] = previousTab;
+          tabs[index] = navigationUndone(tabs[index]!, previousTab);
           const files = maybePruneFiles(currentState, tabs, [path]);
           return {
             tabs,
@@ -1332,7 +1344,7 @@ export const useEditorStore = create<EditorState>((rawSet, get) => {
           const index = getTabIndex(state.tabs, tabId);
           if (index === -1) return state;
           const tabs = [...state.tabs];
-          tabs[index] = previousTab;
+          tabs[index] = navigationUndone(tabs[index]!, previousTab);
           return {
             tabs,
             activeFilePath:
@@ -1389,7 +1401,7 @@ export const useEditorStore = create<EditorState>((rawSet, get) => {
           const index = getTabIndex(currentState.tabs, activeTab.id);
           if (index === -1) return currentState;
           const tabs = [...currentState.tabs];
-          tabs[index] = previousTab;
+          tabs[index] = navigationUndone(tabs[index]!, previousTab);
           const files = maybePruneFiles(currentState, tabs, [targetPath]);
           return {
             tabs,
@@ -1453,7 +1465,7 @@ export const useEditorStore = create<EditorState>((rawSet, get) => {
           const index = getTabIndex(currentState.tabs, activeTab.id);
           if (index === -1) return currentState;
           const tabs = [...currentState.tabs];
-          tabs[index] = previousTab;
+          tabs[index] = navigationUndone(tabs[index]!, previousTab);
           const files = maybePruneFiles(currentState, tabs, [targetPath]);
           return {
             tabs,

@@ -363,8 +363,17 @@ describe("openPathAtAnchor: a heading link reveals its heading", () => {
     },
   );
 
+  it("an already-open view that cannot take it now (a hidden PDF) keeps it parked for when it shows", async () => {
+    h.newTab.mockResolvedValueOnce("existing");
+    reveal.mockReturnValue(false); // the PDF reader declines while its tab is not active
+    await openPathAtAnchor("/v/a.md", "page=3", NEW_TAB, { from: "elsewhere" });
+    expect(reveal).toHaveBeenCalled();
+    expect(takePendingAnchor("/v/a.md")).toEqual({ anchor: "page=3", quiet: false });
+  });
+
   it("an already-open note (the store focused or revealed its tab) takes the anchor in place", async () => {
     h.newTab.mockResolvedValueOnce("existing");
+    reveal.mockReturnValue(true);
     await openPathAtAnchor("/v/a.md", "intro", NEW_TAB, { quiet: true });
     expect(reveal).toHaveBeenCalledWith("/v/a.md", "intro", { quiet: true });
     // Not parked for a later open: the revealed tab's live view took it.
