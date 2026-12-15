@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Tabs: a link opened in a new tab (middle click, Cmd/Ctrl+click, and "Open in new tab" in a menu) now shows that tab straight away instead of opening it in the background, and Navigate back from it returns to the tab the link was in. A link to a note that is already open switches to its tab, and back returns to the tab you clicked in. Closing a tab opened from a link goes back to the tab the link was in. The opener is kept across a restart.
+- Tabs: a note that fails to open no longer takes something else with it. Opening from the new-tab page brings that page back, a tab you have already moved on in is left alone, and a failed Navigate back or forward does not revive old jumps. A link to a PDF page that is open in a hidden tab shows that page when the tab is shown. A click that lands on a pinned tab can be undone with Navigate back.
+- Agent pane: opening a saved chat no longer drops an empty tab that is still waiting for its branch summary.
 
 ## 0.16.0 - 2026-12-15
 
