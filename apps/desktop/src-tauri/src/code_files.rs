@@ -380,6 +380,21 @@ pub fn is_listed_path(path: &Path) -> bool {
         .is_some_and(is_listed_name)
 }
 
+/// A vault file Writer shows under `p`: a listed kind ([`is_listed_name_with`]) in a visible place
+/// ([`rel_is_visible_with`]), what the sidebar lists. `rel` is vault-relative.
+pub fn rel_is_listed_with(p: &Policy, rel: &Path) -> bool {
+    rel_is_visible_with(p, rel)
+        && rel
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| is_listed_name_with(p, n))
+}
+
+/// [`rel_is_listed_with`] under the current policy.
+pub fn rel_is_listed(rel: &Path) -> bool {
+    with_current(|p| rel_is_listed_with(p, rel))
+}
+
 /// The id of the kind the current policy gives the file called `name` (`""` when not listed): what
 /// `files.kind` holds.
 pub fn kind_id_of_name(name: &str) -> &'static str {

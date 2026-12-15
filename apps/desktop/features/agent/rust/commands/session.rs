@@ -13,6 +13,7 @@ use crate::agent::binary::{self, AgentBinaryInfo};
 use crate::agent::cli_launcher;
 use crate::agent::events::*;
 use crate::agent::ports::InjectAgentsMd;
+use crate::agent::project_context::SourceIndex;
 use crate::agent::session::{Rejected, Sink, StartParams, StartedIds};
 use crate::commands::blocking;
 use crate::error::AppError;
@@ -155,16 +156,30 @@ pub async fn agent_start<R: Runtime>(
         skills_bundle: None,
         user_skills: None,
         denied_skills: Vec::new(),
+        sources: None,
         sink: sink_for(&app, &label),
     };
     blocking(move || {
         let (user_skills, denied_skills) =
             user_skills(&app, &root, project.as_deref(), backend_id.as_deref());
+        // a project's sources resolve through the window's index, as the preview does
+        // (the spawn asks it only while it serves this root: `SourceIndex::serves`)
+        let sources = project.as_ref().and_then(|_| {
+            match crate::commands::index::window_index(&app, &webview) {
+                Ok((_, index)) => Some(index as Arc<dyn SourceIndex + Send + Sync>),
+                Err(_) => {
+                    // no detail: the error can name a path
+                    log::warn!(target: "agent", "agent: no vault index for a project chat's sources");
+                    None
+                }
+            }
+        });
         let params = StartParams {
             cli_dir: launcher_dir(&app),
             skills_bundle: skills_bundle(&app),
             user_skills,
             denied_skills,
+            sources,
             ..params
         };
         sessions(&app)?.start(params).map_err(rejected)

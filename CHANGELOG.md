@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Agent projects: a folder, tag or property source now shows the agent its most recently changed files first, each with its date, and lists every kind of file the vault shows (bases, PDFs, drawings, images, code), not only notes. Tag and property sources now reach the chat itself, as the project's "Preview manifest" already showed them; a note source finds its note by exact name; files hidden by `.gitignore` are left out; a linked folder says it is not followed. The list is built once when the chat starts.
+
 ## 0.16.0 - 2026-12-15
 
 - Tables: a click in a cell puts the caret under the pointer in two more cases. A click just above or below the text (the cell's padding) went to the start or the end of the cell; it now lands on the nearest character of the nearest line. A click inside a cell already being edited snapped the caret back to where the cell was entered; it now stays where you clicked.

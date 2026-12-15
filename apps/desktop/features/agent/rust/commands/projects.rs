@@ -230,7 +230,8 @@ pub async fn agent_project_manifest<R: Runtime>(
         let (state, index) = window_index(&app, &webview)?;
         let (root, _) = state.workspace_snapshot().ok_or(AppError::NoWorkspace)?;
         let detail = project::read(&root, &path).map_err(map_err)?;
-        let manifest = project_context::build_manifest(&detail, index.as_ref());
+        let manifest =
+            project_context::build_manifest(&detail, index.as_ref(), &crate::local_time::local_day);
         let text = manifest.render();
         Ok(ManifestPreview { manifest, text })
     })
