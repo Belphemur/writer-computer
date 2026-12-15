@@ -143,3 +143,31 @@ When skill_run runs scripts/entry.py:
 - Revisit if: a route cap upstream (OpenCode Code Mode) measurably blocks single modules that agents legitimately need whole, despite module splitting: then a chunked transfer for that route returns to the table. Or if staged-tree cards prove too large to review in practice, revisit showing module texts collapsed by default (the list and hash stay).
 - Review round (2026-12-12, Qodo on the PR): the socket cap is 1 MiB, not 512 KiB (the CLI forwards `files` double-escaped; see spec); the per-call count is files only, so one maximum-size file fits a create call too; staged files are filtered (hidden/secret-named/non-text refused before the card, `__pycache__` skipped); a home grant rooted at `~/scripts` is refused for a staged run rather than silently shadowed by the staged tree; the CLI `too large` mapping is per command (a run tells the agent to reduce arguments/files, a write to split files).
 - Implementation note (2026-12-12): a staged run executes with -E -s where a plain run uses -I. Python 3.14's -I includes safe-path, which removes the script's folder from sys.path, so the ADR's "no custom sys.path manipulation" holds only with the isolated-but-not-safe-path flags; PYTHON* env and user site stay off. The route trace (in SPECs/agent-skills-spec.md) found Writer's own caps all on the socket line, and the OpenCode-route refusal generated upstream of Writer's code (PLUGIN_CALL_UNMATCHED after the plugin-call match wait), which Writer cannot raise.
+
+## Addendum (2026-12-15, decided in auto mode, review): a skill run reads its whole skill folder
+
+**Trigger.** The maintainer, 2026-12-15, with a screenshot of a Writer chat: "Seems the skill can't find its file in the python sandbox", "fix". The vault skill `gemini-misnomers` keeps its tables under `references/`. Its script ended with "tables not found: pass files=.agents/skills/gemini-misnomers/references". On 2026-12-11 the same run worked with `files=.agents/skills/gemini-misnomers/references`. Since then:
+
+- `files=` lists folders of the home folder only: the vault is the run's copy-on-write view from its root (ADR 2026-12-11), and that view hides `.agents/skills`;
+- a skill run stages `scripts/` only (point 1 above: "references/ and assets/ never enter the sandbox").
+
+So nothing a skill keeps outside `scripts/` can be reached by its own script, and the agent's only way out was to move data under `scripts/`.
+
+**Decision.** This replaces the sentence "Only scripts/ is staged. references/ and assets/ never enter the sandbox" of point 1. The maintainer asked for the fix; how it is done was decided in auto mode.
+
+1. **A skill run stages the skill's whole folder, read-only**, with its layout kept: `SKILL.md`, `scripts/` and every other folder of the skill (`references/`, `assets/`, any other name). The entry runs from its place in that tree, so `Path(__file__).parent.parent / "references"` is the skill's `references/`. Imports resolve as point 1 says.
+2. **The same tree is also what the run sees at the skill's own vault path** (`.agents/skills/<name>/`, or the project's or `.claude/skills` place the skill was resolved from), read-only, so a script or a SKILL.md that names that path keeps working. Only the running skill's folder: every other skill, and the rest of what the vault view hides, stays hidden. If one platform's sandbox cannot make that exception without weakening what it hides, the skill-relative tree of 1 is the whole fix there, and it is recorded.
+3. **What is staged outside `scripts/`.** Plain files only, by the same fail-closed walk and its caps (no link anywhere in the tree, the file and byte limits, nothing partial). A hidden or secret-named file is refused before the card, as under `scripts/`. A binary file is allowed outside `scripts/` (an asset is data, not code); under `scripts/` the rule is unchanged.
+4. **The card** lists the files outside `scripts/` by path and size, collapsed, and shows no text of them. The text shown stays the entry and the staged `.py` modules.
+5. **Trust is unchanged.** "Always allow" stays bound to the hash of `SKILL.md` and `scripts/`. Data under `references/` or `assets/` is not in it: a table a skill is meant to grow would otherwise ask again at every run. The bytes staged are still the bytes of the one read made before the card.
+6. **Read-only.** A write to the staged tree or to the skill's vault path does not reach the vault, as today (`.agents/skills` is protected in copy-back). When a run tried one, its result says so in one line, so a script that updates its own tables does not look like it worked.
+
+**Open, for the maintainer.** Should a skill's script be able to change its own `references/` (the screenshot shows a `check-add` command that seems to add to the tables)? That would let agent-run code write under `.agents/skills`, which copy-back refuses today. Not decided alone.
+
+**Verification.**
+
+- [ ] A skill whose script reads `../references/table.md` relative to itself, and one that reads `.agents/skills/<name>/references/table.md` from the vault root, both find it; another skill's folder is not readable from either.
+- [ ] A link, a hidden or a secret-named file anywhere in the skill refuses the run before the card; a binary file under `assets/` is staged; under `scripts/` it is still refused.
+- [ ] The card lists the files outside `scripts/` by path and size; the hash and "Always allow" do not change when only `references/` changes.
+- [ ] A write to the staged tree or the skill's vault path changes nothing in the vault, and the result says so.
+- [ ] A plain `run_python` run, and a run recognised as a skill's script by its text, are unchanged unless they are skill runs.
