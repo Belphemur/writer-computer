@@ -227,11 +227,11 @@ pub async fn agent_project_manifest<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<ManifestPreview, AppError> {
     blocking(move || {
-        let (state, index) = window_index(&app, &webview)?;
-        let (root, _) = state.workspace_snapshot().ok_or(AppError::NoWorkspace)?;
+        let (_, index) = window_index(&app, &webview)?;
+        // the spawn's root and resolution: the index while it serves this vault, else the walk
+        let root = super::root_of(&app, &webview)?;
         let detail = project::read(&root, &path).map_err(map_err)?;
-        let manifest =
-            project_context::build_manifest(&detail, index.as_ref(), &crate::local_time::local_day);
+        let manifest = project_context::resolve_manifest(&root, &detail, Some(index.as_ref()));
         let text = manifest.render();
         Ok(ManifestPreview { manifest, text })
     })

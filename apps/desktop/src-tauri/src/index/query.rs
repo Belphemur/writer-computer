@@ -141,10 +141,8 @@ fn where_clause(filter: &FileFilter) -> Res<(String, Vec<SqlValue>)> {
         args.push(format!("%{}%", like_escape(q)).into());
     }
     if filter.listed_only {
-        conds.push(format!(
-            "({}) AND f.kind <> ''",
-            crate::code_files::listed_sql_predicate()
-        ));
+        // the kind a row was stored with may be older than the policy: the names decide
+        conds.push(crate::code_files::listed_sql_predicate());
     }
     let (archive_sql, archive_args) =
         crate::archive::not_archived_sql("f.path", filter.exclude_folder.as_deref());

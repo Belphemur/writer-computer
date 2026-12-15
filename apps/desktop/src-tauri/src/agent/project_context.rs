@@ -151,7 +151,8 @@ fn note_on_index(index: &Index, p: &str) -> Result<QueryHits, String> {
         .find_files_by_name(name, None)
         .map_err(|e| e.to_string())?
         .into_iter()
-        .filter(|x| is_note_match(x, p))
+        // listed ones first, so hidden namesakes never use up the candidates
+        .filter(|x| is_note_match(x, p) && crate::code_files::rel_is_listed(Path::new(x)))
         .take(NOTE_ROWS)
     {
         // its row, for the modification time and the listing rule
@@ -192,13 +193,18 @@ fn is_note_match(path: &str, p: &str) -> bool {
 
 /// The [`SourceIndex`] for a spawn while the vault index cannot answer: one walk of the vault with
 /// the index's own walker (`index::walk_builder_with`: `.gitignore`, the visibility policy, links
-/// never followed), kept to the files the policy lists, done once on the first query. A query
-/// filters the walked paths, then reads the modification time of the matches only, once per file.
-/// Tags and properties answer `Err`, which the manifest shows as "not counted" and leaves for the
-/// agent's `writer` CLI skills. The walk stops at [`WALK_MAX_FILES`] listed files and says so.
+/// never followed), kept to the listed files the project's sources can match, done once on the
+/// first query. A query filters the kept paths, then reads the modification time of the matches
+/// only, once per file. Tags and properties answer `Err`, which the manifest shows as "not
+/// counted" and leaves for the agent's `writer` CLI skills. The walk is bounded twice, by the
+/// files it keeps ([`WALK_MAX_FILES`]) and by the entries it visits ([`WALK_MAX_ENTRIES`], so a
+/// tree of empty folders or unlisted files cannot hold a chat's start); a stopped walk says so.
 #[derive(Debug)]
 pub struct FsSourceIndex {
     root: std::path::PathBuf,
+    /// The sources the walk keeps files for (`None`: every listed file).
+    scope: Option<Vec<SourceQuery>>,
+    caps: (usize, usize),
     walked: std::cell::OnceCell<Walked>,
     /// Modification times read so far, by path.
     times: std::cell::RefCell<std::collections::HashMap<String, Option<i64>>>,
@@ -210,30 +216,77 @@ struct Walked {
     capped: bool,
 }
 
+/// Files the fallback walk keeps.
 pub const WALK_MAX_FILES: usize = 50_000;
+/// Entries (folders and files, listed or not) the fallback walk visits.
+pub const WALK_MAX_ENTRIES: usize = 200_000;
+/// What a source resolved by a stopped walk says.
+const WALK_PARTIAL: &str = "counted in part of the vault only: the walk stopped early";
 
-/// The warning of a folder source that is a link inside the vault: the listings do not follow it.
+/// The warning of a folder source reached through a link: the listings do not follow it. The path
+/// is read one folder at a time from the vault root, and nothing below the first link is looked at.
 fn linked_folder(root: &Path, folder: &str) -> Option<String> {
-    std::fs::symlink_metadata(root.join(folder.trim_matches('/')))
-        .is_ok_and(|m| m.file_type().is_symlink())
-        .then(|| "linked folder, not followed".to_string())
+    let mut at = root.to_path_buf();
+    for part in folder.split('/').filter(|p| !p.is_empty()) {
+        at.push(part);
+        let meta = std::fs::symlink_metadata(&at).ok()?;
+        if meta.file_type().is_symlink() {
+            return Some("linked folder, not followed".to_string());
+        }
+        if !meta.is_dir() {
+            return None;
+        }
+    }
+    None
+}
+
+/// Can a file at `rel` answer one of `scope`'s sources?
+fn in_scope(scope: &[SourceQuery], rel: &str) -> bool {
+    scope.iter().any(|q| match q {
+        SourceQuery::Folder(p) => rel.starts_with(&format!("{}/", p.trim_matches('/'))),
+        SourceQuery::Note(p) => is_note_match(rel, p),
+        SourceQuery::Tag(_) | SourceQuery::HasProperty(_) => false,
+    })
 }
 
 impl FsSourceIndex {
+    /// A walk that keeps every listed file.
     pub fn new(root: std::path::PathBuf) -> Self {
         Self {
             root,
+            scope: None,
+            caps: (WALK_MAX_FILES, WALK_MAX_ENTRIES),
             walked: Default::default(),
             times: Default::default(),
         }
     }
 
+    /// A walk that keeps only the files `sources` can match, so unrelated files never use up the
+    /// cap.
+    pub fn for_sources(root: std::path::PathBuf, sources: Vec<SourceQuery>) -> Self {
+        Self {
+            scope: Some(sources),
+            ..Self::new(root)
+        }
+    }
+
+    #[cfg(test)]
+    fn with_caps(mut self, files: usize, entries: usize) -> Self {
+        self.caps = (files, entries);
+        self
+    }
+
     fn walked(&self) -> &Walked {
         self.walked.get_or_init(|| {
             let policy = crate::code_files::policy();
+            let (max_files, max_entries) = self.caps;
             let mut out = Walked::default();
             let walk = crate::index::walk_builder_with(&self.root, policy.clone()).build();
-            for e in walk.flatten() {
+            for (seen, e) in walk.flatten().enumerate() {
+                if seen == max_entries {
+                    out.capped = true;
+                    break;
+                }
                 if !e.file_type().is_some_and(|t| t.is_file()) {
                     continue;
                 }
@@ -245,10 +298,12 @@ impl FsSourceIndex {
                 else {
                     continue;
                 };
-                if !crate::code_files::rel_is_listed_with(&policy, Path::new(&rel)) {
+                if self.scope.as_deref().is_some_and(|s| !in_scope(s, &rel))
+                    || !crate::code_files::rel_is_listed_with(&policy, Path::new(&rel))
+                {
                     continue;
                 }
-                if out.paths.len() == WALK_MAX_FILES {
+                if out.paths.len() == max_files {
                     out.capped = true;
                     break;
                 }
@@ -307,9 +362,7 @@ impl SourceIndex for FsSourceIndex {
         let total = files.len();
         files.truncate(limit);
         let warning = if capped {
-            Some(format!(
-                "counted in the first {WALK_MAX_FILES} files of the vault only"
-            ))
+            Some(WALK_PARTIAL.to_string())
         } else {
             match q {
                 SourceQuery::Folder(p) if total == 0 => linked_folder(&self.root, p),
@@ -588,18 +641,34 @@ impl<'a> SpawnSources<'a> {
 
     /// The project's manifest for this spawn, built once.
     pub fn manifest(&self, root: &Path, project: &ProjectDetail) -> &Manifest {
-        self.manifest.get_or_init(|| {
-            let walk;
-            let index: &dyn SourceIndex = match self.index.filter(|i| i.serves(root)) {
-                Some(i) => i,
-                None => {
-                    walk = FsSourceIndex::new(root.to_path_buf());
-                    &walk
-                }
-            };
-            build_manifest(project, index, &crate::local_time::local_day)
-        })
+        self.manifest
+            .get_or_init(|| resolve_manifest(root, project, self.index))
     }
+}
+
+/// The one way a project's manifest is resolved, for a spawn and for the project home's preview:
+/// through `index` while it serves the vault at `root` (canonical), else through a walk kept to
+/// the project's sources.
+pub fn resolve_manifest(
+    root: &Path,
+    project: &ProjectDetail,
+    index: Option<&dyn SourceIndex>,
+) -> Manifest {
+    let walk;
+    let index: &dyn SourceIndex = match index.filter(|i| i.serves(root)) {
+        Some(i) => i,
+        None => {
+            let sources = project
+                .info
+                .inclusions
+                .iter()
+                .filter_map(|s| describe(s).query)
+                .collect();
+            walk = FsSourceIndex::for_sources(root.to_path_buf(), sources);
+            &walk
+        }
+    };
+    build_manifest(project, index, &crate::local_time::local_day)
 }
 
 /// `s` on one line of the prompt: control characters (a newline in a file name) are written as
@@ -1741,9 +1810,7 @@ mod tests {
             Ok(QueryHits {
                 total: 1,
                 files: vec![file("Work/a.md", noon(2026, 12, 14))],
-                warning: Some(format!(
-                    "counted in the first {WALK_MAX_FILES} files of the vault only"
-                )),
+                warning: Some(WALK_PARTIAL.to_string()),
             })
         }
     }
@@ -1753,7 +1820,7 @@ mod tests {
         let (_d, _r, p) = project_with(&["Work/"], &[]);
         assert_eq!(
             manifest(&p, &Capped).render(),
-            "- folder Work/ (1 file) [counted in the first 50000 files of the vault only]\n    Work/a.md (2026-12-14)\n"
+            "- folder Work/ (1 file) [counted in part of the vault only: the walk stopped early]\n    Work/a.md (2026-12-14)\n"
         );
     }
 
@@ -1908,6 +1975,149 @@ mod tests {
                 "- folder Alias/ (0 files) [linked folder, not followed]\n"
             );
         }
+    }
+
+    #[test]
+    fn a_kind_enabled_after_indexing_is_listed_at_once() {
+        let _policy = crate::code_files::test_policy_guard(crate::code_files::Policy::default());
+        let (_d, root) = mixed_vault();
+        let data = TempDir::new().unwrap();
+        let ix = Index::open_for_cli(&root, Some(data.path())).unwrap();
+        // the row as a scan wrote it while PDFs were not listed: no kind (the index's worker
+        // thread does not see a test's policy, so the row is set the way that scan leaves it)
+        rusqlite::Connection::open(ix.db_path())
+            .unwrap()
+            .execute(
+                "UPDATE files SET kind = '' WHERE path = 'Work/paper.pdf'",
+                [],
+            )
+            .unwrap();
+        let h = ix.query(&SourceQuery::Folder("Work".into()), 500).unwrap();
+        assert_eq!(hit_paths(&h), MIXED_WORK);
+    }
+
+    #[test]
+    fn hidden_namesakes_do_not_use_up_a_note_sources_candidates() {
+        let d = TempDir::new().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        for i in 0..NOTE_ROWS + 5 {
+            write_at(
+                &root,
+                &format!("gen/a{i:03}/Plan.md"),
+                "x\n",
+                noon(2026, 12, 1),
+            );
+        }
+        write_at(&root, "z/q/w/Plan.md", "# plan\n", noon(2026, 12, 14));
+        let data = TempDir::new().unwrap();
+        let ix =
+            crate::code_files::with_policy_for_test(crate::code_files::Policy::default(), || {
+                Index::open_for_cli(&root, Some(data.path())).unwrap()
+            });
+        // `gen` is ignored since the scan: its rows are stale, the deeper note is the one listed
+        let mut ignoring = crate::code_files::Policy::default();
+        ignoring.ignored_folders.insert("gen".into());
+        let _policy = crate::code_files::test_policy_guard(ignoring);
+        let h = ix.query(&SourceQuery::Note("Plan.md".into()), 200).unwrap();
+        assert_eq!(hit_paths(&h), ["z/q/w/Plan.md"]);
+        assert_eq!(h.total, 1);
+    }
+
+    /// A folder outside the vault whose `sub` is a plain folder or a link: what a source through
+    /// a link to it says must not depend on which.
+    #[test]
+    fn a_source_through_a_link_never_looks_past_it() {
+        let _policy = crate::code_files::test_policy_guard(crate::code_files::Policy::default());
+        let render = |sub_is_link: bool| {
+            let (_d, root) = mixed_vault();
+            let outside = TempDir::new().unwrap();
+            if sub_is_link {
+                std::os::unix::fs::symlink(outside.path(), outside.path().join("sub")).unwrap();
+            } else {
+                std::fs::create_dir(outside.path().join("sub")).unwrap();
+            }
+            std::os::unix::fs::symlink(outside.path(), root.join("Alias")).unwrap();
+            let p = project_in(&root, &["Alias/sub/"], &[]);
+            let data = TempDir::new().unwrap();
+            let ix = Index::open_for_cli(&root, Some(data.path())).unwrap();
+            let fs = FsSourceIndex::new(root.clone());
+            [manifest(&p, &ix).render(), manifest(&p, &fs).render()]
+        };
+        let (plain, linked) = (render(false), render(true));
+        assert_eq!(plain, linked);
+        assert_eq!(
+            plain[0],
+            "- folder Alias/sub/ (0 files) [linked folder, not followed]\n"
+        );
+    }
+
+    #[test]
+    fn the_preview_and_the_spawn_resolve_alike() {
+        let _policy = crate::code_files::test_policy_guard(crate::code_files::Policy::default());
+        let (_d, root) = mixed_vault();
+        let p = project_in(&root, &EVERY_KIND, &[]);
+        let data = TempDir::new().unwrap();
+        let own = Index::open_for_cli(&root, Some(data.path())).unwrap();
+        let (_o, other_root) = mixed_vault();
+        let data2 = TempDir::new().unwrap();
+        let other = Index::open_for_cli(&other_root, Some(data2.path())).unwrap();
+        let walk = resolve_manifest(&root, &p, None).render();
+        assert!(walk.contains("- tag #t [not counted: resolve with the writer CLI]"));
+        // an index that serves the vault answers; a building one, or another vault's, does not
+        let indexed = resolve_manifest(&root, &p, Some(&own)).render();
+        assert!(indexed.contains("- tag #t (4 files)"));
+        assert_eq!(resolve_manifest(&root, &p, Some(&Building)).render(), walk);
+        assert_eq!(resolve_manifest(&root, &p, Some(&other)).render(), walk);
+        // the spawn gets the same text
+        for (ix, want) in [(None, &walk), (Some(&own as &dyn SourceIndex), &indexed)] {
+            let sources = SpawnSources::new(ix);
+            assert_eq!(&sources.manifest(&root, &p).render(), want);
+        }
+    }
+
+    #[test]
+    fn unrelated_files_never_use_up_a_sources_walk() {
+        let _policy = crate::code_files::test_policy_guard(crate::code_files::Policy::default());
+        let (_d, root) = mixed_vault();
+        for i in 0..30 {
+            write_at(&root, &format!("Bulk/b{i:02}.md"), "x\n", noon(2026, 12, 1));
+        }
+        let scoped = FsSourceIndex::for_sources(
+            root.clone(),
+            vec![
+                SourceQuery::Folder("Work".into()),
+                SourceQuery::Note("b.md".into()),
+            ],
+        )
+        .with_caps(10, WALK_MAX_ENTRIES);
+        let h = scoped
+            .query(&SourceQuery::Folder("Work".into()), 500)
+            .unwrap();
+        assert_eq!(hit_paths(&h), MIXED_WORK);
+        assert_eq!(h.warning, None);
+        assert_eq!(
+            hit_paths(
+                &scoped
+                    .query(&SourceQuery::Note("b.md".into()), 200)
+                    .unwrap()
+            ),
+            ["Other/b.md"]
+        );
+    }
+
+    #[test]
+    fn a_walk_of_many_unlisted_entries_stops_and_says_so() {
+        let _policy = crate::code_files::test_policy_guard(crate::code_files::Policy::default());
+        let d = TempDir::new().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        for i in 0..50 {
+            std::fs::create_dir_all(root.join(format!("empty/e{i:02}"))).unwrap();
+        }
+        write_at(&root, "zz/late.md", "x\n", noon(2026, 12, 1));
+        let fs = FsSourceIndex::for_sources(root, vec![SourceQuery::Folder("zz".into())])
+            .with_caps(WALK_MAX_FILES, 20);
+        let h = fs.query(&SourceQuery::Folder("zz".into()), 500).unwrap();
+        assert_eq!(h.warning.as_deref(), Some(WALK_PARTIAL));
     }
 
     #[test]
