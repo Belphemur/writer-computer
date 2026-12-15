@@ -514,6 +514,61 @@ describe("keep these changes (ADR 2026-12-12 addendum 2026-12-15, point 6)", () 
       "Discarded. The agent was told.",
     );
   });
+
+  // the line says where the yes was kept, never "Allowed", "Approved" or "call again"
+  for (const [only, menu, line, answered] of [
+    [
+      "project",
+      "Keep for this project",
+      "Kept for this project.",
+      { recorded: true, forChat: false },
+    ],
+    ["chat", "Keep for this chat", "Kept for this chat.", { recorded: false, forChat: true }],
+  ] as const) {
+    it(`a yes for this ${only} says it was kept there`, async () => {
+      ipc.skillsReviewAnswer.mockResolvedValue({ notSaved: false, told: true, ...answered });
+      const onAnswer = vi.fn();
+      ipc.skillsReviewGet.mockResolvedValue(keep(true, only));
+      await act(async () =>
+        root.render(
+          <SkillToolCard
+            command="skill_run"
+            input={{}}
+            result={null}
+            chatId="chat-1"
+            pinned
+            waitKey="r1"
+            onAnswer={onAnswer}
+          />,
+        ),
+      );
+      await act(async () => void (await new Promise((r) => setTimeout(r, 0))));
+      const chevron = container.querySelector<HTMLButtonElement>(
+        "[data-skill-approve-split] [aria-haspopup=menu]",
+      )!;
+      await act(async () => chevron.click());
+      const item = [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].find(
+        (i) => i.textContent === menu,
+      )!;
+      await act(async () => item.click());
+      const answer = onAnswer.mock.calls.at(-1)![0] as string;
+      await act(async () =>
+        root.render(
+          <SkillToolCard
+            command="skill_run"
+            input={{}}
+            result={null}
+            chatId="chat-1"
+            waitKey="r1"
+            answer={answer}
+          />,
+        ),
+      );
+      expect(container.querySelector("[data-skill-review-done]")!.textContent).toBe(
+        `${line} The agent was told.`,
+      );
+    });
+  }
 });
 
 describe("one colour table", () => {

@@ -197,10 +197,13 @@ impl Allowances for PluginSecrets {
         }
         let g = grant.clone();
         self.skill_runs_edit(move |m| {
-            // a yes to "Runs can change references/ and assets/" outlives the record made again for
-            // the same skill (a new approval, a save); it goes only with the record
+            // a yes to "Runs can change references/ and assets/" outlives the record made again over
+            // the same files (a save); a record of other files is a new approval, which carries its
+            // own yes (its card showed the line) and never a stale one's
             let mut run = g.run;
-            run.data_writes |= m.get(&g.key).is_some_and(|r| r.data_writes);
+            run.data_writes |= m
+                .get(&g.key)
+                .is_some_and(|r| r.data_writes && r.hash == run.hash);
             m.insert(g.key, run);
         })
     }
@@ -313,6 +316,26 @@ mod tests {
     fn skill(root: &Path, folder: &str) {
         std::fs::create_dir_all(root.join(folder)).unwrap();
         std::fs::write(root.join(folder).join("SKILL.md"), "x").unwrap();
+    }
+
+    /// The yes to the data line stays with a record made again over the same files, and goes with
+    /// a record of other files: a stale approval's flag never carries over.
+    #[test]
+    fn a_record_made_again_keeps_the_data_yes_only_for_the_same_files() {
+        let s = store();
+        let root = Path::new("/vault");
+        let mut g = grant(root, ".agents/skills/x", "h1", &[]);
+        g.run.data_writes = true;
+        s.allow(&g).unwrap();
+        let same = grant(root, ".agents/skills/x", "h1", &[]);
+        s.allow(&same).unwrap();
+        assert!(s.runs().unwrap()[&same.key].data_writes, "same files: kept");
+        let other = grant(root, ".agents/skills/x", "h2", &[]);
+        s.allow(&other).unwrap();
+        assert!(
+            !s.runs().unwrap()[&other.key].data_writes,
+            "other files: gone"
+        );
     }
 
     #[test]

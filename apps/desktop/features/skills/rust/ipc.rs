@@ -420,7 +420,7 @@ pub(crate) async fn run_checked(
                                 (host.clone(), root.clone(), project.clone(), run.clone());
                             let (app, chat) = (Arc::clone(&app), Arc::clone(&handle));
                             crate::ipc::finish_later(&handle, None, || {}, move || {
-                                late_run_text(host, app, root, project, run, chat)
+                                late_run_text(host, app, root, project, run, chat, true)
                             });
                             return Ok(said(
                                 true,
@@ -440,7 +440,7 @@ pub(crate) async fn run_checked(
                             &handle,
                             Some((waiter, review::PENDING_TTL)),
                 || {},
-                            move || late_run_text(host, app, root, project, run, chat),
+                            move || late_run_text(host, app, root, project, run, chat, true),
                         );
                     }
                 }
@@ -456,7 +456,7 @@ pub(crate) async fn run_checked(
                         (host.clone(), root.clone(), project.clone(), run.clone());
                     let (app, chat) = (Arc::clone(&app), Arc::clone(&handle));
                     crate::ipc::finish_later(&handle, None, || {}, move || {
-                        late_run_text(host, app, root, project, run, chat)
+                        late_run_text(host, app, root, project, run, chat, false)
                     });
                     return Ok(said(
                         true,
@@ -541,9 +541,12 @@ async fn late_run_text(
     project: PathBuf,
     run: RunArgs,
     handle: Arc<dyn ChatHandle>,
+    // the call waited on a card and spends its ticket; `false`: a run its remembered approval
+    // covers, decided again as any call is (no card forced)
+    owner: bool,
 ) -> String {
     let skill = run.skill.clone();
-    let ran = match decide_run(host.clone(), app, root.clone(), project.clone(), run, handle.clone(), true).await {
+    let ran = match decide_run(host.clone(), app, root.clone(), project.clone(), run, handle.clone(), owner).await {
         // nobody waits on this call: the card waits its own bound
         Ok(RunDecision::Approved(approved)) => {
             execute(&host, root, project, *approved, Some(handle), None).await
@@ -1172,6 +1175,74 @@ pub(crate) mod tests {
             assert_eq!(
                 call.join().unwrap(),
                 KeepData::Discarded(crate::features::skills::keep::CHAT_ENDED.into())
+            );
+        }
+
+        /// A Stop releases the keep card's wait: the run keeps nothing, says the turn was stopped,
+        /// and the card is taken back, so a Keep pressed later finds it settled, sets no flag and
+        /// queues no note.
+        #[test]
+        fn a_stop_takes_the_keep_card_back_and_a_later_keep_changes_nothing() {
+            use crate::features::skills::run_allow::{self, Allowances, Approving, Origin};
+            use crate::pysandbox::secrets::KeepData;
+            let (_d, h) = fixture(30_000);
+            let store = PluginSecrets::new(Box::new(MemoryBackend::default()));
+            let mut grant = run_allow::trust_grant(
+                &h.vault,
+                ".agents/skills/s",
+                &crate::skills_run::Manifest::default(),
+            );
+            grant.run.hash = "h1".into();
+            store.allow(&grant).unwrap();
+            let ask = crate::features::skills::keep::DataAsk {
+                keep: Some(Approving {
+                    run: grant.run.clone(),
+                    origin: Origin::Project,
+                }),
+                ..keep_ask(&h, false)
+            };
+            let call = keep_in_thread(&h, ask);
+            let id = waiting_id(&h);
+            for tx in h.chat.signals.lock().unwrap().drain(..) {
+                let _ = tx.send(CardAnswer::Said {
+                    text: crate::ipc::STOPPED_TEXT.into(),
+                    ok: false,
+                });
+            }
+            assert_eq!(
+                call.join().unwrap(),
+                KeepData::Discarded(crate::features::skills::keep::STOPPED.into())
+            );
+            assert_eq!(
+                review::global().get(&id, &h.vault, Some("chat-w"), Instant::now()),
+                Err(review::ReviewError::NotKept)
+            );
+            struct Yes;
+            impl crate::secret_confirm::Confirm for Yes {
+                fn confirm(&self, _: &str, _: &str) -> bool {
+                    true
+                }
+            }
+            let late = crate::features::skills::core::answer_review(
+                review::global(),
+                &Yes,
+                &store,
+                &h.vault,
+                &crate::features::skills::core::ReviewAnswer {
+                    id: id.clone(),
+                    chat: Some("chat-w".into()),
+                    allow: true,
+                    always: true,
+                    for_chat: false,
+                    read_only: vec![],
+                    offline: false,
+                },
+                Instant::now(),
+            );
+            assert!(late.is_err(), "settled: nothing to answer, no note");
+            assert!(
+                !store.runs().unwrap()[&grant.key].data_writes,
+                "no flag set"
             );
         }
 

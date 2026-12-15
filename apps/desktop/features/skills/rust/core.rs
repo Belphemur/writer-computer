@@ -569,14 +569,10 @@ pub fn answer_review(
             not_saved: false,
             chat_grant: None,
             chat_keep: None,
-            note: crate::agent::card_note::CardNote::Review {
-                tool: shown.tool,
+            // its own note: a yes heard as a note (no waiter) never asks to call again
+            note: crate::agent::card_note::CardNote::Keep {
                 name: shown.name,
-                outcome: if a.allow {
-                    crate::agent::card_note::ReviewOutcome::Approved
-                } else {
-                    crate::agent::card_note::ReviewOutcome::Denied
-                },
+                kept: a.allow,
             },
         };
         match flag {

@@ -211,7 +211,16 @@ function Reason({ name, reason }: { name: string; reason: CardReason }) {
 
 /** The answer as the pane keeps it (one opaque word per wait): what the user chose and whether the
  *  app told the agent. */
-type AnswerKind = "approved" | "once" | "chat" | "unsaved" | "denied" | "kept" | "discarded";
+type AnswerKind =
+  | "approved"
+  | "once"
+  | "chat"
+  | "unsaved"
+  | "denied"
+  | "kept"
+  | "keptchat"
+  | "keptproject"
+  | "discarded";
 const encodeAnswer = (kind: AnswerKind, told: boolean) => (told ? `${kind}:told` : kind);
 function decodeAnswer(answer: string): { kind: AnswerKind; told: boolean } {
   const [kind = "approved", told] = answer.split(":");
@@ -252,19 +261,23 @@ function ReviewCard({
         ? "Discarded."
         : kind === "kept"
           ? "Kept."
-          : kind === "denied"
-            ? "Not approved."
-            : kind === "unsaved"
-              ? "Allowed once: it could not be saved, so it will ask again."
-              : kind === "once"
-                ? "Allowed once."
-                : kind === "chat"
-                  ? "Allowed for this chat."
-                  : "Approved.";
+          : kind === "keptchat"
+            ? "Kept for this chat."
+            : kind === "keptproject"
+              ? "Kept for this project."
+              : kind === "denied"
+                ? "Not approved."
+                : kind === "unsaved"
+                  ? "Allowed once: it could not be saved, so it will ask again."
+                  : kind === "once"
+                    ? "Allowed once."
+                    : kind === "chat"
+                      ? "Allowed for this chat."
+                      : "Approved.";
     // a keep card is answered in its run's own call: nothing for the agent to call again
     const tail = told
       ? "The agent was told."
-      : kind === "kept" || kind === "discarded"
+      : kind === "kept" || kind === "keptchat" || kind === "keptproject" || kind === "discarded"
         ? ""
         : kind === "denied"
           ? "Nothing was written."
@@ -432,25 +445,35 @@ function PendingReview({
         offline: allow && refuseNetwork,
       });
       // remembering asked and not confirmed in the native dialog: the run is allowed this once
+      // a keep card says where the yes was kept (a declined dialog or a record gone meanwhile:
+      // kept this time only), never "Allowed" or "Approved"
+      const keptAt: AnswerKind =
+        scope === "chat" && forChat
+          ? "keptchat"
+          : scope === "project" && recorded
+            ? "keptproject"
+            : "kept";
       onAnswer(
         encodeAnswer(
           !allow
             ? keep
               ? "discarded"
               : "denied"
-            : notSaved
-              ? "unsaved"
-              : scope === "chat"
-                ? forChat
-                  ? "chat"
-                  : "once"
-                : remember && !recorded
-                  ? keep
-                    ? "kept"
+            : keep
+              ? keptAt
+              : notSaved
+                ? "unsaved"
+                : scope === "chat"
+                  ? forChat
+                    ? "chat"
                     : "once"
-                  : scope === "once" && keep
-                    ? "kept"
-                    : "approved",
+                  : remember && !recorded
+                    ? keep
+                      ? "kept"
+                      : "once"
+                    : scope === "once" && keep
+                      ? "kept"
+                      : "approved",
           told,
         ),
       );

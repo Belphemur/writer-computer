@@ -62,6 +62,7 @@ pub const KEEP_FLOOR: Duration = Duration::from_secs(20);
 pub const SAID_NO: &str = "the user chose not to keep them; don't retry";
 pub const NO_ANSWER: &str = "nobody answered in time; ask the user before running it again";
 pub const CHAT_ENDED: &str = "the chat ended before an answer; don't retry";
+pub const STOPPED: &str = "the turn was stopped before an answer; don't retry";
 
 /// The card: the changed files by their path in the skill, what happened to each and its size,
 /// the line, and the scopes the run card offers when a remembered approval let the run go.
@@ -162,15 +163,26 @@ pub(crate) async fn ask(
     match super::ipc::wait_on_card(chat, &id, "skill_run", None, still_open, Some(cap)).await {
         // the yes is spent here, this run's own ticket (the nonce): none spent is no yes
         super::ipc::Reviewed::Approved => spend(&root, &digest, &chat_id),
-        super::ipc::Reviewed::Said { text, .. } => KeepData::Discarded(
-            if text == crate::ipc::CHAT_ENDED_TEXT {
+        // every other end takes the card back in one step (a Stop, the chat's end, a newer card,
+        // the wait's bound): an answer that came first stands, else nothing is kept, and the card
+        // settles to "not kept" so a later Keep changes nothing
+        super::ipc::Reviewed::Said { text, .. } => {
+            let why = if text == crate::ipc::CHAT_ENDED_TEXT {
                 CHAT_ENDED
+            } else if text == crate::ipc::STOPPED_TEXT {
+                STOPPED
             } else {
                 SAID_NO
+            };
+            match review::global().withdraw(&id) {
+                review::Withdrawn::Answered => spend(&root, &digest, &chat_id),
+                // still open: not the user's own no (a newer card took its place, say)
+                review::Withdrawn::Pending if why == SAID_NO => {
+                    KeepData::Discarded(NO_ANSWER.into())
+                }
+                _ => KeepData::Discarded(why.into()),
             }
-            .into(),
-        ),
-        // taken back in one step; an answer that came first stands
+        }
         super::ipc::Reviewed::Pending(_waiter) => match review::global().withdraw(&id) {
             review::Withdrawn::Answered => spend(&root, &digest, &chat_id),
             review::Withdrawn::Pending | review::Withdrawn::Gone => {

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Skills: a skill's script now sees its whole skill folder when it runs (`references/`, `assets/`, not only `scripts/`), so a skill can read the data it ships with. A run can also change its own `references/` and `assets/`, with the change listed in the Changes card and undoable. Skills you already approved keep working with no new question: only when a run actually changed that data does one card ask whether to keep the changes, and a yes can be remembered for the chat or the project. A skill's other files stay read-only, other skills stay hidden from every run (through a linked skills folder too), and a run with no chat cannot change its data.
+
 - Agent projects: a folder, tag or property source now shows the agent its most recently changed files first, each with its date, and lists every kind of file the vault shows (bases, PDFs, drawings, images, code), not only notes. Tag and property sources now reach the chat itself, as the project's "Preview manifest" already showed them; a note source finds its note by exact name; files hidden by `.gitignore` are left out; a linked folder says it is not followed. The list is built once when the chat starts.
 
 ## 0.16.0 - 2026-12-15

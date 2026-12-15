@@ -195,7 +195,7 @@ pub struct SkillRun {
     /// The user said yes to "Runs can change references/ and assets/" for this skill (a card that
     /// showed the line, or "Keep these changes?"): its runs keep what they change there with no
     /// card (ADR 2026-12-12 addendum, decided with the maintainer). Kept when the record is made
-    /// again for the same skill, gone with it.
+    /// again over the same files, not over others, gone with it.
     #[serde(default)]
     pub data_writes: bool,
 }

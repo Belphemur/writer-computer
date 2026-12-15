@@ -2962,7 +2962,7 @@ impl Session {
     pub(crate) fn cancel(self: &Arc<Self>) {
         let mut g = self.inner.lock();
         // Stop answers every call that waits on a card; the cards stay as they are
-        self.release_waits(&mut g, "Cancelled: the user stopped the turn");
+        self.release_waits(&mut g, crate::ipc::STOPPED_TEXT);
         g.queue.clear();
         self.forget_unechoed(&mut g);
         if g.live_gen.is_none() {
