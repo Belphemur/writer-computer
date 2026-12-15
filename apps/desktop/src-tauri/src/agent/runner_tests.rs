@@ -7965,6 +7965,42 @@ fn gated_chat(
     (h, t)
 }
 
+/// PR #70 (Qodo, thread 1): a control answer made for a process that was replaced meanwhile (here a
+/// refusal of a tool call, the answer when no thread could run it) never reaches the new process:
+/// its request id means nothing there. Like a tool's reply (`answer_mcp`), it goes to the process
+/// that asked or nowhere.
+#[test]
+fn a_control_answer_for_a_replaced_process_never_reaches_the_new_one() {
+    use super::transport::{Delivery, Outbound, Transport};
+    let (h, t) = gated_chat("init-silent", &["ok-turn", "ok-turn"]);
+    let msg = |text: &'static str| Outbound {
+        text,
+        files: &[],
+        delivery: Delivery::Start { receipt: "r" },
+    };
+    h.wait_until("the first process is up", || {
+        !h.lines("pids.log").is_empty() && !h.log("init.log").is_empty()
+    });
+    let (old_serial, old_target) = (t.serial(), t.process_id());
+    t.send(&msg("first"));
+    let restart = t
+        .begin_refusal(old_serial, super::stdio_transport::StartLost::Hooks)
+        .expect("the registration was open");
+    h.set_mode("normal");
+    t.finish_refusal(restart);
+    h.wait_until("the new process took the message", || {
+        h.lines("user-pids.log").len() == 1
+    });
+    let call = serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"status"}});
+    t.send_in_band(old_serial, old_target, "stale-rid", &call, Err(()));
+    t.send(&msg("second"));
+    h.wait_until("the second message arrived", || {
+        h.lines("user-pids.log").len() == 2
+    });
+    let stdin = h.log("stdin.log");
+    assert!(!stdin.contains("stale-rid"), "{stdin}");
+}
+
 /// A success answer that lands just as the timer fires: the refusal path is then a no-op. The
 /// working gated process is not killed and keeps the messages it was sent.
 #[test]

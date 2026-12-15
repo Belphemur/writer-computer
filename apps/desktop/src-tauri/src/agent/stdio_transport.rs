@@ -446,7 +446,11 @@ impl StdioTransport {
         let Some(in_band) = in_band.filter(|_| message.server == crate::cli::mcp::SERVER_NAME)
         else {
             log::info!(target: "agent", "agent: answered an MCP message for a server Writer does not serve with an error");
-            self.write(encode_control_error(&message.request_id, "unsupported"));
+            self.answer_to(
+                serial,
+                target,
+                encode_control_error(&message.request_id, "unsupported"),
+            );
             return;
         };
         // a notification runs nothing: its empty answer goes from here, with no thread
@@ -496,7 +500,7 @@ impl StdioTransport {
 
     /// What the backend gets for one message of Writer's server (`cli::mcp::in_band_answer`): the
     /// reply, a refusal, or, for Writer's own `initialize` that did not succeed, nothing.
-    fn send_in_band(
+    pub(super) fn send_in_band(
         &self,
         serial: u64,
         target: u64,
@@ -507,7 +511,11 @@ impl StdioTransport {
         use crate::cli::mcp::InBandAnswer;
         match crate::cli::mcp::in_band_answer(request, reply) {
             InBandAnswer::Reply(reply) => self.answer_mcp(serial, target, request_id, reply),
-            InBandAnswer::Refuse => self.write(encode_control_error(request_id, "unavailable")),
+            InBandAnswer::Refuse => self.answer_to(
+                serial,
+                target,
+                encode_control_error(request_id, "unavailable"),
+            ),
             InBandAnswer::Silent => {
                 log::warn!(target: "agent", "agent: Writer's server could not start for this process; its start was left unanswered");
             }
@@ -545,13 +553,19 @@ impl StdioTransport {
     /// A tool's reply, to the process that asked only: checked here and again by the writer
     /// (`Outgoing`), so a process started meanwhile never reads it.
     fn answer_mcp(&self, serial: u64, target: u64, request_id: &str, reply: Option<Value>) {
+        self.answer_to(serial, target, encode_mcp_response(request_id, reply));
+    }
+
+    /// An answer to a request of the process `target` (started as `serial`): to that process only,
+    /// checked here and again by the writer, or dropped (PR #70: a request id of a replaced process
+    /// means nothing to the new one, which would otherwise read it). Every answer to a request the
+    /// CLI made goes this way: a tool's reply, a refusal, a hook's decision.
+    fn answer_to(&self, serial: u64, target: u64, line: String) {
         if !self.is_current(serial, target) {
-            log::info!(target: "agent", "agent: a tool answered after its process was gone; dropped");
+            log::info!(target: "agent", "agent: an answer came after its process was gone; dropped");
             return;
         }
-        let _ = self
-            .write_tx
-            .send((target, encode_mcp_response(request_id, reply)));
+        let _ = self.write_tx.send((target, line));
     }
 
     /// `false` once the chat's `Session` is gone.
@@ -709,7 +723,7 @@ impl StdioTransport {
             return;
         }
         if let Some(call) = out.hook_callback {
-            self.answer_hook(gen, serial, call);
+            self.answer_hook(gen, serial, target, call);
         }
         if let Some(message) = out.mcp_message {
             self.on_mcp_message(message, gen, serial, target);
@@ -717,7 +731,7 @@ impl StdioTransport {
         if let Some(id) = out.unsupported_control_request {
             // never leave the CLI waiting
             log::info!(target: "agent", "agent: answered an unsupported control request with an error");
-            self.write(encode_control_error(&id, "unsupported"));
+            self.answer_to(serial, target, encode_control_error(&id, "unsupported"));
         }
         // a shell command a saved rule covers is answered here, with no card
         let (kept, covered) = self.split_saved_rule_asks(gen, out.events);
@@ -788,11 +802,15 @@ impl StdioTransport {
 
     /// The `PreToolUse` hook of the shell gate: the decision of `shell_gate::decide`, at once (the
     /// CLI waits). Nothing is logged but the rule (`shell_gate::decide` does that).
-    fn answer_hook(&self, gen: u64, serial: u64, call: HookCall) {
+    fn answer_hook(&self, gen: u64, serial: u64, target: u64, call: HookCall) {
         if call.callback_id == TOOL_GATE_CALLBACK {
             let read_only = Self::read_only_caller(&self.state.lock(), &call);
             let allow = self.allows_tool(serial, &call.tool_name, read_only);
-            self.write(encode_tool_hook_answer(&call.request_id, allow));
+            self.answer_to(
+                serial,
+                target,
+                encode_tool_hook_answer(&call.request_id, allow),
+            );
             return;
         }
         let (gate, read_only) = {
@@ -829,7 +847,7 @@ impl StdioTransport {
             ),
             _ => encode_control_error(&call.request_id, "unsupported"),
         };
-        self.write(answer);
+        self.answer_to(serial, target, answer);
     }
 
     /// The hook on Writer's own tools (ADR 2026-12-15, the lead's decision on review F2): `allow` only
@@ -1178,6 +1196,12 @@ impl StdioTransport {
     #[cfg(test)]
     pub(super) fn serial(&self) -> u64 {
         self.state.lock().serial
+    }
+
+    /// The `ProcManager` id of the current process (tests).
+    #[cfg(test)]
+    pub(super) fn process_id(&self) -> u64 {
+        self.proc_cell.load(Ordering::SeqCst)
     }
 
     /// The hook registration was refused (an error answer): no message has been sent yet, so the

@@ -2,9 +2,9 @@
 //! 2026-12-02, addendum "when the policy blocks the server, Claude is never told of Writer's MCP
 //! tools"). What one chat's `init` learned decides how the next spawn is rendered:
 //! `agent-route.json` is `{"claude": {"route": "mcp" | "policy" | "failed", "transport":
-//! "in-process", "checked": <unix seconds>, "cli": {"size", "mtime", "version"}}}`, other keys kept.
-//! `cli` is the last version the backend's program file answered, by the file's size and
-//! modification time (`known_version`). Tauri-free. It holds no path and no text of the person's.
+//! "in-process", "checked": <unix seconds>, "cli": {"size", "mtime", "dev", "ino", "version"}}}`, other keys kept.
+//! `cli` is the last version the backend's program file answered, by the file's size,
+//! modification time, device and inode (`known_version`). Tauri-free. It holds no path and no text of the person's.
 //!
 //! A route is remembered for the transport it was learned on (`McpWiring::transport`, ADR
 //! 2026-12-15 point 7): an entry of another transport, or of none (the stdio days), says nothing
@@ -106,9 +106,10 @@ fn entry_of<'a>(all: &'a mut Value, backend: &str) -> &'a mut Value {
 /// The key of the backend's entry that holds the last version its program file answered.
 const CLI: &str = "cli";
 
-/// A program file as the memory knows it: its size and modification time (unix seconds), never
-/// its path.
-fn file_identity(program: &Path) -> Option<(u64, u64)> {
+/// A program file as the memory knows it: its size, modification time (unix seconds), device and
+/// inode (PR #70: another file of the same size and time is not it), never its path.
+fn file_identity(program: &Path) -> Option<Value> {
+    // the file the path leads to (a link followed), as the filesystem knows it
     let meta = std::fs::metadata(program).ok()?;
     let mtime = meta
         .modified()
@@ -116,13 +117,20 @@ fn file_identity(program: &Path) -> Option<(u64, u64)> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_secs();
-    Some((meta.len(), mtime))
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0u64, 0u64);
+    Some(json!({ "size": meta.len(), "mtime": mtime, "dev": dev, "ino": ino }))
 }
 
 /// The version of `backend`'s program to launch with (the maintainer's decision of 2026-12-15,
 /// "old asks, timeout doesn't"): the one the probe read (`probed`), remembered for that file, or,
 /// when the probe read none (it timed out, or the answer had none), the last one this same file
-/// (same size and modification time) gave. `None` when neither is known: a new or changed file
+/// (same size, modification time, device and inode; never its path) gave. `None` when neither is known: a new or changed file
 /// with a slow first probe takes the stricter path for this spawn, and `init`'s `cli_version`
 /// corrects the next one. A failed write is logged and changes nothing.
 pub fn known_version(
@@ -131,15 +139,18 @@ pub fn known_version(
     program: Option<&Path>,
     probed: Option<String>,
 ) -> Option<String> {
-    let Some((size, mtime)) = program.and_then(file_identity) else {
+    let Some(identity) = program.and_then(file_identity) else {
         return probed;
     };
     let _one = FILE_LOCK.lock();
     let mut all = load(app_data);
     let seen = all.get(backend).and_then(|e| e.get(CLI));
+    // every part of the identity must match: an entry written before the device and inode were
+    // kept matches nothing, and the next probe that answers replaces it
     let same_file = |c: &Value| {
-        c.get("size").and_then(Value::as_u64) == Some(size)
-            && c.get("mtime").and_then(Value::as_u64) == Some(mtime)
+        ["size", "mtime", "dev", "ino"]
+            .iter()
+            .all(|k| c.get(k).is_some() && c.get(k) == identity.get(k))
     };
     let Some(version) = probed else {
         return seen
@@ -150,8 +161,9 @@ pub fn known_version(
         same_file(c) && c.get("version").and_then(Value::as_str) == Some(version.as_str())
     });
     if !kept {
-        entry_of(&mut all, backend)[CLI] =
-            json!({ "size": size, "mtime": mtime, "version": version });
+        let mut cli = identity;
+        cli["version"] = json!(version);
+        entry_of(&mut all, backend)[CLI] = cli;
         if let Err(e) = crate::plugins::write_atomic(app_data, FILE, all.to_string().as_bytes()) {
             log::warn!(target: "agent", "agent: the program's version could not be remembered: {e}");
         }
@@ -234,6 +246,35 @@ mod tests {
         // another file (an update): its size changed, the old version is not its own
         std::fs::write(&program, "a longer one").unwrap();
         assert_eq!(known_version(d, "claude", Some(&program), None), None);
+    }
+
+    /// PR #70 (Qodo, thread 2): another program file of the same size and modification time (a
+    /// second install, a copy that kept the time) is not the remembered one: the file's device and
+    /// inode are part of its identity (still no path).
+    #[test]
+    fn a_different_file_of_the_same_size_and_time_is_not_the_remembered_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let (a, b) = (d.join("a-claude"), d.join("b-claude"));
+        std::fs::write(&a, "same").unwrap();
+        std::fs::write(&b, "same").unwrap();
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        for f in [&a, &b] {
+            std::fs::File::options()
+                .write(true)
+                .open(f)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        }
+        known_version(d, "claude", Some(&a), Some("2.1.346".into()));
+        assert_eq!(
+            known_version(d, "claude", Some(&a), None).as_deref(),
+            Some("2.1.346")
+        );
+        assert_eq!(known_version(d, "claude", Some(&b), None), None);
+        let text = std::fs::read_to_string(d.join(FILE)).unwrap();
+        assert!(!text.contains("a-claude"), "no path: {text}");
     }
 
     /// Review #3, #4: a route's write and a version's never lose each other's key (one lock in
