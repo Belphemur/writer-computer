@@ -118,7 +118,8 @@ enum Item {
     Error(String),
 }
 
-fn ms(t: std::io::Result<std::time::SystemTime>) -> Option<i64> {
+/// Epoch milliseconds of a file time, `None` when the platform has none.
+pub(crate) fn ms(t: std::io::Result<std::time::SystemTime>) -> Option<i64> {
     let d = t.ok()?.duration_since(UNIX_EPOCH).ok()?;
     Some(d.as_millis() as i64)
 }

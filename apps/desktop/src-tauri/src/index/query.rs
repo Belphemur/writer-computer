@@ -79,6 +79,14 @@ pub struct FileFilter {
     /// graph) does not.
     #[serde(skip)]
     pub exclude_folder: Option<String>,
+    /// Only the files the vault lists now (`code_files::rel_is_listed`): a kind under the policy in
+    /// force (settings and feature switches included) in a visible folder. Every query already
+    /// leaves the scoped kinds (the agent's chats) out in SQL (`kinds::unscoped_sql`); this adds
+    /// the listed kinds in SQL (`code_files::listed_sql_predicate`), and the rest of the rule (a
+    /// folder the settings hide since the last scan) drops rows after the read, `total` losing the
+    /// dropped rows of the page read.
+    #[serde(skip)]
+    pub listed_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -131,6 +139,10 @@ fn where_clause(filter: &FileFilter) -> Res<(String, Vec<SqlValue>)> {
     if let Some(q) = &filter.name_contains {
         conds.push("f.name LIKE ? ESCAPE '\\'".into());
         args.push(format!("%{}%", like_escape(q)).into());
+    }
+    if filter.listed_only {
+        // the kind a row was stored with may be older than the policy: the names decide
+        conds.push(crate::code_files::listed_sql_predicate());
     }
     let (archive_sql, archive_args) =
         crate::archive::not_archived_sql("f.path", filter.exclude_folder.as_deref());
@@ -374,9 +386,15 @@ impl Index {
                 ));
             }
             let mut st = c.prepare(&sql)?;
-            let rows = st
+            let mut rows: Vec<FileRow> = st
                 .query_map(params_from_iter(args.iter()), file_row)?
                 .collect::<Result<_, _>>()?;
+            let mut total = total;
+            if filter.listed_only {
+                let read = rows.len();
+                rows.retain(|r| crate::code_files::rel_is_listed(std::path::Path::new(&r.path)));
+                total -= (read - rows.len()) as i64;
+            }
             Ok(FilePage { total, rows })
         })
     }

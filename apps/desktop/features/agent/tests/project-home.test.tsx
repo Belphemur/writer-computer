@@ -55,7 +55,14 @@ function client(over: Partial<ProjectClient> = {}): ProjectClient {
     manifest: vi.fn(async () => ({
       manifest: {
         entries: [
-          { kind: "folder", label: "Clients/Acme/", count: 12, samples: [], warning: null },
+          {
+            kind: "folder",
+            label: "Clients/Acme/",
+            count: 12,
+            countText: "12 files",
+            samples: [],
+            warning: null,
+          },
         ],
         more: 0,
         exclusions: [],
@@ -114,7 +121,7 @@ describe("ProjectHome", () => {
     expect(text).toContain("Acme");
     expect(text).toContain("Client work");
     expect(text).toContain("Clients/Acme/");
-    expect(text).toContain("12 notes");
+    expect(text).toContain("12 files");
     expect(text).toContain("unsupported source");
     expect(text).toContain("slot content");
   });

@@ -3,6 +3,7 @@
 ## Unreleased
 
 - CLI and agent tools: `writer property:set` now writes every property type correctly. A list is written as a list (comma text, or a JSON array for exact items), links and URLs keep their commas (`[[Doe, John]]`, a maps URL), numbers keep their written form (`1.10`), a value starting with `@` or a lone `-` is plain text, and text that YAML would read as a number or boolean is quoted. The type comes from `type=`, the property's recorded type, what the note holds, then what other notes hold. `property:read format=json` prints JSON that `property:set` takes back. `property:read` and `property:remove` find a property whatever its case. A failing call no longer puts the value in the error or the log.
+- Agent projects: a folder, tag or property source now shows the agent its most recently changed files first, each with its date, and lists every kind of file the vault shows (bases, PDFs, drawings, images, code), not only notes. Tag and property sources now reach the chat itself, as the project's "Preview manifest" already showed them; a note source finds its note by exact name; files hidden by `.gitignore` are left out; a linked folder says it is not followed. The list is built once when the chat starts.
 
 ## 0.16.0 - 2026-12-15
 

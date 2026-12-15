@@ -255,14 +255,14 @@ function SourceList({
             key: `${e.kind}:${e.label}`,
             kind: e.kind,
             label: e.label,
-            count: e.count,
+            countText: e.countText,
             warning: e.warning,
           }))
         : project.inclusions.map((s) => ({
             key: s.raw,
             kind: s.kind,
             label: s.raw,
-            count: null,
+            countText: null,
             warning: null,
           }))
       ).map((r) => (
@@ -273,10 +273,8 @@ function SourceList({
           <span className="min-w-0 flex-1 truncate text-[var(--text-secondary)]" title={r.label}>
             {r.label}
           </span>
-          {r.count != null ? (
-            <span className="shrink-0 text-[12px] text-[var(--text-muted)]">
-              {r.count} {r.count === 1 ? "note" : "notes"}
-            </span>
+          {r.countText ? (
+            <span className="shrink-0 text-[12px] text-[var(--text-muted)]">{r.countText}</span>
           ) : null}
           {r.warning ? (
             <span className="shrink-0 text-[12px] text-[var(--text-muted)]">{r.warning}</span>
