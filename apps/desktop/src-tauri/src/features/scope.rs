@@ -161,6 +161,17 @@ impl Spawner {
         self.token.sleep(d)
     }
 
+    /// A spawner that starts nothing: every thread and process is refused (tests that pin that a
+    /// path starts none).
+    #[cfg(test)]
+    pub fn refusing() -> Self {
+        Self {
+            spawn: Arc::new(|_, _| Err(io::Error::other("this test starts no thread"))),
+            process: Arc::new(|_| Err(io::Error::other("this test starts no process"))),
+            token: CancelToken::default(),
+        }
+    }
+
     /// Plain threads and a token that never fires: for the CLI, which has no feature host, and
     /// for tests of a pure core. Never used by the app.
     pub fn detached() -> Self {

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Agent (Claude): Writer's tools are now served inside the app, over the chat's own channel, instead of through a separate `writer mcp` process. They work where an organisation's policy blocks a server process named `writer`, start with the chat, and run in the app (cards, Changes and Undo included). The shell route stays as the fallback and is chosen from Writer's own handshake. Writer's read tools and the tools behind Writer's own cards are allowed by Writer for the tools it listed itself, never by a command-line rule, so another MCP server named `writer` gets the ordinary question and shows as a third-party tool, with one notice in the chat. Approvals you already gave (this chat, this project, always) hold on both routes. A slow `claude --version` no longer switches the shell check off until restart.
+
 ## 0.16.0 - 2026-12-15
 
 - Tables: a click in a cell puts the caret under the pointer in two more cases. A click just above or below the text (the cell's padding) went to the start or the end of the cell; it now lands on the nearest character of the nearest line. A click inside a cell already being edited snapped the caret back to where the cell was entered; it now stays where you clicked.

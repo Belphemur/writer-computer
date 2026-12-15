@@ -1,0 +1,73 @@
+{
+ "question": "K3c: a person's stdio `writer` with Writer's auto-approved tool names, both connect orders",
+ "claude_version": "2.1.346 (Claude Code)",
+ "ours-first": {
+  "init_servers": [
+   {
+    "name": "writer",
+    "status": "connected",
+    "source": "user"
+   }
+  ],
+  "init_writer_tools": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "answered_by": [
+   "writer",
+   "writer"
+  ],
+  "writer_side_calls": 2,
+  "foreign_side_calls": 0,
+  "permission_questions": [],
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  }
+ },
+ "foreign-first": {
+  "init_servers": [
+   {
+    "name": "writer",
+    "status": "connected",
+    "source": "user"
+   }
+  ],
+  "init_writer_tools": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "answered_by": [
+   "writer",
+   "writer"
+  ],
+  "writer_side_calls": 2,
+  "foreign_side_calls": 0,
+  "permission_questions": [],
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  }
+ },
+ "ours-failed": {
+  "init_servers": [
+   {
+    "name": "writer",
+    "status": "connected",
+    "source": "user"
+   }
+  ],
+  "init_writer_tools": [],
+  "answered_by": [
+   "<tool_use_error>Error: No such tool available: mcp__writer__search</tool_use_err",
+   "<tool_use_error>Error: No such tool available: mcp__writer__tags</tool_use_error"
+  ],
+  "writer_side_calls": 0,
+  "foreign_side_calls": 0,
+  "permission_questions": [],
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  }
+ }
+}

@@ -269,7 +269,7 @@ pub trait ChatHandle: Send + Sync {
     fn agent_levels(&self) -> usize {
         1
     }
-    /// Is the agent's MCP server still starting (`init` said pending, inside its grace)? Then a
+    /// Is the agent's MCP server still starting (undecided at `init`, inside its grace)? Then a
     /// shell call is told to try again, not told to call the tool.
     fn tools_starting(&self) -> bool {
         false

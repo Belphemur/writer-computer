@@ -24,7 +24,11 @@ use std::time::{Duration, Instant};
 pub const VERIFIED_VERSION: &str = "2.1.325";
 /// The version the shell gate's hook (`initialize` with a `PreToolUse` callback, answered over the
 /// control channel) was probed against (`fixtures/claude-hook-pretooluse.json`); the hook is only
-/// asked of a CLI that is not older.
+/// asked of a CLI that is not older. The same start request names Writer's in-process server
+/// (`sdkMcpServers`, probed on 2.1.346, ADR 2026-12-15): a CLI from this version on that does not
+/// take it fails closed (review #9): an error answer is a refusal (no hooks, the shell route), a
+/// start that waits on the server is "the server did not start" (the hooks kept, the shell route),
+/// and a start answered without the server's handshake leaves no handshake (the shell route).
 pub const HOOK_VERIFIED_VERSION: &str = "2.1.335";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -208,31 +212,67 @@ pub fn can_run_hook(version: Option<&str>) -> bool {
 }
 
 type ProbeKey = (PathBuf, u64, std::time::SystemTime);
-static PROBES: Mutex<Option<HashMap<ProbeKey, Option<String>>>> = Mutex::new(None);
+
+/// What a version probe left: the CLI's answer (kept for good), or a probe that did not finish
+/// (kept for [`PROBE_RETRY_AFTER`] only).
+#[derive(Clone)]
+enum Probed {
+    Answered(Option<String>),
+    Unfinished(Instant),
+}
+static PROBES: Mutex<Option<HashMap<ProbeKey, Probed>>> = Mutex::new(None);
+
+/// How long a probe that did not finish stands: a CLI that always hangs does not cost the probe's
+/// wait on every chat start, and one that was only slow (under load) is asked again soon.
+const PROBE_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// `claude --version`, cached per (path, size, mtime). Blocks up to 5 s: blocking thread only.
 pub fn probe_version(spawner: &Spawner, program: &Path) -> Option<String> {
+    probe_version_within(spawner, program, PROBE_TIMEOUT, PROBE_RETRY_AFTER)
+}
+
+/// [`probe_version`] with its limits. An answer is cached for good; a probe that did not finish
+/// (timed out under load, could not start) only for `retry_after`, then it is asked again, never
+/// remembered as "no version" for the run (that would keep the shell gate's hook off, since a CLI
+/// of unknown version is not asked for it, `can_run_hook`).
+fn probe_version_within(
+    spawner: &Spawner,
+    program: &Path,
+    timeout: Duration,
+    retry_after: Duration,
+) -> Option<String> {
     let key = std::fs::metadata(program)
         .ok()
         .and_then(|m| Some((program.to_path_buf(), m.len(), m.modified().ok()?)));
     if let Some(k) = &key {
-        if let Some(v) = PROBES.lock().as_ref().and_then(|m| m.get(k)) {
-            return v.clone();
+        match PROBES.lock().as_ref().and_then(|m| m.get(k)) {
+            Some(Probed::Answered(v)) => return v.clone(),
+            Some(Probed::Unfinished(at)) if at.elapsed() < retry_after => return None,
+            _ => {}
         }
     }
-    let version = run_version(spawner, program);
+    let probed = match probe_capture(spawner, program, &["--version"], timeout) {
+        Some((ok, out)) => Probed::Answered(ok.then(|| parse_version(&out)).flatten()),
+        None => Probed::Unfinished(Instant::now()),
+    };
     log::info!(
         target: "agent",
-        "agent: version probe finished (version known: {})",
-        version.is_some()
+        "agent: version probe {}",
+        match &probed {
+            Probed::Answered(v) => format!("finished (version known: {})", v.is_some()),
+            Probed::Unfinished(_) => "did not finish; asked again later".into(),
+        }
     );
     if let Some(k) = key {
         PROBES
             .lock()
             .get_or_insert_with(HashMap::new)
-            .insert(k, version.clone());
+            .insert(k, probed.clone());
     }
-    version
+    match probed {
+        Probed::Answered(v) => v,
+        Probed::Unfinished(_) => None,
+    }
 }
 
 /// Run `program args...` with the filtered environment (`env::current`) in `cwd`, optional
@@ -283,11 +323,6 @@ fn probe_capture(
         timeout,
         16 * 1024,
     )
-}
-
-fn run_version(spawner: &Spawner, program: &Path) -> Option<String> {
-    let (ok, out) = probe_capture(spawner, program, &["--version"], PROBE_TIMEOUT)?;
-    ok.then(|| parse_version(&out)).flatten()
 }
 
 const AUTH_TTL: Duration = Duration::from_secs(10);
@@ -602,6 +637,46 @@ mod tests {
         let broken = d.path().join("broken");
         exe(&broken, "#!/bin/sh\nexit 1\n");
         assert_eq!(probe_version(&Spawner::detached(), &broken), None);
+    }
+
+    /// A probe that did not finish in time is not remembered as "no version" for the run: it
+    /// stands for its retry window (a CLI that always hangs costs one wait, not one per chat), then
+    /// the next probe asks again. Wide margins: a 3 s sleep against a 1 s limit, a 30 s limit for
+    /// the answer.
+    #[test]
+    fn a_probe_that_timed_out_stands_for_its_window_then_is_asked_again() {
+        let d = tempfile::tempdir().unwrap();
+        let fake = d.path().join("claude");
+        let slow = d.path().join("slow");
+        std::fs::write(&slow, "").unwrap();
+        exe(
+            &fake,
+            &format!(
+                "#!/bin/sh\n[ -e '{}' ] && sleep 3\n[ \"$1\" = \"--version\" ] && echo '2.1.335 (Claude Code)'\n",
+                slow.display()
+            ),
+        );
+        let sp = Spawner::detached();
+        let (short, long) = (Duration::from_secs(1), Duration::from_secs(30));
+        assert_eq!(
+            probe_version_within(&sp, &fake, short, Duration::from_secs(600)),
+            None
+        );
+        std::fs::remove_file(&slow).unwrap();
+        // inside the window: not asked again, even though it would answer now
+        assert_eq!(
+            probe_version_within(&sp, &fake, long, Duration::from_secs(600)),
+            None
+        );
+        // past it: asked again, and the answer is kept
+        assert_eq!(
+            probe_version_within(&sp, &fake, long, Duration::ZERO).as_deref(),
+            Some("2.1.335")
+        );
+        assert_eq!(
+            probe_version_within(&sp, &fake, long, Duration::from_secs(600)).as_deref(),
+            Some("2.1.335")
+        );
     }
 
     #[test]

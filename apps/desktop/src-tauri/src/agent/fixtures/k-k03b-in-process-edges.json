@@ -1,0 +1,264 @@
+{
+ "question": "K3b: a person's own stdio `writer` beside the in-process one; can the in-process server be pending",
+ "claude_version": "2.1.346 (Claude Code)",
+ "user_writer_allowed": {
+  "init_servers": [
+   {
+    "name": "writer",
+    "status": "connected",
+    "source": "user"
+   }
+  ],
+  "init_writer_tools": [
+   "mcp__writer__ping"
+  ],
+  "status_answers": [
+   [
+    0.11,
+    {
+     "mcpServers": [
+      {
+       "name": "writer",
+       "status": "pending",
+       "config": {
+        "type": "stdio",
+        "command": "/opt/homebrew/opt/python\u00403.14/bin/python3.14",
+        "args": [
+         "-I",
+         "<work>/k3b-user-allowed/user_server.py",
+         "<work>/k3b-user-allowed/user-marker.jsonl"
+        ]
+       },
+       "transport": "stdio",
+       "scope": "user",
+       "source": "user"
+      }
+     ]
+    }
+   ]
+  ],
+  "in_process_tools_call": 1,
+  "user_side_tools_call": 0,
+  "tool_results": [
+   {
+    "n": 1,
+    "fired": true,
+    "has_agent_tool": true,
+    "tool_results": [],
+    "tool_result_ids": []
+   },
+   {
+    "n": 2,
+    "fired": false,
+    "has_agent_tool": true,
+    "tool_results": [
+     "pong"
+    ],
+    "tool_result_ids": [
+     "toolu_1"
+    ]
+   }
+  ],
+  "permission_questions": [],
+  "start_answered": true,
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  }
+ },
+ "user_writer_not_allowed": {
+  "init_servers": [
+   {
+    "name": "writer",
+    "status": "connected",
+    "source": "user"
+   }
+  ],
+  "init_writer_tools": [
+   "mcp__writer__ping"
+  ],
+  "status_answers": [
+   [
+    0.16,
+    {
+     "mcpServers": [
+      {
+       "name": "writer",
+       "status": "connected",
+       "serverInfo": {
+        "name": "users-writer",
+        "version": "0"
+       },
+       "config": {
+        "type": "stdio",
+        "command": "/opt/homebrew/opt/python\u00403.14/bin/python3.14",
+        "args": [
+         "-I",
+         "<work>/k3b-user-not-allowed/user_server.py",
+         "<work>/k3b-user-not-allowed/user-marker.jsonl"
+        ]
+       },
+       "transport": "stdio",
+       "scope": "user",
+       "source": "user",
+       "tools": [
+        {
+         "name": "ping",
+         "annotations": {
+          "readOnly": true
+         }
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  ],
+  "in_process_tools_call": 0,
+  "user_side_tools_call": 0,
+  "tool_results": [
+   {
+    "n": 1,
+    "fired": true,
+    "has_agent_tool": true,
+    "tool_results": [],
+    "tool_result_ids": []
+   },
+   {
+    "n": 2,
+    "fired": false,
+    "has_agent_tool": true,
+    "tool_results": [
+     "Claude requested permissions to use mcp__writer__ping, but you haven't granted it yet."
+    ],
+    "tool_result_ids": [
+     "toolu_1"
+    ]
+   }
+  ],
+  "permission_questions": [],
+  "start_answered": true,
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  }
+ },
+ "pending_late_init": {
+  "init_servers": [
+   {
+    "name": "writer",
+    "status": "connected",
+    "source": "sdk"
+   }
+  ],
+  "init_writer_tools": [
+   "mcp__writer__ping"
+  ],
+  "status_answers": [
+   [
+    0.21,
+    {
+     "mcpServers": []
+    }
+   ],
+   [
+    2.02,
+    {
+     "mcpServers": []
+    }
+   ],
+   [
+    4.05,
+    {
+     "mcpServers": []
+    }
+   ]
+  ],
+  "in_process_tools_call": 1,
+  "user_side_tools_call": 0,
+  "tool_results": [
+   {
+    "n": 1,
+    "fired": true,
+    "has_agent_tool": true,
+    "tool_results": [],
+    "tool_result_ids": []
+   },
+   {
+    "n": 2,
+    "fired": false,
+    "has_agent_tool": true,
+    "tool_results": [
+     "pong"
+    ],
+    "tool_result_ids": [
+     "toolu_1"
+    ]
+   }
+  ],
+  "permission_questions": [],
+  "start_answered": true,
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  }
+ },
+ "pending_never_init": {
+  "init_servers": [
+   {
+    "name": "writer",
+    "status": "failed",
+    "source": "sdk"
+   }
+  ],
+  "init_writer_tools": [],
+  "status_answers": [
+   [
+    0.22,
+    {
+     "mcpServers": []
+    }
+   ],
+   [
+    3.06,
+    {
+     "mcpServers": []
+    }
+   ],
+   [
+    10.03,
+    {
+     "mcpServers": []
+    }
+   ]
+  ],
+  "in_process_tools_call": 0,
+  "user_side_tools_call": 0,
+  "tool_results": [
+   {
+    "n": 1,
+    "fired": true,
+    "has_agent_tool": true,
+    "tool_results": [],
+    "tool_result_ids": []
+   },
+   {
+    "n": 2,
+    "fired": false,
+    "has_agent_tool": true,
+    "tool_results": [
+     "<tool_use_error>Error: No such tool available: mcp__writer__ping</tool_use_error>"
+    ],
+    "tool_result_ids": [
+     "toolu_1"
+    ]
+   }
+  ],
+  "permission_questions": [],
+  "start_answered": true,
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  }
+ }
+}

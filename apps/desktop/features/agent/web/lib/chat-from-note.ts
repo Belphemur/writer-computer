@@ -27,6 +27,8 @@ function toolBlocks(m: ChatNoteMessage): ToolBlock[] {
     output: null,
     truncated: false,
     permission: null,
+    // the note is a file a person can edit: only the shape written is read
+    ...(t.foreign === true ? { foreign: true as const } : {}),
     ...(t.ask
       ? {
           question: {

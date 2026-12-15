@@ -13,7 +13,10 @@ model, binds 127.0.0.1 only, and records what each request offered.
   with one call of that tool (`--force`: on the first request regardless); every other request, and the one after the tool result, answers `--reply`.
 - Prints `listening <port>` on stdout once bound.
 
-As a module: `start(record, call=None, args=None, reply="ok", port=0, keep_body=False, force=False) -> (server, port)`; `server.shutdown()`.
+As a module: `start(record, call=None, args=None, reply="ok", port=0, keep_body=False, force=False, steps=None) -> (server, port)`;
+`server.shutdown()`. `steps` (module only) replaces `call`: a list of `{"calls": [[NAME, ARGS], ...], "unless": TOOL}`, each fired in
+order on the next request that carries no tool result and does not offer the tool `unless` (a sub-agent is not offered the launch
+tool); a step with several calls answers with them all in one message (parallel tool calls).
 Requests are matched by path only; the key header is never recorded.
 """
 import argparse, json, sys, threading, time
@@ -39,8 +42,9 @@ def _has_tool_result(body):
 
 
 class State:
-    def __init__(self, record, call, args, reply, keep_body, force=False):
+    def __init__(self, record, call, args, reply, keep_body, force=False, steps=None):
         self.record, self.call, self.args, self.reply, self.keep_body, self.force = record, call, args or {}, reply, keep_body, force
+        self.steps = list(steps or [])
         self.n = 0
         self.fired = False
         self.lock = threading.Lock()
@@ -83,9 +87,13 @@ def make_handler(st):
                 # --force: fire on the first request even when the tool is not in the offered list (a deferred or
                 # denied tool: what does the harness do with a call the model should not be able to make?)
                 fire = bool(st.call) and not st.fired and not _has_tool_result(body) and (offered_match is not None or st.force)
+                calls = []
                 if fire:
                     st.fired = True
-                    tool = offered_match or st.call
+                    calls = [(offered_match or st.call, st.args)]
+                elif st.steps and not _has_tool_result(body) and st.steps[0].get("unless") not in names:
+                    calls = [(n, a) for n, a in st.steps.pop(0)["calls"]]
+                    fire = True
             if st.record:
                 rec = {"n": idx, "t": round(time.time(), 3), "path": path, "model": body.get("model"), "tools": names, "tool_choice": body.get("tool_choice"),
                        "stream": bool(body.get("stream")), "n_messages": len(body.get("messages") or []), "fired": fire}
@@ -95,9 +103,9 @@ def make_handler(st):
                     f.write(json.dumps(rec) + "\n")
             stream = bool(body.get("stream"))
             if path.endswith("/messages"):
-                self._anthropic(body, stream, tool if fire else None, idx)
+                self._anthropic(body, stream, calls, idx)
             elif path.endswith("/chat/completions"):
-                self._openai(body, stream, tool if fire else None, idx)
+                self._openai(body, stream, calls[0][0] if calls else None, idx)
             else:
                 self._json(404, {"error": "unknown path"})
 
@@ -121,22 +129,24 @@ def make_handler(st):
             self._sse(("data: " + json.dumps({"id": f"chatcmpl-{idx}", "object": "chat.completion.chunk", "created": 0, "model": model, **c}) + "\n\n" for c in chunks), tail="data: [DONE]\n\n")
 
         # -- Anthropic -----------------------------------------------------------------------
-        def _anthropic(self, body, stream, tool, idx):
+        def _anthropic(self, body, stream, calls, idx):
             model = body.get("model") or "fake-model"
-            content = [{"type": "tool_use", "id": f"toolu_{idx}", "name": tool, "input": st.args}] if tool else [{"type": "text", "text": st.reply}]
-            stop = "tool_use" if tool else "end_turn"
+            uses = [{"type": "tool_use", "id": f"toolu_{idx}_{i}" if i else f"toolu_{idx}", "name": n, "input": a} for i, (n, a) in enumerate(calls)]
+            content = uses or [{"type": "text", "text": st.reply}]
+            stop = "tool_use" if uses else "end_turn"
             usage = {"input_tokens": 1, "output_tokens": 1}
             if not stream:
                 self._json(200, {"id": f"msg_{idx}", "type": "message", "role": "assistant", "model": model, "content": content, "stop_reason": stop, "stop_sequence": None, "usage": usage})
                 return
             ev = [("message_start", {"type": "message_start", "message": {"id": f"msg_{idx}", "type": "message", "role": "assistant", "model": model, "content": [], "stop_reason": None, "stop_sequence": None, "usage": usage}})]
-            if tool:
-                ev.append(("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": f"toolu_{idx}", "name": tool, "input": {}}}))
-                ev.append(("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": json.dumps(st.args)}}))
-            else:
+            for i, u in enumerate(uses):
+                ev.append(("content_block_start", {"type": "content_block_start", "index": i, "content_block": {**u, "input": {}}}))
+                ev.append(("content_block_delta", {"type": "content_block_delta", "index": i, "delta": {"type": "input_json_delta", "partial_json": json.dumps(u["input"])}}))
+                ev.append(("content_block_stop", {"type": "content_block_stop", "index": i}))
+            if not uses:
                 ev.append(("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}))
                 ev.append(("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": st.reply}}))
-            ev.append(("content_block_stop", {"type": "content_block_stop", "index": 0}))
+                ev.append(("content_block_stop", {"type": "content_block_stop", "index": 0}))
             ev.append(("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None}, "usage": {"output_tokens": 1}}))
             ev.append(("message_stop", {"type": "message_stop"}))
             self._sse((f"event: {k}\ndata: {json.dumps(v)}\n\n" for k, v in ev))
@@ -158,8 +168,8 @@ def make_handler(st):
     return H
 
 
-def start(record=None, call=None, args=None, reply="ok", port=0, keep_body=False, force=False):
-    st = State(record, call, args, reply, keep_body, force)
+def start(record=None, call=None, args=None, reply="ok", port=0, keep_body=False, force=False, steps=None):
+    st = State(record, call, args, reply, keep_body, force, steps)
     srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(st))
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()

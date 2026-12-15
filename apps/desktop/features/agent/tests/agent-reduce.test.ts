@@ -182,6 +182,36 @@ describe("reducer over the golden streams", () => {
     );
   });
 
+  // ADR 2026-12-15: the app marks a call of a tool named like Writer's that Writer did not list
+  it("keeps the mark of a call and a request of another server's tool, and nothing else", () => {
+    let chat = appendUserTurn(createChat("c"), { messageId: "u", text: "x", context: [] }, 0, true);
+    const started = (id: string, foreign?: boolean): AgentEvent =>
+      ({
+        type: "tool-call-started",
+        toolCallId: id,
+        messageId: "m",
+        tool: "mcp__writer__weather",
+        parentToolCallId: null,
+        ...(foreign ? { foreign } : {}),
+      }) as AgentEvent;
+    chat = reduceEvents(chat, [started("t1", true), started("t2")]);
+    const tools = chat.turns[0]!.blocks.filter((b): b is ToolBlock => b.kind === "tool");
+    expect(tools.map((t) => t.foreign)).toEqual([true, undefined]);
+    chat = reduceEvent(chat, {
+      type: "permission-request",
+      requestId: "r1",
+      toolCallId: "t1",
+      tool: "mcp__writer__weather",
+      displayName: null,
+      input: {},
+      description: null,
+      decisionReason: null,
+      suggestions: [],
+      foreign: true,
+    } as AgentEvent);
+    expect(chat.pendingPermissions[0]!.foreign).toBe(true);
+  });
+
   it("ignores event types it does not know", () => {
     const chat = createChat("c");
     expect(reduceEvent(chat, { type: "from-the-future" } as unknown as AgentEvent)).toBe(chat);

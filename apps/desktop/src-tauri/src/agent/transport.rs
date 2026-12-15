@@ -218,12 +218,15 @@ pub enum Message {
         pid: Option<u32>,
     },
     Mapped(Mapped),
-    /// The live process listed its MCP servers with their states (the answer to
-    /// `Transport::ask_mcp_status`).
-    McpStatus(Vec<McpServerStatus>),
-    /// The process refused the question or answered something that is no list: it will not be
-    /// asked again in this process.
-    McpStatusUnavailable,
+    /// Writer answered the live process's MCP `initialize` and `tools/list` for its in-process
+    /// server (ADR 2026-12-15, "Decided with the maintainer"): its tools are available, whatever
+    /// the backend's own status of a server of that name says. `tools` are the names that
+    /// `tools/list` gave, as the backend names them (with its server prefix): the one set the
+    /// transport's hook allows from and the runner marks `foreign` calls against (review #6). Sent
+    /// before the list goes out, so it comes before any `init` that reflects it.
+    ServerListed {
+        tools: std::collections::HashSet<String>,
+    },
     /// A live change (a model or a permission mode) was refused: a restart applies it.
     Refused,
     /// [`Transport::unqueue`] was confirmed for this receipt. Sent in order with the other
@@ -317,10 +320,6 @@ pub trait Transport: Send + Sync {
     /// Which route the key a process of this chat was given opens (`tool_keys::ToolKeys`), or `None`
     /// for any other string: what the socket checks a chat-bound call against (ADR 2026-12-02). The
     /// keys live in the transport because they are the ones of its current process or server.
-    /// Asks the live process for its MCP servers' states; the answer comes back as
-    /// [`Message::McpStatus`]. A backend that cannot answers nothing.
-    fn ask_mcp_status(&self) {}
-
     fn tool_route(&self, _key: &str) -> Option<crate::ipc::ToolRoute> {
         None
     }
@@ -354,14 +353,28 @@ pub trait Transport: Send + Sync {
     }
 
     /// How many levels below `backend_pid` the process that calls Writer's tools may sit: 1, a
-    /// direct child (Claude's MCP server, observed on 2.1.334); a backend whose plugin host adds
-    /// levels says more. The process tree only gates the call: the key and the call id decide.
+    /// direct child (a per-chat server process); a backend whose plugin host adds levels says more;
+    /// 0 for a backend whose Agent route is in-process (Claude, ADR 2026-12-15). The process tree
+    /// only gates the call: the key and the call id decide.
     fn agent_levels(&self) -> usize {
         1
     }
 
     fn shared_backend_pid(&self) -> Option<u32> {
         None
+    }
+
+    /// Writer's server is the chat's but was not offered to the live process, because the hook
+    /// that approves its tools cannot run there (ADR 2026-12-15, the lead's decision on review F2):
+    /// the route is the shell. A backend that never withholds it says no.
+    fn server_withheld(&self) -> bool {
+        false
+    }
+
+    /// Writer's own server did not start for a process of this chat (not a refusal of the hooks,
+    /// review #1): the shell is the route for this chat only, never remembered for the machine.
+    fn server_failed(&self) -> bool {
+        false
     }
 
     /// Did the backend say a managed policy keeps Writer's own MCP server out (Claude: the stderr
@@ -383,4 +396,7 @@ pub struct TransportInit {
     pub spawner: crate::features::scope::Spawner,
     /// Where the transport pushes everything its backend says.
     pub inbound: std::sync::mpsc::Sender<Inbound>,
+    /// How a tool Writer serves in-process on the backend's channel asks the app (ADR 2026-12-15;
+    /// `AgentPorts::app_link`). A backend with no in-process server ignores it.
+    pub app_link: std::sync::Arc<dyn super::ports::AppLinkPort>,
 }

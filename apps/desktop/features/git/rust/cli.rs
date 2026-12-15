@@ -10,7 +10,6 @@ use crate::cli::format::json_pretty;
 use crate::cli::registry::{cmd, p, CommandSpec, NO_FLAGS, PATH};
 use crate::cli::{CliError, Ctx};
 use crate::config;
-use crate::features::scope::Spawner;
 use crate::git::history::{self, Against, FileDiff};
 use crate::git::sync as engine;
 use crate::git::transport::{Exec, Helper};
@@ -173,7 +172,7 @@ fn lfs_setting(ctx: &Ctx) -> Result<(git::Lfs, Option<bool>), CliError> {
     let cfg = super::runtime::Config::from_lookup(|k| config::read_global_value(&data_dir, k));
     let probe = cfg
         .lfs_on
-        .then(|| Exec::new(Spawner::detached()).lfs_installed());
+        .then(|| Exec::new(ctx.env.spawner()).lfs_installed());
     Ok((
         git::Lfs::from_settings(cfg.lfs_on, cfg.lfs_threshold_mb, probe == Some(true)),
         probe,
@@ -181,8 +180,8 @@ fn lfs_setting(ctx: &Ctx) -> Result<(git::Lfs, Option<bool>), CliError> {
 }
 
 /// `git lfs install --local` before a commit or sync, its failure said, never ignored.
-fn install_lfs(root: &std::path::Path, lfs: git::Lfs, out: &mut String) {
-    if let Err(e) = git::ensure_lfs(&Exec::new(Spawner::detached()), root, lfs) {
+fn install_lfs(ctx: &Ctx, root: &std::path::Path, lfs: git::Lfs, out: &mut String) {
+    if let Err(e) = git::ensure_lfs(&Exec::new(ctx.env.spawner()), root, lfs) {
         out.push_str(&format!("warning: large files: {}\n", e.line));
     }
 }
@@ -396,8 +395,20 @@ fn commit_cmd(ctx: &Ctx, _args: &Args, _: &CommandSpec) -> Result<String, CliErr
     let dev = device::name();
     let (lfs, _) = lfs_setting(ctx)?;
     let mut out = String::new();
-    install_lfs(root, lfs, &mut out);
-    match git::commit_user(root, &template, &git::template_ctx(&dev), &dev, lfs).map_err(fail)? {
+    install_lfs(ctx, root, lfs, &mut out);
+    // git's children (the signer) start on the caller's scope
+    let exec = Exec::new(ctx.env.spawner());
+    let committed = git::commit_user_with(
+        root,
+        &template,
+        &git::template_ctx(&dev),
+        &dev,
+        lfs,
+        git::ChatNotes::Commit,
+        Some(&exec),
+    )
+    .map_err(fail)?;
+    match committed {
         Some(id) => out.push_str(&format!("committed {}\n", &id[..id.len().min(8)])),
         None => out.push_str("nothing to commit\n"),
     }
@@ -411,7 +422,8 @@ fn repo_of(ctx: &Ctx) -> Result<(std::path::PathBuf, git::Repo), CliError> {
     }
     let repo = git::Repo::open_with(&root, lfs_setting(ctx)?.0)
         .map_err(fail)?
-        .ok_or_else(not_set_up)?;
+        .ok_or_else(not_set_up)?
+        .with_exec(Exec::new(ctx.env.spawner()));
     Ok((root, repo))
 }
 
@@ -558,7 +570,8 @@ fn resolve_cmd(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliErr
                 None => Ok(format!("resolved {rel}\n")),
             };
         }
-        Ok(_) | Err(CliError::NotRunning) => {}
+        Ok(_) | Err(CliError::NotRunning) if !ctx.env.in_app() => {}
+        Ok(_) | Err(CliError::NotRunning) => return Err(CliError::fail(NOT_OPEN_IN_APP)),
         Err(e) => return Err(e),
     }
     let side = resolve::Take::parse(take).expect("checked above");
@@ -592,11 +605,17 @@ fn sync_cmd(ctx: &Ctx, _args: &Args, _: &CommandSpec) -> Result<String, CliError
             }
             return Ok(sync_line(&v));
         }
-        Ok(_) | Err(CliError::NotRunning) => {}
+        // the headless run is for a `writer` process of its own: inside the app it would harden
+        // the app's process and run outside the feature's scheduler
+        Ok(_) | Err(CliError::NotRunning) if !ctx.env.in_app() => {}
+        Ok(_) | Err(CliError::NotRunning) => return Err(CliError::fail(NOT_OPEN_IN_APP)),
         Err(e) => return Err(e),
     }
     headless_sync(ctx, &root)
 }
+
+/// What a tool served inside the app says when the vault's history is not the app's to run now.
+const NOT_OPEN_IN_APP: &str = "Writer's version history is not running for this vault";
 
 /// A headless sync runs with the user's own git setup only. When the remote is reached over
 /// https and Writer holds a login for it (a saved token, or a forge CLI source) the sync needs
@@ -613,6 +632,10 @@ fn headless_login_check(
 }
 
 fn headless_sync(ctx: &Ctx, root: &std::path::Path) -> Result<String, CliError> {
+    // the one place this is checked again: what follows changes the whole process
+    if ctx.env.in_app() {
+        return Err(CliError::fail(NOT_OPEN_IN_APP));
+    }
     let data_dir = ctx.env.data_dir()?;
     let template = config::read_global_value(&data_dir, "git.commit-message")
         .and_then(|v| v.as_str().map(str::to_owned))
@@ -620,7 +643,7 @@ fn headless_sync(ctx: &Ctx, root: &std::path::Path) -> Result<String, CliError> 
     let dev = device::name();
     let (lfs, _) = lfs_setting(ctx)?;
     let mut out = String::new();
-    install_lfs(root, lfs, &mut out);
+    install_lfs(ctx, root, lfs, &mut out);
     let committed =
         git::commit_user(root, &template, &git::template_ctx(&dev), &dev, lfs).map_err(fail)?;
     if let Some(id) = &committed {
@@ -637,7 +660,7 @@ fn headless_sync(ctx: &Ctx, root: &std::path::Path) -> Result<String, CliError> 
     crate::git::vouch::harden_process();
     // the headless CLI never vouches (it takes the caller's environment and `git`): a sync that
     // needs Writer's login is the app's to run
-    let exec = Exec::new(Spawner::detached()).without_vouch();
+    let exec = Exec::new(ctx.env.spawner()).without_vouch();
     let service =
         crate::plugin_secrets::PluginSecrets::service_name(crate::index::paths::RELEASE_IDENTIFIER);
     // only whether the token is set, never its value
@@ -693,6 +716,7 @@ fn headless_sync(ctx: &Ctx, root: &std::path::Path) -> Result<String, CliError> 
 #[cfg(test)]
 mod login_tests {
     use super::*;
+    use crate::features::scope::Spawner;
 
     fn repo_with_remote(url: &str) -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();
@@ -728,5 +752,88 @@ mod login_tests {
         assert!(headless_login_check(&root, "svc".into(), false).is_ok());
         let ssh = repo_with_remote("git@example.invalid:o/r.git");
         assert!(headless_login_check(&ssh.path().join("v"), "svc".into(), true).is_ok());
+    }
+
+    /// ADR 2026-12-15, review fix 5: a feature's command that panics inside the app answers a
+    /// contained tool error and is reported once against that feature.
+    #[test]
+    fn an_in_app_feature_command_that_panics_is_contained_and_reported_against_its_feature() {
+        if !crate::git::sync::tests::have_git() {
+            return;
+        }
+        #[derive(Default)]
+        struct Panics(std::sync::Mutex<Vec<Option<&'static str>>>);
+        impl crate::cli::AppLink for Panics {
+            fn call(
+                &self,
+                _: &crate::cli::Env,
+                _: &str,
+                _: Option<&std::path::Path>,
+                _: Map<String, serde_json::Value>,
+            ) -> Result<serde_json::Value, crate::ipc::client::ClientError> {
+                panic!("the app's side of the command fails");
+            }
+            fn command_panicked(&self, feature: Option<&'static str>) {
+                self.0.lock().unwrap().push(feature);
+            }
+        }
+        let tmp = repo_with_remote("git@example.invalid:o/r.git");
+        let root = tmp.path().join("v");
+        crate::git::ignore::ensure(&root).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let link = std::sync::Arc::new(Panics::default());
+        let env = crate::cli::Env::for_chat(
+            data.path().to_path_buf(),
+            "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+            Spawner::refusing(),
+            link.clone(),
+        );
+        let call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"git_sync","arguments":{}}});
+        let reply =
+            crate::cli::mcp::handle_in_band(&call, &root, &env, &root.to_string_lossy()).unwrap();
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(
+            reply["result"]["content"][0]["text"],
+            crate::cli::mcp::CONTAINED
+        );
+        assert_eq!(*link.0.lock().unwrap(), [Some("git")]);
+    }
+
+    /// ADR 2026-12-15, review fix 1: inside the app a sync is the app's answer or an error, never
+    /// the headless run (it would harden the app's process and run outside the scheduler).
+    #[test]
+    fn an_in_app_sync_the_app_does_not_run_is_an_error_never_a_headless_run() {
+        if !crate::git::sync::tests::have_git() {
+            return;
+        }
+        struct NotOpen;
+        impl crate::cli::AppLink for NotOpen {
+            fn call(
+                &self,
+                _: &crate::cli::Env,
+                _: &str,
+                _: Option<&std::path::Path>,
+                _: Map<String, serde_json::Value>,
+            ) -> Result<serde_json::Value, crate::ipc::client::ClientError> {
+                Ok(json!({"open": false}))
+            }
+        }
+        let tmp = repo_with_remote("git@example.invalid:o/r.git");
+        let root = tmp.path().join("v");
+        crate::git::ignore::ensure(&root).unwrap();
+        assert!(git::is_set_up(&root));
+        let data = tempfile::tempdir().unwrap();
+        let env = crate::cli::Env::for_chat(
+            data.path().to_path_buf(),
+            "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+            Spawner::refusing(),
+            std::sync::Arc::new(NotOpen),
+        );
+        let argv = vec![format!("vault={}", root.display()), "git:sync".to_string()];
+        let inv = crate::cli::args::parse(&argv).unwrap();
+        let out = crate::cli::execute_invocation(&inv, &root, &env);
+        assert_ne!(out.code, crate::cli::EXIT_OK);
+        assert!(out.stderr.contains(NOT_OPEN_IN_APP), "{}", out.stderr);
     }
 }

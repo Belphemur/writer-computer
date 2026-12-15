@@ -1,11 +1,16 @@
-//! The commands that talk to the running app over the local socket (`ipc/`, ADR 2026-11-18,
-//! spec "Talking to the running app"): `status`, `open`, `reveal`, `active`. The rest of the CLI
-//! works headless on the files; these need Writer to be running and say so
-//! (`CliError::NotRunning`, exit code 4) when it is not. `open --launch` starts the app first.
+//! The commands that talk to the running app (`ipc/`, ADR 2026-11-18, spec "Talking to the
+//! running app"): `status`, `open`, `reveal`, `active`, and [`send`], the one way any handler
+//! (a feature's too) asks the app. The rest of the CLI works headless on the files; these need
+//! Writer to be running and say so (`CliError::NotRunning`, exit code 4) when it is not. `open
+//! --launch` starts the app first.
+//!
+//! How a request reaches the app is the [`AppLink`] port of `Env` (ADR 2026-12-15): the socket
+//! client in the `writer` binary ([`SocketLink`]), a direct dispatcher inside the app for the tools
+//! it serves to a chat in-process (`ipc::server::DirectLink`).
 
 use super::args::Args;
 use super::registry::CommandSpec;
-use super::{CliError, Ctx};
+use super::{CliError, Ctx, Env};
 use crate::ipc::client::{self, ClientError};
 use crate::ipc::registry::client_timeout;
 use serde_json::{json, Map, Value};
@@ -24,20 +29,53 @@ pub(crate) fn map_error(e: ClientError) -> CliError {
     }
 }
 
-/// One request to the app for `cmd`. The vault is the one the CLI resolved (`vault=` or the working
-/// directory); `None` for a command that works without one.
+/// How a request of the CLI reaches the running app: one port, two implementations (ADR
+/// 2026-12-15). Blocking: a handler runs on a thread of its own, never an async worker.
+pub trait AppLink: Send + Sync {
+    /// One request for the socket command `cmd`, with the vault the CLI resolved.
+    fn call(
+        &self,
+        env: &Env,
+        cmd: &str,
+        vault: Option<&Path>,
+        args: Map<String, Value>,
+    ) -> Result<Value, ClientError>;
+
+    /// A tool's handler panicked inside the app: reported against the feature of its command
+    /// (`None`: core), the way the socket reports a feature command that panics (ADR 2026-11-17).
+    /// Nothing to report from the `writer` binary, whose panic ends its own process.
+    fn command_panicked(&self, _feature: Option<&'static str>) {}
+}
+
+/// The `writer` binary's link: the local socket of the running app (`ipc::client`).
+pub struct SocketLink;
+
+impl AppLink for SocketLink {
+    fn call(
+        &self,
+        env: &Env,
+        cmd: &str,
+        vault: Option<&Path>,
+        args: Map<String, Value>,
+    ) -> Result<Value, ClientError> {
+        let dir = env
+            .data_dir()
+            .map_err(|_| ClientError::Protocol("no app data directory".into()))?;
+        let vault = vault.map(|v| v.to_string_lossy().into_owned());
+        client::call(&dir, cmd, vault.as_deref(), &args, client_timeout(cmd))
+    }
+}
+
+/// One request to the app for `cmd`, through the environment's [`AppLink`]. The vault is the one
+/// the CLI resolved (`vault=` or the working directory); `None` for a command that works without
+/// one.
 pub(crate) fn send(
     ctx: &Ctx,
     cmd: &str,
     vault: Option<&Path>,
     args: Map<String, Value>,
 ) -> Result<Value, ClientError> {
-    let dir = ctx
-        .env
-        .data_dir()
-        .map_err(|_| ClientError::Protocol("no app data directory".into()))?;
-    let vault = vault.map(|v| v.to_string_lossy().into_owned());
-    client::call(&dir, cmd, vault.as_deref(), &args, client_timeout(cmd))
+    ctx.env.app.call(ctx.env, cmd, vault, args)
 }
 
 /// One request to the running app for a feature's socket command (`Feature::ipc_commands`):

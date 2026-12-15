@@ -182,7 +182,7 @@ export function withCardWaits(chat: Chat, rows: readonly CardWaitRow[]): Chat {
 /** The command of Writer's server a tool row is: by its tool name (MCP, the plugin), else by the
  *  bare `writer <command>` the backend read from a shell call. */
 const commandOf = (b: ToolBlock): string | undefined =>
-  writerCommandOf(b.tool) ?? b.writerCommand?.command;
+  writerCommandOf(b) ?? b.writerCommand?.command;
 
 /** The still-working tool rows of the last turn, newest first. */
 const workingCalls = (chat: Chat): ToolBlock[] => {
@@ -209,7 +209,7 @@ function callFor(
   const tools = blocks.filter((b): b is ToolBlock => b.kind === "tool");
   if (toolCallId) return tools.find((b) => b.id === toolCallId);
   const working = workingCalls(chat);
-  return working.find(isIt) ?? working.find((b) => writerCommandOf(b.tool) === undefined);
+  return working.find(isIt) ?? working.find((b) => writerCommandOf(b) === undefined);
 }
 
 function patchTool(chat: Chat, toolCallId: string, fn: (b: ToolBlock) => ToolBlock): Chat {
@@ -529,6 +529,7 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
         id: event.toolCallId,
         messageId: event.messageId,
         tool: event.tool,
+        ...(event.foreign ? { foreign: true as const } : {}),
         parentToolCallId: event.parentToolCallId ?? null,
         inputText: "",
         input: undefined,
@@ -641,6 +642,7 @@ function foldEvent(chat: Chat, event: AgentEvent, now: number, lines?: LineLooku
         // The wire type is `unknown[]` (opaque, as the CLI sent it); the view types what the label reads.
         suggestions: event.suggestions as PermissionSuggestion[],
         by: event.by,
+        ...(event.foreign ? { foreign: true as const } : {}),
       };
       let next = inTurn(active(chat), now, (t) => t);
       if (event.toolCallId)

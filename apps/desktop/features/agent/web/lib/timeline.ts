@@ -57,7 +57,7 @@ export function segmentTurn(turn: Turn): Segment[] {
 }
 
 export function groupHeader(blocks: readonly Block[], running: boolean): string {
-  const tools = blocks.filter((b): b is ToolBlock => b.kind === "tool").map((b) => b.tool);
+  const tools = blocks.filter((b): b is ToolBlock => b.kind === "tool");
   return groupTitle(tools, running);
 }
 

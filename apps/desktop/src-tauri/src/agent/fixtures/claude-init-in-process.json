@@ -1,0 +1,16 @@
+{
+ "type": "system",
+ "subtype": "init",
+ "mcp_servers": [
+  {
+   "name": "writer",
+   "status": "connected",
+   "source": "sdk"
+  }
+ ],
+ "tools": [
+  "mcp__writer__echo",
+  "mcp__writer__ping"
+ ],
+ "claude_version": "2.1.346 (Claude Code)"
+}

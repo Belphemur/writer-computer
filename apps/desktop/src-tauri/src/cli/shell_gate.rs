@@ -44,7 +44,7 @@ fn gate(ctx: &Ctx, args: &Args) -> Result<ShellGate, CliError> {
     // name it, read the way `writer mcp` reads them
     let guidance = data_dir
         .as_deref()
-        .map(|dir| crate::features::agent_guidance(dir, &super::mcp::mcp_finder()))
+        .map(|dir| crate::features::agent_guidance(dir, &super::mcp::mcp_finder(ctx.env)))
         .unwrap_or_default();
     let python = guidance.shell_denied.iter().any(|c| is_gated_pattern(c));
     Ok(ShellGate::new(
