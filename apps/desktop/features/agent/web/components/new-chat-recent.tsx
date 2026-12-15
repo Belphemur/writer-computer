@@ -97,8 +97,7 @@ function Snippet({ hit }: { hit: ContentSearchHit }) {
 function hitTarget(path: string): LinkTarget {
   return {
     kind: "custom",
-    open: (intent) =>
-      void agentChatsService.openChatNote(path, { background: intent === "new-tab-background" }),
+    open: () => void agentChatsService.openChatNote(path),
   };
 }
 

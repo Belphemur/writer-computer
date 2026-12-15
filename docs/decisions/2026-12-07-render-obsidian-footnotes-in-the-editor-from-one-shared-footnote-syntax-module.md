@@ -173,3 +173,5 @@ Footnote text is note text, so a `[[wiki link]]` or `[text](note.md)` inside a d
 
 - Related: callouts ADR [2026-11-16](2026-11-16-callouts-in-editor.md), plugin Markdown ADR [2026-11-13](2026-11-13-render-plugin-markdown-with-marked-and-dompurify.md), link activation ADR [2026-11-17](2026-11-17-open-every-link-like-a-browser-link-through-one-link-activation-module.md), file-name links ADR [2026-11-16](2026-11-16-links-resolve-by-file-name-and-rename-rewrites-links-through-one-rust-function.md), lint ADR [2026-11-19](2026-11-19-lint-markdown-with-rumdl-in-a-built-in-lint-feature.md).
 - Revisit if Obsidian changes its footnote syntax, or if a second surface (export, print, embeds in the editor) needs inline Markdown rendering: that would be the time to decide on one inline renderer for all of them.
+
+Superseded in part by [`2026-12-15-new-tab-link-opens-activate-and-navigate-back-returns-to-the-opener`](2026-12-15-new-tab-link-opens-activate-and-navigate-back-returns-to-the-opener.md) (2026-12-15): middle click and `Cmd`/`Ctrl`+click now open a new tab and show it, instead of a background tab.

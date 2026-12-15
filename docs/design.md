@@ -56,7 +56,7 @@ What exists; do not add a layer.
 
 ## 8. Links
 
-- Every clickable note, file, chat or URL reference behaves like a browser link (middle click and Cmd/Ctrl+click open a new background tab) through `src/lib/link-activation.ts`, never a hand-written `auxclick` or `button === 1`. Enforced by: `tests/link-activation-inventory.test.ts`. Spec: [`SPECs/link-activation-spec.md`](../SPECs/link-activation-spec.md).
+- Every clickable note, file, chat or URL reference behaves like a browser link (middle click and Cmd/Ctrl+click open a new tab and show it; Navigate back returns to the tab the link was in) through `src/lib/link-activation.ts`, never a hand-written `auxclick` or `button === 1`. Enforced by: `tests/link-activation-inventory.test.ts`. Spec: [`SPECs/link-activation-spec.md`](../SPECs/link-activation-spec.md).
 
 ## Checklist for a UI change
 

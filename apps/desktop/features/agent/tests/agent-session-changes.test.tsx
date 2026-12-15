@@ -259,7 +259,7 @@ describe("the changed-notes row and the Session changes tab", () => {
     expect(rows[0]!.textContent).toContain("+2");
   });
 
-  it("opens a note like a browser link: left click here, middle click a background tab", async () => {
+  it("opens a note like a browser link: left click here, middle click a new tab", async () => {
     setChat(chatWith(sc([A])));
     await act(async () => root.render(<Connected />));
     act(() => $("[data-agent-changed-notes] [aria-expanded]")!.click());
@@ -267,7 +267,7 @@ describe("the changed-notes row and the Session changes tab", () => {
     act(() => void dispatchMouse(open, "click", { button: 0 }));
     expect(hoisted.open).toHaveBeenLastCalledWith("Notes/a.md");
     act(() => void dispatchMouse(open, "auxclick", { button: 1 }));
-    expect(hoisted.open).toHaveBeenLastCalledWith("Notes/a.md", "bg");
+    expect(hoisted.open).toHaveBeenLastCalledWith("Notes/a.md", "tab");
   });
 
   it("Diff opens the Session changes tab on that note", async () => {

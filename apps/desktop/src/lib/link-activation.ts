@@ -23,11 +23,13 @@ import {
 } from "@/lib/pending-anchor";
 import { detectPlatform, type Platform } from "@/lib/platform";
 import * as tauri from "@/lib/tauri";
+import { useEditorStore } from "@/stores/editor-store";
 import { useUIStore } from "@/stores/ui-store";
 import { resolveWikiLink, type WikiLinkTarget } from "@/lib/wiki-links";
 
-/** What a gesture asks for: the current tab, a new tab in the background, or a new active tab. */
-export type LinkIntent = "current" | "new-tab-background" | "new-tab-active";
+/** What a gesture asks for: the current tab, or a new tab that is shown right away (every new-tab
+ *  gesture activates its tab; Navigate back on it returns to the tab the link was in). */
+export type LinkIntent = "current" | "new-tab-active";
 
 export type LinkTarget =
   | { kind: "note" | "file"; path: string }
@@ -55,15 +57,14 @@ export function hasPlatformModifier(
 }
 
 function modifierIntent(g: Gesture, platform: Platform): LinkIntent {
-  if (!hasPlatformModifier(g, platform)) return "current";
-  return g.shiftKey ? "new-tab-active" : "new-tab-background";
+  return hasPlatformModifier(g, platform) ? "new-tab-active" : "current";
 }
 
 /** The one gesture table: left click, middle click and Cmd/Ctrl(+Shift)+click; null for any
- *  other button. */
+ *  other button. Middle click and Cmd/Ctrl(+Shift)+click all open a new, active tab. */
 export function linkIntent(g: Gesture, platform: Platform = detectPlatform()): LinkIntent | null {
   const button = g.button ?? 0;
-  if (button === MIDDLE) return "new-tab-background";
+  if (button === MIDDLE) return "new-tab-active";
   if (button !== 0) return null;
   return modifierIntent(g, platform);
 }
@@ -83,38 +84,58 @@ export function keyIntent(
   return e.key === "Enter" ? modifierIntent(e, platform) : null;
 }
 
+export interface OpenPathOptions {
+  /** An explicit "Open in new tab" affordance (a context menu item, a "New tab" button): a fresh
+   *  tab, placed like a link's (`placeNewTab`), never deduped. */
+  fresh?: boolean;
+  /** Not a gesture: the Obsidian plugin API's own `OpenViewState.active: false`
+   *  (`openLinkText(..., newLeaf, { active: false })`, `leaf.openFile(file, { active: false })`),
+   *  its one caller. The new tab is added behind the active one and scrolled into view. */
+  background?: boolean;
+  /** The tab the gesture was made in (`gestureSource`), for an open that waits on a resolve or a
+   *  create first: the new tab goes next to it, and takes the focus only if that tab still has
+   *  it. Default: the active tab when the open runs. */
+  from?: string | null;
+}
+
+/** The tab a gesture is made in: capture it when the gesture happens, before any await, and pass
+ *  it as `from` (`OpenPathOptions`). */
+export function gestureSource(): string | null {
+  return useEditorStore.getState().activeTabId;
+}
+
 /** A note or file path through the editor store's one open path: the current tab navigates in
  *  place; a new-tab gesture goes through the store's link-open action (next-to-source insertion,
- *  no duplicate for an open note, background reveal marked for the strip). `fresh` marks an
- *  explicit "Open in new tab" affordance (a context menu item, a "New tab" button): not a link
- *  gesture, it always creates a fresh tab appended at the end, whatever is open. Returns what the
- *  store did (`undefined` for a current-tab navigation). */
+ *  no duplicate for an open note, the new tab activated and remembering its opener). Returns what
+ *  the store did (`undefined` for a current-tab navigation). */
 export async function openPath(
   path: string,
   intent: LinkIntent,
-  options: { fresh?: boolean } = {},
+  options: OpenPathOptions = {},
 ): Promise<void | LinkOpenOutcome> {
   if (intent === "current") return navigateToFile(path);
+  const from = options.from ?? undefined; // none known: the active tab when the open runs
   if (options.fresh) {
-    await openFileInNewTab(path, { activate: intent === "new-tab-active" });
+    await openFileInNewTab(path, { from });
     return;
   }
-  return openFileFromLink(path, { activate: intent === "new-tab-active" });
+  return openFileFromLink(path, { activate: !options.background, from });
 }
 
 /** A note or file path with the anchor its link asked for (a heading slug, a base view name).
  *  The file showing in the current tab is revealed in place; an already-open note (the open
  *  focuses or reveals its tab) is revealed in place too; otherwise the anchor is parked for the
- *  editor that loads the file, which takes it when the tab is shown (so a background tab
- *  scrolls when it is activated). */
+ *  editor that loads the file, which takes it when the tab is shown (so a plugin's background
+ *  tab scrolls when it is activated). */
 export async function openPathAtAnchor(
   path: string,
   anchor: string | null | undefined,
   intent: LinkIntent,
-  opts: AnchorOptions = {},
+  { background, from, ...opts }: AnchorOptions & Pick<OpenPathOptions, "background" | "from"> = {},
 ): Promise<void> {
+  const openOptions = { background, from };
   if (!anchor) {
-    await openPath(path, intent);
+    await openPath(path, intent, openOptions);
     return;
   }
   if (
@@ -126,12 +147,12 @@ export async function openPathAtAnchor(
   }
   setPendingAnchor(path, anchor, opts);
   try {
-    const opened = await openPath(path, intent);
-    if (opened === "existing") {
-      // The note was already open: no editor mounts to take the parked anchor, so reveal it in
-      // the live view now and never leave it parked for a later open.
+    const opened = await openPath(path, intent, openOptions);
+    // The note was already open: no editor mounts to take the parked anchor, so its live view
+    // reveals it now. A view that cannot yet (a PDF whose tab was only revealed, or not rendered
+    // as active yet) leaves it parked and takes it when its tab shows.
+    if (opened === "existing" && revealAnchorInPlace(path, anchor, opts)) {
       consumePendingAnchor(path);
-      revealAnchorInPlace(path, anchor, opts);
     }
   } catch (e) {
     consumePendingAnchor(path); // never leave a stale anchor for a later open
@@ -175,12 +196,14 @@ export function wikiLinkTarget(
     kind: "custom",
     open: (intent) => {
       if (!getWorkspaceRoot()) return fail("no-workspace");
+      const from = gestureSource(); // before the resolve: the user may switch tabs meanwhile
       void resolveVaultLink(raw, getSourcePath()).then(
         (result) => {
           if (isDisposed()) return;
           if (result.kind !== "internal") return fail("unresolved");
           return openPathAtAnchor(result.path, result.fragment, intent, {
             quiet: true,
+            from,
           }).catch((e: unknown) => fail("open-failed", e));
         },
         (e: unknown) => fail("resolve-failed", e),
@@ -196,8 +219,7 @@ export function tagSearchQuery(tag: string): string {
 }
 
 /** A `#tag`: opens the content search seeded with the tag, for every gesture (search is a
- *  palette, not a tab, so a background tab is not a thing; middle click and Cmd/Ctrl+click
- *  open the same search). `tag` is the normalised name without the `#`. */
+ *  palette, not a tab, so middle click and Cmd/Ctrl+click open the same search). `tag` is the normalised name without the `#`. */
 export function tagLinkTarget(tag: string): LinkTarget {
   return {
     kind: "custom",
@@ -210,7 +232,7 @@ export function tagLinkTarget(tag: string): LinkTarget {
 export function activateLink(
   target: LinkTarget,
   intent: LinkIntent,
-  options: { fresh?: boolean } = {},
+  options: Pick<OpenPathOptions, "fresh" | "from"> = {},
 ): void {
   switch (target.kind) {
     case "note":

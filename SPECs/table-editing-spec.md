@@ -76,9 +76,9 @@ turned it into markdown source. The rendered table is now the editing surface.
   maps the cell markup onto the same openers they use (`wikiLinkTarget`, `linkTargetFor`) and the
   overlay binds them with `bindLinkActivation` (`claimPress`: a press on a link does not focus the
   cell), per the gesture table of `SPECs/link-activation-spec.md`. A press elsewhere in the cell
-  edits it. A note opened in this tab or an active new tab closes the overlay first (it would
-  otherwise cover the note you navigated to); a middle or Cmd/Ctrl click (background tab) and a URL
-  in the system browser leave it open.
+  edits it. A note opened (in this tab or, for a middle or Cmd/Ctrl click, a new active tab)
+  closes the overlay first (it would otherwise cover the note you navigated to); a URL in the
+  system browser leaves it open.
 - Quotes and callouts: a table inside a blockquote or a callout (any depth, `> > |`) renders and
   edits like any other. The widget parses the table's whole lines with `parseTable`, the parser the
   editing code uses, so the `> ` markers are the row prefix; every write (cell, row, column, sort,

@@ -23,7 +23,7 @@ export interface TurnCommit {
 
 export interface GitHistoryService {
   /** Opens (or focuses) the History tab of the file at `path` (absolute), on version `rev`. */
-  openHistory(path: string, options?: { rev?: string; activate?: boolean }): void;
+  openHistory(path: string, options?: { rev?: string }): void;
   /** The commit git made for an agent turn (matched on the `Writer-Chat` and `Writer-Turn`
    *  trailers, no time window). */
   commitForTurn(turn: TurnRef): Promise<TurnCommit>;

@@ -63,7 +63,7 @@ describe("middle-click on agent pane links", () => {
     expect(mouse(a, "mousedown", 1).defaultPrevented).toBe(true); // no autoscroll
     mouse(a, "auxclick", 1);
     await flush();
-    expect(h.newTab).toHaveBeenLastCalledWith("/v/Notes/Plan.md", { activate: false });
+    expect(h.newTab).toHaveBeenLastCalledWith("/v/Notes/Plan.md", { activate: true });
     mouse(a, "click", 0);
     await flush();
     expect(h.navigate).toHaveBeenLastCalledWith("/v/Notes/Plan.md");
@@ -110,14 +110,14 @@ describe("middle-click on agent pane links", () => {
     const pill = container.querySelector<HTMLElement>("[data-agent-token] , button")!;
     expect(mouse(pill, "mousedown", 1).defaultPrevented).toBe(true);
     mouse(pill, "auxclick", 1);
-    expect(h.newTab).toHaveBeenLastCalledWith("/v/Projects/Plan.md", { activate: false });
+    expect(h.newTab).toHaveBeenLastCalledWith("/v/Projects/Plan.md", { activate: true });
     mouse(pill, "click", 0);
     expect(h.navigate).toHaveBeenLastCalledWith("/v/Projects/Plan.md");
     const a = container.querySelector("a");
     if (a) {
       mouse(a, "auxclick", 1);
       await flush();
-      expect(h.newTab).toHaveBeenLastCalledWith("/v/Notes/Plan.md", { activate: false });
+      expect(h.newTab).toHaveBeenLastCalledWith("/v/Notes/Plan.md", { activate: true });
     }
   });
 
@@ -128,7 +128,7 @@ describe("middle-click on agent pane links", () => {
     expect(h.newTab).not.toHaveBeenCalled();
     expect(mouse(b, "mousedown", 1).defaultPrevented).toBe(true);
     mouse(b, "auxclick", 1);
-    expect(h.newTab).toHaveBeenLastCalledWith("/v/a/b.md", { activate: false });
+    expect(h.newTab).toHaveBeenLastCalledWith("/v/a/b.md", { activate: true });
     mouse(b, "click", 0);
     expect(h.navigate).toHaveBeenLastCalledWith("/v/a/b.md");
 

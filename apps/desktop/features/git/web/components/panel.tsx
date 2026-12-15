@@ -29,7 +29,7 @@ import { useGitStatus } from "../lib/status-store";
 export const DELETED_CAP = 200;
 
 /** The files removed from the vault, newest first: each opens its History tab, where the last
- *  version can be restored. A click with Cmd/Ctrl or the middle button opens it in the background. */
+ *  version can be restored, whatever the gesture. */
 function DeletedFiles() {
   const root = useWorkspaceStore((s) => s.root);
   const stamp = useGitStatus((s) => s.status?.lastCommit ?? 0);
@@ -58,11 +58,7 @@ function DeletedFiles() {
           const path = `${base}/${d.path}`;
           const handlers = linkHandlers({
             kind: "custom",
-            open: (intent) =>
-              openLocationTab(
-                { kind: "git-history", path },
-                { activate: intent !== "new-tab-background" },
-              ),
+            open: () => openLocationTab({ kind: "git-history", path }),
           });
           return (
             <li key={d.path}>

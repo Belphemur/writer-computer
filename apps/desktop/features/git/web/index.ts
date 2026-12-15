@@ -38,11 +38,7 @@ const commitListeners = new Set<() => void>();
 
 /** What other features use to open a file's history (`api.ts`). */
 const historyService: GitHistoryService = {
-  openHistory: (path, options) =>
-    openLocationTab(
-      { kind: "git-history", path, rev: options?.rev },
-      { activate: options?.activate },
-    ),
+  openHistory: (path, options) => openLocationTab({ kind: "git-history", path, rev: options?.rev }),
   commitForTurn: (t) =>
     turnCommit(t.chatId, t.turnId, t.finishedAt === null ? null : Math.floor(t.finishedAt / 1000)),
   onCommit: (listener) => {

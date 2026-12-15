@@ -220,7 +220,7 @@ describe("new chat page: recent chats", () => {
     );
   });
 
-  it("a row is a link: click opens in the pane, middle click a background tab", async () => {
+  it("a row is a link: click and middle click open it in the pane", async () => {
     setChats([mk("a1")]);
     const open = vi.fn(async () => {});
     useAgentStore.setState({ openSavedChat: open });
@@ -229,12 +229,13 @@ describe("new chat page: recent chats", () => {
     act(() => {
       dispatchMouse(row, "click", { button: 0 });
     });
-    expect(open).toHaveBeenLastCalledWith("a1", { background: false });
+    expect(open).toHaveBeenLastCalledWith("a1");
     expect(dispatchMouse(row, "mousedown", { button: 1 }).defaultPrevented).toBe(true);
     act(() => {
       dispatchMouse(row, "auxclick", { button: 1 });
     });
-    expect(open).toHaveBeenLastCalledWith("a1", { background: true });
+    expect(open).toHaveBeenCalledTimes(2);
+    expect(open).toHaveBeenLastCalledWith("a1");
   });
 });
 
@@ -357,13 +358,13 @@ describe("new chat page: search", () => {
     await key("ArrowUp");
     expect(selected()).toBe(1);
     await key("Enter");
-    expect(h.openChatNote).toHaveBeenLastCalledWith(`${ACME}/.chats/b.md`, { background: false });
+    expect(h.openChatNote).toHaveBeenLastCalledWith(`${ACME}/.chats/b.md`);
     await key("Escape");
     expect(input().value).toBe("");
     expect($$("[data-agent-hit]")).toHaveLength(0);
   });
 
-  it("a hit is a link: middle click opens a background tab", async () => {
+  it("a hit is a link: click and middle click open it", async () => {
     h.indexSearch.mockResolvedValue(page([hit("a")]));
     await mount();
     await type("ab");
@@ -372,11 +373,12 @@ describe("new chat page: search", () => {
     act(() => {
       dispatchMouse(el, "click", { button: 0 });
     });
-    expect(h.openChatNote).toHaveBeenLastCalledWith(`${ACME}/.chats/a.md`, { background: false });
+    expect(h.openChatNote).toHaveBeenLastCalledWith(`${ACME}/.chats/a.md`);
     act(() => {
       dispatchMouse(el, "auxclick", { button: 1 });
     });
-    expect(h.openChatNote).toHaveBeenLastCalledWith(`${ACME}/.chats/a.md`, { background: true });
+    expect(h.openChatNote).toHaveBeenCalledTimes(2);
+    expect(h.openChatNote).toHaveBeenLastCalledWith(`${ACME}/.chats/a.md`);
   });
 
   it("says 'No chats match' for an empty answer", async () => {

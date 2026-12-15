@@ -393,16 +393,17 @@ describe("the family on screen", () => {
     const header = q("[data-agent-branched-from]")!;
     expect(header.textContent).toContain("Branched from Title of parent");
     const link = header.querySelector<HTMLElement>("[data-agent-branch-link]")!;
-    // a middle click opens the parent in a tab behind the one being read
+    // a middle click opens the parent and shows it, like a plain click
     await act(async () => {
       link.dispatchEvent(
         new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true }),
       );
     });
     await vi.waitFor(() => expect(get().branching).toBeNull());
-    expect(get().activeChatId).toBe("child");
+    await vi.waitFor(() => expect(get().activeChatId).toBe("parent"));
     expect(get().order).toEqual(["child", "parent"]);
-    // a plain click shows it
+    // back on the child, a plain click shows the parent again
+    act(() => get().selectChat("child"));
     await act(async () => link.click());
     expect(get().activeChatId).toBe("parent");
   });

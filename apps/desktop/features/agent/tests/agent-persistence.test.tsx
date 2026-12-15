@@ -49,6 +49,7 @@ import {
   useAgentStore,
 } from "@features/agent/web/stores/agent-store";
 import { AGENT_PANE_DEFAULT_WIDTH, usePaneStore } from "@features/agent/web/stores/pane-store";
+import { useBranchLoadStore } from "@features/agent/web/stores/branch-load-store";
 import {
   closeAgentPane,
   openAgentHistory,
@@ -536,6 +537,28 @@ describe("openSavedChat", () => {
     // opening it again only selects it
     await get().openSavedChat("saved-1");
     expect(client.load).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps an empty tab that is waiting for its branch summary", async () => {
+    const { client } = fakeHistory();
+    configureChatPersistenceForTests({ history: client, delayMs: 2, reload: async () => false });
+    configureAgentRuntimeForTests(createMockAgentClient({ goldens: g }));
+    get().openPane();
+    const waiting = get().activeChatId!;
+    useBranchLoadStore.getState().set(waiting, {
+      seq: 1,
+      status: "loading",
+      startedAt: 0,
+      request: { parentId: "parent", upTo: null, parentBackend: "claude" },
+    });
+    try {
+      await get().openSavedChat("saved-1");
+      expect(get().activeChatId).toBe("saved-1");
+      expect(get().chats[waiting]).toBeDefined();
+      expect(get().order).toEqual([waiting, "saved-1"]);
+    } finally {
+      useBranchLoadStore.getState().clear(waiting, 1);
+    }
   });
 
   it("a note that cannot be read sets an error and changes nothing", async () => {

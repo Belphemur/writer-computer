@@ -229,7 +229,7 @@ export function EditorTabs() {
   useScrollActiveTabIntoView();
   const scrollRef = useRef<HTMLDivElement>(null);
   useWheelScrollX(scrollRef);
-  // A link open that never becomes active (a background tab, a reveal) still shows itself here.
+  // A plugin's background open (Obsidian's `active: false`) never becomes active: shown here too.
   useScrollRevealedTabIntoView();
   // The store keeps the pinned group as the prefix, so a filter keeps the order.
   const pinnedTabs = tabs.filter(isTabPinned);

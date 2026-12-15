@@ -60,7 +60,7 @@ Two independent tools that combine:
 
 ## 4. Interaction
 
-- **Click a node**: open the note, following the link-activation rule (left click current tab; middle click and `Cmd`/`Ctrl`+click a background tab; `Cmd`/`Ctrl`+`Shift`+click a new active tab).
+- **Click a node**: open the note, following the link-activation rule (left click current tab; middle click, `Cmd`/`Ctrl`+click and `Cmd`/`Ctrl`+`Shift`+click a new active tab).
 - **Drag a node**: moves it and pins it there until double-click or "Unpin all"; pins are per graph tab and keyed by path.
 - **Right click a node**: Open, Open in new tab, Reveal in sidebar, Focus here (global graph: set as center with depth), Copy link, Attach to agent chat (when the agent feature is on).
 - **Canvas**: scroll to zoom, drag to pan, `F` fit, `Esc` clears search and focus, arrow keys move between neighbours of the focused node, `Enter` opens it. Every node is reachable by keyboard and screen readers get a list fallback ("Nodes" list of the visible slice).

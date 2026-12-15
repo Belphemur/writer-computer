@@ -11,11 +11,13 @@ const h = vi.hoisted(() => ({
   newTab: vi.fn(),
   freshTab: vi.fn(),
   openUrl: vi.fn(),
+  resolve: vi.fn<(target: string, source: string | null) => Promise<string | null>>(),
   active: vi.fn<() => string | null>(() => null),
 }));
 vi.mock("../src/lib/tauri", async (orig) => ({
   ...(await orig<object>()),
   openExternalUrl: h.openUrl,
+  resolveWikiLinkTarget: h.resolve,
 }));
 vi.mock("../src/hooks/editor-api", () => ({
   navigateToFile: h.navigate,
@@ -35,6 +37,7 @@ import {
   openPathAtAnchor,
   tagLinkTarget,
   tagSearchQuery,
+  wikiLinkTarget,
   type LinkIntent,
   type LinkTarget,
 } from "../src/lib/link-activation";
@@ -46,6 +49,8 @@ import {
 } from "../src/lib/pending-anchor";
 import { dispatchMouse } from "@tests/helpers/events";
 import { useUIStore } from "../src/stores/ui-store";
+import { useEditorStore } from "../src/stores/editor-store";
+import { useWorkspaceStore } from "../src/stores/workspace-store";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 afterEach(() => {
@@ -54,74 +59,89 @@ afterEach(() => {
 });
 
 const none = { metaKey: false, ctrlKey: false, shiftKey: false };
-const BG: LinkIntent = "new-tab-background";
-const ACTIVE: LinkIntent = "new-tab-active";
+const NEW_TAB: LinkIntent = "new-tab-active";
 
+// Every new-tab gesture opens a new tab and shows it (the maintainer's rule, 2026-12-15).
 describe("linkIntent: the gesture table", () => {
-  const cases: [string, "macos" | "windows" | "linux", object, LinkIntent | null][] = [
+  type Platform = "macos" | "windows" | "linux";
+  const cases: [string, Platform, object, LinkIntent | null][] = [
     ["left", "macos", { button: 0 }, "current"],
     ["left (no button field)", "macos", {}, "current"],
-    ["middle", "macos", { button: 1 }, BG],
-    ["middle + shift", "macos", { button: 1, shiftKey: true }, BG],
-    ["Cmd+click", "macos", { button: 0, metaKey: true }, BG],
-    ["Cmd+Shift+click", "macos", { button: 0, metaKey: true, shiftKey: true }, ACTIVE],
+    ["middle", "macos", { button: 1 }, NEW_TAB],
+    ["middle + shift", "macos", { button: 1, shiftKey: true }, NEW_TAB],
+    ["Cmd+click", "macos", { button: 0, metaKey: true }, NEW_TAB],
+    ["Cmd+Shift+click", "macos", { button: 0, metaKey: true, shiftKey: true }, NEW_TAB],
     ["Ctrl+click is the context menu on macOS", "macos", { button: 0, ctrlKey: true }, "current"],
     ["Shift+click alone", "macos", { button: 0, shiftKey: true }, "current"],
     ["right button", "macos", { button: 2 }, null],
     ["left", "windows", { button: 0 }, "current"],
-    ["middle", "windows", { button: 1 }, BG],
-    ["Ctrl+click", "windows", { button: 0, ctrlKey: true }, BG],
-    ["Ctrl+Shift+click", "windows", { button: 0, ctrlKey: true, shiftKey: true }, ACTIVE],
+    ["middle", "windows", { button: 1 }, NEW_TAB],
+    ["Ctrl+click", "windows", { button: 0, ctrlKey: true }, NEW_TAB],
+    ["Ctrl+Shift+click", "windows", { button: 0, ctrlKey: true, shiftKey: true }, NEW_TAB],
     ["Cmd (Meta) alone is not the modifier", "windows", { button: 0, metaKey: true }, "current"],
-    ["Ctrl+click", "linux", { button: 0, ctrlKey: true }, BG],
+    ["left", "linux", { button: 0 }, "current"],
+    ["middle", "linux", { button: 1 }, NEW_TAB],
+    ["Ctrl+click", "linux", { button: 0, ctrlKey: true }, NEW_TAB],
+    ["Ctrl+Shift+click", "linux", { button: 0, ctrlKey: true, shiftKey: true }, NEW_TAB],
+    ["Shift+click alone", "linux", { button: 0, shiftKey: true }, "current"],
     ["right button", "linux", { button: 2 }, null],
   ];
   it.each(cases)("%s on %s", (_name, platform, gesture, expected) => {
     expect(linkIntent({ ...none, ...gesture }, platform)).toBe(expected);
   });
 
-  it("Enter is a left click and Cmd/Ctrl+Enter a modifier click; other keys are not links", () => {
-    expect(keyIntent({ key: "Enter", ...none }, "macos")).toBe("current");
-    expect(keyIntent({ key: "Enter", ...none, metaKey: true }, "macos")).toBe(BG);
-    expect(keyIntent({ key: "Enter", ...none, ctrlKey: true, shiftKey: true }, "linux")).toBe(
-      ACTIVE,
-    );
+  const keys: [string, Platform, object, LinkIntent | null][] = [
+    ["Enter", "macos", {}, "current"],
+    ["Cmd+Enter", "macos", { metaKey: true }, NEW_TAB],
+    ["Cmd+Shift+Enter", "macos", { metaKey: true, shiftKey: true }, NEW_TAB],
+    ["Ctrl+Enter is not the modifier on macOS", "macos", { ctrlKey: true }, "current"],
+    ["Enter", "linux", {}, "current"],
+    ["Ctrl+Enter", "linux", { ctrlKey: true }, NEW_TAB],
+    ["Ctrl+Shift+Enter", "windows", { ctrlKey: true, shiftKey: true }, NEW_TAB],
+  ];
+  it.each(keys)("key %s on %s", (_name, platform, mods, expected) => {
+    expect(keyIntent({ key: "Enter", ...none, ...mods }, platform)).toBe(expected);
+  });
+
+  it("other keys are not links", () => {
     expect(keyIntent({ key: "a", ...none }, "macos")).toBeNull();
   });
 });
 
 describe("activateLink", () => {
-  it("notes and files: current tab, background tab, active tab", () => {
+  it("notes and files: current tab, or a new active tab", () => {
     activateLink({ kind: "note", path: "/v/a.md" }, "current");
     expect(h.navigate).toHaveBeenLastCalledWith("/v/a.md");
-    activateLink({ kind: "file", path: "/v/a.md" }, BG);
-    expect(h.newTab).toHaveBeenLastCalledWith("/v/a.md", { activate: false });
-    activateLink({ kind: "note", path: "/v/a.md" }, ACTIVE);
+    activateLink({ kind: "file", path: "/v/a.md" }, NEW_TAB);
     expect(h.newTab).toHaveBeenLastCalledWith("/v/a.md", { activate: true });
+    activateLink({ kind: "note", path: "/v/b.md" }, NEW_TAB);
+    expect(h.newTab).toHaveBeenLastCalledWith("/v/b.md", { activate: true });
   });
   it("urls go to the system browser whatever the intent; custom targets get the intent", () => {
-    for (const i of ["current", BG, ACTIVE] as LinkIntent[])
+    for (const i of ["current", NEW_TAB] as LinkIntent[])
       activateLink({ kind: "url", href: "https://x.test" }, i);
-    expect(h.openUrl).toHaveBeenCalledTimes(3);
+    expect(h.openUrl).toHaveBeenCalledTimes(2);
     expect(h.navigate).not.toHaveBeenCalled();
     const open = vi.fn();
-    activateLink({ kind: "custom", open }, BG);
-    expect(open).toHaveBeenCalledWith(BG);
+    activateLink({ kind: "custom", open }, NEW_TAB);
+    expect(open).toHaveBeenCalledWith(NEW_TAB);
   });
   it("fresh (an explicit Open in new tab affordance) always opens a fresh tab, never the deduping link open", async () => {
-    await openPath("/v/a.md", ACTIVE, { fresh: true });
-    expect(h.freshTab).toHaveBeenLastCalledWith("/v/a.md", { activate: true });
+    await openPath("/v/a.md", NEW_TAB, { fresh: true });
+    expect(h.freshTab).toHaveBeenLastCalledWith("/v/a.md", {});
     expect(h.newTab).not.toHaveBeenCalled();
-    await openPath("/v/a.md", BG, { fresh: true });
-    expect(h.freshTab).toHaveBeenLastCalledWith("/v/a.md", { activate: false });
-    activateLink({ kind: "note", path: "/v/a.md" }, ACTIVE, { fresh: true });
+    activateLink({ kind: "note", path: "/v/a.md" }, NEW_TAB, { fresh: true });
     expect(h.newTab).not.toHaveBeenCalled();
+  });
+  it("background is the plugin API's open only: the store's link open without activating", async () => {
+    await openPath("/v/a.md", NEW_TAB, { background: true });
+    expect(h.newTab).toHaveBeenLastCalledWith("/v/a.md", { activate: false });
   });
   it("fresh leaves the current tab alone, and a link gesture still takes the link open", async () => {
     await openPath("/v/a.md", "current", { fresh: true });
     expect(h.navigate).toHaveBeenLastCalledWith("/v/a.md");
     expect(h.freshTab).not.toHaveBeenCalled();
-    await openPath("/v/a.md", ACTIVE);
+    await openPath("/v/a.md", NEW_TAB);
     expect(h.newTab).toHaveBeenLastCalledWith("/v/a.md", { activate: true });
     expect(h.freshTab).not.toHaveBeenCalled();
   });
@@ -131,14 +151,17 @@ const NOTE: LinkTarget = { kind: "note", path: "/v/a.md" };
 const URL_T: LinkTarget = { kind: "url", href: "https://x.test" };
 
 // jsdom reports a Linux user agent: Ctrl is the modifier. The platform split is covered above.
+// Middle click, Ctrl+click and Ctrl+Shift+click all open the new tab activated.
 function assertBinding(el: Element, expectsUrl = false, claimsLeftPress = false) {
   const sink = expectsUrl ? h.openUrl : h.newTab;
   expect(dispatchMouse(el, "mousedown", { button: 1 }).defaultPrevented).toBe(true);
   expect(dispatchMouse(el, "auxclick", { button: 1 }).defaultPrevented).toBe(true);
-  if (!expectsUrl) expect(sink).toHaveBeenLastCalledWith("/v/a.md", { activate: false });
+  if (!expectsUrl) expect(sink).toHaveBeenLastCalledWith("/v/a.md", { activate: true });
+  else expect(sink).toHaveBeenCalledTimes(1);
   sink.mockClear();
   dispatchMouse(el, "click", { button: 0, ctrlKey: true });
-  if (!expectsUrl) expect(sink).toHaveBeenLastCalledWith("/v/a.md", { activate: false });
+  if (!expectsUrl) expect(sink).toHaveBeenLastCalledWith("/v/a.md", { activate: true });
+  else expect(sink).toHaveBeenCalledTimes(1);
   sink.mockClear();
   dispatchMouse(el, "click", { button: 0, ctrlKey: true, shiftKey: true });
   if (!expectsUrl) expect(sink).toHaveBeenLastCalledWith("/v/a.md", { activate: true });
@@ -186,7 +209,7 @@ describe("React binding: linkHandlers", () => {
     expect(h.navigate).not.toHaveBeenCalled();
     expect(h.newTab).not.toHaveBeenCalled();
     dispatchMouse(b, "auxclick", { button: 1 });
-    expect(h.newTab).toHaveBeenCalledWith("/v/a.md", { activate: false });
+    expect(h.newTab).toHaveBeenCalledWith("/v/a.md", { activate: true });
     act(() => root.unmount());
   });
 });
@@ -326,23 +349,32 @@ describe("openPathAtAnchor: a heading link reveals its heading", () => {
   });
 
   it.each([
-    ["new-tab-background", false],
-    ["new-tab-active", true],
+    ["a new-tab gesture", {}, true],
+    ["the plugin API's background open", { background: true }, false],
   ] as const)(
     "%s opens a tab and keeps the anchor until the tab is shown",
-    async (intent, activate) => {
+    async (_name, opts, activate) => {
       h.active.mockReturnValue("/v/a.md"); // the note is showing, but a new tab is asked for
-      await openPathAtAnchor("/v/a.md", "intro", intent);
+      await openPathAtAnchor("/v/a.md", "intro", NEW_TAB, opts);
       expect(reveal).not.toHaveBeenCalled();
       expect(h.newTab).toHaveBeenCalledWith("/v/a.md", { activate });
-      // Nothing consumed it yet: the background tab's editor does when it mounts on activation.
+      // Nothing consumed it yet: the new tab's editor does when it mounts.
       expect(consumePendingAnchor("/v/a.md")).toBe("intro");
     },
   );
 
+  it("an already-open view that cannot take it now (a hidden PDF) keeps it parked for when it shows", async () => {
+    h.newTab.mockResolvedValueOnce("existing");
+    reveal.mockReturnValue(false); // the PDF reader declines while its tab is not active
+    await openPathAtAnchor("/v/a.md", "page=3", NEW_TAB, { from: "elsewhere" });
+    expect(reveal).toHaveBeenCalled();
+    expect(takePendingAnchor("/v/a.md")).toEqual({ anchor: "page=3", quiet: false });
+  });
+
   it("an already-open note (the store focused or revealed its tab) takes the anchor in place", async () => {
     h.newTab.mockResolvedValueOnce("existing");
-    await openPathAtAnchor("/v/a.md", "intro", BG, { quiet: true });
+    reveal.mockReturnValue(true);
+    await openPathAtAnchor("/v/a.md", "intro", NEW_TAB, { quiet: true });
     expect(reveal).toHaveBeenCalledWith("/v/a.md", "intro", { quiet: true });
     // Not parked for a later open: the revealed tab's live view took it.
     expect(consumePendingAnchor("/v/a.md")).toBeUndefined();
@@ -360,7 +392,7 @@ describe("openPathAtAnchor: a heading link reveals its heading", () => {
     await openPathAtAnchor("/v/a.md", "intro", "current", { quiet: true });
     expect(reveal).toHaveBeenCalledWith("/v/a.md", "intro", { quiet: true });
     h.active.mockReturnValue(null);
-    await openPathAtAnchor("/v/a.md", "intro", "new-tab-background", { quiet: true });
+    await openPathAtAnchor("/v/a.md", "intro", NEW_TAB, { quiet: true });
     expect(takePendingAnchor("/v/a.md")).toEqual({ anchor: "intro", quiet: true });
     await openPathAtAnchor("/v/a.md", "intro", "current");
     expect(takePendingAnchor("/v/a.md")).toEqual({ anchor: "intro", quiet: false });
@@ -375,7 +407,7 @@ describe("openPathAtAnchor: a heading link reveals its heading", () => {
 
 describe("tagLinkTarget: a #tag opens the content search", () => {
   it("every gesture opens the same search seeded with tag:, never a tab", () => {
-    for (const intent of ["current", "new-tab-background", "new-tab-active"] as const) {
+    for (const intent of ["current", NEW_TAB] as const) {
       useUIStore.getState().closeCommandPalette();
       activateLink(tagLinkTarget("research/hlo"), intent);
       const ui = useUIStore.getState();
@@ -385,5 +417,25 @@ describe("tagLinkTarget: a #tag opens the content search", () => {
     }
     expect(tagSearchQuery("a")).toBe("tag:a ");
     expect(h.newTab).not.toHaveBeenCalled();
+  });
+});
+
+describe("the gesture source: an open that waits keeps the tab it was made in", () => {
+  it("a wiki link resolved after a tab switch opens with the tab of the click as `from`", async () => {
+    useWorkspaceStore.setState({ root: "/v" });
+    useEditorStore.setState({ activeTabId: "clicked" });
+    let finish: (path: string) => void = () => {};
+    h.resolve.mockImplementationOnce(() => new Promise((r) => (finish = r)));
+
+    activateLink(
+      wikiLinkTarget("Plan", () => "/v/src.md"),
+      NEW_TAB,
+    );
+    useEditorStore.setState({ activeTabId: "elsewhere" }); // the user switches before it resolves
+    finish("/v/Plan.md");
+    await vi.waitFor(() => expect(h.newTab).toHaveBeenCalled());
+
+    expect(h.newTab).toHaveBeenLastCalledWith("/v/Plan.md", { activate: true, from: "clicked" });
+    useWorkspaceStore.setState({ root: null });
   });
 });

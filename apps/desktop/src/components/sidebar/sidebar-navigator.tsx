@@ -2,7 +2,7 @@ import { useCallback, useState, type MouseEvent } from "react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { useWorkspace } from "@/hooks/use-workspace";
 import { useBooleanSetting } from "@/hooks/use-settings";
-import { openPath } from "@/lib/link-activation";
+import { gestureSource, openPath } from "@/lib/link-activation";
 import {
   usePinnedFiles,
   useRefreshDirectory,
@@ -132,11 +132,12 @@ export function SidebarNavigator({
             togglePinnedFile(entry.path);
           },
           onDuplicate: () => {
+            const from = gestureSource(); // before the copy: the user may switch tabs meanwhile
             void (async () => {
               try {
                 const newPath = await duplicateFile(entry.path);
                 await refreshDirectory(parent);
-                await openPath(newPath, "new-tab-active", { fresh: true });
+                await openPath(newPath, "new-tab-active", { fresh: true, from });
               } catch (error) {
                 window.alert(
                   `Failed to duplicate: ${error instanceof Error ? error.message : String(error)}`,

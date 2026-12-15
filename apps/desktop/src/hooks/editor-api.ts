@@ -13,6 +13,7 @@ import {
 } from "@/stores/editor-store";
 import { pageKind, type GraphLocation, type Location } from "@/components/editor-area/page-kinds";
 export type { OpenFile, Tab, SessionTab, LinkOpenOutcome } from "@/stores/editor-store";
+import type { TabOpenOptions } from "@/stores/editor-store";
 export { NO_SELECTION } from "@/stores/editor-store";
 
 export function getOpenFile(path: string) {
@@ -173,22 +174,16 @@ export function openTasksTab() {
 }
 
 /** Opens (or focuses) the tab of `location`, found by the page kind's `tabKey` (one tab per key);
- *  a tab already open is re-targeted to `location`. `activate: false` opens it in the background
- *  (middle click, Cmd+click: `SPECs/link-activation-spec.md`). The one way a keyed page kind is
+ *  a tab already open is re-targeted to `location`. A new one goes right after the active tab,
+ *  activated, with that tab as its opener, like a link's new tab. The one way a keyed page kind is
  *  opened: a new kind declares its `tabKey` and needs no function here. */
-export function openLocationTab(location: Location, options?: { activate?: boolean }) {
+export function openLocationTab(location: Location) {
   const key = pageKind(location).tabKey(location);
   const matches = (tab: { location: Location }) =>
     key !== undefined &&
     tab.location.kind === location.kind &&
     pageKind(tab.location).tabKey(tab.location) === key;
-  const store = useEditorStore.getState();
-  if (store.tabs.some(matches)) {
-    useEditorStore.setState((state) => ({
-      tabs: state.tabs.map((tab) => (matches(tab) ? { ...tab, location } : tab)),
-    }));
-  }
-  store.openOrFocus(matches, () => createTab(location), options);
+  useEditorStore.getState().openOrFocus(matches, () => createTab(location), { retarget: location });
 }
 
 /** Opens (or focuses) the Session changes tab of a chat, scrolled to `focus` (a vault-relative
@@ -214,15 +209,19 @@ export function followFileMove(oldPath: string, newPath: string) {
   useWorkspaceStore.getState().rewritePinnedPath(oldPath, newPath);
 }
 
-export function openFileInNewTab(path: string, options?: { activate?: boolean }) {
+/** The explicit "Open in new tab": always a fresh tab, placed like a link's new tab. */
+export function openFileInNewTab(path: string, options?: { from?: string | null }) {
   return useEditorStore.getState().openFileInNewTab(path, options);
 }
 
 /** A link open (middle click, Cmd/Ctrl(+Shift)+click; `SPECs/link-activation-spec.md`): the tab
- *  lands right after the tab the link comes from, an already-open note is focused (activated) or
- *  revealed (background) instead of duplicated, and a background tab or reveal is marked for the
- *  strip to scroll into view. Returns what the store did. */
-export function openFileFromLink(path: string, options?: { activate?: boolean }) {
+ *  lands right after the tab the link comes from (`from`, captured at the gesture), activated and
+ *  remembering it; an already-open note is focused instead of duplicated. Not activating is the
+ *  Obsidian plugin API's background open only. Returns what the store did. */
+export function openFileFromLink(
+  path: string,
+  options?: { activate?: boolean; from?: string | null },
+) {
   return useEditorStore.getState().openFileFromLink(path, options);
 }
 
@@ -252,11 +251,16 @@ export function openSettings(sectionId?: string) {
     .openOrFocus((tab) => tab.location.kind === "settings", createSettingsTab);
 }
 
-/** Opens (or focuses) the editor tab that shows a plugin leaf's view (an Obsidian main-area leaf). */
-export function openPluginViewTab(target: { leafId: string; title: string }) {
+/** Opens (or focuses) the editor tab that shows a plugin leaf's view (an Obsidian main-area leaf).
+ *  `plugin` marks an open the plugin made on its own, not a gesture (`TabOpenOptions`). */
+export function openPluginViewTab(
+  target: { leafId: string; title: string },
+  options: Pick<TabOpenOptions, "plugin"> = {},
+) {
   useEditorStore.getState().openOrFocus(
     (tab) => tab.location.kind === "plugin-view" && tab.location.leafId === target.leafId,
     () => createPluginViewTab(target),
+    options,
   );
 }
 
@@ -316,10 +320,14 @@ export function replaceTabLocation(tabId: string, location: Location) {
 }
 
 /** Opens a new tab for a file view a plugin created in its own leaf; returns the tab's id. */
-export function openPluginFileTab(target: { path: string; viewType: string }): string | null {
+export function openPluginFileTab(
+  target: { path: string; viewType: string },
+  options: Pick<TabOpenOptions, "plugin"> = {},
+): string | null {
   useEditorStore.getState().openOrFocus(
     () => false,
     () => createPluginFileTab(target),
+    options,
   );
   return useEditorStore.getState().activeTabId;
 }
