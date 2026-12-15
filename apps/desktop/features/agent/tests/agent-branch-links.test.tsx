@@ -69,7 +69,7 @@ describe("links in the branch summary card", () => {
       expect(h.navigate).toHaveBeenLastCalledWith("/v/Notes/Plan.md");
       mouse(links[1]!, "auxclick", 1);
       await flush();
-      expect(h.newTab).toHaveBeenLastCalledWith("/v/Notes/Plan.md", { activate: false });
+      expect(h.newTab).toHaveBeenLastCalledWith("/v/Notes/Plan.md", { activate: true });
     });
   }
 });

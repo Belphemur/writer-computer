@@ -64,8 +64,8 @@ export function lastSyncLabel(lastSync?: number | null): string | null {
   return lastSync ? `Synced ${formatRelativeTime(lastSync)}` : null;
 }
 
-/** Files the last sync could not settle: each opens its merge view (a click with Cmd/Ctrl or the
- *  middle button opens it in the background). Their version stays as it is on disk. */
+/** Files the last sync could not settle: each opens its merge view, whatever the gesture. Their
+ *  version stays as it is on disk. */
 export function Conflicts() {
   const conflicts = useGitStatus((s) => s.status?.conflicts ?? []);
   if (conflicts.length === 0) return null;
@@ -78,7 +78,7 @@ export function Conflicts() {
         {conflicts.map((c) => {
           const handlers = linkHandlers({
             kind: "custom",
-            open: (intent) => openMerge(c.path, { activate: intent !== "new-tab-background" }),
+            open: () => openMerge(c.path),
           });
           return (
             <li key={c.path}>

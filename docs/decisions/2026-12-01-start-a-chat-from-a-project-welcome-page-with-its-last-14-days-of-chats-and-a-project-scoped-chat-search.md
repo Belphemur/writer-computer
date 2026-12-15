@@ -131,3 +131,5 @@ Chosen: **A1, B1, C1, D1, E1**.
 - [ ] While the index is building or failed, the search box is disabled with the status text and the recent list still shows. It re-enables on the index-ready event. A disabled `chat` kind finds nothing.
 - [ ] The suggestions are gone. The binary card and the demo note still show.
 - [ ] `vp check`, `vp test run`, `cargo test`, `cargo clippy -- -D warnings`, `cargo fmt --check` and `node scripts/check-adr.cjs --dir docs/decisions` all pass.
+
+Superseded in part by [`2026-12-15-new-tab-link-opens-activate-and-navigate-back-returns-to-the-opener`](2026-12-15-new-tab-link-opens-activate-and-navigate-back-returns-to-the-opener.md) (2026-12-15): middle click and `Cmd`/`Ctrl`+click now open a new tab and show it, instead of a background tab.

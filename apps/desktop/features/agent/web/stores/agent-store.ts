@@ -217,7 +217,7 @@ interface AgentState {
    *  their notes, no CLI process; the session resumes on the next send. Once per vault. */
   restoreChats: (root: string) => Promise<void>;
   /** Opens a saved chat in a tab: transcript from its note, resumes its CLI session on send. */
-  openSavedChat: (chatId: ChatId, opts?: { background?: boolean }) => Promise<void>;
+  openSavedChat: (chatId: ChatId) => Promise<void>;
   /** Branches a chat (ADR 2026-12-01): opens the new chat AT ONCE and asks the parent's own agent
    *  for a summary of it (up to `upTo`, a message id; the whole chat by default); the summary
    *  lands in the new chat's draft, drawn as its first card. `backendId` is the agent the new
@@ -2046,16 +2046,14 @@ export const useAgentStore = create<AgentState>((set, get) => {
       else chatRestore.lastKey = JSON.stringify(now);
     },
 
-    openSavedChat: async (chatId, opts = {}) => {
-      const background = opts.background === true;
+    openSavedChat: async (chatId) => {
       if (get().chats[chatId]) {
-        if (background) return;
         usePaneStore.getState().setOpen(true);
         get().selectChat(chatId);
         return;
       }
       try {
-        if (!background) beginOpenTrace(chatId, "open");
+        beginOpenTrace(chatId, "open");
         const { summary, markdown } = await traceIpc("load chat", persistence.history.load(chatId));
         markOpen(chatId, "read");
         const doc = parseChatNote(markdown);
@@ -2067,10 +2065,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
           // An untouched empty tab makes room instead of piling up.
           const active = s.activeChatId ? s.chats[s.activeChatId] : null;
           const drop =
-            !background &&
-            active &&
-            active.turns.length === 0 &&
-            !(s.drafts[active.chatId]?.text ?? "")
+            active && active.turns.length === 0 && !(s.drafts[active.chatId]?.text ?? "")
               ? active.chatId
               : null;
           const chats = { ...s.chats, [chatId]: chat };
@@ -2079,18 +2074,13 @@ export const useAgentStore = create<AgentState>((set, get) => {
             delete chats[drop];
             delete notes[drop];
           }
-          const opened = {
+          return {
             chats,
             notes,
             chatModels: savedModel
               ? { ...s.chatModels, [chatId]: { model: savedModel, effort: settingsEffort } }
               : s.chatModels,
             order: [...s.order.filter((id) => id !== drop), chatId],
-          };
-          // a middle click opens the tab behind the one being read
-          if (background) return opened;
-          return {
-            ...opened,
             activeChatId: chatId,
             view: "chat",
             historyError: null,

@@ -341,17 +341,19 @@ describe("the History tab", () => {
     stop();
   });
 
-  it("opens an entry in a background tab on a middle click and with Cmd/Ctrl, selects on a click", async () => {
+  it("opens an entry in a new tab on a middle click and with Cmd/Ctrl, selects on a click", async () => {
     await mount();
     const entry = $('[data-git-entry="a3"]')!;
     act(() => {
       entry.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 1 }));
       entry.dispatchEvent(new MouseEvent("auxclick", { bubbles: true, button: 1 }));
     });
-    expect(editor.openLocationTab).toHaveBeenCalledWith(
-      { kind: "git-history", path: "/vault/Notes/Plan.md", rev: "a3", version: true },
-      { activate: false },
-    );
+    expect(editor.openLocationTab).toHaveBeenCalledWith({
+      kind: "git-history",
+      path: "/vault/Notes/Plan.md",
+      rev: "a3",
+      version: true,
+    });
     editor.openLocationTab.mockClear();
     act(() => {
       entry.dispatchEvent(new MouseEvent("click", { bubbles: true, metaKey: true, ctrlKey: true }));
@@ -391,7 +393,7 @@ describe("the History tab", () => {
 });
 
 describe("deleted files in the panel", () => {
-  it("lists them; a click opens the history, a middle click opens it in the background", async () => {
+  it("lists them; a click and a middle click open the history", async () => {
     ipc.deleted.mockResolvedValue([{ path: "Old/Idea.md", rev: "d1", time: 100 }]);
     useGitStatus.getState().apply(status());
     await act(async () => root.render(<GitPanel />));
@@ -399,18 +401,18 @@ describe("deleted files in the panel", () => {
     const entry = $('[data-git-deleted-file="Old/Idea.md"]')!;
     expect(entry.textContent).toContain("Idea");
     act(() => entry.dispatchEvent(new MouseEvent("click", { bubbles: true })));
-    expect(editor.openLocationTab).toHaveBeenLastCalledWith(
-      { kind: "git-history", path: "/vault/Old/Idea.md" },
-      { activate: true },
-    );
+    expect(editor.openLocationTab).toHaveBeenLastCalledWith({
+      kind: "git-history",
+      path: "/vault/Old/Idea.md",
+    });
     act(() => {
       entry.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 1 }));
       entry.dispatchEvent(new MouseEvent("auxclick", { bubbles: true, button: 1 }));
     });
-    expect(editor.openLocationTab).toHaveBeenLastCalledWith(
-      { kind: "git-history", path: "/vault/Old/Idea.md" },
-      { activate: false },
-    );
+    expect(editor.openLocationTab).toHaveBeenLastCalledWith({
+      kind: "git-history",
+      path: "/vault/Old/Idea.md",
+    });
   });
 
   it("offers Show history on a right click, through the one menu builder", async () => {

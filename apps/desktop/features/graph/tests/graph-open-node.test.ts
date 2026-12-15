@@ -27,8 +27,8 @@ beforeEach(() => vi.clearAllMocks());
 describe("node click gestures", () => {
   it.each([
     ["left click", { button: 0 }, "current"],
-    ["middle click", { button: 1 }, "new-tab-background"],
-    ["Cmd+click", { button: 0, metaKey: true }, "new-tab-background"],
+    ["middle click", { button: 1 }, "new-tab-active"],
+    ["Cmd+click", { button: 0, metaKey: true }, "new-tab-active"],
     ["Cmd+Shift+click", { button: 0, metaKey: true, shiftKey: true }, "new-tab-active"],
   ] as const)("%s", async (_name, init, expected) => {
     const intent = intentOf(click(init));
@@ -36,10 +36,7 @@ describe("node click gestures", () => {
     await openNode(node, intent!);
     const abs = "/vault/People/Ana.md";
     if (expected === "current") expect(nav.navigateToFile).toHaveBeenCalledWith(abs);
-    else
-      expect(nav.openFileFromLink).toHaveBeenCalledWith(abs, {
-        activate: expected === "new-tab-active",
-      });
+    else expect(nav.openFileFromLink).toHaveBeenCalledWith(abs, { activate: true });
   });
 
   it("a plain click selects, Shift+click toggles, modified clicks open", () => {
@@ -51,9 +48,6 @@ describe("node click gestures", () => {
       selection: new Set(["b.md", "a.md"]),
     });
     expect(nodeClick("current", true, new Set(["a.md"]), "a.md")).toEqual({ selection: none });
-    expect(nodeClick("new-tab-background", false, none, "a.md")).toEqual({
-      open: "new-tab-background",
-    });
     expect(nodeClick("new-tab-active", false, none, "a.md")).toEqual({ open: "new-tab-active" });
   });
 
@@ -64,7 +58,7 @@ describe("node click gestures", () => {
   it("the explicit Open in new tab affordance always opens a fresh tab, not the link open", async () => {
     await openNode(node, "new-tab-active", { fresh: true });
     const abs = "/vault/People/Ana.md";
-    expect(nav.openFileInNewTab).toHaveBeenCalledWith(abs, { activate: true });
+    expect(nav.openFileInNewTab).toHaveBeenCalledWith(abs, {});
     expect(nav.openFileFromLink).not.toHaveBeenCalled();
   });
 

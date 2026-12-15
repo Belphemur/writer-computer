@@ -61,7 +61,7 @@ describe("usePendingBaseView", () => {
 
   it("while mounted the tab claims a new anchor: the deduped open switches its view", async () => {
     mount();
-    await openPathAtAnchor(PATH, "Board", "new-tab-background", { quiet: true });
+    await openPathAtAnchor(PATH, "Board", "new-tab-active", { quiet: true });
     expect(useEditorStore.getState().tabs).toHaveLength(1); // the base is already open: no second tab
     expect(tab().location).toEqual({ kind: "base", path: PATH, view: "Board" });
     expect(takePendingAnchor(PATH)).toBeUndefined();

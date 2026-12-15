@@ -163,7 +163,8 @@ describe("node list fallback", () => {
     );
     expect(onOpen).toHaveBeenLastCalledWith(expect.anything(), "new-tab-active");
     act(() => rows[1]!.dispatchEvent(new MouseEvent("auxclick", { bubbles: true, button: 1 })));
-    expect(onOpen).toHaveBeenLastCalledWith(expect.anything(), "new-tab-background");
+    expect(onOpen).toHaveBeenCalledTimes(3);
+    expect(onOpen).toHaveBeenLastCalledWith(expect.anything(), "new-tab-active");
   });
 });
 
@@ -404,7 +405,7 @@ describe("node info card", () => {
       ),
     );
     expect(nav.openFileFromLink).toHaveBeenLastCalledWith("/vault/People/Ana.md", {
-      activate: false,
+      activate: true,
     });
     act(() =>
       button("Open").dispatchEvent(new MouseEvent("auxclick", { bubbles: true, button: 1 })),
@@ -415,9 +416,7 @@ describe("node info card", () => {
   it("New tab, Focus and Unpin do what they say; Unpin only while pinned", () => {
     const { onFocus, onUnpin } = render();
     act(() => button("New tab").click());
-    expect(nav.openFileInNewTab).toHaveBeenLastCalledWith("/vault/People/Ana.md", {
-      activate: true,
-    });
+    expect(nav.openFileInNewTab).toHaveBeenLastCalledWith("/vault/People/Ana.md", {});
     act(() => button("Focus").click());
     expect(onFocus).toHaveBeenCalled();
     act(() => button("Unpin").click());

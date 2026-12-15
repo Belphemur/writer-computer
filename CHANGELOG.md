@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Tabs: a link opened in a new tab (middle click, Cmd/Ctrl+click, and "Open in new tab" in a menu) now shows that tab straight away instead of opening it in the background, and Navigate back from it returns to the tab the link was in. A link to a note that is already open switches to its tab, and back returns to the tab you clicked in. Closing a tab opened from a link goes back to the tab the link was in. The opener is kept across a restart.
+
 ## 0.16.0 - 2026-12-15
 
 - Tables: a click in a cell puts the caret under the pointer in two more cases. A click just above or below the text (the cell's padding) went to the start or the end of the cell; it now lands on the nearest character of the nearest line. A click inside a cell already being edited snapped the caret back to where the cell was entered; it now stays where you clicked.

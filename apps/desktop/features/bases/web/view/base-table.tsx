@@ -451,13 +451,12 @@ export function BaseTable({ result, view, edits, actions, config, label }: Props
       case "F2": {
         if (!focus) return;
         e.preventDefault();
-        const intent = keyIntent(e);
-        if (intent && intent !== "current") {
+        // Cmd/Ctrl+Enter opens the focused cell's link; a plain Enter (or F2) edits it.
+        if (keyIntent(e) === "new-tab-active") {
           const cell = edits.cellAt(focus.row, focus.col);
-          if (cell?.type === "link") actions.openLink(cell.value, intent);
-          else if (cell?.type === "file") actions.openFile(cell.value, intent);
-          else if (columns[focus.col]?.key === "file.name")
-            actions.openFile(rows[focus.row]!.path, intent);
+          if (cell?.type === "link") actions.openLink(cell.value);
+          else if (cell?.type === "file") actions.openFile(cell.value);
+          else if (columns[focus.col]?.key === "file.name") actions.openFile(rows[focus.row]!.path);
           return;
         }
         void beginEdit(focus.row, focus.col);

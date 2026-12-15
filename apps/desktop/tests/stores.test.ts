@@ -12,6 +12,7 @@ vi.mock("@/lib/theme", () => ({
 
 import { invoke } from "@tauri-apps/api/core";
 import { useEditorStore } from "../src/stores/editor-store";
+import { openPluginViewTab, openSettings } from "../src/hooks/editor-api";
 import { noteLabel } from "../src/lib/note-title";
 import { useSettingsStore } from "../src/stores/settings-store";
 import { useUIStore } from "../src/stores/ui-store";
@@ -19,7 +20,11 @@ import { useWorkspaceStore } from "../src/stores/workspace-store";
 import { toggleSidebar } from "../src/hooks/use-sidebar";
 import { toggleTheme } from "../src/hooks/use-theme";
 import { createPendingOpenDrainer, handleOpenPayload } from "../src/hooks/use-open-drop";
-import { getEditorSessionSnapshot } from "../src/stores/editor-store";
+import {
+  canNavigateBack,
+  canNavigateForward,
+  getEditorSessionSnapshot,
+} from "../src/stores/editor-store";
 import { openPath, openPathAtAnchor } from "../src/lib/link-activation";
 import { registerAnchorReveal, takePendingAnchor } from "../src/lib/pending-anchor";
 // Side-effect: registers the subscription that re-points the standalone
@@ -565,22 +570,6 @@ describe("editor-store", () => {
     expect(state.activeTabId).toBe(lastTab.id);
   });
 
-  test("openFileInNewTab with activate:false adds a background tab and keeps the active one", async () => {
-    mockedInvoke
-      .mockResolvedValueOnce({ path: "/a.md", content: "a", modified_at: 1 })
-      .mockResolvedValueOnce({ path: "/b.md", content: "b", modified_at: 2 });
-
-    await useEditorStore.getState().openFile("/a.md");
-    const before = useEditorStore.getState();
-    await useEditorStore.getState().openFileInNewTab("/b.md", { activate: false });
-
-    const state = useEditorStore.getState();
-    expect(tabPaths()).toEqual(["/a.md", "/b.md"]);
-    expect(state.activeTabId).toBe(before.activeTabId);
-    expect(state.activeFilePath).toBe("/a.md");
-    expect(state.openFiles.get("/b.md")?.content).toBe("b"); // loaded, ready when selected
-  });
-
   test("openFileInNewTab removes the temporary tab when loading fails", async () => {
     mockedInvoke.mockRejectedValueOnce(new Error("read failed"));
 
@@ -591,30 +580,31 @@ describe("editor-store", () => {
     expect(state.tabs.some((tab) => tab.location.kind === "file")).toBe(false);
   });
 
-  test("openFileInNewTab still appends a fresh tab at the end, after the later tabs", async () => {
+  test("openFileInNewTab (Open in new tab) places a fresh tab like a link's: after the source, active, with an opener", async () => {
     mockedInvoke.mockResolvedValue({ path: "/x.md", content: "x", modified_at: 9 });
 
     await useEditorStore.getState().openFile("/a.md");
     await useEditorStore.getState().openFileInNewTab("/b.md");
-    await useEditorStore.getState().openFileInNewTab("/c.md", { activate: false });
+    const source = useEditorStore.getState().tabs[0]!.id;
+    useEditorStore.getState().setActiveTab(source);
+    await useEditorStore.getState().openFileInNewTab("/c.md");
 
-    // The sidebar action is not a link open: appended at the end, not after the active tab.
-    expect(tabPaths()).toEqual(["/a.md", "/b.md", "/c.md"]);
-    expect(useEditorStore.getState().activeTabId).toBe(
-      useEditorStore.getState().tabs[1]!.id, // b stays active
-    );
-    expect(useEditorStore.getState().revealedTab).toBeNull();
+    expect(tabPaths()).toEqual(["/a.md", "/c.md", "/b.md"]);
+    const state = useEditorStore.getState();
+    expect(state.activeTabId).toBe(state.tabs[1]!.id);
+    expect(state.tabs[1]!.opener).toBe(source);
+    expect(state.revealedTab).toBeNull();
   });
 
-  test("openPath's fresh option (the sidebar's Open in new tab) still appends a fresh tab at the end", async () => {
+  test("openPath's fresh option (the sidebar's Open in new tab) always makes a fresh tab", async () => {
     mockedInvoke
       .mockResolvedValueOnce({ path: "/a.md", content: "a", modified_at: 1 })
       .mockResolvedValueOnce({ path: "/b.md", content: "b", modified_at: 2 });
 
     await useEditorStore.getState().openFile("/a.md");
-    await useEditorStore.getState().openFileInNewTab("/b.md", { activate: false });
+    await useEditorStore.getState().openFileInNewTab("/b.md");
 
-    // /b.md is already open, yet the explicit affordance is not a link open: a fresh tab.
+    // /b.md is already open, yet the explicit affordance never dedupes: a fresh tab after b.
     const outcome = await openPath("/b.md", "new-tab-active", { fresh: true });
 
     expect(outcome).toBeUndefined();
@@ -677,7 +667,7 @@ describe("editor-store", () => {
     dispose();
   });
 
-  test("openFileFromLink inserts a background tab right after the active tab and marks the reveal", async () => {
+  test("the plugin API's background open (activate: false) inserts after the active tab and marks the reveal", async () => {
     mockedInvoke
       .mockResolvedValueOnce({ path: "/a.md", content: "a", modified_at: 1 })
       .mockResolvedValueOnce({ path: "/b.md", content: "b", modified_at: 2 })
@@ -692,20 +682,22 @@ describe("editor-store", () => {
     expect(outcome).toBe("opened");
     expect(tabPaths()).toEqual(["/a.md", "/b.md", "/c.md"]);
     const state = useEditorStore.getState();
-    expect(state.activeTabId).toBe(focusBefore); // middle click: the focus stays where it is
+    expect(state.activeTabId).toBe(focusBefore); // `active: false`: the focus stays where it is
     expect(state.activeFilePath).toBe("/b.md");
     expect(state.revealedTab).toEqual({ tabId: state.tabs[2]!.id });
     expect(state.openFiles.get("/c.md")?.content).toBe("c");
   });
 
-  test("openFileFromLink activated inserts after the active tab and focuses the new tab", async () => {
+  test("a new-tab link open inserts right after the source tab, activates it and remembers the opener", async () => {
     mockedInvoke
       .mockResolvedValueOnce({ path: "/a.md", content: "a", modified_at: 1 })
       .mockResolvedValueOnce({ path: "/b.md", content: "b", modified_at: 2 })
       .mockResolvedValueOnce({ path: "/c.md", content: "c", modified_at: 3 });
 
     await useEditorStore.getState().openFile("/a.md");
-    await useEditorStore.getState().openFileInNewTab("/b.md", { activate: false });
+    await useEditorStore.getState().openFileInNewTab("/b.md");
+    const source = useEditorStore.getState().tabs[0]!.id;
+    useEditorStore.getState().setActiveTab(source);
 
     const outcome = await useEditorStore.getState().openFileFromLink("/c.md");
 
@@ -714,6 +706,7 @@ describe("editor-store", () => {
     const state = useEditorStore.getState();
     expect(state.activeTabId).toBe(state.tabs[1]!.id);
     expect(state.activeFilePath).toBe("/c.md");
+    expect(state.tabs[1]!.opener).toBe(source);
     expect(state.revealedTab).toBeNull(); // activated opens scroll through the active tab
   });
 
@@ -725,7 +718,8 @@ describe("editor-store", () => {
 
     await useEditorStore.getState().openFile("/a.md");
     await useEditorStore.getState().openFileInNewTab("/b.md");
-    await useEditorStore.getState().openFileInNewTab("/c.md", { activate: false });
+    await useEditorStore.getState().openFileInNewTab("/c.md");
+    useEditorStore.getState().setActiveTab(useEditorStore.getState().tabs[1]!.id);
 
     const outcome = await useEditorStore.getState().openFileFromLink("/a.md", { activate: false });
 
@@ -737,13 +731,13 @@ describe("editor-store", () => {
     expect(mockedInvoke).toHaveBeenCalledTimes(3); // no reload of the open note
   });
 
-  test("openFileFromLink activated focuses an already-open tab without duplicating it", async () => {
+  test("a new-tab link open focuses an already-open tab without duplicating it, and gives it no opener", async () => {
     mockedInvoke
       .mockResolvedValueOnce({ path: "/a.md", content: "a", modified_at: 1 })
       .mockResolvedValueOnce({ path: "/b.md", content: "b", modified_at: 2 });
 
     await useEditorStore.getState().openFile("/a.md");
-    await useEditorStore.getState().openFileInNewTab("/b.md", { activate: false });
+    await useEditorStore.getState().openFileInNewTab("/b.md"); // b is active
 
     const outcome = await useEditorStore.getState().openFileFromLink("/a.md");
 
@@ -752,6 +746,7 @@ describe("editor-store", () => {
     expect(tabPaths()).toEqual(["/a.md", "/b.md"]);
     expect(state.activeTabId).toBe(state.tabs[0]!.id);
     expect(state.activeFilePath).toBe("/a.md");
+    expect(state.tabs[0]!.opener).toBeUndefined(); // its own history stays its Navigate back
     expect(state.revealedTab).toBeNull();
   });
 
@@ -801,13 +796,15 @@ describe("editor-store", () => {
       activeFilePath: "/a.md",
     });
 
-    await useEditorStore.getState().openFileFromLink("/c.md", { activate: false });
+    await useEditorStore.getState().openFileFromLink("/c.md");
 
     const state = useEditorStore.getState();
     // The pinned tab the link comes from stays first; the new tab takes the first unpinned slot.
     expect(state.tabs.map((tab) => tab.id)).toEqual(["a", expect.any(String), "b"]);
     expect(state.tabs[1]!.location).toEqual({ kind: "file", path: "/c.md" });
     expect(state.tabs[0]!.pinned).toBe(true);
+    expect(state.activeTabId).toBe(state.tabs[1]!.id);
+    expect(state.tabs[1]!.opener).toBe("a");
   });
 
   test("navigateToFile over a plugin-view tab opens a link tab right after it", async () => {
@@ -1606,3 +1603,363 @@ describe("title never leaks across navigation or tab reuse", () => {
     expect(noteLabel("/v/A.md", openFiles.get("/v/A.md")?.title).text).toBe("Pretty A");
   });
 });
+
+// Navigate back on a tab a link opened returns to the tab the link was in (the maintainer's rule,
+// 2026-12-15; SPECs/link-activation-spec.md). Forward undoes that jump.
+describe("link opener: Navigate back and forward", () => {
+  const store = () => useEditorStore.getState();
+  const active = () => store().activeTabId;
+  const tab = (id: string) => store().tabs.find((t) => t.id === id)!;
+  const canBack = () => canNavigateBack(store().tabs, tab(active()!));
+  const canForward = () => canNavigateForward(store().tabs, tab(active()!));
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd !== "read_file") return undefined;
+      const path = (args as { path: string }).path;
+      return { path, content: path, modified_at: 1 };
+    });
+    useEditorStore.setState({
+      openFiles: new Map(),
+      tabs: [makeFileTab("src", "/src.md"), makeFileTab("other", "/other.md")],
+      closedTabs: [],
+      activeTabId: "src",
+      activeFilePath: "/src.md",
+      revealedTab: null,
+    });
+    await store().openFileFromLink("/new.md");
+  });
+
+  const newTabId = () => store().tabs[1]!.id;
+
+  test("a link open that fails to load hands the focus back to the source tab, not a neighbour", async () => {
+    store().setActiveTab("src");
+    mockedInvoke.mockRejectedValueOnce(new Error("read failed"));
+
+    await expect(store().openFileFromLink("/missing.md")).rejects.toThrow();
+
+    expect(active()).toBe("src");
+    expect(tabPaths()).toEqual(["/src.md", "/new.md", "/other.md"]);
+  });
+
+  test("the plugin API's background open records no opener (the user never left the tab)", async () => {
+    store().setActiveTab("src");
+    await store().openFileFromLink("/bg.md", { activate: false });
+
+    expect(active()).toBe("src");
+    expect(
+      store().tabs.find((t) => t.location.kind === "file" && t.location.path === "/bg.md")!.opener,
+    ).toBeUndefined();
+  });
+
+  test("back on a fresh link-opened tab activates the opener and keeps the new tab", async () => {
+    expect(active()).toBe(newTabId());
+    expect(canBack()).toBe(true);
+
+    await store().navigateBack();
+
+    expect(active()).toBe("src");
+    expect(store().activeFilePath).toBe("/src.md");
+    expect(tabPaths()).toEqual(["/src.md", "/new.md", "/other.md"]); // the new tab stays open
+    expect(store().tabs[1]!.opener).toBe("src"); // and keeps its opener
+  });
+
+  test("back uses the tab's own history first, then the opener", async () => {
+    const id = newTabId();
+    await store().navigateToFile("/deeper.md");
+    await store().navigateBack();
+    expect(active()).toBe(id);
+    expect(store().activeFilePath).toBe("/new.md");
+    await store().navigateBack();
+    expect(active()).toBe("src");
+  });
+
+  test("an opener that was closed: back does nothing and is disabled", async () => {
+    const id = newTabId();
+    store().closeTab("src");
+    store().setActiveTab(id);
+    expect(canBack()).toBe(false);
+
+    await store().navigateBack();
+
+    expect(active()).toBe(id);
+    expect(store().activeFilePath).toBe("/new.md");
+  });
+
+  test("forward on the opener returns to the tab it came back from, once", async () => {
+    const id = newTabId();
+    await store().navigateBack();
+    expect(canForward()).toBe(true);
+
+    await store().navigateForward();
+    expect(active()).toBe(id);
+
+    store().setActiveTab("src");
+    expect(canForward()).toBe(false); // used up
+  });
+
+  test("forward to the link-opened tab is gone once the opener navigates", async () => {
+    await store().navigateBack();
+    await store().navigateToFile("/elsewhere.md");
+    await store().navigateBack(); // its own history: back to /src.md, forward is /elsewhere.md
+    expect(active()).toBe("src");
+
+    await store().navigateForward();
+
+    expect(active()).toBe("src");
+    expect(store().activeFilePath).toBe("/elsewhere.md");
+  });
+
+  test("forward to a link-opened tab that was closed does nothing", async () => {
+    const id = newTabId();
+    await store().navigateBack();
+    store().closeTab(id);
+    expect(canForward()).toBe(false);
+
+    await store().navigateForward();
+
+    expect(active()).toBe("src");
+  });
+
+  test("the opener is saved with the session as an index and restored to the new ids", async () => {
+    const snapshot = getEditorSessionSnapshot(store());
+    expect(snapshot.tabs.map((t) => t.opener)).toEqual([undefined, 0, undefined]);
+
+    await store().restoreSession(snapshot.tabs, snapshot.activeIndex);
+
+    const [src, opened] = store().tabs;
+    expect(opened!.opener).toBe(src!.id);
+    expect(src!.id).not.toBe("src"); // fresh ids, the relation follows them
+  });
+});
+
+// The maintainer's answers of 2026-12-15 (A: an already-open note, B: closing, C: every new tab)
+// and the review's fixes (launcher replacement, focus marks, the gesture source).
+describe("new tabs and focus marks", () => {
+  const store = () => useEditorStore.getState();
+  const active = () => store().activeTabId;
+  const tab = (id: string) => store().tabs.find((t) => t.id === id)!;
+  const byPath = (path: string) =>
+    store().tabs.find((t) => t.location.kind === "file" && t.location.path === path)!;
+  const canBack = () => canNavigateBack(store().tabs, tab(active()!));
+  const canForward = () => canNavigateForward(store().tabs, tab(active()!));
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd !== "read_file") return undefined;
+      const path = (args as { path: string }).path;
+      return { path, content: path, modified_at: 1 };
+    });
+    const withHistory = { ...makeFileTab("old", "/old.md"), back: [locationForPathOf("/prev.md")] };
+    useEditorStore.setState({
+      openFiles: new Map(),
+      tabs: [makeFileTab("src", "/src.md"), makeFileTab("other", "/other.md"), withHistory],
+      closedTabs: [],
+      activeTabId: "src",
+      activeFilePath: "/src.md",
+      revealedTab: null,
+    });
+  });
+
+  test("A: a link to an open note focuses it; Navigate back returns to the source first, once", async () => {
+    await store().openFileFromLink("/old.md");
+    expect(active()).toBe("old");
+    expect(canBack()).toBe(true);
+
+    await store().navigateBack();
+    expect(active()).toBe("src");
+    expect(tab("old").back).toHaveLength(1); // its own history is still there
+    expect(tab("old").opener).toBeUndefined(); // no permanent opener for a tab it did not create
+
+    await store().navigateForward();
+    expect(active()).toBe("old");
+    await store().navigateBack(); // forward set the mark again
+    expect(active()).toBe("src");
+    store().setActiveTab("old");
+    await store().navigateBack(); // the mark went when the focus left: its own history now
+    expect(active()).toBe("old");
+    expect(store().activeFilePath).toBe("/prev.md");
+  });
+
+  test("A: the back mark is dropped when the focused tab navigates", async () => {
+    await store().openFileFromLink("/old.md");
+    await store().navigateToFile("/elsewhere.md");
+    await store().navigateBack();
+    expect(active()).toBe("old");
+    expect(store().activeFilePath).toBe("/old.md");
+  });
+
+  test("B: closing a link-opened tab focuses the tab the link was in", async () => {
+    await store().openFileFromLink("/new.md");
+    const opened = active()!;
+    store().closeTabByUser(opened);
+    expect(active()).toBe("src");
+  });
+
+  test("B: after a switch away and back, closing it focuses a neighbour as before", async () => {
+    await store().openFileFromLink("/new.md");
+    const opened = active()!;
+    store().setActiveTab("other");
+    store().setActiveTab(opened);
+    store().closeTabByUser(opened);
+    expect(active()).toBe("other"); // the neighbour to the right
+  });
+
+  test("F1: closing a link-opened tab after navigating inside it still returns to the source", async () => {
+    await store().openFileFromLink("/new.md");
+    await store().navigateToFile("/deeper.md");
+    store().closeActiveTab();
+    expect(active()).toBe("src");
+  });
+
+  test("F1: the same for an already-open tab the link focused", async () => {
+    await store().openFileFromLink("/old.md");
+    await store().navigateToFile("/deeper.md");
+    store().closeActiveTab();
+    expect(active()).toBe("src");
+  });
+
+  test("B: closing a focused already-open tab returns to the source too", async () => {
+    await store().openFileFromLink("/old.md");
+    store().closeTabByUser("old");
+    expect(active()).toBe("src");
+  });
+
+  test("C: Open in new tab never dedupes, and places like a link", async () => {
+    await store().openFileInNewTab("/src.md");
+    expect(
+      store()
+        .tabs.map((t) => t.id)
+        .slice(0, 1),
+    ).toEqual(["src"]);
+    expect(tabPaths()).toEqual(["/src.md", "/src.md", "/other.md", "/old.md"]);
+    expect(tab(active()!).opener).toBe("src");
+    await store().navigateBack();
+    expect(active()).toBe("src");
+  });
+
+  test("2: a new-tab gesture from the new-tab page replaces it, with no opener", async () => {
+    useEditorStore.setState({
+      tabs: [
+        makeFileTab("a", "/a.md"),
+        { id: "l", location: { kind: "launcher" }, back: [], forward: [] },
+      ],
+      activeTabId: "l",
+      activeFilePath: null,
+    });
+    await store().openFileFromLink("/n.md");
+    expect(store().tabs.map((t) => t.id)).toEqual(["a", "l"]);
+    expect(tab("l").location).toEqual({ kind: "file", path: "/n.md" });
+    expect(tab("l").opener).toBeUndefined();
+    expect(active()).toBe("l");
+  });
+
+  test("3: forward after a tab switch does nothing (the mark went with the focus)", async () => {
+    await store().openFileFromLink("/new.md");
+    await store().navigateBack();
+    expect(canForward()).toBe(true);
+    store().setActiveTab("other");
+    store().setActiveTab("src");
+    expect(canForward()).toBe(false);
+  });
+
+  test("3: a reopened closed tab comes back without focus marks", async () => {
+    await store().openFileFromLink("/old.md");
+    store().closeTab("old");
+    await store().reopenClosedTab();
+    const reopened = byPath("/old.md");
+    expect(reopened.cameFrom).toBeUndefined();
+    expect(reopened.returnTo).toBeUndefined();
+  });
+
+  test("4: an open whose source lost the focus meanwhile goes next to it and only reveals", async () => {
+    store().setActiveTab("other");
+    await store().openFileFromLink("/late.md", { from: "src" });
+    expect(tabPaths()).toEqual(["/src.md", "/late.md", "/other.md", "/old.md"]);
+    expect(active()).toBe("other"); // no focus stolen
+    expect(store().revealedTab).toEqual({ tabId: byPath("/late.md").id });
+    expect(byPath("/late.md").opener).toBe("src");
+  });
+
+  test("4: a source that was closed meanwhile falls back to the active tab", async () => {
+    store().setActiveTab("other");
+    store().closeTab("src");
+    await store().openFileFromLink("/late.md", { from: "src" });
+    expect(active()).toBe(byPath("/late.md").id);
+    expect(byPath("/late.md").opener).toBe("other");
+  });
+
+  test("a pinned source keeps the new tab out of the pinned group", async () => {
+    useEditorStore.setState({
+      tabs: [{ ...makeFileTab("p", "/p.md"), pinned: true }, makeFileTab("u", "/u.md")],
+      activeTabId: "p",
+      activeFilePath: "/p.md",
+    });
+    await store().openFileFromLink("/n.md");
+    expect(store().tabs.map((t) => t.id)).toEqual(["p", active(), "u"]);
+    expect(tab(active()!).opener).toBe("p");
+  });
+
+  test.each([
+    [
+      "an unknown location kind before the opener",
+      [{ location: { kind: "nope" }, back: [], forward: [] }, src(), opened(1)],
+      0, // saved index 1, restored first once the unknown tab is dropped
+    ],
+    ["an index past the end", [src(), opened(99)], null],
+    ["its own index", [src(), opened(1)], null],
+    ["a pinned opener after the tab", [opened(1), { ...src(), pinned: true }], 0],
+  ] as const)("session restore with %s", async (_name, tabs, openerAt) => {
+    await store().restoreSession(tabs as never, 0);
+    const restored = byPath("/n.md");
+    const expected = openerAt === null ? undefined : byPath("/s.md").id;
+    expect(restored.opener).toBe(expected);
+    if (openerAt !== null) expect(store().tabs.findIndex((t) => t.id === expected)).toBe(openerAt);
+  });
+});
+
+describe("tabs a plugin opens by itself (not a gesture)", () => {
+  test("a plugin-created main tab is appended at the end, shown, with no opener and no marks", () => {
+    useEditorStore.setState({
+      openFiles: new Map(),
+      tabs: [makeFileTab("a", "/a.md"), makeFileTab("b", "/b.md")],
+      closedTabs: [],
+      activeTabId: "a",
+      activeFilePath: "/a.md",
+      revealedTab: null,
+    });
+    openPluginViewTab({ leafId: "leaf-1", title: "Kanban" }, { plugin: "main-tab" });
+    const state = useEditorStore.getState();
+    const made = state.tabs.at(-1)!;
+    expect(state.tabs.map((t) => t.id).slice(0, 2)).toEqual(["a", "b"]);
+    expect(made.location).toEqual({ kind: "plugin-view", leafId: "leaf-1", title: "Kanban" });
+    expect(state.activeTabId).toBe(made.id);
+    expect(made.opener).toBeUndefined();
+    expect(made.cameFrom).toBeUndefined();
+    expect(made.closeTo).toBeUndefined();
+  });
+
+  test("a user's openOrFocus (Settings) keeps the new placement", () => {
+    useEditorStore.setState({
+      tabs: [makeFileTab("a", "/a.md"), makeFileTab("b", "/b.md")],
+      activeTabId: "a",
+      activeFilePath: "/a.md",
+    });
+    openSettings();
+    const state = useEditorStore.getState();
+    expect(state.tabs[1]!.location.kind).toBe("settings");
+    expect(state.tabs[1]!.opener).toBe("a");
+  });
+});
+
+function src() {
+  return { location: { kind: "file", path: "/s.md" }, back: [], forward: [] };
+}
+function opened(opener: number) {
+  return { location: { kind: "file", path: "/n.md" }, back: [], forward: [], opener };
+}
+function locationForPathOf(path: string) {
+  return { kind: "file" as const, path };
+}

@@ -1,19 +1,12 @@
 import { useMemo } from "react";
 import { getWorkspaceRoot } from "@/hooks/workspace-api";
 import { toAbsolutePath } from "../lib/paths";
-import {
-  activateLink,
-  openPath,
-  wikiLinkTarget,
-  type LinkIntent,
-  type WikiLinkReport,
-} from "@/lib/link-activation";
+import { activateLink, openPath, wikiLinkTarget, type WikiLinkReport } from "@/lib/link-activation";
 import type { CellActions } from "./cell-view";
 import { errorMessage } from "./use-base-query";
 
-/** Cells never replace the Bases view: a plain click opens (and shows) a new tab. */
-const tabIntent = (intent: LinkIntent | undefined): LinkIntent =>
-  intent === undefined || intent === "current" ? "new-tab-active" : intent;
+/** Cells never replace the Bases view: every gesture, a plain click included, opens a new tab. */
+const CELL_INTENT = "new-tab-active";
 
 /**
  * What clicking a link or file cell does: open the target in a new main tab through the link
@@ -22,22 +15,21 @@ const tabIntent = (intent: LinkIntent | undefined): LinkIntent =>
  */
 export function useCellActions(notify: (kind: "error", message: string) => void): CellActions {
   return useMemo<CellActions>(() => {
-    // A middle or Cmd/Ctrl click keeps the focus where it is.
-    const openAbsolute = (absolute: string, intent?: LinkIntent) =>
-      openPath(absolute, tabIntent(intent)).catch((e) =>
+    const openAbsolute = (absolute: string) =>
+      openPath(absolute, CELL_INTENT).catch((e) =>
         notify("error", `Could not open ${absolute}: ${errorMessage(e)}`),
       );
     return {
-      openFile: (relativePath, intent) => {
+      openFile: (relativePath) => {
         const root = getWorkspaceRoot();
         if (!root) return notify("error", "No workspace is open");
-        void openAbsolute(toAbsolutePath(root, relativePath), intent);
+        void openAbsolute(toAbsolutePath(root, relativePath));
       },
-      openLink: ({ target, resolved }, intent) => {
+      openLink: ({ target, resolved }) => {
         const root = getWorkspaceRoot();
         if (!root) return notify("error", "No workspace is open");
         if (resolved) {
-          void openAbsolute(toAbsolutePath(root, resolved), intent);
+          void openAbsolute(toAbsolutePath(root, resolved));
           return;
         }
         const report: WikiLinkReport = (problem, raw, error) => {
@@ -48,7 +40,7 @@ export function useCellActions(notify: (kind: "error", message: string) => void)
         };
         activateLink(
           wikiLinkTarget(target, () => null, undefined, report),
-          tabIntent(intent),
+          CELL_INTENT,
         );
       },
     };

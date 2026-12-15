@@ -1013,6 +1013,21 @@ pub struct SessionTab {
     /// Pinned tab (pinned tabs lead the strip). Absent in older session files: unpinned.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
+    /// Index in the same list of the tab a link opened this one from (Navigate back returns
+    /// there). Absent when none, and in older session files; a value that is not an index reads
+    /// as none, so it never costs the rest of the session file.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_index"
+    )]
+    pub opener: Option<usize>,
+}
+
+/// Any JSON value: an index when it is one, else none (a hand-edited or future session file).
+fn lenient_index<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(value.as_u64().and_then(|n| usize::try_from(n).ok()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1315,6 +1330,31 @@ mod tests {
         assert!(serde_json::to_string(&pinned)
             .unwrap()
             .contains("\"pinned\":true"));
+    }
+
+    #[test]
+    fn session_tab_opener_is_optional_and_round_trips() {
+        let legacy: SessionTab =
+            serde_json::from_str(r#"{"location":{"kind":"launcher"}}"#).unwrap();
+        assert_eq!(legacy.opener, None);
+        assert!(!serde_json::to_string(&legacy).unwrap().contains("opener"));
+        let opened: SessionTab =
+            serde_json::from_str(r#"{"location":{"kind":"settings"},"opener":2}"#).unwrap();
+        assert_eq!(opened.opener, Some(2));
+        assert!(serde_json::to_string(&opened)
+            .unwrap()
+            .contains("\"opener\":2"));
+    }
+
+    #[test]
+    fn a_malformed_opener_reads_as_none_and_keeps_the_rest() {
+        for bad in [r#""x""#, "-1", "1.5", "null", "{}", "[1]"] {
+            let json =
+                format!(r#"{{"location":{{"kind":"settings"}},"pinned":true,"opener":{bad}}}"#);
+            let tab: SessionTab = serde_json::from_str(&json).unwrap();
+            assert_eq!(tab.opener, None, "{bad}");
+            assert!(tab.pinned);
+        }
     }
 
     #[test]

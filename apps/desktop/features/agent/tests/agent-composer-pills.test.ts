@@ -224,12 +224,12 @@ describe("whole-pill editing", () => {
     expect(pillAt(view.state, 5)).toEqual({ from: 3, to: 3 + LONG.length });
     const fire = (type: string, init: MouseEventInit) => dispatchMouse(pill, type, init);
     fire("click", { ctrlKey: true }); // jsdom is not macOS: Ctrl is the modifier
-    expect(openFileFromLink).toHaveBeenLastCalledWith(`/v/${PLAN.path}`, { activate: false });
+    expect(openFileFromLink).toHaveBeenLastCalledWith(`/v/${PLAN.path}`, { activate: true });
     fire("click", { ctrlKey: true, shiftKey: true });
     expect(openFileFromLink).toHaveBeenLastCalledWith(`/v/${PLAN.path}`, { activate: true });
     expect(fire("mousedown", { button: 1 }).defaultPrevented).toBe(true);
     fire("auxclick", { button: 1 });
-    expect(openFileFromLink).toHaveBeenLastCalledWith(`/v/${PLAN.path}`, { activate: false });
+    expect(openFileFromLink).toHaveBeenLastCalledWith(`/v/${PLAN.path}`, { activate: true });
     // a plain click only places the caret
     openFileFromLink.mockClear();
     fire("click", {});

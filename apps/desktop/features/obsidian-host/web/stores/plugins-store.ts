@@ -20,7 +20,7 @@ import type {
 } from "../host";
 import type { LeafPlacement, WorkspaceBridge, WorkspaceLeaf } from "../host/api/views";
 import { findEditorView } from "@/lib/editor-views";
-import { openPathAtAnchor } from "@/lib/link-activation";
+import { openPathAtAnchor, type LinkIntent } from "@/lib/link-activation";
 import { setPluginEditorExtensions } from "../host/editor-bridge";
 import { recordPluginError } from "../host/error-log";
 import {
@@ -203,18 +203,35 @@ const IDLE = {
   isPaneOpen: false,
 } satisfies Partial<PluginsState>;
 
+/** A main-area leaf the plugin made on its own is not a gesture: its tab is appended at the end and
+ *  remembers no opener, as before Writer's new-tab rule (`TabOpenOptions.plugin`). */
+const NOT_A_GESTURE = { plugin: "main-tab" } as const;
+
+/** How a plugin's open (`openLinkText`, `leaf.openFile`) maps onto Writer's: `newLeaf` is a new
+ *  tab, and the plugin API's own `OpenViewState.active: false` keeps it in the background (as in
+ *  Obsidian), the one background open Writer has left. */
+export function pluginOpenMode(
+  newLeaf: boolean,
+  activate: boolean | undefined,
+): { intent: LinkIntent; background: boolean } {
+  return {
+    intent: newLeaf ? "new-tab-active" : "current",
+    background: newLeaf && activate === false,
+  };
+}
+
 const appWorkspace: AppWorkspace = {
   getRoot: getWorkspaceRoot,
   getActiveFilePath: editorApi.getActiveFilePath,
   getEditorView: findEditorView,
   // `navigateToFile` never replaces a plugin view's tab (it opens a new tab instead).
-  openFile: (path, { newLeaf, activate, anchor }) =>
-    openPathAtAnchor(
-      path,
-      anchor,
-      !newLeaf ? "current" : activate === false ? "new-tab-background" : "new-tab-active",
-      { quiet: true }, // `openLinkText` subpaths are wiki links
-    ),
+  openFile: (path, { newLeaf, activate, anchor }) => {
+    const { intent, background } = pluginOpenMode(newLeaf, activate);
+    return openPathAtAnchor(path, anchor, intent, {
+      quiet: true, // `openLinkText` subpaths are wiki links
+      background,
+    });
+  },
 };
 
 /** The path a leaf's file view shows, for the views that are file views (`FileView.file`). */
@@ -375,7 +392,10 @@ export const usePluginsStore = create<PluginsState>((set, get) => {
       const vaultPath = leafFilePath(leaf);
       if (vaultPath !== null && !tabbed.has(leaf.id)) {
         const path = toAbs(vaultPath);
-        const tabId = editorApi.openPluginFileTab({ path, viewType: leaf.view.getViewType() });
+        const tabId = editorApi.openPluginFileTab(
+          { path, viewType: leaf.view.getViewType() },
+          NOT_A_GESTURE,
+        );
         if (tabId !== null && leaf.tabId === null) {
           leaf.tabId = tabId;
           setFileLeaf(tabId, { path, viewType: leaf.view.getViewType(), status: "ready", leaf });
@@ -386,11 +406,11 @@ export const usePluginsStore = create<PluginsState>((set, get) => {
       const title = leafTitle(leaf);
       if (tabbed.has(leaf.id)) {
         editorApi.updatePluginViewTab(leaf.id, title);
-        if (focus) editorApi.openPluginViewTab({ leafId: leaf.id, title });
+        if (focus) editorApi.openPluginViewTab({ leafId: leaf.id, title }, NOT_A_GESTURE);
         return;
       }
       tabbed.add(leaf.id);
-      editorApi.openPluginViewTab({ leafId: leaf.id, title });
+      editorApi.openPluginViewTab({ leafId: leaf.id, title }, NOT_A_GESTURE);
     };
     return {
       mountLeaf(leaf: WorkspaceLeaf, placement: LeafPlacement) {

@@ -76,7 +76,7 @@ vi.mock("@/lib/drawing-files", () => ({ drawingsHandledNatively: () => env.nativ
 vi.mock("@/hooks/editor-api", () => ({
   navigateToFile: vi.fn(async (path: string) => void env.opened.push({ path, intent: "current" })),
   openFileFromLink: vi.fn(
-    async (path: string) => void env.opened.push({ path, intent: "new-tab-background" }),
+    async (path: string) => void env.opened.push({ path, intent: "new-tab-active" }),
   ),
   getActiveFilePath: () => null,
 }));
@@ -299,8 +299,8 @@ describe("opening", () => {
     );
     await settle();
     expect(env.opened).toEqual([
-      { path: A, intent: "new-tab-background" },
-      { path: A, intent: "new-tab-background" },
+      { path: A, intent: "new-tab-active" },
+      { path: A, intent: "new-tab-active" },
     ]);
     expect(overlays()).toHaveLength(0);
     expect(env.loads).toBe(0);
@@ -531,12 +531,14 @@ describe("element links in the full screen", () => {
     expect(overlays()).toHaveLength(0);
   });
 
-  it("Cmd/Ctrl click and middle click open a background tab and keep the full screen", async () => {
+  it.each([
+    ["Cmd/Ctrl click", { metaKey: true, ctrlKey: true }],
+    ["middle click", { button: 1 }],
+  ])("%s opens a new active tab and closes the full screen first", async (_name, init) => {
     await opened();
-    followLink("[[Note]]", { metaKey: true, ctrlKey: true });
-    followLink("[[Note]]", { button: 1 });
-    expect(env.opened.map((o) => o.intent)).toEqual(["new-tab-background", "new-tab-background"]);
-    expect(overlays()).toHaveLength(1);
+    followLink("[[Note]]", init);
+    expect(env.opened.map((o) => o.intent)).toEqual(["new-tab-active"]);
+    expect(overlays()).toHaveLength(0);
   });
 
   it("an http(s) link goes to the system browser, never the webview; other schemes do nothing", async () => {
@@ -566,7 +568,7 @@ describe("element links in the tab", () => {
     followLink("http://example.com");
     expect(env.opened).toEqual([
       { path: `${A} -> Note`, intent: "current" },
-      { path: `${A} -> Other|x`, intent: "new-tab-background" },
+      { path: `${A} -> Other|x`, intent: "new-tab-active" },
     ]);
     expect(env.urls).toEqual(["http://example.com"]);
   });
