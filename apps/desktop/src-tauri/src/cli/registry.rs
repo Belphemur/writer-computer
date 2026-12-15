@@ -602,7 +602,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             req("name", "property name, or a.b for a key in a map"),
             reqt(
                 "value",
-                "the value, always a string, read as JSON first: an array is a list ([\"[[A]]\",\"[[B]]\"], the exact form), an object an object, a \"string\" that exact text, and with no known type a number that reads back as written a number (else its text: 1.10, 1e3), true/false a checkbox and a date a date; a number is written as given; property:read format=json prints exactly this. Not JSON: on the command line \\n is a newline; a list type takes one item per line or comma separated (a comma inside [[...]], brackets or quotes does not split; a url or relationships value splits only into URLs or links). A JSON array is never written as text unless type=text."
+                "the value, always a string, read as JSON first: an array is a list ([\"[[A]]\",\"[[B]]\"], the exact form), an object an object, a \"string\" that exact text, and with no known type a number that reads back as written a number (else its text: 1.10, 1e3), true/false a checkbox and a date a date; a number is written as given; property:read format=json prints this (a list of maps or lists excepted). Not JSON: on the command line \\n is a newline; a list type takes one item per line or comma separated (a comma inside [[...]], brackets or quotes does not split; a url or relationships value splits only into URLs or links). A JSON array is never written as text unless type=text."
             ),
             p(
                 "type",
@@ -620,7 +620,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     cmd!(
         "property:read",
         "Properties",
-        "Print a property value (a list one item per line); format=json prints the value as JSON (text in quotes, numbers, true/false, arrays, objects), exactly what property:set value= takes back",
+        "Print a property value (a list one item per line); format=json prints the value as JSON (text in quotes, numbers, true/false, arrays, objects), what property:set value= takes back, except a list holding maps or lists, which it refuses",
         &[
             req("name", "property name, or a.b for a key in a map"),
             FILE,

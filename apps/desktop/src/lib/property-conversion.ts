@@ -163,19 +163,35 @@ function splitItems(input: string): string[] {
     .map(unquote);
 }
 
-/** Join list items into one line that {@link splitList} reads back as the same items (the copy of
- *  a Bases list cell, a list turned into text). An item is written as a JSON string only when it
- *  would not survive as it is: a comma outside brackets, brackets that do not balance (they would
- *  swallow a neighbour's comma), a quote at either end, or edge whitespace. Links stay as written. */
+/** Join list items into one line that {@link splitList} and the Rust `patch::parse_list`
+ *  (`property:set`) read back as the same items (the copy of a Bases list cell, a list turned
+ *  into text; `shared/list-text-vectors.json` "join"). An item is written as a JSON string only
+ *  when it would not survive as it is: a comma outside brackets, brackets that do not balance
+ *  (they would swallow a neighbour's comma), a quote at either end, edge whitespace, a line break
+ *  or a leading `- ` (one item per line to `parse_list`), or a `[` / `]` at an edge that is not a
+ *  link (the whole text would look like a list). Links stay as written. */
 export function joinList(items: readonly string[]): string {
   return items.map((i) => (survives(i) ? i : JSON.stringify(i))).join(", ");
 }
 
 function survives(item: string): boolean {
   if (item === "" || trimItem(item) !== item || /^["']|["']$/.test(item)) return false;
+  if (/[\r\n]/.test(item) || item.startsWith("- ")) return false;
+  if ((item.startsWith("[") || item.endsWith("]")) && !plainLink(item)) return false;
   // without the whole-URL rule: a URL's commas would split it once it has neighbours
   const alone = splitItems(item);
   return splitNested(item, "brackets") !== null && alone.length === 1 && alone[0] === item;
+}
+
+/** A whole wiki link that is not also a JSON array (`[[1,2]]` is one to `parse_list`). */
+function plainLink(item: string): boolean {
+  if (!isWikiLink(item)) return false;
+  try {
+    JSON.parse(item);
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 /** {@link splitList} for a tags property: every leading `#` of an item dropped, the rest trimmed,

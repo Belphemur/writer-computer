@@ -20,6 +20,11 @@ describe("shared list-text vectors", () => {
     expect(splitTags(text)).toEqual(items);
   });
 
+  test.each(vectors.join as Case[])("join %j", ({ text, items }) => {
+    expect(joinList(items)).toBe(text);
+    expect(splitList(text)).toEqual(items);
+  });
+
   test.each(vectors.line as Case[])("join then split %j", ({ items }) => {
     expect(splitList(joinList(items))).toEqual(items);
   });

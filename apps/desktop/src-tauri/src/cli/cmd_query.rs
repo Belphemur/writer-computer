@@ -820,8 +820,9 @@ pub fn property_read(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<Strin
     let p = patch::read_property(&text, name)
         .map_err(|e| CliError::fail(e.to_string()))?
         .ok_or_else(|| CliError::fail(format!("property not found: {name} in {}", t.rel)))?;
-    // format=json: the value as JSON, exactly what `property:set value=` takes back (a text is a
-    // JSON string, a list an array, a map an object, a number a number, a checkbox true/false)
+    // format=json: the value as JSON, what `property:set value=` takes back (a text is a JSON
+    // string, a list an array, a map an object, a number a number, a checkbox true/false), except
+    // a list holding maps or lists, which `Given::Nested` refuses
     if args.format(spec)? == "json" {
         return Ok(format!("{}\n", p.value));
     }

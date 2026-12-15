@@ -1241,6 +1241,11 @@ mod tests {
                 assert_eq!(Json::Array(got.unwrap()), c["items"], "list {c}");
             }
         }
+        // the app's joinList output (a copied Bases list cell) reads back as the same items
+        for c in cases("join") {
+            let got = parse_list(c["text"].as_str().unwrap()).unwrap();
+            assert_eq!(Json::Array(got), c["items"], "join {c}");
+        }
         assert!(json_list("[]").is_some() && json_list("[\"a\", 2]").is_some());
         assert!(json_list("[[A]]").is_none() && json_list("a\nb").is_none());
     }

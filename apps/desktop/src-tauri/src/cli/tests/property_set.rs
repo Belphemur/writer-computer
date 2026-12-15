@@ -1525,3 +1525,20 @@ fn a_quoted_empty_item_is_kept() {
     set(&t, Via::Mcp, r#"["a", null, ""]"#, Some("tags")).unwrap();
     assert_eq!(t.read("N.md"), note("p:\n  - a\n"));
 }
+
+/// PR #69 thread 1: a list holding maps or lists (written by hand or another tool) prints as JSON
+/// with format=json, but `property:set` refuses a JSON array holding arrays or objects (M2), so
+/// that one shape does not round-trip: the set is refused and the note left as it was.
+#[test]
+fn a_nested_list_read_as_json_is_refused_on_set() {
+    for via in VIAS {
+        let t = T::new();
+        let fm = "p:\n  - a: b\n  - [1, 2]\n";
+        t.write("N.md", &note(fm));
+        let printed = t.ok(&["property:read", "path=N.md", "name=p", "format=json"]);
+        assert_eq!(printed, "[{\"a\":\"b\"},[1,2]]\n");
+        let e = set(&t, via, printed.trim_end(), None).unwrap_err();
+        assert!(e.contains("JSON array"), "{e}");
+        assert_eq!(t.read("N.md"), note(fm), "{via:?}");
+    }
+}
