@@ -21,7 +21,7 @@ Rename `## Unreleased` in `CHANGELOG.md` to `## <version>` (a date after it is f
 
 ## 3. Check, push, tag
 
-`vp check`, `vp test` and the Rust checks pass (CI runs them on Linux and macOS on every pull request and every push to `writer-computer-agents`; wait for it to be green on the commit you tag). Then, from `writer-computer-agents`, with the commit pushed:
+`vp check`, `vp test` and the Rust checks pass (CI runs them on Linux on every pull request and every push to `writer-computer-agents`; wait for it to be green on the commit you tag. The macOS checks run only when started by hand, Actions > CI > Run workflow, since 2026-12-15: macOS runners are kept for the release build). Then, from `writer-computer-agents`, with the commit pushed:
 
 ```sh
 git tag v<version>

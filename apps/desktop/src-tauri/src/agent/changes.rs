@@ -23,7 +23,7 @@
 //! "by command", ADR 2026-11-23 "Diff shell-command changes against the turn-start commit"). The
 //! asker is asked outside the store's lock and never about a file the turn already tracks; the
 //! core never learns who answers. Only what Writer shows is listed
-//! (`code_files::rel_is_visible` and `is_listed_path`: no hidden folders, no ignored folders, no
+//! (`code_files::rel_is_listed`: no hidden folders, no ignored folders, no
 //! unlisted file types; never the memory folders) and a file that an edit call already
 //! snapshotted in the turn keeps that record. (2) The timing gap: when the pre-image read lost the
 //! race against the tool ([`edit_inverse`](super::edit_inverse)), an `Edit`/`MultiEdit` whose
@@ -484,9 +484,7 @@ fn undo_state(files: &[FileRec], e: &Entry) -> UndoState {
 fn trackable_change(root: &Path, path: &Path) -> Option<vault_ops::Confined> {
     let c = vault_ops::confine(root, &path.to_string_lossy()).ok()?;
     let rel = Path::new(&c.rel);
-    let shown = !memory::is_memory_rel(&c.rel)
-        && crate::code_files::rel_is_visible(rel)
-        && crate::code_files::is_listed_path(rel);
+    let shown = !memory::is_memory_rel(&c.rel) && crate::code_files::rel_is_listed(rel);
     (shown && !c.abs.is_dir()).then_some(c)
 }
 

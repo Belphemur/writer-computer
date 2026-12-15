@@ -972,7 +972,13 @@ export type ManifestEntry = {
 	label: string,
 	/**  `None` when the source could not be resolved (see `warning`). */
 	count?: number | null,
-	samples: string[],
+	/**
+	 *  The count with what is counted ("3 files", "1 note"), the one wording of the agent's text
+	 *  and the project home; `None` with `count`.
+	 */
+	countText?: string | null,
+	/**  The most recently changed matches first. */
+	samples: ManifestSample[],
 	warning?: string | null,
 };
 
@@ -983,6 +989,13 @@ export type ManifestEntry = {
 export type ManifestPreview = {
 	manifest: Manifest,
 	text: string,
+};
+
+/**  One sample of a source: a path and the local day it last changed. */
+export type ManifestSample = {
+	path: string,
+	/**  Local `YYYY-MM-DD` of the last modification; `None` when the file has no time. */
+	modified?: string | null,
 };
 
 /**  What `agent_mcp_servers` answers: the rows and what the pane says around them. */
