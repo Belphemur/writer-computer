@@ -70,3 +70,4 @@ Chosen: **A**, with the user's answers (2026-11-23): publish to `Belphemur/write
 ## More Information
 
 - Supersedes the release process in `docs/releasing.md` (local-only, joelbqz). Related: ADR 2026-11-20 Linux support (its CI item 8 is extended to macOS here), ADR 2026-11-16 local logs, the telemetry rules in `docs/telemetry.md`.
+- 2026-12-15 (maintainer): the macOS checks in `ci.yml` run only when started by hand (`workflow_dispatch`). No macOS runner was being assigned and the queued check jobs kept the release's macOS build waiting, so pushes and pull requests are checked on Linux only and macOS runners are kept for the release workflow. Temporary: remove the job's `if` to bring them back.
