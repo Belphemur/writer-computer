@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.16.0 - 2026-12-15
+
 - Tables: a click in a cell puts the caret under the pointer in two more cases. A click just above or below the text (the cell's padding) went to the start or the end of the cell; it now lands on the nearest character of the nearest line. A click inside a cell already being edited snapped the caret back to where the cell was entered; it now stays where you clicked.
 - Agent pane (Claude): the advisor now shows as a row of its own ("Consulting advisor", with its icon) that finishes when the advice comes back; it used to stay "Running" for the rest of the turn, as did any tool Claude runs on its own servers. The advice reaches Writer encrypted, so the opened row says "Advice not shown". A tool called with no arguments no longer shows an empty `{}`.
 - Skills: a guarded skill's card now offers Allow for this chat on every route (OpenCode and Claude chats included), under its Approve split button, so a skill that reads the whole vault and uses the network no longer asks on every run; it can now also be allowed for the project, until its files change. The run card now leads with the skill's name and arguments, with the reads, folders, files and secrets behind a Details spoiler. Asking for a secret the agent already has in this project answers at once, with no card.
