@@ -91,3 +91,5 @@ Chosen option: **A**.
 Spec: [`SPECs/link-activation-spec.md`](../../SPECs/link-activation-spec.md) (gesture table, surface inventory, implementation notes). Implemented in commits 920d068 and f534ab9. Also listed in `AGENTS.md` (Guidelines). Revisit if Writer gains multiple windows (`Shift`+click) or a surface needs a gesture the table does not have.
 
 Addendum 2026-11-17: the `#fragment` of a wiki link (`[[Note#Heading]]`, `[[#Heading]]`, `openLinkText` with a subpath) follows the same single path: `linkAnchor` turns it into a heading slug and `openPathAtAnchor` in `link-activation.ts` opens the note and reveals it (in place for the current note, through the pending anchor otherwise, so every gesture and every surface gets it). See the spec's section 7.
+
+Addendum 2026-12-15: the gesture rows (a new background tab for middle click and `Cmd`/`Ctrl`+click) are superseded by [`2026-12-15-new-tab-link-opens-activate-and-navigate-back-returns-to-the-opener`](2026-12-15-new-tab-link-opens-activate-and-navigate-back-returns-to-the-opener.md): every new-tab gesture shows its tab, and Navigate back returns to the tab the link was in.

@@ -51,13 +51,12 @@ function makeHost(state: { view: EditorView; from: number }): TableHost {
     linkTarget: (el) => {
       const link = cellLinkAt(el, state.view);
       if (!link) return null;
-      // A note that opens in this tab or an active new one closes the dialog first, so it is not
-      // left covering what you just navigated to. A background tab and a URL in the system
-      // browser leave the table open.
+      // A note (in this tab or the new active one) closes the dialog first, so it is not left
+      // covering what you just navigated to. A URL in the system browser leaves the table open.
       return {
         kind: "custom",
         open: (intent) => {
-          if (!link.external && intent !== "new-tab-background") closeTableFullscreen();
+          if (!link.external) closeTableFullscreen();
           activateLink(link.target, intent);
         },
       };

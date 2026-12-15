@@ -20,16 +20,16 @@ export const agentChatsService: AgentChatsService = {
     api.startNewAgentChat(projectPath);
     await api.sendAgentMessage(request);
   },
-  async openChat(chatId, opts) {
+  async openChat(chatId) {
     const { useAgentStore } = await import("@features/agent/web/stores/agent-store");
-    await useAgentStore.getState().openSavedChat(chatId, opts);
+    await useAgentStore.getState().openSavedChat(chatId);
   },
-  async openChatNote(path, opts) {
+  async openChatNote(path) {
     const [{ useAgentStore }, { chatHistoryClient }] = await Promise.all([
       import("@features/agent/web/stores/agent-store"),
       import("./lib/chat-history-client"),
     ]);
     const chat = await chatHistoryClient.byPath(path);
-    await useAgentStore.getState().openSavedChat(chat.chatId, opts);
+    await useAgentStore.getState().openSavedChat(chat.chatId);
   },
 };

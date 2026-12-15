@@ -139,10 +139,7 @@ function FolderCard({
                 aria-label={`Open ${f.name}`}
                 {...linkHandlers({
                   kind: "custom",
-                  open: (intent) =>
-                    void run(() =>
-                      openPath(f.path, intent === "current" ? "new-tab-active" : intent),
-                    ),
+                  open: () => void run(() => openPath(f.path, "new-tab-active")),
                 })}
               >
                 Open

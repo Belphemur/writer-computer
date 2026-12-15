@@ -14,9 +14,9 @@ export function absolutePath(root: string | null, rel: string): string | null {
 
 /** Opens the merge view of the conflicted file at vault-relative `rel` (the one entry the panel,
  *  the palette and the note's bar share). */
-export function openMerge(rel: string, options?: { activate?: boolean }) {
+export function openMerge(rel: string) {
   const path = absolutePath(useWorkspaceStore.getState().root, rel);
-  if (path) openLocationTab({ kind: "git-merge", path }, options);
+  if (path) openLocationTab({ kind: "git-merge", path });
 }
 
 /** `activePath` is the absolute path of the active file, if any. */

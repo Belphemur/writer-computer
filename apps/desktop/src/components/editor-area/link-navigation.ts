@@ -6,6 +6,7 @@ import { buildSlugIndex, parseDocumentHeadings } from "@/hooks/use-document-head
 import type { DocumentHeading } from "@/hooks/use-document-headings";
 import {
   openExternal,
+  gestureSource,
   openPathAtAnchor,
   type LinkIntent,
   type LinkTarget,
@@ -64,6 +65,7 @@ export async function followLink(
   intent: LinkIntent = "current",
 ) {
   if (!href) return;
+  const from = gestureSource(); // before the resolve: the user may switch tabs meanwhile
 
   const target = await resolveLinkTarget(href, filePath, getWorkspaceRoot(), (path) =>
     tauri.fileExists(path),
@@ -76,7 +78,7 @@ export async function followLink(
   }
 
   if (target.kind === "internal") {
-    await openPathAtAnchor(target.path, target.anchor, intent);
+    await openPathAtAnchor(target.path, target.anchor, intent, { from });
     return;
   }
 

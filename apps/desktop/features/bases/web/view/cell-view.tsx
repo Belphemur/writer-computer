@@ -2,7 +2,7 @@ import { EnumValueIcon } from "@/components/icon-picker/enum-value-icon";
 import { IconGlyph } from "@/components/icon-picker/icon-glyph";
 import { useFileIcon } from "@/lib/file-icons";
 import { UrlChip } from "@/components/url-chip";
-import { linkHandlers, type LinkIntent } from "@/lib/link-activation";
+import { linkHandlers } from "@/lib/link-activation";
 import { typeKey } from "@/lib/property-types";
 import { usePropertyTypesStore } from "@/stores/property-types-store";
 import { itemText, notePropertyName, propertyNamespace } from "../lib/cells";
@@ -39,7 +39,7 @@ function Link({
   unresolved: boolean;
   /** The vault path the link points to: its icon (if any) shows before the label. */
   path?: string | null;
-  onOpen: (intent: LinkIntent) => void;
+  onOpen: () => void;
 }) {
   const link = linkHandlers({ kind: "custom", open: onOpen });
   const icon = useFileIcon(path);
@@ -121,7 +121,7 @@ function ListItem({ item, actions }: { item: CellValue; actions: CellActions }) 
           label={item.value.display ?? item.value.target}
           unresolved={item.value.resolved == null}
           path={item.value.resolved}
-          onOpen={(intent) => actions.openLink(item.value, intent)}
+          onOpen={() => actions.openLink(item.value)}
         />
       </Chip>
     );
@@ -179,7 +179,7 @@ export function CellView({ cell, columnKey, rowPath, readOnlyReason, actions, on
           label={cell.display}
           unresolved={cell.value.resolved == null}
           path={cell.value.resolved}
-          onOpen={(intent) => actions.openLink(cell.value, intent)}
+          onOpen={() => actions.openLink(cell.value)}
         />
       );
     case "file":
@@ -188,7 +188,7 @@ export function CellView({ cell, columnKey, rowPath, readOnlyReason, actions, on
           label={cell.display}
           unresolved={false}
           path={cell.value}
-          onOpen={(intent) => actions.openFile(cell.value, intent)}
+          onOpen={() => actions.openFile(cell.value)}
         />
       );
     case "list":
@@ -208,7 +208,7 @@ export function CellView({ cell, columnKey, rowPath, readOnlyReason, actions, on
             label={cell.display}
             unresolved={false}
             path={rowPath}
-            onOpen={(intent) => actions.openFile(rowPath, intent)}
+            onOpen={() => actions.openFile(rowPath)}
           />
         );
       return (

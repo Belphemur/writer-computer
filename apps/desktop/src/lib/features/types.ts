@@ -266,7 +266,8 @@ export interface SearchHitOpenerContribution {
   id: string;
   /** The file kind id (`search_kinds`) whose hits this opens. */
   kind: string;
-  /** `path` is vault-relative; `intent` is how the user asked (a tab behind for a middle click). */
+  /** `path` is vault-relative; `intent` is how the user asked (`"new-tab-active"` for a middle or
+   *  Cmd/Ctrl click). */
   open: (path: string, intent: LinkIntent) => void | Promise<void>;
 }
 

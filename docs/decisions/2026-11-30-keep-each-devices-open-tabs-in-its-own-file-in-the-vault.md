@@ -73,3 +73,5 @@ Chosen: **A**, with the maintainer (2026-11-30).
 - Spec: [`SPECs/device-tabs-spec.md`](../../SPECs/device-tabs-spec.md). Issue: Belphemur/writer-computer#3.
 - Related: `2026-11-18-sync-vaults-with-a-built-in-git-feature` family (what is synced), `SPECs/link-activation-spec.md`.
 - 2026-12-11: the heartbeat, the 1-hour hide and the 24-hour prune are replaced by [Write a device's open tabs only when they change](2026-12-11-write-a-devices-open-tabs-only-when-they-change.md) (issue #53); the rest of this record stands.
+
+Superseded in part by [`2026-12-15-new-tab-link-opens-activate-and-navigate-back-returns-to-the-opener`](2026-12-15-new-tab-link-opens-activate-and-navigate-back-returns-to-the-opener.md) (2026-12-15): middle click and `Cmd`/`Ctrl`+click now open a new tab and show it, instead of a background tab.

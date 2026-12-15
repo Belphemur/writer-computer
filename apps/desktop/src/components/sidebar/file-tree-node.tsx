@@ -138,7 +138,7 @@ export const FileTreeNode = memo(function FileTreeNode({
       aria-expanded={entry.is_dir ? isExpanded : undefined}
       aria-label={entry.is_dir ? `${entry.name} folder` : label.text}
       title={label.tooltip}
-      // files: middle-click opens a background tab (the row keeps selecting on its own click)
+      // files: middle-click opens a new tab (the row keeps selecting on its own click)
       {...(entry.is_dir
         ? {}
         : linkHandlers({ kind: "file", path: entry.path }, { middleOnly: true }))}

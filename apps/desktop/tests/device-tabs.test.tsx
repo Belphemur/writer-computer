@@ -158,7 +158,7 @@ describe("the other devices' list", () => {
       alpha.dispatchEvent(new MouseEvent("auxclick", { bubbles: true, button: 1 }));
     });
     expect(editor.openFileFromLink).toHaveBeenCalledWith("/vault/Notes/Alpha.md", {
-      activate: false,
+      activate: true,
     });
 
     editor.openFileFromLink.mockClear();
@@ -168,7 +168,7 @@ describe("the other devices' list", () => {
       );
     });
     expect(editor.openFileFromLink).toHaveBeenCalledWith("/vault/Notes/Alpha.md", {
-      activate: false,
+      activate: true,
     });
   });
 

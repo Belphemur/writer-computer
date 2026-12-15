@@ -309,31 +309,31 @@ describe("the ways in", () => {
     const row = $("[data-git-conflict='Note.md']")!;
     expect(row.textContent).toContain("1 overlap");
     await act(async () => row.click());
-    expect(editor.openLocationTab).toHaveBeenCalledWith(
-      { kind: "git-merge", path: "/vault/Note.md" },
-      { activate: true },
-    );
+    expect(editor.openLocationTab).toHaveBeenCalledWith({
+      kind: "git-merge",
+      path: "/vault/Note.md",
+    });
   });
 
-  it("a middle click and Cmd/Ctrl-click open it in the background", async () => {
+  it("a middle click and Cmd/Ctrl-click open it too", async () => {
     await mountPanel(remoteStatus());
     const row = $("[data-git-conflict='Note.md']")!;
     act(() => {
       row.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 1 }));
       row.dispatchEvent(new MouseEvent("auxclick", { bubbles: true, button: 1 }));
     });
-    expect(editor.openLocationTab).toHaveBeenCalledWith(
-      { kind: "git-merge", path: "/vault/Note.md" },
-      { activate: false },
-    );
+    expect(editor.openLocationTab).toHaveBeenCalledWith({
+      kind: "git-merge",
+      path: "/vault/Note.md",
+    });
     editor.openLocationTab.mockClear();
     act(() => {
       row.dispatchEvent(new MouseEvent("click", { bubbles: true, metaKey: true, ctrlKey: true }));
     });
-    expect(editor.openLocationTab).toHaveBeenCalledWith(
-      { kind: "git-merge", path: "/vault/Note.md" },
-      { activate: false },
-    );
+    expect(editor.openLocationTab).toHaveBeenCalledWith({
+      kind: "git-merge",
+      path: "/vault/Note.md",
+    });
   });
 
   it("names a rename and the status reads Conflict n, binaries counted", async () => {
@@ -368,10 +368,10 @@ describe("the ways in", () => {
     const bar = $("[data-git-note-bar]")!;
     expect(bar.textContent).toBe("Changed on another device —Resolve");
     await act(async () => $("[data-git-note-bar-resolve]")!.click());
-    expect(editor.openLocationTab).toHaveBeenCalledWith(
-      { kind: "git-merge", path: "/vault/Note.md" },
-      undefined,
-    );
+    expect(editor.openLocationTab).toHaveBeenCalledWith({
+      kind: "git-merge",
+      path: "/vault/Note.md",
+    });
     // nothing is opened by itself, and the bar changes nothing in the editor or on disk
     expect(ipc.conflictOpen).not.toHaveBeenCalled();
     expect(ipc.conflictSave).not.toHaveBeenCalled();
@@ -428,15 +428,15 @@ describe("only with git on", () => {
     expect(entry.when?.(ctx())).toBe(true);
     expect(entry.when?.(ctx({ hasWorkspace: false }))).toBe(false);
     await act(async () => entry.run(ctx({ activeFilePath: "/vault/B.md" })));
-    expect(editor.openLocationTab).toHaveBeenLastCalledWith(
-      { kind: "git-merge", path: "/vault/B.md" },
-      undefined,
-    );
+    expect(editor.openLocationTab).toHaveBeenLastCalledWith({
+      kind: "git-merge",
+      path: "/vault/B.md",
+    });
     await act(async () => entry.run(ctx({ activeFilePath: "/vault/Elsewhere.md" })));
-    expect(editor.openLocationTab).toHaveBeenLastCalledWith(
-      { kind: "git-merge", path: "/vault/A.md" },
-      undefined,
-    );
+    expect(editor.openLocationTab).toHaveBeenLastCalledWith({
+      kind: "git-merge",
+      path: "/vault/A.md",
+    });
     // only binaries: the panel, where they are settled
     useGitStatus
       .getState()

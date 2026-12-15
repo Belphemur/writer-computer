@@ -1,4 +1,11 @@
-import { NO_SELECTION, isTabPinnable, isTabPinned, useEditorStore } from "@/stores/editor-store";
+import {
+  NO_SELECTION,
+  canNavigateBack,
+  canNavigateForward,
+  isTabPinnable,
+  isTabPinned,
+  useEditorStore,
+} from "@/stores/editor-store";
 import { openSettings } from "./editor-api";
 import type { DocumentStats } from "@/lib/document-stats";
 
@@ -21,8 +28,8 @@ export function useActiveTabId() {
   return useEditorStore((s) => s.activeTabId);
 }
 
-/** The tab a link open last revealed or added in the background (`openFileFromLink`); the strip
- *  scrolls it into view. */
+/** The tab a background link open (the Obsidian plugin API's `active: false`) last revealed or
+ *  added (`openFileFromLink`); the strip scrolls it into view. */
 export function useRevealedTab() {
   return useEditorStore((s) => s.revealedTab);
 }
@@ -134,18 +141,17 @@ export function useNavigateForward() {
   return useEditorStore((s) => s.navigateForward);
 }
 
+/** Navigate back can act: own back history, or an opener still open (`canNavigateBack`). */
 export function useCanNavigateBack() {
-  return useEditorStore((s) => {
-    const activeTab = s.tabs.find((tab) => tab.id === s.activeTabId);
-    return activeTab ? activeTab.back.length > 0 : false;
-  });
+  return useEditorStore((s) =>
+    canNavigateBack(s.tabs, s.tabs.find((tab) => tab.id === s.activeTabId) ?? null),
+  );
 }
 
 export function useCanNavigateForward() {
-  return useEditorStore((s) => {
-    const activeTab = s.tabs.find((tab) => tab.id === s.activeTabId);
-    return activeTab ? activeTab.forward.length > 0 : false;
-  });
+  return useEditorStore((s) =>
+    canNavigateForward(s.tabs, s.tabs.find((tab) => tab.id === s.activeTabId) ?? null),
+  );
 }
 
 export function useIsFileLoading(path: string) {
