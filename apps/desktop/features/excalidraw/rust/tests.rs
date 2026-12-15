@@ -4,7 +4,7 @@
 //! socket command against a fake window.
 
 use super::*;
-use crate::cli::{execute, Env, SystemClipboard, EXIT_FAIL, EXIT_NOT_RUNNING, EXIT_OK, EXIT_USAGE};
+use crate::cli::{execute, Env, EXIT_FAIL, EXIT_NOT_RUNNING, EXIT_OK, EXIT_USAGE};
 use crate::features::Manifest;
 use crate::ipc::registry::Vault;
 use crate::ipc::{Call, ErrorCode, Host, IpcError};
@@ -49,13 +49,8 @@ impl Vaults {
 
     fn run(&self, line: &[&str]) -> crate::cli::Outcome {
         let env = Env {
-            app_data_dir: Some(self.data.path().to_path_buf()),
-            clipboard: Box::new(SystemClipboard),
-            utc_offset_minutes: 0,
-            launcher: Box::new(crate::writer_cli::SystemLauncher),
-            launch_wait: std::time::Duration::ZERO,
             read_stdin: fake_stdin,
-            mcp: std::sync::OnceLock::new(),
+            ..Env::for_tests(Some(self.data.path().to_path_buf()))
         };
         let argv: Vec<String> = line.iter().map(|s| s.to_string()).collect();
         execute(&argv, self.vault.path(), &env)
@@ -686,7 +681,7 @@ fn run_ipc(
         }),
         args: args.as_object().unwrap().clone(),
         command: ipc::COMMANDS.iter().find(|c| c.name == name).unwrap(),
-        peer: crate::ipc::peer::testkit::agent_peer(),
+        origin: crate::ipc::peer::testkit::agent_peer().into(),
     };
     let run = ipc::COMMANDS.iter().find(|c| c.name == name).unwrap().run;
     let rt = tokio::runtime::Builder::new_current_thread()

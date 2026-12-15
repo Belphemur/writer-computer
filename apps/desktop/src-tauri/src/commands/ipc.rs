@@ -9,7 +9,7 @@ use crate::features;
 use crate::ipc::bridge::WindowBridge;
 use crate::ipc::host::BoxFuture;
 use crate::ipc::protocol::{ErrorCode, IpcError};
-use crate::ipc::server::{self, ServerHandle};
+use crate::ipc::server::{self, Dispatcher, ServerHandle};
 use crate::ipc::{Host, Registry};
 use crate::state::AppState;
 use parking_lot::Mutex;
@@ -23,6 +23,39 @@ const REQUEST_EVENT: &str = "ipc:request";
 
 /// The running server, managed so `RunEvent::Exit` can stop it.
 pub struct IpcServer(Mutex<Option<ServerHandle>>);
+
+/// The launch's one dispatcher, which the socket and the app's in-process tools share (ADR
+/// 2026-12-15). Managed before the socket is bound: the in-process tools work without the socket.
+pub struct InAppIpc(Arc<Dispatcher>);
+
+/// The agent's [`crate::agent::ports::AppLinkPort`]: a tool Writer serves to a chat in-process asks
+/// the app through the launch's dispatcher, bound to that chat ([`server::DirectLink`]).
+pub struct AppDispatch<R: tauri::Runtime>(pub AppHandle<R>);
+
+impl<R: tauri::Runtime> crate::agent::ports::AppLinkPort for AppDispatch<R> {
+    fn link(&self, call: crate::agent::ports::InAppCall) -> Arc<dyn crate::cli::AppLink> {
+        match self.0.try_state::<InAppIpc>() {
+            Some(ipc) => Arc::new(server::DirectLink {
+                dispatcher: Arc::clone(&ipc.0),
+                runtime: tauri::async_runtime::handle().inner().clone(),
+                caller: crate::ipc::InAppCaller {
+                    chat: call.chat,
+                    tool_call: call.tool_call,
+                },
+                alive: call.alive,
+            }),
+            // not set up yet (or no app data folder): said as the app not answering
+            None => Arc::new(crate::agent::ports::NoAppLink),
+        }
+    }
+}
+
+/// A command that panicked fails its feature (`fail`); a core command's (`None`) fails nothing.
+fn report_panic(feature: Option<&'static str>, fail: impl FnOnce(&'static str)) {
+    if let Some(id) = feature {
+        fail(id);
+    }
+}
 
 struct TauriHost {
     app: AppHandle,
@@ -92,9 +125,7 @@ impl Host for TauriHost {
     }
 
     fn command_panicked(&self, feature: Option<&'static str>) {
-        if let Some(id) = feature {
-            features::fail_ipc_command(&self.app, id);
-        }
+        report_panic(feature, |id| features::fail_ipc_command(&self.app, id));
     }
 
     fn open_vault_window<'a>(
@@ -157,20 +188,23 @@ impl Host for TauriHost {
 }
 
 /// Start the socket for this launch. Called from `setup` after the features are installed (their
-/// commands are part of the registry). The endpoint work touches the disk, so it runs on the
-/// blocking pool; a launch that cannot make the endpoint safe runs without the socket and says
-/// why in the log (never a path).
+/// commands are part of the registry). The dispatcher is made and managed first, so the app's
+/// in-process tools have it whatever happens to the socket. The endpoint work touches the disk, so
+/// it runs on the blocking pool; a launch that cannot make the endpoint safe runs without the
+/// socket and says why in the log (never a path).
 pub fn start(app: &AppHandle) {
+    let registry = Registry::new(features::running_ipc_commands(app));
+    let host: Arc<dyn Host> = Arc::new(TauriHost { app: app.clone() });
+    let dispatcher = Arc::new(Dispatcher::new(registry, host));
+    app.manage(InAppIpc(Arc::clone(&dispatcher)));
     let Ok(dir) = app.path().app_data_dir() else {
         log::warn!("the CLI socket is off for this launch: no app data directory");
         return;
     };
-    let registry = Registry::new(features::running_ipc_commands(app));
-    let host: Arc<dyn Host> = Arc::new(TauriHost { app: app.clone() });
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let rt = tauri::async_runtime::handle();
-        match server::start(rt.inner(), &dir, registry, host) {
+        match server::start(rt.inner(), &dir, dispatcher) {
             Ok(handle) => {
                 app.manage(IpcServer(Mutex::new(Some(handle))));
                 log::info!("the CLI socket is listening");
@@ -334,5 +368,85 @@ impl crate::ipc::ChatHandle for SessionChat {
 
     fn tools_starting(&self) -> bool {
         self.0.tools_starting()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::ports::{AppLinkPort, InAppCall};
+    use crate::ipc::client::ClientError;
+    use serde_json::Map;
+
+    struct OneVault;
+
+    impl Host for OneVault {
+        fn app_version(&self) -> String {
+            "1.2.3".into()
+        }
+        fn open_vaults(&self) -> Vec<std::path::PathBuf> {
+            Vec::new()
+        }
+        fn feature_live(&self, _: &str) -> bool {
+            true
+        }
+        fn command_panicked(&self, _: Option<&'static str>) {}
+        fn open_vault_window<'a>(
+            &'a self,
+            _: &'a Path,
+            _: bool,
+        ) -> BoxFuture<'a, Result<(), IpcError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn ask_window<'a>(
+            &'a self,
+            _: &'a Path,
+            _: &'a str,
+            _: Value,
+        ) -> BoxFuture<'a, Result<Value, IpcError>> {
+            Box::pin(async { Err(IpcError::new(ErrorCode::Internal, "no window")) })
+        }
+        fn chat(&self, _: &str) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
+            None
+        }
+        fn chat_for_session(&self, _: &str) -> Option<Arc<dyn crate::ipc::ChatHandle>> {
+            None
+        }
+    }
+
+    /// Review F7: a core command that panics (no feature) fails no feature.
+    #[test]
+    fn a_core_command_that_panics_fails_no_feature() {
+        let mut failed = Vec::new();
+        report_panic(None, |id| failed.push(id));
+        assert!(failed.is_empty());
+        report_panic(Some("git"), |id| failed.push(id));
+        assert_eq!(failed, ["git"]);
+    }
+
+    fn call() -> InAppCall {
+        InAppCall {
+            chat: "5328964b-5fe4-4e06-8843-5cf92bdc9e7c".into(),
+            tool_call: None,
+            alive: Arc::new(|| true),
+        }
+    }
+
+    /// ADR 2026-12-15: the agent's link in the app is the launch's dispatcher once it is managed
+    /// (`status` answers from the app), and says the app is not answering before.
+    #[test]
+    fn the_apps_link_runs_through_its_dispatcher_and_is_not_running_without_one() {
+        let app = tauri::test::mock_app();
+        let port = AppDispatch(app.handle().clone());
+        let env = crate::cli::Env::system();
+        let before = port.link(call()).call(&env, "status", None, Map::new());
+        assert!(matches!(before, Err(ClientError::NotRunning)), "{before:?}");
+        let dispatcher = Arc::new(Dispatcher::new(Registry::new([]), Arc::new(OneVault)));
+        app.manage(InAppIpc(dispatcher));
+        let v = port
+            .link(call())
+            .call(&env, "status", None, Map::new())
+            .unwrap();
+        assert_eq!(v["version"], "1.2.3");
     }
 }

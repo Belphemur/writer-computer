@@ -278,6 +278,7 @@ impl McpCache {
                 .map(|(name, status)| McpServerStatus {
                     name: name.clone(),
                     status: *status,
+                    in_process: false,
                 })
                 .collect(),
             checked_at_ms: state.checked_at_ms,
@@ -394,6 +395,7 @@ mod tests {
             .map(|s| McpServerStatus {
                 name: s["name"].as_str().unwrap().into(),
                 status: McpState::parse(s["status"].as_str().unwrap()),
+                in_process: false,
             })
             .collect()
     }
@@ -456,14 +458,17 @@ mod tests {
             McpServerStatus {
                 name: "my.srv".into(),
                 status: McpState::Connected,
+                in_process: false,
             },
             McpServerStatus {
                 name: "my srv".into(),
                 status: McpState::Failed,
+                in_process: false,
             },
             McpServerStatus {
                 name: "my:srv".into(),
                 status: McpState::Connected,
+                in_process: false,
             },
         ];
         let rows = assemble(&listed, &Switches::new(&spec(true), vec![]));
@@ -544,6 +549,7 @@ mod tests {
         McpServerStatus {
             name: name.into(),
             status,
+            in_process: false,
         }
     }
 

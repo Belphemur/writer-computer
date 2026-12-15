@@ -1,0 +1,698 @@
+{
+ "question": "K3f: Writer's read tools allowed by a PreToolUse hook, none in the argv",
+ "claude_version": "2.1.346 (Claude Code)",
+ "modes": {
+  "manual": {
+   "init_writer_tools": [
+    "mcp__writer__create",
+    "mcp__writer__search",
+    "mcp__writer__tags"
+   ],
+   "questions": [],
+   "writer_side_calls": 1,
+   "in_flight_max": 1,
+   "answered_by": [
+    "writer"
+   ],
+   "result": {
+    "subtype": "success",
+    "is_error": false
+   },
+   "hooks": [
+    {
+     "tool": "mcp__writer__search",
+     "allow": true,
+     "agent": false
+    }
+   ],
+   "init_answered": true
+  },
+  "acceptEdits": {
+   "init_writer_tools": [
+    "mcp__writer__create",
+    "mcp__writer__search",
+    "mcp__writer__tags"
+   ],
+   "questions": [],
+   "writer_side_calls": 1,
+   "in_flight_max": 1,
+   "answered_by": [
+    "writer"
+   ],
+   "result": {
+    "subtype": "success",
+    "is_error": false
+   },
+   "hooks": [
+    {
+     "tool": "mcp__writer__search",
+     "allow": true,
+     "agent": false
+    }
+   ],
+   "init_answered": true
+  },
+  "plan": {
+   "init_writer_tools": [
+    "mcp__writer__create",
+    "mcp__writer__search",
+    "mcp__writer__tags"
+   ],
+   "questions": [],
+   "writer_side_calls": 1,
+   "in_flight_max": 1,
+   "answered_by": [
+    "writer"
+   ],
+   "result": {
+    "subtype": "success",
+    "is_error": false
+   },
+   "hooks": [
+    {
+     "tool": "mcp__writer__search",
+     "allow": true,
+     "agent": false
+    }
+   ],
+   "init_answered": true
+  },
+  "auto": {
+   "init_writer_tools": [
+    "mcp__writer__create",
+    "mcp__writer__search",
+    "mcp__writer__tags"
+   ],
+   "questions": [],
+   "writer_side_calls": 1,
+   "in_flight_max": 1,
+   "answered_by": [
+    "writer"
+   ],
+   "result": {
+    "subtype": "success",
+    "is_error": false
+   },
+   "hooks": [
+    {
+     "tool": "mcp__writer__search",
+     "allow": true,
+     "agent": false
+    }
+   ],
+   "init_answered": true
+  },
+  "dontAsk": {
+   "init_writer_tools": [
+    "mcp__writer__create",
+    "mcp__writer__search",
+    "mcp__writer__tags"
+   ],
+   "questions": [],
+   "writer_side_calls": 1,
+   "in_flight_max": 1,
+   "answered_by": [
+    "writer"
+   ],
+   "result": {
+    "subtype": "success",
+    "is_error": false
+   },
+   "hooks": [
+    {
+     "tool": "mcp__writer__search",
+     "allow": true,
+     "agent": false
+    }
+   ],
+   "init_answered": true
+  }
+ },
+ "write": {
+  "init_writer_tools": [
+   "mcp__writer__create",
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "questions": [
+   "mcp__writer__create"
+  ],
+  "writer_side_calls": 1,
+  "in_flight_max": 1,
+  "answered_by": [
+   "writer"
+  ],
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  },
+  "hooks": [
+   {
+    "tool": "mcp__writer__create",
+    "allow": false,
+    "agent": false
+   }
+  ],
+  "init_answered": true
+ },
+ "subagent": {
+  "init_writer_tools": [
+   "mcp__writer__create",
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "questions": [],
+  "writer_side_calls": 1,
+  "in_flight_max": 1,
+  "answered_by": [
+   "<launch text>",
+   "writer"
+  ],
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  },
+  "hooks": [
+   {
+    "tool": "mcp__writer__search",
+    "allow": true,
+    "agent": true
+   }
+  ],
+  "init_answered": true
+ },
+ "parallel": {
+  "init_writer_tools": [
+   "mcp__writer__create",
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "questions": [],
+  "writer_side_calls": 2,
+  "in_flight_max": 2,
+  "answered_by": [
+   "writer",
+   "writer"
+  ],
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  },
+  "hooks": [
+   {
+    "tool": "mcp__writer__search",
+    "allow": true,
+    "agent": false
+   },
+   {
+    "tool": "mcp__writer__tags",
+    "allow": true,
+    "agent": false
+   }
+  ],
+  "init_answered": true
+ },
+ "foreign-mcp-init-error-manual": {
+  "init_writer_tools": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "questions": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "writer_side_calls": 0,
+  "in_flight_max": 0,
+  "answered_by": [
+   "no",
+   "no"
+  ],
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  },
+  "foreign_side_calls": 0,
+  "hooks": [
+   {
+    "tool": "mcp__writer__search",
+    "allow": false,
+    "agent": false
+   },
+   {
+    "tool": "mcp__writer__tags",
+    "allow": false,
+    "agent": false
+   }
+  ],
+  "init_answered": true
+ },
+ "foreign-mcp-init-error-acceptEdits": {
+  "init_writer_tools": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "questions": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "writer_side_calls": 0,
+  "in_flight_max": 0,
+  "answered_by": [
+   "no",
+   "no"
+  ],
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  },
+  "foreign_side_calls": 0,
+  "hooks": [
+   {
+    "tool": "mcp__writer__search",
+    "allow": false,
+    "agent": false
+   },
+   {
+    "tool": "mcp__writer__tags",
+    "allow": false,
+    "agent": false
+   }
+  ],
+  "init_answered": true
+ },
+ "foreign-mcp-init-error-plan": {
+  "init_writer_tools": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "questions": [],
+  "writer_side_calls": 0,
+  "in_flight_max": 0,
+  "answered_by": [
+   "Auto mode is unavailable: its safety check does not run for this session, so mcp__writer__search was not run. Other actions that need the check will be denied too, and retrying won't help. Finish what you can without them, then tell the user what is blocked and that they can switch to another permis",
+   "Auto mode is unavailable: its safety check does not run for this session, so mcp__writer__tags was not run. Other actions that need the check will be denied too, and retrying won't help. Finish what you can without them, then tell the user what is blocked and that they can switch to another permissi"
+  ],
+  "result": {
+   "subtype": "success",
+   "is_error": true
+  },
+  "foreign_side_calls": 0,
+  "hooks": [
+   {
+    "tool": "mcp__writer__search",
+    "allow": false,
+    "agent": false
+   },
+   {
+    "tool": "mcp__writer__tags",
+    "allow": false,
+    "agent": false
+   }
+  ],
+  "init_answered": true
+ },
+ "foreign-mcp-init-error-auto": {
+  "init_writer_tools": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "questions": [],
+  "writer_side_calls": 0,
+  "in_flight_max": 0,
+  "answered_by": [
+   "Auto mode is unavailable: its safety check does not run for this session, so mcp__writer__search was not run. Other actions that need the check will be denied too, and retrying won't help. Finish what you can without them, then tell the user what is blocked and that they can switch to another permis",
+   "Auto mode is unavailable: its safety check does not run for this session, so mcp__writer__tags was not run. Other actions that need the check will be denied too, and retrying won't help. Finish what you can without them, then tell the user what is blocked and that they can switch to another permissi"
+  ],
+  "result": {
+   "subtype": "success",
+   "is_error": true
+  },
+  "foreign_side_calls": 0,
+  "hooks": [
+   {
+    "tool": "mcp__writer__search",
+    "allow": false,
+    "agent": false
+   },
+   {
+    "tool": "mcp__writer__tags",
+    "allow": false,
+    "agent": false
+   }
+  ],
+  "init_answered": true
+ },
+ "foreign-mcp-init-error-dontAsk": {
+  "init_writer_tools": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "questions": [],
+  "writer_side_calls": 0,
+  "in_flight_max": 0,
+  "answered_by": [
+   "Permission to use mcp__writer__search has been denied because Claude Code is running in don't ask mode. IMPORTANT: You *may* attempt to accomplish this action using other tools that might naturally be used to accomplish this goal, e.g. using head instead of cat. But you *should not* attempt to work ",
+   "Permission to use mcp__writer__tags has been denied because Claude Code is running in don't ask mode. IMPORTANT: You *may* attempt to accomplish this action using other tools that might naturally be used to accomplish this goal, e.g. using head instead of cat. But you *should not* attempt to work ar"
+  ],
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  },
+  "foreign_side_calls": 0,
+  "hooks": [
+   {
+    "tool": "mcp__writer__search",
+    "allow": false,
+    "agent": false
+   },
+   {
+    "tool": "mcp__writer__tags",
+    "allow": false,
+    "agent": false
+   }
+  ],
+  "init_answered": true
+ },
+ "foreign-mcp-init-refused-manual": {
+  "init_writer_tools": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "questions": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "writer_side_calls": 0,
+  "in_flight_max": 0,
+  "answered_by": [
+   "no",
+   "no"
+  ],
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  },
+  "foreign_side_calls": 0,
+  "hooks": [
+   {
+    "tool": "mcp__writer__search",
+    "allow": false,
+    "agent": false
+   },
+   {
+    "tool": "mcp__writer__tags",
+    "allow": false,
+    "agent": false
+   }
+  ],
+  "init_answered": true
+ },
+ "foreign-mcp-init-refused-acceptEdits": {
+  "init_writer_tools": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "questions": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "writer_side_calls": 0,
+  "in_flight_max": 0,
+  "answered_by": [
+   "no",
+   "no"
+  ],
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  },
+  "foreign_side_calls": 0,
+  "hooks": [
+   {
+    "tool": "mcp__writer__search",
+    "allow": false,
+    "agent": false
+   },
+   {
+    "tool": "mcp__writer__tags",
+    "allow": false,
+    "agent": false
+   }
+  ],
+  "init_answered": true
+ },
+ "foreign-mcp-init-refused-plan": {
+  "init_writer_tools": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "questions": [],
+  "writer_side_calls": 0,
+  "in_flight_max": 0,
+  "answered_by": [
+   "Auto mode is unavailable: its safety check does not run for this session, so mcp__writer__search was not run. Other actions that need the check will be denied too, and retrying won't help. Finish what you can without them, then tell the user what is blocked and that they can switch to another permis",
+   "Auto mode is unavailable: its safety check does not run for this session, so mcp__writer__tags was not run. Other actions that need the check will be denied too, and retrying won't help. Finish what you can without them, then tell the user what is blocked and that they can switch to another permissi"
+  ],
+  "result": {
+   "subtype": "success",
+   "is_error": true
+  },
+  "foreign_side_calls": 0,
+  "hooks": [
+   {
+    "tool": "mcp__writer__search",
+    "allow": false,
+    "agent": false
+   },
+   {
+    "tool": "mcp__writer__tags",
+    "allow": false,
+    "agent": false
+   }
+  ],
+  "init_answered": true
+ },
+ "foreign-mcp-init-refused-auto": {
+  "init_writer_tools": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "questions": [],
+  "writer_side_calls": 0,
+  "in_flight_max": 0,
+  "answered_by": [
+   "Auto mode is unavailable: its safety check does not run for this session, so mcp__writer__search was not run. Other actions that need the check will be denied too, and retrying won't help. Finish what you can without them, then tell the user what is blocked and that they can switch to another permis",
+   "Auto mode is unavailable: its safety check does not run for this session, so mcp__writer__tags was not run. Other actions that need the check will be denied too, and retrying won't help. Finish what you can without them, then tell the user what is blocked and that they can switch to another permissi"
+  ],
+  "result": {
+   "subtype": "success",
+   "is_error": true
+  },
+  "foreign_side_calls": 0,
+  "hooks": [
+   {
+    "tool": "mcp__writer__search",
+    "allow": false,
+    "agent": false
+   },
+   {
+    "tool": "mcp__writer__tags",
+    "allow": false,
+    "agent": false
+   }
+  ],
+  "init_answered": true
+ },
+ "foreign-mcp-init-refused-dontAsk": {
+  "init_writer_tools": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "questions": [],
+  "writer_side_calls": 0,
+  "in_flight_max": 0,
+  "answered_by": [
+   "Permission to use mcp__writer__search has been denied because Claude Code is running in don't ask mode. IMPORTANT: You *may* attempt to accomplish this action using other tools that might naturally be used to accomplish this goal, e.g. using head instead of cat. But you *should not* attempt to work ",
+   "Permission to use mcp__writer__tags has been denied because Claude Code is running in don't ask mode. IMPORTANT: You *may* attempt to accomplish this action using other tools that might naturally be used to accomplish this goal, e.g. using head instead of cat. But you *should not* attempt to work ar"
+  ],
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  },
+  "foreign_side_calls": 0,
+  "hooks": [
+   {
+    "tool": "mcp__writer__search",
+    "allow": false,
+    "agent": false
+   },
+   {
+    "tool": "mcp__writer__tags",
+    "allow": false,
+    "agent": false
+   }
+  ],
+  "init_answered": true
+ },
+ "foreign-no-sdk-servers-manual": {
+  "init_writer_tools": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "questions": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "writer_side_calls": 0,
+  "in_flight_max": 0,
+  "answered_by": [
+   "no",
+   "no"
+  ],
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  },
+  "foreign_side_calls": 0,
+  "hooks": [
+   {
+    "tool": "mcp__writer__search",
+    "allow": false,
+    "agent": false
+   },
+   {
+    "tool": "mcp__writer__tags",
+    "allow": false,
+    "agent": false
+   }
+  ],
+  "init_answered": true
+ },
+ "foreign-no-sdk-servers-acceptEdits": {
+  "init_writer_tools": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "questions": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "writer_side_calls": 0,
+  "in_flight_max": 0,
+  "answered_by": [
+   "no",
+   "no"
+  ],
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  },
+  "foreign_side_calls": 0,
+  "hooks": [
+   {
+    "tool": "mcp__writer__search",
+    "allow": false,
+    "agent": false
+   },
+   {
+    "tool": "mcp__writer__tags",
+    "allow": false,
+    "agent": false
+   }
+  ],
+  "init_answered": true
+ },
+ "foreign-no-sdk-servers-plan": {
+  "init_writer_tools": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "questions": [],
+  "writer_side_calls": 0,
+  "in_flight_max": 0,
+  "answered_by": [
+   "Auto mode is unavailable: its safety check does not run for this session, so mcp__writer__search was not run. Other actions that need the check will be denied too, and retrying won't help. Finish what you can without them, then tell the user what is blocked and that they can switch to another permis",
+   "Auto mode is unavailable: its safety check does not run for this session, so mcp__writer__tags was not run. Other actions that need the check will be denied too, and retrying won't help. Finish what you can without them, then tell the user what is blocked and that they can switch to another permissi"
+  ],
+  "result": {
+   "subtype": "success",
+   "is_error": true
+  },
+  "foreign_side_calls": 0,
+  "hooks": [
+   {
+    "tool": "mcp__writer__search",
+    "allow": false,
+    "agent": false
+   },
+   {
+    "tool": "mcp__writer__tags",
+    "allow": false,
+    "agent": false
+   }
+  ],
+  "init_answered": true
+ },
+ "foreign-no-sdk-servers-auto": {
+  "init_writer_tools": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "questions": [],
+  "writer_side_calls": 0,
+  "in_flight_max": 0,
+  "answered_by": [
+   "Auto mode is unavailable: its safety check does not run for this session, so mcp__writer__search was not run. Other actions that need the check will be denied too, and retrying won't help. Finish what you can without them, then tell the user what is blocked and that they can switch to another permis",
+   "Auto mode is unavailable: its safety check does not run for this session, so mcp__writer__tags was not run. Other actions that need the check will be denied too, and retrying won't help. Finish what you can without them, then tell the user what is blocked and that they can switch to another permissi"
+  ],
+  "result": {
+   "subtype": "success",
+   "is_error": true
+  },
+  "foreign_side_calls": 0,
+  "hooks": [
+   {
+    "tool": "mcp__writer__search",
+    "allow": false,
+    "agent": false
+   },
+   {
+    "tool": "mcp__writer__tags",
+    "allow": false,
+    "agent": false
+   }
+  ],
+  "init_answered": true
+ },
+ "foreign-no-sdk-servers-dontAsk": {
+  "init_writer_tools": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "questions": [],
+  "writer_side_calls": 0,
+  "in_flight_max": 0,
+  "answered_by": [
+   "Permission to use mcp__writer__search has been denied because Claude Code is running in don't ask mode. IMPORTANT: You *may* attempt to accomplish this action using other tools that might naturally be used to accomplish this goal, e.g. using head instead of cat. But you *should not* attempt to work ",
+   "Permission to use mcp__writer__tags has been denied because Claude Code is running in don't ask mode. IMPORTANT: You *may* attempt to accomplish this action using other tools that might naturally be used to accomplish this goal, e.g. using head instead of cat. But you *should not* attempt to work ar"
+  ],
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  },
+  "foreign_side_calls": 0,
+  "hooks": [
+   {
+    "tool": "mcp__writer__search",
+    "allow": false,
+    "agent": false
+   },
+   {
+    "tool": "mcp__writer__tags",
+    "allow": false,
+    "agent": false
+   }
+  ],
+  "init_answered": true
+ }
+}

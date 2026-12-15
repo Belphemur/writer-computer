@@ -1,9 +1,12 @@
-//! `writer mcp`: the command registry served as MCP tools over stdio (ADR 2026-11-19, spec
-//! `SPECs/writer-cli-spec.md` "MCP server"). Hand-written JSON-RPC 2.0, newline-delimited, for the
-//! subset a client needs: `initialize`, `notifications/initialized`, `tools/list`, `tools/call`,
-//! `ping`. No SDK, no second implementation: the tools are derived from [`registry::commands`]
-//! and a call runs [`execute_invocation`], the same validation, feature gate and handler as the
-//! command line.
+//! `writer mcp`: the command registry served as MCP tools (ADR 2026-11-19, spec
+//! `SPECs/writer-cli-spec.md` "MCP server"). Hand-written JSON-RPC 2.0 for the subset a client
+//! needs: `initialize`, `notifications/initialized`, `tools/list`, `tools/call`, `ping`. No SDK, no
+//! second implementation: the tools are derived from [`registry::commands`] and a call runs
+//! [`execute_invocation`], the same validation, feature gate and handler as the command line.
+//!
+//! One handler ([`handle`]), two transports (ADR 2026-12-15): [`serve`], newline-delimited over
+//! stdio (`writer mcp`, for OpenCode and agents Writer does not start), and [`handle_in_band`], one
+//! message a backend carried on a chat's own channel (Claude's `mcp_message`), run inside the app.
 //!
 //! Privacy: nothing here logs arguments or results; a rejected message is logged by size only.
 
@@ -314,6 +317,125 @@ fn call_result(
     json!({ "content": content, "isError": false })
 }
 
+/// The in-band transport: one message the backend carried for the server on the chat's own channel,
+/// and the reply, or `None` for a notification. The same [`handle`] as [`serve`], with an `Env`
+/// built for the chat (`Env::for_chat`). The handler runs inside the app here, so a panic is caught
+/// and answered as a tool error that names nothing of the call, and the app goes on.
+pub fn handle_in_band(message: &Value, cwd: &Path, env: &Env, vault: &str) -> Option<Value> {
+    contained(
+        message,
+        env,
+        || handle(message, cwd, env, vault),
+        || feature_of(message, env),
+    )
+}
+
+/// [`handle_in_band`]'s containment: `run` answers the message; when it panics, the call is
+/// answered with [`CONTAINED`] and reported against `feature` (the command's feature). The lookup
+/// of the feature is contained too: it reads the same tool list and gates that may have panicked,
+/// and a second panic on the tool thread would leave the CLI with no answer (`None` then).
+fn contained(
+    message: &Value,
+    env: &Env,
+    run: impl FnOnce() -> Option<Value>,
+    feature: impl FnOnce() -> Option<&'static str>,
+) -> Option<Value> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(reply) => reply,
+        Err(_) => {
+            // the method only: never the arguments, the tool's text or a path
+            tracing::warn!(target: "cli", "mcp: a tool failed inside the app (contained)");
+            let feature =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(feature)).unwrap_or(None);
+            // the feature-failure accounting, against the feature of the command that ran
+            env.app.command_panicked(feature);
+            let id = message.get("id").cloned()?;
+            Some(json!({ "jsonrpc": "2.0", "id": id, "result": {
+                "content": [text_content(CONTAINED.to_string())], "isError": true } }))
+        }
+    }
+}
+
+/// The feature of the command a `tools/call` names, found as the call finds it (`None`: core, or
+/// no such tool).
+fn feature_of(message: &Value, env: &Env) -> Option<&'static str> {
+    let name = message.pointer("/params/name").and_then(Value::as_str)?;
+    tool_spec(env, name).and_then(|c| c.feature)
+}
+
+/// The tool served under `name`: the one lookup of a call.
+fn tool_spec(env: &Env, name: &str) -> Option<&'static CommandSpec> {
+    tool_specs(env).into_iter().find(|c| tool_name(c) == name)
+}
+
+/// Is `message` a notification ([`handle`] answers none, and runs nothing for it)?
+pub fn is_notification(message: &Value) -> bool {
+    message
+        .get("method")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.starts_with("notifications/"))
+}
+
+/// One step of the server's handshake, as a request and Writer's reply show it (ADR 2026-12-15,
+/// "Decided with the maintainer": the fact that Writer answered both is what makes its tools
+/// available in a chat).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandshakeStep {
+    /// `initialize`, answered with a result.
+    Initialized,
+    /// `tools/list`, answered with a result: the names it listed.
+    Listed(Vec<String>),
+}
+
+/// What `request` and its `reply` were of the handshake; `None` for any other message, or an
+/// answer that is an error.
+pub fn handshake_step(request: &Value, reply: Option<&Value>) -> Option<HandshakeStep> {
+    let result = reply?.get("result")?;
+    match request.get("method").and_then(Value::as_str)? {
+        "initialize" => Some(HandshakeStep::Initialized),
+        "tools/list" => Some(HandshakeStep::Listed(
+            result
+                .get("tools")?
+                .as_array()?
+                .iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect(),
+        )),
+        _ => None,
+    }
+}
+
+/// What goes back to the backend for one message of Writer's in-process server, from the
+/// handler's `reply` (`Err` when no handler ran: no thread for it).
+#[derive(Debug, Clone, PartialEq)]
+pub enum InBandAnswer {
+    /// The JSON-RPC reply (`None`: the empty answer of a notification).
+    Reply(Option<Value>),
+    /// A control error: the call was not run.
+    Refuse,
+    /// Nothing at all (ADR 2026-12-15, the lead's decision on review F2): Writer's own `initialize`
+    /// is answered with its result or not at all, never an error or a refusal, because the CLI
+    /// then offers another server named `writer` in Writer's place, with Writer's read rules
+    /// (`fixtures/k-k03d-unregistered-writer.json`). Unanswered, the CLI offers none of the name
+    /// (`k-k03c-foreign-writer.json`) and the route settles as "no handshake".
+    Silent,
+}
+
+/// [`InBandAnswer`] for `request` and its handler's outcome. A `tools/call` and the rest are owed
+/// an answer, errors included; only the `initialize` is withheld when it is not a result.
+pub fn in_band_answer(request: &Value, reply: Result<Option<Value>, ()>) -> InBandAnswer {
+    let initialize = request.get("method").and_then(Value::as_str) == Some("initialize");
+    match reply {
+        Ok(Some(r)) if initialize && r.get("result").is_none() => InBandAnswer::Silent,
+        Ok(None) | Err(()) if initialize => InBandAnswer::Silent,
+        Ok(r) => InBandAnswer::Reply(r),
+        Err(()) => InBandAnswer::Refuse,
+    }
+}
+
+/// What a call whose handler failed inside the app answers.
+pub const CONTAINED: &str = "the tool failed inside Writer; try again";
+
 /// One JSON-RPC reply, or `None` for a notification (which gets none).
 fn handle(message: &Value, cwd: &Path, env: &Env, vault: &str) -> Option<Value> {
     let id = message.get("id").cloned();
@@ -329,7 +451,7 @@ fn handle(message: &Value, cwd: &Path, env: &Env, vault: &str) -> Option<Value> 
             "tools": tool_specs(env).into_iter().map(|s| tool_json(s, env)).collect::<Vec<_>>()
         })),
         "tools/call" => tools_call(params, cwd, env, vault),
-        m if m.starts_with("notifications/") => return None,
+        _ if is_notification(message) => return None,
         _ => Err((METHOD_NOT_FOUND, format!("method not found: {method}"))),
     };
     let id = id?; // a request without an id is a notification: no reply, not even an error
@@ -351,16 +473,21 @@ fn guidance_text_of(
     env: &Env,
 ) -> Option<String> {
     let dir = env.data_dir().ok()?;
-    crate::features::guidance::collect(features, &dir, &mcp_finder()).text()
+    crate::features::guidance::collect(features, &dir, &mcp_finder(env)).text()
 }
 
-/// Looks a program up over this process's own PATH (and the well-known install folders), never
-/// the user's login shell: nothing here can start one, whatever the process-wide caches hold.
-pub(crate) fn mcp_finder() -> impl Fn(&str) -> Option<std::path::PathBuf> {
-    mcp_finder_over(
+/// How a tool looks a program up. In the `writer` process: over this process's own PATH (already
+/// the agent's child environment) and the well-known install folders, never the user's login
+/// shell. Inside the app: the app's one lookup (`plugin_env::which`, the login PATH it cached when
+/// it started the chat), the same the chat's prompt and the app's runs use (ADR 2026-12-15).
+pub(crate) fn mcp_finder(env: &Env) -> Box<crate::features::guidance::Finder<'static>> {
+    if env.in_app() {
+        return Box::new(|name| crate::plugin_env::which(name).ok().flatten());
+    }
+    Box::new(mcp_finder_over(
         &crate::plugin_env::app_path(),
         crate::plugin_env::home_dir().as_deref(),
-    )
+    ))
 }
 
 fn mcp_finder_over(path: &str, home: Option<&Path>) -> impl Fn(&str) -> Option<std::path::PathBuf> {
@@ -399,10 +526,8 @@ fn tools_call(
         .and_then(|p| p.get("name"))
         .and_then(Value::as_str)
         .ok_or((INVALID_PARAMS, "tools/call needs a tool name".to_string()))?;
-    let spec = tool_specs(env)
-        .into_iter()
-        .find(|c| tool_name(c) == name)
-        .ok_or_else(|| (INVALID_PARAMS, format!("unknown tool: {name}")))?;
+    let spec =
+        tool_spec(env, name).ok_or_else(|| (INVALID_PARAMS, format!("unknown tool: {name}")))?;
     let empty = Map::new();
     let arguments = match params.and_then(|p| p.get("arguments")) {
         None | Some(Value::Null) => &empty,
@@ -619,15 +744,7 @@ mod tests {
         }
 
         fn env(&self) -> Env {
-            Env {
-                app_data_dir: Some(self.data.path().to_path_buf()),
-                clipboard: Box::new(crate::cli::SystemClipboard),
-                utc_offset_minutes: 0,
-                launcher: Box::new(crate::writer_cli::SystemLauncher),
-                launch_wait: std::time::Duration::ZERO,
-                read_stdin: || Ok(String::new()),
-                mcp: std::sync::OnceLock::new(),
-            }
+            Env::for_tests(Some(self.data.path().to_path_buf()))
         }
 
         /// Feed raw input to the loop and parse each reply line.
@@ -672,6 +789,208 @@ mod tests {
 
     fn text_of(result: &Value) -> String {
         result["content"][0]["text"].as_str().unwrap().to_string()
+    }
+
+    /// ADR 2026-12-15: a tool that reads the index runs inside the app beside the app's own open
+    /// index of the same vault (a second connection, as the `writer` process was): two calls at
+    /// once both answer.
+    #[test]
+    fn in_app_searches_run_beside_the_apps_open_index() {
+        let f = Fixture::new();
+        let vault = f.vault.path().canonicalize().unwrap();
+        let apps_index = crate::index::Index::open_for_cli(&vault, Some(f.data.path()))
+            .expect("the app's index");
+        let chat = "5328964b-5fe4-4e06-8843-5cf92bdc9e7c";
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"search","arguments":{"query":"Needle"}}});
+        let replies: Vec<Value> = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..2)
+                .map(|_| {
+                    s.spawn(|| {
+                        let env = Env::for_chat(
+                            f.data.path().to_path_buf(),
+                            chat,
+                            crate::features::scope::Spawner::detached(),
+                            std::sync::Arc::new(crate::cli::SocketLink),
+                        );
+                        handle_in_band(&call, f.vault.path(), &env, &vault.to_string_lossy())
+                            .unwrap()
+                    })
+                })
+                .collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        for reply in replies {
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            assert!(text_of(&reply["result"]).contains("Beta"), "{reply}");
+        }
+        drop(apps_index);
+    }
+
+    /// Review F6: when the lookup of the panicking command's feature panics too (it reads the same
+    /// tool list and gates), the call is still answered with the contained error, reported as core.
+    /// The handshake is read from Writer's own replies: an answered `initialize`, then an answered
+    /// `tools/list` with the names it gave; an error, a call or a notification is no step.
+    #[test]
+    fn the_handshake_steps_are_read_from_writers_own_replies() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::for_tests(Some(dir.path().to_path_buf()));
+        let ask = |m: Value| (handle(&m, dir.path(), &env, "/v"), m);
+        let (init, req) = ask(
+            json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        );
+        assert_eq!(
+            handshake_step(&req, init.as_ref()),
+            Some(HandshakeStep::Initialized)
+        );
+        let (list, req) = ask(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
+        let Some(HandshakeStep::Listed(names)) = handshake_step(&req, list.as_ref()) else {
+            panic!("a listed step");
+        };
+        let want: Vec<String> = tool_specs(&env)
+            .into_iter()
+            .map(|t| tool_json(t, &env)["name"].as_str().unwrap().to_string())
+            .collect();
+        assert!(!names.is_empty());
+        assert_eq!(names, want, "the names the list gave, in order");
+        let error = json!({"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"no"}});
+        assert_eq!(handshake_step(&req, Some(&error)), None);
+        assert_eq!(handshake_step(&req, None), None);
+        let (_, note) = ask(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        assert_eq!(handshake_step(&note, None), None);
+        let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"status"}});
+        assert_eq!(handshake_step(&call, Some(&json!({"result":{}}))), None);
+    }
+
+    /// Review F2 (decided by the lead): Writer's `initialize` is answered with its result or not at
+    /// all; a failed handler (a contained panic's error) or no thread for it leaves it unanswered.
+    /// Every other request is still owed its answer, an error or a refusal included.
+    #[test]
+    fn writers_initialize_is_answered_with_its_result_or_not_at_all() {
+        let init = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}});
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"status"}});
+        let ok = json!({"jsonrpc":"2.0","id":0,"result":{}});
+        let err = json!({"jsonrpc":"2.0","id":0,"error":{"code":-32603,"message":CONTAINED}});
+        assert_eq!(
+            in_band_answer(&init, Ok(Some(ok.clone()))),
+            InBandAnswer::Reply(Some(ok.clone()))
+        );
+        assert_eq!(
+            in_band_answer(&init, Ok(Some(err.clone()))),
+            InBandAnswer::Silent
+        );
+        assert_eq!(in_band_answer(&init, Ok(None)), InBandAnswer::Silent);
+        assert_eq!(in_band_answer(&init, Err(())), InBandAnswer::Silent);
+        assert_eq!(
+            in_band_answer(&call, Ok(Some(err.clone()))),
+            InBandAnswer::Reply(Some(err))
+        );
+        assert_eq!(in_band_answer(&call, Err(())), InBandAnswer::Refuse);
+    }
+
+    #[test]
+    fn a_panic_in_the_feature_lookup_still_answers_the_contained_error() {
+        #[derive(Default)]
+        struct Records(std::sync::Mutex<Vec<Option<&'static str>>>);
+        impl crate::cli::AppLink for Records {
+            fn call(
+                &self,
+                _: &Env,
+                _: &str,
+                _: Option<&Path>,
+                _: Map<String, Value>,
+            ) -> Result<Value, crate::ipc::client::ClientError> {
+                Err(crate::ipc::client::ClientError::NotRunning)
+            }
+            fn command_panicked(&self, feature: Option<&'static str>) {
+                self.0.lock().unwrap().push(feature);
+            }
+        }
+        let data = TempDir::new().unwrap();
+        let link = std::sync::Arc::new(Records::default());
+        let env = Env::for_chat(
+            data.path().to_path_buf(),
+            "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+            crate::features::scope::Spawner::refusing(),
+            link.clone(),
+        );
+        let call = json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"x"}});
+        let reply = contained(
+            &call,
+            &env,
+            || panic!("the tool's gate fails"),
+            || panic!("and so does the lookup"),
+        )
+        .expect("an answer");
+        assert_eq!(reply["id"], 9);
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(text_of(&reply["result"]), CONTAINED);
+        assert_eq!(*link.0.lock().unwrap(), [None]);
+    }
+
+    /// ADR 2026-12-15: a tool's environment inside the app says so, starts what it runs on the
+    /// chat's scope, and never starts the app again.
+    #[test]
+    fn an_in_app_tool_knows_it_runs_inside_the_app_and_never_starts_it() {
+        let data = TempDir::new().unwrap();
+        let chat = "5328964b-5fe4-4e06-8843-5cf92bdc9e7c";
+        let env = Env::for_chat(
+            data.path().to_path_buf(),
+            chat,
+            crate::features::scope::Spawner::detached(),
+            std::sync::Arc::new(crate::cli::SocketLink),
+        );
+        assert!(env.in_app());
+        assert!(env.launcher.launch(None).is_err());
+        assert!(!Env::system().in_app());
+    }
+
+    /// ADR 2026-12-15: the in-band transport is the same handler as the stdio one. For one chat's
+    /// environment, every answer is the stdio server's; a notification gets none.
+    #[test]
+    fn the_in_band_transport_answers_what_the_stdio_server_answers() {
+        let f = Fixture::new();
+        let chat = "5328964b-5fe4-4e06-8843-5cf92bdc9e7c";
+        let env = Env::for_chat(
+            f.data.path().to_path_buf(),
+            chat,
+            crate::features::scope::Spawner::detached(),
+            std::sync::Arc::new(crate::cli::SocketLink),
+        );
+        assert_eq!(env.mcp.get().and_then(|m| m.chat.as_deref()), Some(chat));
+        assert!(env.mcp.get().unwrap().key.is_none(), "no key in-process");
+        let vault = f.vault.path().canonicalize().unwrap();
+        let vault = vault.to_string_lossy();
+        let messages = [
+            json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search","arguments":{"query":"Needle"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"nope"}),
+        ];
+        let text: String = messages.iter().map(|m| format!("{m}\n")).collect();
+        let mut out = Vec::new();
+        serve(
+            &mut Cursor::new(text.into_bytes()),
+            &mut out,
+            f.vault.path(),
+            &env,
+            &vault,
+            MAX_MESSAGE_BYTES,
+        )
+        .unwrap();
+        let stdio: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let in_band: Vec<Value> = messages
+            .iter()
+            .map(|m| handle_in_band(m, f.vault.path(), &env, &vault).unwrap())
+            .collect();
+        assert_eq!(in_band, stdio);
+        assert!(!in_band[1]["result"]["tools"].as_array().unwrap().is_empty());
+        let note = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+        assert_eq!(handle_in_band(&note, f.vault.path(), &env, &vault), None);
     }
 
     #[test]

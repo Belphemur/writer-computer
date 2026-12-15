@@ -417,27 +417,16 @@ mod tests {
     }
 
     #[test]
-    fn claude_takes_the_server_as_mcp_config_argv() {
+    fn claude_takes_the_server_in_process() {
         let w = wiring(
             &ClaudeAdapter,
             Path::new("/data/bin/writer"),
             Path::new("/Users/me/Notes"),
         )
         .unwrap();
-        // the config carries the server's key: a file the spawner writes, never an argument
-        let Launch::ArgvFile { flag, content } = &w.launch else {
-            panic!("claude takes the server as a config file")
-        };
-        assert_eq!(flag, "--mcp-config");
-        let v: Value = serde_json::from_str(content).unwrap();
-        let server = &v["mcpServers"]["writer"];
-        assert_eq!(server["type"], "stdio");
-        assert_eq!(server["command"], "/data/bin/writer");
-        // the same arguments for every vault and chat: the vault is in the environment (ADR 2026-12-02)
-        assert_eq!(server["args"], json!(["mcp"]));
-        assert_eq!(server["env"], json!({"WRITER_VAULT": "/Users/me/Notes"}));
-        // the only server named: the user's own are the CLI's to merge, never ours to replace
-        assert_eq!(v["mcpServers"].as_object().unwrap().len(), 1);
+        // ADR 2026-12-15: served on the chat's own channel, no config, no process
+        assert_eq!(w.launch, Launch::InBand);
+        assert_eq!(w.in_band_servers(), ["writer"]);
     }
 
     #[test]

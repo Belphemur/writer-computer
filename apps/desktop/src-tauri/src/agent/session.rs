@@ -23,7 +23,6 @@ use super::ports::{AgentPorts, InjectAgentsMd, SpawnContext};
 use super::project_context::{SourceIndex, SpawnSources};
 use super::roles::{Flags, RenderInput};
 use super::route_memory;
-use super::route_probe::{self, RouteProbe};
 use super::runner::{Session, SessionInit};
 use super::tool_route::{self, Rendering, Route, RouteState};
 use super::transport::{LaunchConfig, SpawnError};
@@ -72,9 +71,6 @@ pub struct Timing {
     /// How long a Writer server still `pending` after `init` is given before the shell becomes the
     /// route (`tool_route::startup_grace`: Claude's `MCP_TIMEOUT`, else its 30 s default).
     pub route_grace: Duration,
-    /// The longest a chat's first spawn waits for a startup check of the route that is still
-    /// running, when nothing is remembered yet (`AgentSessions::check_route`).
-    pub route_check_wait: Duration,
     /// How long the CLI has to answer the hook registration before it counts as refused.
     pub hook_answer_wait: Duration,
 }
@@ -97,7 +93,6 @@ impl Default for Timing {
             steer_ack: Duration::from_secs(30),
             unqueue_ack: Duration::from_secs(5),
             route_grace: tool_route::startup_grace(std::env::var("MCP_TIMEOUT").ok().as_deref()),
-            route_check_wait: Duration::from_secs(4),
             hook_answer_wait: super::transport::HOOK_ANSWER_WAIT,
         }
     }
@@ -241,11 +236,6 @@ pub(crate) struct Shared {
     pub mcp: McpCache,
     /// The program's own list command, as a port (`BackendOps::mcp_list` uses it).
     pub probe: Arc<dyn McpProbe>,
-    /// A replacement of every backend's startup check of the tool route (tests).
-    pub route_probe: Mutex<Option<Arc<dyn RouteProbe>>>,
-    /// The startup checks that are running: a first spawn with nothing remembered waits for them
-    /// (`Timing::route_check_wait`).
-    pub route_checks: (Mutex<usize>, parking_lot::Condvar),
 }
 
 impl Shared {
@@ -345,23 +335,6 @@ pub struct StartParams {
     pub sink: Sink,
 }
 
-/// A startup check of the route that is running: counted until it ends, however it ends.
-struct RunningCheck(Arc<Shared>);
-
-impl RunningCheck {
-    fn start(shared: Arc<Shared>) -> Self {
-        *shared.route_checks.0.lock() += 1;
-        Self(shared)
-    }
-}
-
-impl Drop for RunningCheck {
-    fn drop(&mut self) {
-        *self.0.route_checks.0.lock() -= 1;
-        self.0.route_checks.1.notify_all();
-    }
-}
-
 impl AgentSessions {
     /// Over plain threads, for tests of this core (the app uses [`Self::with_spawner`]).
     pub fn with_timing(timing: Timing) -> Self {
@@ -409,8 +382,6 @@ impl AgentSessions {
             points,
             mcp: McpCache::default(),
             probe: Arc::clone(&probe),
-            route_probe: Mutex::new(None),
-            route_checks: (Mutex::new(0), parking_lot::Condvar::new()),
         });
         let weak: Weak<Shared> = Arc::downgrade(&shared);
         let worker = Worker {
@@ -455,102 +426,6 @@ impl AgentSessions {
             own,
             at: Instant::now(),
         });
-    }
-
-    /// Another startup check of the tool route (tests).
-    #[cfg(test)]
-    pub(crate) fn set_route_probe(&self, probe: Arc<dyn RouteProbe>) {
-        *self.shared.route_probe.lock() = Some(probe);
-    }
-
-    /// The backends whose route is checked at startup: the core's own, and any other the host
-    /// provides by id (asked when a chat starts), each answering [`BackendOps::route_probe`].
-    fn route_backends(&self) -> Vec<Arc<Backend>> {
-        vec![backend::claude_shared()]
-    }
-
-    /// The check of the route of Writer's tools, in the background (Writer's start, and the Agent
-    /// feature being switched on): never blocks the caller, costs no model call, and a failure
-    /// changes nothing (see [`Self::check_route_blocking`]). `cli_dir` and `binary` are read on the
-    /// check's thread (file IO): the launcher folder and the chats' program (`agent.binary-path`).
-    pub fn check_route(
-        &self,
-        cli_dir: impl FnOnce() -> Option<PathBuf> + Send + 'static,
-        binary: impl FnOnce() -> Option<String> + Send + 'static,
-    ) {
-        let me = Self {
-            shared: Arc::clone(&self.shared),
-        };
-        // counted before the thread starts, so a chat that starts at once waits for it
-        let running = RunningCheck::start(Arc::clone(&self.shared));
-        let spawned = self.shared.spawn.spawn("agent-route-check", move |_| {
-            let _running = running;
-            let Some(cli_dir) = cli_dir() else {
-                log::info!(target: "agent", "agent: the tool route could not be checked (no launcher)");
-                return;
-            };
-            let binary = binary();
-            for backend in me.route_backends() {
-                if let Err(e) = me.check_route_blocking(&backend, &cli_dir, binary.as_deref()) {
-                    // no path and no CLI text: only that it could not be told
-                    log::info!(target: "agent", "agent: the tool route could not be checked ({e})");
-                }
-            }
-        });
-        if let Err(e) = spawned {
-            log::warn!(target: "agent", "agent: no route check thread: {e}");
-        }
-    }
-
-    /// Asks the backend whether it would connect Writer's server (`BackendOps::route_probe`) and
-    /// writes the answer to the route memory, both ways: blocked and allowed. A failure (no CLI,
-    /// a timeout, an answer it does not know) leaves the memory as it is and is the `Err`; it never
-    /// assumes either. A backend with no check answers `Ok(None)`. Blocking: call from a thread of
-    /// the host.
-    pub fn check_route_blocking(
-        &self,
-        backend: &Backend,
-        cli_dir: &Path,
-        binary_override: Option<&str>,
-    ) -> Result<Route, String> {
-        let probe = self
-            .shared
-            .route_probe
-            .lock()
-            .clone()
-            .or_else(|| backend.ops().route_probe())
-            .ok_or("this backend has no tool route check")?;
-        let info = backend.ops().detect(&self.shared.spawn, binary_override);
-        let program = info.path.filter(|_| info.found).ok_or("no agent program")?;
-        let app_data = route_memory::dir_of(cli_dir).ok_or("no app data folder")?;
-        let target = route_probe::Target {
-            program: PathBuf::from(program),
-            launcher: cli_dir.join(super::cli_launcher::LAUNCHER_NAME),
-            app_data: app_data.to_path_buf(),
-            env: super::env::current(Some(cli_dir)),
-        };
-        let timeout = tool_route::startup_grace(std::env::var("MCP_TIMEOUT").ok().as_deref())
-            + Duration::from_secs(15);
-        let route = probe.probe(&target, timeout, &self.shared.spawn)?;
-        route_memory::write(app_data, backend.id, route, route_memory::now())?;
-        log::info!(
-            target: "agent",
-            "agent: the tool route is the {}",
-            if route.is_shell() { "shell" } else { "server" }
-        );
-        Ok(route)
-    }
-
-    /// Waits at most `Timing::route_check_wait` for the startup checks that are running.
-    fn wait_for_route_checks(&self) {
-        let (running, done) = &self.shared.route_checks;
-        let deadline = Instant::now() + self.shared.timing.route_check_wait;
-        let mut n = running.lock();
-        while *n > 0 {
-            if done.wait_until(&mut n, deadline).timed_out() {
-                break;
-            }
-        }
     }
 
     /// The port a backend's `mcp_list` runs its program's list command through.
@@ -678,9 +553,19 @@ impl AgentSessions {
         let req = &p.request;
         let mut settings = req.settings.clone();
         let override_path = settings.binary_path.clone();
-        let info = backend
+        let mut info = backend
             .ops()
             .detect(&self.shared.spawn, override_path.as_deref());
+        // a probe that read no version (a slow start) is not "too old": the last version this same
+        // program file gave stands (`route_memory::known_version`, decided 2026-12-15)
+        if let Some(app_data) = p.cli_dir.as_deref().and_then(route_memory::dir_of) {
+            info.version = route_memory::known_version(
+                app_data,
+                backend.id,
+                info.path.as_deref().map(Path::new),
+                info.version.take(),
+            );
+        }
         let project = self.shared.ports.project();
         if settings.permission_mode == AgentPermissionMode::Manual {
             if let Some(mode) =
@@ -824,23 +709,17 @@ impl AgentSessions {
             let project = cwd.to_path_buf();
             Arc::new(move || approvals.shell_rules(&project))
         });
-        // The route the texts below are rendered for: the last one settled on this machine
-        // (`route_memory`, kept by every chat's `init` and the startup check), MCP when none is
-        // known. Only where the shell can be the route (the server is per chat).
+        // The route the texts below are rendered for: the last one a chat's `init` settled on this
+        // machine for this transport (`route_memory`), MCP when none is known, at once (ADR
+        // 2026-12-15: no startup check). Only where the shell can be the route (the server is per
+        // chat).
         let app_data = p.cli_dir.as_deref().and_then(route_memory::dir_of);
         let chat_bound = mcp.as_ref().is_some_and(|w| w.chat.is_some());
-        let read = || {
-            app_data
-                .filter(|_| chat_bound)
-                .and_then(|d| route_memory::read(d, backend.id))
-                .map(|r| r.route)
-        };
-        let mut remembered = read();
-        if remembered.is_none() && chat_bound {
-            // nothing is known yet: a startup check that is running answers within seconds
-            self.wait_for_route_checks();
-            remembered = read();
-        }
+        let remembered = app_data
+            .zip(mcp.as_ref())
+            .filter(|_| chat_bound)
+            .and_then(|(d, w)| route_memory::read(d, backend.id, w.transport()))
+            .map(|r| r.route);
         let route = remembered.unwrap_or_default();
         // the project's manifest is built once, for whichever routes render
         let sources = SpawnSources::new(p.sources.as_deref().map(|i| i as &dyn SourceIndex));

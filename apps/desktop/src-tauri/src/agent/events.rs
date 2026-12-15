@@ -314,6 +314,11 @@ pub enum AgentEvent {
         message_id: MessageId,
         tool: String,
         parent_tool_call_id: Option<ToolCallId>,
+        /// Named like a tool of Writer's server but not one of the tools Writer listed to this
+        /// process: another server's (ADR 2026-12-15, "Decided with the maintainer"). Set by the
+        /// session; the pane then shows it as any MCP tool, never as Writer's.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        foreign: bool,
     },
     ToolCallInputDelta {
         tool_call_id: ToolCallId,
@@ -351,6 +356,11 @@ pub enum AgentEvent {
         /// the main agent. The card says who asks.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
+        /// Named like a tool of Writer's server but not one of the tools Writer listed to this
+        /// process: another server's (ADR 2026-12-15, "Decided with the maintainer"). Set by the
+        /// session; the pane then shows it as any MCP tool, never as Writer's.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        foreign: bool,
     },
     PermissionResolved {
         request_id: PermissionRequestId,
@@ -649,6 +659,11 @@ impl McpState {
 pub struct McpServerStatus {
     pub name: String,
     pub status: McpState,
+    /// The backend says the server is served on its own channel by the host (Claude's `init`:
+    /// `source: "sdk"`, mapped in `claude_stream`). Writer reads it only to tell its own in-process
+    /// server from another server of the same name (ADR 2026-12-15, "Decided with the maintainer").
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_process: bool,
 }
 
 /// What `agent_reload` did: `Started` (the process is being replaced, or there was none to
@@ -1202,6 +1217,7 @@ mod tests {
             message_id: "m1".into(),
             tool: "Bash".into(),
             parent_tool_call_id: None,
+            foreign: false,
         };
         assert_eq!(
             round_trip(&ev),
@@ -1231,6 +1247,7 @@ mod tests {
                 mcp_servers: vec![McpServerStatus {
                     name: "m".into(),
                     status: McpState::Connected,
+                    in_process: false,
                 }],
                 cli_version: Some("2.1.325".into()),
             },
@@ -1279,6 +1296,7 @@ mod tests {
                     json!({"type":"setMode","mode":"acceptEdits","destination":"session"}),
                 ],
                 by: None,
+                foreign: false,
             },
             AgentEvent::QuestionRequest {
                 request_id: "q".into(),

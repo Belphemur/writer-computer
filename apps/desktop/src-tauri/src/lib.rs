@@ -689,9 +689,9 @@ pub fn run() {
             // Writer's skill bundle lives in the app data folder; `install` writes it once the
             // features have their state, and every later switch rewrites it
             if let Ok(dir) = app.path().app_data_dir() {
-                // the files that carry a chat's keys never outlive a launch (no listing, link-safe)
-                if let Err(e) = agent::mcp_wiring::reset_private_dir(&dir) {
-                    log::warn!("agent: the run folder could not be reset: {e}");
+                // the key files an earlier version kept for its chats go (no listing, link-safe)
+                if let Err(e) = agent::mcp_wiring::remove_run_dir(&dir) {
+                    log::warn!("agent: the old run folder could not be removed: {e}");
                 }
                 app.manage(features::SkillsBundleHome(dir));
             }

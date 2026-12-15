@@ -144,10 +144,22 @@ function tables(): Specs[] {
   ];
 }
 
+/** A tool by its name, or a call or request of it that may be marked as another server's
+ *  (`foreign`, set by the app for a tool named like Writer's that Writer did not list to the
+ *  chat's process, ADR 2026-12-15): such a call is never one of Writer's. */
+export type ToolRef = string | { tool: string; foreign?: boolean };
+
+const refOf = (ref: ToolRef): { tool: string; foreign: boolean } =>
+  typeof ref === "string"
+    ? { tool: ref, foreign: false }
+    : { tool: ref.tool, foreign: !!ref.foreign };
+
 /** The command of Writer's own MCP server a tool call is (`skill_create` for Claude's
  *  `mcp__writer__skill_create` and OpenCode's `writer_skill_create`), from each table's
- *  `mcp.serverPrefix`; `undefined` for any other tool. */
-export function writerCommandOf(tool: string): string | undefined {
+ *  `mcp.serverPrefix`; `undefined` for any other tool, and for one marked as another server's. */
+export function writerCommandOf(ref: ToolRef): string | undefined {
+  const { tool, foreign } = refOf(ref);
+  if (foreign) return undefined;
   for (const t of tables()) {
     const prefix = t.mcp?.prefix;
     if (prefix && tool.startsWith(prefix) && tool.length > prefix.length) {
@@ -175,17 +187,18 @@ export function writerCommandKind(command: string): ToolKind {
   return "other";
 }
 
-export const toolSpec = (tool: string): ToolSpec => {
+export const toolSpec = (ref: ToolRef): ToolSpec => {
+  const { tool, foreign } = refOf(ref);
   for (const t of tables()) {
-    const spec = t.specs.get(tool) ?? mcpToolSpec(t, tool);
+    const spec = t.specs.get(tool) ?? (foreign ? undefined : mcpToolSpec(t, tool));
     if (spec) return spec;
   }
   return TABLE.fallback;
 };
-export const toolKind = (tool: string): ToolKind => toolSpec(tool).kind;
-export const readsFile = (tool: string): boolean => toolSpec(tool).readsFile === true;
+export const toolKind = (ref: ToolRef): ToolKind => toolSpec(ref).kind;
+export const readsFile = (ref: ToolRef): boolean => toolSpec(ref).readsFile === true;
 /** The role of a tool, when it has one (`shell`, `create`, `launch` ...). */
-export const toolRole = (tool: string): ToolRole | undefined => toolSpec(tool).role;
+export const toolRole = (ref: ToolRef): ToolRole | undefined => toolSpec(ref).role;
 /** The name of the first tool with `role` in the table (the one a rule is written for). */
 export const toolNameOf = (role: ToolRole): string | undefined =>
   TABLE.table.tools.find((t) => t.role === role)?.name;
@@ -211,10 +224,10 @@ export function asRecord(input: unknown): Record<string, unknown> | null {
 }
 
 /** The one-line argument shown next to the verb: the command, path, pattern or URL. */
-export function primaryArg(tool: string, input: unknown): string {
+export function primaryArg(ref: ToolRef, input: unknown): string {
   const rec = asRecord(input);
   if (!rec) return typeof input === "string" ? firstLine(input) : "";
-  for (const key of toolSpec(tool).primary) {
+  for (const key of toolSpec(ref).primary) {
     const v = rec[key];
     if (typeof v === "string" && v) return firstLine(v);
   }
@@ -236,20 +249,21 @@ export function baseName(path: string): string {
 }
 
 /** "Ran `ls`", "Reading notes.md": verb plus the primary argument. */
-export function toolLabel(tool: string, input: unknown, running: boolean): string {
-  const spec = toolSpec(tool);
+export function toolLabel(ref: ToolRef, input: unknown, running: boolean): string {
+  const spec = toolSpec(ref);
+  const tool = refOf(ref).tool;
   const verb = running ? spec.present : spec.past;
   // A codemode `execute` row is the script's header: its exact code and its inner calls are
   // the expanded body, never a truncated first line of code in the label.
-  if (toolRole(tool) === "codemode") return verb;
-  const arg = primaryArg(tool, input);
+  if (spec.role === "codemode") return verb;
+  const arg = primaryArg(ref, input);
   const shown = spec.kind === "read" || spec.kind === "edit" ? baseName(arg) : arg;
   if (spec.kind === "other") return `${verb} ${tool}${shown ? `: ${truncate(shown, 80)}` : ""}`;
   return shown ? `${verb} ${truncate(shown, 80)}` : `${verb} ${tool}`;
 }
 
 /** "Ran 3 commands", "Read 2 notes", "Used 4 tools" for one run of consecutive tool calls. */
-export function groupTitle(tools: readonly string[], running: boolean): string {
+export function groupTitle(tools: readonly ToolRef[], running: boolean): string {
   if (tools.length === 0) return running ? "Working" : "Thought";
   const kinds = new Set(tools.map((t) => toolSpec(t).noun[0]));
   const specs = tools.map(toolSpec);
@@ -353,14 +367,14 @@ export function alwaysChoice(
 /** "The agent wants to run Bash: ls" for the card body (spec 6.2). */
 export function permissionSummary(req: PermissionView): string {
   const name = req.displayName ?? req.tool;
-  const arg = primaryArg(req.tool, req.input);
+  const arg = primaryArg(req, req.input);
   // a sub-agent's request names its role ("Worker wants to edit ...")
   const who = req.by ? roleLabelOf(req.by) : "The agent";
-  switch (toolKind(req.tool)) {
+  switch (toolKind(req)) {
     case "execute":
       return `${who} wants to run ${name}${arg ? `: ${truncate(arg, 140)}` : ""}`;
     case "edit": {
-      const verb = toolRole(req.tool) === "create" ? "write" : "edit";
+      const verb = toolRole(req) === "create" ? "write" : "edit";
       return `${who} wants to ${verb}${arg ? ` ${truncate(arg, 140)}` : ` with ${name}`}`;
     }
     default:

@@ -431,8 +431,21 @@ fn a_chat_searches_through_the_writer_mcp_server() {
         &vault_root,
     )
     .unwrap();
-    // the config is a file the spawner writes (it holds the server's key), passed by path
-    let (wiring, _config_file) = wiring.materialize(data.path()).unwrap();
+    // Claude's chats take the server in-process (ADR 2026-12-15): nothing in the argv. The stdio
+    // `writer mcp` server stays for every other client, so the fake is handed it as a person's own
+    // `--mcp-config` would: this pins that server end to end.
+    assert!(wiring.in_band());
+    let server =
+        mcp_wiring::WriterServer::new(&bin.join(cli_launcher::LAUNCHER_NAME), &vault_root).unwrap();
+    let env: serde_json::Map<String, serde_json::Value> = server
+        .env
+        .iter()
+        .map(|(k, v)| (k.clone(), json!(v)))
+        .collect();
+    let config = json!({"mcpServers": {"writer": {
+        "command": server.command, "args": server.args, "env": env,
+    }}})
+    .to_string();
     let settings = AgentSettings {
         binary_path: None,
         model: None,
@@ -459,14 +472,15 @@ fn a_chat_searches_through_the_writer_mcp_server() {
         gated: false,
     })
     .unwrap();
+    // the in-process route names no rule of Writer's on the argv: its tool hook approves the
+    // listed reads after the handshake (ADR 2026-12-15, "Decided by the lead: the tool hook")
     assert!(
-        args.contains(&"mcp__writer__search".to_string()),
-        "read tools are allowed"
+        !args.iter().any(|a| a.starts_with("mcp__writer__")),
+        "{args:?}"
     );
-    assert!(
-        !args.contains(&"mcp__writer__create".to_string()),
-        "write tools ask"
-    );
+    assert!(!args.iter().any(|a| a == "--mcp-config"), "{args:?}");
+    let mut args = args;
+    args.extend(["--mcp-config".to_string(), config]);
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     let cli_home = tempfile::tempdir().unwrap();
     let mut f = Fake::spawn_env(

@@ -86,13 +86,9 @@ impl T {
 
     fn run_in(&self, cwd: &std::path::Path, line: &[&str], broken_clip: bool) -> Outcome {
         let env = Env {
-            app_data_dir: Some(self.data.path().to_path_buf()),
             clipboard: Box::new(FakeClipboard(Rc::clone(&self.clip), broken_clip)),
-            utc_offset_minutes: 0,
             launcher: Box::new(NoLauncher),
-            launch_wait: std::time::Duration::ZERO,
-            read_stdin: || Ok(String::new()),
-            mcp: std::sync::OnceLock::new(),
+            ..Env::for_tests(Some(self.data.path().to_path_buf()))
         };
         let argv: Vec<String> = line.iter().map(|s| s.to_string()).collect();
         execute(&argv, cwd, &env)
@@ -2232,13 +2228,10 @@ fn a_verbatim_script_on_stdin_arrives_byte_for_byte() {
     const SCRIPT: &str = "print(\"\\n\".join(['a', 'b']))\nx = '\\t'\n";
     let data = TempDir::new().unwrap();
     let env = Env {
-        app_data_dir: Some(data.path().to_path_buf()),
         clipboard: Box::new(FakeClipboard(Rc::new(RefCell::new(None)), false)),
-        utc_offset_minutes: 0,
         launcher: Box::new(NoLauncher),
-        launch_wait: std::time::Duration::ZERO,
         read_stdin: || Ok(SCRIPT.to_string()),
-        mcp: std::sync::OnceLock::new(),
+        ..Env::for_tests(Some(data.path().to_path_buf()))
     };
     let argv = ["run_python", "code=-"].map(String::from);
     let inv = args::parse(&argv).unwrap();
@@ -2266,13 +2259,10 @@ fn skill_update_text_arrives_unchanged_on_the_shell_route() {
     const BODY: &str = "a\\b \"q\"\n";
     let data = TempDir::new().unwrap();
     let env = Env {
-        app_data_dir: Some(data.path().to_path_buf()),
         clipboard: Box::new(FakeClipboard(Rc::new(RefCell::new(None)), false)),
-        utc_offset_minutes: 0,
         launcher: Box::new(NoLauncher),
-        launch_wait: std::time::Duration::ZERO,
         read_stdin: || Ok(BODY.to_string()),
-        mcp: std::sync::OnceLock::new(),
+        ..Env::for_tests(Some(data.path().to_path_buf()))
     };
     let spec = registry::find("skill_update").unwrap();
     let ctx = Ctx::new(&env, data.path(), None);
@@ -2393,4 +2383,101 @@ fn with_the_agent_feature_off_the_archive_is_still_left_out() {
     assert!(t
         .ok(&["search", "query=zebrafish", "archived"])
         .contains(shelved));
+}
+
+/// The calls only a `writer` process of its own may make (no feature scope; the whole process).
+const UNSCOPED: &[&str] = &["Spawner::detached()", "harden_process()"];
+
+/// `(file, function)` of the one seam that decides (`Env::spawner`).
+const SEAMS: &[(&str, &str)] = &[("src/cli/mod.rs", "spawner")];
+
+/// The calls of [`UNSCOPED`] in `text` (a handler file, `rel` its path) whose function does not ask
+/// first, on a line of its own, `if ctx.env.in_app()` or `if !ctx.env.in_app()`; a mention in a
+/// comment or anywhere else is no guard. Test modules (`#[cfg(test)] mod ...`) are left out.
+fn unguarded(rel: &str, text: &str) -> Vec<String> {
+    let code = text.split("#[cfg(test)]\nmod ").next().unwrap();
+    let mut bad = Vec::new();
+    for pattern in UNSCOPED {
+        for (at, _) in code.match_indices(pattern) {
+            let before = &code[..at];
+            let Some(fn_at) = before.rfind("fn ") else {
+                bad.push(format!("{rel}: {pattern} outside a function"));
+                continue;
+            };
+            let name: String = before[fn_at + 3..]
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            let guarded = before[fn_at..].lines().any(|l| {
+                let l = l.trim_start();
+                l.starts_with("if ctx.env.in_app()") || l.starts_with("if !ctx.env.in_app()")
+            });
+            let seam = SEAMS.iter().any(|(f, n)| rel.ends_with(f) && *n == name);
+            if !guarded && !seam {
+                bad.push(format!("{rel}: {name} calls {pattern}"));
+            }
+        }
+    }
+    bad
+}
+
+/// ADR 2026-12-15, review fixes 1 and F4: the handlers a chat's in-process tool reaches run inside
+/// the app. A detached spawner (no feature scope) or `harden_process` (the whole process) in one of
+/// them is only right in a `writer` process of its own: each sits in a function that asks
+/// `if ctx.env.in_app()` first, or is the one seam that decides (`Env::spawner`). Scans the core
+/// handlers (`cli/`) and every feature's `rust/cli.rs`.
+#[test]
+fn no_handler_reachable_in_process_starts_unscoped_or_hardens_the_app_unguarded() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(manifest.join("src/cli"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+        .filter(|p| !p.to_string_lossy().ends_with("tests.rs"))
+        .collect();
+    for feature in std::fs::read_dir(manifest.join("../features")).unwrap() {
+        let cli = feature.unwrap().path().join("rust/cli.rs");
+        if cli.exists() {
+            files.push(cli);
+        }
+    }
+    let mut bad = Vec::new();
+    let mut seen = 0;
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let rel = file
+            .strip_prefix(manifest)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .into_owned();
+        seen += UNSCOPED
+            .iter()
+            .map(|p| {
+                text.split("#[cfg(test)]\nmod ")
+                    .next()
+                    .unwrap()
+                    .matches(p)
+                    .count()
+            })
+            .sum::<usize>();
+        bad.extend(unguarded(&rel, &text));
+    }
+    assert!(seen > 0, "the scan found the seam at least");
+    assert!(bad.is_empty(), "unguarded in a handler: {bad:?}");
+}
+
+/// The scan's own rule: a commented `in_app()` or a mere mention is no guard; an `if` line is; a
+/// test module is skipped.
+#[test]
+fn the_unscoped_scan_takes_only_an_if_line_as_a_guard() {
+    let commented =
+        "fn a(ctx: &Ctx) {\n    // if ctx.env.in_app() { return }\n    harden_process();\n}\n";
+    assert_eq!(unguarded("x.rs", commented).len(), 1);
+    let mention = "fn a(ctx: &Ctx) {\n    let _ = ctx.env.in_app();\n    Spawner::detached();\n}\n";
+    assert_eq!(unguarded("x.rs", mention).len(), 1);
+    let guarded = "fn a(ctx: &Ctx) {\n    if ctx.env.in_app() {\n        return;\n    }\n    harden_process();\n}\n";
+    assert!(unguarded("x.rs", guarded).is_empty());
+    let in_tests =
+        "fn a() {}\n#[cfg(test)]\nmod login_tests {\n    fn b() { harden_process(); }\n}\n";
+    assert!(unguarded("x.rs", in_tests).is_empty());
 }

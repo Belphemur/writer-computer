@@ -591,6 +591,7 @@ mod tests {
             tool: tool.into(),
             parent_tool_call_id: parent.map(String::from),
             message_id: "m".into(),
+            foreign: false,
         });
     }
 
@@ -867,6 +868,7 @@ mod tests {
                     tool: "Read".into(),
                     parent_tool_call_id: Some("a1".into()),
                     message_id: "m".into(),
+                    foreign: false,
                 })
                 .before,
             );
@@ -1004,6 +1006,7 @@ mod tests {
             tool: "Write".into(),
             parent_tool_call_id: Some("a1".into()),
             message_id: "m".into(),
+            foreign: false,
         });
         assert_eq!(d.before, [st("a1", Running, None)]);
         assert!(d.after.is_empty());

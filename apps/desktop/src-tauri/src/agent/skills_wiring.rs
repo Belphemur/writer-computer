@@ -70,6 +70,6 @@ pub(crate) fn launch_text(launch: &SkillsLaunch) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         Launch::Config(text) => text.clone(),
-        Launch::ArgvFile { flag, content } => format!("{flag}\n{content}"),
+        Launch::InBand => String::new(),
     }
 }

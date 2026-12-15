@@ -46,8 +46,33 @@ pub struct Call {
     pub args: Map<String, Value>,
     /// The socket command being run (the registry's own entry, never the client's string).
     pub command: &'static IpcCommand,
-    /// Who made the call: the process on the socket (`super::peer`).
-    pub peer: super::peer::Peer,
+    /// Who made the call: a process on the socket, or a tool the app serves in-process.
+    pub origin: Origin,
+}
+
+/// Where a call came from: told by the path it took, never by an argument (a socket client owns
+/// its arguments).
+#[derive(Clone)]
+pub enum Origin {
+    /// The process on the other end of the socket (`super::peer`).
+    Socket(super::peer::Peer),
+    /// A tool the app serves to a chat in-process (ADR 2026-12-15): the call never left the app,
+    /// so its chat is the one whose channel carried it, with no key and no peer to prove.
+    InApp(InAppCaller),
+}
+
+impl From<super::peer::Peer> for Origin {
+    fn from(peer: super::peer::Peer) -> Self {
+        Origin::Socket(peer)
+    }
+}
+
+/// The chat an in-process call is for, and the backend's id of the tool call that made it (the
+/// pane's row), when the backend said it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InAppCaller {
+    pub chat: String,
+    pub tool_call: Option<String>,
 }
 
 /// What [`Call::chat_routed`] resolved: the chat, the route the call's key opened, and the tool
@@ -57,8 +82,9 @@ pub struct Routed {
     pub route: super::ToolRoute,
     /// The id of the pane's row for the call, when the route binds one (OpenCode's plugin tool,
     /// checked against the app's own stream: the synthetic id of a Code Mode inner call, the
-    /// part's own otherwise), so a card the call raises names its exact row. `None` on the other
-    /// routes: their card is shown by what the pane can tell.
+    /// part's own otherwise; Claude's in-process tool, the tool-use id the CLI sent with it), so a
+    /// card the call raises names its exact row. `None` on the other routes: their card is shown by
+    /// what the pane can tell.
     pub tool_call: Option<String>,
 }
 
@@ -89,6 +115,28 @@ impl Call {
     pub fn chat_routed(&self) -> Result<Routed, IpcError> {
         let vault = self.vault()?.root.clone();
         let refused = |why| IpcError::new(ErrorCode::NotFound, super::no_running_agent(why));
+        let peer = match &self.origin {
+            Origin::Socket(peer) => peer,
+            // the app's own tool for a chat: the chat whose channel carried the call, the agent's
+            // route, still of its vault
+            Origin::InApp(caller) => {
+                let chat = self
+                    .host
+                    .chat(&caller.chat)
+                    .ok_or_else(|| refused("the chat id names no live chat"))?;
+                if chat.root() != vault {
+                    return Err(IpcError::new(
+                        ErrorCode::NotFound,
+                        "this chat belongs to another vault",
+                    ));
+                }
+                return Ok(Routed {
+                    chat,
+                    route: super::ToolRoute::Agent,
+                    tool_call: caller.tool_call.clone(),
+                });
+            }
+        };
         let key = self
             .str_arg(super::CHAT_KEY_ARG)?
             .filter(|k| !k.is_empty())
@@ -109,8 +157,7 @@ impl Call {
             .route_of_key(key)
             .ok_or_else(|| refused("the key is not that chat's"))?;
         // the process: the same words as a wrong key, so the client learns nothing; the log says
-        if !self
-            .peer
+        if !peer
             .allowed(chat.backend_pid(), chat.agent_levels())
             .permits(route)
         {

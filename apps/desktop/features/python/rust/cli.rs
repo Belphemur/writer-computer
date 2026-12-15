@@ -129,11 +129,13 @@ const ASK_PARAMS: &[Param] = &[
 ];
 
 /// The secrets tools are served while the Python sandbox can run: the same test as the agent's
-/// guidance, looked up over this process's own PATH (a login shell is never started here).
+/// guidance, with the call's lookup (`mcp::mcp_finder`): in the `writer` process its own PATH (no
+/// login shell is started); inside the app the app's lookup, which reads the login PATH it cached
+/// when it started the chat and may run the login shell when nothing is cached.
 fn sandbox_gate(env: &Env) -> Option<String> {
     let live = env
         .data_dir()
-        .is_ok_and(|dir| super::guidance::live(&dir, &crate::cli::mcp::mcp_finder()));
+        .is_ok_and(|dir| super::guidance::live(&dir, &crate::cli::mcp::mcp_finder(env)));
     (!live).then(|| "the Python sandbox is not available, so there are no secrets tools".into())
 }
 
@@ -270,6 +272,12 @@ fn run_python(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
     // folders are checked here too, so a refused one fails before the app is asked
     let (vault_files, grants) =
         pysandbox::grants::split_files(args.get("files").unwrap_or("")).map_err(CliError::Usage)?;
+    // inside the app (a tool Writer serves in-process, ADR 2026-12-15) every run is the app's: it
+    // runs it in the feature's scope, with its own lookup and layer, a skill's script included;
+    // nothing starts here
+    if ctx.env.in_app() {
+        return run_in_app(ctx, args, &names, online);
+    }
     // where a script has a copy-on-write vault, a vault ` rw` line is a no-op (ADR 2026-12-11)
     let engine = pysandbox::Engine::system(ctx.env.data_dir()?)
         .map_err(|e| CliError::fail(e.to_string()))?;

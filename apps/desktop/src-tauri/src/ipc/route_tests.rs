@@ -247,7 +247,7 @@ fn call_from(peer: u32, shell_open: bool, args: impl Fn(&Chat, &Chat) -> Value) 
 }
 
 fn call_with(
-    peer: super::peer::Peer,
+    origin: impl Into<super::registry::Origin>,
     shell_open: bool,
     args: impl Fn(&Chat, &Chat) -> Value,
 ) -> Call {
@@ -263,7 +263,7 @@ fn call_with(
         vault: Some(Vault { root, open: true }),
         args,
         command: COMMAND,
-        peer,
+        origin: origin.into(),
     }
 }
 
@@ -280,7 +280,7 @@ fn a_chats_id_with_its_own_key_is_served_and_with_another_chats_key_is_not() {
     assert_eq!(own.chat().unwrap().id(), "chat-a");
     // B's id with A's key: a chat id read from the vault's files opens nothing
     for key in [
-        |a: &Chat| a.keys.agent.clone(),
+        |a: &Chat| a.keys.agent.clone().unwrap(),
         |a: &Chat| a.keys.shell.clone(),
     ] {
         let c = call(true, |a, _| json!({"chat": "chat-b", CHAT_KEY_ARG: key(a)}));
@@ -514,7 +514,7 @@ fn a_running_plugin_call_is_served_once_and_the_second_is_refused() {
             .unwrap()
             .clone(),
         command: COMMAND,
-        peer: testkit::peer(Some(testkit::OTHER_AGENT_PEER), &dir),
+        origin: testkit::peer(Some(testkit::OTHER_AGENT_PEER), &dir).into(),
     }
     };
     assert_eq!(make().chat().unwrap().id(), "chat-b");
@@ -556,7 +556,7 @@ fn a_call_refused_for_another_reason_is_not_spent() {
             .unwrap()
             .clone(),
         command: COMMAND,
-        peer: testkit::peer(Some(peer), &dir),
+        origin: testkit::peer(Some(peer), &dir).into(),
     }
     };
     // a process outside B's tree is refused before the call is looked at
@@ -609,7 +609,7 @@ fn an_agent_peer_of_chat_b_is_served_for_b_and_a_shell_command_of_a_is_not() {
     assert_eq!(own.chat().unwrap().id(), "chat-b");
     // A's shell command with B's id and B's keys (read from B's files or environment): refused
     for key in [
-        |b: &Chat| b.keys.agent.clone(),
+        |b: &Chat| b.keys.agent.clone().unwrap(),
         |b: &Chat| b.keys.shell.clone(),
     ] {
         for peer in [testkit::SHELL_PEER, testkit::AGENT_PEER] {
@@ -686,7 +686,7 @@ fn a_shell_call_while_the_tools_are_starting_is_told_to_try_again() {
             .unwrap()
             .clone(),
         command: COMMAND,
-        peer,
+        origin: peer.into(),
     };
     let e = refused(&c);
     assert_eq!(e.code, ErrorCode::Unavailable);
@@ -708,7 +708,7 @@ fn always_allow_is_judged_by_the_route_of_the_real_peer() {
         .map(|routed| routed.route)
     };
     assert_eq!(
-        routed(testkit::AGENT_PEER, |a| a.keys.agent.clone()),
+        routed(testkit::AGENT_PEER, |a| a.keys.agent.clone().unwrap()),
         Ok(ToolRoute::Agent)
     );
     assert_eq!(
@@ -716,7 +716,42 @@ fn always_allow_is_judged_by_the_route_of_the_real_peer() {
         Ok(ToolRoute::Shell)
     );
     // a shell command holding the agent's key (read from the server's config) is not the agent
-    assert!(routed(testkit::SHELL_PEER, |a| a.keys.agent.clone()).is_err());
+    assert!(routed(testkit::SHELL_PEER, |a| a.keys.agent.clone().unwrap()).is_err());
+}
+
+/// ADR 2026-12-15: a tool Writer serves in-process is the chat whose channel carried it. No key,
+/// no peer process: what the request's arguments say of a chat or a key changes nothing, a chat
+/// that is gone or of another vault is refused, and the route is the agent's with the CLI's
+/// tool-use id.
+#[test]
+fn an_in_app_call_is_its_own_chats_whatever_its_arguments_say() {
+    use super::registry::{InAppCaller, Origin};
+    let in_app = |chat: &str| {
+        Origin::InApp(InAppCaller {
+            chat: chat.into(),
+            tool_call: Some("toolu_1".into()),
+        })
+    };
+    // the shell route open or not, and with B's id and B's key in the arguments: A's call
+    for shell_open in [false, true] {
+        let c = call_with(
+            in_app("chat-a"),
+            shell_open,
+            |_, b| json!({"chat": "chat-b", SESSION_ARG: "ses_b", CHAT_KEY_ARG: b.keys.shell}),
+        );
+        let routed = c.chat_routed().unwrap();
+        assert_eq!(routed.chat.id(), "chat-a");
+        assert_eq!(routed.route, ToolRoute::Agent);
+        assert_eq!(routed.tool_call.as_deref(), Some("toolu_1"));
+    }
+    let gone = call_with(in_app("chat-zz"), false, |_, _| json!({}));
+    assert_eq!(refused(&gone).code, ErrorCode::NotFound);
+    let mut elsewhere = call_with(in_app("chat-a"), false, |_, _| json!({}));
+    elsewhere.vault = Some(Vault {
+        root: tempfile::tempdir().unwrap().keep().canonicalize().unwrap(),
+        open: true,
+    });
+    assert_eq!(refused(&elsewhere).code, ErrorCode::NotFound);
 }
 
 /// What a command that opens a card does on any route (ADR 2026-12-02, addendum D8): resolve the
