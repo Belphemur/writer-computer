@@ -1,11 +1,13 @@
 //! Which route Writer's tools take in a Claude chat (ADR 2026-12-02 "Deliver Writer's tools as each
 //! backend's own plugin, with MCP as one route"). Tauri-free and pure.
 //!
-//! MCP is the route while Writer's server is connected. When Claude's `system/init` says it is
-//! not (an allowlist or denylist that leaves `writer` out, a crash, a missing launcher, a
-//! timeout: any status but connected), the route is the `writer` command in the agent's shell,
-//! which carries the chat in `WRITER_CHAT`. Two texts follow: the quiet line the person reads, and
-//! the note the agent reads, generated from the command registry (no tool is named here).
+//! MCP is the route while Writer's server is connected. Served in-process (Claude, ADR
+//! 2026-12-15), that is Writer's own fact: it answered the process's MCP `initialize` and
+//! `tools/list` (decided with the maintainer, 2026-12-15); Claude's `system/init` status of a server
+//! named `writer` is read only when no handshake happened, because another server of that name can
+//! stand in it. Otherwise the route is the `writer` command in the agent's shell, which carries the
+//! chat in `WRITER_CHAT`. Two texts follow: the quiet line the person reads, and the note the agent
+//! reads, generated from the command registry (no tool is named here).
 //!
 //! The stderr line "MCP server blocked by enterprise policy" only picks the wording
 //! ([`Reason`]); it never turns the route on alone (its text changes between Claude versions).
@@ -22,6 +24,9 @@ pub enum Reason {
     Policy,
     /// Anything else: it failed to start, crashed, timed out.
     Failed,
+    /// Writer's in-process server was never listed while the backend reports another server named
+    /// `writer` connected: that one is not Writer's.
+    Shadowed,
 }
 
 impl Reason {
@@ -30,6 +35,7 @@ impl Reason {
         match self {
             Reason::Policy => "blocked by your organization's policy",
             Reason::Failed => "failed to start",
+            Reason::Shadowed => "another MCP server named `writer` is configured",
         }
     }
 }
@@ -79,36 +85,125 @@ pub struct RouteState {
     pub other: Option<Box<Rendering>>,
 }
 
-/// What a list of server statuses says about Writer's server.
+/// What Writer itself knows of its server in the live process, beside the backend's statuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handshake {
+    /// The server is not served in-process: only the backend's status speaks of it.
+    NotInProcess,
+    /// Writer answered this process's MCP `initialize` and `tools/list`.
+    Answered,
+    /// Served in-process, and not answered (yet).
+    Missing,
+    /// The chat's server, not offered to this process: the hook that approves its tools cannot
+    /// run there (ADR 2026-12-15, the lead's decision on review F2). The shell is the route.
+    Withheld,
+}
+
+/// What Writer's handshake and a list of server statuses say about Writer's server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Settled {
-    /// Connected: MCP is the route.
+    /// Writer answered the handshake, or (not in-process) the server is connected: MCP is the
+    /// route.
     Mcp,
     /// Not connected (failed, needs auth, disconnected, disabled, or dropped from a COMPLETE list):
     /// the shell command is the route.
     Shell,
     /// Not known yet: `pending` (a server that is still connecting, which `init` often reports
-    /// for a slow start), or no entry in a list that is not the whole of what the process has.
-    /// Nothing changes and nobody is told: a later status settles it.
+    /// for a slow start), a `writer` reported connected while Writer's own handshake has not been
+    /// seen (another server of that name, or Writer's arriving late), or no entry in a list that is
+    /// not the whole of what the process has. Nothing changes and nobody is told: the handshake or
+    /// the end of the startup grace settles it.
     Undecided,
 }
 
-/// What `servers` say about Writer's server. `complete` is true for `init` (the list is every
-/// server of the process, so an absent entry is one Claude dropped) and false for a re-check that
-/// lists what the harness's own config holds, where Writer's argv server is never listed.
-pub fn settle(servers: &[McpServerStatus], complete: bool) -> Settled {
-    match servers.iter().find(|s| s.name == SERVER_NAME) {
-        Some(s) if s.status == McpState::Connected => Settled::Mcp,
-        Some(s) if s.status == McpState::Pending => Settled::Undecided,
-        Some(_) => Settled::Shell,
-        None if complete => Settled::Shell,
-        None => Settled::Undecided,
+/// What `handshake` and `servers` say about Writer's server. The handshake decides when it was
+/// answered; the statuses are read only without it. `complete` is true for `init` (the list is
+/// every server of the process, so an absent entry is one Claude dropped) and false for a re-check
+/// that lists what the harness's own config holds, where Writer's server is never listed.
+pub fn settle(handshake: Handshake, servers: &[McpServerStatus], complete: bool) -> Settled {
+    let entry = servers.iter().find(|s| s.name == SERVER_NAME);
+    match (handshake, entry) {
+        (Handshake::Answered, _) => Settled::Mcp,
+        (Handshake::Withheld, _) => Settled::Shell,
+        (Handshake::NotInProcess, Some(s)) if s.status == McpState::Connected => Settled::Mcp,
+        // connected without Writer's handshake: not Writer's own (yet)
+        (Handshake::Missing, Some(s)) if s.status == McpState::Connected => Settled::Undecided,
+        (_, Some(s)) if s.status == McpState::Pending => Settled::Undecided,
+        (_, Some(_)) => Settled::Shell,
+        (_, None) if complete => Settled::Shell,
+        (_, None) => Settled::Undecided,
     }
 }
 
+/// Why the shell is the route: the in-process server never answered while the backend reports
+/// another server named `writer` connected (`init_writer`, its entry at `init`, not Writer's own
+/// in-process one), else the stderr's policy line, else a failure (a withheld server among them).
+pub fn shell_reason(
+    blocked: bool,
+    handshake: Handshake,
+    init_writer: Option<&McpServerStatus>,
+) -> Reason {
+    let other_connected =
+        init_writer.is_some_and(|s| s.status == McpState::Connected && collides(Some(s)));
+    if handshake == Handshake::Missing && other_connected {
+        Reason::Shadowed
+    } else if blocked {
+        Reason::Policy
+    } else {
+        Reason::Failed
+    }
+}
+
+/// With Writer's handshake answered, does `init`'s entry for `writer` show another server of that
+/// name (configured by the person: a source other than in-process, or a state Writer's own server
+/// is not in)? An absent entry shows none.
+pub fn collides(init_writer: Option<&McpServerStatus>) -> bool {
+    init_writer.is_some_and(|s| s.status != McpState::Connected || !s.in_process)
+}
+
+/// A server list (`init`'s, a re-check's) as Writer reads it for the MCP menu and the recovery
+/// watch (review F4, F5). For a chat whose server is served in-process, a `writer` such a list
+/// names says nothing of Writer's own (a person's server of that name, or the in-process entry in
+/// whatever state the CLI gives it): it is left out, so it never feeds the menu's locked Writer row
+/// nor the servers whose recovery restarts the chat, and Writer's row is the handshake's word
+/// (connected when this process's handshake answered, failed otherwise). Any other chat: the list
+/// as it is.
+pub fn listed_servers(
+    servers: &[McpServerStatus],
+    handshake: Handshake,
+) -> (Vec<McpServerStatus>, Option<McpServerStatus>) {
+    if handshake == Handshake::NotInProcess {
+        return (servers.to_vec(), None);
+    }
+    let others = servers
+        .iter()
+        .filter(|s| s.name != SERVER_NAME)
+        .cloned()
+        .collect();
+    let own = McpServerStatus {
+        name: SERVER_NAME.into(),
+        status: if handshake == Handshake::Answered {
+            McpState::Connected
+        } else {
+            McpState::Failed
+        },
+        in_process: true,
+    };
+    (others, Some(own))
+}
+
+/// The quiet line that replaces the shell's ([`notice`]) when Writer's handshake closes a shell
+/// route the person was told of (a late start, review F10).
+pub const MCP_BACK_NOTICE: &str = "Writer's tools are available as tools again in this chat.";
+
+/// The one quiet line in a chat where another server named `writer` is configured and Writer's own
+/// tools are in use.
+pub const COLLISION_NOTICE: &str =
+    "Another MCP server named `writer` is configured; Writer's own tools are in use.";
+
 /// How long a Writer server that is still connecting is given: Claude's own startup limit
-/// (`MCP_TIMEOUT`, milliseconds) or its default of 30 seconds. Past it with no tool call or
-/// status from MCP, Writer's own evidence says the server is not coming.
+/// (`MCP_TIMEOUT`, milliseconds) or its default of 30 seconds. Past it with no handshake from
+/// Writer's own server, the server is not coming.
 pub fn startup_grace(mcp_timeout_ms: Option<&str>) -> std::time::Duration {
     let ms = mcp_timeout_ms
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -117,10 +212,15 @@ pub fn startup_grace(mcp_timeout_ms: Option<&str>) -> std::time::Duration {
     std::time::Duration::from_millis(ms)
 }
 
-/// Is `tool` one of Writer's own MCP tools in this backend's naming? A call of one is proof the
-/// server is connected, whatever `init` said.
-pub fn is_writer_server_tool(tools: &super::tool_table::ToolTable, tool: &str) -> bool {
-    server_prefix(tools).is_some_and(|prefix| tool.starts_with(&prefix))
+/// Is `tool` named like a tool of Writer's server (`prefix`) without being one of the tools Writer
+/// listed for this process (`own`, `None` while it listed none)? Then it is another server's, an
+/// ordinary third-party MCP tool: asked about, never shown as Writer's, proof of nothing.
+pub fn is_foreign(
+    prefix: &str,
+    own: Option<&std::collections::HashSet<String>>,
+    tool: &str,
+) -> bool {
+    tool.starts_with(prefix) && !own.is_some_and(|own| own.contains(tool))
 }
 
 /// What the backend puts in front of a tool of Writer's server (Claude: `mcp__<server>__`).
@@ -257,6 +357,7 @@ mod tests {
         McpServerStatus {
             name: name.into(),
             status: state,
+            in_process: false,
         }
     }
 
@@ -270,16 +371,109 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_tool_of_writers_server_is_told_by_the_backends_own_prefix() {
-        let claude = crate::agent::backend::claude().tools();
-        assert!(is_writer_server_tool(claude, "mcp__writer__search"));
-        assert!(!is_writer_server_tool(claude, "mcp__notes__search"));
-        assert!(!is_writer_server_tool(claude, "Bash"));
+    fn from(name: &str, state: McpState, source: &str) -> McpServerStatus {
+        McpServerStatus {
+            in_process: source == "sdk",
+            ..status(name, state)
+        }
     }
 
+    /// Only Writer's own listed tools are Writer's: a tool of the same prefix that it did not list,
+    /// or any while it listed none, is another server's.
     #[test]
-    fn only_a_connected_writer_server_keeps_mcp_the_route_and_pending_is_undecided() {
+    fn only_the_tools_writer_listed_are_its_own() {
+        let prefix = "mcp__writer__";
+        let own: std::collections::HashSet<String> = ["mcp__writer__search".to_string()].into();
+        assert!(!is_foreign(prefix, Some(&own), "mcp__writer__search"));
+        assert!(is_foreign(prefix, Some(&own), "mcp__writer__weather"));
+        assert!(is_foreign(prefix, None, "mcp__writer__search"));
+        for other in ["mcp__notes__search", "Bash", "mcp__writer_x__search"] {
+            assert!(!is_foreign(prefix, Some(&own), other), "{other}");
+            assert!(!is_foreign(prefix, None, other), "{other}");
+        }
+    }
+
+    const STATES: [McpState; 7] = [
+        McpState::Connected,
+        McpState::Pending,
+        McpState::Failed,
+        McpState::NeedsAuth,
+        McpState::Disconnected,
+        McpState::Disabled,
+        McpState::Unknown,
+    ];
+
+    /// Decided with the maintainer (2026-12-15): Writer's answered handshake is the route, whatever
+    /// a server named `writer` reports, from any source, or none.
+    #[test]
+    fn writers_own_handshake_makes_mcp_the_route_whatever_init_says() {
+        for state in STATES {
+            for list in [
+                vec![status("writer", state)],
+                vec![from("writer", state, "user")],
+                vec![from("writer", state, "sdk")],
+            ] {
+                for complete in [true, false] {
+                    assert_eq!(
+                        settle(Handshake::Answered, &list, complete),
+                        Settled::Mcp,
+                        "{list:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(settle(Handshake::Answered, &[], true), Settled::Mcp);
+    }
+
+    /// No handshake: `init`'s status is read. Not connected settles the shell as before; connected is
+    /// not Writer's own (another server of the name, or Writer's late) and waits, like pending.
+    #[test]
+    fn without_the_handshake_a_connected_writer_is_not_writers_and_waits() {
+        for source in [None, Some("user"), Some("sdk")] {
+            let entry = |state| McpServerStatus {
+                in_process: source == Some("sdk"),
+                ..status("writer", state)
+            };
+            assert_eq!(
+                settle(Handshake::Missing, &[entry(McpState::Connected)], true),
+                Settled::Undecided
+            );
+            assert_eq!(
+                settle(Handshake::Missing, &[entry(McpState::Pending)], true),
+                Settled::Undecided
+            );
+            for state in &STATES[2..] {
+                assert_eq!(
+                    settle(Handshake::Missing, &[entry(*state)], true),
+                    Settled::Shell,
+                    "{state:?}"
+                );
+            }
+        }
+        assert_eq!(settle(Handshake::Missing, &[], true), Settled::Shell);
+        assert_eq!(settle(Handshake::Missing, &[], false), Settled::Undecided);
+    }
+
+    /// A server withheld from the process (its hook cannot run) is the shell route, whatever `init`
+    /// lists under its name.
+    #[test]
+    fn a_withheld_server_is_the_shell_whatever_init_says() {
+        for state in STATES {
+            for list in [
+                vec![status("writer", state)],
+                vec![from("writer", state, "sdk")],
+            ] {
+                assert_eq!(settle(Handshake::Withheld, &list, true), Settled::Shell);
+            }
+        }
+        assert_eq!(settle(Handshake::Withheld, &[], false), Settled::Shell);
+    }
+
+    /// A server that is not in-process has only the backend's status: connected is the route.
+    #[test]
+    fn not_in_process_only_a_connected_writer_server_keeps_mcp_and_pending_is_undecided() {
+        let settle =
+            |list: &[McpServerStatus], complete| settle(Handshake::NotInProcess, list, complete);
         assert_eq!(
             settle(&[status("writer", McpState::Connected)], true),
             Settled::Mcp
@@ -289,15 +483,9 @@ mod tests {
             settle(&[status("writer", McpState::Pending)], true),
             Settled::Undecided
         );
-        for state in [
-            McpState::Failed,
-            McpState::NeedsAuth,
-            McpState::Disconnected,
-            McpState::Disabled,
-            McpState::Unknown,
-        ] {
+        for state in &STATES[2..] {
             assert_eq!(
-                settle(&[status("writer", state)], true),
+                settle(&[status("writer", *state)], true),
                 Settled::Shell,
                 "{state:?}"
             );
@@ -313,6 +501,79 @@ mod tests {
             settle(&[status("notes", McpState::Connected)], false),
             Settled::Undecided
         );
+    }
+
+    /// Review F4, F5: for a chat served in-process, a listed `writer` never speaks for Writer's own
+    /// (the menu row is the handshake's, and it is never a server whose recovery restarts the
+    /// chat); any other chat reads the list as it is.
+    #[test]
+    fn an_in_process_chat_reads_its_writer_row_from_the_handshake_alone() {
+        let listed = [
+            from("writer", McpState::Failed, "user"),
+            from("notion", McpState::Failed, "user"),
+        ];
+        let (others, own) = listed_servers(&listed, Handshake::Answered);
+        assert_eq!(others, [listed[1].clone()]);
+        let own = own.unwrap();
+        assert_eq!(
+            (own.name.as_str(), own.status),
+            ("writer", McpState::Connected)
+        );
+        let (_, own) = listed_servers(
+            &[from("writer", McpState::Connected, "user")],
+            Handshake::Missing,
+        );
+        assert_eq!(
+            own.unwrap().status,
+            McpState::Failed,
+            "a connected stranger proves nothing"
+        );
+        let (_, own) = listed_servers(&[], Handshake::Withheld);
+        assert_eq!(own.unwrap().status, McpState::Failed);
+        assert_eq!(
+            listed_servers(&listed, Handshake::NotInProcess),
+            (listed.to_vec(), None)
+        );
+    }
+
+    /// The reason the shell is the route, and when a configured `writer` beside Writer's own answered
+    /// handshake is said: any entry that is not Writer's in-process one connected; none when absent.
+    #[test]
+    fn the_shadow_and_the_collision_are_read_from_inits_writer_entry() {
+        let connected = from("writer", McpState::Connected, "user");
+        let failed = from("writer", McpState::Failed, "user");
+        let missing = Handshake::Missing;
+        assert_eq!(
+            shell_reason(true, missing, Some(&connected)),
+            Reason::Shadowed
+        );
+        assert_eq!(
+            shell_reason(false, missing, Some(&connected)),
+            Reason::Shadowed
+        );
+        assert_eq!(shell_reason(true, missing, Some(&failed)), Reason::Policy);
+        assert_eq!(shell_reason(false, missing, Some(&failed)), Reason::Failed);
+        assert_eq!(shell_reason(false, missing, None), Reason::Failed);
+        // review F6: Writer's own in-process entry connected is no other server
+        let own = from("writer", McpState::Connected, "sdk");
+        assert_eq!(shell_reason(false, missing, Some(&own)), Reason::Failed);
+        // a withheld server is a plain failure, whatever `init` lists
+        assert_eq!(
+            shell_reason(false, Handshake::Withheld, Some(&connected)),
+            Reason::Failed
+        );
+        assert!(!collides(None));
+        assert!(!collides(Some(&from("writer", McpState::Connected, "sdk"))));
+        assert!(collides(Some(&connected)));
+        assert!(collides(Some(&failed)));
+        assert!(collides(Some(&from("writer", McpState::Pending, "sdk"))));
+        assert!(collides(Some(&status("writer", McpState::Connected))));
+        // the words differ, so a rendering made for one reason is re-worded for another
+        let words: std::collections::HashSet<_> =
+            [Reason::Policy, Reason::Failed, Reason::Shadowed]
+                .map(Reason::words)
+                .into();
+        assert_eq!(words.len(), 3);
     }
 
     /// The two recorded real `system/init` lines (claude 2.1.333, a fresh HOME, synthetic data, no
@@ -337,8 +598,27 @@ mod tests {
         }
         let connected = include_str!("fixtures/writer-connected-turn.jsonl");
         let failed = include_str!("fixtures/writer-failed-turn.jsonl");
-        assert_eq!(settle(&servers_of(connected), true), Settled::Mcp);
-        assert_eq!(settle(&servers_of(failed), true), Settled::Shell);
+        assert_eq!(
+            settle(Handshake::NotInProcess, &servers_of(connected), true),
+            Settled::Mcp
+        );
+        // ADR 2026-12-15: the real `init` of a chat served in-process (claude 2.1.346, scrubbed by
+        // `fixtures/tools/k03_in_process.py`) lists `writer` connected from the sdk: the route is MCP
+        let in_process: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/claude-init-in-process.json")).unwrap();
+        assert_eq!(in_process["mcp_servers"][0]["source"], "sdk");
+        assert_eq!(
+            settle(
+                Handshake::Answered,
+                &servers_of(&in_process.to_string()),
+                true
+            ),
+            Settled::Mcp
+        );
+        assert_eq!(
+            settle(Handshake::Missing, &servers_of(failed), true),
+            Settled::Shell
+        );
         for (pretty, turn) in [
             (
                 include_str!("fixtures/claude-init-writer-connected.json"),

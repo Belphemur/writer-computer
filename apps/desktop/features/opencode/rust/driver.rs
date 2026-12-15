@@ -160,6 +160,7 @@ impl<R: Runtime> BackendOps for Driver<R> {
             .map(|name| McpServerStatus {
                 name,
                 status: McpState::Disabled,
+                in_process: false,
             })
             .collect();
         rows.extend(held_off);

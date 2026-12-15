@@ -173,7 +173,7 @@ fn a_failed_feature_refuses_its_commands_with_feature_unavailable() {
 
 mod cli_tests {
     //! `writer lint` and `writer lint:fix` through the real argument parser.
-    use crate::cli::{execute, Env, SystemClipboard, EXIT_FAIL, EXIT_OK, EXIT_USAGE};
+    use crate::cli::{execute, Env, EXIT_FAIL, EXIT_OK, EXIT_USAGE};
     use serde_json::Value;
     use tempfile::TempDir;
 
@@ -198,15 +198,7 @@ mod cli_tests {
         }
 
         fn run(&self, line: &[&str]) -> crate::cli::Outcome {
-            let env = Env {
-                app_data_dir: Some(self.data.path().to_path_buf()),
-                clipboard: Box::new(SystemClipboard),
-                utc_offset_minutes: 0,
-                launcher: Box::new(crate::writer_cli::SystemLauncher),
-                launch_wait: std::time::Duration::ZERO,
-                read_stdin: || Ok(String::new()),
-                mcp: std::sync::OnceLock::new(),
-            };
+            let env = Env::for_tests(Some(self.data.path().to_path_buf()));
             let argv: Vec<String> = line.iter().map(|s| s.to_string()).collect();
             execute(&argv, self.vault.path(), &env)
         }

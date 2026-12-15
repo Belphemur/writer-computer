@@ -262,7 +262,6 @@ fn timing() -> Timing {
         steer_ack: Duration::from_millis(400),
         unqueue_ack: Duration::from_millis(1500),
         route_grace: Duration::from_secs(300),
-        route_check_wait: Duration::from_millis(300),
         hook_answer_wait: Duration::from_secs(10),
     }
 }
@@ -418,6 +417,7 @@ fn permission(id: &str) -> AgentEvent {
             json!({"type":"addRules","behavior":"allow","rules":[{"toolName":"any","ruleContent":"x"}]}),
         ],
         by: None,
+        foreign: false,
     }
 }
 

@@ -128,6 +128,9 @@ export type ChatNoteTool = {
   ask?: ChatNoteAsk;
   /** On a launch call: who ran and its closing answer. Absent on notes written before cards. */
   sub?: ChatNoteSubagent;
+  /** A call of another server's tool named like Writer's (ADR 2026-12-15): it stays someone
+   *  else's when the note is read back. Absent on Writer's own calls and every other tool. */
+  foreign?: true;
 };
 
 export type ChatNoteAsk = {
@@ -777,6 +780,7 @@ export function foldAssistantEvents(
           input: null,
           outcome: "rejected",
           ...(ev.parentToolCallId ? { parent: ev.parentToolCallId } : {}),
+          ...(ev.foreign ? { foreign: true as const } : {}),
         });
         break;
       case "subagent-started": {

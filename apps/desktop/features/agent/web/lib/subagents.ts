@@ -28,7 +28,7 @@ import type { Block, Chat, SubagentMeta, SubagentResume, ToolBlock, Turn } from 
 /** A launch call: the tool that starts a sub-agent (`Agent`, `Task`), or one that resumes an ended
  *  one (`SendMessage`, role `resume`), by the tools registry. */
 export const isLaunchCall = (block: Block): block is ToolBlock =>
-  block.kind === "tool" && toolKind(block.tool) === "agent";
+  block.kind === "tool" && toolKind(block) === "agent";
 
 export type SubagentState = "running" | "done" | "failed" | "stopped" | "interrupted";
 
@@ -52,7 +52,7 @@ export function splitRuns(turn: Pick<Turn, "blocks" | "subagents">): {
   // a resume call is a run only once the backend started one for it (`subagents[id]`): a message to
   // a sub-agent that is still working, or an old note, leaves it a plain row
   for (const b of turn.blocks)
-    if (isLaunchCall(b) && (toolRole(b.tool) !== "resume" || turn.subagents?.[b.id]))
+    if (isLaunchCall(b) && (toolRole(b) !== "resume" || turn.subagents?.[b.id]))
       runs.set(b.id, { id: b.id, launch: b, meta: turn.subagents?.[b.id], children: [] });
   const main: Block[] = [];
   for (const b of turn.blocks) {
@@ -103,7 +103,7 @@ export function subagentCounts(children: readonly Block[]): SubagentCounts {
   const tools = children.filter((b): b is ToolBlock => b.kind === "tool");
   const read = new Set<string>();
   for (const t of tools) {
-    if (!readsFile(t.tool)) continue;
+    if (!readsFile(t)) continue;
     const rec = asRecord(t.input);
     const path = rec?.file_path ?? rec?.path;
     read.add(typeof path === "string" ? path : t.id);
@@ -111,7 +111,7 @@ export function subagentCounts(children: readonly Block[]): SubagentCounts {
   return {
     toolCalls: tools.length,
     filesRead: read.size,
-    edits: tools.filter((t) => toolKind(t.tool) === "edit").length,
+    edits: tools.filter((t) => toolKind(t) === "edit").length,
   };
 }
 
@@ -128,7 +128,7 @@ export const subagentIcon = (run: SubagentSegmentData): string | null =>
 
 /** The verb of the line where a run began: a resume call's run is resumed, any other started. */
 export const subagentStartWord = (run: SubagentSegmentData): string =>
-  toolRole(run.launch.tool) === "resume" ? "Resumed" : "Started";
+  toolRole(run.launch) === "resume" ? "Resumed" : "Started";
 
 /** The short task label from the launch input (`description`), else its first prompt line. */
 export function subagentTask(run: SubagentSegmentData): string {
@@ -136,7 +136,7 @@ export function subagentTask(run: SubagentSegmentData): string {
   const description = stringOf(rec?.description);
   if (description) return description;
   return (
-    stringOf(rec?.prompt).split("\n", 1)[0]!.trim() || primaryArg(run.launch.tool, run.launch.input)
+    stringOf(rec?.prompt).split("\n", 1)[0]!.trim() || primaryArg(run.launch, run.launch.input)
   );
 }
 
@@ -156,7 +156,7 @@ export function subagentSummary(run: SubagentSegmentData): string {
 export function subagentActivity(run: SubagentSegmentData): string {
   const last = run.children[run.children.length - 1];
   if (!last) return "";
-  if (last.kind === "tool") return toolLabel(last.tool, last.input, last.status === "running");
+  if (last.kind === "tool") return toolLabel(last, last.input, last.status === "running");
   if (last.kind === "thinking") return "Thinking…";
   if (last.kind === "text") return truncate(firstLine(last.text), 120);
   return "";

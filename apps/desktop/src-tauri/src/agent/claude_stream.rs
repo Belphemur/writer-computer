@@ -40,8 +40,13 @@ enum BlockKind {
     Tool(String),
 }
 
-/// The id Writer gives its one hook, answered from `shell_gate::decide`.
+/// The id Writer gives its shell hook, answered from `shell_gate::decide`.
 pub const SHELL_GATE_CALLBACK: &str = "writer-shell-gate";
+
+/// The id of the hook on the tools of Writer's in-process server (ADR 2026-12-15, the lead's
+/// decision on review F2): it allows a read tool Writer listed to this process and decides nothing
+/// for any other, so no allow rule of its tools is on the argv (`fixtures/k-k03f-hook-allows.json`).
+pub const TOOL_GATE_CALLBACK: &str = "writer-tool-gate";
 
 /// A `hook_callback` the CLI sent (shape pinned by `fixtures/claude-hook-pretooluse.json`).
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +62,30 @@ pub struct HookCall {
     pub agent_type: Option<String>,
 }
 
+/// An `mcp_message` control request: the CLI carries a JSON-RPC message for an in-process MCP server
+/// the host named in its `initialize` (`sdkMcpServers`, ADR 2026-12-15; shape pinned by
+/// `fixtures/claude-in-process-session.jsonl`). The transport answers it with
+/// [`encode_mcp_response`], or the CLI waits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpMessage {
+    pub request_id: String,
+    pub server: String,
+    pub message: Value,
+}
+
+impl McpMessage {
+    /// The tool call this message is for: `_meta["claudecode/toolUseId"]` of a `tools/call`.
+    pub fn tool_use_id(&self) -> Option<String> {
+        self.message
+            .get("params")?
+            .get("_meta")?
+            .get("claudecode/toolUseId")?
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    }
+}
+
 /// Result of mapping one stdout line.
 #[derive(Debug, Default, PartialEq)]
 pub struct MapOutput {
@@ -67,6 +96,8 @@ pub struct MapOutput {
     /// A `hook_callback` (the `PreToolUse` hook Writer registered at start): the runner answers it
     /// with [`encode_hook_answer`], or the CLI waits for it.
     pub hook_callback: Option<HookCall>,
+    /// An `mcp_message` for an in-process server: the transport answers it.
+    pub mcp_message: Option<McpMessage>,
     /// Sub-agent tasks that started or ended (`system` `task_*` lines). Not UI events: the runner
     /// keeps its turn open while a task runs (`SPECs/agent-roles-spec.md`, section 2).
     pub tasks: Vec<TaskSignal>,
@@ -250,6 +281,7 @@ impl ClaudeStreamMapper {
                 }],
                 unsupported_control_request: None,
                 hook_callback: None,
+                mcp_message: None,
                 tasks: Vec::new(),
                 user_echo: None,
                 command_queued: None,
@@ -309,8 +341,8 @@ impl ClaudeStreamMapper {
     }
 
     fn system(&mut self, v: &Value, out: &mut MapOutput) {
-        /// `init.mcp_servers`: `[{name, status}]`; an entry without a name is dropped, a missing
-        /// status is `unknown`.
+        /// `init.mcp_servers`: `[{name, status, source}]`; an entry without a name is dropped, a
+        /// missing status is `unknown`, `source: "sdk"` is a server served on this channel.
         fn mcp_servers(v: &Value) -> Vec<McpServerStatus> {
             v.get("mcp_servers")
                 .and_then(Value::as_array)
@@ -321,6 +353,8 @@ impl ClaudeStreamMapper {
                                 name: str_of(x, "name")?.to_string(),
                                 status: str_of(x, "status")
                                     .map_or(McpState::Unknown, McpState::parse),
+                                // the one place that knows Claude's word for it
+                                in_process: str_of(x, "source") == Some("sdk"),
                             })
                         })
                         .collect()
@@ -588,6 +622,7 @@ impl ClaudeStreamMapper {
                                 message_id: mid,
                                 tool,
                                 parent_tool_call_id: self.parent_call(v),
+                                foreign: false,
                             });
                         }
                     }
@@ -703,6 +738,7 @@ impl ClaudeStreamMapper {
                             message_id: id.clone(),
                             tool,
                             parent_tool_call_id: self.parent_call(v),
+                            foreign: false,
                         });
                     }
                     out.events.push(AgentEvent::ToolCallInput {
@@ -834,6 +870,17 @@ impl ClaudeStreamMapper {
             });
             return;
         }
+        if str_of(req, "subtype") == Some("mcp_message") {
+            if let (Some(server), Some(message)) = (str_of(req, "server_name"), req.get("message"))
+            {
+                out.mcp_message = Some(McpMessage {
+                    request_id: request_id.to_string(),
+                    server: server.to_string(),
+                    message: message.clone(),
+                });
+                return;
+            }
+        }
         if str_of(req, "subtype") != Some("can_use_tool") {
             out.unsupported_control_request = Some(request_id.to_string());
             return;
@@ -887,6 +934,7 @@ impl ClaudeStreamMapper {
             description: str_of(req, "description").map(String::from),
             decision_reason: str_of(req, "decision_reason").map(String::from),
             by: None,
+            foreign: false,
         });
     }
 
@@ -1161,12 +1209,37 @@ pub fn encode_permission_deny(request_id: &str, message: &str) -> String {
     .to_string()
 }
 
-/// The `initialize` control request that registers the shell gate: a `PreToolUse` hook on the
-/// shell tool (named by the tool table), answered over this channel (ADR 2026-12-02, decision 2).
-pub fn encode_initialize_hooks(request_id: &str, shell_tool: &str) -> String {
-    json!({"type":"control_request","request_id":request_id,"request":{
-        "subtype":"initialize",
-        "hooks":{"PreToolUse":[{"matcher":shell_tool,"hookCallbackIds":[SHELL_GATE_CALLBACK]}]}}})
+/// The `initialize` control request: the shell gate's `PreToolUse` hook on the shell tool (named by
+/// the tool table), answered over this channel (ADR 2026-12-02, decision 2), when `shell_hook` is
+/// given; and the in-process MCP servers the host serves on this channel (`sdkMcpServers`, ADR
+/// 2026-12-15: the CLI then sends their messages as `mcp_message` requests, the server's
+/// `initialize` before it answers this one), each with the hook on its tools that approves them
+/// ([`TOOL_GATE_CALLBACK`]): a server is never named without it.
+pub fn encode_initialize(request_id: &str, shell_hook: Option<&str>, servers: &[&str]) -> String {
+    let mut request = json!({ "subtype": "initialize" });
+    let mut hooks: Vec<Value> = shell_hook
+        .map(|tool| json!({"matcher":tool,"hookCallbackIds":[SHELL_GATE_CALLBACK]}))
+        .into_iter()
+        .collect();
+    hooks.extend(servers.iter().map(|server| {
+        let prefix = ClaudeAdapter.server_prefix(server);
+        json!({"matcher":format!("{prefix}.*"),"hookCallbackIds":[TOOL_GATE_CALLBACK]})
+    }));
+    if !hooks.is_empty() {
+        request["hooks"] = json!({ "PreToolUse": hooks });
+    }
+    if !servers.is_empty() {
+        request["sdkMcpServers"] = json!(servers);
+    }
+    json!({"type":"control_request","request_id":request_id,"request":request}).to_string()
+}
+
+/// The answer to an [`McpMessage`]: the server's JSON-RPC reply, or for a notification (no reply)
+/// an empty result with no `id` (probed with 2.1.346: an `"id": null` left the server unlisted).
+pub fn encode_mcp_response(request_id: &str, reply: Option<Value>) -> String {
+    let reply = reply.unwrap_or_else(|| json!({"jsonrpc":"2.0","result":{}}));
+    json!({"type":"control_response","response":{
+        "subtype":"success","request_id":request_id,"response":{"mcp_response":reply}}})
     .to_string()
 }
 
@@ -1202,6 +1275,19 @@ pub fn encode_hook_answer(
             }
             json!({ "hookSpecificOutput": out })
         }
+    };
+    json!({"type":"control_response","response":{
+        "subtype":"success","request_id":request_id,"response":output}})
+    .to_string()
+}
+
+/// The answer of the hook on Writer's own tools: `allow` (no question, in every permission mode,
+/// `fixtures/k-k03f-hook-allows.json`) or nothing decided (the CLI's own rules and cards apply).
+pub fn encode_tool_hook_answer(request_id: &str, allow: bool) -> String {
+    let output = if allow {
+        json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}})
+    } else {
+        json!({})
     };
     json!({"type":"control_response","response":{
         "subtype":"success","request_id":request_id,"response":output}})
@@ -1320,89 +1406,6 @@ pub fn build_title_args(model: Option<&str>, system_prompt: &str) -> Result<Vec<
     Ok(a)
 }
 
-/// The argv of the startup check of the tool route (`route_probe`, ADR 2026-12-02 addendum
-/// 2026-12-04): stream-json over stdio like a chat, with no model call. `--strict-mcp-config` so
-/// none of the person's other MCP servers is started, `--no-session-persistence` so no session is
-/// written; the server's entry is `mcp`'s file launch. Never a bypass flag.
-pub fn probe_args(mcp: &McpWiring) -> Result<Vec<String>, String> {
-    let Launch::Argv(launch) = &mcp.launch else {
-        return Err("the server entry must be a file".into());
-    };
-    let mut a: Vec<String> = [
-        "-p",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--no-session-persistence",
-        "--strict-mcp-config",
-    ]
-    .map(String::from)
-    .to_vec();
-    a.extend(launch.iter().cloned());
-    Ok(a)
-}
-
-/// The plain `initialize` control request (no hooks): the CLI starts up and answers.
-pub fn encode_initialize(request_id: &str) -> String {
-    json!({"type":"control_request","request_id":request_id,"request":{"subtype":"initialize"}})
-        .to_string()
-}
-
-/// The control request that lists the MCP servers with their states. The CLI answers it before any
-/// user message (probed with 2.1.335: `system/init` itself comes only with the first message), so
-/// the startup check and a chat waiting on a `pending` server both ask it.
-pub fn encode_mcp_status(request_id: &str) -> String {
-    json!({"type":"control_request","request_id":request_id,"request":{"subtype":"mcp_status"}})
-        .to_string()
-}
-
-/// What a line is, to an `mcp_status` request.
-#[derive(Debug, PartialEq)]
-pub enum StatusAnswer {
-    /// Another line or another request's answer.
-    NotOurs,
-    /// The CLI refused the request.
-    Refused,
-    /// A success whose list is not what is known (missing, or an entry without a name): nothing
-    /// is read from it.
-    Unreadable,
-    Servers(Vec<McpServerStatus>),
-}
-
-/// Reads the answer to [`encode_mcp_status`] `request_id`. A status word that is not known is
-/// `McpState::Unknown`, never guessed; an entry that does not parse makes the whole list
-/// `Unreadable`, so an absent server can only mean "the list had none".
-pub fn parse_mcp_status(line: &str, request_id: &str) -> StatusAnswer {
-    let Ok(v) = serde_json::from_str::<Value>(line) else {
-        return StatusAnswer::NotOurs;
-    };
-    let r = &v["response"];
-    if v["type"] != "control_response" || r["request_id"] != request_id {
-        return StatusAnswer::NotOurs;
-    }
-    if r["subtype"] != "success" {
-        return StatusAnswer::Refused;
-    }
-    let Some(list) = r["response"]["mcpServers"].as_array() else {
-        return StatusAnswer::Unreadable;
-    };
-    let servers: Option<Vec<McpServerStatus>> = list
-        .iter()
-        .map(|x| {
-            Some(McpServerStatus {
-                name: x.get("name")?.as_str()?.to_string(),
-                status: x
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .map_or(McpState::Unknown, McpState::parse),
-            })
-        })
-        .collect();
-    servers.map_or(StatusAnswer::Unreadable, StatusAnswer::Servers)
-}
-
 /// The argv after the program name. Fixed flags first; everything user-supplied is validated so
 /// it can never be read as another flag.
 pub fn build_args(spawn: &ClaudeSpawn) -> Result<Vec<String>, String> {
@@ -1474,14 +1477,13 @@ pub fn build_args(spawn: &ClaudeSpawn) -> Result<Vec<String>, String> {
     if let Some(mcp) = spawn.mcp {
         // Added to the servers of the user's own settings, never `--strict-mcp-config`.
         match &mcp.launch {
+            // served on the chat's own channel (`encode_initialize`): nothing in the argv
+            Launch::InBand => {}
             Launch::Argv(args) => {
                 if args.iter().any(|v| v.is_empty() || v.contains('\0')) {
                     return Err("invalid MCP config".into());
                 }
                 a.extend(args.iter().cloned());
-            }
-            Launch::ArgvFile { .. } => {
-                return Err("the config file was not written".into());
             }
             Launch::Env(_) | Launch::Config(_) => {
                 return Err("this launch is not implemented for claude".into());
@@ -1499,10 +1501,7 @@ pub fn build_args(spawn: &ClaudeSpawn) -> Result<Vec<String>, String> {
                 }
                 a.extend(args.iter().cloned());
             }
-            Launch::ArgvFile { .. } => {
-                return Err("the config file was not written".into());
-            }
-            Launch::Env(_) | Launch::Config(_) => {
+            Launch::InBand | Launch::Env(_) | Launch::Config(_) => {
                 return Err("this launch is not implemented for claude".into());
             }
         }
@@ -1511,7 +1510,14 @@ pub fn build_args(spawn: &ClaudeSpawn) -> Result<Vec<String>, String> {
         .settings
         .allowed_tools
         .iter()
-        .chain(spawn.mcp.map_or(&[][..], |m| m.allowed.as_slice()))
+        // a server served in-process is approved by its hook, never by the argv (an allow rule
+        // would hold for any server of that name, `fixtures/k-k03d-unregistered-writer.json`)
+        .chain(
+            spawn
+                .mcp
+                .filter(|m| !m.in_band())
+                .map_or(&[][..], |m| m.allowed.as_slice()),
+        )
         .cloned()
         .collect();
     // The user's own deny rules, then the shell commands a Writer tool replaces
@@ -2923,7 +2929,7 @@ mod tests {
     fn unsupported_control_requests_are_reported_for_an_error_reply() {
         let mut m = ClaudeStreamMapper::new();
         let out = m.map_line(
-            r#"{"type":"control_request","request_id":"h1","request":{"subtype":"mcp_message","server_name":"x"}}"#,
+            r#"{"type":"control_request","request_id":"h1","request":{"subtype":"elicitation","server_name":"x"}}"#,
         );
         assert!(out.events.is_empty());
         assert_eq!(out.unsupported_control_request.as_deref(), Some("h1"));
@@ -3713,11 +3719,11 @@ mod tests {
             .contains(&"--agents".to_string()));
     }
 
-    /// ADR 2026-12-02, D4: a chat's keys never sit in an argument list, where any process of the user
-    /// can read them. The config that holds the server's key is a 0600 file in a 0700 folder, passed
-    /// by path; an argv built from the unwritten launch is refused.
+    /// ADR 2026-12-15: Claude is handed Writer's server in-process, so its argv names no server and
+    /// holds no key, the chat has no key for the server's route at all (only the shell's, which the
+    /// CLI gets in its environment), and nothing is written to disk for it.
     #[test]
-    fn no_argument_holds_a_key_and_the_config_is_a_private_file() {
+    fn the_in_process_server_adds_nothing_to_the_argv_and_has_no_key() {
         let chat = "0b6f3c1e-2a4d-4f7a-9c1e-3d5b7a9c1e2f";
         let wiring = crate::agent::mcp_wiring::wiring_for_chat(
             &crate::agent::claude_adapter::ClaudeAdapter,
@@ -3726,75 +3732,47 @@ mod tests {
             Some(chat),
         )
         .unwrap();
+        assert_eq!(wiring.launch, Launch::InBand);
+        assert_eq!(wiring.transport(), crate::agent::mcp_wiring::IN_PROCESS);
         let keys = wiring.chat.as_ref().unwrap().keys.clone();
+        assert_eq!(
+            keys.agent, None,
+            "no key for a route that never leaves the app"
+        );
         let s = settings();
-        let build = |mcp: &McpWiring| {
-            build_args(&ClaudeSpawn {
-                session: SessionRef::New(UUID.into()),
-                settings: &s,
-                append_system_prompt: None,
-                add_dirs: &[],
-                agents: None,
-                memory_dir: None,
-                mcp: Some(mcp),
-                skills: &[],
-                denied_skills: &[],
-                gated: false,
-            })
-        };
-        // the launch as the adapter made it is never turned into an argv
-        assert!(build(&wiring).is_err());
-        let data = tempfile::tempdir().unwrap();
-        let (wired, file) = wiring.materialize(data.path()).unwrap();
-        let argv = build(&wired).unwrap();
+        let argv = build_args(&ClaudeSpawn {
+            session: SessionRef::New(UUID.into()),
+            settings: &s,
+            append_system_prompt: None,
+            add_dirs: &[],
+            agents: None,
+            memory_dir: None,
+            mcp: Some(&wiring),
+            skills: &[],
+            denied_skills: &[],
+            gated: false,
+        })
+        .unwrap();
         for a in &argv {
-            for key in [&keys.agent, &keys.shell] {
-                assert!(
-                    !a.contains(key.as_str()),
-                    "a key is in an argument: {a:.40}"
-                );
-            }
-            assert!(!a.contains("WRITER_CHAT_KEY"), "{a:.40}");
+            assert!(
+                !a.contains(keys.shell.as_str()),
+                "a key is in an argument: {a:.40}"
+            );
+            assert!(
+                !a.contains("WRITER_CHAT_KEY") && !a.contains("mcpServers"),
+                "{a:.40}"
+            );
         }
-        // the file holds the server's key (and not the shell's), owner only, in an owner-only folder
-        let file = file.unwrap();
-        let text = std::fs::read_to_string(&file).unwrap();
-        assert!(text.contains(&keys.agent) && !text.contains(&keys.shell));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode(&file), 0o600);
-            assert_eq!(mode(file.parent().unwrap()), 0o700);
-        }
-        // a link in place of the folder is refused, not followed
-        #[cfg(unix)]
-        {
-            let other = tempfile::tempdir().unwrap();
-            let app = tempfile::tempdir().unwrap();
-            std::os::unix::fs::symlink(other.path(), app.path().join("agent-run")).unwrap();
-            assert!(wired_again(&wiring_for(chat), app.path()).is_err());
-            assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 0);
-        }
-        fn wiring_for(chat: &str) -> McpWiring {
-            crate::agent::mcp_wiring::wiring_for_chat(
-                &crate::agent::claude_adapter::ClaudeAdapter,
-                Path::new("/b/writer"),
-                Path::new("/v"),
-                Some(chat),
-            )
-            .unwrap()
-        }
-        fn wired_again(w: &McpWiring, dir: &Path) -> Result<(), String> {
-            w.materialize(dir).map(|_| ())
-        }
+        assert!(!argv.contains(&"--mcp-config".to_string()));
     }
 
-    /// Writer's MCP server: `--mcp-config` carries the server and `--allowedTools` the rules of
-    /// the read-only tools next to the user's own; never `--strict-mcp-config` (the user's servers
-    /// stay), and without a wiring the argv is exactly what it was.
+    /// Writer's MCP server: served in-process, so the argv carries nothing of it: no `--mcp-config`,
+    /// never `--strict-mcp-config` (the user's servers stay), and no allow rule of its tools (ADR
+    /// 2026-12-15, the lead's decision on review F2: the hook on its tools approves them, an argv
+    /// rule would hold for any server of the name, `fixtures/k-k03d-unregistered-writer.json`).
+    /// A wiring that is not in-process still puts its read rules there.
     #[test]
-    fn the_mcp_server_is_added_next_to_the_users_and_its_read_tools_are_allowed() {
+    fn an_in_process_server_leaves_the_argv_alone_and_allows_none_of_its_tools() {
         let mut s = settings();
         s.allowed_tools = vec!["Bash(git status)".into()];
         let wiring = crate::agent::mcp_wiring::wiring(
@@ -3803,17 +3781,7 @@ mod tests {
             Path::new("/Users/me/Notes"),
         )
         .unwrap();
-        // the config is a file the spawner writes (it holds the server's key); an argv built from the
-        // unwritten launch is refused, so the content can never land in an argument
-        assert!(matches!(&wiring.launch, Launch::ArgvFile { flag, .. } if flag == "--mcp-config"));
-        let data = tempfile::tempdir().unwrap();
-        let (wiring, file) = wiring.materialize(data.path()).unwrap();
-        let file = file.expect("the config was written");
-        let Launch::Argv(launch) = &wiring.launch else {
-            panic!("claude takes the written file as argv")
-        };
-        assert_eq!(launch[0], "--mcp-config");
-        assert_eq!(launch[1], file.to_string_lossy());
+        assert_eq!(wiring.launch, Launch::InBand);
         let argv = |mcp: Option<&McpWiring>| {
             build_args(&ClaudeSpawn {
                 session: SessionRef::New(UUID.into()),
@@ -3830,7 +3798,6 @@ mod tests {
             .unwrap()
         };
         let off = argv(None);
-        assert!(!off.contains(&"--mcp-config".to_string()));
         assert_eq!(
             off.iter()
                 .filter(|a| a.starts_with("mcp__writer__"))
@@ -3838,32 +3805,36 @@ mod tests {
             0
         );
         let on = argv(Some(&wiring));
-        let pos = |f: &str| on.iter().position(|a| a == f).unwrap();
-        assert_eq!(on[pos("--mcp-config") + 1], launch[1]);
         assert!(
-            !on[pos("--mcp-config") + 1].starts_with('{'),
-            "a path, not the config"
+            !wiring.allowed.is_empty(),
+            "the hook's read rules are there"
         );
+        assert!(!on.contains(&"--mcp-config".to_string()));
         assert!(!on.contains(&"--strict-mcp-config".to_string()));
-        // the user's rule first, then every read tool, in one flag
-        let allowed = &on[pos("--allowedTools") + 1..];
+        assert_eq!(
+            on.iter().filter(|a| a.starts_with("mcp__writer__")).count(),
+            0,
+            "{on:?}"
+        );
+        assert_eq!(on, off, "the argv is what it was without the server");
+        // a server that is not in-process: its read rules next to the user's, in one flag
+        let stdio = McpWiring {
+            launch: Launch::Argv(Vec::new()),
+            ..wiring.clone()
+        };
+        let other = argv(Some(&stdio));
+        let pos = |f: &str| other.iter().position(|a| a == f).unwrap();
+        let allowed = &other[pos("--allowedTools") + 1..];
         assert_eq!(allowed[0], "Bash(git status)");
         assert!(allowed.contains(&"mcp__writer__search".to_string()));
         assert!(!allowed.contains(&"mcp__writer__create".to_string()));
-        assert_eq!(on.iter().filter(|a| *a == "--allowedTools").count(), 1);
+        assert_eq!(other.iter().filter(|a| *a == "--allowedTools").count(), 1);
         // everything else is unchanged
         let strip = |v: &[String]| -> Vec<String> {
             let mut out = Vec::new();
             let mut skip_rules = false;
-            let mut skip_one = false;
             for a in v {
-                if skip_one {
-                    skip_one = false;
-                    continue;
-                }
-                if a == "--mcp-config" {
-                    skip_one = true;
-                } else if a == "--allowedTools" {
+                if a == "--allowedTools" {
                     skip_rules = true;
                 } else if skip_rules && !a.starts_with("--") {
                 } else {
@@ -3873,8 +3844,8 @@ mod tests {
             }
             out
         };
-        assert_eq!(strip(&on), strip(&off));
-        // the title call never has it, and a bad config is refused
+        assert_eq!(strip(&other), strip(&off));
+        // the title call never has a server, and a bad argv launch is refused
         assert!(!build_title_args(None, "t")
             .unwrap()
             .contains(&"--mcp-config".to_string()));
@@ -3936,7 +3907,8 @@ mod tests {
     #[test]
     fn the_shell_gate_hook_is_registered_and_its_callback_read_as_the_real_cli_sends_it() {
         let fx = hook_fixture();
-        let sent: Value = serde_json::from_str(&encode_initialize_hooks("init1", "Bash")).unwrap();
+        let sent: Value =
+            serde_json::from_str(&encode_initialize("init1", Some("Bash"), &[])).unwrap();
         assert_eq!(sent, fx["initializeRequest"]);
         let mut m = ClaudeStreamMapper::new();
         let out = m.map_line(&fx["hookCallback"].to_string());
@@ -4009,8 +3981,7 @@ mod tests {
             "uvx".into(),
             "curl *".into(),
         ]);
-        let data = tempfile::tempdir().unwrap();
-        let wired = wiring.materialize(data.path()).unwrap().0;
+        let wired = wiring;
         let rules = |gated: bool| -> Vec<String> {
             let v = build_args(&ClaudeSpawn {
                 session: SessionRef::New(UUID.into()),
@@ -4063,10 +4034,8 @@ mod tests {
             Path::new("/Users/me/Notes"),
         )
         .unwrap();
-        let data = tempfile::tempdir().unwrap();
         let argv = |s: &AgentSettings, mcp: Option<&McpWiring>| {
-            // the config goes to a private file first (no key in an argv, `McpWiring::materialize`)
-            let wired = mcp.map(|m| m.materialize(data.path()).unwrap().0);
+            let wired = mcp.cloned();
             build_args(&ClaudeSpawn {
                 session: SessionRef::New(UUID.into()),
                 settings: s,
@@ -4191,50 +4160,87 @@ mod tests {
         assert_eq!(back["autoMemoryDirectory"], "/v/a\"b\\c");
     }
 
-    /// ADR 2026-12-02 addendum: the startup check starts the CLI the way a chat does (stream-json,
-    /// the server's file entry) with no model call, and only its own flags: strict MCP config (the
-    /// person's other servers do not start), no session written, never a bypass flag or a prompt.
+    /// ADR 2026-12-15: the in-process server's protocol, as a real `claude` 2.1.346 spoke it
+    /// (`fixtures/claude-in-process-session.jsonl`, recorded by `fixtures/tools/k03_in_process.py`):
+    /// every `mcp_message` the CLI sent is read as one for `writer` with its JSON-RPC message (a
+    /// call's tool-use id included), and every answer the host gave is what
+    /// [`encode_mcp_response`] writes for it, the notification's empty result with no `id` too.
     #[test]
-    fn the_route_probe_argv_is_pinned() {
-        let wiring = McpWiring {
-            launch: Launch::Argv(vec!["--mcp-config".into(), "/run/mcp.json".into()]),
-            allowed: vec![],
-            shell_denied: vec![],
-            chat: None,
-            shell_forms: Vec::new(),
-            shell_hint: String::new(),
-        };
+    fn the_in_process_server_speaks_the_protocol_the_real_cli_spoke() {
+        let mut m = ClaudeStreamMapper::new();
+        let mut methods = Vec::new();
+        for line in include_str!("fixtures/claude-in-process-session.jsonl").lines() {
+            let rec: Value = serde_json::from_str(line).unwrap();
+            let l = &rec["line"];
+            if rec["from"] == "cli" {
+                let out = m.map_line(&l.to_string());
+                assert!(out.unsupported_control_request.is_none() && out.events.is_empty());
+                let got = out.mcp_message.expect("an mcp_message");
+                assert_eq!(got.server, crate::cli::mcp::SERVER_NAME);
+                assert_eq!(got.request_id, l["request_id"].as_str().unwrap());
+                assert_eq!(got.message, l["request"]["message"]);
+                let method = got.message["method"].as_str().unwrap().to_string();
+                if method == "tools/call" {
+                    assert!(got.tool_use_id().is_some_and(|id| id.starts_with("toolu_")));
+                } else {
+                    assert_eq!(got.tool_use_id(), None);
+                }
+                methods.push(method);
+            } else {
+                let r = &l["response"];
+                let reply = &r["response"]["mcp_response"];
+                // a notification's answer carries no id: `None` from the handler
+                let given = reply.get("id").map(|_| reply.clone());
+                let ours: Value = serde_json::from_str(&encode_mcp_response(
+                    r["request_id"].as_str().unwrap(),
+                    given,
+                ))
+                .unwrap();
+                assert_eq!(&ours, l);
+            }
+        }
+        // the server's `initialize` first, then the rest: what the transport answers before the
+        // control `initialize` is
         assert_eq!(
-            probe_args(&wiring).unwrap(),
+            methods,
             [
-                "-p",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-                "--no-session-persistence",
-                "--strict-mcp-config",
-                "--mcp-config",
-                "/run/mcp.json"
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "tools/call",
+                "tools/call"
             ]
         );
-        // an entry that is not a written file (its key would sit in the argv) is refused
-        let unwritten = McpWiring {
-            launch: Launch::ArgvFile {
-                flag: "--mcp-config".into(),
-                content: "{}".into(),
-            },
-            ..wiring
+    }
+
+    /// The `initialize` Writer sends names `writer` in `sdkMcpServers` exactly when the chat has
+    /// the in-process server, always with the hook on its tools (`mcp__writer__.*`, review F2),
+    /// beside the shell gate's hook when the gate runs; neither: a plain request.
+    #[test]
+    fn the_initialize_names_the_server_only_when_it_is_served() {
+        let req = |hook, servers: &[&str]| -> Value {
+            serde_json::from_str::<Value>(&encode_initialize("r0", hook, servers)).unwrap()
+                ["request"]
+                .clone()
         };
-        assert!(probe_args(&unwritten).is_err());
+        assert_eq!(req(None, &[]), json!({"subtype": "initialize"}));
         assert_eq!(
-            serde_json::from_str::<Value>(&encode_mcp_status("r1")).unwrap()["request"]["subtype"],
-            "mcp_status"
+            req(None, &["writer"]),
+            json!({"subtype": "initialize", "sdkMcpServers": ["writer"],
+                   "hooks": {"PreToolUse": [{"matcher": "mcp__writer__.*",
+                                             "hookCallbackIds": [TOOL_GATE_CALLBACK]}]}})
         );
-        assert_eq!(
-            serde_json::from_str::<Value>(&encode_initialize("r0")).unwrap()["request"],
-            json!({"subtype": "initialize"})
-        );
+        let both = req(Some("Bash"), &["writer"]);
+        assert_eq!(both["sdkMcpServers"], json!(["writer"]));
+        assert_eq!(both["hooks"]["PreToolUse"][0]["matcher"], "Bash");
+        assert_eq!(both["hooks"]["PreToolUse"][1]["matcher"], "mcp__writer__.*");
+        assert!(req(Some("Bash"), &[]).get("sdkMcpServers").is_none());
+        // an mcp_message for another server is still a message (the transport refuses it), and
+        // one with no message is an unsupported request
+        let mut m = ClaudeStreamMapper::new();
+        let other = m.map_line(r#"{"type":"control_request","request_id":"x1","request":{"subtype":"mcp_message","server_name":"other","message":{"jsonrpc":"2.0","id":1,"method":"ping"}}}"#);
+        assert_eq!(other.mcp_message.unwrap().server, "other");
+        let bare = m.map_line(r#"{"type":"control_request","request_id":"x2","request":{"subtype":"mcp_message","server_name":"writer"}}"#);
+        assert_eq!(bare.unsupported_control_request.as_deref(), Some("x2"));
     }
 }

@@ -141,6 +141,7 @@ An Architecture Decision Record (ADR) captures an important architecture decisio
 
 | 2026-12-13 | [Ask less often on skill cards](2026-12-13-ask-less-often-on-skill-cards.md) | accepted | [skills spec](../../SPECs/agent-skills-spec.md), [python sandbox spec](../../SPECs/agent-python-sandbox-spec.md) |
 | 2026-12-13 | [Remember a whole-vault online skill for the project until its files change](2026-12-13-remember-whole-vault-skills-for-the-project.md) | accepted | [skills spec](../../SPECs/agent-skills-spec.md) |
+| 2026-12-15 | [Serve Writer's tools to Claude in-process, over the chat's stream-json channel](2026-12-15-serve-writers-tools-to-claude-in-process-over-the-chats-stream-json-channel.md) | accepted | [native agent spec](../../SPECs/native-agent-spec.md) |
 | 2026-12-15 | [A new-tab link open shows its tab, and Navigate back (or closing it) returns to the tab the link was in](2026-12-15-new-tab-link-opens-activate-and-navigate-back-returns-to-the-opener.md) | accepted | [spec](../../SPECs/link-activation-spec.md) |
 Dates are the day the decision was made. ADRs marked "Backfilled" in their first note were written on 2026-11-16 from specs, commits and code; their date is the first commit that introduced the decision (decisions older than the git history take 2026-04-30, the first commit). Specs hold behaviour, schemas and test matrices; ADRs link to them instead of copying them.
 

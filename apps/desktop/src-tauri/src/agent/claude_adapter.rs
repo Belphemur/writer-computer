@@ -16,7 +16,7 @@ use super::skills_wiring::{SkillsAdapter, SkillsLaunch};
 use super::subagents::role_model;
 use super::tool_route::Route;
 use super::tool_table::{Role, ToolTable};
-use crate::cli::mcp::{self, ToolSpec};
+use crate::cli::mcp::ToolSpec;
 use crate::managed_skills::{Bundle, UserSkills, PLUGIN_NAME, USER_PLUGIN_NAME};
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
@@ -67,10 +67,12 @@ fn launch_label() -> &'static str {
 }
 
 /// Writer's MCP server for the CLI (ADR 2026-11-19 "Hand Writer's MCP server to every agent
-/// backend through its adapter"): the CLI names a server's tool `mcp__<server>__<tool>`, takes
-/// the server as `--mcp-config` JSON (added to the servers of the user's own settings, the argv
-/// never carries `--strict-mcp-config`, no config file of the user is touched) and lets a tool
-/// run without a prompt through an `--allowedTools` rule of that same name. The one place of
+/// backend through its adapter"): the CLI names a server's tool `mcp__<server>__<tool>`, is handed
+/// the server in-process on the chat's own stream-json channel (ADR 2026-12-15: `sdkMcpServers` in
+/// `initialize`, its messages as `mcp_message`, `claude_stream`; added to the servers of the user's
+/// own settings, never `--strict-mcp-config`, no config file of the user is touched) and lets a
+/// tool run without a prompt through Writer's `PreToolUse` hook on its tools (an in-process
+/// server; a server process through an `--allowedTools` rule of that same name). The one place of
 /// the app that knows these formats.
 impl ToolsAdapter for ClaudeAdapter {
     fn tool_table(&self) -> &'static ToolTable {
@@ -81,22 +83,9 @@ impl ToolsAdapter for ClaudeAdapter {
         true
     }
 
-    fn launch(&self, server: &WriterServer) -> Launch {
-        let config = json!({
-            "mcpServers": {
-                mcp::SERVER_NAME: {
-                    "type": "stdio",
-                    "command": server.command,
-                    "args": server.args,
-                    "env": server.env.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
-                }
-            }
-        });
-        // the config holds the server's key: a file the spawner writes, never an argument
-        Launch::ArgvFile {
-            flag: "--mcp-config".into(),
-            content: config.to_string(),
-        }
+    /// Served on the chat's own channel: no process, no config, no key (ADR 2026-12-15).
+    fn launch(&self, _: &WriterServer) -> Launch {
+        Launch::InBand
     }
 
     fn read_rules(&self, tools: &[ToolSpec]) -> Vec<String> {
@@ -223,6 +212,7 @@ impl RoleAdapter for ClaudeAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::mcp;
 
     #[test]
     fn claude_keeps_the_cli_skills_for_its_shell_fallback() {

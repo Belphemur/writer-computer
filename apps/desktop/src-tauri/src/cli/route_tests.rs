@@ -7,15 +7,7 @@ use super::*;
 
 fn env(session: Option<AgentCall>) -> (Env, tempfile::TempDir, tempfile::TempDir) {
     let (data, vault) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let env = Env {
-        app_data_dir: Some(data.path().to_path_buf()),
-        clipboard: Box::new(SystemClipboard),
-        utc_offset_minutes: 0,
-        launcher: Box::new(crate::writer_cli::SystemLauncher),
-        launch_wait: std::time::Duration::ZERO,
-        read_stdin: || Ok(String::new()),
-        mcp: std::sync::OnceLock::new(),
-    };
+    let env = Env::for_tests(Some(data.path().to_path_buf()));
     if let Some(s) = session {
         env.mcp.set(s).unwrap();
     }
@@ -254,15 +246,7 @@ fn the_tool_command_needs_a_session() {
 #[test]
 fn a_server_for_a_backend_with_plugin_tools_leaves_the_chat_bound_ones_out() {
     let (plain, d, _v) = env(None);
-    let native = Env {
-        app_data_dir: Some(d.path().to_path_buf()),
-        clipboard: Box::new(SystemClipboard),
-        utc_offset_minutes: 0,
-        launcher: Box::new(crate::writer_cli::SystemLauncher),
-        launch_wait: std::time::Duration::ZERO,
-        read_stdin: || Ok(String::new()),
-        mcp: std::sync::OnceLock::new(),
-    };
+    let native = Env::for_tests(Some(d.path().to_path_buf()));
     native
         .mcp
         .set(AgentCall {

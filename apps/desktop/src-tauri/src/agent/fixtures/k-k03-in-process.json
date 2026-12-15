@@ -1,0 +1,224 @@
+{
+ "question": "K3: Writer's tools served in-process over stream-json (sdkMcpServers)",
+ "claude_version": "2.1.346 (Claude Code)",
+ "parallel": {
+  "tools_call_requests": 2,
+  "tool_use_ids": [
+   "toolu_1",
+   "toolu_1_1"
+  ],
+  "in_flight_max": 2,
+  "answer_order": [
+   3,
+   2
+  ],
+  "init_servers": [
+   {
+    "name": "writer",
+    "status": "connected",
+    "source": "sdk"
+   }
+  ],
+  "init_writer_tools": [
+   "mcp__writer__echo",
+   "mcp__writer__ping"
+  ],
+  "requests": [
+   {
+    "n": 1,
+    "fired": true,
+    "has_agent_tool": true,
+    "tool_results": [],
+    "tool_result_ids": []
+   },
+   {
+    "n": 2,
+    "fired": false,
+    "has_agent_tool": true,
+    "tool_results": [
+     "pong",
+     "second"
+    ],
+    "tool_result_ids": [
+     "toolu_1",
+     "toolu_1_1"
+    ]
+   }
+  ],
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  },
+  "exit": 0
+ },
+ "parallel_plain": {
+  "tools_call_requests": 2,
+  "tool_use_ids": [
+   "toolu_1",
+   "toolu_1_1"
+  ],
+  "in_flight_max": 1,
+  "answer_order": [
+   2,
+   3
+  ],
+  "init_servers": [
+   {
+    "name": "writer",
+    "status": "connected",
+    "source": "sdk"
+   }
+  ],
+  "init_writer_tools": [
+   "mcp__writer__echo",
+   "mcp__writer__ping"
+  ],
+  "requests": [
+   {
+    "n": 1,
+    "fired": true,
+    "has_agent_tool": true,
+    "tool_results": [],
+    "tool_result_ids": []
+   },
+   {
+    "n": 2,
+    "fired": false,
+    "has_agent_tool": true,
+    "tool_results": [
+     "pong",
+     "second"
+    ],
+    "tool_result_ids": [
+     "toolu_1",
+     "toolu_1_1"
+    ]
+   }
+  ],
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  },
+  "exit": 0
+ },
+ "duplicate": {
+  "tools_call_requests": 1,
+  "tool_use_ids": [
+   "toolu_1"
+  ],
+  "in_flight_max": 1,
+  "answer_order": [
+   2
+  ],
+  "init_servers": [
+   {
+    "name": "writer",
+    "status": "connected",
+    "source": "user"
+   }
+  ],
+  "init_writer_tools": [
+   "mcp__writer__echo",
+   "mcp__writer__note_count",
+   "mcp__writer__note_denied",
+   "mcp__writer__note_fail",
+   "mcp__writer__ping"
+  ],
+  "requests": [
+   {
+    "n": 1,
+    "fired": true,
+    "has_agent_tool": true,
+    "tool_results": [],
+    "tool_result_ids": []
+   },
+   {
+    "n": 2,
+    "fired": false,
+    "has_agent_tool": true,
+    "tool_results": [
+     "pong"
+    ],
+    "tool_result_ids": [
+     "toolu_1"
+    ]
+   }
+  ],
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  },
+  "exit": 0
+ },
+ "subagent": {
+  "tools_call_requests": 1,
+  "tool_use_ids": [
+   "toolu_2"
+  ],
+  "in_flight_max": 1,
+  "answer_order": [
+   2
+  ],
+  "init_servers": [
+   {
+    "name": "writer",
+    "status": "connected",
+    "source": "sdk"
+   }
+  ],
+  "init_writer_tools": [
+   "mcp__writer__echo",
+   "mcp__writer__ping"
+  ],
+  "requests": [
+   {
+    "n": 1,
+    "fired": true,
+    "has_agent_tool": true,
+    "tool_results": [],
+    "tool_result_ids": []
+   },
+   {
+    "n": 2,
+    "fired": true,
+    "has_agent_tool": false,
+    "tool_results": [],
+    "tool_result_ids": []
+   },
+   {
+    "n": 3,
+    "fired": false,
+    "has_agent_tool": true,
+    "tool_results": [
+     "<launch text>"
+    ],
+    "tool_result_ids": [
+     "toolu_1"
+    ]
+   },
+   {
+    "n": 4,
+    "fired": false,
+    "has_agent_tool": false,
+    "tool_results": [
+     "pong"
+    ],
+    "tool_result_ids": [
+     "toolu_2"
+    ]
+   },
+   {
+    "n": 5,
+    "fired": false,
+    "has_agent_tool": true,
+    "tool_results": [],
+    "tool_result_ids": []
+   }
+  ],
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  },
+  "exit": 0
+ }
+}

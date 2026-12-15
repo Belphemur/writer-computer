@@ -456,6 +456,67 @@ fn status_reports_the_version_the_open_vaults_and_whether_the_vault_is_open() {
     });
 }
 
+/// ADR 2026-12-15: a tool served in-process asks the app through the same dispatcher as the
+/// socket, with no connection and no token; its errors read as the socket's, and a chat whose
+/// process is gone ends the wait of its command.
+#[test]
+fn the_in_app_link_dispatches_like_the_socket_and_a_gone_chat_ends_its_wait() {
+    use crate::cli::AppLink;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+    let f = fixture();
+    let host = FakeHost::with_vault(&f.root);
+    let dispatcher = Arc::new(server::Dispatcher::new(
+        Registry::new(TEST_COMMANDS.iter()),
+        host,
+    ));
+    let alive = Arc::new(AtomicBool::new(true));
+    let link = server::DirectLink {
+        dispatcher,
+        runtime: rt.handle().clone(),
+        caller: super::InAppCaller {
+            chat: "chat-a".into(),
+            tool_call: None,
+        },
+        alive: {
+            let alive = Arc::clone(&alive);
+            Arc::new(move || alive.load(Ordering::SeqCst))
+        },
+    };
+    let data = tempfile::tempdir().unwrap();
+    let env = crate::cli::Env::for_chat(
+        data.path().to_path_buf(),
+        "chat-a",
+        crate::features::scope::Spawner::detached(),
+        Arc::new(crate::cli::SocketLink),
+    );
+    let v = link
+        .call(&env, "status", Some(&f.root), Map::new())
+        .unwrap();
+    assert_eq!(v["version"], "9.9.9");
+    assert_eq!(v["vaultOpen"], true);
+    let remote = |e: ClientError| match e {
+        ClientError::Remote(r) => r.code,
+        other => panic!("{other:?}"),
+    };
+    let unknown = link.call(&env, "test:nope", None, Map::new()).unwrap_err();
+    assert_eq!(remote(unknown), ErrorCode::UnknownCommand.as_str());
+    // a wait of a minute ends as soon as the chat's process is gone
+    let flip = Arc::clone(&alive);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        flip.store(false, Ordering::SeqCst);
+    });
+    let started = std::time::Instant::now();
+    let e = link.call(&env, "test:holds", None, Map::new()).unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(remote(e), ErrorCode::Unavailable.as_str());
+}
+
 #[test]
 fn open_confines_the_path_and_asks_the_window_through_its_open_path() {
     rt().block_on(async {
@@ -899,7 +960,12 @@ mod unix {
 
     /// A running server in `dir`, the way the app starts it.
     pub fn serve(dir: &Path, host: Arc<FakeHost>, rt: &Runtime) -> server::ServerHandle {
-        server::start(&rt.handle, dir, Registry::new([]), host).unwrap()
+        server::start(
+            &rt.handle,
+            dir,
+            Arc::new(server::Dispatcher::new(Registry::new([]), host)),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1190,13 +1256,10 @@ mod cli {
 
         fn run_with(&self, line: &[&str], launcher: FakeLauncher, wait: Duration) -> Outcome {
             let env = Env {
-                app_data_dir: Some(self.data.path().to_path_buf()),
                 clipboard: Box::new(NoClipboard),
-                utc_offset_minutes: 0,
                 launcher: Box::new(launcher),
                 launch_wait: wait,
-                read_stdin: || Ok(String::new()),
-                mcp: std::sync::OnceLock::new(),
+                ..Env::for_tests(Some(self.data.path().to_path_buf()))
             };
             let argv: Vec<String> = line.iter().map(|s| s.to_string()).collect();
             execute(&argv, &self.vault.root, &env)
@@ -1335,8 +1398,14 @@ mod cli {
                 (dir.clone(), host2.clone(), handle.clone(), started2.clone());
             // `Rc` stays on this thread: start from here after a short pause the poll must bridge
             std::thread::sleep(Duration::from_millis(400));
-            *started.borrow_mut() =
-                Some(server::start(&handle, &dir, Registry::new([]), host).unwrap());
+            *started.borrow_mut() = Some(
+                server::start(
+                    &handle,
+                    &dir,
+                    Arc::new(server::Dispatcher::new(Registry::new([]), host)),
+                )
+                .unwrap(),
+            );
         });
         let o = c.run_with(
             &["open", "path=Note.md", "--launch"],

@@ -365,6 +365,25 @@ mod secrets {
     }
 
     impl FakeChat {
+        /// A chat of the vault `root`, nothing asked yet.
+        fn of(root: PathBuf) -> FakeChat {
+            FakeChat {
+                root,
+                asked: Mutex::default(),
+                cards: Mutex::default(),
+                runs: Mutex::default(),
+                approved: Mutex::new(false),
+                cards_waited: Mutex::default(),
+                signals: Mutex::default(),
+                limit: Mutex::new(std::time::Duration::from_millis(30)),
+                route_limit: Mutex::new(None),
+                lost: Default::default(),
+                late: Default::default(),
+                held: Default::default(),
+                folders: Mutex::default(),
+            }
+        }
+
         fn waiter(&self) -> crate::ipc::CardWaiter {
             let (tx, w) = crate::ipc::CardWaiter::new(Box::new(|| {}));
             self.signals.lock().unwrap().push(tx);
@@ -461,6 +480,8 @@ mod secrets {
         scope: crate::features::scope::FeatureScope,
         /// What features contribute to the agent's points: empty unless a test provides.
         points: crate::features::points::Points,
+        /// A second live chat of the vault, `chat-2`, when a test adds one.
+        second: Mutex<Option<Arc<FakeChat>>>,
     }
 
     impl Host for FakeHost {
@@ -505,6 +526,10 @@ mod secrets {
             Some(self.points.clone())
         }
         fn chat(&self, id: &str) -> Option<Arc<dyn ChatHandle>> {
+            if id == "chat-2" {
+                let second = self.second.lock().unwrap().clone();
+                return second.map(|c| c as Arc<dyn ChatHandle>);
+            }
             (id == self.known_chat).then(|| Arc::clone(&self.chat) as Arc<dyn ChatHandle>)
         }
     }
@@ -531,21 +556,8 @@ mod secrets {
         Arc::new(FakeHost {
             vault: vault.clone(),
             store,
-            chat: Arc::new(FakeChat {
-                root: vault,
-                asked: Mutex::default(),
-                cards: Mutex::default(),
-                runs: Mutex::default(),
-                approved: Mutex::new(false),
-                cards_waited: Mutex::default(),
-                signals: Mutex::default(),
-                limit: Mutex::new(std::time::Duration::from_millis(30)),
-                route_limit: Mutex::new(None),
-                lost: Default::default(),
-                late: Default::default(),
-                held: Default::default(),
-                folders: Mutex::default(),
-            }),
+            chat: Arc::new(FakeChat::of(vault)),
+            second: Mutex::default(),
             known_chat: "chat-1",
             engine,
             scope: crate::features::scope::FeatureScope::new("python", None),
@@ -588,7 +600,7 @@ mod secrets {
             }),
             args,
             command: cmd,
-            peer: crate::ipc::peer::testkit::agent_peer(),
+            origin: crate::ipc::peer::testkit::agent_peer().into(),
         };
         (cmd.run)(c)
     }
@@ -1094,6 +1106,7 @@ mod secrets {
             scope: crate::features::scope::FeatureScope::new("python", None),
             vault: h.vault.clone(),
             points: Default::default(),
+            second: Mutex::default(),
             _dir: tempfile::tempdir().unwrap(),
         });
         *kc.fail.lock() = Some("keychain locked".into());
@@ -1377,6 +1390,60 @@ mod secrets {
             0,
             "a call that returned its report loses nothing"
         );
+    }
+
+    /// ADR 2026-12-15, review fix 2: a run with a secret, called in-process, opens its card in the
+    /// carrying chat, waits for the approval and answers with the run's report, in one call.
+    #[test]
+    fn an_in_process_run_with_a_secret_waits_for_its_card_and_answers_with_the_report() {
+        let (h, _) = host();
+        patient(&h);
+        // the settings the tool reads: the network is on, as the engine's are
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(data.path().join("config"), "agent.python.network = true\n").unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let link = crate::ipc::server::DirectLink {
+            dispatcher: Arc::new(crate::ipc::server::Dispatcher::new(
+                crate::ipc::Registry::new(ipc::COMMANDS.iter()),
+                h.clone(),
+            )),
+            runtime: rt.handle().clone(),
+            caller: crate::ipc::InAppCaller {
+                chat: "chat-1".into(),
+                tool_call: Some("toolu_1".into()),
+            },
+            alive: Arc::new(|| true),
+        };
+
+        let argv = vec![
+            format!("vault={}", h.vault.display()),
+            "run_python".to_string(),
+            "code=echo \"token=$JIRA_TOKEN\"".to_string(),
+            "secrets=JIRA_TOKEN".to_string(),
+        ];
+        let inv = crate::cli::args::parse(&argv).unwrap();
+        let out = std::thread::scope(|s| {
+            let waiting = s.spawn(|| {
+                let env = Env::for_chat(
+                    data.path().to_path_buf(),
+                    "chat-1",
+                    crate::features::scope::Spawner::refusing(),
+                    Arc::new(link),
+                );
+                execute_invocation(&inv, &h.vault, &env)
+            });
+            until_waiting(&h, 1);
+            *h.chat.approved.lock().unwrap() = true;
+            assert!(h.chat.answer(CardAnswer::Approved));
+            waiting.join().unwrap()
+        });
+        assert_eq!(out.code, crate::cli::EXIT_OK, "{}", out.stderr);
+        assert!(out.stdout.contains("token=[JIRA_TOKEN]"), "{}", out.stdout);
+        assert!(!out.stdout.contains(SENTINEL));
     }
 
     /// The caller goes away after the user approved, while the run goes on (a blocking run cannot
@@ -1905,7 +1972,7 @@ mod secrets {
                     }),
                     args: shape.as_object().unwrap().clone(),
                     command: cmd,
-                    peer: crate::ipc::peer::testkit::agent_peer(),
+                    origin: crate::ipc::peer::testkit::agent_peer().into(),
                 };
                 let answer = tauri::async_runtime::block_on(async {
                     tokio::time::timeout(timeout, (cmd.run)(c)).await
@@ -2163,20 +2230,14 @@ mod secrets {
         let _server = crate::ipc::server::start(
             rt.handle(),
             data.path(),
-            crate::ipc::Registry::new([&FAKE_RUN_ONLINE]),
-            h.clone(),
+            std::sync::Arc::new(crate::ipc::server::Dispatcher::new(
+                crate::ipc::Registry::new([&FAKE_RUN_ONLINE]),
+                h.clone(),
+            )),
         )
         .unwrap();
         let marker = h.vault.join("ran-here");
-        let env = Env {
-            app_data_dir: Some(data.path().to_path_buf()),
-            clipboard: Box::new(crate::cli::SystemClipboard),
-            utc_offset_minutes: 0,
-            launcher: Box::new(crate::writer_cli::SystemLauncher),
-            launch_wait: std::time::Duration::ZERO,
-            read_stdin: || Ok(String::new()),
-            mcp: std::sync::OnceLock::new(),
-        };
+        let env = Env::for_tests(Some(data.path().to_path_buf()));
         env.mcp
             .set(AgentCall {
                 chat: Some("chat-1".into()),
@@ -2194,6 +2255,181 @@ mod secrets {
         let inv = crate::cli::args::parse(&argv).unwrap();
         let out = execute_invocation(&inv, &h.vault, &env);
         (out, marker.exists())
+    }
+
+    /// ADR 2026-12-15: a chat-bound tool served in-process (no socket, no key) opens its card in the
+    /// chat whose channel carried the call, and a call carried by a chat that is gone opens nothing.
+    #[test]
+    fn an_in_process_secret_request_opens_its_card_in_the_chat_that_carried_it_only() {
+        let (h, _) = host();
+        let data = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let dispatcher = std::sync::Arc::new(crate::ipc::server::Dispatcher::new(
+            crate::ipc::Registry::new(ipc::COMMANDS.iter()),
+            h.clone(),
+        ));
+        let ask = |chat: &str| {
+            let link = crate::ipc::server::DirectLink {
+                dispatcher: dispatcher.clone(),
+                runtime: rt.handle().clone(),
+                caller: crate::ipc::InAppCaller {
+                    chat: chat.into(),
+                    tool_call: Some("toolu_1".into()),
+                },
+                alive: std::sync::Arc::new(|| true),
+            };
+            let env = Env::for_chat(
+                data.path().to_path_buf(),
+                chat,
+                crate::features::scope::Spawner::detached(),
+                std::sync::Arc::new(link),
+            );
+            let argv = vec![
+                format!("vault={}", h.vault.display()),
+                "ask_user_for_secret".to_string(),
+                "name=NEW_KEY".to_string(),
+                "reason=to update the sprint".to_string(),
+            ];
+            let inv = crate::cli::args::parse(&argv).unwrap();
+            execute_invocation(&inv, &h.vault, &env)
+        };
+        // the call waits on the card and takes the person's answer as its result (D8)
+        patient(&h);
+        let line = "The user added `NEW_KEY`.";
+        let out = std::thread::scope(|s| {
+            let waiting = s.spawn(|| ask("chat-1"));
+            until_waiting(&h, 1);
+            assert!(h.chat.answer(CardAnswer::Said {
+                text: line.into(),
+                ok: true
+            }));
+            waiting.join().unwrap()
+        });
+        assert_eq!(out.code, crate::cli::EXIT_OK, "{}", out.stderr);
+        assert!(out.stdout.contains(line), "{}", out.stdout);
+        assert_eq!(h.chat.asked.lock().unwrap().len(), 1, "one card, in chat-1");
+        let out = ask("chat-2");
+        assert_ne!(out.code, crate::cli::EXIT_OK);
+        assert_eq!(h.chat.asked.lock().unwrap().len(), 1, "nothing opened");
+    }
+
+    /// ADR 2026-12-15, review fix 2: with two live chats of the vault, an in-process secret request
+    /// opens its card in the chat whose channel carried it, whatever chat its arguments name.
+    #[test]
+    fn an_in_process_secret_request_never_reaches_another_live_chats_card() {
+        let (h, _) = host();
+        let second = Arc::new(FakeChat::of(h.vault.clone()));
+        *h.second.lock().unwrap() = Some(Arc::clone(&second));
+        let data = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let dispatcher = Arc::new(crate::ipc::server::Dispatcher::new(
+            crate::ipc::Registry::new(ipc::COMMANDS.iter()),
+            h.clone(),
+        ));
+        // `carrier` made the call; the arguments name `named` (the environment's chat)
+        let ask = |carrier: &str, named: &str| {
+            let link = crate::ipc::server::DirectLink {
+                dispatcher: dispatcher.clone(),
+                runtime: rt.handle().clone(),
+                caller: crate::ipc::InAppCaller {
+                    chat: carrier.into(),
+                    tool_call: None,
+                },
+                alive: Arc::new(|| true),
+            };
+            let env = Env::for_chat(
+                data.path().to_path_buf(),
+                named,
+                crate::features::scope::Spawner::refusing(),
+                Arc::new(link),
+            );
+            let argv = vec![
+                format!("vault={}", h.vault.display()),
+                "ask_user_for_secret".to_string(),
+                "name=NEW_KEY".to_string(),
+                "reason=r".to_string(),
+            ];
+            let inv = crate::cli::args::parse(&argv).unwrap();
+            execute_invocation(&inv, &h.vault, &env)
+        };
+        let out = ask("chat-1", "chat-2");
+        assert_eq!(out.code, crate::cli::EXIT_OK, "{}", out.stderr);
+        assert_eq!(h.chat.asked.lock().unwrap().len(), 1, "the carrier's card");
+        assert!(
+            second.asked.lock().unwrap().is_empty(),
+            "never the named chat's"
+        );
+        let out = ask("chat-2", "chat-1");
+        assert_eq!(out.code, crate::cli::EXIT_OK, "{}", out.stderr);
+        assert_eq!(second.asked.lock().unwrap().len(), 1);
+        assert_eq!(h.chat.asked.lock().unwrap().len(), 1);
+    }
+
+    /// ADR 2026-12-15, review fix 1: inside the app an offline run of the vault alone (whatever the
+    /// vault's layer, `Mounts` included) is the app's: one request to it, nothing started here.
+    #[test]
+    fn an_in_app_offline_run_is_the_apps_and_starts_nothing_here() {
+        /// An app that answers each run, or that does not answer at all (`NotRunning`).
+        struct RunLink(std::sync::Mutex<Vec<(String, Map<String, Value>)>>, bool);
+        impl crate::cli::AppLink for RunLink {
+            fn call(
+                &self,
+                _: &Env,
+                cmd: &str,
+                _: Option<&Path>,
+                args: Map<String, Value>,
+            ) -> Result<Value, crate::ipc::client::ClientError> {
+                self.0.lock().unwrap().push((cmd.to_string(), args));
+                if !self.1 {
+                    return Err(crate::ipc::client::ClientError::NotRunning);
+                }
+                Ok(json!({"ok": true, "text": "ran in the app"}))
+            }
+        }
+        let vault = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let run = |answers: bool| {
+            let link = std::sync::Arc::new(RunLink(Default::default(), answers));
+            let env = Env::for_chat(
+                data.path().to_path_buf(),
+                "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+                // a thread or a process started here would fail the run
+                crate::features::scope::Spawner::refusing(),
+                link.clone(),
+            );
+            let argv = vec![
+                format!("vault={}", vault.path().display()),
+                "run_python".to_string(),
+                "code=print(1)".to_string(),
+            ];
+            let inv = crate::cli::args::parse(&argv).unwrap();
+            (execute_invocation(&inv, vault.path(), &env), link)
+        };
+        // an app that does not answer: the run fails as not run, with one request and no second
+        // look or local run (the `writer` process would run it here, on any layer)
+        let (out, link) = run(false);
+        assert_ne!(out.code, crate::cli::EXIT_OK);
+        assert!(
+            out.stderr.contains("Writer app is not running"),
+            "{}",
+            out.stderr
+        );
+        assert_eq!(link.0.lock().unwrap().len(), 1, "one request, nothing else");
+        let (out, link) = run(true);
+        assert_eq!(out.code, crate::cli::EXIT_OK, "{}", out.stderr);
+        assert!(out.stdout.contains("ran in the app"), "{}", out.stdout);
+        let calls = link.0.lock().unwrap();
+        assert_eq!(calls.len(), 1, "one request");
+        assert_eq!(calls[0].0, ipc::RUN_ONLINE);
+        assert_eq!(calls[0].1[ipc::ONLINE], json!(false));
     }
 
     /// An agent's offline run asks the app first and returns its answer when the app found a
@@ -2353,15 +2589,7 @@ mod secrets {
     /// [`run_cli`] over a vault the caller made (to look at what a run left in it).
     fn run_cli_in(vault: &Path, argv: &[&str], mcp: Option<AgentCall>) -> crate::cli::Outcome {
         let data = tempfile::tempdir().unwrap();
-        let env = Env {
-            app_data_dir: Some(data.path().to_path_buf()),
-            clipboard: Box::new(crate::cli::SystemClipboard),
-            utc_offset_minutes: 0,
-            launcher: Box::new(crate::writer_cli::SystemLauncher),
-            launch_wait: std::time::Duration::ZERO,
-            read_stdin: || Ok(String::new()),
-            mcp: std::sync::OnceLock::new(),
-        };
+        let env = Env::for_tests(Some(data.path().to_path_buf()));
         if let Some(m) = mcp {
             env.mcp.set(m).unwrap();
         }
@@ -2410,15 +2638,7 @@ mod secrets {
         std::fs::write(data.path().join("config"), "agent.python.network = true\n").unwrap();
         let vault = tempfile::tempdir().unwrap();
         let marker = vault.path().join("ran");
-        let env = Env {
-            app_data_dir: Some(data.path().to_path_buf()),
-            clipboard: Box::new(crate::cli::SystemClipboard),
-            utc_offset_minutes: 0,
-            launcher: Box::new(crate::writer_cli::SystemLauncher),
-            launch_wait: std::time::Duration::ZERO,
-            read_stdin: || Ok(String::new()),
-            mcp: std::sync::OnceLock::new(),
-        };
+        let env = Env::for_tests(Some(data.path().to_path_buf()));
         let argv = vec![
             format!("vault={}", vault.path().display()),
             "run_python".to_string(),
@@ -2446,15 +2666,7 @@ mod secrets {
             std::fs::write(data.path().join("config"), "agent.python.network = true\n").unwrap();
             let vault = tempfile::tempdir().unwrap();
             let marker = vault.path().join("ran");
-            let env = Env {
-                app_data_dir: Some(data.path().to_path_buf()),
-                clipboard: Box::new(crate::cli::SystemClipboard),
-                utc_offset_minutes: 0,
-                launcher: Box::new(crate::writer_cli::SystemLauncher),
-                launch_wait: std::time::Duration::ZERO,
-                read_stdin: || Ok(String::new()),
-                mcp: std::sync::OnceLock::new(),
-            };
+            let env = Env::for_tests(Some(data.path().to_path_buf()));
             if let Some(a) = agent {
                 env.mcp.set(a).unwrap();
             }
@@ -2509,15 +2721,7 @@ mod secrets {
             ("a home folder", "files=~/.kube"),
             ("a secret", "secrets=JIRA_TOKEN"),
         ] {
-            let env = Env {
-                app_data_dir: Some(data.path().to_path_buf()),
-                clipboard: Box::new(crate::cli::SystemClipboard),
-                utc_offset_minutes: 0,
-                launcher: Box::new(crate::writer_cli::SystemLauncher),
-                launch_wait: std::time::Duration::ZERO,
-                read_stdin: || Ok(String::new()),
-                mcp: std::sync::OnceLock::new(),
-            };
+            let env = Env::for_tests(Some(data.path().to_path_buf()));
             let argv = vec![
                 format!("vault={}", vault.path().display()),
                 "run_python".to_string(),

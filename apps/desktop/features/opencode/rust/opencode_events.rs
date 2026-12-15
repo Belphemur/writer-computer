@@ -373,6 +373,7 @@ impl MapState {
                     message_id: t.assistantMessageID,
                     tool: t.name,
                     parent_tool_call_id: parent,
+                    foreign: false,
                 });
             }
             Event::ToolInputDelta(t) => out.events.push(AgentEvent::ToolCallInputDelta {
@@ -688,6 +689,7 @@ impl MapState {
                     message_id: message.clone(),
                     tool: tool.clone(),
                     parent_tool_call_id: Some(exec.to_string()),
+                    foreign: false,
                 });
                 // only the input the server actually carried: a row the capture does not
                 // describe has no input to show, never an invented `{}`
@@ -827,6 +829,7 @@ impl MapState {
             decision_reason: None,
             suggestions: suggestions(&p.action, &p.save),
             by: None,
+            foreign: false,
         });
     }
 
@@ -1081,6 +1084,7 @@ impl MapState {
                 message_id: message.to_string(),
                 tool: name.clone(),
                 parent_tool_call_id: call.map(String::from),
+                foreign: false,
             });
             if let Some(input) = state.get("input") {
                 self.inputs.insert(id.to_string(), input.clone());

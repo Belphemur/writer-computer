@@ -21,6 +21,8 @@ import {
   type ChatNoteDoc,
 } from "@features/agent/web/lib/chat-note";
 import type { AgentEvent } from "@features/agent/web/lib/events";
+import { chatFromNote } from "@features/agent/web/lib/chat-from-note";
+import { writerCommandOf } from "@features/agent/web/lib/tool-kinds";
 import { quoteRefs, splitQuotes } from "@features/agent/web/lib/inline-quote";
 
 // The golden notes are shared with the Rust store (`cargo test chat_store`). Regenerate with
@@ -359,6 +361,30 @@ describe("tool trail", () => {
     expect(typeof big).toBe("string");
     expect(big.length).toBe(500);
     expect(big.endsWith("…")).toBe(true);
+  });
+
+  // Review F3 (ADR 2026-12-15): a call of another server's tool named like Writer's stays someone
+  // else's through the note, so a reopened chat never shows it as Writer's command.
+  it("keeps a foreign call foreign through the note", () => {
+    const started = (id: string, foreign?: boolean): AgentEvent =>
+      ({
+        type: "tool-call-started",
+        toolCallId: id,
+        messageId: "m",
+        tool: "mcp__writer__search",
+        parentToolCallId: null,
+        ...(foreign ? { foreign } : {}),
+      }) as AgentEvent;
+    const fold = foldAssistantEvents([started("t1", true), started("t2")]);
+    expect(fold.tools.map((t) => t.foreign)).toEqual([true, undefined]);
+    const doc = base();
+    doc.messages = [
+      { id: "u", role: "user", at: T0, text: "go" },
+      { id: "a", role: "assistant", at: T0 + 1, text: "", tools: fold.tools, reason: "completed" },
+    ];
+    const back = chatFromNote(parseChatNote(serializeChatNote(doc)), { projectPath: null });
+    const blocks = back.turns.flatMap((t) => t.blocks).filter((b) => b.kind === "tool");
+    expect(blocks.map((b) => writerCommandOf(b))).toEqual([undefined, "search"]);
   });
 });
 

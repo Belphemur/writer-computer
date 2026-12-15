@@ -130,21 +130,21 @@ export function ToolRow({
   const chatId = useChatId();
   const running = block.status === "running" || block.status === "waiting";
   const input = isEmptyInput(block.input) ? "" : inputJson(block.input, block.inputText);
-  const emptyOutput = toolSpec(block.tool).emptyOutput;
+  const emptyOutput = toolSpec(block).emptyOutput;
   // a bare `writer <command>` in the shell is a call of Writer's tool by the other route (the MCP
   // server is not connected), as the backend read it: shown as that command, with its cards
   const viaShell = block.writerCommand;
   const label = viaShell
     ? viaShellLabel(viaShell, running)
-    : toolLabel(block.tool, block.input, running);
+    : toolLabel(block, block.input, running);
   // a feature's card for a command of Writer's own server (`agentToolCards`), if one is on
   const found = blockCard(block);
   const card = found?.card;
   const answer = useCardAnswers(selectCardAnswer(chatId, found?.waitKey ?? null));
   const cardWaiting = found?.waitKey != null && answer === null;
   const cardInput = cardInputOf(block);
-  const kind = viaShell ? writerCommandKind(viaShell.command) : toolKind(block.tool);
-  const code = toolRole(block.tool) === "codemode" ? executeCode(block.input) : null;
+  const kind = viaShell ? writerCommandKind(viaShell.command) : toolKind(block);
+  const code = toolRole(block) === "codemode" ? executeCode(block.input) : null;
   return (
     <div data-agent-tool data-status={block.status} className={nested ? "pl-4" : undefined}>
       <button

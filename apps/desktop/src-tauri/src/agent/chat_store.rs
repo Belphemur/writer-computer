@@ -33,6 +33,8 @@
 //! <!-- writer:changes {"turnId":"t1","files":[{"path":"a.md","status":"modified","added":3,"removed":1}]} -->
 //! ```
 //!
+//! A `writer:tools` entry is kept as the JSON it is; the web writes `"foreign": true` on a call of
+//! another server's tool named like Writer's (ADR 2026-12-15).
 //! `writer:changes` (optional, assistant messages, always last) is the "Changes" card's compact
 //! summary: paths, status and +/- counts, never file contents. Notes without it are unchanged.
 //! `<!-- writer:session-changes {"files":[...]} -->` (optional, before the first message, after

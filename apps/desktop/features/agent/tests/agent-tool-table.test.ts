@@ -18,6 +18,7 @@ import {
   toolNameOf,
   toolRole,
   toolSpec,
+  writerCommandOf,
 } from "../web/lib/tool-kinds";
 
 type Old = [kind: string, past: string, present: string, primary: string[], noun: string[]];
@@ -100,6 +101,20 @@ describe("the Claude tool table", () => {
     expect(readsFile(`${p}read`)).toBe(true);
     expect(toolKind(`${p}create`)).toBe("other");
     expect(toolKind("mcp__other__search")).toBe("other");
+  });
+
+  // ADR 2026-12-15: only Writer's own listed tools are Writer's; a call the app marks as another
+  // server's is an ordinary MCP tool, whatever its name
+  it("never classifies a call marked as another server's as Writer's", () => {
+    const p = mcpPrefix(claude.mcp, "writer");
+    const foreign = { tool: `${p}search`, foreign: true };
+    expect(writerCommandOf({ tool: `${p}search` })).toBe("search");
+    expect(writerCommandOf(foreign)).toBeUndefined();
+    expect(toolKind(foreign)).toBe("other");
+    expect(toolSpec(foreign)).toEqual(toolSpec("mcp__other__search"));
+    expect(readsFile({ tool: `${p}read`, foreign: true })).toBe(false);
+    expect(toolLabel(foreign, { query: "x" }, false)).not.toMatch(/^Searched/);
+    expect(toolLabel({ tool: `${p}search` }, { query: "x" }, false)).toBe("Searched x");
   });
 
   it("derives what the card says from roles and argument names, not from tool names", () => {

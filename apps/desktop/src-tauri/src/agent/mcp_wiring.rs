@@ -3,13 +3,14 @@
 //! be handed it. Tauri-free; the tools come from the command registry (`cli::mcp`), never from a
 //! list here, and nothing in this module is one backend's format.
 //!
-//! - [`WriterServer`]: the `writer` launcher and `mcp`, with the vault, chat and key in its environment.
+//! - [`WriterServer`]: the `writer` launcher and `mcp`, with the vault, chat and key in its environment
+//!   (a backend that serves it in-process, [`Launch::InBand`], starts no such process).
 //! - [`ToolsAdapter`]: how a backend names the tools, takes the server and lets the read tools
 //!   run without a prompt. One implementation per backend, next to its `RoleAdapter` (Claude:
 //!   `claude_adapter::ClaudeAdapter`).
 //!
-//! The server is one more for the backend to start, added next to whatever the user's own
-//! settings define; no config file of the user is read or written.
+//! The server is one more for the backend to start (or to serve on its own channel), added next to
+//! whatever the user's own settings define; no config file of the user is read or written.
 
 use super::tool_keys::ToolKeys;
 use super::tool_table::ToolTable;
@@ -87,7 +88,9 @@ impl WriterServer {
         let mut env = vec![(crate::cli::vault::VAULT_ENV.to_string(), root.to_string())];
         if let Some(c) = chat {
             env.push((crate::cli::CHAT_ENV.to_string(), c.id.clone()));
-            env.push((crate::cli::CHAT_KEY_ENV.to_string(), c.keys.agent.clone()));
+            if let Some(key) = &c.keys.agent {
+                env.push((crate::cli::CHAT_KEY_ENV.to_string(), key.clone()));
+            }
         }
         if native {
             env.push((
@@ -134,22 +137,26 @@ impl WriterServer {
     }
 }
 
-/// How a backend is handed the server: what it adds to the process it spawns. Only `Argv` is
-/// implemented (Claude); a backend that needs the others adds its consumer with its adapter.
+/// How a backend is handed the server (or the skills bundle): what it adds to the process it
+/// spawns. `Argv` (Claude's skills) and `InBand` (Claude's server) are implemented; a backend that
+/// needs the others adds its consumer with its adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Launch {
-    /// Extra command-line arguments (Claude: `--mcp-config <json>`).
+    /// Extra command-line arguments (Claude: `--plugin-dir <bundle>`).
     Argv(Vec<String>),
     /// Extra environment variables for the process.
     Env(Vec<(String, String)>),
     /// A fragment for the backend's own config, merged by the spawner.
     Config(String),
-    /// A flag whose value is the PATH of a file holding `content`: for a config that carries keys
-    /// (Claude's `--mcp-config`), which never sit in an argument list where any process of the user
-    /// can read them (ADR 2026-12-02, D4). The spawner writes the file (`McpWiring::materialize`)
-    /// and the argv gets the path; an argv built from this launch as it is refuses.
-    ArgvFile { flag: String, content: String },
+    /// The server is served on the backend's own channel by the app (ADR 2026-12-15: Claude's
+    /// `sdkMcpServers`, answered by `cli::mcp::handle_in_band`): nothing is added to the argv, the
+    /// environment or a config, no process is started for it and no key is given for its route.
+    InBand,
 }
+
+/// What [`McpWiring::transport`] says of an in-process server, in the route memory
+/// (`route_memory`).
+pub const IN_PROCESS: &str = "in-process";
 
 /// One backend's translation of Writer's server. Pure: no IO, no Tauri. Small on purpose: a
 /// backend implements only what it uses (the roles are `RoleAdapter`).
@@ -177,11 +184,12 @@ pub trait ToolsAdapter: std::fmt::Debug {
     fn deny_server(&self, server: &str) -> String {
         format!("{}*", self.server_prefix(server))
     }
-    /// Does the backend start its own copy of Writer's server for each chat (Claude: one process per
-    /// chat)? Only then can the server carry its chat's id and key (`WRITER_CHAT`, `WRITER_CHAT_KEY` in its environment). A backend whose one
-    /// server serves every chat of a vault (OpenCode) says no: a chat id baked into it would send
-    /// a request to whichever chat started it first, so its requests name no chat and a card is
-    /// never opened for them.
+    /// Does the backend have its own copy of Writer's server for each chat (Claude: served on each
+    /// chat's own channel)? Only then is a call tied to its chat (in-process: by the channel that
+    /// carried it; a per-chat process: `WRITER_CHAT`, `WRITER_CHAT_KEY` in its environment). A backend
+    /// whose one server serves every chat of a vault (OpenCode) says no: a chat id baked into it
+    /// would send a request to whichever chat started it first, so its requests name no chat and a
+    /// card is never opened for them.
     fn server_per_chat(&self) -> bool {
         false
     }
@@ -193,8 +201,9 @@ pub trait ToolsAdapter: std::fmt::Debug {
     }
     /// How the backend is handed the server.
     fn launch(&self, server: &WriterServer) -> Launch;
-    /// How the read tools skip the permission prompt, from the registry's tools (Claude:
-    /// `--allowedTools` entries). The write tools are never in it, so each call asks.
+    /// The tools that skip the permission prompt, from the registry's tools (Claude: the names its
+    /// tool hook allows for an in-process server, `--allowedTools` entries for a server process).
+    /// The write tools are never in it, so each call asks.
     fn read_rules(&self, tools: &[ToolSpec]) -> Vec<String>;
 }
 
@@ -227,69 +236,57 @@ pub struct WiredChat {
     pub keys: ToolKeys,
 }
 
-/// The folder of the files that carry keys, inside the app data folder: owner only (0700).
+/// The folder where Writer kept the config files that carried a chat's key, before the server was
+/// served in-process (ADR 2026-12-15).
 const RUN_DIR: &str = "agent-run";
 
-/// Start of a launch: the run folder is emptied by removing it and made again, owner only (0700).
-/// Nothing in it survives a start (a file a crash left included), and nothing is LISTED to find
-/// out: `remove_dir_all` does not follow a link (a link in its place is removed itself, never its
-/// target), so a link planted in the app data folder cannot make Writer delete what it points at.
-/// Writer deletes only the paths it recorded (`McpWiring::materialize`, `stdio_transport`).
-pub fn reset_private_dir(app_data: &Path) -> std::io::Result<()> {
-    let dir = app_data.join(RUN_DIR);
-    match std::fs::remove_dir_all(&dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+/// Start of a launch: a run folder an earlier version left (its files carried chats' keys) is
+/// removed, and none is made again. Nothing in it is LISTED: `remove_dir_all` does not follow a
+/// link (a link in its place is removed itself, never its target), so a link planted in the app
+/// data folder cannot make Writer delete what it points at.
+pub fn remove_run_dir(app_data: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(app_data.join(RUN_DIR)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
     }
-    make_private_dir(&dir)
-}
-
-fn make_private_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().mode(0o700).create(dir)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir(dir)
-    }
-}
-
-/// `<app data>/agent-run` as a plain folder: made (0700) when it is not there, refused when a link
-/// or a file is in its place. Never chmod: a folder that is there is the one [`reset_private_dir`]
-/// made at the start.
-pub fn private_dir(app_data: &Path) -> Result<std::path::PathBuf, String> {
-    let dir = app_data.join(RUN_DIR);
-    match std::fs::symlink_metadata(&dir) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => return Err("the run folder is not a plain folder".into()),
-        Err(_) => {
-            make_private_dir(&dir).map_err(|_| "the run folder could not be made".to_string())?;
-        }
-    }
-    Ok(dir)
 }
 
 impl McpWiring {
-    /// This wiring with its file launch written: the content goes to a 0600 file in the run folder
-    /// of `app_data` and the launch becomes the flag and its path. Returns the file so the spawner
-    /// can delete it once the process has read it. A wiring with no file launch is returned as it is.
-    pub fn materialize(
-        &self,
-        app_data: &Path,
-    ) -> Result<(McpWiring, Option<std::path::PathBuf>), String> {
-        let Launch::ArgvFile { flag, content } = &self.launch else {
-            return Ok((self.clone(), None));
-        };
-        let dir = private_dir(app_data)?;
-        let name = format!("mcp-{}.json", uuid::Uuid::new_v4().simple());
-        crate::plugins::write_atomic_private(&dir, &name, content.as_bytes(), 0o600)?;
-        let path = dir.join(name);
-        let mut wired = self.clone();
-        wired.launch = Launch::Argv(vec![flag.clone(), path.to_string_lossy().into_owned()]);
-        Ok((wired, Some(path)))
+    /// Is the server served on the backend's own channel ([`Launch::InBand`])?
+    pub fn in_band(&self) -> bool {
+        self.launch == Launch::InBand
+    }
+
+    /// How many levels below the backend's process the Agent peer may sit on the socket
+    /// (`Transport::agent_levels`): 0 when the server is in-process (its calls never come over the
+    /// socket), 1 for a server process the backend starts. Read from this wiring's launch, the one
+    /// place that decides.
+    pub fn agent_levels(wiring: Option<&McpWiring>) -> usize {
+        if wiring.is_some_and(McpWiring::in_band) {
+            0
+        } else {
+            1
+        }
+    }
+
+    /// The servers the backend is told to expect on its own channel (Claude's `sdkMcpServers`):
+    /// Writer's one server, by its one name, when it is served in-process; none otherwise.
+    pub fn in_band_servers(&self) -> &'static [&'static str] {
+        if self.in_band() {
+            &[mcp::SERVER_NAME]
+        } else {
+            &[]
+        }
+    }
+
+    /// How the server reaches the backend, in the words of the route memory: a remembered route
+    /// counts only for the transport it was learned on (ADR 2026-12-15, point 7).
+    pub fn transport(&self) -> &'static str {
+        if self.in_band() {
+            IN_PROCESS
+        } else {
+            "stdio"
+        }
     }
 
     pub fn with_shell_forms(mut self, forms: Vec<String>) -> Self {
@@ -376,21 +373,44 @@ pub fn wiring(adapter: &dyn ToolsAdapter, launcher: &Path, root: &Path) -> Optio
 }
 
 /// [`wiring`] for one chat's session: the one wiring both backends take (ADR 2026-12-02 addendum).
+/// The adapter's launch decides the keys: a server it serves in-process ([`Launch::InBand`]) has no
+/// route to prove (its calls never leave the app), so only the shell gets a key.
 pub fn wiring_for_chat(
     adapter: &dyn ToolsAdapter,
     launcher: &Path,
     root: &Path,
     chat: Option<&str>,
 ) -> Option<McpWiring> {
+    let native = adapter.native_chat_bound();
+    // the one decision: the adapter's launch of the server. An in-process server takes nothing of
+    // the server's entry, so that launch is the chat's; any other is made again from the entry that
+    // carries the chat and its keys
+    let first = adapter.launch(&WriterServer::build(launcher, root, None, native)?);
+    let in_band = first == Launch::InBand;
     let chat = chat
         .filter(|_| adapter.server_per_chat())
         .map(|id| WiredChat {
             id: id.to_string(),
-            keys: ToolKeys::random(),
+            keys: if in_band {
+                ToolKeys::shell_only()
+            } else {
+                ToolKeys::random()
+            },
         });
-    let server = WriterServer::build(launcher, root, chat.as_ref(), adapter.native_chat_bound())?;
+    let launch = if in_band {
+        // the same refusal of a chat id the CLI could misread as the server's entry makes
+        if chat
+            .as_ref()
+            .is_some_and(|c| !crate::cli::is_chat_id(&c.id))
+        {
+            return None;
+        }
+        first
+    } else {
+        adapter.launch(&WriterServer::build(launcher, root, chat.as_ref(), native)?)
+    };
     Some(McpWiring {
-        launch: adapter.launch(&server),
+        launch,
         // the reads, and the writes whose approval is the app's own card (a call reaches the app
         // in every permission mode and nothing is written without the user's click). `run_python`
         // is a read the app approves itself (`approves_in_app`): in this list for every mode, so
@@ -626,57 +646,26 @@ mod tests {
     use crate::agent::roles::RoleAdapter;
     use std::path::PathBuf;
 
-    /// T1: the run folder is reset at a start without listing it, and a link in its place is
-    /// removed itself: what it pointed at keeps every file, old or new.
+    /// T1: the run folder an earlier version kept key files in is removed at a start without listing
+    /// it, and a link in its place is removed itself: what it pointed at keeps every file.
     #[cfg(unix)]
     #[test]
-    fn resetting_the_run_folder_never_touches_what_a_planted_link_points_at() {
-        use std::os::unix::fs::PermissionsExt;
+    fn removing_the_old_run_folder_never_touches_what_a_planted_link_points_at() {
         let data = tempfile::tempdir().unwrap();
         let target = tempfile::tempdir().unwrap();
         let old = target.path().join("old.json");
         std::fs::write(&old, "precious").unwrap();
-        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
-        std::fs::File::options()
-            .write(true)
-            .open(&old)
-            .unwrap()
-            .set_modified(old_time)
-            .unwrap();
         std::os::unix::fs::symlink(target.path(), data.path().join("agent-run")).unwrap();
-        // a materialize through the link is refused, and writes nothing there
-        let w = wiring_for_chat(
-            &crate::agent::claude_adapter::ClaudeAdapter,
-            Path::new("/bin/writer"),
-            Path::new("/v"),
-            Some("0b6f3c1e-2a4d-4f7a-9c1e-3d5b7a9c1e2f"),
-        )
-        .unwrap();
-        assert!(w.materialize(data.path()).is_err());
-        assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 1);
-        // the reset removes the link, not the target, and leaves a plain 0700 folder
-        reset_private_dir(data.path()).unwrap();
+        remove_run_dir(data.path()).unwrap();
         assert_eq!(std::fs::read_to_string(&old).unwrap(), "precious");
-        assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 1);
-        let meta = std::fs::symlink_metadata(data.path().join("agent-run")).unwrap();
-        assert!(meta.is_dir() && !meta.file_type().is_symlink());
-        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
-        // a folder with files in it (a crash's) is emptied; a later materialize makes its own file
-        let stale = data.path().join("agent-run/mcp-stale.json");
-        std::fs::write(&stale, "{}").unwrap();
-        reset_private_dir(data.path()).unwrap();
-        assert!(!stale.exists());
-        let (_, file) = w.materialize(data.path()).unwrap();
-        let file = file.expect("a file");
-        assert_eq!(
-            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        // another file already there is never listed or removed by a materialize
-        let other = data.path().join("agent-run/not-ours.txt");
-        std::fs::write(&other, "x").unwrap();
-        w.materialize(data.path()).unwrap();
-        assert!(other.exists());
+        assert!(std::fs::symlink_metadata(data.path().join("agent-run")).is_err());
+        // a folder with files in it (an earlier version's) goes, and none is made again
+        std::fs::create_dir(data.path().join("agent-run")).unwrap();
+        std::fs::write(data.path().join("agent-run/mcp-stale.json"), "{}").unwrap();
+        remove_run_dir(data.path()).unwrap();
+        assert!(!data.path().join("agent-run").exists());
+        // and nothing there is no error
+        remove_run_dir(data.path()).unwrap();
     }
 
     /// A chat with a known key for the server (the shell's key is another one).
@@ -684,7 +673,7 @@ mod tests {
         WiredChat {
             id: id.into(),
             keys: ToolKeys {
-                agent: agent_key.into(),
+                agent: Some(agent_key.into()),
                 shell: format!("{agent_key}-shell"),
             },
         }
@@ -840,8 +829,8 @@ mod tests {
         assert_eq!(chat_env, ["WRITER_VAULT", "WRITER_CHAT", "WRITER_CHAT_KEY"]);
         // the key of the server is the wiring's `agent` key, and the shell's is another one
         let live = w.chat.as_ref().unwrap();
-        assert!(env.contains(&("WRITER_CHAT_KEY".into(), live.keys.agent.clone())));
-        assert_ne!(live.keys.agent, live.keys.shell);
+        assert!(env.contains(&("WRITER_CHAT_KEY".into(), live.keys.agent.clone().unwrap())));
+        assert_ne!(live.keys.agent.as_deref(), Some(live.keys.shell.as_str()));
         // a chat id the CLI could misread gives no server
         let bad = wired("a b", "k");
         assert!(WriterServer::build(Path::new("/b"), Path::new("/v"), Some(&bad), false).is_none());
@@ -869,17 +858,39 @@ mod tests {
         let keys = w.chat.as_ref().unwrap().keys.clone();
         let shown = format!("{:?}", w.chat);
         assert!(
-            !shown.contains(&keys.agent) && !shown.contains(&keys.shell),
+            !shown.contains(keys.agent.as_deref().unwrap()) && !shown.contains(&keys.shell),
             "{shown}"
         );
     }
 
-    /// ADR 2026-12-02: the one name is `writer`, and no code path hands the server over under
-    /// another name or inside a plugin's `.mcp.json` to get past a policy that blocks it. The
-    /// wiring holds one server, named by the one `SERVER_NAME` (OpenCode's twin is in its
-    /// adapter's tests; the session bundle is held to the same by `managed_skills::bundle_dir`).
+    /// ADR 2026-12-15, point 2 (reverses point 7 of 2026-12-02: the server is always served, with no
+    /// check of any policy): Writer registers ONE server, named `writer`, on ONE transport per chat,
+    /// and never a second copy under another name or in a plugin's `.mcp.json`. Claude's chat names
+    /// it in-process only (no `--mcp-config` in its argv, no process, no key); the session bundle is
+    /// held to no `.mcp.json` by `managed_skills::bundle_dir`, OpenCode's twin is in its adapter.
+    /// Review fix 3: the levels a transport allows the Agent peer come from the wiring's one launch:
+    /// 0 for the in-process server, 1 for a server process (and with no server at all).
     #[test]
-    fn the_server_is_handed_over_as_writer_and_never_under_another_name() {
+    fn the_agent_levels_follow_the_wirings_launch() {
+        let in_band = McpWiring {
+            launch: Launch::InBand,
+            allowed: Vec::new(),
+            shell_denied: Vec::new(),
+            chat: None,
+            shell_forms: Vec::new(),
+            shell_hint: String::new(),
+        };
+        let process = McpWiring {
+            launch: Launch::Argv(vec!["--mcp-config".into(), "{}".into()]),
+            ..in_band.clone()
+        };
+        assert_eq!(McpWiring::agent_levels(Some(&in_band)), 0);
+        assert_eq!(McpWiring::agent_levels(Some(&process)), 1);
+        assert_eq!(McpWiring::agent_levels(None), 1);
+    }
+
+    #[test]
+    fn one_server_named_writer_on_one_transport_per_chat() {
         use crate::agent::claude_adapter::ClaudeAdapter;
         let w = wiring_for_chat(
             &ClaudeAdapter,
@@ -888,12 +899,51 @@ mod tests {
             Some("0b6f3c1e-2a4d-4f7a-9c1e-3d5b7a9c1e2f"),
         )
         .unwrap();
-        let Launch::ArgvFile { content, .. } = &w.launch else {
-            panic!("a config file")
+        assert_eq!(w.launch, Launch::InBand);
+        assert_eq!(w.in_band_servers(), [mcp::SERVER_NAME]);
+        let s = crate::agent::events::AgentSettings {
+            binary_path: None,
+            model: None,
+            effort: None,
+            permission_mode: crate::agent::events::AgentPermissionMode::Manual,
+            allowed_tools: vec![],
+            disallowed_tools: vec![],
+            orchestrate: false,
+            show_thinking: false,
+            auto_reload: true,
+            memory: crate::agent::events::AgentMemory::Default,
+            tier_models: Default::default(),
         };
-        let v: serde_json::Value = serde_json::from_str(content).unwrap();
-        let names: Vec<&String> = v["mcpServers"].as_object().unwrap().keys().collect();
-        assert_eq!(names, [mcp::SERVER_NAME]);
+        let argv =
+            crate::agent::claude_stream::build_args(&crate::agent::claude_stream::ClaudeSpawn {
+                session: crate::agent::claude_stream::SessionRef::New(
+                    "0b6f3c1e-2a4d-4f7a-9c1e-3d5b7a9c1e2f".into(),
+                ),
+                settings: &s,
+                append_system_prompt: None,
+                add_dirs: &[],
+                agents: None,
+                memory_dir: None,
+                mcp: Some(&w),
+                skills: &[],
+                denied_skills: &[],
+                gated: false,
+            })
+            .unwrap();
+        // no second transport: no stdio entry, under any name
+        assert!(!argv
+            .iter()
+            .any(|a| a == "--mcp-config" || a.contains("mcpServers")));
+        // a backend that starts a process (the fake's shape) gets the stdio server, and no in-band one
+        let stdio = wiring_for_chat(
+            &FakeAdapter::PER_CHAT,
+            Path::new("/bin/writer"),
+            Path::new("/v"),
+            Some("0b6f3c1e-2a4d-4f7a-9c1e-3d5b7a9c1e2f"),
+        )
+        .unwrap();
+        assert!(stdio.in_band_servers().is_empty());
+        assert_eq!(stdio.transport(), "stdio");
     }
 
     /// ADR 2026-12-02, D2: the entry an administrator allowlists is the launcher and `["mcp"]`,
