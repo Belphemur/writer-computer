@@ -17,7 +17,7 @@
 //! `shared/nested-property-vectors.json`, which both test suites read.
 
 use super::{
-    key_lines, key_prefix_len, render, scan, text_scalar, trailing_comment, trimmed_range,
+    key_lines, key_prefix_len, key_scalar, render, scan, trailing_comment, trimmed_range,
     validate_name, KeyAt, PatchError, ValueType,
 };
 use crate::index::frontmatter::{self, fm_span, FmSpan};
@@ -339,7 +339,7 @@ fn add_key(
                 .range(*children.last().expect("a block map has children"))
                 .end;
             let lines = key_lines(
-                &format!("{}{}", " ".repeat(indent), text_scalar(name)),
+                &format!("{}{}", " ".repeat(indent), key_scalar(name)),
                 inline,
                 &indented(block, indent),
                 None,
@@ -358,7 +358,7 @@ fn add_key(
             );
             let indent = parent_indent + 2;
             let child = key_lines(
-                &format!("{}{}", " ".repeat(indent), text_scalar(name)),
+                &format!("{}{}", " ".repeat(indent), key_scalar(name)),
                 inline,
                 &indented(block, indent),
                 None,
@@ -423,7 +423,7 @@ pub fn rename_nested_key(text: &str, path: &[String], to: &str) -> Result<String
     let at = open.span.fm_start + open.starts[open.all[ci].line];
     let mut out = String::with_capacity(text.len() + to.len());
     out.push_str(&text[..at + indent]);
-    out.push_str(&text_scalar(to));
+    out.push_str(&key_scalar(to));
     out.push_str(&text[at + key_end..]);
     let mut expected = open.json.clone();
     let m = json_get_mut(&mut expected, parent_path)
@@ -559,7 +559,8 @@ mod tests {
         .unwrap();
         assert_eq!(
             unwrap(&out),
-            "metadata:\n  version: 1\n  tags:\n    - x\n    - y"
+            // `y` as a value is a YAML 1.1 boolean, so it is quoted (`patch::reserved_word`)
+            "metadata:\n  version: 1\n  tags:\n    - x\n    - \"y\""
         );
         assert!(set_nested(
             &note,

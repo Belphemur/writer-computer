@@ -77,6 +77,11 @@
 
 ## Up Next
 
+- MCP: a JSON array given for a string parameter is refused with 'value must be a string'; pass it on as JSON text for list-capable parameters, or say what to send (after the property:set fix).
+- Properties panel: `renderScalar` quotes text differently from the CLI's `patch::text_scalar`; pin it to `shared/yaml-text-vectors.json` (property:set review M6).
+- property:set: space-separated tags (`value="#a #b"`) are one tag today; decide whether a tags value splits on spaces too, in both twins (review L3).
+- property:set: move the type rule (`set_type`/`write_value` in `cli/cmd_query.rs`) out of the CLI module once a second caller needs it (review L5).
+- MCP: a native JSON number argument is re-printed by the protocol layer (`cli/mcp.rs`, no `arbitrary_precision`), so `1.10` reaches `property:set` as `1.1`; keep its written text (review H1 follow-up).
 - git: `Repo` has a detached spawner default reachable from exec-less APIs (`Repo::git_exec`, `src-tauri/src/git/repo.rs`); make the runner explicit so an in-app handler cannot reach it (ADR 2026-12-15 review).
 - In-process tools ([ADR](docs/decisions/2026-12-15-serve-writers-tools-to-claude-in-process-over-the-chats-stream-json-channel.md)): a test that every registry command with `approves_in_app` has a card path (today a tool could be declared so without one and the tool hook would allow it); the registry has no field naming the card, so it needs one first (final review #7).
 - In-process tools ([ADR](docs/decisions/2026-12-15-serve-writers-tools-to-claude-in-process-over-the-chats-stream-json-channel.md)): the MCP menu's own refresh (`claude mcp list`, `agent_mcp_menu` with `refresh`, `McpCache::refresh`) replaces the list, so a person's own server named `writer` can show in the locked Writer row; a chat's `init` and re-check no longer feed it (review F4), the refresh still does.

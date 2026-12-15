@@ -19,6 +19,7 @@
 //! Tauri-free: the Tauri commands, the Bases property pickers and the plugin host's
 //! `metadataTypeManager` all read [`report`] through one IPC command.
 
+use crate::index::patch::{self, ValueType};
 use crate::index::PropertyCount;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -52,23 +53,94 @@ pub enum PropertyType {
     Url,
 }
 
+/// `type=list` (Obsidian's CLI name, and the app's write hint): another name of `multitext`.
+pub const LIST_ALIAS: &str = "list";
+
 impl PropertyType {
+    /// Every type, in the order the docs and errors list them.
+    pub const ALL: [PropertyType; 12] = [
+        PropertyType::Text,
+        PropertyType::Multitext,
+        PropertyType::Number,
+        PropertyType::Checkbox,
+        PropertyType::Date,
+        PropertyType::Datetime,
+        PropertyType::Tags,
+        PropertyType::Aliases,
+        PropertyType::Relationships,
+        PropertyType::Enum,
+        PropertyType::Object,
+        PropertyType::Url,
+    ];
+
     /// The wire name, also what `.writer/property-types.json` stores.
     pub fn parse(s: &str) -> Option<PropertyType> {
-        Some(match s {
-            "text" => PropertyType::Text,
-            "multitext" => PropertyType::Multitext,
-            "number" => PropertyType::Number,
-            "checkbox" => PropertyType::Checkbox,
-            "date" => PropertyType::Date,
-            "datetime" => PropertyType::Datetime,
-            "tags" => PropertyType::Tags,
-            "aliases" => PropertyType::Aliases,
-            "relationships" => PropertyType::Relationships,
-            "enum" => PropertyType::Enum,
-            "object" => PropertyType::Object,
-            "url" => PropertyType::Url,
+        PropertyType::ALL.into_iter().find(|t| t.wire_name() == s)
+    }
+
+    /// A type a caller names (`property:set type=`): a wire name, any case, or [`LIST_ALIAS`].
+    pub fn parse_arg(s: &str) -> Option<PropertyType> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            LIST_ALIAS => Some(PropertyType::Multitext),
+            other => PropertyType::parse(other),
+        }
+    }
+
+    /// The names [`Self::parse_arg`] accepts, for a usage error: `list, text, multitext, ...`.
+    pub fn arg_names() -> String {
+        std::iter::once(LIST_ALIAS)
+            .chain(PropertyType::ALL.iter().map(|t| t.wire_name()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Types whose value may be a list: the list types, and `relationships` / `url`, which hold
+    /// one value or a list.
+    pub fn can_hold_list(self) -> bool {
+        matches!(
+            self,
+            PropertyType::Multitext
+                | PropertyType::Tags
+                | PropertyType::Aliases
+                | PropertyType::Relationships
+                | PropertyType::Url
+        )
+    }
+
+    /// For `relationships` and `url`, which hold one value or a list: the items of a value given
+    /// as text when it is a list of them, two or more pieces ([`patch::parse_list`]) that are all
+    /// `[[links]]` (relationships) or all URLs (url). A URL's or a link's own commas never split it
+    /// (`https://maps.example/@48.85,2.29` is one URL). `None` for one value and for every other
+    /// type (a list type reads its text with `parse_list` itself; a JSON array is a list for every
+    /// list-capable type before this is asked).
+    pub fn split_items(self, text: &str) -> Option<Vec<String>> {
+        let piece: fn(&str) -> bool = match self {
+            PropertyType::Relationships => crate::index::markdown::is_link_text,
+            PropertyType::Url => crate::url_value::is_url,
             _ => return None,
+        };
+        let items: Vec<String> = patch::parse_list(text)
+            .ok()?
+            .into_iter()
+            .map(|i| i.as_str().map(str::to_string))
+            .collect::<Option<_>>()?;
+        (items.len() >= 2 && items.iter().all(|i| piece(i))).then_some(items)
+    }
+
+    /// How a value of this type is written to a note (`property:set`): the patcher's hint, or
+    /// `None` for an `object` (a map, given as a JSON object). `relationships` and `url` hold one
+    /// value or a list: `list` says which (the caller decides from the vault and the value).
+    pub fn write_hint(self, list: bool) -> Option<ValueType> {
+        Some(match self {
+            PropertyType::Text | PropertyType::Enum => ValueType::Text,
+            PropertyType::Multitext | PropertyType::Tags | PropertyType::Aliases => ValueType::List,
+            PropertyType::Number => ValueType::Number,
+            PropertyType::Checkbox => ValueType::Checkbox,
+            PropertyType::Date => ValueType::Date,
+            PropertyType::Datetime => ValueType::DateTime,
+            PropertyType::Relationships | PropertyType::Url if list => ValueType::List,
+            PropertyType::Relationships | PropertyType::Url => ValueType::Text,
+            PropertyType::Object => return None,
         })
     }
 
@@ -464,10 +536,15 @@ impl TypeTable {
 /// multitext, `object` -> object, everything else text).
 pub fn infer(name: &str, observed: &BTreeMap<String, i64>) -> PropertyType {
     match normalize(name).as_str() {
-        "tags" | "tag" => return PropertyType::Tags,
-        "aliases" | "alias" => return PropertyType::Aliases,
-        _ => {}
+        "tags" | "tag" => PropertyType::Tags,
+        "aliases" | "alias" => PropertyType::Aliases,
+        _ => infer_from_values(observed),
     }
+}
+
+/// [`infer`] without the special names: the type the observed values alone say (one note's own
+/// value is `{vtype: 1}`).
+pub fn infer_from_values(observed: &BTreeMap<String, i64>) -> PropertyType {
     let mut non_empty = observed.keys().filter(|t| t.as_str() != "null").peekable();
     if non_empty.peek().is_some() && non_empty.all(|t| t == "link" || t == "links") {
         return PropertyType::Relationships;
@@ -604,9 +681,7 @@ pub fn report(root: &Path, counts: Vec<PropertyCount>) -> Vec<PropertyTypeInfo> 
                 .filter(|(t, _)| !ty.fits(t))
                 .map(|(_, n)| n)
                 .sum();
-            let multi = ["links", "list", "urls"]
-                .iter()
-                .any(|t| types.contains_key(*t));
+            let multi = holds_lists(&types);
             PropertyTypeInfo {
                 key,
                 count,
@@ -621,6 +696,55 @@ pub fn report(root: &Path, counts: Vec<PropertyCount>) -> Vec<PropertyTypeInfo> 
             }
         })
         .collect()
+}
+
+/// Whether observed value types include a list (of links, of URLs or any).
+fn holds_lists(types: &BTreeMap<String, i64>) -> bool {
+    ["links", "list", "urls"]
+        .iter()
+        .any(|t| types.contains_key(*t))
+}
+
+/// The recorded type of `name` (Writer's record, else Obsidian's `types.json`), or `tags` /
+/// `aliases` by name: for writing a value (`property:set`), it always wins over what notes hold.
+/// Reads the two small record files, never the index.
+pub fn recorded_type(root: &Path, name: &str) -> Option<PropertyType> {
+    TypeTable::load(root)
+        .recorded(name)
+        .map(|(ty, _)| ty)
+        .or(match infer(name, &BTreeMap::new()) {
+            PropertyType::Text => None,
+            by_name => Some(by_name),
+        })
+}
+
+/// What the other notes say about one property name, for writing a value of it (`property:set`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultType {
+    /// The type the notes' values say ([`infer_from_values`]); `None` when no note holds a
+    /// non-empty value.
+    pub inferred: Option<PropertyType>,
+    /// Whether some note holds a list under this name.
+    pub multi: bool,
+}
+
+/// [`VaultType`] of `name`. `counts` are the index's refined counts of that name
+/// (`Index::property_for_types`); other names in them are ignored.
+pub fn vault_type(counts: &[PropertyCount], name: &str) -> VaultType {
+    let key = normalize(name);
+    let mut types: BTreeMap<String, i64> = BTreeMap::new();
+    for c in counts.iter().filter(|c| normalize(&c.key) == key) {
+        for (t, n) in &c.types {
+            *types.entry(t.clone()).or_insert(0) += n;
+        }
+    }
+    VaultType {
+        inferred: types
+            .keys()
+            .any(|t| t != "null")
+            .then(|| infer_from_values(&types)),
+        multi: holds_lists(&types),
+    }
 }
 
 /// Record `ty` for `name` vault-wide in Writer's own file (atomic replace; creates `.writer`).
@@ -1023,6 +1147,79 @@ mod tests {
             count: types.iter().map(|(_, n)| n).sum(),
             types: obs(types),
         }
+    }
+
+    #[test]
+    fn a_type_argument_is_any_wire_name_or_list() {
+        for t in PropertyType::ALL {
+            assert_eq!(PropertyType::parse(t.wire_name()), Some(t));
+            assert_eq!(
+                PropertyType::parse_arg(&t.wire_name().to_uppercase()),
+                Some(t)
+            );
+        }
+        assert_eq!(
+            PropertyType::parse_arg(" list "),
+            Some(PropertyType::Multitext)
+        );
+        assert_eq!(PropertyType::parse_arg("bogus"), None);
+        assert!(PropertyType::arg_names().starts_with("list, text, multitext, "));
+    }
+
+    #[test]
+    fn the_write_hint_follows_the_type_and_takes_either_shape_for_links_and_urls() {
+        use ValueType as V;
+        assert_eq!(PropertyType::Enum.write_hint(true), Some(V::Text));
+        assert_eq!(PropertyType::Tags.write_hint(false), Some(V::List));
+        assert_eq!(PropertyType::Relationships.write_hint(false), Some(V::Text));
+        assert_eq!(PropertyType::Relationships.write_hint(true), Some(V::List));
+        assert_eq!(PropertyType::Url.write_hint(true), Some(V::List));
+        assert_eq!(PropertyType::Object.write_hint(false), None);
+    }
+
+    #[test]
+    fn the_vault_type_of_one_name_says_nothing_when_the_vault_does_not() {
+        let v = tempfile::tempdir().unwrap();
+        write(v.path(), WRITER_FILE, r#"{"types":{"rank":"number"}}"#);
+        let counts = || {
+            vec![
+                count("Team", &[("links", 2)]),
+                count("lead", &[("link", 1)]),
+                count("blank", &[("null", 3)]),
+            ]
+        };
+        let ty = |name: &str| vault_type(&counts(), name);
+        let vt = |inferred, multi| VaultType { inferred, multi };
+        use PropertyType as P;
+        assert_eq!(ty("team"), vt(Some(P::Relationships), true));
+        assert_eq!(ty("lead"), vt(Some(P::Relationships), false));
+        // only empty values, or no note at all: nothing is known
+        assert_eq!(ty("blank"), vt(None, false));
+        assert_eq!(ty("nothing"), vt(None, false));
+        // the record (or the name) is read apart, from the record files only
+        assert_eq!(recorded_type(v.path(), "Rank"), Some(P::Number));
+        assert_eq!(recorded_type(v.path(), "tags"), Some(P::Tags));
+        assert_eq!(recorded_type(v.path(), "team"), None);
+    }
+
+    #[test]
+    fn split_items_keeps_a_url_or_a_link_whole() {
+        use PropertyType as P;
+        let maps = "https://www.google.com/maps/@48.8584,2.2945,17z";
+        assert_eq!(P::Url.split_items(maps), None);
+        assert_eq!(
+            P::Url.split_items("https://a.org, https://b.org"),
+            Some(vec!["https://a.org".into(), "https://b.org".into()])
+        );
+        assert_eq!(P::Relationships.split_items("Doe, John"), None);
+        assert_eq!(P::Relationships.split_items("[[Doe, John]]"), None);
+        // prose around links is text, as the index reads it
+        assert_eq!(P::Relationships.split_items("[[A]] and [[B]], [[C]]"), None);
+        assert_eq!(
+            P::Relationships.split_items("[[A]], [[Doe, John]]"),
+            Some(vec!["[[A]]".into(), "[[Doe, John]]".into()])
+        );
+        assert_eq!(P::Multitext.split_items("a, b"), None);
     }
 
     #[test]
