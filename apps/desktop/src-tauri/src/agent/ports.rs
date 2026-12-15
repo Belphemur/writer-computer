@@ -177,6 +177,51 @@ impl GuidancePort for NoGuidance {
     }
 }
 
+/// One tool call Writer serves to a chat in-process (ADR 2026-12-15), as its link to the app is
+/// asked for.
+pub struct InAppCall {
+    pub chat: String,
+    /// The backend's id of the tool call (Claude: `_meta["claudecode/toolUseId"]`), when it gave one:
+    /// a card the call raises is shown under that row.
+    pub tool_call: Option<String>,
+    /// Is the chat's process that made the call still the chat's? A call whose process is gone is
+    /// dropped (its card wait ends).
+    pub alive: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+/// How a tool Writer serves to a chat in-process asks the running app (`cli::AppLink`, ADR
+/// 2026-12-15): the app's direct dispatcher, bound to the chat whose channel carried the call. The
+/// Tauri half installs it; the core's default has no app and says so.
+pub trait AppLinkPort: Send + Sync {
+    fn link(&self, call: InAppCall) -> Arc<dyn crate::cli::AppLink>;
+}
+
+/// Default [`AppLinkPort`]: no app to ask.
+#[derive(Debug, Default)]
+pub struct NoApp;
+
+impl AppLinkPort for NoApp {
+    fn link(&self, _: InAppCall) -> Arc<dyn crate::cli::AppLink> {
+        Arc::new(NoAppLink)
+    }
+}
+
+/// A link with no app behind it: every request is answered "Writer is not running".
+#[derive(Debug, Default)]
+pub struct NoAppLink;
+
+impl crate::cli::AppLink for NoAppLink {
+    fn call(
+        &self,
+        _: &crate::cli::Env,
+        _: &str,
+        _: Option<&Path>,
+        _: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<serde_json::Value, crate::ipc::client::ClientError> {
+        Err(crate::ipc::client::ClientError::NotRunning)
+    }
+}
+
 /// Default [`ProjectPort`]: confine the project folder inside the vault, append only what the UI
 /// sent. Lane 3 replaces it.
 #[derive(Debug, Default)]
@@ -276,6 +321,7 @@ pub struct AgentPorts {
     settings: RwLock<Arc<dyn SettingsPort>>,
     guidance: RwLock<Arc<dyn GuidancePort>>,
     shell_gate: RwLock<Arc<dyn GateSource>>,
+    app_link: RwLock<Arc<dyn AppLinkPort>>,
 }
 
 impl Default for AgentPorts {
@@ -287,6 +333,7 @@ impl Default for AgentPorts {
             settings: RwLock::new(Arc::new(NoSettings)),
             guidance: RwLock::new(Arc::new(NoGuidance)),
             shell_gate: RwLock::new(Arc::new(NoGateData)),
+            app_link: RwLock::new(Arc::new(NoApp)),
         }
     }
 }
@@ -339,6 +386,15 @@ impl AgentPorts {
 
     pub fn set_chats(&self, port: Arc<dyn ChatPort>) {
         *self.chats.write() = port;
+    }
+
+    /// How the in-process tools of a chat reach the app (ADR 2026-12-15), read at each call.
+    pub fn app_link(&self) -> Arc<dyn AppLinkPort> {
+        Arc::clone(&self.app_link.read())
+    }
+
+    pub fn set_app_link(&self, port: Arc<dyn AppLinkPort>) {
+        *self.app_link.write() = port;
     }
 }
 

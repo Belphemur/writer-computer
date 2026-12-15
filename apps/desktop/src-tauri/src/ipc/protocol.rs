@@ -186,6 +186,17 @@ pub struct RemoteError {
     pub message: String,
 }
 
+/// An error of the app as a client reads it off the wire: the same code and message whether it
+/// came over the socket or from the app's direct dispatcher (`server::DirectLink`).
+impl From<IpcError> for RemoteError {
+    fn from(e: IpcError) -> Self {
+        RemoteError {
+            code: e.code.as_str().to_string(),
+            message: e.message,
+        }
+    }
+}
+
 pub fn parse_response(line: &[u8]) -> Result<Response, String> {
     let v: Value =
         serde_json::from_slice(line).map_err(|_| "the answer is not JSON".to_string())?;

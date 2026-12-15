@@ -14,14 +14,33 @@
 //! `{"type":"fake_refuse"}` line makes it read one stdin line (a `set_permission_mode` request) and
 //! refuse it. Fixtures named `subagent-*` are synthetic, built from the shapes of a real claude
 //! 2.1.326 run that delegated to a sub-agent (`system` `task_*` lines, `parent_tool_use_id`).
+//! Fixtures named `synthetic-in-process-*` are hand-made too: the `init` of
+//! `writer-connected-turn` with its server's `source` set to `sdk`, `mcp_message` calls in the
+//! shape `claude-in-process-session.jsonl` recorded (claude 2.1.346), and the lines of `ok-turn`;
+//! their version and date stamps are those of the files they were cut from.
+//! `synthetic-writer-failed-then-handshake-turn` is `writer-failed-turn` with a `fake_handshake` line
+//! after its `init`; `synthetic-writer-foreign-tool-turn` is `writer-pending-then-tool-turn` with
+//! `writer-connected-turn`'s `init`, calls of `mcp__writer__weather` and `mcp__writer__status`, and
+//! a `can_use_tool` request for the first (`fixtures/tools` is not involved; hand-made).
 //!
 //! Modes (read from `mode.txt` at every stdin line, and once at launch): `normal`,
 //! `crash-after-init`, `crash-before-init`, `hang`, `resume-missing`, `mode-error`,
-//! `unsupported`, `grandchild`, `status-connected` (the answer to `mcp_status` lists `writer`
-//! connected; `status-failed` and `policy-block` list it failed, `status-refuse` refuses the request; any other mode lists it pending), `policy-block` (the managed-policy warning for Writer's own MCP
-//! server on stderr at launch, which only picks the words of the notice).
+//! `unsupported`, `grandchild`, `policy-block` (the managed-policy warning for Writer's own MCP
+//! server on stderr at launch, which only picks the words of the notice). An `mcp_status` request is
+//! never answered, only logged to `status.log`: Writer must not ask one (ADR 2026-12-15).
+//!
+//! The in-process server (ADR 2026-12-15): an `initialize` that names `sdkMcpServers` makes the
+//! script ask the server's MCP `initialize`, `notifications/initialized` and `tools/list` as
+//! `mcp_message` requests BEFORE it answers, as the real CLI does; the answers go to `mcp.log`. A
+//! file `no-handshake` next to the script skips it (the CLI never reached the server); a
+//! `{"type":"fake_handshake"}` line in a fixture runs it there (a handshake that comes after
+//! `init`). A file `servers.json` replaces the `mcp_servers` of every `init` the fixtures print. A
+//! fixture's `control_request` line of subtype `mcp_message` is a call that waits for its answer
+//! (into `stdin.log`); a `{"type":"fake_send","line":{...}}` line prints its inner line without
+//! waiting (several calls in flight), and `fake_take_stdin` reads an answer later.
 
 use super::binary::HOOK_VERIFIED_VERSION;
+use super::claude_stream::TOOL_GATE_CALLBACK;
 use super::config_sync::{McpProbe, ProbeTarget};
 use super::events::*;
 use super::ports::{ChatPort, InjectAgentsMd, ProjectPort, SpawnContext};
@@ -35,11 +54,11 @@ use std::time::{Duration, Instant};
 
 const FAKE: &str = r##"#!/bin/bash
 D="$(cd "$(dirname "$0")" && pwd)"
-if [ "$1" = "--version" ]; then echo "$(cat "$D/version.txt" 2>/dev/null || echo 2.1.325) (Claude Code)"; exit 0; fi
+if [ "$1" = "--version" ]; then echo "$(cat "$D/version.txt" 2>/dev/null || echo 2.1.346) (Claude Code)"; exit 0; fi
 if [ "$1" = auth ]; then echo '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"pro"}'; exit 0; fi
 MODE="$(cat "$D/mode.txt" 2>/dev/null || echo normal)"
 SID=""; prev=""
-for a in "$@"; do case "$prev" in --session-id|--resume) SID="$a";; --mcp-config) cp "$a" "$D/mcpconfig.json" 2>/dev/null;; esac; prev="$a"; done
+for a in "$@"; do case "$prev" in --session-id|--resume) SID="$a";; esac; prev="$a"; done
 echo "$@" >> "$D/argv.log"
 echo "$$" >> "$D/pids.log"
 echo "$PATH" >> "$D/path.log"
@@ -57,7 +76,8 @@ if [ "$MODE" = grandchild ]; then sleep 300 & echo $! > "$D/grandchild.pid"; fi
 turn=0
 STEER_UUID=""
 uuid_of() { printf '%s' "$1" | sed -nE 's/.*"uuid":"([^"]*)".*/\1/p'; }
-# the next line Writer sends that is an answer: an `mcp_status` question may come at any time
+# the next line Writer sends that is an answer (an `mcp_status` question is only logged: Writer
+# must never ask one, ADR 2026-12-15)
 next_answer() {
   while read -r resp <&3; do
     case "$resp" in
@@ -67,8 +87,30 @@ next_answer() {
   done
   return 1
 }
+# one `mcp_message` for the in-process server, then its answer (other lines meanwhile: early.log)
+mcp_ask() { # request id, JSON-RPC message
+  printf '{"type":"control_request","request_id":"%s","request":{"subtype":"mcp_message","server_name":"writer","message":%s}}\n' "$1" "$2"
+  while read -r ans <&3; do
+    case "$ans" in
+      *"\"request_id\":\"$1\""*) echo "$ans" >> "$D/mcp.log"; return 0;;
+      *) echo "$ans" >> "$D/early.log";;
+    esac
+  done
+  return 1
+}
+# the in-process server's handshake: its `initialize`, `notifications/initialized`, `tools/list`
+handshake() { # id prefix
+  mcp_ask "${1}0" '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"claude-code","version":"fake"}}}' || return 1
+  mcp_ask "${1}1" '{"jsonrpc":"2.0","method":"notifications/initialized"}' || return 1
+  mcp_ask "${1}2" '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+}
 play() { # fixture, max lines
   sed -E "s/\"session_id\":\"[^\"]*\"/\"session_id\":\"$SID\"/g" "$1" > "$D/turn.tmp"
+  # `servers.json`: the `mcp_servers` every `init` of the fixture lists instead of its own
+  if [ -e "$D/servers.json" ]; then
+    sv="$(cat "$D/servers.json")"
+    sed -E "s/\"mcp_servers\":\[[^]]*\]/\"mcp_servers\":${sv//\//\\/}/" "$D/turn.tmp" > "$D/turn.tmp2" && mv "$D/turn.tmp2" "$D/turn.tmp"
+  fi
   exec 4< "$D/turn.tmp"
   n=0
   while IFS= read -r l <&4; do
@@ -76,6 +118,7 @@ play() { # fixture, max lines
     n=$((n+1))
     [ -n "$2" ] && [ "$n" -ge "$2" ] && break
     case "$l" in
+      *'"type":"fake_send"'*) printf '%s\n' "$(printf '%s' "$l" | sed -E 's/^\{"type":"fake_send","line":(.*)\}$/\1/')";;
       *'"type":"control_request"'*) next_answer || exit 0; echo "$resp" >> "$D/stdin.log";;
       *'"type":"fake_take_stdin"'*) next_answer || exit 0; echo "$resp" >> "$D/stdin.log"; STEER_UUID=$(uuid_of "$resp");;
       *'"type":"fake_cancel"'*)
@@ -87,25 +130,31 @@ play() { # fixture, max lines
         read -r req <&3 || exit 0; echo "$req" >> "$D/stdin.log"
         rid=$(printf '%s' "$req" | sed -E 's/.*"request_id":"([^"]*)".*/\1/')
         printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"nope"}}\n' "$rid";;
+      *'"type":"fake_handshake"'*) handshake h || exit 0;;
       *'"type":"fake_pause"'*) while [ ! -e "$D/go" ]; do sleep 0.05; done; rm -f "$D/go";;
     esac
   done
   exec 4<&-
 }
 while IFS= read -r line <&3; do
-  case "$line" in *'"subtype":"mcp_status"'*)
-    echo "$line" >> "$D/status.log"
-    rid=$(printf '%s' "$line" | sed -E 's/.*"request_id":"([^"]*)".*/\1/')
-    if [ "$MODE" = status-refuse ]; then
-      printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"no"}}\n' "$rid"; continue
-    fi
-    case "$MODE" in status-connected) st=connected;; policy-block|status-failed) st=failed;; *) st=pending;; esac
-    printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"mcpServers":[{"name":"writer","status":"%s"}]}}}\n' "$rid" "$st"
-    continue;; esac
+  case "$line" in *'"subtype":"mcp_status"'*) echo "$line" >> "$D/status.log"; continue;; esac
   case "$line" in *'"subtype":"initialize"'*)
     echo "$line" >> "$D/init.log"
     rid=$(printf '%s' "$line" | sed -E 's/.*"request_id":"([^"]*)".*/\1/')
-    if [ "$MODE" = init-error ]; then
+    # the in-process server's handshake comes before the answer (claude 2.1.346)
+    # (`no-handshake`: the server is never asked, as when the CLI could not start it)
+    case "$line" in *'"sdkMcpServers":["writer"]'*)
+      [ -e "$D/no-handshake" ] || handshake m || exit 0
+      # `handshake-once`: only the first process of the chat is answered
+      [ -e "$D/handshake-once" ] && : > "$D/no-handshake";;
+    esac
+    # `server-hold`: the CLI waits on Writer's server and never answers a start that names it
+    case "$MODE:$line" in server-hold:*'"sdkMcpServers"'*) continue;; esac
+    if [ "$MODE" = init-error ] && [ -e "$D/stale-mcp" ]; then
+      # once: the refusal and a tool call of the same process, in one write
+      rm -f "$D/stale-mcp"
+      printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"hooks not supported"}}\n{"type":"control_request","request_id":"stale-1","request":{"subtype":"mcp_message","server_name":"writer","message":{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"status","arguments":{}}}}}\n' "$rid"
+    elif [ "$MODE" = init-error ]; then
       printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"hooks not supported"}}\n' "$rid"
     elif [ "$MODE" != init-silent ]; then
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$rid"
@@ -277,7 +326,6 @@ fn test_timing() -> Timing {
         steer_ack: Duration::from_millis(600),
         unqueue_ack: Duration::from_millis(1500),
         route_grace: Duration::from_secs(300),
-        route_check_wait: Duration::from_millis(300),
         hook_answer_wait: Duration::from_secs(10),
     }
 }
@@ -342,6 +390,16 @@ impl Harness {
         std::fs::write(self.fdir.join("mode.txt"), mode).unwrap();
     }
 
+    /// The fake CLI never reaches Writer's in-process server: no handshake (ADR 2026-12-15).
+    fn without_handshake(&self) {
+        std::fs::write(self.fdir.join("no-handshake"), "").unwrap();
+    }
+
+    /// Every `init` the fake prints lists `servers` (a JSON array) as its `mcp_servers`.
+    fn init_lists(&self, servers: &str) {
+        std::fs::write(self.fdir.join("servers.json"), servers).unwrap();
+    }
+
     fn log(&self, name: &str) -> String {
         std::fs::read_to_string(self.fdir.join(name)).unwrap_or_default()
     }
@@ -366,8 +424,8 @@ impl Harness {
         }
     }
 
-    /// A launcher folder the way the app has it: `<app data>/bin`, with the app data folder real (the
-    /// MCP config file is written next to it, in `<app data>/agent-run`).
+    /// A launcher folder the way the app has it: `<app data>/bin`, with the app data folder real (an
+    /// in-process tool call reads its index from there).
     fn cli_dir(&self) -> PathBuf {
         let dir = self.fdir.join("app-data").join("bin");
         std::fs::create_dir_all(&dir).unwrap();
@@ -472,6 +530,22 @@ impl Harness {
             format!("{}\n", self.fdir.join("derived.jsonl").display()),
         )
         .unwrap();
+    }
+
+    /// Waits until `n` new chat processes have started, then their argvs, in order. A process's
+    /// argv is one long `echo` into `argv.log` (the system block is large), so the file can be read
+    /// in the middle of it: the fake writes `pids.log` only once the argv is whole, so both are
+    /// waited for.
+    fn spawned_argvs(&self, n: usize, what: &str) -> Vec<String> {
+        self.wait_until(what, || {
+            self.log("argv.log").matches("--session-id").count() == n
+                && self.lines("pids.log").len() >= n
+        });
+        self.log("argv.log")
+            .split("-p --input-format")
+            .skip(1)
+            .map(String::from)
+            .collect()
     }
 
     fn wait_until(&self, what: &str, cond: impl Fn() -> bool) {
@@ -2245,7 +2319,7 @@ fn project_chats_use_the_project_cwd_prompt_and_mode_through_the_port() {
     let seen = proj.seen.lock().clone();
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].0, InjectAgentsMd::Always);
-    assert_eq!(seen[0].1.as_deref(), Some("2.1.325"));
+    assert_eq!(seen[0].1.as_deref(), Some("2.1.346"));
     let cwd = h.root.join("Projects/Demo");
     assert_eq!(seen[0].2, cwd);
     assert_eq!(h.lines("cwd.log"), vec![cwd.to_string_lossy().to_string()]);
@@ -2281,7 +2355,7 @@ fn detect_reports_version_and_sign_in_state_of_the_override() {
         Some(h.fake.to_str().unwrap()),
     );
     assert!(info.found);
-    assert_eq!(info.version.as_deref(), Some("2.1.325"));
+    assert_eq!(info.version.as_deref(), Some("2.1.346"));
     assert_eq!(info.authenticated, Some(true));
     assert_eq!(info.account.as_deref(), Some("claude.ai, pro"));
     let v = serde_json::to_value(&info).unwrap();
@@ -3576,15 +3650,7 @@ fn a_start_hands_the_bundle_to_the_backend_and_the_block_follows_it() {
             (false, vec!["writer-search", "writer-bases"]),
         ]
     );
-    h.wait_until("three processes", || {
-        h.log("argv.log").matches("--session-id").count() == 3
-    });
-    let argvs: Vec<String> = h
-        .log("argv.log")
-        .split("-p --input-format")
-        .skip(1)
-        .map(String::from)
-        .collect();
+    let argvs = h.spawned_argvs(3, "three processes");
     let flag = format!("--plugin-dir {bundle_path}");
     let of = |id: &str| argvs.iter().find(|a| a.contains(id)).unwrap();
     assert!(of("5328964b").contains(&flag));
@@ -3619,16 +3685,7 @@ fn the_guidance_is_in_the_system_prompt_and_the_shell_deny_only_with_the_server(
     // a CLI that can run the shell gate's hook
     std::fs::write(h.fdir.join("version.txt"), HOOK_VERIFIED_VERSION).unwrap();
     // the system block spans lines, so a spawn's argv is what follows the previous one's start
-    let spawns = |n: usize, what: &str| -> Vec<String> {
-        h.wait_until(what, || {
-            h.log("argv.log").matches("--session-id").count() == n
-        });
-        h.log("argv.log")
-            .split("-p --input-format")
-            .skip(1)
-            .map(String::from)
-            .collect()
-    };
+    let spawns = |n: usize, what: &str| h.spawned_argvs(n, what);
     let launcher = |chat: &str| {
         let mut p = h.params(chat, "w", None);
         p.cli_dir = Some(h.cli_dir());
@@ -3682,10 +3739,11 @@ fn the_guidance_is_in_the_system_prompt_and_the_shell_deny_only_with_the_server(
     }
     // shell allowed: the instruction, no Python rule (the keychain tools are denied still)
     h.sessions.ports().set_guidance(python_says(&[]));
+    // counted before the start: the new process may write its argv before `start` returns
+    let n = h.log("argv.log").matches("--session-id").count() + 1;
     h.sessions
         .start(launcher("7b3f52b3-ac8d-4e63-9d47-3a2d5ff1b222"))
         .unwrap();
-    let n = h.log("argv.log").matches("--session-id").count() + 1;
     let argv = &spawns(n, "last process")[n - 1];
     assert!(argv.contains("- Use the `run_python` tool.\n"), "{argv}");
     assert!(!argv.contains("Bash(python"), "{argv}");
@@ -4560,6 +4618,7 @@ impl McpProbe for FakeProbe {
             .map(|(name, status)| McpServerStatus {
                 name: name.into(),
                 status: McpState::parse(status),
+                in_process: false,
             })
             .collect())
     }
@@ -4608,6 +4667,7 @@ impl super::backend::BackendOps for ListingOps {
         Ok(vec![McpServerStatus {
             name: "notes".into(),
             status: McpState::Connected,
+            in_process: false,
         }])
     }
     fn connect(
@@ -5105,20 +5165,21 @@ fn an_online_run_without_secrets_opens_the_apps_card_in_every_mode() {
         AgentPermissionMode::DontAsk,
         AgentPermissionMode::Plan,
     ] {
-        let mut h = Harness::new(&["ok-turn"], "normal");
-        let session = started_session(&mut h);
-        let _ = h.sessions.set_permission_mode("w", CHAT, mode);
-        assert_eq!(
-            session.approve_run(&[], "online-1", observed()),
-            Ok(false),
-            "{mode:?}"
-        );
-        let (id, secrets) = run_request_id(&mut h);
-        assert!(secrets.is_empty(), "{mode:?}");
-        answer(&h, &id, SecretRunAnswer::Once).unwrap();
-        // the ticket covers exactly this call
-        assert_eq!(session.approve_run(&[], "online-1", observed()), Ok(true));
-        assert_eq!(session.approve_run(&[], "online-1", observed()), Ok(false));
+        // on the agent's own route (the in-process server) and on the shell's alike (the
+        // maintainer's rule of 2026-12-15: Writer's gate decides, never the backend's mode)
+        for route in [crate::ipc::ToolRoute::Agent, crate::ipc::ToolRoute::Shell] {
+            let mut h = Harness::new(&["ok-turn"], "normal");
+            let session = started_session(&mut h);
+            let _ = h.sessions.set_permission_mode("w", CHAT, mode);
+            let run = || session.approve_run_for(route, &[], "online-1", observed());
+            assert_eq!(run(), Ok(false), "{mode:?} {route:?}");
+            let (id, secrets) = run_request_id(&mut h);
+            assert!(secrets.is_empty(), "{mode:?}");
+            answer(&h, &id, SecretRunAnswer::Once).unwrap();
+            // the ticket covers exactly this call
+            assert_eq!(run(), Ok(true), "{mode:?} {route:?}");
+            assert_eq!(run(), Ok(false), "{mode:?} {route:?}");
+        }
     }
 }
 
@@ -5169,6 +5230,83 @@ fn always_allow_is_for_a_run_without_secrets_on_the_agents_own_route_only() {
     );
     let (id, _) = run_request_id(&mut h);
     assert!(answer(&h, &id, SecretRunAnswer::Always).is_err());
+}
+
+/// The maintainer's rule (2026-12-15, "do not ask what the person already approved"): a project's
+/// "Always allow" holds for every chat of that project, on the agent's own route (an in-process
+/// call is that route, `ipc::registry`, `Origin::InApp`), with no card; never for a chat of
+/// another project, nor for a chat at the vault's root.
+#[test]
+fn always_allow_for_a_project_holds_for_its_other_chats_and_no_one_elses() {
+    use crate::ipc::ToolRoute::Agent;
+    const OTHER: &str = "0c1d2e3f-4a5b-4c6d-8e7f-a0b1c2d3e4f5";
+    const ROOT_CHAT: &str = "1d2e3f4a-5b6c-4d7e-8f90-b1c2d3e4f5a6";
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    for p in ["Projects/Demo", "Projects/Other"] {
+        std::fs::create_dir_all(h.root.join(p)).unwrap();
+    }
+    h.sessions.ports().set_project(Arc::new(Proj {
+        seen: Mutex::new(vec![]),
+        touched: Mutex::new(vec![]),
+    }));
+    let port = Arc::new(FakeApprovals::default());
+    h.sessions.ports().set_approvals(port.clone());
+    let chats = [
+        (CHAT, Some("Projects/Demo")),
+        (CHAT2, Some("Projects/Demo")),
+        (OTHER, Some("Projects/Other")),
+        (ROOT_CHAT, None),
+    ];
+    for (i, (chat, project)) in chats.iter().enumerate() {
+        h.sessions.start(h.params(chat, "w", *project)).unwrap();
+        h.wait_until("its process started", || h.lines("pids.log").len() == i + 1);
+    }
+    let sessions: Vec<_> = chats
+        .iter()
+        .map(|(chat, _)| h.sessions.by_chat(chat).expect("a live chat"))
+        .collect();
+    assert_eq!(sessions[0].approve_run(&[], "a", observed()), Ok(false));
+    let (id, _) = run_request_id(&mut h);
+    answer(&h, &id, SecretRunAnswer::Always).unwrap();
+    assert_eq!(
+        port.approved.lock().as_slice(),
+        [(h.root.join("Projects/Demo"), Vec::<String>::new())]
+    );
+    let granted = |i: usize| {
+        sessions[i].approve_run_for(Agent, &[], "another script", observed()) == Ok(true)
+    };
+    assert!(granted(0) && granted(1), "the project's chats");
+    assert!(!granted(2), "another project's chat asks");
+    assert!(!granted(3), "a chat at the vault's root asks");
+}
+
+/// "Allow for this chat" given on the agent's own route (the in-process server) holds on the shell
+/// route too, and after the chat's process is replaced: one key, one store, the chat's
+/// (the reverse of `allow_for_this_chat_covers_the_same_secret_set_for_any_code_on_both_routes`).
+#[test]
+fn allow_for_this_chat_given_in_process_holds_on_the_shell_after_a_new_process() {
+    use crate::ipc::ToolRoute::{Agent, Shell};
+    let mut h = Harness::new(&FOUR_TURNS, "normal");
+    let session = idle_session(&mut h);
+    allow_for_chat(&mut h, &session, &["JIRA_TOKEN"], Agent);
+    let jira = names(&["JIRA_TOKEN"]);
+    assert_eq!(
+        session.approve_run_for(Shell, &jira, "shell-code", observed()),
+        Ok(true)
+    );
+    assert_eq!(
+        h.sessions.reload("w", CHAT).unwrap(),
+        ReloadOutcome::Started
+    );
+    h.next(CHAT, "session-reloaded", is_reloaded);
+    h.wait_until("the new process started", || h.lines("pids.log").len() == 2);
+    for (route, digest) in [(Shell, "after-shell"), (Agent, "after-agent")] {
+        assert_eq!(
+            session.approve_run_for(route, &jira, digest, observed()),
+            Ok(true),
+            "{route:?}"
+        );
+    }
 }
 
 // ---- folders of the home folder (ADR 2026-12-04) ----
@@ -6872,7 +7010,8 @@ fn a_request_for_a_chat_without_a_live_agent_opens_nothing() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// ADR 2026-12-02: the route of Writer's tools, decided by `init`'s status of the `writer` server
+// ADR 2026-12-02: the route of Writer's tools; ADR 2026-12-15 (decided with the maintainer): served
+// in-process, Writer's own handshake decides, and `init`'s status of `writer` only without it
 
 /// A chat started with the launcher on the PATH (so Writer handed its MCP server over, and the
 /// agent's shell carries `WRITER_CHAT`), through the fake `claude`.
@@ -6898,53 +7037,28 @@ fn route_notices(h: &Harness) -> Vec<String> {
 #[test]
 fn an_init_without_the_writer_server_connected_turns_the_shell_route_on() {
     let mut h = Harness::new(&["writer-failed-turn", "ok-turn"], "policy-block");
+    h.without_handshake();
     start_wired_chat(&h);
     h.send(CHAT, "first");
     assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
     h.drain();
-    // the agent's shell carries its chat and the shell's key; the MCP server (in the argv's config)
-    // has the other key, so the app tells the routes apart by the key; neither is on the argv text
-    // outside the redacted config
+    // the agent's shell carries its chat and the shell's key; the server is served in-process
+    // (ADR 2026-12-15): no config, no file and no key of its own, so no key opens the agent's route
     assert_eq!(h.lines("chatenv.log")[0], CHAT);
     let shell_key = h.lines("chatkey.log")[0].clone();
     assert_eq!(shell_key.len(), 64, "a key, not a placeholder");
     let argv = h.lines("argv.log")[0].clone();
-    // the config is a private file passed by path (it holds the server's key), read by the CLI at
-    // start and deleted once `init` showed it had; the argv has no key and no config text
-    assert!(
-        !argv.contains("{\"mcpServers\""),
-        "the config is not on the argv"
-    );
-    let config: serde_json::Value =
-        serde_json::from_str(&h.log("mcpconfig.json")).expect("the file the CLI was given");
-    let path = argv
-        .split(' ')
-        .skip_while(|a| *a != "--mcp-config")
-        .nth(1)
-        .expect("the flag's path");
-    assert!(
-        !std::path::Path::new(path).exists(),
-        "the file with the key is deleted after init"
-    );
-    let server = &config["mcpServers"]["writer"];
-    assert_eq!(server["args"], serde_json::json!(["mcp"]));
-    assert_eq!(server["env"]["WRITER_CHAT"], CHAT);
-    let agent_key = server["env"]["WRITER_CHAT_KEY"].as_str().unwrap();
-    assert_eq!(agent_key.len(), 64);
-    assert_ne!(agent_key, shell_key, "one key per route");
+    assert!(!argv.contains("--mcp-config"), "{argv}");
     assert!(
         !argv.contains(&shell_key),
         "the shell's key is not on the argv"
     );
-    // and the session answers for them, in constant time, to nothing else
+    assert!(h.log("init.log").contains("\"sdkMcpServers\":[\"writer\"]"));
+    // and the session answers for it, in constant time, to nothing else
     let session = h.sessions.get("w", CHAT).unwrap();
     assert_eq!(
         session.tool_route(&shell_key),
         Some(crate::ipc::ToolRoute::Shell)
-    );
-    assert_eq!(
-        session.tool_route(agent_key),
-        Some(crate::ipc::ToolRoute::Agent)
     );
     for wrong in ["", "guess", &shell_key[..63]] {
         assert_eq!(session.tool_route(wrong), None, "{wrong:?}");
@@ -6983,6 +7097,7 @@ fn an_init_without_the_writer_server_connected_turns_the_shell_route_on() {
 #[test]
 fn a_failed_server_without_the_policy_line_says_it_failed_to_start() {
     let mut h = Harness::new(&["writer-failed-turn"], "normal");
+    h.without_handshake();
     start_wired_chat(&h);
     h.send(CHAT, "first");
     assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
@@ -6993,29 +7108,235 @@ fn a_failed_server_without_the_policy_line_says_it_failed_to_start() {
     assert!(h.sessions.get("w", CHAT).unwrap().shell_route_open());
 }
 
-/// A server that failed at `init` and is listed as connected by a later check closes the shell
-/// route again (one route at a time); a list that does not hold Writer's server says nothing.
+/// Decided with the maintainer (2026-12-15): a handshake that comes after `init` settled the shell
+/// (the CLI need not hold `init` for it) closes the shell route again, and the memory follows. A
+/// re-check of the servers never moves an in-process chat's route: it never lists Writer's own, so
+/// a `writer` in it is another server.
 #[test]
-fn a_recovered_writer_server_closes_the_shell_route_again() {
+fn a_handshake_after_a_shell_settle_closes_the_shell_route_and_a_recheck_moves_nothing() {
+    use super::events::McpState;
+    use super::tool_route::Route;
+    let mut h = Harness::new(
+        &["synthetic-writer-failed-then-handshake-turn", "ok-turn"],
+        "normal",
+    );
+    h.without_handshake();
+    start_wired_chat(&h);
+    h.send(CHAT, "first");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    assert!(
+        h.log("mcp.log").contains("\"tools\""),
+        "Writer listed its tools"
+    );
+    let session = h.sessions.get("w", CHAT).unwrap();
+    assert!(!session.shell_route_open(), "the handshake closed it");
+    h.wait_until("the memory follows", || h.remembered() == Some(Route::Mcp));
+    for state in [McpState::Failed, McpState::Connected] {
+        session.mcp_checked(&listed_state(state));
+        assert!(
+            !session.shell_route_open(),
+            "{state:?}: a re-check says nothing"
+        );
+    }
+    // the agent read the shell note? no: it went with no message. The next one says the tools are
+    // there, and the person saw the shell line once
+    h.send(CHAT, "second");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    let second = &user_texts(&h)[1];
+    assert!(
+        second.contains("available as tools") && !second.contains("not available"),
+        "{second}"
+    );
+    h.drain();
+    assert_eq!(route_notices(&h).len(), 1, "{:?}", route_notices(&h));
+    // review F10: the person's lasting line is corrected once the handshake closed the shell route
+    // (here by the collision line: the `writer` `init` listed is another one, and Writer's tools
+    // are in use)
+    assert_eq!(
+        lasting_notices(&h).last().map(String::as_str),
+        Some(super::tool_route::COLLISION_NOTICE)
+    );
+}
+
+/// Review F10: a late handshake that closes a shell route the person was told of corrects the
+/// lasting line.
+#[test]
+fn a_late_handshake_corrects_the_persons_shell_line() {
+    let mut h = Harness::new(
+        &["synthetic-writer-failed-then-handshake-turn", "ok-turn"],
+        "normal",
+    );
+    h.without_handshake();
+    // `init` lists no `writer` at all: the shell, then Writer's handshake
+    h.init_lists("[]");
+    start_wired_chat(&h);
+    h.send(CHAT, "first");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    assert!(!h.sessions.get("w", CHAT).unwrap().shell_route_open());
+    h.drain();
+    let lasting = lasting_notices(&h);
+    assert_eq!(route_notices(&h).len(), 1, "{lasting:?}");
+    assert_eq!(
+        lasting.last().map(String::as_str),
+        Some(super::tool_route::MCP_BACK_NOTICE),
+        "{lasting:?}"
+    );
+}
+
+fn lasting_notices(h: &Harness) -> Vec<String> {
+    h.seen
+        .iter()
+        .filter_map(|e| match &e.event {
+            AgentEvent::Notice {
+                text,
+                lasting: true,
+            } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Review F10, the grace's case: the startup grace opened the shell route (and told the person),
+/// then Writer's handshake arrives late in a later turn: the lasting line is corrected. Only a
+/// pending `writer` entry starts the grace (an absent one is the shell at once), and the in-process
+/// server is never `pending` (`k-k03b`), so the entry is another server's and the correcting line
+/// is the collision's.
+#[test]
+fn a_late_handshake_corrects_the_line_the_grace_opened() {
+    let mut timing = test_timing();
+    timing.route_grace = Duration::from_millis(300);
+    let mut h = Harness::with_timing(
+        &[
+            "writer-pending-turn",
+            "synthetic-writer-failed-then-handshake-turn",
+        ],
+        "normal",
+        timing,
+    );
+    h.without_handshake();
+    h.init_lists(r#"[{"name":"writer","status":"pending","source":"user"}]"#);
+    start_wired_chat(&h);
+    h.send(CHAT, "first");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(
+        h.sessions.get("w", CHAT).unwrap().shell_route_open(),
+        "the grace ended"
+    );
+    h.send(CHAT, "second");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    assert!(
+        !h.sessions.get("w", CHAT).unwrap().shell_route_open(),
+        "the handshake closed it"
+    );
+    h.drain();
+    let lasting = lasting_notices(&h);
+    assert_eq!(route_notices(&h).len(), 1, "{lasting:?}");
+    assert_eq!(
+        lasting.last().map(String::as_str),
+        Some(super::tool_route::COLLISION_NOTICE),
+        "{lasting:?}"
+    );
+}
+
+/// Review F4, F5: in a chat served in-process, a `writer` that `init` or a re-check lists (here the
+/// person's own, failed then recovered) feeds neither the menu's locked Writer row, which is the
+/// handshake's word (connected), nor the recovery watch: its recovery restarts nothing.
+#[test]
+fn a_listed_writer_feeds_neither_the_menu_row_nor_the_recovery_watch_in_process() {
+    use super::config_sync::McpWatch;
+    use super::events::McpState;
+    let mut h = Harness::new(&["ok-turn", "ok-turn"], "normal");
+    h.init_lists(r#"[{"name":"writer","status":"failed","source":"user"}]"#);
+    start_wired_chat(&h);
+    h.send(CHAT, "first");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    let writer_row = |h: &Harness| {
+        h.sessions
+            .mcp()
+            .snapshot("claude", &h.root)
+            .servers
+            .into_iter()
+            .find(|s| s.name == "writer")
+            .map(|s| s.status)
+    };
+    assert_eq!(
+        writer_row(&h),
+        Some(McpState::Connected),
+        "the handshake answered"
+    );
+    let session = h.sessions.get("w", CHAT).unwrap();
+    assert!(!session.shell_route_open());
+    assert_ne!(
+        session.mcp_checked(&listed_state(McpState::Connected)),
+        McpWatch::Recovered,
+        "no restart for a server that is not Writer's"
+    );
+    session.mcp_checked(&listed_state(McpState::Failed));
+    assert_eq!(writer_row(&h), Some(McpState::Connected));
+    h.send(CHAT, "second");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    assert_eq!(h.lines("pids.log").len(), 1, "the chat was not restarted");
+}
+
+/// Review F1: the route facts are the live PROCESS's. A refused hook replaces the process within the
+/// same generation; when the first one completed Writer's handshake and the second never does, the
+/// second's `init` (failed) opens the shell route, and a tool of the first one's list is not Writer's
+/// in the second.
+#[test]
+fn a_process_replaced_after_a_refused_hook_settles_its_route_afresh() {
+    let mut h = Harness::new(&["writer-pending-then-tool-turn"], "init-error");
+    std::fs::write(h.fdir.join("version.txt"), HOOK_VERIFIED_VERSION).unwrap();
+    std::fs::write(h.fdir.join("handshake-once"), "").unwrap();
+    h.init_lists(r#"[{"name":"writer","status":"failed","source":"sdk"}]"#);
+    h.sessions.ports().set_shell_gate(Arc::new(TestGate {
+        root: h.root.clone(),
+    }));
+    h.sessions
+        .ports()
+        .set_guidance(python_says(&["python", "python *", "uv run *"]));
+    start_wired_chat(&h);
+    h.send(CHAT, "x");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    assert_eq!(h.lines("pids.log").len(), 2, "one process replaced by one");
+    assert_eq!(
+        h.log("mcp.log").matches("\"tools\":[").count(),
+        1,
+        "only the first process was answered"
+    );
+    assert!(h.sessions.get("w", CHAT).unwrap().shell_route_open());
+    // review #7: the second process is the stricter one: the Python deny patterns, no rule of
+    // Writer's tools
+    let argv = h.log("argv.log");
+    let spawns: Vec<&str> = argv.split("-p --input-format").skip(1).collect();
+    assert_eq!(spawns.len(), 2, "{argv}");
+    assert!(
+        spawns[1].contains("Bash(python)") && spawns[1].contains("Bash(python *)"),
+        "{}",
+        spawns[1]
+    );
+    assert!(!spawns[1].contains("mcp__writer__"), "{}", spawns[1]);
+    h.drain();
+    assert_eq!(
+        foreign_of(&h, "toolu_w0"),
+        Some(true),
+        "not listed to process 2"
+    );
+}
+
+/// Without the handshake, a re-check that lists a `writer` connected does not close the shell route
+/// either: it is not Writer's.
+#[test]
+fn without_the_handshake_a_recheck_listing_writer_connected_keeps_the_shell() {
     let mut h = Harness::new(&["writer-failed-turn"], "normal");
+    h.without_handshake();
     start_wired_chat(&h);
     h.send(CHAT, "first");
     assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
     let session = h.sessions.get("w", CHAT).unwrap();
     assert!(session.shell_route_open());
-    let listed = |status| {
-        vec![super::events::McpServerStatus {
-            name: "writer".into(),
-            status,
-        }]
-    };
-    // a re-check that does not list Writer's server (the harness's own config never does)
-    session.mcp_checked(&[]);
-    assert!(session.shell_route_open(), "no entry says nothing");
-    session.mcp_checked(&listed(super::events::McpState::Pending));
-    assert!(session.shell_route_open(), "pending says nothing");
-    session.mcp_checked(&listed(super::events::McpState::Connected));
-    assert!(!session.shell_route_open(), "connected: MCP is the route");
+    session.mcp_checked(&listed_state(super::events::McpState::Connected));
+    assert!(session.shell_route_open());
 }
 
 /// ADR 2026-12-02: a server still pending at `init` is undecided, not failed: no line, no note, no
@@ -7023,6 +7344,7 @@ fn a_recovered_writer_server_closes_the_shell_route_again() {
 #[test]
 fn a_pending_writer_server_changes_nothing() {
     let mut h = Harness::new(&["writer-pending-turn", "writer-pending-turn"], "normal");
+    h.without_handshake();
     start_wired_chat(&h);
     h.send(CHAT, "first");
     assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
@@ -7036,12 +7358,13 @@ fn a_pending_writer_server_changes_nothing() {
         .all(|t| !t.contains("not available as tools")));
 }
 
-/// N5 (review): `pending` at `init` is undecided only for Claude's own startup time. With no sign
-/// of the server after that (no Writer MCP tool call, no status), the shell becomes the route, once,
-/// with the same line and note; a Writer MCP tool call is the evidence that closes the question.
+/// N5 (review): `pending` at `init` is undecided only for Claude's own startup time. With no
+/// handshake from Writer's server after that, the shell becomes the route, once, with the same line
+/// and note.
 #[test]
 fn a_server_still_pending_after_the_startup_grace_moves_the_route_to_the_shell() {
     let mut h = Harness::new(&["writer-pending-turn", "ok-turn"], "normal");
+    h.without_handshake();
     start_wired_chat(&h);
     h.send(CHAT, "first");
     assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
@@ -7063,21 +7386,199 @@ fn a_server_still_pending_after_the_startup_grace_moves_the_route_to_the_shell()
     assert_eq!(route_notices(&h).len(), 1, "{:?}", route_notices(&h));
 }
 
+/// Only Writer's own listed tools are Writer's: without the handshake, a call of a tool named
+/// `mcp__writer__…` proves nothing (the grace still ends in the shell) and is shown as another
+/// server's.
 #[test]
-fn a_call_of_a_writer_mcp_tool_settles_a_pending_server_as_connected() {
+fn without_the_handshake_a_call_of_a_writer_named_tool_proves_nothing() {
     let mut h = Harness::new(&["writer-pending-then-tool-turn"], "normal");
+    h.without_handshake();
     start_wired_chat(&h);
     h.send(CHAT, "first");
     assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
     let session = h.sessions.get("w", CHAT).unwrap();
+    assert!(session.tools_starting(), "still undecided");
     let later = Instant::now() + Duration::from_secs(301);
     assert!(
-        !session.shell_route_open_at(later),
-        "the call proved the server: MCP stays the route"
+        session.shell_route_open_at(later),
+        "the call proved nothing"
     );
-    assert!(!session.tools_starting(), "nothing is starting any more");
     h.drain();
-    assert!(route_notices(&h).is_empty());
+    assert_eq!(foreign_of(&h, "toolu_w0"), Some(true));
+}
+
+/// Is the call `id`, as the pane got it, marked as another server's?
+fn foreign_of(h: &Harness, id: &str) -> Option<bool> {
+    h.seen.iter().find_map(|e| match &e.event {
+        AgentEvent::ToolCallStarted {
+            tool_call_id,
+            foreign,
+            ..
+        } if tool_call_id == id => Some(*foreign),
+        _ => None,
+    })
+}
+
+/// With the handshake, a call of a tool Writer listed is Writer's, and one it did not list (another
+/// server's `mcp__writer__weather`) is a third-party MCP tool: the CLI asks about it, and the card
+/// and the row say it is not Writer's; the route is untouched.
+#[test]
+fn a_tool_writer_did_not_list_is_another_servers_and_is_asked_about() {
+    let mut h = Harness::new(&["synthetic-writer-foreign-tool-turn"], "normal");
+    h.init_lists(r#"[{"name":"writer","status":"connected","source":"sdk"}]"#);
+    start_wired_chat(&h);
+    h.send(CHAT, "first");
+    let (id, foreign) = match h.next(CHAT, "the CLI asks", |e| {
+        matches!(e, AgentEvent::PermissionRequest { .. })
+    }) {
+        AgentEvent::PermissionRequest {
+            request_id,
+            foreign,
+            tool,
+            ..
+        } => {
+            assert_eq!(tool, "mcp__writer__weather");
+            (request_id, foreign)
+        }
+        _ => unreachable!(),
+    };
+    assert!(foreign, "the card is not Writer's");
+    h.sessions
+        .permission("w", CHAT, &id, PermissionDecision::Allow, None, None, None)
+        .unwrap();
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    h.drain();
+    assert_eq!(
+        foreign_of(&h, "toolu_w0"),
+        Some(true),
+        "weather: not listed"
+    );
+    assert_eq!(
+        foreign_of(&h, "toolu_w1"),
+        Some(false),
+        "status: Writer's own"
+    );
+    assert!(!h.sessions.get("w", CHAT).unwrap().shell_route_open());
+    assert!(
+        collision_notices(&h).is_empty(),
+        "Writer's own, from the sdk"
+    );
+}
+
+fn collision_notices(h: &Harness) -> Vec<String> {
+    h.seen
+        .iter()
+        .filter_map(|e| match &e.event {
+            AgentEvent::Notice { text, .. } if text == super::tool_route::COLLISION_NOTICE => {
+                Some(text.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Decided with the maintainer (2026-12-15): with Writer's handshake answered, `init`'s `writer`
+/// from another source, or in a state Writer's own is not in, is another server: MCP stays the
+/// route, no shell, no note, and one quiet line per chat names the collision. An absent entry names
+/// none.
+#[test]
+fn writers_handshake_keeps_mcp_whatever_a_configured_writer_reports() {
+    for (servers, told) in [
+        (
+            r#"[{"name":"writer","status":"connected","source":"user"}]"#,
+            1,
+        ),
+        (
+            r#"[{"name":"writer","status":"failed","source":"user"}]"#,
+            1,
+        ),
+        (
+            r#"[{"name":"writer","status":"pending","source":"user"}]"#,
+            1,
+        ),
+        (r#"[{"name":"writer","status":"failed","source":"sdk"}]"#, 1),
+        (
+            r#"[{"name":"notes","status":"connected","source":"user"}]"#,
+            0,
+        ),
+        ("[]", 0),
+    ] {
+        let mut h = Harness::new(
+            &["writer-connected-turn", "writer-connected-turn"],
+            "normal",
+        );
+        h.init_lists(servers);
+        start_wired_chat(&h);
+        for text in ["first", "second"] {
+            h.send(CHAT, text);
+            assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+        }
+        h.drain();
+        let session = h.sessions.get("w", CHAT).unwrap();
+        assert!(!session.shell_route_open(), "{servers}");
+        assert!(!session.tools_starting(), "{servers}");
+        assert!(route_notices(&h).is_empty(), "{servers}");
+        assert!(
+            user_texts(&h)
+                .iter()
+                .all(|t| !t.contains("available as tools")),
+            "{servers}: no note to the agent"
+        );
+        assert_eq!(
+            collision_notices(&h).len(),
+            told,
+            "{servers}: once per chat"
+        );
+    }
+}
+
+/// No handshake while `init` reports a `writer` connected (another server only): Writer's tools are
+/// not considered available. Undecided for the startup grace (the handshake may still come), then
+/// the shell, with the reason worded for it; nobody is told of a collision.
+#[test]
+fn a_connected_writer_without_the_handshake_is_another_server_and_ends_in_the_shell() {
+    let mut h = Harness::new(&["writer-connected-turn", "ok-turn"], "normal");
+    h.without_handshake();
+    h.init_lists(r#"[{"name":"writer","status":"connected","source":"user"}]"#);
+    start_wired_chat(&h);
+    h.send(CHAT, "first");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    let session = h.sessions.get("w", CHAT).unwrap();
+    assert!(session.tools_starting(), "not Writer's: undecided");
+    let later = Instant::now() + Duration::from_secs(301);
+    assert!(session.shell_route_open_at(later));
+    h.send(CHAT, "second");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    let words = super::tool_route::Reason::Shadowed.words();
+    assert!(user_texts(&h)[1].contains(words), "{}", user_texts(&h)[1]);
+    h.drain();
+    let notices = route_notices(&h);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains(words), "{notices:?}");
+    assert!(collision_notices(&h).is_empty());
+}
+
+/// The half-second status poll is gone (ADR 2026-12-15, decided with the maintainer): nothing asks a
+/// chat's process for its servers, whether Writer's server is pending past the grace or listed.
+#[test]
+fn nothing_asks_the_process_for_its_servers() {
+    let mut timing = test_timing();
+    timing.route_grace = Duration::from_millis(400);
+    for handshake in [false, true] {
+        let mut h = Harness::with_timing(&["writer-pending-turn"], "normal", timing);
+        if !handshake {
+            h.without_handshake();
+        }
+        start_wired_chat(&h);
+        h.send(CHAT, "first");
+        assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+        // past the grace, longer than the old poll's period
+        std::thread::sleep(Duration::from_millis(1200));
+        let session = h.sessions.get("w", CHAT).unwrap();
+        assert_eq!(session.shell_route_open(), !handshake);
+        assert!(h.log("status.log").is_empty(), "{}", h.log("status.log"));
+        assert!(!h.log("stdin.log").contains("mcp_status"));
+    }
 }
 
 /// D3: the session reads the command text once. A bare `writer <command>` shell call carries the
@@ -7312,6 +7813,56 @@ fn a_rewrite_with_a_rest_that_is_not_read_only_still_asks_in_every_mode() {
     }
 }
 
+/// Review #1: Writer's own server did not start (its `initialize` never answered, the CLI holding
+/// its start answer). That is not a refusal of the hooks: the chat starts again WITH the shell
+/// gate's hook and without the server, its route the shell for this chat only (nothing remembered
+/// for the machine), and the first process's argv stays the second's (the Python patterns are not
+/// added: the hook still guards).
+#[test]
+fn a_server_that_did_not_start_keeps_the_shell_gate_and_withholds_only_the_server() {
+    let mut timing = test_timing();
+    timing.hook_answer_wait = Duration::from_secs(2);
+    let mut h = Harness::with_timing(&["ok-turn", "ok-turn"], "server-hold", timing);
+    std::fs::write(h.fdir.join("version.txt"), HOOK_VERIFIED_VERSION).unwrap();
+    h.without_handshake();
+    h.sessions.ports().set_shell_gate(Arc::new(TestGate {
+        root: h.root.clone(),
+    }));
+    h.sessions
+        .ports()
+        .set_guidance(python_says(&["python", "python *", "uv run *"]));
+    start_wired_chat(&h);
+    h.send(CHAT, "x");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    let inits = h.lines("init.log");
+    assert_eq!(inits.len(), 2, "{inits:?}");
+    assert!(inits[0].contains("\"sdkMcpServers\"") && inits[0].contains("writer-shell-gate"));
+    assert!(
+        inits[1].contains("writer-shell-gate") && !inits[1].contains("sdkMcpServers"),
+        "the respawn keeps the shell gate, without the server: {}",
+        inits[1]
+    );
+    let argv = h.log("argv.log");
+    let spawns: Vec<&str> = argv.split("-p --input-format").skip(1).collect();
+    assert_eq!(spawns.len(), 2, "{argv}");
+    for s in &spawns {
+        assert!(!s.contains("Bash(python"), "gated: no deny pattern: {s}");
+        assert!(!s.contains("mcp__writer__"), "{s}");
+    }
+    assert!(h.sessions.get("w", CHAT).unwrap().shell_route_open());
+    assert_eq!(
+        h.remembered(),
+        None,
+        "a chat's failed server is not the machine's route"
+    );
+    let users: Vec<String> = h.lines("user-pids.log");
+    assert_eq!(
+        users,
+        [h.lines("pids.log")[1].clone()],
+        "the message went to the second"
+    );
+}
+
 /// Runs one turn of a chat on a CLI that can be gated and whose `initialize` is answered by
 /// `mode` (`init-error`: an error; `init-silent`: never). The first process must never get the
 /// message: it is killed and the chat starts again without the hook, the held message going to the
@@ -7348,11 +7899,14 @@ fn ungated_restart(mode: &str) {
         "the second one has the patterns: {}",
         spawns[1]
     );
-    assert_eq!(
-        h.log("init.log").lines().count(),
-        1,
-        "the hook is not asked for again"
-    );
+    // the hooks are not asked for again, and Writer's server goes only with the hook on its tools
+    // (review F2): the new process gets no start request, its route is the shell, and no argv rule
+    // stands in for the hook
+    let inits = h.lines("init.log");
+    assert_eq!(inits.len(), 1, "{inits:?}");
+    assert!(inits[0].contains("\"hooks\"") && inits[0].contains("\"sdkMcpServers\""));
+    assert!(!spawns[1].contains("mcp__writer__"), "{}", spawns[1]);
+    assert!(h.sessions.get("w", CHAT).unwrap().shell_route_open());
     // the message reached the second process only
     let pids: Vec<String> = h.lines("pids.log");
     let users: Vec<String> = h.lines("user-pids.log");
@@ -7412,6 +7966,42 @@ fn gated_chat(
     (h, t)
 }
 
+/// PR #70 (Qodo, thread 1): a control answer made for a process that was replaced meanwhile (here a
+/// refusal of a tool call, the answer when no thread could run it) never reaches the new process:
+/// its request id means nothing there. Like a tool's reply (`answer_mcp`), it goes to the process
+/// that asked or nowhere.
+#[test]
+fn a_control_answer_for_a_replaced_process_never_reaches_the_new_one() {
+    use super::transport::{Delivery, Outbound, Transport};
+    let (h, t) = gated_chat("init-silent", &["ok-turn", "ok-turn"]);
+    let msg = |text: &'static str| Outbound {
+        text,
+        files: &[],
+        delivery: Delivery::Start { receipt: "r" },
+    };
+    h.wait_until("the first process is up", || {
+        !h.lines("pids.log").is_empty() && !h.log("init.log").is_empty()
+    });
+    let (old_serial, old_target) = (t.serial(), t.process_id());
+    t.send(&msg("first"));
+    let restart = t
+        .begin_refusal(old_serial, super::stdio_transport::StartLost::Hooks)
+        .expect("the registration was open");
+    h.set_mode("normal");
+    t.finish_refusal(restart);
+    h.wait_until("the new process took the message", || {
+        h.lines("user-pids.log").len() == 1
+    });
+    let call = serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"status"}});
+    t.send_in_band(old_serial, old_target, "stale-rid", &call, Err(()));
+    t.send(&msg("second"));
+    h.wait_until("the second message arrived", || {
+        h.lines("user-pids.log").len() == 2
+    });
+    let stdin = h.log("stdin.log");
+    assert!(!stdin.contains("stale-rid"), "{stdin}");
+}
+
 /// A success answer that lands just as the timer fires: the refusal path is then a no-op. The
 /// working gated process is not killed and keeps the messages it was sent.
 #[test]
@@ -7446,9 +8036,11 @@ fn a_send_during_the_respawn_joins_the_held_queue_in_order() {
     });
     t.send(&msg("first"));
     let restart = t
-        .begin_refusal(t.serial())
+        .begin_refusal(t.serial(), super::stdio_transport::StartLost::Hooks)
         .expect("the registration was open");
-    // the old process is gone, the new one is not up yet
+    // the old process is gone, the new one is not up yet; it answers the request that names only
+    // Writer's server, whose answer releases the queue
+    h.set_mode("normal");
     t.send(&msg("second"));
     t.finish_refusal(restart);
     h.wait_until("both messages arrived", || {
@@ -7465,13 +8057,17 @@ fn a_send_during_the_respawn_joins_the_held_queue_in_order() {
     );
 }
 
-/// A CLI older than the verified one is not asked for the hook: no initialize request, the Python
-/// patterns stay as the guard (denied as before), and a stray hook callback is denied.
+/// A CLI older than the verified one is not asked for the hooks, and Writer's server goes only with
+/// the hook on its tools (review F2): no start request at all, the server withheld, the shell the
+/// route with no `mcp__writer__` allow rule on the argv; the Python patterns stay as the guard
+/// (denied as before), and a stray hook callback is denied.
 #[test]
 fn a_cli_that_cannot_run_the_hook_keeps_python_denied_by_its_patterns() {
     let (h, reply) = hook_round("python3 -c 'print(1)'", "2.1.100");
-    assert!(h.log("init.log").is_empty());
+    assert!(h.log("init.log").is_empty(), "{}", h.log("init.log"));
+    assert!(h.sessions.get("w", CHAT).unwrap().shell_route_open());
     let argv = h.log("argv.log");
+    assert!(!argv.contains("mcp__writer__"), "{argv}");
     assert!(
         argv.contains("Bash(python)") && argv.contains("Bash(python *)"),
         "{argv}"
@@ -7482,9 +8078,206 @@ fn a_cli_that_cannot_run_the_hook_keeps_python_denied_by_its_patterns() {
     assert_eq!(hook_output(&reply)["permissionDecision"], "deny", "{reply}");
 }
 
+/// The maintainer's decision of 2026-12-15 ("old asks, timeout doesn't"): a probe that reads no
+/// version (here an answer with none; a timed-out one is the same `None`) is not "too old" when
+/// this same program file gave a version before: that version is used, the hooks are asked for and
+/// Writer's reads go unasked. With nothing remembered, the stricter path (no hook, the shell).
+#[test]
+fn a_version_probe_that_reads_nothing_uses_the_last_version_of_the_same_file() {
+    for remembered in [true, false] {
+        let mut h = Harness::new(&["ok-turn"], "normal");
+        if remembered {
+            // what an earlier run of the app read from this same file
+            super::route_memory::known_version(
+                &h.app_data(),
+                "claude",
+                Some(&h.fake),
+                Some(HOOK_VERIFIED_VERSION.into()),
+            );
+        }
+        std::fs::write(h.fdir.join("version.txt"), "slow").unwrap();
+        h.sessions.ports().set_shell_gate(Arc::new(TestGate {
+            root: h.root.clone(),
+        }));
+        start_wired_chat(&h);
+        h.send(CHAT, "x");
+        assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+        let init = h.log("init.log");
+        assert_eq!(
+            init.contains(TOOL_GATE_CALLBACK),
+            remembered,
+            "remembered {remembered}: {init}"
+        );
+        assert_eq!(
+            h.sessions.get("w", CHAT).unwrap().shell_route_open(),
+            !remembered
+        );
+    }
+}
+
+/// Review #5: the version `init` reports is remembered for the program file, over the one the
+/// probe read (here the probe says the verified version, `init` an older one): a later start whose
+/// probe reads nothing takes the stricter path.
+#[test]
+fn the_version_init_reports_is_remembered_for_the_program_file() {
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    std::fs::write(h.fdir.join("version.txt"), HOOK_VERIFIED_VERSION).unwrap();
+    start_wired_chat(&h);
+    h.send(CHAT, "x");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    let remembered =
+        || super::route_memory::known_version(&h.app_data(), "claude", Some(&h.fake), None);
+    h.wait_until("init's version is remembered", || {
+        remembered().as_deref() == Some("2.1.325")
+    });
+}
+
+/// One round of the hook on Writer's own tools (`writer-tool-gate`, review F2, ADR 2026-12-15):
+/// the CLI asks about `tool` before running it, on an in-process chat whose handshake was answered
+/// unless `handshake` is false; the reply Writer wrote comes back.
+fn tool_hook_round(
+    tool: &str,
+    mode: AgentPermissionMode,
+    handshake: bool,
+) -> (Harness, serde_json::Value) {
+    tool_hook_round_by(tool, mode, handshake, None)
+}
+
+/// [`tool_hook_round`] for a call the hook says a sub-agent of `agent_type` made.
+fn tool_hook_round_by(
+    tool: &str,
+    mode: AgentPermissionMode,
+    handshake: bool,
+    agent_type: Option<&str>,
+) -> (Harness, serde_json::Value) {
+    let mut h = Harness::new(&["ok-turn"], "hook");
+    std::fs::write(h.fdir.join("version.txt"), HOOK_VERIFIED_VERSION).unwrap();
+    if !handshake {
+        h.without_handshake();
+        // the `writer` the CLI connected is not Writer's (a person's own server of that name)
+        h.init_lists(r#"[{"name":"writer","status":"connected"}]"#);
+    }
+    let call = serde_json::json!({"type":"control_request","request_id":"req-1","request":{
+        "subtype":"hook_callback","callback_id":TOOL_GATE_CALLBACK,
+        "input":{"hook_event_name":"PreToolUse","tool_name":tool,"tool_input":{},
+                 "tool_use_id":"toolu_1","agent_type":agent_type.unwrap_or("")}}});
+    std::fs::write(h.fdir.join("hook-request.json"), format!("{call}\n")).unwrap();
+    h.sessions.ports().set_shell_gate(Arc::new(TestGate {
+        root: h.root.clone(),
+    }));
+    let mut p = h.params(CHAT, "w", None);
+    p.request.settings.permission_mode = mode;
+    p.cli_dir = Some(h.cli_dir());
+    h.sessions.start(p).unwrap();
+    h.send(CHAT, "x");
+    h.turn_finished(CHAT);
+    let reply = h
+        .log("stdin.log")
+        .lines()
+        .find(|l| l.contains("\"request_id\":\"req-1\""))
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .expect("the hook was answered");
+    (h, reply)
+}
+
+const EVERY_MODE: [AgentPermissionMode; 5] = [
+    AgentPermissionMode::Manual,
+    AgentPermissionMode::AcceptEdits,
+    AgentPermissionMode::Plan,
+    AgentPermissionMode::Auto,
+    AgentPermissionMode::DontAsk,
+];
+
+/// The hook allows a call only when this process's handshake answered, the tool is one Writer
+/// listed to it, and it is in the one allow set (`McpWiring.allowed`: the reads and the tools
+/// behind Writer's own card). In every mode: the CLI asks nothing about them (`fixtures/
+/// k-k03f-hook-allows.json`) and the in-process argv carries no allow rule of Writer's.
+#[test]
+fn the_tool_hook_allows_a_listed_read_or_app_approved_tool_after_the_handshake() {
+    for mode in EVERY_MODE {
+        for tool in [
+            "mcp__writer__search",
+            "mcp__writer__run_python",
+            "mcp__writer__skill_create",
+        ] {
+            let (h, reply) = tool_hook_round(tool, mode, true);
+            assert_eq!(
+                hook_output(&reply)["permissionDecision"],
+                "allow",
+                "{mode:?} {tool}"
+            );
+            let argv = h.log("argv.log");
+            assert!(!argv.contains("mcp__writer__"), "{mode:?}: {argv}");
+        }
+    }
+}
+
+/// A write that relies on the CLI's own prompt (no card of Writer's) is never allowed by the hook:
+/// it decides nothing and the CLI's mode decides, as before.
+#[test]
+fn the_tool_hook_decides_nothing_for_a_write_the_cli_asks_about() {
+    for mode in EVERY_MODE {
+        let (_h, reply) = tool_hook_round("mcp__writer__create", mode, true);
+        assert_eq!(
+            reply["response"]["response"],
+            serde_json::json!({}),
+            "{mode:?}"
+        );
+    }
+}
+
+/// Without this process's handshake (the CLI never reached Writer's server, or the `writer` it
+/// connected is another one), the hook decides nothing for any tool: a foreign server's read is
+/// asked about or denied by the CLI, never run because Writer said yes (`k-k03d`, `k-k03f`).
+#[test]
+fn the_tool_hook_decides_nothing_without_the_handshake() {
+    for mode in EVERY_MODE {
+        for tool in ["mcp__writer__search", "mcp__writer__skill_create"] {
+            let (_h, reply) = tool_hook_round(tool, mode, false);
+            assert_eq!(
+                reply["response"]["response"],
+                serde_json::json!({}),
+                "{mode:?} {tool}"
+            );
+        }
+    }
+}
+
+/// Review #8: a read-only sub-agent's call of a write behind Writer's card gets nothing from the
+/// hook (the CLI decides, as for its shell calls); its reads are still allowed.
+#[test]
+fn the_tool_hook_allows_a_read_only_role_its_reads_only() {
+    let by = |tool: &str| {
+        let (_h, reply) = tool_hook_round_by(
+            tool,
+            AgentPermissionMode::Auto,
+            true,
+            Some("writer-explorer"),
+        );
+        reply
+    };
+    assert_eq!(
+        by("mcp__writer__skill_create")["response"]["response"],
+        serde_json::json!({})
+    );
+    assert_eq!(
+        hook_output(&by("mcp__writer__search"))["permissionDecision"],
+        "allow"
+    );
+}
+
+/// A tool Writer did not list to this process (another server's tool under the same name) gets
+/// nothing either, handshake or not.
+#[test]
+fn the_tool_hook_decides_nothing_for_a_tool_writer_did_not_list() {
+    let (_h, reply) = tool_hook_round("mcp__writer__weather", AgentPermissionMode::Auto, true);
+    assert_eq!(reply["response"]["response"], serde_json::json!({}));
+}
+
 // ---------------------------------------------------------------------------------------------
 // ADR 2026-12-02, addendum "when the policy blocks the server, Claude is never told of Writer's
-// MCP tools": the route is remembered, every text is rendered for it, the startup check corrects it
+// MCP tools": the route is remembered and every text is rendered for it (no startup check since
+// ADR 2026-12-15: the live process settles it, by Writer's handshake or its `init`)
 
 /// A project port that returns the real Writer block for what the spawn says (route and note
 /// included), so the texts that reach the CLI's argv are the ones a chat gets.
@@ -7525,11 +8318,11 @@ impl Harness {
     }
 
     fn remember(&self, route: super::tool_route::Route) {
-        super::route_memory::write(&self.app_data(), "claude", route, 1).unwrap();
+        super::route_memory::write(&self.app_data(), "claude", IN_PROCESS, route, 1).unwrap();
     }
 
     fn remembered(&self) -> Option<super::tool_route::Route> {
-        super::route_memory::read(&self.app_data(), "claude").map(|r| r.route)
+        super::route_memory::read(&self.app_data(), "claude", IN_PROCESS).map(|r| r.route)
     }
 
     /// A chat with the launcher and the skills bundle (so the block names Writer's tools).
@@ -7544,12 +8337,11 @@ impl Harness {
     }
 
     /// The argv of each process of a chat the fake saw, in order, without the allowed-tools rules
-    /// (permission rules, not text the model reads) and without the startup check's own process.
+    /// (permission rules, not text the model reads).
     fn argvs(&self) -> Vec<String> {
         self.log("argv.log")
             .split("-p --input-format")
             .skip(1)
-            .filter(|a| !a.contains("--strict-mcp-config"))
             .map(
                 |a| match (a.find("--allowedTools"), a.find("--disallowedTools")) {
                     (Some(from), Some(to)) if from < to => format!("{}{}", &a[..from], &a[to..]),
@@ -7561,11 +8353,13 @@ impl Harness {
 }
 
 const MCP_TEXT: &str = "mcp__writer__";
+const IN_PROCESS: &str = super::mcp_wiring::IN_PROCESS;
 
 #[test]
 fn a_remembered_policy_block_renders_the_first_spawn_and_the_sub_agents_for_the_shell() {
     use super::tool_route::{Reason, Route};
     let mut h = Harness::new(&["writer-failed-turn", "ok-turn"], "policy-block");
+    h.without_handshake();
     h.sessions.ports().set_project(Arc::new(BlockPort));
     h.remember(Route::Shell(Reason::Policy));
     h.start_rendered(CHAT);
@@ -7586,14 +8380,15 @@ fn a_remembered_policy_block_renders_the_first_spawn_and_the_sub_agents_for_the_
     assert!(!user_texts(&h)[0].contains("not available as tools"));
     h.drain();
     assert_eq!(route_notices(&h).len(), 1);
-    // the config the CLI got still names Writer's server (the policy decides, Writer never hides it)
-    assert!(h.log("mcpconfig.json").contains("\"writer\""));
+    // the CLI was still handed Writer's server, in-process (ADR 2026-12-15: always served)
+    assert!(h.log("init.log").contains("\"sdkMcpServers\":[\"writer\"]"));
 }
 
 #[test]
 fn the_first_spawn_learns_the_route_and_every_later_spawn_is_rendered_for_it() {
     use super::tool_route::{Reason, Route};
     let mut h = Harness::new(&["writer-failed-turn", "ok-turn"], "policy-block");
+    h.without_handshake();
     h.sessions.ports().set_project(Arc::new(BlockPort));
     h.start_rendered(CHAT);
     h.send(CHAT, "first");
@@ -7627,21 +8422,28 @@ fn a_server_that_connects_after_a_remembered_block_flips_the_memory_and_the_next
     h.sessions.ports().set_project(Arc::new(BlockPort));
     h.remember(Route::Shell(Reason::Policy));
     h.start_rendered(CHAT);
-    h.send(CHAT, "first");
-    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    // Writer's handshake comes at the process's start, before any message (ADR 2026-12-15)
+    h.wait_until("the memory flips", || h.remembered() == Some(Route::Mcp));
     assert!(
         !h.argvs()[0].contains(MCP_TEXT),
         "rendered for the shell at first"
     );
-    h.wait_until("the memory flips", || h.remembered() == Some(Route::Mcp));
-    // the agent is told the tools are there, with the next message
+    // the agent is told the tools are there, with its first message
+    h.send(CHAT, "first");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
     h.send(CHAT, "second");
     assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
-    let second = &user_texts(&h)[1];
-    assert!(second.contains("available as tools"), "{second}");
+    let texts = user_texts(&h);
+    assert!(texts[0].contains("available as tools"), "{}", texts[0]);
     assert!(
-        second.contains(MCP_TEXT),
-        "the note names the tools: {second}"
+        texts[0].contains(MCP_TEXT),
+        "the note names the tools: {}",
+        texts[0]
+    );
+    assert!(
+        !texts[1].contains("available as tools"),
+        "once: {}",
+        texts[1]
     );
     h.drain();
     assert!(
@@ -7654,131 +8456,23 @@ fn a_server_that_connects_after_a_remembered_block_flips_the_memory_and_the_next
     assert!(h.argvs()[1].contains(MCP_TEXT));
 }
 
-#[test]
-fn the_startup_check_corrects_a_stale_block_before_the_next_spawn() {
-    use super::tool_route::{Reason, Route};
-    let h = Harness::new(&["ok-turn"], "status-connected");
-    h.sessions.ports().set_project(Arc::new(BlockPort));
-    h.remember(Route::Shell(Reason::Policy));
-    let fake = h.fake.to_string_lossy().into_owned();
-    // the real check against the fake CLI: no user message, no model, its folder is gone after
-    let got = h
-        .sessions
-        .check_route_blocking(crate::agent::backend::claude(), &h.cli_dir(), Some(&fake))
-        .expect("the check");
-    assert_eq!(got, Route::Mcp);
-    assert_eq!(h.remembered(), Some(Route::Mcp));
-    assert!(!h.app_data().join("route-probe").exists());
-    assert!(h
-        .lines("stdin.log")
-        .iter()
-        .all(|l| !l.contains("\"type\":\"user\"")));
-    h.start_rendered(CHAT);
-    h.wait_until("a process", || h.argvs().len() == 1);
-    assert!(
-        h.argvs()[0].contains(MCP_TEXT),
-        "rendered for MCP: the memory was corrected"
-    );
-    assert!(!h.argvs()[0].contains("not available as tools"));
-}
-
-#[test]
-fn the_startup_check_remembers_a_block_the_other_way_with_the_policy_reason() {
-    use super::tool_route::{Reason, Route};
-    let h = Harness::new(&["ok-turn"], "policy-block");
-    h.remember(Route::Mcp);
-    let fake = h.fake.to_string_lossy().into_owned();
-    let got = h
-        .sessions
-        .check_route_blocking(crate::agent::backend::claude(), &h.cli_dir(), Some(&fake))
-        .expect("the check");
-    assert_eq!(got, Route::Shell(Reason::Policy));
-    assert_eq!(h.remembered(), Some(Route::Shell(Reason::Policy)));
-}
-
-struct FailingProbe;
-
-impl super::route_probe::RouteProbe for FailingProbe {
-    fn probe(
-        &self,
-        _: &super::route_probe::Target,
-        _: Duration,
-        _: &crate::features::scope::Spawner,
-    ) -> Result<super::tool_route::Route, String> {
-        Err("timed out".into())
-    }
-}
-
-#[test]
-fn a_failed_check_leaves_the_memory_as_it_is_and_assumes_nothing() {
-    use super::tool_route::{Reason, Route};
-    let h = Harness::new(&["ok-turn"], "normal");
-    h.sessions.set_route_probe(Arc::new(FailingProbe));
-    let fake = h.fake.to_string_lossy().into_owned();
-    // nothing remembered: still nothing; blocked: still blocked
-    assert!(h
-        .sessions
-        .check_route_blocking(crate::agent::backend::claude(), &h.cli_dir(), Some(&fake))
-        .is_err());
-    assert_eq!(h.remembered(), None);
-    h.remember(Route::Shell(Reason::Policy));
-    assert!(h
-        .sessions
-        .check_route_blocking(crate::agent::backend::claude(), &h.cli_dir(), Some(&fake))
-        .is_err());
-    assert_eq!(h.remembered(), Some(Route::Shell(Reason::Policy)));
-    // no CLI at all is a failure too
-    assert!(h
-        .sessions
-        .check_route_blocking(
-            crate::agent::backend::claude(),
-            &h.cli_dir(),
-            Some("/nonexistent/claude")
-        )
-        .is_err());
-    assert_eq!(h.remembered(), Some(Route::Shell(Reason::Policy)));
-}
-
 // ---------------------------------------------------------------------------------------------
-// fix pass of the lane: the memory cannot stick, a read-only role stays read-only, the first spawn
-// waits for the check, one status reader
+// fix pass of the lane: the memory cannot stick, a read-only role stays read-only
 
 fn listed_state(status: super::events::McpState) -> Vec<super::events::McpServerStatus> {
     vec![super::events::McpServerStatus {
         name: "writer".into(),
         status,
+        in_process: false,
     }]
 }
 
-/// Finding 1 (b): `init` said `pending`; the live process is asked for its servers' states (the same
-/// request and reader as the startup check) and says connected, long before the grace ends. The
-/// memory (`Shell(Failed)` from an earlier run) flips back, and the next spawn carries MCP names.
+/// Finding 1, as decided with the maintainer (2026-12-15): Writer's own handshake is the proof the
+/// server is up, whatever `init` says (`pending` here): a remembered block flips back.
 #[test]
-fn a_pending_server_is_asked_not_waited_for_and_the_memory_flips_before_the_grace() {
+fn the_handshake_flips_a_remembered_block_back() {
     use super::tool_route::{Reason, Route};
-    let mut h = Harness::new(&["writer-pending-turn"], "status-connected");
-    h.sessions.ports().set_project(Arc::new(BlockPort));
-    h.remember(Route::Shell(Reason::Failed));
-    h.start_rendered(CHAT);
-    h.send(CHAT, "first");
-    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
-    // the grace is 300 s: only the answer to the live process's own question can flip it
-    h.wait_until("the memory flips", || h.remembered() == Some(Route::Mcp));
-    assert!(
-        !h.lines("status.log").is_empty(),
-        "the live process was asked"
-    );
-    h.start_rendered(CHAT2);
-    h.wait_until("a second process", || h.argvs().len() == 2);
-    assert!(h.argvs()[1].contains(MCP_TEXT), "rendered for MCP again");
-}
-
-/// Finding 1 (a): a call of one of Writer's own tools proves the server is up: the shell route
-/// closes and the memory flips, without any status.
-#[test]
-fn a_call_of_a_writer_tool_flips_a_remembered_block_back() {
-    use super::tool_route::{Reason, Route};
-    let mut h = Harness::new(&["writer-pending-then-tool-turn"], "normal");
+    let mut h = Harness::new(&["writer-pending-turn"], "normal");
     h.sessions.ports().set_project(Arc::new(BlockPort));
     h.remember(Route::Shell(Reason::Policy));
     h.start_rendered(CHAT);
@@ -7786,120 +8480,88 @@ fn a_call_of_a_writer_tool_flips_a_remembered_block_back() {
     assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
     h.wait_until("the memory flips", || h.remembered() == Some(Route::Mcp));
     assert!(!h.sessions.get("w", CHAT).unwrap().shell_route_open());
+    h.start_rendered(CHAT2);
+    h.wait_until("a second process", || h.argvs().len() == 2);
+    assert!(h.argvs()[1].contains(MCP_TEXT), "rendered for MCP again");
 }
 
-/// Finding 4: MCP, then failed, connected, failed again. The process read the MCP texts all along
-/// (`live_route`), so every move into the shell tells the agent; the way back says the tools are
-/// there; the person's line is shown once.
+/// Finding 4: MCP texts, then failed, then Writer's handshake. The process read the MCP texts
+/// (`live_route`), so the move into the shell tells the agent; the way back says the tools are
+/// there; the person's line is shown once. (Within one process the handshake is final: only a new
+/// process without it moves into the shell again.)
 #[test]
-fn every_move_into_the_shell_after_mcp_texts_is_told_to_the_agent_and_the_line_once() {
-    use super::events::McpState;
-    let mut h = Harness::new(&["writer-failed-turn"], "normal");
+fn a_move_into_the_shell_after_mcp_texts_is_told_to_the_agent_and_the_way_back_too() {
+    let mut h = Harness::new(
+        &[
+            "writer-failed-turn",
+            "writer-failed-turn",
+            "synthetic-writer-failed-then-handshake-turn",
+            "ok-turn",
+        ],
+        "normal",
+    );
+    h.without_handshake();
     h.start_rendered(CHAT);
-    h.send(CHAT, "one");
-    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
-    let session = h.sessions.get("w", CHAT).unwrap();
-    assert!(session.shell_route_open());
     let say = |h: &mut Harness, text: &str| {
         h.send(CHAT, text);
         assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
     };
-    say(&mut h, "two");
-    session.mcp_checked(&listed_state(McpState::Connected));
-    assert!(!session.shell_route_open());
-    say(&mut h, "three");
-    session.mcp_checked(&listed_state(McpState::Failed));
+    say(&mut h, "one");
+    let session = h.sessions.get("w", CHAT).unwrap();
     assert!(session.shell_route_open());
+    say(&mut h, "two");
+    say(&mut h, "three");
+    assert!(!session.shell_route_open(), "the handshake of turn three");
     say(&mut h, "four");
     let texts = user_texts(&h);
     assert!(!texts[0].contains("not available as tools"));
     assert!(texts[1].contains("not available as tools"), "{}", texts[1]);
-    assert!(texts[2].contains("available as tools") && !texts[2].contains("not available"));
     assert!(
-        texts[3].contains("not available as tools"),
-        "the second failure is told: {}",
+        !texts[2].contains("available as tools"),
+        "told once: {}",
+        texts[2]
+    );
+    assert!(
+        texts[3].contains("available as tools") && !texts[3].contains("not available"),
+        "{}",
         texts[3]
     );
     h.drain();
     assert_eq!(route_notices(&h).len(), 1, "the line is the person's once");
 }
 
-struct SlowProbe {
-    wait: Duration,
-    says: super::tool_route::Route,
-}
-
-impl super::route_probe::RouteProbe for SlowProbe {
-    fn probe(
-        &self,
-        _: &super::route_probe::Target,
-        _: Duration,
-        _: &crate::features::scope::Spawner,
-    ) -> Result<super::tool_route::Route, String> {
-        std::thread::sleep(self.wait);
-        Ok(self.says)
-    }
-}
-
-/// Finding 6: with nothing remembered, a first spawn waits for a startup check that is running (at
-/// most `route_check_wait`), so it is rendered for the answer; past the bound it goes on for MCP.
+/// ADR 2026-12-15 point 7: no startup check. With nothing remembered, a first spawn is rendered for
+/// MCP at once; an entry of the stdio days (no transport) is ignored, and the chat's `init`
+/// overwrites it with the in-process transport.
 #[test]
-fn a_first_spawn_waits_briefly_for_a_running_check_and_not_past_the_bound() {
-    use super::tool_route::{Reason, Route};
-    let check = |h: &Harness, wait: u64| {
-        h.sessions.set_route_probe(Arc::new(SlowProbe {
-            wait: Duration::from_millis(wait),
-            says: Route::Shell(Reason::Policy),
-        }));
-        let (cli, fake) = (h.cli_dir(), h.fake.to_string_lossy().into_owned());
-        h.sessions
-            .check_route(move || Some(cli), move || Some(fake));
-    };
-    // a bound wide enough that load cannot pass it by accident (a behaviour check, not a clock)
-    let mut timing = test_timing();
-    timing.route_check_wait = Duration::from_millis(3000);
-    // quicker than the bound: the chat is rendered for what the check found
-    let h = Harness::with_timing(&["ok-turn"], "normal", timing);
+fn a_first_spawn_renders_for_mcp_at_once_and_a_stdio_days_entry_is_ignored() {
+    use super::tool_route::Route;
+    let mut h = Harness::new(&["writer-connected-turn"], "normal");
     h.sessions.ports().set_project(Arc::new(BlockPort));
-    check(&h, 50);
-    h.start_rendered(CHAT);
-    h.wait_until("a process", || h.argvs().len() == 1);
-    assert!(!h.argvs()[0].contains(MCP_TEXT), "{}", h.argvs()[0]);
-    // slower than the bound: the spawn is not held up past it, and is rendered for MCP
-    let h = Harness::with_timing(&["ok-turn"], "normal", timing);
-    h.sessions.ports().set_project(Arc::new(BlockPort));
-    check(&h, 8000);
+    // "blocked" as the stdio days remembered it: no transport
+    std::fs::create_dir_all(h.app_data()).unwrap();
+    std::fs::write(
+        h.app_data().join("agent-route.json"),
+        r#"{"claude":{"route":"policy","checked":1}}"#,
+    )
+    .unwrap();
+    assert_eq!(h.remembered(), None);
     let started = Instant::now();
     h.start_rendered(CHAT);
     assert!(
-        started.elapsed() < Duration::from_millis(7000),
-        "{:?}",
+        started.elapsed() < Duration::from_secs(2),
+        "nothing is waited for: {:?}",
         started.elapsed()
     );
     h.wait_until("a process", || h.argvs().len() == 1);
-    assert!(h.argvs()[0].contains(MCP_TEXT));
-}
-
-/// Finding 8: the check runs the program the chats run (`agent.binary-path`), not another.
-#[test]
-fn the_startup_check_runs_the_chats_program() {
-    use super::tool_route::Route;
-    let h = Harness::new(&["ok-turn"], "status-connected");
-    let (cli, fake) = (h.cli_dir(), h.fake.to_string_lossy().into_owned());
-    h.sessions
-        .check_route(move || Some(cli), move || Some(fake));
-    h.wait_until("the check ends", || h.remembered() == Some(Route::Mcp));
-    let ran = h.log("argv.log");
-    assert!(
-        ran.contains("--strict-mcp-config") && ran.contains("--no-session-persistence"),
-        "{ran}"
-    );
-    assert!(
-        h.lines("stdin.log")
-            .iter()
-            .all(|l| !l.contains("\"type\":\"user\"")),
-        "no message, no model"
-    );
+    assert!(h.argvs()[0].contains(MCP_TEXT), "rendered for MCP");
+    h.send(CHAT, "first");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    h.wait_until("the route is remembered", || {
+        h.remembered() == Some(Route::Mcp)
+    });
+    let file = std::fs::read_to_string(h.app_data().join("agent-route.json")).unwrap();
+    assert!(file.contains("\"transport\":\"in-process\""), "{file}");
 }
 
 /// Finding 2: the calls of a sub-agent of a read-only role are confined by Writer's own decision,
@@ -8000,29 +8662,6 @@ fn confinement_fails_closed_while_a_read_only_sub_agent_runs_and_not_otherwise()
     assert!(
         !is_denied(&o[1]),
         "no call id and no sub-agent running: {o:?}"
-    );
-}
-
-/// V2: a process that refuses the question about its servers is asked once; the poller then waits
-/// out the grace and the shell opens by itself, on a chat nobody touches.
-#[test]
-fn a_refused_status_question_is_asked_once_and_the_grace_still_ends_by_itself() {
-    let mut timing = test_timing();
-    timing.route_grace = Duration::from_millis(1200);
-    let mut h = Harness::with_timing(&["writer-pending-turn"], "status-refuse", timing);
-    h.start_rendered(CHAT);
-    h.send(CHAT, "first");
-    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
-    // nobody reads the route here: only the poller can end the grace
-    h.next(
-        CHAT,
-        "the shell line",
-        |e| matches!(e, AgentEvent::Notice { text, .. } if text.contains("`writer` command")),
-    );
-    assert_eq!(
-        h.lines("status.log").len(),
-        1,
-        "asked once, not every half second"
     );
 }
 
@@ -8242,4 +8881,363 @@ fn a_read_only_choice_never_widens_a_run() {
     let shown = with_read_only(&rows, &["~/a".into(), "~/b".into()]);
     assert!(shown.iter().all(|r| r.mode == Mode::Read));
     assert!(chosen_read_only(&rows, &[]).is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// ADR 2026-12-15: Writer's tools served in-process, over the chat's own stream-json channel
+
+/// What an in-process tool call does when it asks the app (`AppLinkPort`).
+#[derive(Clone, Copy, Default, PartialEq)]
+enum ProbeMode {
+    /// Answers `status` at once.
+    #[default]
+    Answer,
+    /// Panics inside the call.
+    Panic,
+    /// Answers only once two calls are inside the app at the same time (`alone` after 5 s).
+    BothInFlight,
+    /// Holds the call until the test releases it.
+    Hold,
+}
+
+/// A test app: records who asked for what, and answers as its mode says.
+#[derive(Default)]
+struct ProbeApp {
+    mode: Mutex<ProbeMode>,
+    /// (chat, tool call, command) of every call, in order.
+    seen: Mutex<Vec<(String, Option<String>, String)>>,
+    inside: std::sync::atomic::AtomicUsize,
+    released: std::sync::atomic::AtomicBool,
+    alive: Mutex<Vec<Arc<dyn Fn() -> bool + Send + Sync>>>,
+    /// Whether each call's environment said it runs inside the app.
+    in_app: Mutex<Vec<bool>>,
+}
+
+struct ProbePort(Arc<ProbeApp>);
+
+struct ProbeLink {
+    app: Arc<ProbeApp>,
+    chat: String,
+    tool_call: Option<String>,
+}
+
+impl super::ports::AppLinkPort for ProbePort {
+    fn link(&self, call: super::ports::InAppCall) -> Arc<dyn crate::cli::AppLink> {
+        self.0.alive.lock().push(call.alive);
+        Arc::new(ProbeLink {
+            app: Arc::clone(&self.0),
+            chat: call.chat,
+            tool_call: call.tool_call,
+        })
+    }
+}
+
+impl crate::cli::AppLink for ProbeLink {
+    fn call(
+        &self,
+        env: &crate::cli::Env,
+        cmd: &str,
+        _: Option<&Path>,
+        _: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<serde_json::Value, crate::ipc::client::ClientError> {
+        use std::sync::atomic::Ordering;
+        self.app.in_app.lock().push(env.in_app());
+        self.app
+            .seen
+            .lock()
+            .push((self.chat.clone(), self.tool_call.clone(), cmd.to_string()));
+        let mode = *self.app.mode.lock();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let version = match mode {
+            ProbeMode::Answer => "probe",
+            ProbeMode::Panic => panic!("the probe app fails"),
+            ProbeMode::BothInFlight => {
+                self.app.inside.fetch_add(1, Ordering::SeqCst);
+                while self.app.inside.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if self.app.inside.load(Ordering::SeqCst) < 2 {
+                    "alone"
+                } else {
+                    "probe"
+                }
+            }
+            ProbeMode::Hold => {
+                self.app.inside.fetch_add(1, Ordering::SeqCst);
+                while !self.app.released.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                "probe"
+            }
+        };
+        Ok(serde_json::json!({"version": version, "vaults": []}))
+    }
+}
+
+impl Harness {
+    /// The app the chats' in-process tools ask, in `mode`.
+    fn probe_app(&self, mode: ProbeMode) -> Arc<ProbeApp> {
+        let app = Arc::new(ProbeApp::default());
+        *app.mode.lock() = mode;
+        self.sessions
+            .ports()
+            .set_app_link(Arc::new(ProbePort(Arc::clone(&app))));
+        app
+    }
+
+    /// The JSON-RPC reply Writer gave the CLI's `mcp_message` `request` (from `stdin.log`).
+    fn mcp_reply(&self, request: &str) -> Option<serde_json::Value> {
+        self.lines("stdin.log")
+            .iter()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .find(|v| v["response"]["request_id"] == request)
+    }
+}
+
+/// The text of a `tools/call` reply.
+fn tool_text(reply: &serde_json::Value) -> &str {
+    reply["response"]["response"]["mcp_response"]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+}
+
+#[test]
+fn the_cli_gets_the_servers_handshake_before_the_start_answer_and_its_call_reaches_the_app() {
+    let mut h = Harness::new(&["synthetic-in-process-call-turn"], "normal");
+    let app = h.probe_app(ProbeMode::Answer);
+    start_wired_chat(&h);
+    h.send(CHAT, "first");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    // the CLI asked the server's `initialize`, `notifications/initialized` and `tools/list` before
+    // answering the start request, and got every answer; nothing else was sent meanwhile
+    let handshake: Vec<serde_json::Value> = h
+        .lines("mcp.log")
+        .iter()
+        .map(|l| {
+            serde_json::from_str::<serde_json::Value>(l).unwrap()["response"]["response"]
+                ["mcp_response"]
+                .clone()
+        })
+        .collect();
+    assert_eq!(handshake.len(), 3, "{handshake:?}");
+    assert_eq!(handshake[0]["id"], 0);
+    assert!(handshake[0]["result"]["protocolVersion"].is_string());
+    assert_eq!(
+        handshake[1],
+        serde_json::json!({"jsonrpc": "2.0", "result": {}})
+    );
+    let tools = handshake[2]["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "status"), "{tools:?}");
+    assert!(h.log("early.log").is_empty(), "{}", h.log("early.log"));
+    // a server Writer does not serve is refused
+    let other = h.mcp_reply("mc-0").expect("an answer");
+    assert_eq!(other["response"]["subtype"], "error");
+    // the call ran inside the app, for this chat and under its tool row, with no key and no socket
+    assert_eq!(
+        *app.seen.lock(),
+        [(
+            CHAT.to_string(),
+            Some("toolu_ip1".to_string()),
+            "status".to_string()
+        )]
+    );
+    let reply = h.mcp_reply("mc-1").expect("an answer");
+    assert_eq!(reply["response"]["response"]["mcp_response"]["id"], 7);
+    assert!(
+        tool_text(&reply).contains("Writer probe is running"),
+        "{reply}"
+    );
+    assert!(!h.log("argv.log").contains("--mcp-config"));
+    // its handler knows it runs inside the app
+    assert_eq!(*app.in_app.lock(), [true]);
+    // and nothing is written for the server: no config file, no run folder
+    assert!(!h.app_data().join("agent-run").exists());
+}
+
+#[test]
+fn each_chats_in_process_call_reaches_the_app_as_that_chat() {
+    let mut h = Harness::new(&["synthetic-in-process-call-turn"], "normal");
+    let app = h.probe_app(ProbeMode::Answer);
+    start_wired_chat(&h);
+    let mut p = h.params(CHAT2, "w", None);
+    p.cli_dir = Some(h.cli_dir());
+    h.sessions.start(p).unwrap();
+    h.send(CHAT, "a");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    h.send(CHAT2, "b");
+    assert_eq!(h.turn_finished(CHAT2), TurnFinishReason::Completed);
+    let chats: Vec<String> = app.seen.lock().iter().map(|(c, _, _)| c.clone()).collect();
+    assert_eq!(chats, [CHAT, CHAT2]);
+}
+
+#[test]
+fn two_in_process_calls_run_in_the_app_at_the_same_time() {
+    let mut h = Harness::new(&["synthetic-in-process-two-calls-turn"], "normal");
+    let app = h.probe_app(ProbeMode::BothInFlight);
+    start_wired_chat(&h);
+    h.send(CHAT, "first");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    // each answered only because the other was inside the app at the same time
+    for (request, call) in [("mc-a", "toolu_ipa"), ("mc-b", "toolu_ipb")] {
+        let reply = h.mcp_reply(request).expect("an answer");
+        assert!(
+            tool_text(&reply).contains("Writer probe is running"),
+            "{reply}"
+        );
+        assert!(app
+            .seen
+            .lock()
+            .iter()
+            .any(|(_, t, _)| t.as_deref() == Some(call)));
+    }
+}
+
+#[test]
+fn a_tool_that_panics_inside_the_app_is_a_tool_error_and_the_chat_goes_on() {
+    let mut h = Harness::new(&["synthetic-in-process-call-turn", "ok-turn"], "normal");
+    h.probe_app(ProbeMode::Panic);
+    start_wired_chat(&h);
+    h.send(CHAT, "first");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    let reply = h.mcp_reply("mc-1").expect("an answer");
+    let result = &reply["response"]["response"]["mcp_response"]["result"];
+    assert_eq!(result["isError"], true, "{reply}");
+    assert_eq!(tool_text(&reply), crate::cli::mcp::CONTAINED);
+    h.send(CHAT, "second");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+}
+
+#[test]
+fn a_slow_tool_never_holds_the_stream_and_answers_when_it_is_done() {
+    let mut h = Harness::new(&["synthetic-in-process-slow-call-turn"], "normal");
+    let app = h.probe_app(ProbeMode::Hold);
+    start_wired_chat(&h);
+    h.send(CHAT, "first");
+    // the lines after the call were read and the turn ended while the tool is still in the app
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    h.wait_until("the call is in the app", || {
+        app.inside.load(std::sync::atomic::Ordering::SeqCst) == 1
+    });
+    assert!(h.mcp_reply("mc-s").is_none());
+    assert!(
+        (app.alive.lock().last().unwrap())(),
+        "the process is the chat's"
+    );
+    app.released
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    h.wait_until("the late answer", || h.mcp_reply("mc-s").is_some());
+    assert!(tool_text(&h.mcp_reply("mc-s").unwrap()).contains("Writer probe is running"));
+}
+
+#[test]
+fn a_call_whose_process_is_gone_is_told_so_and_its_answer_is_dropped() {
+    let mut h = Harness::new(&["synthetic-in-process-slow-call-turn"], "normal");
+    let app = h.probe_app(ProbeMode::Hold);
+    start_wired_chat(&h);
+    h.send(CHAT, "first");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    h.wait_until("the call is in the app", || {
+        app.inside.load(std::sync::atomic::Ordering::SeqCst) == 1
+    });
+    let alive = Arc::clone(app.alive.lock().last().unwrap());
+    assert!(alive());
+    h.sessions.close("w", CHAT).unwrap();
+    h.wait_until("the call learns its process is gone", || !alive());
+    app.released
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        h.mcp_reply("mc-s").is_none(),
+        "no answer to a process that is gone"
+    );
+}
+
+#[test]
+fn the_answer_of_a_call_whose_process_was_replaced_never_reaches_the_new_one() {
+    let mut h = Harness::new(&["synthetic-in-process-slow-call-turn"], "normal");
+    let app = h.probe_app(ProbeMode::Hold);
+    start_wired_chat(&h);
+    h.send(CHAT, "first");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    h.wait_until("the call is in the app", || {
+        app.inside.load(std::sync::atomic::Ordering::SeqCst) == 1
+    });
+    let call_alive = Arc::clone(app.alive.lock().last().unwrap());
+    // a refused mode change starts the chat's process again, while the call is still in the app
+    let pid: i32 = h.lines("pids.log")[0].parse().unwrap();
+    h.set_mode("mode-error");
+    h.sessions
+        .set_permission_mode("w", CHAT, AgentPermissionMode::Plan)
+        .unwrap();
+    h.wait_until("old process restarted away", || !alive(pid));
+    h.set_mode("normal");
+    h.set_turns(&["ok-turn"]);
+    h.send(CHAT, "second");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    assert_eq!(h.lines("pids.log").len(), 2, "a new process");
+    assert!(
+        !call_alive(),
+        "the call's process is not the chat's any more"
+    );
+    app.released
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        h.mcp_reply("mc-s").is_none(),
+        "the old call's answer never reaches the new process: {}",
+        h.log("stdin.log")
+    );
+}
+
+#[test]
+fn a_chat_without_writers_tools_names_no_server_and_sends_no_start_request() {
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    // no hook either: a CLI too old for it
+    std::fs::write(h.fdir.join("version.txt"), "2.1.325").unwrap();
+    h.start(CHAT);
+    h.send(CHAT, "x");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    assert!(h.log("init.log").is_empty(), "{}", h.log("init.log"));
+}
+
+/// Review fix 4: a tool call the CLI sent right after refusing the hook belongs to the process
+/// being replaced: it never runs, and nothing of it reaches the new process.
+#[test]
+fn a_tool_call_of_a_process_replaced_after_a_refused_hook_never_runs() {
+    let mut h = Harness::new(&["ok-turn", "ok-turn"], "init-error");
+    std::fs::write(h.fdir.join("version.txt"), HOOK_VERIFIED_VERSION).unwrap();
+    std::fs::write(h.fdir.join("stale-mcp"), "").unwrap();
+    let app = h.probe_app(ProbeMode::Answer);
+    h.sessions.ports().set_shell_gate(Arc::new(TestGate {
+        root: h.root.clone(),
+    }));
+    h.sessions
+        .ports()
+        .set_guidance(python_says(&["python", "python *", "uv run *"]));
+    start_wired_chat(&h);
+    h.send(CHAT, "x");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    assert_eq!(h.lines("pids.log").len(), 2, "the process was replaced");
+    assert!(
+        !h.fdir.join("stale-mcp").exists(),
+        "the stale call was sent"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(app.seen.lock().is_empty(), "{:?}", app.seen.lock());
+    assert!(
+        !h.log("stdin.log").contains("stale-1"),
+        "{}",
+        h.log("stdin.log")
+    );
+    assert!(!h.log("early.log").contains("stale-1"));
+}
+
+/// Review F7: a wired Claude chat's transport allows no Agent peer on the socket (its server is
+/// in-process): `agent_levels` is 0, read from the chat's wiring.
+#[test]
+fn a_wired_claude_chats_transport_has_no_agent_level() {
+    use super::transport::Transport;
+    let (h, t) = gated_chat("normal", &["ok-turn"]);
+    h.wait_until("the process is up", || !h.lines("pids.log").is_empty());
+    assert_eq!(t.agent_levels(), 0);
 }

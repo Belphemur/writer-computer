@@ -43,10 +43,10 @@ export function blockCard(block: ToolBlock): BlockCard | undefined {
     return hit.value;
   }
   const known =
-    writerCommandOf(block.tool) ?? block.writerCommand?.command ?? block.waitingCard?.command;
+    writerCommandOf(block) ?? block.writerCommand?.command ?? block.waitingCard?.command;
   // a codemode row is a script: its output aggregates the calls it made (OpenCode gives the
   // inner rows none of their own), so a card can be answered there like an execute row's
-  const aggregate = toolKind(block.tool) === "execute" || toolRole(block.tool) === "codemode";
+  const aggregate = toolKind(block) === "execute" || toolRole(block) === "codemode";
   const card = resolveToolCard(known, known !== undefined || aggregate ? block.output : null);
   // a call still blocking waits on the card the app has pending (its id); once it has a result,
   // the result says what it waits on (the same id for a review that outlived the wait)

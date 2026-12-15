@@ -11,22 +11,30 @@
 //! `Session` reads one ordered stream. Lines for the CLI go through one channel to one writer
 //! thread so JSON lines never interleave and a slow pipe never blocks the reader.
 //!
+//! Writer's tools are served in-process on this channel (ADR 2026-12-15): `initialize` names the
+//! server (`sdkMcpServers`), and each `mcp_message` for it runs `cli::mcp::handle_in_band` on a
+//! thread of its own (never the reader's: a slow tool never delays the next line), with an `Env`
+//! built for this chat and the app's direct dispatcher (`ports::AppLinkPort`). Several calls may be
+//! in flight; each reply names its request and goes through the one writer, to the process that
+//! asked only (a reply for a replaced process is dropped).
+//!
 //! Never logged: user text, assistant text, tool input/output, note paths, the system prompt,
 //! environment values (spec section 8).
 
 use super::binary::{can_run_hook, is_older_than_verified};
 use super::claude_adapter::ClaudeAdapter;
 use super::claude_stream::{
-    build_args, encode_cancel_queued, encode_control_error, encode_hook_answer,
-    encode_initialize_hooks, encode_interrupt, encode_permission_allow, encode_permission_deny,
+    build_args, encode_cancel_queued, encode_control_error, encode_hook_answer, encode_initialize,
+    encode_interrupt, encode_mcp_response, encode_permission_allow, encode_permission_deny,
     encode_queued_message, encode_set_model, encode_set_permission_mode, encode_steer_message,
-    encode_user_message, parse_cancel_queued_response, ClaudeSpawn, ClaudeStreamMapper, HookCall,
-    SessionRef, SHELL_GATE_CALLBACK,
+    encode_tool_hook_answer, encode_user_message, parse_cancel_queued_response, ClaudeSpawn,
+    ClaudeStreamMapper, HookCall, McpMessage, SessionRef, SHELL_GATE_CALLBACK, TOOL_GATE_CALLBACK,
 };
 use super::env;
 use super::events::*;
 use super::mcp_wiring::ToolsAdapter;
 use super::permission_update::updated_permissions;
+use super::ports::{AppLinkPort, InAppCall};
 use super::tool_keys::ToolKeys;
 use super::tool_table::Role;
 use super::transport::{
@@ -40,7 +48,7 @@ use base64::Engine as _;
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Weak};
@@ -122,13 +130,17 @@ static PHRASES: Phrases = Phrases {
     no_answer: "the CLI did not answer",
 };
 
-/// Deletes the file that held a start's key. A failure is no one's business: the folder is the
-/// app's own and the next start tries again.
-fn discard(path: Option<&Path>) {
-    if let Some(p) = path {
-        let _ = std::fs::remove_file(p);
-    }
+/// Writer's server as this process has it in-process: the chat its calls are for, and the app
+/// data folder its tools read their settings from.
+#[derive(Clone)]
+struct InBand {
+    chat: String,
+    app_data: PathBuf,
 }
+
+/// A line for the CLI: to whichever process is current (`0`), or only to the process with that
+/// `ProcManager` id (a tool's reply: never to a process that did not ask).
+type Outgoing = (u64, String);
 
 /// What the mapper and the control requests keep between lines of one process.
 struct State {
@@ -145,11 +157,10 @@ struct State {
     /// Reads the process's stderr for the policy warning, once per process.
     policy: PolicyWatch,
     /// The keys of the process this state belongs to (ADR 2026-12-02): what the socket checks a
-    /// chat-bound call against. Replaced at every start, never logged.
+    /// shell call against. Replaced at every start, never logged.
     keys: Option<ToolKeys>,
-    /// The MCP config file of this process (it holds the server's key), until `init` shows the
-    /// CLI has read it.
-    mcp_file: Option<PathBuf>,
+    /// Writer's server, served in-process to this process (ADR 2026-12-15); `None` when it is not.
+    in_band: Option<InBand>,
     /// Numbers the control requests (`req_<kind>_<n>`).
     counter: u64,
     /// `cancel_async_message` requests waiting for their answer, by request id.
@@ -163,17 +174,30 @@ struct State {
     /// The chat's gate, for the user's saved "Always allow" rules only: kept whether or not the
     /// CLI can run the hook (a rule answers the CLI's ask either way).
     saved: Option<super::shell_gate::ShellGate>,
-    /// The request id of this process's `initialize` (the hook registration), until it is answered.
+    /// The request id of this process's `initialize` (the hook registration and the in-process
+    /// server), until it is answered.
     init_request: Option<String>,
     /// Who made each call, kept from the mapped events by a tracker of its own (the same one the
     /// runner keeps, fed in the same order) so the shell gate's hook, answered on this thread
     /// before the runner has read the call, knows a sub-agent of a read-only role made it.
     authors: super::sub_tracker::SubTracker,
-    /// The ids of the `mcp_status` requests asked of this process and not answered yet.
-    status_requests: std::collections::HashSet<String>,
+    /// The process (its serial) whose MCP `initialize` Writer's in-process server answered: its
+    /// `tools/list` answered next completes the handshake (`note_handshake`).
+    server_initialized: Option<u64>,
+    /// The tools Writer's server listed to the process (its serial), as the CLI names them: what
+    /// the hook on Writer's tools allows, with the read rules (`allows_tool`).
+    server_listed: Option<(u64, std::collections::HashSet<String>)>,
+    /// Writer's server is the chat's but was not offered to this process: its hook cannot run
+    /// (an older CLI, or the registration was refused), and without the hook nothing approves its
+    /// tools but an argv rule that would hold for any server of that name. The route is the shell.
+    withheld: bool,
     /// The CLI refused the hook registration: the next spawns do not ask for it, and keep the
     /// Python deny patterns as the guard (like an old CLI). Kept across spawns of this chat.
     hook_failed: bool,
+    /// Writer's own in-process server did not start for a process of this chat (its `initialize`
+    /// went unanswered while the CLI held its start answer): later processes are started with the
+    /// hooks and without the server (review #1). Not a refusal of the hooks: the shell gate stays.
+    server_failed: bool,
     /// Numbers the processes of this chat: the events of one that was replaced are ignored.
     serial: u64,
     /// What a respawn needs (the last start).
@@ -215,7 +239,9 @@ pub struct StdioTransport {
     spawner: crate::features::scope::Spawner,
     /// `ProcManager` id of the current process, 0 for none; read by the writer thread.
     proc_cell: Arc<AtomicU64>,
-    write_tx: Sender<String>,
+    write_tx: Sender<Outgoing>,
+    /// How an in-process tool of this chat asks the app.
+    app_link: Arc<dyn AppLinkPort>,
     state: Mutex<State>,
 }
 
@@ -250,6 +276,7 @@ pub(super) fn connect_concrete(init: TransportInit) -> Result<Arc<StdioTransport
         spawner: init.spawner,
         proc_cell: cell,
         write_tx,
+        app_link: init.app_link,
         state: Mutex::new(State {
             gen: 0,
             starting: false,
@@ -259,7 +286,7 @@ pub(super) fn connect_concrete(init: TransportInit) -> Result<Arc<StdioTransport
             stderr: Vec::new(),
             policy: PolicyWatch::default(),
             keys: None,
-            mcp_file: None,
+            in_band: None,
             counter: 0,
             cancel_waits: HashMap::new(),
             model_request: None,
@@ -268,8 +295,11 @@ pub(super) fn connect_concrete(init: TransportInit) -> Result<Arc<StdioTransport
             saved: None,
             init_request: None,
             authors: super::sub_tracker::SubTracker::new(ClaudeAdapter.tool_table()),
-            status_requests: Default::default(),
+            server_initialized: None,
+            server_listed: None,
+            withheld: false,
             hook_failed: false,
+            server_failed: false,
             serial: 0,
             restart: None,
             held: None,
@@ -280,21 +310,26 @@ pub(super) fn connect_concrete(init: TransportInit) -> Result<Arc<StdioTransport
 }
 
 fn writer_thread(
-    rx: Receiver<String>,
+    rx: Receiver<Outgoing>,
     procs: Arc<ProcManager>,
     label: String,
     cell: Arc<AtomicU64>,
     token: CancelToken,
 ) {
     loop {
-        let line = match rx.recv_timeout(Duration::from_millis(250)) {
-            Ok(line) => line,
+        let (target, line) = match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(out) => out,
             Err(RecvTimeoutError::Timeout) if !token.is_cancelled() => continue,
             Err(_) => return,
         };
         let id = cell.load(Ordering::SeqCst);
         if id == 0 {
             log::warn!(target: "agent", "agent: dropped a stdin line (no process)");
+            continue;
+        }
+        if target != 0 && target != id {
+            // a tool's answer to a process that was replaced: its request ids mean nothing here
+            log::info!(target: "agent", "agent: dropped a tool answer for a replaced process");
             continue;
         }
         let mut data = line.into_bytes();
@@ -374,9 +409,163 @@ pub(crate) fn redact_prompt(args: &[String]) -> Vec<String> {
     out
 }
 
+/// Why a process's start request went unanswered (`StdioTransport::begin_refusal`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StartLost {
+    /// The CLI refused the hooks, or did not take them: the chat goes on without them.
+    Hooks,
+    /// Writer's own server did not start: the chat goes on with its hooks, without the server.
+    Server,
+}
+
 impl StdioTransport {
     fn write(&self, line: String) {
-        let _ = self.write_tx.send(line);
+        let _ = self.write_tx.send((0, line));
+    }
+
+    /// Is the process `target` (its `ProcManager` id), started as `serial`, still this chat's?
+    fn is_current(&self, serial: u64, target: u64) -> bool {
+        target != 0
+            && self.state.lock().serial == serial
+            && self.proc_cell.load(Ordering::SeqCst) == target
+    }
+
+    /// An `mcp_message` of the CLI (ADR 2026-12-15). A message for Writer's in-process server runs
+    /// the one handler (`cli::mcp::handle_in_band`) on a thread of its own, with an `Env` for this
+    /// chat and the app's link bound to it and to the call's tool-use id; its reply goes to the
+    /// process that asked, if it is still the chat's. Any other server's is refused, as before.
+    fn on_mcp_message(&self, message: McpMessage, gen: u64, serial: u64, target: u64) {
+        let in_band = {
+            let st = self.state.lock();
+            if st.serial != serial || self.proc_cell.load(Ordering::SeqCst) != target {
+                log::info!(target: "agent", "agent: dropped an MCP message of a replaced process");
+                return;
+            }
+            st.in_band.clone()
+        };
+        let Some(in_band) = in_band.filter(|_| message.server == crate::cli::mcp::SERVER_NAME)
+        else {
+            log::info!(target: "agent", "agent: answered an MCP message for a server Writer does not serve with an error");
+            self.answer_to(
+                serial,
+                target,
+                encode_control_error(&message.request_id, "unsupported"),
+            );
+            return;
+        };
+        // a notification runs nothing: its empty answer goes from here, with no thread
+        if crate::cli::mcp::is_notification(&message.message) {
+            self.answer_mcp(serial, target, &message.request_id, None);
+            return;
+        }
+        let alive: Arc<dyn Fn() -> bool + Send + Sync> = {
+            let weak = self.me.clone();
+            Arc::new(move || weak.upgrade().is_some_and(|t| t.is_current(serial, target)))
+        };
+        let link = self.app_link.link(InAppCall {
+            chat: in_band.chat.clone(),
+            tool_call: message.tool_use_id(),
+            alive,
+        });
+        let (weak, root, cwd) = (self.me.clone(), self.root.clone(), self.cwd.clone());
+        // the tool starts what it runs on the chat's scope
+        let scope = self.spawner.clone();
+        let request_id = message.request_id.clone();
+        let request = message.message.clone();
+        let spawned = self.spawner.spawn("agent-tool", move |_| {
+            let env = crate::cli::Env::for_chat(in_band.app_data, &in_band.chat, scope, link);
+            let vault = root.canonicalize().unwrap_or(root);
+            let reply = crate::cli::mcp::handle_in_band(
+                &message.message,
+                &cwd,
+                &env,
+                &vault.to_string_lossy(),
+            );
+            if let Some(t) = weak.upgrade() {
+                t.note_handshake(gen, serial, &message.message, reply.as_ref());
+                t.send_in_band(
+                    serial,
+                    target,
+                    &message.request_id,
+                    &message.message,
+                    Ok(reply),
+                );
+            }
+        });
+        if spawned.is_err() {
+            log::warn!(target: "agent", "agent: no thread for a message of Writer's server");
+            self.send_in_band(serial, target, &request_id, &request, Err(()));
+        }
+    }
+
+    /// What the backend gets for one message of Writer's server (`cli::mcp::in_band_answer`): the
+    /// reply, a refusal, or, for Writer's own `initialize` that did not succeed, nothing.
+    pub(super) fn send_in_band(
+        &self,
+        serial: u64,
+        target: u64,
+        request_id: &str,
+        request: &Value,
+        reply: Result<Option<Value>, ()>,
+    ) {
+        use crate::cli::mcp::InBandAnswer;
+        match crate::cli::mcp::in_band_answer(request, reply) {
+            InBandAnswer::Reply(reply) => self.answer_mcp(serial, target, request_id, reply),
+            InBandAnswer::Refuse => self.answer_to(
+                serial,
+                target,
+                encode_control_error(request_id, "unavailable"),
+            ),
+            InBandAnswer::Silent => {
+                log::warn!(target: "agent", "agent: Writer's server could not start for this process; its start was left unanswered");
+            }
+        }
+    }
+
+    /// Writer's half of its server's handshake with the process `serial` (ADR 2026-12-15, "Decided
+    /// with the maintainer"): its `initialize` answered, then its `tools/list`. The runner is told
+    /// with the names listed, BEFORE the list goes out, so the fact is in its queue ahead of any
+    /// `init` the CLI prints once it has the list.
+    fn note_handshake(&self, gen: u64, serial: u64, request: &Value, reply: Option<&Value>) {
+        use crate::cli::mcp::HandshakeStep;
+        let Some(step) = crate::cli::mcp::handshake_step(request, reply) else {
+            return;
+        };
+        let mut st = self.state.lock();
+        if st.serial != serial {
+            return;
+        }
+        match step {
+            HandshakeStep::Initialized => st.server_initialized = Some(serial),
+            // pushed under the lock that a replacement takes to change the serial, so the list
+            // of a process replaced meanwhile never follows the new one's start
+            HandshakeStep::Listed(tools) if st.server_initialized == Some(serial) => {
+                let prefix = ClaudeAdapter.server_prefix(crate::cli::mcp::SERVER_NAME);
+                let named: std::collections::HashSet<String> =
+                    tools.iter().map(|t| format!("{prefix}{t}")).collect();
+                st.server_listed = Some((serial, named.clone()));
+                self.push(gen, Message::ServerListed { tools: named });
+            }
+            HandshakeStep::Listed(_) => {}
+        }
+    }
+
+    /// A tool's reply, to the process that asked only: checked here and again by the writer
+    /// (`Outgoing`), so a process started meanwhile never reads it.
+    fn answer_mcp(&self, serial: u64, target: u64, request_id: &str, reply: Option<Value>) {
+        self.answer_to(serial, target, encode_mcp_response(request_id, reply));
+    }
+
+    /// An answer to a request of the process `target` (started as `serial`): to that process only,
+    /// checked here and again by the writer, or dropped (PR #70: a request id of a replaced process
+    /// means nothing to the new one, which would otherwise read it). Every answer to a request the
+    /// CLI made goes this way: a tool's reply, a refusal, a hook's decision.
+    fn answer_to(&self, serial: u64, target: u64, line: String) {
+        if !self.is_current(serial, target) {
+            log::info!(target: "agent", "agent: an answer came after its process was gone; dropped");
+            return;
+        }
+        let _ = self.write_tx.send((target, line));
     }
 
     /// `false` once the chat's `Session` is gone.
@@ -406,7 +595,7 @@ impl StdioTransport {
                     };
                     let items = lines.lock().push(&bytes);
                     for item in items {
-                        t.on_item(gen, item);
+                        t.on_item(gen, serial, item);
                     }
                 }
                 ProcEvent::Stderr { data_base64 } => {
@@ -417,7 +606,7 @@ impl StdioTransport {
                 }
                 ProcEvent::Exit { code, signal } => {
                     if let Some(rest) = lines.lock().rest() {
-                        t.on_item(gen, LineItem::Line(rest));
+                        t.on_item(gen, serial, LineItem::Line(rest));
                     }
                     t.on_exit(gen, code, signal);
                 }
@@ -481,9 +670,9 @@ impl StdioTransport {
         );
     }
 
-    fn on_item(&self, gen: u64, item: LineItem) {
+    fn on_item(&self, gen: u64, serial: u64, item: LineItem) {
         match item {
-            LineItem::Line(l) => self.on_line(gen, &l),
+            LineItem::Line(l) => self.on_line(gen, serial, &l),
             LineItem::TooLong => {
                 if self.state.lock().gen == gen {
                     self.push(
@@ -502,13 +691,19 @@ impl StdioTransport {
         }
     }
 
-    fn on_line(&self, gen: u64, line: &str) {
+    /// One stdout line of the process `serial` of generation `gen`. A line of a process that was
+    /// replaced meanwhile (a refused hook restarts with the same generation) is ignored, under the
+    /// same lock that reads which process is the chat's: a tool it asks for never runs.
+    fn on_line(&self, gen: u64, serial: u64, line: &str) {
         let mut events = Vec::new();
-        let out = {
+        let (out, target) = {
             let mut st = self.state.lock();
-            if st.gen != gen {
+            if st.gen != gen || st.serial != serial {
                 return;
             }
+            // the process the line came from (set before Writer's first line to it, so before any
+            // MCP message it can send)
+            let target = self.proc_cell.load(Ordering::SeqCst);
             if line.contains("\"control_response\"") {
                 self.on_control_response(&mut st, gen, line, &mut events);
             }
@@ -520,15 +715,7 @@ impl StdioTransport {
             for ev in &out.events {
                 st.authors.observe(ev);
             }
-            // `init`: the CLI has read its config, the file with the key is not needed any more
-            if out
-                .events
-                .iter()
-                .any(|e| matches!(e, AgentEvent::SessionStarted { .. }))
-            {
-                discard(st.mcp_file.take().as_deref());
-            }
-            out
+            (out, target)
         };
         let refused = self.state.lock().refusal.take();
         if let Some(serial) = refused {
@@ -536,12 +723,15 @@ impl StdioTransport {
             return;
         }
         if let Some(call) = out.hook_callback {
-            self.answer_hook(gen, call);
+            self.answer_hook(gen, serial, target, call);
+        }
+        if let Some(message) = out.mcp_message {
+            self.on_mcp_message(message, gen, serial, target);
         }
         if let Some(id) = out.unsupported_control_request {
             // never leave the CLI waiting
             log::info!(target: "agent", "agent: answered an unsupported control request with an error");
-            self.write(encode_control_error(&id, "unsupported"));
+            self.answer_to(serial, target, encode_control_error(&id, "unsupported"));
         }
         // a shell command a saved rule covers is answered here, with no card
         let (kept, covered) = self.split_saved_rule_asks(gen, out.events);
@@ -612,22 +802,22 @@ impl StdioTransport {
 
     /// The `PreToolUse` hook of the shell gate: the decision of `shell_gate::decide`, at once (the
     /// CLI waits). Nothing is logged but the rule (`shell_gate::decide` does that).
-    fn answer_hook(&self, gen: u64, call: HookCall) {
+    fn answer_hook(&self, gen: u64, serial: u64, target: u64, call: HookCall) {
+        if call.callback_id == TOOL_GATE_CALLBACK {
+            let read_only = Self::read_only_caller(&self.state.lock(), &call);
+            let allow = self.allows_tool(serial, &call.tool_name, read_only);
+            self.answer_to(
+                serial,
+                target,
+                encode_tool_hook_answer(&call.request_id, allow),
+            );
+            return;
+        }
         let (gate, read_only) = {
             let st = self.state.lock();
-            // a call that may be a read-only sub-agent's is confined to reading
-            // (`read_only_role`, failing closed): by the CLI's own word when the hook says whose
-            // it is, else by what the events showed
-            let is_read_only = |label: &str| super::roles::is_read_only_label(label);
-            let read_only = match call.agent_type.as_deref() {
-                Some(t) => is_read_only(&super::roles::role_label(t)),
-                None => st
-                    .authors
-                    .must_confine(call.tool_use_id.as_deref(), &is_read_only),
-            };
             (
                 (st.gen == gen).then(|| st.gate.clone()).flatten(),
-                read_only,
+                Self::read_only_caller(&st, &call),
             )
         };
         let command = call.tool_input.get("command").and_then(Value::as_str);
@@ -657,7 +847,48 @@ impl StdioTransport {
             ),
             _ => encode_control_error(&call.request_id, "unsupported"),
         };
-        self.write(answer);
+        self.answer_to(serial, target, answer);
+    }
+
+    /// The hook on Writer's own tools (ADR 2026-12-15, the lead's decision on review F2): `allow` only
+    /// when Writer answered this process's handshake, listed `tool` to it, and `tool` is one of the
+    /// read rules of the chat's wiring (`McpWiring::allowed`, the one set that was the argv's);
+    /// anything else decides nothing, so the CLI asks as for any third-party tool.
+    /// May the call be a read-only sub-agent's? Then it is confined to reading (`read_only_role`,
+    /// failing closed): by the CLI's own word when the hook says whose it is, else by what the
+    /// events showed.
+    fn read_only_caller(st: &State, call: &HookCall) -> bool {
+        let is_read_only = |label: &str| super::roles::is_read_only_label(label);
+        match call.agent_type.as_deref() {
+            Some(t) => is_read_only(&super::roles::role_label(t)),
+            None => st
+                .authors
+                .must_confine(call.tool_use_id.as_deref(), &is_read_only),
+        }
+    }
+
+    /// The hook's `allow` on Writer's own tool `tool` (see `answer_hook`). A read-only caller gets
+    /// none for a write behind Writer's card (review #8): the CLI decides, as for the shell.
+    fn allows_tool(&self, serial: u64, tool: &str, read_only: bool) -> bool {
+        if read_only
+            && ClaudeAdapter
+                .read_rules(&crate::cli::mcp::app_approved_tools())
+                .iter()
+                .any(|w| w == tool)
+        {
+            return false;
+        }
+        let st = self.state.lock();
+        st.serial == serial
+            && st
+                .server_listed
+                .as_ref()
+                .is_some_and(|(s, listed)| *s == serial && listed.contains(tool))
+            && st
+                .restart
+                .as_ref()
+                .and_then(|r| r.launch.mcp.as_ref())
+                .is_some_and(|w| w.allowed.iter().any(|a| a == tool))
     }
 
     /// The CLI's answers to our own control requests: the cancel of a waiting line, a model and a
@@ -687,19 +918,6 @@ impl StdioTransport {
             .and_then(|r| r.get("request_id"))
             .and_then(Value::as_str);
         let ok = resp.and_then(|r| r.get("subtype")).and_then(Value::as_str) == Some("success");
-        if let Some(request) = id.filter(|i| st.status_requests.contains(*i)) {
-            let request = request.to_string();
-            st.status_requests.remove(&request);
-            match super::claude_stream::parse_mcp_status(line, &request) {
-                super::claude_stream::StatusAnswer::Servers(servers) => {
-                    self.push(gen, Message::McpStatus(servers));
-                }
-                _ => {
-                    self.push(gen, Message::McpStatusUnavailable);
-                }
-            }
-            return;
-        }
         if id.is_some() && st.init_request.as_deref() == id {
             if ok {
                 st.init_request = None;
@@ -763,7 +981,6 @@ impl StdioTransport {
             let stderr = String::from_utf8_lossy(&st.stderr).to_ascii_lowercase();
             st.mapper = ClaudeStreamMapper::new();
             st.authors = super::sub_tracker::SubTracker::new(ClaudeAdapter.tool_table());
-            st.status_requests.clear();
             // a waiter learns there is no answer; a registration nobody will answer is not waited for
             st.init_wait = None;
             st.init_request = None;
@@ -807,28 +1024,37 @@ impl StdioTransport {
             .chain(&launch.skills)
             .cloned()
             .collect();
-        // the MCP config carries the server's key: a 0600 file in the app's run folder, passed by
-        // path and deleted once the CLI has read it (at `init`), never an argument (ADR 2026-12-02, D4)
-        let (mcp, mcp_file) = match launch.mcp.as_ref() {
-            Some(w) => {
-                let app_data = launch
+        // Writer's server, served in-process to this chat (ADR 2026-12-15): its tools read the app's
+        // settings from the app data folder
+        let in_band = launch
+            .mcp
+            .as_ref()
+            .filter(|w| w.in_band())
+            .and_then(|w| w.chat.as_ref())
+            .zip(
+                launch
                     .cli_dir
                     .as_deref()
-                    .and_then(super::route_memory::dir_of)
-                    .ok_or_else(|| SpawnError::Invalid("no app data folder".into()))?;
-                let (w, file) = w.materialize(app_data).map_err(SpawnError::Invalid)?;
-                (Some(w), file)
-            }
-            None => (None, None),
-        };
+                    .and_then(super::route_memory::dir_of),
+            )
+            .map(|(chat, app_data)| InBand {
+                chat: chat.id.clone(),
+                app_data: app_data.to_path_buf(),
+            });
         // the hook is how the gate reaches a call in every permission mode: a CLI older than the
         // verified one is not asked for it, and the deny patterns stay as the only guard
         let serial;
-        let hook_failed = self.state.lock().hook_failed;
-        let gate = launch
-            .shell_gate
-            .clone()
-            .filter(|_| can_run_hook(launch.cli_version.as_deref()) && !hook_failed);
+        let (hook_failed, server_failed) = {
+            let st = self.state.lock();
+            (st.hook_failed, st.server_failed)
+        };
+        let hooks = can_run_hook(launch.cli_version.as_deref()) && !hook_failed;
+        let gate = launch.shell_gate.clone().filter(|_| hooks);
+        // Writer's server goes only with the hook that approves its tools: where it cannot run, or
+        // where it did not start for an earlier process of the chat, the server is withheld and
+        // the route is the shell (no argv rule stands in for it)
+        let withheld = in_band.is_some() && !(hooks && !server_failed);
+        let in_band = in_band.filter(|_| hooks && !server_failed);
         let args = build_args(&ClaudeSpawn {
             session,
             settings: &settings,
@@ -836,15 +1062,12 @@ impl StdioTransport {
             add_dirs: &launch.add_dirs,
             agents: launch.agents.as_deref(),
             memory_dir: launch.memory_dir.as_deref(),
-            mcp: mcp.as_ref(),
+            mcp: launch.mcp.as_ref(),
             skills: &skills,
             denied_skills: &launch.denied_skills,
             gated: gate.is_some(),
         })
-        .map_err(|e| {
-            discard(mcp_file.as_deref());
-            SpawnError::Invalid(e)
-        })?;
+        .map_err(SpawnError::Invalid)?;
         // may run the login shell: no lock is held
         let mut env = env::with_memory_mode(
             env::current(launch.cli_dir.as_deref()),
@@ -868,12 +1091,10 @@ impl StdioTransport {
             st.sync_failure = None;
             st.mapper = ClaudeStreamMapper::new();
             st.authors = super::sub_tracker::SubTracker::new(ClaudeAdapter.tool_table());
-            st.status_requests.clear();
             st.stderr.clear();
             st.policy = PolicyWatch::default();
-            // a file the last process never got to delete goes with it
-            discard(st.mcp_file.take().as_deref());
-            st.mcp_file = mcp_file.clone();
+            st.in_band = in_band.clone();
+            st.withheld = withheld;
             st.keys = launch
                 .mcp
                 .as_ref()
@@ -886,7 +1107,7 @@ impl StdioTransport {
             st.saved = launch.shell_gate.clone();
             st.init_request = None;
             st.init_wait = None;
-            if !hook_failed {
+            if !(hook_failed || server_failed) {
                 // after a refusal the queue stays open across the respawn (`hook_refused`)
                 st.held = None;
             }
@@ -932,30 +1153,36 @@ impl StdioTransport {
                 if st.failed_gen != Some(req.gen) {
                     self.proc_cell.store(id, Ordering::SeqCst);
                 }
-                if gate.is_some() {
-                    // register the shell gate's hook before the first message
-                    if let Some(shell) = ClaudeAdapter.tool_table().name_of(Role::Shell) {
-                        let id = st.next_id("init");
-                        st.init_request = Some(id.clone());
-                        // nothing is sent until the CLI has answered; 5 seconds without an answer
-                        // count as a refusal
-                        st.held = Some(Vec::new());
-                        let (tx, rx) = channel::<()>();
-                        st.init_wait = Some(tx);
-                        self.write(encode_initialize_hooks(&id, shell));
-                        let weak = self.me.clone();
-                        let hook_wait = req.launch.hook_answer_wait;
-                        let waiting = self.spawner.spawn("agent-hook-wait", move |_| {
-                            if let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(hook_wait) {
-                                if let Some(t) = weak.upgrade() {
-                                    t.hook_refused(serial);
-                                }
+                // register the shell gate's hook and name Writer's in-process server before the
+                // first message (the CLI asks the server's `initialize` before it answers)
+                let hook = gate
+                    .as_ref()
+                    .and_then(|_| ClaudeAdapter.tool_table().name_of(Role::Shell));
+                let servers = match (&in_band, launch.mcp.as_ref()) {
+                    (Some(_), Some(w)) => w.in_band_servers(),
+                    _ => &[],
+                };
+                if hook.is_some() || !servers.is_empty() {
+                    let id = st.next_id("init");
+                    st.init_request = Some(id.clone());
+                    // nothing is sent until the CLI has answered; no answer in time counts as
+                    // a refusal. After a refusal the queue held across the respawn stays as it is
+                    st.held.get_or_insert_with(Vec::new);
+                    let (tx, rx) = channel::<()>();
+                    st.init_wait = Some(tx);
+                    self.write(encode_initialize(&id, hook, servers));
+                    let weak = self.me.clone();
+                    let hook_wait = req.launch.hook_answer_wait;
+                    let waiting = self.spawner.spawn("agent-hook-wait", move |_| {
+                        if let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(hook_wait) {
+                            if let Some(t) = weak.upgrade() {
+                                t.start_unanswered(serial);
                             }
-                        });
-                        if waiting.is_err() {
-                            // only the timeout is lost: the answer still releases the messages
-                            log::warn!(target: "agent", "agent: no thread to time the hook registration");
                         }
+                    });
+                    if waiting.is_err() {
+                        // only the timeout is lost: the answer still releases the messages
+                        log::warn!(target: "agent", "agent: no thread to time the hook registration");
                     }
                 }
                 Ok(())
@@ -965,17 +1192,42 @@ impl StdioTransport {
         }
     }
 
-    /// The hook registration was refused, or not answered in time: no message has been sent yet,
-    /// so the process is killed and the chat is started again without the hook (the Python deny
-    /// patterns are the guard, as for an old CLI), and the held messages go to the new process.
     /// The serial of the current process (tests).
     #[cfg(test)]
     pub(super) fn serial(&self) -> u64 {
         self.state.lock().serial
     }
 
+    /// The `ProcManager` id of the current process (tests).
+    #[cfg(test)]
+    pub(super) fn process_id(&self) -> u64 {
+        self.proc_cell.load(Ordering::SeqCst)
+    }
+
+    /// The hook registration was refused (an error answer): no message has been sent yet, so the
+    /// process is killed and the chat is started again without the hooks (the Python deny patterns
+    /// are the guard, as for an old CLI), and the held messages go to the new process.
     pub(super) fn hook_refused(&self, serial: u64) {
-        if let Some(restart) = self.begin_refusal(serial) {
+        if let Some(restart) = self.begin_refusal(serial, StartLost::Hooks) {
+            self.finish_refusal(restart);
+        }
+    }
+
+    /// The start request was not answered in time. When it named Writer's server and Writer never
+    /// listed its tools to this process, the CLI is waiting on that server (Writer's `initialize`
+    /// went silent, or never came): the chat starts again with its hooks and without the server
+    /// (review #1). Otherwise the CLI did not take the hooks: a refusal.
+    fn start_unanswered(&self, serial: u64) {
+        let why = {
+            let st = self.state.lock();
+            let listed = st.server_listed.as_ref().is_some_and(|(s, _)| *s == serial);
+            if st.in_band.is_some() && !listed {
+                StartLost::Server
+            } else {
+                StartLost::Hooks
+            }
+        };
+        if let Some(restart) = self.begin_refusal(serial, why) {
             self.finish_refusal(restart);
         }
     }
@@ -983,17 +1235,25 @@ impl StdioTransport {
     /// Closes the registration and kills the process; the queue of held messages stays open, so a
     /// send during the respawn joins it in order. `None`: the registration was already answered
     /// (a success that landed as the timer fired) or the process is not the current one: no-op.
-    pub(super) fn begin_refusal(&self, serial: u64) -> Option<Restart> {
+    pub(super) fn begin_refusal(&self, serial: u64, why: StartLost) -> Option<Restart> {
         let restart = {
             let mut st = self.state.lock();
             if st.serial != serial || st.init_request.is_none() {
                 return None;
             }
-            log::warn!(target: "agent", "agent: the chat runs without the shell gate: Python is blocked");
+            match why {
+                StartLost::Hooks => {
+                    log::warn!(target: "agent", "agent: the chat runs without its hooks: Python is blocked and Writer's tools go through the shell");
+                    st.hook_failed = true;
+                    st.gate = None;
+                }
+                StartLost::Server => {
+                    log::warn!(target: "agent", "agent: Writer's server did not start for this chat; its tools go through the shell");
+                    st.server_failed = true;
+                }
+            }
             st.init_request = None;
             st.init_wait = None;
-            st.hook_failed = true;
-            st.gate = None;
             // the events of the process being replaced are ignored from here
             st.serial += 1;
             st.held.get_or_insert_with(Vec::new);
@@ -1020,10 +1280,13 @@ impl StdioTransport {
         match self.start_inner(&req) {
             Ok(()) => {
                 // the new process is up: what was held goes now, under the lock, so a send that
-                // comes in meanwhile is behind it
+                // comes in meanwhile is behind it; unless the new process was asked to register
+                // Writer's server too, whose answer releases them
                 let mut st = self.state.lock();
-                for line in st.held.take().unwrap_or_default() {
-                    self.write(line);
+                if st.init_request.is_none() {
+                    for line in st.held.take().unwrap_or_default() {
+                        self.write(line);
+                    }
                 }
             }
             Err(e) => {
@@ -1178,18 +1441,21 @@ impl Transport for StdioTransport {
         self.state.lock().keys.as_ref()?.route_of(key)
     }
 
-    fn ask_mcp_status(&self) {
-        let id = {
-            let mut st = self.state.lock();
-            // one question at a time: a silent process is not asked again and again
-            if !st.status_requests.is_empty() {
-                return;
-            }
-            let id = st.next_id("status");
-            st.status_requests.insert(id.clone());
-            id
-        };
-        self.write(super::claude_stream::encode_mcp_status(&id));
+    /// From the chat's wiring (`McpWiring::agent_levels`): in-process (Claude, ADR 2026-12-15), no
+    /// process of its tree is an Agent peer on the socket, only its shell's commands reach it.
+    fn agent_levels(&self) -> usize {
+        let st = self.state.lock();
+        super::mcp_wiring::McpWiring::agent_levels(
+            st.restart.as_ref().and_then(|r| r.launch.mcp.as_ref()),
+        )
+    }
+
+    fn server_withheld(&self) -> bool {
+        self.state.lock().withheld
+    }
+
+    fn server_failed(&self) -> bool {
+        self.state.lock().server_failed
     }
 
     fn writer_server_blocked(&self) -> bool {

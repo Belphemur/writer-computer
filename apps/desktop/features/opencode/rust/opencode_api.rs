@@ -562,6 +562,7 @@ pub fn mcp_statuses(reply: Value) -> Vec<McpServerStatus> {
                 .map(|m| McpServerStatus {
                     name: m.name,
                     status: McpState::parse(&m.status.status),
+                    in_process: false,
                 })
                 .collect()
         })

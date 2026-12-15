@@ -44,7 +44,6 @@ pub mod project_context;
 pub mod read_only_role;
 pub mod roles;
 pub mod route_memory;
-pub mod route_probe;
 pub mod runner;
 #[cfg(all(test, unix))]
 pub(crate) mod runner_tests;

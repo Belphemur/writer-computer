@@ -79,6 +79,9 @@ export type ToolBlock = {
   id: ToolCallId;
   messageId: MessageId;
   tool: string;
+  /** Named like a tool of Writer's server but not one Writer listed to the chat's process: another
+   *  server's (ADR 2026-12-15). Shown as any MCP tool, never as Writer's. */
+  foreign?: true;
   parentToolCallId: ToolCallId | null;
   /** Streaming input JSON text (display only); empty once `input` is known. */
   inputText: string;
@@ -216,6 +219,9 @@ export type PermissionView = {
   suggestions: PermissionSuggestion[];
   /** The sub-agent role asking (`worker`); absent: the main agent. */
   by?: string | null;
+  /** Named like a tool of Writer's server but not one Writer listed to the chat's process: another
+   *  server's (ADR 2026-12-15). Shown as any MCP tool, never as Writer's. */
+  foreign?: true;
 };
 
 /** One row of a request for secrets: a name, the agent's own reason and hint, never a value. */

@@ -4,8 +4,10 @@
 //! that made it: the socket reads the peer's pid and walks its ancestry to the chat's own backend
 //! process (the `claude` process, or OpenCode's server).
 //!
-//! * the **Agent** route (Writer's MCP server, OpenCode's plugin tool) is served for a process
-//!   that is a direct child of the backend and whose executable is Writer's launcher;
+//! * the **Agent** route (OpenCode's plugin tool) is served for a process that sits within the
+//!   levels the backend allows below it (`agent_levels`) and whose executable is Writer's launcher.
+//!   Claude's Agent route never comes over the socket: Writer serves its tools in-process (ADR
+//!   2026-12-15), so its chats allow no level and only the Shell arm applies to them;
 //! * the **Shell** route (a `writer` command in the agent's shell) is served for a descendant of
 //!   the backend (the shell is a child of it) and, because a shell may run its one command by
 //!   `exec`, for a direct launcher child too: then the key alone tells the two apart. It is open
@@ -80,9 +82,9 @@ impl PeerId {
 
 /// The routes the process `peer` may use for a chat whose backend process is `backend`, with
 /// `launcher` Writer's own `writer` command. `agent_levels` is how many levels below the backend
-/// the Agent peer may sit: 1 is a direct child (Claude's MCP server, observed), more for a backend
-/// whose plugin host adds levels. Nothing when anything cannot be read, or when the process now at
-/// that pid is not the one the socket accepted.
+/// the Agent peer may sit: 0 for a backend whose Agent route is in-process (Claude, ADR 2026-12-15),
+/// 1 a direct child, more for a backend whose plugin host adds levels. Nothing when anything cannot
+/// be read, or when the process now at that pid is not the one the socket accepted.
 pub fn allowed(
     procs: &dyn Processes,
     peer: PeerId,
@@ -100,7 +102,7 @@ pub fn allowed(
     if level == 1 {
         // a child of the backend must be Writer's own binary to be either
         return Allowed {
-            agent: is_launcher,
+            agent: is_launcher && agent_levels >= 1,
             shell: is_launcher,
         };
     }
@@ -467,6 +469,24 @@ mod tests {
                 shell: true
             }
         );
+    }
+
+    /// ADR 2026-12-15: a backend whose Agent route is in-process (Claude, `agent_levels` 0) has no
+    /// Agent peer at any level: its direct launcher child and its shell's commands are the shell.
+    #[test]
+    fn with_no_agent_level_a_launcher_child_is_only_a_shell_peer() {
+        let dir = launcher_file();
+        let t = Table::standard(&dir.1);
+        for pid in [AGENT_PEER, SHELL_PEER] {
+            assert_eq!(
+                allowed(&t, PeerId::read(&t, pid), BACKEND_PID, &dir.1, 0),
+                Allowed {
+                    agent: false,
+                    shell: true
+                },
+                "{pid}"
+            );
+        }
     }
 
     #[test]

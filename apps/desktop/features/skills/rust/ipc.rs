@@ -1025,7 +1025,7 @@ pub(crate) mod tests {
                 }),
                 args: args.as_object().unwrap().clone(),
                 command: cmd,
-                peer: crate::ipc::peer::testkit::agent_peer(),
+                origin: crate::ipc::peer::testkit::agent_peer().into(),
             };
             std::thread::spawn(move || tauri::async_runtime::block_on((cmd.run)(call)))
         }

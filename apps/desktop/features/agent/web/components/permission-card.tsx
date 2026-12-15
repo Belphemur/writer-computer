@@ -49,7 +49,7 @@ export function PermissionCard({
   const choices = permissionChoices(request.suggestions, chips.length > 0 ? ticked : undefined);
   const projectChoice =
     alwaysChoice(request.suggestions, chips.length > 0 ? ticked : undefined) ?? choices[0];
-  const kind = toolKind(request.tool);
+  const kind = toolKind(request);
   const preview = kind === "edit" ? editPreview(request.tool, request.input) : null;
 
   const allow = () => void decideAgentPermission(request.requestId, "allow");
@@ -105,7 +105,7 @@ export function PermissionCard({
         {permissionSummary(request)}
       </p>
       <p className="mt-0.5 text-[11.5px] text-text-muted">Type: {KIND_LABEL[kind]}</p>
-      {toolRole(request.tool) === "shell" && (
+      {toolRole(request) === "shell" && (
         <p className="mt-0.5 text-[11.5px] text-text-muted" data-agent-permission-shell-warning>
           {SHELL_WARNING}
           {shellNote && ` ${shellNote}`}

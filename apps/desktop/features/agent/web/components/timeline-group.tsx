@@ -36,7 +36,7 @@ export function TimelineGroup({
   }
   const nestedInExecute = new Set<string>();
   for (const b of blocks) {
-    if (b.kind === "tool" && toolRole(b.tool) === "codemode") {
+    if (b.kind === "tool" && toolRole(b) === "codemode") {
       for (const child of childrenOf.get(b.id) ?? []) nestedInExecute.add(child.id);
     }
   }
@@ -62,7 +62,7 @@ export function TimelineGroup({
                 key={b.id}
                 block={b}
                 nested={b.parentToolCallId !== null}
-                childrenBlocks={toolRole(b.tool) === "codemode" ? childrenOf.get(b.id) : undefined}
+                childrenBlocks={toolRole(b) === "codemode" ? childrenOf.get(b.id) : undefined}
               />
             );
           })}

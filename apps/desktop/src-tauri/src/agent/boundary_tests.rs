@@ -434,3 +434,39 @@ fn the_names_come_from_the_table_so_a_row_without_a_role_is_scanned_too() {
         );
     }
 }
+
+/// The maintainer's rule (2026-12-15): Writer's own gates decide Writer's tools, never the
+/// backend's permission mode. The code that decides a card or a remembered approval (the
+/// dispatcher both routes reach, the skills and Python features, the secret stores, the sandbox)
+/// never reads the mode, so a card shows in auto, dontAsk and plan alike and a remembered approval
+/// holds in every mode, on either route.
+#[test]
+fn no_writer_gate_reads_the_backends_permission_mode() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    for dir in [
+        "src/ipc",
+        "src/pysandbox",
+        "../features/skills/rust",
+        "../features/python/rust",
+    ] {
+        sources(&root.join(dir), &mut files);
+    }
+    files.extend(
+        [
+            "src/skills_run.rs",
+            "src/secret_confirm.rs",
+            "src/plugin_secrets.rs",
+        ]
+        .map(|f| root.join(f)),
+    );
+    assert!(files.len() > 10, "{files:?}");
+    for f in files {
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(
+            !text.contains("permission_mode") && !text.contains("PermissionMode"),
+            "{} reads the backend's permission mode",
+            f.display()
+        );
+    }
+}

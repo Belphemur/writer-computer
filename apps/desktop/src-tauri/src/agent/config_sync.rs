@@ -299,6 +299,7 @@ pub fn parse_mcp_list(stdout: &str) -> Vec<McpServerStatus> {
             (!name.is_empty()).then(|| McpServerStatus {
                 name: name.to_string(),
                 status: McpState::parse(status),
+                in_process: false,
             })
         })
         .collect()
@@ -899,6 +900,7 @@ mod tests {
         McpServerStatus {
             name: name.into(),
             status: McpState::parse(status),
+            in_process: false,
         }
     }
 

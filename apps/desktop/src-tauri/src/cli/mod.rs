@@ -40,6 +40,7 @@ mod route_tests;
 mod tests;
 
 pub use clipboard::{Clipboard, SystemClipboard};
+pub use cmd_app::{AppLink, SocketLink};
 
 use crate::index::{Index, IndexError};
 use crate::vault_ops::{self, Confined, VaultOpError};
@@ -128,6 +129,27 @@ pub struct Env {
     /// for a call of OpenCode's plugin. What an agent-only command (`CommandSpec::agent_only`) needs;
     /// empty in any other shell.
     pub mcp: std::sync::OnceLock<AgentCall>,
+    /// How a handler asks the running app (`cmd_app::send`): the socket in the `writer` binary, a
+    /// direct dispatcher in the app for the tools it serves in-process (ADR 2026-12-15).
+    pub app: std::sync::Arc<dyn AppLink>,
+    /// Where the handlers run: their own process, or inside the app ([`Runs`]).
+    pub runs: Runs,
+}
+
+/// Where the CLI's handlers run (ADR 2026-12-15). The one fact a handler asks before it does
+/// anything that is only right in a short-lived `writer` process of its own.
+#[derive(Clone, Default)]
+pub enum Runs {
+    /// The `writer` binary's own process: processes start with no feature scope, the process may be
+    /// hardened, and what the app would do when it is not running is done here.
+    #[default]
+    Process,
+    /// Inside the running app, for one chat's in-process tool: processes start on `spawner` (the
+    /// chat's scope, stopped with it), nothing changes the app's process as a whole, and what needs
+    /// the app is asked of it and never done here instead.
+    App {
+        spawner: crate::features::scope::Spawner,
+    },
 }
 
 /// The agent a call is made for (ADR 2026-12-02): which chat, and the key that proves it.
@@ -144,7 +166,8 @@ pub struct AgentCall {
     /// call running, once. `None` for every other caller.
     pub call: Option<String>,
     /// The key of the chat's capability (`WRITER_CHAT_KEY`, ADR 2026-12-02 D1): sent with the chat
-    /// or session; the app refuses a chat-bound call whose key is not the chat's.
+    /// or session; the app refuses a chat-bound call whose key is not the chat's. `None` for a call
+    /// the app serves in-process: it never leaves the app, its chat is where it arrived.
     pub key: Option<String>,
     /// The server is OpenCode's: the chat-bound commands are the plugin's tools, not served here.
     pub native_chat_bound: bool,
@@ -160,6 +183,18 @@ impl std::fmt::Debug for AgentCall {
             .field("key", &self.key.as_ref().map(|_| "<set>"))
             .field("native_chat_bound", &self.native_chat_bound)
             .finish()
+    }
+}
+
+/// The launcher of a tool that runs inside the app ([`Env::for_chat`]): the app is running, so a
+/// command that would start it (`open launch=true`) is told so instead of starting a second one.
+struct InsideTheApp;
+
+impl Launcher for InsideTheApp {
+    fn launch(&self, _: Option<&Path>) -> Result<(), crate::writer_cli::LaunchError> {
+        Err(crate::writer_cli::LaunchError::AppNotFound(
+            "the tool runs inside Writer, which cannot reach its own window here".into(),
+        ))
     }
 }
 
@@ -222,7 +257,67 @@ impl Env {
             launch_wait: std::time::Duration::from_secs(20),
             read_stdin: system_stdin,
             mcp: std::sync::OnceLock::new(),
+            app: std::sync::Arc::new(SocketLink),
+            runs: Runs::Process,
         }
+    }
+
+    /// The environment of a test: no app data folder unless given, UTC, the system clipboard and
+    /// launcher, no wait, empty standard input, the socket link, its own process. A test changes
+    /// what it needs with `..Env::for_tests(..)`.
+    #[cfg(test)]
+    pub fn for_tests(app_data: Option<PathBuf>) -> Env {
+        Env {
+            app_data_dir: app_data,
+            utc_offset_minutes: 0,
+            launch_wait: std::time::Duration::ZERO,
+            read_stdin: || Ok(String::new()),
+            ..Env::system()
+        }
+    }
+
+    /// Do the handlers run inside the app ([`Runs::App`])?
+    pub fn in_app(&self) -> bool {
+        matches!(self.runs, Runs::App { .. })
+    }
+
+    /// What a handler starts its threads and processes on: the chat's scope inside the app, none in
+    /// the `writer` process.
+    pub fn spawner(&self) -> crate::features::scope::Spawner {
+        match &self.runs {
+            Runs::Process => crate::features::scope::Spawner::detached(),
+            Runs::App { spawner } => spawner.clone(),
+        }
+    }
+
+    /// The environment of one in-process tool call of the chat `chat` (ADR 2026-12-15): built from
+    /// values, never from the process environment (the app serves every vault and chat). `app_data`
+    /// is Writer's app data folder, `spawner` the chat's scope, `app` the app's direct dispatcher
+    /// for this chat. Standard input is not offered (a tool's arguments are its input), and the app
+    /// is never started again from inside it.
+    pub fn for_chat(
+        app_data: PathBuf,
+        chat: &str,
+        spawner: crate::features::scope::Spawner,
+        app: std::sync::Arc<dyn AppLink>,
+    ) -> Env {
+        let env = Env {
+            app_data_dir: Some(app_data),
+            runs: Runs::App { spawner },
+            launcher: Box::new(InsideTheApp),
+            read_stdin: || {
+                Err(std::io::Error::other(
+                    "standard input is not available here",
+                ))
+            },
+            app,
+            ..Env::system()
+        };
+        let _ = env.mcp.set(AgentCall {
+            chat: Some(chat.to_string()),
+            ..AgentCall::default()
+        });
+        env
     }
 
     pub fn data_dir(&self) -> Result<PathBuf, CliError> {

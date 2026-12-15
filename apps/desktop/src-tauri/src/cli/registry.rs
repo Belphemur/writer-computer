@@ -78,8 +78,9 @@ pub struct CommandSpec {
     pub agent_only: bool,
     /// The call goes to the running app, which shows the user a card and acts only when the user
     /// approves (`skill_create`, `skill_run`, and `run_python` for a call that sets one of its
-    /// `asks_when`). The backend therefore never asks, in any permission mode: Claude lists the
-    /// tool in its allowed tools, OpenCode answers it itself. A write stays a write for read-only
+    /// `asks_when`). The backend therefore never asks for it (plan mode's own question excepted):
+    /// Claude's in-process server is allowed by Writer's tool hook (a server process by its argv
+    /// rules), OpenCode answers it itself. A write stays a write for read-only
     /// roles and for Plan mode, which never get it.
     pub approves_in_app: bool,
     /// The forms the shell route shows for this command, as groups of parameter names, when the one

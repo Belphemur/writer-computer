@@ -12,6 +12,8 @@ Decided with the maintainer on 2026-12-02. It was first drafted in auto mode, th
 - Uses the session bundle of [Give Writer's skills to every agent session](2026-12-01-give-writers-skills-to-every-agent-session-through-its-backend-adapter-and-migrate-the-vault-copies-out.md).
 - Uses the hook of [Gate every agent shell call](2026-12-02-gate-every-agent-shell-call-through-one-writer-decision-before-it-runs.md).
 
+> **2026-12-15:** superseded in part by [Serve Writer's tools to Claude in-process, over the chat's stream-json channel](2026-12-15-serve-writers-tools-to-claude-in-process-over-the-chats-stream-json-channel.md): for Claude, point 7, point 6, the stdio launch, the startup check and the Agent-route key and process rule (D1, D4 (1), D5). The shell route, the cards and OpenCode are as written here.
+
 ## Context and Problem Statement
 
 In an organization whose managed Claude policy keeps an **allowlist** of MCP servers that doesn't include `writer`, a chat had none of Writer's tools. Claude's stderr said "MCP server blocked by enterprise policy: writer", and Writer only logged `writer-server-blocked`. The agent:

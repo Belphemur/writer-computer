@@ -9,6 +9,11 @@
 //!
 //! [`handle_connection`] is generic over the stream, so the Unix socket, the Windows pipe and the
 //! tests' in-memory duplex all run the same code.
+//!
+//! The app's in-process tools (ADR 2026-12-15) enter the same allowlist and the same [`Host`] after
+//! the admission step, through [`Dispatcher::call_in_app`]: both paths end in one dispatch (the
+//! command's feature, its vault, its deadline, a panic reported as the feature's failure). The app
+//! never connects to its own socket.
 
 use super::endpoint;
 use super::host::Host;
@@ -17,8 +22,9 @@ use super::protocol::{
     parse_request, response_line, token_matches, ErrorCode, IpcError, Request, MAX_MESSAGE_BYTES,
     READ_TIMEOUT, VERSION,
 };
-use super::registry::{Call, IpcCommand, Registry, Vault, VaultRule};
-use serde_json::Value;
+use super::registry::{Call, InAppCaller, IpcCommand, Origin, Registry, Vault, VaultRule};
+use serde_json::{Map, Value};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,10 +34,125 @@ use tokio::sync::{Notify, Semaphore};
 /// Connections served at once; a further one is dropped.
 const MAX_CONNECTIONS: usize = 16;
 
-/// What every connection shares.
-pub struct Shared {
+/// What a call is run with, whatever path it took: the allowlist and the app. One per launch, shared
+/// by the socket server and the app's in-process tools.
+pub struct Dispatcher {
     pub registry: Registry,
     pub host: Arc<dyn Host>,
+}
+
+impl Dispatcher {
+    pub fn new(registry: Registry, host: Arc<dyn Host>) -> Self {
+        Self { registry, host }
+    }
+
+    /// The allowlisted command `name`, while its feature is live: the last step of the admission,
+    /// for both paths.
+    fn command(&self, name: &str) -> Result<&'static IpcCommand, IpcError> {
+        let Some(command) = self.registry.find(name) else {
+            return Err(IpcError::new(ErrorCode::UnknownCommand, "unknown command"));
+        };
+        if let Some(feature) = command.feature {
+            if !self.host.feature_live(feature) {
+                return Err(IpcError::new(
+                    ErrorCode::FeatureOff,
+                    format!("the {feature} feature is turned off"),
+                ));
+            }
+        }
+        Ok(command)
+    }
+
+    /// A call of the app's own in-process tool for the chat `caller` (ADR 2026-12-15): the command
+    /// is admitted like a socket request's (allowlist, live feature; no token and no version: the
+    /// call never left the app) and run by the same dispatch. `gone` resolves when the process of
+    /// the chat that made the call is gone: the command is dropped then, so a card it waits on ends
+    /// the way it does for a socket caller that closed (D8).
+    pub async fn call_in_app(
+        &self,
+        cmd: &str,
+        vault: Option<String>,
+        args: Map<String, Value>,
+        caller: InAppCaller,
+        gone: impl Future<Output = ()>,
+    ) -> Result<Value, IpcError> {
+        let command = self.command(cmd)?;
+        let outcome = tokio::select! {
+            biased;
+            outcome = self.dispatch(command, vault, args, Origin::InApp(caller)) => outcome,
+            () = gone => Err(IpcError::new(ErrorCode::Unavailable, "the chat's agent is gone")),
+        };
+        tracing::info!(
+            target: "ipc",
+            command = command.name,
+            outcome = outcome.as_ref().map_or_else(|e| e.code.as_str(), |_| "ok"),
+            "ipc in-app {}",
+            command.name
+        );
+        outcome
+    }
+
+    /// Run an admitted command. The command runs in its own task under its deadline: a panic in it
+    /// (a feature's code) is reported to the host as that feature's failure instead of tearing the
+    /// caller down silently, and a deadline overrun aborts the task.
+    async fn dispatch(
+        &self,
+        command: &'static IpcCommand,
+        vault: Option<String>,
+        args: Map<String, Value>,
+        origin: Origin,
+    ) -> Result<Value, IpcError> {
+        let vault = resolve_vault(&self.host, command.vault, vault).await?;
+        // a plugin call: give the backend's event stream a moment to show the tool call, off any
+        // thread (the check itself, `Call::chat_routed`, never waits)
+        if let (Some(session), Some(call)) = (
+            args.get(super::SESSION_ARG).and_then(Value::as_str),
+            args.get(super::CALL_ARG).and_then(Value::as_str),
+        ) {
+            let presented = super::call_digest::digest_of_request(command, &args);
+            self.host
+                .wait_plugin_call(
+                    session,
+                    call,
+                    presented
+                        .as_ref()
+                        .map(|(tool, digest)| (*tool, digest.as_str())),
+                )
+                .await;
+        }
+        let call = Call {
+            host: self.host.clone(),
+            vault,
+            args,
+            command,
+            origin,
+        };
+        let run = command.run;
+        // aborted when this future is dropped (the caller closed: `serve_one`; the chat's process
+        // is gone: `call_in_app`), so a wait the command holds ends with it
+        let mut task = AbortOnDrop(tokio::spawn(async move { run(call).await }));
+        match tokio::time::timeout(command.timeout, &mut task.0).await {
+            Err(_) => {
+                task.0.abort();
+                Err(IpcError::new(
+                    ErrorCode::Timeout,
+                    "the command took too long",
+                ))
+            }
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(join)) => {
+                if join.is_panic() {
+                    self.host.command_panicked(command.feature);
+                }
+                Err(IpcError::new(ErrorCode::Internal, "the command failed"))
+            }
+        }
+    }
+}
+
+/// What every connection shares.
+pub struct Shared {
+    pub dispatcher: Arc<Dispatcher>,
     pub token: String,
     /// How long a request line may take to arrive ([`READ_TIMEOUT`]; shorter in tests).
     pub read_timeout: Duration,
@@ -43,9 +164,13 @@ pub struct Shared {
 
 impl Shared {
     pub fn new(registry: Registry, host: Arc<dyn Host>, token: String) -> Self {
+        Self::over(Arc::new(Dispatcher::new(registry, host)), token)
+    }
+
+    /// The socket's state over the launch's one dispatcher (the app's in-process tools share it).
+    pub fn over(dispatcher: Arc<Dispatcher>, token: String) -> Self {
         Self {
-            registry,
-            host,
+            dispatcher,
             token,
             read_timeout: READ_TIMEOUT,
             procs: Arc::new(SystemProcesses),
@@ -77,7 +202,8 @@ pub struct Refused {
     pub error: IpcError,
 }
 
-/// The synchronous checks in order: parse, token, version, command, feature. Pure apart from
+/// The synchronous checks in order: parse, token, version, then the command and its feature (the
+/// step the app's in-process tools share, [`Dispatcher::command`]). Pure apart from
 /// `host.feature_live`, so the shared vectors run through it without a socket.
 pub fn admit(shared: &Shared, line: &[u8]) -> Result<Admitted, Refused> {
     let request = parse_request(line).map_err(|error| Refused {
@@ -98,18 +224,13 @@ pub fn admit(shared: &Shared, line: &[u8]) -> Result<Admitted, Refused> {
             "unsupported protocol version",
         ));
     }
-    let Some(command) = shared.registry.find(&request.cmd) else {
-        return Err(refuse(ErrorCode::UnknownCommand, "unknown command"));
-    };
-    if let Some(feature) = command.feature {
-        if !shared.host.feature_live(feature) {
-            return Err(refuse(
-                ErrorCode::FeatureOff,
-                &format!("the {feature} feature is turned off"),
-            ));
-        }
+    match shared.dispatcher.command(&request.cmd) {
+        Ok(command) => Ok(Admitted { request, command }),
+        Err(error) => Err(Refused {
+            id: request.id.clone(),
+            error,
+        }),
     }
-    Ok(Admitted { request, command })
 }
 
 /// Resolve the request's `vault` for the command's rule (disk: canonicalize, on the blocking pool).
@@ -150,57 +271,18 @@ async fn resolve_vault(
     Ok(Some(Vault { root, open }))
 }
 
-/// Run an admitted request. The command runs in its own task under its deadline: a panic in it
-/// (a feature's code) is reported to the host as that feature's failure instead of tearing the
-/// connection down silently, and a deadline overrun aborts the task.
+/// Run an admitted socket request: the one dispatch, with the peer as the call's origin.
 async fn run(shared: &Shared, admitted: Admitted, peer: Option<PeerId>) -> Result<Value, IpcError> {
     let Admitted { request, command } = admitted;
-    let vault = resolve_vault(&shared.host, command.vault, request.vault).await?;
-    // a plugin call: give the backend's event stream a moment to show the tool call, off any
-    // thread (the check itself, `Call::chat_routed`, never waits)
-    if let (Some(session), Some(call)) = (
-        request.args.get(super::SESSION_ARG).and_then(Value::as_str),
-        request.args.get(super::CALL_ARG).and_then(Value::as_str),
-    ) {
-        let presented = super::call_digest::digest_of_request(command, &request.args);
-        shared
-            .host
-            .wait_plugin_call(
-                session,
-                call,
-                presented
-                    .as_ref()
-                    .map(|(tool, digest)| (*tool, digest.as_str())),
-            )
-            .await;
-    }
-    let call = Call {
-        host: shared.host.clone(),
-        vault,
-        args: request.args,
-        command,
-        peer: shared.peer(peer),
-    };
-    let run = command.run;
-    // aborted when this future is dropped (the caller closed: `serve_one`), so a wait the command
-    // holds ends with it
-    let mut task = AbortOnDrop(tokio::spawn(async move { run(call).await }));
-    match tokio::time::timeout(command.timeout, &mut task.0).await {
-        Err(_) => {
-            task.0.abort();
-            Err(IpcError::new(
-                ErrorCode::Timeout,
-                "the command took too long",
-            ))
-        }
-        Ok(Ok(outcome)) => outcome,
-        Ok(Err(join)) => {
-            if join.is_panic() {
-                shared.host.command_panicked(command.feature);
-            }
-            Err(IpcError::new(ErrorCode::Internal, "the command failed"))
-        }
-    }
+    shared
+        .dispatcher
+        .dispatch(
+            command,
+            request.vault,
+            request.args,
+            shared.peer(peer).into(),
+        )
+        .await
 }
 
 /// A spawned command that is aborted when its owner goes away.
@@ -377,15 +459,14 @@ impl Drop for ServerHandle {
 pub fn start(
     rt: &tokio::runtime::Handle,
     dir: &Path,
-    registry: Registry,
-    host: Arc<dyn Host>,
+    dispatcher: Arc<Dispatcher>,
 ) -> Result<ServerHandle, endpoint::EndpointError> {
     let (std_listener, token) = endpoint::bind_unix(dir)?;
     let listener = {
         let _guard = rt.enter();
         tokio::net::UnixListener::from_std(std_listener)?
     };
-    let mut shared = Shared::new(registry, host, token);
+    let mut shared = Shared::over(dispatcher, token);
     shared.launcher = Some(
         dir.join("bin")
             .join(crate::agent::cli_launcher::LAUNCHER_NAME),
@@ -446,8 +527,7 @@ async fn accept_unix(
 pub fn start(
     rt: &tokio::runtime::Handle,
     dir: &Path,
-    registry: Registry,
-    host: Arc<dyn Host>,
+    dispatcher: Arc<Dispatcher>,
 ) -> Result<ServerHandle, endpoint::EndpointError> {
     let name = super::windows::pipe_name()?;
     let first = {
@@ -460,7 +540,7 @@ pub fn start(
     let _ = std::fs::remove_file(endpoint::token_path(dir));
     crate::plugins::write_atomic_private(&ipc, endpoint::TOKEN_FILE, token.as_bytes(), 0o600)
         .map_err(endpoint::EndpointError::Io)?;
-    let shared = Arc::new(Shared::new(registry, host, token));
+    let shared = Arc::new(Shared::over(dispatcher, token));
     let shutdown = Arc::new(Notify::new());
     rt.spawn(accept_pipe(name, first, shared, shutdown.clone()));
     Ok(ServerHandle {
@@ -504,5 +584,48 @@ async fn accept_pipe(
             handle_connection(stream, shared, None).await;
             drop(permit);
         });
+    }
+}
+
+/// The app's own [`crate::cli::AppLink`] for one in-process tool call of a chat (ADR 2026-12-15):
+/// what `cli::cmd_app::send` reaches inside the app. It blocks the tool's thread (never a runtime
+/// worker: the agent runs every in-process call on a thread of its own) on
+/// [`Dispatcher::call_in_app`].
+pub struct DirectLink {
+    pub dispatcher: Arc<Dispatcher>,
+    pub runtime: tokio::runtime::Handle,
+    pub caller: InAppCaller,
+    /// Is the chat's process that made the call still there? Polled while the command runs.
+    pub alive: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+/// How often [`DirectLink`] looks whether the call's process is still there.
+const ALIVE_EVERY: Duration = Duration::from_millis(250);
+
+impl crate::cli::AppLink for DirectLink {
+    fn call(
+        &self,
+        _: &crate::cli::Env,
+        cmd: &str,
+        vault: Option<&Path>,
+        args: Map<String, Value>,
+    ) -> Result<Value, super::client::ClientError> {
+        let vault = vault.map(|v| v.to_string_lossy().into_owned());
+        let alive = Arc::clone(&self.alive);
+        let gone = async move {
+            while alive() {
+                tokio::time::sleep(ALIVE_EVERY).await;
+            }
+        };
+        self.runtime
+            .block_on(
+                self.dispatcher
+                    .call_in_app(cmd, vault, args, self.caller.clone(), gone),
+            )
+            .map_err(|e| super::client::ClientError::Remote(e.into()))
+    }
+
+    fn command_panicked(&self, feature: Option<&'static str>) {
+        self.dispatcher.host.command_panicked(feature);
     }
 }

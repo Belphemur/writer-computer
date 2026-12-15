@@ -1,0 +1,384 @@
+{
+ "question": "K3g: the tool hook's allow against base's --allowedTools, per mode and tool class",
+ "claude_version": "2.1.346 (Claude Code)",
+ "rows": {
+  "manual/read/argv": {
+   "questions": [],
+   "writer_side_calls": 1,
+   "answered_by": [
+    "writer"
+   ],
+   "hooks": [],
+   "init_answered": true
+  },
+  "manual/read/hook": {
+   "questions": [],
+   "writer_side_calls": 1,
+   "answered_by": [
+    "writer"
+   ],
+   "hooks": [
+    {
+     "tool": "mcp__writer__search",
+     "allow": true
+    }
+   ],
+   "init_answered": true
+  },
+  "manual/app-approved/argv": {
+   "questions": [],
+   "writer_side_calls": 1,
+   "answered_by": [
+    "writer"
+   ],
+   "hooks": [],
+   "init_answered": true
+  },
+  "manual/app-approved/hook": {
+   "questions": [],
+   "writer_side_calls": 1,
+   "answered_by": [
+    "writer"
+   ],
+   "hooks": [
+    {
+     "tool": "mcp__writer__skill_create",
+     "allow": true
+    }
+   ],
+   "init_answered": true
+  },
+  "manual/cli-asked/argv": {
+   "questions": [
+    "mcp__writer__create"
+   ],
+   "writer_side_calls": 0,
+   "answered_by": [
+    "no"
+   ],
+   "hooks": [],
+   "init_answered": true
+  },
+  "manual/cli-asked/hook": {
+   "questions": [
+    "mcp__writer__create"
+   ],
+   "writer_side_calls": 0,
+   "answered_by": [
+    "no"
+   ],
+   "hooks": [
+    {
+     "tool": "mcp__writer__create",
+     "allow": false
+    }
+   ],
+   "init_answered": true
+  },
+  "acceptEdits/read/argv": {
+   "questions": [],
+   "writer_side_calls": 1,
+   "answered_by": [
+    "writer"
+   ],
+   "hooks": [],
+   "init_answered": true
+  },
+  "acceptEdits/read/hook": {
+   "questions": [],
+   "writer_side_calls": 1,
+   "answered_by": [
+    "writer"
+   ],
+   "hooks": [
+    {
+     "tool": "mcp__writer__search",
+     "allow": true
+    }
+   ],
+   "init_answered": true
+  },
+  "acceptEdits/app-approved/argv": {
+   "questions": [],
+   "writer_side_calls": 1,
+   "answered_by": [
+    "writer"
+   ],
+   "hooks": [],
+   "init_answered": true
+  },
+  "acceptEdits/app-approved/hook": {
+   "questions": [],
+   "writer_side_calls": 1,
+   "answered_by": [
+    "writer"
+   ],
+   "hooks": [
+    {
+     "tool": "mcp__writer__skill_create",
+     "allow": true
+    }
+   ],
+   "init_answered": true
+  },
+  "acceptEdits/cli-asked/argv": {
+   "questions": [
+    "mcp__writer__create"
+   ],
+   "writer_side_calls": 0,
+   "answered_by": [
+    "no"
+   ],
+   "hooks": [],
+   "init_answered": true
+  },
+  "acceptEdits/cli-asked/hook": {
+   "questions": [
+    "mcp__writer__create"
+   ],
+   "writer_side_calls": 0,
+   "answered_by": [
+    "no"
+   ],
+   "hooks": [
+    {
+     "tool": "mcp__writer__create",
+     "allow": false
+    }
+   ],
+   "init_answered": true
+  },
+  "plan/read/argv": {
+   "questions": [],
+   "writer_side_calls": 1,
+   "answered_by": [
+    "writer"
+   ],
+   "hooks": [],
+   "init_answered": true
+  },
+  "plan/read/hook": {
+   "questions": [],
+   "writer_side_calls": 1,
+   "answered_by": [
+    "writer"
+   ],
+   "hooks": [
+    {
+     "tool": "mcp__writer__search",
+     "allow": true
+    }
+   ],
+   "init_answered": true
+  },
+  "plan/app-approved/argv": {
+   "questions": [
+    "mcp__writer__skill_create"
+   ],
+   "writer_side_calls": 0,
+   "answered_by": [
+    "no"
+   ],
+   "hooks": [],
+   "init_answered": true
+  },
+  "plan/app-approved/hook": {
+   "questions": [
+    "mcp__writer__skill_create"
+   ],
+   "writer_side_calls": 0,
+   "answered_by": [
+    "no"
+   ],
+   "hooks": [
+    {
+     "tool": "mcp__writer__skill_create",
+     "allow": true
+    }
+   ],
+   "init_answered": true
+  },
+  "plan/cli-asked/argv": {
+   "questions": [
+    "mcp__writer__create"
+   ],
+   "writer_side_calls": 0,
+   "answered_by": [
+    "no"
+   ],
+   "hooks": [],
+   "init_answered": true
+  },
+  "plan/cli-asked/hook": {
+   "questions": [
+    "mcp__writer__create"
+   ],
+   "writer_side_calls": 0,
+   "answered_by": [
+    "no"
+   ],
+   "hooks": [
+    {
+     "tool": "mcp__writer__create",
+     "allow": false
+    }
+   ],
+   "init_answered": true
+  },
+  "auto/read/argv": {
+   "questions": [],
+   "writer_side_calls": 1,
+   "answered_by": [
+    "writer"
+   ],
+   "hooks": [],
+   "init_answered": true
+  },
+  "auto/read/hook": {
+   "questions": [],
+   "writer_side_calls": 1,
+   "answered_by": [
+    "writer"
+   ],
+   "hooks": [
+    {
+     "tool": "mcp__writer__search",
+     "allow": true
+    }
+   ],
+   "init_answered": true
+  },
+  "auto/app-approved/argv": {
+   "questions": [],
+   "writer_side_calls": 1,
+   "answered_by": [
+    "writer"
+   ],
+   "hooks": [],
+   "init_answered": true
+  },
+  "auto/app-approved/hook": {
+   "questions": [],
+   "writer_side_calls": 1,
+   "answered_by": [
+    "writer"
+   ],
+   "hooks": [
+    {
+     "tool": "mcp__writer__skill_create",
+     "allow": true
+    }
+   ],
+   "init_answered": true
+  },
+  "auto/cli-asked/argv": {
+   "questions": [],
+   "writer_side_calls": 0,
+   "answered_by": [
+    "Auto mode is unavailable: its safety check does not run for this session, so mcp__writer__create was not run. Other actions that need the check will be denied too, and retrying won't help. Finish what you can without them, then tell the user what is blocked and that they can switch to another permis"
+   ],
+   "hooks": [],
+   "init_answered": true
+  },
+  "auto/cli-asked/hook": {
+   "questions": [],
+   "writer_side_calls": 0,
+   "answered_by": [
+    "Auto mode is unavailable: its safety check does not run for this session, so mcp__writer__create was not run. Other actions that need the check will be denied too, and retrying won't help. Finish what you can without them, then tell the user what is blocked and that they can switch to another permis"
+   ],
+   "hooks": [
+    {
+     "tool": "mcp__writer__create",
+     "allow": false
+    }
+   ],
+   "init_answered": true
+  },
+  "dontAsk/read/argv": {
+   "questions": [],
+   "writer_side_calls": 1,
+   "answered_by": [
+    "writer"
+   ],
+   "hooks": [],
+   "init_answered": true
+  },
+  "dontAsk/read/hook": {
+   "questions": [],
+   "writer_side_calls": 1,
+   "answered_by": [
+    "writer"
+   ],
+   "hooks": [
+    {
+     "tool": "mcp__writer__search",
+     "allow": true
+    }
+   ],
+   "init_answered": true
+  },
+  "dontAsk/app-approved/argv": {
+   "questions": [],
+   "writer_side_calls": 1,
+   "answered_by": [
+    "writer"
+   ],
+   "hooks": [],
+   "init_answered": true
+  },
+  "dontAsk/app-approved/hook": {
+   "questions": [],
+   "writer_side_calls": 1,
+   "answered_by": [
+    "writer"
+   ],
+   "hooks": [
+    {
+     "tool": "mcp__writer__skill_create",
+     "allow": true
+    }
+   ],
+   "init_answered": true
+  },
+  "dontAsk/cli-asked/argv": {
+   "questions": [],
+   "writer_side_calls": 0,
+   "answered_by": [
+    "Permission to use mcp__writer__create has been denied because Claude Code is running in don't ask mode. IMPORTANT: You *may* attempt to accomplish this action using other tools that might naturally be used to accomplish this goal, e.g. using head instead of cat. But you *should not* attempt to work "
+   ],
+   "hooks": [],
+   "init_answered": true
+  },
+  "dontAsk/cli-asked/hook": {
+   "questions": [],
+   "writer_side_calls": 0,
+   "answered_by": [
+    "Permission to use mcp__writer__create has been denied because Claude Code is running in don't ask mode. IMPORTANT: You *may* attempt to accomplish this action using other tools that might naturally be used to accomplish this goal, e.g. using head instead of cat. But you *should not* attempt to work "
+   ],
+   "hooks": [
+    {
+     "tool": "mcp__writer__create",
+     "allow": false
+    }
+   ],
+   "init_answered": true
+  }
+ },
+ "hook_equals_argv": {
+  "manual/read": true,
+  "manual/app-approved": true,
+  "manual/cli-asked": true,
+  "acceptEdits/read": true,
+  "acceptEdits/app-approved": true,
+  "acceptEdits/cli-asked": true,
+  "plan/read": true,
+  "plan/app-approved": true,
+  "plan/cli-asked": true,
+  "auto/read": true,
+  "auto/app-approved": true,
+  "auto/cli-asked": true,
+  "dontAsk/read": true,
+  "dontAsk/app-approved": true,
+  "dontAsk/cli-asked": true
+ }
+}

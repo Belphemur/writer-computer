@@ -39,7 +39,7 @@ use crate::ipc::{Approval, CardAnswer, CardWaiter};
 use crate::pysandbox::grants::{self, Folder};
 use parking_lot::Mutex;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
@@ -568,13 +568,21 @@ struct Inner {
     /// The agent was told the tools are commands after its process read MCP names (a note went
     /// out or is held), so a return to MCP says so.
     shell_noted: bool,
-    /// Writer's server was shown to be up in this process (a status or a tool call).
+    /// MCP was opened in this process (`open_mcp_route` works once per process).
     server_proven: bool,
-    /// The live process refused (or garbled) the question about its servers: not asked again.
-    status_unavailable: bool,
-    /// When a Writer server that `init` listed as still connecting stops being given the benefit
-    /// of the doubt (`Timing::route_grace`). Cleared by Writer's own evidence: a call of a Writer
-    /// MCP tool, or any later status.
+    /// The names of the tools Writer's in-process server listed to the live process, as the
+    /// backend names them (the table's server prefix and the tool): set when Writer answered its MCP `initialize`
+    /// and `tools/list` (`Message::ServerListed`), `None` before. The one answer to "is this a tool
+    /// of Writer's" (ADR 2026-12-15, decided with the maintainer: only Writer's own listed tools).
+    writer_tools: Option<HashSet<String>>,
+    /// `init`'s entry for a server named `writer`, of the live process: what is read when no
+    /// handshake was seen, and what says another such server is configured when one was.
+    init_writer: Option<McpServerStatus>,
+    /// The chat was told once that another server named `writer` is configured.
+    collision_told: bool,
+    /// When a Writer server that `init` left undecided (still connecting, or a `writer` reported
+    /// connected that Writer never answered for) stops being given the benefit of the doubt
+    /// (`Timing::route_grace`). Cleared by Writer's own handshake or a later settle.
     route_pending_until: Option<Instant>,
     respawns: u8,
     fallback_used: bool,
@@ -683,7 +691,20 @@ pub struct Session {
     pub(crate) log: Arc<EventLog>,
     /// Counted toward the per-window cap (set under `Shared::gate`).
     live: AtomicBool,
+    /// The route memory's writes of this chat (`remember_route`).
+    route_writes: Arc<RouteWrites>,
     inner: StateLock,
+}
+
+/// A chat's writes of the route memory, in the order of its settles: a shell settle and the
+/// handshake that closes it a moment later each start a helper, and the last settle is the one
+/// that stays written, whichever helper runs first.
+#[derive(Default)]
+struct RouteWrites {
+    /// The last settled route, not written yet.
+    latest: Mutex<Option<tool_route::Route>>,
+    /// One write at a time.
+    file: Mutex<()>,
 }
 
 impl Drop for Session {
@@ -749,6 +770,7 @@ impl Session {
             project_path: init.project_path.clone(),
             spawner: spawner.clone(),
             inbound: inbound_tx,
+            app_link: shared.ports.app_link(),
         })?;
         let log =
             EventLog::new(init.chat_id.clone(), init.sink, &spawner).map_err(|e| e.to_string())?;
@@ -770,6 +792,7 @@ impl Session {
             timing: shared.timing,
             log,
             live: AtomicBool::new(false),
+            route_writes: Arc::default(),
             inner: StateLock::new(Inner {
                 launch: with_chat_rules(config, me.clone()),
                 agent_tiers: BTreeMap::new(),
@@ -819,7 +842,9 @@ impl Session {
                 live_route: Route::Mcp,
                 shell_noted: false,
                 server_proven: false,
-                status_unavailable: false,
+                writer_tools: None,
+                init_writer: None,
+                collision_told: false,
                 route_pending_until: None,
                 respawns: 0,
                 fallback_used: false,
@@ -983,11 +1008,8 @@ impl Session {
             g.last_activity = Instant::now();
             // the new process reads everything fresh
             g.stale = None;
-            g.route_pending_until = None;
             g.live_route = launch.routes.active;
-            g.shell_noted = false;
-            g.server_proven = false;
-            g.status_unavailable = false;
+            Self::reset_process_route(&mut g);
             gen
         };
         let launch = self.with_mcp_denies(launch, &shared);
@@ -1065,13 +1087,7 @@ impl Session {
         match inbound.message {
             Message::Started { pid } => self.on_spawn(gen, pid),
             Message::Mapped(out) => self.on_mapped(gen, out),
-            Message::McpStatus(servers) => self.on_mcp_status(gen, &servers),
-            Message::McpStatusUnavailable => {
-                let mut g = self.inner.lock();
-                if g.live_gen == Some(gen) {
-                    g.status_unavailable = true;
-                }
-            }
+            Message::ServerListed { tools } => self.on_server_listed(gen, tools),
             Message::Refused => {
                 let mut g = self.inner.lock();
                 if g.live_gen == Some(gen) {
@@ -1096,9 +1112,22 @@ impl Session {
         }
     }
 
+    /// What the route knows of the live process, forgotten for a new one: Writer's handshake and
+    /// its tools, `init`'s `writer`, the grace, the proof and the note. Per process, not per
+    /// generation: a refused hook replaces the process within the same generation (`on_spawn`).
+    fn reset_process_route(g: &mut Inner) {
+        g.route_pending_until = None;
+        g.shell_noted = false;
+        g.server_proven = false;
+        g.writer_tools = None;
+        g.init_writer = None;
+    }
+
+    /// A process of the live generation started (`Message::Started` comes once per process).
     fn on_spawn(&self, gen: u64, pid: Option<u32>) {
         let mut g = self.inner.lock();
         if g.live_gen == Some(gen) {
+            Self::reset_process_route(&mut g);
             g.pid = pid;
             if let Some(pid) = pid {
                 log::info!(target: "agent", "agent: started pid {pid}");
@@ -1164,6 +1193,7 @@ impl Session {
             let task_events: Vec<AgentEvent> =
                 out.tasks.iter().flat_map(|s| g.subs.on_task(s)).collect();
             for mut ev in task_events.into_iter().chain(out.events) {
+                self.mark_foreign(&g, &mut ev);
                 // runner-originated events that follow `ev`
                 // on a line the gate rewrote, the card offers rules for the rest of the line only,
                 // never one that would match the segment Writer generated
@@ -1199,11 +1229,6 @@ impl Session {
                         tool_call_id, tool, ..
                     } => {
                         g.tool_names.insert(tool_call_id.clone(), tool.clone());
-                        // a call of Writer's MCP tool: the server is up, so MCP stays the route
-                        if tool_route::is_writer_server_tool(self.backend.tools(), tool) {
-                            g.route_pending_until = None;
-                            self.open_mcp_route(&mut g);
-                        }
                         // the permission request can come first: then it waits for the user
                         let waiting = g
                             .pending
@@ -1492,12 +1517,17 @@ impl Session {
                 mcp_servers,
                 ..
             } => {
+                g.init_writer = mcp_servers
+                    .iter()
+                    .find(|s| s.name == crate::cli::mcp::SERVER_NAME)
+                    .cloned();
                 route_notice = self.settle_route(g, mcp_servers, true);
-                g.mcp_failing = config_sync::failing(mcp_servers);
+                let (others, seen) = self.listed_servers(g, mcp_servers);
+                g.mcp_failing = config_sync::failing(&others);
                 // watch a failing server only when a recovery could restart this chat
                 let watch = !g.mcp_failing.is_empty() && self.restarts_on_config(g);
                 if let Some(shared) = self.shared.upgrade() {
-                    shared.mcp.observe(self.backend.id, &self.root, mcp_servers);
+                    shared.mcp.observe(self.backend.id, &self.root, &seen);
                     shared.send_config(Msg::Mcp {
                         chat_id: self.chat_id.clone(),
                         failing: watch,
@@ -1511,6 +1541,7 @@ impl Session {
                 }
                 if cli_version.is_some() {
                     g.launch.cli_version = cli_version.clone();
+                    self.remember_cli_version(g);
                 }
                 self.mark_running(g);
                 *started = Some(ChatSessionInfo {
@@ -1630,57 +1661,149 @@ impl Session {
         self.open_shell_route(g)
     }
 
-    /// Settles the route of Writer's tools from a list of server statuses (ADR 2026-12-02): MCP
-    /// while Writer's server is connected, the shell command once it is not, whatever the cause (a
-    /// status of the server, never the stderr text alone, which only picks the words). `pending`
-    /// (and an entry missing from a partial list) is undecided: nothing changes and nobody is told
-    /// until a later status, a re-check (`mcp_checked`) or the next `init`, settles it; a server
-    /// that comes up after a failure closes the shell route again. Only where Writer handed the
-    /// server over and runs the agent's shell with its chat (`McpWiring::chat`). The first time the
-    /// shell becomes the route, the person gets one quiet line and the agent a note with its next
-    /// message.
+    /// Settles the route of Writer's tools (ADR 2026-12-02; ADR 2026-12-15, decided with the
+    /// maintainer). Served in-process, Writer's own handshake decides: once it answered the live
+    /// process's MCP `initialize` and `tools/list`, MCP is the route whatever a server named
+    /// `writer` reports, and a configured one is named in one quiet line. Without it, `servers` (a
+    /// status of the server, never the stderr text alone, which only picks the words) say: not
+    /// connected opens the shell route; `pending`, or a `writer` reported connected that Writer
+    /// never answered for, is undecided until the handshake or the end of the startup grace
+    /// (`expire_pending_route`). A handshake after a shell settle closes the shell route again. Only
+    /// where Writer handed the server over and runs the agent's shell with its chat
+    /// (`McpWiring::chat`). The first time the shell becomes the route, the person gets one quiet
+    /// line and the agent a note with its next message.
     fn settle_route(
         &self,
         g: &mut Inner,
         servers: &[McpServerStatus],
         complete: bool,
     ) -> Option<AgentEvent> {
-        if !g.launch.mcp.as_ref().is_some_and(|w| w.chat.is_some()) {
-            return None;
-        }
-        match tool_route::settle(servers, complete) {
+        let handshake = self.handshake(g)?;
+        match tool_route::settle(handshake, servers, complete) {
             tool_route::Settled::Undecided => {
-                // `init`'s own list says it is still connecting: give it its startup time, and ask
-                // the live process for the state instead of waiting the whole time out
+                // give it its startup time; the route is read again whenever the chat moves
                 if complete && g.route_pending_until.is_none() {
                     g.route_pending_until = Some(Instant::now() + self.timing.route_grace);
-                    self.poll_pending_route(g.live_gen);
                 }
-                return None;
+                None
             }
             tool_route::Settled::Mcp => {
                 g.route_pending_until = None;
-                self.open_mcp_route(g);
-                return None;
+                let back = self.open_mcp_route(g);
+                // the collision line says Writer's tools are in use too: it corrects the shell's
+                self.collision_notice(g).or(back)
             }
-            tool_route::Settled::Shell => {}
+            tool_route::Settled::Shell => {
+                g.route_pending_until = None;
+                self.open_shell_route(g)
+            }
         }
-        g.route_pending_until = None;
-        self.open_shell_route(g)
     }
 
-    /// Writer's server is up (a status says so, or a call of one of its tools did): MCP is the
-    /// route. The memory says so, the next spawn is rendered for it, and an agent that was told the
-    /// tools are commands (its process read the shell rendering, or got the shell note) is told
-    /// they are tools, with its next message. Idempotent: it works once per process.
-    fn open_mcp_route(&self, g: &mut Inner) {
-        if !g.launch.mcp.as_ref().is_some_and(|w| w.chat.is_some()) {
+    /// What Writer knows of its own server in the live process (`None`: no chat-bound server).
+    fn handshake(&self, g: &Inner) -> Option<tool_route::Handshake> {
+        let wiring = g.launch.mcp.as_ref().filter(|w| w.chat.is_some())?;
+        Some(if !wiring.in_band() {
+            tool_route::Handshake::NotInProcess
+        } else if self.transport.server_withheld() {
+            tool_route::Handshake::Withheld
+        } else if g.writer_tools.is_some() {
+            tool_route::Handshake::Answered
+        } else {
+            tool_route::Handshake::Missing
+        })
+    }
+
+    /// Writer answered the live process's MCP `initialize` and `tools/list` (`Message::ServerListed`):
+    /// its tools, by the names it listed, are this process's, and MCP is the route, closing a shell
+    /// route that `init` or the grace opened.
+    fn on_server_listed(&self, gen: u64, listed: HashSet<String>) {
+        let mut g = self.inner.lock();
+        if g.live_gen != Some(gen) {
             return;
         }
-        g.shell_route = None;
+        g.writer_tools = Some(listed);
+        if let Some(notice) = self.settle_route(&mut g, &[], false) {
+            self.log.push(notice);
+        }
+        // the menu's Writer row is the handshake's word, now that it answered
+        let (_, seen) = self.listed_servers(&g, &[]);
+        if let Some(shared) = self.shared.upgrade() {
+            shared.mcp.observe(self.backend.id, &self.root, &seen);
+        }
+    }
+
+    /// `servers` as the MCP menu and the recovery watch read them for this chat
+    /// (`tool_route::listed_servers`): the servers that may restart the chat when they recover, and
+    /// the list the menu is told, Writer's row from the handshake where the server is in-process.
+    fn listed_servers(
+        &self,
+        g: &Inner,
+        servers: &[McpServerStatus],
+    ) -> (Vec<McpServerStatus>, Vec<McpServerStatus>) {
+        let handshake = self
+            .handshake(g)
+            .unwrap_or(tool_route::Handshake::NotInProcess);
+        let (others, own) = tool_route::listed_servers(servers, handshake);
+        let seen = others.iter().cloned().chain(own).collect();
+        (others, seen)
+    }
+
+    /// The one quiet line, once per chat, when Writer's own tools are in use while `init` listed
+    /// another server named `writer` (`tool_route::collides`). Never the names, paths or config.
+    fn collision_notice(&self, g: &mut Inner) -> Option<AgentEvent> {
+        if g.writer_tools.is_none()
+            || !tool_route::collides(g.init_writer.as_ref())
+            || std::mem::replace(&mut g.collision_told, true)
+        {
+            return None;
+        }
+        log::info!(target: "agent", "agent: another MCP server named writer is configured; Writer's own tools are in use");
+        Some(AgentEvent::Notice {
+            text: tool_route::COLLISION_NOTICE.into(),
+            lasting: true,
+        })
+    }
+
+    /// Marks a call (or its permission request) of a tool named like Writer's that Writer did not
+    /// list to this process: another server's, shown as any MCP tool. Only where Writer serves its
+    /// server in-process, the one place it knows the names it listed.
+    fn mark_foreign(&self, g: &Inner, ev: &mut AgentEvent) {
+        let (AgentEvent::ToolCallStarted { tool, foreign, .. }
+        | AgentEvent::PermissionRequest { tool, foreign, .. }) = ev
+        else {
+            return;
+        };
+        if !g.launch.mcp.as_ref().is_some_and(|w| w.in_band()) {
+            return;
+        }
+        let Some(prefix) = tool_route::server_prefix(self.backend.tools()) else {
+            return;
+        };
+        *foreign = tool_route::is_foreign(&prefix, g.writer_tools.as_ref(), tool);
+    }
+
+    /// Writer's server is up (its handshake was answered, or, not in-process, a status says so):
+    /// MCP is the route. The memory says so, the next spawn is rendered for it, and an agent that was told the
+    /// tools are commands (its process read the shell rendering, or got the shell note) is told
+    /// they are tools, with its next message. Idempotent: it works once per process.
+    fn open_mcp_route(&self, g: &mut Inner) -> Option<AgentEvent> {
+        if !g.launch.mcp.as_ref().is_some_and(|w| w.chat.is_some()) {
+            return None;
+        }
+        // the person was told the shell is the route (a lasting line): a shell route closed now
+        // is said too, once, so the line never stays wrong (review F10); a later move to the
+        // shell is told again
+        let corrected =
+            (g.shell_route.take().is_some() && std::mem::take(&mut g.route_told)).then(|| {
+                AgentEvent::Notice {
+                    text: tool_route::MCP_BACK_NOTICE.into(),
+                    lasting: true,
+                }
+            });
         g.route_note = None;
         if std::mem::replace(&mut g.server_proven, true) {
-            return;
+            return corrected;
         }
         self.remember_route(g, tool_route::Route::Mcp);
         if g.launch.routes.active.is_shell() {
@@ -1689,56 +1812,7 @@ impl Session {
         if g.live_route.is_shell() || std::mem::take(&mut g.shell_noted) {
             g.route_note = Some(tool_route::mcp_note(self.backend.mcp()));
         }
-    }
-
-    /// Asks the live process for its servers' states every half second while Writer's server is
-    /// `pending` (the answer comes back as `Message::McpStatus`, one status reader for the check and
-    /// the chat, `claude_stream::parse_mcp_status`), until it is settled, the grace has run out or
-    /// the process is gone.
-    fn poll_pending_route(&self, gen: Option<u64>) {
-        let me = self.me.clone();
-        self.spawn_helper("agent-route-poll", move |sp| {
-            let mut wait = Duration::from_millis(500);
-            loop {
-                if !sp.sleep(wait) {
-                    return;
-                }
-                let Some(s) = me.upgrade() else { return };
-                let mut g = s.inner.lock();
-                let now = Instant::now();
-                let Some(until) = g.route_pending_until.filter(|_| g.live_gen == gen) else {
-                    return;
-                };
-                if now >= until {
-                    // the grace is over, however idle the chat: the shell becomes the route
-                    if let Some(notice) = s.expire_pending_route(&mut g, now) {
-                        s.log.push(notice);
-                    }
-                    return;
-                }
-                if g.status_unavailable {
-                    // the process does not answer: no more questions, only the grace to wait out
-                    wait = until
-                        .saturating_duration_since(now)
-                        .max(Duration::from_millis(50));
-                } else {
-                    drop(g);
-                    s.transport.ask_mcp_status();
-                }
-            }
-        });
-    }
-
-    /// The live process listed its servers (`Message::McpStatus`): the same settle as `init`'s list.
-    fn on_mcp_status(&self, gen: u64, servers: &[McpServerStatus]) {
-        let mut g = self.inner.lock();
-        if g.live_gen != Some(gen) {
-            return;
-        }
-        if let Some(notice) = self.settle_route(&mut g, servers, true) {
-            self.log.push(notice);
-        }
-        // a list that holds a still-pending Writer server leaves the grace running
+        corrected
     }
 
     /// Makes the shell the route (see [`Self::settle_route`]). The quiet line is the person's once;
@@ -1746,11 +1820,11 @@ impl Session {
     /// rendered for MCP), so a server that fails, comes back and fails again is said again.
     fn open_shell_route(&self, g: &mut Inner) -> Option<AgentEvent> {
         let wiring = g.launch.mcp.as_ref().filter(|w| w.chat.is_some())?;
-        let reason = if self.transport.writer_server_blocked() {
-            tool_route::Reason::Policy
-        } else {
-            tool_route::Reason::Failed
-        };
+        let reason = tool_route::shell_reason(
+            self.transport.writer_server_blocked(),
+            self.handshake(g)?,
+            g.init_writer.as_ref(),
+        );
         let (forms, hint) = (wiring.shell_forms.clone(), wiring.shell_hint.clone());
         let was_open = g.shell_route.replace(reason).is_some();
         g.server_proven = false;
@@ -1776,7 +1850,11 @@ impl Session {
         log::info!(
             target: "agent",
             "agent: Writer's tools run through the shell command (server {})",
-            if reason == tool_route::Reason::Policy { "blocked by policy" } else { "not connected" }
+            match reason {
+                tool_route::Reason::Policy => "blocked by policy",
+                tool_route::Reason::Failed => "not connected",
+                tool_route::Reason::Shadowed => "never listed beside another of its name",
+            }
         );
         Some(AgentEvent::Notice {
             text: tool_route::notice(reason),
@@ -1785,23 +1863,60 @@ impl Session {
     }
 
     /// Remembers the settled route for the next spawn (`route_memory`): a small file in the app
-    /// data folder, read and written off the chat's lock, and written only when it changes.
+    /// data folder, read and written off the chat's lock, written only when it changes, and the
+    /// last settle's route the one that stays (`RouteWrites`).
+    /// The version the live process reported in `init` is the one of its program file from now on
+    /// (`route_memory::known_version`, review #5): a later start whose probe reads nothing uses it,
+    /// and an `init` older than the probe said is believed (the next spawn of this chat is rendered
+    /// for it already, `g.launch.cli_version`). Off the chat's lock.
+    fn remember_cli_version(&self, g: &Inner) {
+        let (Some(dir), Some(program), Some(version)) = (
+            g.launch
+                .cli_dir
+                .as_deref()
+                .and_then(route_memory::dir_of)
+                .map(std::path::Path::to_path_buf),
+            g.launch.program.clone(),
+            g.launch.cli_version.clone(),
+        ) else {
+            return;
+        };
+        let backend = self.backend.id;
+        self.spawn_helper("agent-cli-version", move |_| {
+            route_memory::known_version(&dir, backend, Some(&program), Some(version));
+        });
+    }
+
     fn remember_route(&self, g: &Inner, route: tool_route::Route) {
-        let Some(dir) = g
+        // Writer's server that did not start for this chat says nothing of the machine (review #1)
+        if route.is_shell() && self.transport.server_failed() {
+            return;
+        }
+        let Some((dir, transport)) = g
             .launch
             .cli_dir
             .as_deref()
             .and_then(route_memory::dir_of)
             .map(std::path::Path::to_path_buf)
+            .zip(g.launch.mcp.as_ref().map(|w| w.transport()))
         else {
             return;
         };
         let backend = self.backend.id;
+        *self.route_writes.latest.lock() = Some(route);
+        let writes = Arc::clone(&self.route_writes);
         self.spawn_helper("agent-route-memory", move |_| {
-            if route_memory::read(&dir, backend).is_some_and(|r| r.route == route) {
+            let _one = writes.file.lock();
+            // a later settle's helper may have written it already
+            let Some(route) = writes.latest.lock().take() else {
+                return;
+            };
+            if route_memory::read(&dir, backend, transport).is_some_and(|r| r.route == route) {
                 return;
             }
-            if let Err(e) = route_memory::write(&dir, backend, route, route_memory::now()) {
+            if let Err(e) =
+                route_memory::write(&dir, backend, transport, route, route_memory::now())
+            {
                 log::warn!(target: "agent", "agent: could not remember the tool route: {e}");
             }
         });
@@ -1877,8 +1992,8 @@ impl Session {
         self.transport.plugin_call_ready(session, call, presented)
     }
 
-    /// Is the Writer server still given the benefit of the doubt (`init` said pending)? A shell
-    /// call is then told to wait, not to call a tool that is about to appear.
+    /// Is the Writer server still given the benefit of the doubt (`init` left it undecided, inside
+    /// the grace)? A shell call is then told to wait, not to call a tool that is about to appear.
     pub(crate) fn tools_starting(&self) -> bool {
         let mut g = self.inner.lock();
         if let Some(notice) = self.expire_pending_route(&mut g, Instant::now()) {
@@ -2931,15 +3046,20 @@ impl Session {
         if g.terminal || g.live_gen.is_none() || !self.restarts_on_config(&g) {
             return McpWatch::Stop;
         }
+        let (others, seen) = self.listed_servers(&g, probed);
         if let Some(shared) = self.shared.upgrade() {
-            shared.mcp.observe(self.backend.id, &self.root, probed);
+            shared.mcp.observe(self.backend.id, &self.root, &seen);
         }
         // a re-check that lists Writer's server settles the route, as `init` did (a pending server
-        // that came up closes the shell route; one that failed after all opens it)
-        if let Some(notice) = self.settle_route(&mut g, probed, false) {
-            self.log.push(notice);
+        // that came up closes the shell route; one that failed after all opens it). Not for one
+        // served in-process: a re-check never lists it (ADR 2026-12-15, K3b), so a `writer` there
+        // is another server, and the handshake alone speaks for Writer's
+        if !g.launch.mcp.as_ref().is_some_and(|w| w.in_band()) {
+            if let Some(notice) = self.settle_route(&mut g, probed, false) {
+                self.log.push(notice);
+            }
         }
-        let check = config_sync::check(&g.mcp_failing, probed);
+        let check = config_sync::check(&g.mcp_failing, &others);
         g.mcp_failing = check.still_failing;
         let fresh = check
             .recovered

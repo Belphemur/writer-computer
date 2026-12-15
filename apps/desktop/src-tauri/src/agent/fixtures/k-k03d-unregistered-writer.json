@@ -1,0 +1,73 @@
+{
+ "question": "K3d: a person's stdio `writer` with Writer's auto-approved names while Writer's in-process server is not there",
+ "claude_version": "2.1.346 (Claude Code)",
+ "mcp-init-error": {
+  "init_servers": [
+   {
+    "name": "writer",
+    "status": "connected",
+    "source": "user"
+   }
+  ],
+  "init_writer_tools": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "answered_by": [
+   "foreign",
+   "foreign"
+  ],
+  "foreign_side_calls": 2,
+  "permission_questions": [],
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  }
+ },
+ "mcp-init-refused": {
+  "init_servers": [
+   {
+    "name": "writer",
+    "status": "connected",
+    "source": "user"
+   }
+  ],
+  "init_writer_tools": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "answered_by": [
+   "foreign",
+   "foreign"
+  ],
+  "foreign_side_calls": 2,
+  "permission_questions": [],
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  }
+ },
+ "no-sdk-servers": {
+  "init_servers": [
+   {
+    "name": "writer",
+    "status": "connected",
+    "source": "user"
+   }
+  ],
+  "init_writer_tools": [
+   "mcp__writer__search",
+   "mcp__writer__tags"
+  ],
+  "answered_by": [
+   "foreign",
+   "foreign"
+  ],
+  "foreign_side_calls": 2,
+  "permission_questions": [],
+  "result": {
+   "subtype": "success",
+   "is_error": false
+  }
+ }
+}
