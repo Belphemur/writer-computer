@@ -13,7 +13,7 @@ export function elementLinkIntent(detail: unknown): LinkIntent {
 }
 
 export interface ElementLinkOptions {
-  /** Called before a vault link opens in the current tab or an active new one, so a full screen
+  /** Called before a vault link opens (in the current tab or a new active one), so a full screen
    *  closes first and is not left covering what was opened. */
   beforeVaultOpen?: () => void;
 }
@@ -28,16 +28,8 @@ export function openElementLink(
   const text = link.trim();
   if (isWikiLink(text)) {
     const target = wikiLinkTarget(wikiLinkInner(text), () => drawingPath);
-    activateLink(
-      {
-        kind: "custom",
-        open: (i) => {
-          if (i !== "new-tab-background") options.beforeVaultOpen?.();
-          activateLink(target, i);
-        },
-      },
-      intent,
-    );
+    options.beforeVaultOpen?.();
+    activateLink(target, intent);
     return true;
   }
   if (/^https?:\/\//i.test(text)) {

@@ -122,10 +122,9 @@ const Card = memo(function Card({
       role="article"
       tabIndex={0}
       data-card-path={rowPath}
-      {...linkHandlers({ kind: "custom", open: (intent) => actions.openFile(rowPath, intent) })}
+      {...linkHandlers({ kind: "custom", open: () => actions.openFile(rowPath) })}
       onKeyDown={(e) => {
-        const intent = keyIntent(e);
-        if (intent && e.target === e.currentTarget) actions.openFile(rowPath, intent);
+        if (keyIntent(e) && e.target === e.currentTarget) actions.openFile(rowPath);
       }}
       style={{ width: options.size, height }}
       className="shrink-0 cursor-pointer overflow-hidden rounded-lg border border-border bg-surface-primary hover:bg-[var(--item-hover-bg)] focus-visible:outline focus-visible:outline-1 focus-visible:outline-[var(--focus-border)]"

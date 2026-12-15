@@ -169,7 +169,7 @@ function FilePalette() {
     close();
   }
 
-  // A result row is a note link: middle click opens it in a background tab (not in compact mode,
+  // A result row is a note link: middle click opens it in a new tab (not in compact mode,
   // which has one file); Cmd/Ctrl+Enter is handled on the dialog.
   const rowLink = (path: string) =>
     isCompactFileMode

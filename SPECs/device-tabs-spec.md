@@ -57,7 +57,7 @@ Two windows on one vault publish to the same file (the device's own), so the las
 
 ## UI
 
-On the new-tab page, below the two actions: the section "Tabs from other devices" (hidden while the setting is off or no device has a tab). One group per device: its name and a relative time ("3 hours ago", `formatRelativeTime`), then its tabs by title. A tab opens through `link-activation` (`linkHandlers`): click in this tab, middle click and Cmd/Ctrl+click in a background tab. A tab whose file is not in this vault is greyed out, does nothing and says "Not in this vault" to assistive tech.
+On the new-tab page, below the two actions: the section "Tabs from other devices" (hidden while the setting is off or no device has a tab). One group per device: its name and a relative time ("3 hours ago", `formatRelativeTime`), then its tabs by title. A tab opens through `link-activation` (`linkHandlers`): click in this tab, middle click and Cmd/Ctrl+click in a new active tab. A tab whose file is not in this vault is greyed out, does nothing and says "Not in this vault" to assistive tech.
 
 The list refreshes when the new-tab page mounts, when the vault or the setting or the device name changes (off hides it at once, on shows it), and on `device-tabs:changed`, which a Rust observer on the app's watcher emits when another device's file in `.writer/sessions/` changes (not this device's own, not temp files).
 

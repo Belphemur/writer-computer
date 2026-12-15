@@ -6,7 +6,7 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import type { MenuItemSpec } from "@/components/editor-area/editor-context-menu";
 import { openGraphTab } from "@/hooks/editor-api";
 import { getWorkspaceRoot } from "@/hooks/workspace-api";
-import { activateLink, linkIntent, type LinkIntent } from "@/lib/link-activation";
+import { activateLink, gestureSource, linkIntent, type LinkIntent } from "@/lib/link-activation";
 import { getService } from "@/lib/features/services";
 import { revealPathInSidebar } from "@/lib/reveal-in-sidebar";
 import * as tauri from "@/lib/tauri";
@@ -41,8 +41,8 @@ export function nodeClick(
 
 /** Opens a node's note or file for `intent`. A missing note is created first (it opens as a new,
  *  empty note); tags have nothing to open. `fresh` marks an explicit "Open in new tab" affordance
- *  (the menu item, the "New tab" button): a fresh tab appended at the end, never the link
- *  semantics (`openPath`'s fresh option). */
+ *  (the menu item, the "New tab" button): always a fresh tab, never the deduping link open
+ *  (`openPath`'s fresh option). */
 export async function openNode(
   node: Pick<NodeAttrs, "kind" | "path" | "label">,
   intent: LinkIntent,
@@ -52,8 +52,9 @@ export async function openNode(
   if (node.kind === "missing") {
     const abs = absolutePath(`${node.label}.md`);
     if (abs) {
+      const from = gestureSource(); // before the create: the user may switch tabs meanwhile
       await tauri.createFile(abs);
-      activateLink({ kind: "note", path: abs }, intent);
+      activateLink({ kind: "note", path: abs }, intent, { from });
     }
     return;
   }

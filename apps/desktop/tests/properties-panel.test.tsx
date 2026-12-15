@@ -806,7 +806,7 @@ describe("middle-click on a relationship link", () => {
       link.dispatchEvent(new MouseEvent("auxclick", { button: 1, bubbles: true }));
     });
     await act(async () => {});
-    expect(openNew).toHaveBeenCalledWith("/vault/Alpha.md", { activate: false });
+    expect(openNew).toHaveBeenCalledWith("/vault/Alpha.md", { activate: true });
     expect(navigate).not.toHaveBeenCalled();
     // other auxiliary buttons (right) do nothing; a left click still navigates in place
     await act(async () => {

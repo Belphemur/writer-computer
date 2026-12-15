@@ -24,6 +24,20 @@ const OPEN_ALLOWED = new Set([
 ]);
 const DIRECT_OPEN = /\b(openFileInNewTab|openFileFromLink|navigateToFile)\(/;
 
+// A background tab open is not a gesture any more (SPECs/link-activation-spec.md, 2026-12-15):
+// only the Obsidian plugin API asks for one (`OpenViewState.active: false`). The adapter that maps
+// it, the module and the store may spell it; the plugin host's own `views.ts` passes Obsidian's
+// flag on to that adapter. Anything else asking for a background open brings the old rule back.
+// The plugin store's "not a gesture" marker (`TabOpenOptions.plugin`) is the same rule.
+const BACKGROUND_OPEN =
+  /\bbackground:\s*true\b|\bactivate:\s*false\b|\bplugin:\s*["'](background|main-tab)["']/;
+const BACKGROUND_ALLOWED = new Set([
+  "src/lib/link-activation.ts",
+  "src/stores/editor-store.ts",
+  "features/obsidian-host/web/stores/plugins-store.ts",
+  "features/obsidian-host/web/host/api/views.ts",
+]);
+
 // The system browser opens through `openExternal` only, which is the one caller of the Rust
 // command `open_external_url` (`openExternalUrl`); no file imports the opener plugin's `openUrl` or
 // `openPath` (they would start `xdg-open` with the AppImage's environment, issue #4; only
@@ -87,6 +101,10 @@ describe("link activation inventory", () => {
       .map((f) => relative(DESKTOP, f))
       .filter((f) => !allowed.has(f) && !f.includes("/tests/"))
       .filter((f) => re.test(readFileSync(join(DESKTOP, f), "utf8")));
+
+  it("no file asks for a background tab: only the plugin API's adapter does", () => {
+    expect(offending(BACKGROUND_OPEN, BACKGROUND_ALLOWED)).toEqual([]);
+  });
 
   it("no file opens a URL itself: use openExternal", () => {
     expect(offending(OPEN_URL, new Set())).toEqual([]);

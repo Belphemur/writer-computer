@@ -61,7 +61,7 @@ function VersionRowButton({
   selected: boolean;
   compared: boolean;
   onPick: (e: { shiftKey: boolean }) => void;
-  onOpenTab: (activate: boolean) => void;
+  onOpenTab: () => void;
 }) {
   const label = labelOf(v);
   const counts = countsLabel(v);
@@ -69,7 +69,7 @@ function VersionRowButton({
     kind: "custom",
     open: (intent) => {
       if (intent === "current") return onPick({ shiftKey: false });
-      onOpenTab(intent === "new-tab-active");
+      onOpenTab();
     },
   });
   return (
@@ -120,7 +120,7 @@ function BurstView({
   selected: string | null;
   compared: string | null;
   onPick: (v: VersionRow, e: { shiftKey: boolean }) => void;
-  onOpenTab: (v: VersionRow, activate: boolean) => void;
+  onOpenTab: (v: VersionRow) => void;
 }) {
   const [open, setOpen] = useState(false);
   const single = burst.versions.length === 1;
@@ -133,7 +133,7 @@ function BurstView({
         selected={v.rev === selected}
         compared={v.rev === compared}
         onPick={(e) => onPick(v, e)}
-        onOpenTab={(a) => onOpenTab(v, a)}
+        onOpenTab={() => onOpenTab(v)}
       />
     );
   }
@@ -159,7 +159,7 @@ function BurstView({
               selected={v.rev === selected}
               compared={v.rev === compared}
               onPick={(e) => onPick(v, e)}
-              onOpenTab={(a) => onOpenTab(v, a)}
+              onOpenTab={() => onOpenTab(v)}
             />
           ))}
         </div>
@@ -210,11 +210,8 @@ function HistoryView({ path, initialRev }: { path: string; initialRev?: string }
                 selected={selected.rev}
                 compared={comparing}
                 onPick={pick}
-                onOpenTab={(v, activate) =>
-                  openLocationTab(
-                    { kind: "git-history", path, rev: v.rev, version: true },
-                    { activate },
-                  )
+                onOpenTab={(v) =>
+                  openLocationTab({ kind: "git-history", path, rev: v.rev, version: true })
                 }
               />
             ))}

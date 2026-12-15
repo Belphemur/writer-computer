@@ -15,6 +15,7 @@ import "@/lib/callouts/callouts.css";
 import { parseFrontmatter } from "@/lib/frontmatter";
 import { SAFE_ATTR, SAFE_TAGS, sanitizeHtml } from "@/lib/safe-html";
 import { bindLinkActivation } from "@/lib/link-activation";
+import { logger } from "@/lib/logger";
 import { scanLineTags } from "@/lib/tags";
 import { matchWikiLinkAtStart, parseWikiLink } from "@/lib/wiki-links";
 import { openExternalUrl } from "../node/external-links";
@@ -493,15 +494,14 @@ function attach(el: HTMLElement, app: App, sourcePath: string, component: Compon
       const href = a.getAttribute("data-href") ?? "";
       return {
         kind: "custom",
-        open: (intent) => {
-          // `active: false` is Obsidian's own OpenViewState flag for a background tab.
-          const openState = { active: intent !== "new-tab-background" };
-          state.app.workspace
-            .openLinkText(href, state.sourcePath, true, openState)
-            .catch((err: unknown) => {
-              console.error("[plugin] openLinkText failed:", err);
-              new Notice(`Cannot open "${href}": no such note`);
-            });
+        open: () => {
+          // Every gesture opens a new, active tab (Writer's link rule).
+          state.app.workspace.openLinkText(href, state.sourcePath, true).catch((err: unknown) => {
+            // The error's text can name the note: only its kind is logged.
+            const kind = err instanceof Error ? err.name : typeof err;
+            logger.error("plugin", `openLinkText failed (${kind})`, { phase: "link-open" });
+            new Notice(`Cannot open "${href}": no such note`);
+          });
         },
       };
     }

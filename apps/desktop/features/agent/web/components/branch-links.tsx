@@ -19,14 +19,10 @@ import {
 import { useChatFamilyStore } from "@features/agent/web/stores/chat-family-store";
 import { RowMenu } from "@/components/row-menu";
 
-/** The link to another chat: a click opens it in the pane, a middle click and Cmd/Ctrl+click open
- *  it in a tab behind (`link-activation.ts`, the one implementation of link gestures). */
+/** The link to another chat: every gesture opens it in the pane and shows it
+ *  (`link-activation.ts`, the one implementation of link gestures). */
 export function chatLinkTarget(chatId: ChatId): LinkTarget {
-  return {
-    kind: "custom",
-    open: (intent) =>
-      void openSavedAgentChat(chatId, { background: intent === "new-tab-background" }),
-  };
+  return { kind: "custom", open: () => void openSavedAgentChat(chatId) };
 }
 
 export function chatLinkHandlers(chatId: ChatId) {

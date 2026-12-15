@@ -185,8 +185,7 @@ export default defineFeature({
       {
         id: "agent.chat-hit",
         kind: "chat",
-        open: (path, intent) =>
-          agentChatsService.openChatNote(path, { background: intent === "new-tab-background" }),
+        open: (path) => agentChatsService.openChatNote(path),
       },
     ],
     // The badge on a folder that holds a project.

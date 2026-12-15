@@ -483,7 +483,7 @@ describe("TurnChangesCard", () => {
         new MouseEvent("auxclick", { bubbles: true, button: 1 }),
       );
     });
-    expect(hoisted.open).toHaveBeenLastCalledWith("Notes/a.md", "bg"); // middle-click: background tab
+    expect(hoisted.open).toHaveBeenLastCalledWith("Notes/a.md", "tab"); // middle-click: a new tab
     expect($$("button").some((b) => b.getAttribute("aria-label") === "Open gone.md")).toBe(false);
   });
 
