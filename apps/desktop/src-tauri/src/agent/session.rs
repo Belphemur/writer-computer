@@ -20,6 +20,7 @@ use super::mcp_menu::McpCache;
 use super::mcp_wiring;
 use super::memory;
 use super::ports::{AgentPorts, InjectAgentsMd, SpawnContext};
+use super::project_context::{SourceIndex, SpawnSources};
 use super::roles::{Flags, RenderInput};
 use super::route_memory;
 use super::runner::{Session, SessionInit};
@@ -328,6 +329,9 @@ pub struct StartParams {
     /// The global skills a backend that loads them itself must refuse: switched off or invalid
     /// ones Writer does not hand over (`skills::user_skills_folder`'s second answer).
     pub denied_skills: Vec<String>,
+    /// The window's vault index, what a project's sources resolve through (the folder walk
+    /// stands in while it is `None` or not ready).
+    pub sources: Option<Arc<dyn SourceIndex + Send + Sync>>,
     pub sink: Sink,
 }
 
@@ -717,6 +721,8 @@ impl AgentSessions {
             .and_then(|(d, w)| route_memory::read(d, backend.id, w.transport()))
             .map(|r| r.route);
         let route = remembered.unwrap_or_default();
+        // the project's manifest is built once, for whichever routes render
+        let sources = SpawnSources::new(p.sources.as_deref().map(|i| i as &dyn SourceIndex));
         let render = |route: Route| -> Result<Rendering, String> {
             // the roles the backend's adapter produces for this session (Claude: the `--agents`
             // JSON) and, from the same output, the orchestration line of the system block
@@ -751,6 +757,7 @@ impl AgentSessions {
                 guidance: guidance.text_for(route).as_deref(),
                 route,
                 route_note: route_note.as_deref(),
+                sources: &sources,
             })?;
             Ok(Rendering {
                 route,

@@ -449,6 +449,7 @@ impl Harness {
             skills_bundle: None,
             user_skills: None,
             denied_skills: Vec::new(),
+            sources: None,
             sink: Arc::clone(&self.sink),
         }
     }
@@ -2654,6 +2655,55 @@ fn memory_modes_set_the_spawn_argv_env_and_prompt() {
         };
         assert_eq!(env[0], want, "{mode:?}");
     }
+}
+
+/// Counts the queries a spawn makes of the window's index.
+#[derive(Default)]
+struct CountingIndex(std::sync::atomic::AtomicUsize);
+
+impl super::project_context::SourceIndex for CountingIndex {
+    fn query(
+        &self,
+        _: &super::project_context::SourceQuery,
+        _: usize,
+    ) -> Result<super::project_context::QueryHits, String> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Default::default())
+    }
+}
+
+/// A project chat wired to Writer's server renders its prompt for both tool routes; its sources
+/// are read once, through the window's index it was started with.
+#[test]
+fn one_spawn_builds_the_project_manifest_once_for_both_routes() {
+    let h = Harness::new(&["ok-turn"], "normal");
+    let sources = ["Work/", "Work/plan.md", "#t", "status:*"];
+    super::project::create(
+        &h.root,
+        &NewProjectRequest {
+            name: "P".into(),
+            parent: None,
+            description: String::new(),
+            inclusions: sources.iter().map(|s| s.to_string()).collect(),
+            instructions: String::new(),
+        },
+        1,
+    )
+    .unwrap();
+    h.sessions
+        .ports()
+        .set_project(Arc::new(super::project_context::ProjectLibrary));
+    let index = Arc::new(CountingIndex::default());
+    let mut p = h.params(CHAT, "w", Some("Projects/P"));
+    p.cli_dir = Some(h.cli_dir());
+    p.sources = Some(index.clone());
+    h.sessions.start(p).unwrap();
+    h.wait_until("process", || !h.lines("argv.log").is_empty());
+    assert!(h.log("argv.log").contains("- tag #t (0 files)"));
+    assert_eq!(
+        index.0.load(std::sync::atomic::Ordering::SeqCst),
+        sources.len()
+    );
 }
 
 /// A memory folder that cannot be made (here: `.writer` is a file) fails the chat with a message

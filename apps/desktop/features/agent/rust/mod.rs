@@ -630,6 +630,7 @@ mod tests {
             skills_bundle: None,
             user_skills: None,
             denied_skills: Vec::new(),
+            sources: None,
             sink,
         };
         sessions.start(params).unwrap();

@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Agent (Claude): Writer's tools are now served inside the app, over the chat's own channel, instead of through a separate `writer mcp` process. They work where an organisation's policy blocks a server process named `writer`, start with the chat, and run in the app (cards, Changes and Undo included). The shell route stays as the fallback and is chosen from Writer's own handshake. Writer's read tools and the tools behind Writer's own cards are allowed by Writer for the tools it listed itself, never by a command-line rule, so another MCP server named `writer` gets the ordinary question and shows as a third-party tool, with one notice in the chat. Approvals you already gave (this chat, this project, always) hold on both routes. A slow `claude --version` no longer switches the shell check off until restart.
+- Agent projects: a folder, tag or property source now shows the agent its most recently changed files first, each with its date, and lists every kind of file the vault shows (bases, PDFs, drawings, images, code), not only notes. Tag and property sources now reach the chat itself, as the project's "Preview manifest" already showed them; a note source finds its note by exact name; files hidden by `.gitignore` are left out; a linked folder says it is not followed. The list is built once when the chat starts.
 
 ## 0.16.0 - 2026-12-15
 

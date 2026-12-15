@@ -252,7 +252,7 @@ impl Env {
         Env {
             app_data_dir: None,
             clipboard: Box::new(SystemClipboard),
-            utc_offset_minutes: local_utc_offset_minutes(),
+            utc_offset_minutes: crate::local_time::utc_offset_minutes(),
             launcher: Box::new(crate::writer_cli::SystemLauncher),
             launch_wait: std::time::Duration::from_secs(20),
             read_stdin: system_stdin,
@@ -326,24 +326,6 @@ impl Env {
             None => crate::index::cli_app_data_dir().map_err(CliError::Fail),
         }
     }
-}
-
-#[cfg(unix)]
-pub fn local_utc_offset_minutes() -> i32 {
-    // SAFETY: `localtime_r` writes into the zeroed `tm` we own; `now` is valid.
-    unsafe {
-        let now: libc::time_t = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&now, &mut tm).is_null() {
-            return 0;
-        }
-        (tm.tm_gmtoff / 60) as i32
-    }
-}
-
-#[cfg(not(unix))]
-pub fn local_utc_offset_minutes() -> i32 {
-    0
 }
 
 /// A resolved `file=` / `path=` target.

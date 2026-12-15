@@ -30,6 +30,7 @@ mod ignore;
 pub mod index;
 pub mod ipc;
 pub mod lint;
+pub mod local_time;
 pub mod logging;
 #[cfg(target_os = "macos")]
 mod macos;
