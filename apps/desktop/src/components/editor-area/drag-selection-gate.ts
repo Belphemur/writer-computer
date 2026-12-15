@@ -103,8 +103,15 @@ const DRAG_END_USER_EVENT = "select.pointer.drag-end";
  * gate and the matching `pointerup` would dispatch a spurious drag-end
  * selection transaction into the outer editor.
  */
-// Widgets that own every pointer interaction inside them (docs/editor.md).
-const SELF_HANDLING_WIDGETS = [".cm-mermaid-widget", ".cm-base-embed", ".callout-fold"];
+// Widgets that own every pointer interaction inside them (docs/editor.md). The table's cells are
+// contenteditable DOM of their own: an armed gate would write the editor selection into the
+// content on pointerup and pull the focus out of the cell being clicked.
+const SELF_HANDLING_WIDGETS = [
+  ".cm-mermaid-widget",
+  ".cm-base-embed",
+  ".callout-fold",
+  ".cm-table-widget",
+];
 
 function shouldStartDragGate(
   state: EditorState,

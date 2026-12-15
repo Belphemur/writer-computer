@@ -665,6 +665,15 @@ describe("shouldStartDragGate", () => {
     ).toBeNull();
   });
 
+  test("skips when target is inside .cm-table-widget (cells own their pointer and focus)", () => {
+    const tableTarget = {
+      closest: (sel: string) => (sel === ".cm-table-widget" ? ({} as Element) : null),
+    } as unknown as Element;
+    expect(
+      shouldStartDragGate(makeState(), { isPrimary: true, button: 0, target: tableTarget }),
+    ).toBeNull();
+  });
+
   test("skips when gate is already active (idempotent re-entry)", () => {
     const s0 = makeState();
     const s1 = s0.update({

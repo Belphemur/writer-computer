@@ -8,7 +8,7 @@ import { ensureSyntaxTree } from "@codemirror/language";
 import { EditorSelection, EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { GFM } from "@lezer/markdown";
-import { afterEach, describe, expect, test } from "vite-plus/test";
+import { afterEach, describe, expect, test, vi } from "vite-plus/test";
 
 import { tableDecorations } from "../web/table-decorations";
 import { sourceOffsetForRendered } from "../web/table-inline";
@@ -170,6 +170,23 @@ describe("clicking a cell", () => {
     expect(caretIn(text)).toBe("plain text here".length);
   });
 
+  test("a caret that moved inside the cell is what the focus bounce hands back", async () => {
+    // The press that enters the cell syncs the editor, the editor takes the focus and the plugin
+    // hands it back. A click inside the cell in between moved the caret: it must not snap back to
+    // the entry offset.
+    const v = make();
+    const text = cellText(v, 0);
+    press(text, { node: text.firstChild!, offset: 12 });
+    const sel = document.getSelection()!;
+    sel.collapse(text.firstChild!, 3);
+    document.dispatchEvent(new Event("selectionchange"));
+    editorTakesFocus(v, text);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    text.focus();
+    text.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    expect(caretIn(text)).toBe(3);
+  });
+
   test("in empty space (no text under the point) goes to the end", () => {
     const v = make();
     const text = cellText(v, 0);
@@ -203,5 +220,65 @@ describe("clicking a cell", () => {
     const md = `\\*${"a".repeat(200_000)}`;
     expect(sourceOffsetForRendered(md, 5)).toBe(6);
     expect(sourceOffsetForRendered(md, 200_000)).toBe(200_001);
+  });
+});
+
+describe("clicking in a cell's padding", () => {
+  // One text line, 40..58 vertically, in a cell whose padding reaches 30..68.
+  const LINE = { top: 40, bottom: 58, left: 10, right: 110, width: 100, height: 18 };
+
+  /** Presses at (x, y); returns the y the browser was asked about. */
+  function pressAt(text: HTMLElement, y: number, rects: object[] = [LINE]): number {
+    vi.spyOn(Range.prototype, "getClientRects").mockReturnValue(rects as never);
+    let asked = NaN;
+    (document as unknown as { caretPositionFromPoint: unknown }).caretPositionFromPoint = (
+      _x: number,
+      py: number,
+    ) => {
+      asked = py;
+      return { offsetNode: text.firstChild, offset: 6 };
+    };
+    text.dispatchEvent(
+      new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 50, clientY: y }),
+    );
+    return asked;
+  }
+
+  afterEach(() => vi.restoreAllMocks());
+
+  test("a press below the last line asks the browser about that line", () => {
+    const text = cellText(make(), 0);
+    const asked = pressAt(text, 62);
+    expect(asked).toBeGreaterThanOrEqual(LINE.top);
+    expect(asked).toBeLessThanOrEqual(LINE.bottom);
+  });
+
+  test("a press above the first line asks the browser about that line", () => {
+    const text = cellText(make(), 0);
+    const asked = pressAt(text, 34);
+    expect(asked).toBeGreaterThanOrEqual(LINE.top);
+    expect(asked).toBeLessThanOrEqual(LINE.bottom);
+  });
+
+  test("the nearest line of a wrapped cell: first above it, last below it", () => {
+    const lines = [LINE, { ...LINE, top: 58, bottom: 76 }];
+    const text = cellText(make(), 0);
+    expect(pressAt(text, 30, lines)).toBeLessThanOrEqual(58);
+    expect(pressAt(text, 90, lines)).toBeGreaterThanOrEqual(58);
+  });
+
+  test("a press on the text, or with no text rects, is asked as it is", () => {
+    const text = cellText(make(), 0);
+    expect(pressAt(text, 50)).toBe(50);
+    expect(pressAt(text, 62, [])).toBe(62);
+  });
+
+  test("the caret lands on the character the browser found, not the end of the cell", () => {
+    const v = make();
+    const text = cellText(v, 0);
+    pressAt(text, 62);
+    text.focus();
+    text.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    expect(caretIn(text)).toBe(6);
   });
 });

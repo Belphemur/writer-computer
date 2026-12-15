@@ -44,7 +44,7 @@ turned it into markdown source. The rendered table is now the editing surface.
   it landed on: the press reads the point in the rendered text (`caretPositionFromPoint`, else
   `caretRangeFromPoint`) and `sourceOffsetForRendered` (`table-inline.ts`, built from the same tree
   that renders the cell, so hidden `**`, link targets and escapes are skipped) maps it to the raw
-  text the cell turns into; Tab, arrows and a click off the text land at the end. The editor selection follows into that cell's source so the palette commands
+  text the cell turns into; A press in the cell's vertical padding (above the first line, below the last) counts as a press on the nearest text line at that x; a press right of a line ends it, left of it starts it. A click inside a cell already being edited keeps the caret where it landed, also across the focus bounce below (the live caret is tracked on `selectionchange`; the drag gate does not arm inside the widget). Tab, arrows and a click off the text land at the end. The editor selection follows into that cell's source so the palette commands
   and the context menu act on it. Keys in a cell: Tab / Shift+Tab (Tab in the last cell appends a
   row), Enter (down; adds a row at the end; on an empty last row removes it and leaves), Shift/Alt+Enter
   (`<br>`), Escape / Cmd+Enter (leave below, adding the blank line GFM needs), ArrowLeft/Right at the

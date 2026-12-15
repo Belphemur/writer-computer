@@ -251,7 +251,7 @@ A note's frontmatter is not in the CodeMirror document: `OpenFile.frontmatter` (
 - Replace across line breaks (folding the body) must come from a `StateField`, not a `ViewPlugin`; register the replaced ranges with `EditorView.atomicRanges`.
 - Reveal on the whole construct's range (like `hideExtension`'s Blockquote hide zone) and honour `unfurlFreezeFacet`/`dragFrozenSelectionField` so a drag does not reflow it.
 - A caret on a folded header must not reveal the body; a caret in the body or at its very end does (clicking right of a folded title opens it for editing).
-- A widget with its own click handler: listeners in `toDOM(view)`, `ignoreEvent: true`, and add its class to `SELF_HANDLING_WIDGETS` in `drag-selection-gate.ts`. A domEventHandlers-based approach does not work: CodeMirror skips handlers for events from a widget whose `ignoreEvent` is true.
+- A widget with its own click handler: listeners in `toDOM(view)`, `ignoreEvent: true`, and add its class to `SELF_HANDLING_WIDGETS` in `drag-selection-gate.ts` (the table widget too: an armed gate rewrites the editor selection on pointerup and steals the focus from the cell being clicked). A domEventHandlers-based approach does not work: CodeMirror skips handlers for events from a widget whose `ignoreEvent` is true.
 - lezer parses `[!type]` as a shortcut-reference `Link`; the hide extension's Link spec skips it (`isCalloutMarkerLink`) or the raw header would show without brackets.
 - Nested constructs push line decorations outer first; for equal-position line decorations the later one wins non-class attributes, so the inner type wins.
 

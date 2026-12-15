@@ -290,19 +290,39 @@ const placeCaretAtEnd = (text: HTMLElement) => placeCaretAt(text);
 let press: { text: HTMLElement; offset: number } | null = null;
 
 /**
- * The caret a cell was entered with, and how long a bounce may hand it back. Entering a cell syncs
+ * The editing cell's live caret, and how long a bounce may hand it back. Entering a cell syncs
  * the editor's selection to it, which makes the browser move the DOM focus to the editor; the
  * table plugin gives it back to the cell a moment later (about 12 ms in Chrome, after the press
- * is over). That second entry is the one that stays, so it resumes the first one's caret instead
- * of falling to the end of the cell.
+ * is over). That second entry is the one that stays, so it resumes the caret the cell had instead
+ * of falling to the end of it. The caret is kept current on `selectionchange` (a click inside the
+ * cell moves it), because at `focusout` the document selection has already left the cell.
  */
 let entered: { text: HTMLElement; offset: number | null } | null = null;
+let trackingSelection = false;
 let bounced: { text: HTMLElement; offset: number | null; at: number } | null = null;
 const BOUNCE_MS = 300;
 
+/**
+ * `y` moved onto the nearest text line when it is above the first or below the last: the cell's
+ * padding belongs to the text, but the browser answers a point there with the start or end of the
+ * whole block. Inside the text, or with no text to measure, `y` is returned as it is.
+ */
+function projectOntoLines(text: HTMLElement, y: number): number {
+  const range = text.ownerDocument.createRange();
+  range.selectNodeContents(text);
+  const lines = Array.from(range.getClientRects()).filter((r) => r.height > 0);
+  if (lines.length === 0) return y;
+  const first = lines.reduce((a, b) => (b.top < a.top ? b : a));
+  const last = lines.reduce((a, b) => (b.bottom > a.bottom ? b : a));
+  if (y < first.top) return first.top + first.height / 2;
+  if (y > last.bottom) return last.bottom - last.height / 2;
+  return y;
+}
+
 /** The characters of `text`'s rendered content before the point (`x`, `y`), or null off the text. */
-function renderedOffsetAt(text: HTMLElement, x: number, y: number): number | null {
+function renderedOffsetAt(text: HTMLElement, x: number, rawY: number): number | null {
   const doc = text.ownerDocument;
+  const y = projectOntoLines(text, rawY);
   let node: Node | null | undefined;
   let offset = 0;
   if (typeof doc.caretPositionFromPoint === "function") {
@@ -380,6 +400,7 @@ function onFocusIn(host: TableHost, e: FocusEvent) {
   text.textContent = cell.dataset.raw ?? "";
   const offset = entryOffset(text);
   entered = { text, offset };
+  trackCaret(text.ownerDocument);
   placeCaretAt(text, offset);
   const ctx = resolve(host);
   if (ctx) {
@@ -392,6 +413,17 @@ function onFocusIn(host: TableHost, e: FocusEvent) {
       logger.warn("tables", `could not move the caret into the focused cell: ${String(error)}`);
     }
   }
+}
+
+/** Keeps `entered` on the caret the editing cell has now: the one owner of it. */
+function trackCaret(doc: Document) {
+  if (trackingSelection) return;
+  trackingSelection = true;
+  doc.addEventListener("selectionchange", () => {
+    if (!entered || cellOf(entered.text)?.dataset.editing !== "1") return;
+    const offset = caretOffset(entered.text);
+    if (offset !== null) entered.offset = offset;
+  });
 }
 
 function onFocusOut(host: TableHost, e: FocusEvent) {
