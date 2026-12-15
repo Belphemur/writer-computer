@@ -594,12 +594,18 @@ impl Index {
     }
 
     pub fn properties(&self) -> Res<Vec<PropertyCount>> {
+        self.properties_of(None)
+    }
+
+    /// [`Self::properties`] of every property, or only of the one named `key` (any case).
+    fn properties_of(&self, key: Option<&str>) -> Res<Vec<PropertyCount>> {
         self.read(|c| {
-            let mut st = c.prepare(
-                "SELECT key, vtype, COUNT(*) FROM props GROUP BY key, vtype ORDER BY key COLLATE NOCASE, key, vtype",
-            )?;
+            let mut st = c.prepare(&format!(
+                "SELECT key, vtype, COUNT(*) FROM props {} GROUP BY key, vtype ORDER BY key COLLATE NOCASE, key, vtype",
+                key_filter(key, "WHERE", "key")
+            ))?;
             let mut out: Vec<PropertyCount> = Vec::new();
-            let mut rows = st.query([])?;
+            let mut rows = st.query(params_from_iter(key))?;
             while let Some(r) = rows.next()? {
                 let key: String = r.get(0)?;
                 let vtype: String = r.get(1)?;
@@ -621,9 +627,25 @@ impl Index {
     /// (`property_types::refine_list_shapes` and `refine_url_shapes`). The one input of
     /// `property_types::report`.
     pub fn properties_for_types(&self) -> Res<Vec<PropertyCount>> {
-        let mut counts = self.properties()?;
-        crate::property_types::refine_list_shapes(&mut counts, &self.list_shapes()?);
-        crate::property_types::refine_url_shapes(&mut counts, &self.url_shapes()?);
+        self.properties_for_types_of(None)
+    }
+
+    /// [`Self::properties_for_types`] of the one property named `key` (any case): the input of
+    /// `property_types::vault_type`, without aggregating every other property. SQLite's `NOCASE`
+    /// folds ASCII only, so a non-ASCII name (`Équipe`) reads every property and leaves the
+    /// matching to `property_types::normalize`, the one case rule.
+    pub fn property_for_types(&self, key: &str) -> Res<Vec<PropertyCount>> {
+        let narrowed = key.is_ascii().then_some(key);
+        let mut counts = self.properties_for_types_of(narrowed)?;
+        let want = crate::property_types::normalize(key);
+        counts.retain(|c| crate::property_types::normalize(&c.key) == want);
+        Ok(counts)
+    }
+
+    fn properties_for_types_of(&self, key: Option<&str>) -> Res<Vec<PropertyCount>> {
+        let mut counts = self.properties_of(key)?;
+        crate::property_types::refine_list_shapes(&mut counts, &self.list_shapes_of(key)?);
+        crate::property_types::refine_url_shapes(&mut counts, &self.url_shapes_of(key)?);
         Ok(counts)
     }
 
@@ -667,17 +689,22 @@ impl Index {
 
     /// Per property name: the list values that are empty and those made only of wikilinks.
     pub fn list_shapes(&self) -> Res<Vec<ListShape>> {
+        self.list_shapes_of(None)
+    }
+
+    fn list_shapes_of(&self, key: Option<&str>) -> Res<Vec<ListShape>> {
         self.read(|c| {
-            let mut st = c.prepare(
+            let mut st = c.prepare(&format!(
                 "SELECT key, SUM(total = 0), SUM(total > 0 AND non_link = 0) FROM ( \
                    SELECT p.key AS key, \
                      (SELECT COUNT(*) FROM prop_items i WHERE i.file_id = p.file_id AND i.key = p.key) AS total, \
                      (SELECT COUNT(*) FROM prop_items i WHERE i.file_id = p.file_id AND i.key = p.key AND i.vtype != 'link') AS non_link \
-                   FROM props p WHERE p.vtype = 'list') \
+                   FROM props p WHERE p.vtype = 'list' {}) \
                  GROUP BY key ORDER BY key",
-            )?;
+                key_filter(key, "AND", "p.key")
+            ))?;
             let rows = st
-                .query_map([], |r| {
+                .query_map(params_from_iter(key), |r| {
                     Ok(ListShape { key: r.get(0)?, empty: r.get(1)?, links_only: r.get(2)? })
                 })?
                 .collect::<Result<_, _>>()?;
@@ -688,6 +715,10 @@ impl Index {
     /// Per property name: the text values that are URLs and the lists made only of URLs. Only
     /// properties with at least one such value appear.
     pub fn url_shapes(&self) -> Res<Vec<UrlShape>> {
+        self.url_shapes_of(None)
+    }
+
+    fn url_shapes_of(&self, key: Option<&str>) -> Res<Vec<UrlShape>> {
         use crate::url_value::is_url;
         self.read(|c| {
             let mut by_key: BTreeMap<String, UrlShape> = BTreeMap::new();
@@ -703,10 +734,11 @@ impl Index {
                     e.urls += 1;
                 }
             };
-            let mut st = c.prepare(
-                "SELECT key, v_text FROM props WHERE vtype = 'text' AND v_text IS NOT NULL",
-            )?;
-            let mut rows = st.query([])?;
+            let mut st = c.prepare(&format!(
+                "SELECT key, v_text FROM props WHERE vtype = 'text' AND v_text IS NOT NULL {}",
+                key_filter(key, "AND", "key")
+            ))?;
+            let mut rows = st.query(params_from_iter(key))?;
             while let Some(r) = rows.next()? {
                 let (key, text): (String, String) = (r.get(0)?, r.get(1)?);
                 if is_url(&text) {
@@ -714,12 +746,13 @@ impl Index {
                 }
             }
             // items of one list are consecutive: a list counts when it has items and all are URLs
-            let mut st = c.prepare(
+            let mut st = c.prepare(&format!(
                 "SELECT i.file_id, i.key, i.vtype, i.v_text FROM prop_items i \
-                 JOIN props p ON p.file_id = i.file_id AND p.key = i.key AND p.vtype = 'list' \
+                 JOIN props p ON p.file_id = i.file_id AND p.key = i.key AND p.vtype = 'list' {} \
                  ORDER BY i.file_id, i.key, i.idx",
-            )?;
-            let mut rows = st.query([])?;
+                key_filter(key, "AND", "p.key")
+            ))?;
+            let mut rows = st.query(params_from_iter(key))?;
             let mut current: Option<(i64, String, bool)> = None;
             while let Some(r) = rows.next()? {
                 let (file, key, vtype, text): (i64, String, String, Option<String>) =
@@ -858,5 +891,13 @@ impl Index {
         }
         let idx = self.cached_paths()?;
         Ok(idx.resolve(from, text, super::markdown::LinkKind::Wikilink))
+    }
+}
+
+/// `<joiner> <column> = ?1 COLLATE NOCASE` when a property name narrows a query, else nothing.
+fn key_filter(key: Option<&str>, joiner: &str, column: &str) -> String {
+    match key {
+        Some(_) => format!("{joiner} {column} = ?1 COLLATE NOCASE"),
+        None => String::new(),
     }
 }

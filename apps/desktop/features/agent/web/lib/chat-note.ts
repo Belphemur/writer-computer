@@ -311,7 +311,7 @@ export function normalizeText(text: string): string {
 // ---------------------------------------------------------------------------------------------
 // Frontmatter
 
-const RESERVED = /^(true|false|null|yes|no|on|off|y|n|~)$/i;
+export const RESERVED = /^(true|false|null|yes|no|on|off|y|n|~)$/i;
 const PLAIN = /^[A-Za-z0-9][A-Za-z0-9 ._/()-]*$/;
 const NUMBERISH = /^[-+.]?\d[\d_.eE+:-]*$/;
 

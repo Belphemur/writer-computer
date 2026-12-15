@@ -596,9 +596,10 @@ mod tests {
         let (_d, r) = root();
         let abs = r.join("a/n.md");
         assert!(set_property_file(&abs, "tags", &json!(["x", "y"]), None).unwrap());
+        // `y` as a value is a YAML 1.1 boolean, so it is quoted (`patch::reserved_word`)
         assert_eq!(
             std::fs::read_to_string(&abs).unwrap(),
-            "---\nk: 1\ntags:\n  - x\n  - y\n---\nx\n"
+            "---\nk: 1\ntags:\n  - x\n  - \"y\"\n---\nx\n"
         );
         // no-op writes nothing
         assert!(!set_property_file(&abs, "k", &json!(1), None).unwrap());

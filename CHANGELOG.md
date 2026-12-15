@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- CLI and agent tools: `writer property:set` now writes every property type correctly. A list is written as a list (comma text, or a JSON array for exact items), links and URLs keep their commas (`[[Doe, John]]`, a maps URL), numbers keep their written form (`1.10`), a value starting with `@` or a lone `-` is plain text, and text that YAML would read as a number or boolean is quoted. The type comes from `type=`, the property's recorded type, what the note holds, then what other notes hold. `property:read format=json` prints JSON that `property:set` takes back. `property:read` and `property:remove` find a property whatever its case. A failing call no longer puts the value in the error or the log.
+
 ## 0.16.0 - 2026-12-15
 
 - Tables: a click in a cell puts the caret under the pointer in two more cases. A click just above or below the text (the cell's padding) went to the start or the end of the cell; it now lands on the nearest character of the nearest line. A click inside a cell already being edited snapped the caret back to where the cell was entered; it now stays where you clicked.

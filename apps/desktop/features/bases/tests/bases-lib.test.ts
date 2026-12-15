@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vite-plus/test";
+import vectors from "@shared/list-text-vectors.json";
+import { joinList } from "@/lib/property-conversion";
 import {
   canonicalPropertyKey,
+  cellCopyText,
   classifyValue,
   columnReadOnlyReason,
   editTargetFor,
   inferColumnKind,
+  itemText,
   jsonEqual,
   parseCellText,
   parseListText,
@@ -143,8 +147,24 @@ describe("parseCellText", () => {
     expect(parseCellText("datetime", "2024-01-01T25:00")).toMatchObject({ ok: false });
   });
 
+  it("joins a list so that splitting it gives the same items (copy, then paste)", () => {
+    for (const c of vectors.line) {
+      expect(parseListText(joinList(c.items))).toEqual(c.items);
+    }
+    expect(joinList(["a", "b, c", "[[Doe, John]]"])).toBe('a, "b, c", [[Doe, John]]');
+    // an item whose brackets do not balance is quoted, or it would swallow its neighbour
+    expect(parseListText(joinList(["(a", "b)"]))).toEqual(["(a", "b)"]);
+    // a URL with commas stays one item next to others
+    const maps = "https://www.google.com/maps/@48.8584,2.2945,17z";
+    expect(parseListText(joinList([maps, "b"]))).toEqual([maps, "b"]);
+    expect(parseListText(joinList([maps]))).toEqual([maps]);
+  });
+
   it("splits list text and wraps links", () => {
     expect(parseListText("a,b, ,c")).toEqual(["a", "b", "c"]);
+    // the app's one comma rule (`splitList`, shared vectors): a comma inside a link stays
+    expect(parseListText("[[Doe, John]], [[Ada]]")).toEqual(["[[Doe, John]]", "[[Ada]]"]);
+    expect(parseListText('"Smith, Ann", b')).toEqual(["Smith, Ann", "b"]);
     expect(toWikiLinkText("x")).toBe("[[x]]");
     expect(toWikiLinkText("[[x]]")).toBe("[[x]]");
   });
@@ -180,6 +200,25 @@ describe("raw values", () => {
     });
     expect(rawToCell(["a", "[[b]]"], "list")).toMatchObject({ type: "list", display: "a, b" });
     expect(parseWikiLinkText("not a link")).toBeNull();
+  });
+
+  it("shows list items as on base and copies them as text that pastes back", () => {
+    const cell = rawToCell(["a, b", "c", ""], "list");
+    // shown as the base shows it: no quotes in the cell
+    expect(cell.display).toBe("a, b, c, ");
+    expect(
+      itemText({
+        type: "list",
+        value: [
+          { type: "string", value: "a, b" },
+          { type: "string", value: "c" },
+        ],
+      }),
+    ).toBe("a, b, c");
+    // copied as list text: an item that would not survive is quoted, a quoted empty item kept
+    expect(cellCopyText(cell)).toBe('"a, b", c, ""');
+    expect(parseListText(cellCopyText(cell))).toEqual(["a, b", "c", ""]);
+    expect(cellCopyText(rawToCell("plain, text", undefined))).toBe("plain, text");
   });
 });
 

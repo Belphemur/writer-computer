@@ -1,0 +1,217 @@
+{
+  "comment": "A list given as text. `line`: one line of comma-separated items, read by Rust patch::split_list_line (src-tauri/src/index/patch.rs) and TS splitList (src/lib/property-conversion.ts, also the Bases list cell's parseListText). `tags`: the same for a tags property, a leading # dropped (Rust patch::parse_tag_list, TS splitTags). `list`: the whole reading of a value for a list property, Rust patch::parse_list only (a JSON array of scalars, one item per line, else `line`); error means the value is refused, never guessed. A whole value that is one URL (shared/url-vectors.json) is one item, its commas kept. An empty item is dropped unless it is quoted (`\"\"`). A JSON array keeps each item as written: a number is a number only when JSON prints it as written and Writer reads it back as a number, else its text (`1.10`, `1e3`). Items are trimmed of ASCII whitespace only (space, tab, LF, CR, VT, FF), the same in both languages; a quoted item whose JSON escapes are not valid UTF-16 (a lone surrogate) keeps its quotes.",
+  "line": [
+    {
+      "text": "https://www.google.com/maps/@48.8584,2.2945,17z",
+      "items": ["https://www.google.com/maps/@48.8584,2.2945,17z"]
+    },
+    {
+      "text": " https://a.org,https://b.org ",
+      "items": ["https://a.org,https://b.org"]
+    },
+    {
+      "text": "https://a.org, https://b.org",
+      "items": ["https://a.org", "https://b.org"]
+    },
+    {
+      "text": "a, \"\", '', b",
+      "items": ["a", "", "", "b"]
+    },
+    {
+      "text": "a, , b,",
+      "items": ["a", "b"]
+    },
+    {
+      "text": "a, b",
+      "items": ["a", "b"]
+    },
+    {
+      "text": "[[Doe, John]], [[N#H|x, y]]",
+      "items": ["[[Doe, John]]", "[[N#H|x, y]]"]
+    },
+    {
+      "text": "\"a, b\", 'c, ''d''', \"e \\\"f, g\\\"\"",
+      "items": ["a, b", "c, 'd'", "e \"f, g\""]
+    },
+    {
+      "text": "O'Brien, Smith",
+      "items": ["O'Brien", "Smith"]
+    },
+    {
+      "text": "'tis, b, c",
+      "items": ["'tis", "b", "c"]
+    },
+    {
+      "text": "say \"hi, there\", b",
+      "items": ["say \"hi", "there\"", "b"]
+    },
+    {
+      "text": "\"unclosed, b",
+      "items": ["\"unclosed", "b"]
+    },
+    {
+      "text": "x (1, 2), {a, b}",
+      "items": ["x (1, 2)", "{a, b}"]
+    },
+    {
+      "text": "[x](y, z), a #b, c: d",
+      "items": ["[x](y, z)", "a #b", "c: d"]
+    },
+    {
+      "text": "a (b, c, d",
+      "items": ["a (b", "c", "d"]
+    },
+    {
+      "text": "a), b",
+      "items": ["a)", "b"]
+    },
+    {
+      "text": "a,,b, ",
+      "items": ["a", "b"]
+    },
+    {
+      "text": "[[A]]",
+      "items": ["[[A]]"]
+    },
+    {
+      "text": "",
+      "items": []
+    },
+    {
+      "text": "   ",
+      "items": []
+    },
+    {
+      "text": "[[Doe, John]], happy :)",
+      "items": ["[[Doe, John]]", "happy :)"]
+    },
+    {
+      "text": "[[Doe, John]], see (draft",
+      "items": ["[[Doe, John]]", "see (draft"]
+    },
+    {
+      "text": "a (b, \"c, d\", [[e, f]]",
+      "items": ["a (b", "c, d", "[[e, f]]"]
+    },
+    {
+      "text": "[[Doe, John",
+      "items": ["[[Doe", "John"]
+    },
+    {
+      "text": "a,﻿, b",
+      "items": ["a", "﻿", "b"]
+    },
+    {
+      "text": " a , b",
+      "items": [" a ", "b"]
+    },
+    {
+      "text": "\"\\ud800\", b",
+      "items": ["\"\\ud800\"", "b"]
+    }
+  ],
+  "tags": [
+    {
+      "text": "#a, #b/c",
+      "items": ["a", "b/c"]
+    },
+    {
+      "text": "a, #b, ##c",
+      "items": ["a", "b", "c"]
+    },
+    {
+      "text": "#, # a, #a/b, ##c",
+      "items": ["a", "a/b", "c"]
+    }
+  ],
+  "list": [
+    {
+      "text": "[\"a\", 2, true]",
+      "items": ["a", 2, true]
+    },
+    {
+      "text": "[]",
+      "items": []
+    },
+    {
+      "text": "[[2024]]",
+      "items": ["[[2024]]"]
+    },
+    {
+      "text": "[[A]], [[B]]",
+      "items": ["[[A]]", "[[B]]"]
+    },
+    {
+      "text": "[[\"a\"]]",
+      "items": ["[[\"a\"]]"]
+    },
+    {
+      "text": "[\"x\\ny\", \"b\"]",
+      "items": ["x\ny", "b"]
+    },
+    {
+      "text": "[\"x\ny\", \"b\"]",
+      "error": true
+    },
+    {
+      "text": "- a\n-  b, c \n\n-\n",
+      "items": ["a", "b, c"]
+    },
+    {
+      "text": "- [[A]]",
+      "items": ["[[A]]"]
+    },
+    {
+      "text": "- Doe, John",
+      "items": ["Doe, John"]
+    },
+    {
+      "text": "[[Doe, John]], \"Smith, Ann\"",
+      "items": ["[[Doe, John]]", "Smith, Ann"]
+    },
+    {
+      "text": "   ",
+      "items": []
+    },
+    {
+      "text": "['[[A]]', '[[B]]']",
+      "error": true
+    },
+    {
+      "text": "[\"a\", null]",
+      "items": ["a", null]
+    },
+    {
+      "text": "[1.10, 2, 1e3, -0, 123456789012345678901234, true, null]",
+      "items": ["1.10", 2, "1e3", "-0", "123456789012345678901234", true, null]
+    },
+    {
+      "text": "[[A]] and [[B]]",
+      "items": ["[[A]] and [[B]]"]
+    },
+    {
+      "text": "[[1,2]]",
+      "error": true
+    },
+    {
+      "text": "[[1,2],[3,4]]",
+      "error": true
+    },
+    {
+      "text": "[[2024]]",
+      "items": ["[[2024]]"]
+    },
+    {
+      "text": "- a\n- \"\"",
+      "items": ["a", ""]
+    },
+    {
+      "text": "[a, b]",
+      "error": true
+    },
+    {
+      "text": "[{\"a\": 1}]",
+      "error": true
+    }
+  ]
+}

@@ -8,6 +8,8 @@ use std::fs;
 use std::rc::Rc;
 use tempfile::TempDir;
 
+mod property_set;
+
 struct FakeClipboard(Rc<RefCell<Option<String>>>, bool);
 
 impl Clipboard for FakeClipboard {
@@ -84,8 +86,9 @@ impl T {
         self.vault.path().join(rel).exists()
     }
 
-    fn run_in(&self, cwd: &std::path::Path, line: &[&str], broken_clip: bool) -> Outcome {
-        let env = Env {
+    /// The one environment of these tests (the MCP tests in `tests/property_set.rs` share it).
+    fn env(&self, broken_clip: bool) -> Env {
+        Env {
             app_data_dir: Some(self.data.path().to_path_buf()),
             clipboard: Box::new(FakeClipboard(Rc::clone(&self.clip), broken_clip)),
             utc_offset_minutes: 0,
@@ -93,9 +96,12 @@ impl T {
             launch_wait: std::time::Duration::ZERO,
             read_stdin: || Ok(String::new()),
             mcp: std::sync::OnceLock::new(),
-        };
+        }
+    }
+
+    fn run_in(&self, cwd: &std::path::Path, line: &[&str], broken_clip: bool) -> Outcome {
         let argv: Vec<String> = line.iter().map(|s| s.to_string()).collect();
-        execute(&argv, cwd, &env)
+        execute(&argv, cwd, &self.env(broken_clip))
     }
 
     fn run(&self, line: &[&str]) -> Outcome {
@@ -829,7 +835,7 @@ fn property_set_read_remove_round_trips() {
     let original = t.read("Projects/Beta.md");
     assert_eq!(
         t.ok(&["property:set", "file=Beta", "name=status", "value=review"]),
-        "Set status in Projects/Beta.md\n"
+        "Set status in Projects/Beta.md (text)\n"
     );
     assert_eq!(
         t.read("Projects/Beta.md"),
@@ -1047,7 +1053,8 @@ fn an_exact_dotted_property_name_wins_over_a_nested_key() {
     );
     // a dotted name whose first part is not a map is an ordinary new property
     t.ok(&["property:set", "path=Skills/dots.md", "name=a.b", "value=1"]);
-    assert!(t.read("Skills/dots.md").contains("a.b: \"1\"\n"));
+    // (a bare JSON number with no known type is a number, `property:set`'s value rule)
+    assert!(t.read("Skills/dots.md").contains("a.b: 1\n"));
 }
 
 #[test]
@@ -2393,4 +2400,15 @@ fn with_the_agent_feature_off_the_archive_is_still_left_out() {
     assert!(t
         .ok(&["search", "query=zebrafish", "archived"])
         .contains(shelved));
+}
+
+/// A parameter is plain, verbatim or literal, never verbatim and literal at once (the kinds are
+/// two flags of `ParamSpec`, not one field, while other modules read `verbatim` directly).
+#[test]
+fn no_parameter_is_both_verbatim_and_literal() {
+    for spec in registry::commands() {
+        for p in spec.params {
+            assert!(!(p.verbatim && p.literal), "{} {}", spec.name, p.name);
+        }
+    }
 }

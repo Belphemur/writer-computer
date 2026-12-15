@@ -10,6 +10,7 @@ use super::registry::CommandSpec;
 use super::{CliError, Ctx};
 use crate::index::patch::{self, ValueType};
 use crate::index::{FileFilter, MetaSelector, Relevance, SearchHit, SearchOptions, TaskFilter};
+use crate::property_types::{self, PropertyType};
 use crate::vault_ops;
 use serde_json::{json, Value as Json};
 use std::collections::BTreeMap;
@@ -448,39 +449,382 @@ fn require_markdown(rel: &str) -> Result<(), CliError> {
     }
 }
 
-pub fn property_set(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
-    let t = ctx.target(args)?;
-    require_markdown(&t.rel)?;
-    let name = args.require("name")?;
-    let value = args.require("value")?;
-    let mut hint = match args.get("type") {
+/// Where the type `property:set` writes comes from: the first of these that answers
+/// (`SPECs/writer-cli-spec.md`, `property:set`).
+#[derive(Clone, Copy, PartialEq)]
+enum TypeFrom {
+    /// `type=`
+    Arg,
+    /// the vault's record (Writer's or Obsidian's), or `tags` / `aliases` by name
+    Recorded,
+    /// the value the note already holds (widened to a list when the vault holds lists)
+    Note,
+    /// what the other notes' values say
+    Inferred,
+    /// the value itself (a JSON array is a list, a JSON object a map, a bare JSON number a
+    /// number, true/false a checkbox), anything else text
+    Value,
+}
+
+/// The type to write, whether a `relationships` / `url` value is written as a list, where the
+/// type came from, and the `type=` text as the caller typed it.
+struct Resolved {
+    ty: PropertyType,
+    list: bool,
+    from: TypeFrom,
+    typed: Option<String>,
+}
+
+/// What `value=` was given as: JSON first, else text. The parameter is literal
+/// ([`super::registry::ParamSpec::literal`]): the command line has already applied its escapes and
+/// quote rule to non-JSON text (`args::literal_value`), the MCP path hands it over as written, and
+/// neither turns `@<file>` or `-` into anything else.
+enum Given {
+    /// a JSON array of strings, numbers, booleans and nulls ([`patch::json_list`], each item as
+    /// written), and its text as given
+    List(Vec<Json>, String),
+    /// a JSON array holding an array or a map that is not one link (`[{"a": 1}]`, `[[1, 2]]`,
+    /// [`patch::is_nested_json_array`]): written only as text on purpose (`type=text`), refused
+    /// otherwise
+    Nested(String),
+    /// a JSON object (numbers as written, [`patch::json_as_written`]), and its text as given
+    Map(Json, String),
+    /// a JSON string: exactly this text, never split
+    Exact(String),
+    /// a bare JSON number ([`patch::json_number`]: a number when it reads back as written, else
+    /// its text), or true / false
+    Scalar(Json),
+    /// JSON `null`: no value
+    Null,
+    /// not JSON (link text that is valid JSON, `[[2024]]`, is text too)
+    Text(String),
+}
+
+impl Given {
+    fn read(raw: &str) -> Given {
+        let json = raw.trim().to_string();
+        if let Some(items) = patch::json_list(raw) {
+            return Given::List(items, json);
+        }
+        if patch::is_nested_json_array(raw) {
+            return Given::Nested(json);
+        }
+        match patch::json_as_written(raw) {
+            Some(map @ Json::Object(_)) => Given::Map(map, json),
+            Some(Json::String(s)) if json.starts_with('"') => Given::Exact(s),
+            // a number not written the way it reads back is its text (`json_number`)
+            Some(n @ (Json::Number(_) | Json::String(_) | Json::Bool(_))) => Given::Scalar(n),
+            Some(Json::Null) => Given::Null,
+            // not JSON, or one link that is valid JSON (`[[2024]]`)
+            _ => Given::Text(raw.to_string()),
+        }
+    }
+
+    /// The value as one text: what a scalar type validates (a number as written), and the JSON
+    /// text of a list or a map, as given, written as text on purpose (`type=text`).
+    fn text(&self) -> String {
+        match self {
+            Given::Exact(s)
+            | Given::Text(s)
+            | Given::Nested(s)
+            | Given::List(_, s)
+            | Given::Map(_, s)
+            | Given::Scalar(Json::String(s)) => s.clone(),
+            Given::Scalar(v) => v.to_string(),
+            Given::Null => String::new(),
+        }
+    }
+
+    /// For `relationships` / `url`: the value is a list of them (a JSON array, or text that
+    /// [`PropertyType::split_items`] splits into links or URLs).
+    fn is_list_of(&self, ty: PropertyType) -> bool {
+        match self {
+            Given::List(..) => true,
+            Given::Text(t) => ty.split_items(t).is_some(),
+            _ => false,
+        }
+    }
+}
+
+/// The vault's knowledge of `name`, read from the index by name. A failure fails the write and
+/// says what decides without it (`skip`).
+fn lookup_vault_type(
+    ctx: &Ctx,
+    name: &str,
+    skip: &str,
+) -> Result<property_types::VaultType, CliError> {
+    let counts = ctx
+        .index()
+        .and_then(|index| Ok(index.property_for_types(name)?))
+        .map_err(|e| {
+            CliError::fail(format!(
+                "cannot look up the vault's type of {name} ({}); {skip}",
+                e.text()
+            ))
+        })?;
+    Ok(property_types::vault_type(&counts, name))
+}
+
+/// The type a held value says: a held URL is a `url` the way a held link is a `relationships`,
+/// and a held list of links or of URLs is one of them (like the vault's inference).
+fn held_type(p: &patch::NoteProperty) -> PropertyType {
+    let all = |f: fn(&str) -> bool, items: &[Json]| {
+        !items.is_empty() && items.iter().all(|i| i.as_str().is_some_and(f))
+    };
+    let vtype = match &p.value {
+        Json::String(t) if p.vtype == "text" && crate::url_value::is_url(t) => "url",
+        Json::Array(items) if all(crate::index::markdown::is_link_text, items) => "links",
+        Json::Array(items) if all(crate::url_value::is_url, items) => "urls",
+        _ => p.vtype,
+    };
+    property_types::infer_from_values(&BTreeMap::from([(vtype.to_string(), 1)]))
+}
+
+/// The rule, first that answers: `type=`; the recorded type (or `tags`/`aliases` by name); the
+/// type the note holds, in the note's own shape, widened to a list only when the vault holds lists
+/// and the value is a JSON array or two or more links or URLs; the type the other notes' values
+/// say; the value's own JSON kind; text. `relationships` and `url` (one value or a list) are a
+/// list when the value is a list of them or the vault holds lists. The index is read only when the
+/// answer needs it.
+fn set_type(
+    ctx: &Ctx,
+    args: &Args,
+    held: Option<&patch::NoteProperty>,
+    name: &str,
+    given: &Given,
+) -> Result<Resolved, CliError> {
+    let typed = args.get("type").map(str::to_string);
+    let arg = match &typed {
         None => None,
-        Some(s) => Some(ValueType::parse(s).ok_or_else(|| {
+        Some(s) => Some(PropertyType::parse_arg(s).ok_or_else(|| {
             CliError::Usage(format!(
-                "unknown type \"{s}\" (text, list, number, checkbox, date, datetime)"
+                "unknown type \"{s}\" ({})",
+                PropertyType::arg_names()
             ))
         })?),
     };
-    if hint.is_none() {
-        // Without type=, keep the type the property already has; a new
-        // property is text.
-        let text = vault_ops::read_text(&t.abs)?;
-        if let Ok(Some(p)) = patch::read_property(&text, name) {
-            hint = ValueType::from_index_type(p.vtype);
-        }
+    let r = |ty, list, from| Resolved {
+        ty,
+        list,
+        from,
+        typed: typed.clone(),
+    };
+    let either = |ty: PropertyType| matches!(ty, PropertyType::Relationships | PropertyType::Url);
+    let vault_type = |skip| lookup_vault_type(ctx, name, skip);
+    const TYPE_SKIPS: &str = "pass type= to skip the lookup";
+    // one value or a list: the value says, else the vault's lists (the index read only then;
+    // type= does not skip it, a JSON array or type=text does)
+    let list_for = |ty: PropertyType| -> Result<bool, CliError> {
+        Ok(either(ty)
+            && (given.is_list_of(ty) || vault_type("pass a JSON array, or type=text")?.multi))
+    };
+    if let Some(ty) = arg {
+        return Ok(r(ty, list_for(ty)?, TypeFrom::Arg));
     }
-    vault_ops::set_property_file(&t.abs, name, &Json::String(value.to_string()), hint)?;
-    Ok(format!("Set {name} in {}\n", t.rel))
+    if let Some(ty) = property_types::recorded_type(ctx.root()?, name) {
+        return Ok(r(ty, list_for(ty)?, TypeFrom::Recorded));
+    }
+    if let Some(p) = held.filter(|p| p.vtype != "null") {
+        let ty = held_type(p);
+        if p.value.is_array() {
+            return Ok(r(ty, true, TypeFrom::Note));
+        }
+        let widens =
+            given.is_list_of(PropertyType::Relationships) || given.is_list_of(PropertyType::Url);
+        if widens {
+            let vault = vault_type(TYPE_SKIPS)?;
+            if vault.multi {
+                let widened = vault
+                    .inferred
+                    .filter(|t| t.can_hold_list())
+                    .unwrap_or(PropertyType::Multitext);
+                return Ok(r(widened, true, TypeFrom::Note));
+            }
+        }
+        return Ok(r(ty, false, TypeFrom::Note));
+    }
+    let vault = vault_type(TYPE_SKIPS)?;
+    if let Some(ty) = vault.inferred {
+        let list = either(ty) && (vault.multi || given.is_list_of(ty));
+        return Ok(r(ty, list, TypeFrom::Inferred));
+    }
+    let value = |ty| r(ty, false, TypeFrom::Value);
+    Ok(match given {
+        Given::List(..) | Given::Nested(_) => r(PropertyType::Multitext, true, TypeFrom::Value),
+        Given::Map(..) => value(PropertyType::Object),
+        Given::Scalar(Json::Bool(_)) => value(PropertyType::Checkbox),
+        Given::Scalar(Json::Number(_)) => value(PropertyType::Number),
+        // a date or a datetime is written as one, like it reads back
+        Given::Exact(s) | Given::Text(s) => match crate::index::yaml::resolve_plain(s) {
+            crate::index::yaml::YNode::Date { .. } => value(PropertyType::Date),
+            crate::index::yaml::YNode::DateTime { .. } => value(PropertyType::Datetime),
+            _ => value(PropertyType::Text),
+        },
+        _ => value(PropertyType::Text),
+    })
 }
 
-pub fn property_read(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
+/// The JSON value and patcher hint `given` is written as under `res`.
+fn write_value(
+    name: &str,
+    res: &Resolved,
+    given: &Given,
+) -> Result<(Json, Option<ValueType>), CliError> {
+    let refuse = |why: &str| Err(type_error(name, res, why));
+    let text_on_purpose = res.from == TypeFrom::Arg && res.ty == PropertyType::Text;
+    if matches!(given, Given::Nested(_)) && !text_on_purpose {
+        return refuse(patch::NOT_A_JSON_LIST);
+    }
+    Ok(match res.ty {
+        PropertyType::Object => match given {
+            Given::Map(m, _) => (m.clone(), None),
+            Given::Null => (Json::Null, None),
+            _ => return refuse("an object value is a JSON object ({\"key\": \"value\"})"),
+        },
+        PropertyType::Tags => {
+            // like a tag given as text: an empty item is dropped
+            let tag = |i: &Json| match i {
+                Json::String(t) => patch::tag_item(t).map(Json::String),
+                Json::Null => None,
+                other => Some(other.clone()),
+            };
+            let items: Vec<Json> = match given {
+                Given::List(items, _) => items.iter().filter_map(tag).collect(),
+                Given::Exact(s) => patch::tag_item(s).map(Json::String).into_iter().collect(),
+                Given::Scalar(v) => vec![v.clone()],
+                Given::Null => Vec::new(),
+                Given::Map(..) => return refuse("a JSON object is a map; pass type=object"),
+                Given::Text(t) | Given::Nested(t) => {
+                    patch::parse_tag_list(t).map_err(|e| type_error(name, res, &e.to_string()))?
+                }
+            };
+            (Json::Array(items), Some(ValueType::List))
+        }
+        ty if ty.write_hint(res.list) == Some(ValueType::List) => {
+            let json = match given {
+                Given::List(items, _) => Json::Array(items.clone()),
+                Given::Exact(s) => json!([s]),
+                Given::Scalar(v) => json!([v]),
+                Given::Null => Json::Null,
+                Given::Map(..) => return refuse("a JSON object is a map; pass type=object"),
+                // a link or a URL keeps its own commas: split only into links / URLs
+                Given::Text(t) | Given::Nested(t) => match ty {
+                    PropertyType::Relationships | PropertyType::Url => {
+                        json!(ty.split_items(t).unwrap_or_else(|| vec![t.clone()]))
+                    }
+                    _ => Json::String(t.clone()),
+                },
+            };
+            (json, Some(ValueType::List))
+        }
+        ty => {
+            let hint = ty.write_hint(res.list);
+            match given {
+                // an explicit JSON array or map is never written as text, unless asked for
+                Given::List(..) if !text_on_purpose => {
+                    return refuse("a JSON array is a list; pass type=list or type=text")
+                }
+                Given::Map(..) if !text_on_purpose => {
+                    return refuse("a JSON object is a map; pass type=object or type=text")
+                }
+                Given::Null => (Json::Null, hint),
+                other => (Json::String(other.text()), hint),
+            }
+        }
+    })
+}
+
+/// What a property holds, for the command's answer: `list, 3 items`, `text`, ...
+fn written_shape(p: &patch::NoteProperty) -> String {
+    match &p.value {
+        Json::Array(items) if items.len() == 1 => "list, 1 item".into(),
+        Json::Array(items) => format!("list, {} items", items.len()),
+        _ => shape_kind(p).into(),
+    }
+}
+
+/// `list`, or the value's own type (`text`, `link`, `number`, `checkbox`, ...).
+fn shape_kind(p: &patch::NoteProperty) -> &'static str {
+    match (&p.value, p.vtype) {
+        (Json::Array(_), _) => "list",
+        (_, "bool") => "checkbox",
+        (_, "null") => "empty",
+        (_, other) => other,
+    }
+}
+
+/// The note's own key for `name=` (another case, never a look-alike): the one case rule of
+/// `property:set`, `property:read` and `property:remove` (`patch::note_key`).
+fn key_in(text: &str, args: &Args) -> Result<String, CliError> {
+    patch::note_key(text, args.require("name")?).map_err(|e| CliError::fail(e.to_string()))
+}
+
+pub fn property_set(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     let t = ctx.target(args)?;
     require_markdown(&t.rel)?;
-    let name = args.require("name")?;
     let text = vault_ops::read_text(&t.abs)?;
+    let name = &key_in(&text, args)?;
+    let given = Given::read(args.require("value")?);
+    let held = patch::read_property(&text, name).map_err(|e| CliError::fail(e.to_string()))?;
+    let res = set_type(ctx, args, held.as_ref(), name, &given)?;
+    let (json, hint) = write_value(name, &res, &given)?;
+    vault_ops::set_property_file(&t.abs, name, &json, hint).map_err(|e| match e {
+        vault_ops::VaultOpError::Patch(patch::PatchError::InvalidValue(why)) => {
+            type_error(name, &res, &why)
+        }
+        other => other.into(),
+    })?;
+    let after = patch::read_property(&vault_ops::read_text(&t.abs)?, name)
+        .ok()
+        .flatten();
+    let mut written = after
+        .as_ref()
+        .map(written_shape)
+        .unwrap_or_else(|| "empty".into());
+    if let (Some(before), Some(after)) = (&held, &after) {
+        let (was, now) = (shape_kind(before), shape_kind(after));
+        if before.vtype != "null" && (was == "list") != (now == "list") {
+            written.push_str(&format!("; was {was}, now {now}"));
+        }
+    }
+    Ok(format!("Set {name} in {} ({written})\n", t.rel))
+}
+
+/// A value that cannot be the resolved type: the property, the type, where it came from and how
+/// to write another type. `why` names the problem, never the value (it would reach the logs and
+/// the agent's transcript).
+fn type_error(name: &str, res: &Resolved, why: &str) -> CliError {
+    let ty = res.ty.wire_name();
+    CliError::fail(match res.from {
+        TypeFrom::Arg => {
+            let typed = res.typed.as_deref().unwrap_or(ty);
+            format!("cannot set {name} as {typed} (type={typed}): {why}")
+        }
+        TypeFrom::Value => format!("cannot set {name}: {why}"),
+        from => {
+            let whose = match from {
+                TypeFrom::Recorded => "in this vault's type record",
+                TypeFrom::Note => "in this note",
+                _ => "in this vault",
+            };
+            format!("cannot set {name}: {why}; it is {ty} {whose}, pass type=<type> to write another type")
+        }
+    })
+}
+
+pub fn property_read(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliError> {
+    let t = ctx.target(args)?;
+    require_markdown(&t.rel)?;
+    let text = vault_ops::read_text(&t.abs)?;
+    let name = &key_in(&text, args)?;
     let p = patch::read_property(&text, name)
         .map_err(|e| CliError::fail(e.to_string()))?
         .ok_or_else(|| CliError::fail(format!("property not found: {name} in {}", t.rel)))?;
+    // format=json: the value as JSON, exactly what `property:set value=` takes back (a text is a
+    // JSON string, a list an array, a map an object, a number a number, a checkbox true/false)
+    if args.format(spec)? == "json" {
+        return Ok(format!("{}\n", p.value));
+    }
     Ok(match &p.value {
         Json::Array(items) => list_lines(items.iter().map(compact)),
         Json::Object(_) => format!("{}\n", p.value),
@@ -491,7 +835,7 @@ pub fn property_read(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, 
 pub fn property_remove(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     let t = ctx.target(args)?;
     require_markdown(&t.rel)?;
-    let name = args.require("name")?;
+    let name = &key_in(&vault_ops::read_text(&t.abs)?, args)?;
     vault_ops::remove_property_file(&t.abs, name)?;
     Ok(format!("Removed {name} from {}\n", t.rel))
 }
