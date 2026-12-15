@@ -21,6 +21,7 @@ import {
 } from "../web/host/api/markdown-render";
 import { detachedBridge } from "../web/host/api/views";
 import { createMemoryVaultIo } from "../web/host/testing";
+import { logger } from "@/lib/logger";
 
 interface Rig {
   app: App;
@@ -221,7 +222,7 @@ describe("markdown render: clicks", () => {
     rig = await makeRig({ "Note.md": "n", "dir/Other.md": "o" });
   });
 
-  it("internal links open a new tab; a middle or Ctrl click keeps it in the background", async () => {
+  it("internal links open a new active tab for every gesture (Writer's link rule)", async () => {
     const el = await rig.render("[[Note]] [[dir/Other#H]]", undefined, "x.md");
     const [a, b] = [...el.querySelectorAll("a")];
     expect(click(a)).toBe(false); // default prevented: the webview never navigates
@@ -232,19 +233,25 @@ describe("markdown render: clicks", () => {
     await Promise.resolve();
     expect(rig.tabs).toEqual([
       { path: "Note.md", newLeaf: true },
-      { path: "dir/Other.md", newLeaf: true, activate: false, anchor: "h" }, // Ctrl (jsdom is not macOS)
+      { path: "dir/Other.md", newLeaf: true, anchor: "h" }, // Ctrl (jsdom is not macOS)
       { path: "Note.md", newLeaf: true }, // Meta alone is a plain click here
-      { path: "dir/Other.md", newLeaf: true, activate: false, anchor: "h" }, // middle button
+      { path: "dir/Other.md", newLeaf: true, anchor: "h" }, // middle button
     ]);
   });
 
-  it("an unresolved link shows a notice instead of throwing", async () => {
+  it("an unresolved link shows a notice and logs through the app logger, without the note's name", async () => {
     const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const logged = vi.spyOn(logger, "error").mockImplementation(() => {});
     const el = await rig.render("[[Missing]]");
     click(el.querySelector("a")!);
     await new Promise((r) => setTimeout(r, 0));
     expect(rig.tabs).toHaveLength(0);
     expect(document.body.textContent).toContain('Cannot open "Missing"');
+    expect(logged).toHaveBeenCalledWith("plugin", "openLinkText failed (Error)", {
+      phase: "link-open",
+    });
+    expect(err).not.toHaveBeenCalled();
+    logged.mockRestore();
     err.mockRestore();
   });
 

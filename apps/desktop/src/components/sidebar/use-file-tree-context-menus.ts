@@ -1,7 +1,7 @@
 import { isMarkdownPath, openNoteTitleDialog } from "@/stores/note-title-dialog-store";
 import { useCallback } from "react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { openPath } from "@/lib/link-activation";
+import { gestureSource, openPath } from "@/lib/link-activation";
 import type { MenuPoint } from "@/components/editor-area/editor-context-menu";
 import {
   getOpenFile,
@@ -87,11 +87,12 @@ export function useFileTreeContextMenus({
             });
           },
           onDuplicate: () => {
+            const from = gestureSource(); // before the copy: the user may switch tabs meanwhile
             void (async () => {
               try {
                 const newPath = await duplicateFile(entry.path);
                 await refreshDirectory(parent);
-                await openPath(newPath, "new-tab-active", { fresh: true });
+                await openPath(newPath, "new-tab-active", { fresh: true, from });
               } catch (error) {
                 window.alert(
                   `Failed to duplicate: ${error instanceof Error ? error.message : String(error)}`,

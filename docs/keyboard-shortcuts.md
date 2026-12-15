@@ -38,6 +38,8 @@ These work anywhere in the window, whether or not you are typing in a note.
 | Cmd+[           | macOS only: navigate back, everywhere including the note (Tab / Shift+Tab indent)                                                                                                                |
 | Cmd+]           | macOS only: navigate forward, everywhere including the note                                                                                                                                      |
 
+A tab opened or shown from a link (middle click, Cmd/Ctrl+click, Open in new tab) remembers the tab the link was in: Navigate back switches to that tab (the other tab stays open; a tab that was already open uses its own history after that), Navigate forward there switches back, and closing the tab right away returns there too.
+
 On Linux and Windows the mouse's back and forward side buttons do the same as Alt+ArrowLeft and Alt+ArrowRight; on macOS they send Cmd+[ and Cmd+]. Linux defaults avoid the shortcuts desktops keep for themselves (anything with Super, Ctrl+Alt+T, Ctrl+Alt+Arrow, Alt+F2, Alt+Tab, Ctrl+Alt+Delete, Alt+Space).
 
 <!-- Per-OS keys are the registry's `{ mac, other }` lists in `core-bindings.ts`; `tests/keybindings-per-os.test.ts` pins back/forward per OS, bans literal `Meta`/`Ctrl` where the OSes differ (allowlist: Ctrl+Tab) and checks the Linux defaults against the reserved list above. The mouse buttons are `lib/keybindings/mouse-history.ts`. -->

@@ -206,7 +206,7 @@ describe("the embed", () => {
         ),
     );
     await flush(10);
-    expect(host.opened).toEqual([["/v/Papers/paper.pdf", "bg"]]);
+    expect(host.opened).toEqual([["/v/Papers/paper.pdf", "tab"]]);
     takePendingAnchor("/v/Papers/paper.pdf");
   });
 

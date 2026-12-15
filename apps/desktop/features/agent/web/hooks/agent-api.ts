@@ -30,8 +30,7 @@ export const closeAgentPane = () => useAgentStore.getState().closePane();
 export const setAgentPaneWidth = (w: number, persist = true) =>
   usePaneStore.getState().setWidth(w, persist);
 export const persistAgentPaneWidth = () => usePaneStore.getState().persistWidth();
-export const openSavedAgentChat = (id: ChatId, opts?: { background?: boolean }) =>
-  useAgentStore.getState().openSavedChat(id, opts);
+export const openSavedAgentChat = (id: ChatId) => useAgentStore.getState().openSavedChat(id);
 export const setAgentView = (v: AgentView) => useAgentStore.getState().setView(v);
 export const setAgentBackend = (b: AgentBackend) => useAgentStore.getState().setBackend(b);
 

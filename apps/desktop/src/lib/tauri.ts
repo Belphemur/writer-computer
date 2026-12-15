@@ -318,6 +318,8 @@ export interface SessionTabData {
   forward: SerializedLocationData[];
   /** Pinned tab; omitted when false, absent in older session files. */
   pinned?: boolean;
+  /** Index in this list of the tab a link opened this one from (Navigate back returns there). */
+  opener?: number;
 }
 
 export function saveSession(

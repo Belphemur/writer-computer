@@ -46,9 +46,9 @@ export function useScrollActiveTabIntoView() {
   useScrollTabIntoView(activeTabId ? `[data-tab-id="${CSS.escape(activeTabId)}"]` : null);
 }
 
-/** The editor store's link-open reveal (`revealedTab`, `openFileFromLink`): the tab a link open
- *  revealed or added in the background, scrolled into view by the strip whenever the store marks
- *  a new one. The other half of the link-open behaviour (the active tab has
+/** The editor store's background reveal (`revealedTab`, `openFileFromLink` without activating,
+ *  asked for only by the Obsidian plugin API): the tab it revealed or added behind the active one,
+ *  scrolled into view by the strip whenever the store marks a new one. The other half of the link-open behaviour (the active tab has
  *  `useScrollActiveTabIntoView`); the chat tabs strip has no reveal and does not call this. */
 export function useScrollRevealedTabIntoView() {
   const revealed = useRevealedTab();

@@ -143,16 +143,16 @@ describe("links in the fullscreen table", () => {
     expect(overlay()).toBeNull();
   });
 
-  test("a middle click opens a background tab and keeps the overlay open", () => {
+  test("a middle click opens a new active tab and closes the overlay first", () => {
     const v = make();
     openTableFullscreen(v, tableFrom);
     const link = cellText(overlay()!, 1, 0).querySelector(`.${WIKI_LINK_CLASS}`)!;
     dispatchMouse(link, "auxclick", { button: 1 });
     expect(mocks.activateLink).toHaveBeenCalledWith(
       expect.objectContaining({ tag: "wiki:Notes/Grace\\|Grace" }),
-      "new-tab-background",
+      "new-tab-active",
     );
-    expect(overlay()).not.toBeNull();
+    expect(overlay()).toBeNull();
   });
 
   test("a URL opens without closing the overlay, a Markdown link to a note does close it", () => {

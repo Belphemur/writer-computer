@@ -37,7 +37,7 @@ Apply `.agents/skills/engineering-philosophy/SKILL.md` (DRY > SOLID > KISS) firs
 - **Experimental upstream APIs are fine** when they buy something concrete. Pin the version and add a contract test.
 - **Token and cost economy matter.** Use OpenCode's codemode for MCP tools, cheap models for titles, free models for test runs.
 - **Obsidian parity** for anything Obsidian users know (tags as pills, Bases, Excalidraw, file-name links), unless it breaks Writer's rules.
-- **Browser-like links everywhere:** middle click and Cmd/Ctrl+click open a background tab.
+- **Browser-like links everywhere:** middle click and Cmd/Ctrl+click open a new tab and show it; Navigate back, and closing it, return to the tab the link was in (2026-12-15).
 - **Terse UI.** Short labels, no prose in settings, they/them in text.
 - **Release.** Release from CI on a tag, as a draft first, from `writer-computer-agents`. Telemetry is off unless they say otherwise. Ad-hoc macOS signing until Developer ID secrets exist.
 

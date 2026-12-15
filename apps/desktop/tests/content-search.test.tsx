@@ -379,7 +379,7 @@ describe("ContentSearchPalette", () => {
     await key("ArrowDown");
     await key("Enter", { ctrlKey: true }); // jsdom is not macOS: Ctrl is the modifier
     expect(mockedOpen).toHaveBeenLastCalledWith("/ws/B/Second.md", 9, {
-      intent: "new-tab-background",
+      intent: "new-tab-active",
     });
     expect(useUIStore.getState().isCommandPaletteOpen).toBe(false);
   });

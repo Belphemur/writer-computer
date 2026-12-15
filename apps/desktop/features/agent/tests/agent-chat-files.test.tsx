@@ -760,7 +760,7 @@ describe("the composer and the transcript", () => {
     act(() => {
       thumb.dispatchEvent(new MouseEvent("auxclick", { bubbles: true, button: 1 }));
     });
-    expect(hoisted.opened.at(-1)).toEqual([".writer/chats/assets/a.png", "bg"]);
+    expect(hoisted.opened.at(-1)).toEqual([".writer/chats/assets/a.png", "tab"]);
     act(() => r.unmount());
     host.remove();
   });
