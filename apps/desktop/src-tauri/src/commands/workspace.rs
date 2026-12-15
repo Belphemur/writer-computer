@@ -1025,6 +1025,9 @@ pub struct SessionTab {
 }
 
 /// Any JSON value: an index when it is one, else none (a hand-edited or future session file).
+/// A number JSON cannot hold as an f64 (`1e400`) fails the file like in any other field: serde_json
+/// refuses it before any visitor runs, and a raw-token read would break the IPC path (`save_session`
+/// takes its tabs from a `serde_json::Value`).
 fn lenient_index<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
     Ok(value.as_u64().and_then(|n| usize::try_from(n).ok()))
@@ -1348,7 +1351,16 @@ mod tests {
 
     #[test]
     fn a_malformed_opener_reads_as_none_and_keeps_the_rest() {
-        for bad in [r#""x""#, "-1", "1.5", "null", "{}", "[1]"] {
+        for bad in [
+            r#""x""#,
+            "-1",
+            "1.5",
+            "null",
+            "{}",
+            "[1]",
+            "184467440737095516160", // past u64
+            "1e300",
+        ] {
             let json =
                 format!(r#"{{"location":{{"kind":"settings"}},"pinned":true,"opener":{bad}}}"#);
             let tab: SessionTab = serde_json::from_str(&json).unwrap();

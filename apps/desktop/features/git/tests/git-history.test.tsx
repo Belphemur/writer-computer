@@ -405,11 +405,13 @@ describe("deleted files in the panel", () => {
       kind: "git-history",
       path: "/vault/Old/Idea.md",
     });
+    editor.openLocationTab.mockClear(); // the middle click must make its own call
     act(() => {
       entry.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 1 }));
       entry.dispatchEvent(new MouseEvent("auxclick", { bubbles: true, button: 1 }));
     });
-    expect(editor.openLocationTab).toHaveBeenLastCalledWith({
+    expect(editor.openLocationTab).toHaveBeenCalledTimes(1);
+    expect(editor.openLocationTab).toHaveBeenCalledWith({
       kind: "git-history",
       path: "/vault/Old/Idea.md",
     });

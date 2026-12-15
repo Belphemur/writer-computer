@@ -1891,6 +1891,25 @@ describe("new tabs and focus marks", () => {
     expect(byPath("/late.md").opener).toBe("other");
   });
 
+  test.each([
+    ["a link in the current tab", () => store().navigateToFile("/a.md")],
+    ["an open from the sidebar", () => store().openFile("/a.md")],
+  ])("A: %s to a pinned note focuses it; Navigate back returns", async (_name, open) => {
+    useEditorStore.setState({
+      tabs: [
+        { ...makeFileTab("a", "/a.md"), pinned: true },
+        { ...makeFileTab("b", "/b.md"), pinned: true },
+      ],
+      activeTabId: "b",
+      activeFilePath: "/b.md",
+    });
+    await open();
+    expect(active()).toBe("a");
+    expect(canBack()).toBe(true);
+    await store().navigateBack();
+    expect(active()).toBe("b");
+  });
+
   test("a pinned source keeps the new tab out of the pinned group", async () => {
     useEditorStore.setState({
       tabs: [{ ...makeFileTab("p", "/p.md"), pinned: true }, makeFileTab("u", "/u.md")],

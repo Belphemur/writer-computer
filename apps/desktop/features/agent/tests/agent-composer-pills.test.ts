@@ -223,13 +223,20 @@ describe("whole-pill editing", () => {
     expect(text(view).slice(sel.from, sel.to)).toBe(LONG);
     expect(pillAt(view.state, 5)).toEqual({ from: 3, to: 3 + LONG.length });
     const fire = (type: string, init: MouseEventInit) => dispatchMouse(pill, type, init);
-    fire("click", { ctrlKey: true }); // jsdom is not macOS: Ctrl is the modifier
-    expect(openFileFromLink).toHaveBeenLastCalledWith(`/v/${PLAN.path}`, { activate: true });
-    fire("click", { ctrlKey: true, shiftKey: true });
-    expect(openFileFromLink).toHaveBeenLastCalledWith(`/v/${PLAN.path}`, { activate: true });
-    expect(fire("mousedown", { button: 1 }).defaultPrevented).toBe(true);
-    fire("auxclick", { button: 1 });
-    expect(openFileFromLink).toHaveBeenLastCalledWith(`/v/${PLAN.path}`, { activate: true });
+    // Each gesture makes its own call (cleared before each, so a dead gesture cannot pass on the
+    // previous one's call).
+    const opensOnce = (gesture: () => void) => {
+      openFileFromLink.mockClear();
+      gesture();
+      expect(openFileFromLink).toHaveBeenCalledTimes(1);
+      expect(openFileFromLink).toHaveBeenCalledWith(`/v/${PLAN.path}`, { activate: true });
+    };
+    opensOnce(() => fire("click", { ctrlKey: true })); // jsdom is not macOS: Ctrl is the modifier
+    opensOnce(() => fire("click", { ctrlKey: true, shiftKey: true }));
+    opensOnce(() => {
+      expect(fire("mousedown", { button: 1 }).defaultPrevented).toBe(true);
+      fire("auxclick", { button: 1 });
+    });
     // a plain click only places the caret
     openFileFromLink.mockClear();
     fire("click", {});

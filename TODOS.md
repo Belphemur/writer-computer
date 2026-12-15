@@ -196,6 +196,7 @@ Git: gix for everything but push and LFS, and Clone from Git ([ADR gix](docs/dec
 
 ## Backlog
 
+- [ ] Links, a current-tab open that waits ([`SPECs/link-activation-spec.md`](SPECs/link-activation-spec.md) §1, PR #66 review): a plain click on a wiki link in tab A, then a switch to C before it resolves, navigates C. Decide what it does (navigate A in the background, or drop it) before changing `openPath`/`navigateToFile`.
 - [ ] Shell gate gaps that predate the `gate-wrappers` lane: shell text piped into `source` or a shell (`echo ... | bash`, `| source /dev/stdin`) and an alias of `writer` to a skill script only ask (not refused); ADR 2026-12-02 gate.
 - [ ] Skill review card follow-ups: `skills_store::apply` re-checks each file against `plan.disk` just before its write; a CRLF file is diffed with `⟨CR⟩` marks instead of shown whole (`text_diff::compare_exact` refuses `\r`); mount the editor styles with `StyleModule.mount` if `style-mod` becomes a direct dependency (`code-files/web/lib/highlight.ts` uses a detached `EditorView`); Markdown strong, emphasis and heading styles on the card (`baseSyntaxHighlights` is left out).
 - [ ] `pdf-viewer` (and `image-viewer`) contexts ignore where the key came from: Cmd+F in the agent pane opens the PDF find; apply `isBaseViewActive`'s target rule, ideally once in the page-kind context.

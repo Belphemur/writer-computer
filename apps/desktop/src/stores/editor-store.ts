@@ -597,11 +597,12 @@ function findPinnedTabFor(tabs: readonly Tab[], path: string): Tab | undefined {
   return findTabFor(tabs, path, isTabPinned);
 }
 
-/** Focuses the pinned tab that shows `path` (opening a file never duplicates it). */
-function focusPinnedTabFor(state: EditorState, path: string): boolean {
+/** Focuses the pinned tab that shows `path` (opening a file never duplicates it), as any open
+ *  that finds its note already open does (`focusExistingTab`: Navigate back returns). */
+function focusPinnedTabFor(state: EditorState, path: string, set: EditorStateSetter): boolean {
   const pinned = findPinnedTabFor(state.tabs, path);
   if (!pinned) return false;
-  if (pinned.id !== state.activeTabId) state.setActiveTab(pinned.id);
+  set((current) => focusExistingTab(current, pinned, {}) ?? current);
   return true;
 }
 
@@ -844,7 +845,7 @@ export const useEditorStore = create<EditorState>((rawSet, get) => {
 
     openFile: async (path: string) => {
       const state = get();
-      if (focusPinnedTabFor(state, path)) return;
+      if (focusPinnedTabFor(state, path, set as EditorStateSetter)) return;
       const activeTab = getActiveTab(state);
 
       if (activeTab?.location.kind === "launcher") {
@@ -1246,7 +1247,7 @@ export const useEditorStore = create<EditorState>((rawSet, get) => {
       const state = get();
       // A pinned tab already shows the path: focused, and the open reports it as existing so a
       // parked anchor (a heading link) is revealed in place instead of left behind.
-      if (focusPinnedTabFor(state, path)) return "existing";
+      if (focusPinnedTabFor(state, path, set as EditorStateSetter)) return "existing";
       const activeTab = getActiveTab(state);
       if (!activeTab) {
         await state.openFile(path);

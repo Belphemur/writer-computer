@@ -2065,9 +2065,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
           // An untouched empty tab makes room instead of piling up.
           const active = s.activeChatId ? s.chats[s.activeChatId] : null;
           const drop =
-            active && active.turns.length === 0 && !(s.drafts[active.chatId]?.text ?? "")
-              ? active.chatId
-              : null;
+            active && isUntouchedChat(active, s.drafts[active.chatId]) ? active.chatId : null;
           const chats = { ...s.chats, [chatId]: chat };
           const notes = { ...s.notes, [chatId]: noteStateFromDoc(doc) };
           if (drop) {
