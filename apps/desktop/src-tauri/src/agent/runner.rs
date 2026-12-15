@@ -3584,6 +3584,24 @@ impl Session {
         true
     }
 
+    /// "Keep these changes?" answered for this chat: the allowance at `key` gets `data_writes`, only
+    /// while it is still `approving` (`SkillRun::add_data_writes`); none is ever inserted.
+    pub(crate) fn keep_skill_data_for_chat(
+        &self,
+        key: &str,
+        approving: &crate::plugin_secrets::SkillRun,
+    ) -> bool {
+        let mut g = self.inner.lock();
+        let set = g.chat_allows.iter_mut().any(|a| match &mut a.kind {
+            AllowKind::Skill(k) if k.key == key => k.run.add_data_writes(approving),
+            _ => false,
+        });
+        if set {
+            self.push_allowances(&g);
+        }
+        set
+    }
+
     /// Drops the chat's allowances of skills that `gone` names (a skill switched off, deleted or
     /// moved: its allowance ends with it, like the keychain's entry). The line is told when any went.
     pub(crate) fn revoke_skill_allowances(

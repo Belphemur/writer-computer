@@ -16,6 +16,7 @@ import {
   TWIN_LINES,
 } from "../web/lib/rows";
 import { askAgentPrompt } from "../web/lib/ask-agent";
+import { DATA_WRITES_LINE } from "../web/lib/allow-notes";
 import { byHand, fixable, fixMessage } from "../web/lib/fix-skills";
 import linkedFixture from "./fixtures/linked-row.json";
 
@@ -54,6 +55,16 @@ const row = (
   skill: skill(over),
   owner,
   trust,
+});
+
+describe("data writes", () => {
+  it("a row whose switch trusts runs that can change the skill's data says so, in the card's words", () => {
+    const on = { ...row({}, null, "unapproved"), writesData: true };
+    expect(issues(on)).toEqual([{ tone: "hint", text: DATA_WRITES_LINE }]);
+    // where the condition does not hold (a global skill, the overlay's switch off) no line
+    expect(issues({ ...row({}, null, "unapproved"), writesData: false })).toEqual([]);
+    expect(issues(row({}, null, "unapproved"))).toEqual([]);
+  });
 });
 
 describe("findings", () => {

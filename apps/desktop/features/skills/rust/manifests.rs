@@ -108,6 +108,10 @@ impl<A: Allowances> Allowances for WithManifests<A> {
         Ok(())
     }
 
+    fn set_data_writes(&self, key: &str, approving: &SkillRun) -> Result<bool, String> {
+        self.inner.set_data_writes(key, approving)
+    }
+
     fn manifest(&self, key: &str, hash: &str) -> Option<Manifest> {
         let dir = self.dir.as_ref()?;
         let entry = read(dir).entries.remove(key)?;

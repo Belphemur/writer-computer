@@ -356,7 +356,7 @@ fn scan_folder(scan: Scan<'_>, folder: &Path, native: bool, out: &mut Vec<DiskSk
         });
         let real_dir = limit
             .filter(|_| linked.is_some())
-            .and_then(|root| rel(root, &skill_dir));
+            .and_then(|root| crate::skills_store::real_dir_in(root, &key));
         let writable =
             !native && limit.is_some_and(|root| crate::skills_store::writable_dir(root, &key));
         // a `.claude/skills` skill has its switch too: Writer's Claude launch refuses it by name

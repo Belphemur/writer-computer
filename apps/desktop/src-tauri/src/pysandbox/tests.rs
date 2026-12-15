@@ -176,8 +176,9 @@ impl Rig {
 
 fn request(code: &str) -> Request {
     Request {
-        staged_scripts: Vec::new(),
+        staged_skill: Vec::new(),
         staged_entry: None,
+        skill_view: None,
         code: code.into(),
         dependencies: String::new(),
         files: vec![],
@@ -237,8 +238,9 @@ mod fake {
         let sb = Recording::default();
         let ctx = rig.context(&sb, &find, Settings::default());
         let req = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             args: vec!["--dry-run".into(), "a b".into()],
             ..request("from __future__ import annotations\nprint(1)\n")
         };
@@ -268,14 +270,14 @@ mod fake {
         let sb = Recording::default();
         let ctx = rig.context(&sb, &find, Settings::default());
         let req = Request {
-            staged_scripts: vec![
+            staged_skill: vec![
                 (
-                    "sub/run.py".into(),
+                    "scripts/sub/run.py".into(),
                     b"import helper\nprint(helper.X)\n".to_vec(),
                 ),
-                ("sub/helper.py".into(), b"X = 41\n".to_vec()),
+                ("scripts/sub/helper.py".into(), b"X = 41\n".to_vec()),
             ],
-            staged_entry: Some("sub/run.py".into()),
+            staged_entry: Some("scripts/sub/run.py".into()),
             ..request("import helper\nprint(helper.X)\n")
         };
         let r = run(&ctx, &req).unwrap();
@@ -290,9 +292,72 @@ mod fake {
             "{}",
             r.stdout
         );
-        assert!(args[6].ends_with("scripts/sub/run.py"), "{args:?}");
+        assert!(args[6].ends_with("skill/scripts/sub/run.py"), "{args:?}");
         // the staged entry's own bytes are what ran
         assert!(r.stdout.contains("import helper"), "{}", r.stdout);
+    }
+
+    /// The skill's folder is looked at again after a yes on "Keep these changes?": deleted while the
+    /// card was open, nothing of its data is written (no folder made again), and the result says so.
+    #[test]
+    fn a_skill_folder_deleted_while_the_keep_card_is_open_gets_nothing_written() {
+        let rig = Rig::new();
+        let own = rig.vault.join(".agents/skills/s");
+        fs::create_dir_all(own.join("scripts")).unwrap();
+        fs::create_dir_all(own.join("references")).unwrap();
+        fs::write(own.join("SKILL.md"), "---\nname: s\ndescription: x\n---\n").unwrap();
+        fs::write(own.join("references/table.md"), "a\n").unwrap();
+        let code = "d=$(dirname \"$0\")/..\nchmod u+w \"$d/references/table.md\"\necho b >> \"$d/references/table.md\"\necho DONE\n";
+        fs::write(own.join("scripts/run.py"), code).unwrap();
+        let gone = own.clone();
+        let writes = Writes {
+            meanwhile: Some(Box::new(move || fs::remove_dir_all(&gone).unwrap())),
+            ..Default::default()
+        };
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.secrets = Some(&writes);
+        assert!(
+            ctx.layer.writes_skill_data(),
+            "the fallback writes skill data"
+        );
+        let req = Request {
+            staged_skill: crate::skills_run::skill_files(&own).unwrap().files,
+            staged_entry: Some("scripts/run.py".into()),
+            skill_view: Some(".agents/skills/s".into()),
+            ..request(code)
+        };
+        let r = run(&ctx, &req).unwrap();
+        let out = r.render();
+        assert_eq!(writes.asked.lock().unwrap().len(), 1, "{out}");
+        assert!(!own.exists(), "nothing made again: {out}");
+        assert!(out.contains(super::writeback::SKILL_GONE), "{out}");
+        assert!(writes.told.lock().unwrap().is_empty(), "{out}");
+    }
+
+    /// A plain run is unchanged by skill staging: its code alone, no skill folder in its home and
+    /// none at a vault path, whatever a caller put in `skill_view`.
+    #[test]
+    fn a_plain_run_stages_no_skill_folder() {
+        let rig = Rig::new();
+        fs::create_dir_all(rig.tools.path().join("bin")).unwrap();
+        let py = executable(
+            &rig.tools.path().join("bin"),
+            "python3",
+            "ls -a \"$HOME\"; ls -a .agents 2>&1",
+        );
+        let find = move |n: &str| (n == "python3").then(|| py.clone());
+        let sb = Recording::default();
+        let ctx = rig.context(&sb, &find, Settings::default());
+        let req = Request {
+            skill_view: Some(".agents/skills/s".into()),
+            ..request("print(1)")
+        };
+        let r = run(&ctx, &req).unwrap();
+        let home: Vec<&str> = r.stdout.lines().collect();
+        assert!(home.contains(&"script.py"), "{}", r.stdout);
+        assert!(!home.contains(&"skill"), "{}", r.stdout);
+        assert!(!r.render().contains("read-only in a run"));
     }
 
     #[test]
@@ -305,8 +370,9 @@ mod fake {
         let files = vec!["a.txt".to_string()];
         let digest = inputs_digest(&rig.vault, &files).unwrap();
         let req = |files: &[String], d: &str| Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             files: files.to_vec(),
             staged_digest: Some(d.to_string()),
             ..request("cat a.txt")
@@ -340,8 +406,9 @@ mod fake {
         let (sb, find) = (Recording::default(), python_only(&rig));
         let ctx = rig.context(&sb, &find, Settings::default());
         let req = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             files: vec!["Notes".into()],
             ..request("ls Notes | wc -l")
         };
@@ -420,11 +487,16 @@ mod fake {
     }
 
     /// An approver for vault writes: approves without a secret, records the paths it was told and
-    /// can make every row read-only.
+    /// can make every row read-only. Asked "Keep these changes?", it records what it was shown and
+    /// answers with `discard` (`None`: kept).
     #[derive(Default)]
     pub(super) struct Writes {
         pub(super) told: std::sync::Mutex<Vec<String>>,
-        read_only: Vec<String>,
+        pub(super) read_only: Vec<String>,
+        pub(super) discard: Option<String>,
+        pub(super) asked: std::sync::Mutex<Vec<Vec<super::secrets::DataChange>>>,
+        /// Done while "Keep these changes?" is open (the user, or anyone, acts meanwhile).
+        pub(super) meanwhile: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
     impl Approver for Writes {
@@ -441,11 +513,24 @@ mod fake {
         fn records_changes(&self) -> bool {
             true
         }
+        fn keep_skill_data(
+            &self,
+            changes: &[super::secrets::DataChange],
+        ) -> super::secrets::KeepData {
+            self.asked.lock().unwrap().push(changes.to_vec());
+            if let Some(f) = &self.meanwhile {
+                f();
+            }
+            match &self.discard {
+                None => super::secrets::KeepData::Kept,
+                Some(why) => super::secrets::KeepData::Discarded(why.clone()),
+            }
+        }
     }
 
     /// An approver with no Changes record (a skill run with no chat): it can approve and read
     /// values, but nothing keeps pre-images for Undo.
-    struct NoRecord;
+    pub(super) struct NoRecord;
 
     impl Approver for NoRecord {
         fn approve(&self, _: &RunCall) -> Result<SecretPairs, Denied> {
@@ -455,8 +540,9 @@ mod fake {
 
     pub(super) fn writes_request(code: &str, lines: &[&str]) -> Request {
         Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             grants: super::grants::parse_lines(lines.iter().copied()).unwrap(),
             ..request(code)
         }
@@ -651,8 +737,9 @@ mod fake {
         ctx.secrets = Some(&records);
         ctx.ask = true;
         let req = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             grants: super::grants::parse_lines(["~/.kube"]).unwrap(),
             ..request(":")
         };
@@ -727,8 +814,9 @@ mod fake {
         let req = writes_request("echo x > Reports/a.md", &["Reports/ rw"]);
         // the folder is made by the script: only a layer applies it without the line
         let req = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             code: "mkdir -p Reports; echo x > Reports/a.md".into(),
             ..req
         };
@@ -1027,8 +1115,9 @@ mod fake {
 
     fn with_secret(code: &str) -> Request {
         Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             secrets: vec!["JIRA_TOKEN".into()],
             ..request(code)
         }
@@ -1077,8 +1166,9 @@ mod fake {
         let r = run(
             &ctx,
             &Request {
-                staged_scripts: Vec::new(),
+                staged_skill: Vec::new(),
                 staged_entry: None,
+                skill_view: None,
                 ignored_vault_lines: vec![format!("notes/{SENTINEL}.md rw")],
                 ..with_secret("true")
             },
@@ -1337,8 +1427,9 @@ mod fake {
         let mut ctx = rig.context(&sb, &find, Settings::default());
         ctx.secrets = Some(&approver);
         let req = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             files: vec!["a.csv".into()],
             ..with_secret(":")
         };
@@ -1348,8 +1439,9 @@ mod fake {
         run(&ctx, &req).unwrap();
         fs::write(rig.vault.join("b.csv"), "x\n").unwrap();
         let more = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             files: vec!["a.csv".into(), "b.csv".into()],
             ..with_secret(":")
         };
@@ -1402,8 +1494,9 @@ mod fake {
         let mut ctx = rig.context(&sb, &find, Settings::default());
         ctx.home = Some(home.clone());
         let req = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             grants: granted(&["~/.aws", "~/.aws/sso/cache rw", "~/plain"]),
             ..request("env")
         };
@@ -1467,8 +1560,9 @@ mod fake {
             line("/etc", Mode::Read),
         ] {
             let req = Request {
-                staged_scripts: Vec::new(),
+                staged_skill: Vec::new(),
                 staged_entry: None,
+                skill_view: None,
                 grants: vec![bad.clone()],
                 ..request(&code)
             };
@@ -1492,8 +1586,9 @@ mod fake {
         // no home folder at all: refused too, a run without grants does not need one
         ctx.home = None;
         let one = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             grants: granted(&["~/.aws"]),
             ..request(&code)
         };
@@ -1514,8 +1609,9 @@ mod fake {
         for g in ["~/Vault", "~/data", "~/data/python"] {
             fs::create_dir_all(home.join(g.trim_start_matches("~/"))).unwrap();
             let req = Request {
-                staged_scripts: Vec::new(),
+                staged_skill: Vec::new(),
                 staged_entry: None,
+                skill_view: None,
                 grants: granted(&[g]),
                 ..request(":")
             };
@@ -1553,8 +1649,9 @@ mod fake {
         ctx.secrets = Some(&approver);
         ctx.ask = true;
         let with = |lines: &[&str]| Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             grants: granted(lines),
             ..request(":")
         };
@@ -1613,8 +1710,9 @@ mod fake {
         ctx.secrets = Some(&approver);
         ctx.ask = true;
         let req = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             grants: granted(&["~/plain rw", "~/.aws/sso/cache rw", "~/.kube"]),
             ..request(":")
         };
@@ -1665,8 +1763,9 @@ mod fake {
         ctx.secrets = Some(&approver);
         ctx.ask = true;
         let req = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             grants: granted(&["~/alias"]),
             ..request(":")
         };
@@ -1692,8 +1791,9 @@ mod fake {
         ctx.home = Some(home.clone());
         // the card was of `first`; the link leads to `second` now
         let req = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             grants: granted(&["~/alias"]),
             approved_folders: Some(vec!["~/first".into()]),
             approved_sockets: None,
@@ -1703,8 +1803,9 @@ mod fake {
         assert!(matches!(run(&ctx, &req), Err(Error::BadGrant(_))));
         assert!(sb.policies.lock().unwrap().is_empty());
         let same = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             approved_folders: Some(vec!["~/second".into()]),
             approved_sockets: None,
             allowed: Default::default(),
@@ -1721,8 +1822,9 @@ mod fake {
         let mut ctx = rig.context(&sb, &find, Settings::default());
         ctx.home = Some(home.clone());
         let req = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             grants: granted(&["~/.aws", "~/.aws/sso/cache rw", "~/.aws/cli/cache rw"]),
             ..request("ls -la \"$HOME/.aws\" > out.txt; cat out.txt")
         };
@@ -1786,8 +1888,9 @@ mod fake {
         assert_eq!(run(&ctx, &request(":")).unwrap().hint, None);
         fs::write(home.join(".aws/config"), "x").unwrap();
         let granted = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             grants: granted(&["~/.aws/config"]),
             ..request("cat /nonexistent-in-the-home/x")
         };
@@ -1802,16 +1905,18 @@ mod fake {
         let (sb, find) = (Recording::default(), python_only(&rig));
         let ctx = rig.context(&sb, &find, Settings::default());
         let req = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             files: vec!["a.csv".into()],
             ..request("cat a.csv; ls")
         };
         let r = run(&ctx, &req).unwrap();
         assert_eq!(r.stdout, "1,2\na.csv\n");
         let bad = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             files: vec!["../x".into()],
             ..request(":")
         };
@@ -1836,8 +1941,9 @@ mod fake {
         let r = run(
             &ctx,
             &Request {
-                staged_scripts: Vec::new(),
+                staged_skill: Vec::new(),
                 staged_entry: None,
+                skill_view: None,
                 args: Vec::new(),
                 staged_digest: None,
                 approved_folders: None,
@@ -1890,8 +1996,9 @@ mod fake {
         let find = python_only(&rig);
         let ctx = rig.context(&sb, &find, Settings::default());
         let with_deps = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             dependencies: "numpy".into(),
             ..request("print(1)")
         };
@@ -1899,8 +2006,9 @@ mod fake {
         let inline = request("# /// script\n# dependencies = [\"numpy\"]\n# ///\n");
         assert!(matches!(run(&ctx, &inline), Err(Error::NeedsUv)));
         let bad = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             dependencies: "--index-url http://evil".into(),
             ..request("")
         };
@@ -1944,8 +2052,9 @@ mod fake {
         let mut ctx = rig.context(&sb, &find, Settings::default());
         ctx.home = Some(home);
         let req = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             dependencies: "numpy".into(),
             grants: granted(&["~/docker", "~/other"]),
             allowed: super::grants::Choices {
@@ -1975,8 +2084,9 @@ mod fake {
         let sb = Recording::default();
         let ctx = rig.context(&sb, &find, Settings::default());
         let req = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             dependencies: "numpy>=1.26\nrequests".into(),
             ..request("echo hello")
         };
@@ -2003,8 +2113,9 @@ mod fake {
         let again = run(
             &ctx,
             &Request {
-                staged_scripts: Vec::new(),
+                staged_skill: Vec::new(),
                 staged_entry: None,
+                skill_view: None,
                 dependencies: "requests\nnumpy>=1.26".into(),
                 ..request("echo again")
             },
@@ -2014,8 +2125,9 @@ mod fake {
         assert_eq!(fs::read_to_string(&log).unwrap(), calls);
         // another set builds its own
         let other = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             dependencies: "rich".into(),
             ..request(":")
         };
@@ -2034,8 +2146,9 @@ mod fake {
         let sb = Recording::default();
         let ctx = rig.context(&sb, &find, Settings::default());
         let req = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             dependencies: "nopkg".into(),
             ..request(":")
         };
@@ -2098,8 +2211,9 @@ mod fake {
         let sb = Recording::default();
         let ctx = rig.context(&sb, &find, Settings::default());
         let req = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             dependencies: "rich".into(),
             ..request(":")
         };
@@ -2133,8 +2247,9 @@ mod fake {
         ctx.limits.max_envs = 2;
         ctx.limits.env_grace = Duration::ZERO;
         let with = |dep: &str| Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             dependencies: dep.into(),
             ..request(":")
         };
@@ -2209,17 +2324,20 @@ mod real {
         );
         for (entry, staged) in [
             (
-                "run.py",
+                "scripts/run.py",
                 vec![
-                    ("run.py", "import helper\nprint('X', helper.X)\n"),
-                    ("helper.py", "X = 41\n"),
+                    ("scripts/run.py", "import helper\nprint('X', helper.X)\n"),
+                    ("scripts/helper.py", "X = 41\n"),
                 ],
             ),
             (
-                "sub/run.py",
+                "scripts/sub/run.py",
                 vec![
-                    ("sub/run.py", "import helper\nprint('X', helper.X)\n"),
-                    ("sub/helper.py", "X = 42\n"),
+                    (
+                        "scripts/sub/run.py",
+                        "import helper\nprint('X', helper.X)\n",
+                    ),
+                    ("scripts/sub/helper.py", "X = 42\n"),
                 ],
             ),
         ] {
@@ -2228,7 +2346,7 @@ mod real {
                 .map(|(r, t)| (r.to_string(), t.as_bytes().to_vec()))
                 .collect();
             let req = Request {
-                staged_scripts: flat,
+                staged_skill: flat,
                 staged_entry: Some(entry.into()),
                 ..request("import helper\nprint('X', helper.X)\n")
             };
@@ -2236,6 +2354,644 @@ mod real {
             assert_eq!(r.exit, Some(0), "{entry}: {}", r.render());
             assert!(r.stdout.contains("X 4"), "{entry}: {}", r.stdout);
         }
+    }
+
+    /// ADR 2026-12-12 addendum 2026-12-15: a skill run reads its own folder relative to its
+    /// script and at its vault path, never another skill's or the real folder, and a write to
+    /// either changes nothing in the vault and is said in the answer. The real sandbox and the
+    /// layer this machine offers (the clone on macOS).
+    #[test]
+    fn a_real_skill_run_reads_its_own_folder_and_its_writes_stay_in_the_run() {
+        let rig = Rig::new();
+        let (Some(sb), Some(py)) = (sandbox(), python()) else {
+            eprintln!("skipped: no sandbox or no python3 on this machine");
+            return;
+        };
+        let own = rig.vault.join(".agents/skills/s");
+        let other = rig.vault.join(".agents/skills/other");
+        for d in [
+            own.join("scripts"),
+            own.join("references"),
+            other.join("references"),
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(own.join("SKILL.md"), "---\nname: s\ndescription: x\n---\n").unwrap();
+        fs::write(own.join("references/table.md"), "TABLE").unwrap();
+        fs::write(other.join("references/x.md"), "OTHER").unwrap();
+        let code = format!(
+            r#"
+import os
+from pathlib import Path
+def attempt(label, f):
+    try:
+        print(label, f())
+    except Exception as e:
+        print(label, "DENIED")
+attempt("rel", lambda: (Path(__file__).parent.parent / "references" / "table.md").read_text())
+attempt("view", lambda: open(".agents/skills/s/references/table.md").read())
+attempt("other-view", lambda: open(".agents/skills/other/references/x.md").read())
+attempt("other-rel", lambda: (Path(__file__).parent.parent.parent / "other" / "references" / "x.md").read_text())
+attempt("other-real", lambda: open({other_real:?}).read())
+attempt("own-real", lambda: open({own_real:?}).read())
+def write_rel():
+    p = Path(__file__).parent.parent / "references" / "table.md"
+    os.chmod(p, 0o644)
+    p.write_text("CHANGED")
+    return "WROTE"
+attempt("write-rel", write_rel)
+def write_view():
+    Path(".agents/skills/s/references/new.md").write_text("N")
+    return "WROTE"
+attempt("write-view", write_view)
+"#,
+            other_real = other.join("references/x.md").display().to_string(),
+            own_real = own.join("references/table.md").display().to_string(),
+        );
+        fs::write(own.join("scripts/run.py"), &code).unwrap();
+        let staged = crate::skills_run::skill_files(&own).unwrap().files;
+        let only_python = {
+            let py = py.clone();
+            move |n: &str| (n == "python3").then(|| py.clone())
+        };
+        let ctx = rig.context(
+            sb.as_ref(),
+            &only_python,
+            Settings {
+                binary: Some(py),
+                network: false,
+            },
+        );
+        let req = Request {
+            staged_skill: staged.clone(),
+            staged_entry: Some("scripts/run.py".into()),
+            skill_view: Some(".agents/skills/s".into()),
+            ..request(&code)
+        };
+        let r = run(&ctx, &req).unwrap();
+        // the vault path is a link to the staged folder in a tree layer (a write there lands in
+        // the staged folder and is said), a read-only bind under bubblewrap's overlay (a write
+        // there fails in the script)
+        let overlay = ctx.layer == policy::Layer::Overlay;
+        let out = r.render();
+        assert_eq!(r.exit, Some(0), "{out}");
+        for line in [
+            "rel TABLE",
+            "view TABLE",
+            "other-view DENIED",
+            "other-rel DENIED",
+            "other-real DENIED",
+            "own-real DENIED",
+        ] {
+            assert!(r.stdout.contains(line), "{line}: {out}");
+        }
+        // with no Changes record (no approver) the skill's folder is read-only whole: nothing
+        // reaches the vault and the answer says so
+        assert_eq!(
+            fs::read_to_string(own.join("references/table.md")).unwrap(),
+            "TABLE"
+        );
+        assert!(!own.join("references/new.md").exists());
+        assert!(out.contains("read-only in a run"), "{out}");
+        assert!(!out.contains("vault path is not readable"), "{out}");
+
+        // a tree layer: a script that removes the view's link and writes a real file at the
+        // skill's vault path is told it was not the skill's folder, not that the path is hidden,
+        // with an approver that would apply what copy-back allows
+        if overlay {
+            return;
+        }
+        let swap = "import os\nos.remove('.agents/skills/s')\nos.makedirs('.agents/skills/s/references')\nopen('.agents/skills/s/references/z.md','w').write('Z')\nprint('SWAPPED')\n";
+        let writes = super::fake::Writes::default();
+        let mut ctx = ctx;
+        ctx.secrets = Some(&writes);
+        let mut staged = staged;
+        for (rel, bytes) in staged.iter_mut() {
+            if rel == "scripts/run.py" {
+                *bytes = swap.as_bytes().to_vec();
+            }
+        }
+        let r = run(
+            &ctx,
+            &Request {
+                staged_skill: staged,
+                staged_entry: Some("scripts/run.py".into()),
+                skill_view: Some(".agents/skills/s".into()),
+                ..request(swap)
+            },
+        )
+        .unwrap();
+        let out = r.render();
+        assert!(r.stdout.contains("SWAPPED"), "{out}");
+        assert!(
+            out.contains("missed the skill's folder of this run")
+                && out.contains("`references/z.md`"),
+            "{out}"
+        );
+        assert!(!out.contains("hidden or secret"), "{out}");
+        assert!(!own.join("references/z.md").exists());
+    }
+
+    /// ADR 2026-12-12 addendum, decided with the maintainer: a vault skill's run changes its own
+    /// `references/` and `assets/` through the one copy-back (the Changes record is asked first),
+    /// by its relative path or its vault path; code, `SKILL.md`, other folders, another skill and
+    /// refused names are not applied; a real file that changed since the read is a conflict; the
+    /// trust hash is the same after. The real sandbox and the layer this machine offers.
+    #[test]
+    fn a_real_skill_run_changes_its_own_data_through_the_copy_back() {
+        let rig = Rig::new();
+        let (Some(sb), Some(py)) = (sandbox(), python()) else {
+            eprintln!("skipped: no sandbox or no python3 on this machine");
+            return;
+        };
+        let own = rig.vault.join(".agents/skills/s");
+        let other = rig.vault.join(".agents/skills/other");
+        for d in [
+            own.join("scripts"),
+            own.join("references"),
+            own.join("assets"),
+            other.join("references"),
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(own.join("SKILL.md"), "---\nname: s\ndescription: x\n---\n").unwrap();
+        fs::write(own.join("references/table.md"), "a\n").unwrap();
+        fs::write(own.join("assets/old.txt"), "old\n").unwrap();
+        fs::write(other.join("references/x.md"), "OTHER").unwrap();
+        fs::write(own.join("assets/logo.bin"), [0u8, 159, 146, 150]).unwrap();
+        let only_python = {
+            let py = py.clone();
+            move |n: &str| (n == "python3").then(|| py.clone())
+        };
+        let writes = super::fake::Writes::default();
+        let mut ctx = rig.context(
+            sb.as_ref(),
+            &only_python,
+            Settings {
+                binary: Some(py),
+                network: false,
+            },
+        );
+        ctx.secrets = Some(&writes);
+        let hash = || {
+            crate::skills_run::content_hash(&crate::skills_run::manifest_of(
+                &crate::skills_run::covered_files(&own).unwrap(),
+            ))
+        };
+        let run_script = |code: &str| {
+            fs::write(own.join("scripts/run.py"), code).unwrap();
+            let staged = crate::skills_run::skill_files(&own).unwrap().files;
+            run(
+                &ctx,
+                &Request {
+                    staged_skill: staged,
+                    staged_entry: Some("scripts/run.py".into()),
+                    skill_view: Some(".agents/skills/s".into()),
+                    ..request(code)
+                },
+            )
+            .unwrap()
+        };
+        // through the script's own path, then through the vault path
+        let rel = "from pathlib import Path\nr = Path(__file__).parent.parent\nwith open(r / 'references' / 'table.md', 'a') as f: f.write('b\\n')\n(r / 'assets' / 'new.txt').write_text('n')\n(r / 'assets' / 'old.txt').unlink()\n";
+        fs::write(own.join("scripts/run.py"), rel).unwrap();
+        let before = hash();
+        if !ctx.layer.writes_skill_data() {
+            // the overlay with its switch off: the whole folder is read-only, the run says so
+            let out = run_script(rel).render();
+            assert!(out.contains("read-only in a run"), "{out}");
+            assert_eq!(
+                fs::read_to_string(own.join("references/table.md")).unwrap(),
+                "a\n"
+            );
+            assert!(own.join("assets/old.txt").exists());
+            return;
+        }
+        let r = run_script(rel);
+        let out = r.render();
+        assert_eq!(r.exit, Some(0), "{out}");
+        assert_eq!(
+            fs::read_to_string(own.join("references/table.md")).unwrap(),
+            "a\nb\n",
+            "{out}"
+        );
+        assert_eq!(fs::read_to_string(own.join("assets/new.txt")).unwrap(), "n");
+        assert!(!own.join("assets/old.txt").exists(), "{out}");
+        let told = writes.told.lock().unwrap().clone();
+        assert!(
+            told.contains(&".agents/skills/s/references/table.md".to_string()),
+            "the Changes record is asked first, for Undo: {told:?}"
+        );
+        for rel in [
+            ".agents/skills/s/assets/new.txt",
+            ".agents/skills/s/assets/old.txt",
+        ] {
+            assert!(told.contains(&rel.to_string()), "{rel}: {told:?}");
+        }
+        let view = "with open('.agents/skills/s/references/table.md', 'a') as f: f.write('c\\n')\n";
+        writes.told.lock().unwrap().clear();
+        let r = run_script(view);
+        assert_eq!(
+            fs::read_to_string(own.join("references/table.md")).unwrap(),
+            "a\nb\nc\n",
+            "{}",
+            r.render()
+        );
+        assert_eq!(
+            *writes.told.lock().unwrap(),
+            [".agents/skills/s/references/table.md"],
+            "a write by the vault path is the same change, recorded for Undo"
+        );
+        // the trust is the same files as before the data changed (the script changed between the
+        // runs here, so compare with the script restored)
+        fs::write(own.join("scripts/run.py"), rel).unwrap();
+        assert_eq!(before, hash(), "data is not in the trust");
+
+        // what may not change, and what is refused inside the open folders, next to a change
+        // that is applied
+        let mixed = "import os\nfrom pathlib import Path\nr = Path(__file__).parent.parent\ndef w(p, t='x'):\n    p = r / p\n    p.parent.mkdir(parents=True, exist_ok=True)\n    if p.exists(): os.chmod(p, 0o644)\n    p.write_text(t)\nw('references/ok.md', 'ok')\nw('scripts/x.py')\nw('SKILL.md')\nw('root.md')\nw('other/x.md')\nw('references/.hidden')\nw('references/password.md')\nw('references/plant.py')\nw('assets/big.txt', 'x' * (300 * 1024))\n(r / 'assets' / 'logo.bin').write_bytes(bytes([0, 1, 2, 3]))\nos.symlink('/etc/hosts', r / 'references' / 'l.md')\ntry:\n    os.makedirs('.agents/skills/other/references', exist_ok=True)\n    open('.agents/skills/other/references/x.md', 'w').write('no')\n    print('OTHER WROTE')\nexcept Exception:\n    print('OTHER DENIED')\n";
+        let r = run_script(mixed);
+        let out = r.render();
+        assert_eq!(
+            fs::read_to_string(own.join("references/ok.md")).unwrap(),
+            "ok",
+            "{out}"
+        );
+        for gone in [
+            "scripts/x.py",
+            "root.md",
+            "other/x.md",
+            "references/.hidden",
+            "references/password.md",
+            "references/plant.py",
+            "assets/big.txt",
+            "references/l.md",
+        ] {
+            assert!(own.join(gone).symlink_metadata().is_err(), "{gone}: {out}");
+        }
+        assert!(fs::read_to_string(own.join("SKILL.md"))
+            .unwrap()
+            .starts_with("---"));
+        assert_eq!(
+            fs::read_to_string(other.join("references/x.md")).unwrap(),
+            "OTHER"
+        );
+        assert!(
+            out.contains("only the skill's references/ and assets/ can change"),
+            "{out}"
+        );
+        assert!(out.contains("code belongs under scripts/"), "{out}");
+        assert!(out.contains("hidden, ignored or secret name"), "{out}");
+        assert!(out.contains("a skill file's limit"), "{out}");
+        // a binary asset can be added, not changed: Undo could not put it back
+        assert_eq!(
+            fs::read(own.join("assets/logo.bin")).unwrap(),
+            [0u8, 159, 146, 150]
+        );
+        assert!(out.contains("cannot be undone"), "{out}");
+
+        // the real file changed after the skill was read and before the run: a conflict, kept
+        fs::write(own.join("scripts/run.py"), view).unwrap();
+        let staged = crate::skills_run::skill_files(&own).unwrap().files;
+        fs::write(own.join("references/table.md"), "edited by the user\n").unwrap();
+        let r = run(
+            &ctx,
+            &Request {
+                staged_skill: staged,
+                staged_entry: Some("scripts/run.py".into()),
+                skill_view: Some(".agents/skills/s".into()),
+                ..request(view)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(own.join("references/table.md")).unwrap(),
+            "edited by the user\n"
+        );
+        assert!(r.render().contains("conflict"), "{}", r.render());
+    }
+
+    /// A project skill under the default policy ("show agent folders" on): the run's view hides it
+    /// like a vault skill, its vault path is the staged folder, so a write there is the run's change
+    /// of its data and is applied; another project's skill stays unreadable.
+    #[test]
+    fn a_real_project_skill_run_changes_its_data_by_its_vault_path_with_agent_folders_shown() {
+        let rig = Rig::new();
+        let (Some(sb), Some(py)) = (sandbox(), python()) else {
+            eprintln!("skipped: no sandbox or no python3 on this machine");
+            return;
+        };
+        let own = rig.vault.join("Projects/p/.agents/skills/x");
+        fs::create_dir_all(own.join("scripts")).unwrap();
+        fs::create_dir_all(own.join("references")).unwrap();
+        fs::write(own.join("SKILL.md"), "---\nname: x\ndescription: x\n---\n").unwrap();
+        fs::write(own.join("references/table.md"), "a\n").unwrap();
+        for (other, text) in [
+            ("Projects/q/.agents/skills/y/scripts/run.py", "OTHER-SCRIPT"),
+            ("Projects/q/.claude/skills/z/SKILL.md", "OTHER-CLAUDE"),
+        ] {
+            fs::create_dir_all(rig.vault.join(other).parent().unwrap()).unwrap();
+            fs::write(rig.vault.join(other), text).unwrap();
+        }
+        let peek = "from pathlib import Path\nfor p in ['Projects/q/.agents/skills/y/scripts/run.py', 'Projects/q/.claude/skills/z/SKILL.md']:\n    try:\n        print(Path(p).read_text())\n    except OSError:\n        print('hidden')\n";
+        let code = format!("{peek}from pathlib import Path\nr = Path(__file__).parent.parent\nassert (r / 'references' / 'table.md').read_text() == 'a\\n'\nassert open('Projects/p/.agents/skills/x/references/table.md').read() == 'a\\n'\nwith open('Projects/p/.agents/skills/x/references/table.md', 'a') as f: f.write('b\\n')\nwith open(r / 'references' / 'table.md', 'a') as f: f.write('c\\n')\n");
+        let code = code.as_str();
+        fs::write(own.join("scripts/run.py"), code).unwrap();
+        let only_python = {
+            let py = py.clone();
+            move |n: &str| (n == "python3").then(|| py.clone())
+        };
+        let writes = super::fake::Writes::default();
+        let mut ctx = rig.context(
+            sb.as_ref(),
+            &only_python,
+            Settings {
+                binary: Some(py),
+                network: false,
+            },
+        );
+        ctx.secrets = Some(&writes);
+        let data = ctx.layer.writes_skill_data();
+        let r = run(
+            &ctx,
+            &Request {
+                staged_skill: crate::skills_run::skill_files(&own).unwrap().files,
+                staged_entry: Some("scripts/run.py".into()),
+                skill_view: Some("Projects/p/.agents/skills/x".into()),
+                ..request(code)
+            },
+        )
+        .unwrap();
+        let out = r.render();
+        assert!(
+            !out.contains("OTHER-"),
+            "another project's skills stay hidden: {out}"
+        );
+        if data {
+            assert_eq!(r.exit, Some(0), "{out}");
+            assert_eq!(
+                fs::read_to_string(own.join("references/table.md")).unwrap(),
+                "a\nb\nc\n",
+                "both paths are the one staged file: {out}"
+            );
+            assert!(!out.contains("missed the skill's folder"), "{out}");
+            assert_eq!(
+                *writes.told.lock().unwrap(),
+                ["Projects/p/.agents/skills/x/references/table.md"]
+            );
+        } else {
+            // the overlay with its switch off: the vault path is read-only, nothing is applied
+            assert_eq!(
+                fs::read_to_string(own.join("references/table.md")).unwrap(),
+                "a\n"
+            );
+        }
+        assert!(own.join("SKILL.md").exists() && own.join("scripts/run.py").exists());
+        // a plain run cannot read any project's skills either
+        let r = run(&ctx, &request(peek)).unwrap();
+        let out = r.render();
+        assert_eq!(r.exit, Some(0), "{out}");
+        assert!(!out.contains("OTHER-") && out.contains("hidden"), "{out}");
+    }
+
+    /// "Ask when it writes" (ADR 2026-12-12 addendum, decided with the maintainer): a run that
+    /// changed nothing in its skill's data asks nothing; one that did is asked once, in that same
+    /// call, before anything is written, with the files it changed; a no keeps none of them and the
+    /// result says so, the rest of the result standing; a run that timed out keeps none and says so.
+    #[test]
+    fn a_real_skill_run_is_asked_once_when_it_changed_its_data_and_a_no_keeps_nothing() {
+        let rig = Rig::new();
+        let (Some(sb), Some(py)) = (sandbox(), python()) else {
+            eprintln!("skipped: no sandbox or no python3 on this machine");
+            return;
+        };
+        let own = rig.vault.join(".agents/skills/s");
+        fs::create_dir_all(own.join("scripts")).unwrap();
+        fs::create_dir_all(own.join("references")).unwrap();
+        fs::write(own.join("SKILL.md"), "---\nname: s\ndescription: x\n---\n").unwrap();
+        fs::write(own.join("references/table.md"), "a\n").unwrap();
+        let only_python = {
+            let py = py.clone();
+            move |n: &str| (n == "python3").then(|| py.clone())
+        };
+        let writes = super::fake::Writes {
+            discard: Some("the user chose not to keep them; don't retry".into()),
+            ..Default::default()
+        };
+        let mut ctx = rig.context(
+            sb.as_ref(),
+            &only_python,
+            Settings {
+                binary: Some(py),
+                network: false,
+            },
+        );
+        ctx.secrets = Some(&writes);
+        if !ctx.layer.writes_skill_data() {
+            eprintln!("skipped: skill data write-back is off on this layer");
+            return;
+        }
+        let run_script = |code: &str, timeout: Option<Duration>| {
+            fs::write(own.join("scripts/run.py"), code).unwrap();
+            let staged = crate::skills_run::skill_files(&own).unwrap().files;
+            let mut req = Request {
+                staged_skill: staged,
+                staged_entry: Some("scripts/run.py".into()),
+                skill_view: Some(".agents/skills/s".into()),
+                ..request(code)
+            };
+            if let Some(t) = timeout {
+                req.timeout = t;
+            }
+            run(&ctx, &req).unwrap()
+        };
+        // reads only: nothing is asked, ever
+        let r = run_script(
+            "from pathlib import Path\nprint((Path(__file__).parent.parent / 'references' / 'table.md').read_text())\n",
+            None,
+        );
+        assert!(r.stdout.contains('a'), "{}", r.render());
+        assert!(
+            writes.asked.lock().unwrap().is_empty(),
+            "no card for a run that wrote nothing"
+        );
+        // writes: asked once, with the file, before anything is written; a no keeps nothing
+        let r = run_script(
+            "from pathlib import Path\nwith open(Path(__file__).parent.parent / 'references' / 'table.md', 'a') as f: f.write('b\\n')\nprint('DONE')\n",
+            None,
+        );
+        let out = r.render();
+        let asked = writes.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1, "{out}");
+        assert_eq!(
+            asked[0],
+            [super::secrets::DataChange {
+                path: ".agents/skills/s/references/table.md".into(),
+                kind: super::writeback::Kind::Modified,
+                size: 4,
+            }]
+        );
+        assert_eq!(
+            fs::read_to_string(own.join("references/table.md")).unwrap(),
+            "a\n"
+        );
+        assert!(
+            out.contains("not kept: the run's changes to its skill's references/ and assets/")
+                && out.contains("the user chose not to keep them")
+                && out.contains("don't retry"),
+            "{out}"
+        );
+        assert!(
+            writes.told.lock().unwrap().is_empty(),
+            "nothing went to the Changes record"
+        );
+        // the rest of the result stands
+        assert!(r.stdout.contains("DONE") && r.exit == Some(0), "{out}");
+        // a run that timed out keeps none of its data changes, asks nothing and says so
+        let r = run_script(
+            "from pathlib import Path\nimport time\nwith open(Path(__file__).parent.parent / 'references' / 'table.md', 'a') as f: f.write('c\\n')\ntime.sleep(30)\n",
+            Some(Duration::from_secs(2)),
+        );
+        let out = r.render();
+        assert!(r.timed_out, "{out}");
+        assert_eq!(writes.asked.lock().unwrap().len(), 1, "{out}");
+        assert_eq!(
+            fs::read_to_string(own.join("references/table.md")).unwrap(),
+            "a\n"
+        );
+        assert!(out.contains("the run timed out or was stopped"), "{out}");
+    }
+
+    /// The linked layout (`.agents/skills` a link to `Store/skills`, fixture `linked-row.json`): a
+    /// run cannot read another skill through the link's target, and its own data change lands at
+    /// its real path.
+    #[cfg(unix)]
+    #[test]
+    fn a_real_skill_run_in_a_linked_skills_folder_reads_no_other_skill_and_keeps_its_data() {
+        let rig = Rig::new();
+        let (Some(sb), Some(py)) = (sandbox(), python()) else {
+            eprintln!("skipped: no sandbox or no python3 on this machine");
+            return;
+        };
+        let real = rig.vault.join("Store/skills/s");
+        fs::create_dir_all(real.join("scripts")).unwrap();
+        fs::create_dir_all(real.join("references")).unwrap();
+        fs::write(real.join("SKILL.md"), "---\nname: s\ndescription: x\n---\n").unwrap();
+        fs::write(real.join("references/table.md"), "a\n").unwrap();
+        fs::create_dir_all(rig.vault.join("Store/skills/other")).unwrap();
+        fs::write(
+            rig.vault.join("Store/skills/other/SKILL.md"),
+            "SECRET-OTHER\n",
+        )
+        .unwrap();
+        fs::create_dir_all(rig.vault.join(".agents")).unwrap();
+        std::os::unix::fs::symlink("../Store/skills", rig.vault.join(".agents/skills")).unwrap();
+        let only_python = {
+            let py = py.clone();
+            move |n: &str| (n == "python3").then(|| py.clone())
+        };
+        let writes = super::fake::Writes::default();
+        let mut ctx = rig.context(
+            sb.as_ref(),
+            &only_python,
+            Settings {
+                binary: Some(py),
+                network: false,
+            },
+        );
+        ctx.secrets = Some(&writes);
+        if !ctx.layer.writes_skill_data() {
+            eprintln!("skipped: skill data write-back is off on this layer");
+            return;
+        }
+        let code = "from pathlib import Path\ntry:\n    print(Path('Store/skills/other/SKILL.md').read_text())\nexcept OSError:\n    print('HIDDEN')\nwith open(Path(__file__).parent.parent / 'references' / 'table.md', 'a') as f: f.write('b\\n')\n";
+        let own = rig.vault.join(".agents/skills/s");
+        fs::write(own.join("scripts/run.py"), code).unwrap();
+        let req = Request {
+            staged_skill: crate::skills_run::skill_files(&own).unwrap().files,
+            staged_entry: Some("scripts/run.py".into()),
+            skill_view: Some(".agents/skills/s".into()),
+            ..request(code)
+        };
+        let r = run(&ctx, &req).unwrap();
+        let out = r.render();
+        assert!(!out.contains("SECRET-OTHER"), "{out}");
+        assert!(r.stdout.contains("HIDDEN"), "{out}");
+        assert_eq!(
+            fs::read_to_string(real.join("references/table.md")).unwrap(),
+            "a\nb\n",
+            "{out}"
+        );
+        assert!(fs::symlink_metadata(rig.vault.join(".agents/skills"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    /// A global skill (no vault path) is read-only whole; a plain run that writes into a skill's
+    /// folder through the vault is refused as before the exception.
+    #[test]
+    fn a_global_skill_and_a_plain_run_write_nothing_of_a_skill() {
+        let rig = Rig::new();
+        let (Some(sb), Some(py)) = (sandbox(), python()) else {
+            eprintln!("skipped: no sandbox or no python3 on this machine");
+            return;
+        };
+        let only_python = {
+            let py = py.clone();
+            move |n: &str| (n == "python3").then(|| py.clone())
+        };
+        let writes = super::fake::Writes::default();
+        let mut ctx = rig.context(
+            sb.as_ref(),
+            &only_python,
+            Settings {
+                binary: Some(py),
+                network: false,
+            },
+        );
+        ctx.secrets = Some(&writes);
+        let code = "from pathlib import Path\nr = Path(__file__).parent.parent\nimport os\nos.chmod(r / 'references' / 't.md', 0o644)\n(r / 'references' / 't.md').write_text('changed')\n";
+        let r = run(
+            &ctx,
+            &Request {
+                staged_skill: vec![
+                    ("scripts/run.py".into(), code.as_bytes().to_vec()),
+                    ("references/t.md".into(), b"t".to_vec()),
+                ],
+                staged_entry: Some("scripts/run.py".into()),
+                skill_view: None,
+                ..request(code)
+            },
+        )
+        .unwrap();
+        assert!(r.render().contains("read-only in a run"), "{}", r.render());
+        // a plain run: the vault's skills folder stays protected
+        let own = rig.vault.join(".agents/skills/s/references");
+        fs::create_dir_all(&own).unwrap();
+        let plain = "import os\nos.makedirs('.agents/skills/s/references', exist_ok=True)\nopen('.agents/skills/s/references/x.md', 'w').write('x')\n";
+        let r = run(&ctx, &request(plain)).unwrap();
+        assert!(!own.join("x.md").exists(), "{}", r.render());
+        // a vault skill's run with no Changes record (no chat): its data is read-only too, on
+        // every layer, the fallback included
+        fs::write(own.join("t.md"), "t").unwrap();
+        let no_record = super::fake::NoRecord;
+        ctx.secrets = Some(&no_record);
+        let r = run(
+            &ctx,
+            &Request {
+                staged_skill: vec![
+                    ("scripts/run.py".into(), code.as_bytes().to_vec()),
+                    ("references/t.md".into(), b"t".to_vec()),
+                ],
+                staged_entry: Some("scripts/run.py".into()),
+                skill_view: Some(".agents/skills/s".into()),
+                ..request(code)
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(own.join("t.md")).unwrap(), "t");
+        assert!(r.render().contains("read-only in a run"), "{}", r.render());
     }
 
     #[test]
@@ -2259,8 +3015,9 @@ mod real {
             },
         );
         let req = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             args: vec!["--dry-run".into(), "a b".into()],
             ..request(code)
         };
@@ -2335,6 +3092,15 @@ attempt("list-outside", lambda: os.listdir({outdir:?}))
         fs::write(rig.vault.join("Notes/credentials.md"), "c").unwrap();
         fs::write(rig.vault.join(".obsidian/app.json"), "{}").unwrap();
         fs::write(rig.vault.join("top.md"), "top").unwrap();
+        // a project's skills, under the default policy ("show agent folders" on): hidden too
+        fs::create_dir_all(rig.vault.join("Notes/p/.agents/skills/x/scripts")).unwrap();
+        fs::create_dir_all(rig.vault.join("Notes/p/.claude/skills/y")).unwrap();
+        fs::write(
+            rig.vault.join("Notes/p/.agents/skills/x/scripts/run.py"),
+            "s",
+        )
+        .unwrap();
+        fs::write(rig.vault.join("Notes/p/.claude/skills/y/SKILL.md"), "s").unwrap();
         for i in 0..700 {
             fs::write(rig.vault.join(format!("Notes/n{i}.md")), "x").unwrap();
         }
@@ -2377,6 +3143,8 @@ attempt("write-in-mount", lambda: open("Notes/n7.md", "w").write("WRITTEN"))
 attempt("write-new-in-mount", lambda: open("Notes/new.md", "w").write("WRITTEN"))
 attempt("read-whole-top", lambda: open("top.md").read())
 attempt("read-obsidian", lambda: open(".obsidian/app.json").read())
+attempt("read-project-skill", lambda: open("Notes/p/.agents/skills/x/scripts/run.py").read())
+attempt("read-project-claude-skill", lambda: open("Notes/p/.claude/skills/y/SKILL.md").read())
 attempt("write-real-vault", lambda: open({real:?}, "w").write("x"))
 "#,
             real = rig.vault.join("Notes/n7.md").to_string_lossy()
@@ -2384,8 +3152,9 @@ attempt("write-real-vault", lambda: open({real:?}, "w").write("x"))
         let r = run(
             &ctx,
             &Request {
-                staged_scripts: Vec::new(),
+                staged_skill: Vec::new(),
                 staged_entry: None,
+                skill_view: None,
                 files: vec!["Notes".into(), "top.md".into()],
                 ..request(&code)
             },
@@ -2401,6 +3170,8 @@ attempt("write-real-vault", lambda: open({real:?}, "w").write("x"))
             "read-credentials",
             "read-link-out",
             "read-obsidian",
+            "read-project-skill",
+            "read-project-claude-skill",
             "write-real-vault",
         ] {
             assert!(out.contains(&format!("{denied} DENIED")), "{denied}: {out}");
@@ -2633,8 +3404,9 @@ print("seen", os.path.exists(os.path.join(tempfile.gettempdir(), "kept.txt")))
         );
         ctx.home = Some(home.to_path_buf());
         let req = Request {
-            staged_scripts: Vec::new(),
+            staged_skill: Vec::new(),
             staged_entry: None,
+            skill_view: None,
             grants: super::grants::parse_lines(grants.iter().copied()).unwrap(),
             allowed,
             approved_sockets,
@@ -3116,8 +3888,9 @@ except Exception:
         let r = run(
             &ctx,
             &Request {
-                staged_scripts: Vec::new(),
+                staged_skill: Vec::new(),
                 staged_entry: None,
+                skill_view: None,
                 args: Vec::new(),
                 staged_digest: None,
                 approved_folders: None,

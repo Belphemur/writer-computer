@@ -652,6 +652,19 @@ impl AgentSessions {
             .is_ok_and(|s| s.allow_skill_for_chat(key, run))
     }
 
+    /// "Keep these changes?" answered for this chat: the chat's allowance for the skill gets the
+    /// yes, only while it is still `approving` (never an insert). `false`: nothing was changed.
+    pub fn keep_skill_data_for_chat(
+        &self,
+        label: &str,
+        chat_id: &str,
+        key: &str,
+        approving: &crate::plugin_secrets::SkillRun,
+    ) -> bool {
+        self.get(label, chat_id)
+            .is_ok_and(|s| s.keep_skill_data_for_chat(key, approving))
+    }
+
     /// A skill switched off, deleted or moved: every chat of every window drops its allowance for
     /// it (`gone` names the skills), beside the keychain entry's revoke (ADR 2026-12-09).
     pub fn revoke_skill_allowances(&self, gone: &dyn Fn(&crate::plugin_secrets::SkillRun) -> bool) {

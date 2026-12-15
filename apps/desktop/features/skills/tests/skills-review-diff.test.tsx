@@ -29,6 +29,7 @@ import { codeExtraHighlightStyle } from "@features/code-files/web/lib/code-highl
 import { lineHighlighter } from "@features/code-files/web/lib/highlight";
 import codeFiles from "@features/code-files/web";
 import { SkillToolCard } from "../web/components/skill-cards";
+import { DATA_WRITES_LINE } from "../web/lib/allow-notes";
 import type { DiffRow, ReviewFile } from "../web/bindings";
 import type { Preview } from "../web/ipc";
 
@@ -303,6 +304,215 @@ describe("what the card must not hide", () => {
     expect(line).toContain("references/crlf.md");
     // a file that cannot be diffed says why next to its badge
     expect(container.textContent).toContain("Changed · line endings");
+  });
+});
+
+describe("a run", () => {
+  it("lists the skill's data files by path and size, collapsed, never their text", async () => {
+    const files: ReviewFile[] = [
+      { path: "scripts/run.py", text: "print('go')", change: "shown" },
+      { path: "SKILL.md", text: "---\nname: tidy\n---", change: "shown" },
+      { path: "references/table.md", text: "", change: "data", size: 2048 },
+      { path: "assets/logo.png", text: "", change: "data", size: 4 },
+    ];
+    await show({
+      ...preview("create", files),
+      kind: "run",
+      tool: "skill_run",
+      run: { reason: { kind: "unapproved" }, always: true },
+    });
+    const data = container.querySelector<HTMLDetailsElement>("[data-review-data]")!;
+    expect(data.open).toBe(false);
+    expect(data.querySelector("summary")!.textContent).toBe("Data files (2)");
+    const rows = [...data.querySelectorAll("li")].map((li) => li.textContent);
+    expect(rows).toEqual(["references/table.md2.0 KB", "assets/logo.png4 B"]);
+    // a data file is never a code block on the card
+    expect(container.querySelector('[data-review-file="data"]')).toBeNull();
+    expect(container.querySelector('[data-review-file="shown"]')).not.toBeNull();
+    expect(container.querySelector("[data-review-data-writable]")).toBeNull();
+  });
+
+  it("says when the run can change its data, and names what was left out", async () => {
+    const files: ReviewFile[] = [
+      { path: "scripts/run.py", text: "print('go')", change: "shown" },
+      { path: "references/table.md", text: "", change: "data", size: 10 },
+      { path: ".git", text: "", change: "leftOut" },
+      { path: "references/x.py", text: "", change: "leftOut" },
+    ];
+    await show({
+      ...preview("create", files),
+      kind: "run",
+      tool: "skill_run",
+      run: { reason: { kind: "unapproved" }, always: true },
+      writesData: true,
+    });
+    expect(container.querySelector("[data-review-data-writable]")!.textContent).toBe(
+      DATA_WRITES_LINE,
+    );
+    expect(container.querySelector("[data-review-left-out]")!.textContent).toBe(
+      "Left out: .git, references/x.py",
+    );
+    expect(container.querySelector('[data-review-file="leftOut"]')).toBeNull();
+  });
+
+  it("an update card that trusts the skill's runs says they can change its data, and only then", async () => {
+    const files: ReviewFile[] = [
+      { path: "scripts/run.py", text: "print('go')", change: "changed" },
+    ];
+    await show({ ...preview("update", files), writesData: true });
+    expect(container.querySelector("[data-review-data-writable]")!.textContent).toBe(
+      DATA_WRITES_LINE,
+    );
+  });
+
+  it("an update card that does not trust them (or where writes are off) has no such line", async () => {
+    const files: ReviewFile[] = [
+      { path: "scripts/run.py", text: "print('go')", change: "changed" },
+    ];
+    await show({ ...preview("update", files), writesData: false });
+    expect(container.querySelector("[data-review-data-writable]")).toBeNull();
+  });
+});
+
+describe("keep these changes (ADR 2026-12-12 addendum 2026-12-15, point 6)", () => {
+  const changed: ReviewFile[] = [
+    { path: "references/table.md", text: "", change: "data", size: 2048, note: "changed" },
+    { path: "assets/new.png", text: "", change: "data", size: 4, note: "added" },
+  ];
+  const keep = (always: boolean, only: "chat" | "project" = "project"): Preview => ({
+    ...preview("create", changed),
+    kind: "keep",
+    tool: "skill_run",
+    run: { reason: { kind: "keepData" }, always, only: always ? only : null },
+    writesData: true,
+  });
+  const button = (text: string) =>
+    [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent === text,
+    );
+
+  it("asks to keep the run's data changes, lists them open with what happened, and says runs can change them", async () => {
+    await show(keep(true));
+    expect(container.querySelector("[data-skill-card-reason]")!.textContent).toBe(
+      "tidy: keep these changes?",
+    );
+    const data = container.querySelector<HTMLDetailsElement>("[data-review-data]")!;
+    expect(data.open).toBe(true);
+    expect([...data.querySelectorAll("li")].map((li) => li.textContent)).toEqual([
+      "references/table.mdchanged · 2.0 KB",
+      "assets/new.pngadded · 4 B",
+    ]);
+    expect(container.querySelector("[data-review-data-writable]")!.textContent).toBe(
+      DATA_WRITES_LINE,
+    );
+    // Keep is this time; the menu has only the place of the approval the run went on
+    expect(container.querySelector("[data-skill-approve-split]")!.textContent).toContain("Keep");
+    const chevron = container.querySelector<HTMLButtonElement>(
+      "[data-skill-approve-split] [aria-haspopup=menu]",
+    )!;
+    await act(async () => chevron.click());
+    expect(
+      [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].map((i) => i.textContent),
+    ).toEqual(["Keep for this project"]);
+    expect(document.querySelector("[data-row-menu-note]")).toBeNull();
+    expect(container.querySelector("[data-skill-remember-hint]")!.textContent).toBe(
+      "Later runs keep such changes with no card.",
+    );
+    expect(button("Discard")).toBeDefined();
+    expect(button("Deny")).toBeUndefined();
+  });
+
+  it("a run that went on a chat's allowance offers this chat only", async () => {
+    await show(keep(true, "chat"));
+    const chevron = container.querySelector<HTMLButtonElement>(
+      "[data-skill-approve-split] [aria-haspopup=menu]",
+    )!;
+    await act(async () => chevron.click());
+    expect(
+      [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].map((i) => i.textContent),
+    ).toEqual(["Keep for this chat"]);
+  });
+
+  it("a card taken back with no answer settles to its own text", async () => {
+    ipc.skillsReviewGet.mockRejectedValue("skill-review-not-kept: Not kept: no answer in time.");
+    const onAnswer = vi.fn();
+    await act(async () =>
+      root.render(
+        <SkillToolCard
+          command="skill_run"
+          input={{}}
+          result={null}
+          chatId="chat-1"
+          pinned
+          waitKey="r1"
+          onAnswer={onAnswer}
+        />,
+      ),
+    );
+    await act(async () => void (await new Promise((r) => setTimeout(r, 0))));
+    const answer = onAnswer.mock.calls.at(-1)![0] as string;
+    await act(async () =>
+      root.render(
+        <SkillToolCard
+          command="skill_run"
+          input={{}}
+          result={null}
+          chatId="chat-1"
+          waitKey="r1"
+          answer={answer}
+        />,
+      ),
+    );
+    expect(container.textContent).toBe("Not kept: no answer in time.");
+  });
+
+  it("a run approved once can only be kept this time: no scopes", async () => {
+    await show(keep(false));
+    expect(container.querySelector("[data-skill-approve-split]")).toBeNull();
+    expect(button("Keep")).toBeDefined();
+  });
+
+  it("Discard answers no and the line says the changes were discarded", async () => {
+    ipc.skillsReviewAnswer.mockResolvedValue({
+      recorded: false,
+      notSaved: false,
+      forChat: false,
+      told: true,
+    });
+    const onAnswer = vi.fn();
+    ipc.skillsReviewGet.mockResolvedValue(keep(true));
+    await act(async () =>
+      root.render(
+        <SkillToolCard
+          command="skill_run"
+          input={{}}
+          result={null}
+          chatId="chat-1"
+          pinned
+          waitKey="r1"
+          onAnswer={onAnswer}
+        />,
+      ),
+    );
+    await act(async () => void (await new Promise((r) => setTimeout(r, 0))));
+    await act(async () => button("Discard")!.click());
+    expect(ipc.skillsReviewAnswer.mock.calls.at(-1)![0]).toMatchObject({ allow: false });
+    const answer = onAnswer.mock.calls.at(-1)![0] as string;
+    await act(async () =>
+      root.render(
+        <SkillToolCard
+          command="skill_run"
+          input={{}}
+          result={null}
+          chatId="chat-1"
+          waitKey="r1"
+          answer={answer}
+        />,
+      ),
+    );
+    expect(container.querySelector("[data-skill-review-done]")!.textContent).toBe(
+      "Discarded. The agent was told.",
+    );
   });
 });
 

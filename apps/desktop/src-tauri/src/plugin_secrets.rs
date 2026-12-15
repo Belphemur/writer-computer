@@ -192,12 +192,32 @@ pub struct SkillRun {
     /// modes, ADR 2026-12-04); a skill that declares any is never trusted silently.
     #[serde(default)]
     pub folders: Vec<String>,
+    /// The user said yes to "Runs can change references/ and assets/" for this skill (a card that
+    /// showed the line, or "Keep these changes?"): its runs keep what they change there with no
+    /// card (ADR 2026-12-12 addendum, decided with the maintainer). Kept when the record is made
+    /// again for the same skill, gone with it.
+    #[serde(default)]
+    pub data_writes: bool,
 }
 
 impl SkillRun {
     /// The skill's name: its folder's name.
     pub fn skill_name(&self) -> &str {
         self.folder.rsplit('/').next().unwrap_or("")
+    }
+
+    /// A yes on "Keep these changes?" added to this record, and only if it is still `approving`,
+    /// the record the run went on (a flag-only edit: a record changed, revoked or made again since
+    /// is left as it is). The one rule of the keychain's entry and of a chat's allowance.
+    pub fn add_data_writes(&mut self, approving: &SkillRun) -> bool {
+        let same = SkillRun {
+            data_writes: self.data_writes,
+            ..approving.clone()
+        } == *self;
+        if same {
+            self.data_writes = true;
+        }
+        same
     }
 }
 

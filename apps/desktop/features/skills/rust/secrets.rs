@@ -64,6 +64,14 @@ impl<R: Runtime> Allowances for AppAllow<R> {
         self.store()?.allow(grant)
     }
 
+    fn set_data_writes(
+        &self,
+        key: &str,
+        approving: &crate::plugin_secrets::SkillRun,
+    ) -> Result<bool, String> {
+        self.store()?.set_data_writes(key, approving)
+    }
+
     fn list(&self, root: &std::path::Path) -> Result<Vec<super::run_allow::Allowance>, String> {
         self.store()?.list(root)
     }

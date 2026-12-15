@@ -58,6 +58,9 @@ pub struct Env<'a> {
     /// vault ` rw` line of a skill counts for nothing, and a run that can send data out says it
     /// reads the whole vault.
     pub layered: bool,
+    /// A vault or project skill's run may change its own `references/` and `assets/` on this
+    /// machine's layer (`Layer::writes_skill_data`): what the card says.
+    pub data_writes: bool,
     pub now: Instant,
 }
 
@@ -201,6 +204,7 @@ fn preview_of(
             .flatten(),
         user_written: plan.user_written,
         run: None,
+        writes_data: false,
     }
 }
 
@@ -328,7 +332,17 @@ pub fn handle_write(env: &Env<'_>, root: &Path, w: Write) -> Result<Outcome, Str
     } else {
         write_trust(env, root, &plan)
     };
-    let id = submit_review(env, root, &digest, preview_of(env, &w, &plan, rows), trust)?;
+    let preview = Preview {
+        // the approval trusts the skill's runs: the card says what they may change
+        writes_data: trust.is_some() && trust::says_data_writes(env.data_writes, &plan.dir_rel),
+        ..preview_of(env, &w, &plan, rows)
+    };
+    // the yes to that line is what the record keeps: shown, approved, remembered
+    let trust = trust.map(|mut g| {
+        g.run.data_writes = preview.writes_data;
+        g
+    });
+    let id = submit_review(env, root, &digest, preview, trust)?;
     Ok(outcome_of(&w, &plan, Status::Review, Some(id)))
 }
 
@@ -447,13 +461,22 @@ pub struct Approved {
     pub outcome: Outcome,
     /// The script, exactly as it was read and hashed.
     pub code: String,
-    /// The skill's whole `scripts/` tree as staged bytes (`scripts/`-relative paths, from the
-    /// one covered read the card and the trust hash used; ADR
-    /// 2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit):
-    /// sibling modules execute, so they travel with the entry.
-    pub staged_scripts: Vec<(String, Vec<u8>)>,
-    /// The entry's `scripts/`-relative path, staged and executed itself.
+    /// The skill's whole folder as staged bytes (skill-relative paths, from the one read the card
+    /// and the trust hash used; ADR
+    /// 2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit,
+    /// addendum 2026-12-15): sibling modules execute and data files are read, so they travel
+    /// with the entry.
+    pub staged_skill: Vec<(String, Vec<u8>)>,
+    /// The entry's skill-relative path (`scripts/run.py`), staged and executed itself.
     pub staged_entry: String,
+    /// The skill's vault-relative folder, where the run also sees it read-only; `None` for a
+    /// skill outside the vault (a global one).
+    #[serde(default)]
+    pub skill_view: Option<String>,
+    /// Lines the run's result ends with about the call itself: `files=` entries dropped, files of
+    /// the skill's folder not staged (ADR 2026-12-12 addendum 2026-12-15, review round).
+    #[serde(default)]
+    pub notes: Vec<String>,
     /// Its command-line arguments.
     pub args: Vec<String>,
     pub files: Vec<String>,
@@ -477,6 +500,15 @@ pub struct Approved {
     /// vault: told in the answer, never a grant or part of any approval.
     #[serde(default)]
     pub ignored_vault_lines: Vec<String>,
+    /// The run keeps what it changes in its skill's `references/` and `assets/` with no card: its
+    /// card said so, or the remembered approval holds that yes.
+    #[serde(default)]
+    pub data_writes: bool,
+    /// The remembered approval this run went on (where it is held), which a yes on "Keep these
+    /// changes?" for that same place adds `data_writes` to; `None` (a run approved by its card):
+    /// the card offers only this time.
+    #[serde(default)]
+    pub keep: Option<run_allow::Approving>,
 }
 
 pub enum RunDecision {
@@ -546,66 +578,101 @@ fn find_skill(
 
 /// The files a run's card shows: the script first, then every file its approval will trust,
 /// `SKILL.md` and all of `scripts/`, from the bytes the trust is minted from (a skill with secrets
-/// or folders is trusted over the same files, ADR 2026-12-08).
-fn shown_files(script: &Script, covered: Option<&skills_run::Covered>) -> Vec<ReviewFile> {
+/// or folders is trusted over the same files, ADR 2026-12-08), then the data files the run stages
+/// with them by path and size, never their text (ADR 2026-12-12 addendum 2026-12-15, point 4).
+fn shown_files(script: &Script, files_read: Option<&skills_run::SkillRead>) -> Vec<ReviewFile> {
     let mut files = vec![ReviewFile::whole(
         script.rel.clone(),
         script.text.clone(),
         FileChange::Shown,
     )];
-    if let Some(covered) = covered {
+    if let Some(read) = files_read {
+        files.extend(read.files.iter().filter(|(rel, _)| *rel != script.rel).map(
+            |(rel, bytes)| {
+                if !skills_run::is_covered(rel) {
+                    return ReviewFile::data(rel.clone(), bytes.len());
+                }
+                // what executes is shown in full (ADR
+                // 2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit):
+                // SKILL.md and every staged `.py` module. A staged file of another kind is
+                // listed by name and bytes; one that is no text is said so, never lossy.
+                let text = match std::str::from_utf8(bytes) {
+                    Err(_) => format!("(binary, {} bytes)", bytes.len()),
+                    Ok(t) if rel == "SKILL.md" || rel.to_ascii_lowercase().ends_with(".py") => {
+                        t.to_string()
+                    }
+                    Ok(_) => format!("({} bytes)", bytes.len()),
+                };
+                ReviewFile::whole(rel.clone(), text, FileChange::Shown)
+            },
+        ));
+        // what the read left out, by name: the card says it, as the run's result does
         files.extend(
-            covered
+            read.left_out
                 .iter()
-                .filter(|(rel, _)| *rel != script.rel)
-                .map(|(rel, bytes)| {
-                    // what executes is shown in full (ADR
-                    // 2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit):
-                    // SKILL.md and every staged `.py` module. A staged file of another kind is
-                    // listed by name and bytes; one that is no text is said so, never lossy.
-                    let text = match std::str::from_utf8(bytes) {
-                        Err(_) => format!("(binary, {} bytes)", bytes.len()),
-                        Ok(t) if rel == "SKILL.md" || rel.to_ascii_lowercase().ends_with(".py") => {
-                            t.to_string()
-                        }
-                        Ok(_) => format!("({} bytes)", bytes.len()),
-                    };
-                    ReviewFile::whole(rel.clone(), text, FileChange::Shown)
-                }),
+                .map(|(rel, _)| ReviewFile::whole(rel.clone(), String::new(), FileChange::LeftOut)),
         );
     }
     files
 }
 
-/// A covered read's `scripts/` tree as the bytes a run stages: `scripts/`-relative paths,
-/// from the very read the card showed and the trust hashed (one read, ADR 2026-12-12-...).
-/// Only what the card can show whole is staged: a hidden or secret-named file, or a file
-/// that is not text (an importable `.pyc`/`.so` would execute unseen), refuses the run
-/// before any card. `__pycache__` is generated cache, never staged and never a refusal.
-fn staged_scripts(covered: &skills_run::Covered) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let mut out = Vec::new();
-    for (rel, bytes) in covered {
-        let Some(r) = rel.strip_prefix("scripts/") else {
-            continue;
-        };
-        if r.split('/').any(|c| c == "__pycache__") {
-            continue;
-        }
-        if r.split('/')
-            .any(|c| c.starts_with('.') || crate::code_files::is_secret_name(c))
-        {
-            return Err(format!(
-                "{rel}: hidden or secret-named files under scripts/ are not staged with a skill run; remove it from scripts/"
-            ));
-        }
-        if std::str::from_utf8(bytes).is_err() {
-            return Err(format!(
-                "{rel}: not text, so it cannot be staged with a skill run (only Python files and text data files under scripts/ are staged); move binary files out of scripts/"
-            ));
-        }
-        out.push((r.to_string(), bytes.clone()));
+/// The `files=` entries of a run that name the running skill's own folder (`vault_dir`, its
+/// vault path), dropped before anything is digested: the run already reads that folder relative
+/// to its script (ADR 2026-12-12 addendum 2026-12-15, review round). Returns the entries kept and
+/// the one note for the dropped ones. Every other entry, another skill's folder included, goes to
+/// the vault's own check and is refused there as before.
+fn drop_own_folder(files: &[String], vault_dir: Option<&str>) -> (Vec<String>, Option<String>) {
+    let Some(own) = vault_dir else {
+        return (files.to_vec(), None);
+    };
+    let inside = |f: &str| {
+        let f = f.trim().trim_start_matches("./").trim_end_matches('/');
+        f == own || f.strip_prefix(own).is_some_and(|r| r.starts_with('/'))
+    };
+    let (dropped, kept): (Vec<String>, Vec<String>) =
+        files.iter().cloned().partition(|f| inside(f));
+    let note = (!dropped.is_empty()).then(|| {
+        format!(
+            "files= dropped {}: the skill's own folder is already readable, by a path relative to its script",
+            crate::pysandbox::writeback::names_line(&dropped)
+        )
+    });
+    (kept, note)
+}
+
+/// The one line a run's result says about what its read left out of the skill's folder.
+fn left_out_note(left: &[(String, skills_run::LeftOut)]) -> Option<String> {
+    let of = |want: skills_run::LeftOut| -> Vec<String> {
+        left.iter()
+            .filter(|(_, w)| *w == want)
+            .map(|(r, _)| r.clone())
+            .collect()
+    };
+    let (hidden, code) = (
+        of(skills_run::LeftOut::Hidden),
+        of(skills_run::LeftOut::Code),
+    );
+    let mut parts = Vec::new();
+    if !hidden.is_empty() {
+        parts.push(format!(
+            "{} (hidden, ignored or secret)",
+            crate::pysandbox::writeback::names_line(&hidden)
+        ));
     }
-    Ok(out)
+    if !code.is_empty() {
+        parts.push(format!(
+            "{} (code belongs under scripts/)",
+            crate::pysandbox::writeback::names_line(&code)
+        ));
+    }
+    (!parts.is_empty()).then(|| format!("not staged from the skill's folder: {}", parts.join("; ")))
+}
+
+/// The skill's folder as a vault path, where its run also sees it: a vault or project skill's
+/// `dir`; a global or bundled one lives outside the vault. (Said here, beside [`place_of`], rather
+/// than on `DiskSkill`, which is the agent core's.)
+pub fn vault_dir_of(s: &DiskSkill) -> Option<&str> {
+    run_allow::opens_data(&s.dir).then_some(s.dir.as_str())
 }
 
 /// A `skill_run`: approved to run, or waiting for the user. The skill must be on and valid, the
@@ -617,18 +684,30 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     // and an "Always allow" are of these real folders, so a link re-pointed asks again.
     let mut folders = resolve_folders(env, root, &skill)?;
     let script: Script = skills_run::resolve_script(&dir, &run.script)?;
+    // `files=` naming the skill's own folder is dropped with a note, before the digest, so the
+    // card, `Approved.files` and the run's staged digest all see the same list
+    let (run_files, dropped_note) = drop_own_folder(&run.files, vault_dir_of(&skill));
+    let run = RunArgs {
+        files: run_files,
+        ..run
+    };
     // the paths the run reads, as the run will mount them (never their bytes: ADR 2026-12-10)
     let staged = crate::pysandbox::inputs_digest(root, &run.files).map_err(|e| e.to_string())?;
     // the skill's files once, as the card will show them, as the trust will be minted from them
     // and as the run stages them: one fail-closed read, or the call is refused before any card
     // and nothing is staged partially (ADR
     // 2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit)
-    let covered = skills_run::covered_files(&dir).ok_or_else(|| {
+    // (the whole folder: a run stages its data too, ADR 2026-12-12 addendum 2026-12-15; the
+    // trust is minted from its covered part, byte for byte what `covered_files` reads)
+    // (what the vault view hides and code outside scripts/ are left out, not refused: review round)
+    let read = skills_run::skill_files(&dir).map_err(|stop| {
         format!(
-            "{}: the skill's files cannot be read whole (a link under scripts/, too many files or bytes, or an unreadable file), so nothing runs",
-            script.rel
+            "{}: the skill's files cannot be read whole: {}, so nothing runs",
+            script.rel,
+            stop.message()
         )
     })?;
+    let covered = skills_run::covered_of(&read.files);
     // the script on the card is the one hashed: one read, or the call is refused
     let same = covered
         .iter()
@@ -643,7 +722,22 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     let manifest = skills_run::manifest_of(&covered);
     // what a run stages, checked now: a hidden, secret-named or binary file under scripts/
     // refuses the run before any card (ADR 2026-12-12, review round)
-    let staged_files = staged_scripts(&covered)?;
+    let staged_files = skills_run::staged(&read)?;
+    let notes: Vec<String> = dropped_note
+        .into_iter()
+        .chain(left_out_note(&read.left_out))
+        .collect();
+    // the data files' bytes are not in the trust (a table a skill grows would ask at every run),
+    // but a card's approval is of the files it listed: changed between the card and the retry,
+    // they make another digest and so another card
+    let data = skills_run::content_hash(&skills_run::manifest_of(
+        &read
+            .files
+            .iter()
+            .filter(|(rel, _)| !skills_run::is_covered(rel))
+            .cloned()
+            .collect(),
+    ));
     // what a remembered approval covers: the skill's files, never the arguments or the files a run
     // reads; the hash is unchanged by staging (it already covered every file under scripts/)
     let content = skills_run::content_hash(&manifest);
@@ -710,7 +804,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     // exact run is one review however it arrived.
     let digest = crate::plugin_store::sha256_hex(
         format!(
-            "run\0{}\0{}\0{}\0{}\0{staged}\0{}\0{online}\0{}\0{}\0{}",
+            "run\0{}\0{}\0{}\0{}\0{staged}\0{}\0{online}\0{}\0{}\0{}\0{data}",
             skill.dir,
             script.rel,
             script.text.len(),
@@ -747,6 +841,24 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     } else {
         trust::needs_card(env.allow, &key, Some(&content))
     };
+    // the remembered approval that lets this run go with no card, picked once: `standing` for a
+    // skill with secrets or folders, the keychain's trust of these files for any other. A run its
+    // card approved has none (its yes is the card's own, `Choice::data_writes`)
+    let approving = if card.is_some() {
+        None
+    } else if skill_guarded {
+        standing.clone()
+    } else {
+        env.allow
+            .runs()
+            .ok()
+            .and_then(|mut m| m.remove(&key))
+            .filter(|r| r.hash == content)
+            .map(|run| run_allow::Approving {
+                run,
+                origin: run_allow::Origin::Project,
+            })
+    };
     // the call that waited on a card (or its late continuation) spends that card's own ticket, for
     // the digest as recomputed now: a staged file edited while the card was open makes another
     // digest, so it gets a new card and never the standing allowance. An independent call is
@@ -763,7 +875,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
         }
         spent
     } else {
-        Some(recorded_choice(standing.as_ref(), &folders))
+        Some(recorded_choice(standing.as_ref().map(|a| &a.run), &folders))
     };
     if let (None, Some(reason)) = (&choice, card) {
         let guarded_card = reason.guarded();
@@ -773,7 +885,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
             name: skill.name.clone(),
             place: place.clone(),
             folder: skill.dir.clone(),
-            files: shown_files(&script, Some(&covered)),
+            files: shown_files(&script, Some(&read)),
             secrets: skill.secrets.clone(),
             folders: folders.clone(),
             hints: Vec::new(),
@@ -784,6 +896,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
             online_blocked: online.then(|| online_blocked(env)).flatten(),
             user_written: false,
             run: Some(trust::RunCard::new(reason, Some(&content))),
+            writes_data: trust::says_data_writes(env.data_writes, &skill.dir),
         };
         // what an approval records: for a skill without secrets, the trust of the files this card
         // shows; for a skill with secrets or folders, the allowance its approval remembers (in the
@@ -796,6 +909,12 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
         } else {
             Some(run_allow::trust_grant(root, &skill.dir, &manifest))
         };
+        // the yes to "Runs can change references/ and assets/" is what the record keeps: shown,
+        // approved, remembered with the rest
+        let grant = grant.map(|mut g| {
+            g.run.data_writes = preview.writes_data;
+            g
+        });
         log::info!(
             "skills: approval card shown for a run of {} (guarded={}, vault_out={})",
             skill.name,
@@ -810,15 +929,22 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     }
     // `choice` is `Some` here: a card was needed and answered, or none was
     let choice = choice.unwrap_or_default();
+    // may this run keep what it changes in its skill's `references/` and `assets/` with no second
+    // card: the card it was approved by said so, or the approval it went on holds that yes (that
+    // one record only, never another at the same key; ADR 2026-12-12 addendum, point 6)
+    let data_writes = choice.data_writes || approving.as_ref().is_some_and(|a| a.run.data_writes);
+    // what a yes on "Keep these changes?" adds the flag to: the approval this run went on, in the
+    // place it is held (a run approved by its card has none: its keep card offers only this time)
+    let keep = vault_dir_of(&skill).filter(|_| !data_writes).and(approving);
     Ok(RunDecision::Approved(Box::new(Approved {
         outcome: outcome(Status::Ran, None),
         code: script.text.clone(),
-        staged_scripts: staged_files,
-        staged_entry: script
-            .rel
-            .strip_prefix("scripts/")
-            .unwrap_or(&script.rel)
-            .to_string(),
+        staged_skill: staged_files,
+        staged_entry: script.rel.clone(),
+        // the vault path a script or its SKILL.md may name: a vault or project skill's folder;
+        // a global one lives outside the vault
+        skill_view: vault_dir_of(&skill).map(str::to_string),
+        notes,
         args: run.args.clone(),
         files: run.files.clone(),
         staged,
@@ -827,6 +953,8 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
         sockets: choice.sockets,
         online,
         ignored_vault_lines,
+        data_writes,
+        keep,
     })))
 }
 
@@ -859,14 +987,21 @@ fn standing(
     skill: &DiskSkill,
     content: Option<&str>,
     folders: &[crate::pysandbox::grants::Folder],
-) -> Option<SkillRun> {
+) -> Option<run_allow::Approving> {
     let hash = content?;
     let kept = env.allow.runs().ok().and_then(|mut m| m.remove(key));
+    let held = |run: Option<SkillRun>, origin| run.map(|run| run_allow::Approving { run, origin });
     // `folders` are the effective ones (the whole-vault row included): a record holds those, so
     // the secrets-only skill that reads the whole vault is matched by its own record
-    [chat_run, kept].into_iter().flatten().find(|run| {
-        trust::approves(run, hash, &skill.secrets, !folders.is_empty())
-            && record_holds(run, folders)
+    [
+        held(chat_run, run_allow::Origin::Chat),
+        held(kept, run_allow::Origin::Project),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|a| {
+        trust::approves(&a.run, hash, &skill.secrets, !folders.is_empty())
+            && record_holds(&a.run, folders)
     })
 }
 
@@ -917,6 +1052,7 @@ fn recorded_choice(
         read_only,
         sockets,
         offline: false,
+        data_writes: run.data_writes,
     }
 }
 
@@ -1026,6 +1162,7 @@ mod tests {
                 owner: false,
                 auto,
                 layered: self.layered,
+                data_writes: true,
                 now: Instant::now(),
             }
         }
@@ -2053,6 +2190,349 @@ mod tests {
         assert!(approved(&f, Agent, other));
     }
 
+    // ---- "Ask when it writes" (ADR 2026-12-12 addendum, decided with the maintainer) ----------
+
+    fn approved_of(d: RunDecision) -> Approved {
+        match d {
+            RunDecision::Approved(a) => *a,
+            RunDecision::Review(o) => panic!("a card: {o:?}"),
+        }
+    }
+
+    /// The "Keep these changes?" card an approved run `a` opens (as `keep::ask` submits it), as the
+    /// outcome its answer helpers take.
+    fn keep_card(f: &Fixture, a: &Approved) -> (Outcome, Preview) {
+        use crate::pysandbox::secrets::DataChange;
+        let ask = super::super::keep::DataAsk::of(a, &f.root, None);
+        let changes = [DataChange {
+            path: format!("{}/references/t.md", ask.folder),
+            kind: crate::pysandbox::writeback::Kind::Modified,
+            size: 3,
+        }];
+        let preview = super::super::keep::preview(&ask, &changes);
+        let id = f.reviews.submit_keep(
+            &f.root,
+            "c1",
+            &super::super::keep::digest(&ask, &changes),
+            preview.clone(),
+            super::super::keep::flag(&ask),
+            Instant::now(),
+        );
+        (
+            Outcome {
+                status: Status::Review,
+                review_id: Some(id),
+                ..a.outcome.clone()
+            },
+            preview,
+        )
+    }
+
+    /// A first approval of a skill shows the line where writes apply and records the yes with it:
+    /// the run it approved and every later one keep their data changes with no second card. Where
+    /// the line was not shown (the overlay), the approval holds no yes.
+    #[test]
+    fn a_newly_approved_skill_keeps_its_data_changes_with_no_second_card() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", "", "print(1)\n");
+        let (preview, _) = card_of(&f, decision(&f, Agent, run_args("tool")));
+        assert!(preview.writes_data);
+        approve(&f, &review_outcome(decision(&f, Agent, run_args("tool"))));
+        let first = approved_of(decision(&f, Agent, run_args("tool")));
+        assert!(first.data_writes, "the run the card approved");
+        let later = approved_of(decision(&f, Agent, run_args("tool")));
+        assert!(later.data_writes && later.keep.is_none(), "every later run");
+        assert!(
+            f.allow.runs().unwrap()[&run_allow::key(&f.root, ".agents/skills/tool")].data_writes
+        );
+        // the overlay: the card said nothing of it, so nothing is held
+        skill_with_script(&f, "other", "", "print(1)\n");
+        let off = || Env {
+            data_writes: false,
+            ..f.env(false)
+        };
+        let o = review_outcome(handle_run(&off(), &f.root, run_args("other")).unwrap());
+        approve(&f, &o);
+        let a = approved_of(handle_run(&off(), &f.root, run_args("other")).unwrap());
+        assert!(!a.data_writes);
+        assert!(
+            !f.allow.runs().unwrap()[&run_allow::key(&f.root, ".agents/skills/other")].data_writes
+        );
+    }
+
+    /// A skill trusted with no yes (its Settings switch, or an approval where the line was not
+    /// shown) runs with no card and is asked only when it writes: "Keep these changes?", with the
+    /// line and the scopes the run card offers. A yes for this project is remembered in the
+    /// keychain and holds in any chat of the vault; the run is the same with auto-create on.
+    #[test]
+    fn a_trusted_skill_is_asked_when_it_writes_and_a_yes_for_the_project_holds_in_every_chat() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", "", "print(1)\n");
+        let all = listed(&f.root, Some(f.data.path()), None).unwrap();
+        trust::record_folders(&f.allow, &f.root, &all, None);
+        let a = approved_of(decision(&f, Agent, run_args("tool")));
+        assert!(!a.data_writes, "no yes: its data changes wait on a card");
+        let keep = a.keep.clone().expect("the approval the run went on");
+        assert_eq!(keep.origin, run_allow::Origin::Project);
+        assert!(!keep.run.data_writes);
+        let auto = approved_of(handle_run(&f.env(true), &f.root, run_args("tool")).unwrap());
+        assert!(!auto.data_writes, "auto-create changes nothing here");
+        let (o, preview) = keep_card(&f, &a);
+        assert_eq!(preview.kind, "keep");
+        assert!(preview.writes_data);
+        assert_eq!(preview.files[0].path, "references/t.md");
+        assert_eq!(preview.files[0].note.as_deref(), Some("changed"));
+        let card = preview.run.clone().unwrap();
+        assert_eq!(card.reason, trust::CardReason::KeepData);
+        assert!(
+            card.for_project() && !card.for_chat(),
+            "the place of the approval it went on: this project (and this time)"
+        );
+        let yes = dialog(true);
+        let answered = answer_with_scope(&f, &o, false, &yes);
+        assert!(answered.recorded);
+        assert!(yes.asked.lock().unwrap()[0].contains("references/ and assets/"));
+        let key = run_allow::key(&f.root, ".agents/skills/tool");
+        assert!(f.allow.runs().unwrap()[&key].data_writes);
+        for chat in ["c1", "c2"] {
+            let a =
+                approved_of(handle_run(&f.env_in(false, chat), &f.root, run_args("tool")).unwrap());
+            assert!(a.data_writes, "{chat}");
+        }
+        assert!(
+            approved_of(handle_run(&f.env(true), &f.root, run_args("tool")).unwrap()).data_writes
+        );
+        // the files change and are approved again: the yes stays with the skill
+        fs::write(
+            f.root.join(".agents/skills/tool/scripts/run.py"),
+            "print(2)\n",
+        )
+        .unwrap();
+        approve(&f, &review_outcome(decision(&f, Agent, run_args("tool"))));
+        assert!(f.allow.runs().unwrap()[&key].data_writes);
+    }
+
+    /// A yes for this time only records nothing.
+    #[test]
+    fn a_yes_for_this_time_records_nothing() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", "", "print(1)\n");
+        let all = listed(&f.root, Some(f.data.path()), None).unwrap();
+        trust::record_folders(&f.allow, &f.root, &all, None);
+        let a = approved_of(decision(&f, Agent, run_args("tool")));
+        let (o, _) = keep_card(&f, &a);
+        approve(&f, &o);
+        let key = run_allow::key(&f.root, ".agents/skills/tool");
+        assert!(!f.allow.runs().unwrap()[&key].data_writes);
+        assert!(!approved_of(decision(&f, Agent, run_args("tool"))).data_writes);
+    }
+
+    /// A skill with secrets allowed for this chat only, approved where the line was not shown: its
+    /// keep card offers this chat (and this time), never this project. A "this project" answer is
+    /// refused: no dialog, nothing in the keychain, and a run in another chat still gets the run
+    /// card. "This chat" sets the flag on that allowance, which then holds in that chat only.
+    #[test]
+    fn a_chat_approval_is_never_widened_to_the_project_by_a_keep() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        skill_with_script(&f, "keyed", SECRETS, "print(1)\n");
+        let off = || Env {
+            data_writes: false,
+            ..f.env(false)
+        };
+        let o = review_outcome(handle_run(&off(), &f.root, run_args("keyed")).unwrap());
+        answer_remembering(&f, &o, true, &dialog(true));
+        let key = run_allow::key(&f.root, ".agents/skills/keyed");
+        let a = approved_of(decision(&f, Agent, run_args("keyed")));
+        assert!(!a.data_writes);
+        assert_eq!(a.keep.as_ref().unwrap().origin, run_allow::Origin::Chat);
+        let (o, preview) = keep_card(&f, &a);
+        let card = preview.run.unwrap();
+        assert!(card.for_chat() && !card.for_project());
+        let yes = dialog(true);
+        let answered = answer_with_scope(&f, &o, false, &yes);
+        assert!(!answered.recorded && answered.chat_keep.is_none());
+        assert!(
+            yes.asked.lock().unwrap().is_empty(),
+            "no dialog for a scope not offered"
+        );
+        assert!(
+            !f.allow.runs().unwrap().contains_key(&key),
+            "the keychain holds no record"
+        );
+        let elsewhere = Env {
+            chat_run: &|_| None,
+            ..f.env_in(false, "c2")
+        };
+        assert!(matches!(
+            handle_run(&elsewhere, &f.root, run_args("keyed")).unwrap(),
+            RunDecision::Review(_)
+        ));
+        // this chat: the flag on the chat's allowance, no record anywhere else
+        let a = approved_of(decision(&f, Agent, run_args("keyed")));
+        let (o, _) = keep_card(&f, &a);
+        let yes = dialog(true);
+        let answered = answer_remembering(&f, &o, true, &yes);
+        assert!(answered.chat_grant.is_none() && answered.chat_keep.is_some());
+        assert!(
+            !yes.asked.lock().unwrap()[0].contains("shell"),
+            "no shell note"
+        );
+        assert!(f.chat_held.borrow()[&key].data_writes);
+        assert!(!f.allow.runs().unwrap().contains_key(&key));
+        assert!(approved_of(decision(&f, Agent, run_args("keyed"))).data_writes);
+    }
+
+    /// A stale keychain record (the skill changed since) and a valid chat allowance: the run went
+    /// on the chat's, so "Keep for this chat" sets the flag there, the allowance still approving
+    /// the current files, and the stale record is untouched.
+    #[test]
+    fn a_keep_for_this_chat_sets_the_flag_on_the_approval_the_run_went_on() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        skill_with_script(&f, "keyed", SECRETS, "print(1)\n");
+        let off = || Env {
+            data_writes: false,
+            ..f.env(false)
+        };
+        let o = review_outcome(handle_run(&off(), &f.root, run_args("keyed")).unwrap());
+        assert!(answer_with_scope(&f, &o, false, &dialog(true)).recorded);
+        let key = run_allow::key(&f.root, ".agents/skills/keyed");
+        let stale = f.allow.runs().unwrap()[&key].clone();
+        fs::write(
+            f.root.join(".agents/skills/keyed/scripts/run.py"),
+            "print(2)\n",
+        )
+        .unwrap();
+        let o = review_outcome(handle_run(&off(), &f.root, run_args("keyed")).unwrap());
+        answer_remembering(&f, &o, true, &dialog(true));
+        let a = approved_of(decision(&f, Agent, run_args("keyed")));
+        assert_eq!(a.keep.as_ref().unwrap().origin, run_allow::Origin::Chat);
+        let (o, _) = keep_card(&f, &a);
+        answer_remembering(&f, &o, true, &dialog(true));
+        let held = f.chat_held.borrow()[&key].clone();
+        assert!(held.data_writes);
+        assert_eq!(held.hash, a.keep.as_ref().unwrap().run.hash);
+        assert_ne!(held.hash, stale.hash);
+        assert_eq!(
+            f.allow.runs().unwrap()[&key],
+            stale,
+            "the stale record is untouched"
+        );
+    }
+
+    /// A record revoked while the keep card waits is not put back by a yes for this project.
+    #[test]
+    fn a_record_revoked_while_the_keep_card_waits_is_not_put_back() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", "", "print(1)\n");
+        let all = listed(&f.root, Some(f.data.path()), None).unwrap();
+        trust::record_folders(&f.allow, &f.root, &all, None);
+        let a = approved_of(decision(&f, Agent, run_args("tool")));
+        let (o, _) = keep_card(&f, &a);
+        let key = run_allow::key(&f.root, ".agents/skills/tool");
+        f.allow.revoke_allowance(&key).unwrap();
+        let answered = answer_with_scope(&f, &o, false, &dialog(true));
+        assert!(!answered.recorded);
+        assert!(!f.allow.runs().unwrap().contains_key(&key));
+    }
+
+    /// One yes never covers two runs: each run's card has its own digest.
+    #[test]
+    fn two_runs_get_two_keep_cards() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", "", "print(1)\n");
+        let all = listed(&f.root, Some(f.data.path()), None).unwrap();
+        trust::record_folders(&f.allow, &f.root, &all, None);
+        let a = approved_of(decision(&f, Agent, run_args("tool")));
+        let changes = [crate::pysandbox::secrets::DataChange {
+            path: ".agents/skills/tool/references/t.md".into(),
+            kind: crate::pysandbox::writeback::Kind::Modified,
+            size: 3,
+        }];
+        let one = super::super::keep::DataAsk::of(&a, &f.root, None);
+        let two = super::super::keep::DataAsk::of(&a, &f.root, None);
+        assert_ne!(
+            super::super::keep::digest(&one, &changes),
+            super::super::keep::digest(&two, &changes)
+        );
+    }
+
+    /// A skill with secrets approved this time only has no remembered approval to add the yes to:
+    /// its card offers only this time, so a yes never remembers the secrets with it.
+    #[test]
+    fn a_run_approved_once_offers_keeping_only_this_time() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        skill_with_script(&f, "keyed", SECRETS, "print(1)\n");
+        let off = || Env {
+            data_writes: false,
+            ..f.env(false)
+        };
+        let o = review_outcome(handle_run(&off(), &f.root, run_args("keyed")).unwrap());
+        approve(&f, &o);
+        let a = approved_of(handle_run(&off(), &f.root, run_args("keyed")).unwrap());
+        assert!(!a.data_writes && a.keep.is_none());
+        let (_, preview) = keep_card(&f, &a);
+        assert!(!preview.run.unwrap().always);
+        let _ = Agent;
+    }
+
+    /// The capability is not in the key: approvals made before it keep working, and turning the
+    /// overlay's write-back on changes no key.
+    #[test]
+    fn the_approval_key_carries_no_capability() {
+        let f = Fixture::new();
+        let dir = ".agents/skills/tool";
+        assert_eq!(
+            run_allow::key(&f.root, dir),
+            crate::plugin_store::sha256_hex(
+                format!("{}\0{dir}", f.root.to_string_lossy()).as_bytes()
+            )[..32]
+                .to_string()
+        );
+    }
+
+    /// A create or update card whose approval trusts the skill's runs says they can change its own
+    /// `references/` and `assets/` where that is on, and not where it is off (the overlay's switch):
+    /// no path records that trust unseen.
+    #[test]
+    fn a_write_card_that_trusts_the_runs_says_they_can_change_the_skills_data() {
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", "", "print('run')\n");
+        let update = |name: &str| {
+            Write::parse(
+                "skill_update",
+                json!({"name": name, "files": "{\"scripts/run.py\": \"print('new')\\n\"}"})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let o = handle_write(&f.env(false), &f.root, update("tool")).unwrap();
+        assert_eq!(o.status, Status::Review);
+        assert!(shown(&f, &o).writes_data, "an update card says it");
+        skill_with_script(&f, "other", "", "print('run')\n");
+        let off = Env {
+            data_writes: false,
+            ..f.env(false)
+        };
+        let o = handle_write(&off, &f.root, update("other")).unwrap();
+        assert!(
+            !shown(&f, &o).writes_data,
+            "no line where write-back is off"
+        );
+        // a skill with secrets is not trusted by its write card: its run card says it instead
+        skill_with_script(&f, "keyed", SECRETS, "print('run')\n");
+        let o = handle_write(&f.env(false), &f.root, update("keyed")).unwrap();
+        assert!(!shown(&f, &o).writes_data);
+    }
+
     /// The trust is what the card showed: every covered file is on it, and a file that changed
     /// between the card and the retry is not approved by it.
     #[test]
@@ -2118,20 +2598,26 @@ mod tests {
         let RunDecision::Approved(a) = decision(&f, Agent, run_args("tool")) else {
             panic!("approved");
         };
-        assert_eq!(a.staged_entry, "run.py");
+        assert_eq!(a.staged_entry, "scripts/run.py");
+        assert_eq!(a.skill_view.as_deref(), Some(".agents/skills/tool"));
         let staged: Vec<(&str, &[u8])> = a
-            .staged_scripts
+            .staged_skill
             .iter()
+            .filter(|(r, _)| r.starts_with("scripts/"))
             .map(|(r, b)| (r.as_str(), b.as_slice()))
             .collect();
         assert_eq!(
             staged,
             vec![
-                ("data.txt", b"a,b\n1,2\n".as_slice()),
-                ("helper.py", b"X = 41\n".as_slice()),
-                ("run.py", b"import helper\nprint(helper.X)\n".as_slice()),
+                ("scripts/data.txt", b"a,b\n1,2\n".as_slice()),
+                ("scripts/helper.py", b"X = 41\n".as_slice()),
+                (
+                    "scripts/run.py",
+                    b"import helper\nprint(helper.X)\n".as_slice()
+                ),
             ]
         );
+        assert_eq!(a.staged_skill[0].0, "SKILL.md");
         // a link anywhere under scripts/ fails the covered read closed: no card, nothing runs
         #[cfg(unix)]
         {
@@ -2167,6 +2653,229 @@ mod tests {
         fs::write(dir.join("__pycache__/run.cpython-314.pyc"), [0xff, 0xfe]).unwrap();
         assert!(handle_run(&f.env(false), &f.root, run_args("tool")).is_ok());
     }
+    /// ADR 2026-12-12 addendum 2026-12-15: a run stages the whole skill folder from the one
+    /// read; data files are listed on the card by path and size with no text; a binary asset is
+    /// staged; the trust does not change when only `references/` changes.
+    #[test]
+    fn a_run_stages_the_skills_data_lists_it_by_size_and_keeps_the_trust() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", "", "print(1)\n");
+        let dir = f.root.join(".agents/skills/tool");
+        fs::create_dir_all(dir.join("references")).unwrap();
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        fs::write(dir.join("references/table.md"), "| a | b |\n").unwrap();
+        fs::write(dir.join("assets/logo.png"), [0x89, 0x50, 0x00, 0xff]).unwrap();
+        let (p, _) = card_of(&f, decision(&f, Agent, run_args("tool")));
+        let table = p
+            .files
+            .iter()
+            .find(|x| x.path == "references/table.md")
+            .unwrap();
+        assert_eq!(table.change, FileChange::Data);
+        assert_eq!((table.text.as_str(), table.size), ("", Some(10)));
+        let logo = p
+            .files
+            .iter()
+            .find(|x| x.path == "assets/logo.png")
+            .unwrap();
+        assert_eq!((logo.change, logo.size), (FileChange::Data, Some(4)));
+        // the script and the covered files are shown as before, data after them
+        assert_eq!(p.files[0].path, "scripts/run.py");
+        assert!(p
+            .files
+            .iter()
+            .all(|x| x.size.is_none() == (x.change != FileChange::Data)));
+        approve(&f, &review_outcome(decision(&f, Agent, run_args("tool"))));
+        let RunDecision::Approved(a) = decision(&f, Agent, run_args("tool")) else {
+            panic!("approved");
+        };
+        let names: Vec<&str> = a.staged_skill.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "SKILL.md",
+                "assets/logo.png",
+                "references/table.md",
+                "scripts/run.py"
+            ]
+        );
+        // a table the skill grows does not ask again: data is not in the trust
+        fs::write(dir.join("references/table.md"), "| a | b |\n| c | d |\n").unwrap();
+        assert!(
+            approved(&f, Agent, run_args("tool")),
+            "no new card for a data change"
+        );
+        let RunDecision::Approved(a) = decision(&f, Agent, run_args("tool")) else {
+            panic!("approved");
+        };
+        let table = a
+            .staged_skill
+            .iter()
+            .find(|(r, _)| r == "references/table.md")
+            .unwrap();
+        assert_eq!(
+            table.1, b"| a | b |\n| c | d |\n",
+            "the run stages what it read now"
+        );
+    }
+
+    /// Review round (2026-12-15): outside `scripts/`, what the vault view hides and code are
+    /// left out, not refused, named on the card and in the run's notes; a visible link still
+    /// refuses before a card and names itself; under `scripts/` a hidden file still refuses.
+    #[test]
+    fn what_the_vault_hides_outside_scripts_is_left_out_and_a_visible_link_still_refuses() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", "", "print(1)\n");
+        let dir = f.root.join(".agents/skills/tool");
+        fs::create_dir_all(dir.join(".git/objects")).unwrap();
+        for i in 0..=250 {
+            fs::write(dir.join(format!(".git/objects/o{i}")), "x").unwrap();
+        }
+        fs::create_dir_all(dir.join("references")).unwrap();
+        fs::write(dir.join("references/password-policy.md"), "x").unwrap();
+        fs::write(dir.join("references/x.py"), "print('unseen')").unwrap();
+        fs::write(dir.join("references/table.md"), "t").unwrap();
+        let (p, _) = card_of(&f, decision(&f, Agent, run_args("tool")));
+        let left: Vec<&str> = p
+            .files
+            .iter()
+            .filter(|x| x.change == FileChange::LeftOut)
+            .map(|x| x.path.as_str())
+            .collect();
+        assert_eq!(
+            left,
+            [".git", "references/password-policy.md", "references/x.py"]
+        );
+        approve(&f, &review_outcome(decision(&f, Agent, run_args("tool"))));
+        let RunDecision::Approved(a) = decision(&f, Agent, run_args("tool")) else {
+            panic!("approved");
+        };
+        let names: Vec<&str> = a.staged_skill.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(names, ["SKILL.md", "references/table.md", "scripts/run.py"]);
+        assert_eq!(a.notes.len(), 1, "{:?}", a.notes);
+        let note = &a.notes[0];
+        assert!(
+            note.contains("`.git`") && note.contains("(hidden, ignored or secret)"),
+            "{note}"
+        );
+        assert!(
+            note.contains("`references/x.py` (code belongs under scripts/)"),
+            "{note}"
+        );
+        let refused = |f: &Fixture| {
+            handle_run(&f.env(false), &f.root, run_args("tool"))
+                .map(|_| ())
+                .unwrap_err()
+        };
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc/hosts", dir.join("references/hosts")).unwrap();
+            let e = refused(&f);
+            assert!(e.contains("references/hosts is a link"), "{e}");
+            fs::remove_file(dir.join("references/hosts")).unwrap();
+        }
+        fs::write(dir.join("scripts/.hidden"), "x").unwrap();
+        assert!(refused(&f).contains("hidden or secret-named"));
+    }
+
+    /// Data changed between a card and the call that waited on it is not what the card listed:
+    /// the data's digest is in the run's, so it is a new card (trust aside).
+    #[test]
+    fn data_changed_after_the_card_asks_again_for_the_waiting_call() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", SECRETS, "print(1)\n");
+        let dir = f.root.join(".agents/skills/tool");
+        fs::create_dir_all(dir.join("references")).unwrap();
+        fs::write(dir.join("references/table.md"), "a").unwrap();
+        let o = review_outcome(decision(&f, Agent, run_args("tool")));
+        assert!(!answer_card(&f, &o, false, &dialog(true)), "this run only");
+        fs::write(dir.join("references/table.md"), "ab").unwrap();
+        let owner = Env {
+            owner: true,
+            ..f.env(false)
+        };
+        assert!(matches!(
+            handle_run(&owner, &f.root, run_args("tool")).unwrap(),
+            RunDecision::Review(_)
+        ));
+    }
+
+    /// A vault or project skill sees its folder at its vault path; a global one has none.
+    #[test]
+    fn a_vault_or_project_skill_has_a_vault_path_and_a_global_one_none() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        fs::create_dir_all(f.root.join("P")).unwrap();
+        crate::agent::project::make(&f.root, "P", false, 1).unwrap();
+        let skill_in = |base: &Path, name: &str| {
+            let d = base.join(".agents/skills").join(name);
+            fs::create_dir_all(d.join("scripts")).unwrap();
+            fs::write(
+                d.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: Does a thing. Use when asked.\n---\n"),
+            )
+            .unwrap();
+            fs::write(d.join("scripts/run.py"), "print(1)\n").unwrap();
+        };
+        skill_in(&f.root.join("P"), "proj");
+        skill_in(f.home.path(), "glob");
+        for (name, want) in [("proj", Some("P/.agents/skills/proj")), ("glob", None)] {
+            approve(&f, &review_outcome(decision(&f, Agent, run_args(name))));
+            let RunDecision::Approved(a) = decision(&f, Agent, run_args(name)) else {
+                panic!("{name} approved");
+            };
+            assert_eq!(a.skill_view.as_deref(), want, "{name}");
+        }
+    }
+
+    /// Review round, decided: `files=` naming the running skill's own folder is dropped with a
+    /// note, before the digest; another skill's folder, or `.agents/skills` itself, still refuses.
+    #[test]
+    fn files_naming_the_skills_own_folder_are_dropped_with_a_note() {
+        use crate::ipc::ToolRoute::Agent;
+        let f = Fixture::new();
+        skill_with_script(&f, "tool", "", "print(1)\n");
+        skill_with_script(&f, "other", "", "print(2)\n");
+        for s in ["tool", "other"] {
+            fs::create_dir_all(f.root.join(format!(".agents/skills/{s}/references"))).unwrap();
+        }
+        fs::write(f.root.join("in.csv"), "1\n").unwrap();
+        let mut args = run_args("tool");
+        args.files = vec![
+            "./.agents/skills/tool/references/".into(),
+            ".agents/skills/tool".into(),
+            "in.csv".into(),
+        ];
+        approve(&f, &review_outcome(decision(&f, Agent, args.clone())));
+        let RunDecision::Approved(a) = decision(&f, Agent, args.clone()) else {
+            panic!("approved");
+        };
+        assert_eq!(a.files, ["in.csv"]);
+        assert_eq!(
+            a.staged,
+            crate::pysandbox::inputs_digest(&f.root, &["in.csv".to_string()]).unwrap()
+        );
+        assert!(a.notes[0].starts_with("files= dropped"), "{:?}", a.notes);
+        for bad in [
+            ".agents/skills/other/references",
+            ".agents/skills",
+            ".agents/skills/toolbox",
+        ] {
+            let mut args = run_args("tool");
+            args.files = vec![bad.into()];
+            let e = handle_run(&f.env(false), &f.root, args)
+                .map(|_| ())
+                .unwrap_err();
+            assert!(
+                e.contains("not shared with scripts") || e.contains("no such file"),
+                "{bad}: {e}"
+            );
+        }
+    }
+
     #[test]
     fn a_skill_with_secrets_names_them_and_offers_the_chat_and_the_project_on_every_route() {
         use super::super::trust::CardReason;
@@ -2946,6 +3655,12 @@ mod tests {
             f.chat_held
                 .borrow_mut()
                 .insert(g.key.clone(), g.run.clone());
+        }
+        // a keep's yes for this chat: the flag on the held allowance, as the session sets it
+        if let Some(k) = &answered.chat_keep {
+            if let Some(r) = f.chat_held.borrow_mut().get_mut(&k.key) {
+                r.add_data_writes(&k.approving.run);
+            }
         }
         answered
     }

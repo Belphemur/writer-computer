@@ -7,13 +7,13 @@
 /// Bump when any bundled file changes (`tests::bundle_fingerprint_is_current`
 /// tells you the new fingerprint). The version orders installs: a vault whose
 /// installed version is newer than this binary's is left alone.
-pub const BUNDLE_VERSION: u32 = 69;
+pub const BUNDLE_VERSION: u32 = 70;
 
 /// SHA-256 over every bundled file (see `mod.rs::bundle_fingerprint`). It exists
 /// only to make a forgotten `BUNDLE_VERSION` bump a failing test.
 #[cfg(test)]
 pub const BUNDLE_FINGERPRINT: &str =
-    "6161be005df14ddfb33ea175e74287e591307a2f4ffea20c91df0056937e2258";
+    "56d3ba97d0f6df2a141eb6513b2cd0707926667d070cc9ea639e798ef09af5fe";
 
 pub struct BundledFile {
     /// Path inside the skill directory, forward slashes.

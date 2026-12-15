@@ -33,6 +33,7 @@ mod guidance;
 pub(crate) mod ipc;
 #[cfg(not(test))]
 mod ipc;
+mod keep;
 mod manifests;
 mod outcome;
 mod review;

@@ -142,7 +142,7 @@ fn refused(e: String) -> IpcError {
 #[allow(clippy::too_many_arguments)] // the run's flat context, one line each
 fn with_env<T>(
     app: &App,
-    layered: bool,
+    layer: crate::pysandbox::Layer,
     chat: &str,
     project: &Path,
     handle: &dyn ChatHandle,
@@ -167,7 +167,8 @@ fn with_env<T>(
         chat_run: &|key| handle.skill_chat_allowance(key),
         owner,
         auto,
-        layered,
+        layered: layer != crate::pysandbox::Layer::Mounts,
+        data_writes: layer.writes_skill_data(),
         now: Instant::now(),
     };
     Ok(f(&env))
@@ -179,7 +180,7 @@ fn args_of(call: &Call, allowed: &[&str]) -> Result<Map<String, Value>, IpcError
 }
 
 /// How a wait on a review card came out.
-enum Reviewed {
+pub(super) enum Reviewed {
     /// Approved: the ticket is in place, the call goes again and does it.
     Approved,
     /// The call's own answer (a denial, a stop, the chat's end).
@@ -201,27 +202,36 @@ async fn wait_for_review(
     tool_call: Option<String>,
 ) -> Reviewed {
     let chat = handle.id();
-    wait_on_card(handle, review_id, command, tool_call, || {
-        review::global()
-            .get(review_id, root, Some(&chat), Instant::now())
-            .is_ok()
-    })
+    wait_on_card(
+        handle,
+        review_id,
+        command,
+        tool_call,
+        || {
+            review::global()
+                .get(review_id, root, Some(&chat), Instant::now())
+                .is_ok()
+        },
+        None,
+    )
     .await
 }
 
 /// [`wait_for_review`] with the look at the review store as a parameter. The wait is registered
 /// first, then the card is looked at; an answer that lands in between is already in the waiter, so
-/// it is taken here (a zero wait reads it) and never lost.
-async fn wait_on_card(
+/// it is taken here (a zero wait reads it) and never lost. `cap`: a shorter bound than the chat's
+/// [`crate::ipc::CARD_WAIT`] (a card asked late in a call, "Keep these changes?").
+pub(super) async fn wait_on_card(
     handle: &Arc<dyn ChatHandle>,
     review_id: &str,
     command: &str,
     tool_call: Option<String>,
     still_open: impl FnOnce() -> bool,
+    cap: Option<Duration>,
 ) -> Reviewed {
     let waiter = handle.wait_card(review_id, command, tool_call);
     let limit = if still_open() {
-        handle.card_wait()
+        cap.map_or(handle.card_wait(), |c| c.min(handle.card_wait()))
     } else {
         // answered before the wait was registered (the answer went out as a note), or in between
         // (it is in the waiter): either way nothing is left to wait for
@@ -323,10 +333,10 @@ fn write(call: &Call, handle: &Arc<dyn ChatHandle>, owner: bool) -> Result<Outco
     let chat = handle.id();
     let project = handle.project();
     let app = running()?;
-    let layered = crate::pysandbox::app_run::layered(call.host.as_ref(), &root);
+    let layer = crate::pysandbox::app_run::layer(call.host.as_ref(), &root);
     with_env(
         &app,
-        layered,
+        layer,
         &chat,
         &project,
         handle.as_ref(),
@@ -398,16 +408,14 @@ pub(crate) async fn run_checked(
             }
             other => other?,
         };
+        let via_card = matches!(decided, RunDecision::Review(_));
         if let RunDecision::Review(outcome) = &decided {
             if let Some(id) = review_of(outcome).map(str::to_string) {
                 match wait_for_review(&handle, &root, &id, &outcome.tool, tool_call.clone()).await {
                     Reviewed::Approved => {
                         // the ticket is minted; a run that would not finish inside the shell's
                         // limit goes on after this call, and the agent hears its output
-                        if !budget.covers(app_run::worst_case(
-                            Duration::from_secs(crate::pysandbox::DEFAULT_TIMEOUT_SECS),
-                            false,
-                        )) {
+                        if !leaves_room(budget.left(), false) {
                             let (host, root, project, run) =
                                 (host.clone(), root.clone(), project.clone(), run.clone());
                             let (app, chat) = (Arc::clone(&app), Arc::clone(&handle));
@@ -441,9 +449,31 @@ pub(crate) async fn run_checked(
         match decided {
             RunDecision::Review(o) => Ok(json!({ "outcome": *o })),
             RunDecision::Approved(approved) => {
+                // a run approved with no card that may ask "Keep these changes?" needs room for
+                // that card too: without it, it runs after this call and the agent hears it
+                if !via_card && !leaves_room(budget.left(), may_ask_keep(&approved)) {
+                    let (host, root, project, run) =
+                        (host.clone(), root.clone(), project.clone(), run.clone());
+                    let (app, chat) = (Arc::clone(&app), Arc::clone(&handle));
+                    crate::ipc::finish_later(&handle, None, || {}, move || {
+                        late_run_text(host, app, root, project, run, chat)
+                    });
+                    return Ok(said(
+                        true,
+                        "This run would not leave time in this call to ask the user about its data changes, so it runs now in Writer and you get its output in a message: do not call again.",
+                    ));
+                }
                 // from here the run is going on: a caller that ends now loses its output
                 late = Some(crate::ipc::LateRun::for_chat(&handle));
-                execute(host, root.clone(), project.clone(), *approved, Some(handle.clone())).await
+                execute(
+                    host,
+                    root.clone(),
+                    project.clone(),
+                    *approved,
+                    Some(handle.clone()),
+                    budget.left().map(|left| Instant::now() + left),
+                )
+                .await
             }
         }
     }
@@ -452,6 +482,26 @@ pub(crate) async fn run_checked(
         guard.disarm();
     }
     outcome
+}
+
+/// How long a skill's run may take: the one timeout its request is given and its room is judged on.
+const SKILL_RUN_TIMEOUT: Duration = Duration::from_secs(crate::pysandbox::DEFAULT_TIMEOUT_SECS);
+
+/// Can an approved run go inside what its call has `left` (`None`: no limit): the run's worst
+/// case, plus the floor of a "Keep these changes?" card when it may ask one (`may_ask`).
+fn leaves_room(left: Option<Duration>, may_ask: bool) -> bool {
+    let need = app_run::worst_case(SKILL_RUN_TIMEOUT, false)
+        + if may_ask {
+            super::keep::KEEP_FLOOR
+        } else {
+            Duration::ZERO
+        };
+    left.is_none_or(|l| l >= need)
+}
+
+/// May this run ask "Keep these changes?": a vault or project skill whose approval holds no yes.
+fn may_ask_keep(approved: &Approved) -> bool {
+    approved.skill_view.is_some() && !approved.data_writes
 }
 
 /// The skill's check for a run, off the async threads: approved (a ticket or an allowance
@@ -467,10 +517,10 @@ async fn decide_run(
     owner: bool,
 ) -> Result<RunDecision, IpcError> {
     off_thread(move || {
-        let layered = crate::pysandbox::app_run::layered(host.as_ref(), &root);
+        let layer = crate::pysandbox::app_run::layer(host.as_ref(), &root);
         with_env(
             &app,
-            layered,
+            layer,
             &handle.id(),
             &project,
             handle.as_ref(),
@@ -494,7 +544,10 @@ async fn late_run_text(
 ) -> String {
     let skill = run.skill.clone();
     let ran = match decide_run(host.clone(), app, root.clone(), project.clone(), run, handle.clone(), true).await {
-        Ok(RunDecision::Approved(approved)) => execute(&host, root, project, *approved, Some(handle)).await,
+        // nobody waits on this call: the card waits its own bound
+        Ok(RunDecision::Approved(approved)) => {
+            execute(&host, root, project, *approved, Some(handle), None).await
+        }
         Ok(RunDecision::Review(_)) => {
             return format!(
                 "The user approved the run of `{skill}` but it changed and needs a new review: call skill_run again."
@@ -545,12 +598,16 @@ async fn execute(
     project: PathBuf,
     approved: Approved,
     chat: Option<Arc<dyn crate::ipc::ChatHandle>>,
+    deadline: Option<Instant>,
 ) -> Result<Value, IpcError> {
+    let data = super::keep::DataAsk::of(&approved, &root, deadline);
     let request = crate::pysandbox::Request {
-        // the whole staged `scripts/` tree from the one covered read (ADR 2026-12-12-...):
-        // the entry executes itself, so sibling imports resolve in the sandbox
-        staged_scripts: approved.staged_scripts.clone(),
-        staged_entry: (!approved.staged_scripts.is_empty()).then(|| approved.staged_entry.clone()),
+        // the whole staged skill folder from the one read (ADR 2026-12-12-..., addendum
+        // 2026-12-15): the entry executes itself, so sibling imports resolve in the sandbox and
+        // the skill's data is beside it, also at its vault path
+        staged_skill: approved.staged_skill.clone(),
+        staged_entry: (!approved.staged_skill.is_empty()).then(|| approved.staged_entry.clone()),
+        skill_view: approved.skill_view.clone(),
         code: approved.code.clone(),
         dependencies: String::new(),
         files: approved.files.clone(),
@@ -568,7 +625,7 @@ async fn execute(
         allowed: Default::default(),
         args: approved.args.clone(),
         staged_digest: Some(approved.staged.clone()),
-        timeout: Duration::from_secs(crate::pysandbox::DEFAULT_TIMEOUT_SECS),
+        timeout: SKILL_RUN_TIMEOUT,
         secrets: approved.secrets.clone(),
         // the skill's vault lines that were ignored, only to say so in the answer
         ignored_vault_lines: approved.ignored_vault_lines.clone(),
@@ -587,6 +644,8 @@ async fn execute(
                 host: host.clone(),
                 project,
                 chat,
+                data,
+                rt: tokio::runtime::Handle::current(),
             }) as Box<dyn Approver + Send>
         });
     let report = app_run::run_in_app(
@@ -600,6 +659,10 @@ async fn execute(
         },
     )
     .await?;
+    // what the call itself left out (a `files=` entry, files of the skill's folder): said after
+    // the run's own notes
+    let mut report = report;
+    report.notes.extend(approved.notes.iter().cloned());
     log::info!(
         "skill run finished: secrets={}, folders={}, online={}",
         approved.secrets.len(),
@@ -622,6 +685,11 @@ struct SkillApprover {
     project: PathBuf,
     /// The chat that asked: it keeps the pre-images of the vault files the run writes.
     chat: Option<Arc<dyn crate::ipc::ChatHandle>>,
+    /// What "Keep these changes?" needs, and whether the run's approval already holds the yes.
+    data: super::keep::DataAsk,
+    /// The runtime the call runs on: the run itself is on a blocking thread, which waits here on
+    /// the card's answer.
+    rt: tokio::runtime::Handle,
 }
 
 impl Approver for SkillApprover {
@@ -641,6 +709,22 @@ impl Approver for SkillApprover {
 
     fn records_changes(&self) -> bool {
         self.chat.is_some()
+    }
+
+    fn keep_skill_data(
+        &self,
+        changes: &[crate::pysandbox::secrets::DataChange],
+    ) -> crate::pysandbox::secrets::KeepData {
+        if self.data.granted {
+            return crate::pysandbox::secrets::KeepData::Kept;
+        }
+        let Some(chat) = &self.chat else {
+            return crate::pysandbox::secrets::KeepData::Discarded(
+                crate::pysandbox::secrets::NOBODY_TO_ASK.into(),
+            );
+        };
+        self.rt
+            .block_on(super::keep::ask(chat, &self.data, changes))
     }
 }
 
@@ -894,6 +978,7 @@ pub(crate) mod tests {
                         .unwrap();
                     false
                 },
+                None,
             ));
             assert!(matches!(got, Reviewed::Approved));
             // answered before the wait was registered (the answer was a note): nothing to wait for,
@@ -905,6 +990,7 @@ pub(crate) mod tests {
                 "skill_update",
                 None,
                 || false,
+                None,
             ));
             assert!(matches!(got, Reviewed::Pending(_)));
             assert!(started.elapsed() < Duration::from_secs(5));
@@ -981,6 +1067,142 @@ pub(crate) mod tests {
                 assert!(start.elapsed().as_secs() < 20, "the agent was not told");
                 std::thread::sleep(Duration::from_millis(5));
             }
+        }
+
+        // ---- "Keep these changes?", asked in the run's own call ------------------------------
+
+        /// A run that may ask needs the card's floor on top of its own worst case: with less left
+        /// it takes the late path (it runs after the call, the agent hears it).
+        #[test]
+        fn a_run_that_may_ask_to_keep_its_data_needs_room_for_the_card() {
+            let run = app_run::worst_case(SKILL_RUN_TIMEOUT, false);
+            let floor = crate::features::skills::keep::KEEP_FLOOR;
+            assert!(leaves_room(None, true));
+            assert!(leaves_room(Some(run), false));
+            assert!(!leaves_room(Some(run), true));
+            assert!(leaves_room(Some(run + floor), true));
+            assert!(!leaves_room(
+                Some(run + floor - Duration::from_millis(1)),
+                true
+            ));
+            // the shell route's whole budget leaves room at the start
+            let shell = crate::ipc::Budget::start(Some(crate::ipc::card_wait::SHELL_TOOL_LIMIT));
+            assert!(leaves_room(shell.left(), true));
+        }
+
+        fn keep_ask(h: &WaitHost, granted: bool) -> crate::features::skills::keep::DataAsk {
+            crate::features::skills::keep::DataAsk {
+                granted,
+                root: h.vault.clone(),
+                name: "s".into(),
+                place: "vault".into(),
+                folder: ".agents/skills/s".into(),
+                keep: None,
+                nonce: "n1".into(),
+                deadline: None,
+            }
+        }
+
+        fn keep_in_thread(
+            h: &Arc<WaitHost>,
+            ask: crate::features::skills::keep::DataAsk,
+        ) -> std::thread::JoinHandle<crate::pysandbox::secrets::KeepData> {
+            let handle: Arc<dyn ChatHandle> = h.chat.clone();
+            std::thread::spawn(move || {
+                let changes = [crate::pysandbox::secrets::DataChange {
+                    path: ".agents/skills/s/references/t.md".into(),
+                    kind: crate::pysandbox::writeback::Kind::Modified,
+                    size: 3,
+                }];
+                tauri::async_runtime::block_on(crate::features::skills::keep::ask(
+                    &handle, &ask, &changes,
+                ))
+            })
+        }
+
+        #[test]
+        fn keep_these_changes_waits_in_the_call_and_its_answer_is_the_result() {
+            use crate::pysandbox::secrets::KeepData;
+            // held by the run's approval: kept, no card
+            let (_d, h) = fixture(30_000);
+            assert_eq!(
+                keep_in_thread(&h, keep_ask(&h, true)).join().unwrap(),
+                KeepData::Kept
+            );
+            assert!(h.chat.waited.lock().unwrap().is_empty());
+            // a yes: kept, its ticket spent
+            let call = keep_in_thread(&h, keep_ask(&h, false));
+            let id = waiting_id(&h);
+            assert_eq!(
+                review::global()
+                    .get(&id, &h.vault, Some("chat-w"), Instant::now())
+                    .unwrap()
+                    .kind,
+                "keep"
+            );
+            answer(&h, &id, true, CardAnswer::Approved);
+            assert_eq!(call.join().unwrap(), KeepData::Kept);
+            // a no: not kept, and why
+            h.chat.waited.lock().unwrap().clear();
+            let call = keep_in_thread(&h, keep_ask(&h, false));
+            let id = waiting_id(&h);
+            answer(
+                &h,
+                &id,
+                false,
+                CardAnswer::Said {
+                    text: "Refused by the user.".into(),
+                    ok: false,
+                },
+            );
+            assert_eq!(
+                call.join().unwrap(),
+                KeepData::Discarded(crate::features::skills::keep::SAID_NO.into())
+            );
+            // the chat ended while it waited
+            h.chat.waited.lock().unwrap().clear();
+            let call = keep_in_thread(&h, keep_ask(&h, false));
+            waiting_id(&h);
+            for tx in h.chat.signals.lock().unwrap().drain(..) {
+                let _ = tx.send(CardAnswer::Said {
+                    text: crate::ipc::CHAT_ENDED_TEXT.into(),
+                    ok: false,
+                });
+            }
+            assert_eq!(
+                call.join().unwrap(),
+                KeepData::Discarded(crate::features::skills::keep::CHAT_ENDED.into())
+            );
+        }
+
+        #[test]
+        fn keep_these_changes_unanswered_in_time_is_taken_back_and_not_kept() {
+            use crate::pysandbox::secrets::KeepData;
+            // the chat's bound
+            let (_d, h) = fixture(50);
+            let got = keep_in_thread(&h, keep_ask(&h, false)).join().unwrap();
+            assert_eq!(
+                got,
+                KeepData::Discarded(crate::features::skills::keep::NO_ANSWER.into())
+            );
+            let id = h.chat.waited.lock().unwrap()[0].clone();
+            assert_eq!(
+                review::global().get(&id, &h.vault, Some("chat-w"), Instant::now()),
+                Err(review::ReviewError::NotKept),
+                "a late answer finds the card settled: not kept, no answer in time"
+            );
+            // the call's own deadline, shorter than the chat's bound
+            let (_d, h) = fixture(30_000);
+            let started = Instant::now();
+            let ask = crate::features::skills::keep::DataAsk {
+                deadline: Some(Instant::now() + Duration::from_millis(50)),
+                ..keep_ask(&h, false)
+            };
+            assert_eq!(
+                keep_in_thread(&h, ask).join().unwrap(),
+                KeepData::Discarded(crate::features::skills::keep::NO_ANSWER.into())
+            );
+            assert!(started.elapsed() < Duration::from_secs(5));
         }
 
         #[test]
@@ -1393,8 +1615,10 @@ pub(crate) mod tests {
                 },
                 sockets: vec![],
                 code: code.into(),
-                staged_scripts: Vec::new(),
+                staged_skill: Vec::new(),
                 staged_entry: String::new(),
+                skill_view: None,
+                notes: Vec::new(),
                 args: vec![],
                 files: vec![],
                 staged: String::new(),
@@ -1402,6 +1626,8 @@ pub(crate) mod tests {
                 folders: Vec::new(),
                 online,
                 ignored_vault_lines: Vec::new(),
+                data_writes: false,
+                keep: None,
             }
         }
 
@@ -1416,7 +1642,14 @@ pub(crate) mod tests {
             }
             let host: Arc<dyn Host> = h.clone();
             let root = h.vault.clone();
-            tauri::async_runtime::block_on(execute(&host, root, PathBuf::from("/vault"), a, None))
+            tauri::async_runtime::block_on(execute(
+                &host,
+                root,
+                PathBuf::from("/vault"),
+                a,
+                None,
+                None,
+            ))
         }
 
         #[test]
@@ -1482,6 +1715,7 @@ pub(crate) mod tests {
                             a.staged = digest_of(&h, &[]);
                             a
                         },
+                        None,
                         None,
                     ),
                 )

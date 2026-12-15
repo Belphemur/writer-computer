@@ -7,6 +7,7 @@ import { revealInFileManager } from "@/lib/tauri";
 import { SettingRows } from "@/components/settings-panel/setting-rows";
 import { SETTINGS_SCHEMA } from "@/lib/settings-schema";
 import { callAgent, type ImportReport, type MemoryFolder, type MemoryOverview } from "./ipc";
+import { formatBytes } from "@/lib/byte-size";
 
 // Settings > Agent > Memory (ADR "Keep agent memory in the vault ..."): the `agent.memory` mode,
 // where the memory lives, the files in it (open as a normal note tab, delete), "Forget all" and
@@ -20,10 +21,6 @@ const SMALL =
   "shrink-0 rounded-md px-2 py-1 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--item-hover-bg)] hover:text-[var(--text-primary)] disabled:opacity-50";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
-
-function size(bytes: number): string {
-  return bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
-}
 
 /** The overview of the vault and (with `projectPath`) the project, reloaded on demand. */
 function useMemoryOverview(projectPath: string | null) {
@@ -133,7 +130,9 @@ function FolderCard({
               <span className="min-w-0 flex-1 truncate text-[13px] text-[var(--text-primary)]">
                 {f.name}
               </span>
-              <span className="shrink-0 text-[12px] text-[var(--text-muted)]">{size(f.bytes)}</span>
+              <span className="shrink-0 text-[12px] text-[var(--text-muted)]">
+                {formatBytes(f.bytes)}
+              </span>
               <button
                 type="button"
                 className={SMALL}

@@ -3,6 +3,7 @@
 // the badges and the one line each finding becomes. No rule of the format is here: findings come
 // from the Rust validator (`skills_spec.rs`), and this file only decides how they look.
 import type { Finding, Inventory, SkillRow } from "../ipc";
+import { DATA_WRITES_LINE } from "./allow-notes";
 
 export type Scope = "all" | "vault" | "global";
 
@@ -120,6 +121,8 @@ export function issues(row: SkillRow): Issue[] {
   }
   // a native copy of its name is refused at launch, and the name with it
   if (s.heldBack) out.push({ tone: "error", text: `Not loaded: ${s.heldBack}` });
+  // switching it on trusts runs that can change its own data: said as its cards say it
+  if (row.writesData) out.push({ tone: "hint", text: DATA_WRITES_LINE });
   const twin = s.alsoInClaude;
   if (twin) {
     out.push({

@@ -19,6 +19,7 @@ import {
 } from "../ipc";
 import { KEYS } from "../lib/settings";
 import { useSpellStore } from "../lib/spell-store";
+import { formatBytes } from "@/lib/byte-size";
 
 const CARD =
   "overflow-hidden rounded-2xl border border-[var(--line-subtler)] bg-[var(--surface-card)]";
@@ -36,10 +37,6 @@ const PRIMARY = [
   KEYS.defaultLanguage,
   KEYS.folderLanguages,
 ] as string[];
-
-function megabytes(bytes: number): string {
-  return `${Math.max(0.1, bytes / (1024 * 1024)).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} MB`;
-}
 
 const ADD_LABEL = "Add language...";
 
@@ -75,7 +72,7 @@ function Languages() {
 
   const installed = (list ?? []).filter((d) => d.installed);
   const available = (list ?? []).filter((d) => !d.installed);
-  const label = (d: DictionaryInfo) => `${d.name} (${d.id}), ${megabytes(d.bytes)}`;
+  const label = (d: DictionaryInfo) => `${d.name} (${d.id}), ${formatBytes(d.bytes)}`;
   const chosen = available.find((d) => label(d) === pick);
 
   return (

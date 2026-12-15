@@ -21,6 +21,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "atomic write: a temp file next to the target",
     ),
     (
+        "pysandbox/skill.rs",
+        1,
+        "a run's staged skill folder, moved out of the run's reach into its layers folder",
+    ),
+    (
         "pysandbox/layer.rs",
         1,
         "a run's own clone of the vault moves out of the run's folder; no vault note is renamed",

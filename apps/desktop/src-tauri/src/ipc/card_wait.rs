@@ -139,6 +139,12 @@ impl Budget {
         self.covers_after(self.started.elapsed(), work)
     }
 
+    /// What the call has left before its limit, with the margin; `None` for a call with none.
+    pub fn left(&self) -> Option<Duration> {
+        self.limit
+            .map(|limit| limit.saturating_sub(self.started.elapsed() + BUDGET_MARGIN))
+    }
+
     fn covers_after(&self, elapsed: Duration, work: Duration) -> bool {
         self.limit
             .is_none_or(|limit| elapsed + work + BUDGET_MARGIN <= limit)

@@ -117,6 +117,9 @@ struct Rules<'a> {
     anywhere: &'a [&'a str],
     /// Vault-relative prefixes refused, any case (`.writer/git`).
     prefixes: &'a [&'a str],
+    /// The prefixes also match below any folder (a project's `.agents/skills`), not only from the
+    /// vault root.
+    nested: bool,
     /// Refuse a path that goes through a symlink, the last component included (git never writes
     /// beyond a link either), instead of following one that stays inside the vault.
     no_links: bool,
@@ -134,14 +137,18 @@ impl Rules<'_> {
                 return Some((*name).to_string());
             }
         }
-        self.prefixes.iter().find_map(|prefix| {
-            let want: Vec<&str> = prefix.split('/').collect();
-            (parts.len() >= want.len()
-                && want
-                    .iter()
-                    .zip(parts)
-                    .all(|(w, p)| w.eq_ignore_ascii_case(p)))
-            .then(|| (*prefix).to_string())
+        let starts = if self.nested { parts.len() } else { 1 };
+        (0..starts).find_map(|i| {
+            let parts = &parts[i..];
+            self.prefixes.iter().find_map(|prefix| {
+                let want: Vec<&str> = prefix.split('/').collect();
+                (parts.len() >= want.len()
+                    && want
+                        .iter()
+                        .zip(parts)
+                        .all(|(w, p)| w.eq_ignore_ascii_case(p)))
+                .then(|| (*prefix).to_string())
+            })
         })
     }
 }
@@ -223,6 +230,7 @@ pub fn confine(root: &Path, input: &str) -> Result<Confined, VaultOpError> {
             anywhere: &PROTECTED,
             prefixes: &[],
             no_links: false,
+            nested: false,
         },
     )
 }
@@ -250,6 +258,7 @@ pub fn confine_unprotected(root: &Path, input: &str) -> Result<Confined, VaultOp
             anywhere: &[],
             prefixes: &[],
             no_links: false,
+            nested: false,
         },
     )
 }
@@ -263,6 +272,25 @@ pub fn confine_with(
     input: &str,
     protected: &[&str],
 ) -> Result<Confined, VaultOpError> {
+    confine_protected(root, input, protected, false)
+}
+
+/// [`confine_with`] where `protected` also matches below any folder (`Projects/p/.agents/skills`):
+/// the rule of a script's view of the vault and of its copy-back.
+pub fn confine_with_nested(
+    root: &Path,
+    input: &str,
+    protected: &[&str],
+) -> Result<Confined, VaultOpError> {
+    confine_protected(root, input, protected, true)
+}
+
+fn confine_protected(
+    root: &Path,
+    input: &str,
+    protected: &[&str],
+    nested: bool,
+) -> Result<Confined, VaultOpError> {
     if Path::new(input.trim()).is_absolute() {
         return Err(VaultOpError::Invalid(format!(
             "{input} must be relative to the vault"
@@ -275,12 +303,22 @@ pub fn confine_with(
             anywhere: &[],
             prefixes: protected,
             no_links: true,
+            nested,
         },
     )
 }
 
 /// The lexical check of [`confine_with`] (no disk access): a path a tree may hold for this vault.
 pub fn rel_allowed(rel: &str, protected: &[&str]) -> bool {
+    rel_allowed_by(rel, protected, false)
+}
+
+/// The lexical check of [`confine_with_nested`].
+pub fn rel_allowed_nested(rel: &str, protected: &[&str]) -> bool {
+    rel_allowed_by(rel, protected, true)
+}
+
+fn rel_allowed_by(rel: &str, protected: &[&str], nested: bool) -> bool {
     let p = Path::new(rel);
     !rel.trim().is_empty()
         && !p.is_absolute()
@@ -289,6 +327,7 @@ pub fn rel_allowed(rel: &str, protected: &[&str]) -> bool {
                 anywhere: &[],
                 prefixes: protected,
                 no_links: true,
+                nested,
             }
             .refusal(&parts)
             .is_none()
@@ -556,6 +595,15 @@ mod tests {
         }
         // the lexical check alone cannot see links; the disk check does
         assert!(rel_allowed("Shared/a.md", &[]));
+        // nested: the prefixes match below any folder too, any case
+        let agents = [".agents/skills", ".claude"];
+        assert!(rel_allowed("P/.agents/skills/x/SKILL.md", &agents));
+        assert!(!rel_allowed_nested("P/.agents/skills/x/SKILL.md", &agents));
+        assert!(!rel_allowed_nested("a/b/.Claude/skills/y", &agents));
+        assert!(!rel_allowed_nested(".agents/skills", &agents));
+        assert!(rel_allowed_nested("P/.agents/notes.md", &agents));
+        assert!(rel_allowed_nested("P/skills/.agents", &agents));
+        assert!(confine_with_nested(&r, "P/.agents/skills/x/a.md", &agents).is_err());
     }
 
     #[test]

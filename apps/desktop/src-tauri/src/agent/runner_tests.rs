@@ -5579,6 +5579,7 @@ fn a_skills_chat_allowance_is_held_by_this_chat_only_and_ends_with_stop_or_the_c
         folder: ".agents/skills/jira-api".into(),
         secrets: vec!["JIRA_API_TOKEN".into()],
         folders: vec!["~/.aws".into()],
+        data_writes: false,
     };
     assert!(session.skill_chat_allowance("k").is_none());
     assert!(session.allow_skill_for_chat("k", &record("h1")));

@@ -11,6 +11,7 @@
 //! vault and the skill's folder, so no path is in a log or a key.
 
 use crate::plugin_secrets::{PluginSecrets, SkillRun};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// What a card's remembered approval records for a skill.
@@ -53,12 +54,34 @@ pub struct Allowance {
 }
 
 /// What the callers know of the allowances: the keychain's (`PluginSecrets`), or a fake.
+/// Where the remembered approval a run went on is held: the chat's allowance or the keychain's
+/// entry ("this project"). A yes on "Keep these changes?" is offered, and recorded, there only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum Origin {
+    Chat,
+    Project,
+}
+
+/// The remembered approval a run went on, and where it is held: picked once (`write::standing`,
+/// or the trust entry of a skill without secrets), never read again by key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Approving {
+    pub run: SkillRun,
+    pub origin: Origin,
+}
+
 pub trait Allowances: Send + Sync {
     /// Is the skill at `key` allowed for good with exactly this hash? A store that cannot be read
     /// allows nothing.
     fn allowed(&self, key: &str, hash: &str) -> bool;
     /// Allows a skill, replacing its earlier entry.
     fn allow(&self, grant: &Grant) -> Result<(), String>;
+    /// A yes on "Keep these changes?" for this project: sets `data_writes` on the entry at `key`
+    /// only if it is still `approving` (`SkillRun::add_data_writes`); never inserts one. `false`:
+    /// the entry changed or went meanwhile, nothing was written.
+    fn set_data_writes(&self, key: &str, approving: &SkillRun) -> Result<bool, String>;
     /// The entries of the vault at `root`, one whose skill folder is gone included
     /// ([`Allowance::missing`]).
     fn list(&self, root: &Path) -> Result<Vec<Allowance>, String>;
@@ -102,6 +125,14 @@ pub fn key(vault: &Path, folder: &str) -> String {
     digest(&format!("{}\0{folder}", vault.to_string_lossy()))[..32].to_string()
 }
 
+/// Is the skill in `folder` a vault or project skill, one whose runs may change its own
+/// `references/` and `assets/` where the layer allows it (`Layer::writes_skill_data`): its folder
+/// is vault-relative; a global or Writer skill lives outside the vault. The one definition
+/// (`write::vault_dir_of`, `trust::says_data_writes`).
+pub fn opens_data(folder: &str) -> bool {
+    !folder.is_empty() && !Path::new(folder).is_absolute()
+}
+
 /// The project folder a skill folder (`<project>/.agents/skills/<name>`) is in; empty for the vault's.
 pub fn project_of(folder: &str) -> String {
     folder
@@ -134,6 +165,7 @@ pub fn guarded_grant(
             folder: folder.to_string(),
             secrets: secrets.to_vec(),
             folders: folders.to_vec(),
+            data_writes: false,
         },
         on_approval: false,
         manifest: None,
@@ -165,8 +197,22 @@ impl Allowances for PluginSecrets {
         }
         let g = grant.clone();
         self.skill_runs_edit(move |m| {
-            m.insert(g.key, g.run);
+            // a yes to "Runs can change references/ and assets/" outlives the record made again for
+            // the same skill (a new approval, a save); it goes only with the record
+            let mut run = g.run;
+            run.data_writes |= m.get(&g.key).is_some_and(|r| r.data_writes);
+            m.insert(g.key, run);
         })
+    }
+
+    fn set_data_writes(&self, key: &str, approving: &SkillRun) -> Result<bool, String> {
+        let mut hit = false;
+        self.skill_runs_edit(|m| {
+            if let Some(r) = m.get_mut(key) {
+                hit = r.add_data_writes(approving);
+            }
+        })?;
+        Ok(hit)
     }
 
     fn list(&self, root: &Path) -> Result<Vec<Allowance>, String> {
