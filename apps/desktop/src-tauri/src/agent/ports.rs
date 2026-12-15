@@ -12,6 +12,7 @@
 
 use super::events::AgentPermissionMode;
 use super::mcp_wiring::ToolsAdapter;
+use super::project_context::SpawnSources;
 use super::roles::Rendered;
 use super::shell_gate::{GateSource, NoGateData};
 use super::skills_wiring::SkillsAdapter;
@@ -78,6 +79,9 @@ pub struct SpawnContext<'a> {
     pub route: Route,
     /// On the shell route, the route note (`tool_route::note`) the Writer block carries.
     pub route_note: Option<&'a str>,
+    /// Where the project's sources resolve and the manifest built once for this spawn, shared by
+    /// every route's rendering.
+    pub sources: &'a SpawnSources<'a>,
 }
 
 /// Facts about a chat's CLI session, reported to the chat store.
