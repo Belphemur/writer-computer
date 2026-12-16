@@ -739,7 +739,8 @@ pub fn mounts(root: &Path, inputs: &[String]) -> Result<Vec<Mount>, Error> {
     mounts_in(
         root,
         inputs,
-        &super::skill::LinkedSkills::of(root).map_err(Error::BadFile)?,
+        &super::skill::LinkedSkills::of(root)
+            .map_err(|e| Error::BadFile(super::skill::run_refused(&e)))?,
     )
 }
 

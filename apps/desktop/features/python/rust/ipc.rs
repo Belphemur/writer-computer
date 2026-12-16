@@ -467,8 +467,7 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
                 Ok(CardAnswer::Approved) => {
                     // the ticket is minted; a run that would not finish inside the shell's limit
                     // goes on after this call and the agent hears its output
-                    let deps = !request.dependencies.trim().is_empty();
-                    if !budget.covers(app_run::worst_case(request.timeout, deps)) {
+                    if !budget.covers(run_worst_case(&request)) {
                         finish_later(&chat, None, || {}, {
                             let pass = pass.clone();
                             move || late_text(pass)
@@ -608,3 +607,13 @@ async fn ask_skill_script(ask: SkillScriptAsk) -> Result<Option<SkillScriptAnswe
 }
 
 pub(super) use app_run::answer;
+
+/// The longest `request` can take once it starts (`app_run::worst_case`): its timeout, and the
+/// install when it would install anything, a `dependencies` argument or inline PEP 723
+/// requirements alike (`app_run::may_install`, the one rule).
+pub(crate) fn run_worst_case(request: &crate::pysandbox::Request) -> std::time::Duration {
+    app_run::worst_case(
+        request.timeout,
+        app_run::may_install(&request.code, &request.dependencies),
+    )
+}
