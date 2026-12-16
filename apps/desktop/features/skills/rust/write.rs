@@ -194,7 +194,15 @@ pub fn producer_of(tool: &str, args: &Map<String, Value>) -> Result<Producer, St
     let given = |key: &str| -> Result<Option<&str>, String> {
         Ok(text(args, key)?.filter(|t| !t.trim().is_empty()))
     };
-    let (code, edits, timeout) = (given("code")?, given("edits")?, given("timeout")?);
+    // a `code` that is there is a script to run: blank (an empty `code=@file` included) is an
+    // error, never a call that silently runs nothing
+    let code = match text(args, "code")? {
+        Some(c) if c.trim().is_empty() => {
+            return Err("code is empty: give the script to run, or leave code out".into())
+        }
+        c => c,
+    };
+    let (edits, timeout) = (given("edits")?, given("timeout")?);
     if tool != "skill_update" && (code.is_some() || edits.is_some() || timeout.is_some()) {
         return Err(format!(
             "{tool} takes no code, edits or timeout: they change a skill that exists (skill_update)"
@@ -1413,6 +1421,22 @@ mod tests {
             };
             assert!(u.body.is_none() && u.files.is_empty(), "{key}");
         }
+    }
+
+    /// A `code` that is there but blank (an empty `code=@file`) is refused, never read as a
+    /// whole-text update that runs nothing; a call with no `code` stays one.
+    #[test]
+    fn a_blank_code_is_refused_and_no_code_is_a_whole_update() {
+        for blank in ["", "  \n"] {
+            let args = json!({ "name": "tool", "code": blank, "body": "x" });
+            let e = producer_of("skill_update", args.as_object().unwrap()).unwrap_err();
+            assert!(e.contains("code is empty"), "{blank:?}: {e}");
+        }
+        let args = json!({ "name": "tool", "body": "x" });
+        assert!(matches!(
+            producer_of("skill_update", args.as_object().unwrap()),
+            Ok(Producer::Whole)
+        ));
     }
 
     #[test]

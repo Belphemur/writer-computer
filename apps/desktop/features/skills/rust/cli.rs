@@ -79,9 +79,13 @@ fn python_live(env: &Env) -> bool {
         env.data_dir().is_ok_and(|dir| {
             let offered = super::write::python_offered(&dir, |s| {
                 let find = crate::cli::mcp::mcp_finder(env);
-                crate::pysandbox::skill_code_runs(s, &find, || {
-                    crate::pysandbox::sandbox_found(&find)
-                })
+                let m = crate::pysandbox::Machine {
+                    settings: s,
+                    find: &find,
+                    env: &[],
+                    data_dir: &dir,
+                };
+                crate::pysandbox::skill_code_runs(&m, || crate::pysandbox::sandbox_found(&find))
             });
             super::write::python_route(offered, true) == super::write::PythonRoute::Code
         })

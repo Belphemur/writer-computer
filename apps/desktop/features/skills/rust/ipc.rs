@@ -431,8 +431,15 @@ fn python_route(host: &dyn crate::ipc::Host) -> write::PythonRoute {
     let offered = host.data_dir().is_some_and(|dir| {
         write::python_offered(&dir, |_| {
             // the engine holds its sandbox: what it runs with is what is asked
-            app_run::engine_of(host)
-                .is_ok_and(|e| crate::pysandbox::skill_code_runs(&e.settings, &*e.find, || true))
+            app_run::engine_of(host).is_ok_and(|e| {
+                let m = crate::pysandbox::Machine {
+                    settings: &e.settings,
+                    find: &*e.find,
+                    env: &e.env,
+                    data_dir: &e.data_dir,
+                };
+                crate::pysandbox::skill_code_runs(&m, || true)
+            })
         })
     });
     let running = host.feature_live("python") && host.python_spawner().is_some();
@@ -454,14 +461,17 @@ fn repeat_key(call: &Call, chat: &str, root: &Path) -> Option<String> {
 /// by the review store, which owns both facts. Blocking: it reads the skill.
 fn earlier_script(key: &str, root: &Path, chat: &str) -> Option<Arc<Asked>> {
     let (reviews, now) = (review::global(), Instant::now());
-    let found = reviews
-        .memo(root, chat, key, now)?
-        .value
-        .downcast::<Asked>()
-        .ok()?;
-    let digest = write::plan_digest(root, &found.write, &found.made).ok()?;
-    (reviews.is_pending(root, chat, &digest, now) || reviews.is_approved(root, &digest, chat, now))
-        .then_some(found)
+    // newest first: an older card under the same call may still hold when a newer one does not
+    reviews
+        .memos(root, chat, key, now)
+        .into_iter()
+        .find_map(|memo| {
+            let found = memo.value.downcast::<Asked>().ok()?;
+            let digest = write::plan_digest(root, &found.write, &found.made).ok()?;
+            (reviews.is_pending(root, chat, &digest, now)
+                || reviews.is_approved(root, &digest, chat, now))
+            .then_some(found)
+        })
 }
 
 /// `code` of a `skill_update`: the skill is checked as an update of it would be (a missing, linked
@@ -578,9 +588,11 @@ fn write(
     let w = asked.write.clone();
     // a `code` call's result goes on its card with it: a repeat of the call finds it there
     let made = write::Made {
-        memo: asked.repeat.clone().map(|key| review::Memo {
-            key,
-            value: Arc::clone(asked) as Arc<dyn std::any::Any + Send + Sync>,
+        memo: asked.repeat.clone().map(|key| {
+            review::Memo::new(
+                key,
+                Arc::clone(asked) as Arc<dyn std::any::Any + Send + Sync>,
+            )
         }),
         ..asked.made.clone()
     };

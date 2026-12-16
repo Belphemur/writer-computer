@@ -111,6 +111,45 @@ pub fn interpreter_runs(python: &Path) -> bool {
     ok
 }
 
+/// The folder that holds an interpreter's files: `<prefix>/bin/python` gives `<prefix>`, through
+/// symlinks (a virtual environment's `python` points at the real one). A run may read all of it,
+/// so a prefix that is, or holds, the home folder (`HOME` of `env`, else this process's), the
+/// vault, Writer's data or `/` (a `python3` dropped straight into a home folder) is refused: the
+/// sandbox would open them. The one rule, for a run and for whether `code` is offered.
+pub fn prefix(
+    python: &Path,
+    env: &[(String, String)],
+    vault: Option<&Path>,
+    data_dir: &Path,
+) -> Result<PathBuf, Error> {
+    let real = python.canonicalize().map_err(Error::from)?;
+    let root = real
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .ok_or_else(|| Error::BadBinary(format!("{} has no prefix folder", python.display())))?;
+    let home = env
+        .iter()
+        .find(|(k, _)| k == "HOME")
+        .map(|(_, v)| PathBuf::from(v))
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .and_then(|h| h.canonicalize().ok());
+    let guarded = [
+        home,
+        vault.and_then(|v| v.canonicalize().ok()),
+        data_dir.canonicalize().ok(),
+    ];
+    let opens = |p: &Path| p.starts_with(&root);
+    if root.parent().is_none() || guarded.iter().flatten().any(|p| opens(p)) {
+        return Err(Error::BadBinary(format!(
+            "{}: its folder ({}) would give scripts your home folder, vault or Writer's data; use an interpreter installed in its own folder (a venv, Homebrew, /usr/bin)",
+            python.display(),
+            root.display()
+        )));
+    }
+    Ok(root)
+}
+
 /// Is there a python behind macOS's `/usr/bin/python3` shim: the selected developer directory's
 /// (`/var/db/xcode_select_link`), else the Command Line Tools'.
 fn developer_python() -> bool {

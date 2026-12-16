@@ -370,11 +370,14 @@ fn base_of(root: &Path, place: &Place) -> Result<(PathBuf, String), StoreError> 
     }
 }
 
+/// The longest path of a skill's file, in bytes.
+const MAX_PATH_BYTES: usize = 200;
+
 fn check_file_path(rel: &str) -> Result<(), StoreError> {
     let ok = FILE_FOLDERS.iter().any(|f| rel.starts_with(f))
         && !rel.contains('\\')
         && !rel.contains('\0')
-        && rel.len() <= 200
+        && rel.len() <= MAX_PATH_BYTES
         && rel.split('/').all(|c| !c.is_empty() && !c.starts_with('.'));
     if ok {
         Ok(())
@@ -391,6 +394,8 @@ pub const SCRIPT_READ_BACK: crate::pysandbox::writeback::Caps = crate::pysandbox
     files: MAX_FILES + 1,
     file_bytes: MAX_FILE_BYTES as u64,
     total: (MAX_TOTAL_BYTES + skills_spec::MAX_SKILL_FILE_BYTES) as u64,
+    // the deepest path `check_file_path` takes: one-byte names, each with its `/`
+    path_entries: MAX_PATH_BYTES.div_ceil(2),
     place: "its copy of the skill",
 };
 
@@ -824,12 +829,21 @@ pub fn apply(plan: &Plan) -> Result<Applied, StoreError> {
         }
         // what each file is now against what the plan read: a save made since the plan (or the
         // card) is not replaced. This narrows the window to the writes below; it does not close it
-        for (rel, was) in &plan.disk {
-            if read_current(&dir, rel) != *was {
-                return Err(StoreError::Invalid(format!(
-                    "{rel} changed since this update was planned: nothing was written; send the call again"
-                )));
-            }
+        // and each file the result was made from but does not write (a script's input it left)
+        let changed = plan
+            .disk
+            .iter()
+            .find_map(|(rel, was)| (read_current(&dir, rel) != *was).then_some(rel));
+        let read_changed = || {
+            plan.based_on
+                .iter()
+                .filter(|(rel, _)| !plan.disk.contains_key(*rel))
+                .find_map(|(rel, read)| (read_current(&dir, rel).fold() != *read).then_some(rel))
+        };
+        if let Some(rel) = changed.or_else(read_changed) {
+            return Err(StoreError::Invalid(format!(
+                "{rel} changed since this update was planned: nothing was written; send the call again"
+            )));
         }
     } else {
         fs::create_dir(&dir).map_err(|e| StoreError::Io(format!("{}: {e}", plan.name)))?;

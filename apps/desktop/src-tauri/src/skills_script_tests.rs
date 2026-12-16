@@ -404,3 +404,27 @@ fn the_same_result_from_other_inputs_is_another_review() {
     let plan = plan_update(&root, &whole).unwrap();
     assert!(plan.based_on.is_empty());
 }
+
+/// A file the script was given and left, changed after the plan, refuses the write itself: the
+/// last comparison covers what the result was made from, not only what it writes.
+#[test]
+fn a_read_only_input_changed_after_the_plan_refuses_the_write() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let dir = root.join(".agents/skills/tool");
+    fs::create_dir_all(dir.join("scripts")).unwrap();
+    fs::write(dir.join("SKILL.md"), SKILL).unwrap();
+    fs::write(dir.join("scripts/run.py"), "print(1)\n").unwrap();
+    let r = resolve(
+        update(),
+        &before(),
+        &after(&[("references/n.md", b"from run.py\n")], &[]),
+        5,
+    )
+    .unwrap();
+    let plan = plan_update(&root, &r.update).unwrap();
+    fs::write(dir.join("scripts/run.py"), "print('the user')\n").unwrap();
+    let e = crate::skills_store::apply(&plan).unwrap_err().to_string();
+    assert!(e.contains("scripts/run.py changed since"), "{e}");
+    assert!(!dir.join("references/n.md").exists(), "nothing written");
+}

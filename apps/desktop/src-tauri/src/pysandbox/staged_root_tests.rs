@@ -190,10 +190,25 @@ fn a_staged_root_runs_on_python_never_through_uv() {
     let uv_only = move |n: &str| (n == "uv").then(|| uv.clone());
     let ctx = rig.context(&sb, &uv_only, Settings::default());
     assert!(matches!(run(&ctx, &staged("true")), Err(Error::NoRuntime)));
+    let data = tempfile::tempdir().unwrap();
     assert!(!crate::pysandbox::staged_root_runs(
-        &Settings::default(),
-        &uv_only
+        &crate::pysandbox::Machine {
+            settings: &Settings::default(),
+            find: &uv_only,
+            env: &[],
+            data_dir: data.path(),
+        }
     ));
+}
+
+/// [`crate::pysandbox::staged_root_runs`] for `settings` and `find`, with Writer's data in `data`.
+fn starts(settings: &Settings, find: &dyn Fn(&str) -> Option<PathBuf>, data: &Path) -> bool {
+    crate::pysandbox::staged_root_runs(&crate::pysandbox::Machine {
+        settings,
+        find,
+        env: &[],
+        data_dir: data,
+    })
 }
 
 /// A staged root's python is the one that starts: a found `python3` that fails (macOS's shim
@@ -202,13 +217,16 @@ fn a_staged_root_runs_on_python_never_through_uv() {
 #[test]
 fn a_staged_root_needs_a_python_that_starts_and_never_replaces_the_setting() {
     let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("data");
+    let (good_dir, bad_dir) = (t.path().join("py/bin"), t.path().join("bad/bin"));
+    for d in [&data, &good_dir, &bad_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
     let good = executable(
-        t.path(),
+        &good_dir,
         "python3",
         "[ \"$1 $2 $3\" = \"-I -c pass\" ] && exit 0\nexit 9",
     );
-    let bad_dir = t.path().join("bad");
-    fs::create_dir_all(&bad_dir).unwrap();
     let bad = executable(&bad_dir, "python3", "exit 1");
     let uv = executable(t.path(), "uv", "exit 0");
     let finds = |p: &Path| {
@@ -216,20 +234,35 @@ fn a_staged_root_needs_a_python_that_starts_and_never_replaces_the_setting() {
         move |n: &str| (n == "python3").then(|| p.clone())
     };
     let none = Settings::default();
-    assert!(crate::pysandbox::staged_root_runs(&none, &finds(&good)));
-    assert!(!crate::pysandbox::staged_root_runs(&none, &finds(&bad)));
+    assert!(starts(&none, &finds(&good), &data));
+    assert!(!starts(&none, &finds(&bad), &data));
     for named in [uv, t.path().join("python3-missing")] {
         let setting = Settings {
             binary: Some(named.clone()),
             ..Settings::default()
         };
-        assert!(
-            !crate::pysandbox::staged_root_runs(&setting, &finds(&good)),
-            "{named:?}"
-        );
+        assert!(!starts(&setting, &finds(&good), &data), "{named:?}");
         let e = toolchain::staged(setting.binary.as_deref(), &finds(&good)).unwrap_err();
         assert!(matches!(e, Error::BadBinary(_)), "{e}");
     }
+    // a python the runner refuses for its folder (one dropped straight into the home folder, or
+    // whose prefix holds Writer's data) is not offered either: one rule for both
+    let home = t.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let in_home = executable(&home, "python3", "exit 0");
+    let env = [("HOME".to_string(), home.display().to_string())];
+    assert!(!crate::pysandbox::staged_root_runs(
+        &crate::pysandbox::Machine {
+            settings: &none,
+            find: &finds(&in_home),
+            env: &env,
+            data_dir: &data,
+        }
+    ));
+    let inner = data.join("inner");
+    fs::create_dir_all(&inner).unwrap();
+    let holds_data = executable(&data, "python3", "exit 0");
+    assert!(!starts(&none, &finds(&holds_data), &inner));
 }
 
 #[test]
@@ -475,16 +508,29 @@ fn a_deep_staged_tree_left_as_it_was_is_within_its_budget() {
     assert!(root.changed.is_empty() && root.deleted.is_empty());
 }
 
+/// What the planner takes is within the walk's budget: nested new files, each deep in folders
+/// of its own, are read back, not called over.
 #[test]
-fn a_tree_past_its_entry_budget_is_not_walked() {
+fn deep_new_files_the_planner_takes_are_read_back() {
     let rig = Rig::new();
     let (sb, find) = (Recording::default(), python_only(&rig));
     let ctx = rig.context(&sb, &find, Settings::default());
     let r = run(
         &ctx,
-        &staged("mkdir d; i=0; while [ $i -lt 400 ]; do mkdir d/$i; i=$((i+1)); done"),
+        &staged("i=0; while [ $i -lt 15 ]; do mkdir -p references/n$i/a/b/c/d; echo > references/n$i/a/b/c/d/f.md; i=$((i+1)); done"),
     )
     .unwrap();
+    let root = r.root.expect("read back");
+    assert!(root.over.is_none(), "{:?}", root.over);
+    assert_eq!(root.changed.len(), 15);
+}
+
+#[test]
+fn a_tree_past_its_entry_budget_is_not_walked() {
+    let rig = Rig::new();
+    let (sb, find) = (Recording::default(), python_only(&rig));
+    let ctx = rig.context(&sb, &find, Settings::default());
+    let r = run(&ctx, &staged("mkdir d && cd d && seq 1 5000 | xargs mkdir")).unwrap();
     let over = r.root.and_then(|root| root.over).expect("past the budget");
     assert!(
         over.contains("entries") && over.contains("nothing was read"),

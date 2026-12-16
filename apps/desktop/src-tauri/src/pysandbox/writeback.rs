@@ -882,6 +882,9 @@ pub struct Caps {
     pub files: usize,
     pub file_bytes: u64,
     pub total: u64,
+    /// The most entries (its folders and itself) one file's path may add: a staged root's walk is
+    /// bounded by this for each file `files` allows. The vault copy-back walks no such budget.
+    pub path_entries: usize,
     /// Where the run wrote, as the refusal says it ("the vault").
     pub place: &'static str,
 }
@@ -893,6 +896,7 @@ impl Caps {
         files: MAX_FILES,
         file_bytes: u64::MAX,
         total: MAX_BYTES,
+        path_entries: usize::MAX,
         place: "the vault",
     };
 
@@ -915,31 +919,43 @@ impl Caps {
 /// What [`measure`] found: each measured file's length, and the files refused with why.
 pub type Measured = (BTreeMap<String, u64>, Vec<(String, String)>);
 
+/// A [`measure`] over the caps: why nothing is taken, and the files refused on their own before
+/// the caps were judged (still said: each has its own cause).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Over {
+    pub why: String,
+    pub refused: Vec<(String, String)>,
+}
+
 /// The one measuring of what a run left, before any byte is read: the count capped first (no file
 /// opened past it; `unmeasured` counts entries that are not opened, deletions), then each of `rels`
 /// measured from one open with no link on the way ([`source_len`]: one that is not a plain file is
 /// refused), held to `caps.file_bytes` and to the caller's `check` (a refusal of that file alone),
-/// then the size capped. `Err`: over the caps, the whole refused.
+/// then the size capped. `Err`: over the caps, the whole refused, with the refusals found so far.
 pub fn measure(
     rels: &[String],
     unmeasured: usize,
     source: &dyn Fn(&str) -> Source,
     caps: &Caps,
     check: &dyn Fn(&str, u64) -> Option<String>,
-) -> Result<Measured, String> {
+) -> Result<Measured, Over> {
     if let Some(why) = caps.over(rels.len() + unmeasured, 0) {
-        return Err(why);
+        return Err(Over {
+            why,
+            refused: Vec::new(),
+        });
     }
     let (mut lens, mut refused) = (BTreeMap::new(), Vec::new());
     for rel in rels {
         match source_len(&source(rel)) {
             Some(len) if len > caps.file_bytes => {
-                return Err(format!(
+                let why = format!(
                     "{} is over {} KiB, the most one file of {} holds: nothing was written",
                     clean(rel),
                     caps.file_bytes >> 10,
                     caps.place
-                ))
+                );
+                return Err(Over { why, refused });
             }
             Some(len) => match check(rel, len) {
                 Some(why) => refused.push((rel.clone(), why)),
@@ -951,7 +967,7 @@ pub fn measure(
         }
     }
     if let Some(why) = caps.over(lens.len() + unmeasured, lens.values().sum()) {
-        return Err(why);
+        return Err(Over { why, refused });
     }
     Ok((lens, refused))
 }
@@ -963,7 +979,7 @@ pub fn measured(
     rels: &[String],
     source: &dyn Fn(&str) -> Source,
     caps: &Caps,
-) -> Result<(Vec<(String, Vec<u8>)>, Vec<(String, String)>), String> {
+) -> Result<(Vec<(String, Vec<u8>)>, Vec<(String, String)>), Over> {
     let (lens, mut refused) = measure(rels, 0, source, caps, &|_, _| None)?;
     let mut read = Vec::new();
     for (rel, len) in lens {
@@ -1142,8 +1158,9 @@ pub fn finish_open(
             .then(super::skill::over_file_limit)
     };
     let lens = match measure(&rels, deleted, &source, &Caps::VAULT, &skill_file) {
-        Err(why) => {
-            report.nothing = Some(why);
+        Err(over) => {
+            report.refused.extend(over.refused);
+            report.nothing = Some(over.why);
             return report;
         }
         Ok((lens, refused)) => {
@@ -2681,6 +2698,60 @@ mod tests {
         let r = done(&v, &layer, &b, &start, &[dir("Reports")]);
         assert!(r.nothing.is_some() && r.written.is_empty(), "{r:?}");
         assert_eq!(HASHED.with(|h| h.get()), 0, "nothing was hashed");
+    }
+
+    /// A run over the byte cap still says the files refused on their own before it (here a skill's
+    /// data file past a skill file's limit): both causes reach the agent, as before the one
+    /// measuring.
+    #[test]
+    fn over_the_byte_cap_the_files_refused_before_are_still_said() {
+        let v = vault();
+        let open = [".agents/skills/s/references".to_string()];
+        fs::create_dir_all(v.root.join(".agents/skills/s/references")).unwrap();
+        fs::write(v.root.join(".agents/skills/s/references/big.md"), "x").unwrap();
+        let (layer, b, start) = layer_of(
+            &v,
+            &[
+                (".agents/skills/s/references/big.md", "x"),
+                ("Reports/huge.bin", "h"),
+            ],
+        );
+        fs::write(
+            layer.join(".agents/skills/s/references/big.md"),
+            "x".repeat(crate::skills_store::MAX_FILE_BYTES + 1),
+        )
+        .unwrap();
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(layer.join("Reports/huge.bin"))
+            .unwrap();
+        f.set_len(MAX_BYTES + 1).unwrap();
+        let source = |rel: &str| (layer.to_path_buf(), rel.to_string());
+        let r = finish_open(
+            &v.root,
+            &source,
+            &[dir(".agents/skills/s/references"), dir("Reports")],
+            tree_changes(&layer, &b).unwrap(),
+            &|r| start.get(r).copied(),
+            &|_| Vec::new(),
+            &|_| false,
+            &open,
+            &super::super::skill::LinkedSkills::of(&v.root).unwrap(),
+            None,
+        );
+        assert!(
+            r.nothing.is_some() && r.written.is_empty(),
+            "{}",
+            r.render()
+        );
+        assert!(
+            r.refused
+                .iter()
+                .any(|(p, why)| p.ends_with("big.md")
+                    && *why == super::super::skill::over_file_limit()),
+            "{}",
+            r.render()
+        );
     }
 
     /// The byte cap is judged on sizes taken from the open files, before any is hashed: a few huge

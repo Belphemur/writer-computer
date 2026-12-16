@@ -253,6 +253,23 @@ struct Ticket {
 pub struct Memo {
     pub key: String,
     pub value: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    /// The keys of the other calls that joined the card (the same review asked by another call):
+    /// each finds this memo too, with the card and then its approval.
+    joined: Vec<String>,
+}
+
+impl Memo {
+    pub fn new(key: String, value: std::sync::Arc<dyn std::any::Any + Send + Sync>) -> Memo {
+        Memo {
+            key,
+            value,
+            joined: Vec::new(),
+        }
+    }
+
+    fn names(&self, key: &str) -> bool {
+        self.key == key || self.joined.iter().any(|k| k == key)
+    }
 }
 
 impl std::fmt::Debug for Memo {
@@ -433,26 +450,33 @@ impl Reviews {
         self.submit_with(vault, chat, digest, preview, always, None, memo, now)
     }
 
-    /// The memo `key` of a card still waiting in this chat, or of its approval this chat holds.
-    pub fn memo(&self, vault: &Path, chat: &str, key: &str, now: Instant) -> Option<Memo> {
+    /// The memos under `key` of this chat's cards still waiting, newest first, then of the
+    /// approvals this chat holds, newest first: the caller takes the first that still holds.
+    pub fn memos(&self, vault: &Path, chat: &str, key: &str, now: Instant) -> Vec<Memo> {
         let mut st = self.lock();
         Self::expire(&mut st, now);
-        // the newest of this chat's cards (then approvals) that carries the key
-        let mine = |m: &Option<Memo>| m.as_ref().is_some_and(|m| m.key == key);
-        st.pending
+        let mine = |m: &Option<Memo>| m.as_ref().filter(|m| m.names(key)).cloned();
+        let mut cards: Vec<_> = st
+            .pending
             .iter()
-            .filter(|(_, p)| p.vault == vault && p.chat == chat && mine(&p.memo))
-            .max_by_key(|(id, p)| (p.at, sequence(id)))
-            .and_then(|(_, p)| p.memo.clone())
-            .or_else(|| {
-                st.tickets
-                    .iter()
-                    .filter(|t| {
-                        t.vault == vault && t.chat.as_deref() == Some(chat) && mine(&t.memo)
-                    })
-                    .max_by_key(|t| t.at)
-                    .and_then(|t| t.memo.clone())
-            })
+            .filter(|(_, p)| p.vault == vault && p.chat == chat)
+            .filter_map(|(id, p)| Some(((p.at, sequence(id)), mine(&p.memo)?)))
+            .collect();
+        cards.sort_by_key(|c| std::cmp::Reverse(c.0));
+        // tickets are kept in the order they were made: the newest is the last
+        let approvals = st
+            .tickets
+            .iter()
+            .rev()
+            .filter(|t| t.vault == vault && t.chat.as_deref() == Some(chat))
+            .filter_map(|t| mine(&t.memo));
+        cards.into_iter().map(|(_, m)| m).chain(approvals).collect()
+    }
+
+    /// The newest of [`Reviews::memos`].
+    #[cfg(test)]
+    pub fn memo(&self, vault: &Path, chat: &str, key: &str, now: Instant) -> Option<Memo> {
+        self.memos(vault, chat, key, now).into_iter().next()
     }
 
     /// The "Keep these changes?" card: [`Reviews::submit`] with the flag a yes sets, and no record.
@@ -488,8 +512,11 @@ impl Reviews {
             .find(|(_, p)| p.vault == vault && p.chat == chat && p.digest == digest)
         {
             p.at = now;
-            if p.memo.is_none() {
-                p.memo = memo;
+            match (&mut p.memo, memo) {
+                (None, memo) => p.memo = memo,
+                // another call asks the same review: its key finds the card too
+                (Some(kept), Some(new)) if !kept.names(&new.key) => kept.joined.push(new.key),
+                _ => {}
             }
             return id.clone();
         }
@@ -746,10 +773,7 @@ mod tests {
         let r = Reviews::default();
         let v = Path::new("/v");
         let now = Instant::now();
-        let memo = Memo {
-            key: "call".into(),
-            value: std::sync::Arc::new(7u8),
-        };
+        let memo = Memo::new("call".into(), std::sync::Arc::new(7u8));
         let id = r.submit_memo(
             v,
             "chat-1",
@@ -793,12 +817,7 @@ mod tests {
         let r = Reviews::default();
         let v = Path::new("/v");
         let now = Instant::now();
-        let memo = |n: u8| {
-            Some(Memo {
-                key: "call".into(),
-                value: std::sync::Arc::new(n),
-            })
-        };
+        let memo = |n: u8| Some(Memo::new("call".into(), std::sync::Arc::new(n)));
         let value = |m: Option<Memo>| *m.unwrap().value.downcast_ref::<u8>().unwrap();
         let older = r.submit_memo(v, "chat-1", "aaaa1111", preview("a"), None, memo(1), now);
         r.submit_memo(v, "chat-1", "bbbb2222", preview("b"), None, memo(2), now);
@@ -822,6 +841,54 @@ mod tests {
             2,
             "a waiting card first"
         );
+    }
+
+    /// Every call that joins a card finds its memo, the card's and then its approval's; and every
+    /// card under a key is offered, newest first, so a stale newest one does not hide an older one.
+    #[test]
+    fn each_call_that_joins_a_card_finds_it_and_older_cards_follow_the_newest() {
+        let r = Reviews::default();
+        let v = Path::new("/v");
+        let now = Instant::now();
+        let memo = |k: &str, n: u8| Some(Memo::new(k.into(), std::sync::Arc::new(n)));
+        let value = |m: &Memo| *m.value.downcast_ref::<u8>().unwrap();
+        let id = r.submit_memo(
+            v,
+            "chat-1",
+            "aaaa1111",
+            preview("a"),
+            None,
+            memo("t30", 1),
+            now,
+        );
+        let joined = r.submit_memo(
+            v,
+            "chat-1",
+            "aaaa1111",
+            preview("a"),
+            None,
+            memo("t31", 2),
+            now,
+        );
+        assert_eq!(joined, id, "one card");
+        assert_eq!(value(&r.memo(v, "chat-1", "t31", now).expect("joined")), 1);
+        r.answer(&id, v, Some("chat-1".into()), true, false, now, &[])
+            .unwrap();
+        assert!(
+            r.memo(v, "chat-1", "t31", now).is_some(),
+            "with the approval"
+        );
+        r.submit_memo(
+            v,
+            "chat-1",
+            "bbbb2222",
+            preview("b"),
+            None,
+            memo("t30", 3),
+            now,
+        );
+        let all: Vec<u8> = r.memos(v, "chat-1", "t30", now).iter().map(value).collect();
+        assert_eq!(all, [3, 1], "the card, then the older approval");
     }
 
     #[test]

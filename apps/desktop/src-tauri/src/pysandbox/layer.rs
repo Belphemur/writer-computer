@@ -443,9 +443,12 @@ impl Active {
     pub fn root_changes(&self, work: &Work, caps: &writeback::Caps) -> Result<RootChanges, Error> {
         use std::os::unix::fs::MetadataExt;
         // what the walks may look at before anything is compared: the staged tree (its files, links
-        // and folders) and room for the most the caps let the run add, a folder for each file
+        // and folders) and room for the most the caps let the run add, each file at the deepest
+        // path they allow
         let entries = match self {
-            Active::Tree { baseline, .. } => baseline.entries() + 2 * caps.files,
+            Active::Tree { baseline, .. } => baseline
+                .entries()
+                .saturating_add(caps.files.saturating_mul(caps.path_entries)),
             _ => 0,
         };
         // the same check, said of what this run was given
@@ -489,7 +492,10 @@ impl Active {
             }
         }
         match writeback::measured(&made, &source, caps) {
-            Err(why) => out.over = Some(why),
+            Err(over) => {
+                out.over = Some(over.why);
+                out.refused.extend(over.refused);
+            }
             Ok((read, refused)) => {
                 out.changed = read;
                 out.refused.extend(refused);
