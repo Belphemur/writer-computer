@@ -23,10 +23,15 @@ The maintainer, 2026-12-16:
 > "Also text replace get disabled if python sandbox is available"
 >
 > "So basically only python and degrade to text replace"
+>
+> "to follow /engineering-philosophy for ADR and for the agent to be sure we use what we have for run_python and accept both script and inline code"
 
 ## Decision Drivers
 
-- DRY > SOLID > KISS (`.agents/skills/engineering-philosophy/SKILL.md`): one write path (`plan_update`, the review card, the staged swap), whatever produced the change.
+- DRY > SOLID > KISS (`.agents/skills/engineering-philosophy/SKILL.md`), applied in that order:
+  - **DRY.** One write path (`plan_update`, the review card, the staged swap), whatever produced the change. One Python run: the update run is `run_python`'s run (`pysandbox::run`: toolchain choice, layers, timeout, output caps, scrubbing, result text) with a narrower reach, not a second runner. One name per parameter across tools (`code`, `timeout` mean what they mean on `run_python`). One tree comparison, one path confinement, one visibility policy, one validator.
+  - **SOLID.** A producer has one job, turning a request into an `Update`; it knows nothing of cards or disk writes. A new producer is one more implementation behind the same seam, not a branch in the write path. The skills feature reaches the sandbox through its core and a liveness check, never through the Python feature's internals.
+  - **KISS.** No new abstraction beyond that seam; the gating is one fact (is the sandbox live) read in one place.
 - One question per decision (`.agents/skills/writer-cards/SKILL.md`): a change to a skill is approved once, on the review card, in the call that asked.
 - The person approves the result, the files as they will be, never the means.
 - A skill's trust follows its files: a changed skill asks again on its next run (ADR 2026-12-08).
@@ -58,9 +63,14 @@ Chosen: **A**. `skill_update` gains two optional parameters, of which one is liv
 
 ### 2. `script`: a confined Python run that produces the change (the route, when the Python sandbox is live)
 
-1. **Shape.** `script` is Python source. It is the only producer in its call: with `body`, `files` or `edits` it is an error. `description`, `secrets`, `paths` and `network` may come with it and are applied after it, by the usual patch.
-2. **Where it runs.** In Writer's Python sandbox (`pysandbox/`), on a private copy of the skill folder made in the run's work folder: every file `skill_update` may read or write (the retained files of `skills_run`, `SKILL.md` included). The copy is the working directory and the only writable place besides the run's temp folder.
-3. **What it cannot reach.** No vault, no `files=` mounts, no home folders, no secrets, no network, no dependency install (a PEP 723 block or `dependencies` is refused). Standard library only. One fixed time limit, 30 s. The real skill folder is never mounted.
+1. **Shape.** The Python comes in one of two parameters, never both:
+   - `code`: the source inline, the same parameter and meaning as `run_python`'s `code`;
+   - `script`: a vault-relative path to a Python file Writer reads itself (the vault's one path confinement and visibility policy: `vault_ops`, `code_files`; a link, a hidden or secret-named file, or one over the size guard is refused). The run never sees the vault; only the file's text enters it.
+
+   Below, "the script" is that source, however it came. It is the only producer in its call: with `body`, `files` or `edits` it is an error. `description`, `secrets`, `paths` and `network` may come with it and are applied after it, by the usual patch. `timeout` is `run_python`'s (seconds, 1 to 300, default 30).
+
+2. **Where it runs.** Through `run_python`'s own run (`pysandbox::run`, the same `Request`, `Context` and `Report`), with one difference in what the run is given: its root is a private copy of the skill folder made in the run's work folder: every file `skill_update` may read or write (the retained files of `skills_run`, `SKILL.md` included). The copy is the working directory and the only writable place besides the run's temp folder.
+3. **What it cannot reach.** No vault, no `files=` mounts, no home folders, no secrets, no network, no dependency install (a PEP 723 block is refused, and the tool has no `dependencies` parameter). Standard library only. These are the existing request's fields left empty or off, plus the one new fact "the root is this staged tree, not the vault"; no policy is written twice. The real skill folder is never mounted.
 4. **No question for the run.** The run reads and writes only its copy, so it changes nothing and can send nothing anywhere; the review card that follows is the one question. A run that fails, times out or changes nothing ends the call with its error output (capped as other runs) and no card.
 5. **From the copy to the plan.** After the run Writer compares the copy with the skill as read (the one tree comparison of `pysandbox`, `tree_changes`) and builds an `Update` from it: a changed `SKILL.md` gives the new body, changed and new files give `files`.
    - A changed front matter is accepted only where the tool's parameters do not own the key: `name`, `metadata.writer-secrets`, `metadata.writer-files` and `metadata.writer-network` must be byte-identical, or the call is refused naming the parameter to use. Other keys go through the validator like any update.
@@ -71,8 +81,8 @@ Chosen: **A**. `skill_update` gains two optional parameters, of which one is liv
 
 ### 3. One route at a time
 
-- **Python sandbox live** (the `python` feature is on and its parent is live, `features::is_live`): `skill_update` offers `script` and not `edits`. A call with `edits` is refused before anything is planned, with a text that says to send a `script`.
-- **Python sandbox not live** (switched off, failed, or its parent off): `skill_update` offers `edits` and not `script`. A call with `script` is refused with a text that says to send `edits`.
+- **Python sandbox live** (the `python` feature is on and its parent is live, `features::is_live`): `skill_update` offers `code` and `script` and not `edits`. A call with `edits` is refused before anything is planned, with a text that says to send `code` or a `script`.
+- **Python sandbox not live** (switched off, failed, or its parent off): `skill_update` offers `edits` and neither `code` nor `script`. A call with one of them is refused with a text that says to send `edits`.
 - The parameters the agent is shown follow this: the tool list and the command's help carry only the live one (one command spec, the parameter marked with the liveness it needs, filtered where the list is served), and the tool summary names only that one. A feature switch takes effect for the next tool list; a call that names the other parameter after a switch gets the refusal above, which is also what keeps a stale list harmless.
 - `body` and `files` (whole texts) stay in both states: a new file or a full rewrite needs neither.
 
@@ -107,16 +117,16 @@ Chosen: **A**. `skill_update` gains two optional parameters, of which one is liv
 - **Affected paths:**
   - `apps/desktop/src-tauri/src/skills_store.rs`: nothing new in the write path; `plan_update` is called with the resolved `Update`.
   - New Tauri-free modules beside it (for example `skills_edit.rs`): the `edits` grammar and apply (pure, text in, text out), and the mapping from a compared tree to an `Update` with the front matter guard.
-  - `apps/desktop/src-tauri/src/pysandbox/`: a confined run kind for the update script (staged copy as the working directory, nothing else granted, offline, no install, 30 s), reusing staging (`stage.rs`), the layers and `tree_changes`. No copy-back.
+  - `apps/desktop/src-tauri/src/pysandbox/`: the existing run (`run.rs`) given a staged tree as its root in place of the vault (the one new fact on the request), with everything else the run already has: staging (`stage.rs`), the layers, the toolchain, the timeout, the output caps, `tree_changes`. Nothing granted, offline, no install, no copy-back. No second runner and no copy of `run`.
   - `apps/desktop/features/skills/rust/`: `cli.rs` (the two parameters, summary, `WRITE_KEYS`), `write.rs` / `ipc.rs` (resolve, then plan, then the card), `review.rs` (the "made by a script" line and the source), `guidance.rs` if the hints change.
   - `apps/desktop/features/skills/web/`: the review card's script disclosure.
   - `apps/desktop/features/skills/skills/writer-skills/SKILL.md`, `managed_skills/bundle.rs` (`BUNDLE_VERSION`, fingerprint).
   - `SPECs/agent-skills-spec.md` (the tool, the card), `SPECs/agent-python-sandbox-spec.md` (the confined run kind), `SPECs/writer-cli-spec.md` if it lists the parameters.
 - **Patterns to follow:** `Update` → `plan_update` → review → staged swap; `literal` CLI parameters; `writer-cards` (the call blocks, the answer is the result); the feature boundary (the skills feature reaches Python through the sandbox core and the feature's liveness, never the Python feature's internals); errors that say what to do; shared vectors for anything a web twin also computes.
-- **Patterns to avoid:** a second write path or a second card; applying part of a failed set of edits; any reach from the script beyond its copy; running the script when Python is off; writing a file the validator has not seen; naming a backend in shared code.
+- **Patterns to avoid:** a second Python runner, or a copy of any `run_python` rule (timeout bounds, output caps, the result text, the PEP 723 parser, path confinement); a second write path or a second card; applying part of a failed set of edits; any reach from the script beyond its copy; running the script when Python is off; writing a file the validator has not seen; naming a backend in shared code.
 - **Tests:**
   - `edits`: unique match, zero matches, several matches with and without `all`, order of application, an `old` only in the front matter, a file also given whole, a missing file, byte-exactness (CRLF, trailing spaces, Unicode), sizes; the resulting plan equals the plan of the same change given whole.
-  - `script`: a change to the body, to a script, a new file; a deletion left in place and reported; a guarded front matter key changed is refused; binary output, a link, an oversized result refused; failure, timeout and no change end without a card; no network, no vault, no secrets and no install reachable (probes in the `real::` tests where the layer allows); Python off refuses with the `edits` hint.
+  - `code` and `script`: the same change gives the same plan either way; both together refused; a `script` path outside the vault, through a link, hidden, secret-named or too large refused; a change to the body, to a script, a new file; a deletion left in place and reported; a guarded front matter key changed is refused; binary output, a link, an oversized result refused; failure, timeout and no change end without a card; no network, no vault, no secrets and no install reachable (probes in the `real::` tests where the layer allows); Python off refuses with the `edits` hint.
   - The card shows the script line and source; approval writes in the same call; refusal writes nothing.
   - One route at a time: with Python live the tool list, help and summary carry `script` only and `edits` is refused with the hint; with Python off the reverse; a switch changes the next list; `body` and `files` work in both.
   - Every route (Claude in-process, OpenCode, the chat's shell) serves the live parameter; the command spec, summaries and the bundled skill agree; the bundle fingerprint.
@@ -126,7 +136,8 @@ Chosen: **A**. `skill_update` gains two optional parameters, of which one is liv
 - [ ] With the Python sandbox off, `skill_update` with `edits` changes one sentence of a 50 KiB `SKILL.md` in a call under 1 KiB, and the card's diff shows only that sentence.
 - [ ] An `old` that occurs twice without `all`, or not at all, plans nothing and says what to do.
 - [ ] An edit cannot change the front matter; the error names the parameter.
-- [ ] `skill_update` with `script` changes several files in one call and one card; the real skill folder is untouched until the approval.
+- [ ] `skill_update` with `code`, and with `script` naming a vault file, each change several files in one call and one card; the real skill folder is untouched until the approval.
+- [ ] The update run goes through `pysandbox::run`; `rg` finds no second runner, timeout table, output cap or PEP 723 check.
 - [ ] The update script cannot read a vault note, reach the network, see a secret or install a package (tests on each sandbox layer available in CI, and the `real::` tests locally).
 - [ ] A script that deletes a file leaves it in place and the result says so.
 - [ ] With the Python sandbox live, the tool offers `script` and not `edits`, and `edits` is refused with the hint; with it off, the reverse.
