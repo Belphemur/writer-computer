@@ -1,7 +1,8 @@
 //! The session registry (chat id -> [`Session`]), the per-chat event log and the facade the Tauri
 //! commands call. Spec section 8 (process lifecycle) and 11.
 //!
-//! - one process per chat tab, at most `MAX_LIVE_PER_WINDOW` live per window;
+//! - one process per chat tab, at most `agent.max-concurrent-chats` per window (idle ones are
+//!   ended to make room, `Shared::end_least_active_idle`);
 //! - events are numbered per chat from 1 (`seq`), kept in a ring of the last 2,000 for
 //!   `agent_snapshot`, and emitted by one pump thread per chat; consecutive `text-delta`s of one
 //!   block that are still waiting to be emitted are merged, nothing else is ever dropped or
@@ -221,6 +222,8 @@ pub(crate) struct Shared {
     pub sessions: Mutex<HashMap<String, Arc<Session>>>,
     /// Serialises "count the window's live processes, then take a slot".
     pub gate: Mutex<()>,
+    /// Notified (with `gate`) when a chat's process exits: a start waiting for room counts again.
+    pub exited: Condvar,
     pub timing: Timing,
     /// In-memory pre-turn snapshots behind the "Changes" card (`changes.rs`).
     pub changes: Arc<ChangeStore>,
@@ -245,13 +248,132 @@ impl Shared {
     }
 }
 
+/// The setting that bounds the chats of a window that run a process of their own.
+pub const PROCESS_LIMIT_KEY: &str = "agent.max-concurrent-chats";
+
+/// The schema's entry for [`PROCESS_LIMIT_KEY`]: default, bounds and label (the one place they
+/// are written is `features/agent/settings.schema.json`).
+struct LimitDef {
+    default: f64,
+    min: f64,
+    max: f64,
+    label: String,
+    category: String,
+}
+
+fn limit_def() -> &'static LimitDef {
+    static DEF: std::sync::OnceLock<LimitDef> = std::sync::OnceLock::new();
+    DEF.get_or_init(|| {
+        let d = crate::config::settings_schema()
+            .into_iter()
+            .find(|d| d.key == PROCESS_LIMIT_KEY)
+            .expect("the process limit is in the schema");
+        LimitDef {
+            default: d.default.as_f64().expect("the process limit is a number"),
+            min: d.min.expect("the process limit has a minimum"),
+            max: d.max.expect("the process limit has a maximum"),
+            label: d.label,
+            category: d.category,
+        }
+    })
+}
+
+/// A stored limit within the schema's bounds (whole; a value that is not a finite number is the
+/// default, said once in the log).
+pub fn clamp_limit(stored: Option<f64>) -> usize {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    let def = limit_def();
+    let v = match stored {
+        Some(v) if !v.is_finite() => {
+            WARNED.call_once(|| {
+                log::warn!(target: "agent", "agent: {PROCESS_LIMIT_KEY} is not a number, using its default");
+            });
+            def.default
+        }
+        Some(v) => v,
+        None => def.default,
+    };
+    v.round().clamp(def.min, def.max) as usize
+}
+
+/// "1 chat is", "4 chats are".
+fn chats_are(n: usize) -> String {
+    if n == 1 {
+        "1 chat is".to_string()
+    } else {
+        format!("{n} chats are")
+    }
+}
+
+/// The words of a start refused at the window's limit: every chat that holds a place is in use
+/// (a turn, a card, a queued message, a start or a close), since idle ones are ended to make
+/// room. The way to raise the limit is named while it can be raised.
+pub fn limit_text(limit: usize) -> String {
+    let def = limit_def();
+    let raise = if (limit as f64) < def.max {
+        format!(
+            ", or raise \"{}\" in Settings > {}",
+            def.label, def.category
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "{} in use in this window, the most at once. Stop one or wait for it to finish{raise}.",
+        chats_are(limit)
+    )
+}
+
+/// The words of a start refused because the agent's processes are at their cap across every
+/// window (`plugin_proc::MAX_PROCS`) and none of them is idle.
+pub fn full_text() -> String {
+    format!(
+        "{} in use across Writer's windows, the most at once. Stop one to start this one.",
+        chats_are(crate::plugin_proc::MAX_PROCS)
+    )
+}
+
 impl Shared {
+    /// The chats of window `label` that hold a place: a process of their own that is running,
+    /// starting or closing (a chat on a shared server holds none).
     pub fn live_in_window(&self, label: &str) -> usize {
         let sessions: Vec<Arc<Session>> = self.sessions.lock().values().cloned().collect();
         sessions
             .iter()
-            .filter(|s| s.label == label && s.is_live())
+            .filter(|s| s.label == label && s.is_live() && s.holds_own_process())
             .count()
+    }
+
+    /// The window's limit, read now ([`PROCESS_LIMIT_KEY`], clamped to the schema's bounds).
+    pub fn process_limit(&self, label: &str) -> usize {
+        clamp_limit(self.ports.settings().number(label, PROCESS_LIMIT_KEY))
+    }
+
+    /// The chats that hold a place, of window `label` or (`None`) of every window.
+    fn holding(&self, label: Option<&str>) -> impl Iterator<Item = Arc<Session>> {
+        let label = label.map(str::to_string);
+        self.all()
+            .into_iter()
+            .filter(move |s| s.holds_own_process() && label.as_deref().is_none_or(|l| s.label == l))
+    }
+
+    /// Ends the least recently active idle chat that holds a place, of window `label` or (`None`)
+    /// of any window (`Session::end_if_idle`, the reaper's own test and close), and returns it
+    /// with the generation of the process ended; `None` when none is idle. Called under the gate;
+    /// takes one chat's lock at a time.
+    pub(crate) fn end_least_active_idle(&self, label: Option<&str>) -> Option<(Arc<Session>, u64)> {
+        let mut idle: Vec<(Instant, Arc<Session>)> = self
+            .holding(label)
+            .filter_map(|s| Some((s.idle_since()?, s)))
+            .collect();
+        idle.sort_by_key(|(at, _)| *at);
+        idle.into_iter()
+            .find_map(|(_, s)| Some((Arc::clone(&s), s.end_if_idle(Duration::ZERO)?)))
+    }
+
+    /// A chat that holds a place is being stopped, so a place frees when it exits.
+    pub(crate) fn any_closing(&self, label: Option<&str>) -> bool {
+        self.holding(label).any(|s| s.is_closing())
     }
 
     pub fn remove_if_same(&self, session: &Session) {
@@ -375,6 +497,7 @@ impl AgentSessions {
             ports: Arc::new(AgentPorts::default()),
             sessions: Mutex::new(HashMap::new()),
             gate: Mutex::new(()),
+            exited: Condvar::new(),
             timing,
             changes: Arc::new(ChangeStore::default()),
             config_tx: Mutex::new(config_tx.clone()),
@@ -552,7 +675,7 @@ impl AgentSessions {
         }
     }
 
-    /// Live agent processes of a window.
+    /// The chats of a window that hold a place ([`Shared::live_in_window`]).
     pub fn live_count(&self, label: &str) -> usize {
         self.shared.live_in_window(label)
     }

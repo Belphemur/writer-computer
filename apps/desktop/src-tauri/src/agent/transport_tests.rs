@@ -78,6 +78,8 @@ struct Fake {
     fail_start: Mutex<Option<SpawnError>>,
     /// A connection exists (`start` returned `Ok`): `close` has something to signal.
     up: AtomicBool,
+    /// What `holds_own_process` answers (`false`: a chat on a shared server, like OpenCode's).
+    own_process: bool,
 }
 
 impl Fake {
@@ -239,6 +241,10 @@ impl Transport for Fake {
             self.record(Call::Close(how));
         }
     }
+
+    fn holds_own_process(&self) -> bool {
+        self.own_process
+    }
 }
 
 struct Rig {
@@ -299,37 +305,7 @@ impl Rig {
         let sink: Sink = Arc::new(move |e| {
             let _ = tx.lock().send(e);
         });
-        let slot: Arc<Mutex<Option<Arc<Fake>>>> = Arc::default();
-        let keep = Arc::clone(&slot);
-        let session = sessions
-            .open_on_backend(
-                backend,
-                CHAT,
-                "w",
-                &root,
-                session_id,
-                sink,
-                settings(),
-                move |init: TransportInit| {
-                    let fake = Arc::new(Fake {
-                        calls: Mutex::new(Vec::new()),
-                        inbound: init.inbound,
-                        gen: AtomicU64::new(0),
-                        unqueue: Mutex::new(Ok(true)),
-                        knows_question: Mutex::new(true),
-                        model: Mutex::new(LiveChange::Applied),
-                        session: Mutex::new(Weak::new()),
-                        hold_start: Mutex::new(None),
-                        fail_start: Mutex::new(None),
-                        up: AtomicBool::new(false),
-                    });
-                    *keep.lock() = Some(Arc::clone(&fake));
-                    Ok(fake as Arc<dyn Transport>)
-                },
-            )
-            .unwrap();
-        let fake = slot.lock().take().unwrap();
-        *fake.session.lock() = Arc::downgrade(&session);
+        let (session, fake) = open_fake(&sessions, backend, CHAT, &root, session_id, sink, true);
         Rig {
             _dir: dir,
             _sessions: sessions,
@@ -367,6 +343,51 @@ impl Rig {
     fn idle(&self) {
         self.until("idle", |s, _| s == AgentSessionState::Idle);
     }
+}
+
+/// A chat of window `w` on a [`Fake`] connection; `own_process`: what `holds_own_process` says.
+fn open_fake(
+    sessions: &AgentSessions,
+    backend: Arc<super::backend::Backend>,
+    chat_id: &str,
+    root: &std::path::Path,
+    session_id: &str,
+    sink: Sink,
+    own_process: bool,
+) -> (Arc<Session>, Arc<Fake>) {
+    let slot: Arc<Mutex<Option<Arc<Fake>>>> = Arc::default();
+    let keep = Arc::clone(&slot);
+    let session = sessions
+        .open_on_backend(
+            backend,
+            chat_id,
+            "w",
+            root,
+            session_id,
+            sink,
+            settings(),
+            move |init: TransportInit| {
+                let fake = Arc::new(Fake {
+                    calls: Mutex::new(Vec::new()),
+                    inbound: init.inbound,
+                    gen: AtomicU64::new(0),
+                    unqueue: Mutex::new(Ok(true)),
+                    knows_question: Mutex::new(true),
+                    model: Mutex::new(LiveChange::Applied),
+                    session: Mutex::new(Weak::new()),
+                    hold_start: Mutex::new(None),
+                    fail_start: Mutex::new(None),
+                    up: AtomicBool::new(false),
+                    own_process,
+                });
+                *keep.lock() = Some(Arc::clone(&fake));
+                Ok(fake as Arc<dyn Transport>)
+            },
+        )
+        .unwrap();
+    let fake = slot.lock().take().unwrap();
+    *fake.session.lock() = Arc::downgrade(&session);
+    (session, fake)
 }
 
 fn started() -> AgentEvent {
@@ -974,4 +995,259 @@ fn a_backend_session_id_resolves_only_a_live_chat_on_a_shared_server() {
             "a Claude chat is not a shared-server session: {id}"
         );
     }
+}
+
+/// A chat on a shared server (OpenCode's shape: `holds_own_process` is false) takes no place in
+/// its window: it neither counts toward `agent.max-concurrent-chats` nor is refused by it, and it
+/// is never ended to make room. Chats with a process of their own count, and only they.
+#[test]
+fn chats_on_a_shared_server_take_no_place_in_the_window() {
+    use super::backend::Backend;
+    use super::mcp_wiring::FakeAdapter;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let sessions = AgentSessions::with_timing(timing());
+    sessions
+        .ports()
+        .set_settings(super::runner_tests::Limit::new(Some(1.0)));
+    let sink: Sink = Arc::new(|_| {});
+    let shared = Arc::new(Backend::new(
+        "shared",
+        &FakeAdapter::SHARED,
+        Arc::new(super::runner_tests::FakeBackendOps),
+    ));
+    let open = |chat: &str, own: bool| {
+        let backend = if own {
+            super::backend::claude_shared()
+        } else {
+            Arc::clone(&shared)
+        };
+        let id = if own {
+            chat.to_string()
+        } else {
+            format!("ses_{chat}")
+        };
+        open_fake(&sessions, backend, chat, &root, &id, Arc::clone(&sink), own)
+    };
+    // four chats on the shared server: none counts, so the limit of one stays free
+    let mut on_server = Vec::new();
+    for i in 0..4 {
+        let (s, fake) = open(&format!("22222222-2222-4222-8222-22222222222{i}"), false);
+        s.ensure_process().unwrap();
+        assert!(s.is_live());
+        on_server.push((s, fake));
+    }
+    assert_eq!(sessions.live_count("w"), 0);
+    // they do not block a chat with its own process
+    let (own, _own_fake) = open("33333333-3333-4333-8333-333333333331", true);
+    own.send(Outgoing::text("work")).unwrap();
+    assert_eq!(sessions.live_count("w"), 1);
+    // the window is full now and its one chat is in use (a turn): a second one is refused, and
+    // no chat of the shared server is ended to make room for it
+    let (second, _) = open("33333333-3333-4333-8333-333333333332", true);
+    assert_eq!(second.ensure_process(), Err(SpawnError::Busy { limit: 1 }));
+    // a chat on the shared server is still not refused with the window full
+    let (late, _) = open("22222222-2222-4222-8222-222222222229", false);
+    late.ensure_process().unwrap();
+    for (s, fake) in &on_server {
+        assert!(s.is_live());
+        assert_eq!(fake.count(|c| matches!(c, Call::Close(_))), 0);
+    }
+    assert_eq!(sessions.live_count("w"), 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Making room at the window's limit (ADR 2026-12-16), over `Fake` connections: a test says when a
+// process exits (`Fake::ended`), so every interleaving is chosen, not timed.
+
+/// A window of chats that hold their own process, at `limit`, whose closes are quick: a start
+/// waits at most `close_grace + 2 * term_to_kill + 1 s` (1.6 s) for an exit.
+struct Window {
+    _dir: tempfile::TempDir,
+    root: std::path::PathBuf,
+    sessions: AgentSessions,
+}
+
+impl Window {
+    fn new(limit: f64) -> Window {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut t = timing();
+        t.close_grace = Duration::from_millis(200);
+        t.term_to_kill = Duration::from_millis(200);
+        let sessions = AgentSessions::with_timing(t);
+        sessions
+            .ports()
+            .set_settings(super::runner_tests::Limit::new(Some(limit)));
+        Window {
+            _dir: dir,
+            root,
+            sessions,
+        }
+    }
+
+    /// A chat of the window, not started.
+    fn chat(&self, n: u8) -> (Arc<Session>, Arc<Fake>) {
+        let id = format!("44444444-4444-4444-8444-4444444444{n:02}");
+        open_fake(
+            &self.sessions,
+            super::backend::claude_shared(),
+            &id,
+            &self.root,
+            &id,
+            Arc::new(|_| {}),
+            true,
+        )
+    }
+
+    /// A chat whose process is up and idle (a start with no message); the next one is more
+    /// recently active.
+    fn idle_chat(&self, n: u8) -> (Arc<Session>, Arc<Fake>) {
+        let (s, fake) = self.chat(n);
+        s.ensure_process().unwrap();
+        assert!(s.idle_since().is_some(), "idle");
+        std::thread::sleep(Duration::from_millis(5));
+        (s, fake)
+    }
+}
+
+fn terminated(fake: &Fake) -> usize {
+    fake.count(|c| *c == Call::Close(Close::Terminate))
+}
+
+fn wait_for(what: &str, cond: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The chat ended to make room is sent a message while it closes and comes back at once (its
+/// respawn competes for the place it freed). The waiting start follows that process by its
+/// generation, not by the chat being live: whichever of the two takes the freed place, the other
+/// ends the next idle chat, and the start runs well inside the exit deadline (1.6 s).
+#[test]
+fn a_victim_that_comes_back_at_once_does_not_hold_the_start_up() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    let (_c, fc) = w.idle_chat(2);
+    let (b, _) = w.chat(3);
+    let started = Instant::now();
+    let starting = std::thread::spawn(move || b.ensure_process());
+    wait_for("the oldest ended", || terminated(&fa) == 1);
+    a.send(Outgoing::text("again")).unwrap();
+    fa.ended(143);
+    wait_for("the next idle one ended", || terminated(&fc) == 1);
+    fc.ended(143);
+    assert_eq!(starting.join().unwrap(), Ok(()));
+    assert!(
+        started.elapsed() < Duration::from_millis(1200),
+        "{:?}",
+        started.elapsed()
+    );
+    wait_for("the victim is back too", || a.is_live());
+    assert_eq!(w.sessions.live_count("w"), 2);
+}
+
+/// A chat whose message is being sent (`send` announces the turn before it queues it) is in use:
+/// it is not ended to make room.
+#[test]
+fn a_chat_whose_message_is_being_sent_is_not_ended_to_make_room() {
+    use crate::agent::api;
+    let w = Window::new(1.0);
+    let (a, fa) = w.idle_chat(1);
+    let (announced_tx, announced) = channel::<()>();
+    let (release, release_rx) = channel::<()>();
+    let (announced_tx, release_rx) = (Mutex::new(announced_tx), Mutex::new(release_rx));
+    let chat = a.chat_id.clone();
+    w.sessions
+        .points()
+        .extend_raw(&api::TURN_STARTED, "hold", move |t| {
+            if t.chat_id == chat {
+                let _ = announced_tx.lock().send(());
+                let _ = release_rx.lock().recv();
+            }
+        });
+    let sender = Arc::clone(&a);
+    let sending = std::thread::spawn(move || sender.send(Outgoing::text("x")));
+    announced.recv().unwrap();
+    let (b, _) = w.chat(2);
+    assert_eq!(b.ensure_process(), Err(SpawnError::Busy { limit: 1 }));
+    assert_eq!(terminated(&fa), 0, "the sending chat was not ended");
+    release.send(()).unwrap();
+    sending.join().unwrap().unwrap();
+}
+
+/// With no chat idle but one closing (here ended as idle, as during a burst of config restarts),
+/// a start waits for its exit instead of being refused.
+#[test]
+fn a_start_waits_for_a_closing_chat_instead_of_being_refused() {
+    let w = Window::new(1.0);
+    let (a, fa) = w.idle_chat(1);
+    assert!(a.end_if_idle(Duration::ZERO).is_some());
+    let (b, _) = w.chat(2);
+    let starting = std::thread::spawn(move || b.ensure_process());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!starting.is_finished(), "it waits");
+    fa.ended(143);
+    assert_eq!(starting.join().unwrap(), Ok(()));
+}
+
+/// A chat ended for room that does not exit in time: the start is refused and holds no place.
+#[test]
+fn a_start_refused_at_the_exit_deadline_holds_no_place() {
+    let w = Window::new(1.0);
+    let (_a, fa) = w.idle_chat(1);
+    let (b, _) = w.chat(2);
+    assert_eq!(b.ensure_process(), Err(SpawnError::Busy { limit: 1 }));
+    assert_eq!(terminated(&fa), 1);
+    assert!(!b.is_live());
+    assert_eq!(w.sessions.live_count("w"), 1);
+}
+
+/// Two starts at the limit at once each end their own idle chat, and both start.
+#[test]
+fn two_starts_at_the_limit_each_end_a_different_chat() {
+    let w = Window::new(2.0);
+    let (_a, fa) = w.idle_chat(1);
+    let (_c, fc) = w.idle_chat(2);
+    let (b, _) = w.chat(3);
+    let (d, _) = w.chat(4);
+    let one = std::thread::spawn(move || b.ensure_process());
+    let two = std::thread::spawn(move || d.ensure_process());
+    wait_for("both ended", || {
+        terminated(&fa) == 1 && terminated(&fc) == 1
+    });
+    fa.ended(143);
+    fc.ended(143);
+    assert_eq!(one.join().unwrap(), Ok(()));
+    assert_eq!(two.join().unwrap(), Ok(()));
+    assert_eq!(w.sessions.live_count("w"), 2);
+}
+
+/// A reload with nothing to send that the process manager refuses (full across every window)
+/// stays down as quietly as one the window has no place for: no error on an idle chat, and no
+/// other chat is ended for it.
+#[test]
+fn a_reload_refused_across_windows_stays_down_without_an_error() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    let (c, fc) = w.idle_chat(2);
+    assert_eq!(a.reload().unwrap(), ReloadOutcome::Started);
+    wait_for("the reload stopped it", || terminated(&fa) == 1);
+    *fa.fail_start.lock() = Some(SpawnError::Full);
+    fa.ended(143);
+    wait_for("it stayed down", || {
+        !a.is_live() && a.state() == AgentSessionState::Idle && fa.fail_start.lock().is_none()
+    });
+    let (_, events) = a.snapshot(0);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.event, AgentEvent::Error { .. })),
+        "{events:?}"
+    );
+    assert!(c.is_live());
+    assert_eq!(terminated(&fc), 0);
 }

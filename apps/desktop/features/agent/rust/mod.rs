@@ -46,6 +46,10 @@ impl<R: Runtime> SettingsPort for WindowSettings<R> {
     fn list(&self, label: &str, key: &str) -> Vec<String> {
         crate::config::global_list(&self.0, label, key)
     }
+
+    fn number(&self, label: &str, key: &str) -> Option<f64> {
+        crate::config::global_number(&self.0, label, key)
+    }
 }
 
 /// [`GuidancePort`] over the features that are on (`features::agent_guidance`), read from the

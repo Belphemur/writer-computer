@@ -337,38 +337,45 @@ pub fn read_global_value(global_config_dir: &Path, key: &str) -> Option<ConfigVa
     parse_config_with_defaults(&raw, None).remove(key)
 }
 
-/// A list setting of window `label` as the app holds it now (empty when the window has no
-/// settings yet, the key is unset or its value is not a list). The one reader of the list
-/// settings the agent features keep (the MCP servers switched, the models switched off): they read
-/// it when they start a chat or answer the menu, so a change in Settings needs no restart of the app.
+/// One setting of window `label` as the app holds it now, read through `f` (`None` when the
+/// window is not open or has no settings yet, the key is unset, or `f` does not take its value).
+/// The one reader behind [`global_list`], [`global_string`] and [`global_number`]: the agent
+/// features read them when they start a chat or answer the menu, so a change in Settings needs no
+/// restart of the app. A closed window is never brought back for a read.
+pub fn global_value<R: tauri::Runtime, T>(
+    app: &tauri::AppHandle<R>,
+    label: &str,
+    key: &str,
+    f: impl FnOnce(&ConfigValue) -> Option<T>,
+) -> Option<T> {
+    use tauri::Manager;
+    let state = app.state::<crate::state::AppState>().get(label)?;
+    let guard = state.settings.read();
+    guard.as_ref().and_then(|s| s.get(key)).and_then(f)
+}
+
+/// A list setting (empty when unset or not a list): the MCP servers switched, the models switched
+/// off.
 pub fn global_list<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     label: &str,
     key: &str,
 ) -> Vec<String> {
-    use tauri::Manager;
-    let state = app.state::<crate::state::AppState>().get_or_create(label);
-    let guard = state.settings.read();
-    match guard.as_ref().and_then(|s| s.get(key)) {
-        Some(ConfigValue::List(l)) => l.clone(),
-        _ => Vec::new(),
-    }
+    global_value(app, label, key, |v| match v {
+        ConfigValue::List(l) => Some(l.clone()),
+        _ => None,
+    })
+    .unwrap_or_default()
 }
 
-/// A string setting of window `label` as the app holds it now (`None` when unset or not a
-/// string): what a command needs to find a backend's program from its `binary_setting`.
+/// A string setting (`None` when unset or not a string): what a command needs to find a backend's
+/// program from its `binary_setting`.
 pub fn global_string<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     label: &str,
     key: &str,
 ) -> Option<String> {
-    use tauri::Manager;
-    let state = app.state::<crate::state::AppState>().get_or_create(label);
-    let guard = state.settings.read();
-    guard
-        .as_ref()
-        .and_then(|s| s.get(key))
-        .and_then(|v| v.as_str().map(str::to_string))
+    global_value(app, label, key, |v| v.as_str().map(str::to_string))
 }
 
 /// [`global_string`], trimmed, and `None` when blank: a path-like setting where blank means unset.
@@ -380,6 +387,15 @@ pub fn global_nonblank<R: tauri::Runtime>(
     global_string(app, label, key)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// A number setting (`None` when unset or not a number); the caller clamps it.
+pub fn global_number<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    label: &str,
+    key: &str,
+) -> Option<f64> {
+    global_value(app, label, key, ConfigValue::as_f64)
 }
 
 /// Manages the three-layer settings: defaults → global → workspace.

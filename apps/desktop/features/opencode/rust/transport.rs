@@ -529,6 +529,11 @@ impl Transport for OpencodeTransport {
         self.inner.server.pid()
     }
 
+    /// One `opencode serve` per window and vault runs every chat: no process of its own.
+    fn holds_own_process(&self) -> bool {
+        false
+    }
+
     fn tool_route(&self, key: &str) -> Option<crate::ipc::ToolRoute> {
         self.inner
             .server
