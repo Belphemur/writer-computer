@@ -28,8 +28,13 @@ use std::time::Duration;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpawnError {
     NotFound,
-    /// The window already has the most live connections it may have.
-    Busy,
+    /// The window already runs the most chats with a process of their own that it may
+    /// (`agent.max-concurrent-chats`, the `limit`), and none of them is idle.
+    Busy {
+        limit: usize,
+    },
+    /// The agent's processes are at their cap across every window (`plugin_proc::MAX_PROCS`).
+    Full,
     Invalid(String),
     /// The program could not be run (Claude: the exec failed, seen before `start` returned).
     Failed {
@@ -362,6 +367,14 @@ pub trait Transport: Send + Sync {
 
     fn shared_backend_pid(&self) -> Option<u32> {
         None
+    }
+
+    /// The chat runs its own process (Claude: one per chat tab), which counts against the
+    /// window's limit (`agent.max-concurrent-chats`) and may be ended as idle to make room. A
+    /// backend whose chats share one server per window says no: its chats neither count nor are
+    /// refused nor ended for room.
+    fn holds_own_process(&self) -> bool {
+        true
     }
 
     /// Writer's server is the chat's but was not offered to the live process, because the hook

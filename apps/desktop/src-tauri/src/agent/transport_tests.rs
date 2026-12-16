@@ -78,6 +78,10 @@ struct Fake {
     fail_start: Mutex<Option<SpawnError>>,
     /// A connection exists (`start` returned `Ok`): `close` has something to signal.
     up: AtomicBool,
+    /// What `holds_own_process` answers (`false`: a chat on a shared server, like OpenCode's).
+    own_process: bool,
+    /// Each start's denied tools, in order.
+    denied: Mutex<Vec<Vec<String>>>,
 }
 
 impl Fake {
@@ -142,13 +146,16 @@ impl Transport for Fake {
             resume: req.resume,
             session: req.session_id.into(),
         });
-        if let Some(e) = self.fail_start.lock().take() {
-            return Err(e);
-        }
+        self.denied
+            .lock()
+            .push(req.launch.settings.disallowed_tools.clone());
         let hold = self.hold_start.lock().take();
         if let Some((entered, release)) = hold {
             entered.send(()).unwrap();
             release.recv().unwrap();
+        }
+        if let Some(e) = self.fail_start.lock().take() {
+            return Err(e);
         }
         self.up.store(true, Ordering::SeqCst);
         Ok(())
@@ -239,6 +246,10 @@ impl Transport for Fake {
             self.record(Call::Close(how));
         }
     }
+
+    fn holds_own_process(&self) -> bool {
+        self.own_process
+    }
 }
 
 struct Rig {
@@ -299,37 +310,7 @@ impl Rig {
         let sink: Sink = Arc::new(move |e| {
             let _ = tx.lock().send(e);
         });
-        let slot: Arc<Mutex<Option<Arc<Fake>>>> = Arc::default();
-        let keep = Arc::clone(&slot);
-        let session = sessions
-            .open_on_backend(
-                backend,
-                CHAT,
-                "w",
-                &root,
-                session_id,
-                sink,
-                settings(),
-                move |init: TransportInit| {
-                    let fake = Arc::new(Fake {
-                        calls: Mutex::new(Vec::new()),
-                        inbound: init.inbound,
-                        gen: AtomicU64::new(0),
-                        unqueue: Mutex::new(Ok(true)),
-                        knows_question: Mutex::new(true),
-                        model: Mutex::new(LiveChange::Applied),
-                        session: Mutex::new(Weak::new()),
-                        hold_start: Mutex::new(None),
-                        fail_start: Mutex::new(None),
-                        up: AtomicBool::new(false),
-                    });
-                    *keep.lock() = Some(Arc::clone(&fake));
-                    Ok(fake as Arc<dyn Transport>)
-                },
-            )
-            .unwrap();
-        let fake = slot.lock().take().unwrap();
-        *fake.session.lock() = Arc::downgrade(&session);
+        let (session, fake) = open_fake(&sessions, backend, CHAT, &root, session_id, sink, true);
         Rig {
             _dir: dir,
             _sessions: sessions,
@@ -367,6 +348,52 @@ impl Rig {
     fn idle(&self) {
         self.until("idle", |s, _| s == AgentSessionState::Idle);
     }
+}
+
+/// A chat of window `w` on a [`Fake`] connection; `own_process`: what `holds_own_process` says.
+fn open_fake(
+    sessions: &AgentSessions,
+    backend: Arc<super::backend::Backend>,
+    chat_id: &str,
+    root: &std::path::Path,
+    session_id: &str,
+    sink: Sink,
+    own_process: bool,
+) -> (Arc<Session>, Arc<Fake>) {
+    let slot: Arc<Mutex<Option<Arc<Fake>>>> = Arc::default();
+    let keep = Arc::clone(&slot);
+    let session = sessions
+        .open_on_backend(
+            backend,
+            chat_id,
+            "w",
+            root,
+            session_id,
+            sink,
+            settings(),
+            move |init: TransportInit| {
+                let fake = Arc::new(Fake {
+                    calls: Mutex::new(Vec::new()),
+                    inbound: init.inbound,
+                    gen: AtomicU64::new(0),
+                    unqueue: Mutex::new(Ok(true)),
+                    knows_question: Mutex::new(true),
+                    model: Mutex::new(LiveChange::Applied),
+                    session: Mutex::new(Weak::new()),
+                    hold_start: Mutex::new(None),
+                    fail_start: Mutex::new(None),
+                    up: AtomicBool::new(false),
+                    own_process,
+                    denied: Mutex::default(),
+                });
+                *keep.lock() = Some(Arc::clone(&fake));
+                Ok(fake as Arc<dyn Transport>)
+            },
+        )
+        .unwrap();
+    let fake = slot.lock().take().unwrap();
+    *fake.session.lock() = Arc::downgrade(&session);
+    (session, fake)
 }
 
 fn started() -> AgentEvent {
@@ -974,4 +1001,595 @@ fn a_backend_session_id_resolves_only_a_live_chat_on_a_shared_server() {
             "a Claude chat is not a shared-server session: {id}"
         );
     }
+}
+
+/// A chat on a shared server (OpenCode's shape: `holds_own_process` is false) takes no place in
+/// its window: it neither counts toward `agent.max-concurrent-chats` nor is refused by it, and it
+/// is never ended to make room. Chats with a process of their own count, and only they.
+#[test]
+fn chats_on_a_shared_server_take_no_place_in_the_window() {
+    use super::backend::Backend;
+    use super::mcp_wiring::FakeAdapter;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let sessions = AgentSessions::with_timing(timing());
+    sessions
+        .ports()
+        .set_settings(super::runner_tests::Limit::new(Some(1.0)));
+    let sink: Sink = Arc::new(|_| {});
+    let shared = Arc::new(Backend::new(
+        "shared",
+        &FakeAdapter::SHARED,
+        Arc::new(super::runner_tests::FakeBackendOps),
+    ));
+    let open = |chat: &str, own: bool| {
+        let backend = if own {
+            super::backend::claude_shared()
+        } else {
+            Arc::clone(&shared)
+        };
+        let id = if own {
+            chat.to_string()
+        } else {
+            format!("ses_{chat}")
+        };
+        open_fake(&sessions, backend, chat, &root, &id, Arc::clone(&sink), own)
+    };
+    // four chats on the shared server: none counts, so the limit of one stays free
+    let mut on_server = Vec::new();
+    for i in 0..4 {
+        let (s, fake) = open(&format!("22222222-2222-4222-8222-22222222222{i}"), false);
+        s.ensure_process().unwrap();
+        assert!(s.is_live());
+        on_server.push((s, fake));
+    }
+    assert_eq!(sessions.live_count("w"), 0);
+    // they do not block a chat with its own process
+    let (own, _own_fake) = open("33333333-3333-4333-8333-333333333331", true);
+    own.send(Outgoing::text("work")).unwrap();
+    assert_eq!(sessions.live_count("w"), 1);
+    // the window is full now and its one chat is in use (a turn): a second one is refused, and
+    // no chat of the shared server is ended to make room for it
+    let (second, _) = open("33333333-3333-4333-8333-333333333332", true);
+    assert_eq!(second.ensure_process(), Err(SpawnError::Busy { limit: 1 }));
+    // a chat on the shared server is still not refused with the window full
+    let (late, _) = open("22222222-2222-4222-8222-222222222229", false);
+    late.ensure_process().unwrap();
+    for (s, fake) in &on_server {
+        assert!(s.is_live());
+        assert_eq!(fake.count(|c| matches!(c, Call::Close(_))), 0);
+    }
+    assert_eq!(sessions.live_count("w"), 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Making room at the window's limit (ADR 2026-12-16), over `Fake` connections: a test says when a
+// process exits (`Fake::ended`), so every interleaving is chosen, not timed.
+
+/// A window of chats that hold their own process, at `limit`, whose closes are quick: a start
+/// waits at most `close_grace + 2 * term_to_kill + 1 s` (1.6 s) for an exit.
+struct Window {
+    _dir: tempfile::TempDir,
+    root: std::path::PathBuf,
+    sessions: AgentSessions,
+    limit: Arc<super::runner_tests::Limit>,
+}
+
+impl Window {
+    fn new(limit: f64) -> Window {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut t = timing();
+        t.close_grace = Duration::from_millis(200);
+        t.term_to_kill = Duration::from_millis(200);
+        let sessions = AgentSessions::with_timing(t);
+        let limit = super::runner_tests::Limit::new(Some(limit));
+        sessions.ports().set_settings(limit.clone());
+        Window {
+            _dir: dir,
+            root,
+            sessions,
+            limit,
+        }
+    }
+
+    /// A chat of the window, not started.
+    fn chat(&self, n: u8) -> (Arc<Session>, Arc<Fake>) {
+        let id = format!("44444444-4444-4444-8444-4444444444{n:02}");
+        open_fake(
+            &self.sessions,
+            super::backend::claude_shared(),
+            &id,
+            &self.root,
+            &id,
+            Arc::new(|_| {}),
+            true,
+        )
+    }
+
+    /// A chat whose process is up and idle (a start with no message); the next one is more
+    /// recently active.
+    fn idle_chat(&self, n: u8) -> (Arc<Session>, Arc<Fake>) {
+        let (s, fake) = self.chat(n);
+        s.ensure_process().unwrap();
+        assert!(s.idle_since().is_some(), "idle");
+        std::thread::sleep(Duration::from_millis(5));
+        (s, fake)
+    }
+}
+
+fn terminated(fake: &Fake) -> usize {
+    fake.count(|c| *c == Call::Close(Close::Terminate))
+}
+
+fn wait_for(what: &str, cond: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The chat ended to make room is sent a message while it closes and comes back at once (its
+/// respawn competes for the place it freed). The waiting start follows that process by its
+/// generation, not by the chat being live: whichever of the two takes the freed place, the other
+/// ends the next idle chat, and the start runs well inside the exit deadline (1.6 s).
+#[test]
+fn a_victim_that_comes_back_at_once_does_not_hold_the_start_up() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    let (_c, fc) = w.idle_chat(2);
+    let (b, _) = w.chat(3);
+    let started = Instant::now();
+    let starting = std::thread::spawn(move || b.ensure_process());
+    wait_for("the oldest ended", || terminated(&fa) == 1);
+    a.send(Outgoing::text("again")).unwrap();
+    fa.ended(143);
+    wait_for("the next idle one ended", || terminated(&fc) == 1);
+    fc.ended(143);
+    assert_eq!(starting.join().unwrap(), Ok(()));
+    assert!(
+        started.elapsed() < Duration::from_millis(1200),
+        "{:?}",
+        started.elapsed()
+    );
+    wait_for("the victim is back too", || a.is_live());
+    assert_eq!(w.sessions.live_count("w"), 2);
+}
+
+/// A chat whose message is being sent (`send` announces the turn before it queues it) is in use:
+/// it is not ended to make room.
+#[test]
+fn a_chat_whose_message_is_being_sent_is_not_ended_to_make_room() {
+    use crate::agent::api;
+    let w = Window::new(1.0);
+    let (a, fa) = w.idle_chat(1);
+    let (announced_tx, announced) = channel::<()>();
+    let (release, release_rx) = channel::<()>();
+    let (announced_tx, release_rx) = (Mutex::new(announced_tx), Mutex::new(release_rx));
+    let chat = a.chat_id.clone();
+    w.sessions
+        .points()
+        .extend_raw(&api::TURN_STARTED, "hold", move |t| {
+            if t.chat_id == chat {
+                let _ = announced_tx.lock().send(());
+                let _ = release_rx.lock().recv();
+            }
+        });
+    let sender = Arc::clone(&a);
+    let sending = std::thread::spawn(move || sender.send(Outgoing::text("x")));
+    announced.recv().unwrap();
+    let (b, _) = w.chat(2);
+    assert_eq!(b.ensure_process(), Err(SpawnError::Busy { limit: 1 }));
+    assert_eq!(terminated(&fa), 0, "the sending chat was not ended");
+    release.send(()).unwrap();
+    sending.join().unwrap().unwrap();
+}
+
+/// With no chat idle but one closing (here ended as idle, as during a burst of config restarts),
+/// a start waits for its exit instead of being refused.
+#[test]
+fn a_start_waits_for_a_closing_chat_instead_of_being_refused() {
+    let w = Window::new(1.0);
+    let (a, fa) = w.idle_chat(1);
+    assert!(a.end_if_idle(Duration::ZERO).is_some());
+    let (b, _) = w.chat(2);
+    let starting = std::thread::spawn(move || b.ensure_process());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!starting.is_finished(), "it waits");
+    fa.ended(143);
+    assert_eq!(starting.join().unwrap(), Ok(()));
+}
+
+/// A chat ended for room that does not exit in time: the start is refused and holds no place.
+#[test]
+fn a_start_refused_at_the_exit_deadline_holds_no_place() {
+    let w = Window::new(1.0);
+    let (_a, fa) = w.idle_chat(1);
+    let (b, _) = w.chat(2);
+    assert_eq!(b.ensure_process(), Err(SpawnError::Busy { limit: 1 }));
+    assert_eq!(terminated(&fa), 1);
+    assert!(!b.is_live());
+    assert_eq!(w.sessions.live_count("w"), 1);
+}
+
+/// Two starts at the limit at once each end their own idle chat, and both start.
+#[test]
+fn two_starts_at_the_limit_each_end_a_different_chat() {
+    let w = Window::new(2.0);
+    let (_a, fa) = w.idle_chat(1);
+    let (_c, fc) = w.idle_chat(2);
+    let (b, _) = w.chat(3);
+    let (d, _) = w.chat(4);
+    let one = std::thread::spawn(move || b.ensure_process());
+    let two = std::thread::spawn(move || d.ensure_process());
+    wait_for("both ended", || {
+        terminated(&fa) == 1 && terminated(&fc) == 1
+    });
+    fa.ended(143);
+    fc.ended(143);
+    assert_eq!(one.join().unwrap(), Ok(()));
+    assert_eq!(two.join().unwrap(), Ok(()));
+    assert_eq!(w.sessions.live_count("w"), 2);
+}
+
+/// The restart Writer makes itself when an idle chat's config changes (`ReloadWhy::Config`).
+fn config_reload(s: &Session) {
+    s.set_restart_on_config_change_for_test(true);
+    assert!(s.config_changed(super::config_sync::Reason::Skill("x".into())));
+    s.settle();
+}
+
+fn has(events: &[AgentEventEnvelope], pred: impl Fn(&AgentEvent) -> bool) -> bool {
+    events.iter().any(|e| pred(&e.event))
+}
+
+/// A config reload with nothing to send that the process manager refuses (full across every
+/// window) stays down as quietly as one the window has no place for: no error on an idle chat,
+/// no "session reloaded" for a process that never started, and no other chat ended for it.
+#[test]
+fn a_reload_refused_across_windows_stays_down_without_an_error() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    let (c, fc) = w.idle_chat(2);
+    config_reload(&a);
+    wait_for("the reload stopped it", || terminated(&fa) == 1);
+    *fa.fail_start.lock() = Some(SpawnError::Full);
+    fa.ended(143);
+    wait_for("it stayed down", || {
+        !a.is_live() && a.state() == AgentSessionState::Idle && fa.fail_start.lock().is_none()
+    });
+    let (_, events) = a.snapshot(0);
+    assert!(
+        !has(&events, |e| matches!(e, AgentEvent::Error { .. })),
+        "{events:?}"
+    );
+    assert!(
+        !has(&events, |e| matches!(e, AgentEvent::SessionReloaded { .. })),
+        "{events:?}"
+    );
+    assert!(c.is_live());
+    assert_eq!(terminated(&fc), 0);
+}
+
+/// The user's "Reload session" that finds no room says so in a lasting notice, not a send error
+/// (whose Retry would send the last message again); it still ends no other chat.
+#[test]
+fn a_reload_the_user_asked_for_says_why_it_could_not_start() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    let (c, fc) = w.idle_chat(2);
+    assert_eq!(a.reload().unwrap(), ReloadOutcome::Started);
+    wait_for("the reload stopped it", || terminated(&fa) == 1);
+    *fa.fail_start.lock() = Some(SpawnError::Full);
+    fa.ended(143);
+    wait_for("the notice", || {
+        has(&a.snapshot(0).1, |e| matches!(e, AgentEvent::Notice { .. }))
+    });
+    let (_, events) = a.snapshot(0);
+    assert!(has(&events, |e| matches!(
+        e,
+        AgentEvent::Notice { text, lasting: true } if *text == super::session::full_text()
+    )));
+    assert!(
+        !has(&events, |e| matches!(e, AgentEvent::Error { .. })),
+        "{events:?}"
+    );
+    assert!(!has(&events, |e| matches!(
+        e,
+        AgentEvent::SessionReloaded { .. }
+    )));
+    assert!(!a.is_live());
+    assert!(c.is_live());
+    assert_eq!(terminated(&fc), 0);
+}
+
+/// A message sent while a quiet restart is starting is queued for that start; when the start is
+/// then refused, the message starts its own process instead of waiting in a queue with none.
+#[test]
+fn a_message_sent_while_a_quiet_restart_starts_is_not_left_queued() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    config_reload(&a);
+    wait_for("the reload stopped it", || terminated(&fa) == 1);
+    let (entered_tx, entered) = channel();
+    let (release, release_rx) = channel();
+    *fa.hold_start.lock() = Some((entered_tx, release_rx));
+    *fa.fail_start.lock() = Some(SpawnError::Full);
+    fa.ended(143);
+    entered.recv().unwrap();
+    a.send(Outgoing::text("while it starts")).unwrap();
+    release.send(()).unwrap();
+    wait_for("the message went out", || {
+        fa.count(|c| matches!(c, Call::Send { text, .. } if text.contains("while it starts"))) == 1
+    });
+    assert!(a.is_live());
+    // the second start did restart it: one notice, ahead of that process's events
+    fa.events(vec![text("an answer")]);
+    wait_for("the answer", || {
+        has(&a.snapshot(0).1, |e| matches!(e, AgentEvent::Text { .. }))
+    });
+    let (_, events) = a.snapshot(0);
+    let reloaded: Vec<usize> = (0..events.len())
+        .filter(|i| matches!(events[*i].event, AgentEvent::SessionReloaded { .. }))
+        .collect();
+    let answer = events
+        .iter()
+        .position(|e| matches!(e.event, AgentEvent::Text { .. }))
+        .unwrap();
+    assert_eq!(reloaded.len(), 1, "{events:?}");
+    assert!(reloaded[0] < answer);
+}
+
+/// A turn `send` announced (it read the chat as idle) whose message then only queued, because a
+/// restart's start had begun, is finished once when that restart is refused twice and the
+/// message is dropped: `agent.turn-finished` pairs every `agent.turn-started`.
+#[test]
+fn an_announced_turn_whose_start_is_refused_is_finished_once() {
+    use crate::agent::api;
+    use std::sync::atomic::AtomicUsize;
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    let (started, finished) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (announced_tx, announced) = channel::<()>();
+    let (go_on, go_on_rx) = channel::<()>();
+    let (announced_tx, go_on_rx) = (Mutex::new(announced_tx), Mutex::new(go_on_rx));
+    let (s, chat) = (Arc::clone(&started), a.chat_id.clone());
+    w.sessions
+        .points()
+        .extend_raw(&api::TURN_STARTED, "count-started", move |t| {
+            if t.chat_id == chat {
+                s.fetch_add(1, Ordering::SeqCst);
+                let _ = announced_tx.lock().send(());
+                let _ = go_on_rx.lock().recv();
+            }
+        });
+    let (f, chat) = (Arc::clone(&finished), a.chat_id.clone());
+    w.sessions
+        .points()
+        .extend_raw(&api::TURN_FINISHED, "count-finished", move |t| {
+            if t.chat_id == chat {
+                f.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    // the send reads the chat as idle and announces its turn (held there)
+    let sender = Arc::clone(&a);
+    let sending = std::thread::spawn(move || sender.send(Outgoing::text("x")));
+    announced.recv().unwrap();
+    // meanwhile a config restart begins, and its start is held
+    config_reload(&a);
+    wait_for("the reload stopped it", || terminated(&fa) == 1);
+    let (entered_tx, entered) = channel();
+    let (release, release_rx) = channel();
+    *fa.hold_start.lock() = Some((entered_tx, release_rx));
+    *fa.fail_start.lock() = Some(SpawnError::Full);
+    fa.ended(143);
+    entered.recv().unwrap();
+    // the send goes on: the start has begun, so its message only queues
+    go_on.send(()).unwrap();
+    sending.join().unwrap().unwrap();
+    // the restart is refused; the start for the queued message is refused too
+    let (entered_tx, entered) = channel();
+    let (release2, release_rx) = channel();
+    *fa.hold_start.lock() = Some((entered_tx, release_rx));
+    release.send(()).unwrap();
+    entered.recv().unwrap();
+    *fa.fail_start.lock() = Some(SpawnError::Full);
+    release2.send(()).unwrap();
+    wait_for("the turn finished", || finished.load(Ordering::SeqCst) == 1);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+    assert_eq!(finished.load(Ordering::SeqCst), 1);
+    assert!(!a.is_live());
+}
+
+/// One start in flight per chat: while a start runs (held), another start or a send of the same
+/// chat does not begin a second one, and after it fails the queued message gets exactly one.
+#[test]
+fn a_chat_has_one_start_in_flight() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.chat(1);
+    let (entered_tx, entered) = channel();
+    let (release, release_rx) = channel();
+    *fa.hold_start.lock() = Some((entered_tx, release_rx));
+    *fa.fail_start.lock() = Some(SpawnError::Invalid("no".into()));
+    let starter = Arc::clone(&a);
+    let first = std::thread::spawn(move || starter.ensure_process());
+    entered.recv().unwrap();
+    assert_eq!(a.ensure_process(), Ok(()), "a start is already running");
+    a.send(Outgoing::text("x")).unwrap();
+    let starts = || fa.count(|c| matches!(c, Call::Start { .. }));
+    assert_eq!(starts(), 1);
+    release.send(()).unwrap();
+    assert!(first.join().unwrap().is_err());
+    a.send(Outgoing::text("again")).unwrap();
+    wait_for("its own start", || starts() == 2);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(starts(), 2);
+}
+
+/// A config reload that a send overtakes (the process is started by the message before the
+/// restart gets to it): one "session reloaded", ahead of that process's events.
+#[test]
+fn a_reload_overtaken_by_a_send_says_so_once_ahead_of_its_events() {
+    for _ in 0..20 {
+        let w = Window::new(2.0);
+        let (a, fa) = w.idle_chat(1);
+        config_reload(&a);
+        wait_for("the reload stopped it", || terminated(&fa) == 1);
+        fa.ended(143);
+        wait_for("it exited", || !a.is_closing());
+        a.send(Outgoing::text("x")).unwrap();
+        wait_for("the message went out", || {
+            fa.count(|c| matches!(c, Call::Send { .. })) == 1
+        });
+        fa.events(vec![text("an answer")]);
+        wait_for("the answer", || {
+            has(&a.snapshot(0).1, |e| matches!(e, AgentEvent::Text { .. }))
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        let (_, events) = a.snapshot(0);
+        let reloaded: Vec<usize> = (0..events.len())
+            .filter(|i| matches!(events[*i].event, AgentEvent::SessionReloaded { .. }))
+            .collect();
+        let answer = events
+            .iter()
+            .position(|e| matches!(e.event, AgentEvent::Text { .. }))
+            .unwrap();
+        assert_eq!(reloaded.len(), 1, "{events:?}");
+        assert!(reloaded[0] < answer, "{events:?}");
+    }
+}
+
+/// A start that fails gives its place back at once: a start waiting for room counts again
+/// without sleeping to its deadline (1.6 s). Both failures: `start` returning an error, and a
+/// `StartFailed` the transport reports after `start` returned.
+#[test]
+fn a_failed_start_frees_its_place_for_a_waiting_start() {
+    for reported_later in [false, true] {
+        let w = Window::new(2.0);
+        let (c, fc) = w.idle_chat(1);
+        let (a, fa) = w.chat(2);
+        let (entered_tx, entered) = channel();
+        let (release, release_rx) = channel();
+        let starting_a = if reported_later {
+            // up and in use (a turn), so it is not the one ended for room
+            a.ensure_process().unwrap();
+            a.send(Outgoing::text("work")).unwrap();
+            None
+        } else {
+            *fa.hold_start.lock() = Some((entered_tx, release_rx));
+            *fa.fail_start.lock() = Some(SpawnError::Invalid("no".into()));
+            let starter = Arc::clone(&a);
+            let t = std::thread::spawn(move || starter.ensure_process());
+            entered.recv().unwrap();
+            Some(t)
+        };
+        let (b, _) = w.chat(3);
+        let starting = std::thread::spawn(move || b.ensure_process());
+        // the idle one is ended for room and never exits; the failure frees the other place
+        wait_for("the idle one ended", || terminated(&fc) == 1);
+        let failed_at = Instant::now();
+        if let Some(t) = starting_a {
+            release.send(()).unwrap();
+            assert!(t.join().unwrap().is_err());
+        } else {
+            fa.say(Message::StartFailed {
+                kind: AgentErrorKind::SpawnFailed,
+                message: "no".into(),
+                retryable: true,
+            });
+        }
+        assert_eq!(starting.join().unwrap(), Ok(()));
+        assert!(
+            failed_at.elapsed() < Duration::from_millis(800),
+            "woken by the failure, not the deadline: {:?}",
+            failed_at.elapsed()
+        );
+        assert!(c.is_live(), "still closing");
+    }
+}
+
+/// With the window over a lowered limit, one start for a message ends idle chats one after the
+/// other until it fits, each with its own time to exit (here 0.6 s each, 1.8 s in all, past one
+/// exit deadline of 1.6 s).
+#[test]
+fn a_lowered_limit_gives_each_chat_ended_its_own_time_to_exit() {
+    let w = Window::new(3.0);
+    let chats: Vec<_> = (1..=3).map(|n| w.idle_chat(n)).collect();
+    w.limit.set(Some(1.0));
+    let (b, _) = w.chat(9);
+    let starting = std::thread::spawn(move || b.ensure_process());
+    for (_, fake) in &chats {
+        wait_for("ended for room", || terminated(fake) == 1);
+        std::thread::sleep(Duration::from_millis(600));
+        fake.ended(143);
+    }
+    assert_eq!(starting.join().unwrap(), Ok(()));
+    assert_eq!(w.sessions.live_count("w"), 1);
+}
+
+fn starts(fake: &Fake) -> usize {
+    fake.count(|c| matches!(c, Call::Start { .. }))
+}
+
+/// Refused app-wide, a start for a message ends an idle chat and tries again (`Full`): the retry
+/// reads the MCP switches again, so a server turned off during the wait is denied in the process
+/// that starts.
+#[test]
+fn a_start_retried_for_room_reads_the_switches_again() {
+    let w = Window::new(8.0);
+    let (_v, fv) = w.idle_chat(1);
+    let (a, fa) = w.chat(2);
+    *fa.fail_start.lock() = Some(SpawnError::Full);
+    let sender = Arc::clone(&a);
+    let send = std::thread::spawn(move || sender.send(Outgoing::text("x")).unwrap());
+    wait_for("the idle chat was ended for room", || terminated(&fv) == 1);
+    w.limit.switch_off(&["my.srv"]);
+    fv.ended(143);
+    send.join().unwrap();
+    let denied = fa.denied.lock().clone();
+    assert_eq!(denied.len(), 2, "{denied:?}");
+    assert!(
+        !denied[0].iter().any(|t| t == "mcp__my_srv__*"),
+        "{denied:?}"
+    );
+    assert!(
+        denied[1].iter().any(|t| t == "mcp__my_srv__*"),
+        "{denied:?}"
+    );
+}
+
+/// A chat shut down (window closed, vault switched) while its start waits for room in another
+/// chat starts no process: it ends, with no error.
+#[test]
+fn a_chat_shut_down_while_it_waits_for_room_starts_no_process() {
+    let w = Window::new(8.0);
+    let (_v, fv) = w.idle_chat(1);
+    let (a, fa) = w.chat(2);
+    *fa.fail_start.lock() = Some(SpawnError::Full);
+    let sender = Arc::clone(&a);
+    let send = std::thread::spawn(move || sender.send(Outgoing::text("x")).unwrap());
+    wait_for("the idle chat was ended for room", || terminated(&fv) == 1);
+    a.shutdown();
+    fv.ended(143);
+    send.join().unwrap();
+    assert_eq!(starts(&fa), 1, "{:?}", fa.calls());
+    assert!(!a.is_live());
+    assert_eq!(a.state(), AgentSessionState::Ended);
+    let (_, events) = a.snapshot(0);
+    assert!(
+        !has(&events, |e| matches!(e, AgentEvent::Error { .. })),
+        "{events:?}"
+    );
+    assert!(
+        has(&events, |e| matches!(
+            e,
+            AgentEvent::SessionEnded {
+                reason: SessionEndReason::VaultSwitched,
+                ..
+            }
+        )),
+        "{events:?}"
+    );
 }
