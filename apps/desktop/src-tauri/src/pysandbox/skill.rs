@@ -89,6 +89,27 @@ pub struct SizedChange {
     pub after: usize,
 }
 
+impl SizedChange {
+    /// Does this change release room (a deletion, or a change that does not grow the file)? Such
+    /// a change is never refused by the skill-wide limits.
+    pub fn frees(&self) -> bool {
+        use super::writeback::Kind;
+        self.kind == Kind::Deleted || (self.kind == Kind::Modified && self.after <= self.before)
+    }
+
+    /// The skill's `count` and `total` once this change is applied. Saturating: a file that
+    /// shrank between two reads never underflows the account.
+    pub fn credit(&self, count: &mut usize, total: &mut usize) {
+        use super::writeback::Kind;
+        *total = total.saturating_sub(self.before).saturating_add(self.after);
+        match self.kind {
+            Kind::Created => *count += 1,
+            Kind::Deleted => *count = count.saturating_sub(1),
+            Kind::Modified => {}
+        }
+    }
+}
+
 /// The skill-wide total-size and file-count limits (the store's `MAX_TOTAL_BYTES` and the staging
 /// walk's `MAX_HASHED_FILES`) applied to `changes` on top of a skill that holds `start_count`
 /// files of `start_total` bytes: the changes that keep it within them, in their order, and the
@@ -96,32 +117,26 @@ pub struct SizedChange {
 /// them are credited first and a growth is judged after them, in order (deleting `z.md` makes
 /// room for creating `a.md`). A refusal names the same limit as the planning pass. One account for
 /// both planning (`skill_changes`, from the staged baseline) and copy-back's last check (from the
-/// real folder as it is now, [`counted_now`]), which count the same files.
+/// real folder as it is now, [`counted_now`], which count the same files; there the releases are
+/// written first and only the growths are passed, on the count those writes reached).
 pub fn within_skill_limits(
     start_count: usize,
     start_total: usize,
     changes: Vec<SizedChange>,
 ) -> (Vec<SizedChange>, Vec<(String, String)>) {
     use super::writeback::Kind;
-    let frees = |c: &SizedChange| {
-        c.kind == Kind::Deleted || (c.kind == Kind::Modified && c.after <= c.before)
-    };
     let (mut count, mut total) = (start_count, start_total);
-    for c in changes.iter().filter(|c| frees(c)) {
-        total = total.saturating_sub(c.before).saturating_add(c.after);
-        if c.kind == Kind::Deleted {
-            count = count.saturating_sub(1);
-        }
+    for c in changes.iter().filter(|c| c.frees()) {
+        c.credit(&mut count, &mut total);
     }
     let (mut kept, mut refused) = (Vec::new(), Vec::new());
     for change in changes {
-        if frees(&change) {
+        if change.frees() {
             kept.push(change);
             continue;
         }
-        let grown = total
-            .saturating_sub(change.before)
-            .saturating_add(change.after);
+        let (mut grown_count, mut grown) = (count, total);
+        change.credit(&mut grown_count, &mut grown);
         if grown > crate::skills_store::MAX_TOTAL_BYTES {
             refused.push((
                 change.path,
@@ -132,7 +147,7 @@ pub fn within_skill_limits(
             ));
             continue;
         }
-        if change.kind == Kind::Created && count + 1 > crate::skills_run::MAX_HASHED_FILES {
+        if change.kind == Kind::Created && grown_count > crate::skills_run::MAX_HASHED_FILES {
             refused.push((
                 change.path,
                 format!(
@@ -142,10 +157,7 @@ pub fn within_skill_limits(
             ));
             continue;
         }
-        total = grown;
-        if change.kind == Kind::Created {
-            count += 1;
-        }
+        (count, total) = (grown_count, grown);
         kept.push(change);
     }
     (kept, refused)
@@ -153,7 +165,8 @@ pub fn within_skill_limits(
 
 /// The count and total size of the files of the real skill folder `dir` as it is now that the
 /// skill-wide limits count (`skills_run::counted_files`, the staging walk's own set): `None` when
-/// the folder cannot be walked (gone, a link, over the walk's caps).
+/// the folder cannot be walked (gone, a link, an unreadable folder, or past
+/// `skills_run::COUNT_HARD_STOP` files).
 pub fn counted_now(dir: &Path) -> Option<(usize, usize)> {
     let files = crate::skills_run::counted_files(dir).ok()?;
     let mut total = 0usize;

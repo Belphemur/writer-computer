@@ -141,8 +141,8 @@ impl ReadStop {
 }
 
 /// Every file under `dir` (a folder of the skill at `root`), in name order, into `out`. A link is a
-/// stop (it could point out of the skill, so nothing is hashed over it), and so is reaching
-/// [`MAX_HASHED_FILES`]: a partial list is never a hash. `left_out(rel, is_dir)` is asked first for
+/// stop (it could point out of the skill, so nothing is hashed over it), and so is going past
+/// `max` files ([`MAX_HASHED_FILES`] for what is staged or hashed): a partial list is never a hash. `left_out(rel, is_dir)` is asked first for
 /// every entry (skill-relative path): an entry it takes is neither descended into, nor counted, nor
 /// looked at for links.
 fn walk_into(
@@ -150,6 +150,7 @@ fn walk_into(
     dir: &Path,
     out: &mut Vec<PathBuf>,
     left_out: &mut dyn FnMut(&str, bool) -> bool,
+    max: usize,
 ) -> Result<(), ReadStop> {
     let rel_of = |p: &Path| {
         p.strip_prefix(root)
@@ -189,11 +190,11 @@ fn walk_into(
             return Err(ReadStop::Link(rel));
         }
         if t.is_dir() {
-            walk_into(root, &path, out, left_out)?;
+            walk_into(root, &path, out, left_out, max)?;
         } else if t.is_file() {
             out.push(path);
         }
-        if out.len() > MAX_HASHED_FILES {
+        if out.len() > max {
             return Err(ReadStop::TooManyFiles(rel));
         }
     }
@@ -206,7 +207,7 @@ pub const WALK_SKIPS: &[&str] = &["__pycache__", ".DS_Store", ".gitkeep"];
 
 /// [`walk_into`] with nothing left out, `None` for any stop.
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Option<()> {
-    walk_into(dir, dir, out, &mut |_, _| false).ok()
+    walk_into(dir, dir, out, &mut |_, _| false, MAX_HASHED_FILES).ok()
 }
 
 /// The files of a skill that a trust covers, as the user was shown them: path under the skill's
@@ -371,7 +372,7 @@ fn read_files(skill_dir: &Path, whole: bool) -> Result<SkillRead, ReadStop> {
         .map_err(|_| ReadStop::Unreadable(String::new()))?;
     let mut skipped = Vec::new();
     let files = if whole {
-        retained_walk(skill_dir, &mut skipped)?
+        retained_walk(skill_dir, &mut skipped, MAX_HASHED_FILES)?
     } else {
         let mut files = vec![skill_md.clone()];
         walk_into(
@@ -379,6 +380,7 @@ fn read_files(skill_dir: &Path, whole: bool) -> Result<SkillRead, ReadStop> {
             &skill_dir.join("scripts"),
             &mut files,
             &mut |_, _| false,
+            MAX_HASHED_FILES,
         )?;
         files
     };
@@ -424,33 +426,46 @@ fn read_files(skill_dir: &Path, whole: bool) -> Result<SkillRead, ReadStop> {
 
 /// The files of the skill at `skill_dir` that count as the skill: `SKILL.md`, then every file the
 /// staging walk keeps (what [`left_out`] names is skipped, with why, into `skipped`), under the
-/// walk's rules and caps. The one rule for what a run stages and for what the skill-wide limits
+/// walk's rules, past `max` files a stop. The one rule for what a run stages and for what the skill-wide limits
 /// count, at planning (the staged baseline) and at the copy-back (the real folder now,
 /// [`counted_files`]).
 fn retained_walk(
     skill_dir: &Path,
     skipped: &mut Vec<(String, LeftOut)>,
+    max: usize,
 ) -> Result<Vec<PathBuf>, ReadStop> {
     let mut files = vec![skill_dir.join("SKILL.md")];
-    walk_into(skill_dir, skill_dir, &mut files, &mut |rel, is_dir| {
-        if rel == "SKILL.md" {
-            return true;
-        }
-        match left_out(rel, is_dir) {
-            Some(why) => {
-                skipped.push((rel.to_string(), why));
-                true
+    walk_into(
+        skill_dir,
+        skill_dir,
+        &mut files,
+        &mut |rel, is_dir| {
+            if rel == "SKILL.md" {
+                return true;
             }
-            None => false,
-        }
-    })?;
+            match left_out(rel, is_dir) {
+                Some(why) => {
+                    skipped.push((rel.to_string(), why));
+                    true
+                }
+                None => false,
+            }
+        },
+        max,
+    )?;
     Ok(files)
 }
 
+/// How many files [`counted_files`] walks before it stops: far past the skill's own cap, so a
+/// skill that grew past it while a card waited is still counted (a deletion can bring it back),
+/// yet a huge folder is never walked whole.
+pub const COUNT_HARD_STOP: usize = 10 * MAX_HASHED_FILES;
+
 /// [`retained_walk`] of the skill at `skill_dir` as it is now (no bytes read): the files the
-/// skill-wide limits count.
+/// skill-wide limits count. Not held to the staging cap (the limits are enforced on the count),
+/// only to [`COUNT_HARD_STOP`]; a link or a folder that cannot be read still stops it.
 pub fn counted_files(skill_dir: &Path) -> Result<Vec<PathBuf>, ReadStop> {
-    retained_walk(skill_dir, &mut Vec::new())
+    retained_walk(skill_dir, &mut Vec::new(), COUNT_HARD_STOP)
 }
 
 /// `path` opened for reading only if it is, at the moment of the open, a regular file whose real
