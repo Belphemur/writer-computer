@@ -221,6 +221,16 @@ describe("question card (open)", () => {
       expect(shown()).toBe("Draft: release");
       expect($("[data-question-preview-caption]").textContent).toBe("Preview · Draft");
     });
+
+    it("unticking an option that is not shown leaves the box alone", () => {
+      render(blockOf({ questions: [{ ...POST, multiSelect: true }] }));
+      click(input("Post"));
+      click(input("Draft"));
+      expect(shown()).toBe("Draft: release");
+      click(input("Don't post"));
+      click(input("Don't post")); // ticked then unticked, no preview of its own
+      expect(shown()).toBe("Draft: release");
+    });
   });
 
   it("several questions: tabs with progress, Submit only when all are answered", () => {

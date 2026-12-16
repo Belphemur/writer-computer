@@ -86,7 +86,8 @@ export function previewIndex(q: Question, d: QuestionDraft, last: number | null)
 /**
  * The `last` of `previewIndex` after option `i` is focused (no `picked`) or picked, with `picked`
  * the picks after it. An option without a preview never takes the box (the last shown stays);
- * an option just unticked in a multi-select gives the box back to a ticked one that has a preview.
+ * unticking the option whose preview is shown, in a multi-select, gives the box back to a ticked
+ * one that has a preview; unticking any other option changes nothing.
  */
 export function followPreview(
   q: Question,
@@ -95,6 +96,6 @@ export function followPreview(
   picked?: readonly number[],
 ): number | null {
   const has = (j: number) => !!q.options[j]?.preview;
-  if (picked && !picked.includes(i)) return picked.some(has) ? null : last;
+  if (picked && !picked.includes(i)) return i === last && picked.some(has) ? null : last;
   return has(i) ? i : last;
 }

@@ -141,6 +141,13 @@ describe("question answers (pure)", () => {
     };
     expect(followPreview(multi, 1, 1, [0])).toBeNull(); // B unticked, A ticked: A's comes back
     expect(followPreview(multi, 1, 1, [])).toBe(1); // nothing else ticked: B's stays
+    const mixed: Question = {
+      ...multi,
+      options: [...multi.options, { label: "C", description: "" }],
+    };
+    // C (no preview) unticked while A and B are ticked: B's stays, nothing it shows changed
+    expect(followPreview(mixed, 1, 2, [0, 1])).toBe(1);
+    expect(followPreview(mixed, 1, 0, [1])).toBe(1); // A unticked, B shown: B's stays
   });
 });
 
