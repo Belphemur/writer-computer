@@ -133,7 +133,8 @@ pub struct Request {
     pub staged_skill: Vec<(String, Vec<u8>)>,
     /// The staged entry's skill-relative path (`scripts/run.py`): staged itself and executed
     /// itself, so its folder is Python's `sys.path[0]` and sibling imports resolve, and
-    /// `Path(__file__).parent.parent` is the skill's folder. `None` for `run_python`.
+    /// `Path(__file__).parent.parent` is the skill's folder for an entry directly in `scripts/`
+    /// (a nested one counts one more parent per level). `None` for `run_python`.
     pub staged_entry: Option<String>,
     /// The skill's vault-relative folder (`.agents/skills/<name>`), where the run also sees the
     /// staged tree read-only in its vault view; `None` for a skill outside the vault (a global
