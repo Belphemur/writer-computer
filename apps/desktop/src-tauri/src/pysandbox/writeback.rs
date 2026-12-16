@@ -601,6 +601,17 @@ fn confine_write(
     }
 }
 
+/// [`confine_write`] plus a check on the leaf: the confined absolute path, or `None` when the
+/// confinement fails or the leaf is a symlink. Used right before a write (at planning and again at
+/// the mutation) so a link planted in between is never written through.
+fn confine_unlinked(root: &Path, rel: &str, open: &[String]) -> Option<PathBuf> {
+    let c = confine_write(root, rel, open).ok()?;
+    (!c.abs
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink()))
+    .then_some(c.abs)
+}
+
 /// Why a vault path may never be written, `None` when it may: the vault's own rules (`.git` and the
 /// protected prefixes, links on the way) and what Writer hides or keeps secret. Inside `open` the
 /// hidden and secret rule is the vault's, on the part below the open folder.
@@ -1150,6 +1161,14 @@ fn commit(
         Some(Entry::File { len, .. }) => *len,
         _ => 0,
     };
+    let verdict_now = |kind: Kind, abs: &Path, rel: &str| {
+        verdict(
+            kind,
+            now_of(abs).as_ref(),
+            hash_in(before, rel).as_ref(),
+            hash_in(after, rel).as_ref(),
+        )
+    };
     let mut apply_now: Vec<(String, Kind)> = Vec::new();
     for (rel, kind) in todo {
         let now = now_of(&root.join(&rel));
@@ -1208,27 +1227,14 @@ fn commit(
         };
         // confined again right before the write, and never through a link, whatever happened
         // between the first check and now (including during `will_write`)
-        let abs = match confine_write(root, &rel, open) {
-            Ok(c)
-                if !c
-                    .abs
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.file_type().is_symlink()) =>
-            {
-                c.abs
-            }
-            _ => {
+        let abs = match confine_unlinked(root, &rel, open) {
+            Some(abs) => abs,
+            None => {
                 report.refused.push((rel, CHANGED_UNDER.into()));
                 continue;
             }
         };
-        let now = now_of(&abs);
-        match verdict(
-            kind,
-            now.as_ref(),
-            hash_in(before, &rel).as_ref(),
-            hash_in(after, &rel).as_ref(),
-        ) {
+        match verdict_now(kind, &abs, &rel) {
             Verdict::Conflict => {
                 report.conflicts.push(rel);
                 continue;
@@ -1305,9 +1311,30 @@ fn commit(
             report.refused.push((r.rel, SKILL_GONE.into()));
             continue;
         }
+        // the batch loop runs after every check, so the destination is confirmed once more right
+        // before the mutation: still the same confined path, with no link on the way or at the leaf
+        match confine_unlinked(root, &r.rel, open) {
+            Some(abs) if abs == r.abs => {}
+            _ => {
+                report.refused.push((r.rel, CHANGED_UNDER.into()));
+                continue;
+            }
+        }
+        match verdict_now(r.kind, &r.abs, &r.rel) {
+            Verdict::Conflict => {
+                report.conflicts.push(r.rel);
+                continue;
+            }
+            Verdict::Done => continue,
+            Verdict::Apply => {}
+        }
+        // The only remaining window is a folder on the way swapped for a link between this check
+        // and the temp file; closing it needs an openat/dirfd write, which is beyond a copy-back.
+        // The two windows are now the same as every vault write's.
+        // A deletion removes the link itself, never its target.
         let done = match &r.bytes {
             None => vault_ops::remove_file(&r.abs),
-            Some(b) => vault_ops::write_bytes_creating(&r.abs, b),
+            Some(b) => vault_ops::write_bytes_creating_no_follow(&r.abs, b),
         };
         match done {
             Ok(()) => report.written.push((r.rel, r.kind)),
