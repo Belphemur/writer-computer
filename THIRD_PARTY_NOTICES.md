@@ -53,7 +53,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ## Markdown lint
 
-- Crate: `rumdl` 0.3.5 (pinned exactly in `apps/desktop/src-tauri/Cargo.toml`, default features off: no language server, no file watching), compiled into the app and the `writer` CLI; only `apps/desktop/src-tauri/src/lint/` names it.
+- Crate: `rumdl` 0.4.2 (pinned exactly in `apps/desktop/src-tauri/Cargo.toml`, default features off: no language server, no file watching), compiled into the app and the `writer` CLI; only `apps/desktop/src-tauri/src/lint/` names it.
 - Project: <https://github.com/rvben/rumdl>.
 - License: MIT, copyright the rumdl authors.
 - Use: the Markdown rules and their fixes behind the built-in `lint` feature. It runs on text Writer hands it and never reads or writes files itself.

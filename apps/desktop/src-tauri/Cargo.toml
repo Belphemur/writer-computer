@@ -42,12 +42,7 @@ base64 = "0.23"
 tauri-plugin-store = "2.5"
 tauri-plugin-updater = "2.14"
 tauri-plugin-single-instance = "2.5"
-# Pinned to upstream main until a crates.io release carries the tauri 2.13 support: 0.2.4
-# still binds gtk 0.18, which cargo refuses to link beside tauri 2.13's gtk 0.19 (the
-# `links = "gtk-3"` rule allows one binding generation). Fixed upstream in
-# Choochmeque/tauri-plugin-webdriver#129, tracked for release in issue #134 — revert to
-# `version = "0.2"` when it ships.
-tauri-plugin-webdriver = { git = "https://github.com/Choochmeque/tauri-plugin-webdriver", rev = "155eb969282a32aa82ab56d8feedcab2d4e205a7", optional = true }
+tauri-plugin-webdriver = { version = "0.2.5", optional = true }
 # Telemetry transport. Feature set mirrors tauri-plugin-updater's so the
 # dependency graph does not grow — both are already resolved in Cargo.lock.
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
@@ -63,15 +58,15 @@ regex-lite = "0.1"
 # non-blocking writer. `log` records (already used across the crate) are bridged in by the
 # `tracing-log` feature. Exact pins on purpose; tracing/tracing-core were already resolved
 # through tauri, so the added graph is tracing-subscriber + tracing-appender (+ their few deps).
-tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
-tracing-subscriber = { version = "=0.3.23", default-features = false, features = [
+tracing = { version = "=0.1.45", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.24", default-features = false, features = [
   "std",
   "fmt",
   "registry",
   "json",
   "tracing-log",
 ] }
-tracing-appender = "=0.2.5"
+tracing-appender = "=0.2.6"
 tracing-log = { version = "=0.2.0", default-features = false, features = ["log-tracer", "std"] }
 unicode-normalization = "0.1.26"
 # The note graph's in-memory snapshot (SPECs/note-graph-spec.md 5.3, decision 7): `Csr` adjacency
