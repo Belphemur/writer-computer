@@ -38,6 +38,9 @@ pub struct SkillWriteBack {
     pub dir: PathBuf,
     pub changes: super::skill::SkillChanges,
     pub start: MetaTree,
+    /// The real skill folder's identity as the run began: the copy-back checks it again right
+    /// before writing any data change (`skill::still_there`).
+    pub identity: Option<super::skill::SkillIdentity>,
 }
 
 impl SkillWriteBack {
@@ -389,6 +392,11 @@ impl Active {
             leaks,
             &open,
             linked,
+            skill.map(|s| writeback::RunningSkill {
+                view: &s.view,
+                own: &s.real,
+                identity: s.identity.as_ref(),
+            }),
         );
         (report, at_view)
     }

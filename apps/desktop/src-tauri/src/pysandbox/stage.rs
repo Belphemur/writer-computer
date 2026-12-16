@@ -79,11 +79,13 @@ pub const SKILL_ROOT: &str = "skill";
 /// path, every file read-only (folders stay writable to the run so its folder can be removed)
 /// except, when `writable` (a vault or project skill), the files of its `references/` and
 /// `assets/`, which are made when missing (the run may change them, ADR 2026-12-12 addendum,
-/// decided with the maintainer), and
+/// decided with the maintainer) and not when a staged file has that exact name, and
 /// returns the staged entry's path and what the tree held: the entry itself is executed, so Python
 /// puts its folder on `sys.path` and sibling imports resolve by that rule alone, and the tree is
 /// compared with that baseline after the run (`skill::skill_changes`). A path that is not plain
-/// refuses the run before anything is written for that file.
+/// refuses the run before anything is written for that file. Staging preserves only paths that
+/// hold a retained file: an empty folder of a skill (an empty `assets/templates/`) is not staged,
+/// and a script that lists it sees no such folder.
 pub fn write_skill(
     work: &Work,
     staged: &[(String, Vec<u8>)],
@@ -99,7 +101,11 @@ pub fn write_skill(
     make_private(&root)?;
     if writable {
         for d in crate::skills_run::WRITABLE_DATA {
-            fs::create_dir_all(root.join(d)).map_err(Error::from)?;
+            // a skill file named like a data folder (`assets`) is staged as that file, never
+            // replaced by a folder made for a missing one
+            if !staged.iter().any(|(rel, _)| rel == d) {
+                fs::create_dir_all(root.join(d)).map_err(Error::from)?;
+            }
         }
     }
     for (rel, bytes) in staged {
@@ -1117,6 +1123,27 @@ mod tests {
         assert!(write_skill(&work, &staged, "../run.py", false).is_err());
     }
 
+    /// A regular skill file named like a writable data folder (`assets`) is staged as that file:
+    /// the folder made for a missing data folder is not made over it, so the run is not refused.
+    #[test]
+    fn a_skill_file_named_like_a_data_folder_is_staged_not_replaced_by_its_folder() {
+        let runs = tempfile::tempdir().unwrap();
+        let runs = runs.path().canonicalize().unwrap();
+        let staged = vec![
+            ("SKILL.md".to_string(), b"---".to_vec()),
+            ("scripts/run.py".to_string(), b"x".to_vec()),
+            ("assets".to_string(), b"a data file".to_vec()),
+        ];
+        for writable in [false, true] {
+            let work = Work::create(&runs).unwrap();
+            let skill = write_skill(&work, &staged, "scripts/run.py", writable).unwrap();
+            let at = work.staged_skill().join("assets");
+            assert!(at.is_file(), "writable={writable}");
+            assert_eq!(fs::read(&at).unwrap(), b"a data file");
+            assert!(skill.entry.is_file());
+        }
+    }
+
     /// A write to the staged folder is found after the run, whatever the file's mode was; for a
     /// skill with a vault path, changes of `references/` and `assets/` are to apply (vault paths)
     /// unless a rule refuses them, the rest is read-only.
@@ -1394,6 +1421,49 @@ mod tests {
             );
         }
         assert!(mounts(&root, &["Store/notes.md".into()]).is_ok());
+    }
+
+    /// An archived project is a project of the vault for linked skills too: the real folders its
+    /// linked skills folder reaches are protected like a live project's, and a project walk cut
+    /// short at its bounds refuses the run rather than leaving projects unprotected.
+    #[cfg(unix)]
+    #[test]
+    fn linked_skills_cover_archived_projects_and_refuse_a_walk_cut_short() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("Archive/Projects/P/.agents")).unwrap();
+        fs::write(
+            root.join("Archive/Projects/P/project.md"),
+            "---\ncopilot-project-id: p-1\ncopilot-project-name: P\ncopilot-project-archived-at: 5\n---\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("ArchiveStore/skills/other")).unwrap();
+        fs::write(root.join("ArchiveStore/skills/other/SKILL.md"), "x").unwrap();
+        std::os::unix::fs::symlink(
+            "../../../../ArchiveStore/skills",
+            root.join("Archive/Projects/P/.agents/skills"),
+        )
+        .unwrap();
+        let linked = super::super::skill::LinkedSkills::of(&root).unwrap();
+        for real in ["ArchiveStore/skills", "ArchiveStore/skills/other"] {
+            assert!(linked.hides(real), "{real}");
+        }
+        // more projects than the bounded walk covers: the run is refused
+        let many = tempfile::tempdir().unwrap();
+        let many = many.path().canonicalize().unwrap();
+        for i in 0..=crate::agent::project::MAX_PROJECTS {
+            let dir = many.join(format!("p{i:03}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("project.md"),
+                format!("---\ncopilot-project-id: p-{i}\ncopilot-project-name: P{i}\n---\n"),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            super::super::skill::LinkedSkills::of(&many).unwrap_err(),
+            "the vault's projects could not be listed"
+        );
     }
 
     /// The one rule of a skill's real folder: every `real_dir` the skills scan finds (the layout of

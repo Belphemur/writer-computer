@@ -90,7 +90,7 @@ const MAX_NAME_CHARS: usize = 100;
 /// Bounds of the folder walk behind [`list`].
 const MAX_DEPTH: usize = 10;
 const MAX_DIRS: usize = 20_000;
-const MAX_PROJECTS: usize = 500;
+pub(crate) const MAX_PROJECTS: usize = 500;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectError {
@@ -584,7 +584,38 @@ pub fn read(root: &Path, rel: &str) -> Res<ProjectDetail> {
 /// Every project under `root`, found by a bounded walk of the visible folders (dot folders and
 /// `node_modules` are skipped like the index does; symlinks are not followed). Copilot's own
 /// `copilot/projects/*` are ordinary folders and are found too. Sorted by last use, then name.
+/// A walk cut short at its bounds is logged and returned as far as it got; [`list_complete`]
+/// refuses one instead.
 pub fn list(root: &Path, include_archived: bool) -> Res<Vec<ProjectDetail>> {
+    let (out, truncated) = list_within(root, include_archived, MAX_DIRS, MAX_PROJECTS)?;
+    if truncated {
+        log::warn!("{}", bounds_message());
+    }
+    Ok(out)
+}
+
+/// [`list`] that refuses a walk cut short at its bounds: for a caller that must cover every
+/// project (the sandbox's linked-skills rule).
+pub fn list_complete(root: &Path, include_archived: bool) -> Res<Vec<ProjectDetail>> {
+    let (out, truncated) = list_within(root, include_archived, MAX_DIRS, MAX_PROJECTS)?;
+    if truncated {
+        return Err(ProjectError::Invalid(bounds_message()));
+    }
+    Ok(out)
+}
+
+fn bounds_message() -> String {
+    format!("project discovery stopped at its bounds ({MAX_DIRS} folders, {MAX_PROJECTS} projects)")
+}
+
+/// The one bounded walk behind [`list`] and [`list_complete`]: the projects found and whether
+/// the walk stopped before covering the vault.
+fn list_within(
+    root: &Path,
+    include_archived: bool,
+    max_dirs: usize,
+    max_projects: usize,
+) -> Res<(Vec<ProjectDetail>, bool)> {
     let root = root.canonicalize()?;
     let mut out: Vec<ProjectDetail> = Vec::new();
     let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.clone(), String::new(), 0)];
@@ -592,7 +623,7 @@ pub fn list(root: &Path, include_archived: bool) -> Res<Vec<ProjectDetail>> {
     let mut truncated = false;
     while let Some((dir, rel, depth)) = stack.pop() {
         dirs_seen += 1;
-        if dirs_seen > MAX_DIRS || out.len() >= MAX_PROJECTS {
+        if dirs_seen > max_dirs || out.len() >= max_projects {
             truncated = true;
             break;
         }
@@ -640,11 +671,6 @@ pub fn list(root: &Path, include_archived: bool) -> Res<Vec<ProjectDetail>> {
         }
         stack.extend(subdirs);
     }
-    if truncated {
-        log::warn!(
-            "project discovery stopped at its bounds ({MAX_DIRS} folders, {MAX_PROJECTS} projects)"
-        );
-    }
     out.sort_by(|a, b| {
         b.info
             .last_used_at
@@ -653,7 +679,7 @@ pub fn list(root: &Path, include_archived: bool) -> Res<Vec<ProjectDetail>> {
             .then_with(|| a.info.name.to_lowercase().cmp(&b.info.name.to_lowercase()))
             .then_with(|| a.info.path.cmp(&b.info.path))
     });
-    Ok(out)
+    Ok((out, truncated))
 }
 
 // -------------------------------------------------------------------------------------------
@@ -1985,6 +2011,22 @@ custom: value\n---\nfree notes\n";
             .map(|p| p.info.name)
             .collect();
         assert_eq!(names, vec!["New", "Old"]);
+    }
+
+    #[test]
+    fn a_walk_cut_short_is_reported_and_the_complete_list_refuses_it() {
+        let (_d, root) = vault();
+        create(&root, &req("A"), NOW).unwrap();
+        create(&root, &req("B"), NOW + 100).unwrap();
+        assert_eq!(list(&root, false).unwrap().len(), 2);
+        assert_eq!(list_complete(&root, false).unwrap().len(), 2);
+        // a folder bound or a project bound smaller than the vault is cut short and says so
+        let (found, cut) = list_within(&root, false, 2, MAX_PROJECTS).unwrap();
+        assert!(cut);
+        assert!(found.len() < 2, "{}", found.len());
+        let (found, cut) = list_within(&root, false, MAX_DIRS, 1).unwrap();
+        assert!(cut);
+        assert_eq!(found.len(), 1);
     }
 
     #[test]
