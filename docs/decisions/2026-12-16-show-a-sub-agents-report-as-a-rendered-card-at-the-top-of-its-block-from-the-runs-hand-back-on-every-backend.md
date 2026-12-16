@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-16
 decision-makers: Writer maintainers
 ---
@@ -65,6 +65,25 @@ The fallback that hides a closing text block equal to the summary stays (a sub-a
 
 `MAX_SUBAGENT_SUMMARY_CHARS` becomes 16 KiB (16 384 characters), for the latest run's report and for each earlier run's. A longer report is cut at the cap and the card says so ("Report cut at 16 KiB"). Notes written before this keep their 500 characters; nothing is migrated.
 
+### 5. One owner for each fact (engineering philosophy: DRY, then SOLID, then KISS)
+
+The implementer searches before writing and reuses what exists; each fact below has one home, and nothing else restates it.
+
+| Fact                                                        | Its one home                                                                                             | Everything else                                                                              |
+| ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Which tool hands a report back, and which argument holds it | the backend's tool table (`shared/agent-tools/claude.json`, read by `tool_table.rs` and `tool-kinds.ts`) | no tool name or argument name in `sub_tracker.rs`, the web or the tests' helpers             |
+| A run's report and when the run ended                       | `sub_tracker.rs`, sent as `subagent-status.report`                                                       | the web reads `run.meta.summary` through `subagentSummary`; it never reads a tool row for it |
+| Which of a run's calls are listed                           | one predicate in `subagents.ts`                                                                          | the rows and the tool count both use it (not two filters)                                    |
+| How a report looks                                          | one component in `subagent-card.tsx`                                                                     | the card at the top and the earlier runs' dividers use it                                    |
+| How agent Markdown is rendered and sanitized                | `renderAgentMarkdownBlocks` (the path `AssistantText` uses)                                              | no second renderer, no second allowlist                                                      |
+| How long a kept report may be                               | `MAX_SUBAGENT_SUMMARY_CHARS`                                                                             | the cut mark derives from the same constant                                                  |
+
+- **No branch on a backend.** The web has no `if claude` / `if opencode`: a backend fills `report`, or it does not. OpenCode gets the card because its mapper already sends `TaskSignal::Notified { report }`.
+- **Open for the next backend.** A backend with a hand-back tool adds one `handback` row with `args.report` to its table; one without sends its report through its completion signal. Neither touches the tracker or the card.
+- **Reuse before adding.** If the pane already has a "clamp with Show all" piece, the card uses it; if two places then need one, it is extracted, not copied. The report's render cache follows `AssistantText`'s, it is not a second cache with other rules.
+- **Nothing speculative.** No new event, no new store, no setting, no per-backend card. The existing `subagent-status` event and the existing card grow; the old two-line paragraph is removed, not kept beside the new one.
+- **Tests share fixtures:** the existing hand-back fixtures and goldens (`agent/fixtures/subagent-*.jsonl`, `shared/agent-golden/`) are extended; no copied setup.
+
 ### Non-goals
 
 - No change to the tray above the composer, to the start line, or to the lifecycle rules of the 2026-11-18 ADR.
@@ -114,5 +133,5 @@ The fallback that hides a closing text block equal to the summary stays (a sub-a
 
 ## More Information
 
-- Decided with the maintainer on 2026-12-16: the card is clamped with "Show all"; the note keeps the whole report up to a cap; the hand-back row is hidden.
+- Accepted by the maintainer on 2026-12-16, with the engineering philosophy applied (section 5). Decided with them the same day: the card is clamped with "Show all"; the note keeps the whole report up to a cap; the hand-back row is hidden.
 - Related: ADR [`2026-11-18-track-sub-agent-lifecycle-…`](2026-11-18-track-sub-agent-lifecycle-from-the-clis-completion-signal-and-show-running-sub-agents-in-a-tray-above-the-composer.md) (lifecycle and the result card), ADR [`2026-11-23-add-opencode-as-an-agent-backend-…`](2026-11-23-add-opencode-as-an-agent-backend-driven-through-its-v2-server.md), spec `SPECs/native-agent-spec.md`.
