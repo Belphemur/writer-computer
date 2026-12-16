@@ -2557,8 +2557,17 @@ attempt("write-view", write_view)
         fs::write(own.join("scripts/run.py"), rel).unwrap();
         let before = hash();
         if !ctx.layer.writes_skill_data() {
-            // the overlay with its switch off: the whole folder is read-only, the run says so
-            let out = run_script(rel).render();
+            // the overlay with its switch off: the staged files are read-only (a plain append fails
+            // in the script); a script that makes one writable first changes only the staged copy,
+            // and the run says the folder is read-only, as the other `real::` tests check it
+            let first = run_script(rel);
+            assert!(
+                first.stderr.contains("PermissionError"),
+                "{}",
+                first.render()
+            );
+            let forced = "from pathlib import Path\nimport os\nr = Path(__file__).parent.parent\nos.chmod(r / 'references' / 'table.md', 0o644)\nwith open(r / 'references' / 'table.md', 'a') as f: f.write('b\\n')\n";
+            let out = run_script(forced).render();
             assert!(out.contains("read-only in a run"), "{out}");
             assert_eq!(
                 fs::read_to_string(own.join("references/table.md")).unwrap(),

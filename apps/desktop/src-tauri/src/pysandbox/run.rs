@@ -1185,18 +1185,19 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             if let Some(part) = skill_part.as_mut().filter(|p| !p.changes.apply.is_empty()) {
                 let paths: Vec<String> =
                     part.changes.apply.iter().map(|(p, _)| p.clone()).collect();
-                let answer =
-                    if !super::skill::still_there(&ctx.vault_root, &part.view, skill_identity) {
-                        super::secrets::KeepData::Discarded(super::writeback::SKILL_GONE.into())
-                    } else {
-                        let changes = super::skill::data_changes(part);
-                        ctx.secrets.map_or(
-                            super::secrets::KeepData::Discarded(
-                                super::secrets::NOBODY_TO_ASK.into(),
-                            ),
-                            |a| a.keep_skill_data(&changes),
-                        )
-                    };
+                let answer = if !super::skill::still_there(
+                    &ctx.vault_root,
+                    &part.view,
+                    skill_identity.as_ref(),
+                ) {
+                    super::secrets::KeepData::Discarded(super::writeback::SKILL_GONE.into())
+                } else {
+                    let changes = super::skill::data_changes(part);
+                    ctx.secrets.map_or(
+                        super::secrets::KeepData::Discarded(super::secrets::NOBODY_TO_ASK.into()),
+                        |a| a.keep_skill_data(&changes),
+                    )
+                };
                 // the folder looked at again after a yes: deleted or replaced while the card was
                 // open, its data changes go nowhere
                 let answer = match answer {
@@ -1204,7 +1205,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                         if !super::skill::still_there(
                             &ctx.vault_root,
                             &part.view,
-                            skill_identity,
+                            skill_identity.as_ref(),
                         ) =>
                     {
                         super::secrets::KeepData::Discarded(super::writeback::SKILL_GONE.into())

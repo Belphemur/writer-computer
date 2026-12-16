@@ -154,22 +154,41 @@ pub fn skill_changes(dir: &Path, staged: &StagedSkill, view: Option<&str>) -> Sk
     out
 }
 
-/// The real skill folder's identity (device, inode) at a vault path, through a link to it (a
-/// linked `.agents/skills`): taken as the run begins, and checked again before its data changes
-/// are applied ([`still_there`]).
-pub fn real_identity(at: &Path) -> Option<(u64, u64)> {
+/// The real skill folder as the run began, through a link to it (a linked `.agents/skills`):
+/// its device and inode, and the folder itself held open for as long as this lives. Holding it
+/// open is what makes the inode a sound identity: a deleted folder's inode cannot be given to a
+/// new one while it is open (Linux reuses a freed inode at once, so device and inode alone would
+/// call a folder deleted and made again "the same"). Checked again before the data changes are
+/// kept and applied ([`still_there`]).
+#[derive(Debug)]
+pub struct SkillIdentity {
+    dev: u64,
+    ino: u64,
+    _held: fs::File,
+}
+
+/// The identity of the folder at `at`, `None` when it is not a folder that can be opened.
+pub fn real_identity(at: &Path) -> Option<SkillIdentity> {
     use std::os::unix::fs::MetadataExt;
-    fs::metadata(at)
-        .ok()
-        .filter(|m| m.is_dir())
-        .map(|m| (m.dev(), m.ino()))
+    let held = fs::File::open(at).ok()?;
+    let m = held.metadata().ok().filter(|m| m.is_dir())?;
+    Some(SkillIdentity {
+        dev: m.dev(),
+        ino: m.ino(),
+        _held: held,
+    })
 }
 
 /// Is the skill whose folder was `start` as the run began still there, the same folder with its
 /// `SKILL.md`? A skill deleted, moved or replaced during the run gets none of its data changes.
-pub fn still_there(root: &Path, view: &str, start: Option<(u64, u64)>) -> bool {
+pub fn still_there(root: &Path, view: &str, start: Option<&SkillIdentity>) -> bool {
+    use std::os::unix::fs::MetadataExt;
     let at = root.join(view);
-    start.is_some() && real_identity(&at) == start && at.join("SKILL.md").is_file()
+    let Some(start) = start else {
+        return false;
+    };
+    fs::metadata(&at).is_ok_and(|m| m.is_dir() && m.dev() == start.dev && m.ino() == start.ino)
+        && at.join("SKILL.md").is_file()
 }
 
 /// The data changes of a skill run as "Keep these changes?" lists them, with each file's size
@@ -288,20 +307,29 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("SKILL.md"), "x").unwrap();
         let start = real_identity(&dir);
-        assert!(still_there(&root, ".agents/skills/s", start));
+        assert!(still_there(&root, ".agents/skills/s", start.as_ref()));
         // its SKILL.md gone
         fs::remove_file(dir.join("SKILL.md")).unwrap();
-        assert!(!still_there(&root, ".agents/skills/s", start));
-        // replaced by another folder of the same name
+        assert!(!still_there(&root, ".agents/skills/s", start.as_ref()));
+        // replaced by another folder of the same name, at once (Linux would hand the freed inode
+        // straight back): the held folder keeps its inode, so the new one has another
         fs::remove_dir_all(&dir).unwrap();
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("SKILL.md"), "x").unwrap();
-        assert!(!still_there(&root, ".agents/skills/s", start));
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_ne!(
+                fs::metadata(&dir).unwrap().ino(),
+                start.as_ref().unwrap().ino,
+                "a held folder's inode is never reused"
+            );
+        }
+        assert!(!still_there(&root, ".agents/skills/s", start.as_ref()));
         // never seen at the start
         assert!(!still_there(&root, ".agents/skills/s", None));
         // through a link to it, it is the same folder
         let start = real_identity(&dir);
         std::os::unix::fs::symlink(root.join(".agents/skills"), root.join("linked")).unwrap();
-        assert!(still_there(&root, "linked/s", start));
+        assert!(still_there(&root, "linked/s", start.as_ref()));
     }
 }
