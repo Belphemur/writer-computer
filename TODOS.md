@@ -2,6 +2,7 @@
 
 ## In Progress
 
+- Sub-agent report card ([ADR](docs/decisions/2026-12-16-show-a-sub-agents-report-as-a-rendered-card-at-the-top-of-its-block-from-the-runs-hand-back-on-every-backend.md), proposed): the run's report read from its hand-back by the tracker, shown as rendered Markdown at the top of the block (clamped, Show all), the hand-back row not listed, the note keeping up to 16 KiB; Claude and OpenCode. Waiting for the maintainer's approval of the ADR.
 - Claude's Writer tools in-process ([ADR](docs/decisions/2026-12-15-serve-writers-tools-to-claude-in-process-over-the-chats-stream-json-channel.md)): phase 1 (the in-band server, tools run in the app, the shell route kept as fallback) landed (#70); phase 2 (Settings > Agent's server entry and `agent_writer_server_entry` removed, specs and the `writer-cli` skill's wording, `BUNDLE_VERSION` 73) done, pending review. Open: the real-window check of the ADR's Verification.
 - A skill run reads its whole skill folder ([ADR addendum 2026-12-15](docs/decisions/2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit.md)): in progress.
 - Footnotes ([ADR](docs/decisions/2026-12-07-render-obsidian-footnotes-in-the-editor-from-one-shared-footnote-syntax-module.md), [spec](SPECs/footnotes-spec.md)): phase 1 (parser, editor display and navigation, hover, Insert footnote, lint MD066) done; phase 2 next: the marked extension for plugin and agent-pane Markdown, the Obsidian API shim, and numbers inside table cells through a service the tables feature reads.
