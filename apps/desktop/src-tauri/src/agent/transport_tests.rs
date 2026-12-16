@@ -144,13 +144,13 @@ impl Transport for Fake {
             resume: req.resume,
             session: req.session_id.into(),
         });
-        if let Some(e) = self.fail_start.lock().take() {
-            return Err(e);
-        }
         let hold = self.hold_start.lock().take();
         if let Some((entered, release)) = hold {
             entered.send(()).unwrap();
             release.recv().unwrap();
+        }
+        if let Some(e) = self.fail_start.lock().take() {
+            return Err(e);
         }
         self.up.store(true, Ordering::SeqCst);
         Ok(())
@@ -1066,6 +1066,7 @@ struct Window {
     _dir: tempfile::TempDir,
     root: std::path::PathBuf,
     sessions: AgentSessions,
+    limit: Arc<super::runner_tests::Limit>,
 }
 
 impl Window {
@@ -1076,13 +1077,13 @@ impl Window {
         t.close_grace = Duration::from_millis(200);
         t.term_to_kill = Duration::from_millis(200);
         let sessions = AgentSessions::with_timing(t);
-        sessions
-            .ports()
-            .set_settings(super::runner_tests::Limit::new(Some(limit)));
+        let limit = super::runner_tests::Limit::new(Some(limit));
+        sessions.ports().set_settings(limit.clone());
         Window {
             _dir: dir,
             root,
             sessions,
+            limit,
         }
     }
 
@@ -1226,15 +1227,26 @@ fn two_starts_at_the_limit_each_end_a_different_chat() {
     assert_eq!(w.sessions.live_count("w"), 2);
 }
 
-/// A reload with nothing to send that the process manager refuses (full across every window)
-/// stays down as quietly as one the window has no place for: no error on an idle chat, and no
-/// other chat is ended for it.
+/// The restart Writer makes itself when an idle chat's config changes (`ReloadWhy::Config`).
+fn config_reload(s: &Session) {
+    s.set_restart_on_config_change_for_test(true);
+    assert!(s.config_changed(super::config_sync::Reason::Skill("x".into())));
+    s.settle();
+}
+
+fn has(events: &[AgentEventEnvelope], pred: impl Fn(&AgentEvent) -> bool) -> bool {
+    events.iter().any(|e| pred(&e.event))
+}
+
+/// A config reload with nothing to send that the process manager refuses (full across every
+/// window) stays down as quietly as one the window has no place for: no error on an idle chat,
+/// no "session reloaded" for a process that never started, and no other chat ended for it.
 #[test]
 fn a_reload_refused_across_windows_stays_down_without_an_error() {
     let w = Window::new(2.0);
     let (a, fa) = w.idle_chat(1);
     let (c, fc) = w.idle_chat(2);
-    assert_eq!(a.reload().unwrap(), ReloadOutcome::Started);
+    config_reload(&a);
     wait_for("the reload stopped it", || terminated(&fa) == 1);
     *fa.fail_start.lock() = Some(SpawnError::Full);
     fa.ended(143);
@@ -1243,11 +1255,270 @@ fn a_reload_refused_across_windows_stays_down_without_an_error() {
     });
     let (_, events) = a.snapshot(0);
     assert!(
-        !events
-            .iter()
-            .any(|e| matches!(e.event, AgentEvent::Error { .. })),
+        !has(&events, |e| matches!(e, AgentEvent::Error { .. })),
+        "{events:?}"
+    );
+    assert!(
+        !has(&events, |e| matches!(e, AgentEvent::SessionReloaded { .. })),
         "{events:?}"
     );
     assert!(c.is_live());
     assert_eq!(terminated(&fc), 0);
+}
+
+/// The user's "Reload session" that finds no room says so in a lasting notice, not a send error
+/// (whose Retry would send the last message again); it still ends no other chat.
+#[test]
+fn a_reload_the_user_asked_for_says_why_it_could_not_start() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    let (c, fc) = w.idle_chat(2);
+    assert_eq!(a.reload().unwrap(), ReloadOutcome::Started);
+    wait_for("the reload stopped it", || terminated(&fa) == 1);
+    *fa.fail_start.lock() = Some(SpawnError::Full);
+    fa.ended(143);
+    wait_for("the notice", || {
+        has(&a.snapshot(0).1, |e| matches!(e, AgentEvent::Notice { .. }))
+    });
+    let (_, events) = a.snapshot(0);
+    assert!(has(&events, |e| matches!(
+        e,
+        AgentEvent::Notice { text, lasting: true } if *text == super::session::full_text()
+    )));
+    assert!(
+        !has(&events, |e| matches!(e, AgentEvent::Error { .. })),
+        "{events:?}"
+    );
+    assert!(!has(&events, |e| matches!(
+        e,
+        AgentEvent::SessionReloaded { .. }
+    )));
+    assert!(!a.is_live());
+    assert!(c.is_live());
+    assert_eq!(terminated(&fc), 0);
+}
+
+/// A message sent while a quiet restart is starting is queued for that start; when the start is
+/// then refused, the message starts its own process instead of waiting in a queue with none.
+#[test]
+fn a_message_sent_while_a_quiet_restart_starts_is_not_left_queued() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    config_reload(&a);
+    wait_for("the reload stopped it", || terminated(&fa) == 1);
+    let (entered_tx, entered) = channel();
+    let (release, release_rx) = channel();
+    *fa.hold_start.lock() = Some((entered_tx, release_rx));
+    *fa.fail_start.lock() = Some(SpawnError::Full);
+    fa.ended(143);
+    entered.recv().unwrap();
+    a.send(Outgoing::text("while it starts")).unwrap();
+    release.send(()).unwrap();
+    wait_for("the message went out", || {
+        fa.count(|c| matches!(c, Call::Send { text, .. } if text.contains("while it starts"))) == 1
+    });
+    assert!(a.is_live());
+    // the second start did restart it: one notice, ahead of that process's events
+    fa.events(vec![text("an answer")]);
+    wait_for("the answer", || {
+        has(&a.snapshot(0).1, |e| matches!(e, AgentEvent::Text { .. }))
+    });
+    let (_, events) = a.snapshot(0);
+    let reloaded: Vec<usize> = (0..events.len())
+        .filter(|i| matches!(events[*i].event, AgentEvent::SessionReloaded { .. }))
+        .collect();
+    let answer = events
+        .iter()
+        .position(|e| matches!(e.event, AgentEvent::Text { .. }))
+        .unwrap();
+    assert_eq!(reloaded.len(), 1, "{events:?}");
+    assert!(reloaded[0] < answer);
+}
+
+/// A turn `send` announced (it read the chat as idle) whose message then only queued, because a
+/// restart's start had begun, is finished once when that restart is refused twice and the
+/// message is dropped: `agent.turn-finished` pairs every `agent.turn-started`.
+#[test]
+fn an_announced_turn_whose_start_is_refused_is_finished_once() {
+    use crate::agent::api;
+    use std::sync::atomic::AtomicUsize;
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    let (started, finished) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (announced_tx, announced) = channel::<()>();
+    let (go_on, go_on_rx) = channel::<()>();
+    let (announced_tx, go_on_rx) = (Mutex::new(announced_tx), Mutex::new(go_on_rx));
+    let (s, chat) = (Arc::clone(&started), a.chat_id.clone());
+    w.sessions
+        .points()
+        .extend_raw(&api::TURN_STARTED, "count-started", move |t| {
+            if t.chat_id == chat {
+                s.fetch_add(1, Ordering::SeqCst);
+                let _ = announced_tx.lock().send(());
+                let _ = go_on_rx.lock().recv();
+            }
+        });
+    let (f, chat) = (Arc::clone(&finished), a.chat_id.clone());
+    w.sessions
+        .points()
+        .extend_raw(&api::TURN_FINISHED, "count-finished", move |t| {
+            if t.chat_id == chat {
+                f.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    // the send reads the chat as idle and announces its turn (held there)
+    let sender = Arc::clone(&a);
+    let sending = std::thread::spawn(move || sender.send(Outgoing::text("x")));
+    announced.recv().unwrap();
+    // meanwhile a config restart begins, and its start is held
+    config_reload(&a);
+    wait_for("the reload stopped it", || terminated(&fa) == 1);
+    let (entered_tx, entered) = channel();
+    let (release, release_rx) = channel();
+    *fa.hold_start.lock() = Some((entered_tx, release_rx));
+    *fa.fail_start.lock() = Some(SpawnError::Full);
+    fa.ended(143);
+    entered.recv().unwrap();
+    // the send goes on: the start has begun, so its message only queues
+    go_on.send(()).unwrap();
+    sending.join().unwrap().unwrap();
+    // the restart is refused; the start for the queued message is refused too
+    let (entered_tx, entered) = channel();
+    let (release2, release_rx) = channel();
+    *fa.hold_start.lock() = Some((entered_tx, release_rx));
+    release.send(()).unwrap();
+    entered.recv().unwrap();
+    *fa.fail_start.lock() = Some(SpawnError::Full);
+    release2.send(()).unwrap();
+    wait_for("the turn finished", || finished.load(Ordering::SeqCst) == 1);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+    assert_eq!(finished.load(Ordering::SeqCst), 1);
+    assert!(!a.is_live());
+}
+
+/// One start in flight per chat: while a start runs (held), another start or a send of the same
+/// chat does not begin a second one, and after it fails the queued message gets exactly one.
+#[test]
+fn a_chat_has_one_start_in_flight() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.chat(1);
+    let (entered_tx, entered) = channel();
+    let (release, release_rx) = channel();
+    *fa.hold_start.lock() = Some((entered_tx, release_rx));
+    *fa.fail_start.lock() = Some(SpawnError::Invalid("no".into()));
+    let starter = Arc::clone(&a);
+    let first = std::thread::spawn(move || starter.ensure_process());
+    entered.recv().unwrap();
+    assert_eq!(a.ensure_process(), Ok(()), "a start is already running");
+    a.send(Outgoing::text("x")).unwrap();
+    let starts = || fa.count(|c| matches!(c, Call::Start { .. }));
+    assert_eq!(starts(), 1);
+    release.send(()).unwrap();
+    assert!(first.join().unwrap().is_err());
+    a.send(Outgoing::text("again")).unwrap();
+    wait_for("its own start", || starts() == 2);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(starts(), 2);
+}
+
+/// A config reload that a send overtakes (the process is started by the message before the
+/// restart gets to it): one "session reloaded", ahead of that process's events.
+#[test]
+fn a_reload_overtaken_by_a_send_says_so_once_ahead_of_its_events() {
+    for _ in 0..20 {
+        let w = Window::new(2.0);
+        let (a, fa) = w.idle_chat(1);
+        config_reload(&a);
+        wait_for("the reload stopped it", || terminated(&fa) == 1);
+        fa.ended(143);
+        wait_for("it exited", || !a.is_closing());
+        a.send(Outgoing::text("x")).unwrap();
+        wait_for("the message went out", || {
+            fa.count(|c| matches!(c, Call::Send { .. })) == 1
+        });
+        fa.events(vec![text("an answer")]);
+        wait_for("the answer", || {
+            has(&a.snapshot(0).1, |e| matches!(e, AgentEvent::Text { .. }))
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        let (_, events) = a.snapshot(0);
+        let reloaded: Vec<usize> = (0..events.len())
+            .filter(|i| matches!(events[*i].event, AgentEvent::SessionReloaded { .. }))
+            .collect();
+        let answer = events
+            .iter()
+            .position(|e| matches!(e.event, AgentEvent::Text { .. }))
+            .unwrap();
+        assert_eq!(reloaded.len(), 1, "{events:?}");
+        assert!(reloaded[0] < answer, "{events:?}");
+    }
+}
+
+/// A start that fails gives its place back at once: a start waiting for room counts again
+/// without sleeping to its deadline (1.6 s). Both failures: `start` returning an error, and a
+/// `StartFailed` the transport reports after `start` returned.
+#[test]
+fn a_failed_start_frees_its_place_for_a_waiting_start() {
+    for reported_later in [false, true] {
+        let w = Window::new(2.0);
+        let (c, fc) = w.idle_chat(1);
+        let (a, fa) = w.chat(2);
+        let (entered_tx, entered) = channel();
+        let (release, release_rx) = channel();
+        let starting_a = if reported_later {
+            // up and in use (a turn), so it is not the one ended for room
+            a.ensure_process().unwrap();
+            a.send(Outgoing::text("work")).unwrap();
+            None
+        } else {
+            *fa.hold_start.lock() = Some((entered_tx, release_rx));
+            *fa.fail_start.lock() = Some(SpawnError::Invalid("no".into()));
+            let starter = Arc::clone(&a);
+            let t = std::thread::spawn(move || starter.ensure_process());
+            entered.recv().unwrap();
+            Some(t)
+        };
+        let (b, _) = w.chat(3);
+        let starting = std::thread::spawn(move || b.ensure_process());
+        // the idle one is ended for room and never exits; the failure frees the other place
+        wait_for("the idle one ended", || terminated(&fc) == 1);
+        let failed_at = Instant::now();
+        if let Some(t) = starting_a {
+            release.send(()).unwrap();
+            assert!(t.join().unwrap().is_err());
+        } else {
+            fa.say(Message::StartFailed {
+                kind: AgentErrorKind::SpawnFailed,
+                message: "no".into(),
+                retryable: true,
+            });
+        }
+        assert_eq!(starting.join().unwrap(), Ok(()));
+        assert!(
+            failed_at.elapsed() < Duration::from_millis(800),
+            "woken by the failure, not the deadline: {:?}",
+            failed_at.elapsed()
+        );
+        assert!(c.is_live(), "still closing");
+    }
+}
+
+/// With the window over a lowered limit, one start for a message ends idle chats one after the
+/// other until it fits, each with its own time to exit (here 0.6 s each, 1.8 s in all, past one
+/// exit deadline of 1.6 s).
+#[test]
+fn a_lowered_limit_gives_each_chat_ended_its_own_time_to_exit() {
+    let w = Window::new(3.0);
+    let chats: Vec<_> = (1..=3).map(|n| w.idle_chat(n)).collect();
+    w.limit.set(Some(1.0));
+    let (b, _) = w.chat(9);
+    let starting = std::thread::spawn(move || b.ensure_process());
+    for (_, fake) in &chats {
+        wait_for("ended for room", || terminated(fake) == 1);
+        std::thread::sleep(Duration::from_millis(600));
+        fake.ended(143);
+    }
+    assert_eq!(starting.join().unwrap(), Ok(()));
+    assert_eq!(w.sessions.live_count("w"), 1);
 }

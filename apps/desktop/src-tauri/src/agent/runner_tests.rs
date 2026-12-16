@@ -1053,8 +1053,14 @@ fn a_plain_line_with_no_running_turn_is_an_ordinary_send_that_keeps_its_receipt_
         .unwrap();
     assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
     let stdin = h.lines("stdin.log");
-    assert!(stdin[0].contains("\"now\"") && stdin[0].contains(STEER_ID));
-    assert!(!stdin[0].contains("priority"));
+    // the user line, wherever it is: under load the receipt watchdog's cancel can be written
+    // ahead of a line the transport still holds for the handshake
+    let line = stdin
+        .iter()
+        .find(|l| l.contains("\"now\""))
+        .unwrap_or_else(|| panic!("{stdin:?}"));
+    assert!(line.contains(STEER_ID), "{stdin:?}");
+    assert!(!line.contains("priority"));
 }
 
 #[test]
@@ -1962,6 +1968,10 @@ impl Limit {
     pub(super) fn new(limit: Option<f64>) -> Arc<Self> {
         Arc::new(Self(Mutex::new(limit)))
     }
+
+    pub(super) fn set(&self, limit: Option<f64>) {
+        *self.0.lock() = limit;
+    }
 }
 
 impl super::ports::SettingsPort for Limit {
@@ -2125,10 +2135,10 @@ fn the_limit_is_the_setting_read_at_each_start() {
     start_each(&mut h, &ids[..2], "permission", is_permission);
     h.sessions.start(h.params(&ids[2], "w", None)).unwrap();
     assert!(refused(&mut h, &ids[2]).starts_with("2 chats are in use"));
-    *limit.0.lock() = Some(6.0);
+    limit.set(Some(6.0));
     start_each(&mut h, &ids[2..6], "permission", is_permission);
     assert_eq!(h.sessions.live_count("w"), 6);
-    *limit.0.lock() = Some(0.0);
+    limit.set(Some(0.0));
     h.sessions.start(h.params(&ids[6], "w", None)).unwrap();
     assert!(refused(&mut h, &ids[6]).starts_with("1 chat is in use"));
     // lowering the limit ends nothing by itself
@@ -2153,7 +2163,9 @@ fn a_stored_limit_is_clamped_to_the_schema_bounds() {
 #[test]
 fn an_idle_config_restart_keeps_the_idle_deadline() {
     let mut t = test_timing();
-    t.idle_after = Duration::from_millis(1500);
+    // long enough for the restart and its handshake under load (the reaper would end the new
+    // process first: the deadline is kept), short enough to see the reaper end it
+    t.idle_after = Duration::from_secs(5);
     let mut h = Harness::with_timing(&["ok-turn"], "normal", t);
     // a CLI that runs the hook, so each process is handed Writer's server in-process: the turn's
     // `init` reports the version the next start reads
@@ -2181,12 +2193,15 @@ fn an_idle_config_restart_keeps_the_idle_deadline() {
     h.wait_until("the new process's handshake", || {
         h.lines("init.log").len() == 2 && h.lines("mcp.log").len() == 6 && session.server_listed()
     });
+    // `ready` comes with the start's return, which the handshake may overtake
+    h.wait_until("idle again", || session.idle_since().is_some());
     assert_eq!(session.idle_since(), Some(since));
     h.wait_until("idle end", || h.sessions.live_count("w") == 0);
 }
 
-/// A reload with nothing to send that finds the window full stays down: no notice, no error, no
-/// chat ended for it; its next message starts it.
+/// A config reload with nothing to send that finds the window full stays down: no notice, no
+/// error, no chat ended for it; its next message starts it. (Both chats read the changed skill:
+/// whichever restarts second finds the place taken.)
 #[test]
 fn a_reload_with_nothing_to_send_stays_down_in_a_full_window() {
     let mut h = Harness::new(&["ok-turn"], "normal");
@@ -2194,30 +2209,31 @@ fn a_reload_with_nothing_to_send_stays_down_in_a_full_window() {
     h.sessions.ports().set_settings(limit.clone());
     let ids = chat_ids(2);
     start_each(&mut h, &ids, "turn-finished", is_turn_finished);
-    // lowering the limit ends nothing; the reload of the first finds no place when it comes back
-    *limit.0.lock() = Some(1.0);
-    assert_eq!(
-        h.sessions.reload("w", &ids[0]).unwrap(),
-        ReloadOutcome::Started
-    );
-    let first = h.sessions.get("w", &ids[0]).unwrap();
-    h.wait_until("stayed down", || {
-        !first.is_live() && first.state() == AgentSessionState::Idle
+    // lowering the limit ends nothing; of the two reloads, the second finds no place
+    limit.set(Some(1.0));
+    skill_change(&h);
+    h.wait_until("one is back, one stayed down", || {
+        h.lines("pids.log").len() == 3 && h.sessions.live_count("w") == 1
     });
+    let down = ids
+        .iter()
+        .find(|id| !h.sessions.get("w", id).unwrap().is_live())
+        .unwrap()
+        .clone();
+    let session = h.sessions.get("w", &down).unwrap();
+    h.wait_until("idle", || session.state() == AgentSessionState::Idle);
     h.drain();
-    assert!(
-        h.sessions.get("w", &ids[1]).unwrap().is_live(),
-        "not ended for it"
-    );
-    assert!(!h.seen.iter().any(|e| e.chat_id == ids[0]
+    assert!(!h.seen.iter().any(|e| e.chat_id == down
         && matches!(
             e.event,
             AgentEvent::SessionReloaded { .. } | AgentEvent::Error { .. }
         )));
-    assert_eq!(h.lines("pids.log").len(), 2);
-    // its next message makes room and runs
-    h.send(&ids[0], "back");
-    assert_eq!(h.turn_finished(&ids[0]), TurnFinishReason::Completed);
+    // its next message makes room (the live one is idle once its restart is ready) and runs
+    let up = ids.iter().find(|id| **id != down).unwrap();
+    let live = h.sessions.get("w", up).unwrap();
+    h.wait_until("the live one idle", || live.idle_since().is_some());
+    h.send(&down, "back");
+    assert_eq!(h.turn_finished(&down), TurnFinishReason::Completed);
 }
 
 /// The agent's process manager caps processes across every window (8): with two windows holding
@@ -2995,8 +3011,9 @@ fn one_spawn_builds_the_project_manifest_once_for_both_routes() {
     p.cli_dir = Some(h.cli_dir());
     p.sources = Some(index.clone());
     h.sessions.start(p).unwrap();
-    h.wait_until("process", || !h.lines("argv.log").is_empty());
-    assert!(h.log("argv.log").contains("- tag #t (0 files)"));
+    // the argv is one long write: wait for the whole of it (`spawned_argvs`)
+    let argv = h.spawned_argvs(1, "process");
+    assert!(argv[0].contains("- tag #t (0 files)"));
     assert_eq!(
         index.0.load(std::sync::atomic::Ordering::SeqCst),
         sources.len()

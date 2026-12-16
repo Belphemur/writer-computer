@@ -51,24 +51,31 @@ const MAX_RESPAWNS: u8 = 2;
 const DENY_MESSAGE: &str = "The user denied this action";
 
 impl SpawnError {
+    /// The words of a start refused for want of a place (`Busy`, `Full`), `None` otherwise.
+    pub fn no_room_text(&self) -> Option<String> {
+        match self {
+            Self::Busy { limit } => Some(super::session::limit_text(*limit)),
+            Self::Full => Some(super::session::full_text()),
+            _ => None,
+        }
+    }
+
     /// The `error` event a failed start becomes, in the words of the chat's transport.
     pub fn to_event(&self, phrases: &Phrases) -> AgentEvent {
+        if let Some(message) = self.no_room_text() {
+            return AgentEvent::Error {
+                kind: AgentErrorKind::SpawnFailed,
+                message,
+                retryable: true,
+            };
+        }
         let (kind, message, retryable) = match self {
             Self::NotFound => (
                 AgentErrorKind::BinaryNotFound,
                 phrases.not_found.to_string(),
                 false,
             ),
-            Self::Busy { limit } => (
-                AgentErrorKind::SpawnFailed,
-                super::session::limit_text(*limit),
-                true,
-            ),
-            Self::Full => (
-                AgentErrorKind::SpawnFailed,
-                super::session::full_text(),
-                true,
-            ),
+            Self::Busy { .. } | Self::Full => unreachable!("no_room_text"),
             Self::Invalid(m) => (AgentErrorKind::SpawnFailed, m.clone(), false),
             Self::Failed {
                 kind,
@@ -537,6 +544,10 @@ struct Inner {
     /// This chat is between "an idle send decided to start a turn" and "its message is queued":
     /// a second concurrent send sees it and does not announce the same turn again.
     turn_starting: bool,
+    /// `send` announced a turn (`agent.turn-started`) whose message is still queued: its flush
+    /// starts the turn (`flush_queue`), and a start that fails with it queued ends it
+    /// (`drop_queue`), so every announced turn is finished once.
+    announced: bool,
     /// The chat's turn sequence: advanced every time a message starts a turn of the CLI
     /// (`flush_queue`), also one that no `agent.turn-started` announces (a message queued during a
     /// turn). A contributor of `agent.turn-baseline` answers only for the turn it recorded.
@@ -592,9 +603,12 @@ struct Inner {
     /// The process is being stopped to be replaced: the restart that follows respawns although no
     /// message waits, then reports `session-reloaded`.
     reload_pending: Option<ReloadWhy>,
-    /// The `session-reloaded` notice of a restart, shown once the new process has its place,
-    /// before it starts (so ahead of its first events); dropped when no place is found.
-    reload_notice: Option<AgentEvent>,
+    /// The `session-reloaded` notice of a restart: set by `on_exit` under the lock that takes
+    /// `reload_pending`, bound to the generation
+    /// `launch` starts (`Some(gen)`), shown once that start succeeded or at the first thing its
+    /// process says, whichever comes first (`show_reload_notice`), and dropped when the start
+    /// fails.
+    reload_notice: Option<(Option<u64>, AgentEvent)>,
     last_activity: Instant,
 }
 
@@ -836,6 +850,7 @@ impl Session {
                 turn_model: None,
                 sub_models: SubModels::default(),
                 turn_starting: false,
+                announced: false,
                 turn_seq: 0,
                 queue: VecDeque::new(),
                 inflight: Vec::new(),
@@ -970,12 +985,7 @@ impl Session {
     /// restart replays), so it is activity and may end an idle chat to make room. A restart with
     /// nothing to send (an idle config reload) is neither.
     fn ensure_process_for(self: &Arc<Self>, for_message: bool) -> Result<(), SpawnError> {
-        let result = self.ensure_inner(for_message);
-        if result.is_err() {
-            let mut g = self.inner.lock();
-            g.spawning = false;
-        }
-        result
+        self.ensure_inner(for_message)
     }
 
     fn ensure_inner(self: &Arc<Self>, for_message: bool) -> Result<(), SpawnError> {
@@ -1011,7 +1021,7 @@ impl Session {
             return Ok(());
         }
         let limit = shared.process_limit(&self.label);
-        let deadline = Instant::now() + self.exit_wait();
+        let mut deadline = Instant::now() + self.exit_wait();
         // the chat this start ended: a second one is ended only once that one's process is gone
         let mut mine: Option<(Arc<Session>, u64)> = None;
         let mut gate = shared.gate.lock();
@@ -1025,7 +1035,10 @@ impl Session {
             }
             if !mine.as_ref().is_some_and(|(s, gen)| s.runs(*gen)) {
                 mine = shared.end_least_active_idle(Some(&self.label));
-                if mine.is_none() && !shared.any_closing(Some(&self.label)) {
+                if mine.is_some() {
+                    // each chat ended has its own time to exit (a lowered limit ends several)
+                    deadline = Instant::now() + self.exit_wait();
+                } else if !shared.any_closing(Some(&self.label)) {
                     return Err(SpawnError::Busy { limit });
                 }
             }
@@ -1079,21 +1092,32 @@ impl Session {
         used_resume: bool,
         for_message: bool,
     ) -> Result<(), SpawnError> {
-        let shared = self.shared.upgrade().ok_or(SpawnError::Ended)?;
-        self.take_place(&shared, for_message)?;
+        // `spawning` (set by `ensure_inner`): a start's own returns clear it here, on every way
+        // out; `on_spawn_error` clears it for a start that failed after `launch` returned
+        let Some(shared) = self.shared.upgrade() else {
+            self.inner.lock().spawning = false;
+            return Err(SpawnError::Ended);
+        };
+        if let Err(e) = self.take_place(&shared, for_message) {
+            self.inner.lock().spawning = false;
+            return Err(e);
+        }
         let gen = {
             let mut g = self.inner.lock();
             if g.terminal {
+                g.spawning = false;
                 self.live.store(false, Ordering::SeqCst);
+                drop(g);
+                self.place_freed();
                 return Err(SpawnError::Ended);
-            }
-            // the place is taken: a restart's notice comes now, ahead of the new process's events
-            if let Some(notice) = g.reload_notice.take() {
-                self.log.push(notice);
             }
             g.gen += 1;
             let gen = g.gen;
             g.live_gen = Some(gen);
+            // a restart's notice waits for this start to succeed
+            if let Some((bound, _)) = g.reload_notice.as_mut() {
+                *bound = Some(gen);
+            }
             g.ready = false;
             g.used_resume = used_resume;
             g.init_seen = false;
@@ -1132,6 +1156,7 @@ impl Session {
                 if g.live_gen != Some(gen) {
                     return Ok(());
                 }
+                self.show_reload_notice(&mut g, gen);
                 if let Some(closing) = g.closing {
                     // a stop that landed while `start` ran found nothing to signal: apply it now
                     match closing {
@@ -1155,8 +1180,44 @@ impl Session {
                     self.log.push(e.to_event(self.transport.phrases()));
                     self.finish_terminal(&mut g, SessionEndReason::Closed, None, None);
                 }
+                drop(g);
+                self.place_freed();
                 Err(e)
             }
+        }
+    }
+
+    /// The `session-reloaded` notice bound to `gen`, once: the start succeeded or its process
+    /// said something, so the notice precedes every event of the new process.
+    fn show_reload_notice(&self, g: &mut Inner, gen: u64) {
+        if matches!(g.reload_notice, Some((Some(bound), _)) if bound == gen) {
+            if let Some((_, notice)) = g.reload_notice.take() {
+                self.log.push(notice);
+            }
+        }
+    }
+
+    /// A start failed with messages queued: they are dropped, and `true` when one of them was a
+    /// turn `send` announced, which the caller then finishes (`emit_turn_finished`) once its lock
+    /// is released.
+    fn drop_queue(&self, g: &mut Inner) -> bool {
+        g.queue.clear();
+        std::mem::take(&mut g.announced)
+    }
+
+    /// This chat's counted place is free (its process exited or its start failed): a start
+    /// waiting for room counts again. Called with the chat's lock released (the gate is never
+    /// taken under it); the gate is taken first, so a waiter between its count and its wait
+    /// cannot miss the notice.
+    fn place_freed(&self) {
+        #[cfg(test)]
+        assert!(
+            !self.lock_is_held(),
+            "the gate is never taken under the chat's lock"
+        );
+        if let Some(shared) = self.shared.upgrade() {
+            drop(shared.gate.lock());
+            shared.exited.notify_all();
         }
     }
 
@@ -1188,6 +1249,10 @@ impl Session {
     /// One thing the transport said, on the chat's event loop.
     fn on_inbound(self: &Arc<Self>, inbound: Inbound) {
         let gen = inbound.gen;
+        if !matches!(inbound.message, Message::StartFailed { .. }) {
+            // the new process speaks before `launch` saw its start succeed: the notice first
+            self.show_reload_notice(&mut self.inner.lock(), gen);
+        }
         match inbound.message {
             Message::Started { pid } => self.on_spawn(gen, pid),
             Message::Mapped(out) => self.on_mapped(gen, out),
@@ -1248,8 +1313,8 @@ impl Session {
         g.ready = false;
         g.spawning = false;
         g.turn_active = false;
-        g.queue.clear();
         g.inflight.clear();
+        g.reload_notice = None;
         self.live.store(false, Ordering::SeqCst);
         g.state = AgentSessionState::Error;
         log::warn!(target: "agent", "agent: could not start the program");
@@ -1258,6 +1323,12 @@ impl Session {
             message,
             retryable,
         });
+        let announced = self.drop_queue(&mut g);
+        drop(g);
+        self.place_freed();
+        if announced {
+            self.emit_turn_finished(None, Vec::new());
+        }
     }
 
     fn on_mapped(self: &Arc<Self>, gen: u64, out: Mapped) {
@@ -2161,7 +2232,7 @@ impl Session {
         } = ended;
         let mut respawn: Option<(Vec<Outgoing>, Option<String>)> = None;
         let mut closed: Option<ClosedTurn> = None;
-        let reloaded: Option<ReloadWhy>;
+        let mut user_reload = false;
         let had_turn;
         {
             let mut g = self.inner.lock();
@@ -2202,7 +2273,7 @@ impl Session {
             let mid_turn = g.turn_active || !g.pending.is_empty();
             let init_seen = g.init_seen;
             g.restart_after_turn = false;
-            reloaded = g.reload_pending.take();
+            let reloaded = g.reload_pending.take();
             self.drop_pending(&mut g);
             let clean = code == Some(0) && signal.is_none();
             log::info!(
@@ -2240,6 +2311,10 @@ impl Session {
                     if !replay.is_empty() || !g.queue.is_empty() || reloaded.is_some() {
                         respawn = Some((replay, None));
                     }
+                    // under this lock, so whichever start comes next binds the notice
+                    user_reload = matches!(reloaded, Some(ReloadWhy::Manual));
+                    g.reload_notice = reloaded
+                        .map(|why| (None, AgentEvent::SessionReloaded { reason: why.text() }));
                 }
                 None => {
                     let resume_missing = !init_seen
@@ -2330,16 +2405,11 @@ impl Session {
         if ended_card {
             self.push_session_changes();
         }
-        // its place is free: a start waiting for room counts again (the gate is taken first, so
-        // a waiter between its count and its wait cannot miss this)
-        if let Some(shared) = self.shared.upgrade() {
-            drop(shared.gate.lock());
-            shared.exited.notify_all();
-        }
+        self.place_freed();
         if let Some((replay, replaced_from)) = respawn {
             let me = Arc::clone(self);
             self.spawn_helper("agent-respawn", move |_| {
-                me.respawn(replay, replaced_from, reloaded)
+                me.respawn(replay, replaced_from, user_reload)
             });
         }
     }
@@ -2348,7 +2418,7 @@ impl Session {
         self: &Arc<Self>,
         replay: Vec<Outgoing>,
         replaced_from: Option<String>,
-        reloaded: Option<ReloadWhy>,
+        user_reload: bool,
     ) {
         if let Some(old) = replaced_from {
             let new = self.session_id();
@@ -2357,51 +2427,69 @@ impl Session {
             let seed = chats.replay_seed(&self.root, &self.chat_id);
             self.inner.lock().seed = seed;
         }
-        // a restart with nothing to send (a reload of an idle chat) ends no other chat for room:
-        // with the window full it stays down, says nothing, and its next message starts it
-        let for_message = {
+        // a restart with nothing to send ends no other chat for room. Writer's own (an idle
+        // config reload) then stays down quietly, and its next message starts it; the user's
+        // "Reload session" says why it could not start
+        let mut for_message = {
             let mut g = self.inner.lock();
             for out in replay.into_iter().rev() {
                 g.queue.push_front(out);
             }
             !g.queue.is_empty()
         };
-        self.inner.lock().reload_notice =
-            reloaded.map(|why| AgentEvent::SessionReloaded { reason: why.text() });
-        let result = self.ensure_process_for(for_message);
-        if result.is_err() {
-            self.inner.lock().reload_notice = None;
-        }
-        match result {
-            Ok(()) => {
-                let mut g = self.inner.lock();
-                if g.queue.is_empty()
-                    && !g.turn_active
-                    && matches!(
-                        g.state,
-                        AgentSessionState::Reconnecting | AgentSessionState::Starting
-                    )
-                    && g.ready
-                {
-                    g.state = AgentSessionState::Idle;
+        loop {
+            let result = self.ensure_process_for(for_message);
+            let mut g = self.inner.lock();
+            match result {
+                Ok(()) => {
+                    if g.queue.is_empty()
+                        && !g.turn_active
+                        && matches!(
+                            g.state,
+                            AgentSessionState::Reconnecting | AgentSessionState::Starting
+                        )
+                        && g.ready
+                    {
+                        g.state = AgentSessionState::Idle;
+                    }
+                }
+                Err(SpawnError::Busy { .. } | SpawnError::Full) if !for_message => {
+                    // a message sent while this start ran was queued for it: start for it now
+                    // (decided under the lock: a later send finds no process and starts its own)
+                    if !g.terminal && !g.queue.is_empty() {
+                        for_message = true;
+                        continue;
+                    }
+                    g.reload_notice = None;
+                    if !g.terminal {
+                        g.state = AgentSessionState::Idle;
+                    }
+                    if user_reload {
+                        // not a send error: Retry would send the last message again. The chat
+                        // says why the reload did not happen, and its next message starts it
+                        let text = result.expect_err("refused").no_room_text();
+                        self.log.push(AgentEvent::Notice {
+                            text: text.expect("a refusal for want of a place"),
+                            lasting: true,
+                        });
+                    }
+                }
+                Err(e) => {
+                    g.reload_notice = None;
+                    g.turn_active = false;
+                    g.inflight.clear();
+                    if !g.terminal {
+                        g.state = AgentSessionState::Error;
+                    }
+                    self.log.push(e.to_event(self.transport.phrases()));
+                    let announced = self.drop_queue(&mut g);
+                    drop(g);
+                    if announced {
+                        self.emit_turn_finished(None, Vec::new());
+                    }
                 }
             }
-            Err(SpawnError::Busy { .. } | SpawnError::Full) if !for_message => {
-                let mut g = self.inner.lock();
-                if !g.terminal {
-                    g.state = AgentSessionState::Idle;
-                }
-            }
-            Err(e) => {
-                let mut g = self.inner.lock();
-                g.turn_active = false;
-                g.queue.clear();
-                g.inflight.clear();
-                if !g.terminal {
-                    g.state = AgentSessionState::Error;
-                }
-                self.log.push(e.to_event(self.transport.phrases()));
-            }
+            return;
         }
     }
 
@@ -2669,6 +2757,7 @@ impl Session {
             .collect::<Vec<_>>()
             .join("\n\n");
         g.turn_active = true;
+        g.announced = false;
         g.secret_asks_turn = 0;
         g.turn_seq += 1;
         self.changes.begin_turn(&self.chat_id);
@@ -2744,6 +2833,8 @@ impl Session {
                 return Err(SpawnError::Ended);
             }
             g.respawns = 0;
+            // the turn just announced is the chat's to finish from here (`announced`)
+            g.announced |= starts_turn;
             // stale (or a model, effort or mode change waiting for its restart) and idle: restart
             // first, then send (the respawn writes the queue)
             let idle_now = !self.is_busy(&g);
@@ -2770,13 +2861,14 @@ impl Session {
         if need_process {
             if let Err(e) = self.ensure_process() {
                 let mut g = self.inner.lock();
-                g.queue.clear();
+                g.reload_notice = None;
                 if !g.terminal {
                     g.state = AgentSessionState::Error;
                 }
                 self.log.push(e.to_event(self.transport.phrases()));
+                let announced = self.drop_queue(&mut g);
                 drop(g);
-                if starts_turn {
+                if announced {
                     self.emit_turn_finished(None, Vec::new());
                 }
             }
