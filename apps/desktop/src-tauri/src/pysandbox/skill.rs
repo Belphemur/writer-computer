@@ -78,6 +78,77 @@ pub struct SkillChanges {
     pub read_only: Vec<String>,
 }
 
+/// One change to a skill's folder as the skill-wide limits see it: the vault path the refusal
+/// names, what the change does, and the file's size before and after it (0 when the file does not
+/// exist on that side).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SizedChange {
+    pub path: String,
+    pub kind: super::writeback::Kind,
+    pub before: usize,
+    pub after: usize,
+}
+
+/// The skill-wide total-size and file-count limits (the store's `MAX_TOTAL_BYTES` and the staging
+/// walk's `MAX_HASHED_FILES`) applied to `changes` on top of a skill that holds `start_count`
+/// files of `start_total` bytes: the changes that keep it within them and the refusals (path, why)
+/// of those that do not. Only a kept change is credited (a deletion or shrink that is refused or
+/// never applied is never counted), and a refusal names the same limit as the planning pass. One
+/// account for both planning (`skill_changes`, from the staged baseline) and copy-back's last
+/// check (from the real folder as it is now).
+pub fn within_skill_limits(
+    start_count: usize,
+    start_total: usize,
+    changes: Vec<SizedChange>,
+) -> (Vec<SizedChange>, Vec<(String, String)>) {
+    use super::writeback::Kind;
+    let (mut count, mut total) = (start_count, start_total);
+    let (mut kept, mut refused) = (Vec::new(), Vec::new());
+    for change in changes {
+        let SizedChange {
+            path,
+            kind,
+            before: was,
+            after: is,
+        } = change;
+        if kind != Kind::Deleted {
+            if is > was && total + is - was > crate::skills_store::MAX_TOTAL_BYTES {
+                refused.push((
+                    path,
+                    format!(
+                        "the skill would be over {} MiB",
+                        crate::skills_store::MAX_TOTAL_BYTES / (1024 * 1024)
+                    ),
+                ));
+                continue;
+            }
+            if kind == Kind::Created && count + 1 > crate::skills_run::MAX_HASHED_FILES {
+                refused.push((
+                    path,
+                    format!(
+                        "the skill would have more than {} files",
+                        crate::skills_run::MAX_HASHED_FILES
+                    ),
+                ));
+                continue;
+            }
+        }
+        total = total + is - was;
+        count = match kind {
+            Kind::Created => count + 1,
+            Kind::Deleted => count.saturating_sub(1),
+            Kind::Modified => count,
+        };
+        kept.push(SizedChange {
+            path,
+            kind,
+            before: was,
+            after: is,
+        });
+    }
+    (kept, refused)
+}
+
 /// [`SkillChanges`] of the taken folder `dir` against its baseline. `view` is the skill's vault
 /// path, `None` for a skill whose folder is read-only whole (a global one). What may be applied
 /// keeps the skill within the store's per-file and total limits and the staging walk's file cap,
@@ -102,8 +173,7 @@ pub fn skill_changes(dir: &Path, staged: &StagedSkill, view: Option<&str>) -> Sk
         }
     }
     let size = |m: &super::writeback::Meta| m.0 as usize;
-    let mut total: usize = staged.baseline.files.values().map(size).sum();
-    let mut count = staged.baseline.files.len();
+    let mut sized = Vec::new();
     for (rel, kind) in changes {
         if !data(&rel) {
             out.read_only.push(rel);
@@ -113,42 +183,23 @@ pub fn skill_changes(dir: &Path, staged: &StagedSkill, view: Option<&str>) -> Sk
             out.refused.push((at(&rel), why.to_string()));
             continue;
         }
-        let was = staged.baseline.files.get(&rel).map(size).unwrap_or(0);
-        let is = now.files.get(&rel).map(size).unwrap_or(0);
-        if kind != Kind::Deleted {
-            if is > crate::skills_store::MAX_FILE_BYTES {
-                out.refused.push((at(&rel), over_file_limit()));
-                continue;
-            }
-            if is > was && total + is - was > crate::skills_store::MAX_TOTAL_BYTES {
-                out.refused.push((
-                    at(&rel),
-                    format!(
-                        "the skill would be over {} MiB",
-                        crate::skills_store::MAX_TOTAL_BYTES / (1024 * 1024)
-                    ),
-                ));
-                continue;
-            }
-            if kind == Kind::Created && count + 1 > crate::skills_run::MAX_HASHED_FILES {
-                out.refused.push((
-                    at(&rel),
-                    format!(
-                        "the skill would have more than {} files",
-                        crate::skills_run::MAX_HASHED_FILES
-                    ),
-                ));
-                continue;
-            }
+        let before = staged.baseline.files.get(&rel).map(size).unwrap_or(0);
+        let after = now.files.get(&rel).map(size).unwrap_or(0);
+        if kind != Kind::Deleted && after > crate::skills_store::MAX_FILE_BYTES {
+            out.refused.push((at(&rel), over_file_limit()));
+            continue;
         }
-        total = total + is - was;
-        count = match kind {
-            Kind::Created => count + 1,
-            Kind::Deleted => count.saturating_sub(1),
-            Kind::Modified => count,
-        };
-        out.apply.push((at(&rel), kind));
+        sized.push(SizedChange {
+            path: at(&rel),
+            kind,
+            before,
+            after,
+        });
     }
+    let start_total: usize = staged.baseline.files.values().map(size).sum();
+    let (kept, refused) = within_skill_limits(staged.baseline.files.len(), start_total, sized);
+    out.refused.extend(refused);
+    out.apply.extend(kept.into_iter().map(|c| (c.path, c.kind)));
     out.read_only.sort();
     out.read_only.dedup();
     out
@@ -233,11 +284,13 @@ pub fn real_view(root: &Path, view: &str) -> String {
 pub struct LinkedSkills(Vec<String>);
 
 impl LinkedSkills {
-    /// Looked for at the vault's root and in each of its projects (`root` canonical). A vault
-    /// whose projects cannot be listed refuses the run: hiding nothing is no answer.
+    /// Looked for at the vault's root and in each of its projects, archived ones too (`root`
+    /// canonical). The walk covers every project, archived ones included, with its own folder and
+    /// project bounds far above the UI walk's; only a vault whose folders or projects exceed that
+    /// bound refuses the run: hiding nothing is no answer.
     pub fn of(root: &Path) -> Result<LinkedSkills, String> {
         let root = &fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        let projects = crate::agent::project::list(root, false)
+        let projects = crate::agent::project::list_complete(root, true)
             .map_err(|_| "the vault's projects could not be listed".to_string())?;
         let mut out = Vec::new();
         for base in std::iter::once(String::new()).chain(projects.into_iter().map(|p| p.info.path))
@@ -276,10 +329,28 @@ impl LinkedSkills {
     /// Is the vault path `rel` one of these folders or inside one (any case: the file system may
     /// not tell names apart by case).
     pub fn hides(&self, rel: &str) -> bool {
+        self.hides_except(rel, None)
+    }
+
+    /// Like [`hides`], except that inside the running skill's own real folder `own` a linked root
+    /// that is `own` or an ancestor of it does not hide the path: the whole skills folder may be a
+    /// link (`Store/skills` for `.agents/skills`), and the running skill's data is written at
+    /// `Store/skills/s`. Every other linked root still hides its paths, including another skill
+    /// planted under the running one's `references/` or `assets/` by a link.
+    pub fn hides_except(&self, rel: &str, own: Option<&str>) -> bool {
         let rel = rel.trim_matches('/').to_lowercase();
+        let own = own.map(|o| o.trim_matches('/').to_lowercase());
         self.0.iter().any(|d| {
-            rel.strip_prefix(d.as_str())
-                .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+            let inside = rel
+                .strip_prefix(d.as_str())
+                .is_some_and(|r| r.is_empty() || r.starts_with('/'));
+            if !inside {
+                return false;
+            }
+            !own.as_deref().is_some_and(|o| {
+                o.strip_prefix(d.as_str())
+                    .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+            })
         })
     }
 }

@@ -464,12 +464,13 @@ pub fn write_file_impl(path: &str, content: &str) -> Result<WriteResult, AppErro
     write_bytes_impl(path, content.as_bytes())
 }
 
-/// [`write_file_impl`] for bytes (an exported PNG): the same atomic, link-following write.
-pub fn write_bytes_impl(path: &str, content: &[u8]) -> Result<WriteResult, AppError> {
-    // A symlink is written through to its target, never replaced by the rename below. The command
-    // authorised the resolved path (inside the vault) before getting here.
-    let file_path = crate::fs_entry::write_target(Path::new(path))?;
-
+/// The atomic write both save paths share: temp file + rename to `file_path`, keeping the
+/// mode of the file being replaced.
+fn write_bytes_atomic(
+    file_path: &Path,
+    reported_path: &str,
+    content: &[u8],
+) -> Result<WriteResult, AppError> {
     // Atomic write: write to temp file, then rename
     let dir = file_path
         .parent()
@@ -477,17 +478,35 @@ pub fn write_bytes_impl(path: &str, content: &[u8]) -> Result<WriteResult, AppEr
     let temp_path = dir.join(format!(".~{}", uuid::Uuid::new_v4()));
     fs::write(&temp_path, content)?;
     // Keep the mode of the file being replaced: an edited script stays executable.
-    if let Ok(existing) = fs::metadata(&file_path) {
+    if let Ok(existing) = fs::metadata(file_path) {
         if existing.is_file() {
             let _ = fs::set_permissions(&temp_path, existing.permissions());
         }
     }
-    fs::rename(&temp_path, &file_path)?;
+    fs::rename(&temp_path, file_path)?;
 
     Ok(WriteResult {
-        path: path.to_string(),
-        modified_at: modified_time(&file_path),
+        path: reported_path.to_string(),
+        modified_at: modified_time(file_path),
     })
+}
+
+/// [`write_file_impl`] for bytes (an exported PNG): the same atomic, link-following write.
+/// The command authorised the resolved path (inside the vault), so a leaf link is followed to its
+/// target; a caller that has checked there is no link uses [`write_bytes_impl_no_follow`].
+pub fn write_bytes_impl(path: &str, content: &[u8]) -> Result<WriteResult, AppError> {
+    // A symlink is written through to its target, never replaced by the rename below. The command
+    // authorised the resolved path (inside the vault) before getting here.
+    let file_path = crate::fs_entry::write_target(Path::new(path))?;
+    write_bytes_atomic(&file_path, path, content)
+}
+
+/// [`write_bytes_impl`] for a caller that has just checked there is no link on the way (the
+/// pysandbox copy-back, through `vault_ops::write_bytes_no_follow`): the path is written as it
+/// stands, so a link planted at the leaf at the last moment is replaced by the rename, never
+/// written through.
+pub fn write_bytes_impl_no_follow(path: &str, content: &[u8]) -> Result<WriteResult, AppError> {
+    write_bytes_atomic(Path::new(path), path, content)
 }
 
 #[tauri::command]

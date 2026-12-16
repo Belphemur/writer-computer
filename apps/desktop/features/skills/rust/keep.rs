@@ -174,7 +174,14 @@ pub(crate) async fn ask(
             } else {
                 SAID_NO
             };
-            match review::global().withdraw(&id) {
+            let withdrawn = review::global().withdraw(&id);
+            // a Stop is the user's last word on this run: the card is taken back (so pressing Keep
+            // on a card that is still on screen mints nothing) and the changes are dropped, never
+            // applied by an answer that raced it
+            if why == STOPPED {
+                return KeepData::Discarded(STOPPED.into());
+            }
+            match withdrawn {
                 review::Withdrawn::Answered => spend(&root, &digest, &chat_id),
                 // still open: not the user's own no (a newer card took its place, say)
                 review::Withdrawn::Pending if why == SAID_NO => {

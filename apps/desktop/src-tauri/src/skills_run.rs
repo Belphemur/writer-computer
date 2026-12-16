@@ -159,11 +159,15 @@ fn walk_into(
     };
     let rd = match fs::read_dir(dir) {
         Ok(rd) => rd,
-        // no such folder is an empty list; one that cannot be read is not
-        Err(_) if !dir.exists() => return Ok(()),
+        // no such folder is an empty list; one that cannot be read is not (only `NotFound` means
+        // missing: a parent that cannot be searched is a stop, not an empty subtree)
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(_) => return Err(ReadStop::Unreadable(rel_of(dir))),
     };
-    let mut entries: Vec<_> = rd.flatten().collect();
+    let mut entries = Vec::new();
+    for e in rd {
+        entries.push(e.map_err(|_| ReadStop::Unreadable(rel_of(dir)))?);
+    }
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
         // generated cache and Finder junk are never covered, staged or counted: a local
@@ -294,7 +298,9 @@ pub struct SkillRead {
 /// skipped (not descended into, not counted, not looked at for links). What is read follows the
 /// covered walk's rules and caps: a link, too many files or bytes, or an unreadable file stops it.
 /// Its covered part ([`covered_of`]) is byte for byte what [`covered_files`] reads, so the trust
-/// hash is unchanged.
+/// hash is unchanged. Staging preserves only paths that hold a retained file: an empty folder of a
+/// skill (an empty `assets/templates/`) is not staged, and a script that lists it sees no such
+/// folder.
 pub fn skill_files(skill_dir: &Path) -> Result<SkillRead, ReadStop> {
     read_files(skill_dir, true)
 }
@@ -335,7 +341,9 @@ pub fn staged(read: &SkillRead) -> Result<Covered, String> {
 }
 
 /// The one read of a skill's files: `SKILL.md`, then `scripts/` (`whole` false) or the rest of the
-/// folder less what [`left_out`] names (`whole` true).
+/// folder less what [`left_out`] names (`whole` true). Staging preserves only paths that hold a
+/// retained file: an empty folder of a skill (an empty `assets/templates/`) is not staged, and a
+/// script that lists it sees no such folder.
 fn read_files(skill_dir: &Path, whole: bool) -> Result<SkillRead, ReadStop> {
     // SKILL.md is read by path like the scripts: it must be a plain file of the folder, never
     // a link out of it (a linked target's bytes would become the preview, the hash and the
@@ -1056,6 +1064,26 @@ mod tests {
         assert!(m
             .keys()
             .all(|k| !k.contains("__pycache__") && !k.contains(".DS_Store")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_folder_stops_the_read_while_a_missing_one_is_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let d = skill(t.path());
+        // a skill without references/ has nothing there, not a stop
+        let read = skill_files(&d).unwrap();
+        let rels: Vec<&str> = read.files.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(rels, ["SKILL.md", "scripts/run.py"]);
+        assert!(read.left_out.is_empty());
+        // a folder that exists but cannot be read is a stop, not an empty subtree
+        let at = d.join("references");
+        fs::create_dir_all(&at).unwrap();
+        fs::set_permissions(&at, fs::Permissions::from_mode(0o000)).unwrap();
+        let got = skill_files(&d);
+        fs::set_permissions(&at, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(got.unwrap_err(), ReadStop::Unreadable("references".into()));
     }
 
     #[cfg(unix)]
