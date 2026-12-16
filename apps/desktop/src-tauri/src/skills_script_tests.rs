@@ -170,8 +170,10 @@ fn an_oversized_script_result_is_refused_by_the_plan() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path().canonicalize().unwrap();
     let dir = root.join(".agents/skills/tool");
-    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(dir.join("scripts")).unwrap();
     fs::write(dir.join("SKILL.md"), SKILL).unwrap();
+    // the disk holds what the script was given (`before`)
+    fs::write(dir.join("scripts/run.py"), "print(1)\n").unwrap();
     let plan_of = |changed: Vec<(String, Vec<u8>)>| {
         let after = RootChanges {
             changed,
@@ -322,10 +324,9 @@ fn the_plans_secrets_are_the_final_texts() {
         secrets: Some(vec!["JIRA_TOKEN".into()]),
         ..update()
     };
-    match plan_update(&root, &u) {
-        Ok(plan) => assert_eq!(plan.secrets, written(&plan), "{}", plan.skill_md),
-        Err(e) => assert!(e.to_string().contains("flow map"), "{e}"),
-    }
+    // refused outright: the patcher cannot write a key into a flow map
+    let e = plan_update(&root, &u).unwrap_err().to_string();
+    assert!(e.contains("flow map"), "{e}");
     let u = Update {
         skill_md: Some(SKILL.replace("Body", "Script body")),
         secrets: Some(vec!["JIRA_TOKEN".into(), "JIRA_TOKEN".into()]),
@@ -334,4 +335,72 @@ fn the_plans_secrets_are_the_final_texts() {
     let plan = plan_update(&root, &u).unwrap();
     assert_eq!(plan.secrets, written(&plan), "{}", plan.skill_md);
     assert_eq!(plan.secrets, ["JIRA_TOKEN"]);
+}
+
+/// What the script made is named without control characters in every refusal, and each says the
+/// skill is as it was.
+#[test]
+fn a_refusal_names_a_made_path_clean_and_says_the_skill_is_as_it_was() {
+    let e = resolve(
+        update(),
+        &before(),
+        &after(&[("references/a\u{1b}[2Jb.md", b"\xff")], &[]),
+        1,
+    )
+    .unwrap_err();
+    assert!(!e.contains('\u{1b}'), "{e:?}");
+    assert!(e.contains("references/a?[2Jb.md is not text"), "{e}");
+    assert!(e.contains("the skill is as it was"), "{e}");
+}
+
+/// The result is of everything the script was given: a staged file it only read, changed on disk
+/// since, refuses the plan, so a result made from old data is never written.
+#[test]
+fn a_file_the_script_only_read_changed_since_refuses_the_plan() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let dir = root.join(".agents/skills/tool");
+    fs::create_dir_all(dir.join("scripts")).unwrap();
+    fs::write(dir.join("SKILL.md"), SKILL).unwrap();
+    fs::write(dir.join("scripts/run.py"), "print(1)\n").unwrap();
+    let r = resolve(
+        update(),
+        &before(),
+        &after(&[("references/n.md", b"from run.py\n")], &[]),
+        5,
+    )
+    .unwrap();
+    assert!(plan_update(&root, &r.update).is_ok());
+    fs::write(dir.join("scripts/run.py"), "print('the user')\n").unwrap();
+    let e = plan_update(&root, &r.update).unwrap_err().to_string();
+    assert!(e.contains("scripts/run.py changed while"), "{e}");
+}
+
+/// The same result made from other inputs is another review: what the result was made from is
+/// part of the plan's identity, so an approval of one is never met as the other's held card. A
+/// whole-text update (made from nothing) keeps the identity it always had.
+#[test]
+fn the_same_result_from_other_inputs_is_another_review() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let dir = root.join(".agents/skills/tool");
+    fs::create_dir_all(dir.join("scripts")).unwrap();
+    fs::write(dir.join("SKILL.md"), SKILL).unwrap();
+    fs::write(dir.join("scripts/run.py"), "print(1)\n").unwrap();
+    let made = after(&[("references/n.md", b"same\n")], &[]);
+    let one = resolve(update(), &before(), &made, 5).unwrap();
+    let first = plan_update(&root, &one.update).unwrap().digest();
+    fs::write(dir.join("scripts/run.py"), "print(2)\n").unwrap();
+    let mut later = before();
+    later[1].1 = b"print(2)\n".to_vec();
+    let two = resolve(update(), &later, &made, 5).unwrap();
+    let second = plan_update(&root, &two.update).unwrap().digest();
+    assert_ne!(first, second, "another review");
+    // a whole text: nothing it was made from, nothing folded
+    let mut whole = update();
+    whole
+        .files
+        .insert("references/n.md".into(), "same\n".into());
+    let plan = plan_update(&root, &whole).unwrap();
+    assert!(plan.based_on.is_empty());
 }

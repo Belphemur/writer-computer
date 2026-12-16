@@ -300,14 +300,18 @@ async fn write_waiting(call: Call) -> Result<Value, IpcError> {
     let Some(id) = review_of(&first).map(str::to_string) else {
         return Ok(json!({ "outcome": first }));
     };
-    // a script's result that is now on a card: a repeat of this call is that card, never a run
-    if let Some(key) = &asked.repeat {
-        remember_script(key.clone(), &root, Arc::clone(&asked));
-    }
     // what the call has left after a script it ran: the card waits no longer
     match wait_for_review(&handle, &root, &id, &first.tool, tool_call, budget.left()).await {
         Reviewed::Approved => {
-            let outcome = pass(true).await?;
+            let outcome = match pass(true).await {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    // the approval this call took cannot be written: it is spent, so the next
+                    // call is a new review, never one that meets it as held
+                    review::global().spend(&id);
+                    return Ok(said(false, &not_written_after_approval(&e.message)));
+                }
+            };
             // the files changed after the card (the digest holds what they were): the approval
             // does not cover this, Writer opened a new review, and the agent is told so, never
             // left on a second silent wait or told it was written
@@ -322,6 +326,7 @@ async fn write_waiting(call: Call) -> Result<Value, IpcError> {
             // agent hears the written skill (writer-cards: the answer is the result)
             let (tool, name) = (first.tool.clone(), first.name.clone());
             let (call, handle_for_write) = (Arc::clone(&call), Arc::clone(&handle));
+            let review_id = id.clone();
             crate::ipc::finish_later(
                 &handle,
                 Some((waiter, review::PENDING_TTL)),
@@ -329,6 +334,9 @@ async fn write_waiting(call: Call) -> Result<Value, IpcError> {
                 move || async move {
                     let wrote =
                         off_thread(move || write(&call, &handle_for_write, true, &asked)).await;
+                    if wrote.is_err() {
+                        review::global().spend(&review_id);
+                    }
                     late_write_text(&tool, &name, wrote)
                 },
             );
@@ -343,7 +351,7 @@ async fn write_waiting(call: Call) -> Result<Value, IpcError> {
 struct Asked {
     write: Write,
     made: write::Made,
-    /// A `code` call's [`repeat_key`]: remembered once its first pass shows a card.
+    /// A `code` call's [`repeat_key`]: the card its first pass shows keeps this result under it.
     repeat: Option<String>,
 }
 
@@ -422,35 +430,13 @@ async fn asked_of(
 fn python_route(host: &dyn crate::ipc::Host) -> write::PythonRoute {
     let offered = host.data_dir().is_some_and(|dir| {
         write::python_offered(&dir, |_| {
+            // the engine holds its sandbox: what it runs with is what is asked
             app_run::engine_of(host)
-                .is_ok_and(|e| crate::pysandbox::runtime_found(&e.settings, &*e.find))
+                .is_ok_and(|e| crate::pysandbox::skill_code_runs(&e.settings, &*e.find, || true))
         })
     });
     let running = host.feature_live("python") && host.python_spawner().is_some();
     write::python_route(offered, running)
-}
-
-/// A `code` call whose result is on a card: its [`repeat_key`], its vault, when, and the update
-/// it resolved to.
-struct Scripted {
-    key: String,
-    root: PathBuf,
-    at: Instant,
-    asked: Arc<Asked>,
-}
-
-/// The `code` calls whose results are on a card, newest last: only those (a result the plan
-/// refused, or wrote at once, is never kept), each until its card can no longer wait
-/// ([`review::PENDING_TTL`]; dropped at every look), and at most [`SCRIPTED_KEPT`].
-static SCRIPTED: std::sync::LazyLock<std::sync::Mutex<Vec<Scripted>>> =
-    std::sync::LazyLock::new(Default::default);
-const SCRIPTED_KEPT: usize = 16;
-
-/// [`SCRIPTED`], with every entry past its time dropped.
-fn scripted() -> std::sync::MutexGuard<'static, Vec<Scripted>> {
-    let mut kept = SCRIPTED.lock().unwrap_or_else(|e| e.into_inner());
-    kept.retain(|s| s.at.elapsed() < review::PENDING_TTL);
-    kept
 }
 
 /// What makes two `code` calls the same call: the vault, the chat and the digest of the
@@ -462,32 +448,20 @@ fn repeat_key(call: &Call, chat: &str, root: &Path) -> Option<String> {
     ))
 }
 
-fn remember_script(key: String, root: &Path, asked: Arc<Asked>) {
-    let mut kept = scripted();
-    kept.retain(|s| s.key != key);
-    kept.push(Scripted {
-        key,
-        root: root.to_path_buf(),
-        at: Instant::now(),
-        asked,
-    });
-    let over = kept.len().saturating_sub(SCRIPTED_KEPT);
-    kept.drain(..over);
-}
-
 /// The update an earlier identical `code` call resolved to, while its card still waits in this
-/// chat or its approval is held: planned again (the disk may have changed: then it is no repeat),
-/// and judged by the review store, which owns both facts. Blocking: it reads the skill.
+/// chat or its approval is there (held for a waiting call, or the retry's to spend): the review store keeps it with the card ([`review::Memo`]) and
+/// drops it with it. Planned again (the disk may have changed: then it is no repeat) and judged
+/// by the review store, which owns both facts. Blocking: it reads the skill.
 fn earlier_script(key: &str, root: &Path, chat: &str) -> Option<Arc<Asked>> {
-    let found = scripted()
-        .iter()
-        .find(|s| s.key == key && s.root == root)
-        .map(|s| Arc::clone(&s.asked))?;
-    let digest = write::plan_digest(root, &found.write).ok()?;
     let (reviews, now) = (review::global(), Instant::now());
-    (reviews.is_pending(root, chat, &digest, now)
-        || reviews.is_held(root, &digest, Some(chat), now))
-    .then_some(found)
+    let found = reviews
+        .memo(root, chat, key, now)?
+        .value
+        .downcast::<Asked>()
+        .ok()?;
+    let digest = write::plan_digest(root, &found.write, &found.made).ok()?;
+    (reviews.is_pending(root, chat, &digest, now) || reviews.is_approved(root, &digest, chat, now))
+        .then_some(found)
 }
 
 /// `code` of a `skill_update`: the skill is checked as an update of it would be (a missing, linked
@@ -565,11 +539,21 @@ async fn run_update_script(
             made: write::Made {
                 script: Some(code),
                 left: resolved.left,
+                memo: None,
             },
             repeat,
         }))),
         Err(why) => Ok(Err(said(false, &why))),
     }
+}
+
+/// What the agent hears when the user approved but the approved pass was refused (a file the result
+/// was made from changed since): the approval is spent, nothing waits, and the call made again is
+/// a new review of the skill as it is now.
+fn not_written_after_approval(why: &str) -> String {
+    format!(
+        "Not written: {why}. The user's approval is spent and nothing is running: call again to make the change from the skill as it is now, which the user reviews."
+    )
 }
 
 /// What the agent hears when the skill's files changed on disk between the card and the write.
@@ -589,9 +573,17 @@ fn write(
     call: &Call,
     handle: &Arc<dyn ChatHandle>,
     owner: bool,
-    asked: &Asked,
+    asked: &Arc<Asked>,
 ) -> Result<Outcome, IpcError> {
     let w = asked.write.clone();
+    // a `code` call's result goes on its card with it: a repeat of the call finds it there
+    let made = write::Made {
+        memo: asked.repeat.clone().map(|key| review::Memo {
+            key,
+            value: Arc::clone(asked) as Arc<dyn std::any::Any + Send + Sync>,
+        }),
+        ..asked.made.clone()
+    };
     let root = call.vault()?.root.clone();
     // the chat the call comes from: a ticket is spent only there
     let chat = handle.id();
@@ -605,7 +597,7 @@ fn write(
         &project,
         handle.as_ref(),
         owner,
-        |env| write::handle_made(env, &root, w, &asked.made),
+        |env| write::handle_made(env, &root, w, &made),
     )?
     .map_err(refused)
 }
@@ -889,9 +881,10 @@ fn late_write_text(tool: &str, name: &str, wrote: Result<Outcome, IpcError>) -> 
         Ok(_) => format!(
             "The user approved {tool} of `{name}` but it was not written: the skill's files changed since the user approved. Writer asked again in a new review; wait for the user's answer."
         ),
+        // the continuation spent the approval ([`Reviews::spend`])
         Err(e) => format!(
-            "The user approved {tool} of `{name}` but it was not written: {}",
-            e.message
+            "The user approved {tool} of `{name}`. {}",
+            not_written_after_approval(&e.message)
         ),
     }
 }
@@ -1677,6 +1670,122 @@ pub(crate) mod tests {
             );
         }
 
+        /// A file the script was given but left as it was, saved by the user while the card waits,
+        /// makes the approved write refuse: the approval is spent (no held ticket, no answer that
+        /// says anything runs), and the same call again is a new card of the skill as it is now,
+        /// never the held-card answer.
+        #[test]
+        fn an_approval_refused_by_a_file_the_script_was_given_is_spent_and_the_call_again_is_a_new_card(
+        ) {
+            let (_d, h, skill) = script_host(true);
+            std::fs::create_dir_all(skill.join("references")).unwrap();
+            std::fs::write(skill.join("references/notes.md"), "old\n").unwrap();
+            let code =
+                "cat references/notes.md > /dev/null\nmkdir -p assets\necho made > assets/a.txt";
+            let first = update_call(&h, json!({ "code": code }));
+            let (id, _) = shown_card(&h);
+            std::fs::write(skill.join("references/notes.md"), "the user's\n").unwrap();
+            answer(&h.wait, &id, true, CardAnswer::Approved);
+            let text = match first.join().unwrap() {
+                Ok(v) => match reply_of(&v).unwrap() {
+                    Reply::Said { ok, text } => {
+                        assert!(!ok, "{text}");
+                        text
+                    }
+                    _ => panic!("a line"),
+                },
+                Err(e) => e.message,
+            };
+            assert!(text.contains("nothing is running"), "{text}");
+            assert!(!skill.join("assets/a.txt").exists(), "nothing written");
+            assert_eq!(
+                std::fs::read_to_string(skill.join("references/notes.md")).unwrap(),
+                "the user's\n"
+            );
+            assert!(!review::global().has_ticket_of(&id), "no ticket left");
+            h.wait.chat.waited.lock().unwrap().clear();
+            let again = update_call(&h, json!({ "code": code }));
+            let (id_again, _) = shown_card(&h);
+            assert_ne!(id_again, id, "a new card");
+            answer(&h.wait, &id_again, true, CardAnswer::Approved);
+            let v = again.join().unwrap().unwrap();
+            let Reply::Outcome(o) = reply_of(&v).unwrap() else {
+                panic!("an outcome, not the held-card answer");
+            };
+            assert_eq!(o.status, Status::Written);
+            assert!(skill.join("assets/a.txt").is_file());
+        }
+
+        /// The same refusal after the call ended (the continuation writes): the approval is spent
+        /// and the agent's note says nothing runs.
+        #[test]
+        fn a_late_approval_refused_by_a_file_the_script_was_given_is_spent() {
+            let (_d, h, skill) = script_host(true);
+            *h.wait.chat.limit_ms.lock().unwrap() = 20;
+            std::fs::create_dir_all(skill.join("references")).unwrap();
+            std::fs::write(skill.join("references/notes.md"), "old\n").unwrap();
+            let code =
+                "cat references/notes.md > /dev/null\nmkdir -p assets\necho made > assets/a.txt";
+            let v = update_call(&h, json!({ "code": code }))
+                .join()
+                .unwrap()
+                .unwrap();
+            let Reply::Outcome(o) = reply_of(&v).unwrap() else {
+                panic!("an outcome");
+            };
+            let id = o.review_id.expect("a card");
+            std::fs::write(skill.join("references/notes.md"), "the user's\n").unwrap();
+            answer(&h.wait, &id, true, CardAnswer::Approved);
+            let told = until_told(&h.wait, 1);
+            assert!(told[0].contains("nothing is running"), "{told:?}");
+            assert!(!skill.join("assets/a.txt").exists(), "nothing written");
+            assert!(!review::global().has_ticket_of(&id), "no ticket left");
+        }
+
+        /// An approval no call took (released, not held) is the repeat's to spend: the same `code`
+        /// call again runs nothing and writes the first run's result.
+        #[test]
+        fn a_released_approval_is_written_by_the_repeat_without_a_second_run() {
+            let (d, h, skill) = script_host(true);
+            *h.wait.chat.limit_ms.lock().unwrap() = 20;
+            let count = d.path().join("runs");
+            let code = format!(
+                "echo run >> '{}'\nmkdir -p references\necho $$ > references/pid.md",
+                count.display()
+            );
+            let v = update_call(&h, json!({ "code": code }))
+                .join()
+                .unwrap()
+                .unwrap();
+            let Reply::Outcome(o) = reply_of(&v).unwrap() else {
+                panic!("an outcome");
+            };
+            let id = o.review_id.expect("a card");
+            review::global()
+                .answer(
+                    &id,
+                    &h.wait.vault,
+                    Some("chat-w".into()),
+                    true,
+                    false,
+                    Instant::now(),
+                    &[],
+                )
+                .unwrap();
+            review::global().release(&id);
+            let again = update_call(&h, json!({ "code": code }))
+                .join()
+                .unwrap()
+                .unwrap();
+            let Reply::Outcome(o) = reply_of(&again).unwrap() else {
+                panic!("an outcome");
+            };
+            assert_eq!(o.status, Status::Written);
+            assert_eq!(std::fs::read_to_string(&count).unwrap(), "run\n", "one run");
+            assert!(skill.join("references/pid.md").is_file());
+            assert!(!review::global().has_ticket_of(&id), "spent");
+        }
+
         /// A script that leaves a file over a skill file's limit is refused from its measured
         /// length (no byte read, no card), and nothing of it is kept for a repeat.
         #[test]
@@ -1692,7 +1801,6 @@ pub(crate) mod tests {
             };
             assert!(!ok && text.contains("assets/big"), "{text}");
             assert!(h.wait.chat.waited.lock().unwrap().is_empty(), "no card");
-            assert!(scripted().iter().all(|s| s.root != h.wait.vault));
         }
 
         /// A result the plan refuses (here: a guarded key changed) makes no card, and is not
@@ -1704,43 +1812,6 @@ pub(crate) mod tests {
             let e = update_call(&h, json!({ "code": code })).join().unwrap();
             assert!(e.is_err(), "{e:?}");
             assert!(h.wait.chat.waited.lock().unwrap().is_empty(), "no card");
-            assert!(scripted().iter().all(|s| s.root != h.wait.vault));
-        }
-
-        /// An entry whose card can no longer wait is dropped at the next look, not kept.
-        #[test]
-        fn a_remembered_script_past_its_time_is_gone_after_a_look() {
-            let (_d, h, _skill) = script_host(true);
-            let Some(long_ago) =
-                Instant::now().checked_sub(review::PENDING_TTL + Duration::from_secs(1))
-            else {
-                return; // a machine up for less than the TTL cannot hold an older instant
-            };
-            let key = "expired-test-key".to_string();
-            SCRIPTED.lock().unwrap().push(Scripted {
-                key: key.clone(),
-                root: h.wait.vault.clone(),
-                at: long_ago,
-                asked: Arc::new(Asked {
-                    write: Write::Update(crate::skills_store::Update {
-                        place: crate::skills_store::Place::Vault,
-                        name: "tool".into(),
-                        description: None,
-                        body: None,
-                        files: Default::default(),
-                        secrets: None,
-                        paths: None,
-                        network: None,
-                        skill_md: None,
-                        carried: None,
-                        based_on: Default::default(),
-                    }),
-                    made: write::Made::default(),
-                    repeat: Some(key.clone()),
-                }),
-            });
-            assert!(earlier_script(&key, &h.wait.vault, "chat-w").is_none());
-            assert!(SCRIPTED.lock().unwrap().iter().all(|s| s.key != key));
         }
 
         /// A file of the skill the copy was not given (code outside `scripts/` is not staged),
@@ -1783,16 +1854,145 @@ pub(crate) mod tests {
             );
         }
 
+        /// A script that makes its copy unreadable gets the answer of a result not taken: the
+        /// skill as it was, no card, and no error that invites the call again.
+        #[test]
+        fn a_script_that_makes_its_copy_unreadable_is_told_nothing_was_taken() {
+            let (_d, h, skill) = script_host(true);
+            let code = "mkdir -p references\necho x > references/a.md\nchmod 0 references";
+            let v = update_call(&h, json!({ "code": code }))
+                .join()
+                .unwrap()
+                .expect("an answer, not an error");
+            let Reply::Said { ok, text } = reply_of(&v).unwrap() else {
+                panic!("a line");
+            };
+            assert!(!ok, "{text}");
+            assert!(
+                text.contains("not taken") && text.contains("the skill is as it was"),
+                "{text}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(skill.join("SKILL.md")).unwrap(),
+                TOOL_MD
+            );
+            assert!(!skill.join("references").exists());
+            assert!(h.wait.chat.waited.lock().unwrap().is_empty(), "no card");
+        }
+
+        /// The repeat of a `code` call finds its result with its card for as long as the card
+        /// waits, however many other cards the chat opened since: the review store keeps it with
+        /// the card, so no second bound can drop it first and run the script again.
+        #[test]
+        fn a_repeat_finds_its_card_after_many_other_cards() {
+            let (d, h, _skill) = script_host(true);
+            *h.wait.chat.limit_ms.lock().unwrap() = 20;
+            let count = d.path().join("runs");
+            let first = format!(
+                "echo run >> '{}'\nmkdir -p references\necho $$ > references/pid.md",
+                count.display()
+            );
+            let id_of = |v: Value| {
+                let Reply::Outcome(o) = reply_of(&v).unwrap() else {
+                    panic!("an outcome");
+                };
+                o.review_id.expect("a card")
+            };
+            let id = id_of(
+                update_call(&h, json!({ "code": first }))
+                    .join()
+                    .unwrap()
+                    .unwrap(),
+            );
+            // one past the 16 results the old bound held
+            for i in 0..17 {
+                let other = format!("mkdir -p references\necho {i} > references/n{i}.md");
+                id_of(
+                    update_call(&h, json!({ "code": other }))
+                        .join()
+                        .unwrap()
+                        .unwrap(),
+                );
+            }
+            assert_eq!(std::fs::read_to_string(&count).unwrap(), "run\n", "one run");
+            let again = id_of(
+                update_call(&h, json!({ "code": first }))
+                    .join()
+                    .unwrap()
+                    .unwrap(),
+            );
+            // the store is the process's, shared with tests running beside this one: a card their
+            // cards pushed out (past the store's own bound) is gone, and then one run again is
+            // right; the card itself is the repeat's, with no run
+            let runs = std::fs::read_to_string(&count).unwrap();
+            if again == id {
+                assert_eq!(runs, "run\n", "the same card, one run");
+            } else {
+                assert!(
+                    review::global()
+                        .get(&id, &h.wait.vault, Some("chat-w"), Instant::now())
+                        .is_err(),
+                    "a second card only for a card the store let go"
+                );
+                assert_eq!(runs, "run\nrun\n", "one run again");
+            }
+        }
+
+        /// A script's card is its own: not the card of the same change given whole, nor of
+        /// another script with the same result, and each shows its own source.
+        #[test]
+        fn a_scripts_card_is_never_another_producers() {
+            let (_d, h, _skill) = script_host(true);
+            *h.wait.chat.limit_ms.lock().unwrap() = 20;
+            let card = |extra: Value| {
+                let v = update_call(&h, extra).join().unwrap().unwrap();
+                let Reply::Outcome(o) = reply_of(&v).unwrap() else {
+                    panic!("an outcome");
+                };
+                let id = o.review_id.expect("a card");
+                let p = review::global()
+                    .get(&id, &h.wait.vault, Some("chat-w"), Instant::now())
+                    .unwrap();
+                (id, p.script)
+            };
+            let body = "\nFirst line.\nChanged line.\n";
+            let (whole, none) = card(json!({ "body": body }));
+            assert!(none.is_none());
+            let a = "sed 's/Second line./Changed line./' SKILL.md > t && mv t SKILL.md";
+            let b = "sed 's/Second line\\./Changed line./' SKILL.md > u && mv u SKILL.md";
+            let (by_a, src_a) = card(json!({ "code": a }));
+            let (by_b, src_b) = card(json!({ "code": b }));
+            assert!(
+                by_a != whole && by_b != whole && by_a != by_b,
+                "{whole} {by_a} {by_b}"
+            );
+            assert_eq!(src_a.as_deref(), Some(a));
+            assert_eq!(src_b.as_deref(), Some(b));
+            // an exact repeat of a script is its card
+            assert_eq!(card(json!({ "code": a })).0, by_a);
+        }
+
         /// The user saves SKILL.md while the script runs: the result is of the older text, so it
         /// is refused with no card, and the user's text stays.
         #[test]
         fn a_skill_saved_while_its_script_runs_is_not_overwritten() {
-            let (_d, h, skill) = script_host(true);
-            let code = "sleep 2\nsed 's/Second line./Script line./' SKILL.md > t && mv t SKILL.md";
+            let (d, h, skill) = script_host(true);
+            // the script says it has started (its copy is staged by then) and waits for the test
+            let (started, release) = (d.path().join("started"), d.path().join("release"));
+            let code = format!(
+                "touch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.02; done\nsed 's/Second line./Script line./' SKILL.md > t && mv t SKILL.md",
+                started.display(),
+                release.display()
+            );
             let call = update_call(&h, json!({ "code": code }));
-            std::thread::sleep(Duration::from_millis(700));
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !started.exists() {
+                assert!(Instant::now() < deadline, "the script did not start");
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let theirs = TOOL_MD.replace("First line.", "The user's line.");
             std::fs::write(skill.join("SKILL.md"), &theirs).unwrap();
+            std::fs::write(&release, "").unwrap();
             let e = call.join().unwrap().unwrap_err();
             assert!(
                 e.message.contains("SKILL.md changed while"),
@@ -1809,6 +2009,18 @@ pub(crate) mod tests {
         /// Python switched on but not running in the app (failed, safe mode, starting): the list
         /// offered `code`, which cannot run now, and the refusal of either partial change names
         /// only `body` and `files`, the route every list carries.
+        /// The app's route asks the one machine test (`pysandbox::skill_code_runs`): a python
+        /// that is found but does not start is the `edits` route, as in a list.
+        #[test]
+        fn a_python_that_does_not_start_is_the_edits_route() {
+            let (_d, h, _) = script_host(true);
+            assert_eq!(python_route(&*h), write::PythonRoute::Code);
+            let (d2, h2, _) = script_host(true);
+            let py = d2.path().join("engine/tools/bin/python3");
+            std::fs::write(&py, "#!/bin/sh\nexit 1\n").unwrap();
+            assert_eq!(python_route(&*h2), write::PythonRoute::Edits);
+        }
+
         #[test]
         fn on_but_not_running_refuses_both_partial_changes_and_names_body_and_files() {
             let (_d, h, skill) = script_host_with(true, false);

@@ -2290,6 +2290,19 @@ fn skill_update_text_arrives_unchanged_on_the_shell_route() {
     ]);
     assert_eq!(inline.get("body"), Some(BODY));
     assert_eq!(inline.get("description"), Some(BODY));
+    // standard input is read once: `body=-` with `code=-` is refused by name, never one of them
+    // silently empty
+    let argv: Vec<String> = ["skill_update", "name=x", "body=-", "code=-"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let inv = args::parse(&argv).unwrap();
+    let parsed = args::validate(&inv, spec).unwrap();
+    let Err(CliError::Usage(e)) = resolve_verbatim_inputs(&ctx, inv.stdin_allowed, spec, parsed)
+    else {
+        panic!("refused");
+    };
+    assert!(e.contains("body=- and code=-"), "{e}");
 }
 
 /// ADR 2026-12-16: `skill_update`'s `code` is `run_python`'s: inline, `code=-` (a here-document or

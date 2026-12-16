@@ -26,6 +26,11 @@ pub fn left_note(left: &[String]) -> String {
     )
 }
 
+/// A result refused whole, with why: the skill is untouched.
+fn not_taken(why: &str) -> String {
+    format!("the script's result was not taken, so the skill is as it was: {why}")
+}
+
 /// `u` with what the script changed in its copy of the skill (`before`: the files it was given,
 /// `after`: what it left), and `carried` the length of the script (what the call carried);
 /// `on_disk` says whether the skill holds a file at a path. Refused whole: anything the
@@ -39,18 +44,20 @@ pub fn resolve(
     carried: usize,
     on_disk: &dyn Fn(&str) -> bool,
 ) -> Result<Resolved, String> {
+    // a path the script made is said as the vault's report says one: no control character
+    let clean = crate::pysandbox::writeback::clean;
     if let Some(why) = &after.over {
-        return Err(format!("the script's result was not taken: {why}"));
+        return Err(not_taken(why));
     }
     if let Some((path, why)) = after.refused.first() {
         let path = if path.is_empty() {
-            "the skill folder"
+            "the skill folder".to_string()
         } else {
-            path
+            clean(path)
         };
-        return Err(format!(
-            "the script's result was not taken: {path} is {why}; change only plain files of the skill"
-        ));
+        return Err(not_taken(&format!(
+            "{path} is {why}; change only plain files of the skill"
+        )));
     }
     let mut changed = false;
     for (rel, bytes) in &after.changed {
@@ -59,12 +66,13 @@ pub fn resolve(
             continue;
         }
         if staged.is_none() && on_disk(rel) {
-            return Err(format!(
-                "the script's result was not taken: {rel} is in the skill but not in the script's copy (Writer does not stage it for a script): give it whole in files"
-            ));
+            return Err(not_taken(&format!(
+                "{} is in the skill but not in the script's copy (Writer does not stage it for a script): give it whole in files",
+                clean(rel)
+            )));
         }
         let text = String::from_utf8(bytes.clone())
-            .map_err(|_| format!("the script's result was not taken: {rel} is not text"))?;
+            .map_err(|_| not_taken(&format!("{} is not text", clean(rel))))?;
         changed = true;
         if rel == "SKILL.md" {
             u.skill_md = Some(text);
@@ -81,17 +89,17 @@ pub fn resolve(
         return Err(why);
     }
     u.carried = Some(carried);
-    // what the copy began as, for SKILL.md and each file the result writes: the plan refuses the
-    // result if the skill on disk is no longer that (the user changed it while the script ran)
-    let staged = |rel: &str| {
-        before
-            .iter()
-            .find(|(r, _)| r == rel)
-            .map_or(Current::Absent, |(_, b)| Current::of_bytes(b))
-            .fold()
-    };
-    for rel in std::iter::once("SKILL.md").chain(u.files.keys().map(String::as_str)) {
-        u.based_on.insert(rel.to_string(), staged(rel));
+    // what the copy began as, for every file it was given (what the script could read) and each
+    // new file the result writes: the plan refuses the result if the skill on disk is no longer
+    // that (the user changed any of it while the script ran, or before the approval)
+    for (rel, bytes) in before {
+        u.based_on
+            .insert(rel.clone(), Current::as_planned(bytes).fold());
+    }
+    for rel in u.files.keys() {
+        u.based_on
+            .entry(rel.clone())
+            .or_insert_with(|| Current::Absent.fold());
     }
     Ok(Resolved {
         update: u,

@@ -576,6 +576,9 @@ pub fn patch_text(
 ) -> Result<String, String> {
     use crate::index::patch;
     use serde_json::Value;
+    if description.is_some() || secrets.is_some() || folders.is_some() || online.is_some() {
+        one_boundary(old)?;
+    }
     let mut text = old.to_string();
     if let Some(d) = description {
         text = patch::set_property(&text, "description", &Value::String(d.trim().into()), None)
@@ -619,8 +622,24 @@ pub fn body_start(text: &str) -> Option<usize> {
     fences(text).map(|f| f.body)
 }
 
+/// The front matter keys are patched by the notes' patcher (`index::patch`, over
+/// `index::frontmatter::fm_span`), whose block also ends at a `...` line, a `---` line with
+/// trailing spaces or a first empty block; a skill's block ends only where [`fences`] says. A text
+/// where the two disagree is refused before any key is read or written, so a patch never lands
+/// where the validator does not read.
+fn one_boundary(text: &str) -> Result<(), String> {
+    let notes = crate::index::frontmatter::fm_span(text).map(|s| s.fm_end);
+    if notes != fences(text).map(|f| f.close) {
+        return Err(
+            "SKILL.md's front matter holds a line read as its end (`...`, or `---` with spaces after it): remove it, then change the skill"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Sets, replaces or removes (an empty `value`) one `metadata` key Writer owns, adding the
-/// `metadata:` block when the file has none.
+/// `metadata:` block when the file has none. The text is [`one_boundary`]'s.
 fn patch_metadata(text: &str, name: &str, value: &str) -> Result<String, String> {
     use crate::index::patch;
     use serde_json::Value;
@@ -661,6 +680,25 @@ fn patch_metadata(text: &str, name: &str, value: &str) -> Result<String, String>
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    /// One boundary for the skill patcher: a `--- ` line (or `...`) inside the YAML ends the
+    /// notes' block but not the skill's, so a patch there would land where the validator does not
+    /// read. Such a text is refused, or the result declares what was asked.
+    #[test]
+    fn a_patch_never_lands_outside_the_front_matter_the_validator_reads() {
+        for line in ["--- ", "..."] {
+            let text = format!(
+                "---\nname: tool\ndescription: Use when testing.\n{line}\nx: 1\n---\nBody\n"
+            );
+            match patch_text(&text, None, None, Some(&["A_KEY".to_string()]), None, None) {
+                Ok(out) => {
+                    let parsed = check("tool", &out, false).parsed.expect("it parses");
+                    assert_eq!(parsed.secrets(), ["A_KEY"], "{out}");
+                }
+                Err(e) => assert!(e.contains("read as its end"), "{e}"),
+            }
+        }
+    }
 
     const VECTORS: &str = include_str!("../../shared/skills-spec-vectors.json");
 

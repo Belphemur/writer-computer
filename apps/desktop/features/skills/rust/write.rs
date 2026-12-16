@@ -78,6 +78,13 @@ fn required<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, Stri
     text(args, key)?.ok_or_else(|| format!("{key} is required"))
 }
 
+/// `body=` of an update as the write keeps it: given whenever it is there, blank included (a blank
+/// body is a body, which the plan then judges). The one reading of it, for [`Write::parse`] and
+/// [`producer_of`], so no body the write keeps is unseen by the rule that `code` comes alone.
+fn body_of(args: &Map<String, Value>) -> Result<Option<&str>, String> {
+    text(args, "body")
+}
+
 /// `files=`: a JSON object of path to whole text.
 fn files_of(args: &Map<String, Value>) -> Result<BTreeMap<String, String>, String> {
     let Some(raw) = text(args, "files")?.filter(|t| !t.trim().is_empty()) else {
@@ -140,7 +147,7 @@ impl Write {
                 place,
                 name,
                 description: text(args, "description")?.map(str::to_string),
-                body: text(args, "body")?.map(str::to_string),
+                body: body_of(args)?.map(str::to_string),
                 files,
                 secrets,
                 paths,
@@ -196,7 +203,8 @@ pub fn producer_of(tool: &str, args: &Map<String, Value>) -> Result<Producer, St
     match (code, edits) {
         (Some(_), Some(_)) => Err("send code or edits, not both".into()),
         (Some(code), None) => {
-            if given("body")?.is_some() || !files_of(args)?.is_empty() {
+            // the same readings the write keeps: a blank body is a body here too
+            if body_of(args)?.is_some() || !files_of(args)?.is_empty() {
                 return Err(
                     "code is the only change of its call: give body or files in another skill_update call".into(),
                 );
@@ -376,6 +384,7 @@ fn submit_review(
     digest: &str,
     preview: Preview,
     always: Option<run_allow::Grant>,
+    memo: Option<super::review::Memo>,
 ) -> Result<String, String> {
     if !env.reviews.is_pending(root, env.chat, digest, env.now)
         && names_unstored(env, &preview.secrets)
@@ -384,7 +393,7 @@ fn submit_review(
     }
     Ok(env
         .reviews
-        .submit(root, env.chat, digest, preview, always, env.now))
+        .submit_memo(root, env.chat, digest, preview, always, memo, env.now))
 }
 
 /// A request whose approval a waiting call took belongs to that call: a repeat is told so and
@@ -404,6 +413,26 @@ fn held_check(env: &Env<'_>, root: &Path, digest: &str) -> Result<(), String> {
 pub struct Made {
     pub script: Option<String>,
     pub left: Vec<String>,
+    /// Kept with the card this makes, and gone with it ([`super::review::Memo`]).
+    pub memo: Option<super::review::Memo>,
+}
+
+impl Made {
+    /// The identity of the card for a plan whose digest is `plan`: the plan's, and for a script a
+    /// digest of its source too, so a script's card is never a card of the same change given
+    /// whole, nor of another script, while an exact repeat of the call is its card.
+    pub fn review_digest(&self, plan: String) -> String {
+        match &self.script {
+            None => plan,
+            Some(code) => crate::plugin_store::sha256_hex(
+                format!(
+                    "{plan}\0script\0{}",
+                    crate::plugin_store::sha256_hex(code.as_bytes())
+                )
+                .as_bytes(),
+            ),
+        }
+    }
 }
 
 /// [`handle_made`] of a change given as whole texts (the tests' entry).
@@ -430,7 +459,7 @@ pub fn handle_made(env: &Env<'_>, root: &Path, w: Write, made: &Made) -> Result<
     // agent reads, and the card shows the real folders with the picker
     let rows = resolve_lines(env, root, &plan.folders)
         .map_err(|why| format!("`{}` was not written: {why}", plan.name))?;
-    let digest = plan.digest();
+    let digest = made.review_digest(plan.digest());
     held_check(env, root, &digest)?;
     if let Some(super::review::Choice {
         read_only, offline, ..
@@ -477,13 +506,13 @@ pub fn handle_made(env: &Env<'_>, root: &Path, w: Write, made: &Made) -> Result<
         g.run.data_writes = preview.writes_data;
         g
     });
-    let id = submit_review(env, root, &digest, preview, trust)?;
+    let id = submit_review(env, root, &digest, preview, trust, made.memo.clone())?;
     Ok(outcome_of(&w, &plan, Status::Review, Some(id)))
 }
 
-/// The digest of the plan of `w` now ([`Plan::digest`]): what a card is bound to.
-pub fn plan_digest(root: &Path, w: &Write) -> Result<String, String> {
-    plan_of(root, w).map(|p| p.digest())
+/// The identity of the card the plan of `w` now makes ([`Made::review_digest`] of [`Plan::digest`]).
+pub fn plan_digest(root: &Path, w: &Write, made: &Made) -> Result<String, String> {
+    plan_of(root, w).map(|p| made.review_digest(p.digest()))
 }
 
 fn plan_of(root: &Path, w: &Write) -> Result<Plan, String> {
@@ -1066,7 +1095,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
             guarded_card,
             sends_vault_out
         );
-        let id = submit_review(env, root, &digest, preview, grant)?;
+        let id = submit_review(env, root, &digest, preview, grant, None)?;
         return Ok(RunDecision::Review(Box::new(outcome(
             Status::Review,
             Some(id),
@@ -1344,6 +1373,48 @@ mod tests {
         }
     }
 
+    /// `code` comes alone, judged on what the write keeps: a blank `body` is kept as a body (it
+    /// would replace the script's body with nothing), so with `code` it is refused, as a body
+    /// with text is. A blank `files` or `edits` is kept as nothing by both readings, and the
+    /// parameters that apply over a script's text (`secrets`, `paths`, `network`) are taken.
+    #[test]
+    fn code_is_alone_by_what_the_write_keeps_blank_text_included() {
+        let call = |extra: (&str, &str)| {
+            let mut m = json!({ "name": "tool", "code": "print(1)" });
+            m[extra.0] = json!(extra.1);
+            m.as_object().unwrap().clone()
+        };
+        for body in ["", "  ", "text"] {
+            let args = call(("body", body));
+            let Write::Update(u) = Write::parse("skill_update", &args).unwrap() else {
+                unreachable!()
+            };
+            assert_eq!(u.body.as_deref(), Some(body), "the write keeps it");
+            let e = producer_of("skill_update", &args).unwrap_err();
+            assert!(e.contains("code is the only change"), "{body:?}: {e}");
+        }
+        for (key, blank) in [
+            ("files", ""),
+            ("edits", ""),
+            ("secrets", ""),
+            ("paths", ""),
+            ("network", ""),
+        ] {
+            let args = call((key, blank));
+            assert!(
+                matches!(
+                    producer_of("skill_update", &args),
+                    Ok(Producer::Code { .. })
+                ),
+                "{key}"
+            );
+            let Write::Update(u) = Write::parse("skill_update", &args).unwrap() else {
+                unreachable!()
+            };
+            assert!(u.body.is_none() && u.files.is_empty(), "{key}");
+        }
+    }
+
     #[test]
     fn a_create_waits_for_the_card_then_the_retry_writes_once() {
         let f = Fixture::new();
@@ -1473,6 +1544,7 @@ mod tests {
             let made = Made {
                 script: Some("the script".into()),
                 left: Vec::new(),
+                memo: None,
             };
             handle_made(&f.env(true), &f.root, Write::Update(u), &made).unwrap()
         };

@@ -154,10 +154,82 @@ fn a_run_that_times_out_or_fails_brings_nothing_back() {
     };
     let r = run(&ctx, &slow).unwrap();
     assert!(r.timed_out && r.root.is_none());
-    // a failing script still comes back as a report (the caller ends with it, no card)
-    let r = run(&ctx, &staged("echo boom >&2; exit 2")).unwrap();
+    // a failing script still comes back as a report (the caller ends with it, no card), and what
+    // it changed before failing is not read back: a non-zero exit has no result
+    let r = run(&ctx, &staged("echo x > SKILL.md; echo boom >&2; exit 2")).unwrap();
     assert_eq!(r.exit, Some(2));
     assert!(r.render().contains("boom"));
+    assert!(r.root.is_none(), "{:?}", r.root);
+}
+
+/// A staged root runs on python itself, never through uv, whose environment step (even for no
+/// packages) takes time the caller's budget does not hold; with no python there is no such run.
+#[test]
+fn a_staged_root_runs_on_python_never_through_uv() {
+    let rig = Rig::new();
+    let py = fake_python(rig.tools.path());
+    let log = rig.tools.path().join("uv.log");
+    let uv = executable(
+        rig.tools.path(),
+        "uv",
+        &format!("echo \"$@\" >> {}", log.display()),
+    );
+    let both = {
+        let (py, uv) = (py.clone(), uv.clone());
+        move |n: &str| match n {
+            "python3" => Some(py.clone()),
+            "uv" => Some(uv.clone()),
+            _ => None,
+        }
+    };
+    let sb = Recording::default();
+    let ctx = rig.context(&sb, &both, Settings::default());
+    let r = run(&ctx, &staged("echo ran")).unwrap();
+    assert!(r.succeeded() && r.stdout.contains("ran"), "{}", r.render());
+    assert!(!log.exists(), "uv was not called");
+    let uv_only = move |n: &str| (n == "uv").then(|| uv.clone());
+    let ctx = rig.context(&sb, &uv_only, Settings::default());
+    assert!(matches!(run(&ctx, &staged("true")), Err(Error::NoRuntime)));
+    assert!(!crate::pysandbox::staged_root_runs(
+        &Settings::default(),
+        &uv_only
+    ));
+}
+
+/// A staged root's python is the one that starts: a found `python3` that fails (macOS's shim
+/// without the developer tools) is no such run, and a setting that names `uv` or no file is not
+/// replaced by the `python3` found.
+#[test]
+fn a_staged_root_needs_a_python_that_starts_and_never_replaces_the_setting() {
+    let t = tempfile::tempdir().unwrap();
+    let good = executable(
+        t.path(),
+        "python3",
+        "[ \"$1 $2 $3\" = \"-I -c pass\" ] && exit 0\nexit 9",
+    );
+    let bad_dir = t.path().join("bad");
+    fs::create_dir_all(&bad_dir).unwrap();
+    let bad = executable(&bad_dir, "python3", "exit 1");
+    let uv = executable(t.path(), "uv", "exit 0");
+    let finds = |p: &Path| {
+        let p = p.to_path_buf();
+        move |n: &str| (n == "python3").then(|| p.clone())
+    };
+    let none = Settings::default();
+    assert!(crate::pysandbox::staged_root_runs(&none, &finds(&good)));
+    assert!(!crate::pysandbox::staged_root_runs(&none, &finds(&bad)));
+    for named in [uv, t.path().join("python3-missing")] {
+        let setting = Settings {
+            binary: Some(named.clone()),
+            ..Settings::default()
+        };
+        assert!(
+            !crate::pysandbox::staged_root_runs(&setting, &finds(&good)),
+            "{named:?}"
+        );
+        let e = toolchain::staged(setting.binary.as_deref(), &finds(&good)).unwrap_err();
+        assert!(matches!(e, Error::BadBinary(_)), "{e}");
+    }
 }
 
 #[test]
@@ -282,13 +354,13 @@ fn a_swapped_copy_is_named_as_the_skills_copy() {
     let rig = Rig::new();
     let (sb, find) = (Recording::default(), python_only(&rig));
     let ctx = rig.context(&sb, &find, Settings::default());
-    let said = match run(
+    let r = run(
         &ctx,
         &staged("d=$(basename \"$PWD\"); cd ..; mv \"$d\" moved; mkdir \"$d\""),
-    ) {
-        Ok(r) => r.render(),
-        Err(e) => e.to_string(),
-    };
+    )
+    .unwrap();
+    // a result not taken, said on the root's changes: never an error of the run
+    let said = r.root.and_then(|root| root.over).expect("nothing taken");
     assert!(said.contains("its copy of the skill"), "{said}");
     assert!(!said.contains("vault"), "{said}");
 }
@@ -311,7 +383,48 @@ fn over_the_caps_it_was_given_nothing_is_taken() {
     let root = r.root.expect("the root's changes");
     let over = root.over.expect("over the caps");
     assert!(over.contains("its copy of the skill"), "{over}");
+    // the skill's total is 1 MiB and 64 KiB: said as it is, never cut down to a whole MiB
+    assert!(
+        over.contains("1088 KiB") && !over.contains("1 MiB"),
+        "{over}"
+    );
     assert!(root.changed.is_empty());
+}
+
+/// A copy the script made unreadable is a result not taken, said on the root's changes (the run
+/// ended by itself), never an error of the run.
+#[test]
+fn a_copy_made_unreadable_is_a_result_not_taken() {
+    let rig = Rig::new();
+    let (sb, find) = (Recording::default(), python_only(&rig));
+    let ctx = rig.context(&sb, &find, Settings::default());
+    let r = run(
+        &ctx,
+        &staged("echo x > references/b.md; chmod 0 references"),
+    )
+    .unwrap();
+    let over = r.root.and_then(|root| root.over).expect("nothing taken");
+    assert!(over.contains("could not be read back"), "{over}");
+}
+
+/// A file name the script made is said without its control characters, as the vault's report
+/// says one.
+#[test]
+fn a_path_the_script_made_is_said_clean() {
+    let rig = Rig::new();
+    let (sb, find) = (Recording::default(), python_only(&rig));
+    let ctx = rig.context(&sb, &find, Settings::default());
+    let r = run(
+        &ctx,
+        &staged("mkdir -p assets; head -c 300000 /dev/zero > \"assets/a$(printf '\\033')[31mb\""),
+    )
+    .unwrap();
+    let over = r
+        .root
+        .and_then(|root| root.over)
+        .expect("over a file's limit");
+    assert!(over.contains("assets/a?[31mb"), "{over}");
+    assert!(!over.contains('\u{1b}'), "{over:?}");
 }
 
 /// One file over a skill file's limit refuses the whole result from its measured length: no byte
@@ -335,4 +448,46 @@ fn a_file_over_a_skill_files_limit_is_refused_before_it_is_read() {
         "{over}"
     );
     assert!(root.changed.is_empty());
+}
+
+/// The read-back looks at no more entries than the caps let the run add (folders included, empty
+/// ones too): past them nothing is compared or read.
+/// A staged tree's own folders are in its budget: a skill whose files are each deep in folders
+/// of their own, left as it was, is read back, not called over.
+#[test]
+fn a_deep_staged_tree_left_as_it_was_is_within_its_budget() {
+    let rig = Rig::new();
+    let (sb, find) = (Recording::default(), python_only(&rig));
+    let ctx = rig.context(&sb, &find, Settings::default());
+    let mut tree = skill_tree();
+    for i in 0..37 {
+        tree.push((format!("references/n{i}/a/b/c/f.md"), b"x\n".to_vec()));
+    }
+    let req = Request::on_staged_root(
+        "true".into(),
+        tree,
+        crate::skills_store::SCRIPT_READ_BACK,
+        Duration::from_secs(20),
+    );
+    let r = run(&ctx, &req).unwrap();
+    let root = r.root.expect("read back");
+    assert!(root.over.is_none(), "{:?}", root.over);
+    assert!(root.changed.is_empty() && root.deleted.is_empty());
+}
+
+#[test]
+fn a_tree_past_its_entry_budget_is_not_walked() {
+    let rig = Rig::new();
+    let (sb, find) = (Recording::default(), python_only(&rig));
+    let ctx = rig.context(&sb, &find, Settings::default());
+    let r = run(
+        &ctx,
+        &staged("mkdir d; i=0; while [ $i -lt 400 ]; do mkdir d/$i; i=$((i+1)); done"),
+    )
+    .unwrap();
+    let over = r.root.and_then(|root| root.over).expect("past the budget");
+    assert!(
+        over.contains("entries") && over.contains("nothing was read"),
+        "{over}"
+    );
 }

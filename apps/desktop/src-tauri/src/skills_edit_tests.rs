@@ -204,12 +204,18 @@ fn the_call_limit_counts_the_edits_not_the_files_they_change() {
     let u = resolve(&v.root, update(), &edits).unwrap();
     assert!(u.carried.unwrap() < 64);
     assert!(plan_update(&v.root, &u).is_ok());
-    // and one edit that carries more than the limit is refused like any call
-    let huge = "x".repeat(crate::skills_store::MAX_WRITE_CALL_BYTES + 1);
+    // and edits that carry more than the limit together are refused like any call (each file
+    // stays under its own limit, so the call limit is what refuses)
+    fs::write(v.dir.join("scripts/a.py"), "print('old')\n").unwrap();
+    fs::write(v.dir.join("scripts/b.py"), "print('old')\n").unwrap();
+    let half = "x".repeat(crate::skills_store::MAX_WRITE_CALL_BYTES / 2 + 1);
     let u = resolve(
         &v.root,
         update(),
-        &[edit("scripts/run.py", "'old'", &huge, false)],
+        &[
+            edit("scripts/a.py", "'old'", &half, false),
+            edit("scripts/b.py", "'old'", &half, false),
+        ],
     )
     .unwrap();
     assert!(plan_update(&v.root, &u)
@@ -268,4 +274,59 @@ fn a_dots_line_inside_the_front_matter_does_not_end_it() {
         crate::skills_spec::body_start(text),
         Some(text.find("Body").unwrap())
     );
+}
+
+/// Edits that grow a text are judged from the lengths before the new text is built: past a skill
+/// file's limit (or SKILL.md's own) they are refused at the edit that would cross it, so 13
+/// doubling `all` edits never build gigabytes.
+#[test]
+fn edits_that_grow_a_file_past_its_limit_are_refused_before_it_is_built() {
+    let grow = edit("references/a.md", "x", "xx", true);
+    let text = "x".repeat(200 * 1024);
+    // two doublings cross the 256 KiB limit at the first
+    let e = apply(&text, &[(1, &grow), (2, &grow)]).unwrap_err();
+    assert!(
+        e.starts_with("edit 1 ") && e.contains("over 256 KiB"),
+        "{e}"
+    );
+    let thirteen: Vec<(usize, &Edit)> = (1..=13).map(|n| (n, &grow)).collect();
+    let e = apply(&text, &thirteen).unwrap_err();
+    assert!(e.starts_with("edit 1 "), "{e}");
+    // SKILL.md: the whole file is held to its 64 KiB
+    let v = vault();
+    let big = SKILL.replace("Second line.", &"y".repeat(40 * 1024));
+    fs::write(v.dir.join("SKILL.md"), &big).unwrap();
+    let e = resolve(&v.root, update(), &[edit("SKILL.md", "y", "yy", true)]).unwrap_err();
+    assert!(e.contains("over 64 KiB"), "{e}");
+    // a front matter alone over the cap: the refusal names the file's cap, never "0 KiB"
+    let fat = format!(
+        "---\nname: tool\ndescription: d\nx: {}\n---\nBody\n",
+        "z".repeat(70 * 1024)
+    );
+    let e =
+        apply_to_skill_md(&fat, &[(1, &edit("SKILL.md", "Body", "Body two", false))]).unwrap_err();
+    assert!(
+        e.contains("over 64 KiB") && !e.contains("over 0 KiB"),
+        "{e}"
+    );
+}
+
+/// A save between the plan and the write is not replaced: the write compares each file with what
+/// the plan read first, and writes nothing on a difference.
+#[test]
+fn a_save_after_the_plan_is_not_replaced_by_the_write() {
+    let v = vault();
+    let u = Update {
+        files: BTreeMap::from([("scripts/run.py".to_string(), "print('new')\n".to_string())]),
+        ..update()
+    };
+    let plan = plan_update(&v.root, &u).unwrap();
+    fs::write(v.dir.join("scripts/run.py"), "print('the user')\n").unwrap();
+    let e = crate::skills_store::apply(&plan).unwrap_err().to_string();
+    assert!(e.contains("scripts/run.py changed since"), "{e}");
+    assert_eq!(
+        fs::read_to_string(v.dir.join("scripts/run.py")).unwrap(),
+        "print('the user')\n"
+    );
+    assert_eq!(fs::read_to_string(v.dir.join("SKILL.md")).unwrap(), SKILL);
 }

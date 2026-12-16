@@ -152,6 +152,9 @@ pub struct Plan {
     /// An update whose producer (a script) changed `SKILL.md`'s front matter itself: whatever key
     /// it touched (`allowed-tools` among them), the user sees it on a card, never automatic mode.
     pub front_matter_by_producer: bool,
+    /// What the result was derived from ([`Update::based_on`]): part of the card's identity when
+    /// there is any, so a result made from other inputs is another card. Empty for whole texts.
+    pub based_on: BTreeMap<String, String>,
     /// An update: each file it writes (`SKILL.md` and `files`) as it was on disk when planned;
     /// empty for a create. Part of the digest, and what the review card diffs against.
     pub disk: BTreeMap<String, Current>,
@@ -172,6 +175,16 @@ impl Plan {
         // what the write replaces: the card's diff is of this, so approving it is approving this
         for (rel, now) in &self.disk {
             buf.push_str(&format!("\0disk\0{rel}\0{}", now.fold()));
+        }
+        // what a producer's result was made from beyond the files it writes (those are in `disk`,
+        // which the plan checked equals `based_on`): empty for whole texts and edits, so their
+        // digest is what it always was and edits plan as the same change given whole
+        for (rel, read) in self
+            .based_on
+            .iter()
+            .filter(|(rel, _)| !self.disk.contains_key(*rel))
+        {
+            buf.push_str(&format!("\0based\0{rel}\0{read}"));
         }
         crate::plugin_store::sha256_hex(buf.as_bytes())
     }
@@ -260,6 +273,12 @@ impl Current {
             Ok(t) => Current::Text(t.to_string()),
             Err(_) => opaque(Why::NotText),
         }
+    }
+
+    /// The file whose whole bytes are `buf`, as a plan would read it from disk: within the plan's
+    /// read cap, so its [`Current::fold`] is the one a plan compares (a large file's included).
+    pub fn as_planned(buf: &[u8]) -> Current {
+        Current::of_bytes(&buf[..buf.len().min(PLAN_READ_BYTES as usize + 1)])
     }
 
     /// What the digest holds of this file, and what a producer's [`Update::based_on`] names.
@@ -429,6 +448,7 @@ struct Built<'a> {
     was_online: bool,
     user_written: bool,
     front_matter_by_producer: bool,
+    based_on: BTreeMap<String, String>,
     disk: BTreeMap<String, Current>,
 }
 
@@ -464,6 +484,7 @@ fn finish(b: Built<'_>) -> Result<Plan, StoreError> {
         was_online: b.was_online,
         user_written: b.user_written,
         front_matter_by_producer: b.front_matter_by_producer,
+        based_on: b.based_on,
         disk: b.disk,
         root: b.root.to_path_buf(),
         base: b.base,
@@ -503,6 +524,7 @@ pub fn plan_create(root: &Path, d: &Draft) -> Result<Plan, StoreError> {
         was_online: false,
         user_written: false,
         front_matter_by_producer: false,
+        based_on: BTreeMap::new(),
         disk: BTreeMap::new(),
     })?;
     if fs::symlink_metadata(plan.dir_abs()).is_ok() {
@@ -643,6 +665,7 @@ pub fn plan_update(root: &Path, u: &Update) -> Result<Plan, StoreError> {
         was_online: parsed.online(),
         user_written: !agent_made,
         front_matter_by_producer,
+        based_on: u.based_on.clone(),
         disk,
     })
     .map_err(|e| match e {
@@ -797,6 +820,15 @@ pub fn apply(plan: &Plan) -> Result<Applied, StoreError> {
                     "{} no longer exists as a folder",
                     plan.name
                 )))
+            }
+        }
+        // what each file is now against what the plan read: a save made since the plan (or the
+        // card) is not replaced. This narrows the window to the writes below; it does not close it
+        for (rel, was) in &plan.disk {
+            if read_current(&dir, rel) != *was {
+                return Err(StoreError::Invalid(format!(
+                    "{rel} changed since this update was planned: nothing was written; send the call again"
+                )));
             }
         }
     } else {
@@ -1081,6 +1113,39 @@ mod tests {
 
     /// What an update replaces is read once, through no link, and is part of the digest.
     #[cfg(unix)]
+    /// What a script's copy was given, as `Current::as_planned` folds it, is what a plan reads of
+    /// the same file on disk, past the plan's read cap included: the `based_on` check compares
+    /// like with like, so a large file left as it was never refuses the result.
+    #[test]
+    fn a_staged_file_is_folded_as_the_plan_reads_it() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap();
+        let sizes = [
+            0,
+            10,
+            PLAN_READ_BYTES as usize,
+            PLAN_READ_BYTES as usize + 1,
+            2 * PLAN_READ_BYTES as usize + 7,
+        ];
+        for (i, n) in sizes.into_iter().enumerate() {
+            let rel = format!("assets/f{i}");
+            fs::create_dir_all(dir.join("assets")).unwrap();
+            let bytes: Vec<u8> = (0..n).map(|b| b"ab\n"[b % 3]).collect();
+            fs::write(dir.join(&rel), &bytes).unwrap();
+            assert_eq!(
+                Current::as_planned(&bytes).fold(),
+                read_current(&dir, &rel).fold(),
+                "{n} bytes"
+            );
+        }
+        let binary = vec![0xffu8; PLAN_READ_BYTES as usize + 3];
+        fs::write(dir.join("assets/bin"), &binary).unwrap();
+        assert_eq!(
+            Current::as_planned(&binary).fold(),
+            read_current(&dir, "assets/bin").fold()
+        );
+    }
+
     #[test]
     fn an_update_reads_what_it_replaces_through_no_link_and_the_digest_holds_it() {
         use std::os::unix::fs::symlink;

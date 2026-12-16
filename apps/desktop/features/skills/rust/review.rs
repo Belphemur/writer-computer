@@ -181,7 +181,16 @@ pub struct Preview {
     pub script: Option<String>,
 }
 
+/// The order a card was opened in, from its id (`review-<n>-…`): ids sort as text, not by it.
+fn sequence(id: &str) -> u64 {
+    id.strip_prefix("review-")
+        .and_then(|rest| rest.split('-').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+}
+
 struct Pending {
+    memo: Option<Memo>,
     vault: PathBuf,
     /// The chat whose call raised the card.
     chat: String,
@@ -215,6 +224,7 @@ pub enum Withdrawn {
 }
 
 struct Ticket {
+    memo: Option<Memo>,
     vault: PathBuf,
     digest: String,
     chat: Option<String>,
@@ -234,6 +244,21 @@ struct Ticket {
     /// the ticket, and a repeat of the call is told so. Released when no call took the answer.
     held: bool,
     at: Instant,
+}
+
+/// What the call that raised a card made it from, kept with the card and then its approval, and
+/// gone with them (ADR 2026-12-16: a `code` call's result, so a repeat of the call is that card and
+/// never a second run). `key` names the call; the value is the caller's.
+#[derive(Clone)]
+pub struct Memo {
+    pub key: String,
+    pub value: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl std::fmt::Debug for Memo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Memo").field("key", &self.key).finish()
+    }
 }
 
 /// What a consumed ticket carries from the card: the user's choices the run applies.
@@ -378,6 +403,7 @@ impl Reviews {
     /// Records what the user is to review, for the chat that raised it, and answers its id. The
     /// same files asked for again by the same chat (the agent called again before an answer) are
     /// the same review.
+    #[cfg(test)]
     pub fn submit(
         &self,
         vault: &Path,
@@ -387,7 +413,46 @@ impl Reviews {
         always: Option<Grant>,
         now: Instant,
     ) -> String {
-        self.submit_with(vault, chat, digest, preview, always, None, now)
+        self.submit_with(vault, chat, digest, preview, always, None, None, now)
+    }
+
+    /// Records what the user is to review, for the chat that raised it, with what the call made
+    /// it from ([`Memo`], kept with the card and its approval), and answers its id. The same files
+    /// asked for again by the same chat are the same review.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_memo(
+        &self,
+        vault: &Path,
+        chat: &str,
+        digest: &str,
+        preview: Preview,
+        always: Option<Grant>,
+        memo: Option<Memo>,
+        now: Instant,
+    ) -> String {
+        self.submit_with(vault, chat, digest, preview, always, None, memo, now)
+    }
+
+    /// The memo `key` of a card still waiting in this chat, or of its approval this chat holds.
+    pub fn memo(&self, vault: &Path, chat: &str, key: &str, now: Instant) -> Option<Memo> {
+        let mut st = self.lock();
+        Self::expire(&mut st, now);
+        // the newest of this chat's cards (then approvals) that carries the key
+        let mine = |m: &Option<Memo>| m.as_ref().is_some_and(|m| m.key == key);
+        st.pending
+            .iter()
+            .filter(|(_, p)| p.vault == vault && p.chat == chat && mine(&p.memo))
+            .max_by_key(|(id, p)| (p.at, sequence(id)))
+            .and_then(|(_, p)| p.memo.clone())
+            .or_else(|| {
+                st.tickets
+                    .iter()
+                    .filter(|t| {
+                        t.vault == vault && t.chat.as_deref() == Some(chat) && mine(&t.memo)
+                    })
+                    .max_by_key(|t| t.at)
+                    .and_then(|t| t.memo.clone())
+            })
     }
 
     /// The "Keep these changes?" card: [`Reviews::submit`] with the flag a yes sets, and no record.
@@ -400,7 +465,7 @@ impl Reviews {
         keep: Option<KeepFlag>,
         now: Instant,
     ) -> String {
-        self.submit_with(vault, chat, digest, preview, None, keep, now)
+        self.submit_with(vault, chat, digest, preview, None, keep, None, now)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -412,6 +477,7 @@ impl Reviews {
         preview: Preview,
         always: Option<Grant>,
         keep: Option<KeepFlag>,
+        memo: Option<Memo>,
         now: Instant,
     ) -> String {
         let mut st = self.lock();
@@ -422,6 +488,9 @@ impl Reviews {
             .find(|(_, p)| p.vault == vault && p.chat == chat && p.digest == digest)
         {
             p.at = now;
+            if p.memo.is_none() {
+                p.memo = memo;
+            }
             return id.clone();
         }
         // the oldest card goes when there are too many: a loop of calls must not grow this
@@ -441,6 +510,7 @@ impl Reviews {
         st.pending.insert(
             id.clone(),
             Pending {
+                memo,
                 vault: vault.to_path_buf(),
                 chat: chat.to_string(),
                 digest: digest.to_string(),
@@ -530,6 +600,7 @@ impl Reviews {
             st.tickets
                 .retain(|t| !(t.vault == p.vault && t.digest == p.digest));
             st.tickets.push(Ticket {
+                memo: p.memo,
                 vault: p.vault,
                 digest: p.digest,
                 chat,
@@ -597,6 +668,28 @@ impl Reviews {
 
     /// No call took the answer of review `id` (nobody waited, the chat is gone): its ticket is the
     /// agent's own retry's to spend.
+    /// The approval of review `id` can no longer be written (its pass was refused): its ticket
+    /// goes, so no retry meets it as held, and the next call is a new review.
+    pub fn spend(&self, id: &str) {
+        self.lock().tickets.retain(|t| t.review != id);
+    }
+
+    /// Is an approval of review `id` still there (held or not)?
+    #[cfg(test)]
+    pub fn has_ticket_of(&self, id: &str) -> bool {
+        self.lock().tickets.iter().any(|t| t.review == id)
+    }
+
+    /// Is there an approval of this request for this chat, held or not (what a repeat of the call
+    /// may be planned from, and what its pass then consumes or is told is held)?
+    pub fn is_approved(&self, vault: &Path, digest: &str, chat: &str, now: Instant) -> bool {
+        let mut st = self.lock();
+        Self::expire(&mut st, now);
+        st.tickets
+            .iter()
+            .any(|t| t.vault == vault && t.digest == digest && t.chat.as_deref() == Some(chat))
+    }
+
     pub fn release(&self, id: &str) {
         let mut st = self.lock();
         for t in st.tickets.iter_mut().filter(|t| t.review == id) {
@@ -643,6 +736,92 @@ mod tests {
             run: None,
             script: None,
         }
+    }
+
+    /// A memo lives exactly as long as its card and then its approval: found while the card
+    /// waits (however many other cards come, up to the store's own bound), then on the ticket the
+    /// approval mints, and gone with the ticket; only in its own chat and vault.
+    #[test]
+    fn a_memo_lives_with_its_card_and_its_approval() {
+        let r = Reviews::default();
+        let v = Path::new("/v");
+        let now = Instant::now();
+        let memo = Memo {
+            key: "call".into(),
+            value: std::sync::Arc::new(7u8),
+        };
+        let id = r.submit_memo(
+            v,
+            "chat-1",
+            "aaaa1111",
+            preview("one"),
+            None,
+            Some(memo),
+            now,
+        );
+        for i in 0..(MAX_PENDING - 1) {
+            r.submit(
+                v,
+                "chat-1",
+                &format!("other{i:04}"),
+                preview("x"),
+                None,
+                now,
+            );
+        }
+        let found = r.memo(v, "chat-1", "call", now).expect("with its card");
+        assert_eq!(found.value.downcast_ref::<u8>(), Some(&7));
+        assert!(r.memo(v, "chat-2", "call", now).is_none(), "another chat");
+        assert!(
+            r.memo(Path::new("/w"), "chat-1", "call", now).is_none(),
+            "another vault"
+        );
+        r.answer(&id, v, Some("chat-1".into()), true, false, now, &[])
+            .unwrap();
+        assert!(
+            r.memo(v, "chat-1", "call", now).is_some(),
+            "with its approval"
+        );
+        assert!(r.consume(v, "aaaa1111", Some("chat-1"), now).is_some());
+        assert!(r.memo(v, "chat-1", "call", now).is_none(), "gone with it");
+    }
+
+    /// Two of a chat's cards under one key: the repeat is of the newest, past ids that sort as
+    /// text (`review-10` before `review-9`), and so is the approval's.
+    #[test]
+    fn the_newest_card_under_a_key_is_its_memo() {
+        let r = Reviews::default();
+        let v = Path::new("/v");
+        let now = Instant::now();
+        let memo = |n: u8| {
+            Some(Memo {
+                key: "call".into(),
+                value: std::sync::Arc::new(n),
+            })
+        };
+        let value = |m: Option<Memo>| *m.unwrap().value.downcast_ref::<u8>().unwrap();
+        let older = r.submit_memo(v, "chat-1", "aaaa1111", preview("a"), None, memo(1), now);
+        r.submit_memo(v, "chat-1", "bbbb2222", preview("b"), None, memo(2), now);
+        assert_eq!(value(r.memo(v, "chat-1", "call", now)), 2);
+        for i in 0..7 {
+            r.submit(v, "chat-1", &format!("pad{i:05}"), preview("x"), None, now);
+        }
+        let newest = r.submit_memo(v, "chat-1", "cccc3333", preview("c"), None, memo(3), now);
+        assert!(newest.starts_with("review-10-"), "{newest}");
+        assert_eq!(
+            value(r.memo(v, "chat-1", "call", now)),
+            3,
+            "past text order"
+        );
+        r.answer(&older, v, Some("chat-1".into()), true, false, now, &[])
+            .unwrap();
+        r.answer(&newest, v, Some("chat-1".into()), true, false, now, &[])
+            .unwrap();
+        assert_eq!(
+            value(r.memo(v, "chat-1", "call", now)),
+            2,
+            "a waiting card first"
+        );
     }
 
     #[test]

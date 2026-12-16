@@ -51,9 +51,24 @@ pub fn walk(
     dir: &Path,
     visit: &mut dyn FnMut(String, &Path, &fs::Metadata) -> bool,
 ) -> Result<(), Error> {
+    walk_within(dir, usize::MAX, visit).map(|_| ())
+}
+
+/// [`walk`] that stops past `entries` entries (folders, files, links, anything), before it looks
+/// at the next one: `Ok(false)` when it stopped there, so a tree of any size costs at most that.
+pub fn walk_within(
+    dir: &Path,
+    entries: usize,
+    visit: &mut dyn FnMut(String, &Path, &fs::Metadata) -> bool,
+) -> Result<bool, Error> {
+    let mut seen = 0usize;
     let mut stack: Vec<(PathBuf, String)> = vec![(dir.to_path_buf(), String::new())];
     while let Some((at, rel)) = stack.pop() {
         for e in fs::read_dir(&at).map_err(Error::from)? {
+            seen += 1;
+            if seen > entries {
+                return Ok(false);
+            }
             let e = e.map_err(Error::from)?;
             let name = format!("{rel}{}", e.file_name().to_string_lossy());
             let m = fs::symlink_metadata(e.path()).map_err(Error::from)?;
@@ -62,7 +77,7 @@ pub fn walk(
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// What a layer held when the run started: its files with their [`Meta`] and the links it had.
@@ -70,6 +85,24 @@ pub fn walk(
 pub struct Baseline {
     pub files: BTreeMap<String, Meta>,
     pub links: BTreeSet<String>,
+}
+
+impl Baseline {
+    /// The entries the layer held: its files, its links and every folder above them (a folder
+    /// counted once however many it holds).
+    pub fn entries(&self) -> usize {
+        let mut folders = BTreeSet::new();
+        for rel in self.files.keys().chain(&self.links) {
+            let mut at = Path::new(rel.as_str()).parent();
+            while let Some(dir) = at.filter(|d| !d.as_os_str().is_empty()) {
+                if !folders.insert(dir) {
+                    break;
+                }
+                at = dir.parent();
+            }
+        }
+        self.files.len() + self.links.len() + folders.len()
+    }
 }
 
 pub(super) fn layer_meta_of(m: &fs::Metadata) -> Option<Meta> {
@@ -354,7 +387,7 @@ pub const DISCARD_NOTE: &str = "Only the vault paths approved with ` rw` persist
 
 /// A name as the agent reads it: a control or direction character in it is shown as `?`, so a name
 /// cannot pass for another line of the answer.
-fn clean(name: &str) -> String {
+pub(crate) fn clean(name: &str) -> String {
     name.chars()
         .map(|c| {
             if c.is_control() || super::grants::is_unsafe_char(c) {
@@ -865,7 +898,8 @@ impl Caps {
 
     fn over(&self, files: usize, bytes: u64) -> Option<String> {
         (files > self.files || bytes > self.total).then(|| {
-            let total = if self.total >= 1 << 20 {
+            // a whole number of MiB as MiB, anything else as KiB (never a figure cut down)
+            let total = if self.total >= 1 << 20 && self.total.is_multiple_of(1 << 20) {
                 format!("{} MiB", self.total >> 20)
             } else {
                 format!("{} KiB", self.total >> 10)
@@ -901,7 +935,8 @@ pub fn measure(
         match source_len(&source(rel)) {
             Some(len) if len > caps.file_bytes => {
                 return Err(format!(
-                    "{rel} is over {} KiB, the most one file of {} holds: nothing was written",
+                    "{} is over {} KiB, the most one file of {} holds: nothing was written",
+                    clean(rel),
                     caps.file_bytes >> 10,
                     caps.place
                 ))

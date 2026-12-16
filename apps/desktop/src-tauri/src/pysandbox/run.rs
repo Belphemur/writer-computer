@@ -774,11 +774,17 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     } else {
         ctx.layer
     };
-    let chosen = toolchain::select(
-        ctx.settings.binary.as_deref(),
-        ctx.find,
-        !requirements.is_empty(),
-    )?;
+    // a staged root runs on python itself: it installs nothing, so an environment step would only
+    // cost time no budget of its caller counts (`toolchain::staged`)
+    let chosen = if staged_root.is_some() {
+        Toolchain::Python(toolchain::staged(ctx.settings.binary.as_deref(), ctx.find)?)
+    } else {
+        toolchain::select(
+            ctx.settings.binary.as_deref(),
+            ctx.find,
+            !requirements.is_empty(),
+        )?
+    };
     // ADR 2026-12-11: where the machine has a copy-on-write layer the whole vault is the run's and a
     // vault ` rw` line is a no-op (said in the answer); else the 2026-12-10 rules stand
     let layered = offered != Layer::Mounts;
@@ -1222,8 +1228,19 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         // a staged root's changes are the caller's to judge: read back, never applied anywhere
         let mut root: Option<super::layer::RootChanges> = None;
         let writes = if let Some(staged) = staged_root {
-            if ended_by_itself(&done, binds_tmp) {
-                root = Some(active.root_changes(&work, &staged.caps)?);
+            // only a script that exited 0 has a result: a failed one answers its report (exit
+            // code, stderr) with nothing read back
+            if ended_by_itself(&done, binds_tmp) && done.output.code == Some(0) {
+                // a copy the script made unreadable or replaced is a result not taken, said as
+                // one (the run itself ended), never an error that invites the call again
+                root = Some(
+                    active
+                        .root_changes(&work, &staged.caps)
+                        .unwrap_or_else(|e| super::layer::RootChanges {
+                            over: Some(format!("the run's folder could not be read back: {e}")),
+                            ..Default::default()
+                        }),
+                );
             }
             None
         } else if let Some(cause) = &degraded {

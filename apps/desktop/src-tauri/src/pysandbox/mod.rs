@@ -113,20 +113,42 @@ pub fn runtime_found(settings: &Settings, find: &dyn Fn(&str) -> Option<PathBuf>
     toolchain::select(settings.binary.as_deref(), find, false).is_ok()
 }
 
+/// Can a run on a staged root start here: the python [`toolchain::staged`] picks (the setting's, a
+/// `uv` or bad setting being no python) and it starts ([`toolchain::interpreter_runs`]).
+pub fn staged_root_runs(settings: &Settings, find: &dyn Fn(&str) -> Option<PathBuf>) -> bool {
+    toolchain::staged(settings.binary.as_deref(), find)
+        .is_ok_and(|python| toolchain::interpreter_runs(&python))
+}
+
+/// Can `skill_update`'s `code` run here (ADR 2026-12-16): a runtime, a sandbox and a staged root's
+/// python that starts. The one machine test of that route, which the list (`sandbox`: the
+/// machine's, [`sandbox_found`]) and the app (its engine's own sandbox) both ask.
+pub fn skill_code_runs(
+    settings: &Settings,
+    find: &dyn Fn(&str) -> Option<PathBuf>,
+    sandbox: impl FnOnce() -> bool,
+) -> bool {
+    runtime_found(settings, find) && sandbox() && staged_root_runs(settings, find)
+}
+
 /// Can a script run here: a sandbox and a runtime, looked up by `find`. The one test of whether the
-/// Python sandbox is usable on this machine: the python feature's guidance and secrets tools, and
-/// the skills feature's choice between `code` and `edits` on `skill_update` (ADR 2026-12-16), all
-/// ask it. A sandbox that worked once keeps working for the process: its probe starts a program,
-/// so it is not repeated (a missing one is probed again, the person may have installed it).
+/// Python sandbox is usable on this machine: the python feature's guidance and secrets tools ask
+/// it, and a tool list asks [`skill_code_runs`] through [`sandbox_found`].
 pub fn available(settings: &Settings, find: &dyn Fn(&str) -> Option<PathBuf>) -> bool {
+    runtime_found(settings, find) && sandbox_found(find)
+}
+
+/// Is there a sandbox on this machine ([`host`]). One that worked once keeps working for the
+/// process: its probe starts a program, so it is not repeated (a missing one is probed again, the
+/// person may have installed it).
+pub fn sandbox_found(find: &dyn Fn(&str) -> Option<PathBuf>) -> bool {
     use std::sync::atomic::{AtomicBool, Ordering};
     static SANDBOX_FOUND: AtomicBool = AtomicBool::new(false);
-    runtime_found(settings, find)
-        && (SANDBOX_FOUND.load(Ordering::Relaxed)
-            || (host(crate::platform::Os::current(), find).is_ok() && {
-                SANDBOX_FOUND.store(true, Ordering::Relaxed);
-                true
-            }))
+    SANDBOX_FOUND.load(Ordering::Relaxed)
+        || (host(crate::platform::Os::current(), find).is_ok() && {
+            SANDBOX_FOUND.store(true, Ordering::Relaxed);
+            true
+        })
 }
 
 /// The default and the most a script may run, in seconds (the tool's `timeout=`).

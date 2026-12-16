@@ -44,8 +44,19 @@ pub fn carried(edits: &[Edit]) -> usize {
     edits.iter().map(|e| e.old.len() + e.new.len()).sum()
 }
 
-/// Why edit number `n` (from 1) cannot apply to `text`, or the text after it.
-fn apply_one(text: &str, n: usize, e: &Edit) -> Result<String, String> {
+/// The room an edited text has: `left`, the most bytes the result may hold, and `file`, the cap of
+/// the whole file it is part of, which a refusal names (a `SKILL.md` body has what its front
+/// matter leaves of the file's cap, none when the front matter alone is over it).
+#[derive(Clone, Copy)]
+struct Room {
+    left: usize,
+    file: usize,
+}
+
+/// Why edit number `n` (from 1) cannot apply to `text`, or the text after it. The result is held
+/// to `room`, judged from the lengths before anything is allocated, so edits that grow a text (an
+/// `all` that doubles each match) never build one past it.
+fn apply_one(text: &str, n: usize, e: &Edit, room: Room) -> Result<String, String> {
     let at = |why: &str| format!("edit {n} ({}): {why}", e.file);
     if e.old.is_empty() {
         return Err(at("`old` is empty: give the exact text to replace"));
@@ -53,23 +64,43 @@ fn apply_one(text: &str, n: usize, e: &Edit) -> Result<String, String> {
     if e.old == e.new {
         return Err(at("`old` and `new` are the same: nothing would change"));
     }
-    match text.matches(e.old.as_str()).count() {
-        0 => Err(at(
-            "`old` was not found: the file changed or the text is not exact; read the file again",
-        )),
-        1 => Ok(text.replacen(&e.old, &e.new, 1)),
-        _ if e.all => Ok(text.replace(&e.old, &e.new)),
-        many => Err(at(&format!(
-            "`old` is found {many} times: give more surrounding text, or set all to replace every one"
-        ))),
+    let count = match text.matches(e.old.as_str()).count() {
+        0 => {
+            return Err(at(
+                "`old` was not found: the file changed or the text is not exact; read the file again",
+            ))
+        }
+        1 => 1,
+        many if e.all => many,
+        many => {
+            return Err(at(&format!(
+                "`old` is found {many} times: give more surrounding text, or set all to replace every one"
+            )))
+        }
+    };
+    let after = count
+        .checked_mul(e.new.len())
+        .and_then(|grown| (text.len() - count * e.old.len()).checked_add(grown));
+    if after.is_none_or(|len| len > room.left) {
+        return Err(at(&format!(
+            "the result would be over {} KiB, the most this file holds: change less in one edit",
+            room.file / 1024
+        )));
     }
+    Ok(text.replace(&e.old, &e.new))
 }
 
-/// The edits applied in order to `text`, all or none. Pure: text in, text out.
+/// The edits applied in order to a file of the skill other than `SKILL.md`, all or none, the
+/// result never over a skill file's limit ([`skills_store::MAX_FILE_BYTES`]). Pure: text in, text
+/// out.
 pub fn apply(text: &str, edits: &[(usize, &Edit)]) -> Result<String, String> {
+    let room = Room {
+        left: skills_store::MAX_FILE_BYTES,
+        file: skills_store::MAX_FILE_BYTES,
+    };
     edits
         .iter()
-        .try_fold(text.to_string(), |t, (n, e)| apply_one(&t, *n, e))
+        .try_fold(text.to_string(), |t, (n, e)| apply_one(&t, *n, e, room))
 }
 
 /// The edits of `SKILL.md` applied to its body only. An `old` that is not in the body but is in the
@@ -78,9 +109,15 @@ fn apply_to_skill_md(text: &str, edits: &[(usize, &Edit)]) -> Result<String, Str
     let start = crate::skills_spec::body_start(text)
         .ok_or_else(|| "its SKILL.md has no front matter: fix it by hand first".to_string())?;
     let (front, body) = text.split_at(start);
+    // the whole SKILL.md is held to its own cap: the body has what the front matter leaves
+    let file = crate::skills_spec::MAX_SKILL_FILE_BYTES;
+    let room = Room {
+        left: file.saturating_sub(front.len()),
+        file,
+    };
     let mut now = body.to_string();
     for (n, e) in edits {
-        now = apply_one(&now, *n, e).map_err(|why| {
+        now = apply_one(&now, *n, e, room).map_err(|why| {
             if !e.old.is_empty() && !now.contains(e.old.as_str()) && front.contains(e.old.as_str()) {
                 format!(
                     "edit {n} (SKILL.md): `old` is in the front matter, which edits do not change: use the description, secrets, paths or network parameter"
