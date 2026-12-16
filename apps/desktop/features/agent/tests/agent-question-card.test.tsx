@@ -119,13 +119,118 @@ describe("question card (open)", () => {
     expect(hoisted.answer).toHaveBeenCalledWith("q1", [{ question: "Color?", answers: ["green"] }]);
   });
 
-  it("shows the focused option's preview in a monospace box", () => {
-    render(blockOf({ questions: [COLOR] }));
-    expect($("[data-question-preview]")).toBeNull();
-    act(() => input("Blue").focus());
-    expect($("[data-question-preview]").textContent).toBe("#0000ff");
-    act(() => input("Red").focus());
-    expect($("[data-question-preview]")).toBeNull();
+  // jsdom has no layout: these assert the structure that fixes the height (one box, always there,
+  // every preview stacked in it, only which one is visible changes), never a measured size.
+  describe("preview box: the pointer never changes the layout", () => {
+    const POST: Question = {
+      question: "Post it?",
+      header: "Post",
+      multiSelect: false,
+      options: [
+        { label: "Post", description: "", preview: "Hello team,\nthe release is out.\nThanks" },
+        { label: "Don't post", description: "" },
+        { label: "Draft", description: "", preview: "Draft: release" },
+      ],
+    };
+    const box = () => $("[data-question-preview-box]");
+    const shown = () => $("[data-question-preview]").textContent;
+    // React's onMouseEnter is driven by a bubbling mouseover, so this is what a pointer does
+    function hover(label: string) {
+      const row = $$("label").find((l) => l.textContent?.startsWith(label))!;
+      act(() => void row.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })));
+    }
+
+    it("is there from the first render, with the first preview, when any option has one", () => {
+      render(blockOf({ questions: [POST] }));
+      expect(box()).not.toBeNull();
+      expect(shown()).toBe(POST.options[0]!.preview);
+    });
+
+    it("is absent when no option has a preview", () => {
+      render(blockOf({ questions: [FRUIT] }));
+      expect(box()).toBeNull();
+      expect($("[data-question-preview]")).toBeNull();
+    });
+
+    it("hovering an option without a preview keeps the same box and text", () => {
+      render(blockOf({ questions: [POST] }));
+      const before = box();
+      const classes = before.className;
+      const stacked = before.children.length;
+      hover("Post");
+      hover("Don't post");
+      expect(box()).toBe(before);
+      expect(box().className).toBe(classes);
+      expect(box().children).toHaveLength(stacked);
+      expect(shown()).toBe(POST.options[0]!.preview);
+      hover("Draft");
+      expect(shown()).toBe(POST.options[0]!.preview); // hover never switches the text
+    });
+
+    it("every preview is stacked in one grid cell, so the box is as tall as the tallest", () => {
+      render(blockOf({ questions: [POST] }));
+      expect(box().className).toContain("grid");
+      const panes = [...box().children] as HTMLElement[];
+      expect(panes).toHaveLength(2);
+      for (const p of panes)
+        for (const c of ["col-start-1", "row-start-1", "max-h-40", "overflow-auto"])
+          expect(p.classList.contains(c)).toBe(true);
+      expect(panes.filter((p) => p.classList.contains("invisible"))).toHaveLength(1);
+      expect($("[data-question-preview]").getAttribute("role")).toBe("note");
+      expect($("[data-question-preview]").getAttribute("aria-label")).toBe("Preview of Post");
+    });
+
+    it("picking an option shows its preview; picking one without keeps the last shown", () => {
+      render(blockOf({ questions: [POST] }));
+      click(input("Draft"));
+      expect(shown()).toBe("Draft: release");
+      click(input("Don't post"));
+      expect(input("Don't post").checked).toBe(true);
+      expect(shown()).toBe("Draft: release");
+      // the caption says whose preview it is, so it never reads as the chosen option's
+      expect($("[data-question-preview-caption]").textContent).toBe("Preview · Draft");
+      expect($("[data-question-preview-caption]").classList.contains("truncate")).toBe(true);
+    });
+
+    it("keyboard focus moves it", () => {
+      render(blockOf({ questions: [COLOR] }));
+      act(() => input("Blue").focus());
+      expect(shown()).toBe("#0000ff");
+      act(() => input("Red").focus());
+      expect(shown()).toBe("#0000ff");
+    });
+
+    it("a digit moves it to the option it picks", () => {
+      render(blockOf({ questions: [POST] }));
+      key(input("Post"), "3");
+      expect(shown()).toBe("Draft: release");
+      act(() => input("Post").focus());
+      expect(shown()).toBe(POST.options[0]!.preview);
+    });
+
+    it("a multi-select follows the last toggled or focused option that has a preview", () => {
+      const MULTI: Question = { ...POST, multiSelect: true };
+      render(blockOf({ questions: [MULTI] }));
+      click(input("Draft"));
+      expect(shown()).toBe("Draft: release");
+      click(input("Post"));
+      expect(shown()).toBe(POST.options[0]!.preview);
+      click(input("Don't post"));
+      expect(shown()).toBe(POST.options[0]!.preview);
+      click(input("Post")); // unticked: the box goes back to the ticked Draft
+      expect(shown()).toBe("Draft: release");
+      expect($("[data-question-preview-caption]").textContent).toBe("Preview · Draft");
+    });
+
+    it("unticking an option that is not shown leaves the box alone", () => {
+      render(blockOf({ questions: [{ ...POST, multiSelect: true }] }));
+      click(input("Post"));
+      click(input("Draft"));
+      expect(shown()).toBe("Draft: release");
+      click(input("Don't post"));
+      click(input("Don't post")); // ticked then unticked, no preview of its own
+      expect(shown()).toBe("Draft: release");
+    });
   });
 
   it("several questions: tabs with progress, Submit only when all are answered", () => {

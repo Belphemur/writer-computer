@@ -1323,8 +1323,9 @@ pub struct ClaudeSpawn<'a> {
     /// The memory folder (`agent.memory` = `vault`, built by `memory::prepare_dir`), `None`
     /// otherwise: becomes `--settings {"autoMemoryDirectory": ...}`. Never from model input.
     pub memory_dir: Option<&'a Path>,
-    /// Writer's own MCP server (`mcp_wiring`): `--mcp-config` plus the allow rules of its
-    /// read-only tools, `None` when the chat has no `writer` launcher.
+    /// Writer's own MCP server (`mcp_wiring`), served in-process (`Launch::InBand`, named in the
+    /// control `initialize`; nothing in the argv, any other launch is refused); `None` when the
+    /// chat has no `writer` launcher.
     pub mcp: Option<&'a McpWiring>,
     /// How the bundle of Writer's skills is handed over (`SkillsAdapter::launch`): the plugin
     /// directory. `None` when the app has no bundle (tests, a failed write).
@@ -1475,19 +1476,11 @@ pub fn build_args(spawn: &ClaudeSpawn) -> Result<Vec<String>, String> {
         a.push(prompt.into());
     }
     if let Some(mcp) = spawn.mcp {
-        // Added to the servers of the user's own settings, never `--strict-mcp-config`.
-        match &mcp.launch {
-            // served on the chat's own channel (`encode_initialize`): nothing in the argv
-            Launch::InBand => {}
-            Launch::Argv(args) => {
-                if args.iter().any(|v| v.is_empty() || v.contains('\0')) {
-                    return Err("invalid MCP config".into());
-                }
-                a.extend(args.iter().cloned());
-            }
-            Launch::Env(_) | Launch::Config(_) => {
-                return Err("this launch is not implemented for claude".into());
-            }
+        // Writer's server is only ever served on the chat's own channel (`encode_initialize`):
+        // nothing in the argv. A process launch (`--mcp-config`) is refused, as its allow rules
+        // would hold for any server of that name (`fixtures/k-k03d-unregistered-writer.json`).
+        if mcp.launch != Launch::InBand {
+            return Err("this launch is not implemented for claude".into());
         }
     }
     for skills in spawn.skills {
@@ -1506,20 +1499,8 @@ pub fn build_args(spawn: &ClaudeSpawn) -> Result<Vec<String>, String> {
             }
         }
     }
-    let allowed: Vec<String> = spawn
-        .settings
-        .allowed_tools
-        .iter()
-        // a server served in-process is approved by its hook, never by the argv (an allow rule
-        // would hold for any server of that name, `fixtures/k-k03d-unregistered-writer.json`)
-        .chain(
-            spawn
-                .mcp
-                .filter(|m| !m.in_band())
-                .map_or(&[][..], |m| m.allowed.as_slice()),
-        )
-        .cloned()
-        .collect();
+    // the user's own rules only: Writer's tools are approved by its hook, never by the argv
+    let allowed = &spawn.settings.allowed_tools;
     // The user's own deny rules, then the shell commands a Writer tool replaces
     // (`McpWiring::shell_denied`, ADR 2026-12-01): `Bash(<pattern>)`, the CLI's rule syntax, which
     // checks each part of a compound command.
@@ -1542,7 +1523,7 @@ pub fn build_args(spawn: &ClaudeSpawn) -> Result<Vec<String>, String> {
                 .map(|n| ClaudeAdapter::deny_skill(n)),
         )
         .collect();
-    for (flag, rules) in [("--allowedTools", &allowed), ("--disallowedTools", &denied)] {
+    for (flag, rules) in [("--allowedTools", allowed), ("--disallowedTools", &denied)] {
         if rules.is_empty() {
             continue;
         }
@@ -3770,7 +3751,6 @@ mod tests {
     /// never `--strict-mcp-config` (the user's servers stay), and no allow rule of its tools (ADR
     /// 2026-12-15, the lead's decision on review F2: the hook on its tools approves them, an argv
     /// rule would hold for any server of the name, `fixtures/k-k03d-unregistered-writer.json`).
-    /// A wiring that is not in-process still puts its read rules there.
     #[test]
     fn an_in_process_server_leaves_the_argv_alone_and_allows_none_of_its_tools() {
         let mut s = settings();
@@ -3817,59 +3797,51 @@ mod tests {
             "{on:?}"
         );
         assert_eq!(on, off, "the argv is what it was without the server");
-        // a server that is not in-process: its read rules next to the user's, in one flag
-        let stdio = McpWiring {
-            launch: Launch::Argv(Vec::new()),
-            ..wiring.clone()
-        };
-        let other = argv(Some(&stdio));
-        let pos = |f: &str| other.iter().position(|a| a == f).unwrap();
-        let allowed = &other[pos("--allowedTools") + 1..];
-        assert_eq!(allowed[0], "Bash(git status)");
-        assert!(allowed.contains(&"mcp__writer__search".to_string()));
-        assert!(!allowed.contains(&"mcp__writer__create".to_string()));
-        assert_eq!(other.iter().filter(|a| *a == "--allowedTools").count(), 1);
-        // everything else is unchanged
-        let strip = |v: &[String]| -> Vec<String> {
-            let mut out = Vec::new();
-            let mut skip_rules = false;
-            for a in v {
-                if a == "--allowedTools" {
-                    skip_rules = true;
-                } else if skip_rules && !a.starts_with("--") {
-                } else {
-                    skip_rules = false;
-                    out.push(a.clone());
-                }
-            }
-            out
-        };
-        assert_eq!(strip(&other), strip(&off));
-        // the title call never has a server, and a bad argv launch is refused
+        // the title call never has a server
         assert!(!build_title_args(None, "t")
             .unwrap()
             .contains(&"--mcp-config".to_string()));
-        let bad = McpWiring {
-            launch: Launch::Argv(vec!["--mcp-config".into(), "{\0}".into()]),
-            allowed: vec![],
-            shell_denied: vec![],
-            chat: None,
-            shell_forms: Vec::new(),
-            shell_hint: String::new(),
-        };
-        assert!(build_args(&ClaudeSpawn {
-            session: SessionRef::New(UUID.into()),
-            settings: &s,
-            append_system_prompt: None,
-            add_dirs: &[],
-            agents: None,
-            memory_dir: None,
-            mcp: Some(&bad),
-            skills: &[],
-            denied_skills: &[],
-            gated: false,
-        })
-        .is_err());
+    }
+
+    /// Claude is never handed Writer's server as a process: an `Argv` (`--mcp-config`), `Env` or
+    /// `Config` launch is refused, so no argv allow rule of Writer's tools can come back (K3d).
+    #[test]
+    fn a_process_launch_of_writers_server_is_refused_for_claude() {
+        let s = settings();
+        let in_band = crate::agent::mcp_wiring::wiring(
+            &crate::agent::claude_adapter::ClaudeAdapter,
+            Path::new("/data/bin/writer"),
+            Path::new("/Users/me/Notes"),
+        )
+        .unwrap();
+        for launch in [
+            Launch::Argv(vec!["--mcp-config".into(), "{}".into()]),
+            Launch::Argv(Vec::new()),
+            Launch::Env(Vec::new()),
+            Launch::Config("{}".into()),
+        ] {
+            let wiring = McpWiring {
+                launch: launch.clone(),
+                ..in_band.clone()
+            };
+            let got = build_args(&ClaudeSpawn {
+                session: SessionRef::New(UUID.into()),
+                settings: &s,
+                append_system_prompt: None,
+                add_dirs: &[],
+                agents: None,
+                memory_dir: None,
+                mcp: Some(&wiring),
+                skills: &[],
+                denied_skills: &[],
+                gated: false,
+            });
+            assert_eq!(
+                got,
+                Err("this launch is not implemented for claude".to_string()),
+                "{launch:?}"
+            );
+        }
     }
 
     fn hook_fixture() -> Value {

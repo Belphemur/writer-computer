@@ -631,7 +631,7 @@ fn drop_own_folder(files: &[String], vault_dir: Option<&str>) -> (Vec<String>, O
         let plain = f
             .split('/')
             .all(|c| !c.is_empty() && c != "." && c != ".." && !c.contains('\\'));
-        plain && (f == own || f.strip_prefix(own).is_some_and(|r| r.starts_with('/')))
+        plain && crate::archive::within(f, own)
     };
     let (dropped, kept): (Vec<String>, Vec<String>) =
         files.iter().cloned().partition(|f| inside(f));
