@@ -120,7 +120,7 @@ Chosen: **A**.
 - **Addendum, 2026-12-16 (from the review of the implementation).**
   - **The app-wide cap.** The agent's one process manager also holds at most 8 chat processes across all windows (`plugin_proc::MAX_PROCS`), which is why the setting stops at 8. That cap follows rule 5 and 6 too: when it refuses a start that carries a message, Writer ends the least recently active idle chat in any window, waits for its exit and tries once more; only when none is idle does the person read that the chats are in use across Writer's windows. A limit across windows as a setting stays a non-goal.
   - **Activity, made exact (rule 8).** A process's output counts as activity only while the chat is in use (a turn, background work, a pending card or request, a line not yet echoed) or when the line carries events for the chat. A new process's handshake with Writer does not.
-  - **A restart with nothing to send never ends another chat.** With no place free it stays down quietly, and the chat's next message starts it.
+  - **A restart with nothing to send never ends another chat.** With no place free it stays down quietly, and the chat's next message starts it. Two exceptions: a reload the person asked for says why in a lasting notice (no error, no Retry, which would send the last message again), and a message sent while such a restart is being refused starts the process for that message.
   - **Waiting for a place.** The start waits on the ended process's own exit (its generation), not on a flag, and also waits, with the same bound, when no chat is idle but one is closing.
 
 - Why one user action restarted every idle chat twice within ten seconds on 2026-12-16 is being traced with the fix; the result is recorded in `TODOS.md` or in a dated note here.
