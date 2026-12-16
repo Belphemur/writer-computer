@@ -282,6 +282,17 @@ describe("thinking, errors and session end", () => {
     expect(isComposerDisabled(failed)).toBe(false);
   });
 
+  it("a reload refused for want of a place is a lasting notice, never an error with Retry", () => {
+    let chat = createChat("c1");
+    chat = appendUserTurn(chat, { messageId: "u1", text: "hi", context: [] }, 0, false);
+    const text =
+      "4 chats are in use in this window, the most at once. Stop one or wait for it to finish.";
+    const refused = reduceEvent(chat, { type: "notice", text, lasting: true });
+    expect(refused.localNotice).toBe(text);
+    // no error: the error card (and its Retry, which sends the last message again) stays away
+    expect(refused.error).toBeNull();
+  });
+
   it("a start notice is a banner the session start clears; a lasting one is the chat's notice", () => {
     let chat = createChat("c1");
     chat = appendUserTurn(chat, { messageId: "u1", text: "hi", context: [] }, 0, false);

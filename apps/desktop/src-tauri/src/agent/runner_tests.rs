@@ -1053,8 +1053,14 @@ fn a_plain_line_with_no_running_turn_is_an_ordinary_send_that_keeps_its_receipt_
         .unwrap();
     assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
     let stdin = h.lines("stdin.log");
-    assert!(stdin[0].contains("\"now\"") && stdin[0].contains(STEER_ID));
-    assert!(!stdin[0].contains("priority"));
+    // the user line, wherever it is: under load the receipt watchdog's cancel can be written
+    // ahead of a line the transport still holds for the handshake
+    let line = stdin
+        .iter()
+        .find(|l| l.contains("\"now\""))
+        .unwrap_or_else(|| panic!("{stdin:?}"));
+    assert!(line.contains(STEER_ID), "{stdin:?}");
+    assert!(!line.contains("priority"));
 }
 
 #[test]
@@ -1954,31 +1960,345 @@ fn vault_and_window_shutdown_kill_the_group_without_orphans() {
     h.wait_until("vault kill", || h.sessions.live_count("w2") == 0);
 }
 
-#[test]
-fn the_fifth_process_in_a_window_is_refused() {
-    let mut h = Harness::new(&["ok-turn"], "normal");
-    let ids: Vec<String> = (0..5)
-        .map(|i| format!("00000000-0000-4000-8000-00000000000{i}"))
-        .collect();
-    for id in &ids {
-        h.sessions.start(h.params(id, "w", None)).unwrap();
+/// `agent.max-concurrent-chats` as a test sets it: a [`SettingsPort`](super::ports::SettingsPort)
+/// whose one number is the limit (`None`: unset, the schema default).
+/// The limit setting, and the MCP servers switched off.
+pub(super) struct Limit(Mutex<Option<f64>>, Mutex<Vec<String>>);
+
+impl Limit {
+    pub(super) fn new(limit: Option<f64>) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(limit), Mutex::default()))
     }
-    match h.next(&ids[4], "busy", |e| matches!(e, AgentEvent::Error { .. })) {
-        AgentEvent::Error { kind, message, .. } => {
+
+    pub(super) fn set(&self, limit: Option<f64>) {
+        *self.0.lock() = limit;
+    }
+
+    pub(super) fn switch_off(&self, servers: &[&str]) {
+        *self.1.lock() = servers.iter().map(|s| s.to_string()).collect();
+    }
+}
+
+impl super::ports::SettingsPort for Limit {
+    fn list(&self, _label: &str, key: &str) -> Vec<String> {
+        if key == "agent.claude.disabled-mcp-servers" {
+            self.1.lock().clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn number(&self, _label: &str, key: &str) -> Option<f64> {
+        (key == super::session::PROCESS_LIMIT_KEY)
+            .then(|| *self.0.lock())
+            .flatten()
+    }
+}
+
+/// Chat ids `0..n` of the limit tests.
+fn chat_ids(n: usize) -> Vec<String> {
+    (0..n)
+        .map(|i| format!("00000000-0000-4000-8000-0000000000{i:02}"))
+        .collect()
+}
+
+/// Starts `ids` in window `w` one after the other, each with a message, and waits for each to
+/// reach `what` (so their last activity is in that order).
+fn start_each(h: &mut Harness, ids: &[String], what: &str, until: fn(&AgentEvent) -> bool) {
+    for id in ids {
+        h.sessions.start(h.params(id, "w", None)).unwrap();
+        h.send(id, "x");
+        h.next(id, what, until);
+    }
+}
+
+fn is_turn_finished(e: &AgentEvent) -> bool {
+    matches!(e, AgentEvent::TurnFinished { .. })
+}
+
+fn is_permission(e: &AgentEvent) -> bool {
+    matches!(e, AgentEvent::PermissionRequest { .. })
+}
+
+/// The `error` of `chat` that a refused start gives, with its message.
+fn refused(h: &mut Harness, chat: &str) -> String {
+    match h.next(chat, "refused", |e| matches!(e, AgentEvent::Error { .. })) {
+        AgentEvent::Error {
+            kind,
+            message,
+            retryable,
+        } => {
             assert_eq!(kind, AgentErrorKind::SpawnFailed);
-            assert!(message.contains('4'));
+            assert!(retryable, "Retry stays");
+            message
         }
         _ => unreachable!(),
     }
+}
+
+fn errors_of(h: &Harness, chat: &str) -> usize {
+    h.seen
+        .iter()
+        .filter(|e| e.chat_id == chat && matches!(e.event, AgentEvent::Error { .. }))
+        .count()
+}
+
+/// With every place of the window held by an idle chat, a new chat's first message ends the least
+/// recently active one, quietly, and runs; the ended chat resumes on its next message.
+#[test]
+fn at_the_limit_a_new_chat_ends_the_least_recently_active_idle_one() {
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let ids = chat_ids(5);
+    start_each(&mut h, &ids[..4], "turn-finished", is_turn_finished);
     assert_eq!(h.sessions.live_count("w"), 4);
+    h.sessions.start(h.params(&ids[4], "w", None)).unwrap();
+    h.send(&ids[4], "x");
+    assert_eq!(h.turn_finished(&ids[4]), TurnFinishReason::Completed);
+    h.wait_until("the oldest ended", || {
+        !h.sessions.get("w", &ids[0]).unwrap().is_live()
+    });
+    assert_eq!(h.sessions.live_count("w"), 4);
+    for id in &ids[1..] {
+        assert!(h.sessions.get("w", id).unwrap().is_live(), "{id} kept");
+    }
+    h.drain();
+    assert_eq!(errors_of(&h, &ids[0]) + errors_of(&h, &ids[4]), 0, "quiet");
+    assert!(!h
+        .seen
+        .iter()
+        .any(|e| e.chat_id == ids[0] && matches!(e.event, AgentEvent::SessionEnded { .. })));
+    // the ended chat resumes on its next message, ending the next idle one for its place
+    h.send(&ids[0], "back");
+    assert_eq!(h.turn_finished(&ids[0]), TurnFinishReason::Completed);
+    let argv = h.lines("argv.log");
+    assert_eq!(argv.len(), 6);
+    assert!(argv[5].contains(&format!("--resume {}", ids[0])));
+    h.wait_until("the next oldest ended", || {
+        !h.sessions.get("w", &ids[1]).unwrap().is_live()
+    });
+}
+
+/// With every chat of the window in use (here each waits on a permission card) the next one is
+/// refused with the limit's words, and no chat is ended. Another window has its own places, and
+/// closing a chat frees one.
+#[test]
+fn with_every_place_in_use_a_new_chat_is_refused_and_none_is_ended() {
+    let mut h = Harness::new(&["permission-allow"], "normal");
+    let ids = chat_ids(5);
+    start_each(&mut h, &ids[..4], "permission", is_permission);
+    h.sessions.start(h.params(&ids[4], "w", None)).unwrap();
+    let message = refused(&mut h, &ids[4]);
+    assert_eq!(message, super::session::limit_text(4));
+    assert_eq!(h.sessions.live_count("w"), 4);
+    for id in &ids[..4] {
+        assert!(h.sessions.get("w", id).unwrap().is_live(), "{id} kept");
+    }
     // another window has its own budget
     h.sessions
         .start(h.params("00000000-0000-4000-8000-0000000000aa", "w2", None))
         .unwrap();
     assert_eq!(h.sessions.live_count("w2"), 1);
-    // closing one frees a slot
+    // closing one frees a place
     h.sessions.close("w", &ids[0]).unwrap();
-    h.wait_until("slot freed", || h.sessions.live_count("w") == 3);
+    h.wait_until("place freed", || h.sessions.live_count("w") == 3);
+}
+
+/// A chat with one of Writer's own cards open (here a feature's review) is in use, not idle: the
+/// place is made by ending the idle chat after it, though that one was active more recently.
+#[test]
+fn a_chat_with_an_open_card_is_not_ended_to_make_room() {
+    use crate::agent::api;
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let ids = chat_ids(5);
+    start_each(&mut h, &ids[..2], "turn-finished", is_turn_finished);
+    h.set_turns(&["permission-allow"]);
+    start_each(&mut h, &ids[2..4], "permission", is_permission);
+    let (root, carded) = (h.root.clone(), ids[0].clone());
+    h.sessions
+        .points()
+        .provide_raw(&api::CARDS_OPEN, "probe-cards", move |q| {
+            (q.root == root && q.chat_id == carded).then_some(true)
+        });
+    start_each(&mut h, &ids[4..], "permission", is_permission);
+    h.wait_until("the idle one ended", || {
+        !h.sessions.get("w", &ids[1]).unwrap().is_live()
+    });
+    assert!(
+        h.sessions.get("w", &ids[0]).unwrap().is_live(),
+        "the card's chat kept"
+    );
+    // with the card's chat the only one not working, the next start is refused
+    h.send(&ids[1], "x");
+    refused(&mut h, &ids[1]);
+    assert!(h.sessions.get("w", &ids[0]).unwrap().is_live());
+}
+
+/// The limit is read from the setting at each start: 2 refuses a third chat in use, 6 lets a
+/// fifth start, and a stored value out of the schema's bounds is clamped (0 is 1).
+#[test]
+fn the_limit_is_the_setting_read_at_each_start() {
+    let mut h = Harness::new(&["permission-allow"], "normal");
+    let limit = Limit::new(Some(2.0));
+    h.sessions.ports().set_settings(limit.clone());
+    let ids = chat_ids(7);
+    start_each(&mut h, &ids[..2], "permission", is_permission);
+    h.sessions.start(h.params(&ids[2], "w", None)).unwrap();
+    assert!(refused(&mut h, &ids[2]).starts_with("2 chats are in use"));
+    limit.set(Some(6.0));
+    start_each(&mut h, &ids[2..6], "permission", is_permission);
+    assert_eq!(h.sessions.live_count("w"), 6);
+    limit.set(Some(0.0));
+    h.sessions.start(h.params(&ids[6], "w", None)).unwrap();
+    assert!(refused(&mut h, &ids[6]).starts_with("1 chat is in use"));
+    // lowering the limit ends nothing by itself
+    assert_eq!(h.sessions.live_count("w"), 6);
+}
+
+#[test]
+fn a_stored_limit_is_clamped_to_the_schema_bounds() {
+    use super::session::clamp_limit;
+    assert_eq!(clamp_limit(None), 4, "the schema default");
+    assert_eq!(clamp_limit(Some(0.0)), 1);
+    assert_eq!(clamp_limit(Some(-3.0)), 1);
+    assert_eq!(clamp_limit(Some(99.0)), 8);
+    assert_eq!(clamp_limit(Some(2.4)), 2);
+    assert_eq!(clamp_limit(Some(f64::NAN)), 4);
+    assert_eq!(clamp_limit(Some(6.0)), 6);
+}
+
+/// A restart Writer makes itself for a config change is not activity, and neither is what the
+/// new process says by itself before any message (its answer to `initialize` and the handshake of
+/// Writer's in-process server): the chat keeps its idle deadline, and the reaper ends it.
+#[test]
+fn an_idle_config_restart_keeps_the_idle_deadline() {
+    let mut t = test_timing();
+    // long enough for the restart and its handshake under load (the reaper would end the new
+    // process first: the deadline is kept), short enough to see the reaper end it
+    t.idle_after = Duration::from_secs(5);
+    let mut h = Harness::with_timing(&["ok-turn"], "normal", t);
+    // a CLI that runs the hook, so each process is handed Writer's server in-process: the turn's
+    // `init` reports the version the next start reads
+    let turn = std::fs::read_to_string(fixture("ok-turn"))
+        .unwrap()
+        .replace(
+            "\"claude_code_version\":\"2.1.325\"",
+            "\"claude_code_version\":\"2.1.346\"",
+        );
+    std::fs::write(h.fdir.join("derived.jsonl"), turn).unwrap();
+    std::fs::write(
+        h.fdir.join("turns.txt"),
+        format!("{}\n", h.fdir.join("derived.jsonl").display()),
+    )
+    .unwrap();
+    start_wired_chat(&h);
+    h.send(CHAT, "x");
+    h.turn_finished(CHAT);
+    let session = h.sessions.get("w", CHAT).unwrap();
+    h.wait_until("idle", || session.idle_since().is_some());
+    let since = session.idle_since().unwrap();
+    skill_change(&h);
+    assert_eq!(reason(&mut h).as_deref(), Some("skill new changed"));
+    // the new process registered with `initialize` and made the whole handshake (both did)
+    h.wait_until("the new process's handshake", || {
+        h.lines("init.log").len() == 2 && h.lines("mcp.log").len() == 6 && session.server_listed()
+    });
+    // `ready` comes with the start's return, which the handshake may overtake
+    h.wait_until("idle again", || session.idle_since().is_some());
+    assert_eq!(session.idle_since(), Some(since));
+    h.wait_until("idle end", || h.sessions.live_count("w") == 0);
+}
+
+/// A config reload with nothing to send that finds the window full stays down: no notice, no
+/// error, no chat ended for it; its next message starts it. (Both chats read the changed skill:
+/// whichever restarts second finds the place taken.)
+#[test]
+fn a_reload_with_nothing_to_send_stays_down_in_a_full_window() {
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let limit = Limit::new(Some(2.0));
+    h.sessions.ports().set_settings(limit.clone());
+    let ids = chat_ids(2);
+    start_each(&mut h, &ids, "turn-finished", is_turn_finished);
+    // lowering the limit ends nothing; of the two reloads, the second finds no place
+    limit.set(Some(1.0));
+    skill_change(&h);
+    h.wait_until("one is back, one stayed down", || {
+        h.lines("pids.log").len() == 3 && h.sessions.live_count("w") == 1
+    });
+    let down = ids
+        .iter()
+        .find(|id| !h.sessions.get("w", id).unwrap().is_live())
+        .unwrap()
+        .clone();
+    let session = h.sessions.get("w", &down).unwrap();
+    h.wait_until("idle", || session.state() == AgentSessionState::Idle);
+    h.drain();
+    assert!(!h.seen.iter().any(|e| e.chat_id == down
+        && matches!(
+            e.event,
+            AgentEvent::SessionReloaded { .. } | AgentEvent::Error { .. }
+        )));
+    // its next message makes room (the live one is idle once its restart is ready) and runs
+    let up = ids.iter().find(|id| **id != down).unwrap();
+    let live = h.sessions.get("w", up).unwrap();
+    h.wait_until("the live one idle", || live.idle_since().is_some());
+    h.send(&down, "back");
+    assert_eq!(h.turn_finished(&down), TurnFinishReason::Completed);
+}
+
+/// The agent's process manager caps processes across every window (8): with two windows holding
+/// eight idle chats, a new one ends the least recently active idle chat of any window and runs.
+/// With all eight in use it is refused with words that say so.
+#[test]
+fn across_windows_the_process_cap_ends_an_idle_chat_anywhere_or_says_all_are_in_use() {
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    h.sessions.ports().set_settings(Limit::new(Some(8.0)));
+    let ids = chat_ids(10);
+    for (i, id) in ids[..8].iter().enumerate() {
+        let label = if i % 2 == 0 { "w" } else { "w2" };
+        h.sessions.start(h.params(id, label, None)).unwrap();
+        h.sessions.send(label, id, "x".into(), &[]).unwrap();
+        h.turn_finished(id);
+    }
+    assert_eq!(h.sessions.live_count("w") + h.sessions.live_count("w2"), 8);
+    h.sessions.start(h.params(&ids[8], "w", None)).unwrap();
+    h.send(&ids[8], "x");
+    assert_eq!(h.turn_finished(&ids[8]), TurnFinishReason::Completed);
+    h.wait_until("the oldest ended", || {
+        !h.sessions.get("w", &ids[0]).unwrap().is_live()
+    });
+    h.drain();
+    assert_eq!(errors_of(&h, &ids[8]), 0);
+    // all in use: the words for the whole app, not the window's
+    let mut busy = Harness::new(&["permission-allow"], "normal");
+    busy.sessions.ports().set_settings(Limit::new(Some(8.0)));
+    for (i, id) in ids[..8].iter().enumerate() {
+        let label = if i % 2 == 0 { "w" } else { "w2" };
+        busy.sessions.start(busy.params(id, label, None)).unwrap();
+        busy.sessions.send(label, id, "x".into(), &[]).unwrap();
+        busy.next(id, "permission", is_permission);
+    }
+    busy.sessions
+        .start(busy.params(&ids[9], "w", None))
+        .unwrap();
+    assert_eq!(
+        refused(&mut busy, &ids[9]),
+        "8 chats are in use across Writer's windows, the most at once. Stop one to start this one."
+    );
+}
+
+#[test]
+fn the_limit_words_name_the_setting_only_while_it_can_be_raised() {
+    use super::session::limit_text;
+    assert_eq!(
+        limit_text(4),
+        "4 chats are in use in this window, the most at once. Stop one or wait for it to \
+         finish, or raise \"Chats running at once\" in Settings > Agent."
+    );
+    assert_eq!(
+        limit_text(8),
+        "8 chats are in use in this window, the most at once. Stop one or wait for it to finish."
+    );
+    assert!(limit_text(1).starts_with("1 chat is in use"));
 }
 
 struct Rec {
@@ -2700,8 +3020,9 @@ fn one_spawn_builds_the_project_manifest_once_for_both_routes() {
     p.cli_dir = Some(h.cli_dir());
     p.sources = Some(index.clone());
     h.sessions.start(p).unwrap();
-    h.wait_until("process", || !h.lines("argv.log").is_empty());
-    assert!(h.log("argv.log").contains("- tag #t (0 files)"));
+    // the argv is one long write: wait for the whole of it (`spawned_argvs`)
+    let argv = h.spawned_argvs(1, "process");
+    assert!(argv[0].contains("- tag #t (0 files)"));
     assert_eq!(
         index.0.load(std::sync::atomic::Ordering::SeqCst),
         sources.len()

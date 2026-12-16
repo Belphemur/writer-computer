@@ -384,6 +384,7 @@ export function AgentSection() {
               currentModel={model || null}
               onChange={(next) => void setSetting("agent.enabled-models", next)}
             />
+            <SchemaRows keys={["agent.max-concurrent-chats"]} />
           </>
         )}
         <AgentMcp backendId={backend.id} />
@@ -425,7 +426,6 @@ export function AgentSection() {
           "agent.share-open-tabs",
           "agent.show-turn-changes",
           "agent.inject-agents-md",
-          "agent.max-concurrent-chats",
           "agent.chats-keep-days",
           "agent.auto-title-chats",
           "agent.restore-chats",

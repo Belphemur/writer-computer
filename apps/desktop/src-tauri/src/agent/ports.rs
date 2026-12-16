@@ -142,12 +142,17 @@ pub trait ChatPort: Send + Sync {
     }
 }
 
-/// The user's list settings, read when a chat's process is spawned (the MCP servers switched off
+/// The user's list and number settings, read when a chat's process is spawned (the MCP servers switched off
 /// reach the next start, a restart included, without the web re-sending them). The Tauri half
 /// answers from the window's settings (`config::global_list`); the core's default knows none.
 pub trait SettingsPort: Send + Sync {
     /// The list setting `key` of window `label` (empty when unset).
     fn list(&self, label: &str, key: &str) -> Vec<String>;
+
+    /// The number setting `key` of window `label` (`None` when unset: the schema default).
+    fn number(&self, _label: &str, _key: &str) -> Option<f64> {
+        None
+    }
 }
 
 /// Default [`SettingsPort`]: every list is empty.

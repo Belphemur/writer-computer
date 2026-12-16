@@ -1187,7 +1187,8 @@ impl StdioTransport {
                 }
                 Ok(())
             }
-            Err(e) if e.starts_with("EBUSY") => Err(SpawnError::Busy),
+            // the agent's process manager is full across every window (`plugin_proc::MAX_PROCS`)
+            Err(e) if e.starts_with("EBUSY") => Err(SpawnError::Full),
             Err(e) => Err(SpawnError::Invalid(e)),
         }
     }

@@ -20,7 +20,9 @@ import {
   answerOf,
   emptyDraft,
   isComplete,
+  followPreview,
   nextOpen,
+  previewIndex,
   setOther,
   toAnswers,
   toggleOption,
@@ -113,6 +115,39 @@ describe("question answers (pure)", () => {
       { question: "Color?", answers: ["Red"] },
       { question: "Fruit?", answers: ["Apple"] },
     ]);
+  });
+
+  it("the preview follows the last option with one, else a picked one, else the first", () => {
+    const color = Q[0]!; // Red has no preview, Blue has
+    expect(previewIndex(color, emptyDraft(), null)).toBe(1);
+    expect(previewIndex(color, emptyDraft(), 0)).toBe(1); // no preview: never takes the box
+    expect(previewIndex(color, toggleOption(color, emptyDraft(), 1), null)).toBe(1);
+    expect(previewIndex(Q[1]!, emptyDraft(), 0)).toBeNull(); // no option has one: no box
+  });
+
+  it("only an option with a preview takes the box; an untick hands it to a ticked one", () => {
+    const color = Q[0]!; // Red has no preview, Blue has
+    expect(followPreview(color, null, 1)).toBe(1);
+    expect(followPreview(color, 1, 0)).toBe(1); // Red keeps the last shown
+    expect(followPreview(color, 1, 0, [0])).toBe(1); // picking Red too
+    const multi: Question = {
+      question: "Which?",
+      header: "",
+      multiSelect: true,
+      options: [
+        { label: "A", description: "", preview: "a" },
+        { label: "B", description: "", preview: "b" },
+      ],
+    };
+    expect(followPreview(multi, 1, 1, [0])).toBeNull(); // B unticked, A ticked: A's comes back
+    expect(followPreview(multi, 1, 1, [])).toBe(1); // nothing else ticked: B's stays
+    const mixed: Question = {
+      ...multi,
+      options: [...multi.options, { label: "C", description: "" }],
+    };
+    // C (no preview) unticked while A and B are ticked: B's stays, nothing it shows changed
+    expect(followPreview(mixed, 1, 2, [0, 1])).toBe(1);
+    expect(followPreview(mixed, 1, 0, [1])).toBe(1); // A unticked, B shown: B's stays
   });
 });
 
