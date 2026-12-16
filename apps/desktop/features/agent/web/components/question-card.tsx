@@ -6,7 +6,9 @@ import {
   emptyDraft,
   isAnswered,
   isComplete,
+  followPreview,
   nextOpen,
+  previewIndex,
   setOther,
   toAnswers,
   toggleOption,
@@ -21,7 +23,9 @@ const CARD = "rounded-xl border bg-[var(--surface-card)] p-3 text-[13px] text-te
 /**
  * A question the agent asks the user, in the transcript where its tool call is (spec 6.7). Open:
  * one tab per question when there are several, options as rows (radio or checkbox) plus an
- * "Other" text row, the focused option's preview below. Answered: a summary of the answers.
+ * "Other" text row, a preview box below when any option has a preview (`previewIndex`: it follows
+ * picks and keyboard focus, never the pointer, and every preview is stacked in it so its height
+ * never changes while the card is open). Answered: a summary of the answers.
  * Keyboard (focus inside the card, never stolen from the composer): 1-9 picks, Space toggles in a
  * multi-select, Enter goes to the next open question and submits on the last, Esc skips.
  */
@@ -38,18 +42,24 @@ function OpenQuestion({ state, requestId }: { state: QuestionState; requestId: s
   const { questions } = state;
   const [drafts, setDrafts] = useState<QuestionDraft[]>(() => questions.map(emptyDraft));
   const [active, setActive] = useState(0);
-  const [focused, setFocused] = useState(0);
+  /** The last option picked, toggled or focused that has a preview (`previewIndex`). */
+  const [last, setLast] = useState<number | null>(null);
   const cardRef = useRef<HTMLDivElement>(null);
   const q = questions[active]!;
   const draft = drafts[active] ?? emptyDraft();
   const complete = isComplete(questions, drafts);
-  const preview = q.options[focused]?.preview;
+  const shown = previewIndex(q, draft, last);
 
   const patch = (fn: (d: QuestionDraft) => QuestionDraft) =>
     setDrafts((all) => all.map((d, i) => (i === active ? fn(d) : d)));
+  const follow = (i: number) => setLast(followPreview(q, last, i));
+  const pick = (i: number) => {
+    setLast(followPreview(q, last, i, toggleOption(q, draft, i).picked));
+    patch((d) => toggleOption(q, d, i));
+  };
   const go = (i: number) => {
     setActive(i);
-    setFocused(0);
+    setLast(null);
   };
   const submit = () => void answerAgentQuestion(requestId, toAnswers(questions, drafts));
   const skip = () => void answerAgentQuestion(requestId, null);
@@ -75,8 +85,7 @@ function OpenQuestion({ state, requestId }: { state: QuestionState; requestId: s
       const i = Number(e.key) - 1;
       if (i < q.options.length) {
         e.preventDefault();
-        setFocused(i);
-        patch((d) => toggleOption(q, d, i));
+        pick(i);
       }
     } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       // radios move on their own; the checkboxes of a multi-select move focus the same way
@@ -161,15 +170,14 @@ function OpenQuestion({ state, requestId }: { state: QuestionState; requestId: s
         {q.options.map((o, i) => (
           <label
             key={i}
-            onMouseEnter={() => setFocused(i)}
             className="flex cursor-pointer items-start gap-2 rounded-md px-1.5 py-1 hover:bg-[var(--item-hover-bg)]"
           >
             <input
               type={kind}
               name={`q-${requestId}-${active}`}
               checked={draft.picked.includes(i)}
-              onChange={() => patch((d) => toggleOption(q, d, i))}
-              onFocus={() => setFocused(i)}
+              onChange={() => pick(i)}
+              onFocus={() => follow(i)}
               className="mt-0.5 accent-[var(--accent)]"
             />
             <span className="min-w-0">
@@ -189,7 +197,6 @@ function OpenQuestion({ state, requestId }: { state: QuestionState; requestId: s
             aria-label="Other"
             checked={draft.otherOn}
             onChange={() => patch((d) => toggleOther(q, d))}
-            onFocus={() => setFocused(-1)}
             className="accent-[var(--accent)]"
           />
           <input
@@ -198,19 +205,37 @@ function OpenQuestion({ state, requestId }: { state: QuestionState; requestId: s
             placeholder="Other"
             value={draft.other}
             onChange={(e) => patch((d) => setOther(q, d, e.target.value))}
-            onFocus={() => setFocused(-1)}
             className="min-w-0 flex-1 rounded-md border border-[var(--line-subtle)] bg-[var(--surface-input)] px-2 py-0.5 text-[12.5px] outline-none focus:border-[var(--focus-border)]"
           />
         </label>
       </div>
-      {preview && (
-        <pre
-          data-question-preview
-          aria-label="Preview"
-          className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap rounded-md bg-[var(--surface-subtle)] p-2 font-[var(--mono-font)] text-[12px]"
-        >
-          {preview}
-        </pre>
+      {shown !== null && (
+        // Every preview sits in the same grid cell, the hidden ones `invisible`: the box is as
+        // tall as the tallest (capped, inner scroll) whichever is shown, so the options above
+        // never move (the chat is pinned to the bottom).
+        // Keyed by the question, so a pane's scroll position never carries to another tab.
+        <div key={active} className="mt-1.5">
+          <div data-question-preview-caption className="truncate text-[11px] text-text-muted">
+            Preview · {q.options[shown]?.label}
+          </div>
+          <div data-question-preview-box className="mt-0.5 grid">
+            {q.options.map((o, i) =>
+              o.preview ? (
+                <pre
+                  key={i}
+                  data-question-preview={i === shown ? "" : undefined}
+                  role={i === shown ? "note" : undefined}
+                  aria-label={i === shown ? `Preview of ${o.label}` : undefined}
+                  className={`col-start-1 row-start-1 max-h-40 overflow-auto whitespace-pre-wrap rounded-md bg-[var(--surface-subtle)] p-2 font-[var(--mono-font)] text-[12px] ${
+                    i === shown ? "" : "invisible"
+                  }`}
+                >
+                  {o.preview}
+                </pre>
+              ) : null,
+            )}
+          </div>
+        </div>
       )}
 
       <div className="mt-2.5 flex items-center gap-1.5">

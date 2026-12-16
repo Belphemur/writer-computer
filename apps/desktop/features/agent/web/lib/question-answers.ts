@@ -66,3 +66,35 @@ export function nextOpen(
   }
   return null;
 }
+
+/**
+ * Which option's preview the card shows, from stable state only (never the pointer): the last
+ * option picked, toggled or keyboard-focused that has a preview (`last`), else the first picked
+ * one that has one, else the first option that has one. Null when no option has a preview (the
+ * card shows no box). An option without a preview never takes the box, so the text shown stays
+ * the last one shown.
+ */
+export function previewIndex(q: Question, d: QuestionDraft, last: number | null): number | null {
+  const has = (i: number) => !!q.options[i]?.preview;
+  if (last !== null && has(last)) return last;
+  const picked = d.picked.find(has);
+  if (picked !== undefined) return picked;
+  const first = q.options.findIndex((o) => !!o.preview);
+  return first >= 0 ? first : null;
+}
+
+/**
+ * The `last` of `previewIndex` after option `i` is focused (no `picked`) or picked, with `picked`
+ * the picks after it. An option without a preview never takes the box (the last shown stays);
+ * an option just unticked in a multi-select gives the box back to a ticked one that has a preview.
+ */
+export function followPreview(
+  q: Question,
+  last: number | null,
+  i: number,
+  picked?: readonly number[],
+): number | null {
+  const has = (j: number) => !!q.options[j]?.preview;
+  if (picked && !picked.includes(i)) return picked.some(has) ? null : last;
+  return has(i) ? i : last;
+}
