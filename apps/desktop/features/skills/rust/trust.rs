@@ -131,21 +131,42 @@ pub fn approves(entry: &SkillRun, hash: &str, secrets: &[String], has_folders: b
     !hash.is_empty() && entry.hash == hash && a == b && (has_folders || entry.folders.is_empty())
 }
 
-/// Does a run of a skill that names NO secret and no folder need the user's card, and why. A
-/// guarded skill is decided by `write::standing` (it is never trusted silently). `content` is
-/// [`skills_run::content_hash`] of the skill (`None`: the folder cannot be read whole, so nothing
-/// is trusted). The arguments and the files a run reads are never part of it, and neither is the
-/// route.
-pub fn needs_card(allow: &dyn Allowances, key: &str, content: Option<&str>) -> Option<CardReason> {
-    if content.is_some_and(|h| allow.allowed(key, h)) {
-        return None;
-    }
-    let approved_before = allow.runs().is_ok_and(|r| r.contains_key(key));
-    Some(if approved_before {
-        CardReason::Changed
+/// What the store says about a run of a skill that names NO secret and no folder: the reason a
+/// card is needed, or the remembered approval (`SkillRun`) the run goes on. Both facts come from
+/// one read of `runs()`, so a record revoked or replaced between two reads cannot approve a run as
+/// one record and go on as another (approved → `(None, Some(record))`; else
+/// `(Some(reason), None)`). `content` is [`skills_run::content_hash`] of the skill (`None`: the
+/// folder cannot be read whole, so nothing is trusted). The arguments and the files a run reads
+/// are never part of it, and neither is the route.
+pub fn trust_of(
+    allow: &dyn Allowances,
+    key: &str,
+    content: Option<&str>,
+) -> (Option<CardReason>, Option<SkillRun>) {
+    let read = allow.runs();
+    let had_record = read.as_ref().is_ok_and(|r| r.contains_key(key));
+    let record = read.ok().and_then(|mut r| r.remove(key));
+    let approved = content
+        .filter(|h| !h.is_empty())
+        .is_some_and(|h| record.as_ref().is_some_and(|r| r.hash == h));
+    if approved {
+        (None, record)
     } else {
-        CardReason::Unapproved
-    })
+        let reason = if had_record {
+            CardReason::Changed
+        } else {
+            CardReason::Unapproved
+        };
+        (Some(reason), None)
+    }
+}
+
+/// Does a run of a skill that names NO secret and no folder need the user's card, and why. A
+/// guarded skill is decided by `write::standing` (it is never trusted silently). See [`trust_of`]
+/// for `content`.
+#[allow(dead_code)] // the verdict-only view; a run uses trust_of for the card and the approval
+pub fn needs_card(allow: &dyn Allowances, key: &str, content: Option<&str>) -> Option<CardReason> {
+    trust_of(allow, key, content).0
 }
 
 /// A skill row's trust in Settings.
@@ -567,6 +588,15 @@ mod tests {
         s.allow(&g).unwrap();
         let ok = skills_run::content_hash(&m);
         assert_eq!(needs_card(&s, &key, Some(&ok)), None);
+        // one lookup gives the approval itself as well as the no-card verdict
+        let (card, record) = trust_of(&s, &key, Some(&ok));
+        assert_eq!(card, None);
+        assert_eq!(record.map(|r| r.hash), Some(ok.clone()));
+        assert_eq!(
+            trust_of(&s, &key, Some("c2")),
+            (Some(CardReason::Changed), None)
+        );
+        assert_eq!(trust_of(&s, &key, None), (Some(CardReason::Changed), None));
         // edited, or a folder that cannot be read whole
         for now in [Some("c2"), None] {
             assert_eq!(needs_card(&s, &key, now), Some(CardReason::Changed));

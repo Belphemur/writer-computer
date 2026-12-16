@@ -51,8 +51,9 @@ pub enum CardNote {
         folders: Vec<String>,
     },
     /// "Keep these changes?" of a skill run's data (`kept`: the user said yes). A call that waits
-    /// on it hears the yes as its approval; as a note (nobody waited: the run is over) it says the
-    /// changes were not kept, and never asks the agent to call again.
+    /// on it hears the yes as its approval; as a note (nobody waited) it reports the user's
+    /// choice, leaves whether they were applied to the run's own report, and never asks the agent
+    /// to call again.
     Keep { name: String, kept: bool },
     /// The call that asked for a run ended after the user approved it (its caller went away; a
     /// running sandbox cannot be stopped): the run may have gone on and its output was lost.
@@ -175,8 +176,11 @@ impl CardNote {
                     what.join(" and ")
                 )
             }
-            CardNote::Keep { name, .. } => format!(
-                "The run of `{name}` was over when the user answered about its data changes: they were not kept. Don't run it again for that; ask the user."
+            CardNote::Keep { name, kept: true } => format!(
+                "The user chose to keep the data changes of `{name}`; the run's report says whether they were applied. Don't run it again for that."
+            ),
+            CardNote::Keep { name, kept: false } => format!(
+                "The user chose not to keep the data changes of `{name}`; don't run it again for that."
             ),
             CardNote::RunLost => "Your call ended after the user approved its run; the run may have gone on and its output was lost. Check before running it again.".into(),
             CardNote::Secrets {
@@ -201,27 +205,22 @@ mod tests {
         .text()
     }
 
-    /// The keep card's note never asks the agent to call again: as a note the run is over and
-    /// nothing was kept, whatever the answer; a yes to a waiting call is its approval.
+    /// The keep card's note reports the user's choice without asking the agent to call again; a
+    /// yes to a waiting call is its approval.
     #[test]
-    fn a_keep_answer_heard_as_a_note_says_nothing_was_kept() {
+    fn a_keep_answer_heard_as_a_note_says_what_the_user_chose() {
+        let note = |kept| CardNote::Keep {
+            name: "tables".into(),
+            kept,
+        };
+        assert!(note(true).text()
+            == "The user chose to keep the data changes of `tables`; the run's report says whether they were applied. Don't run it again for that.");
+        assert!(note(false).text()
+            == "The user chose not to keep the data changes of `tables`; don't run it again for that.");
         for kept in [true, false] {
-            let note = CardNote::Keep {
-                name: "tables".into(),
-                kept,
-            };
-            let text = note.text();
-            assert!(text.contains("were not kept"), "{text}");
-            assert!(!text.contains("call it again"), "{text}");
+            assert!(!note(kept).text().contains("call it again"));
         }
-        assert_eq!(
-            CardNote::Keep {
-                name: "t".into(),
-                kept: true
-            }
-            .answer(),
-            crate::ipc::CardAnswer::Approved
-        );
+        assert_eq!(note(true).answer(), crate::ipc::CardAnswer::Approved);
     }
 
     #[test]
@@ -273,20 +272,31 @@ mod tests {
             }
             .text()
         };
-        assert_eq!(secrets(&["K"], &[], false), "The user added `K`.");
-        assert_eq!(secrets(&["A", "B"], &[], false), "The user added `A`, `B`.");
-        assert_eq!(
-            secrets(&["A"], &["B"], false),
-            "The user added `A`; `B` was not added."
+        let line = "the secrets line does not say what happened";
+        assert!(
+            secrets(&["K"], &[], false) == "The user added `K`.",
+            "{line}"
         );
-        assert_eq!(
-            secrets(&["A"], &["B", "C"], false),
-            "The user added `A`; `B`, `C` were not added."
+        assert!(
+            secrets(&["A", "B"], &[], false) == "The user added `A`, `B`.",
+            "{line}"
         );
-        assert_eq!(secrets(&[], &["K"], false), "The user did not add `K`.");
-        assert_eq!(
-            secrets(&[], &["K"], true),
-            "The user did not add `K` and asked not to be asked for secrets in this chat."
+        assert!(
+            secrets(&["A"], &["B"], false) == "The user added `A`; `B` was not added.",
+            "{line}"
+        );
+        assert!(
+            secrets(&["A"], &["B", "C"], false) == "The user added `A`; `B`, `C` were not added.",
+            "{line}"
+        );
+        assert!(
+            secrets(&[], &["K"], false) == "The user did not add `K`.",
+            "{line}"
+        );
+        assert!(
+            secrets(&[], &["K"], true)
+                == "The user did not add `K` and asked not to be asked for secrets in this chat.",
+            "{line}"
         );
     }
 }

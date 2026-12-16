@@ -627,7 +627,11 @@ fn drop_own_folder(files: &[String], vault_dir: Option<&str>) -> (Vec<String>, O
     };
     let inside = |f: &str| {
         let f = f.trim().trim_start_matches("./").trim_end_matches('/');
-        f == own || f.strip_prefix(own).is_some_and(|r| r.starts_with('/'))
+        // only plain components: a traversal or an odd separator is left to the vault's check
+        let plain = f
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && c != ".." && !c.contains('\\'));
+        plain && (f == own || f.strip_prefix(own).is_some_and(|r| r.starts_with('/')))
     };
     let (dropped, kept): (Vec<String>, Vec<String>) =
         files.iter().cloned().partition(|f| inside(f));
@@ -834,30 +838,30 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     } else {
         None
     };
+    // the one lookup for an unguarded skill: the card decision and the approval it goes on
+    // come from the same read (a record revoked between two reads approves nothing)
+    let (trust_card, trust_run) = if skill_guarded {
+        (None, None)
+    } else {
+        trust::trust_of(env.allow, &key, Some(&content))
+    };
     let mut card = if skill_guarded {
         standing
             .is_none()
             .then(|| guarded_reason(&skill, sends_vault_out))
     } else {
-        trust::needs_card(env.allow, &key, Some(&content))
+        trust_card
     };
     // the remembered approval that lets this run go with no card, picked once: `standing` for a
     // skill with secrets or folders, the keychain's trust of these files for any other. A run its
     // card approved has none (its yes is the card's own, `Choice::data_writes`)
-    let approving = if card.is_some() {
-        None
-    } else if skill_guarded {
+    let approving = if skill_guarded {
         standing.clone()
     } else {
-        env.allow
-            .runs()
-            .ok()
-            .and_then(|mut m| m.remove(&key))
-            .filter(|r| r.hash == content)
-            .map(|run| run_allow::Approving {
-                run,
-                origin: run_allow::Origin::Project,
-            })
+        trust_run.map(|run| run_allow::Approving {
+            run,
+            origin: run_allow::Origin::Project,
+        })
     };
     // the call that waited on a card (or its late continuation) spends that card's own ticket, for
     // the digest as recomputed now: a staged file edited while the card was open makes another
@@ -2863,6 +2867,7 @@ mod tests {
             ".agents/skills/other/references",
             ".agents/skills",
             ".agents/skills/toolbox",
+            ".agents/skills/tool/../other/references",
         ] {
             let mut args = run_args("tool");
             args.files = vec![bad.into()];
@@ -2870,10 +2875,30 @@ mod tests {
                 .map(|_| ())
                 .unwrap_err();
             assert!(
-                e.contains("not shared with scripts") || e.contains("no such file"),
+                e.contains("not shared with scripts")
+                    || e.contains("no such file")
+                    || e.contains("has .."),
                 "{bad}: {e}"
             );
         }
+    }
+
+    #[test]
+    fn a_files_entry_with_a_traversal_is_left_to_the_vault_check() {
+        let own = ".agents/skills/tool";
+        for odd in [
+            ".agents/skills/tool/../other/references",
+            ".agents/skills/tool/./references",
+            ".agents/skills/tool//references",
+            ".agents/skills/tool\\references",
+        ] {
+            let (kept, note) = drop_own_folder(&[odd.to_string()], Some(own));
+            assert_eq!(kept, [odd]);
+            assert!(note.is_none());
+        }
+        let (kept, note) = drop_own_folder(&[" ./.agents/skills/tool/ ".to_string()], Some(own));
+        assert!(kept.is_empty());
+        assert!(note.is_some());
     }
 
     #[test]

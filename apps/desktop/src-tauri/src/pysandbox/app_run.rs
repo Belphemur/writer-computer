@@ -29,6 +29,15 @@ pub fn worst_case(timeout: std::time::Duration, has_dependencies: bool) -> std::
     timeout + install
 }
 
+/// Does `code` carry PEP 723 inline requirements an install would fetch (`deps::merge`)? An
+/// inline block that cannot be read counts as dependencies: the caller only reserves more time.
+pub fn may_install(code: &str) -> bool {
+    match super::deps::merge(code, "") {
+        Ok(deps) => !deps.is_empty(),
+        Err(_) => true,
+    }
+}
+
 /// Why a run cannot have the network, or `None` when it can: not while the person has not turned
 /// it on. The refusal of a call that asks for it
 /// (`online=true`, `secrets`; ADR 2026-11-30 addendum 2026-12-03), and what decides the agent's

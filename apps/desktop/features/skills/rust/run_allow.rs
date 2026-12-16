@@ -75,6 +75,7 @@ pub struct Approving {
 pub trait Allowances: Send + Sync {
     /// Is the skill at `key` allowed for good with exactly this hash? A store that cannot be read
     /// allows nothing.
+    #[allow(dead_code)] // the verdict-only view; a run reads runs() once through trust_of
     fn allowed(&self, key: &str, hash: &str) -> bool;
     /// Allows a skill, replacing its earlier entry.
     fn allow(&self, grant: &Grant) -> Result<(), String>;

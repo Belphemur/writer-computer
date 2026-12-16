@@ -415,19 +415,43 @@ pub(crate) async fn run_checked(
                     Reviewed::Approved => {
                         // the ticket is minted; a run that would not finish inside the shell's
                         // limit goes on after this call, and the agent hears its output
-                        if !leaves_room(budget.left(), false) {
-                            let (host, root, project, run) =
-                                (host.clone(), root.clone(), project.clone(), run.clone());
-                            let (app, chat) = (Arc::clone(&app), Arc::clone(&handle));
-                            crate::ipc::finish_later(&handle, None, || {}, move || {
-                                late_run_text(host, app, root, project, run, chat, true)
-                            });
-                            return Ok(said(
-                                true,
-                                "The user approved this run. It would not finish inside the time this call has left, so it runs now in Writer and you get its output in a message: do not call again.",
-                            ));
+                        match decide(true).await? {
+                            RunDecision::Approved(approved) => {
+                                if !leaves_room(
+                                    budget.left(),
+                                    false,
+                                    app_run::may_install(&approved.code),
+                                ) {
+                                    let skill = run.skill.clone();
+                                    let (host, root, project) =
+                                        (host.clone(), root.clone(), project.clone());
+                                    let chat = Arc::clone(&handle);
+                                    crate::ipc::finish_later(
+                                        &handle,
+                                        None,
+                                        || {},
+                                        move || async move {
+                                            let ran = execute(
+                                                &host,
+                                                root,
+                                                project,
+                                                *approved,
+                                                Some(chat),
+                                                None,
+                                            )
+                                            .await;
+                                            late_ran_text(&skill, ran)
+                                        },
+                                    );
+                                    return Ok(said(
+                                        true,
+                                        "The user approved this run. It would not finish inside the time this call has left, so it runs now in Writer and you get its output in a message: do not call again.",
+                                    ));
+                                }
+                                decided = RunDecision::Approved(approved);
+                            }
+                            other => decided = other,
                         }
-                        decided = decide(true).await?;
                     }
                     Reviewed::Said { text, ok } => return Ok(said(ok, &text)),
                     Reviewed::Pending(waiter) => {
@@ -451,7 +475,13 @@ pub(crate) async fn run_checked(
             RunDecision::Approved(approved) => {
                 // a run approved with no card that may ask "Keep these changes?" needs room for
                 // that card too: without it, it runs after this call and the agent hears it
-                if !via_card && !leaves_room(budget.left(), may_ask_keep(&approved)) {
+                if !via_card
+                    && !leaves_room(
+                        budget.left(),
+                        may_ask_keep(&approved),
+                        app_run::may_install(&approved.code),
+                    )
+                {
                     let (host, root, project, run) =
                         (host.clone(), root.clone(), project.clone(), run.clone());
                     let (app, chat) = (Arc::clone(&app), Arc::clone(&handle));
@@ -488,9 +518,10 @@ pub(crate) async fn run_checked(
 const SKILL_RUN_TIMEOUT: Duration = Duration::from_secs(crate::pysandbox::DEFAULT_TIMEOUT_SECS);
 
 /// Can an approved run go inside what its call has `left` (`None`: no limit): the run's worst
-/// case, plus the floor of a "Keep these changes?" card when it may ask one (`may_ask`).
-fn leaves_room(left: Option<Duration>, may_ask: bool) -> bool {
-    let need = app_run::worst_case(SKILL_RUN_TIMEOUT, false)
+/// case, with the install allowance when its script may install dependencies (`has_deps`), plus
+/// the floor of a "Keep these changes?" card when it may ask one (`may_ask`).
+fn leaves_room(left: Option<Duration>, may_ask: bool, has_deps: bool) -> bool {
+    let need = app_run::worst_case(SKILL_RUN_TIMEOUT, has_deps)
         + if may_ask {
             super::keep::KEEP_FLOOR
         } else {
@@ -558,6 +589,11 @@ async fn late_run_text(
         }
         Err(e) => Err(e),
     };
+    late_ran_text(&skill, ran)
+}
+
+/// What the agent hears about a late run of `skill`, wherever it was decided.
+fn late_ran_text(skill: &str, ran: Result<Value, IpcError>) -> String {
     match ran.map(|v| reply_of(&v)) {
         Ok(Ok(reply)) => {
             let (ok, text) = reply.rendered();
@@ -1080,17 +1116,40 @@ pub(crate) mod tests {
         fn a_run_that_may_ask_to_keep_its_data_needs_room_for_the_card() {
             let run = app_run::worst_case(SKILL_RUN_TIMEOUT, false);
             let floor = crate::features::skills::keep::KEEP_FLOOR;
-            assert!(leaves_room(None, true));
-            assert!(leaves_room(Some(run), false));
-            assert!(!leaves_room(Some(run), true));
-            assert!(leaves_room(Some(run + floor), true));
+            assert!(leaves_room(None, true, false));
+            assert!(leaves_room(Some(run), false, false));
+            assert!(!leaves_room(Some(run), true, false));
+            assert!(leaves_room(Some(run + floor), true, false));
             assert!(!leaves_room(
                 Some(run + floor - Duration::from_millis(1)),
-                true
+                true,
+                false
             ));
             // the shell route's whole budget leaves room at the start
             let shell = crate::ipc::Budget::start(Some(crate::ipc::card_wait::SHELL_TOOL_LIMIT));
-            assert!(leaves_room(shell.left(), true));
+            assert!(leaves_room(shell.left(), true, false));
+        }
+
+        #[test]
+        fn a_script_with_inline_dependencies_needs_the_install_allowance() {
+            let inline = "# /// script\n# dependencies = [\"requests\"]\n# ///\nprint(1)\n";
+            assert!(app_run::may_install(inline));
+            assert!(!app_run::may_install("print(1)\n"));
+            // an unreadable inline block counts as dependencies (the conservative side)
+            assert!(app_run::may_install(
+                "# /// script\n# dependencies = [\n# ///\nprint(1)\n"
+            ));
+            let install = crate::pysandbox::Limits::default().install_timeout;
+            let run = app_run::worst_case(SKILL_RUN_TIMEOUT, false);
+            assert_eq!(app_run::worst_case(SKILL_RUN_TIMEOUT, true), run + install);
+            assert!(leaves_room(Some(run + install), false, true));
+            assert!(!leaves_room(
+                Some(run + install - Duration::from_millis(1)),
+                false,
+                true
+            ));
+            // without dependencies the same time is enough
+            assert!(leaves_room(Some(run), false, false));
         }
 
         fn keep_ask(h: &WaitHost, granted: bool) -> crate::features::skills::keep::DataAsk {
