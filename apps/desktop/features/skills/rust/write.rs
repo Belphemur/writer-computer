@@ -825,7 +825,7 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
     let skill_guarded = guarded;
     // a skill that names secrets or folders is approved only by a remembered approval (the keychain's
     // entry, or the chat's allowance) that holds exactly what it resolves to now (ADR 2026-12-08 and
-    // 2026-12-09): `standing` is the one place that picks it; any other skill by `trust::needs_card`
+    // 2026-12-09): `standing` is the one place that picks it; any other skill by `trust::trust_of`
     let standing = if skill_guarded {
         standing(
             env,

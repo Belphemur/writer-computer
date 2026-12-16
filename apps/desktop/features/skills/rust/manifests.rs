@@ -7,7 +7,7 @@
 //! files ([`skills_run::content_hash`]) equals the hash the keychain holds for that skill. The agent's
 //! shell can write this file, but it cannot make the hash match anything else: a forged, stale,
 //! oversized or missing manifest is ignored and the skill is simply not re-trusted by a save. Trust
-//! itself (`allowed`) never reads it.
+//! itself (`trust_of`) never reads it.
 
 use super::run_allow::{Allowance, Allowances, Grant};
 use crate::plugin_secrets::SkillRun;
@@ -85,10 +85,6 @@ impl<A: Allowances> WithManifests<A> {
 }
 
 impl<A: Allowances> Allowances for WithManifests<A> {
-    fn allowed(&self, key: &str, hash: &str) -> bool {
-        self.inner.allowed(key, hash)
-    }
-
     fn allow(&self, grant: &Grant) -> Result<(), String> {
         self.inner.allow(grant)?;
         if let Some(files) = &grant.manifest {
@@ -225,7 +221,9 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(s.manifest(&g.key, &hash), None);
         // trust itself never read the file
-        assert!(s.allowed(&g.key, &hash));
+        assert!(super::super::trust::trust_of(&s, &g.key, Some(&hash))
+            .0
+            .is_none());
         // a manifest that is not the grant's hash is not kept
         let mut lying = g.clone();
         lying.run.hash = "x".into();

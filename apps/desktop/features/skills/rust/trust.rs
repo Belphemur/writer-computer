@@ -8,7 +8,7 @@
 //! ([`skills_run::content_hash`]), never the arguments or the files a run reads. There is no second
 //! store, and nothing the agent's shell can write decides trust.
 //!
-//! [`needs_card`] (a skill with no secret) and `write::standing` (one that names secrets or folders,
+//! [`trust_of`] (a skill with no secret) and `write::standing` (one that names secrets or folders,
 //! through [`approves`]) are the one decision, asked by `skill_run` and, through it, by a `run_python` call
 //! that is a skill's script (`script.rs` hands that call to the same `run_checked`). Trust is
 //! recorded:
@@ -159,14 +159,6 @@ pub fn trust_of(
         };
         (Some(reason), None)
     }
-}
-
-/// Does a run of a skill that names NO secret and no folder need the user's card, and why. A
-/// guarded skill is decided by `write::standing` (it is never trusted silently). See [`trust_of`]
-/// for `content`.
-#[allow(dead_code)] // the verdict-only view; a run uses trust_of for the card and the approval
-pub fn needs_card(allow: &dyn Allowances, key: &str, content: Option<&str>) -> Option<CardReason> {
-    trust_of(allow, key, content).0
 }
 
 /// A skill row's trust in Settings.
@@ -580,14 +572,14 @@ mod tests {
         let root = Path::new("/v");
         let key = run_allow::key(root, DIR);
         assert_eq!(
-            needs_card(&s, &key, Some("c1")),
+            trust_of(&s, &key, Some("c1")).0,
             Some(CardReason::Unapproved)
         );
         let m: Manifest = [("SKILL.md".to_string(), "d".to_string())].into();
         let g = run_allow::trust_grant(root, DIR, &m);
         s.allow(&g).unwrap();
         let ok = skills_run::content_hash(&m);
-        assert_eq!(needs_card(&s, &key, Some(&ok)), None);
+        assert_eq!(trust_of(&s, &key, Some(&ok)).0, None);
         // one lookup gives the approval itself as well as the no-card verdict
         let (card, record) = trust_of(&s, &key, Some(&ok));
         assert_eq!(card, None);
@@ -599,12 +591,12 @@ mod tests {
         assert_eq!(trust_of(&s, &key, None), (Some(CardReason::Changed), None));
         // edited, or a folder that cannot be read whole
         for now in [Some("c2"), None] {
-            assert_eq!(needs_card(&s, &key, now), Some(CardReason::Changed));
+            assert_eq!(trust_of(&s, &key, now).0, Some(CardReason::Changed));
         }
         // an entry of another hash (an earlier Writer's whole-run allowance) is not a trust of the files: one card, then trusted
         let t = store();
         t.allow(&run_allow::grant(root, DIR, "r1", &[])).unwrap();
-        assert_eq!(needs_card(&t, &key, Some("c1")), Some(CardReason::Changed));
+        assert_eq!(trust_of(&t, &key, Some("c1")).0, Some(CardReason::Changed));
     }
 
     #[test]
@@ -719,15 +711,27 @@ mod tests {
         let other = Path::new("/another");
         s.allow(&run_allow::grant(other, DIR, "h", &[])).unwrap();
         switched(&s, &root, None, None, DIR, false, false);
-        assert!(s.allowed(&run_allow::key(other, DIR), "h"));
+        assert!(trust_of(&s, &run_allow::key(other, DIR), Some("h"))
+            .0
+            .is_none());
         s.allow(&run_allow::grant(&root, "/h/.agents/skills/g", "h", &[]))
             .unwrap();
         s.allow(&run_allow::grant(other, "/h/.agents/skills/g", "h", &[]))
             .unwrap();
         switched(&s, &root, None, None, "/h/.agents/skills/g", true, false);
-        assert!(!s.allowed(&run_allow::key(&root, "/h/.agents/skills/g"), "h"));
-        assert!(!s.allowed(&run_allow::key(other, "/h/.agents/skills/g"), "h"));
-        assert!(s.allowed(&run_allow::key(other, DIR), "h"));
+        assert!(
+            trust_of(&s, &run_allow::key(&root, "/h/.agents/skills/g"), Some("h"))
+                .0
+                .is_some()
+        );
+        assert!(
+            trust_of(&s, &run_allow::key(other, "/h/.agents/skills/g"), Some("h"))
+                .0
+                .is_some()
+        );
+        assert!(trust_of(&s, &run_allow::key(other, DIR), Some("h"))
+            .0
+            .is_none());
     }
 
     #[test]

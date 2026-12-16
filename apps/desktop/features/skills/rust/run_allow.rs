@@ -73,10 +73,6 @@ pub struct Approving {
 }
 
 pub trait Allowances: Send + Sync {
-    /// Is the skill at `key` allowed for good with exactly this hash? A store that cannot be read
-    /// allows nothing.
-    #[allow(dead_code)] // the verdict-only view; a run reads runs() once through trust_of
-    fn allowed(&self, key: &str, hash: &str) -> bool;
     /// Allows a skill, replacing its earlier entry.
     fn allow(&self, grant: &Grant) -> Result<(), String>;
     /// A yes on "Keep these changes?" for this project: sets `data_writes` on the entry at `key`
@@ -183,15 +179,6 @@ pub fn trust_grant(vault: &Path, folder: &str, files: &crate::skills_run::Manife
 }
 
 impl Allowances for PluginSecrets {
-    fn allowed(&self, key: &str, hash: &str) -> bool {
-        !hash.is_empty()
-            && self
-                .skill_runs()
-                .ok()
-                .and_then(|m| m.get(key).map(|r| r.hash == hash))
-                .unwrap_or(false)
-    }
-
     fn allow(&self, grant: &Grant) -> Result<(), String> {
         if grant.run.hash.is_empty() {
             return Err("EINVAL: not a skill allowance".into());
@@ -307,6 +294,7 @@ impl Allowances for PluginSecrets {
 
 #[cfg(test)]
 mod tests {
+    use super::super::trust;
     use super::*;
     use crate::pysandbox::testkit::Keychain;
 
@@ -344,23 +332,26 @@ mod tests {
         let s = store();
         let root = Path::new("/v");
         let g = grant(root, ".agents/skills/x", "h1", &[]);
-        assert!(!s.allowed(&g.key, "h1"));
+        assert!(trust::trust_of(&s, &g.key, Some("h1")).0.is_some());
         s.allow(&g).unwrap();
-        assert!(s.allowed(&g.key, "h1"));
+        assert!(trust::trust_of(&s, &g.key, Some("h1")).0.is_none());
         // the skill was edited: it asks again
-        assert!(!s.allowed(&g.key, "h2"));
+        assert!(trust::trust_of(&s, &g.key, Some("h2")).0.is_some());
         // another skill, another vault, a project's skill
         for other in [
             key(root, ".agents/skills/y"),
             key(Path::new("/w"), ".agents/skills/x"),
             key(root, "P/.agents/skills/x"),
         ] {
-            assert!(!s.allowed(&other, "h1"));
+            assert!(trust::trust_of(&s, &other, Some("h1")).0.is_some());
         }
         // allowing the edited content replaces the old one
         s.allow(&grant(root, ".agents/skills/x", "h2", &[]))
             .unwrap();
-        assert!(s.allowed(&g.key, "h2") && !s.allowed(&g.key, "h1"));
+        assert!(
+            trust::trust_of(&s, &g.key, Some("h2")).0.is_none()
+                && trust::trust_of(&s, &g.key, Some("h1")).0.is_some()
+        );
         assert!(s.allow(&grant(root, ".agents/skills/x", "", &[])).is_err());
     }
 
@@ -380,7 +371,7 @@ mod tests {
         let s = store();
         s.feature_set(&format!("features.skills.run-allow.{k}"), "h")
             .unwrap();
-        assert!(!s.allowed(&k, "h"));
+        assert!(trust::trust_of(&s, &k, Some("h")).0.is_some());
     }
 
     #[test]
@@ -392,7 +383,7 @@ mod tests {
         s.set(&g.key, "h1").unwrap();
         s.feature_set(&format!("features.skills.{}", g.key), "h1")
             .unwrap();
-        assert!(!s.allowed(&g.key, "h1"));
+        assert!(trust::trust_of(&s, &g.key, Some("h1")).0.is_some());
         assert!(s.skill_runs().unwrap().is_empty());
     }
 
@@ -431,21 +422,37 @@ mod tests {
         // a project moves: its skill's allowance follows, hash kept
         s.follow_move(&root, "Proj", "Elsewhere/Proj").unwrap();
         let moved = "Elsewhere/Proj/.agents/skills/a";
-        assert!(s.allowed(&key(&root, moved), "h"));
-        assert!(!s.allowed(&key(&root, old), "h"));
+        assert!(trust::trust_of(&s, &key(&root, moved), Some("h"))
+            .0
+            .is_none());
+        assert!(trust::trust_of(&s, &key(&root, old), Some("h")).0.is_some());
         let all = s.skill_runs().unwrap();
         assert_eq!(all[&key(&root, moved)].project, "Elsewhere/Proj");
         // the vault's own skill is untouched, and deleting the folder drops the moved one
         s.follow_delete(&root, "Elsewhere").unwrap();
-        assert!(!s.allowed(&key(&root, moved), "h"));
-        assert!(s.allowed(&key(&root, ".agents/skills/b"), "h"));
+        assert!(trust::trust_of(&s, &key(&root, moved), Some("h"))
+            .0
+            .is_some());
+        assert!(
+            trust::trust_of(&s, &key(&root, ".agents/skills/b"), Some("h"))
+                .0
+                .is_none()
+        );
         // another vault's entry with the same folder is never touched
         let other = Path::new("/another");
         s.allow(&grant(other, ".agents/skills/b", "h", &[]))
             .unwrap();
         s.follow_delete(&root, ".agents").unwrap();
-        assert!(s.allowed(&key(other, ".agents/skills/b"), "h"));
-        assert!(!s.allowed(&key(&root, ".agents/skills/b"), "h"));
+        assert!(
+            trust::trust_of(&s, &key(other, ".agents/skills/b"), Some("h"))
+                .0
+                .is_none()
+        );
+        assert!(
+            trust::trust_of(&s, &key(&root, ".agents/skills/b"), Some("h"))
+                .0
+                .is_some()
+        );
     }
 
     #[test]
@@ -472,7 +479,7 @@ mod tests {
         );
         s.revoke_allowance(&rows[0].key).unwrap();
         assert_eq!(s.list(&root).unwrap().len(), 1);
-        assert!(!s.allowed(&rows[0].key, "h"));
+        assert!(trust::trust_of(&s, &rows[0].key, Some("h")).0.is_some());
     }
 
     /// A skill folder moved or deleted outside Writer leaves its entry in the keychain: it is
@@ -513,12 +520,12 @@ mod tests {
         s.allow(&with).unwrap();
         s.allow(&without).unwrap();
         s.set_access("JIRA_TOKEN", agent, false).unwrap();
-        assert!(!s.allowed(&with.key, "h"));
-        assert!(s.allowed(&without.key, "h"));
+        assert!(trust::trust_of(&s, &with.key, Some("h")).0.is_some());
+        assert!(trust::trust_of(&s, &without.key, Some("h")).0.is_none());
         // deleting the secret drops them too
         s.set_access("JIRA_TOKEN", agent, true).unwrap();
         s.allow(&with).unwrap();
         s.user_delete("JIRA_TOKEN").unwrap();
-        assert!(!s.allowed(&with.key, "h"));
+        assert!(trust::trust_of(&s, &with.key, Some("h")).0.is_some());
     }
 }

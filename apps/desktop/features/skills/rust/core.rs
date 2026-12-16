@@ -1230,7 +1230,9 @@ mod tests {
         assert!(reviews
             .consume(&root, "aaaa1111", Some("c1"), now)
             .is_some());
-        assert!(!allow.allowed(&key, "hash-1"));
+        assert!(super::super::trust::trust_of(&allow, &key, Some("hash-1"))
+            .0
+            .is_some());
         // confirmed: remembered, and the dialog said the skill uses the network
         let yes = dialog(true);
         let id = run("bbbb2222");
@@ -1239,7 +1241,9 @@ mod tests {
                 .unwrap()
                 .recorded
         );
-        assert!(allow.allowed(&key, "hash-1"));
+        assert!(super::super::trust::trust_of(&allow, &key, Some("hash-1"))
+            .0
+            .is_none());
         let said = yes.1.lock().unwrap()[0].clone();
         assert!(said.contains("network"), "{said}");
         assert!(
