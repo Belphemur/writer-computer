@@ -91,62 +91,76 @@ pub struct SizedChange {
 
 /// The skill-wide total-size and file-count limits (the store's `MAX_TOTAL_BYTES` and the staging
 /// walk's `MAX_HASHED_FILES`) applied to `changes` on top of a skill that holds `start_count`
-/// files of `start_total` bytes: the changes that keep it within them and the refusals (path, why)
-/// of those that do not. Only a kept change is credited (a deletion or shrink that is refused or
-/// never applied is never counted), and a refusal names the same limit as the planning pass. One
-/// account for both planning (`skill_changes`, from the staged baseline) and copy-back's last
-/// check (from the real folder as it is now).
+/// files of `start_total` bytes: the changes that keep it within them, in their order, and the
+/// refusals (path, why) of those that do not. A deletion or shrink is never refused, so all of
+/// them are credited first and a growth is judged after them, in order (deleting `z.md` makes
+/// room for creating `a.md`). A refusal names the same limit as the planning pass. One account for
+/// both planning (`skill_changes`, from the staged baseline) and copy-back's last check (from the
+/// real folder as it is now, [`counted_now`]), which count the same files.
 pub fn within_skill_limits(
     start_count: usize,
     start_total: usize,
     changes: Vec<SizedChange>,
 ) -> (Vec<SizedChange>, Vec<(String, String)>) {
     use super::writeback::Kind;
+    let frees = |c: &SizedChange| {
+        c.kind == Kind::Deleted || (c.kind == Kind::Modified && c.after <= c.before)
+    };
     let (mut count, mut total) = (start_count, start_total);
+    for c in changes.iter().filter(|c| frees(c)) {
+        total = total.saturating_sub(c.before).saturating_add(c.after);
+        if c.kind == Kind::Deleted {
+            count = count.saturating_sub(1);
+        }
+    }
     let (mut kept, mut refused) = (Vec::new(), Vec::new());
     for change in changes {
-        let SizedChange {
-            path,
-            kind,
-            before: was,
-            after: is,
-        } = change;
-        if kind != Kind::Deleted {
-            if is > was && total + is - was > crate::skills_store::MAX_TOTAL_BYTES {
-                refused.push((
-                    path,
-                    format!(
-                        "the skill would be over {} MiB",
-                        crate::skills_store::MAX_TOTAL_BYTES / (1024 * 1024)
-                    ),
-                ));
-                continue;
-            }
-            if kind == Kind::Created && count + 1 > crate::skills_run::MAX_HASHED_FILES {
-                refused.push((
-                    path,
-                    format!(
-                        "the skill would have more than {} files",
-                        crate::skills_run::MAX_HASHED_FILES
-                    ),
-                ));
-                continue;
-            }
+        if frees(&change) {
+            kept.push(change);
+            continue;
         }
-        total = total + is - was;
-        count = match kind {
-            Kind::Created => count + 1,
-            Kind::Deleted => count.saturating_sub(1),
-            Kind::Modified => count,
-        };
-        kept.push(SizedChange {
-            path,
-            kind,
-            before: was,
-            after: is,
-        });
+        let grown = total
+            .saturating_sub(change.before)
+            .saturating_add(change.after);
+        if grown > crate::skills_store::MAX_TOTAL_BYTES {
+            refused.push((
+                change.path,
+                format!(
+                    "the skill would be over {} MiB",
+                    crate::skills_store::MAX_TOTAL_BYTES / (1024 * 1024)
+                ),
+            ));
+            continue;
+        }
+        if change.kind == Kind::Created && count + 1 > crate::skills_run::MAX_HASHED_FILES {
+            refused.push((
+                change.path,
+                format!(
+                    "the skill would have more than {} files",
+                    crate::skills_run::MAX_HASHED_FILES
+                ),
+            ));
+            continue;
+        }
+        total = grown;
+        if change.kind == Kind::Created {
+            count += 1;
+        }
+        kept.push(change);
     }
     (kept, refused)
+}
+
+/// The count and total size of the files of the real skill folder `dir` as it is now that the
+/// skill-wide limits count (`skills_run::counted_files`, the staging walk's own set): `None` when
+/// the folder cannot be walked (gone, a link, over the walk's caps).
+pub fn counted_now(dir: &Path) -> Option<(usize, usize)> {
+    let files = crate::skills_run::counted_files(dir).ok()?;
+    let mut total = 0usize;
+    for f in &files {
+        total = total.saturating_add(fs::symlink_metadata(f).ok()?.len() as usize);
+    }
+    Some((files.len(), total))
 }
 
 /// [`SkillChanges`] of the taken folder `dir` against its baseline. `view` is the skill's vault
@@ -284,14 +298,22 @@ pub fn real_view(root: &Path, view: &str) -> String {
 pub struct LinkedSkills(Vec<String>);
 
 impl LinkedSkills {
-    /// Looked for at the vault's root and in each of its projects, archived ones too (`root`
-    /// canonical). The walk covers every project, archived ones included, with its own folder and
-    /// project bounds far above the UI walk's; only a vault whose folders or projects exceed that
-    /// bound refuses the run: hiding nothing is no answer.
+    /// Looked for at the vault's root and in each project the walk lists, archived ones too
+    /// (`root` canonical), by the walk's own rules (`project::list_complete`: its folder and
+    /// project bounds far above the UI walk's; a folder it cannot read, or deeper than its depth,
+    /// is not looked in). A vault past those bounds refuses every Python run (the error says why,
+    /// [`run_refused`] is what a run says): hiding part of them is no answer. Skipping a folder
+    /// the walk cannot read or one past its depth is not that: the skills scan lists projects by
+    /// the same walk (`features/skills/rust/core.rs`), so no skill Writer lists or runs is there.
+    /// A skills folder that cannot be read, or an entry of it, refuses the same way (one that is
+    /// not there, or is no folder, is nothing to hide).
     pub fn of(root: &Path) -> Result<LinkedSkills, String> {
         let root = &fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        let projects = crate::agent::project::list_complete(root, true)
-            .map_err(|_| "the vault's projects could not be listed".to_string())?;
+        let projects = crate::agent::project::list_complete(root, true).map_err(|e| {
+            format!("Writer could not look through all of it for linked skill folders ({e})")
+        })?;
+        let unreadable =
+            |at: &str| format!("Writer could not read {at} to look for linked skill folders");
         let mut out = Vec::new();
         for base in std::iter::once(String::new()).chain(projects.into_iter().map(|p| p.info.path))
         {
@@ -302,10 +324,21 @@ impl LinkedSkills {
                     format!("{}/{skills}", base.trim_matches('/'))
                 };
                 out.extend(crate::skills_store::real_dir_in(root, &at));
-                let Ok(entries) = fs::read_dir(root.join(&at)) else {
-                    continue;
+                // no skills folder there is nothing to hide; one that cannot be read is not
+                let entries = match fs::read_dir(root.join(&at)) {
+                    Ok(entries) => entries,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        continue
+                    }
+                    Err(_) => return Err(unreadable(&at)),
                 };
-                for e in entries.flatten() {
+                for e in entries {
+                    let e = e.map_err(|_| unreadable(&at))?;
                     if let Some(name) = e.file_name().to_str() {
                         out.extend(crate::skills_store::real_dir_in(
                             root,
@@ -340,19 +373,18 @@ impl LinkedSkills {
     pub fn hides_except(&self, rel: &str, own: Option<&str>) -> bool {
         let rel = rel.trim_matches('/').to_lowercase();
         let own = own.map(|o| o.trim_matches('/').to_lowercase());
-        self.0.iter().any(|d| {
-            let inside = rel
-                .strip_prefix(d.as_str())
-                .is_some_and(|r| r.is_empty() || r.starts_with('/'));
-            if !inside {
-                return false;
-            }
-            !own.as_deref().is_some_and(|o| {
-                o.strip_prefix(d.as_str())
-                    .is_some_and(|r| r.is_empty() || r.starts_with('/'))
-            })
-        })
+        self.0
+            .iter()
+            .any(|d| within(&rel, d) && !own.as_deref().is_some_and(|o| within(o, d)))
     }
+}
+
+use crate::archive::within;
+
+/// The one text of a run refused because [`LinkedSkills::of`] could not look through the vault
+/// (`why`, its error): what the agent reads, before anything runs.
+pub fn run_refused(why: &str) -> String {
+    format!("Python can't run in this vault: {why}. Nothing ran; tell the user, a retry fails the same way.")
 }
 
 /// Why a skill's data file is not written: over a skill file's limit (the store's).
@@ -366,6 +398,104 @@ pub fn over_file_limit() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn change(
+        path: &str,
+        kind: super::super::writeback::Kind,
+        before: usize,
+        after: usize,
+    ) -> SizedChange {
+        SizedChange {
+            path: path.into(),
+            kind,
+            before,
+            after,
+        }
+    }
+
+    /// The limits do not depend on the order of the changes: at the file cap, or at the size
+    /// cap, a deletion sorted after a creation still makes room for it.
+    #[test]
+    fn a_deletion_makes_room_for_a_creation_sorted_before_it() {
+        use super::super::writeback::Kind;
+        let cap = crate::skills_run::MAX_HASHED_FILES;
+        let max = crate::skills_store::MAX_TOTAL_BYTES;
+        let (kept, refused) = within_skill_limits(
+            cap,
+            1000,
+            vec![
+                change("references/a.md", Kind::Created, 0, 10),
+                change("references/z.md", Kind::Deleted, 10, 0),
+            ],
+        );
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].path, "references/a.md", "kept in their order");
+        let (kept, refused) = within_skill_limits(
+            10,
+            max,
+            vec![
+                change("references/a.md", Kind::Modified, 10, 500),
+                change("references/z.md", Kind::Modified, 600, 100),
+            ],
+        );
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(kept.len(), 2);
+        // and a growth past what was freed is still refused
+        let (kept, refused) = within_skill_limits(
+            cap,
+            1000,
+            vec![
+                change("references/a.md", Kind::Created, 0, 10),
+                change("references/b.md", Kind::Created, 0, 10),
+                change("references/z.md", Kind::Deleted, 10, 0),
+            ],
+        );
+        assert_eq!(kept.len(), 2);
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].0, "references/b.md");
+    }
+
+    /// A skills folder that cannot be read refuses: a link in it could not be looked at. None
+    /// there is nothing to hide.
+    #[test]
+    fn a_skills_folder_that_cannot_be_read_refuses() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root reads any folder
+        }
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        assert!(LinkedSkills::of(&root).is_ok(), "no skills folder");
+        let skills = root.join(".agents/skills");
+        fs::create_dir_all(&skills).unwrap();
+        fs::set_permissions(&skills, fs::Permissions::from_mode(0o000)).unwrap();
+        let got = LinkedSkills::of(&root);
+        fs::set_permissions(&skills, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = got.unwrap_err();
+        assert!(err.contains("could not read .agents/skills"), "{err}");
+        assert!(
+            run_refused(&err).ends_with("Nothing ran; tell the user, a retry fails the same way.")
+        );
+    }
+
+    /// A file that shrank between the two reads (its `before` larger than the total counted)
+    /// never underflows the account.
+    #[test]
+    fn a_shrink_larger_than_the_counted_total_does_not_underflow() {
+        use super::super::writeback::Kind;
+        let (kept, refused) = within_skill_limits(
+            1,
+            5,
+            vec![
+                change("references/x.md", Kind::Modified, 50, 10),
+                change("references/y.md", Kind::Created, 0, 10),
+            ],
+        );
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(kept.len(), 2);
+    }
 
     /// A skill whose folder is deleted, replaced or loses its `SKILL.md` during the run gets none of
     /// its data changes; through a link to the real folder (a linked `.agents/skills`) it is the

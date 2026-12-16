@@ -420,7 +420,7 @@ pub(crate) async fn run_checked(
                                 if !leaves_room(
                                     budget.left(),
                                     false,
-                                    app_run::may_install(&approved.code),
+                                    app_run::may_install(&approved.code, ""),
                                 ) {
                                     let skill = run.skill.clone();
                                     let (host, root, project) =
@@ -479,7 +479,7 @@ pub(crate) async fn run_checked(
                     && !leaves_room(
                         budget.left(),
                         may_ask_keep(&approved),
-                        app_run::may_install(&approved.code),
+                        app_run::may_install(&approved.code, ""),
                     )
                 {
                     let (host, root, project, run) =
@@ -1133,11 +1133,12 @@ pub(crate) mod tests {
         #[test]
         fn a_script_with_inline_dependencies_needs_the_install_allowance() {
             let inline = "# /// script\n# dependencies = [\"requests\"]\n# ///\nprint(1)\n";
-            assert!(app_run::may_install(inline));
-            assert!(!app_run::may_install("print(1)\n"));
-            // an unreadable inline block counts as dependencies (the conservative side)
-            assert!(app_run::may_install(
-                "# /// script\n# dependencies = [\n# ///\nprint(1)\n"
+            assert!(app_run::may_install(inline, ""));
+            assert!(!app_run::may_install("print(1)\n", ""));
+            // an unreadable inline block fails the run before any install: none is counted
+            assert!(!app_run::may_install(
+                "# /// script\n# dependencies = [\n# ///\nprint(1)\n",
+                ""
             ));
             let install = crate::pysandbox::Limits::default().install_timeout;
             let run = app_run::worst_case(SKILL_RUN_TIMEOUT, false);
@@ -1234,6 +1235,29 @@ pub(crate) mod tests {
             assert_eq!(
                 call.join().unwrap(),
                 KeepData::Discarded(crate::features::skills::keep::CHAT_ENDED.into())
+            );
+        }
+
+        /// A Keep recorded in the instant before a Stop released the wait: the run still keeps
+        /// nothing, and its text does not claim the stop came before an answer.
+        #[test]
+        fn a_stop_after_a_keep_answer_says_the_turn_was_stopped_not_before_an_answer() {
+            use crate::pysandbox::secrets::KeepData;
+            let (_d, h) = fixture(30_000);
+            let call = keep_in_thread(&h, keep_ask(&h, false));
+            let id = waiting_id(&h);
+            answer(
+                &h,
+                &id,
+                true,
+                CardAnswer::Said {
+                    text: crate::ipc::STOPPED_TEXT.into(),
+                    ok: false,
+                },
+            );
+            assert_eq!(
+                call.join().unwrap(),
+                KeepData::Discarded(crate::features::skills::keep::STOPPED_AFTER_ANSWER.into())
             );
         }
 

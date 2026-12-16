@@ -91,8 +91,9 @@ pub fn is_archived(rel: &str, folder: Option<&str>) -> bool {
     folder.is_some_and(|f| within(rel, f))
 }
 
-/// `rel` is `folder` or inside it. The one definition of "inside a folder" for archives
-/// (`agent::project` uses it too).
+/// `rel` is `folder` or inside it. The one definition of "inside a folder" for vault paths:
+/// archives, `agent::project`, the linked skill folders (`pysandbox::skill::LinkedSkills`) and a
+/// skill run's own folder (the skills feature's `files=` rule).
 pub fn within(rel: &str, folder: &str) -> bool {
     rel == folder || rel.strip_prefix(folder).is_some_and(|r| r.starts_with('/'))
 }

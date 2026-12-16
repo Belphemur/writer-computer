@@ -38,12 +38,22 @@ pub struct SkillWriteBack {
     pub dir: PathBuf,
     pub changes: super::skill::SkillChanges,
     pub start: MetaTree,
-    /// The real skill folder's identity as the run began: the copy-back checks it again right
-    /// before writing any data change (`skill::still_there`).
+    /// The real skill folder's identity as the run began: the copy-back checks it again, at `view`
+    /// and at `real`, right before writing any data change (`writeback::RunningSkill::still_there`).
     pub identity: Option<super::skill::SkillIdentity>,
 }
 
 impl SkillWriteBack {
+    /// The skill as the copy-back's last checks see it (its vault path, its real folder, its
+    /// identity): one shape for the checks before the keep card, after a yes and before each write.
+    pub fn running(&self) -> writeback::RunningSkill<'_> {
+        writeback::RunningSkill {
+            view: &self.view,
+            own: &self.real,
+            identity: self.identity.as_ref(),
+        }
+    }
+
     /// The two vault folders this run may write: the skill's `references/` and `assets/`.
     fn open(&self) -> Vec<String> {
         crate::skills_run::WRITABLE_DATA
@@ -392,11 +402,7 @@ impl Active {
             leaks,
             &open,
             linked,
-            skill.map(|s| writeback::RunningSkill {
-                view: &s.view,
-                own: &s.real,
-                identity: s.identity.as_ref(),
-            }),
+            skill.map(SkillWriteBack::running),
         );
         (report, at_view)
     }

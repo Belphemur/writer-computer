@@ -224,6 +224,33 @@ mod fake {
             .contains("(no output)"));
     }
 
+    /// A vault past the project walk's bounds refuses every Python run, a plain `run_python`
+    /// too, before anything is wrapped, with a text that says what happened and that nothing ran.
+    #[test]
+    fn a_vault_past_the_project_walks_bounds_refuses_a_plain_run() {
+        let rig = Rig::new();
+        for i in 0..=crate::agent::project::LINKED_MAX_PROJECTS {
+            let p = rig.vault.join(format!("P{i}"));
+            fs::create_dir_all(&p).unwrap();
+            fs::write(
+                p.join("project.md"),
+                format!("---\ncopilot-project-id: p{i}\ncopilot-project-name: P{i}\n---\n"),
+            )
+            .unwrap();
+        }
+        let (sb, find) = (Recording::default(), python_only(&rig));
+        let ctx = rig.context(&sb, &find, Settings::default());
+        let e = run(&ctx, &request("echo ran")).unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "Python can't run in this vault: Writer could not look through all of it for linked skill folders (project discovery stopped at its bounds: over 200000 folders, or 10000 or more projects; dot folders and node_modules are skipped). Nothing ran; tell the user, a retry fails the same way."
+        );
+        assert!(
+            sb.policies.lock().unwrap().is_empty(),
+            "nothing was wrapped"
+        );
+    }
+
     #[test]
     fn the_interpreter_gets_the_script_and_then_the_arguments_and_the_code_is_untouched() {
         let rig = Rig::new();

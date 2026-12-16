@@ -63,6 +63,8 @@ pub const SAID_NO: &str = "the user chose not to keep them; don't retry";
 pub const NO_ANSWER: &str = "nobody answered in time; ask the user before running it again";
 pub const CHAT_ENDED: &str = "the chat ended before an answer; don't retry";
 pub const STOPPED: &str = "the turn was stopped before an answer; don't retry";
+pub const STOPPED_AFTER_ANSWER: &str =
+    "the turn was stopped; the changes were not kept; don't retry";
 
 /// The card: the changed files by their path in the skill, what happened to each and its size,
 /// the line, and the scopes the run card offers when a remembered approval let the run go.
@@ -177,9 +179,16 @@ pub(crate) async fn ask(
             let withdrawn = review::global().withdraw(&id);
             // a Stop is the user's last word on this run: the card is taken back (so pressing Keep
             // on a card that is still on screen mints nothing) and the changes are dropped, never
-            // applied by an answer that raced it
+            // applied by an answer that raced it; one answered in that instant is not "before an
+            // answer"
             if why == STOPPED {
-                return KeepData::Discarded(STOPPED.into());
+                return KeepData::Discarded(
+                    match withdrawn {
+                        review::Withdrawn::Answered => STOPPED_AFTER_ANSWER,
+                        _ => STOPPED,
+                    }
+                    .into(),
+                );
             }
             match withdrawn {
                 review::Withdrawn::Answered => spend(&root, &digest, &chat_id),

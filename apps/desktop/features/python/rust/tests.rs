@@ -2945,3 +2945,38 @@ mod secrets {
             .contains("Only the vault paths approved with ` rw` persist"));
     }
 }
+
+/// A `run_python` script whose only requirements are inline (PEP 723, no `dependencies`
+/// argument) still counts the install allowance in its worst case, like one with the argument.
+#[test]
+fn an_inline_only_script_needs_the_install_allowance() {
+    let install = crate::pysandbox::Limits::default().install_timeout;
+    let timeout = std::time::Duration::from_secs(30);
+    let req = |code: &str, dependencies: &str| crate::pysandbox::Request {
+        staged_skill: Vec::new(),
+        staged_entry: None,
+        skill_view: None,
+        code: code.into(),
+        dependencies: dependencies.into(),
+        files: Vec::new(),
+        args: Vec::new(),
+        staged_digest: None,
+        approved_folders: None,
+        approved_sockets: None,
+        allowed: Default::default(),
+        grants: Vec::new(),
+        timeout,
+        secrets: Vec::new(),
+        ignored_vault_lines: Vec::new(),
+    };
+    let inline = "# /// script\n# dependencies = [\"requests\"]\n# ///\nprint(1)\n";
+    assert_eq!(ipc::run_worst_case(&req(inline, "")), timeout + install);
+    assert_eq!(
+        ipc::run_worst_case(&req("print(1)\n", "requests")),
+        timeout + install
+    );
+    assert_eq!(ipc::run_worst_case(&req("print(1)\n", "")), timeout);
+    // a malformed block fails before any install
+    let malformed = "# /// script\n# dependencies = [\n# ///\nprint(1)\n";
+    assert_eq!(ipc::run_worst_case(&req(malformed, "")), timeout);
+}

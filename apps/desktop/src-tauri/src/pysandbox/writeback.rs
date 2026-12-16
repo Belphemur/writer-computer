@@ -955,6 +955,18 @@ pub struct RunningSkill<'a> {
     pub identity: Option<&'a super::skill::SkillIdentity>,
 }
 
+impl RunningSkill<'_> {
+    /// Is the skill still the folder its run began with (`skill::still_there`), both at its vault
+    /// path and at the real path its data is written to? A skills folder re-linked to a moved store
+    /// passes at the first only. Asked before the keep card, after a yes and right before each
+    /// write.
+    pub fn still_there(&self, root: &Path) -> bool {
+        [self.view, self.own]
+            .iter()
+            .all(|at| super::skill::still_there(root, at, self.identity))
+    }
+}
+
 /// [`finish`] where the protected vault folders `open` may be written too (a skill run's own
 /// `references/` and `assets/`): the one exception, judged and confined by the same steps.
 #[allow(clippy::too_many_arguments)] // the copy-back's flat context, one line each
@@ -1139,7 +1151,8 @@ struct Ready {
 /// confined at that moment, never a link, and is judged again on the file as it is then, after the
 /// Changes card has taken its pre-images: an edit made in between is a conflict, not overwritten.
 /// A skill run's data changes under `open` are held to the skill-wide limits on what can actually
-/// commit, and the skill's folder is checked again right before the first write.
+/// commit, and the skill's folder is checked again right before each write
+/// ([`RunningSkill::still_there`]: a path check that narrows the window, it does not close it).
 #[allow(clippy::too_many_arguments)] // the copy-back's flat context, one line each
 fn commit(
     root: &Path,
@@ -1264,10 +1277,8 @@ fn commit(
     }
     if let Some(sk) = skill {
         if ready.iter().any(|r| inside_open(&r.rel, open).is_some()) {
-            match baseline_of(&root.join(sk.own)) {
-                Ok(current) => {
-                    let start_count = current.files.len();
-                    let start_total: usize = current.files.values().map(|m| m.0 as usize).sum();
+            match super::skill::counted_now(&root.join(sk.own)) {
+                Some((start_count, start_total)) => {
                     let changes: Vec<super::skill::SizedChange> = ready
                         .iter()
                         .filter(|r| inside_open(&r.rel, open).is_some())
@@ -1284,8 +1295,8 @@ fn commit(
                     let kept: BTreeSet<String> = kept.into_iter().map(|c| c.path).collect();
                     ready.retain(|r| inside_open(&r.rel, open).is_none() || kept.contains(&r.rel));
                 }
-                Err(_) => {
-                    let why = if super::skill::still_there(root, sk.view, sk.identity) {
+                None => {
+                    let why = if sk.still_there(root) {
                         CHANGED_UNDER
                     } else {
                         SKILL_GONE
@@ -1304,10 +1315,9 @@ fn commit(
     }
     for r in ready {
         // right before the write: a skill's folder deleted, moved or replaced during the run
-        // gets none of its data changes
-        if inside_open(&r.rel, open).is_some()
-            && skill.is_some_and(|sk| !super::skill::still_there(root, sk.view, sk.identity))
-        {
+        // gets none of its data changes. A path check: it narrows the window, it does not close
+        // it (writing relative to the held folder is a TODOS.md item)
+        if inside_open(&r.rel, open).is_some() && skill.is_some_and(|sk| !sk.still_there(root)) {
             report.refused.push((r.rel, SKILL_GONE.into()));
             continue;
         }
@@ -1545,6 +1555,42 @@ mod tests {
         }
         // without the exception the same path is protected, as for every other run
         assert!(path_refusal(&v.root, ".agents/skills/s/references/t.md", &[], None).is_some());
+    }
+
+    /// A linked root that is an ancestor of the running skill's real folder but is another
+    /// skill's (`.agents/skills/other` to `Store/other`, the running `s` linked to
+    /// `Store/other/s`): only the running skill's own data is open; the other skill's files around
+    /// it, and another skill linked inside its data, stay refused.
+    #[cfg(unix)]
+    #[test]
+    fn an_ancestor_linked_root_of_another_skill_opens_only_the_running_skills_data() {
+        let v = vault();
+        fs::create_dir_all(v.root.join("Store/other/s/references/third")).unwrap();
+        fs::write(v.root.join("Store/other/SKILL.md"), "other").unwrap();
+        fs::write(v.root.join("Store/other/s/SKILL.md"), "s").unwrap();
+        fs::create_dir_all(v.root.join(".agents/skills")).unwrap();
+        std::os::unix::fs::symlink("../../Store/other", v.root.join(".agents/skills/other"))
+            .unwrap();
+        std::os::unix::fs::symlink("../../Store/other/s", v.root.join(".agents/skills/s")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../Store/other/s/references/third",
+            v.root.join(".agents/skills/third"),
+        )
+        .unwrap();
+        let own = Some("Store/other/s");
+        let open = vec!["Store/other/s/references".to_string()];
+        assert_eq!(
+            path_refusal(&v.root, "Store/other/s/references/t.md", &open, own),
+            None
+        );
+        for bad in [
+            "Store/other/SKILL.md",
+            "Store/other/notes.md",
+            "Store/other/s/SKILL.md",
+            "Store/other/s/references/third/SKILL.md",
+        ] {
+            assert!(path_refusal(&v.root, bad, &open, own).is_some(), "{bad}");
+        }
     }
 
     #[test]
@@ -1889,6 +1935,130 @@ mod tests {
             r.render()
         );
         assert!(r.refused.is_empty(), "{}", r.render());
+    }
+
+    /// Through a linked skills folder, the store moved (`Store/skills` to `Archive/skills`) and the
+    /// link pointed at its new place while the Changes card takes its pre-images: the vault path
+    /// still reaches the same folder, the real path the data is written to does not, so nothing is
+    /// written, the old store is not made again and the moved one gets no file. With a skill of the
+    /// same name made again at the old path (a sync), that new folder gets none of them either.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_store_moved_and_relinked_during_will_write_keeps_no_data_change() {
+        for remade in [false, true] {
+            linked_store_moved_and_relinked(remade);
+        }
+    }
+
+    #[cfg(unix)]
+    fn linked_store_moved_and_relinked(remade: bool) {
+        use super::super::skill::{real_identity, real_view, LinkedSkills};
+        let v = vault();
+        fs::create_dir_all(v.root.join("Store/skills/s/references")).unwrap();
+        fs::write(v.root.join("Store/skills/s/SKILL.md"), "skill").unwrap();
+        fs::create_dir_all(v.root.join(".agents")).unwrap();
+        std::os::unix::fs::symlink("../Store/skills", v.root.join(".agents/skills")).unwrap();
+        let view = ".agents/skills/s";
+        let real = real_view(&v.root, view);
+        let open = vec![format!("{real}/references")];
+        let id = real_identity(&v.root.join(view)).unwrap();
+        let (layer, b, _) = layer_of(&v, &[("Store/skills/s/references/old.md", "o")]);
+        fs::write(layer.join("Store/skills/s/references/new.md"), "new").unwrap();
+        let source = |rel: &str| (layer.clone(), rel.to_string());
+        let relink = |_: &[String]| {
+            fs::create_dir_all(v.root.join("Archive")).unwrap();
+            fs::rename(v.root.join("Store/skills"), v.root.join("Archive/skills")).unwrap();
+            fs::remove_file(v.root.join(".agents/skills")).unwrap();
+            std::os::unix::fs::symlink("../Archive/skills", v.root.join(".agents/skills")).unwrap();
+            if remade {
+                fs::create_dir_all(v.root.join("Store/skills/s/references")).unwrap();
+                fs::write(v.root.join("Store/skills/s/SKILL.md"), "other").unwrap();
+            }
+            Vec::new()
+        };
+        let r = finish_open(
+            &v.root,
+            &source,
+            &[dir("Store/skills/s/references")],
+            tree_changes(&layer, &b).unwrap(),
+            &|_| None,
+            &relink,
+            &|_| false,
+            &open,
+            &LinkedSkills::of(&v.root).unwrap(),
+            Some(RunningSkill {
+                view,
+                own: &real,
+                identity: Some(&id),
+            }),
+        );
+        assert!(r.written.is_empty(), "{}", r.render());
+        assert!(
+            r.refused
+                .iter()
+                .any(|(p, why)| p == "Store/skills/s/references/new.md" && why == SKILL_GONE),
+            "{}",
+            r.render()
+        );
+        assert_eq!(
+            v.root.join("Store/skills/s").exists(),
+            remade,
+            "{}",
+            r.render()
+        );
+        assert!(
+            !v.root.join("Store/skills/s/references/new.md").exists(),
+            "{}",
+            r.render()
+        );
+        assert!(
+            !v.root.join("Archive/skills/s/references/new.md").exists(),
+            "{}",
+            r.render()
+        );
+    }
+
+    /// The copy-back's skill-wide limits count the files the staging walk counts: a skill cloned
+    /// with a `.git/` of 300 files and 2 MiB (left out of every run) still gets a kept creation.
+    #[cfg(unix)]
+    #[test]
+    fn a_skills_left_out_files_do_not_count_against_its_limits_at_commit() {
+        use super::super::skill::{real_identity, LinkedSkills};
+        let v = vault();
+        let s = v.root.join(".agents/skills/s");
+        fs::create_dir_all(s.join("references")).unwrap();
+        fs::create_dir_all(s.join(".git/objects")).unwrap();
+        fs::write(s.join("SKILL.md"), "skill").unwrap();
+        let blob = vec![b'x'; 7 * 1024];
+        for i in 0..300 {
+            fs::write(s.join(format!(".git/objects/{i}")), &blob).unwrap();
+        }
+        let open = vec![".agents/skills/s/references".to_string()];
+        let id = real_identity(&s).unwrap();
+        let (layer, b, _) = layer_of(&v, &[(".agents/skills/s/references/old.md", "o")]);
+        fs::write(layer.join(".agents/skills/s/references/new.md"), "new").unwrap();
+        let source = |rel: &str| (layer.clone(), rel.to_string());
+        let r = finish_open(
+            &v.root,
+            &source,
+            &[dir(".agents/skills/s/references")],
+            tree_changes(&layer, &b).unwrap(),
+            &|_| None,
+            &|_| Vec::new(),
+            &|_| false,
+            &open,
+            &LinkedSkills::of(&v.root).unwrap(),
+            Some(RunningSkill {
+                view: ".agents/skills/s",
+                own: ".agents/skills/s",
+                identity: Some(&id),
+            }),
+        );
+        assert!(r.refused.is_empty(), "{}", r.render());
+        assert_eq!(
+            fs::read_to_string(s.join("references/new.md")).unwrap(),
+            "new"
+        );
     }
 
     /// A sync that removes the skill folder during `will_write` gets none of the approved data
