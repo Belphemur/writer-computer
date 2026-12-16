@@ -285,8 +285,9 @@ pub struct LinkedSkills(Vec<String>);
 
 impl LinkedSkills {
     /// Looked for at the vault's root and in each of its projects, archived ones too (`root`
-    /// canonical). A vault whose projects cannot be listed whole refuses the run: hiding nothing is
-    /// no answer.
+    /// canonical). The walk covers every project, archived ones included, with its own folder and
+    /// project bounds far above the UI walk's; only a vault whose folders or projects exceed that
+    /// bound refuses the run: hiding nothing is no answer.
     pub fn of(root: &Path) -> Result<LinkedSkills, String> {
         let root = &fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let projects = crate::agent::project::list_complete(root, true)

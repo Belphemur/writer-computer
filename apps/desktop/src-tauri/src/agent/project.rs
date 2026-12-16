@@ -87,10 +87,19 @@ fn valid_color(name: &str) -> bool {
 const MAX_PROJECT_MD_BYTES: u64 = 256 * 1024;
 const MAX_NAME_CHARS: usize = 100;
 
-/// Bounds of the folder walk behind [`list`].
+/// Bounds of the folder walk behind [`list`] (the project UI's walk): a cheap walk of the
+/// visible folders, so a huge vault still lists quickly. A walk cut short is logged and returned
+/// as far as it got.
 const MAX_DEPTH: usize = 10;
 const MAX_DIRS: usize = 20_000;
 pub(crate) const MAX_PROJECTS: usize = 500;
+
+/// Bounds of the folder walk behind [`list_complete`] (the linked-skills rule, which must cover
+/// every project): deliberately far above the UI walk's, since parsing a few thousand
+/// `project.md` files is cheap. They stay cost bounds, not UI ones: a walk that hits them still
+/// refuses (hiding nothing is no answer), but no realistic vault does.
+const LINKED_MAX_DIRS: usize = 200_000;
+const LINKED_MAX_PROJECTS: usize = 10_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectError {
@@ -584,32 +593,40 @@ pub fn read(root: &Path, rel: &str) -> Res<ProjectDetail> {
 /// Every project under `root`, found by a bounded walk of the visible folders (dot folders and
 /// `node_modules` are skipped like the index does; symlinks are not followed). Copilot's own
 /// `copilot/projects/*` are ordinary folders and are found too. Sorted by last use, then name.
-/// A walk cut short at its bounds is logged and returned as far as it got; [`list_complete`]
-/// refuses one instead.
+/// The walk is cheap for the project UI: a walk cut short at its bounds is logged and returned as
+/// far as it got. [`list_complete`] needs every project and so walks with its own much larger
+/// bounds (`LINKED_MAX_DIRS`/`LINKED_MAX_PROJECTS`) and refuses one cut short instead.
 pub fn list(root: &Path, include_archived: bool) -> Res<Vec<ProjectDetail>> {
     let (out, truncated) = list_within(root, include_archived, MAX_DIRS, MAX_PROJECTS)?;
     if truncated {
-        log::warn!("{}", bounds_message());
+        log::warn!("{}", bounds_message(MAX_DIRS, MAX_PROJECTS));
     }
     Ok(out)
 }
 
 /// [`list`] that refuses a walk cut short at its bounds: for a caller that must cover every
-/// project (the sandbox's linked-skills rule).
+/// project (the sandbox's linked-skills rule). Its bounds are deliberately far above [`list`]'s
+/// UI bounds (`LINKED_MAX_DIRS`/`LINKED_MAX_PROJECTS`): the rule needs every project, and a
+/// vault the walk still cannot cover refuses rather than hiding nothing.
 pub fn list_complete(root: &Path, include_archived: bool) -> Res<Vec<ProjectDetail>> {
-    let (out, truncated) = list_within(root, include_archived, MAX_DIRS, MAX_PROJECTS)?;
+    let (out, truncated) =
+        list_within(root, include_archived, LINKED_MAX_DIRS, LINKED_MAX_PROJECTS)?;
     if truncated {
-        return Err(ProjectError::Invalid(bounds_message()));
+        return Err(ProjectError::Invalid(bounds_message(
+            LINKED_MAX_DIRS,
+            LINKED_MAX_PROJECTS,
+        )));
     }
     Ok(out)
 }
 
-fn bounds_message() -> String {
-    format!("project discovery stopped at its bounds ({MAX_DIRS} folders, {MAX_PROJECTS} projects)")
+fn bounds_message(max_dirs: usize, max_projects: usize) -> String {
+    format!("project discovery stopped at its bounds ({max_dirs} folders, {max_projects} projects)")
 }
 
 /// The one bounded walk behind [`list`] and [`list_complete`]: the projects found and whether
-/// the walk stopped before covering the vault.
+/// the walk stopped before covering the vault. The caller passes the bounds its purpose needs:
+/// `list`'s UI bounds or `list_complete`'s much larger linked-skills bounds.
 fn list_within(
     root: &Path,
     include_archived: bool,
@@ -2027,6 +2044,30 @@ custom: value\n---\nfree notes\n";
         let (found, cut) = list_within(&root, false, MAX_DIRS, 1).unwrap();
         assert!(cut);
         assert_eq!(found.len(), 1);
+        // the message names the bounds the walk was given, not another pair
+        assert_eq!(
+            bounds_message(2, 3),
+            "project discovery stopped at its bounds (2 folders, 3 projects)"
+        );
+    }
+
+    /// A vault with more projects than the UI walk covers: `list` stops at its own project bound
+    /// and returns that many, while `list_complete` (the linked-skills walk, with far larger
+    /// bounds) returns every project.
+    #[test]
+    fn list_complete_returns_every_project_past_the_ui_walks_bound() {
+        let (_d, root) = vault();
+        for i in 0..=MAX_PROJECTS {
+            let dir = root.join(format!("p{i:03}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(PROJECT_FILE),
+                format!("---\n{KEY_ID}: p-{i}\n{KEY_NAME}: P{i}\n---\n"),
+            )
+            .unwrap();
+        }
+        assert_eq!(list(&root, false).unwrap().len(), MAX_PROJECTS);
+        assert_eq!(list_complete(&root, false).unwrap().len(), MAX_PROJECTS + 1);
     }
 
     #[test]

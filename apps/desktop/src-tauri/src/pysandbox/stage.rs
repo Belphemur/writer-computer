@@ -1424,11 +1424,11 @@ mod tests {
     }
 
     /// An archived project is a project of the vault for linked skills too: the real folders its
-    /// linked skills folder reaches are protected like a live project's, and a project walk cut
-    /// short at its bounds refuses the run rather than leaving projects unprotected.
+    /// linked skills folder reaches are protected like a live project's, and projects beyond the
+    /// project UI walk's bound are all covered: every linked real folder of theirs is hidden.
     #[cfg(unix)]
     #[test]
-    fn linked_skills_cover_archived_projects_and_refuse_a_walk_cut_short() {
+    fn linked_skills_cover_archived_projects_and_projects_past_the_ui_bound() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().canonicalize().unwrap();
         fs::create_dir_all(root.join("Archive/Projects/P/.agents")).unwrap();
@@ -1448,22 +1448,31 @@ mod tests {
         for real in ["ArchiveStore/skills", "ArchiveStore/skills/other"] {
             assert!(linked.hides(real), "{real}");
         }
-        // more projects than the bounded walk covers: the run is refused
+        // more projects than the UI walk covers: the linked-skills walk has its own bounds above
+        // the UI's, finds every project and hides every linked real folder of theirs
         let many = tempfile::tempdir().unwrap();
         let many = many.path().canonicalize().unwrap();
         for i in 0..=crate::agent::project::MAX_PROJECTS {
             let dir = many.join(format!("p{i:03}"));
-            fs::create_dir_all(&dir).unwrap();
+            fs::create_dir_all(dir.join(".agents")).unwrap();
             fs::write(
                 dir.join("project.md"),
                 format!("---\ncopilot-project-id: p-{i}\ncopilot-project-name: P{i}\n---\n"),
             )
             .unwrap();
+            let skills = many.join(format!("store{i}/skills"));
+            fs::create_dir_all(&skills).unwrap();
+            std::os::unix::fs::symlink(
+                format!("../../store{i}/skills"),
+                dir.join(".agents/skills"),
+            )
+            .unwrap();
         }
-        assert_eq!(
-            super::super::skill::LinkedSkills::of(&many).unwrap_err(),
-            "the vault's projects could not be listed"
-        );
+        let linked = super::super::skill::LinkedSkills::of(&many).unwrap();
+        for i in 0..=crate::agent::project::MAX_PROJECTS {
+            let real = format!("store{i}/skills");
+            assert!(linked.hides(&real), "{real}");
+        }
     }
 
     /// The one rule of a skill's real folder: every `real_dir` the skills scan finds (the layout of
