@@ -210,7 +210,7 @@ describe("libraries", () => {
     const text = readFileSync(resolve(DESKTOP, "../../pnpm-workspace.yaml"), "utf8");
     for (const [name, version] of [
       ["@react-sigma/core", "6.0.0"],
-      ["sigma", "4.0.6"],
+      ["sigma", "4.1.1"],
       ["graphology", "0.26.0"],
       ["graphology-layout-forceatlas2", "0.10.1"],
     ] as const) {
