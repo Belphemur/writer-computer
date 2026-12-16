@@ -213,7 +213,7 @@ export function PropertiesPanel({ filePath }: PropertiesPanelProps) {
       </div>
 
       {!collapsed && (
-        <div id={bodyId} className="mt-1 max-h-[40vh] overflow-y-auto pr-1">
+        <div id={bodyId} className="mt-1 max-h-[40vh] overflow-x-clip overflow-y-auto pr-1">
           {!parsed.ok && (
             <p role="alert" className="pb-1 text-[12px] leading-[1.4] text-[var(--text-muted)]">
               {parsed.message}
