@@ -13,6 +13,7 @@
 - Tabs: a note that fails to open no longer takes something else with it. Opening from the new-tab page brings that page back, a tab you have already moved on in is left alone, and a failed Navigate back or forward does not revive old jumps. A link to a PDF page that is open in a hidden tab shows that page when the tab is shown. A click that lands on a pinned tab can be undone with Navigate back.
 - Agent pane: opening a saved chat no longer drops an empty tab that is still waiting for its branch summary.
 - Agent projects: a folder, tag or property source now shows the agent its most recently changed files first, each with its date, and lists every kind of file the vault shows (bases, PDFs, drawings, images, code), not only notes. Tag and property sources now reach the chat itself, as the project's "Preview manifest" already showed them; a note source finds its note by exact name; files hidden by `.gitignore` are left out; a linked folder says it is not followed. The list is built once when the chat starts.
+- Agent pane: a question whose options have a preview no longer jumps under the pointer. The preview follows the option you pick (or move to with the keyboard), not the one the pointer is over, its box keeps one size, and a caption says which option it belongs to.
 
 ## 0.16.0 - 2026-12-15
 
