@@ -1529,6 +1529,56 @@ fn a_copy_back_path_over_the_pre_image_budget_is_reported_so_it_is_not_written()
 }
 
 #[test]
+fn a_skill_runs_copy_back_of_its_own_data_lands_in_the_changes_card_and_undo_restores_it() {
+    // ADR 2026-12-12 addendum, decided with the maintainer: a skill run's change of its own
+    // references/ and assets/ is recorded like any copy-back, under .agents/skills
+    let (_d, root) = vault();
+    let store = ChangeStore::default();
+    let refs = root.join(".agents/skills/s/references");
+    std::fs::create_dir_all(&refs).unwrap();
+    std::fs::create_dir_all(root.join(".agents/skills/s/assets")).unwrap();
+    std::fs::write(refs.join("t.md"), "a\n").unwrap();
+    let left = store.capture_paths(
+        CHAT,
+        &root,
+        &[
+            ".agents/skills/s/references/t.md".into(),
+            ".agents/skills/s/assets/new.txt".into(),
+        ],
+        None,
+    );
+    assert!(left.is_empty(), "both are kept for Undo: {left:?}");
+    std::fs::write(refs.join("t.md"), "a\nb\n").unwrap();
+    std::fs::write(root.join(".agents/skills/s/assets/new.txt"), "n").unwrap();
+    let s = finish(&store).unwrap();
+    assert_eq!(
+        file(&s, ".agents/skills/s/references/t.md").status,
+        ChangeStatus::Modified
+    );
+    assert_eq!(
+        file(&s, ".agents/skills/s/assets/new.txt").status,
+        ChangeStatus::Added
+    );
+    let out = store
+        .revert(
+            CHAT,
+            &s.turn_id,
+            &root,
+            &[
+                ".agents/skills/s/references/t.md".into(),
+                ".agents/skills/s/assets/new.txt".into(),
+            ],
+        )
+        .unwrap();
+    assert!(
+        out.iter().all(|o| o.result == RevertResult::Reverted),
+        "{out:?}"
+    );
+    assert_eq!(std::fs::read_to_string(refs.join("t.md")).unwrap(), "a\n");
+    assert!(!root.join(".agents/skills/s/assets/new.txt").exists());
+}
+
+#[test]
 fn a_scripts_copy_back_lands_in_the_changes_card_and_undo_restores_it() {
     // ADR 2026-12-10: the pre-images are taken by path before the copy-back writes
     let (_d, root) = vault();

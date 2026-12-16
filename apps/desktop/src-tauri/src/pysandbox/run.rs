@@ -790,16 +790,17 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             "a folder changed after it was approved; ask again".into(),
         ));
     }
-    // a staged skill run puts its tree at ~/scripts in the sandbox home: a home grant rooted
+    // a staged skill run puts its folder at ~/skill in the sandbox home: a home grant rooted
     // there would silently read the staged tree instead of the user's folder (and writes
     // would vanish with the run), so it is refused instead (ADR 2026-12-12, review round)
     if req.staged_entry.is_some() {
         for g in &grants {
             let rel = g.line.rel.trim_start_matches("~/");
-            if g.root() == grants::Root::Home && rel.split('/').next() == Some("scripts") {
+            if g.root() == grants::Root::Home && rel.split('/').next() == Some(stage::SKILL_ROOT) {
                 return Err(Error::BadGrant(format!(
-                    "{}: a skill run stages its scripts/ folder at ~/scripts in the sandbox, so this folder grant cannot be honoured; remove the grant",
-                    g.line.text()
+                    "{}: a skill run stages its folder at ~/{} in the sandbox, so this folder grant cannot be honoured; remove the grant",
+                    g.line.text(),
+                    stage::SKILL_ROOT
                 )));
             }
         }
@@ -817,19 +818,49 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         envs::is_leftover,
     );
     let work = Work::create(&runs)?;
-    // a skill run stages its whole `scripts/` tree and executes the staged entry itself (ADR
-    // 2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit);
-    // a plain run writes its code alone, as before
-    let staged_entry = match &req.staged_entry {
-        Some(entry) => Some(stage::write_scripts(&work, &req.staged_scripts, entry)?),
+    // a skill run stages its whole folder read-only and executes the staged entry itself (ADR
+    // 2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit,
+    // addendum 2026-12-15); a plain run writes its code alone, as before
+    // a vault or project skill (one with a vault path) may change its own `references/` and
+    // `assets/` (ADR 2026-12-12 addendum, decided with the maintainer); a global one may not
+    let skill_view = req
+        .skill_view
+        .as_deref()
+        .filter(|_| req.staged_entry.is_some());
+    // the vault path of a skill whose data this run may change: none on a layer where skill data
+    // write-back is off (`Layer::writes_skill_data`), and none without a Changes record for Undo
+    // (a skill run with no chat; the fallback would otherwise apply vault writes without one), so
+    // the whole folder is read-only there and the run says so
+    let data_view = skill_view.filter(|_| {
+        ctx.layer.writes_skill_data() && ctx.secrets.is_some_and(|a| a.records_changes())
+    });
+    let (staged_entry, skill_start) = match &req.staged_entry {
+        Some(entry) => {
+            let staged = stage::write_skill(&work, &req.staged_skill, entry, data_view.is_some())?;
+            (Some(staged.entry.clone()), Some(staged))
+        }
         None => {
             fs::write(work.script(), &req.code).map_err(Error::from)?;
-            None
+            (None, None)
         }
     };
+    // what the skill's real data files were as the run began: what a change of them is judged on
+    // the real folder the data changes are for, as the run begins: they are applied only to it
+    let skill_identity =
+        data_view.and_then(|v| super::skill::real_identity(&ctx.vault_root.join(v)));
+    // and the vault path it really is (through a linked skills folder): written there, no link on
+    // the way
+    let skill_real_view = data_view.map(|v| super::skill::real_view(&ctx.vault_root, v));
+    let skill_real = skill_real_view
+        .as_deref()
+        .map(|v| super::skill::skill_start(&ctx.vault_root, v, &req.staged_skill))
+        .unwrap_or_default();
     // `files=`: validated whatever the layer; the paths a run on the fallback reads, and what an
     // approval of the files is tied to (`staged_digest`)
-    let file_mounts = stage::mounts(&ctx.vault_root, &req.files)?;
+    // the skills a link reaches, protected by their real path too: looked for once, for every step
+    // of this run (a vault whose projects cannot be listed refuses the run)
+    let linked = super::skill::LinkedSkills::of(&ctx.vault_root).map_err(Error::BadFile)?;
+    let file_mounts = stage::mounts_in(&ctx.vault_root, &req.files, &linked)?;
     // what the run sees of the vault: all of it where there is a layer, else the named paths
     // (read-only mounts, ADR 2026-12-10, 3b: no file or size limit)
     // a vault the overlay cannot be made for because it could not be looked through for what it
@@ -840,7 +871,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         // the clone leaves hidden entries out as it copies: no walk for a list of them
         vec![stage::whole_vault_mount(&ctx.vault_root)]
     } else if layered {
-        match stage::mounts(&ctx.vault_root, &["/".to_string()]) {
+        match stage::mounts_in(&ctx.vault_root, &["/".to_string()], &linked) {
             Ok(m) => m,
             Err(e) => {
                 unscanned = Some(super::writeback::unscanned(&e.to_string()));
@@ -980,7 +1011,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         // after the probe said it would work): the vault is read-only for this run, the named
         // files only, and the answer says why
         let mut degraded: Option<String> = None;
-        let (active, overlays) = match super::layer::start(
+        let (mut active, mut overlays) = match super::layer::start(
             layer,
             ctx.sandbox,
             &ctx.vault_root,
@@ -988,6 +1019,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             &layers,
             &mounts,
             &write_rows,
+            &linked,
         )? {
             Ok((active, overlays)) => (active, overlays),
             Err(cause) => {
@@ -995,10 +1027,11 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                 // mounted read-only; the copy-back compares the staged tree with how it began
                 degraded = layered.then(|| unscanned.clone().unwrap_or(cause));
                 let write_rows = if layered { Vec::new() } else { write_rows };
-                let start = stage::stage_writable(&ctx.vault_root, &work.vault(), &write_rows)?;
+                let start =
+                    stage::stage_writable(&ctx.vault_root, &work.vault(), &write_rows, &linked)?;
                 // what the vault hides is looked at again now, not as it was before the approval
                 // and the install: a secret-named file made meanwhile is hidden too
-                let fresh = stage::mounts(&ctx.vault_root, &req.files)?;
+                let fresh = stage::mounts_in(&ctx.vault_root, &req.files, &linked)?;
                 if stage::mounts_digest(&fresh) != stage::mounts_digest(&file_mounts) {
                     return Err(Error::BadFile(
                         "the files this run reads changed after they were approved; ask again"
@@ -1019,6 +1052,25 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                 )
             }
         };
+        // the running skill's own folder at its vault path, read-only: the one thing the view
+        // shows of what it hides (ADR 2026-12-12 addendum 2026-12-15, point 2)
+        // a view that cannot be made is not a failed run: the skill-relative tree is still there,
+        // and the answer says the vault path is not
+        let mut view_missing = false;
+        if let Some(rel) = skill_view {
+            let shown = active
+                .show_skill(&mut overlays, &work, rel, data_view.is_some())
+                .unwrap_or_else(|e| {
+                    log::warn!("python run: the skill's vault path view failed: {e}");
+                    false
+                });
+            if !shown {
+                log::info!(
+                    "python run: the skill's vault path could not be shown in this run's view"
+                );
+                view_missing = true;
+            }
+        }
         let policy = Policy {
             reads: Reads::Only(roots),
             writes,
@@ -1084,6 +1136,38 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             Some(&ctx.limits),
         )?;
         let duration = started.elapsed();
+        // the staged skill folder, out of the script's reach, and what the run did to it: the
+        // changes of a vault or project skill's data join the copy-back, the rest is read-only
+        let mut skill_at_view: Vec<String> = Vec::new();
+        let mut skill_data_note: Option<String> = None;
+        let (mut skill_part, _skill_dir, mut skill_read_only) = match &skill_start {
+            None => (None, None, Vec::new()),
+            Some(st) => {
+                let (dir, changes) = match super::skill::take_skill(&work, st, &layers) {
+                    Some((held, at)) => {
+                        let ch = super::skill::skill_changes(&at, st, data_view);
+                        (Some((held, at)), ch)
+                    }
+                    // not the folder that was staged: nothing of it is read or applied
+                    None => (
+                        None,
+                        super::skill::SkillChanges {
+                            read_only: vec![String::new()],
+                            ..Default::default()
+                        },
+                    ),
+                };
+                let read_only = changes.read_only.clone();
+                let part = data_view.map(|v| super::layer::SkillWriteBack {
+                    view: v.to_string(),
+                    real: skill_real_view.clone().unwrap_or_else(|| v.to_string()),
+                    dir: dir.as_ref().map(|(_, at)| at.clone()).unwrap_or_default(),
+                    changes,
+                    start: skill_real.clone(),
+                });
+                (part, dir, read_only)
+            }
+        };
         // copy-back (docs/decisions/2026-12-10-let-a-skill-script-or-a-python-run-write-to-the-vault-by-copy-back-and-to-tmp.md): only a run that ended by itself, any exit code, applies
         // anything; a timeout or a kill applies nothing
         let writes = if let Some(cause) = &degraded {
@@ -1095,23 +1179,72 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             // skill run with no chat) a layered run sees the vault but applies nothing (ADR
             // 2026-12-11, 6); the fallback never gets this far without an approver (above)
             let apply = ctx.secrets.is_some_and(|a| a.records_changes()) || !layered;
-            Some(
-                active
-                    .finish(
-                        &ctx.vault_root,
-                        &work,
-                        &write_grants,
-                        apply,
-                        &|paths| {
-                            ctx.secrets
-                                .map(|a| a.before_vault_writes(paths))
-                                .unwrap_or_default()
-                        },
-                        &|bytes| scrub.contains(bytes),
+            // what the run changed in its skill's `references/` and `assets/` is kept only for the
+            // folder it began with, and only with a yes: remembered, or asked now, in this call,
+            // before anything is written (ADR 2026-12-12 addendum, decided with the maintainer)
+            if let Some(part) = skill_part.as_mut().filter(|p| !p.changes.apply.is_empty()) {
+                let paths: Vec<String> =
+                    part.changes.apply.iter().map(|(p, _)| p.clone()).collect();
+                let answer = if !super::skill::still_there(
+                    &ctx.vault_root,
+                    &part.view,
+                    skill_identity.as_ref(),
+                ) {
+                    super::secrets::KeepData::Discarded(super::writeback::SKILL_GONE.into())
+                } else {
+                    let changes = super::skill::data_changes(part);
+                    ctx.secrets.map_or(
+                        super::secrets::KeepData::Discarded(super::secrets::NOBODY_TO_ASK.into()),
+                        |a| a.keep_skill_data(&changes),
                     )
-                    .scrubbed(&|t| scrub.text(t)),
-            )
+                };
+                // the folder looked at again after a yes: deleted or replaced while the card was
+                // open, its data changes go nowhere
+                let answer = match answer {
+                    super::secrets::KeepData::Kept
+                        if !super::skill::still_there(
+                            &ctx.vault_root,
+                            &part.view,
+                            skill_identity.as_ref(),
+                        ) =>
+                    {
+                        super::secrets::KeepData::Discarded(super::writeback::SKILL_GONE.into())
+                    }
+                    other => other,
+                };
+                if let super::secrets::KeepData::Discarded(why) = answer {
+                    skill_data_note = Some(super::writeback::data_not_kept_note(&paths, &why));
+                    part.changes.apply.clear();
+                }
+            }
+            let (report, at_view) = active.finish(
+                &ctx.vault_root,
+                &work,
+                &write_grants,
+                apply,
+                &|paths| {
+                    ctx.secrets
+                        .map(|a| a.before_vault_writes(paths))
+                        .unwrap_or_default()
+                },
+                &|bytes| scrub.contains(bytes),
+                skill_part.as_ref(),
+                &linked,
+            );
+            // what the layer changed at the skill's vault path is not the skill's (a script that
+            // removed the view and wrote there): said in its own line
+            skill_at_view = at_view;
+            Some(report.scrubbed(&|t| scrub.text(t)))
         } else {
+            // a timed-out or stopped skill run keeps none of its data changes, and says so
+            if let Some(part) = skill_part.as_ref().filter(|p| !p.changes.apply.is_empty()) {
+                let paths: Vec<String> =
+                    part.changes.apply.iter().map(|(p, _)| p.clone()).collect();
+                skill_data_note = Some(super::writeback::data_not_kept_note(
+                    &paths,
+                    super::writeback::RUN_STOPPED,
+                ));
+            }
             // a run that had no vault path to write has nothing to say about the vault
             (!write_grants.is_empty())
                 .then(|| super::writeback::WriteReport::nothing(super::writeback::TIMED_OUT))
@@ -1168,6 +1301,25 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                 // older rules applied, and the real cause is named
                 if let (false, Some(cause)) = (layered, &ctx.layer_cause) {
                     notes.push(scrub.text(&super::writeback::older_rules_note(cause)));
+                }
+                // a skill's folder is read-only in its run: what the run changed of it is said,
+                // so a script that updates its own files does not look like it worked
+                skill_read_only.sort();
+                skill_read_only.dedup();
+                if !skill_read_only.is_empty() {
+                    notes.push(scrub.text(&super::writeback::skill_folder_note(
+                        &skill_read_only,
+                        data_view.is_some(),
+                    )));
+                }
+                if !skill_at_view.is_empty() {
+                    notes.push(scrub.text(&super::writeback::skill_view_note(&skill_at_view)));
+                }
+                if let Some(note) = &skill_data_note {
+                    notes.push(scrub.text(note));
+                }
+                if view_missing {
+                    notes.push(super::writeback::NO_SKILL_VIEW.to_string());
                 }
                 notes
             },

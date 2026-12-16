@@ -184,7 +184,37 @@ pub trait Approver: Sync {
     fn records_changes(&self) -> bool {
         false
     }
+
+    /// An approved skill run changed its own `references/` and `assets/` (`changes`): are they
+    /// kept? Asked once, in that same call, before the copy-back (ADR 2026-12-12 addendum, decided
+    /// with the maintainer): the approver keeps them with no card when the run's approval holds
+    /// that yes, else asks "Keep these changes?". The default, with no one to ask: not kept.
+    fn keep_skill_data(&self, _changes: &[DataChange]) -> KeepData {
+        KeepData::Discarded(NOBODY_TO_ASK.into())
+    }
 }
+
+/// One change a skill run made in its own `references/` or `assets/`, as "Keep these changes?"
+/// lists it: the vault path, what happened to it and its size after (0 for a deletion).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataChange {
+    pub path: String,
+    pub kind: super::writeback::Kind,
+    pub size: u64,
+}
+
+/// The answer to "Keep these changes?".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeepData {
+    /// Applied with the rest of the copy-back, in the Changes card with Undo.
+    Kept,
+    /// Not applied: why, said in the run's result (the user said no, no answer in time, the chat
+    /// ended).
+    Discarded(String),
+}
+
+/// Why a run's data changes were not kept when nobody could be asked.
+pub const NOBODY_TO_ASK: &str = "there was nobody to ask whether to keep them; don't retry";
 
 /// `[NAME]`, what a scrubbed value becomes.
 pub fn placeholder(name: &str) -> String {

@@ -38,8 +38,9 @@ mod layer;
 mod policy;
 mod run;
 pub mod secrets;
+mod skill;
 mod stage;
-pub use stage::inputs_digest;
+pub use stage::{inputs_digest, sandbox_visible};
 mod seccomp;
 #[cfg(test)]
 pub(crate) mod testkit;
@@ -50,7 +51,7 @@ pub use deps::parse_list as file_list;
 pub use engine::{decide_layer, parse_timeout, settings_from_config, sweep_old_runs, Engine};
 pub use policy::{
     host, install_hint, pick, Bubblewrap, Landlock, Layer, Overlay, Policy, Reads, Sandbox,
-    SandboxExec, Wrapped,
+    SandboxExec, Wrapped, OVERLAY_SKILL_DATA_WRITES,
 };
 #[cfg(test)]
 pub use run::env_names_set_by_the_sandbox;
@@ -123,14 +124,21 @@ pub struct Request {
     pub dependencies: String,
     /// Vault-relative files or folders the script may read.
     pub files: Vec<String>,
-    /// A skill run's whole `scripts/` tree (ADR
-    /// 2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit):
-    /// `scripts/`-relative paths and their bytes, from the one covered read the card and the
-    /// trust hash used. Empty for `run_python`, which writes `code` alone.
-    pub staged_scripts: Vec<(String, Vec<u8>)>,
-    /// The staged entry's `scripts/`-relative path: staged itself and executed itself, so its
-    /// folder is Python's `sys.path[0]` and sibling imports resolve. `None` for `run_python`.
+    /// A skill run's whole folder (ADR
+    /// 2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit,
+    /// addendum 2026-12-15): skill-relative paths (`SKILL.md`, `scripts/run.py`,
+    /// `references/table.md`) and their bytes, from the one read the card and the trust hash
+    /// used. Staged read-only under the run's own root (`stage::SKILL_ROOT`). Empty for
+    /// `run_python`, which writes `code` alone.
+    pub staged_skill: Vec<(String, Vec<u8>)>,
+    /// The staged entry's skill-relative path (`scripts/run.py`): staged itself and executed
+    /// itself, so its folder is Python's `sys.path[0]` and sibling imports resolve, and
+    /// `Path(__file__).parent.parent` is the skill's folder. `None` for `run_python`.
     pub staged_entry: Option<String>,
+    /// The skill's vault-relative folder (`.agents/skills/<name>`), where the run also sees the
+    /// staged tree read-only in its vault view; `None` for a skill outside the vault (a global
+    /// one) and for `run_python`.
+    pub skill_view: Option<String>,
     /// The script's command-line arguments (`python -I <script> <args...>`): a skill's run. Empty
     /// for `run_python`.
     pub args: Vec<String>,

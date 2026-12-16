@@ -100,6 +100,7 @@ pub async fn skills_inventory<R: Runtime>(
             &|all, bundled| backend.skills().refusals(all, bundled),
             &|skill| trust::status(&runs, &root, skill, layered),
         )
+        .map(|inv| inv.say_data_writes(&runs, &root))
         .map_err(AppError::Io)
     })
     .await
@@ -364,15 +365,8 @@ pub async fn skills_secret_names<R: Runtime>(
 /// What the web reads in an error to tell "this review is gone" (answered, expired, another
 /// vault's or chat's) from any other failure: the one word of `shared/skill-review-gone.json`,
 /// which `web/lib/review-errors.ts` reads too.
-pub static REVIEW_GONE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    #[derive(serde::Deserialize)]
-    struct Word {
-        word: String,
-    }
-    serde_json::from_str::<Word>(include_str!("../../../shared/skill-review-gone.json"))
-        .expect("shared/skill-review-gone.json")
-        .word
-});
+pub static REVIEW_GONE: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| review::SETTLED.word.clone());
 
 /// A review error as the card needs it: gone (`NotFound`, carrying the word) or the message. A
 /// review of another vault or chat is gone for this card: nothing it can do answers it.
@@ -380,6 +374,12 @@ fn review_error(e: review::ReviewError) -> AppError {
     use review::ReviewError::*;
     match e {
         Gone | OtherVault | OtherChat => AppError::NotFound(REVIEW_GONE.clone()),
+        // a "Keep these changes?" card taken back: its own word, and the text it settles to
+        NotKept => AppError::NotFound(format!(
+            "{}: {}",
+            review::SETTLED.not_kept_word,
+            review::SETTLED.not_kept
+        )),
         other => invalid(other.to_string()),
     }
 }

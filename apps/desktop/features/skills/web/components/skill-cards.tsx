@@ -9,6 +9,7 @@
 // values".
 import { useEffect, useRef, useState } from "react";
 import { hasHidden } from "@/lib/visible-chars";
+import { formatBytes } from "@/lib/byte-size";
 import { openPath } from "@/lib/link-activation";
 import { absoluteInVault } from "@/lib/paths";
 import { logger } from "@/lib/logger";
@@ -32,8 +33,8 @@ import {
   type Preview,
 } from "../ipc";
 import { parseOutcome, scopeOf, type Outcome } from "../lib/outcome";
-import { CHAT_NOTE, PROJECT_NOTE } from "../lib/allow-notes";
-import { isReviewGone } from "../lib/review-errors";
+import { CHAT_NOTE, DATA_WRITES_LINE, PROJECT_NOTE } from "../lib/allow-notes";
+import { NOT_KEPT, isReviewGone, isReviewNotKept } from "../lib/review-errors";
 
 const NO_FOLDERS: Preview["folders"] = [];
 
@@ -58,11 +59,21 @@ type RememberScope = "once" | "project" | "chat";
 
 /** What the card shows of its files: an update, each changed file as a diff against the disk and
  *  the unchanged ones by name; anything else (a create, a run, a changed file too large to diff)
- *  the file's text as it is. The same colouring either way (`lib/code-highlight.ts`). What is
- *  approved is the planned text of every file (`files[].text`, the digest's), never these views. */
+ *  the file's text as it is. The same colouring either way (`lib/code-highlight.ts`). A run's data
+ *  files (outside `SKILL.md` and `scripts/`) are listed by path and size, collapsed, never their
+ *  text, with one line when the run may change its `references/` and `assets/`; what the vault
+ *  view hides and code outside `scripts/` are named as left out (ADR 2026-12-12 addendum
+ *  2026-12-15). What is approved is the planned text of every file
+ *  (`files[].text`, the digest's), never these views. */
 function ReviewFiles({ preview }: { preview: Preview }) {
   const update = preview.kind === "update";
-  const shown = preview.files.filter((f) => !(update && f.change === "unchanged"));
+  // "Keep these changes?": the run's data changes are the card, so their list starts open
+  const keep = preview.kind === "keep";
+  const data = preview.files.filter((f) => f.change === "data");
+  const leftOut = preview.files.filter((f) => f.change === "leftOut");
+  const shown = preview.files.filter(
+    (f) => !(update && f.change === "unchanged") && f.change !== "data" && f.change !== "leftOut",
+  );
   const hidden = shown.filter((f) => hasHidden(f.text));
   const same = preview.files.filter((f) => update && f.change === "unchanged");
   return (
@@ -99,6 +110,34 @@ function ReviewFiles({ preview }: { preview: Preview }) {
       {same.length > 0 && (
         <p data-review-unchanged className="text-[11.5px] text-[var(--text-muted)]">
           Unchanged: <span className="font-mono">{same.map((f) => f.path).join(", ")}</span>
+        </p>
+      )}
+      {data.length > 0 && (
+        <details data-review-data open={keep} className="[&>summary]:cursor-pointer">
+          <summary className="text-[11.5px] text-[var(--text-muted)]">
+            Data files ({data.length})
+          </summary>
+          <ul className="mt-1 space-y-0.5 text-[11.5px]">
+            {data.map((f) => (
+              <li key={f.path} className="flex items-baseline gap-1.5">
+                <span className="font-mono break-all">{f.path}</span>
+                <span className="shrink-0 text-[var(--text-muted)]">
+                  {f.note && `${f.note} · `}
+                  {formatBytes(f.size ?? 0)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {preview.writesData && (
+        <p data-review-data-writable className="text-[11.5px] text-[var(--text-muted)]">
+          {DATA_WRITES_LINE}
+        </p>
+      )}
+      {leftOut.length > 0 && (
+        <p data-review-left-out className="text-[11.5px] text-[var(--text-muted)]">
+          Left out: <span className="font-mono">{leftOut.map((f) => f.path).join(", ")}</span>
         </p>
       )}
     </>
@@ -160,6 +199,9 @@ function Reason({ name, reason }: { name: string; reason: CardReason }) {
   if (reason.kind === "vault") {
     return <>{skill} reads your whole vault and uses the network: approve this run</>;
   }
+  if (reason.kind === "keepData") {
+    return <>{skill}: keep these changes?</>;
+  }
   return (
     <>
       {skill} {reason.kind === "changed" ? "changed since you approved it" : "isn't approved yet"}
@@ -169,7 +211,16 @@ function Reason({ name, reason }: { name: string; reason: CardReason }) {
 
 /** The answer as the pane keeps it (one opaque word per wait): what the user chose and whether the
  *  app told the agent. */
-type AnswerKind = "approved" | "once" | "chat" | "unsaved" | "denied";
+type AnswerKind =
+  | "approved"
+  | "once"
+  | "chat"
+  | "unsaved"
+  | "denied"
+  | "kept"
+  | "keptchat"
+  | "keptproject"
+  | "discarded";
 const encodeAnswer = (kind: AnswerKind, told: boolean) => (told ? `${kind}:told` : kind);
 function decodeAnswer(answer: string): { kind: AnswerKind; told: boolean } {
   const [kind = "approved", told] = answer.split(":");
@@ -193,6 +244,9 @@ function ReviewCard({
   answer: string | null;
   onAnswer: (answer: string) => void;
 }) {
+  if (answer === "notkept") {
+    return <p className="ml-8 mt-1 text-[12px] text-[var(--text-muted)]">{NOT_KEPT}</p>;
+  }
   if (answer === "gone") {
     return (
       <p className="ml-8 mt-1 text-[12px] text-[var(--text-muted)]">
@@ -202,22 +256,35 @@ function ReviewCard({
   }
   if (answer) {
     const { kind, told } = decodeAnswer(answer);
+    const head =
+      kind === "discarded"
+        ? "Discarded."
+        : kind === "kept"
+          ? "Kept."
+          : kind === "keptchat"
+            ? "Kept for this chat."
+            : kind === "keptproject"
+              ? "Kept for this project."
+              : kind === "denied"
+                ? "Not approved."
+                : kind === "unsaved"
+                  ? "Allowed once: it could not be saved, so it will ask again."
+                  : kind === "once"
+                    ? "Allowed once."
+                    : kind === "chat"
+                      ? "Allowed for this chat."
+                      : "Approved.";
+    // a keep card is answered in its run's own call: nothing for the agent to call again
+    const tail = told
+      ? "The agent was told."
+      : kind === "kept" || kind === "keptchat" || kind === "keptproject" || kind === "discarded"
+        ? ""
+        : kind === "denied"
+          ? "Nothing was written."
+          : "Tell the agent to go on: it calls again and the change is made.";
     return (
       <p data-skill-review-done className="ml-8 mt-1 text-[12px] text-[var(--text-muted)]">
-        {kind === "denied"
-          ? "Not approved."
-          : kind === "unsaved"
-            ? "Allowed once: it could not be saved, so it will ask again."
-            : kind === "once"
-              ? "Allowed once."
-              : kind === "chat"
-                ? "Allowed for this chat."
-                : "Approved."}{" "}
-        {told
-          ? "The agent was told."
-          : kind === "denied"
-            ? "Nothing was written."
-            : "Tell the agent to go on: it calls again and the change is made."}
+        {tail ? `${head} ${tail}` : head}
       </p>
     );
   }
@@ -334,7 +401,8 @@ function PendingReview({
       .catch((e) => {
         if (!live) return;
         // only the app's own "gone" settles the card; any other failure is shown, with a Retry
-        if (isReviewGone(e)) answerRef.current("gone");
+        if (isReviewNotKept(e)) answerRef.current("notkept");
+        else if (isReviewGone(e)) answerRef.current("gone");
         else setLoadError(String(e));
       });
     void refreshStored();
@@ -363,6 +431,7 @@ function PendingReview({
   async function answer(allow: boolean, scope: RememberScope = "once") {
     if (!preview) return;
     const remember = scope === "project";
+    const keep = preview.kind === "keep";
     setBusy(true);
     setError(null);
     try {
@@ -376,23 +445,43 @@ function PendingReview({
         offline: allow && refuseNetwork,
       });
       // remembering asked and not confirmed in the native dialog: the run is allowed this once
+      // a keep card says where the yes was kept (a declined dialog or a record gone meanwhile:
+      // kept this time only), never "Allowed" or "Approved"
+      const keptAt: AnswerKind =
+        scope === "chat" && forChat
+          ? "keptchat"
+          : scope === "project" && recorded
+            ? "keptproject"
+            : "kept";
       onAnswer(
         encodeAnswer(
           !allow
-            ? "denied"
-            : notSaved
-              ? "unsaved"
-              : scope === "chat"
-                ? forChat
-                  ? "chat"
-                  : "once"
-                : remember && !recorded
-                  ? "once"
-                  : "approved",
+            ? keep
+              ? "discarded"
+              : "denied"
+            : keep
+              ? keptAt
+              : notSaved
+                ? "unsaved"
+                : scope === "chat"
+                  ? forChat
+                    ? "chat"
+                    : "once"
+                  : remember && !recorded
+                    ? keep
+                      ? "kept"
+                      : "once"
+                    : scope === "once" && keep
+                      ? "kept"
+                      : "approved",
           told,
         ),
       );
     } catch (e) {
+      if (isReviewNotKept(e)) {
+        onAnswer("notkept");
+        return;
+      }
       if (isReviewGone(e)) {
         onAnswer("gone");
         return;
@@ -423,6 +512,8 @@ function PendingReview({
   }
   if (!preview) return null;
   const run = preview.kind === "run";
+  // the keep card answers with Keep / Discard; its scopes are the run card's own
+  const keep = preview.kind === "keep";
   const card = preview.run;
   // a run's card leads with the skill's name and its arguments; the reads, the folder rows,
   // the skill's files and its secrets are the details behind the spoiler (a write's card
@@ -536,7 +627,9 @@ function PendingReview({
       )}
       {card?.always && (
         <p data-skill-remember-hint className="text-[11.5px] text-[var(--text-muted)]">
-          Allow for this chat or this project remembers this skill until its files change.
+          {keep
+            ? "Later runs keep such changes with no card."
+            : "Allow for this chat or this project remembers this skill until its files change."}
         </p>
       )}
       {error && (
@@ -549,22 +642,32 @@ function PendingReview({
           // every route: Approve is this run only; the rest is remembered, and says who can use it
           <SplitButton
             data-skill-approve-split
-            label="Approve"
+            label={keep ? "Keep" : "Approve"}
             onClick={() => void answer(true)}
             menuLabel="More ways to allow"
             disabled={busy}
             className={APPROVE_SPLIT}
             items={[
-              {
-                label: "Allow for this chat",
-                onSelect: () => void answer(true, "chat"),
-                note: CHAT_NOTE,
-              },
-              {
-                label: "Allow for this project",
-                onSelect: () => void answer(true, "project"),
-                note: PROJECT_NOTE,
-              },
+              // the same scopes on the keep card, only the place its run's approval is held
+              // (`RunCard.only`); the shell notes are about running, not data
+              ...(card.only !== "project"
+                ? [
+                    {
+                      label: `${keep ? "Keep" : "Allow"} for this chat`,
+                      onSelect: () => void answer(true, "chat"),
+                      note: keep ? undefined : CHAT_NOTE,
+                    },
+                  ]
+                : []),
+              ...(card.only !== "chat"
+                ? [
+                    {
+                      label: `${keep ? "Keep" : "Allow"} for this project`,
+                      onSelect: () => void answer(true, "project"),
+                      note: keep ? undefined : PROJECT_NOTE,
+                    },
+                  ]
+                : []),
             ]}
           />
         ) : (
@@ -574,7 +677,7 @@ function PendingReview({
             onClick={() => void answer(true)}
             className={APPROVE}
           >
-            Approve
+            {keep ? "Keep" : "Approve"}
           </button>
         )}
         <button
@@ -583,7 +686,7 @@ function PendingReview({
           onClick={() => void answer(false)}
           className="rounded-md px-2.5 py-1 text-[var(--text-muted)]"
         >
-          Deny
+          {keep ? "Discard" : "Deny"}
         </button>
       </div>
     </div>

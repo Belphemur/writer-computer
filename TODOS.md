@@ -2,6 +2,7 @@
 
 ## In Progress
 
+- A skill run reads its whole skill folder ([ADR addendum 2026-12-15](docs/decisions/2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit.md)): in progress.
 - Claude's Writer tools in-process ([ADR](docs/decisions/2026-12-15-serve-writers-tools-to-claude-in-process-over-the-chats-stream-json-channel.md)): phase 1 (the in-band server, tools run in the app, the shell route kept as fallback) in progress; phase 2 (remove the Settings server entry, specs, skills wording) after its review.
 - Footnotes ([ADR](docs/decisions/2026-12-07-render-obsidian-footnotes-in-the-editor-from-one-shared-footnote-syntax-module.md), [spec](SPECs/footnotes-spec.md)): phase 1 (parser, editor display and navigation, hover, Insert footnote, lint MD066) done; phase 2 next: the marked extension for plugin and agent-pane Markdown, the Obsidian API shim, and numbers inside table cells through a service the tables feature reads.
 - Live feature start and stop ([ADR](docs/decisions/2026-11-20-start-and-stop-features-live-through-an-owning-scope-with-leak-guardrails.md)): steps 1 and 2 are done (`features/scope.rs`, `features/lifecycle.rs`, the `started` handshake, the escape-hatch scans, the cycle tests; `agent`, `obsidian-host`, `icons`, `spellcheck` and `git` run on the scope). Open: step 3 (every other feature onto the scope, emptying both allowlists), step 4 (the busy dialog and wait state), step 5 (skills, prompt and help liveness).
@@ -77,6 +78,14 @@
 
 ## Up Next
 
+- Skills keep card: `may_ask_keep` ignores `layer.writes_skill_data()`, so a layer that never writes skill data still reserves the 20 s floor (review L4).
+- Skills, linked folders: `grants.rs` rebuilds `LinkedSkills::of` for each vault write line beside the run's own snapshot; pass the run's (review L5).
+- Skills keep card: a keep answered "this project" whose record was gone meanwhile shows "Kept." with no hint that the yes was not remembered (review L7).
+- Review: a skill run stages its whole folder, with the trust hash unchanged, and may change its own `references/` and `assets/` through the copy-back (decided with the maintainer 2026-12-15; ADR 2026-12-12 addendum).
+- Linux, on a real machine: CI compiles and runs the tree-layer tests on Linux, but the `real::` skill tests need bubblewrap or Landlock and skip there. Run them (1) under bubblewrap with overlays, then turn skill data write-back on for the overlay (`pysandbox::OVERLAY_SKILL_DATA_WRITES`; the overlay binds are pinned only by the argv test); (2) under bubblewrap without overlays, which falls back to `Layer::Mounts` with write-back on; (3) under Landlock, the `/proc/self/fd` real-path check of `skills_run::open_inside` included. Spec `SPECs/agent-python-sandbox-spec.md`.
+- Skill data, "Keep these changes?": an end-to-end test of `skills::ipc::run_checked` through the keep card to the copy-back on the clone layer (today each step is tested on its own: the decision in `write.rs`, the wait in `ipc.rs`, the copy-back in `pysandbox`). ADR 2026-12-12 addendum, point 6.
+- Skill data, "Keep these changes?": a Keep pressed in the instant between a Stop releasing the run's wait and the run taking the card back is still recorded (for this project, the flag is set) though nothing was kept; the agent hears the keep note ("not kept"). Close it by taking the card back before the wait is released, or by recording the flag only through the waiting run. ADR 2026-12-12 addendum, point 6.
+- Skill data, "Keep these changes?": what happens when the app exits while a keep card is open (the run's call is cut; check the data changes are not applied and the card does not outlive the app). ADR 2026-12-12 addendum, point 6.
 - MCP: a JSON array given for a string parameter is refused with 'value must be a string'; pass it on as JSON text for list-capable parameters, or say what to send (after the property:set fix).
 - Properties panel: `renderScalar` quotes text differently from the CLI's `patch::text_scalar`; pin it to `shared/yaml-text-vectors.json` (property:set review M6).
 - property:set: space-separated tags (`value="#a #b"`) are one tag today; decide whether a tags value splits on spaces too, in both twins (review L3).

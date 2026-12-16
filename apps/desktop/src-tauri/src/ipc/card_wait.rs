@@ -28,6 +28,9 @@ pub const CARD_COMMAND_TIMEOUT: Duration = Duration::from_secs(CARD_WAIT.as_secs
 /// that releases it and the waiter whose sender went away.
 pub const CHAT_ENDED_TEXT: &str = "The chat ended";
 
+/// What every call waiting on a card is told when the user stops the turn.
+pub const STOPPED_TEXT: &str = "Cancelled: the user stopped the turn";
+
 /// Held by a call from the moment the user approved its run until it has its answer. If the call
 /// is dropped first (the caller went away while the blocking run goes on, and nothing can abort
 /// it), the run's output has nowhere to go, so the guard tells the chat once; a call that returns
@@ -137,6 +140,12 @@ impl Budget {
     /// Whether `work` still fits, with the margin.
     pub fn covers(&self, work: Duration) -> bool {
         self.covers_after(self.started.elapsed(), work)
+    }
+
+    /// What the call has left before its limit, with the margin; `None` for a call with none.
+    pub fn left(&self) -> Option<Duration> {
+        self.limit
+            .map(|limit| limit.saturating_sub(self.started.elapsed() + BUDGET_MARGIN))
     }
 
     fn covers_after(&self, elapsed: Duration, work: Duration) -> bool {

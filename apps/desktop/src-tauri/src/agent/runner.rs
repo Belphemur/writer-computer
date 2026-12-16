@@ -3082,7 +3082,7 @@ impl Session {
     pub(crate) fn cancel(self: &Arc<Self>) {
         let mut g = self.inner.lock();
         // Stop answers every call that waits on a card; the cards stay as they are
-        self.release_waits(&mut g, "Cancelled: the user stopped the turn");
+        self.release_waits(&mut g, crate::ipc::STOPPED_TEXT);
         g.queue.clear();
         self.forget_unechoed(&mut g);
         if g.live_gen.is_none() {
@@ -3702,6 +3702,24 @@ impl Session {
         self.push_allowances(&g);
         log::info!(target: "agent", "agent: allowed a skill's run for this chat");
         true
+    }
+
+    /// "Keep these changes?" answered for this chat: the allowance at `key` gets `data_writes`, only
+    /// while it is still `approving` (`SkillRun::add_data_writes`); none is ever inserted.
+    pub(crate) fn keep_skill_data_for_chat(
+        &self,
+        key: &str,
+        approving: &crate::plugin_secrets::SkillRun,
+    ) -> bool {
+        let mut g = self.inner.lock();
+        let set = g.chat_allows.iter_mut().any(|a| match &mut a.kind {
+            AllowKind::Skill(k) if k.key == key => k.run.add_data_writes(approving),
+            _ => false,
+        });
+        if set {
+            self.push_allowances(&g);
+        }
+        set
     }
 
     /// Drops the chat's allowances of skills that `gone` names (a skill switched off, deleted or

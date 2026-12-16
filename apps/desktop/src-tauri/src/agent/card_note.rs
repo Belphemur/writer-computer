@@ -50,6 +50,10 @@ pub enum CardNote {
         /// The folders of the home folder it reads (ADR 2026-12-04), as lines.
         folders: Vec<String>,
     },
+    /// "Keep these changes?" of a skill run's data (`kept`: the user said yes). A call that waits
+    /// on it hears the yes as its approval; as a note (nobody waited: the run is over) it says the
+    /// changes were not kept, and never asks the agent to call again.
+    Keep { name: String, kept: bool },
     /// The call that asked for a run ended after the user approved it (its caller went away; a
     /// running sandbox cannot be stopped): the run may have gone on and its output was lost.
     RunLost,
@@ -107,6 +111,7 @@ impl CardNote {
                 outcome: ReviewOutcome::Approved,
                 ..
             } | CardNote::RunForChat { .. }
+                | CardNote::Keep { kept: true, .. }
         );
         if approved {
             return CardAnswer::Approved;
@@ -170,6 +175,9 @@ impl CardNote {
                     what.join(" and ")
                 )
             }
+            CardNote::Keep { name, .. } => format!(
+                "The run of `{name}` was over when the user answered about its data changes: they were not kept. Don't run it again for that; ask the user."
+            ),
             CardNote::RunLost => "Your call ended after the user approved its run; the run may have gone on and its output was lost. Check before running it again.".into(),
             CardNote::Secrets {
                 added,
@@ -191,6 +199,29 @@ mod tests {
             outcome,
         }
         .text()
+    }
+
+    /// The keep card's note never asks the agent to call again: as a note the run is over and
+    /// nothing was kept, whatever the answer; a yes to a waiting call is its approval.
+    #[test]
+    fn a_keep_answer_heard_as_a_note_says_nothing_was_kept() {
+        for kept in [true, false] {
+            let note = CardNote::Keep {
+                name: "tables".into(),
+                kept,
+            };
+            let text = note.text();
+            assert!(text.contains("were not kept"), "{text}");
+            assert!(!text.contains("call it again"), "{text}");
+        }
+        assert_eq!(
+            CardNote::Keep {
+                name: "t".into(),
+                kept: true
+            }
+            .answer(),
+            crate::ipc::CardAnswer::Approved
+        );
     }
 
     #[test]
