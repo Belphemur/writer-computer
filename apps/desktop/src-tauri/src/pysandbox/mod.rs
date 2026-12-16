@@ -40,6 +40,7 @@ mod run;
 pub mod secrets;
 mod skill;
 mod stage;
+pub use layer::RootChanges;
 pub use stage::{inputs_digest, sandbox_visible};
 mod seccomp;
 #[cfg(test)]
@@ -58,7 +59,7 @@ pub use run::env_names_set_by_the_sandbox;
 pub use run::{run, Context, Report};
 pub use toolchain::Toolchain;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// How to install uv, for a message (the agent relays it; nothing here runs it).
@@ -110,6 +111,53 @@ pub struct Settings {
 /// ([`crate::features::guidance`]) is what the tool does.
 pub fn runtime_found(settings: &Settings, find: &dyn Fn(&str) -> Option<PathBuf>) -> bool {
     toolchain::select(settings.binary.as_deref(), find, false).is_ok()
+}
+
+/// Where a run would start, as the runner judges an interpreter there: the environment it gets
+/// (its `HOME`) and Writer's data folder ([`toolchain::prefix`]).
+#[derive(Clone, Copy)]
+pub struct Machine<'a> {
+    pub settings: &'a Settings,
+    pub find: &'a dyn Fn(&str) -> Option<PathBuf>,
+    pub env: &'a [(String, String)],
+    pub data_dir: &'a Path,
+}
+
+/// Can a run on a staged root start here: the python [`toolchain::staged`] picks (the setting's, a
+/// `uv` or bad setting being no python), whose prefix the runner takes ([`toolchain::prefix`]),
+/// and it starts ([`toolchain::interpreter_runs`]).
+pub fn staged_root_runs(m: &Machine) -> bool {
+    toolchain::staged(m.settings.binary.as_deref(), m.find).is_ok_and(|python| {
+        toolchain::prefix(&python, m.env, None, m.data_dir).is_ok()
+            && toolchain::interpreter_runs(&python)
+    })
+}
+
+/// Can `skill_update`'s `code` run here (ADR 2026-12-16): a runtime, a sandbox and a staged root's
+/// python that starts. The one machine test of that route, which the list (`sandbox`: the
+/// machine's, [`sandbox_found`]) and the app (its engine's own sandbox) both ask.
+pub fn skill_code_runs(m: &Machine, sandbox: impl FnOnce() -> bool) -> bool {
+    runtime_found(m.settings, m.find) && sandbox() && staged_root_runs(m)
+}
+
+/// Can a script run here: a sandbox and a runtime, looked up by `find`. The one test of whether the
+/// Python sandbox is usable on this machine: the python feature's guidance and secrets tools ask
+/// it, and a tool list asks [`skill_code_runs`] through [`sandbox_found`].
+pub fn available(settings: &Settings, find: &dyn Fn(&str) -> Option<PathBuf>) -> bool {
+    runtime_found(settings, find) && sandbox_found(find)
+}
+
+/// Is there a sandbox on this machine ([`host`]). One that worked once keeps working for the
+/// process: its probe starts a program, so it is not repeated (a missing one is probed again, the
+/// person may have installed it).
+pub fn sandbox_found(find: &dyn Fn(&str) -> Option<PathBuf>) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SANDBOX_FOUND: AtomicBool = AtomicBool::new(false);
+    SANDBOX_FOUND.load(Ordering::Relaxed)
+        || (host(crate::platform::Os::current(), find).is_ok() && {
+            SANDBOX_FOUND.store(true, Ordering::Relaxed);
+            true
+        })
 }
 
 /// The default and the most a script may run, in seconds (the tool's `timeout=`).
@@ -178,6 +226,56 @@ pub struct Request {
     /// read-only (`grants::Reading`). Filled by the app from the chat that asked, never from a
     /// caller's arguments; `None` for a run of no chat and for a skill's run.
     pub agent_results: Option<std::path::PathBuf>,
+    /// The run's root in place of the vault (ADR 2026-12-16, a `skill_update` with `code`): these
+    /// files (relative path and bytes) are written, writable, where the vault would be, the script
+    /// starts there, and the vault itself is never laid out, cloned, mounted or looked through.
+    /// After a run that ended by itself, what the script left there comes back on
+    /// [`Report::root`]. Such a run has nothing else: no `files`, grants, secrets, dependencies or
+    /// staged skill (refused otherwise, before anything is made). `None` for every other run.
+    pub staged_root: Option<StagedRoot>,
+}
+
+/// A run's root in place of the vault ([`Request::staged_root`]).
+#[derive(Debug, Clone)]
+pub struct StagedRoot {
+    /// The files written there: relative path and bytes.
+    pub files: Vec<(String, Vec<u8>)>,
+    /// The most of what the script leaves there that is read back (the caller's own limits): past
+    /// them nothing is read and nothing comes back ([`RootChanges::over`]).
+    pub caps: writeback::Caps,
+}
+
+impl Request {
+    /// A run whose root is `files` (relative path and bytes) in place of the vault, and nothing
+    /// else: no vault files, folders, secrets, dependencies, arguments or staged skill (ADR
+    /// 2026-12-16, `skill_update`'s `code`). The caller runs it offline, with no approver.
+    pub fn on_staged_root(
+        code: String,
+        files: Vec<(String, Vec<u8>)>,
+        caps: writeback::Caps,
+        timeout: Duration,
+    ) -> Request {
+        Request {
+            code,
+            dependencies: String::new(),
+            files: Vec::new(),
+            staged_skill: Vec::new(),
+            staged_entry: None,
+            skill_view: None,
+            args: Vec::new(),
+            staged_digest: None,
+            grants: Vec::new(),
+            approved_folders: None,
+            approved_sockets: None,
+            allowed: grants::Choices::default(),
+            timeout,
+            secrets: Vec::new(),
+            ignored_vault_lines: Vec::new(),
+            staged_root: Some(StagedRoot { files, caps }),
+            // a script on a private copy of a skill reads nothing of the home folder
+            agent_results: None,
+        }
+    }
 }
 
 /// Why a run did not happen. The text is what the agent reads, so it says what to do.

@@ -63,7 +63,8 @@ type RememberScope = "once" | "project" | "chat";
  *  files (outside `SKILL.md` and `scripts/`) are listed by path and size, collapsed, never their
  *  text, with one line when the run may change its `references/` and `assets/`; what the vault
  *  view hides and code outside `scripts/` are named as left out (ADR 2026-12-12 addendum
- *  2026-12-15). What is approved is the planned text of every file
+ *  2026-12-15). An update a script made says so first, its source behind a disclosure (ADR
+ *  2026-12-16). What is approved is the planned text of every file
  *  (`files[].text`, the digest's), never these views. */
 function ReviewFiles({ preview }: { preview: Preview }) {
   const update = preview.kind === "update";
@@ -78,6 +79,14 @@ function ReviewFiles({ preview }: { preview: Preview }) {
   const same = preview.files.filter((f) => update && f.change === "unchanged");
   return (
     <>
+      {preview.script != null && (
+        <details data-review-script className="[&>summary]:cursor-pointer">
+          <summary className="text-[11.5px] text-[var(--text-muted)]">Made by a script</summary>
+          <div className="mt-1">
+            <CodeText text={preview.script} fileName="script.py" label="Script" />
+          </div>
+        </details>
+      )}
       {shown.map((f) => (
         <div key={f.path} data-review-file={f.change}>
           <div className="mb-0.5 flex items-center gap-1.5 font-mono text-[11.5px] text-[var(--text-muted)]">

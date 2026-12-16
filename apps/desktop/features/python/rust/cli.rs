@@ -15,7 +15,7 @@
 //! This is the glue (parameters, settings, environment); the run is `crate::pysandbox`.
 
 use crate::cli::args::Args;
-use crate::cli::registry::{cmd, p, pvs, reqs, CommandSpec, NO_FLAGS, NO_FORMATS, NO_PARAMS};
+use crate::cli::registry::{cmd, p, pvs, CommandSpec, NO_FLAGS, NO_FORMATS, NO_PARAMS};
 use crate::cli::{CliError, Ctx, Env};
 use crate::ipc::client::ClientError;
 use crate::ipc::ErrorCode;
@@ -26,19 +26,13 @@ const FEATURE: Option<&str> = Some("python");
 
 type Param = crate::cli::registry::ParamSpec;
 
-const CODE: Param = reqs(
-    "code",
-    "the script: a whole program, print what you need to see",
-);
+const CODE: Param = crate::cli::registry::CODE;
 const DEPENDENCIES: Param = p(
     "dependencies",
     "packages, one per line, installed with uv before the run (numpy>=1.26); needs uv",
 );
 const FILES: Param = p("files", "folders of the user's home folder the script needs, one per line (the vault is not listed: the script starts at the VAULT ROOT, whatever folder your shell is in, and sees all of it as a private copy: open(\"Notes/x.csv\"), vault-relative like your own tools' paths, never ../; when Writer's agent runs it, every change it makes is applied to the vault after it ends by itself, up to 200 files or 50 MiB, with no approval, and shows in the Changes card with Undo; run from a plain terminal it sees the vault and applies nothing; hidden, secret and protected entries are invisible and never written). A line that starts with ~/ names a folder or one file of the user's home folder OUTSIDE the vault (~/.aws, ~/.aws/config); a vault file is never ~/. Ask for the narrowest path, read-only unless the tool must write (~/.aws/sso/cache rw). A large tool result you saved to a file is readable, read-only: name its folder, not the file, so one approval for this chat covers every later result. A vault ` rw` line is ignored, and the answer says so. Where the machine has no copy-on-write layer the answer says that instead: the script then still starts at the vault root but sees only the vault files and folders named here, read-only, and writes only paths named with ` rw` on a card. The script's temp folder (tempfile, $TMPDIR; not the literal /tmp) is private to it, never a grant. Writer shows a home folder on a card and the user approves every such run, or for this chat. Keys, tokens and passwords are secrets, not files: name them in secrets=");
-const TIMEOUT: Param = p(
-    "timeout",
-    "seconds the script may run, default 30, at most 300",
-);
+const TIMEOUT: Param = crate::cli::registry::TIMEOUT;
 /// Implies `online`: an offline script has no network to use a key on.
 const SECRETS: Param = p(
     "secrets",
@@ -341,6 +335,7 @@ fn run_python(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
         secrets: Vec::new(),
         ignored_vault_lines,
         agent_results: None,
+        staged_root: None,
     };
     // the network only for a call that asked for it, and only past the refusal above
     let report = engine

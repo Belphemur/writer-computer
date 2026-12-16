@@ -285,11 +285,13 @@ fn needs_the_note(spec: &CommandSpec) -> bool {
 /// The shell forms of the tools in force now: the same list and gates the server answers
 /// `tools/list` with. Reads feature switches and settings, so call it off any lock.
 pub fn shell_forms(env: &Env) -> Vec<String> {
-    mcp::tool_specs(env)
-        .into_iter()
-        .filter(|s| needs_the_note(s))
-        .flat_map(shell_form)
-        .collect()
+    crate::cli::registry::one_list(|| {
+        mcp::tool_specs(env)
+            .into_iter()
+            .filter(|s| needs_the_note(s))
+            .flat_map(shell_form)
+            .collect()
+    })
 }
 
 /// The note the agent reads (the next turn's message carries it; the system prompt is fixed at
@@ -667,6 +669,24 @@ mod tests {
             "{:?}",
             shell_form(update)
         );
+    }
+
+    /// A shell form names a command's required parameters or a written group, never a parameter
+    /// offered only in some states ([`crate::cli::registry::ParamSpec::shown`]): those are optional
+    /// and in no group, so the forms are the same whatever a list offers.
+    #[test]
+    fn no_shell_form_names_a_parameter_offered_only_in_some_states() {
+        for spec in crate::cli::registry::commands() {
+            for p in spec.params.iter().filter(|p| p.shown.is_some()) {
+                assert!(!p.required, "{} {}", spec.name, p.name);
+                assert!(
+                    spec.shell_forms.iter().all(|g| !g.contains(&p.name)),
+                    "{} {}",
+                    spec.name,
+                    p.name
+                );
+            }
+        }
     }
 
     /// A written group can only name what the command declares, so a renamed parameter cannot leave

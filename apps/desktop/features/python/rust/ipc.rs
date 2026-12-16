@@ -428,6 +428,7 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
         secrets: names,
         ignored_vault_lines,
         agent_results,
+        staged_root: None,
     };
     let count = request.secrets.len();
     let deadline = tokio::time::Instant::now() + chat.card_wait();

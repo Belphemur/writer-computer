@@ -112,6 +112,18 @@ pub struct Update {
     pub paths: Option<Vec<String>>,
     /// `Some(true)` asks for the network, `Some(false)` takes it away; left as it is when `None`.
     pub network: Option<bool>,
+    /// A producer's whole new `SKILL.md` (a script's result, or exact edits of its body: ADR
+    /// 2026-12-16), the text the fields above then patch. The keys the tool's own parameters own
+    /// ([`guarded_change`]) must be as on disk, or the plan is refused. `None`: the file
+    /// on disk is the base.
+    pub skill_md: Option<String>,
+    /// What the call itself carried, when a producer resolved it into the whole texts above (the
+    /// edits' texts, a script): the one-call limit counts this. `None`: the files' texts.
+    pub carried: Option<usize>,
+    /// What a producer read each file it changed from, as [`Current::fold`] has it (`SKILL.md`
+    /// always, for a script): the plan is refused when the disk no longer holds that, so a change
+    /// made while a script ran is never overwritten by a result made from the older text.
+    pub based_on: BTreeMap<String, String>,
 }
 
 /// What a write would do, checked and ready.
@@ -137,6 +149,12 @@ pub struct Plan {
     pub was_online: bool,
     /// The existing skill was written by the user (an update to it always asks).
     pub user_written: bool,
+    /// An update whose producer (a script) changed `SKILL.md`'s front matter itself: whatever key
+    /// it touched (`allowed-tools` among them), the user sees it on a card, never automatic mode.
+    pub front_matter_by_producer: bool,
+    /// What the result was derived from ([`Update::based_on`]): part of the card's identity when
+    /// there is any, so a result made from other inputs is another card. Empty for whole texts.
+    pub based_on: BTreeMap<String, String>,
     /// An update: each file it writes (`SKILL.md` and `files`) as it was on disk when planned;
     /// empty for a create. Part of the digest, and what the review card diffs against.
     pub disk: BTreeMap<String, Current>,
@@ -157,6 +175,16 @@ impl Plan {
         // what the write replaces: the card's diff is of this, so approving it is approving this
         for (rel, now) in &self.disk {
             buf.push_str(&format!("\0disk\0{rel}\0{}", now.fold()));
+        }
+        // what a producer's result was made from beyond the files it writes (those are in `disk`,
+        // which the plan checked equals `based_on`): empty for whole texts and edits, so their
+        // digest is what it always was and edits plan as the same change given whole
+        for (rel, read) in self
+            .based_on
+            .iter()
+            .filter(|(rel, _)| !self.disk.contains_key(*rel))
+        {
+            buf.push_str(&format!("\0based\0{rel}\0{read}"));
         }
         crate::plugin_store::sha256_hex(buf.as_bytes())
     }
@@ -232,7 +260,8 @@ pub enum Current {
 }
 
 impl Current {
-    fn of_bytes(buf: &[u8]) -> Current {
+    /// The file whose bytes are `buf`, as a plan reads it.
+    pub fn of_bytes(buf: &[u8]) -> Current {
         let opaque = |why| Current::Opaque {
             why,
             hash: crate::plugin_store::sha256_hex(buf),
@@ -246,8 +275,14 @@ impl Current {
         }
     }
 
-    /// What the digest holds of this file.
-    fn fold(&self) -> String {
+    /// The file whose whole bytes are `buf`, as a plan would read it from disk: within the plan's
+    /// read cap, so its [`Current::fold`] is the one a plan compares (a large file's included).
+    pub fn as_planned(buf: &[u8]) -> Current {
+        Current::of_bytes(&buf[..buf.len().min(PLAN_READ_BYTES as usize + 1)])
+    }
+
+    /// What the digest holds of this file, and what a producer's [`Update::based_on`] names.
+    pub fn fold(&self) -> String {
         match self {
             Current::Absent => "absent".into(),
             Current::Text(t) => format!("text:{}", crate::plugin_store::sha256_hex(t.as_bytes())),
@@ -335,11 +370,14 @@ fn base_of(root: &Path, place: &Place) -> Result<(PathBuf, String), StoreError> 
     }
 }
 
+/// The longest path of a skill's file, in bytes.
+const MAX_PATH_BYTES: usize = 200;
+
 fn check_file_path(rel: &str) -> Result<(), StoreError> {
     let ok = FILE_FOLDERS.iter().any(|f| rel.starts_with(f))
         && !rel.contains('\\')
         && !rel.contains('\0')
-        && rel.len() <= 200
+        && rel.len() <= MAX_PATH_BYTES
         && rel.split('/').all(|c| !c.is_empty() && !c.starts_with('.'));
     if ok {
         Ok(())
@@ -350,11 +388,21 @@ fn check_file_path(rel: &str) -> Result<(), StoreError> {
     }
 }
 
+/// What a script may leave in its copy of a skill to be read back (ADR 2026-12-16): a skill's own
+/// limits, `SKILL.md` counted with its files, so nothing past what a plan could take is read.
+pub const SCRIPT_READ_BACK: crate::pysandbox::writeback::Caps = crate::pysandbox::writeback::Caps {
+    files: MAX_FILES + 1,
+    file_bytes: MAX_FILE_BYTES as u64,
+    total: (MAX_TOTAL_BYTES + skills_spec::MAX_SKILL_FILE_BYTES) as u64,
+    // the deepest path `check_file_path` takes: one-byte names, each with its `/`
+    path_entries: MAX_PATH_BYTES.div_ceil(2),
+    place: "its copy of the skill",
+};
+
 /// The one per-call limit (ADR 2026-12-12-...-write-limit): the UTF-8 lengths of `body` and
 /// `description` when present, plus every file's text. Enforced here, in the one plan path, so
 /// every route refuses identically before any card.
-fn check_write_call(files: &BTreeMap<String, String>) -> Result<(), StoreError> {
-    let total: usize = files.values().map(|t| t.len()).sum();
+fn check_write_call(total: usize) -> Result<(), StoreError> {
     if total > MAX_WRITE_CALL_BYTES {
         return Err(StoreError::Invalid(format!(
             "this call is {} bytes over the {} KiB one-call limit ({} bytes of text in one call): split into several files or several skill_update calls (files a call leaves out stay)",
@@ -402,9 +450,10 @@ struct Built<'a> {
     text: String,
     files: BTreeMap<String, String>,
     has_scripts: bool,
-    secrets: Vec<String>,
     was_online: bool,
     user_written: bool,
+    front_matter_by_producer: bool,
+    based_on: BTreeMap<String, String>,
     disk: BTreeMap<String, Current>,
 }
 
@@ -420,6 +469,13 @@ fn finish(b: Built<'_>) -> Result<Plan, StoreError> {
         .map(|p| p.folders())
         .unwrap_or_default();
     let online = report.parsed.as_ref().is_some_and(|p| p.online());
+    // the card's secrets are the written text's, read once with its validation: never a list the
+    // call gave on its own, which the text may say otherwise
+    let secrets = report
+        .parsed
+        .as_ref()
+        .map(|p| p.secrets())
+        .unwrap_or_default();
     Ok(Plan {
         name: b.name.to_string(),
         update: b.update,
@@ -427,21 +483,28 @@ fn finish(b: Built<'_>) -> Result<Plan, StoreError> {
         skill_md: b.text,
         files: b.files,
         hints: report.findings,
-        secrets: b.secrets,
+        secrets,
         folders,
         online,
         was_online: b.was_online,
         user_written: b.user_written,
+        front_matter_by_producer: b.front_matter_by_producer,
+        based_on: b.based_on,
         disk: b.disk,
         root: b.root.to_path_buf(),
         base: b.base,
     })
 }
 
+/// What a call's files carry, for [`check_write_call`].
+fn files_bytes(files: &BTreeMap<String, String>) -> usize {
+    files.values().map(|t| t.len()).sum()
+}
+
 /// Plans a new skill. Errors: a finding of the validator, a place or path that is not allowed, a
 /// skill of that name that exists already.
 pub fn plan_create(root: &Path, d: &Draft) -> Result<Plan, StoreError> {
-    check_write_call(&d.files)?;
+    check_write_call(files_bytes(&d.files))?;
     check_files(&d.files)?;
     let (base, prefix) = base_of(root, &d.place)?;
     let meta = skills_spec::metadata_with(
@@ -463,9 +526,10 @@ pub fn plan_create(root: &Path, d: &Draft) -> Result<Plan, StoreError> {
         text,
         files: d.files.clone(),
         has_scripts,
-        secrets: d.secrets.clone(),
         was_online: false,
         user_written: false,
+        front_matter_by_producer: false,
+        based_on: BTreeMap::new(),
         disk: BTreeMap::new(),
     })?;
     if fs::symlink_metadata(plan.dir_abs()).is_ok() {
@@ -478,35 +542,60 @@ pub fn plan_create(root: &Path, d: &Draft) -> Result<Plan, StoreError> {
     Ok(plan)
 }
 
-/// Plans a change to an existing skill of Writer's storage.
-pub fn plan_update(root: &Path, u: &Update) -> Result<Plan, StoreError> {
-    check_write_call(&u.files)?;
-    check_files(&u.files)?;
-    let (base, prefix) = base_of(root, &u.place)?;
-    if let Some(e) = skills_spec::name_problem(&u.name) {
+/// The folder of an existing skill an update may write: the place, the name's rules, no link on
+/// the way, a plain `SKILL.md`. The one check of [`plan_update`], and what a producer of an update
+/// reads the skill from before it resolves (`skills_edit`, `skills_script`): `(base, prefix, folder)`.
+fn existing_skill(
+    root: &Path,
+    place: &Place,
+    name: &str,
+) -> Result<(PathBuf, String, PathBuf), StoreError> {
+    let (base, prefix) = base_of(root, place)?;
+    if let Some(e) = skills_spec::name_problem(name) {
         return Err(StoreError::Findings(vec![e]));
     }
-    let dir = base.join(AGENTS_DIR).join(&u.name);
+    let dir = base.join(AGENTS_DIR).join(name);
     // the skill's folder is a plain folder and so is every folder above it: an update never
     // writes through a link, whatever it points to
-    let dir_rel = format!("{prefix}{AGENTS_DIR}/{}", u.name);
+    let dir_rel = format!("{prefix}{AGENTS_DIR}/{name}");
     if !writable_dir(root, &dir_rel) {
         return Err(StoreError::Invalid(format!(
-            "{} is reached through a link: Writer does not write through one",
-            u.name
+            "{name} is reached through a link: Writer does not write through one"
         )));
     }
-    let file = dir.join("SKILL.md");
-    fs::symlink_metadata(&file)
+    fs::symlink_metadata(dir.join("SKILL.md"))
         .ok()
         .filter(|m| m.is_file() && !m.file_type().is_symlink())
         .ok_or_else(|| {
             StoreError::Invalid(format!(
-                "{} does not exist in {}: use skill_create",
-                u.name,
-                u.place.label()
+                "{name} does not exist in {}: use skill_create",
+                place.label()
             ))
         })?;
+    Ok((base, prefix, dir))
+}
+
+/// The folder of the existing skill `name` in `place` that an update may write ([`existing_skill`]).
+pub fn update_dir(root: &Path, place: &Place, name: &str) -> Result<PathBuf, StoreError> {
+    existing_skill(root, place, name).map(|(_, _, dir)| dir)
+}
+
+/// The file `rel` of a skill folder as an update would read it ([`read_current`]): the one read a
+/// producer resolves an edit against. `rel` is `SKILL.md` or a path an update may write
+/// ([`check_file_path`]), checked before anything is read.
+pub fn current_file(dir: &Path, rel: &str) -> Result<Current, StoreError> {
+    if rel != "SKILL.md" {
+        check_file_path(rel)?;
+    }
+    Ok(read_current(dir, rel))
+}
+
+/// Plans a change to an existing skill of Writer's storage.
+pub fn plan_update(root: &Path, u: &Update) -> Result<Plan, StoreError> {
+    check_write_call(u.carried.unwrap_or_else(|| files_bytes(&u.files)))?;
+    check_files(&u.files)?;
+    let (base, prefix, dir) = existing_skill(root, &u.place, &u.name)?;
+    let file = dir.join("SKILL.md");
     // An update is judged on its result, not on the file it starts from: the current SKILL.md is
     // read up to PLAN_READ_BYTES so that one over the limit can be shortened by this call. A
     // file over even that cannot be patched (its edits would act on a cut text): the call must
@@ -519,6 +608,18 @@ pub fn plan_update(root: &Path, u: &Update) -> Result<Plan, StoreError> {
     for rel in u.files.keys() {
         disk.insert(rel.clone(), read_current(&dir, rel));
     }
+    // a producer's result is of the text it read: a file changed since (by the user while the
+    // script ran) is not overwritten with it
+    for (rel, read) in &u.based_on {
+        let now = disk
+            .get(rel)
+            .map_or_else(|| read_current(&dir, rel).fold(), Current::fold);
+        if now != *read {
+            return Err(StoreError::Invalid(format!(
+                "{rel} changed while this update was being made: the result is of the older text, so nothing was written; send the call again"
+            )));
+        }
+    }
     if cut && u.body.is_none() {
         return Err(StoreError::Invalid(too_large_update(false)));
     }
@@ -529,12 +630,22 @@ pub fn plan_update(root: &Path, u: &Update) -> Result<Plan, StoreError> {
             "its SKILL.md does not parse: fix it by hand first".into(),
         ));
     };
-    let secrets = u.secrets.clone().unwrap_or_else(|| parsed.secrets());
     let agent_made = parsed.created_by_agent();
+    // a producer's whole text: what the parameters own stays as it is on disk, read as the
+    // validator reads it for every consumer
+    if let Some(new) = &u.skill_md {
+        if let Some(refusal) = guarded_change(&u.name, &parsed, new) {
+            return Err(StoreError::Invalid(refusal));
+        }
+    }
+    let front_matter_by_producer = u
+        .skill_md
+        .as_deref()
+        .is_some_and(|new| front_matter_of(new) != front_matter_of(&old));
     // only what changed is rewritten: `allowed-tools`, `license`, comments and every other key
     // stay byte for byte
     let text = skills_spec::patch_text(
-        &old,
+        u.skill_md.as_deref().unwrap_or(&old),
         u.description.as_deref(),
         u.body.as_deref(),
         u.secrets.as_deref(),
@@ -545,8 +656,8 @@ pub fn plan_update(root: &Path, u: &Update) -> Result<Plan, StoreError> {
     let has_scripts =
         dir.join("scripts").is_dir() || u.files.keys().any(|k| k.starts_with("scripts/"));
     // the front matter alone over the limit is not something a new body can fix
-    let front_matter_over = crate::index::frontmatter::fm_span(&text)
-        .is_some_and(|s| s.fm_end > skills_spec::MAX_SKILL_FILE_BYTES);
+    let front_matter_over =
+        skills_spec::fences(&text).is_some_and(|f| f.close > skills_spec::MAX_SKILL_FILE_BYTES);
     finish(Built {
         root,
         base,
@@ -556,9 +667,10 @@ pub fn plan_update(root: &Path, u: &Update) -> Result<Plan, StoreError> {
         text,
         files: u.files.clone(),
         has_scripts,
-        secrets,
         was_online: parsed.online(),
         user_written: !agent_made,
+        front_matter_by_producer,
+        based_on: u.based_on.clone(),
         disk,
     })
     .map_err(|e| match e {
@@ -571,6 +683,64 @@ pub fn plan_update(root: &Path, u: &Update) -> Result<Plan, StoreError> {
         }
         other => other,
     })
+}
+
+/// Why a producer's whole text `new` cannot replace the skill parsed as `old` (ADR 2026-12-16,
+/// 2.5): the name is the folder's, the secrets, folders and network are the user's choices on a
+/// card, and the agent mark is Writer's (it decides whether automatic mode may skip the card), so
+/// no text of a script changes any of them. Both sides are the validator's own parse
+/// ([`skills_spec::check`]), the one reading every consumer has, so a key spelled another way (a
+/// top-level `metadata.writer-secrets`) is no decoy. `None` when it may.
+fn guarded_change(folder: &str, old: &skills_spec::Parsed, new: &str) -> Option<String> {
+    use crate::skills_run::NETWORK_KEY;
+    use skills_spec::{CREATED_BY_KEY, FILES_KEY, SECRETS_KEY};
+    let Some(new) = skills_spec::check(folder, new, true).parsed else {
+        return Some("SKILL.md's front matter no longer parses: keep it valid YAML".into());
+    };
+    let meta = |p: &skills_spec::Parsed, key: &str| p.metadata.get(key).cloned();
+    let guarded = [
+        (
+            old.name == new.name,
+            "name",
+            "the skill's name cannot change",
+        ),
+        (
+            old.secrets() == new.secrets(),
+            SECRETS_KEY,
+            "use the secrets parameter",
+        ),
+        (
+            meta(old, FILES_KEY) == meta(&new, FILES_KEY),
+            FILES_KEY,
+            "use the paths parameter",
+        ),
+        (
+            meta(old, NETWORK_KEY) == meta(&new, NETWORK_KEY),
+            NETWORK_KEY,
+            "use the network parameter",
+        ),
+        (
+            old.created_by_agent() == new.created_by_agent(),
+            CREATED_BY_KEY,
+            "Writer sets it",
+        ),
+    ];
+    guarded
+        .into_iter()
+        .find(|(same, ..)| !same)
+        .map(|(_, key, what)| {
+            let key = if key == "name" {
+                key.to_string()
+            } else {
+                format!("metadata.{key}")
+            };
+            format!("`{key}` in SKILL.md cannot be changed this way: {what}")
+        })
+}
+
+/// The front matter of `text`, as the one split has it ([`skills_spec::body_start`]).
+fn front_matter_of(text: &str) -> Option<&str> {
+    skills_spec::body_start(text).map(|at| &text[..at])
 }
 
 fn too_large_update(front_matter: bool) -> String {
@@ -656,6 +826,24 @@ pub fn apply(plan: &Plan) -> Result<Applied, StoreError> {
                     plan.name
                 )))
             }
+        }
+        // what each file is now against what the plan read: a save made since the plan (or the
+        // card) is not replaced. This narrows the window to the writes below; it does not close it
+        // and each file the result was made from but does not write (a script's input it left)
+        let changed = plan
+            .disk
+            .iter()
+            .find_map(|(rel, was)| (read_current(&dir, rel) != *was).then_some(rel));
+        let read_changed = || {
+            plan.based_on
+                .iter()
+                .filter(|(rel, _)| !plan.disk.contains_key(*rel))
+                .find_map(|(rel, read)| (read_current(&dir, rel).fold() != *read).then_some(rel))
+        };
+        if let Some(rel) = changed.or_else(read_changed) {
+            return Err(StoreError::Invalid(format!(
+                "{rel} changed since this update was planned: nothing was written; send the call again"
+            )));
         }
     } else {
         fs::create_dir(&dir).map_err(|e| StoreError::Io(format!("{}: {e}", plan.name)))?;
@@ -939,6 +1127,39 @@ mod tests {
 
     /// What an update replaces is read once, through no link, and is part of the digest.
     #[cfg(unix)]
+    /// What a script's copy was given, as `Current::as_planned` folds it, is what a plan reads of
+    /// the same file on disk, past the plan's read cap included: the `based_on` check compares
+    /// like with like, so a large file left as it was never refuses the result.
+    #[test]
+    fn a_staged_file_is_folded_as_the_plan_reads_it() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap();
+        let sizes = [
+            0,
+            10,
+            PLAN_READ_BYTES as usize,
+            PLAN_READ_BYTES as usize + 1,
+            2 * PLAN_READ_BYTES as usize + 7,
+        ];
+        for (i, n) in sizes.into_iter().enumerate() {
+            let rel = format!("assets/f{i}");
+            fs::create_dir_all(dir.join("assets")).unwrap();
+            let bytes: Vec<u8> = (0..n).map(|b| b"ab\n"[b % 3]).collect();
+            fs::write(dir.join(&rel), &bytes).unwrap();
+            assert_eq!(
+                Current::as_planned(&bytes).fold(),
+                read_current(&dir, &rel).fold(),
+                "{n} bytes"
+            );
+        }
+        let binary = vec![0xffu8; PLAN_READ_BYTES as usize + 3];
+        fs::write(dir.join("assets/bin"), &binary).unwrap();
+        assert_eq!(
+            Current::as_planned(&binary).fold(),
+            read_current(&dir, "assets/bin").fold()
+        );
+    }
+
     #[test]
     fn an_update_reads_what_it_replaces_through_no_link_and_the_digest_holds_it() {
         use std::os::unix::fs::symlink;
@@ -970,6 +1191,9 @@ mod tests {
             secrets: None,
             paths: None,
             network: None,
+            skill_md: None,
+            carried: None,
+            based_on: Default::default(),
         };
         let names = [
             "references/inner/x.py",
@@ -1183,6 +1407,9 @@ mod tests {
             secrets: None,
             paths: None,
             network: None,
+            skill_md: None,
+            carried: None,
+            based_on: Default::default(),
         };
         assert!(plan_update(&root, &u)
             .unwrap_err()
@@ -1234,6 +1461,9 @@ mod tests {
                 secrets: None,
                 paths: None,
                 network: None,
+                skill_md: None,
+                carried: None,
+                based_on: Default::default(),
             },
         )
         .unwrap();
@@ -1257,6 +1487,9 @@ mod tests {
             secrets: Some(vec!["API_KEY".into()]),
             paths: None,
             network: None,
+            skill_md: None,
+            carried: None,
+            based_on: Default::default(),
         };
         let plan = plan_update(&root, &u).unwrap();
         // the card shows this text: it is what will be on disk
@@ -1281,6 +1514,9 @@ mod tests {
             secrets: None,
             paths: None,
             network: None,
+            skill_md: None,
+            carried: None,
+            based_on: Default::default(),
         };
         apply(&plan_update(&root, &only_file).unwrap()).unwrap();
         assert_eq!(fs::read_to_string(dir.join("SKILL.md")).unwrap(), before);
@@ -1315,6 +1551,9 @@ mod tests {
             secrets: None,
             paths: None,
             network: None,
+            skill_md: None,
+            carried: None,
+            based_on: Default::default(),
         };
         let plan = plan_update(&root, &u).unwrap();
         assert!(apply(&plan).is_err());
@@ -1418,6 +1657,9 @@ mod tests {
             secrets: None,
             paths: None,
             network: None,
+            skill_md: None,
+            carried: None,
+            based_on: Default::default(),
         };
         let plan = plan_update(&root, &u).unwrap();
         assert!(!plan.user_written);
@@ -1469,6 +1711,9 @@ mod tests {
             secrets: None,
             paths: None,
             network: None,
+            skill_md: None,
+            carried: None,
+            based_on: Default::default(),
         }
     }
 
@@ -1593,6 +1838,9 @@ mod tests {
             secrets: Some(vec!["X_KEY".into()]),
             paths: None,
             network: None,
+            skill_md: None,
+            carried: None,
+            based_on: Default::default(),
         };
         let plan = plan_update(&root, &u).unwrap();
         assert!(plan.user_written);

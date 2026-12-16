@@ -566,7 +566,7 @@ pub fn execute_invocation(inv: &args::Invocation, cwd: &Path, env: &Env) -> Outc
     if inv.help {
         return Outcome {
             code: EXIT_OK,
-            stdout: registry::help_for(spec),
+            stdout: registry::help_for(spec, env),
             stderr: String::new(),
         };
     }
@@ -668,6 +668,29 @@ fn resolve_verbatim_inputs(
     spec: &registry::CommandSpec,
     mut args: args::Args,
 ) -> Result<args::Args, CliError> {
+    // standard input is read once: two parameters given as `-` would get it and nothing
+    let from_stdin: Vec<&str> = spec
+        .params
+        .iter()
+        .filter(|p| p.verbatim)
+        .filter(|p| {
+            matches!(
+                args.get(p.name).and_then(verbatim_reference),
+                Some(Reference::Stdin)
+            )
+        })
+        .map(|p| p.name)
+        .collect();
+    if from_stdin.len() > 1 {
+        return Err(CliError::Usage(format!(
+            "only one parameter can be read from standard input, not {}: give the others inline or as =@<file>",
+            from_stdin
+                .iter()
+                .map(|n| format!("{n}=-"))
+                .collect::<Vec<_>>()
+                .join(" and ")
+        )));
+    }
     for param in spec.params.iter().filter(|p| p.verbatim) {
         let Some(value) = args.get(param.name) else {
             continue;

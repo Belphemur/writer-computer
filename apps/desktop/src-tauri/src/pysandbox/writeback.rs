@@ -51,9 +51,24 @@ pub fn walk(
     dir: &Path,
     visit: &mut dyn FnMut(String, &Path, &fs::Metadata) -> bool,
 ) -> Result<(), Error> {
+    walk_within(dir, usize::MAX, visit).map(|_| ())
+}
+
+/// [`walk`] that stops past `entries` entries (folders, files, links, anything), before it looks
+/// at the next one: `Ok(false)` when it stopped there, so a tree of any size costs at most that.
+pub fn walk_within(
+    dir: &Path,
+    entries: usize,
+    visit: &mut dyn FnMut(String, &Path, &fs::Metadata) -> bool,
+) -> Result<bool, Error> {
+    let mut seen = 0usize;
     let mut stack: Vec<(PathBuf, String)> = vec![(dir.to_path_buf(), String::new())];
     while let Some((at, rel)) = stack.pop() {
         for e in fs::read_dir(&at).map_err(Error::from)? {
+            seen += 1;
+            if seen > entries {
+                return Ok(false);
+            }
             let e = e.map_err(Error::from)?;
             let name = format!("{rel}{}", e.file_name().to_string_lossy());
             let m = fs::symlink_metadata(e.path()).map_err(Error::from)?;
@@ -62,7 +77,7 @@ pub fn walk(
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// What a layer held when the run started: its files with their [`Meta`] and the links it had.
@@ -70,6 +85,24 @@ pub fn walk(
 pub struct Baseline {
     pub files: BTreeMap<String, Meta>,
     pub links: BTreeSet<String>,
+}
+
+impl Baseline {
+    /// The entries the layer held: its files, its links and every folder above them (a folder
+    /// counted once however many it holds).
+    pub fn entries(&self) -> usize {
+        let mut folders = BTreeSet::new();
+        for rel in self.files.keys().chain(&self.links) {
+            let mut at = Path::new(rel.as_str()).parent();
+            while let Some(dir) = at.filter(|d| !d.as_os_str().is_empty()) {
+                if !folders.insert(dir) {
+                    break;
+                }
+                at = dir.parent();
+            }
+        }
+        self.files.len() + self.links.len() + folders.len()
+    }
 }
 
 pub(super) fn layer_meta_of(m: &fs::Metadata) -> Option<Meta> {
@@ -354,7 +387,7 @@ pub const DISCARD_NOTE: &str = "Only the vault paths approved with ` rw` persist
 
 /// A name as the agent reads it: a control or direction character in it is shown as `?`, so a name
 /// cannot pass for another line of the answer.
-fn clean(name: &str) -> String {
+pub(crate) fn clean(name: &str) -> String {
     name.chars()
         .map(|c| {
             if c.is_control() || super::grants::is_unsafe_char(c) {
@@ -841,15 +874,121 @@ fn judge(
     todo
 }
 
-/// The caps (ADR 2026-12-10): the whole copy-back is refused past them, nothing applied. Checked
-/// from sizes alone, before any file is hashed or read.
-fn over_caps(files: usize, bytes: u64) -> Option<String> {
-    (files > MAX_FILES || bytes > MAX_BYTES).then(|| {
-        format!(
-            "The run wrote too much to the vault (at most {MAX_FILES} files and {} MiB): nothing was written",
-            MAX_BYTES >> 20
-        )
-    })
+/// The most a run may leave to be taken back (the vault's, ADR 2026-12-10): `files` changed files,
+/// `total` bytes in all, and `file_bytes` in one. Past any of them the whole is refused, nothing
+/// taken; checked from sizes alone, before any file is hashed or read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caps {
+    pub files: usize,
+    pub file_bytes: u64,
+    pub total: u64,
+    /// The most entries (its folders and itself) one file's path may add: a staged root's walk is
+    /// bounded by this for each file `files` allows. The vault copy-back walks no such budget.
+    pub path_entries: usize,
+    /// Where the run wrote, as the refusal says it ("the vault").
+    pub place: &'static str,
+}
+
+impl Caps {
+    /// The vault copy-back's (ADR 2026-12-10): [`MAX_FILES`], [`MAX_BYTES`], no cap of its own on
+    /// one file.
+    pub const VAULT: Caps = Caps {
+        files: MAX_FILES,
+        file_bytes: u64::MAX,
+        total: MAX_BYTES,
+        path_entries: usize::MAX,
+        place: "the vault",
+    };
+
+    fn over(&self, files: usize, bytes: u64) -> Option<String> {
+        (files > self.files || bytes > self.total).then(|| {
+            // a whole number of MiB as MiB, anything else as KiB (never a figure cut down)
+            let total = if self.total >= 1 << 20 && self.total.is_multiple_of(1 << 20) {
+                format!("{} MiB", self.total >> 20)
+            } else {
+                format!("{} KiB", self.total >> 10)
+            };
+            format!(
+                "The run wrote too much to {} (at most {} files and {total}): nothing was written",
+                self.place, self.files
+            )
+        })
+    }
+}
+
+/// What [`measure`] found: each measured file's length, and the files refused with why.
+pub type Measured = (BTreeMap<String, u64>, Vec<(String, String)>);
+
+/// A [`measure`] over the caps: why nothing is taken, and the files refused on their own before
+/// the caps were judged (still said: each has its own cause).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Over {
+    pub why: String,
+    pub refused: Vec<(String, String)>,
+}
+
+/// The one measuring of what a run left, before any byte is read: the count capped first (no file
+/// opened past it; `unmeasured` counts entries that are not opened, deletions), then each of `rels`
+/// measured from one open with no link on the way ([`source_len`]: one that is not a plain file is
+/// refused), held to `caps.file_bytes` and to the caller's `check` (a refusal of that file alone),
+/// then the size capped. `Err`: over the caps, the whole refused, with the refusals found so far.
+pub fn measure(
+    rels: &[String],
+    unmeasured: usize,
+    source: &dyn Fn(&str) -> Source,
+    caps: &Caps,
+    check: &dyn Fn(&str, u64) -> Option<String>,
+) -> Result<Measured, Over> {
+    if let Some(why) = caps.over(rels.len() + unmeasured, 0) {
+        return Err(Over {
+            why,
+            refused: Vec::new(),
+        });
+    }
+    let (mut lens, mut refused) = (BTreeMap::new(), Vec::new());
+    for rel in rels {
+        match source_len(&source(rel)) {
+            Some(len) if len > caps.file_bytes => {
+                let why = format!(
+                    "{} is over {} KiB, the most one file of {} holds: nothing was written",
+                    clean(rel),
+                    caps.file_bytes >> 10,
+                    caps.place
+                );
+                return Err(Over { why, refused });
+            }
+            Some(len) => match check(rel, len) {
+                Some(why) => refused.push((rel.clone(), why)),
+                None => {
+                    lens.insert(rel.clone(), len);
+                }
+            },
+            None => refused.push((rel.clone(), CHANGED_UNDER.to_string())),
+        }
+    }
+    if let Some(why) = caps.over(lens.len() + unmeasured, lens.values().sum()) {
+        return Err(Over { why, refused });
+    }
+    Ok((lens, refused))
+}
+
+/// The bytes of the files `rels` a run left: [`measure`]d, then each read at the length it was
+/// measured at ([`read_source`]). `Err`: over `caps`. `Ok`: what was read, and what was refused.
+#[allow(clippy::type_complexity)]
+pub fn measured(
+    rels: &[String],
+    source: &dyn Fn(&str) -> Source,
+    caps: &Caps,
+) -> Result<(Vec<(String, Vec<u8>)>, Vec<(String, String)>), Over> {
+    let (lens, mut refused) = measure(rels, 0, source, caps, &|_, _| None)?;
+    let mut read = Vec::new();
+    for (rel, len) in lens {
+        match read_source(&source(&rel), None, len) {
+            Some(bytes) => read.push((rel, bytes)),
+            None => refused.push((rel, CHANGED_UNDER.to_string())),
+        }
+    }
+    Ok((read, refused))
 }
 
 /// [`finish`] over two compared trees (a staged copy and the one the script left): the differences
@@ -903,7 +1042,7 @@ pub fn apply_with(
             _ => None,
         })
         .sum();
-    if let Some(why) = over_caps(todo.len(), bytes) {
+    if let Some(why) = Caps::VAULT.over(todo.len(), bytes) {
         report.nothing = Some(why);
         return report;
     }
@@ -1002,46 +1141,35 @@ pub fn finish_open(
         own,
         &mut report,
     );
-    // the count first: no file is opened for a run that is over it
-    if let Some(why) = over_caps(todo.len(), 0) {
-        report.nothing = Some(why);
-        return report;
-    }
-    // every source is opened with no link on the way and measured from that open file, no byte
-    // read; one that is a link, or has one in its path, or is not a regular file, is refused
-    let mut lens: BTreeMap<String, u64> = BTreeMap::new();
+    // measured by the one step: the count first (no file opened past it), each source opened with
+    // no link on the way and measured from that open file, no byte read (a link, one with a link
+    // in its path or one that is not a regular file is refused), then the size cap: a run over it
+    // costs no read
+    let rels: Vec<String> = todo
+        .iter()
+        .filter(|(_, kind)| *kind != Kind::Deleted)
+        .map(|(rel, _)| rel.clone())
+        .collect();
+    let deleted = todo.len() - rels.len();
+    // a skill's data file is held to a skill file's limit as it is now, not only as it was
+    // judged: one that grew since is refused
+    let skill_file = |rel: &str, len: u64| {
+        (inside_open(rel, open).is_some() && len > crate::skills_store::MAX_FILE_BYTES as u64)
+            .then(super::skill::over_file_limit)
+    };
+    let lens = match measure(&rels, deleted, &source, &Caps::VAULT, &skill_file) {
+        Err(over) => {
+            report.refused.extend(over.refused);
+            report.nothing = Some(over.why);
+            return report;
+        }
+        Ok((lens, refused)) => {
+            report.refused.extend(refused);
+            lens
+        }
+    };
     let mut todo = todo;
-    todo.retain(|(rel, kind)| {
-        if *kind == Kind::Deleted {
-            return true;
-        }
-        match source_len(&source(rel)) {
-            // a skill's data file is held to a skill file's limit as it is now, not only as it was
-            // judged: one that grew since is refused
-            Some(len)
-                if inside_open(rel, open).is_some()
-                    && len > crate::skills_store::MAX_FILE_BYTES as u64 =>
-            {
-                report
-                    .refused
-                    .push((rel.clone(), super::skill::over_file_limit()));
-                false
-            }
-            Some(len) => {
-                lens.insert(rel.clone(), len);
-                true
-            }
-            None => {
-                report.refused.push((rel.clone(), CHANGED_UNDER.into()));
-                false
-            }
-        }
-    });
-    // the size cap, before any file is hashed: a run over it costs no read
-    if let Some(why) = over_caps(todo.len(), lens.values().sum()) {
-        report.nothing = Some(why);
-        return report;
-    }
+    todo.retain(|(rel, kind)| *kind == Kind::Deleted || lens.contains_key(rel));
     // each file is hashed once, and only up to the size that was accepted
     let mut facts: BTreeMap<String, (u64, String)> = BTreeMap::new();
     todo.retain(|(rel, kind)| {
@@ -2570,6 +2698,60 @@ mod tests {
         let r = done(&v, &layer, &b, &start, &[dir("Reports")]);
         assert!(r.nothing.is_some() && r.written.is_empty(), "{r:?}");
         assert_eq!(HASHED.with(|h| h.get()), 0, "nothing was hashed");
+    }
+
+    /// A run over the byte cap still says the files refused on their own before it (here a skill's
+    /// data file past a skill file's limit): both causes reach the agent, as before the one
+    /// measuring.
+    #[test]
+    fn over_the_byte_cap_the_files_refused_before_are_still_said() {
+        let v = vault();
+        let open = [".agents/skills/s/references".to_string()];
+        fs::create_dir_all(v.root.join(".agents/skills/s/references")).unwrap();
+        fs::write(v.root.join(".agents/skills/s/references/big.md"), "x").unwrap();
+        let (layer, b, start) = layer_of(
+            &v,
+            &[
+                (".agents/skills/s/references/big.md", "x"),
+                ("Reports/huge.bin", "h"),
+            ],
+        );
+        fs::write(
+            layer.join(".agents/skills/s/references/big.md"),
+            "x".repeat(crate::skills_store::MAX_FILE_BYTES + 1),
+        )
+        .unwrap();
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(layer.join("Reports/huge.bin"))
+            .unwrap();
+        f.set_len(MAX_BYTES + 1).unwrap();
+        let source = |rel: &str| (layer.to_path_buf(), rel.to_string());
+        let r = finish_open(
+            &v.root,
+            &source,
+            &[dir(".agents/skills/s/references"), dir("Reports")],
+            tree_changes(&layer, &b).unwrap(),
+            &|r| start.get(r).copied(),
+            &|_| Vec::new(),
+            &|_| false,
+            &open,
+            &super::super::skill::LinkedSkills::of(&v.root).unwrap(),
+            None,
+        );
+        assert!(
+            r.nothing.is_some() && r.written.is_empty(),
+            "{}",
+            r.render()
+        );
+        assert!(
+            r.refused
+                .iter()
+                .any(|(p, why)| p.ends_with("big.md")
+                    && *why == super::super::skill::over_file_limit()),
+            "{}",
+            r.render()
+        );
     }
 
     /// The byte cap is judged on sizes taken from the open files, before any is hashed: a few huge

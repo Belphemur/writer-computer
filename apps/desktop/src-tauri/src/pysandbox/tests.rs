@@ -192,6 +192,7 @@ fn request(code: &str) -> Request {
         secrets: vec![],
         ignored_vault_lines: Vec::new(),
         agent_results: None,
+        staged_root: None,
     }
 }
 
@@ -4174,3 +4175,7 @@ fn a_runtime_is_found_only_when_uv_python3_or_the_setting_names_one() {
         "a bad override is not replaced by a search"
     );
 }
+
+#[cfg(unix)]
+#[path = "staged_root_tests.rs"]
+mod staged_root;

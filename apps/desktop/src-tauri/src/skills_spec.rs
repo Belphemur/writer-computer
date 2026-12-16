@@ -202,18 +202,62 @@ fn clean_text(y: &Yaml) -> Option<String> {
     }
 }
 
-/// Splits `SKILL.md` into its YAML front matter and the body. `None` without a closed block.
-fn split(text: &str) -> Option<(String, String)> {
-    let text = text
-        .strip_prefix('\u{feff}')
-        .unwrap_or(text)
-        .replace("\r\n", "\n");
-    let rest = text.strip_prefix("---\n")?.to_string();
-    if let Some(end) = rest.find("\n---\n") {
-        return Some((rest[..end].to_string(), rest[end + 5..].to_string()));
+/// The front matter boundary of a skill's text, in bytes of it: the one split every reader of a
+/// `SKILL.md` uses (the validator, the patcher, `edits`, the card's front matter test).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fences {
+    /// The YAML: from after the opening fence line to before the newline that ends it.
+    pub yaml: (usize, usize),
+    /// Where the closing fence line begins.
+    pub close: usize,
+    /// Where the body begins: after the closing fence line (the end of the text when that line
+    /// has no newline).
+    pub body: usize,
+}
+
+/// The [`Fences`] of `text`: an optional byte order mark, a first line of exactly `---`, YAML of
+/// at least one line, and the next line of exactly `---` (a line ends with `\n` or `\r\n`; a
+/// `...` or `--- ` line is YAML, not a fence). `None` without a closed block.
+pub fn fences(text: &str) -> Option<Fences> {
+    let start = if text.starts_with('\u{feff}') { 3 } else { 0 };
+    let open = ["---\n", "---\r\n"]
+        .into_iter()
+        .find(|f| text[start..].starts_with(f))?;
+    let yaml_start = start + open.len();
+    let mut at = yaml_start;
+    while at < text.len() {
+        let end = text[at..].find('\n').map(|i| at + i);
+        let line = &text[at..end.unwrap_or(text.len())];
+        let line = match end {
+            Some(_) => line.strip_suffix('\r').unwrap_or(line),
+            None => line,
+        };
+        if line == "---" && at > yaml_start {
+            let yaml_end = if text[..at].ends_with("\r\n") {
+                at - 2
+            } else {
+                at - 1
+            };
+            return Some(Fences {
+                yaml: (yaml_start, yaml_end.max(yaml_start)),
+                close: at,
+                body: end.map_or(text.len(), |e| e + 1),
+            });
+        }
+        match end {
+            Some(e) => at = e + 1,
+            None => break,
+        }
     }
-    rest.strip_suffix("\n---")
-        .map(|y| (y.to_string(), String::new()))
+    None
+}
+
+/// Splits `SKILL.md` into its YAML front matter and the body ([`fences`]), line ends as `\n`.
+/// `None` without a closed block.
+fn split(text: &str) -> Option<(String, String)> {
+    let f = fences(text)?;
+    let lf = |t: &str| t.replace("\r\n", "\n");
+    Some((lf(&text[f.yaml.0..f.yaml.1]), lf(&text[f.body..])))
 }
 
 fn metadata_of(map: &Hash, findings: &mut Vec<Finding>) -> BTreeMap<String, String> {
@@ -532,6 +576,9 @@ pub fn patch_text(
 ) -> Result<String, String> {
     use crate::index::patch;
     use serde_json::Value;
+    if description.is_some() || secrets.is_some() || folders.is_some() || online.is_some() {
+        one_boundary(old)?;
+    }
     let mut text = old.to_string();
     if let Some(d) = description {
         text = patch::set_property(&text, "description", &Value::String(d.trim().into()), None)
@@ -548,13 +595,9 @@ pub fn patch_text(
         text = patch_metadata(&text, NETWORK_KEY, if on { ONLINE } else { "" })?;
     }
     if let Some(b) = body {
-        let span = crate::index::frontmatter::fm_span(&text)
-            .ok_or_else(|| "its SKILL.md has no front matter".to_string())?;
         // the closing fence line stays as it is, the body is what follows it
-        let fence_end = text[span.fm_end..]
-            .find('\n')
-            .map(|i| span.fm_end + i + 1)
-            .unwrap_or(text.len());
+        let fence_end =
+            body_start(&text).ok_or_else(|| "its SKILL.md has no front matter".to_string())?;
         let eol = if text[..fence_end].contains("\r\n") {
             "\r\n"
         } else {
@@ -572,8 +615,31 @@ pub fn patch_text(
     Ok(text)
 }
 
+/// Where the body of a `SKILL.md` begins: the byte after its closing front matter fence line (the
+/// end of the text when that line has no newline). `None` with no front matter. The one split of a
+/// skill's text into its front matter and its body (`patch_text`, `skills_edit`).
+pub fn body_start(text: &str) -> Option<usize> {
+    fences(text).map(|f| f.body)
+}
+
+/// The front matter keys are patched by the notes' patcher (`index::patch`, over
+/// `index::frontmatter::fm_span`), whose block also ends at a `...` line, a `---` line with
+/// trailing spaces or a first empty block; a skill's block ends only where [`fences`] says. A text
+/// where the two disagree is refused before any key is read or written, so a patch never lands
+/// where the validator does not read.
+fn one_boundary(text: &str) -> Result<(), String> {
+    let notes = crate::index::frontmatter::fm_span(text).map(|s| s.fm_end);
+    if notes != fences(text).map(|f| f.close) {
+        return Err(
+            "SKILL.md's front matter holds a line read as its end (`...`, or `---` with spaces after it): remove it, then change the skill"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Sets, replaces or removes (an empty `value`) one `metadata` key Writer owns, adding the
-/// `metadata:` block when the file has none.
+/// `metadata:` block when the file has none. The text is [`one_boundary`]'s.
 fn patch_metadata(text: &str, name: &str, value: &str) -> Result<String, String> {
     use crate::index::patch;
     use serde_json::Value;
@@ -596,16 +662,17 @@ fn patch_metadata(text: &str, name: &str, value: &str) -> Result<String, String>
         return patch::set_property(text, &key, &Value::String(value.to_string()), None)
             .map_err(|e| e.to_string());
     }
-    let span = crate::index::frontmatter::fm_span(text)
-        .ok_or_else(|| "its SKILL.md has no front matter".to_string())?;
+    let close = fences(text)
+        .ok_or_else(|| "its SKILL.md has no front matter".to_string())?
+        .close;
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut out = text[..span.fm_end].to_string();
+    let mut out = text[..close].to_string();
     out.push_str(&format!(
         "metadata:{eol}  {}: {}{eol}",
         quoted(name),
         quoted(value)
     ));
-    out.push_str(&text[span.fm_end..]);
+    out.push_str(&text[close..]);
     Ok(out)
 }
 
@@ -613,6 +680,25 @@ fn patch_metadata(text: &str, name: &str, value: &str) -> Result<String, String>
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    /// One boundary for the skill patcher: a `--- ` line (or `...`) inside the YAML ends the
+    /// notes' block but not the skill's, so a patch there would land where the validator does not
+    /// read. Such a text is refused, or the result declares what was asked.
+    #[test]
+    fn a_patch_never_lands_outside_the_front_matter_the_validator_reads() {
+        for line in ["--- ", "..."] {
+            let text = format!(
+                "---\nname: tool\ndescription: Use when testing.\n{line}\nx: 1\n---\nBody\n"
+            );
+            match patch_text(&text, None, None, Some(&["A_KEY".to_string()]), None, None) {
+                Ok(out) => {
+                    let parsed = check("tool", &out, false).parsed.expect("it parses");
+                    assert_eq!(parsed.secrets(), ["A_KEY"], "{out}");
+                }
+                Err(e) => assert!(e.contains("read as its end"), "{e}"),
+            }
+        }
+    }
 
     const VECTORS: &str = include_str!("../../shared/skills-spec-vectors.json");
 

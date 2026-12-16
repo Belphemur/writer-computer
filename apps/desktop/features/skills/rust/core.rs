@@ -996,6 +996,7 @@ mod tests {
             user_written: false,
             writes_data: false,
             run: None,
+            script: None,
         };
         let answer = |id: &str, allow: bool| ReviewAnswer {
             id: id.into(),
@@ -1091,6 +1092,7 @@ mod tests {
             user_written: false,
             writes_data: false,
             run: None,
+            script: None,
         };
         let id = reviews.submit(&root, "c1", "aaaa0000", preview, None, now);
         assert_eq!(
@@ -1144,6 +1146,7 @@ mod tests {
                 user_written: false,
                 writes_data: false,
                 run: None,
+                script: None,
             };
             let id = reviews.submit(&root, "c1", tool, preview, None, now);
             let a = ReviewAnswer {
@@ -1212,6 +1215,7 @@ mod tests {
                 user_written: false,
                 writes_data: false,
                 run: None,
+                script: None,
             };
             let always = Some(super::super::run_allow::grant(
                 &root,
@@ -1297,6 +1301,7 @@ mod tests {
             user_written: false,
             writes_data: false,
             run: None,
+            script: None,
         };
         let id = reviews.submit(&root, "c1", "aaaa0000", preview, None, now);
         let name = review_secret(&reviews, &root, &id, "JIRA_TOKEN", Some("c1"), now).unwrap();
