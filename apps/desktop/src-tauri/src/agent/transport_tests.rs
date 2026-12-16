@@ -80,6 +80,8 @@ struct Fake {
     up: AtomicBool,
     /// What `holds_own_process` answers (`false`: a chat on a shared server, like OpenCode's).
     own_process: bool,
+    /// Each start's denied tools, in order.
+    denied: Mutex<Vec<Vec<String>>>,
 }
 
 impl Fake {
@@ -144,6 +146,9 @@ impl Transport for Fake {
             resume: req.resume,
             session: req.session_id.into(),
         });
+        self.denied
+            .lock()
+            .push(req.launch.settings.disallowed_tools.clone());
         let hold = self.hold_start.lock().take();
         if let Some((entered, release)) = hold {
             entered.send(()).unwrap();
@@ -379,6 +384,7 @@ fn open_fake(
                     fail_start: Mutex::new(None),
                     up: AtomicBool::new(false),
                     own_process,
+                    denied: Mutex::default(),
                 });
                 *keep.lock() = Some(Arc::clone(&fake));
                 Ok(fake as Arc<dyn Transport>)
@@ -1521,4 +1527,69 @@ fn a_lowered_limit_gives_each_chat_ended_its_own_time_to_exit() {
     }
     assert_eq!(starting.join().unwrap(), Ok(()));
     assert_eq!(w.sessions.live_count("w"), 1);
+}
+
+fn starts(fake: &Fake) -> usize {
+    fake.count(|c| matches!(c, Call::Start { .. }))
+}
+
+/// Refused app-wide, a start for a message ends an idle chat and tries again (`Full`): the retry
+/// reads the MCP switches again, so a server turned off during the wait is denied in the process
+/// that starts.
+#[test]
+fn a_start_retried_for_room_reads_the_switches_again() {
+    let w = Window::new(8.0);
+    let (_v, fv) = w.idle_chat(1);
+    let (a, fa) = w.chat(2);
+    *fa.fail_start.lock() = Some(SpawnError::Full);
+    let sender = Arc::clone(&a);
+    let send = std::thread::spawn(move || sender.send(Outgoing::text("x")).unwrap());
+    wait_for("the idle chat was ended for room", || terminated(&fv) == 1);
+    w.limit.switch_off(&["my.srv"]);
+    fv.ended(143);
+    send.join().unwrap();
+    let denied = fa.denied.lock().clone();
+    assert_eq!(denied.len(), 2, "{denied:?}");
+    assert!(
+        !denied[0].iter().any(|t| t == "mcp__my_srv__*"),
+        "{denied:?}"
+    );
+    assert!(
+        denied[1].iter().any(|t| t == "mcp__my_srv__*"),
+        "{denied:?}"
+    );
+}
+
+/// A chat shut down (window closed, vault switched) while its start waits for room in another
+/// chat starts no process: it ends, with no error.
+#[test]
+fn a_chat_shut_down_while_it_waits_for_room_starts_no_process() {
+    let w = Window::new(8.0);
+    let (_v, fv) = w.idle_chat(1);
+    let (a, fa) = w.chat(2);
+    *fa.fail_start.lock() = Some(SpawnError::Full);
+    let sender = Arc::clone(&a);
+    let send = std::thread::spawn(move || sender.send(Outgoing::text("x")).unwrap());
+    wait_for("the idle chat was ended for room", || terminated(&fv) == 1);
+    a.shutdown();
+    fv.ended(143);
+    send.join().unwrap();
+    assert_eq!(starts(&fa), 1, "{:?}", fa.calls());
+    assert!(!a.is_live());
+    assert_eq!(a.state(), AgentSessionState::Ended);
+    let (_, events) = a.snapshot(0);
+    assert!(
+        !has(&events, |e| matches!(e, AgentEvent::Error { .. })),
+        "{events:?}"
+    );
+    assert!(
+        has(&events, |e| matches!(
+            e,
+            AgentEvent::SessionEnded {
+                reason: SessionEndReason::VaultSwitched,
+                ..
+            }
+        )),
+        "{events:?}"
+    );
 }

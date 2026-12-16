@@ -1962,21 +1962,30 @@ fn vault_and_window_shutdown_kill_the_group_without_orphans() {
 
 /// `agent.max-concurrent-chats` as a test sets it: a [`SettingsPort`](super::ports::SettingsPort)
 /// whose one number is the limit (`None`: unset, the schema default).
-pub(super) struct Limit(Mutex<Option<f64>>);
+/// The limit setting, and the MCP servers switched off.
+pub(super) struct Limit(Mutex<Option<f64>>, Mutex<Vec<String>>);
 
 impl Limit {
     pub(super) fn new(limit: Option<f64>) -> Arc<Self> {
-        Arc::new(Self(Mutex::new(limit)))
+        Arc::new(Self(Mutex::new(limit), Mutex::default()))
     }
 
     pub(super) fn set(&self, limit: Option<f64>) {
         *self.0.lock() = limit;
     }
+
+    pub(super) fn switch_off(&self, servers: &[&str]) {
+        *self.1.lock() = servers.iter().map(|s| s.to_string()).collect();
+    }
 }
 
 impl super::ports::SettingsPort for Limit {
-    fn list(&self, _label: &str, _key: &str) -> Vec<String> {
-        Vec::new()
+    fn list(&self, _label: &str, key: &str) -> Vec<String> {
+        if key == "agent.claude.disabled-mcp-servers" {
+            self.1.lock().clone()
+        } else {
+            Vec::new()
+        }
     }
 
     fn number(&self, _label: &str, key: &str) -> Option<f64> {

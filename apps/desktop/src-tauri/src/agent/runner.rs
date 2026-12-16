@@ -1133,19 +1133,25 @@ impl Session {
             Self::reset_process_route(&mut g);
             gen
         };
-        let launch = self.with_mcp_denies(launch, &shared);
+        // each attempt reads the switches: one turned off while a start waited for room is denied
         let start = || {
             self.transport.start(&StartRequest {
                 gen,
                 session_id,
                 resume: used_resume,
-                launch: &launch,
+                launch: &self.with_mcp_denies(launch, &shared),
             })
         };
         let mut res = start();
-        // full across every window: an idle chat anywhere makes room, then one more try
+        // full across every window: an idle chat anywhere makes room, then one more try, unless
+        // the chat was shut down or closed meanwhile (a process would start in a workspace that
+        // is gone). A chat only stopping keeps its try: the `Ok` arm applies the stop
         if res == Err(SpawnError::Full) && for_message && self.make_room_anywhere(&shared) {
-            res = start();
+            res = if self.inner.lock().terminal {
+                Err(SpawnError::Ended)
+            } else {
+                start()
+            };
         }
         let mut g = self.inner.lock();
         match res {
@@ -1179,6 +1185,15 @@ impl Session {
                     // chat resolves its backend again (the callers' own error is then dropped)
                     self.log.push(e.to_event(self.transport.phrases()));
                     self.finish_terminal(&mut g, SessionEndReason::Closed, None, None);
+                } else if let Some(reason) = match g.closing {
+                    // closed while this start ran: no process will exit to end the chat, so it
+                    // ends here (its log closes: the callers' error is dropped)
+                    Some(Closing::Closed) => Some(SessionEndReason::Closed),
+                    Some(Closing::Shutdown) => Some(SessionEndReason::VaultSwitched),
+                    _ => None,
+                } {
+                    g.closing = None;
+                    self.finish_terminal(&mut g, reason, None, None);
                 }
                 drop(g);
                 self.place_freed();
