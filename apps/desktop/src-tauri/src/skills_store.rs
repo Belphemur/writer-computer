@@ -304,6 +304,19 @@ pub fn link_in_dir(root: &Path, dir_rel: &str) -> Option<PathBuf> {
     fs_entry::symlink_in_path(root, Path::new(dir_rel))
 }
 
+/// The real folder, vault-relative, of a folder `dir_rel` that a link is on the way to
+/// ([`link_in_dir`]): `Store/skills/x` for `.agents/skills/x` when `.agents/skills` links to
+/// `Store/skills`. `None` with no link on the way, or a target outside the vault or gone. The one
+/// rule of a skill's real folder: the scan's `real_dir` (Settings, the run's write-back) and what
+/// the sandbox hides of the skills a link reaches (`pysandbox::skill::LinkedSkills`).
+pub fn real_dir_in(root: &Path, dir_rel: &str) -> Option<String> {
+    link_in_dir(root, dir_rel)?;
+    let real = root.join(dir_rel).canonicalize().ok()?;
+    let rel = real.strip_prefix(root).ok()?;
+    let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
+    Some(parts?.join("/")).filter(|r| !r.is_empty())
+}
+
 /// Whether Writer may write the skill folder `dir_rel`: no link anywhere in its path. The one rule
 /// of `skill_update` (`plan_update`, `apply`) and of the Settings row's `writable`.
 pub fn writable_dir(root: &Path, dir_rel: &str) -> bool {

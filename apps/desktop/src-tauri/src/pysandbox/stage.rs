@@ -35,11 +35,12 @@ impl Work {
         self.dir.join("script.py")
     }
 
-    /// Where a skill run's `scripts/` tree is staged (ADR
-    /// 2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit):
-    /// its own folder, so a staged path can never collide with the run's `vault/` or `tmp/`.
-    pub fn staged_scripts(&self) -> PathBuf {
-        self.dir.join("scripts")
+    /// Where a skill run's folder is staged (ADR
+    /// 2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit,
+    /// addendum 2026-12-15): its own root, so a skill folder named `vault`, `tmp` or `script.py`
+    /// never collides with the run's own entries.
+    pub fn staged_skill(&self) -> PathBuf {
+        self.dir.join(SKILL_ROOT)
     }
 
     pub fn vault(&self) -> PathBuf {
@@ -61,7 +62,7 @@ impl Drop for Work {
 /// NUL. Defence in depth for staged scripts (ADR
 /// 2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit):
 /// the caller read them from a skill's covered walk, and nothing writes outside the run folder.
-fn plain_staged(rel: &str) -> bool {
+pub(super) fn plain_staged(rel: &str) -> bool {
     !rel.is_empty()
         && !rel.starts_with('/')
         && !rel.contains(['\\', '\0'])
@@ -70,21 +71,37 @@ fn plain_staged(rel: &str) -> bool {
             .all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
-/// Writes a skill run's staged `scripts/` tree under the run folder, preserving each path
-/// relative to `scripts/`, and returns the staged entry's path: the entry itself is executed,
-/// so Python puts its folder on `sys.path` and sibling imports resolve by that rule alone.
-/// A path that is not plain refuses the run before anything is written for that file.
-pub fn write_scripts(
+/// The name of a skill run's staged folder in the run's home (`~/skill`): one constant for the
+/// staging and for the home grant a skill run refuses because the tree would shadow it.
+pub const SKILL_ROOT: &str = "skill";
+
+/// Writes a skill run's staged folder under [`Work::staged_skill`], preserving each skill-relative
+/// path, every file read-only (folders stay writable to the run so its folder can be removed)
+/// except, when `writable` (a vault or project skill), the files of its `references/` and
+/// `assets/`, which are made when missing (the run may change them, ADR 2026-12-12 addendum,
+/// decided with the maintainer), and
+/// returns the staged entry's path and what the tree held: the entry itself is executed, so Python
+/// puts its folder on `sys.path` and sibling imports resolve by that rule alone, and the tree is
+/// compared with that baseline after the run (`skill::skill_changes`). A path that is not plain
+/// refuses the run before anything is written for that file.
+pub fn write_skill(
     work: &Work,
     staged: &[(String, Vec<u8>)],
     entry: &str,
-) -> Result<PathBuf, Error> {
+    writable: bool,
+) -> Result<StagedSkill, Error> {
     if !plain_staged(entry) {
         return Err(Error::BadFile(format!(
             "staged script path is not plain: {entry}"
         )));
     }
-    let root = work.staged_scripts();
+    let root = work.staged_skill();
+    make_private(&root)?;
+    if writable {
+        for d in crate::skills_run::WRITABLE_DATA {
+            fs::create_dir_all(root.join(d)).map_err(Error::from)?;
+        }
+    }
     for (rel, bytes) in staged {
         if !plain_staged(rel) {
             return Err(Error::BadFile(format!(
@@ -96,8 +113,74 @@ pub fn write_scripts(
             fs::create_dir_all(parent).map_err(Error::from)?;
         }
         fs::write(&to, bytes).map_err(Error::from)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if writable && crate::skills_run::in_writable_data(rel) {
+                0o644
+            } else {
+                0o444
+            };
+            fs::set_permissions(&to, fs::Permissions::from_mode(mode)).map_err(Error::from)?;
+        }
     }
-    Ok(root.join(entry))
+    // after the permissions: they move the change time the baseline records
+    let baseline = super::writeback::baseline_of(&root)?;
+    Ok(StagedSkill {
+        entry: root.join(entry),
+        baseline,
+        identity: identity_of(&root).ok_or_else(|| Error::Io("the staged skill folder".into()))?,
+    })
+}
+
+/// A staged skill folder as [`write_skill`] left it: the entry to execute, what the folder held,
+/// and the folder's own identity (device, inode), so a folder put in its place is never walked.
+#[derive(Debug)]
+pub struct StagedSkill {
+    pub entry: PathBuf,
+    pub baseline: super::writeback::Baseline,
+    pub identity: (u64, u64),
+}
+
+/// A real folder's device and inode (a link is not one).
+pub(super) fn identity_of(dir: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(dir)
+        .ok()
+        .filter(|m| m.is_dir() && !m.file_type().is_symlink())
+        .map(|m| (m.dev(), m.ino()))
+}
+
+/// Shows a run's staged skill folder at the skill's vault path `rel` inside a tree layer (the
+/// clone, or the fallback's folder of copies and links): a link at `vault/<rel>` to the staged
+/// folder, which lives in the run's own folder, never the vault (ADR 2026-12-12 addendum
+/// 2026-12-15, point 2). Every folder on the way must be a real folder of the run's `vault/`
+/// (made when missing): one that is a link leads into the real vault (the fallback links a mounted
+/// folder), so nothing is placed through it and `false` says the view is not there for this run.
+/// Something already at `rel` is left as it is and the view is left out: the vault view hides every
+/// skill folder (`sandbox_visible`, at any depth), so nothing should be there.
+pub fn link_skill_view(work: &Work, rel: &str) -> Result<bool, Error> {
+    if !plain_staged(rel) {
+        return Ok(false);
+    }
+    let mut at = work.vault();
+    let parts: Vec<&str> = rel.split('/').collect();
+    let (last, parents) = parts.split_last().unwrap_or((&"", &[]));
+    for part in parents {
+        at.push(part);
+        match fs::symlink_metadata(&at) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+            Ok(_) => return Ok(false),
+            Err(_) => fs::create_dir(&at).map_err(Error::from)?,
+        }
+    }
+    at.push(last);
+    if fs::symlink_metadata(&at).is_ok() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(work.staged_skill(), &at).map_err(Error::from)?;
+    Ok(cfg!(unix))
 }
 
 fn make_private(dir: &Path) -> Result<(), Error> {
@@ -223,7 +306,7 @@ pub fn empty_dir(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-impl Staging {
+impl Staging<'_> {
     fn take(&mut self) -> Result<(), Error> {
         self.left = self.left.checked_sub(1).ok_or_else(|| {
             Error::BadFile(
@@ -235,12 +318,14 @@ impl Staging {
 }
 
 /// What staging does: copy, or clone, and note what each source looked like.
-struct Staging {
+struct Staging<'a> {
     /// How many more entries (files and folders) may be made: links that lead to the same folders by
     /// many routes cannot make a staging walk without end, before any timeout can start.
     left: usize,
     /// Where it goes and what each source was; `None`: a plain copy that records nothing.
     log: Option<CloneLog>,
+    /// The skills a link reaches, left out by their real path like `.agents/skills` is.
+    linked: &'a super::skill::LinkedSkills,
 }
 
 /// What staging a tree into `dest` saw of the vault: each source's size and time when it was taken,
@@ -258,14 +343,18 @@ struct CloneLog {
 /// The one rule for what a script is shown of the vault, for explicit inputs, the mask over a folder
 /// and the clone alike: the vault's own rule for what is not a file of it (hidden folders, the
 /// ignored list, `node_modules`: `code_files::rel_is_visible`), no secret name on any component, and
-/// never a protected folder (`.agents/skills` among them, which the sidebar shows when "show agent
-/// folders" is on: that is a display choice, not a license to read).
+/// never a protected folder at any depth (`.agents/skills` and `.claude` among them, a project's
+/// too, which the sidebar shows when "show agent folders" is on: that is a display choice, not a
+/// license to read).
 pub fn sandbox_visible(rel: &Path) -> bool {
     crate::code_files::rel_is_visible(rel)
         && !rel
             .components()
             .any(|c| crate::code_files::is_secret_name(&c.as_os_str().to_string_lossy()))
-        && crate::vault_ops::rel_allowed(&rel.to_string_lossy(), &super::grants::VAULT_PROTECTED)
+        && crate::vault_ops::rel_allowed_nested(
+            &rel.to_string_lossy(),
+            &super::grants::VAULT_PROTECTED,
+        )
 }
 
 fn shared(rel: &Path) -> bool {
@@ -361,11 +450,12 @@ fn copy_entries(
         };
         // the one rule judges both names of the entry: where it is listed and where it really is
         // (a link into a secret-named or protected folder is not a way around them)
-        let visible = found.real.strip_prefix(root).is_ok_and(shared)
+        let seen = |rel: &Path| shared(rel) && !budget.linked.hides(&rel.to_string_lossy());
+        let visible = found.real.strip_prefix(root).is_ok_and(seen)
             && real
                 .join(entry.file_name())
                 .strip_prefix(root)
-                .is_ok_and(shared);
+                .is_ok_and(seen);
         if !visible {
             continue;
         }
@@ -427,9 +517,10 @@ pub fn stage_writable(
     root: &Path,
     dest: &Path,
     grants: &[WriteGrant],
+    linked: &super::skill::LinkedSkills,
 ) -> Result<super::writeback::MetaTree, Error> {
     let paths: Vec<(String, bool)> = grants.iter().map(|g| (g.rel.clone(), g.dir)).collect();
-    stage_paths(root, dest, &paths, false).map(|(start, _)| start)
+    stage_paths(root, dest, &paths, false, linked).map(|(start, _)| start)
 }
 
 /// The vault paths (`rel`, a folder?; `""` the whole vault) copied, or cloned (`cow`), into `dest`
@@ -440,8 +531,9 @@ fn stage_paths(
     dest: &Path,
     paths: &[(String, bool)],
     cow: bool,
+    linked: &super::skill::LinkedSkills,
 ) -> Result<(super::writeback::MetaTree, super::writeback::Baseline), Error> {
-    stage_paths_within(root, dest, paths, cow, MOUNT_ENTRIES)
+    stage_paths_within(root, dest, paths, cow, MOUNT_ENTRIES, linked)
 }
 
 /// [`stage_paths`] with at most `entries` files and folders made: more is an error, and the run
@@ -452,8 +544,10 @@ fn stage_paths_within(
     paths: &[(String, bool)],
     cow: bool,
     entries: usize,
+    linked: &super::skill::LinkedSkills,
 ) -> Result<(super::writeback::MetaTree, super::writeback::Baseline), Error> {
     let mut budget = Staging {
+        linked,
         left: entries,
         log: Some(CloneLog {
             cow,
@@ -468,6 +562,12 @@ fn stage_paths_within(
         } else {
             let c =
                 vault_ops::confine(root, rel).map_err(|e| Error::BadFile(format!("{rel}: {e}")))?;
+            // a path the walk would leave out is never staged by name either
+            if budget.linked.hides(&c.rel) {
+                return Err(Error::BadFile(format!(
+                    "{rel}: hidden, ignored and secret files are not shared with scripts"
+                )));
+            }
             let to = dest.join(&c.rel);
             (c.abs, to)
         };
@@ -540,8 +640,9 @@ pub fn clone_layer(
     root: &Path,
     dest: &Path,
     paths: &[(String, bool)],
+    linked: &super::skill::LinkedSkills,
 ) -> Result<(super::writeback::MetaTree, super::writeback::Baseline), Error> {
-    stage_paths(root, dest, paths, true)
+    stage_paths(root, dest, paths, true, linked)
 }
 
 /// The whole vault as one mount, without walking it for what it hides: for the clone layer, which
@@ -593,6 +694,7 @@ pub fn overlay_probe(
             work,
             dest,
             hidden: Vec::new(),
+            shown: Vec::new(),
         })
     })();
     // folders that could not be made are the cause, not a refused mount
@@ -628,6 +730,20 @@ const MOUNT_ENTRIES: usize = 2_000_000;
 /// secret-named is an error that names it; what a folder holds that the vault hides is listed in
 /// `hidden`, not an error. No file or size limit.
 pub fn mounts(root: &Path, inputs: &[String]) -> Result<Vec<Mount>, Error> {
+    mounts_in(
+        root,
+        inputs,
+        &super::skill::LinkedSkills::of(root).map_err(Error::BadFile)?,
+    )
+}
+
+/// [`mounts`] with the skills a link reaches already looked for (once per run): protected by their
+/// real path too.
+pub fn mounts_in(
+    root: &Path,
+    inputs: &[String],
+    linked: &super::skill::LinkedSkills,
+) -> Result<Vec<Mount>, Error> {
     let mut out: Vec<Mount> = Vec::new();
     for input in inputs {
         let refuse = |why: &str| Error::BadFile(format!("{input}: {why}"));
@@ -636,7 +752,7 @@ pub fn mounts(root: &Path, inputs: &[String]) -> Result<Vec<Mount>, Error> {
             (String::new(), root.to_path_buf())
         } else {
             let c = vault_ops::confine(root, input).map_err(|e| refuse(&e.to_string()))?;
-            if !shared(Path::new(&c.rel)) {
+            if !shared(Path::new(&c.rel)) || linked.hides(&c.rel) {
                 return Err(refuse(
                     "hidden, ignored and secret files are not shared with scripts",
                 ));
@@ -654,7 +770,7 @@ pub fn mounts(root: &Path, inputs: &[String]) -> Result<Vec<Mount>, Error> {
         let hidden = if file {
             Vec::new()
         } else {
-            hidden_in_vault(root, &real).map_err(|why| refuse(&why))?
+            hidden_in_vault(root, &real, linked).map_err(|why| refuse(&why))?
         };
         out.push(Mount {
             rel,
@@ -668,8 +784,13 @@ pub fn mounts(root: &Path, inputs: &[String]) -> Result<Vec<Mount>, Error> {
 
 /// What the vault hides inside the folder `dir` (a path of the vault `root`): hidden and ignored
 /// entries, secret names, `.git`, `.obsidian`, `.writer`, `.agents/skills`, `.claude` (all dot
-/// entries), found by walking the visible part without following links.
-fn hidden_in_vault(root: &Path, dir: &Path) -> Result<Vec<super::grants::Hidden>, String> {
+/// entries), and the skills a link reaches by their real path (`linked`), found by walking the
+/// visible part without following links.
+fn hidden_in_vault(
+    root: &Path,
+    dir: &Path,
+    linked: &super::skill::LinkedSkills,
+) -> Result<Vec<super::grants::Hidden>, String> {
     let mut out = Vec::new();
     let mut seen = 0usize;
     let mut stack = vec![dir.to_path_buf()];
@@ -685,7 +806,7 @@ fn hidden_in_vault(root: &Path, dir: &Path) -> Result<Vec<super::grants::Hidden>
             let path = e.path();
             let kind = e.file_type().map_err(|_| "unreadable".to_string())?;
             let rel = path.strip_prefix(root).unwrap_or(&path);
-            if !sandbox_visible(rel) {
+            if !sandbox_visible(rel) || linked.hides(&rel.to_string_lossy()) {
                 out.push(super::grants::Hidden {
                     dir: kind.is_dir(),
                     path,
@@ -759,6 +880,7 @@ pub fn link_mounts(
                 &mut Staging {
                     left: MOUNT_ENTRIES,
                     log: None,
+                    linked: &super::skill::LinkedSkills::none(),
                 },
                 false,
             )?;
@@ -815,6 +937,7 @@ fn place(
 
 #[cfg(test)]
 mod tests {
+    use super::super::skill::*;
     use super::*;
 
     /// A probe whose folders cannot be made names that, not a refused mount.
@@ -897,7 +1020,13 @@ mod tests {
         let (_v, root) = vault();
         let dest = tempfile::tempdir().unwrap();
         let writes = [WriteGrant::new("data/sub", true)];
-        stage_writable(&root, dest.path(), &writes).unwrap();
+        stage_writable(
+            &root,
+            dest.path(),
+            &writes,
+            &LinkedSkills::of(&root).unwrap(),
+        )
+        .unwrap();
         let m = mounts(&root, &["/".into()]).unwrap();
         link_mounts(dest.path(), &m, &writes, false).unwrap();
         // data is a real folder with the copy inside, its other entries are links
@@ -929,24 +1058,43 @@ mod tests {
         }
     }
 
-    /// ADR 2026-12-12-...: staged paths keep their `scripts/`-relative shape under the run
-    /// folder, and a path that is not plain is refused.
+    /// ADR 2026-12-12-... (addendum 2026-12-15): staged paths keep their skill-relative shape
+    /// under the run's own root, every file is read-only, a skill folder named like the run's own
+    /// entries does not collide with them, and a path that is not plain is refused.
     #[test]
-    fn staged_scripts_keep_their_relative_paths_and_unplain_ones_are_refused() {
+    fn a_staged_skill_keeps_its_layout_under_its_own_root_and_unplain_paths_are_refused() {
         let runs = tempfile::tempdir().unwrap();
         let runs = runs.path().canonicalize().unwrap();
         let work = Work::create(&runs).unwrap();
         let staged = vec![
-            ("run.py".to_string(), b"import helper".to_vec()),
-            ("sub/helper.py".to_string(), b"X = 1".to_vec()),
+            ("SKILL.md".to_string(), b"---".to_vec()),
+            ("scripts/run.py".to_string(), b"import helper".to_vec()),
+            ("scripts/sub/helper.py".to_string(), b"X = 1".to_vec()),
+            ("references/table.md".to_string(), b"| a |".to_vec()),
+            ("vault/x.md".to_string(), b"not the run's vault".to_vec()),
+            ("tmp/y.md".to_string(), b"not the run's tmp".to_vec()),
         ];
-        let entry = write_scripts(&work, &staged, "run.py").unwrap();
-        assert_eq!(entry, work.staged_scripts().join("run.py"));
+        let skill = write_skill(&work, &staged, "scripts/run.py", false).unwrap();
+        let (entry, baseline) = (skill.entry.clone(), &skill.baseline);
+        assert_eq!(entry, work.staged_skill().join("scripts/run.py"));
         assert_eq!(fs::read(&entry).unwrap(), b"import helper");
         assert_eq!(
-            fs::read(work.staged_scripts().join("sub/helper.py")).unwrap(),
-            b"X = 1"
+            fs::read(work.staged_skill().join("references/table.md")).unwrap(),
+            b"| a |"
         );
+        assert_eq!(baseline.files.len(), staged.len());
+        // the run's own `vault/` and `tmp/` are untouched by the skill's folders of those names
+        assert!(fs::read_dir(work.vault()).unwrap().next().is_none());
+        assert!(fs::read_dir(work.tmp()).unwrap().next().is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&entry).unwrap().permissions().mode();
+            assert_eq!(mode & 0o222, 0, "read-only");
+        }
+        let layers = runs.join("layers");
+        let (_held, taken) = take_skill(&work, &skill, &layers).unwrap();
+        assert_eq!(skill_changes(&taken, &skill, None), SkillChanges::default());
         for bad in [
             "../evil.py",
             "/abs.py",
@@ -955,11 +1103,151 @@ mod tests {
             "a//b.py",
             "",
         ] {
-            let e =
-                write_scripts(&work, &[(bad.to_string(), b"x".to_vec())], "run.py").unwrap_err();
+            let work = Work::create(&runs).unwrap();
+            let e = write_skill(
+                &work,
+                &[(bad.to_string(), b"x".to_vec())],
+                "scripts/run.py",
+                false,
+            )
+            .unwrap_err();
             assert!(matches!(e, Error::BadFile(_)), "{bad}: {e}");
         }
-        assert!(write_scripts(&work, &staged, "../run.py").is_err());
+        let work = Work::create(&runs).unwrap();
+        assert!(write_skill(&work, &staged, "../run.py", false).is_err());
+    }
+
+    /// A write to the staged folder is found after the run, whatever the file's mode was; for a
+    /// skill with a vault path, changes of `references/` and `assets/` are to apply (vault paths)
+    /// unless a rule refuses them, the rest is read-only.
+    #[cfg(unix)]
+    #[test]
+    fn a_change_to_the_staged_skill_is_found_and_split_by_the_writable_rule() {
+        use super::super::writeback::Kind;
+        use std::os::unix::fs::PermissionsExt;
+        let runs = tempfile::tempdir().unwrap();
+        let runs = runs.path().canonicalize().unwrap();
+        let staged = vec![
+            ("SKILL.md".to_string(), b"---".to_vec()),
+            ("scripts/run.py".to_string(), b"x".to_vec()),
+            ("references/t.md".to_string(), b"a".to_vec()),
+            ("assets/old.png".to_string(), b"o".to_vec()),
+        ];
+        let write = |writable: bool| {
+            let work = Work::create(&runs).unwrap();
+            let skill = write_skill(&work, &staged, "scripts/run.py", writable).unwrap();
+            let r = work.staged_skill();
+            let mode = |p: &str| fs::metadata(r.join(p)).unwrap().permissions().mode() & 0o222;
+            assert_eq!(mode("references/t.md") != 0, writable);
+            assert_eq!(mode("scripts/run.py"), 0, "code is read-only");
+            fs::set_permissions(r.join("references/t.md"), fs::Permissions::from_mode(0o644))
+                .unwrap();
+            fs::write(r.join("references/t.md"), "ab").unwrap();
+            fs::write(r.join("references/new.md"), "n").unwrap();
+            fs::remove_file(r.join("assets/old.png")).unwrap();
+            fs::write(r.join("assets/plant.py"), "x").unwrap();
+            fs::write(r.join("references/.hidden"), "x").unwrap();
+            fs::write(r.join("references/big.md"), vec![b'x'; 300 * 1024]).unwrap();
+            std::os::unix::fs::symlink("/etc/hosts", r.join("references/l.md")).unwrap();
+            fs::set_permissions(r.join("scripts/run.py"), fs::Permissions::from_mode(0o644))
+                .unwrap();
+            fs::write(r.join("scripts/run.py"), "changed").unwrap();
+            fs::write(r.join("root.md"), "x").unwrap();
+            let (held, taken) = take_skill(&work, &skill, &runs.join("layers")).unwrap();
+            let got = skill_changes(&taken, &skill, writable.then_some(".agents/skills/s"));
+            drop(held);
+            got
+        };
+        let ro = write(false);
+        assert!(ro.apply.is_empty() && ro.refused.is_empty());
+        assert!(ro.read_only.contains(&"references/t.md".to_string()));
+        let w = write(true);
+        let v = |p: &str| format!(".agents/skills/s/{p}");
+        assert_eq!(
+            w.apply,
+            [
+                (v("assets/old.png"), Kind::Deleted),
+                (v("references/new.md"), Kind::Created),
+                (v("references/t.md"), Kind::Modified),
+            ]
+        );
+        let refused: Vec<&str> = w.refused.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(
+            refused,
+            [
+                ".agents/skills/s/references/l.md",
+                ".agents/skills/s/assets/plant.py",
+                ".agents/skills/s/references/.hidden",
+                ".agents/skills/s/references/big.md",
+            ]
+        );
+        assert_eq!(w.read_only, ["root.md", "scripts/run.py"]);
+    }
+
+    /// A staged folder replaced by a link, or by another folder with the same files, is the change
+    /// itself: it is never taken, so never walked or applied.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_staged_folder_is_never_taken() {
+        let runs = tempfile::tempdir().unwrap();
+        let runs = runs.path().canonicalize().unwrap();
+        let layers = runs.join("layers");
+        let staged = vec![("scripts/run.py".to_string(), b"x".to_vec())];
+        // a link to a folder elsewhere
+        let work = Work::create(&runs).unwrap();
+        let skill = write_skill(&work, &staged, "scripts/run.py", true).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::write(elsewhere.path().join("big"), "x").unwrap();
+        fs::rename(work.staged_skill(), work.dir.join("moved")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), work.staged_skill()).unwrap();
+        assert!(take_skill(&work, &skill, &layers).is_none());
+        assert!(
+            elsewhere.path().join("big").exists(),
+            "nothing moved or read"
+        );
+        // another real folder in its place, holding the same paths
+        let work = Work::create(&runs).unwrap();
+        let skill = write_skill(&work, &staged, "scripts/run.py", true).unwrap();
+        fs::rename(work.staged_skill(), work.dir.join("moved")).unwrap();
+        fs::create_dir_all(work.staged_skill().join("references")).unwrap();
+        fs::write(work.staged_skill().join("references/t.md"), "x").unwrap();
+        assert!(take_skill(&work, &skill, &layers).is_none());
+    }
+
+    /// The vault view of a staged skill is a link in a tree layer's real folders, never through a
+    /// link the fallback placed (that would write into the real vault).
+    #[cfg(unix)]
+    #[test]
+    fn the_skill_view_is_a_link_in_real_folders_only() {
+        let runs = tempfile::tempdir().unwrap();
+        let runs = runs.path().canonicalize().unwrap();
+        let work = Work::create(&runs).unwrap();
+        let staged = vec![("scripts/run.py".to_string(), b"x".to_vec())];
+        write_skill(&work, &staged, "scripts/run.py", true).unwrap();
+        assert!(link_skill_view(&work, ".agents/skills/s").unwrap());
+        assert_eq!(
+            fs::read(work.vault().join(".agents/skills/s/scripts/run.py")).unwrap(),
+            b"x"
+        );
+        // a folder on the way that is a link (a mounted vault folder) is never written through
+        let real = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(real.path(), work.vault().join("Projects")).unwrap();
+        assert!(!link_skill_view(&work, "Projects/p/.agents/skills/s").unwrap());
+        assert!(fs::read_dir(real.path()).unwrap().next().is_none());
+        assert!(!link_skill_view(&work, "../out").unwrap());
+        // a project skill's path: placed the same way, through real folders made when missing
+        assert!(link_skill_view(&work, "P/.agents/skills/x").unwrap());
+        assert_eq!(
+            fs::read(work.vault().join("P/.agents/skills/x/scripts/run.py")).unwrap(),
+            b"x"
+        );
+        // anything already there (here a link) is never removed, nor what it points to
+        let other = tempfile::tempdir().unwrap();
+        fs::write(other.path().join("keep"), "k").unwrap();
+        fs::create_dir_all(work.vault().join("Q/.agents/skills")).unwrap();
+        std::os::unix::fs::symlink(other.path(), work.vault().join("Q/.agents/skills/y")).unwrap();
+        assert!(!link_skill_view(&work, "Q/.agents/skills/y").unwrap());
+        assert!(other.path().join("keep").exists());
     }
 
     #[test]
@@ -1044,7 +1332,13 @@ mod tests {
         let (_d, root) = vault();
         let dest = tempfile::tempdir().unwrap();
         let writes = [WriteGrant::new("data/a.csv", false)];
-        stage_writable(&root, dest.path(), &writes).unwrap();
+        stage_writable(
+            &root,
+            dest.path(),
+            &writes,
+            &LinkedSkills::of(&root).unwrap(),
+        )
+        .unwrap();
         let m = mounts(&root, &["data/a.csv".into()]).unwrap();
         link_mounts(dest.path(), &m, &writes, true).unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -1068,12 +1362,129 @@ mod tests {
         }
         assert!(sandbox_visible(Path::new("Notes/a.md")));
     }
+
+    /// A vault whose `.agents/skills` is a link to a folder of the vault (a supported layout,
+    /// fixture `linked-row.json`): the skills are protected by their real path too, so no run reads
+    /// another skill through the link's target, whether it names it or mounts a folder above it.
+    #[cfg(unix)]
+    #[test]
+    fn a_skill_folder_reached_through_a_link_is_hidden_by_its_real_path() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("Store/skills/other")).unwrap();
+        fs::write(root.join("Store/skills/other/SKILL.md"), "x").unwrap();
+        fs::write(root.join("Store/notes.md"), "x").unwrap();
+        fs::create_dir(root.join(".agents")).unwrap();
+        std::os::unix::fs::symlink("../Store/skills", root.join(".agents/skills")).unwrap();
+        for named in [
+            "Store/skills/other/SKILL.md",
+            "Store/skills",
+            "store/Skills/other",
+        ] {
+            assert!(mounts(&root, &[named.into()]).is_err(), "{named}");
+        }
+        for above in ["Store", "/"] {
+            let m = mounts(&root, &[above.into()]).unwrap();
+            assert!(
+                m[0].hidden
+                    .iter()
+                    .any(|h| h.path == root.join("Store/skills")),
+                "{above}: {:?}",
+                m[0].hidden.iter().map(|h| &h.path).collect::<Vec<_>>()
+            );
+        }
+        assert!(mounts(&root, &["Store/notes.md".into()]).is_ok());
+    }
+
+    /// The one rule of a skill's real folder: every `real_dir` the skills scan finds (the layout of
+    /// `linked-row.json`) is hidden, and so is more than the scan lists: the whole folder a skills
+    /// folder links to, an empty one included, a project's (not only the chat's), and a skill
+    /// shadowed by another of its name.
+    #[cfg(unix)]
+    #[test]
+    fn the_sandbox_hides_every_real_folder_the_skills_scan_finds_and_each_linked_skills_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let skill = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(
+                dir.join("SKILL.md"),
+                "---\nname: viaclaude\ndescription: Does a thing. Use when asked.\n---\n",
+            )
+            .unwrap();
+        };
+        skill(&root.join("Store/skills/viaclaude"));
+        fs::create_dir(root.join(".agents")).unwrap();
+        std::os::unix::fs::symlink("../Store/skills", root.join(".agents/skills")).unwrap();
+        fs::create_dir_all(root.join("Empty")).unwrap();
+        fs::create_dir_all(root.join(".claude")).unwrap();
+        std::os::unix::fs::symlink("../Empty", root.join(".claude/skills")).unwrap();
+        fs::create_dir_all(root.join("P/.agents")).unwrap();
+        fs::write(
+            root.join("P/project.md"),
+            "---\ncopilot-project-id: p-1\ncopilot-project-name: P\ncopilot-project-created: 5\n---\n",
+        )
+        .unwrap();
+        skill(&root.join("PStore/viaclaude"));
+        std::os::unix::fs::symlink("../../PStore", root.join("P/.agents/skills")).unwrap();
+        let linked = super::super::skill::LinkedSkills::of(&root).unwrap();
+        let scanned: Vec<String> = [None, Some("P")]
+            .into_iter()
+            .flat_map(|p| {
+                crate::agent::skills::list_skills(&root, p, None, None)
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|s| s.real_dir)
+            })
+            .collect();
+        assert!(!scanned.is_empty());
+        for real in &scanned {
+            assert!(linked.hides(real), "{real}");
+        }
+        for more in [
+            "Store/skills",
+            "Store/skills/new",
+            "Empty",
+            "PStore",
+            "PStore/viaclaude",
+        ] {
+            assert!(linked.hides(more), "{more}");
+        }
+        assert!(!linked.hides("Store"));
+        assert!(!linked.hides("P/notes.md"));
+    }
+
+    /// A link anywhere on the way counts, not only the last name: `.agents` itself a link, and a
+    /// skill folder that is a link of its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_skill_reached_through_a_linked_parent_or_its_own_link_is_hidden_by_its_real_path() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("Agents/skills/other")).unwrap();
+        fs::write(root.join("Agents/skills/other/SKILL.md"), "x").unwrap();
+        std::os::unix::fs::symlink("Agents", root.join(".agents")).unwrap();
+        fs::create_dir_all(root.join("Kept/solo")).unwrap();
+        fs::write(root.join("Kept/solo/SKILL.md"), "x").unwrap();
+        fs::create_dir_all(root.join(".claude/skills")).unwrap();
+        std::os::unix::fs::symlink("../../Kept/solo", root.join(".claude/skills/solo")).unwrap();
+        for named in ["Agents/skills/other/SKILL.md", "Kept/solo/SKILL.md"] {
+            assert!(mounts(&root, &[named.into()]).is_err(), "{named}");
+        }
+        assert!(mounts(&root, &["Agents".into()]).is_ok());
+    }
     /// The whole vault, copied into a fresh folder as a run's clone is (a plain copy: the walk and
     /// the names are the same as the clone's).
     #[cfg(unix)]
     fn copied(root: &Path) -> (tempfile::TempDir, MetaTree) {
         let dest = tempfile::tempdir().unwrap();
-        let start = stage_writable(root, dest.path(), &[WriteGrant::new("", true)]).unwrap();
+        let start = stage_writable(
+            root,
+            dest.path(),
+            &[WriteGrant::new("", true)],
+            &LinkedSkills::of(root).unwrap(),
+        )
+        .unwrap();
         (dest, start)
     }
 
@@ -1160,7 +1571,13 @@ mod tests {
         // the clone's own baseline, where the machine can clone
         if clone_works(dest.path()) {
             let to = tempfile::tempdir().unwrap();
-            let (_, baseline) = clone_layer(&root, to.path(), &[(String::new(), true)]).unwrap();
+            let (_, baseline) = clone_layer(
+                &root,
+                to.path(),
+                &[(String::new(), true)],
+                &LinkedSkills::of(&root).unwrap(),
+            )
+            .unwrap();
             let walked = super::super::writeback::baseline_of(to.path()).unwrap();
             assert_eq!(
                 baseline.files.keys().collect::<Vec<_>>(),
@@ -1187,7 +1604,14 @@ mod tests {
             }
         }
         let dest = tempfile::tempdir().unwrap();
-        let r = stage_paths_within(&root, dest.path(), &[(String::new(), true)], false, 500);
+        let r = stage_paths_within(
+            &root,
+            dest.path(),
+            &[(String::new(), true)],
+            false,
+            500,
+            &LinkedSkills::of(&root).unwrap(),
+        );
         assert!(r.is_err(), "over the budget");
         fn count(p: &Path) -> usize {
             fs::read_dir(p)
@@ -1211,8 +1635,14 @@ mod tests {
         // a vault within the budget stages whole
         let (_d, root) = vault();
         let dest = tempfile::tempdir().unwrap();
-        assert!(
-            stage_paths_within(&root, dest.path(), &[(String::new(), true)], false, 500).is_ok()
-        );
+        assert!(stage_paths_within(
+            &root,
+            dest.path(),
+            &[(String::new(), true)],
+            false,
+            500,
+            &LinkedSkills::of(&root).unwrap(),
+        )
+        .is_ok());
     }
 }

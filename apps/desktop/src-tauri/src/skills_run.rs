@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 pub const NOT_PYTHON: &str = "Writer runs Python skill scripts only; this one cannot run";
 /// The largest script `skill_run` reads, and the most files and bytes the hash looks at.
 pub const MAX_SCRIPT_BYTES: u64 = 256 * 1024;
-const MAX_HASHED_FILES: usize = 200;
+pub const MAX_HASHED_FILES: usize = 200;
 const MAX_HASHED_BYTES: u64 = 4 * 1024 * 1024;
 /// The metadata key a skill declares that its scripts need the network with.
 pub const NETWORK_KEY: &str = "writer-network";
@@ -107,38 +107,98 @@ pub fn resolve_script(skill_dir: &Path, rel: &str) -> Result<Script, String> {
     })
 }
 
-/// Every file under `dir`, in name order. `None` when a link is in the way (it could point out of
-/// the skill, so nothing is hashed over it) or the walk reaches [`MAX_HASHED_FILES`]: a partial
-/// list is never a hash.
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Option<()> {
-    let Ok(rd) = fs::read_dir(dir) else {
+/// Why a skill's folder could not be read whole: nothing of it is hashed, shown or staged. Each
+/// names the skill-relative path it stopped at, so the refusal says what to fix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadStop {
+    /// A link where a plain file or folder must be (it could point out of the skill).
+    Link(String),
+    /// More than [`MAX_HASHED_FILES`] files; the path is the first one over.
+    TooManyFiles(String),
+    /// More than [`MAX_HASHED_BYTES`] in all; the path is the file that went over.
+    TooManyBytes(String),
+    /// A file or folder that could not be read, or whose name cannot be a key.
+    Unreadable(String),
+}
+
+impl ReadStop {
+    /// The refusal the agent reads.
+    pub fn message(&self) -> String {
+        match self {
+            ReadStop::Link(p) => {
+                format!("{p} is a link: a skill's files are plain files inside its folder")
+            }
+            ReadStop::TooManyFiles(p) => format!(
+                "the skill has more than {MAX_HASHED_FILES} files to stage ({p} is over the limit)"
+            ),
+            ReadStop::TooManyBytes(p) => format!(
+                "the skill's files are over {} MiB together ({p} goes over the limit)",
+                MAX_HASHED_BYTES / (1024 * 1024)
+            ),
+            ReadStop::Unreadable(p) => format!("{p} cannot be read"),
+        }
+    }
+}
+
+/// Every file under `dir` (a folder of the skill at `root`), in name order, into `out`. A link is a
+/// stop (it could point out of the skill, so nothing is hashed over it), and so is reaching
+/// [`MAX_HASHED_FILES`]: a partial list is never a hash. `left_out(rel, is_dir)` is asked first for
+/// every entry (skill-relative path): an entry it takes is neither descended into, nor counted, nor
+/// looked at for links.
+fn walk_into(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    left_out: &mut dyn FnMut(&str, bool) -> bool,
+) -> Result<(), ReadStop> {
+    let rel_of = |p: &Path| {
+        p.strip_prefix(root)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
         // no such folder is an empty list; one that cannot be read is not
-        return if dir.exists() { None } else { Some(()) };
+        Err(_) if !dir.exists() => return Ok(()),
+        Err(_) => return Err(ReadStop::Unreadable(rel_of(dir))),
     };
     let mut entries: Vec<_> = rd.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
         // generated cache and Finder junk are never covered, staged or counted: a local
         // Python run's __pycache__ or a browsed folder's .DS_Store must not break every run
-        // or invalidate the remembered approval
+        // or invalidate the remembered approval (the one place they are skipped)
         let name = e.file_name();
         if name == "__pycache__" || name == ".DS_Store" || name == ".gitkeep" {
             continue;
         }
-        let t = e.file_type().ok()?;
+        let path = e.path();
+        let rel = rel_of(&path);
+        let t = e
+            .file_type()
+            .map_err(|_| ReadStop::Unreadable(rel.clone()))?;
+        if left_out(&rel, t.is_dir()) {
+            continue;
+        }
         if t.is_symlink() {
-            return None;
+            return Err(ReadStop::Link(rel));
         }
         if t.is_dir() {
-            walk(&e.path(), out)?;
+            walk_into(root, &path, out, left_out)?;
         } else if t.is_file() {
-            out.push(e.path());
+            out.push(path);
         }
         if out.len() > MAX_HASHED_FILES {
-            return None;
+            return Err(ReadStop::TooManyFiles(rel));
         }
     }
-    Some(())
+    Ok(())
+}
+
+/// [`walk_into`] with nothing left out, `None` for any stop.
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Option<()> {
+    walk_into(dir, dir, out, &mut |_, _| false).ok()
 }
 
 /// The files of a skill that a trust covers, as the user was shown them: path under the skill's
@@ -154,31 +214,192 @@ pub fn is_covered(rel: &str) -> bool {
 /// in name order. `None` when the folder cannot be read whole: a link, too many files or bytes, an unreadable
 /// file. One read, so what the card shows and what is hashed are the same bytes.
 pub fn covered_files(skill_dir: &Path) -> Option<Covered> {
+    read_files(skill_dir, false).ok().map(|r| r.files)
+}
+
+/// Why a file outside `scripts/` is not staged with a run (ADR 2026-12-12 addendum 2026-12-15,
+/// review round).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftOut {
+    /// What the vault view itself hides: a hidden entry, an ignored folder, a secret name
+    /// (`pysandbox::sandbox_visible`, the vault's one rule).
+    Hidden,
+    /// Code outside `scripts/` ([`CODE_OUTSIDE_SCRIPTS`]): runnable by an approved entry, yet not
+    /// on the card and not in the trust.
+    Code,
+}
+
+/// The extensions of files that are code, never staged outside `scripts/` nor written there by a
+/// run. A speed bump, not a boundary: approved code can execute any text file; the boundary is the
+/// approved entry. It keeps the obvious importables out of the area a card does not show. Archives
+/// a skill may ship as assets (`zip`, `whl`, `egg`) are not on it.
+pub const CODE_OUTSIDE_SCRIPTS: &[&str] = &["py", "pyc", "pyo", "pyd", "pyz", "so", "dylib", "pth"];
+
+/// Is the skill-relative `rel` (outside `scripts/`) left out of a run, and why. Under `scripts/`
+/// nothing is left out: what is there is staged or refuses the run ([`staged`]).
+pub fn left_out(rel: &str, is_dir: bool) -> Option<LeftOut> {
+    if rel == "scripts" || rel.starts_with("scripts/") {
+        return None;
+    }
+    if !crate::pysandbox::sandbox_visible(Path::new(rel)) {
+        return Some(LeftOut::Hidden);
+    }
+    let code = !is_dir
+        && rel.rsplit_once('.').is_some_and(|(_, ext)| {
+            CODE_OUTSIDE_SCRIPTS.contains(&ext.to_ascii_lowercase().as_str())
+        });
+    code.then_some(LeftOut::Code)
+}
+
+/// The folders of a skill its own run may change (ADR 2026-12-12 addendum 2026-12-15, "Decided
+/// with the maintainer"): its data, never its code (`scripts/`, `SKILL.md`), so what "Always allow"
+/// approved can never rewrite itself. Only a vault or project skill's: a global one is outside the
+/// vault, where nothing keeps a change for Undo.
+pub const WRITABLE_DATA: &[&str] = &["references", "assets"];
+
+/// Is the skill-relative `rel` inside one of [`WRITABLE_DATA`]?
+pub fn in_writable_data(rel: &str) -> bool {
+    WRITABLE_DATA.iter().any(|d| {
+        rel.strip_prefix(d)
+            .is_some_and(|r| r.starts_with('/') && r.len() > 1)
+    })
+}
+
+/// Why a run's change to `rel` of its own skill is not applied, by name alone: what the run could
+/// not have been given ([`left_out`]: hidden, ignored, secret-named) or code outside `scripts/` (a
+/// run must not plant code it could load later). `None` when the name may be written.
+pub fn data_write_refusal(rel: &str) -> Option<&'static str> {
+    if !in_writable_data(rel) {
+        return Some("only references/ and assets/ of the skill are written");
+    }
+    match left_out(rel, false) {
+        Some(LeftOut::Hidden) => Some("hidden, ignored or secret name"),
+        Some(LeftOut::Code) => Some("code belongs under scripts/"),
+        None => None,
+    }
+}
+
+/// What a run read of a skill: the files it stages (`SKILL.md` first) and what it left out, by
+/// skill-relative path (a left-out folder is one entry).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkillRead {
+    pub files: Covered,
+    pub left_out: Vec<(String, LeftOut)>,
+}
+
+/// Every file of the skill at `skill_dir` a run stages, with its bytes, `SKILL.md` first then the
+/// rest of the folder (`scripts/`, `references/`, `assets/`, any other) in name order (ADR
+/// 2026-12-12-stage-a-skills-scripts-folder-in-the-sandbox-and-align-the-skill-write-limit,
+/// addendum 2026-12-15 and its review round). Outside `scripts/`, what [`left_out`] names is
+/// skipped (not descended into, not counted, not looked at for links). What is read follows the
+/// covered walk's rules and caps: a link, too many files or bytes, or an unreadable file stops it.
+/// Its covered part ([`covered_of`]) is byte for byte what [`covered_files`] reads, so the trust
+/// hash is unchanged.
+pub fn skill_files(skill_dir: &Path) -> Result<SkillRead, ReadStop> {
+    read_files(skill_dir, true)
+}
+
+/// The covered part of [`skill_files`]: what a trust is minted from and hashed over.
+pub fn covered_of(files: &Covered) -> Covered {
+    files
+        .iter()
+        .filter(|(rel, _)| is_covered(rel))
+        .cloned()
+        .collect()
+}
+
+/// What a run stages of a skill's read: every file, skill-relative. Under `scripts/` only what the
+/// card can show whole: a hidden or secret-named file, or one that is not text (an importable
+/// `.pyc`/`.so` would execute unseen), refuses the run before any card. Outside it the read has
+/// already left out what the vault hides and code ([`left_out`]); a binary there is data (an asset).
+pub fn staged(read: &SkillRead) -> Result<Covered, String> {
+    for (rel, bytes) in &read.files {
+        let Some(under) = rel.strip_prefix("scripts/") else {
+            continue;
+        };
+        if under
+            .split('/')
+            .any(|c| crate::vault_ops::is_hidden_name(c) || crate::code_files::is_secret_name(c))
+        {
+            return Err(format!(
+                "{rel}: hidden or secret-named files under scripts/ are not staged with a skill run; remove it from scripts/"
+            ));
+        }
+        if std::str::from_utf8(bytes).is_err() {
+            return Err(format!(
+                "{rel}: not text, so it cannot be staged with a skill run (only Python files and text data files under scripts/ are staged); move binary files to assets/"
+            ));
+        }
+    }
+    Ok(read.files.clone())
+}
+
+/// The one read of a skill's files: `SKILL.md`, then `scripts/` (`whole` false) or the rest of the
+/// folder less what [`left_out`] names (`whole` true).
+fn read_files(skill_dir: &Path, whole: bool) -> Result<SkillRead, ReadStop> {
     // SKILL.md is read by path like the scripts: it must be a plain file of the folder, never
     // a link out of it (a linked target's bytes would become the preview, the hash and the
     // declarations without ever being the file the folder holds)
     let skill_md = skill_dir.join("SKILL.md");
-    let md = fs::symlink_metadata(&skill_md).ok()?;
-    if md.file_type().is_symlink() || !md.is_file() {
-        return None;
+    let md =
+        fs::symlink_metadata(&skill_md).map_err(|_| ReadStop::Unreadable("SKILL.md".into()))?;
+    if md.file_type().is_symlink() {
+        return Err(ReadStop::Link("SKILL.md".into()));
     }
-    let mut files = vec![skill_md];
-    walk(&skill_dir.join("scripts"), &mut files)?;
+    if !md.is_file() {
+        return Err(ReadStop::Unreadable("SKILL.md".into()));
+    }
+    // every file is opened without following a link and must still be inside this folder
+    let real_root = skill_dir
+        .canonicalize()
+        .map_err(|_| ReadStop::Unreadable(String::new()))?;
+    let mut files = vec![skill_md.clone()];
+    let mut skipped = Vec::new();
+    if whole {
+        walk_into(skill_dir, skill_dir, &mut files, &mut |rel, is_dir| {
+            if rel == "SKILL.md" {
+                return true;
+            }
+            match left_out(rel, is_dir) {
+                Some(why) => {
+                    skipped.push((rel.to_string(), why));
+                    true
+                }
+                None => false,
+            }
+        })?;
+    } else {
+        walk_into(
+            skill_dir,
+            &skill_dir.join("scripts"),
+            &mut files,
+            &mut |_, _| false,
+        )?;
+    }
     let mut total = 0u64;
     let mut out: Covered = Vec::new();
     for f in &files {
-        let rel = lossless_rel(f.strip_prefix(skill_dir).ok()?)?;
+        let shown = f
+            .strip_prefix(skill_dir)
+            .unwrap_or(f)
+            .to_string_lossy()
+            .into_owned();
+        let rel = f
+            .strip_prefix(skill_dir)
+            .ok()
+            .and_then(lossless_rel)
+            .ok_or_else(|| ReadStop::Unreadable(shown.clone()))?;
         // bounded by what the cap has left, read a byte past it at most: an oversized file is
         // refused without ever being read (or allocated) whole
         let room = MAX_HASHED_BYTES - total;
         let mut bytes = Vec::new();
-        fs::File::open(f)
-            .ok()?
+        open_inside(f, &real_root)
+            .ok_or_else(|| ReadStop::Unreadable(shown.clone()))?
             .take(room + 1)
             .read_to_end(&mut bytes)
-            .ok()?;
+            .map_err(|_| ReadStop::Unreadable(shown.clone()))?;
         if bytes.len() as u64 > room {
-            return None;
+            return Err(ReadStop::TooManyBytes(shown));
         }
         total += bytes.len() as u64;
         out.push((rel, bytes));
@@ -186,7 +407,62 @@ pub fn covered_files(skill_dir: &Path) -> Option<Covered> {
     // two files can never share a key: a repeat would leave one of them out of the hash
     let mut keys: Vec<&str> = out.iter().map(|(rel, _)| rel.as_str()).collect();
     keys.sort_unstable();
-    keys.windows(2).all(|w| w[0] != w[1]).then_some(out)
+    if let Some(w) = keys.windows(2).find(|w| w[0] == w[1]) {
+        return Err(ReadStop::Unreadable(w[0].to_string()));
+    }
+    Ok(SkillRead {
+        files: out,
+        left_out: skipped,
+    })
+}
+
+/// `path` opened for reading only if it is, at the moment of the open, a regular file whose real
+/// path is inside `real_root`: the last component is never followed (`O_NOFOLLOW`), the handle's
+/// own type is checked (`fstat`), and a folder on the way swapped for a link since the walk is
+/// caught by the handle's real path. `None` otherwise: the read fails closed.
+#[cfg(unix)]
+pub(crate) fn open_inside(path: &Path, real_root: &Path) -> Option<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = fs::OpenOptions::new()
+        .read(true)
+        // a FIFO swapped in is refused below, never waited on
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    fd_path(&f)?.starts_with(real_root).then_some(f)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn open_inside(_: &Path, _: &Path) -> Option<fs::File> {
+    None
+}
+
+/// The real path of an open file, from the kernel.
+#[cfg(target_os = "macos")]
+fn fd_path(f: &fs::File) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: F_GETPATH writes at most PATH_MAX bytes into the buffer given.
+    if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } == -1 {
+        return None;
+    }
+    let len = buf.iter().position(|&b| b == 0)?;
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len])))
+}
+
+#[cfg(target_os = "linux")]
+fn fd_path(f: &fs::File) -> Option<PathBuf> {
+    use std::os::unix::io::AsRawFd;
+    fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).ok()
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn fd_path(_: &fs::File) -> Option<PathBuf> {
+    None
 }
 
 /// A path under the skill as a key, built from its components and never rewritten: `None` for a
@@ -851,6 +1127,176 @@ mod tests {
             fs::write(d.join(format!("scripts/s{i}.py")), "x").unwrap();
         }
         assert_eq!(covered_files(&d), None);
+    }
+
+    /// A run reads the whole folder once (ADR 2026-12-12 addendum 2026-12-15): `SKILL.md` first,
+    /// every other folder kept, and its covered part is exactly what the trust hash reads, so a
+    /// change under `references/` alone leaves the hash as it was.
+    #[test]
+    fn a_runs_read_is_the_whole_folder_and_its_covered_part_is_the_hash() {
+        let t = tempfile::tempdir().unwrap();
+        let d = skill(t.path());
+        fs::create_dir_all(d.join("references/deep")).unwrap();
+        fs::create_dir_all(d.join("assets")).unwrap();
+        fs::write(d.join("references/table.md"), "| a |\n").unwrap();
+        fs::write(d.join("references/deep/b.md"), "b").unwrap();
+        fs::write(d.join("assets/logo.png"), [0u8, 159, 146, 150]).unwrap();
+        let all = skill_files(&d).unwrap();
+        assert!(all.left_out.is_empty());
+        let rels: Vec<&str> = all.files.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(
+            rels,
+            [
+                "SKILL.md",
+                "assets/logo.png",
+                "references/deep/b.md",
+                "references/table.md",
+                "scripts/run.py"
+            ]
+        );
+        assert_eq!(covered_of(&all.files), covered_files(&d).unwrap());
+        let hash =
+            |d: &Path| content_hash(&manifest_of(&covered_of(&skill_files(d).unwrap().files)));
+        let before = hash(&d);
+        assert_eq!(
+            before,
+            content_hash(&manifest_of(&covered_files(&d).unwrap()))
+        );
+        fs::write(d.join("references/table.md"), "| a |\n| b |\n").unwrap();
+        assert_eq!(before, hash(&d), "data is not in the trust");
+    }
+
+    /// Review round (2026-12-15): outside `scripts/`, what the vault view hides (a git clone's
+    /// `.git/` past the file cap, a `.venv/` holding a link, `.gitignore`, `node_modules/`, a
+    /// secret name) and code are left out, not refused, uncounted and unread; the hash is the same
+    /// as without them.
+    #[cfg(unix)]
+    #[test]
+    fn what_the_vault_hides_and_code_outside_scripts_are_left_out_not_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let d = skill(t.path());
+        let before = content_hash(&manifest_of(&covered_files(&d).unwrap()));
+        fs::create_dir_all(d.join(".git/objects")).unwrap();
+        for i in 0..=MAX_HASHED_FILES {
+            fs::write(d.join(format!(".git/objects/o{i}")), "x").unwrap();
+        }
+        fs::create_dir_all(d.join(".venv/bin")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/python3", d.join(".venv/bin/python")).unwrap();
+        fs::write(d.join(".gitignore"), "x").unwrap();
+        fs::create_dir_all(d.join("node_modules/a")).unwrap();
+        fs::write(d.join("node_modules/a/i.js"), "x").unwrap();
+        fs::create_dir_all(d.join("references")).unwrap();
+        fs::create_dir_all(d.join("assets")).unwrap();
+        fs::write(d.join("references/password-policy.md"), "x").unwrap();
+        fs::write(d.join("references/x.py"), "print(1)").unwrap();
+        fs::write(d.join("assets/app.pyz"), [0u8, 1]).unwrap();
+        fs::write(d.join("assets/lib.zip"), [0u8, 1]).unwrap();
+        fs::write(d.join("assets/x.so"), [0u8, 1]).unwrap();
+        fs::write(d.join("assets/logo.png"), [0u8, 1]).unwrap();
+        let read = skill_files(&d).unwrap();
+        let rels: Vec<&str> = read.files.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(
+            rels,
+            [
+                "SKILL.md",
+                "assets/lib.zip",
+                "assets/logo.png",
+                "scripts/run.py"
+            ]
+        );
+        let left: Vec<(&str, LeftOut)> = read
+            .left_out
+            .iter()
+            .map(|(r, w)| (r.as_str(), *w))
+            .collect();
+        assert_eq!(
+            left,
+            [
+                (".git", LeftOut::Hidden),
+                (".gitignore", LeftOut::Hidden),
+                (".venv", LeftOut::Hidden),
+                ("assets/app.pyz", LeftOut::Code),
+                ("assets/x.so", LeftOut::Code),
+                ("node_modules", LeftOut::Hidden),
+                ("references/password-policy.md", LeftOut::Hidden),
+                ("references/x.py", LeftOut::Code),
+            ]
+        );
+        assert_eq!(
+            before,
+            content_hash(&manifest_of(&covered_of(&read.files))),
+            "the trust hash is byte for byte the same"
+        );
+        assert_eq!(
+            before,
+            content_hash(&manifest_of(&covered_files(&d).unwrap()))
+        );
+        // under scripts/ nothing is left out: a hidden file there is staged, then refused
+        fs::write(d.join("scripts/.hidden"), "x").unwrap();
+        let read = skill_files(&d).unwrap();
+        assert!(read.files.iter().any(|(r, _)| r == "scripts/.hidden"));
+        assert!(staged(&read)
+            .unwrap_err()
+            .contains("hidden or secret-named"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_runs_read_stops_on_a_visible_link_and_names_the_cap() {
+        let t = tempfile::tempdir().unwrap();
+        let d = skill(t.path());
+        fs::create_dir_all(d.join("references")).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", d.join("references/hosts")).unwrap();
+        assert_eq!(
+            skill_files(&d).unwrap_err(),
+            ReadStop::Link("references/hosts".into()),
+            "a link outside scripts/ too"
+        );
+        // the covered read is not affected: the trust of other callers stays as it was
+        assert!(covered_files(&d).is_some());
+        fs::remove_file(d.join("references/hosts")).unwrap();
+        for i in 0..MAX_HASHED_FILES {
+            fs::write(d.join(format!("references/r{i:03}.md")), "x").unwrap();
+        }
+        let stop = skill_files(&d).unwrap_err();
+        assert_eq!(stop, ReadStop::TooManyFiles("references/r199.md".into()));
+        assert!(
+            stop.message().contains("references/r199.md"),
+            "{}",
+            stop.message()
+        );
+    }
+
+    /// The open checks again what the walk saw: a file, or a folder on the way, swapped for a link
+    /// after the walk is not read (`O_NOFOLLOW`, and the handle's real path inside the skill).
+    #[cfg(unix)]
+    #[test]
+    fn a_file_or_folder_swapped_for_a_link_after_the_walk_is_not_read() {
+        let t = tempfile::tempdir().unwrap();
+        // the real root, as `read_files` passes it (macOS's TMPDIR is under the `/var` link)
+        let d = skill(&t.path().canonicalize().unwrap());
+        let out = tempfile::tempdir().unwrap();
+        let out = out.path().canonicalize().unwrap();
+        fs::create_dir_all(out.join("sub")).unwrap();
+        fs::write(out.join("evil.md"), "evil").unwrap();
+        fs::write(out.join("sub/t.md"), "evil").unwrap();
+        fs::create_dir_all(d.join("references/sub")).unwrap();
+        fs::write(d.join("references/t.md"), "ok").unwrap();
+        assert!(open_inside(&d.join("references/t.md"), &d).is_some());
+        // the file swapped for a link
+        fs::remove_file(d.join("references/t.md")).unwrap();
+        std::os::unix::fs::symlink(out.join("evil.md"), d.join("references/t.md")).unwrap();
+        assert!(open_inside(&d.join("references/t.md"), &d).is_none());
+        // a folder on the way swapped for a link out of the skill
+        fs::remove_dir_all(d.join("references/sub")).unwrap();
+        std::os::unix::fs::symlink(out.join("sub"), d.join("references/sub")).unwrap();
+        assert!(open_inside(&d.join("references/sub/t.md"), &d).is_none());
+        // a FIFO is never waited on
+        let fifo = d.join("references/pipe");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(open_inside(&fifo, &d).is_none());
     }
 
     #[test]

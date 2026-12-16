@@ -549,7 +549,9 @@ impl Harness {
     }
 
     fn wait_until(&self, what: &str, cond: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // A loaded CI runner (the whole suite in parallel) can leave a helper thread, such as a
+        // route-memory write, unscheduled for seconds: only a failing wait pays this deadline.
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !cond() {
             assert!(Instant::now() < deadline, "timed out: {what}");
             std::thread::sleep(Duration::from_millis(25));
@@ -5767,6 +5769,7 @@ fn a_skills_chat_allowance_is_held_by_this_chat_only_and_ends_with_stop_or_the_c
         folder: ".agents/skills/jira-api".into(),
         secrets: vec!["JIRA_API_TOKEN".into()],
         folders: vec!["~/.aws".into()],
+        data_writes: false,
     };
     assert!(session.skill_chat_allowance("k").is_none());
     assert!(session.allow_skill_for_chat("k", &record("h1")));

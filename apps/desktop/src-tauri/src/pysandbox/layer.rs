@@ -25,6 +25,46 @@ pub fn possible(offered: Layer, mounts: &[Mount], writes: &[WriteGrant]) -> Laye
     }
 }
 
+/// A skill run's own part of the copy-back: the vault path of the skill's folder (named by the app
+/// from the skill it resolved, never by the script), the staged folder taken out of the run's
+/// reach, what the run changed there (`skill::skill_changes`) and what the real files were when the
+/// run began (`skill::skill_start`).
+pub struct SkillWriteBack {
+    pub view: String,
+    /// The vault path of the folder `view` really is (`skill::real_view`): the same unless the
+    /// skills folder is a link, where the data changes are written at this path, with no link on
+    /// the way, and `start` is keyed by it.
+    pub real: String,
+    pub dir: PathBuf,
+    pub changes: super::skill::SkillChanges,
+    pub start: MetaTree,
+}
+
+impl SkillWriteBack {
+    /// The two vault folders this run may write: the skill's `references/` and `assets/`.
+    fn open(&self) -> Vec<String> {
+        crate::skills_run::WRITABLE_DATA
+            .iter()
+            .map(|d| format!("{}/{d}", self.real))
+            .collect()
+    }
+
+    /// A change the run made under `view`, at the real folder's path.
+    fn at_real(&self, rel: &str) -> String {
+        match rel.strip_prefix(&self.view) {
+            Some(r) if r.starts_with('/') => format!("{}{r}", self.real),
+            _ => rel.to_string(),
+        }
+    }
+
+    /// A vault path of the skill's writable folders: where its new bytes are (the taken folder,
+    /// the skill-relative path).
+    fn inside<'a>(&'a self, rel: &'a str) -> Option<(&'a Path, &'a str)> {
+        let r = rel.strip_prefix(&self.real)?.strip_prefix('/')?;
+        crate::skills_run::in_writable_data(r).then_some((self.dir.as_path(), r))
+    }
+}
+
 /// A started layer: what to compare after the run.
 pub enum Active {
     /// The clone, or the fallback's staged copies: the tree as it was when the run began, and what
@@ -63,6 +103,7 @@ fn named(mounts: &[Mount], writes: &[WriteGrant]) -> Vec<(String, bool)> {
 /// cannot (a clone across volumes or on a file system without them, an overlay that does not mount
 /// over these very folders): nothing is left behind and the caller uses the mounts. The overlays are
 /// what the policy must carry (bubblewrap).
+#[allow(clippy::too_many_arguments)] // the run's flat context, one line each
 pub fn start(
     layer: Layer,
     sandbox: &dyn Sandbox,
@@ -71,12 +112,13 @@ pub fn start(
     layers_base: &Path,
     mounts: &[Mount],
     writes: &[WriteGrant],
+    linked: &super::skill::LinkedSkills,
 ) -> Result<Started, Error> {
     match layer {
         Layer::Mounts => Ok(Err("this machine has no copy-on-write layer".into())),
         Layer::Clone => {
             let vault = work.vault();
-            match stage::clone_layer(root, &vault, &named(mounts, writes)) {
+            match stage::clone_layer(root, &vault, &named(mounts, writes), linked) {
                 Ok((start, baseline)) => Ok(Ok((
                     Active::tree(baseline, start, work, layers_base)?,
                     Vec::new(),
@@ -109,7 +151,7 @@ pub fn start(
                 .iter()
                 .map(|d| if d.is_empty() { "/".into() } else { d.clone() })
                 .collect();
-            let shown = match stage::mounts(root, &inputs) {
+            let shown = match stage::mounts_in(root, &inputs, linked) {
                 Ok(shown) => shown,
                 // a vault that cannot be looked through for what it hides cannot be shown: the run
                 // is read-only, with the cause, like a layer that could not be made
@@ -129,6 +171,7 @@ pub fn start(
                     work: wd,
                     dest,
                     hidden: m.hidden.clone(),
+                    shown: Vec::new(),
                 };
                 // the mount is tried over these very folders: a file system that cannot be a lower
                 // or upper layer is found here, not in the run
@@ -188,9 +231,80 @@ impl Active {
         })
     }
 
+    /// Shows a skill run's staged folder ([`Work::staged_skill`]) at the skill's vault path `rel`,
+    /// read-only, the one exception to what the vault view hides (ADR 2026-12-12 addendum
+    /// 2026-12-15, point 2): in an overlay, a read-only bind over the empty folder that hides it
+    /// (bubblewrap); in a tree layer, a link to the staged folder, which copy-back takes as part of
+    /// the tree as it began ([`stage::link_skill_view`]). Never the real skill folder. `false`
+    /// when it cannot be shown for this run (a folder on the way is a link of the fallback).
+    pub fn show_skill(
+        &mut self,
+        overlays: &mut [Overlay],
+        work: &Work,
+        rel: &str,
+        data_writable: bool,
+    ) -> Result<bool, Error> {
+        if !stage::plain_staged(rel) {
+            return Ok(false);
+        }
+        match self {
+            Active::Overlay { .. } => {
+                let at = work.vault().join(rel);
+                // the deepest overlay the path is in: its mounts come after the ones above it
+                let Some(o) = overlays
+                    .iter_mut()
+                    .filter(|o| at.starts_with(&o.dest))
+                    .max_by_key(|o| o.dest.as_os_str().len())
+                else {
+                    return Ok(false);
+                };
+                // only inside a hidden folder the overlay covers with an empty tmpfs: a bind can
+                // make its mount point there, and nothing else the tmpfs hides shows. A hidden
+                // entry that is a file or a link (`/dev/null` over it) cannot hold one
+                let in_hidden_folder = o
+                    .hidden
+                    .iter()
+                    .any(|h| h.dir && o.hidden_at(h).is_some_and(|h_at| at.starts_with(h_at)));
+                if !in_hidden_folder {
+                    return Ok(false);
+                }
+                // read-only whole, then the two folders the run may change read and write (they are
+                // the staged folder's own, so a write through either path is one change)
+                o.shown.push((work.staged_skill(), at.clone(), false));
+                let writable: &[&str] = if data_writable {
+                    crate::skills_run::WRITABLE_DATA
+                } else {
+                    &[]
+                };
+                for d in writable {
+                    let from = work.staged_skill().join(d);
+                    if from.is_dir() {
+                        o.shown.push((from, at.join(d), true));
+                    }
+                }
+                Ok(true)
+            }
+            Active::Tree { baseline, .. } => {
+                let shown = stage::link_skill_view(work, rel)?;
+                if shown {
+                    baseline.links.insert(rel.to_string());
+                }
+                Ok(shown)
+            }
+        }
+    }
+
     /// After a run that ended by itself: what the layer changed, applied everywhere `grants` covers
     /// and the rest discarded, as the report for the agent (`writeback::finish`). With `apply` false
     /// (nobody to record the changes for Undo) nothing is applied and the answer says so.
+    ///
+    /// `skill`: a skill run with a vault path. What the layer changed at that path is never the
+    /// skill's (its folder there is the staged one: a script that replaced it wrote nothing of the
+    /// skill) and is returned, skill-relative, for the read-only note; the changes of the skill's
+    /// `references/` and `assets/` join the same copy-back, from the taken staged folder, with
+    /// exactly those two folders open in the protected `.agents/skills` (ADR 2026-12-12 addendum,
+    /// decided with the maintainer).
+    #[allow(clippy::too_many_arguments)] // the copy-back's flat context, one line each
     pub fn finish(
         &self,
         root: &Path,
@@ -199,36 +313,84 @@ impl Active {
         apply: bool,
         will_write: &dyn Fn(&[String]) -> Vec<String>,
         leaks: &dyn Fn(&[u8]) -> bool,
-    ) -> WriteReport {
-        let (changes, source, start) =
-            match self.changes(work) {
-                Ok(c) => c,
-                Err(Error::BadFile(why)) => {
-                    return WriteReport::nothing(format!(
+        skill: Option<&SkillWriteBack>,
+        linked: &super::skill::LinkedSkills,
+    ) -> (WriteReport, Vec<String>) {
+        let ((mut changes, mut refused), source, start) = match self.changes(work) {
+            Ok(c) => c,
+            Err(Error::BadFile(why)) => {
+                return (
+                    WriteReport::nothing(format!(
                         "The run's changes were not read: {why}. Nothing was written to the vault."
-                    ))
-                }
-                Err(_) => return WriteReport::nothing(
+                    )),
+                    Vec::new(),
+                )
+            }
+            Err(_) => return (
+                WriteReport::nothing(
                     "The run's changes could not be read back: nothing was written to the vault.",
                 ),
+                Vec::new(),
+            ),
+        };
+        let mut at_view = Vec::new();
+        if let Some(sk) = skill {
+            // the skill's folder in the layer, under either of its vault paths, is never the skill's
+            let mut under = |rel: &str| {
+                let at = [&sk.view, &sk.real].into_iter().find_map(|v| {
+                    (rel == v.as_str())
+                        .then_some("")
+                        .or_else(|| rel.strip_prefix(v.as_str())?.strip_prefix('/'))
+                });
+                if let Some(r) = at {
+                    at_view.push(r.to_string());
+                }
+                at.is_none()
             };
-        if !apply {
-            let n = changes.0.len();
-            return if n == 0 {
-                WriteReport::default()
-            } else {
-                WriteReport::nothing(writeback::no_record(n))
-            };
+            changes.retain(|(rel, _)| under(rel));
+            refused.retain(|(rel, _)| under(rel));
+            changes.extend(sk.changes.apply.iter().map(|(r, k)| (sk.at_real(r), *k)));
+            refused.extend(
+                sk.changes
+                    .refused
+                    .iter()
+                    .map(|(r, w)| (sk.at_real(r), w.clone())),
+            );
         }
-        writeback::finish(
+        if !apply {
+            let n = changes.len();
+            return (
+                if n == 0 {
+                    WriteReport::default()
+                } else {
+                    WriteReport::nothing(writeback::no_record(n))
+                },
+                at_view,
+            );
+        }
+        let open: Vec<String> = skill.map(|s| s.open()).unwrap_or_default();
+        let mut all_grants = grants.to_vec();
+        all_grants.extend(open.iter().map(|o| WriteGrant::new(o.clone(), true)));
+        let source = |rel: &str| match skill.and_then(|s| s.inside(rel)) {
+            Some((dir, r)) => (dir.to_path_buf(), r.to_string()),
+            None => source(rel),
+        };
+        let start = |rel: &str| match skill {
+            Some(s) if s.inside(rel).is_some() => s.start.get(rel).copied(),
+            _ => start.get(rel).copied(),
+        };
+        let report = writeback::finish_open(
             root,
-            &*source,
-            grants,
-            changes,
-            &|rel| start.get(rel).copied(),
+            &source,
+            &all_grants,
+            (changes, refused),
+            &start,
             will_write,
             leaks,
-        )
+            &open,
+            linked,
+        );
+        (report, at_view)
     }
 
     #[allow(clippy::type_complexity)]
@@ -377,6 +539,7 @@ mod tests {
             &root.join("layers"),
             &mounts,
             &[],
+            &super::super::skill::LinkedSkills::of(&vault).unwrap(),
         )
         .unwrap()
         .ok();
@@ -398,6 +561,112 @@ mod tests {
         assert_eq!(uppers[0].0, "");
         // the start holds what the script was shown, never what is hidden
         assert!(start.contains_key("Notes/a.md"));
+    }
+
+    /// ADR 2026-12-12 addendum 2026-12-15: under an overlay the skill's staged folder is bound at
+    /// its vault path inside the empty folder over `.agents`; where `.agents` is a link (covered
+    /// by `/dev/null`, no mount point possible) it is not, and the run keeps the skill-relative
+    /// path only.
+    #[cfg(unix)]
+    #[test]
+    fn an_overlay_shows_the_skill_only_inside_a_hidden_folder() {
+        let project_whole = |work: &Work| {
+            (
+                work.staged_skill(),
+                work.vault().join("Projects/p/.agents/skills/s"),
+                false,
+            )
+        };
+        // the default policy ("show agent folders" on): a run's view still hides a project's
+        // skills like the vault's, at any depth
+        let _policy = crate::code_files::test_policy_guard(crate::code_files::Policy::default());
+        assert!(crate::code_files::Policy::default().show_agent_folders);
+        for linked in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let root = d.path().canonicalize().unwrap();
+            let vault = root.join("vault-root");
+            std::fs::create_dir_all(vault.join("Notes")).unwrap();
+            let skills = if linked {
+                let real = root.join("elsewhere");
+                std::fs::create_dir_all(real.join("skills/s")).unwrap();
+                std::os::unix::fs::symlink(&real, vault.join(".agents")).unwrap();
+                real.join("skills/s")
+            } else {
+                vault.join(".agents/skills/s")
+            };
+            std::fs::create_dir_all(&skills).unwrap();
+            // a project skill: its `.agents` is hidden on its own, deeper in the vault
+            std::fs::create_dir_all(vault.join("Projects/p/.agents/skills/s")).unwrap();
+            let work = Work::create(&root.join("runs")).unwrap();
+            let mounts = stage::mounts(&vault, &["/".to_string()]).unwrap();
+            let (mut active, mut overlays) = start(
+                Layer::Overlay,
+                &Usable(true),
+                &vault,
+                &work,
+                &root.join("layers"),
+                &mounts,
+                &[],
+                &super::super::skill::LinkedSkills::of(&vault).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+            let shown = active
+                .show_skill(&mut overlays, &work, ".agents/skills/s", true)
+                .unwrap();
+            assert_eq!(shown, !linked, "linked={linked}");
+            assert!(active
+                .show_skill(&mut overlays, &work, "Projects/p/.agents/skills/s", true)
+                .unwrap());
+            // no staged folder was written here: only the read-only whole is bound
+            let project = (
+                work.staged_skill(),
+                work.vault().join("Projects/p/.agents/skills/s"),
+                false,
+            );
+            let expect: Vec<(PathBuf, PathBuf, bool)> = if linked {
+                vec![project]
+            } else {
+                vec![
+                    (
+                        work.staged_skill(),
+                        work.vault().join(".agents/skills/s"),
+                        false,
+                    ),
+                    project,
+                ]
+            };
+            assert_eq!(overlays[0].shown, expect);
+            assert!(!active
+                .show_skill(&mut overlays, &work, "../x", true)
+                .unwrap());
+            // a staged folder with `references/`: that folder is bound writable after the whole
+            std::fs::create_dir_all(work.staged_skill().join("references")).unwrap();
+            let before = overlays[0].shown.len();
+            assert!(active
+                .show_skill(&mut overlays, &work, "Projects/p/.agents/skills/s", true)
+                .unwrap());
+            assert_eq!(
+                overlays[0].shown[before..],
+                [
+                    project_whole(&work),
+                    (
+                        work.staged_skill().join("references"),
+                        work.vault().join("Projects/p/.agents/skills/s/references"),
+                        true
+                    ),
+                ]
+            );
+            // with skill data write-back off (the overlay's switch today) only the whole is bound,
+            // read-only
+            let before = overlays[0].shown.len();
+            assert!(active
+                .show_skill(&mut overlays, &work, "Projects/p/.agents/skills/s", false)
+                .unwrap());
+            assert_eq!(overlays[0].shown[before..], [project_whole(&work)]);
+        }
+        assert!(!Layer::Overlay.writes_skill_data() || crate::pysandbox::OVERLAY_SKILL_DATA_WRITES);
+        assert!(Layer::Clone.writes_skill_data() && Layer::Mounts.writes_skill_data());
     }
 
     #[test]

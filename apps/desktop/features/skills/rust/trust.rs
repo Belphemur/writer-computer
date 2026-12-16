@@ -57,6 +57,10 @@ pub enum CardReason {
     /// reads the whole vault: it can send what it reads out (ADR 2026-12-11, 6), so the user
     /// approves the run.
     Vault,
+    /// An approved run changed the skill's own `references/` and `assets/` and no yes to that is
+    /// remembered: "Keep these changes?", asked in that same call before the copy-back (ADR
+    /// 2026-12-12 addendum, decided with the maintainer).
+    KeepData,
 }
 
 impl CardReason {
@@ -69,6 +73,15 @@ impl CardReason {
     }
 }
 
+/// Does what the user approves for the skill in `folder` (a run's card, a create or update card
+/// whose approval trusts the skill, the Settings switch) say that its runs can change its own
+/// `references/` and `assets/`? Where it is so: a vault or project skill (`run_allow::opens_data`)
+/// on a layer where write-back is on (`data_writes`, `Layer::writes_skill_data`). The one condition
+/// for every such line (ADR 2026-12-12 addendum, decided with the maintainer, 6).
+pub fn says_data_writes(data_writes: bool, folder: &str) -> bool {
+    data_writes && run_allow::opens_data(folder)
+}
+
 /// What a run's card says about itself: why it is there and what approving it can remember.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
@@ -77,6 +90,9 @@ pub struct RunCard {
     /// Approving the card can be remembered for the skill's current files (the native dialog asks):
     /// "Allow once" is its alternative. The name is the wire's, from when it was a tick.
     pub always: bool,
+    /// The one place a remembered answer can go, when only one can ("Keep these changes?" offers
+    /// the place of the approval the run went on); `None`: this chat and this project.
+    pub only: Option<super::run_allow::Origin>,
 }
 
 impl RunCard {
@@ -87,13 +103,19 @@ impl RunCard {
         RunCard {
             always: reason.guarded() && content.is_some(),
             reason,
+            only: None,
         }
     }
 
     /// The card offers "Allow for this chat": the same remembered approval as the project's,
     /// held by the chat instead of the keychain, on every route (ADR 2026-12-13).
     pub fn for_chat(&self) -> bool {
-        self.always
+        self.always && self.only != Some(super::run_allow::Origin::Project)
+    }
+
+    /// The card offers "Allow for this project" (the keychain's entry, behind the native dialog).
+    pub fn for_project(&self) -> bool {
+        self.always && self.only != Some(super::run_allow::Origin::Chat)
     }
 }
 

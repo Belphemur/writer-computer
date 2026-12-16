@@ -31,6 +31,21 @@ use std::time::{Duration, Instant};
 pub const PENDING_TTL: Duration = Duration::from_secs(30 * 60);
 pub const TICKET_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_PENDING: usize = 32;
+/// How a card the user can no longer answer settles, read by Rust and the web
+/// (`shared/skill-review-gone.json`, `web/lib/review-errors.ts`): the word of "this review is
+/// gone", and the word and text of a "Keep these changes?" card nobody answered in time.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settled {
+    pub word: String,
+    pub not_kept_word: String,
+    pub not_kept: String,
+}
+
+pub static SETTLED: std::sync::LazyLock<Settled> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../shared/skill-review-gone.json"))
+        .expect("shared/skill-review-gone.json")
+});
 
 /// How a file on the card stands against the disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, specta::Type)]
@@ -43,6 +58,13 @@ pub enum FileChange {
     Unchanged,
     /// Shown as it is, with nothing on disk to compare it to: a run's files.
     Shown,
+    /// A run's file outside `SKILL.md` and `scripts/` (data: `references/`, `assets/`): staged
+    /// with the run, listed by path and size, never its text (ADR 2026-12-12 addendum
+    /// 2026-12-15, point 4).
+    Data,
+    /// A file or folder of the skill a run leaves out (what the vault view hides, code outside
+    /// `scripts/`): its name only (review round of that addendum).
+    LeftOut,
 }
 
 /// One file the card shows. `text` is always the whole planned text (what the approval covers);
@@ -58,6 +80,8 @@ pub struct ReviewFile {
     pub change: FileChange,
     pub diff: Option<crate::text_diff::TextDiff>,
     pub note: Option<String>,
+    /// A [`FileChange::Data`] file's size in bytes; `None` for the others.
+    pub size: Option<u32>,
 }
 
 impl ReviewFile {
@@ -69,6 +93,15 @@ impl ReviewFile {
             change,
             diff: None,
             note: None,
+            size: None,
+        }
+    }
+
+    /// A run's data file: its path and size, no text.
+    pub fn data(path: impl Into<String>, size: usize) -> Self {
+        ReviewFile {
+            size: Some(u32::try_from(size).unwrap_or(u32::MAX)),
+            ..ReviewFile::whole(path, String::new(), FileChange::Data)
         }
     }
 
@@ -139,6 +172,10 @@ pub struct Preview {
     pub user_written: bool,
     /// A run: why the card is there and whether approving it can be remembered.
     pub run: Option<RunCard>,
+    /// Approving this card lets the skill's runs change its own `references/` and `assets/`: the
+    /// card says so in one line (`trust::says_data_writes`).
+    #[serde(default)]
+    pub writes_data: bool,
 }
 
 struct Pending {
@@ -150,7 +187,28 @@ struct Pending {
     /// A run: what "Always allow" records (`run_allow`'s key and the skill's hash), or the trust
     /// of a skill without secrets that an approval records (`Grant::on_approval`).
     always: Option<Grant>,
+    /// "Keep these changes?": the approval a yes adds `data_writes` to, never a record to insert.
+    keep: Option<KeepFlag>,
     at: Instant,
+}
+
+/// What a yes on "Keep these changes?" for this chat or this project changes: `data_writes` on the
+/// record at `key`, and only while it is still `approving.run` (a flag-only edit, never an insert).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeepFlag {
+    pub key: String,
+    pub approving: super::run_allow::Approving,
+}
+
+/// What [`Reviews::withdraw`] found of a card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Withdrawn {
+    /// Still waiting: taken back, a late answer finds it settled ("not kept: no answer in time").
+    Pending,
+    /// Already answered (its ticket is there): the answer stands.
+    Answered,
+    /// Neither (closed with its chat, or expired).
+    Gone,
 }
 
 struct Ticket {
@@ -164,6 +222,9 @@ struct Ticket {
     sockets: Vec<String>,
     /// The user refused the network on the card: the skill is written without it.
     offline: bool,
+    /// The card showed "Runs can change references/ and assets/" and the user approved it: this
+    /// run keeps what it changes there with no second card.
+    data_writes: bool,
     /// The review it came from.
     review: String,
     /// A call that waited on the card took the approval: its second pass or continuation spends
@@ -181,6 +242,8 @@ pub struct Choice {
     pub sockets: Vec<String>,
     /// The user refused the network the skill asked for.
     pub offline: bool,
+    /// The approved card said the run can change the skill's `references/` and `assets/`.
+    pub data_writes: bool,
 }
 
 #[derive(Default)]
@@ -188,6 +251,8 @@ struct State {
     next: u64,
     pending: BTreeMap<String, Pending>,
     tickets: Vec<Ticket>,
+    /// "Keep these changes?" cards taken back with no answer: their late answer is told so.
+    withdrawn: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -200,6 +265,8 @@ pub enum ReviewError {
     OtherChat,
     /// A request that does not say which chat it comes from cannot be matched to a card.
     NoChat,
+    /// A "Keep these changes?" card nobody answered in time: the run went on without its changes.
+    NotKept,
 }
 
 impl std::fmt::Display for ReviewError {
@@ -209,6 +276,7 @@ impl std::fmt::Display for ReviewError {
             ReviewError::OtherVault => write!(f, "this review belongs to another vault"),
             ReviewError::OtherChat => write!(f, "this review belongs to another chat"),
             ReviewError::NoChat => write!(f, "this review cannot tell which chat it is in"),
+            ReviewError::NotKept => write!(f, "{}", SETTLED.not_kept),
         }
     }
 }
@@ -246,6 +314,30 @@ impl Reviews {
             .retain(|_, p| !(p.vault == vault && p.chat == chat));
     }
 
+    /// Takes back the card `id` that nobody answered in time (a "Keep these changes?" whose run
+    /// went on without it), in one step under the lock: a later answer finds it settled
+    /// ([`ReviewError::NotKept`]). An answer that came first stands, and says so.
+    pub fn withdraw(&self, id: &str) -> Withdrawn {
+        let mut st = self.lock();
+        if st.pending.remove(id).is_some() {
+            st.withdrawn.push(id.to_string());
+            if st.withdrawn.len() > MAX_PENDING {
+                st.withdrawn.remove(0);
+            }
+            Withdrawn::Pending
+        } else if st.tickets.iter().any(|t| t.review == id) {
+            Withdrawn::Answered
+        } else {
+            Withdrawn::Gone
+        }
+    }
+
+    /// The flag a yes on the "Keep these changes?" card `id` sets (read before its answer closes
+    /// it; recorded only once the answer is taken).
+    pub fn keep_flag(&self, id: &str) -> Option<KeepFlag> {
+        self.lock().pending.get(id).and_then(|p| p.keep.clone())
+    }
+
     /// Does a card of this chat wait for the user (not answered, not expired)?
     pub fn has_open(&self, vault: &Path, chat: &str, now: Instant) -> bool {
         let mut st = self.lock();
@@ -263,7 +355,13 @@ impl Reviews {
         vault: &Path,
         chat: Option<&str>,
     ) -> Result<&'a Pending, ReviewError> {
-        let p = st.pending.get(id).ok_or(ReviewError::Gone)?;
+        let p = st.pending.get(id).ok_or_else(|| {
+            if st.withdrawn.iter().any(|w| w == id) {
+                ReviewError::NotKept
+            } else {
+                ReviewError::Gone
+            }
+        })?;
         if p.vault != vault {
             return Err(ReviewError::OtherVault);
         }
@@ -284,6 +382,33 @@ impl Reviews {
         digest: &str,
         preview: Preview,
         always: Option<Grant>,
+        now: Instant,
+    ) -> String {
+        self.submit_with(vault, chat, digest, preview, always, None, now)
+    }
+
+    /// The "Keep these changes?" card: [`Reviews::submit`] with the flag a yes sets, and no record.
+    pub fn submit_keep(
+        &self,
+        vault: &Path,
+        chat: &str,
+        digest: &str,
+        preview: Preview,
+        keep: Option<KeepFlag>,
+        now: Instant,
+    ) -> String {
+        self.submit_with(vault, chat, digest, preview, None, keep, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_with(
+        &self,
+        vault: &Path,
+        chat: &str,
+        digest: &str,
+        preview: Preview,
+        always: Option<Grant>,
+        keep: Option<KeepFlag>,
         now: Instant,
     ) -> String {
         let mut st = self.lock();
@@ -318,6 +443,7 @@ impl Reviews {
                 digest: digest.to_string(),
                 preview,
                 always,
+                keep,
                 at: now,
             },
         );
@@ -407,6 +533,7 @@ impl Reviews {
                 read_only,
                 sockets: crate::pysandbox::grants::sockets_in(&p.preview.folders, sockets),
                 offline: offline && p.preview.kind != "run" && p.preview.online,
+                data_writes: p.preview.writes_data,
                 review: id.to_string(),
                 // held until the answer path says whether a waiting call took it (`release`)
                 held: true,
@@ -439,6 +566,7 @@ impl Reviews {
                 read_only: t.read_only,
                 sockets: t.sockets,
                 offline: t.offline,
+                data_writes: t.data_writes,
             }
         })
     }
@@ -508,6 +636,7 @@ mod tests {
             was_online: false,
             online_blocked: None,
             user_written: false,
+            writes_data: false,
             run: None,
         }
     }
@@ -665,6 +794,31 @@ mod tests {
             r.answer(&id, v, Some("chat-1".into()), true, true, now, &[]),
             Ok(None)
         );
+    }
+
+    /// Taking a card back tells a card still waiting (settled: a late answer is told "not kept")
+    /// from one already answered (its answer stands) and from one that is gone.
+    #[test]
+    fn withdrawing_a_card_says_whether_it_was_still_waiting() {
+        let r = Reviews::default();
+        let v = Path::new("/v");
+        let now = Instant::now();
+        let id = r.submit(v, "chat-1", "aaaa0001", preview("k"), None, now);
+        assert_eq!(r.withdraw(&id), Withdrawn::Pending);
+        assert_eq!(
+            r.get(&id, v, Some("chat-1"), now),
+            Err(ReviewError::NotKept)
+        );
+        assert_eq!(
+            r.answer(&id, v, Some("chat-1".into()), true, false, now, &[]),
+            Err(ReviewError::NotKept)
+        );
+        let id = r.submit(v, "chat-1", "aaaa0002", preview("k"), None, now);
+        r.answer(&id, v, Some("chat-1".into()), true, false, now, &[])
+            .unwrap();
+        assert_eq!(r.withdraw(&id), Withdrawn::Answered);
+        assert!(r.consume(v, "aaaa0002", Some("chat-1"), now).is_some());
+        assert_eq!(r.withdraw("review-none"), Withdrawn::Gone);
     }
 
     #[test]

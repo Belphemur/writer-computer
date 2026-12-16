@@ -1,1 +1,5 @@
-{ "word": "skill-review-gone" }
+{
+  "word": "skill-review-gone",
+  "notKeptWord": "skill-review-not-kept",
+  "notKept": "Not kept: no answer in time."
+}

@@ -193,7 +193,13 @@ export type CardReason =
  *  reads the whole vault: it can send what it reads out (ADR 2026-12-11, 6), so the user
  *  approves the run.
  */
-{ kind: "vault" };
+{ kind: "vault" } | 
+/**
+ *  An approved run changed the skill's own `references/` and `assets/` and no yes to that is
+ *  remembered: "Keep these changes?", asked in that same call before the copy-back (ADR
+ *  2026-12-12 addendum, decided with the maintainer).
+ */
+{ kind: "keepData" };
 
 /**
  *  What the New skill form holds, for the live check and for Create: a secret is a name here,
@@ -372,7 +378,18 @@ export type FileChange =
 /**  The update writes the text that is already there: the card lists the name only. */
 "unchanged" | 
 /**  Shown as it is, with nothing on disk to compare it to: a run's files. */
-"shown";
+"shown" | 
+/**
+ *  A run's file outside `SKILL.md` and `scripts/` (data: `references/`, `assets/`): staged
+ *  with the run, listed by path and size, never its text (ADR 2026-12-12 addendum
+ *  2026-12-15, point 4).
+ */
+"data" | 
+/**
+ *  A file or folder of the skill a run leaves out (what the vault view hides, code outside
+ *  `scripts/`): its name only (review round of that addendum).
+ */
+"leftOut";
 
 /**
  *  One thing the validator found. `code` is stable (the vectors and the web key on it); `message`
@@ -453,6 +470,13 @@ export type NoteDiff = {
 	blocks: DiffBlock[],
 };
 
+/**
+ *  What the callers know of the allowances: the keychain's (`PluginSecrets`), or a fake.
+ *  Where the remembered approval a run went on is held: the chat's allowance or the keychain's
+ *  entry ("this project"). A yes on "Keep these changes?" is offered, and recorded, there only.
+ */
+export type Origin = "chat" | "project";
+
 /**  What a refresh found that needs the user. */
 export type Pending = {
 	/**
@@ -516,6 +540,11 @@ export type Preview = {
 	userWritten: boolean,
 	/**  A run: why the card is there and whether approving it can be remembered. */
 	run?: RunCard | null,
+	/**
+	 *  Approving this card lets the skill's runs change its own `references/` and `assets/`: the
+	 *  card says so in one line (`trust::says_data_writes`).
+	 */
+	writesData?: boolean,
 };
 
 /**  The user's answer on a card. */
@@ -581,6 +610,8 @@ export type ReviewFile = {
 	change: FileChange,
 	diff?: TextDiff | null,
 	note?: string | null,
+	/**  A [`FileChange::Data`] file's size in bytes; `None` for the others. */
+	size?: number | null,
 };
 
 /**  What a run's card says about itself: why it is there and what approving it can remember. */
@@ -591,6 +622,11 @@ export type RunCard = {
 	 *  "Allow once" is its alternative. The name is the wire's, from when it was a tick.
 	 */
 	always: boolean,
+	/**
+	 *  The one place a remembered answer can go, when only one can ("Keep these changes?" offers
+	 *  the place of the approval the run went on); `None`: this chat and this project.
+	 */
+	only?: Origin | null,
 };
 
 export type Severity = 
@@ -609,6 +645,12 @@ export type SkillRow = {
 	 *  approved (`trust.rs`); `None` for any other row.
 	 */
 	trust?: Trust | null,
+	/**
+	 *  The user said yes to "Runs can change references/ and assets/" for this skill (its
+	 *  remembered approval holds it): the row says so in the card's words
+	 *  ([`Inventory::say_data_writes`]).
+	 */
+	writesData?: boolean,
 };
 
 /**  Both views of the difference between two texts. */

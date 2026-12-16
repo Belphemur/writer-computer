@@ -402,6 +402,75 @@ pub fn no_record(n: usize) -> String {
     format!("{n} change{} to the vault {} NOT applied: nothing here can keep them for Undo. Run it from Writer's agent to apply changes.", if n == 1 { "" } else { "s" }, if n == 1 { "was" } else { "were" })
 }
 
+/// Names as one line of an answer: each in backticks ([`clean`]ed; an empty one is "the folder
+/// itself"), the first five, then "and N more".
+pub fn names_line(paths: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let mut names: Vec<String> = paths
+        .iter()
+        .take(SHOWN)
+        .map(|p| {
+            if p.is_empty() {
+                "the folder itself".to_string()
+            } else {
+                format!("`{}`", clean(p))
+            }
+        })
+        .collect();
+    if paths.len() > SHOWN {
+        names.push(format!("and {} more", paths.len() - SHOWN));
+    }
+    names.join(", ")
+}
+
+/// Said when a skill run changed its own staged folder (ADR 2026-12-12 addendum 2026-12-15,
+/// point 6): a skill's folder is read-only in a run, so nothing of it was kept. One line; an
+/// empty path is the folder itself (replaced or removed).
+/// `data_writable`: the skill's `references/` and `assets/` could be changed (a vault or project
+/// skill), so only the rest of its folder is read-only.
+pub fn skill_folder_note(paths: &[String], data_writable: bool) -> String {
+    if data_writable {
+        format!(
+            "the run changed its skill's own files ({}); only the skill's references/ and assets/ can change in a run, so these were not kept",
+            names_line(paths)
+        )
+    } else {
+        format!(
+            "the run changed its skill's own files ({}); a skill's folder is read-only in a run, so none of it was kept",
+            names_line(paths)
+        )
+    }
+}
+
+/// Said when a run removed its skill's folder at the vault path and wrote there instead: that is
+/// not the skill's folder (its own is the staged one), so nothing of it was kept.
+pub fn skill_view_note(paths: &[String]) -> String {
+    format!(
+        "these writes at the skill's vault path missed the skill's folder of this run ({}): not kept; change its references/ or assets/ by a path relative to the script",
+        names_line(paths)
+    )
+}
+
+/// Said when the run's view had no copy of the skill's folder at its vault path (a folder on the
+/// way that the fallback linked to the vault, or a mount that could not be made).
+pub const NO_SKILL_VIEW: &str = "the skill's vault path is not readable in this run: read its files by a path relative to the script";
+
+/// Why a skill run's data changes were not kept: the skill's folder was deleted, moved or
+/// replaced during the run.
+pub const SKILL_GONE: &str = "the skill's folder changed during the run; don't retry";
+
+/// Why a skill run's data changes were not kept: the run timed out or was stopped.
+pub const RUN_STOPPED: &str = "the run timed out or was stopped; don't retry";
+
+/// Said when a skill run's changes to its own `references/` and `assets/` were not applied: which
+/// (by name) and why; each reason says what the agent does next (most: not try again on its own).
+pub fn data_not_kept_note(paths: &[String], why: &str) -> String {
+    format!(
+        "not kept: the run's changes to its skill's references/ and assets/ ({}), because {why}",
+        names_line(paths)
+    )
+}
+
 pub const TIMED_OUT: &str = "The run timed out or was stopped: nothing was written to the vault.";
 
 impl WriteReport {
@@ -507,17 +576,63 @@ pub fn shown(rel: &str) -> bool {
     super::stage::sandbox_visible(Path::new(rel))
 }
 
+/// The part of `rel` inside one of `open`, the protected folders this copy-back may write (a skill
+/// run's own `references/` and `assets/`, named by the app from the skill it resolved, ADR
+/// 2026-12-12 addendum 2026-12-15, "Decided with the maintainer"); `None` for any other path.
+fn inside_open<'a>(rel: &'a str, open: &[String]) -> Option<&'a str> {
+    open.iter().find_map(|o| {
+        rel.strip_prefix(o.as_str())
+            .and_then(|r| r.strip_prefix('/'))
+            .filter(|r| !r.is_empty())
+    })
+}
+
+/// The one confinement of a copy-back write: the vault's protected folders refused, except inside
+/// `open`, and never through a link either way.
+fn confine_write(
+    root: &Path,
+    rel: &str,
+    open: &[String],
+) -> Result<vault_ops::Confined, vault_ops::VaultOpError> {
+    if inside_open(rel, open).is_some() {
+        vault_ops::confine_with(root, rel, &[])
+    } else {
+        vault_ops::confine_with_nested(root, rel, &super::grants::VAULT_PROTECTED)
+    }
+}
+
 /// Why a vault path may never be written, `None` when it may: the vault's own rules (`.git` and the
-/// protected prefixes, links on the way) and what Writer hides or keeps secret.
-fn path_refusal(root: &Path, rel: &str) -> Option<String> {
+/// protected prefixes, links on the way) and what Writer hides or keeps secret. Inside `open` the
+/// hidden and secret rule is the vault's, on the part below the open folder.
+#[cfg(test)]
+fn path_refusal(root: &Path, rel: &str, open: &[String]) -> Option<String> {
+    path_refusal_in(
+        root,
+        rel,
+        open,
+        &super::skill::LinkedSkills::of(root).unwrap(),
+    )
+}
+
+/// [`path_refusal`] with the skills a link reaches already looked for (once per copy-back): their
+/// real path is protected like `.agents/skills`, except inside `open`.
+fn path_refusal_in(
+    root: &Path,
+    rel: &str,
+    open: &[String],
+    linked: &super::skill::LinkedSkills,
+) -> Option<String> {
     // the vault's confinement trims a name: a file `a.md ` would be written as `a.md`, a sibling
     if rel.split('/').any(|c| c != c.trim()) {
         return Some("a name with a space at its start or end".into());
     }
-    if vault_ops::confine_with(root, rel, &super::grants::VAULT_PROTECTED).is_err() {
+    if confine_write(root, rel, open).is_err()
+        || (inside_open(rel, open).is_none() && linked.hides(rel))
+    {
         return Some("protected or through a link".into());
     }
-    if vault_ops::has_hidden_segment(rel) || !shown(rel) {
+    let judged = inside_open(rel, open).unwrap_or(rel);
+    if vault_ops::has_hidden_segment(judged) || !shown(judged) {
         return Some("hidden or secret".into());
     }
     None
@@ -681,6 +796,8 @@ fn judge(
     grants: &[WriteGrant],
     changes: Vec<(String, Kind)>,
     refused: Vec<(String, String)>,
+    open: &[String],
+    linked: &super::skill::LinkedSkills,
     report: &mut WriteReport,
 ) -> Vec<(String, Kind)> {
     report.refused.extend(refused);
@@ -688,7 +805,7 @@ fn judge(
     for (rel, kind) in changes {
         if !covered(grants, &rel) {
             report.discarded.push((rel, NOT_APPROVED.into()));
-        } else if let Some(why) = path_refusal(root, &rel) {
+        } else if let Some(why) = path_refusal_in(root, &rel, open, linked) {
             report.refused.push((rel, why));
         } else {
             todo.push((rel, kind));
@@ -741,7 +858,8 @@ pub fn apply_with(
     let d = diff(before, after);
     let mut report = WriteReport::default();
     let links = d.links.into_iter().map(|l| (l, A_LINK.into())).collect();
-    let todo = judge(root, grants, d.changes, links, &mut report);
+    let linked = super::skill::LinkedSkills::of(root).unwrap();
+    let todo = judge(root, grants, d.changes, links, &[], &linked, &mut report);
     let bytes = todo
         .iter()
         .filter_map(|(rel, _)| match after.get(rel) {
@@ -761,6 +879,7 @@ pub fn apply_with(
         after,
         will_write,
         &|_| false,
+        &[],
         &mut report,
     );
     report
@@ -775,13 +894,43 @@ pub fn finish(
     root: &Path,
     source: &dyn Fn(&str) -> Source,
     grants: &[WriteGrant],
-    (changes, refused): LayerChanges,
+    changes: LayerChanges,
     start: &dyn Fn(&str) -> Option<Meta>,
     will_write: &dyn Fn(&[String]) -> Vec<String>,
     leaks: &dyn Fn(&[u8]) -> bool,
 ) -> WriteReport {
+    match super::skill::LinkedSkills::of(root) {
+        Ok(linked) => finish_open(
+            root,
+            source,
+            grants,
+            changes,
+            start,
+            will_write,
+            leaks,
+            &[],
+            &linked,
+        ),
+        Err(why) => WriteReport::nothing(format!("{why}: nothing was written to the vault")),
+    }
+}
+
+/// [`finish`] where the protected vault folders `open` may be written too (a skill run's own
+/// `references/` and `assets/`): the one exception, judged and confined by the same steps.
+#[allow(clippy::too_many_arguments)] // the copy-back's flat context, one line each
+pub fn finish_open(
+    root: &Path,
+    source: &dyn Fn(&str) -> Source,
+    grants: &[WriteGrant],
+    (changes, refused): LayerChanges,
+    start: &dyn Fn(&str) -> Option<Meta>,
+    will_write: &dyn Fn(&[String]) -> Vec<String>,
+    leaks: &dyn Fn(&[u8]) -> bool,
+    open: &[String],
+    linked: &super::skill::LinkedSkills,
+) -> WriteReport {
     let mut report = WriteReport::default();
-    let todo = judge(root, grants, changes, refused, &mut report);
+    let todo = judge(root, grants, changes, refused, open, linked, &mut report);
     // the count first: no file is opened for a run that is over it
     if let Some(why) = over_caps(todo.len(), 0) {
         report.nothing = Some(why);
@@ -796,6 +945,17 @@ pub fn finish(
             return true;
         }
         match source_len(&source(rel)) {
+            // a skill's data file is held to a skill file's limit as it is now, not only as it was
+            // judged: one that grew since is refused
+            Some(len)
+                if inside_open(rel, open).is_some()
+                    && len > crate::skills_store::MAX_FILE_BYTES as u64 =>
+            {
+                report
+                    .refused
+                    .push((rel.clone(), super::skill::over_file_limit()));
+                false
+            }
             Some(len) => {
                 lens.insert(rel.clone(), len);
                 true
@@ -865,6 +1025,7 @@ pub fn finish(
         &after,
         will_write,
         leaks,
+        open,
         &mut report,
     );
     report
@@ -923,6 +1084,7 @@ fn commit(
     after: &Tree,
     will_write: &dyn Fn(&[String]) -> Vec<String>,
     leaks: &dyn Fn(&[u8]) -> bool,
+    open: &[String],
     report: &mut WriteReport,
 ) {
     let hash_in = |t: &Tree, rel: &str| match t.get(rel) {
@@ -988,7 +1150,7 @@ fn commit(
         };
         // confined again right before the write, and never through a link, whatever happened
         // between the first check and now (including during `will_write`)
-        let abs = match vault_ops::confine_with(root, &rel, &super::grants::VAULT_PROTECTED) {
+        let abs = match confine_write(root, &rel, open) {
             Ok(c)
                 if !c
                     .abs
@@ -1054,7 +1216,13 @@ mod tests {
 
     fn stage_all(v: &V, grants: &[WriteGrant]) -> Tree {
         fs::create_dir_all(&v.staged).unwrap();
-        super::super::stage::stage_writable(&v.root, &v.staged, grants).unwrap();
+        super::super::stage::stage_writable(
+            &v.root,
+            &v.staged,
+            grants,
+            &super::super::skill::LinkedSkills::of(&v.root).unwrap(),
+        )
+        .unwrap();
         snapshot(&v.staged).unwrap()
     }
 
@@ -1165,6 +1333,63 @@ mod tests {
         assert_eq!(r.written, [("Fresh/Sub/x.md".to_string(), Kind::Created)]);
     }
 
+    /// The one exception (ADR 2026-12-12 addendum, decided with the maintainer): a running skill's
+    /// own `references/` and `assets/`, named by the app, and nothing beside or above them.
+    #[test]
+    fn only_the_open_folders_of_the_running_skill_pass_the_protected_rule() {
+        let v = vault();
+        for d in [
+            ".agents/skills/s/references",
+            ".agents/skills/s/assets",
+            ".agents/skills/s/scripts",
+            ".agents/skills/other/references",
+        ] {
+            fs::create_dir_all(v.root.join(d)).unwrap();
+        }
+        let open = [
+            ".agents/skills/s/references".to_string(),
+            ".agents/skills/s/assets".to_string(),
+        ];
+        for ok in [
+            ".agents/skills/s/references/t.md",
+            ".agents/skills/s/assets/deep/logo.png",
+        ] {
+            assert_eq!(path_refusal(&v.root, ok, &open), None, "{ok}");
+        }
+        for bad in [
+            ".agents/skills/s/scripts/run.py",
+            ".agents/skills/s/SKILL.md",
+            ".agents/skills/s/references",
+            ".agents/skills/s/references-x/t.md",
+            ".agents/skills/other/references/t.md",
+            ".agents/skills/s/references/.hidden",
+            ".agents/skills/s/references/password.md",
+            ".agents/skills/s/references/.git/config",
+        ] {
+            assert!(path_refusal(&v.root, bad, &open).is_some(), "{bad}");
+        }
+        // the protected rule itself matches a project's skills too, not only the hidden-name rule
+        for bad in [
+            "P/.agents/skills/x/references/t.md",
+            "P/.claude/skills/x/SKILL.md",
+        ] {
+            assert!(confine_write(&v.root, bad, &open).is_err(), "{bad}");
+        }
+        assert!(confine_write(&v.root, "P/notes.md", &open).is_ok());
+        // a link on the way inside the open folder is refused like anywhere else
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                v.root.join("Reports"),
+                v.root.join(".agents/skills/s/references/out"),
+            )
+            .unwrap();
+            assert!(path_refusal(&v.root, ".agents/skills/s/references/out/x.md", &open).is_some());
+        }
+        // without the exception the same path is protected, as for every other run
+        assert!(path_refusal(&v.root, ".agents/skills/s/references/t.md", &[]).is_some());
+    }
+
     #[test]
     fn protected_hidden_secret_and_link_paths_are_refused() {
         let v = vault();
@@ -1184,11 +1409,33 @@ mod tests {
         assert!(!v.root.join("Reports/.git").exists());
         assert!(!v.root.join("Reports/.env").exists());
         // the protected prefixes are refused by the grammar and by the check
-        assert!(path_refusal(&v.root, ".obsidian/app.json").is_some());
-        assert!(path_refusal(&v.root, ".writer/x").is_some());
-        assert!(path_refusal(&v.root, ".agents/skills/s/SKILL.md").is_some());
-        assert!(path_refusal(&v.root, ".claude/x").is_some());
-        assert!(path_refusal(&v.root, "Reports/ok.md").is_none());
+        assert!(path_refusal(&v.root, ".obsidian/app.json", &[]).is_some());
+        assert!(path_refusal(&v.root, ".writer/x", &[]).is_some());
+        assert!(path_refusal(&v.root, ".agents/skills/s/SKILL.md", &[]).is_some());
+        assert!(path_refusal(&v.root, ".claude/x", &[]).is_some());
+        assert!(path_refusal(&v.root, "Reports/ok.md", &[]).is_none());
+    }
+
+    /// The linked layout (`.agents/skills` a link to `Store/skills`): a copy-back never writes
+    /// another skill through the link's target, and a run's own data folders are open at their
+    /// real path, which has no link on the way.
+    #[cfg(unix)]
+    #[test]
+    fn a_skill_reached_through_a_link_is_protected_by_its_real_path_on_copy_back() {
+        let v = vault();
+        fs::create_dir_all(v.root.join("Store/skills/other")).unwrap();
+        fs::create_dir_all(v.root.join("Store/skills/s/references")).unwrap();
+        fs::create_dir_all(v.root.join(".agents")).unwrap();
+        std::os::unix::fs::symlink("../Store/skills", v.root.join(".agents/skills")).unwrap();
+        assert!(path_refusal(&v.root, "Store/skills/other/SKILL.md", &[]).is_some());
+        assert!(path_refusal(&v.root, "Store/skills/s/references/t.md", &[]).is_some());
+        let open = ["Store/skills/s/references".to_string()];
+        assert_eq!(
+            path_refusal(&v.root, "Store/skills/s/references/t.md", &open),
+            None
+        );
+        assert!(path_refusal(&v.root, "Store/skills/other/references/t.md", &open).is_some());
+        assert!(path_refusal(&v.root, "Store/notes.md", &[]).is_none());
     }
 
     #[test]
@@ -1328,6 +1575,55 @@ mod tests {
             &|_| Vec::new(),
             &|_| false,
         )
+    }
+
+    /// A skill's data file that grew past a skill file's limit after it was judged is refused as it
+    /// is now, the rest of its changes written.
+    #[test]
+    fn a_skill_data_file_grown_past_the_limit_since_it_was_judged_is_refused() {
+        let v = vault();
+        let open = [".agents/skills/s/references".to_string()];
+        fs::create_dir_all(v.root.join(".agents/skills/s/references")).unwrap();
+        for f in ["big.md", "ok.md"] {
+            fs::write(v.root.join(".agents/skills/s/references").join(f), "x").unwrap();
+        }
+        let (layer, b, start) = layer_of(
+            &v,
+            &[
+                (".agents/skills/s/references/big.md", "x"),
+                (".agents/skills/s/references/ok.md", "x"),
+            ],
+        );
+        fs::write(
+            layer.join(".agents/skills/s/references/big.md"),
+            "x".repeat(crate::skills_store::MAX_FILE_BYTES + 1),
+        )
+        .unwrap();
+        fs::write(layer.join(".agents/skills/s/references/ok.md"), "ok").unwrap();
+        let source = |rel: &str| (layer.to_path_buf(), rel.to_string());
+        let r = finish_open(
+            &v.root,
+            &source,
+            &[dir(".agents/skills/s/references")],
+            tree_changes(&layer, &b).unwrap(),
+            &|r| start.get(r).copied(),
+            &|_| Vec::new(),
+            &|_| false,
+            &open,
+            &super::super::skill::LinkedSkills::of(&v.root).unwrap(),
+        );
+        assert!(
+            r.refused
+                .iter()
+                .any(|(p, why)| p.ends_with("big.md")
+                    && *why == super::super::skill::over_file_limit()),
+            "{}",
+            r.render()
+        );
+        assert_eq!(
+            fs::read_to_string(v.root.join(".agents/skills/s/references/ok.md")).unwrap(),
+            "ok"
+        );
     }
 
     #[test]

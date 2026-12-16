@@ -151,7 +151,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         ..cmd!(
             "skill_run",
             "Skills",
-            "Run a skill's Python script in Writer's sandbox: the one way to run a skill's scripts (the shell refuses them). The call shows the user the script and its arguments in a card and waits for the answer: approved, it runs in that same call and returns its output. If it says it is still waiting, do not call again: Writer runs it when they approve and tells you in a message. The skill's own declared secrets are used by name, never ones you name. A script may import sibling files from its own scripts/ folder: the whole folder runs with it. Only Python runs",
+            "Run a skill's Python script in Writer's sandbox: the one way to run a skill's scripts (the shell refuses them). The call shows the user the script and its arguments in a card and waits for the answer: approved, it runs in that same call and returns its output. If it says it is still waiting, do not call again: Writer runs it when they approve and tells you in a message. The skill's own declared secrets are used by name, never ones you name. A script may import sibling files from its own scripts/ folder, and reads the skill's other folders by a path relative to itself (Path(__file__).parent.parent / 'references'): the whole skill runs with it, and the script may change files in its own references/ and assets/ where its card says so (SKILL.md and scripts/ stay read-only). Only Python runs",
             RUN_PARAMS,
             NO_FLAGS,
             NO_FORMATS,
@@ -359,6 +359,8 @@ mod tests {
                 "{n}"
             );
         }
+        // ADR 2026-12-12 addendum 2026-12-15: a run reads its skill's data relative to itself
+        assert!(by("skill_run").summary.contains("relative to itself"));
     }
 
     #[test]

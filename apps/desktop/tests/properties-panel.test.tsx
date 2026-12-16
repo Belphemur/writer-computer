@@ -182,6 +182,8 @@ describe("PropertiesPanel", () => {
     const body = document.getElementById(toggle().getAttribute("aria-controls") ?? "");
     expect(body?.className).toContain("max-h-[40vh]");
     expect(body?.className).toContain("overflow-y-auto");
+    // the rows bleed 12px past each side for their hover background: never a sideways scrollbar
+    expect(body?.className).toContain("overflow-x-clip");
     expect(usePropertiesPanelStore.getState().notes.get(PATH)?.collapsed).toBe(false);
     // A remount keeps the user's choice even though the heuristic says collapsed.
     await act(async () => root.unmount());

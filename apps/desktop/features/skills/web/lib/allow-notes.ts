@@ -5,3 +5,8 @@ import notes from "@shared/skill-allow-notes.json";
 
 export const CHAT_NOTE: string = notes.chat;
 export const PROJECT_NOTE: string = notes.project;
+
+/** What a card says when approving it lets the skill's runs keep what they change in its own
+ *  `references/` and `assets/`, and what a Settings row says of a skill that has that yes
+ *  (`Preview.writesData`, `SkillRow.writesData`). */
+export const DATA_WRITES_LINE: string = notes.dataWrites;

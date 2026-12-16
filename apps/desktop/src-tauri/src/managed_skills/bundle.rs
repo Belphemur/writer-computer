@@ -13,7 +13,7 @@ pub const BUNDLE_VERSION: u32 = 73;
 /// only to make a forgotten `BUNDLE_VERSION` bump a failing test.
 #[cfg(test)]
 pub const BUNDLE_FINGERPRINT: &str =
-    "e98abf5603cca5b9c548a88f8e49827193b5e817de91eccfc267ecb8ca5492d1";
+    "a00a49ace1c1b0a2dba3bd00a2eb4576daef02f2382a1db577dae8202c78d8d3";
 
 pub struct BundledFile {
     /// Path inside the skill directory, forward slashes.

@@ -38,6 +38,8 @@ A backend kills a tool call after its own limit: Claude's Bash tool stops at 120
 - If the call is gone while an approved run still goes on, the `LateRun` guard (`ipc::card_wait`) tells the chat once, through `CardNote::RunLost`, so the loss is never silent. It is a fallback to keep rare: the agent must check before running the command again.
 - Things that would reload or restart the chat (a config change, an MCP server coming back, a model change) wait while a card is open, and run after the answer.
 
+**The one stated exception: "Keep these changes?"** (ADR 2026-12-12 addendum, point 6). This card asks about what a run already did, before its copy-back, and the run cannot wait past its own call. So when nobody answers in time, the card is taken back (`Reviews::withdraw`) and the data changes are discarded. The result says they were not kept and to ask the user before running it again; the card settles to "Not kept: no answer in time." There is no late action and no note. A run approved with no card that cannot leave the card its floor (`keep::KEEP_FLOOR`, 20 s) takes the late path instead (`finish_later`). No other card may do this.
+
 ## Building a card
 
 - **One wait.** Use `ipc/card_wait.rs` (`wait_on_card`, `CARD_WAIT`, `CARD_COMMAND_TIMEOUT`, `LateRun`) and the one answer path, the session's card answer that signals the waiter. Never write a polling loop, a second timeout, or a per-feature wait.

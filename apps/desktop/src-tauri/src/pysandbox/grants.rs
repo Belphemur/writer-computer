@@ -104,8 +104,9 @@ pub fn root_of(rel: &str) -> Root {
     }
 }
 
-/// Vault-relative prefixes a vault write never reaches, besides `.git` at any depth and every
-/// hidden segment (which already covers them): the explicit list of the ADR.
+/// Prefixes a script never sees or writes, at the vault root and below any folder (a project's
+/// `.agents/skills`, `vault_ops::rel_allowed_nested`), besides `.git` at any depth and every
+/// hidden segment (which already covers most of them): the explicit list of the ADR.
 pub const VAULT_PROTECTED: [&str; 4] = [".obsidian", ".writer", ".agents/skills", ".claude"];
 
 fn line_text(rel: &str, mode: Mode) -> String {
@@ -813,7 +814,7 @@ fn parse_vault(path: &str, mode: Mode) -> Result<GrantLine, String> {
     let hidden = crate::vault_ops::has_hidden_segment(&rel)
         || comps.iter().any(|c| crate::code_files::is_secret_name(c));
     if hidden
-        || !crate::vault_ops::rel_allowed(&rel, &VAULT_PROTECTED)
+        || !crate::vault_ops::rel_allowed_nested(&rel, &VAULT_PROTECTED)
         || crate::vault_ops::is_protected_rel(&rel)
     {
         return Err(format!(
@@ -1122,8 +1123,15 @@ impl Resolver {
             .unwrap_or(&checked.rel);
         let folder_said = declared.ends_with('/');
         let rel = declared.trim_end_matches('/');
-        let confined = crate::vault_ops::confine_with(&self.vault_path, rel, &VAULT_PROTECTED)
-            .map_err(|e| format!("{rel}: {e}"))?;
+        let confined =
+            crate::vault_ops::confine_with_nested(&self.vault_path, rel, &VAULT_PROTECTED)
+                .map_err(|e| format!("{rel}: {e}"))?;
+        // a skill under its real path (a linked skills folder) is as protected as `.agents/skills`
+        if super::skill::LinkedSkills::of(&self.vault_path)?.hides(rel) {
+            return Err(format!(
+                "{rel} is protected, hidden or secret-named: a script never writes there"
+            ));
+        }
         let file = match std::fs::metadata(&confined.abs) {
             Ok(m) if m.is_dir() => false,
             Ok(m) if m.is_file() => true,
@@ -1637,6 +1645,28 @@ mod tests {
 
     fn line(l: &str) -> GrantLine {
         parse_line(l).unwrap()
+    }
+
+    /// The linked layout (`.agents/skills` a link to `Store/skills`): a write grant never names a
+    /// skill by its real path, as a file or as a folder; a folder above it is still grantable (the
+    /// staging and the copy-back leave the skills out).
+    #[cfg(unix)]
+    #[test]
+    fn a_write_grant_never_names_a_skill_reached_through_a_link() {
+        let h = home();
+        fs::create_dir_all(h.vault.join("Store/skills/other")).unwrap();
+        fs::write(h.vault.join("Store/skills/other/SKILL.md"), "x").unwrap();
+        fs::create_dir_all(h.vault.join(".agents")).unwrap();
+        std::os::unix::fs::symlink("../Store/skills", h.vault.join(".agents/skills")).unwrap();
+        let r = resolver(&h);
+        for bad in [
+            "Store/skills/other/SKILL.md rw",
+            "Store/skills/other/ rw",
+            "Store/skills/ rw",
+        ] {
+            assert!(r.resolve(&line(bad)).is_err(), "{bad}");
+        }
+        assert!(r.resolve(&line("Store/ rw")).is_ok());
     }
 
     #[test]

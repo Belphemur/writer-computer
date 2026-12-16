@@ -173,7 +173,12 @@ pub fn engine_of(host: &dyn Host) -> Result<Arc<Engine>, IpcError> {
 /// one decision ([`Engine::layer_for`]) for this host, taken where a vault line is read or a card is
 /// built so it agrees with the run. Blocking: it may probe the machine once per vault.
 pub fn layered(host: &dyn Host, vault: &std::path::Path) -> bool {
-    layer_of(host.python_engine(), host.data_dir(), vault) != super::Layer::Mounts
+    layer(host, vault) != super::Layer::Mounts
+}
+
+/// The layer a script run of `vault` gets from `host` ([`layer_of`]).
+pub fn layer(host: &dyn Host, vault: &std::path::Path) -> super::Layer {
+    layer_of(host.python_engine(), host.data_dir(), vault)
 }
 
 /// The layer of `vault`: the host's own engine (a test's fake) when it gives one, else this

@@ -71,6 +71,11 @@ pub struct Overlay {
     pub dest: PathBuf,
     /// What inside it the script must not see (real paths under `lower`).
     pub hidden: Vec<Hidden>,
+    /// What it shows from elsewhere over what it hides: (a folder of the run's own, where under
+    /// `dest`, writable). The one use is a skill run's staged folder at the skill's vault path,
+    /// read-only, with its `references/` and `assets/` writable after it (ADR 2026-12-12 addendum
+    /// 2026-12-15, point 2, and "Decided with the maintainer"); empty otherwise.
+    pub shown: Vec<(PathBuf, PathBuf, bool)>,
 }
 
 /// How a run sees the vault paths it named (ADR 2026-12-10, 3b), best first: a copy-on-write layer
@@ -83,6 +88,36 @@ pub enum Layer {
     Overlay,
     /// The fallback.
     Mounts,
+}
+
+/// A skill run's write-back of its own `references/` and `assets/` under bubblewrap's overlay (ADR
+/// 2026-12-12 addendum, decided with the maintainer, point 7): off until a real run has checked the
+/// binds. To turn it on, run the four `pysandbox::tests::real::` skill tests
+/// (`a_real_skill_run_changes_its_own_data_through_the_copy_back`,
+/// `a_real_project_skill_run_changes_its_data_by_its_vault_path_with_agent_folders_shown`,
+/// `a_global_skill_and_a_plain_run_write_nothing_of_a_skill`,
+/// `a_real_skill_run_reads_its_own_folder_and_its_writes_stay_in_the_run`) under bubblewrap with
+/// overlays. Turning it on changes no approval key: a run's data changes are granted by a
+/// remembered "Keep these changes" (`SkillRun::data_writes`), asked when a run first writes them.
+pub const OVERLAY_SKILL_DATA_WRITES: bool = false;
+
+impl Layer {
+    /// Can a vault or project skill's run change its own data on this layer? The tree layers (the
+    /// macOS clone, the fallback, Landlock) can; the overlay only once [`OVERLAY_SKILL_DATA_WRITES`].
+    pub fn writes_skill_data(self) -> bool {
+        self != Layer::Overlay || OVERLAY_SKILL_DATA_WRITES
+    }
+}
+
+impl Overlay {
+    /// Where the script sees the hidden entry `h` of this overlay: its path under `lower`, at the
+    /// same place under `dest`. `None` for one outside `lower`.
+    pub fn hidden_at(&self, h: &Hidden) -> Option<PathBuf> {
+        h.path
+            .strip_prefix(&self.lower)
+            .ok()
+            .map(|inside| self.dest.join(inside))
+    }
 }
 
 impl Policy {
@@ -612,11 +647,7 @@ fn bwrap_args_with(policy: &Policy, sized: bool) -> Result<Vec<OsString>, String
         );
         push(&["--overlay-src", lower, "--overlay", upper, work, dest]);
         for h in &o.hidden {
-            let inside = h
-                .path
-                .strip_prefix(&o.lower)
-                .map_err(|_| "a hidden path outside its folder")?;
-            let at = o.dest.join(inside);
+            let at = o.hidden_at(h).ok_or("a hidden path outside its folder")?;
             let at = text(&at)?.to_string();
             if h.dir {
                 // a hidden folder stays empty: its memory is capped where bubblewrap can, so a
@@ -628,6 +659,15 @@ fn bwrap_args_with(policy: &Policy, sized: bool) -> Result<Vec<OsString>, String
             } else {
                 push(&["--ro-bind", "/dev/null", &at]);
             }
+        }
+        // after what it hides: a bind inside a hidden folder's empty tmpfs shows that one folder
+        // and nothing else of what the tmpfs covers
+        for (from, at, writable) in &o.shown {
+            push(&[
+                if *writable { "--bind" } else { "--ro-bind" },
+                text(from)?,
+                text(at)?,
+            ]);
         }
     }
     // credential files and login tokens inside a granted folder: an empty file or folder over them
@@ -1554,6 +1594,23 @@ mod tests {
                         path: PathBuf::from("/v/.env"),
                         token: false,
                     },
+                    Hidden {
+                        dir: true,
+                        path: PathBuf::from("/v/.agents"),
+                        token: false,
+                    },
+                ],
+                shown: vec![
+                    (
+                        PathBuf::from("/run/w/skill"),
+                        PathBuf::from("/run/w/vault/.agents/skills/s"),
+                        false,
+                    ),
+                    (
+                        PathBuf::from("/run/w/skill/references"),
+                        PathBuf::from("/run/w/vault/.agents/skills/s/references"),
+                        true,
+                    ),
                 ],
             }],
         };
@@ -1577,6 +1634,18 @@ mod tests {
         // after the run folder it sits in, before the root is made read-only
         assert!(joined.find("--bind /run/w /run/w").unwrap() < at);
         assert!(at < joined.find("--remount-ro /").unwrap());
+        // a running skill's staged folder is shown read-only at its vault path, after the empty
+        // folder over `.agents` (so only that folder of it is seen), before the read-only root
+        let hide = joined.find("--tmpfs /run/w/vault/.agents").expect(&joined);
+        let show = joined
+            .find("--ro-bind /run/w/skill /run/w/vault/.agents/skills/s")
+            .expect(&joined);
+        assert!(hide < show && show < joined.find("--remount-ro /").unwrap());
+        // its `references/` writable, after the read-only whole (a later mount wins)
+        let rw = joined
+            .find("--bind /run/w/skill/references /run/w/vault/.agents/skills/s/references")
+            .expect(&joined);
+        assert!(show < rw && rw < joined.find("--remount-ro /").unwrap());
     }
 
     #[test]

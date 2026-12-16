@@ -24,6 +24,11 @@ pub struct SkillRow {
     /// A skill that can run a script and uses no secret: whether its files are what the user
     /// approved (`trust.rs`); `None` for any other row.
     pub trust: Option<Trust>,
+    /// The user said yes to "Runs can change references/ and assets/" for this skill (its
+    /// remembered approval holds it): the row says so in the card's words
+    /// ([`Inventory::say_data_writes`]).
+    #[serde(default)]
+    pub writes_data: bool,
 }
 
 #[derive(Debug, Clone, Serialize, specta::Type)]
@@ -118,10 +123,28 @@ pub fn inventory(
                 .then(|| owners(&skill.name))
                 .flatten(),
             trust: trust(&skill),
+            writes_data: false,
             skill,
         })
         .collect();
     Ok(Inventory { rows, projects })
+}
+
+impl Inventory {
+    /// Marks the rows of skills whose remembered approval (`runs`, by key) holds a yes to their
+    /// runs changing their own `references/` and `assets/`.
+    pub fn say_data_writes(
+        mut self,
+        runs: &std::collections::BTreeMap<String, crate::plugin_secrets::SkillRun>,
+        root: &Path,
+    ) -> Self {
+        for row in &mut self.rows {
+            row.writes_data = runs
+                .get(&super::run_allow::key(root, &row.skill.dir))
+                .is_some_and(|r| r.data_writes);
+        }
+        self
+    }
 }
 
 /// What the New skill form holds, for the live check and for Create: a secret is a name here,
@@ -370,9 +393,12 @@ pub fn hold_for_chat(
     chat: Option<&str>,
     answered: &Answered,
 ) -> bool {
-    match (&answered.chat_grant, sessions, chat) {
-        (Some(grant), Some(s), Some(chat)) => {
+    match (&answered.chat_grant, &answered.chat_keep, sessions, chat) {
+        (Some(grant), _, Some(s), Some(chat)) => {
             s.allow_skill_for_chat(label, chat, &grant.key, &grant.run)
+        }
+        (None, Some(flag), Some(s), Some(chat)) => {
+            s.keep_skill_data_for_chat(label, chat, &flag.key, &flag.approving.run)
         }
         _ => false,
     }
@@ -388,6 +414,9 @@ pub struct Answered {
     /// "Allow for this chat" was confirmed: the allowance for the chat's session to hold (the
     /// caller hands it over with [`hold_for_chat`]; nothing is stored).
     pub chat_grant: Option<super::run_allow::Grant>,
+    /// "Keep these changes?" answered for this chat: the flag the chat's session sets on its
+    /// allowance, only if that is still the approval the run went on ([`hold_for_chat`]).
+    pub chat_keep: Option<super::review::KeepFlag>,
     /// What the agent is told: the tool (`skill_update`) and the skill's name, with the outcome.
     pub note: crate::agent::card_note::CardNote,
 }
@@ -451,6 +480,20 @@ fn chat_text(name: &str, reach: &str, online: bool) -> String {
     )
 }
 
+/// What the native dialog asks before a yes on "Keep these changes?" is remembered, for this chat
+/// (`chat`) or this project: the runs of the skill then keep what they change in its own
+/// `references/` and `assets/` with no card.
+fn keep_text(name: &str, chat: bool) -> String {
+    format!(
+        "Let \"{name}\" keep what its runs change in its references/ and assets/ {}, with no card?",
+        if chat {
+            "in this chat"
+        } else {
+            "in this project"
+        },
+    )
+}
+
 /// Answers a card: on Approve the one-shot ticket is minted; a run's approval is remembered when
 /// the card asked for it and the native dialog confirms.
 /// The answer carries no value: a secret the card names is entered in the entry window.
@@ -476,12 +519,18 @@ pub fn answer_review(
     // declined, the run is still approved this once
     let reach = crate::secret_confirm::reach(&shown.secrets, &chosen).join(" and ");
     let card = shown.run.as_ref();
+    let keep = shown.kind == "keep";
+    // the keep card offers only the place of the approval its run went on (`RunCard::only`)
     let always = a.allow
         && a.always
-        && shown.kind == "run"
+        && (shown.kind == "run" || (keep && card.is_some_and(|c| c.for_project())))
         && confirm.confirm(
             "Writer skills",
-            &remember_text(&shown.name, &reach, shown.online),
+            &if keep {
+                keep_text(&shown.name, false)
+            } else {
+                remember_text(&shown.name, &reach, shown.online)
+            },
         );
     // "Allow for this chat": only a card that offered it (a guarded run, on every route), and
     // never together with the keychain's; the same native dialog, the allowance held in memory
@@ -491,11 +540,58 @@ pub fn answer_review(
         && card.is_some_and(|c| c.for_chat())
         && confirm.confirm(
             "Writer skills",
-            &chat_text(&shown.name, &reach, shown.online),
+            &if keep {
+                keep_text(&shown.name, true)
+            } else {
+                chat_text(&shown.name, &reach, shown.online)
+            },
         );
     // the folders that have unix sockets allowed now, read after the user's native choice of "Allow
     // sockets" (so Allow sockets then Approve is one card): what this approval covers
     let sockets = sockets_now;
+    // "Keep these changes?": a yes for that place sets the flag on the approval the run went on,
+    // after the answer is taken (a card taken back meanwhile records nothing), never an insert
+    if keep {
+        let flag = reviews.keep_flag(&a.id);
+        reviews.answer_with(
+            &a.id,
+            root,
+            a.chat.clone(),
+            a.allow,
+            false,
+            now,
+            &[],
+            &[],
+            false,
+        )?;
+        let mut answered = Answered {
+            recorded: false,
+            not_saved: false,
+            chat_grant: None,
+            chat_keep: None,
+            // its own note: a yes heard as a note (no waiter) never asks to call again
+            note: crate::agent::card_note::CardNote::Keep {
+                name: shown.name,
+                kept: a.allow,
+            },
+        };
+        match flag {
+            Some(f) if always && f.approving.origin == super::run_allow::Origin::Project => {
+                match allow.set_data_writes(&f.key, &f.approving.run) {
+                    Ok(set) => answered.recorded = set,
+                    Err(_) => {
+                        log::warn!("skills: the yes to a skill's data changes could not be saved");
+                        answered.not_saved = true;
+                    }
+                }
+            }
+            Some(f) if for_chat && f.approving.origin == super::run_allow::Origin::Chat => {
+                answered.chat_keep = Some(f);
+            }
+            _ => {}
+        }
+        return Ok(answered);
+    }
     let recorded = reviews.answer_with(
         &a.id,
         root,
@@ -541,6 +637,7 @@ pub fn answer_review(
         recorded,
         not_saved,
         chat_grant,
+        chat_keep: None,
         note: crate::agent::card_note::CardNote::Review {
             tool: shown.tool,
             name: shown.name,
@@ -636,6 +733,52 @@ mod tests {
         assert!(find("global", &other, false).is_err());
         assert!(find("vault", &glob, false).is_err());
         assert!(find("vault", ".agents/skills/../../..", false).is_err());
+    }
+
+    /// A Settings row says "Runs can change references/ and assets/" only for a skill whose
+    /// remembered approval holds that yes.
+    #[test]
+    fn a_row_says_data_writes_only_for_a_skill_with_that_yes() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        write_skill(&root.join(".agents/skills/mine"));
+        write_skill(&root.join(".agents/skills/other"));
+        let inv = inventory(
+            &root,
+            None,
+            None,
+            None,
+            &|_| None,
+            &|_, _| crate::agent::skills::Refusals::default(),
+            &|_| Some(super::super::trust::Trust::Trusted),
+        )
+        .unwrap();
+        let record = |dir: &str, yes: bool| crate::plugin_secrets::SkillRun {
+            hash: "h".into(),
+            vault: String::new(),
+            project: String::new(),
+            folder: dir.into(),
+            secrets: Vec::new(),
+            folders: Vec::new(),
+            data_writes: yes,
+        };
+        let runs = [
+            (".agents/skills/mine", true),
+            (".agents/skills/other", false),
+        ]
+        .into_iter()
+        .map(|(d, yes)| (super::super::run_allow::key(&root, d), record(d, yes)))
+        .collect();
+        let inv = inv.say_data_writes(&runs, &root);
+        let says = |dir: &str| {
+            inv.rows
+                .iter()
+                .find(|r| r.skill.dir == dir)
+                .unwrap()
+                .writes_data
+        };
+        assert!(says(".agents/skills/mine"));
+        assert!(!says(".agents/skills/other"));
     }
 
     /// The shape the TS tests build their linked rows from (`tests/fixtures/linked-row.json`):
@@ -840,6 +983,7 @@ mod tests {
             was_online: false,
             online_blocked: None,
             user_written: false,
+            writes_data: false,
             run: None,
         };
         let answer = |id: &str, allow: bool| ReviewAnswer {
@@ -934,6 +1078,7 @@ mod tests {
             was_online: false,
             online_blocked: None,
             user_written: false,
+            writes_data: false,
             run: None,
         };
         let id = reviews.submit(&root, "c1", "aaaa0000", preview, None, now);
@@ -986,6 +1131,7 @@ mod tests {
                 was_online: false,
                 online_blocked: None,
                 user_written: false,
+                writes_data: false,
                 run: None,
             };
             let id = reviews.submit(&root, "c1", tool, preview, None, now);
@@ -1053,6 +1199,7 @@ mod tests {
                 was_online: false,
                 online_blocked: None,
                 user_written: false,
+                writes_data: false,
                 run: None,
             };
             let always = Some(super::super::run_allow::grant(
@@ -1133,6 +1280,7 @@ mod tests {
             was_online: false,
             online_blocked: None,
             user_written: false,
+            writes_data: false,
             run: None,
         };
         let id = reviews.submit(&root, "c1", "aaaa0000", preview, None, now);
