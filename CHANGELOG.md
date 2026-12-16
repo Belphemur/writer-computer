@@ -16,6 +16,7 @@
 - Agent pane: opening a saved chat no longer drops an empty tab that is still waiting for its branch summary.
 - Agent projects: a folder, tag or property source now shows the agent its most recently changed files first, each with its date, and lists every kind of file the vault shows (bases, PDFs, drawings, images, code), not only notes. Tag and property sources now reach the chat itself, as the project's "Preview manifest" already showed them; a note source finds its note by exact name; files hidden by `.gitignore` are left out; a linked folder says it is not followed. The list is built once when the chat starts.
 - Agent pane: a question whose options have a preview no longer jumps under the pointer. The preview follows the option you pick (or move to with the keyboard), not the one the pointer is over, its box keeps one size, and a caption says which option it belongs to.
+- Skills: an agent can now change part of a skill without sending the whole `SKILL.md` again. With the Python sandbox on, `skill_update` takes `code`: a script that edits a private copy of the skill folder, with no vault, network, secrets or installs, whose result goes through the usual review card (the card shows the script). With Python off it takes `edits`, exact text replacements in the body or a file. A script that changes the skill's front matter always gets a card, and a skill you edited meanwhile is never overwritten.
 
 ## 0.16.0 - 2026-12-15
 

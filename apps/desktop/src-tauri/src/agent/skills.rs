@@ -1747,6 +1747,9 @@ mod tests {
             secrets: None,
             paths: None,
             network: None,
+            skill_md: None,
+            carried: None,
+            based_on: Default::default(),
         };
         // a whole linked `.agents/skills`
         let (_t, root) = vault();

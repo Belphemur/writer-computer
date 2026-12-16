@@ -20,9 +20,9 @@ use crate::agent::skills;
 use crate::cli::args::Args;
 use crate::cli::cmd_app::{call_app, with_agent_call};
 use crate::cli::registry::{
-    cmd, p, pj, pv, pvs, reqs, reqv, CommandSpec, ParamSpec, NO_FLAGS, NO_FORMATS, NO_PARAMS,
+    cmd, p, pj, pv, reqs, reqv, CommandSpec, ParamSpec, NO_FLAGS, NO_FORMATS, NO_PARAMS,
 };
-use crate::cli::{CliError, Ctx};
+use crate::cli::{CliError, Ctx, Env};
 use crate::skills_spec::Severity;
 use crate::skills_state;
 use serde_json::{json, Map, Value};
@@ -71,6 +71,55 @@ const RUN_PARAMS: &[ParamSpec] = &[
     p("files", "vault files the script reads, only on a machine with no copy-on-write vault (the answer says so); otherwise the script starts at the vault root and sees all of it, so name nothing. Relative to the vault root, never your working directory (../ is refused)"),
 ];
 
+/// Does the list served in `env` offer `code` (ADR 2026-12-16, section 3): the route of the one
+/// predicate ([`super::write::python_route`]) from the settings' view, the only one a list has.
+/// Asked once per list ([`crate::cli::registry::list_fact`]): every parameter and the note agree.
+fn python_live(env: &Env) -> bool {
+    crate::cli::registry::list_fact("skills.python-live", || {
+        env.data_dir().is_ok_and(|dir| {
+            let offered = super::write::python_offered(&dir, |s| {
+                let find = crate::cli::mcp::mcp_finder(env);
+                let m = crate::pysandbox::Machine {
+                    settings: s,
+                    find: &find,
+                    env: &[],
+                    data_dir: &dir,
+                };
+                crate::pysandbox::skill_code_runs(&m, || crate::pysandbox::sandbox_found(&find))
+            });
+            super::write::python_route(offered, true) == super::write::PythonRoute::Code
+        })
+    })
+}
+
+fn python_off(env: &Env) -> bool {
+    !python_live(env)
+}
+
+/// `run_python`'s own `code` (one declaration, `cli/registry.rs`), optional here and offered only
+/// while the sandbox is live: inline, `code=-` or `code=@<vault file>` on the shell route.
+const CODE: ParamSpec = ParamSpec {
+    required: false,
+    shown: Some(python_live),
+    ..crate::cli::registry::CODE
+};
+
+/// `run_python`'s own `timeout`, for `code`.
+const TIMEOUT: ParamSpec = ParamSpec {
+    shown: Some(python_live),
+    ..crate::cli::registry::TIMEOUT
+};
+
+/// Exact text replacements, offered only while the sandbox is not live: JSON taken as written.
+const EDITS: ParamSpec = ParamSpec {
+    literal: true,
+    shown: Some(python_off),
+    ..p(
+        "edits",
+        "JSON list of exact text replacements, applied in order: [{\"file\":\"SKILL.md\",\"old\":\"exact text\",\"new\":\"replacement\",\"all\":false}]. file defaults to SKILL.md (its body only; the front matter changes through description, secrets, paths and network) or names an existing file under scripts/, references/ or assets/; old must be found exactly once unless all is true. A file in edits is not also given in body or files",
+    )
+};
+
 const UPDATE_PARAMS: &[ParamSpec] = &[
     reqv("name", "the name of the skill to change"),
     PLACE,
@@ -78,7 +127,8 @@ const UPDATE_PARAMS: &[ParamSpec] = &[
         "description",
         "the new description; left as it is when absent",
     ),
-    pvs("body", "the new instructions; left as they are when absent"),
+    // verbatim, not the standard-input one: that is `code`'s, as on `run_python`
+    pv("body", "the new instructions; left as they are when absent"),
     FILES,
     p(
         "secrets",
@@ -89,7 +139,20 @@ const UPDATE_PARAMS: &[ParamSpec] = &[
         "the new list of home folders, replacing the old; left as it is when absent. The user chooses on the card what is kept",
     ),
     NETWORK,
+    CODE,
+    TIMEOUT,
+    EDITS,
 ];
+
+/// What `skill_update`'s description adds in this environment: the one partial-change parameter it
+/// offers (ADR 2026-12-16, section 3).
+fn partial_note(env: &Env) -> String {
+    if python_live(env) {
+        "To change part of a skill, send code: a Python script run in Writer's sandbox with a private copy of the skill's folder (SKILL.md, scripts/, references/, assets/) as its working directory; the files it leaves there are the change the user reviews. Standard library only, no network, no vault, no secrets; a file it deletes stays. It is the only change of its call (no body or files with it). Use body or files for a new file or a whole rewrite".into()
+    } else {
+        "To change part of a file, send edits: exact text replacements, so you do not resend the whole text. Use body or files for a new file or a whole rewrite".into()
+    }
+}
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
@@ -130,6 +193,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         // only the agent's MCP server serves them: a shell is refused (the approval is a card in
         // the chat that owns the server)
         agent_only: true,
+        note: Some(partial_note),
         ..cmd!(
             "skill_update",
             "Skills",
@@ -197,22 +261,38 @@ fn from_app(ctx: &Ctx, cmd: &str, map: Map<String, Value>) -> Result<Reply, CliE
     reply_of(&v).map_err(CliError::fail)
 }
 
-/// The arguments `skills:write` and `skills:run` forward (the socket commands' bindings in `ipc.rs`
-/// read the same lists, so the digest the app recomputes follows what the CLI sends).
-pub(super) const WRITE_KEYS: &[&str] = &[
-    "name",
-    "description",
-    "body",
-    "place",
-    "files",
-    "secrets",
-    "paths",
-    "network",
-];
-pub(super) const RUN_KEYS: &[&str] = &["skill", "script", "args", "place", "files"];
+/// The names of `params`, in order: what a tool forwards is what it declares.
+const fn names<const N: usize>(params: &[ParamSpec]) -> [&'static str; N] {
+    let mut out = [""; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = params[i].name;
+        i += 1;
+    }
+    out
+}
+
+const CREATE_NAMES: [&str; CREATE_PARAMS.len()] = names(CREATE_PARAMS);
+const UPDATE_NAMES: [&str; UPDATE_PARAMS.len()] = names(UPDATE_PARAMS);
+
+/// The arguments `skills:write` and `skills:run` forward, each its tool's declared parameters
+/// (the socket commands' bindings in `ipc.rs` read the same lists, so the digest the app
+/// recomputes follows what the CLI sends). `skill_create`'s:
+pub(super) const WRITE_KEYS: &[&str] = &CREATE_NAMES;
+/// `skill_update`'s: the write's, and the partial-change producers (ADR 2026-12-16) only an
+/// update takes.
+pub(super) const UPDATE_KEYS: &[&str] = &UPDATE_NAMES;
+const RUN_NAMES: [&str; RUN_PARAMS.len()] = names(RUN_PARAMS);
+/// `skill_run`'s.
+pub(super) const RUN_KEYS: &[&str] = &RUN_NAMES;
 
 fn write_tool(ctx: &Ctx, args: &Args, tool: &str) -> Result<String, CliError> {
-    match from_app(ctx, "skills:write", forwarded(Some(tool), args, WRITE_KEYS))? {
+    let keys = if tool == "skill_update" {
+        UPDATE_KEYS
+    } else {
+        WRITE_KEYS
+    };
+    match from_app(ctx, "skills:write", forwarded(Some(tool), args, keys))? {
         Reply::Outcome(o) => Ok(o.render(None)),
         Reply::Said { ok, text } => said(ok, text),
         Reply::Ran { .. } => Err(CliError::fail("Writer answered a write with a run")),
@@ -361,6 +441,109 @@ mod tests {
         }
         // ADR 2026-12-12 addendum 2026-12-15: a run reads its skill's data relative to itself
         assert!(by("skill_run").summary.contains("relative to itself"));
+    }
+
+    /// ADR 2026-12-16: the update's Python is `run_python`'s own `code` and `timeout` (one
+    /// declaration), made optional and offered only while the sandbox is live.
+    #[test]
+    fn code_and_timeout_are_run_pythons_own_parameters() {
+        let param = |cmd: &str, name: &str| {
+            crate::cli::registry::find(cmd)
+                .unwrap()
+                .params
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap()
+        };
+        for name in ["code", "timeout"] {
+            let (mine, theirs) = (param("skill_update", name), param("run_python", name));
+            assert_eq!(
+                (mine.desc, mine.verbatim, mine.literal, mine.stdin),
+                (theirs.desc, theirs.verbatim, theirs.literal, theirs.stdin),
+                "{name}"
+            );
+            assert!(!mine.required && mine.shown.is_some(), "{name}");
+        }
+        let edits = param("skill_update", "edits");
+        assert!(edits.literal && !edits.verbatim && edits.shown.is_some());
+        // skill_create forwards neither
+        for k in ["code", "edits", "timeout"] {
+            assert!(!WRITE_KEYS.contains(&k) && UPDATE_KEYS.contains(&k), "{k}");
+        }
+    }
+
+    fn set_python(dir: &std::path::Path, on: bool) {
+        let mut s = crate::config::Settings::new(dir.to_path_buf()).unwrap();
+        s.set_global(
+            "features.python.enabled",
+            crate::config::ConfigValue::Bool(on),
+        )
+        .unwrap();
+    }
+
+    fn env_with_python(on: bool) -> (tempfile::TempDir, crate::cli::Env) {
+        let dir = tempfile::tempdir().unwrap();
+        set_python(dir.path(), on);
+        let mut env = crate::cli::Env::system();
+        env.app_data_dir = Some(dir.path().to_path_buf());
+        (dir, env)
+    }
+
+    fn offered(env: &crate::cli::Env) -> (Vec<String>, String, String) {
+        let spec = COMMANDS.iter().find(|c| c.name == "skill_update").unwrap();
+        let schema = crate::cli::mcp::input_schema(spec, env);
+        let mut keys: Vec<String> = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        (
+            keys,
+            crate::cli::registry::help_for(spec, env),
+            crate::cli::mcp::description(spec, env),
+        )
+    }
+
+    /// One route at a time (ADR 2026-12-16, section 3): the tool schema, the help and the summary
+    /// carry `code` while the sandbox is live and `edits` while it is not; `body` and `files` in
+    /// both. The live state needs a sandbox and python3 on this machine (skipped otherwise).
+    #[test]
+    fn the_list_the_help_and_the_summary_carry_only_the_live_partial_change() {
+        let (_d, off) = env_with_python(false);
+        let (keys, help, summary) = offered(&off);
+        assert!(keys.contains(&"edits".to_string()), "{keys:?}");
+        assert!(
+            !keys.iter().any(|k| k == "code" || k == "timeout"),
+            "{keys:?}"
+        );
+        assert!(help.contains("edits=") && !help.contains("code="), "{help}");
+        assert!(
+            summary.contains("send edits") && !summary.contains("code"),
+            "{summary}"
+        );
+        for k in ["body", "files"] {
+            assert!(keys.contains(&k.to_string()), "{k}");
+        }
+        let (_d2, on) = env_with_python(true);
+        if !python_live(&on) {
+            eprintln!("skipped: no sandbox or no python3 here, so the live list cannot be shown");
+            return;
+        }
+        let (keys, help, summary) = offered(&on);
+        assert!(keys.contains(&"code".to_string()) && keys.contains(&"timeout".to_string()));
+        assert!(!keys.contains(&"edits".to_string()), "{keys:?}");
+        assert!(help.contains("code=") && !help.contains("edits="), "{help}");
+        assert!(
+            summary.contains("send code") && !summary.contains("edits"),
+            "{summary}"
+        );
+        // a switch changes the next list, in the same data dir
+        set_python(_d2.path(), false);
+        let (keys_after, _, _) = offered(&on);
+        assert!(keys_after.contains(&"edits".to_string()), "{keys_after:?}");
+        assert!(!keys_after.contains(&"code".to_string()), "{keys_after:?}");
     }
 
     #[test]
