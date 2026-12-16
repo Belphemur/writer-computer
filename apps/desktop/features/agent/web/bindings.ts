@@ -122,13 +122,6 @@ export const commands = {
 	 * `agent.auto-reload`.
 	 */
 	agentMcpApply: (backend: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:agent|agent_mcp_apply", { backend }, options),
-	/**
-	 * The server entry to send to an administrator whose managed policy keeps Writer's MCP server out
-	 * (ADR 2026-12-02): name, the stable launcher and the arguments of a chat's server, for this
-	 * window's vault. `None` for a backend whose one server is shared by every chat, which no
-	 * allowlist of the user's organization meets, and where there is no launcher.
-	 */
-	agentWriterServerEntry: (backend: string | null, options?: InvokeOptions) => __TAURI_INVOKE<WriterServerEntry | null>("plugin:agent|agent_writer_server_entry", { backend }, options),
 	/** The vault memory and, with `project_path` (vault-relative), that project's. */
 	agentMemoryList: (projectPath: string | null, options?: InvokeOptions) => __TAURI_INVOKE<MemoryOverview>("plugin:agent|agent_memory_list", { projectPath }, options),
 	/** Deletes one memory file (a name, not a path) of the vault or the project memory. */
@@ -1410,18 +1403,6 @@ export type UndoState = "available" |
 "unavailable" | "reverted";
 
 export type UsageScope = "message" | "turn";
-
-/**
- *  The entry of Writer's server as an administrator would put it in an MCP allowlist (ADR
- *  2026-12-02): the name every policy knows it by, the launcher (the stable path Writer keeps in
- *  its app data folder, `cli_launcher`) and its arguments, the same for every vault and chat. A
- *  server is named `writer` only; no other name or wrapper is ever used.
- */
-export type WriterServerEntry = {
-	name: string,
-	command: string,
-	args: string[],
-};
 
 /**  The Writer command a shell call runs, as the tool event carries it. */
 export type WriterShellCall = {

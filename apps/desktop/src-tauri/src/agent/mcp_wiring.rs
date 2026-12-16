@@ -35,8 +35,8 @@ pub fn server_key(name: &str) -> String {
 
 /// The server a chat is given: the launcher, its arguments and its environment, with no backend's
 /// config format. The arguments are always `["mcp"]` (ADR 2026-12-02, decision D2): the vault, the
-/// chat, the chat's key and the backend's native tools go through the environment, so the entry
-/// an administrator puts in an allowlist is the same for every vault and chat.
+/// chat, the chat's key and the backend's native tools go through the environment, so the command
+/// and arguments are the same for every vault and chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriterServer {
     pub command: String,
@@ -59,7 +59,9 @@ const SERVER_ARGS: [&str; 1] = ["mcp"];
 
 impl WriterServer {
     /// The server for the `writer` launcher (`cli_launcher`, the app binary under its CLI name)
-    /// and the vault root. `None` when either path is not plain text the CLI can be given.
+    /// and the vault root, with no chat: the stdio `writer mcp` an outside client is wired to
+    /// (`SPECs/writer-cli-spec.md` "MCP server"), as `tests/agent_fake_claude.rs` starts it. `None`
+    /// when either path is not plain text the CLI can be given.
     pub fn new(launcher: &Path, root: &Path) -> Option<Self> {
         Self::build(launcher, root, None, false)
     }
@@ -114,32 +116,9 @@ impl WriterServer {
     }
 }
 
-/// The entry of Writer's server as an administrator would put it in an MCP allowlist (ADR
-/// 2026-12-02): the name every policy knows it by, the launcher (the stable path Writer keeps in
-/// its app data folder, `cli_launcher`) and its arguments, the same for every vault and chat. A
-/// server is named `writer` only; no other name or wrapper is ever used.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
-pub struct WriterServerEntry {
-    pub name: String,
-    pub command: String,
-    pub args: Vec<String>,
-}
-
-impl WriterServer {
-    /// [`WriterServerEntry`] of this server: its launcher and arguments, never its environment.
-    pub fn entry(&self) -> WriterServerEntry {
-        WriterServerEntry {
-            name: mcp::SERVER_NAME.to_string(),
-            command: self.command.clone(),
-            args: self.args.clone(),
-        }
-    }
-}
-
 /// How a backend is handed the server (or the skills bundle): what it adds to the process it
-/// spawns. `Argv` (Claude's skills) and `InBand` (Claude's server) are implemented; a backend that
-/// needs the others adds its consumer with its adapter.
+/// spawns. `Argv` (Claude's skills bundle), `Config` (OpenCode's server) and `InBand` (Claude's
+/// server) are implemented; Claude refuses any other launch of the server (`claude_stream`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Launch {
     /// Extra command-line arguments (Claude: `--plugin-dir <bundle>`).
@@ -881,7 +860,7 @@ mod tests {
             shell_hint: String::new(),
         };
         let process = McpWiring {
-            launch: Launch::Argv(vec!["--mcp-config".into(), "{}".into()]),
+            launch: Launch::Config("{}".into()),
             ..in_band.clone()
         };
         assert_eq!(McpWiring::agent_levels(Some(&in_band)), 0);
@@ -946,13 +925,14 @@ mod tests {
         assert_eq!(stdio.transport(), "stdio");
     }
 
-    /// ADR 2026-12-02, D2: the entry an administrator allowlists is the launcher and `["mcp"]`,
-    /// identical for every vault and chat; nothing of a vault, chat or key is in it.
+    /// ADR 2026-12-02, D2: the stdio server's command and arguments are the launcher and
+    /// `["mcp"]`, identical for every vault and chat (what OpenCode's config and an outside
+    /// client name); nothing of a vault, chat or key is in them.
     #[test]
-    fn the_entry_for_an_administrator_is_the_same_for_every_chat_and_vault() {
+    fn the_server_command_is_the_same_for_every_chat_and_vault() {
         let launcher = Path::new("/data/bin/writer");
         let chat = wired;
-        let entries: Vec<WriterServerEntry> = [
+        let commands: Vec<(String, Vec<String>)> = [
             (
                 "/Users/me/Notes",
                 Some(chat("0b6f3c1e-2a4d-4f7a-9c1e-3d5b7a9c1e2f", "k1")),
@@ -969,20 +949,15 @@ mod tests {
         ]
         .into_iter()
         .map(|(root, tie)| {
-            WriterServer::build(launcher, Path::new(root), tie.as_ref(), false)
-                .unwrap()
-                .entry()
+            let s = WriterServer::build(launcher, Path::new(root), tie.as_ref(), false).unwrap();
+            (s.command, s.args)
         })
         .collect();
-        let expected = WriterServerEntry {
-            name: "writer".into(),
-            command: "/data/bin/writer".into(),
-            args: vec!["mcp".into()],
-        };
-        assert!(entries.iter().all(|e| *e == expected), "{entries:?}");
-        // the native switch is the environment's too: the entry of OpenCode's server is the same
+        let expected = ("/data/bin/writer".to_string(), vec!["mcp".to_string()]);
+        assert!(commands.iter().all(|c| *c == expected), "{commands:?}");
+        // the native switch is the environment's too: OpenCode's server runs the same command
         let native = WriterServer::build(launcher, Path::new("/v"), None, true).unwrap();
-        assert_eq!(native.entry(), expected);
+        assert_eq!((native.command.clone(), native.args.clone()), expected);
         assert_eq!(native.env_value("WRITER_MCP_NATIVE"), Some("chat-bound"));
     }
 
