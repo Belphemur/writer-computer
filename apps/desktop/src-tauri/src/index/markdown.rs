@@ -240,6 +240,13 @@ pub(crate) fn parse_whole_wikilink(s: &str) -> Option<ParsedLink> {
     parse_wikilink(inner, false, (0, t.len()))
 }
 
+/// Is the whole (trimmed) value one wiki link, as the index reads a property (`[[A]]`, not
+/// `[[A]] and [[B]]`)? The one test of link text for the property write path
+/// (`PropertyType::split_items`, `property:set`'s held type).
+pub(crate) fn is_link_text(s: &str) -> bool {
+    parse_whole_wikilink(s).is_some()
+}
+
 /// Find all wikilinks, embeds and markdown links in `text` (a line or a
 /// frontmatter string). Code spans are NOT masked here; callers mask first.
 pub fn scan_links(text: &str) -> Vec<ParsedLink> {

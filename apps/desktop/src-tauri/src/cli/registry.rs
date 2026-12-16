@@ -13,9 +13,16 @@ pub struct ParamSpec {
     pub required: bool,
     pub desc: &'static str,
     /// Taken as written (no `\n` unescaping, no quote stripping), and `@<vault file>` or `-`
-    /// (stdin) stand for its text (`cli/mod.rs`, `resolve_verbatim_inputs`). A JSON document is
+    /// (stdin) stand for its text (`cli/mod.rs`, `resolve_verbatim_inputs`). Exclusive with
+    /// `literal`. A JSON document is
     /// this plus a parser in the command; a script (`run_python`'s `code`) is this alone.
     pub verbatim: bool,
+    /// A value given as text or JSON (`property:set`'s `value`), never `@<file>` or `-`: an `@` or
+    /// a dash is an ordinary value. The MCP path takes it as written; the command line takes a
+    /// JSON value as written and any other value with the grammar's `\n` / `\t` escapes and a
+    /// quote pair dropped when it encloses the whole value (`args::literal_value`). Like a
+    /// verbatim parameter, its text never reaches the failure log line.
+    pub literal: bool,
     /// The one parameter of a command that carries program or long text: the shell route writes
     /// it on standard input (`key=- <<'EOF'`), every other parameter as `key=…`
     /// (`agent::tool_route::shell_form`). At most one per command (a test says so).
@@ -138,7 +145,16 @@ pub(crate) const fn p(name: &'static str, desc: &'static str) -> ParamSpec {
         required: false,
         desc,
         verbatim: false,
+        literal: false,
         stdin: false,
+    }
+}
+
+/// A required parameter given as text or JSON (see [`ParamSpec::literal`]).
+pub(crate) const fn reqt(name: &'static str, desc: &'static str) -> ParamSpec {
+    ParamSpec {
+        literal: true,
+        ..req(name, desc)
     }
 }
 
@@ -198,6 +214,7 @@ pub(crate) const fn req(name: &'static str, desc: &'static str) -> ParamSpec {
         required: true,
         desc,
         verbatim: false,
+        literal: false,
         stdin: false,
     }
 }
@@ -584,8 +601,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Set a property in a note's frontmatter",
         &[
             req("name", "property name, or a.b for a key in a map"),
-            req("value", "value"),
-            p("type", "text | list | number | checkbox | date | datetime"),
+            reqt(
+                "value",
+                "the value, always a string, read as JSON first: an array is a list ([\"[[A]]\",\"[[B]]\"], the exact form), an object an object, a \"string\" that exact text, and with no known type a number that reads back as written a number (else its text: 1.10, 1e3), true/false a checkbox and a date a date; a number is written as given; property:read format=json prints this (a list of maps or lists excepted). Not JSON: on the command line \\n is a newline; a list type takes one item per line or comma separated (a comma inside [[...]], brackets or quotes does not split; a url or relationships value splits only into URLs or links). A JSON array is never written as text unless type=text."
+            ),
+            p(
+                "type",
+                "list | text | multitext | number | checkbox | date | datetime | tags | aliases | relationships | enum | object | url; default, first that answers: the vault's recorded type (tags and aliases by name), the note's type in its own shape (a list only for a JSON array, or two or more links or URLs, when other notes hold lists), the other notes' type, the value's JSON kind, else text; the index is read only when that rule needs the other notes: type= skips it, except that a url or relationships value that is not a JSON array asks whether the vault holds lists"
+            ),
             FILE,
             PATH
         ],
@@ -598,15 +621,16 @@ pub static COMMANDS: &[CommandSpec] = &[
     cmd!(
         "property:read",
         "Properties",
-        "Print a property value",
+        "Print a property value (a list one item per line); format=json prints the value as JSON (text in quotes, numbers, true/false, arrays, objects), what property:set value= takes back, except a list holding maps or lists, which it refuses",
         &[
             req("name", "property name, or a.b for a key in a map"),
             FILE,
-            PATH
+            PATH,
+            p("format", "text | json")
         ],
         NO_FLAGS,
-        NO_FORMATS,
-        None,
+        &["text", "json"],
+        Some("text"),
         reads,
         cmd_query::property_read
     ),

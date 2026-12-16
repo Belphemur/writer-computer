@@ -1,5 +1,6 @@
 // Pure helpers for table cells: which editor a cell gets, how text maps to a
 // property value (and back), and why a cell may be read-only. No React, no IPC.
+import { joinList, splitList } from "@/lib/property-conversion";
 import { isWikiLink, parseWikiLinkValue } from "@/lib/wiki-links";
 import type { Cell, CellValue, Column, PropertyJson, PropertyValueType, Row } from "./types";
 
@@ -168,9 +169,10 @@ export function editTargetFor(
 // Text <-> property value
 // ---------------------------------------------------------------------------
 
-/** Text shown in a copied TSV cell: what the table displays. */
+/** Text of a copied TSV cell: what the table displays, but a list as list text that pastes back
+ *  as the same items (`joinList`); the cell itself shows the items as the base does. */
 export function cellCopyText(cell: Cell): string {
-  return cell.display;
+  return cell.type === "list" ? joinList(cell.value.map(itemText)) : cell.display;
 }
 
 export type ParsedCellText =
@@ -186,12 +188,10 @@ function validCalendarDate(y: number, m: number, d: number): boolean {
   return date.getUTCFullYear() === y && date.getUTCMonth() === m - 1 && date.getUTCDate() === d;
 }
 
-/** Split the text of a list cell into items: comma separated, trimmed, empty items dropped. */
+/** Split the text of a list cell into items: the one comma rule of the app (`splitList`, a comma
+ *  inside `[[ ]]`, brackets or quotes does not split), trimmed, empty items dropped. */
 export function parseListText(text: string): string[] {
-  return text
-    .split(",")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
+  return splitList(text);
 }
 
 /** `[[x]]` as-is, anything else wrapped so the backend writes a link. */
@@ -267,7 +267,7 @@ export function rawItemText(raw: unknown): string {
 export function rawToEditText(kind: EditKind, raw: unknown): string {
   if (raw === undefined || raw === null) return "";
   if (kind === "list")
-    return Array.isArray(raw) ? raw.map(rawItemText).join(", ") : rawItemText(raw);
+    return Array.isArray(raw) ? joinList(raw.map(rawItemText)) : rawItemText(raw);
   return rawItemText(raw);
 }
 

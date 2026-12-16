@@ -3,10 +3,11 @@
 //!
 //! Parameters are `name=value` (the shell handles quoting; one pair of
 //! surrounding quotes left in a value is stripped), flags are bare words, `\n`
-//! and `\t` inside a value are a newline and a tab (`\\` is a backslash). A JSON-valued
-//! parameter (`ParamSpec::json`, e.g. `spec=`) is the exception: it reaches its parser as written,
-//! so JSON's own escapes (`\n` inside a string) are the only ones; `@<vault file>` and `-` (stdin)
-//! stand for its text (resolved in `cli/mod.rs`).
+//! and `\t` inside a value are a newline and a tab (`\\` is a backslash). Two kinds of parameter
+//! differ (`registry::ParamSpec`): a verbatim one (`spec=`, a script) reaches its command as
+//! written, and `@<vault file>` and `-` (stdin) stand for its text (resolved in `cli/mod.rs`); a
+//! literal one (`property:set`'s `value=`) is a JSON value as written or text read like any other
+//! value ([`literal_value`]), never a file or standard input.
 
 use super::registry::CommandSpec;
 use super::CliError;
@@ -76,6 +77,28 @@ fn strip_quotes(v: &str) -> &str {
     }
 }
 
+/// The command line's reading of a [`ParamSpec::literal`](super::registry::ParamSpec::literal)
+/// value: JSON as written (its own escapes, `C:\\temp`, reach the command intact); any other text
+/// with the `\n` / `\t` escapes and a quote pair dropped only when it encloses the whole value
+/// (`'a', 'b'` keeps its quotes: they belong to the items). Only the command line does this; the
+/// MCP path hands the value over as written.
+pub fn literal_value(v: &str) -> String {
+    if serde_json::from_str::<serde::de::IgnoredAny>(v.trim()).is_ok() {
+        return v.to_string();
+    }
+    let text = unescape(v);
+    let b = text.as_bytes();
+    let whole = b.len() >= 2
+        && matches!(b[0], b'"' | b'\'')
+        && b[b.len() - 1] == b[0]
+        && !text[1..text.len() - 1].contains(b[0] as char);
+    if whole {
+        text[1..text.len() - 1].to_string()
+    } else {
+        text
+    }
+}
+
 fn param_name_ok(n: &str) -> bool {
     let mut c = n.chars();
     c.next().is_some_and(|f| f.is_ascii_alphabetic())
@@ -117,6 +140,8 @@ pub fn parse(tokens: &[String]) -> Result<Invocation, CliError> {
     let spec = super::registry::find(cmd);
     let is_verbatim =
         |n: &str| spec.is_some_and(|s| s.params.iter().any(|p| p.name == n && p.verbatim));
+    let is_literal =
+        |n: &str| spec.is_some_and(|s| s.params.iter().any(|p| p.name == n && p.literal));
     for tok in it {
         if tok == "--copy" {
             inv.copy = true;
@@ -133,6 +158,8 @@ pub fn parse(tokens: &[String]) -> Result<Invocation, CliError> {
             }
             let value = if is_verbatim(n) {
                 v.to_string()
+            } else if is_literal(n) {
+                literal_value(v)
             } else {
                 strip_quotes(&unescape(v)).to_string()
             };
@@ -370,6 +397,19 @@ mod tests {
         let plain = parse(&["create".into(), r"content=a\nb".into()]).unwrap();
         assert_eq!(plain.params[0].1, "a\nb");
         assert!(i.stdin_allowed);
+    }
+
+    /// A literal value: JSON as written, other text with the escapes and a whole-value quote pair
+    /// dropped; `@` and `-` are nothing special here.
+    #[test]
+    fn a_literal_value_is_json_as_written_or_text() {
+        assert_eq!(literal_value(r#"["C:\\temp"]"#), r#"["C:\\temp"]"#);
+        assert_eq!(literal_value(r#""a\nb""#), r#""a\nb""#);
+        assert_eq!(literal_value(r"a\nb"), "a\nb");
+        assert_eq!(literal_value("'quoted'"), "quoted");
+        assert_eq!(literal_value("'a', 'b'"), "'a', 'b'");
+        assert_eq!(literal_value("@alice"), "@alice");
+        assert_eq!(literal_value("-"), "-");
     }
 
     #[test]

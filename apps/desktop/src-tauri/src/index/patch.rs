@@ -51,16 +51,23 @@ pub enum ValueType {
 }
 
 impl ValueType {
+    pub const ALL: [ValueType; 6] = [
+        ValueType::Text,
+        ValueType::List,
+        ValueType::Number,
+        ValueType::Checkbox,
+        ValueType::Date,
+        ValueType::DateTime,
+    ];
+
     pub fn parse(s: &str) -> Option<ValueType> {
-        Some(match s.trim().to_ascii_lowercase().as_str() {
-            "text" => ValueType::Text,
-            "list" => ValueType::List,
-            "number" => ValueType::Number,
-            "checkbox" => ValueType::Checkbox,
-            "date" => ValueType::Date,
-            "datetime" => ValueType::DateTime,
-            _ => return None,
-        })
+        let s = s.trim().to_ascii_lowercase();
+        ValueType::ALL.into_iter().find(|t| t.name() == s)
+    }
+
+    /// The names [`Self::parse`] accepts, for an error: `text, list, ...`.
+    pub fn names() -> String {
+        ValueType::ALL.map(ValueType::name).join(", ")
     }
 
     pub fn name(self) -> &'static str {
@@ -123,6 +130,48 @@ pub fn read_properties(text: &str) -> Result<Vec<NoteProperty>, PatchError> {
             vtype: p.vtype,
         })
         .collect())
+}
+
+/// The key `name` names in this note: `name` itself when the note holds it (an exact-case match
+/// always wins), else the one top-level key that matches it in another case (`Attendees` for
+/// `attendees`), so a write changes that key and never adds a look-alike. A dotted name whose
+/// first part is a map in another case (`meta.b` for `Meta: {b: 1}`) names that map's key.
+/// Several keys that differ only in case, with none exact, are refused, never guessed.
+pub fn note_key(text: &str, name: &str) -> Result<String, PatchError> {
+    if read_property(text, name)?.is_some() {
+        return Ok(name.to_string());
+    }
+    let props = read_properties(text)?;
+    let variants = |want: &str, maps_only: bool| -> Vec<String> {
+        let want = crate::property_types::normalize(want);
+        props
+            .iter()
+            .filter(|p| {
+                crate::property_types::normalize(&p.name) == want
+                    && (!maps_only || p.value.is_object())
+            })
+            .map(|p| p.name.clone())
+            .collect()
+    };
+    let one = |found: Vec<String>, rest: &str| -> Result<Option<String>, PatchError> {
+        match found.as_slice() {
+            [] => Ok(None),
+            [key] => Ok(Some(format!("{key}{rest}"))),
+            many => Err(PatchError::InvalidName(format!(
+                "{name}: the note holds {} (names that differ only in case); give one of them exactly",
+                many.join(", ")
+            ))),
+        }
+    };
+    if let Some(key) = one(variants(name, false), "")? {
+        return Ok(key);
+    }
+    if let Some((head, rest)) = name.split_once('.') {
+        if let Some(key) = one(variants(head, true), &format!(".{rest}"))? {
+            return Ok(key);
+        }
+    }
+    Ok(name.to_string())
 }
 
 /// One property by name, like [`read_properties`] but a dotted nested name (`metadata.version`) is
@@ -441,24 +490,66 @@ fn indicator_start(s: &str) -> bool {
     }
 }
 
-/// Can `s` be written without quotes and read back as the same string?
-fn plain_ok(s: &str) -> bool {
+/// Can `s` be written without quotes and read back as the same string? A key (`as_key`) keeps the
+/// one-letter `y` / `n` plain, as the app's splicer (YAML 1.2) writes it
+/// (`shared/nested-property-vectors.json`); as a value they are quoted.
+fn plain_ok(s: &str, as_key: bool) -> bool {
     if s.is_empty() || s.trim() != s || s.chars().any(char::is_control) {
-        return false;
-    }
-    // YAML 1.1 booleans: other readers (and Obsidian's own tooling) may
-    // read them as booleans, so they are quoted.
-    if matches!(s.to_ascii_lowercase().as_str(), "yes" | "no" | "on" | "off") {
         return false;
     }
     if indicator_start(s) || s.contains(": ") || s.contains(" #") || s.ends_with(':') {
         return false;
     }
+    if (reserved_word(s) && !(as_key && s.len() == 1)) || other_reader_type(s) {
+        return false;
+    }
     matches!(yaml::resolve_plain(s), YNode::Str { .. })
 }
 
+/// The YAML reserved plain scalars, in any case: `true`, `false`, `null`, `~` and YAML 1.1's
+/// `yes`, `no`, `on`, `off`, `y`, `n` (Obsidian's tooling and other readers take them for booleans
+/// or null). The one list on this side; the chat note's `RESERVED`
+/// (`features/agent/web/lib/chat-note.ts`) is pinned to the same `shared/yaml-text-vectors.json`.
+pub(crate) fn reserved_word(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "true" | "false" | "null" | "~" | "yes" | "no" | "on" | "off" | "y" | "n"
+    )
+}
+
+/// Text another YAML reader takes for a number, though Writer's own resolver may read it as text:
+/// the YAML 1.2 core schema (the app's `yaml` package: `0x1`, `0o7`, `007`, `.inf`, `.nan`, `1e3`,
+/// `5.`) and YAML 1.1 (`0b1`, `1_000`, `1:20`). Such text is quoted so it reads back as text
+/// everywhere (`shared/yaml-text-vectors.json`).
+fn other_reader_type(s: &str) -> bool {
+    static RE: std::sync::OnceLock<regex_lite::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex_lite::Regex::new(concat!(
+            r"^(?:",
+            r"[-+]?[0-9][0-9_]*",
+            r"|0o[0-7_]+|[-+]?0x[0-9a-fA-F_]+|[-+]?0b[01_]+",
+            r"|[-+]?(?:\.[0-9_]+|[0-9][0-9_]*(?:\.[0-9_]*)?)(?:[eE][-+]?[0-9]+)?",
+            r"|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)",
+            r"|[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+(?:\.[0-9_]*)?",
+            r")$"
+        ))
+        .unwrap()
+    })
+    .is_match(s)
+}
+
+/// A text value as YAML: plain when it reads back as the same text, else double-quoted.
 fn text_scalar(s: &str) -> String {
-    if plain_ok(s) {
+    scalar_text(s, false)
+}
+
+/// A key as YAML, like [`text_scalar`] (see [`plain_ok`] for the one difference).
+fn key_scalar(s: &str) -> String {
+    scalar_text(s, true)
+}
+
+fn scalar_text(s: &str, as_key: bool) -> String {
+    if plain_ok(s, as_key) {
         s.to_string()
     } else {
         // JSON string escapes are valid YAML double-quoted escapes.
@@ -468,7 +559,7 @@ fn text_scalar(s: &str) -> String {
 
 fn typed_string(s: &str, hint: ValueType) -> Result<String, PatchError> {
     let t = s.trim();
-    let bad = |what: &str| PatchError::InvalidValue(format!("\"{s}\" is not a valid {what}"));
+    let bad = |what: &str| PatchError::InvalidValue(format!("the value is not a valid {what}"));
     match hint {
         ValueType::Date => yaml::parse_date(t)
             .map(|_| t.to_string())
@@ -498,14 +589,343 @@ fn scalar(v: &Json, hint: Option<ValueType>) -> Result<String, PatchError> {
         (Json::Number(n), None | Some(ValueType::Number)) => Ok(n.to_string()),
         (Json::Bool(b), Some(ValueType::Text)) => Ok(text_scalar(&b.to_string())),
         (Json::Number(n), Some(ValueType::Text)) => Ok(text_scalar(&n.to_string())),
-        (other, Some(h)) => Err(PatchError::InvalidValue(format!(
-            "{other} is not a valid {} value",
+        (_, Some(h)) => Err(PatchError::InvalidValue(format!(
+            "the value is not a valid {} value",
             h.name()
         ))),
-        (other, None) => Err(PatchError::InvalidValue(format!(
-            "unsupported value {other}"
-        ))),
+        (_, None) => Err(PatchError::InvalidValue(
+            "the value is not a text, number, checkbox, list or map".into(),
+        )),
     }
+}
+
+// ---------------------------------------------------------------------------
+// A list given as text
+// ---------------------------------------------------------------------------
+
+/// A JSON array whose every item is a string, number, boolean or null (`["[[A]]", 2, true]`): the
+/// exact form of a list (an empty item, `  -`, reads back as null), each item as written
+/// ([`json_as_written`]). A link like `[[2024]]` is valid JSON too, but an array of arrays, so it
+/// is not one.
+pub fn json_list(s: &str) -> Option<Vec<Json>> {
+    if !s.trim().starts_with('[') {
+        return None;
+    }
+    match json_as_written(s)? {
+        Json::Array(items) if items.iter().all(|i| !i.is_array() && !i.is_object()) => Some(items),
+        _ => None,
+    }
+}
+
+/// `s` read as JSON with every number kept as written ([`json_number`]: never a re-print), or
+/// `None` when it is not JSON. The text is checked by `serde_json` first, then walked.
+pub fn json_as_written(s: &str) -> Option<Json> {
+    let t = s.trim();
+    serde_json::from_str::<serde::de::IgnoredAny>(t).ok()?;
+    let mut r = AsWritten { s: t, i: 0 };
+    let v = r.value()?;
+    r.space();
+    (r.i == t.len()).then_some(v)
+}
+
+/// The walk of [`json_as_written`] over text `serde_json` already accepted.
+struct AsWritten<'a> {
+    s: &'a str,
+    i: usize,
+}
+
+impl AsWritten<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.s.as_bytes().get(self.i).copied()
+    }
+
+    fn space(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.i += 1;
+        }
+    }
+
+    /// Skip `c` (after whitespace) when it is next.
+    fn eat(&mut self, c: u8) -> bool {
+        self.space();
+        let next = self.peek() == Some(c);
+        if next {
+            self.i += 1;
+        }
+        next
+    }
+
+    fn value(&mut self) -> Option<Json> {
+        self.space();
+        match self.peek()? {
+            b'[' => {
+                self.i += 1;
+                let mut items = Vec::new();
+                while !self.eat(b']') {
+                    items.push(self.value()?);
+                    self.eat(b',');
+                }
+                Some(Json::Array(items))
+            }
+            b'{' => {
+                self.i += 1;
+                let mut map = serde_json::Map::new();
+                while !self.eat(b'}') {
+                    let Json::String(key) = self.value()? else {
+                        return None;
+                    };
+                    self.eat(b':').then_some(())?;
+                    map.insert(key, self.value()?);
+                    self.eat(b',');
+                }
+                Some(Json::Object(map))
+            }
+            b'"' => {
+                let start = self.i;
+                self.i += 1;
+                loop {
+                    match self.peek()? {
+                        b'\\' => self.i += 2,
+                        b'"' => break,
+                        _ => self.i += 1,
+                    }
+                }
+                self.i += 1;
+                serde_json::from_str(&self.s[start..self.i]).ok()
+            }
+            _ => {
+                let start = self.i;
+                while !matches!(
+                    self.peek(),
+                    None | Some(b',' | b']' | b'}' | b' ' | b'\t' | b'\n' | b'\r')
+                ) {
+                    self.i += 1;
+                }
+                Some(match &self.s[start..self.i] {
+                    "true" => Json::Bool(true),
+                    "false" => Json::Bool(false),
+                    "null" => Json::Null,
+                    number => json_number(number),
+                })
+            }
+        }
+    }
+}
+
+/// A JSON array that holds an array or an object and is not one link (`[{"a": 1}]`, `[1, [2]]`,
+/// `[[1, 2]]`): never a list of scalars, so refused for a list ([`NOT_A_JSON_LIST`]). One item in
+/// double brackets (`[[2024]]`, `[["a"]]`) is link text, not an array.
+pub fn is_nested_json_array(s: &str) -> bool {
+    match serde_json::from_str::<Json>(s.trim()) {
+        Ok(Json::Array(items)) => {
+            let scalar = |v: &Json| !v.is_array() && !v.is_object();
+            let one_link = matches!(items.as_slice(), [Json::Array(inner)] if matches!(inner.as_slice(), [x] if scalar(x)));
+            !one_link && !items.iter().all(scalar)
+        }
+        _ => false,
+    }
+}
+
+/// A bare JSON number as the caller wrote it (`raw`): a number when JSON prints it the same way
+/// and Writer reads that text back as a number (`42`, `1.5`), else the text itself (`1.10`, `1e3`,
+/// `-0`, an id longer than a number), so the write never re-prints what was given.
+pub fn json_number(raw: &str) -> Json {
+    let t = raw.trim();
+    let reads = matches!(yaml::resolve_plain(t), YNode::Int(_) | YNode::Float(_));
+    // the printed form, compared as text (`Json == str` would compare a JSON string instead)
+    let printed = |n: &serde_json::Number| n.to_string();
+    match serde_json::from_str::<Json>(t) {
+        Ok(Json::Number(n)) if reads && printed(&n) == t => Json::Number(n),
+        _ => Json::String(t.to_string()),
+    }
+}
+
+/// Why a value given for a list is refused: the one message of [`parse_list`] and of
+/// `property:set` for a JSON array that is not a list of scalars.
+pub const NOT_A_JSON_LIST: &str =
+    "the value looks like a list but is not a JSON array of strings, numbers and booleans; \
+     pass a JSON array (for example [\"a\", \"b\"]) or the items separated by commas";
+
+/// The one reading of a list given as text (`property:set` and any caller that hands a string to
+/// a list property), tried in this order:
+///
+/// - a JSON array of strings, numbers, booleans and nulls, item for item (the exact form,
+///   [`json_list`]);
+/// - several lines, or one line that opens with `- `: one item per line, a leading `- ` dropped
+///   (`property:read` prints one item per line), blank lines skipped;
+/// - one line: [`split_list_line`].
+///
+/// Items from text are strings. A value wholly in single `[` `]` that is not a JSON array of
+/// scalars (`['a', 'b']`, `[a, b]`), and a JSON array that holds an array or an object
+/// ([`is_nested_json_array`]), are refused, never guessed; text wholly in `[[` `]]` (links, or
+/// prose between links: `[[A]] and [[B]]`) is read as text. Empty gives `[]`.
+pub fn parse_list(s: &str) -> Result<Vec<Json>, PatchError> {
+    if let Some(items) = json_list(s) {
+        return Ok(items);
+    }
+    let t = trim_item(s);
+    let bracketed =
+        t.starts_with('[') && t.ends_with(']') && !(t.starts_with("[[") && t.ends_with("]]"));
+    if bracketed || is_nested_json_array(t) {
+        return Err(PatchError::InvalidValue(NOT_A_JSON_LIST.into()));
+    }
+    let items: Vec<String> = if t.contains('\n') || t.starts_with("- ") {
+        s.lines()
+            .filter_map(|l| {
+                let l = trim_item(l);
+                let l = l
+                    .strip_prefix("- ")
+                    .unwrap_or(if l == "-" { "" } else { l });
+                kept_item(trim_item(l))
+            })
+            .collect()
+    } else {
+        split_list_line(s)
+    };
+    Ok(items.into_iter().map(Json::String).collect())
+}
+
+/// A trimmed item as a list holds it: unquoted, or `None` when it is empty (a quoted empty item,
+/// `""`, is kept).
+fn kept_item(t: &str) -> Option<String> {
+    (!t.is_empty()).then(|| unquote(t))
+}
+
+/// [`parse_list`] for a `tags` property, each item through [`tag_item`].
+pub fn parse_tag_list(s: &str) -> Result<Vec<Json>, PatchError> {
+    Ok(parse_list(s)?
+        .into_iter()
+        .filter_map(|i| match i {
+            Json::String(t) => tag_item(&t).map(Json::String),
+            other => Some(other),
+        })
+        .collect())
+}
+
+/// One tag as the frontmatter holds it: every leading `#` dropped (`tag`, not `#tag`), the rest
+/// trimmed, `None` when nothing is left; the twin of the properties panel's `splitTags`.
+pub fn tag_item(s: &str) -> Option<String> {
+    let tag = trim_item(s.trim_start_matches('#'));
+    (!tag.is_empty()).then(|| tag.to_string())
+}
+
+/// The whitespace a list item is trimmed of: ASCII only (space, tab, LF, CR, VT, FF), the same set
+/// as the TS twin, so both languages cut items alike.
+const ITEM_SPACE: [char; 6] = [' ', '\t', '\n', '\r', '\u{b}', '\u{c}'];
+
+fn trim_item(s: &str) -> &str {
+    s.trim_matches(&ITEM_SPACE[..])
+}
+
+/// How [`split_list_line`] nests: every bracket, or (when those do not balance) only `[[` `]]`.
+#[derive(Clone, Copy, PartialEq)]
+enum Nesting {
+    Brackets,
+    Links,
+}
+
+/// One line of comma-separated items, trimmed, empty ones dropped (a quoted empty item, `""`, is
+/// kept), an item wholly in quotes unquoted. A whole line that is one URL
+/// (`crate::url_value::is_url`) is one item, its commas kept. A comma inside brackets (`[[Doe, John]]`, `[a](b, c)`) or inside an item that is
+/// wholly quoted (`"Doe, John"`) does not split. A quote opens an item only where it starts the
+/// item and its closing quote ends it (`'tis` is a word). When the brackets do not balance
+/// (`happy :)`), only `[[` `]]` nest, so a link stays whole; only when those do not balance either
+/// is the line split on every comma. The twin of `splitList` in `src/lib/property-conversion.ts`,
+/// both pinned by `shared/list-text-vectors.json`.
+pub fn split_list_line(s: &str) -> Vec<String> {
+    if crate::url_value::is_url(trim_item(s)) {
+        return vec![trim_item(s).to_string()];
+    }
+    let parts = split_nested(s, Nesting::Brackets)
+        .or_else(|| split_nested(s, Nesting::Links))
+        .unwrap_or_else(|| s.split(',').collect());
+    parts
+        .into_iter()
+        .filter_map(|p| kept_item(trim_item(p)))
+        .collect()
+}
+
+/// The parts of `s` split on the commas outside nesting and quoted items, or `None` when the
+/// nesting does not balance.
+fn split_nested(s: &str, nesting: Nesting) -> Option<Vec<&str>> {
+    let cs: Vec<(usize, char)> = s.char_indices().collect();
+    let next = |k: usize| cs.get(k + 1).map(|&(_, c)| c);
+    let mut parts = Vec::new();
+    let (mut start, mut depth) = (0usize, 0usize);
+    let mut k = 0;
+    while k < cs.len() {
+        let (i, c) = cs[k];
+        if (c == '"' || c == '\'') && trim_item(&s[start..i]).is_empty() {
+            if let Some(end) = closing_quote(&cs, k) {
+                let after = cs.get(end + 1).map_or(s.len(), |&(b, _)| b);
+                let rest = s[after..].trim_start_matches(&ITEM_SPACE[..]);
+                if rest.is_empty() || rest.starts_with(',') {
+                    k = end + 1;
+                    continue;
+                }
+            }
+        }
+        let (open, close) = match nesting {
+            Nesting::Brackets => (matches!(c, '[' | '(' | '{'), matches!(c, ']' | ')' | '}')),
+            Nesting::Links => (
+                c == '[' && next(k) == Some('['),
+                c == ']' && next(k) == Some(']'),
+            ),
+        };
+        if open {
+            depth += 1;
+        } else if close {
+            depth = depth.checked_sub(1)?;
+        } else if c == ',' && depth == 0 {
+            parts.push(&s[start..i]);
+            start = i + 1;
+        }
+        // a link's two brackets are one step
+        k += if nesting == Nesting::Links && (open || close) {
+            2
+        } else {
+            1
+        };
+    }
+    parts.push(&s[start..]);
+    (depth == 0).then_some(parts)
+}
+
+/// The index in `cs` of the quote closing the one at `open` (`\"` inside double quotes and `''`
+/// inside single quotes do not close).
+fn closing_quote(cs: &[(usize, char)], open: usize) -> Option<usize> {
+    let q = cs[open].1;
+    let mut j = open + 1;
+    while j < cs.len() {
+        let c = cs[j].1;
+        if q == '"' && c == '\\' {
+            j += 2;
+            continue;
+        }
+        if c == q {
+            if q == '\'' && cs.get(j + 1).map(|&(_, n)| n) == Some('\'') {
+                j += 2;
+                continue;
+            }
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// An item wholly in double quotes (JSON escapes) or single quotes (`''` is a quote) loses them.
+fn unquote(s: &str) -> String {
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0] == b'"' && b[b.len() - 1] == b'"' {
+        if let Ok(v) = serde_json::from_str::<String>(s) {
+            return v;
+        }
+    }
+    if b.len() >= 2 && b[0] == b'\'' && b[b.len() - 1] == b'\'' {
+        return s[1..s.len() - 1].replace("''", "'");
+    }
+    s.to_string()
 }
 
 fn flow_json(v: &Json) -> String {
@@ -517,13 +937,7 @@ fn flow_json(v: &Json) -> String {
 fn render(v: &Json, hint: Option<ValueType>) -> Result<(String, Vec<String>), PatchError> {
     let list_items: Option<Vec<Json>> = match (v, hint) {
         (Json::Array(a), None | Some(ValueType::List)) => Some(a.clone()),
-        (Json::String(s), Some(ValueType::List)) => Some(
-            s.split(',')
-                .map(str::trim)
-                .filter(|x| !x.is_empty())
-                .map(|x| Json::String(x.to_string()))
-                .collect(),
-        ),
+        (Json::String(s), Some(ValueType::List)) => Some(parse_list(s)?),
         (Json::Null, Some(ValueType::List)) => Some(Vec::new()),
         (Json::Bool(_) | Json::Number(_), Some(ValueType::List)) => Some(vec![v.clone()]),
         (Json::Array(_), Some(h)) => {
@@ -563,7 +977,7 @@ fn render(v: &Json, hint: Option<ValueType>) -> Result<(String, Vec<String>), Pa
                 other => scalar(other, None)?,
             };
             lines.push(
-                format!("  {}: {}", text_scalar(k), text)
+                format!("  {}: {}", key_scalar(k), text)
                     .trim_end()
                     .to_string(),
             );
@@ -580,7 +994,7 @@ pub fn render_entry(
     hint: Option<ValueType>,
 ) -> Result<Vec<String>, PatchError> {
     let (inline, block) = render(value, hint)?;
-    Ok(key_lines(&text_scalar(name), &inline, &block, None))
+    Ok(key_lines(&key_scalar(name), &inline, &block, None))
 }
 
 fn validate_name(name: &str) -> Result<(), PatchError> {
@@ -633,6 +1047,44 @@ pub fn set_property(
     if let Some(path) = nested::target(text, name) {
         return nested::set_nested(text, &path, value, hint);
     }
+    let out = set_top_level(text, name, value, hint)?;
+    // Like a nested write, the result is read back: one that no longer parses, or that moved
+    // another property, is refused; a value equal to the one already there (same items, same
+    // type) leaves the text as it was, so the comments of a block list's items stay. A number is
+    // always written, since an equal number may be written another way (`1.10` for `1.1`).
+    // (a note the reader refuses is refused earlier by the key scanner, so an error here is the
+    // edit's own)
+    let after = read_properties(&out).map_err(|e| {
+        PatchError::InvalidValue(format!(
+            "the edit would leave the frontmatter unreadable ({e})"
+        ))
+    })?;
+    let before = read_properties(text).unwrap_or_default();
+    let others = |ps: &[NoteProperty]| -> Vec<NoteProperty> {
+        ps.iter().filter(|p| p.name != name).cloned().collect()
+    };
+    if others(&before) != others(&after) {
+        return Err(PatchError::Unsupported(
+            name.to_string(),
+            "the change could not be applied without altering other properties".into(),
+        ));
+    }
+    let new = after.into_iter().find(|p| p.name == name);
+    let old = before.into_iter().find(|p| p.name == name);
+    match (old, new) {
+        (Some(o), Some(n)) if o.value == n.value && o.vtype == n.vtype && o.vtype != "number" => {
+            Ok(text.to_string())
+        }
+        _ => Ok(out),
+    }
+}
+
+fn set_top_level(
+    text: &str,
+    name: &str,
+    value: &Json,
+    hint: Option<ValueType>,
+) -> Result<String, PatchError> {
     let (inline, block) = render(value, hint)?;
     let Some(span) = fm_span(text) else {
         // No frontmatter: create the block (spec 7.6).
@@ -642,7 +1094,7 @@ pub fn set_property(
         out.push_str(&text[..bom]);
         out.push_str(&format!("---{eol}"));
         out.push_str(&join_lines(
-            &key_lines(&text_scalar(name), &inline, &block, None),
+            &key_lines(&key_scalar(name), &inline, &block, None),
             eol,
         ));
         out.push_str(&format!("---{eol}"));
@@ -660,7 +1112,7 @@ pub fn set_property(
         .collect();
     match matches.as_slice() {
         [] => {
-            let lines = key_lines(&text_scalar(name), &inline, &block, None);
+            let lines = key_lines(&key_scalar(name), &inline, &block, None);
             let mut out = String::with_capacity(text.len() + 32);
             out.push_str(&text[..span.fm_end]);
             out.push_str(&join_lines(&lines, eol));
@@ -762,6 +1214,135 @@ mod tests {
     }
 
     const NOTE: &str = "---\n# top comment\nstatus: draft # keep me\n\n# about due\ndue: 2024-03-01\n\"odd key\": 1\ntags: [a, b]\nrelated:\n  - \"[[X]]\"\n  # inner comment\n  - plain\nlast: end\n---\n# Body\n\ntext --- [[Link]]\n";
+
+    /// `shared/list-text-vectors.json`, which the TS `splitList` tests read too.
+    #[test]
+    fn a_list_given_as_text_is_read_one_way() {
+        let v: Json =
+            serde_json::from_str(include_str!("../../../shared/list-text-vectors.json")).unwrap();
+        let cases = |k: &str| v[k].as_array().unwrap().clone();
+        for c in cases("line") {
+            let got: Vec<Json> = split_list_line(c["text"].as_str().unwrap())
+                .into_iter()
+                .map(Json::String)
+                .collect();
+            assert_eq!(Json::Array(got), c["items"], "line {c}");
+        }
+        for c in cases("tags") {
+            let got = parse_tag_list(c["text"].as_str().unwrap()).unwrap();
+            assert_eq!(Json::Array(got), c["items"], "tags {c}");
+        }
+        for c in cases("list") {
+            let got = parse_list(c["text"].as_str().unwrap());
+            if c["error"] == true {
+                let e = got.expect_err(&c.to_string());
+                assert!(e.to_string().contains("JSON array"), "{e}");
+            } else {
+                assert_eq!(Json::Array(got.unwrap()), c["items"], "list {c}");
+            }
+        }
+        // the app's joinList output (a copied Bases list cell) reads back as the same items
+        for c in cases("join") {
+            let got = parse_list(c["text"].as_str().unwrap()).unwrap();
+            assert_eq!(Json::Array(got), c["items"], "join {c}");
+        }
+        assert!(json_list("[]").is_some() && json_list("[\"a\", 2]").is_some());
+        assert!(json_list("[[A]]").is_none() && json_list("a\nb").is_none());
+    }
+
+    /// `shared/yaml-text-vectors.json`: text that some YAML reader takes for another type is
+    /// quoted, and reads back as the same text here (the TS test checks the app's parser).
+    #[test]
+    fn text_scalars_read_back_as_text() {
+        let v: Json =
+            serde_json::from_str(include_str!("../../../shared/yaml-text-vectors.json")).unwrap();
+        for c in v["cases"].as_array().unwrap() {
+            let text = c["text"].as_str().unwrap();
+            assert_eq!(text_scalar(text), c["yaml"].as_str().unwrap(), "{c}");
+            assert_eq!(reserved_word(text), c["reserved"] == true, "{c}");
+            let note = set_property("", "k", &json!(text), Some(ValueType::Text)).unwrap();
+            let p = read_property(&note, "k").unwrap().unwrap();
+            assert_eq!((p.value, p.vtype), (json!(text), "text"), "{c}");
+        }
+    }
+
+    /// Every caller of the write path that hands a string to a list (the Bases cell command with
+    /// `valueType: "list"`, `property:set`) goes through [`parse_list`]; an array is unchanged.
+    #[test]
+    fn a_string_for_a_list_goes_through_the_one_parser() {
+        let s = set_property("", "p", &json!("[[Doe, John]], b"), Some(ValueType::List)).unwrap();
+        assert_eq!(s, "---\np:\n  - \"[[Doe, John]]\"\n  - b\n---\n");
+        let a = set_property(
+            "",
+            "p",
+            &json!(["[[Doe, John]]", "b"]),
+            Some(ValueType::List),
+        )
+        .unwrap();
+        assert_eq!(a, s);
+        assert_eq!(
+            set_property("", "p", &json!(["a, b"]), None).unwrap(),
+            "---\np:\n  - a, b\n---\n"
+        );
+    }
+
+    /// A bare JSON number keeps the form it was written in, alone and as a list item; the items
+    /// of an array are cut at its top-level commas, a string's own commas and brackets kept.
+    #[test]
+    fn a_json_number_keeps_its_written_form() {
+        for (raw, want) in [
+            ("42", json!(42)),
+            ("1.5", json!(1.5)),
+            ("-3", json!(-3)),
+            (" 7 ", json!(7)),
+            ("1.10", json!("1.10")),
+            ("1e3", json!("1e3")),
+            ("-0", json!("-0")),
+            ("12345678901234567890", json!("12345678901234567890")),
+            (
+                "123456789012345678901234",
+                json!("123456789012345678901234"),
+            ),
+        ] {
+            assert_eq!(json_number(raw), want, "{raw}");
+        }
+        assert_eq!(
+            json_list(r#" [ "a,b" , 1.10,"\"],",null, true ] "#).unwrap(),
+            vec![
+                json!("a,b"),
+                json!("1.10"),
+                json!("\"],"),
+                Json::Null,
+                json!(true)
+            ]
+        );
+        assert_eq!(json_list("[]").unwrap(), Vec::<Json>::new());
+        assert_eq!(json_list("[ 2 ]").unwrap(), vec![json!(2)]);
+    }
+
+    /// The read-back check (no other property moves) passes every ordinary write, a value that
+    /// looks like another key included; a number is rewritten even when equal, in the form given.
+    #[test]
+    fn the_read_back_lets_ordinary_writes_through() {
+        let note = "---\np: 1.1\nq: 2\n---\n";
+        let out = set_property(note, "p", &json!("x\nq: 9"), Some(ValueType::Text)).unwrap();
+        assert_eq!(out, "---\np: \"x\\nq: 9\"\nq: 2\n---\n");
+        assert_eq!(
+            set_property(note, "p", &json!("1.10"), Some(ValueType::Number)).unwrap(),
+            "---\np: 1.10\nq: 2\n---\n"
+        );
+    }
+
+    #[test]
+    fn value_type_names_come_from_the_one_list() {
+        assert_eq!(
+            ValueType::names(),
+            "text, list, number, checkbox, date, datetime"
+        );
+        for t in ValueType::ALL {
+            assert_eq!(ValueType::parse(&t.name().to_uppercase()), Some(t));
+        }
+    }
 
     #[test]
     fn marker_lines_are_one_based() {

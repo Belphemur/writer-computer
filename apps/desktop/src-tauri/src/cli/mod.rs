@@ -703,8 +703,9 @@ fn resolve_verbatim_inputs(
 fn failure_line(command: Option<&str>, out: &Outcome) -> String {
     let command = command.unwrap_or("");
     let quiet = matches!(command, "tool" | "mcp")
-        || registry::find(command)
-            .is_some_and(|spec| spec.chat_bound() || spec.params.iter().any(|p| p.verbatim));
+        || registry::find(command).is_some_and(|spec| {
+            spec.chat_bound() || spec.params.iter().any(|p| p.verbatim || p.literal)
+        });
     if quiet {
         format!("writer {command} failed (exit {})", out.code)
     } else {

@@ -265,7 +265,8 @@ pub async fn note_property_set<R: Runtime>(
         None => None,
         Some(s) => Some(ValueType::parse(s).ok_or_else(|| {
             AppError::Io(format!(
-                "unknown valueType \"{s}\" (text, list, number, checkbox, date, datetime)"
+                "unknown valueType \"{s}\" ({})",
+                ValueType::names()
             ))
         })?),
     };

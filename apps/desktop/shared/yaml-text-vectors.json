@@ -1,0 +1,174 @@
+{
+  "comment": "A text scalar as the patcher writes it (src-tauri/src/index/patch.rs text_scalar): text that a YAML 1.2 core reader (the app's `yaml` package) or a YAML 1.1 reader resolves as a number, bool or null is quoted, so it reads back as text everywhere. Read by the patch.rs tests and tests/yaml-text-vectors.test.ts. `reserved` marks the YAML reserved words (true, false, null, yes, no, on, off, y, n, ~, any case), the one list of features/agent/web/lib/chat-note.ts RESERVED and of patch.rs.",
+  "cases": [
+    {
+      "text": "0x1",
+      "yaml": "\"0x1\""
+    },
+    {
+      "text": "0o7",
+      "yaml": "\"0o7\""
+    },
+    {
+      "text": "0b1",
+      "yaml": "\"0b1\""
+    },
+    {
+      "text": ".inf",
+      "yaml": "\".inf\""
+    },
+    {
+      "text": "-.inf",
+      "yaml": "\"-.inf\""
+    },
+    {
+      "text": "+.INF",
+      "yaml": "\"+.INF\""
+    },
+    {
+      "text": ".nan",
+      "yaml": "\".nan\""
+    },
+    {
+      "text": ".NaN",
+      "yaml": "\".NaN\""
+    },
+    {
+      "text": "1_000",
+      "yaml": "\"1_000\""
+    },
+    {
+      "text": "007",
+      "yaml": "\"007\""
+    },
+    {
+      "text": "1e3",
+      "yaml": "\"1e3\""
+    },
+    {
+      "text": "-1.5",
+      "yaml": "\"-1.5\""
+    },
+    {
+      "text": ".5",
+      "yaml": "\".5\""
+    },
+    {
+      "text": "5.",
+      "yaml": "\"5.\""
+    },
+    {
+      "text": "+12",
+      "yaml": "\"+12\""
+    },
+    {
+      "text": "~",
+      "yaml": "\"~\"",
+      "reserved": true
+    },
+    {
+      "text": "null",
+      "yaml": "\"null\"",
+      "reserved": true
+    },
+    {
+      "text": "NULL",
+      "yaml": "\"NULL\"",
+      "reserved": true
+    },
+    {
+      "text": "True",
+      "yaml": "\"True\"",
+      "reserved": true
+    },
+    {
+      "text": "false",
+      "yaml": "\"false\"",
+      "reserved": true
+    },
+    {
+      "text": "1:20",
+      "yaml": "\"1:20\""
+    },
+    {
+      "text": "yes",
+      "yaml": "\"yes\"",
+      "reserved": true
+    },
+    {
+      "text": "Off",
+      "yaml": "\"Off\"",
+      "reserved": true
+    },
+    {
+      "text": "hello",
+      "yaml": "hello"
+    },
+    {
+      "text": "x1",
+      "yaml": "x1"
+    },
+    {
+      "text": "v1.0",
+      "yaml": "v1.0"
+    },
+    {
+      "text": "1.2.3",
+      "yaml": "1.2.3"
+    },
+    {
+      "text": "0x1g",
+      "yaml": "0x1g"
+    },
+    {
+      "text": "1e",
+      "yaml": "1e"
+    },
+    {
+      "text": "e3",
+      "yaml": "e3"
+    },
+    {
+      "text": "inf",
+      "yaml": "inf"
+    },
+    {
+      "text": "nan",
+      "yaml": "nan"
+    },
+    {
+      "text": "1-2",
+      "yaml": "1-2"
+    },
+    {
+      "text": "y",
+      "yaml": "\"y\"",
+      "reserved": true
+    },
+    {
+      "text": "n",
+      "yaml": "\"n\"",
+      "reserved": true
+    },
+    {
+      "text": "Y",
+      "yaml": "\"Y\"",
+      "reserved": true
+    },
+    {
+      "text": "N",
+      "yaml": "\"N\"",
+      "reserved": true
+    },
+    {
+      "text": "ON",
+      "yaml": "\"ON\"",
+      "reserved": true
+    },
+    {
+      "text": "No",
+      "yaml": "\"No\"",
+      "reserved": true
+    }
+  ]
+}
