@@ -928,6 +928,17 @@ mod tests {
         for bad in ["~/.ssh", "~/missing"] {
             assert!(resolve_lines(&root, Some(&h), None, &choices, &[bad.into()], false).is_err());
         }
+        // a chat's saved tool results are its own runs', never a skill's: refused even where they
+        // are on disk
+        let results = ".claude/projects/-h-V/0b5f4c1e-6e7b-4c1a-9d2e-3f4a5b6c7d8e/tool-results";
+        fs::create_dir_all(h.join(results)).unwrap();
+        let line = format!("~/{results}");
+        assert_eq!(
+            resolve_lines(&root, Some(&h), None, &choices, std::slice::from_ref(&line), false).unwrap_err(),
+            format!(
+                "{line} is never granted: it holds keys or settings Writer never shares with a script"
+            )
+        );
     }
 
     #[test]

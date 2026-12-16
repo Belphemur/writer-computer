@@ -90,6 +90,14 @@ pub trait BackendOps: Send + Sync {
     /// Whether `id` can be this backend's session id (a resumed chat passes the one it stored).
     fn session_id_ok(&self, id: &str) -> bool;
 
+    /// The folder where the program saves a large tool result of the session `session_id` (an id
+    /// [`BackendOps::session_id_ok`] accepts) run in `cwd`: the chat's own results, which a
+    /// script of the chat may read though they sit in the program's denied folder
+    /// (`pysandbox::grants::Reading`). `None` by default: a backend that saves none there.
+    fn saved_results(&self, _home: &Path, _cwd: &Path, _session_id: &str) -> Option<PathBuf> {
+        None
+    }
+
     /// The transport of one chat.
     fn connect(&self, init: TransportInit) -> Result<Arc<dyn Transport>, String>;
 
@@ -182,6 +190,10 @@ impl BackendOps for ClaudeOps {
         is_uuid(id)
     }
 
+    fn saved_results(&self, home: &Path, cwd: &Path, session_id: &str) -> Option<PathBuf> {
+        Some(super::memory::claude_tool_results(home, cwd, session_id))
+    }
+
     /// Servers are on unless listed (the CLI starts them all); a listed one is denied through
     /// `--disallowedTools` at each spawn, so a switch applies when the chat's session restarts.
     fn mcp_switches(&self) -> Option<SwitchSpec> {
@@ -265,6 +277,24 @@ mod tests {
             include_str!("../../../features/agent/settings.schema.json"),
         );
         assert!(ops.mcp_switches().unwrap().default_on);
+    }
+
+    /// Claude saves a session's large tool results in its project folder for the chat's working
+    /// folder: the one folder of it a chat's script may read.
+    #[test]
+    fn claude_saves_a_sessions_tool_results_in_its_project_folder() {
+        let (home, cwd) = (Path::new("/h"), Path::new("/h/V/work"));
+        let id = "0b5f4c1e-6e7b-4c1a-9d2e-3f4a5b6c7d8e";
+        assert_eq!(
+            ClaudeOps.saved_results(home, cwd, id),
+            Some(super::super::memory::claude_tool_results(home, cwd, id))
+        );
+        assert_eq!(
+            ClaudeOps.saved_results(home, cwd, id).unwrap(),
+            Path::new(
+                "/h/.claude/projects/-h-V-work/0b5f4c1e-6e7b-4c1a-9d2e-3f4a5b6c7d8e/tool-results"
+            )
+        );
     }
 
     /// Claude's list is the CLI's own `mcp list` in the vault: names with a space, a dot and a

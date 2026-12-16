@@ -668,6 +668,8 @@ async fn execute(
         secrets: approved.secrets.clone(),
         // the skill's vault lines that were ignored, only to say so in the answer
         ignored_vault_lines: approved.ignored_vault_lines.clone(),
+        // a skill declares its folders; the chat's saved tool results are `run_python`'s only
+        agent_results: None,
     };
     // an approver for secrets (their values) and for the vault's changes (the chat's Changes
     // record): always, where a script has a copy-on-write vault (ADR 2026-12-11), else only for a

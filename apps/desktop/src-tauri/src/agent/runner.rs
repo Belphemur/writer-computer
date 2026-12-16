@@ -918,6 +918,17 @@ impl Session {
         self.inner.lock().session_id.clone()
     }
 
+    /// The folder where this chat's backend saves its large tool results for the chat's current
+    /// session ([`super::backend::BackendOps::saved_results`]), under `home`; `None` for a backend
+    /// that saves none or a session id it would not take.
+    pub fn saved_results(&self, home: &std::path::Path) -> Option<std::path::PathBuf> {
+        let id = self.session_id();
+        let ops = self.backend.ops();
+        ops.session_id_ok(&id)
+            .then(|| ops.saved_results(home, self.project_dir(), &id))
+            .flatten()
+    }
+
     /// Whether the calling thread holds a chat's state lock; `transport_tests` uses it to prove
     /// the `Session` calls `start` and `unqueue` without the lock (another thread holding it, the
     /// reaper or the inbound loop, is no business of the transport).

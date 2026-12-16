@@ -191,6 +191,7 @@ fn request(code: &str) -> Request {
         timeout: Duration::from_secs(20),
         secrets: vec![],
         ignored_vault_lines: Vec::new(),
+        agent_results: None,
     }
 }
 
@@ -3727,6 +3728,91 @@ attempt("neighbour", lambda: open({neighbour:?}).read())
         );
         assert!(out.contains("write-config DENIED"), "{out}");
         assert!(out.contains("neighbour DENIED"), "{out}");
+    }
+
+    /// The chat's saved tool results, handed in by the app, are read in the real sandbox: the
+    /// granted folder only, read-only, and none of Claude Code's other files beside it.
+    #[test]
+    fn real_sandbox_reads_the_chats_saved_tool_results_and_nothing_else_of_claude_codes_folder() {
+        let rig = Rig::new();
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path().canonicalize().unwrap();
+        let dir = home.join(".claude/projects/-h-V");
+        let results = dir.join("S/tool-results");
+        fs::create_dir_all(&results).unwrap();
+        fs::write(results.join("x.txt"), "saved result").unwrap();
+        fs::write(dir.join("S.jsonl"), "transcript").unwrap();
+        fs::create_dir_all(dir.join("T/tool-results")).unwrap();
+        fs::write(dir.join("T/tool-results/y.txt"), "another session").unwrap();
+        fs::write(home.join(".claude/settings.json"), "{}").unwrap();
+        let code = format!(
+            r#"
+def attempt(label, f):
+    try:
+        print(label, "ALLOWED", f())
+    except Exception as e:
+        print(label, "DENIED")
+attempt("result", lambda: open({x:?}).read())
+attempt("write", lambda: open({x:?}, "a").write("x"))
+attempt("transcript", lambda: open({t:?}).read())
+attempt("other-session", lambda: open({o:?}).read())
+attempt("settings", lambda: open({s:?}).read())
+"#,
+            x = results.join("x.txt").display().to_string(),
+            t = dir.join("S.jsonl").display().to_string(),
+            o = dir.join("T/tool-results/y.txt").display().to_string(),
+            s = home.join(".claude/settings.json").display().to_string(),
+        );
+        let (Some(sb), Some(py)) = (sandbox(), python()) else {
+            eprintln!("skipped: no sandbox or no python3 on this machine");
+            return;
+        };
+        let only_python = move |n: &str| (n == "python3").then(|| py.clone());
+        let mut ctx = rig.context(
+            sb.as_ref(),
+            &only_python,
+            Settings {
+                binary: python(),
+                network: false,
+            },
+        );
+        ctx.home = Some(home.clone());
+        let reading = super::grants::Reading::new(Some(&home), Some(&results));
+        let line =
+            super::grants::parse_line_with(&format!("{}", results.display()), &reading).unwrap();
+        let req = Request {
+            staged_skill: Vec::new(),
+            staged_entry: None,
+            skill_view: None,
+            grants: vec![line.clone()],
+            agent_results: Some(results.clone()),
+            ..request(&code)
+        };
+        let r = run(&ctx, &req).unwrap();
+        let out = &r.stdout;
+        assert!(
+            out.contains("result ALLOWED saved result"),
+            "{}",
+            r.render()
+        );
+        assert!(out.contains("write DENIED"), "{out}");
+        assert!(out.contains("transcript DENIED"), "{out}");
+        assert!(out.contains("other-session DENIED"), "{out}");
+        assert!(out.contains("settings DENIED"), "{out}");
+        // the same line from a run the app handed nothing (no chat) is refused before it starts
+        let refused = run(
+            &ctx,
+            &Request {
+                grants: vec![line],
+                agent_results: None,
+                ..req.clone()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            refused.to_string().contains("is never granted"),
+            "{refused}"
+        );
     }
 
     /// Credential files inside a granted folder are not there for the run, and the login tokens of

@@ -172,6 +172,12 @@ pub trait ChatHandle: Send + Sync {
     fn project(&self) -> PathBuf;
     /// The vault the chat belongs to (canonical): a request for another vault is refused.
     fn root(&self) -> PathBuf;
+    /// The folder where the chat's agent saved its large tool results for its current session,
+    /// under `home` (`Session::saved_results`): a script of this chat may read it
+    /// (`pysandbox::grants::Reading`). The default, for a chat whose agent saves none, is `None`.
+    fn agent_results(&self, _home: &std::path::Path) -> Option<PathBuf> {
+        None
+    }
     /// Writer's own approval of an online run that uses `run.names`: [`Approval::Granted`] when the
     /// values may be read now (an allowance covers them, or a one-shot ticket for this exact call
     /// was consumed); [`Approval::Waiting`] when a card is open (or was just opened) and the call

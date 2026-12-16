@@ -173,6 +173,11 @@ pub struct Request {
     /// Vault ` rw` lines the caller dropped because this machine gives scripts a copy-on-write
     /// vault (`grants::without_vault_lines`, ADR 2026-12-11): the run says they were ignored.
     pub ignored_vault_lines: Vec<String>,
+    /// The folder where the chat's agent saved its large tool results for its session
+    /// (`ChatHandle::agent_results`): the one folder under a denied one this run may read,
+    /// read-only (`grants::Reading`). Filled by the app from the chat that asked, never from a
+    /// caller's arguments; `None` for a run of no chat and for a skill's run.
+    pub agent_results: Option<std::path::PathBuf>,
 }
 
 /// Why a run did not happen. The text is what the agent reads, so it says what to do.

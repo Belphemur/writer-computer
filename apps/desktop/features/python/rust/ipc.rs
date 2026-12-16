@@ -363,9 +363,15 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
     } = call.chat_routed()?;
     let budget = crate::ipc::Budget::start(chat.tool_limit(route));
     // vault files and folders of the home folder, told apart and checked again here: the CLI's
-    // check is not trusted
+    // check is not trusted. Read with what only the app knows: the home folder (an absolute path
+    // in it is its `~/` form) and the folder where this chat's agent saved its tool results, the
+    // one denied folder its script may read
+    let home = crate::pysandbox::app_run::home_of(call.host.as_ref());
+    let agent_results = home.as_deref().and_then(|h| chat.agent_results(h));
+    let reading = crate::pysandbox::grants::Reading::new(home.as_deref(), agent_results.as_deref())
+        .in_vault(&vault);
     let (files, grants) =
-        crate::pysandbox::grants::split_files(call.str_arg("files")?.unwrap_or(""))
+        crate::pysandbox::grants::split_files_with(call.str_arg("files")?.unwrap_or(""), &reading)
             .map_err(IpcError::invalid_args)?;
     // where a script has a copy-on-write vault, a vault ` rw` line is a no-op (ADR 2026-12-11): it
     // is in no card, ticket or key, and the answer says it was ignored
@@ -421,6 +427,7 @@ async fn run_online(call: Call) -> Result<Value, IpcError> {
         timeout,
         secrets: names,
         ignored_vault_lines,
+        agent_results,
     };
     let count = request.secrets.len();
     let deadline = tokio::time::Instant::now() + chat.card_wait();

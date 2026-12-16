@@ -617,6 +617,38 @@ fn an_attached_image_reaches_claude_as_a_native_image_block_before_the_text() {
     assert!(content[1]["text"].as_str().unwrap().contains("PICTEXT"));
 }
 
+/// A Claude chat's saved tool results are its working folder's project folder and its current
+/// session's: what the app hands the chat's runs (`ChatHandle::agent_results`).
+#[test]
+fn a_claude_chats_saved_tool_results_are_its_working_folders_and_its_sessions() {
+    let h = Harness::new(&["ok-turn"], "normal");
+    let ids = h.start(CHAT);
+    let session = h.sessions.by_chat(CHAT).unwrap();
+    let home = Path::new("/home/u");
+    assert_eq!(
+        session.saved_results(home),
+        Some(crate::agent::memory::claude_tool_results(
+            home,
+            session.project_dir(),
+            &ids.session_id
+        ))
+    );
+    assert_eq!(session.project_dir(), h.root.canonicalize().unwrap());
+    // it follows the session: a rebind is another session's folder
+    session.rebind(CHAT2.to_string());
+    assert_eq!(
+        session.saved_results(home),
+        Some(crate::agent::memory::claude_tool_results(
+            home,
+            session.project_dir(),
+            CHAT2
+        ))
+    );
+    // an id the backend would not take names no folder
+    session.rebind("../../settings".to_string());
+    assert_eq!(session.saved_results(home), None);
+}
+
 #[test]
 fn plain_turn_flows_as_numbered_events_with_the_fixed_argv() {
     let mut h = Harness::new(&["ok-turn"], "normal");

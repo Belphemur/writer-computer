@@ -182,6 +182,7 @@ fn resolve_grants(
     ctx: &Context,
     lines: &[GrantLine],
     allowed: &grants::Choices,
+    agent_results: Option<&Path>,
 ) -> Result<Granted, Error> {
     if lines.is_empty() {
         return Ok((Vec::new(), Vec::new()));
@@ -191,7 +192,8 @@ fn resolve_grants(
         .as_deref()
         .ok_or_else(|| Error::BadGrant("Writer could not find the home folder".into()))?;
     let resolver = Resolver::new(home, Some(&ctx.data_dir), &ctx.vault_root, allowed)
-        .map_err(Error::BadGrant)?;
+        .map_err(Error::BadGrant)?
+        .reading(grants::Reading::new(Some(home), agent_results));
     let resolved = resolver.resolve_all(lines).map_err(Error::BadGrant)?;
     let env = resolver.env(&resolved);
     Ok((resolved, env))
@@ -762,7 +764,8 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         .chain(dropped)
         .collect();
     // before anything is made: a grant that breaks a rule or is gone leaves nothing behind
-    let (mut grants, grant_env) = resolve_grants(ctx, &lines, &req.allowed)?;
+    let (mut grants, grant_env) =
+        resolve_grants(ctx, &lines, &req.allowed, req.agent_results.as_deref())?;
     let mut folders = grants::folders(&grants);
     // a run that can send data out (the network, a secret) and reads the whole vault says so on its
     // card and in its approval key (ADR 2026-12-11, 6): an approval given without it never covers it
@@ -988,7 +991,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         // since the card (or since the first look) is another folder. Unix sockets are the user's
         // choice at run time, so they are not compared: they are checked against the snapshot of
         // the approval, and the policy is built from this fresh look
-        let mut again = resolve_grants(ctx, &lines, &req.allowed)?.0;
+        let mut again = resolve_grants(ctx, &lines, &req.allowed, req.agent_results.as_deref())?.0;
         grants::make_read_only(&mut again, &read_only);
         if !same_but_sockets(&again, &grants) {
             return Err(Error::BadGrant(
