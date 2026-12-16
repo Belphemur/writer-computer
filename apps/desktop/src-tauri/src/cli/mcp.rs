@@ -181,10 +181,10 @@ pub fn description(spec: &CommandSpec, env: &Env) -> String {
 /// The JSON Schema of a tool's arguments (the `inputSchema` the server lists), for a plugin that
 /// declares the tool to its own host: one definition for the server and the plugin. One string
 /// property per parameter, a boolean per flag, `format` an enum of the formats the command lists.
-pub fn input_schema(spec: &CommandSpec) -> Value {
+pub fn input_schema(spec: &CommandSpec, env: &Env) -> Value {
     let mut properties = Map::new();
     let mut required = Vec::new();
-    for p in spec.params {
+    for p in spec.params_in(env) {
         let mut prop = string_property(p.desc);
         if p.name == "format" && !spec.formats.is_empty() {
             prop["enum"] = json!(spec.formats);
@@ -214,7 +214,7 @@ pub fn input_schema(spec: &CommandSpec) -> Value {
 
 /// The MCP tool definition of a command.
 fn tool_json(spec: &CommandSpec, env: &Env) -> Value {
-    let schema = input_schema(spec);
+    let schema = input_schema(spec, env);
     let mut annotations = json!({ "readOnlyHint": !spec.writes, "openWorldHint": spec.open_world });
     if spec.writes {
         annotations["destructiveHint"] = json!(true);
@@ -447,8 +447,10 @@ fn handle(message: &Value, cwd: &Path, env: &Env, vault: &str) -> Option<Value> 
     let result = match method {
         "initialize" => Ok(initialize_result(params, guidance_text(env))),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({
-            "tools": tool_specs(env).into_iter().map(|s| tool_json(s, env)).collect::<Vec<_>>()
+        "tools/list" => Ok(super::registry::one_list(|| {
+            json!({
+                "tools": tool_specs(env).into_iter().map(|s| tool_json(s, env)).collect::<Vec<_>>()
+            })
         })),
         "tools/call" => tools_call(params, cwd, env, vault),
         _ if is_notification(message) => return None,
@@ -1111,8 +1113,7 @@ mod tests {
             let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
             keys.sort();
             let mut want: Vec<&str> = spec
-                .params
-                .iter()
+                .params_in(&env)
                 .map(|p| p.name)
                 .chain(spec.flags.iter().map(|(n, _)| *n))
                 .collect();
@@ -1137,13 +1138,12 @@ mod tests {
                 })
                 .unwrap_or_default();
             let want_required: Vec<&str> = spec
-                .params
-                .iter()
+                .params_in(&env)
                 .filter(|p| p.required)
                 .map(|p| p.name)
                 .collect();
             assert_eq!(required, want_required, "{}", spec.name);
-            for p in spec.params {
+            for p in spec.params_in(&env) {
                 assert_eq!(props[p.name]["type"], "string");
                 assert_eq!(props[p.name]["description"], p.desc);
                 if p.name == "format" && !spec.formats.is_empty() {

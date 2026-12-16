@@ -10,7 +10,6 @@
 use super::cli;
 use crate::features::guidance::{Finder, Guidance};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The setting's value that lets the shell keep its Python (default: blocked).
 const SHELL_ALLOWED: &str = "allowed";
@@ -70,23 +69,10 @@ pub(super) fn guidance(f: &Facts) -> Option<Guidance> {
     })
 }
 
-/// A sandbox that worked once keeps working for the process: the probe starts a program, so it
-/// is not repeated (a missing one is probed again, the person may have installed it).
-static SANDBOX_FOUND: AtomicBool = AtomicBool::new(false);
-
-fn sandbox_found(os: crate::platform::Os, find: &Finder<'_>) -> bool {
-    SANDBOX_FOUND.load(Ordering::Relaxed)
-        || (crate::pysandbox::host(os, find).is_ok() && {
-            SANDBOX_FOUND.store(true, Ordering::Relaxed);
-            true
-        })
-}
-
 /// Can `run_python` run here (a sandbox and a runtime, looked up by `find`)? What the secrets
 /// tools wait for (`cli::sandbox_gate`), the way the guidance does.
 pub(super) fn live(data_dir: &Path, find: &Finder<'_>) -> bool {
-    crate::pysandbox::runtime_found(&cli::settings(data_dir), find)
-        && sandbox_found(crate::platform::Os::current(), find)
+    crate::pysandbox::available(&cli::settings(data_dir), find)
 }
 
 /// The facts the settings in `data_dir` decide, given whether the tool can run here.

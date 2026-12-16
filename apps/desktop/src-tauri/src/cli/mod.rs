@@ -566,7 +566,7 @@ pub fn execute_invocation(inv: &args::Invocation, cwd: &Path, env: &Env) -> Outc
     if inv.help {
         return Outcome {
             code: EXIT_OK,
-            stdout: registry::help_for(spec),
+            stdout: registry::help_for(spec, env),
             stderr: String::new(),
         };
     }

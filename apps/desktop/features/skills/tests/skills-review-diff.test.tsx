@@ -166,6 +166,22 @@ describe("an update", () => {
     expect(container.textContent).not.toContain("(planned text)");
   });
 
+  it("made by a script, says so and offers the source behind a closed disclosure (ADR 2026-12-16)", async () => {
+    await show({ ...preview("update", [changedPy]), script: "print('the update')\n" });
+    const made = container.querySelector<HTMLDetailsElement>("[data-review-script]")!;
+    expect(made).not.toBeNull();
+    expect(made.open).toBe(false);
+    expect(made.querySelector("summary")!.textContent).toBe("Made by a script");
+    expect(made.textContent).toContain("print('the update')");
+    // the diff of the result is the card, as for any update
+    expect(container.querySelector("[data-diff]")).not.toBeNull();
+  });
+
+  it("an update given as texts or edits has no script line", async () => {
+    await show(preview("update", [changedPy]));
+    expect(container.querySelector("[data-review-script]")).toBeNull();
+  });
+
   it("colours the diff by the file's language: .py and .md", async () => {
     host.register(codeFiles);
     const md: ReviewFile = {

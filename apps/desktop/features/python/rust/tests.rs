@@ -2968,6 +2968,7 @@ fn an_inline_only_script_needs_the_install_allowance() {
         timeout,
         secrets: Vec::new(),
         ignored_vault_lines: Vec::new(),
+        staged_root: None,
     };
     let inline = "# /// script\n# dependencies = [\"requests\"]\n# ///\nprint(1)\n";
     assert_eq!(ipc::run_worst_case(&req(inline, "")), timeout + install);

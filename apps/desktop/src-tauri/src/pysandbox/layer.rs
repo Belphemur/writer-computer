@@ -224,6 +224,32 @@ pub fn start(
     }
 }
 
+/// What a run with a staged root (`Request::staged_root`, ADR 2026-12-16) left in it: read back
+/// by the one tree comparison ([`writeback::tree_changes`] over the folder taken out of the run's
+/// reach) and the one no-link open ([`writeback::open_source`]). Nothing here is judged as a skill
+/// file: the caller's plan does that.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RootChanges {
+    /// Files made or changed, with their bytes as read.
+    pub changed: Vec<(String, Vec<u8>)>,
+    /// Files of the staged tree that are gone.
+    pub deleted: Vec<String>,
+    /// What cannot be taken, with why: a link, a special file, a hard link, a file replaced by
+    /// something else.
+    pub refused: Vec<(String, String)>,
+    /// Over the caps the run was given ([`super::StagedRoot::caps`]): why nothing of the run is
+    /// taken.
+    pub over: Option<String>,
+}
+
+/// A run's folder that is no longer the one it was given (a link or another folder in its place).
+const REPLACED_COPY: &str = "the run replaced its copy of the vault";
+
+/// A pipe, a socket or a device in a staged root: in no baseline, so looked for on its own.
+const SPECIAL: &str = "a special file";
+/// A file with another name elsewhere: what it holds is not only the run's.
+const HARD_LINK: &str = "a hard link";
+
 impl Active {
     /// A tree layer (the clone, or the fallback's staged copies and links) over the run's `vault/`:
     /// its identity is taken now, before the script can touch it.
@@ -407,6 +433,55 @@ impl Active {
         (report, at_view)
     }
 
+    /// [`RootChanges`] of a tree layer whose folder is the run's staged root: the folder checked,
+    /// moved out of the run's reach and compared with how it began, then each made or changed
+    /// file measured and read through no link by the copy-back's own steps, within `caps`
+    /// ([`writeback::measured`]).
+    pub fn root_changes(&self, work: &Work, caps: &writeback::Caps) -> Result<RootChanges, Error> {
+        use std::os::unix::fs::MetadataExt;
+        // the same check, said of what this run was given
+        let ((changes, refused), source, _) = self.changes(work).map_err(|e| match e {
+            Error::BadFile(why) if why == REPLACED_COPY => {
+                Error::BadFile("the run replaced its copy of the skill".into())
+            }
+            other => other,
+        })?;
+        let mut out = RootChanges {
+            refused,
+            ..RootChanges::default()
+        };
+        let (dir, _) = source("");
+        writeback::walk(&dir, &mut |rel, _, m| {
+            let t = m.file_type();
+            if !(t.is_dir() || t.is_file() || t.is_symlink()) {
+                out.refused.push((rel, SPECIAL.into()));
+            } else if t.is_file() && m.nlink() > 1 {
+                // the folder is out of the run's reach by now: no link is made after this look
+                out.refused.push((rel, HARD_LINK.into()));
+            }
+            t.is_dir()
+        })?;
+        let mut made = Vec::new();
+        for (rel, kind) in changes {
+            if kind == writeback::Kind::Deleted {
+                out.deleted.push(rel);
+            } else {
+                made.push(rel);
+            }
+        }
+        match writeback::measured(&made, &source, caps) {
+            Err(why) => out.over = Some(why),
+            Ok((read, refused)) => {
+                out.changed = read;
+                out.refused.extend(refused);
+            }
+        }
+        out.refused.sort();
+        out.refused.dedup();
+        out.deleted.sort();
+        Ok(out)
+    }
+
     #[allow(clippy::type_complexity)]
     fn changes(
         &self,
@@ -431,15 +506,11 @@ impl Active {
                 let vault = work.vault();
                 let moved = dir.dir.join("clone");
                 if !same(&vault) {
-                    return Err(Error::BadFile(
-                        "the run replaced its copy of the vault".into(),
-                    ));
+                    return Err(Error::BadFile(REPLACED_COPY.into()));
                 }
                 std::fs::rename(&vault, &moved).map_err(Error::from)?;
                 if !same(&moved) {
-                    return Err(Error::BadFile(
-                        "the run replaced its copy of the vault".into(),
-                    ));
+                    return Err(Error::BadFile(REPLACED_COPY.into()));
                 }
                 let changes = writeback::tree_changes(&moved, baseline)?;
                 Ok((

@@ -27,6 +27,11 @@ pub struct ParamSpec {
     /// it on standard input (`key=- <<'EOF'`), every other parameter as `key=…`
     /// (`agent::tool_route::shell_form`). At most one per command (a test says so).
     pub stdin: bool,
+    /// When the parameter is offered: `None` always; else it is in the tool list, the help and the
+    /// tool schema only while this says so in the environment the list is served in
+    /// ([`CommandSpec::params_in`]). A call that names it anyway still parses: the command itself
+    /// refuses it, saying what to send instead (`skill_update`'s `code` and `edits`, ADR 2026-12-16).
+    pub shown: Option<fn(&super::Env) -> bool>,
 }
 
 pub struct CommandSpec {
@@ -98,7 +103,63 @@ pub struct CommandSpec {
     pub shell_forms: &'static [&'static [&'static str]],
 }
 
+thread_local! {
+    /// The facts of the list being built on this thread ([`one_list`]); `None` outside one.
+    static LIST_FACTS: std::cell::RefCell<Option<std::collections::BTreeMap<&'static str, bool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Builds one list of tools (`tools/list`, OpenCode's plugin file, the shell forms, a help): a
+/// fact its `shown` hooks and notes ask through [`list_fact`] is computed once for the whole list,
+/// so they agree and the machine is probed once. The next list asks again (a switch changes it).
+pub fn one_list<T>(build: impl FnOnce() -> T) -> T {
+    struct Scope(bool);
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            if self.0 {
+                LIST_FACTS.with(|f| *f.borrow_mut() = None);
+            }
+        }
+    }
+    // a list inside a list is the outer one
+    let _scope = Scope(LIST_FACTS.with(|f| {
+        let mut f = f.borrow_mut();
+        let outer = f.is_none();
+        if outer {
+            *f = Some(std::collections::BTreeMap::new());
+        }
+        outer
+    }));
+    build()
+}
+
+/// The fact `key` of the list being built ([`one_list`]): `compute` runs once per list, and on
+/// every ask outside one.
+pub fn list_fact(key: &'static str, compute: impl FnOnce() -> bool) -> bool {
+    if let Some(known) = LIST_FACTS.with(|f| f.borrow().as_ref().and_then(|m| m.get(key).copied()))
+    {
+        return known;
+    }
+    let fact = compute();
+    LIST_FACTS.with(|f| {
+        if let Some(m) = f.borrow_mut().as_mut() {
+            m.insert(key, fact);
+        }
+    });
+    fact
+}
+
 impl CommandSpec {
+    /// The parameters offered in `env` ([`ParamSpec::shown`]): what the tool list and the help
+    /// carry. The one filter; parsing still knows every parameter. The shell forms
+    /// (`agent::tool_route`) name only required parameters and written groups, which a parameter
+    /// offered in some states never is (a test there says so).
+    pub fn params_in<'a>(&'a self, env: &'a super::Env) -> impl Iterator<Item = &'a ParamSpec> {
+        self.params
+            .iter()
+            .filter(move |p| p.shown.is_none_or(|shown| shown(env)))
+    }
+
     /// Does this call set one of the arguments that make it ask (`asks_when`)? What the command
     /// itself reads when the app asks (`run_python`). The arguments are read as the JSON the MCP
     /// route carries (a flag given is `true`, a parameter its text), through the one predicate
@@ -147,6 +208,7 @@ pub(crate) const fn p(name: &'static str, desc: &'static str) -> ParamSpec {
         verbatim: false,
         literal: false,
         stdin: false,
+        shown: None,
     }
 }
 
@@ -216,9 +278,22 @@ pub(crate) const fn req(name: &'static str, desc: &'static str) -> ParamSpec {
         verbatim: false,
         literal: false,
         stdin: false,
+        shown: None,
     }
 }
 
+/// A Python program run in Writer's sandbox: `run_python`'s `code`, and `skill_update`'s (ADR
+/// 2026-12-16), which is this declaration made optional. One parameter, given the same ways
+/// everywhere: inline, `code=-` (standard input) or `code=@<vault file>` on the shell route.
+pub(crate) const CODE: ParamSpec = reqs(
+    "code",
+    "the script: a whole program, print what you need to see",
+);
+/// How long such a program may run (`pysandbox::parse_timeout`, the one parser of it).
+pub(crate) const TIMEOUT: ParamSpec = p(
+    "timeout",
+    "seconds the script may run, default 30, at most 300",
+);
 pub(crate) const FILE: ParamSpec = p(
     "file",
     "file name, resolved like a wikilink (no folder, no extension)",
@@ -1176,12 +1251,18 @@ pub fn app_control(name: &str) -> bool {
     EXACT.contains(&name) || PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
-pub fn help_for(spec: &CommandSpec) -> String {
+/// The help of a command as it is offered in `env` ([`CommandSpec::params_in`]).
+pub fn help_for(spec: &CommandSpec, env: &super::Env) -> String {
+    one_list(|| help_text(spec, env))
+}
+
+fn help_text(spec: &CommandSpec, env: &super::Env) -> String {
+    let params: Vec<&ParamSpec> = spec.params_in(env).collect();
     let mut out = format!(
         "{}\n\nUsage: writer [vault=<name|id|path>] {}",
         spec.summary, spec.name
     );
-    for p in spec.params {
+    for p in &params {
         if p.required {
             out.push_str(&format!(" {}=<{}>", p.name, p.name));
         } else {
@@ -1192,9 +1273,9 @@ pub fn help_for(spec: &CommandSpec) -> String {
         out.push_str(&format!(" [{}]", super::args::flag_display(f)));
     }
     out.push('\n');
-    if !spec.params.is_empty() {
+    if !params.is_empty() {
         out.push_str("\nParameters:\n");
-        for p in spec.params {
+        for p in &params {
             out.push_str(&format!(
                 "  {:<10} {}{}\n",
                 format!("{}=", p.name),
@@ -1219,7 +1300,7 @@ pub fn help_for(spec: &CommandSpec) -> String {
     out
 }
 
-fn help(_: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
+fn help(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     match args.positional.as_slice() {
         [] => {
             let mut out = String::from(
@@ -1235,7 +1316,7 @@ fn help(_: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
             Ok(out)
         }
         [name] => match find(name) {
-            Some(spec) => Ok(help_for(spec)),
+            Some(spec) => Ok(help_for(spec, ctx.env)),
             None if removed(name).is_some() => Err(CliError::Usage(removed_message(
                 name,
                 removed(name).unwrap_or_default(),

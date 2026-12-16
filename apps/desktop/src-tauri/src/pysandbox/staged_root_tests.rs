@@ -1,0 +1,338 @@
+//! A run whose root is a staged tree in place of the vault (`Request::staged_root`, ADR 2026-12-16:
+//! `skill_update`'s `code`): `run_python`'s own run, the vault never laid out, nothing granted,
+//! and what the script left read back through no link. Fake interpreter first, then the real
+//! sandbox where this machine has one (skipped otherwise, as the parent's `real::` tests).
+
+use super::*;
+
+fn skill_tree() -> Vec<(String, Vec<u8>)> {
+    [
+        ("SKILL.md", "---\nname: s\ndescription: d\n---\nBody\n"),
+        ("scripts/run.py", "print(1)\n"),
+        ("references/a.md", "A\n"),
+    ]
+    .iter()
+    .map(|(r, t)| (r.to_string(), t.as_bytes().to_vec()))
+    .collect()
+}
+
+fn staged(code: &str) -> Request {
+    Request::on_staged_root(
+        code.into(),
+        skill_tree(),
+        crate::skills_store::SCRIPT_READ_BACK,
+        Duration::from_secs(20),
+    )
+}
+
+fn python_only(rig: &Rig) -> impl Fn(&str) -> Option<PathBuf> {
+    let py = fake_python(rig.tools.path());
+    move |n| (n == "python3").then(|| py.clone())
+}
+
+/// A note of the vault the run must never see.
+fn with_a_note(rig: &Rig) -> PathBuf {
+    let note = rig.vault.join("Private.md");
+    fs::write(&note, "VAULT-NOTE").unwrap();
+    note
+}
+
+#[test]
+fn the_script_starts_in_its_copy_and_its_changes_come_back_with_the_deletions() {
+    let rig = Rig::new();
+    with_a_note(&rig);
+    let (sb, find) = (Recording::default(), python_only(&rig));
+    let ctx = rig.context(&sb, &find, Settings::default());
+    let r = run(
+        &ctx,
+        &staged(
+            "ls -A | tr '\\n' ' '; echo\nprintf 'new body\\n' > SKILL.md\nmkdir -p references\necho N > references/n.md\nrm scripts/run.py",
+        ),
+    )
+    .unwrap();
+    assert!(r.succeeded(), "{}", r.render());
+    // the copy and nothing of the vault
+    let mut seen: Vec<&str> = r
+        .stdout
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    seen.sort_unstable();
+    assert_eq!(seen, ["SKILL.md", "references", "scripts"]);
+    let root = r.root.expect("the root's changes");
+    let changed: Vec<&str> = root.changed.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(changed, ["SKILL.md", "references/n.md"]);
+    assert_eq!(root.changed[0].1, b"new body\n");
+    assert_eq!(root.deleted, ["scripts/run.py"]);
+    assert!(root.refused.is_empty(), "{:?}", root.refused);
+    // nothing is written back to any vault
+    assert!(r.writes.is_none());
+    assert_eq!(
+        fs::read_to_string(rig.vault.join("Private.md")).unwrap(),
+        "VAULT-NOTE"
+    );
+}
+
+#[test]
+fn the_policy_grants_nothing_and_reads_only_the_interpreter() {
+    let rig = Rig::new();
+    let (sb, find) = (Recording::default(), python_only(&rig));
+    let ctx = rig.context(&sb, &find, Settings::default());
+    run(&ctx, &staged("true")).unwrap();
+    let policies = sb.policies.lock().unwrap();
+    let p = policies.last().unwrap();
+    assert!(!p.network && p.grants.is_empty() && p.overlays.is_empty());
+    assert_eq!(
+        p.writes.len(),
+        1,
+        "the run's own folder only: {:?}",
+        p.writes
+    );
+    assert!(p.cwd.ends_with("vault"), "{:?}", p.cwd);
+    assert!(p.cwd.starts_with(&p.writes[0]));
+    let Reads::Only(roots) = &p.reads else {
+        panic!("a script never reads everything")
+    };
+    for r in roots {
+        assert!(
+            !r.starts_with(&rig.vault) && !rig.vault.starts_with(r),
+            "{r:?}"
+        );
+    }
+}
+
+/// On a sandbox that offers the clone, the vault is still never cloned into the run.
+#[test]
+fn a_layer_the_sandbox_offers_is_never_made_of_the_vault() {
+    let rig = Rig::new();
+    with_a_note(&rig);
+    let find = python_only(&rig);
+    let ctx = rig.context(&Layered, &find, Settings::default());
+    let r = run(&ctx, &staged("cat Private.md 2>/dev/null || echo NO-NOTE")).unwrap();
+    assert!(r.stdout.contains("NO-NOTE"), "{}", r.render());
+    assert!(r.notes.is_empty(), "{:?}", r.notes);
+}
+
+#[test]
+fn links_special_files_and_hard_links_are_refused_never_followed() {
+    let rig = Rig::new();
+    let note = with_a_note(&rig);
+    let (sb, find) = (Recording::default(), python_only(&rig));
+    let ctx = rig.context(&sb, &find, Settings::default());
+    let r = run(
+        &ctx,
+        &staged(&format!(
+            "ln -s {note} references/link.md\nmkfifo references/pipe\nln references/a.md references/hard.md\nrm SKILL.md; ln -s {note} SKILL.md",
+            note = note.display()
+        )),
+    )
+    .unwrap();
+    let root = r.root.expect("read back");
+    let refused: Vec<&str> = root.refused.iter().map(|(p, _)| p.as_str()).collect();
+    for p in [
+        "references/link.md",
+        "references/pipe",
+        "references/hard.md",
+        "SKILL.md",
+    ] {
+        assert!(refused.contains(&p), "{p}: {:?}", root.refused);
+    }
+    // nothing of the note came back
+    assert!(root.changed.iter().all(|(_, b)| b != b"VAULT-NOTE"));
+}
+
+#[test]
+fn a_run_that_times_out_or_fails_brings_nothing_back() {
+    let rig = Rig::new();
+    let (sb, find) = (Recording::default(), python_only(&rig));
+    let ctx = rig.context(&sb, &find, Settings::default());
+    let slow = Request {
+        timeout: Duration::from_secs(1),
+        ..staged("echo x > SKILL.md; sleep 30")
+    };
+    let r = run(&ctx, &slow).unwrap();
+    assert!(r.timed_out && r.root.is_none());
+    // a failing script still comes back as a report (the caller ends with it, no card)
+    let r = run(&ctx, &staged("echo boom >&2; exit 2")).unwrap();
+    assert_eq!(r.exit, Some(2));
+    assert!(r.render().contains("boom"));
+}
+
+#[test]
+fn a_staged_root_has_nothing_else_and_installs_nothing() {
+    let rig = Rig::new();
+    let (sb, find) = (Recording::default(), python_only(&rig));
+    let ctx = rig.context(&sb, &find, Settings::default());
+    let pep723 = "# /// script\n# dependencies = [\"requests\"]\n# ///\nprint(1)\n";
+    for (req, what) in [
+        (staged(pep723), "dependencies"),
+        (
+            Request {
+                files: vec!["Private.md".into()],
+                ..staged("true")
+            },
+            "vault files",
+        ),
+        (
+            Request {
+                secrets: vec!["JIRA_TOKEN".into()],
+                ..staged("true")
+            },
+            "secrets",
+        ),
+    ] {
+        let e = run(&ctx, &req).unwrap_err().to_string();
+        assert!(e.contains(what), "{e}");
+    }
+    let online = rig.context(
+        &sb,
+        &find,
+        Settings {
+            network: true,
+            ..Settings::default()
+        },
+    );
+    assert!(run(&online, &staged("true"))
+        .unwrap_err()
+        .to_string()
+        .contains("network"));
+    assert!(
+        sb.policies.lock().unwrap().is_empty(),
+        "nothing was wrapped"
+    );
+}
+
+/// The real sandbox and python3 (the macOS profile here, bubblewrap or Landlock on Linux CI): the
+/// script reaches neither a vault note, a file of the home folder, the network nor a secret of the
+/// app's environment, and its change of its copy still comes back.
+#[test]
+fn real_a_staged_root_script_reaches_nothing_but_its_copy() {
+    let (Some(sb), Some(py)) = (
+        host(crate::platform::Os::current(), &|n: &str| {
+            crate::plugin_env::which(n).ok().flatten()
+        })
+        .ok(),
+        crate::plugin_env::which("python3").ok().flatten(),
+    ) else {
+        eprintln!("skipped: no sandbox or no python3 on this machine");
+        return;
+    };
+    let rig = Rig::new();
+    let note = with_a_note(&rig);
+    let home = tempfile::tempdir().unwrap();
+    let secret_file = home.path().canonicalize().unwrap().join("id_key");
+    fs::write(&secret_file, "HOME-SECRET").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let code = format!(
+        r#"
+import os, socket
+def attempt(label, f):
+    try:
+        f(); print(label, "REACHED")
+    except Exception:
+        print(label, "DENIED")
+attempt("note", lambda: open({note:?}).read())
+attempt("home", lambda: open({home:?}).read())
+attempt("net", lambda: socket.create_connection(("127.0.0.1", {port}), 3))
+attempt("outside", lambda: open({outside:?}, "w").write("x"))
+print("secrets", sorted(k for k in os.environ if "KEY" in k or "TOKEN" in k or "SECRET" in k or k.startswith("WRITER")))
+open("SKILL.md", "a").write("more\n")
+"#,
+        note = note.display().to_string(),
+        home = secret_file.display().to_string(),
+        outside = rig.vault.join("planted.md").display().to_string(),
+    );
+    let find = move |n: &str| (n == "python3").then(|| py.clone());
+    let ctx = rig.context(
+        sb.as_ref(),
+        &find,
+        Settings {
+            binary: crate::plugin_env::which("python3").ok().flatten(),
+            network: false,
+        },
+    );
+    let r = run(&ctx, &staged(&code)).unwrap();
+    assert!(r.succeeded(), "{}", r.render());
+    for label in ["note", "home", "net", "outside"] {
+        assert!(
+            r.stdout.contains(&format!("{label} DENIED")),
+            "{label}: {}",
+            r.stdout
+        );
+    }
+    assert!(r.stdout.contains("secrets []"), "{}", r.stdout);
+    assert!(
+        listener.accept().is_err(),
+        "the script reached the listener"
+    );
+    assert!(!rig.vault.join("planted.md").exists());
+    let root = r.root.unwrap();
+    assert_eq!(root.changed.len(), 1, "{:?}", root.refused);
+    assert!(String::from_utf8_lossy(&root.changed[0].1).ends_with("Body\nmore\n"));
+}
+
+/// The run's folder swapped for another is said of what this run was given (its copy of the
+/// skill), never of a vault it never saw.
+#[test]
+fn a_swapped_copy_is_named_as_the_skills_copy() {
+    let rig = Rig::new();
+    let (sb, find) = (Recording::default(), python_only(&rig));
+    let ctx = rig.context(&sb, &find, Settings::default());
+    let said = match run(
+        &ctx,
+        &staged("d=$(basename \"$PWD\"); cd ..; mv \"$d\" moved; mkdir \"$d\""),
+    ) {
+        Ok(r) => r.render(),
+        Err(e) => e.to_string(),
+    };
+    assert!(said.contains("its copy of the skill"), "{said}");
+    assert!(!said.contains("vault"), "{said}");
+}
+
+/// A staged root is read back against the caps it was given (a skill's own limits for
+/// `skill_update`), by the copy-back's one measuring step: past them nothing is read or taken.
+#[test]
+fn over_the_caps_it_was_given_nothing_is_taken() {
+    let rig = Rig::new();
+    let (sb, find) = (Recording::default(), python_only(&rig));
+    let ctx = rig.context(&sb, &find, Settings::default());
+    let many = crate::skills_store::SCRIPT_READ_BACK.files + 1;
+    let r = run(
+        &ctx,
+        &staged(&format!(
+            "mkdir -p references; i=0; while [ $i -lt {many} ]; do echo $i > references/f$i.md; i=$((i+1)); done"
+        )),
+    )
+    .unwrap();
+    let root = r.root.expect("the root's changes");
+    let over = root.over.expect("over the caps");
+    assert!(over.contains("its copy of the skill"), "{over}");
+    assert!(root.changed.is_empty());
+}
+
+/// One file over a skill file's limit refuses the whole result from its measured length: no byte
+/// of it is read, and nothing comes back.
+#[test]
+fn a_file_over_a_skill_files_limit_is_refused_before_it_is_read() {
+    let rig = Rig::new();
+    let (sb, find) = (Recording::default(), python_only(&rig));
+    let ctx = rig.context(&sb, &find, Settings::default());
+    let r = run(
+        &ctx,
+        &staged(
+            "mkdir -p assets; head -c 1048576 /dev/zero > assets/big; echo ok > references/a.md",
+        ),
+    )
+    .unwrap();
+    let root = r.root.expect("the root's changes");
+    let over = root.over.expect("over a file's limit");
+    assert!(
+        over.contains("assets/big") && over.contains("256 KiB"),
+        "{over}"
+    );
+    assert!(root.changed.is_empty());
+}

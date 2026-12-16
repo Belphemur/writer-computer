@@ -152,3 +152,14 @@ Chosen: **A**. `skill_update` gains two optional parameters, of which one is liv
 
 - Revisit the "no deletion" rule if scripts that restructure a skill leave too much behind; it would need its own decision, since no tool deletes today.
 - Revisit the 30 s limit and the standard-library rule only with a concrete case.
+
+### 2026-12-16: what the implementation and its reviews settled
+
+- **The store gained three facts.** `skills_store::Update` carries a script's whole `SKILL.md` (`skill_md`), the size the call itself carried (`carried`, so the call limit counts the edits and not the resulting file) and what each producer read (`based_on`). `plan_update` stays the one place the old text is read and the only producer of a `Plan`.
+- **Guarded keys are compared as the validator parses them**, not byte by byte: `name`, the secrets list, `writer-files`, `writer-network` and the made-by-an-agent mark, read through `skills_spec::check` on both sides. A top-level key that only looks like a nested one therefore hides nothing. The card's secrets always come from the final text.
+- **A script that changed the front matter always gets a card**, in automatic mode too. No Writer tool could write arbitrary front matter before `code`, and Claude reads `SKILL.md` as written (`allowed-tools` and other keys of its own), so a change there is never written unseen. Decided in auto mode, review.
+- **A skill changed while its update was being made is not overwritten.** The plan refuses when `SKILL.md` or a file the update writes differs from what the producer read, and says to send the call again.
+- **One liveness function, three answers** (`write::python_route`): `code`, `edits`, or neither when Python is on but not running (failed, safe mode, not started). A refusal for a route that is not live names only `body` and `files`: a chat keeps the tool list it started with, and its schema forbids the other partial parameter. This replaces section 3's "send the other one" wording. Decided in auto mode, review.
+- **The read-back uses the skill's own limits** (40 files, 256 KiB a file, 1 MiB), judged from measured lengths before a byte is read, through the one `writeback::measure` the vault copy-back also uses. A file the skill holds but the copy was not given (code outside `scripts/`, a hidden name) is refused by that cause.
+- **A repeated `code` call while its card waits runs nothing**: the first result is kept for the card's lifetime, keyed by vault, chat and the call's arguments, and only once a card exists.
+- **Open:** `index::patch::set_property`, which patches an existing `metadata:` block, still finds the front matter with the notes splitter (`fm_span`), not `skills_spec::fences`; the validator judges its result (TODOS).

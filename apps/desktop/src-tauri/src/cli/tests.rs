@@ -2292,6 +2292,44 @@ fn skill_update_text_arrives_unchanged_on_the_shell_route() {
     assert_eq!(inline.get("description"), Some(BODY));
 }
 
+/// ADR 2026-12-16: `skill_update`'s `code` is `run_python`'s: inline, `code=-` (a here-document or
+/// a file from anywhere on standard input) and `code=@<vault file>` give the same text, which is
+/// what the call forwards to the app, so the same script plans the same change on every route.
+#[test]
+fn skill_update_code_is_the_same_text_inline_on_stdin_and_from_a_vault_file() {
+    const SCRIPT: &str = "from pathlib import Path\np = Path('SKILL.md')\np.write_text(p.read_text().replace('a', 'b'))\n";
+    let data = TempDir::new().unwrap();
+    fs::write(data.path().join("update.py"), SCRIPT).unwrap();
+    let env = Env {
+        clipboard: Box::new(FakeClipboard(Rc::new(RefCell::new(None)), false)),
+        launcher: Box::new(NoLauncher),
+        read_stdin: || Ok(SCRIPT.to_string()),
+        ..Env::for_tests(Some(data.path().to_path_buf()))
+    };
+    let spec = registry::find("skill_update").unwrap();
+    let ctx = Ctx::new(&env, data.path(), None);
+    let resolve = |line: &[&str]| {
+        let argv: Vec<String> = line.iter().map(|s| s.to_string()).collect();
+        let inv = args::parse(&argv).unwrap();
+        let parsed = args::validate(&inv, spec).unwrap();
+        resolve_verbatim_inputs(&ctx, inv.stdin_allowed, spec, parsed).unwrap()
+    };
+    let inline = format!("code={SCRIPT}");
+    for line in [
+        vec!["skill_update", "name=x", inline.as_str()],
+        vec!["skill_update", "name=x", "code=-"],
+        vec!["skill_update", "name=x", "code=@update.py"],
+    ] {
+        assert_eq!(resolve(&line).get("code"), Some(SCRIPT), "{line:?}");
+    }
+    // a parameter the list does not offer still parses: the app refuses it with the hint
+    let edits = r#"edits=[{"old":"a","new":"b"}]"#;
+    assert_eq!(
+        resolve(&["skill_update", "name=x", edits]).get("edits"),
+        Some(r#"[{"old":"a","new":"b"}]"#)
+    );
+}
+
 /// A vault with a shelved note in the default archive folder, linked from and linking to live
 /// notes (`SPECs/search-spec.md` "Archive").
 fn archive_vault() -> T {
@@ -2498,4 +2536,29 @@ fn the_unscoped_scan_takes_only_an_if_line_as_a_guard() {
     let in_tests =
         "fn a() {}\n#[cfg(test)]\nmod login_tests {\n    fn b() { harden_process(); }\n}\n";
     assert!(unguarded("x.rs", in_tests).is_empty());
+}
+
+/// A fact of a list is computed once for the whole list, and asked again by the next list and
+/// outside any (a switch changes the next list); a list inside a list is the outer one.
+#[test]
+fn a_list_fact_is_computed_once_per_list() {
+    use crate::cli::registry::{list_fact, one_list};
+    let asked = std::cell::Cell::new(0);
+    let ask = || {
+        list_fact("test.fact", || {
+            asked.set(asked.get() + 1);
+            true
+        })
+    };
+    one_list(|| {
+        ask();
+        ask();
+        one_list(ask);
+    });
+    assert_eq!(asked.get(), 1);
+    one_list(ask);
+    assert_eq!(asked.get(), 2);
+    ask();
+    ask();
+    assert_eq!(asked.get(), 4);
 }

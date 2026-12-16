@@ -40,6 +40,7 @@ mod run;
 pub mod secrets;
 mod skill;
 mod stage;
+pub use layer::RootChanges;
 pub use stage::{inputs_digest, sandbox_visible};
 mod seccomp;
 #[cfg(test)]
@@ -112,6 +113,22 @@ pub fn runtime_found(settings: &Settings, find: &dyn Fn(&str) -> Option<PathBuf>
     toolchain::select(settings.binary.as_deref(), find, false).is_ok()
 }
 
+/// Can a script run here: a sandbox and a runtime, looked up by `find`. The one test of whether the
+/// Python sandbox is usable on this machine: the python feature's guidance and secrets tools, and
+/// the skills feature's choice between `code` and `edits` on `skill_update` (ADR 2026-12-16), all
+/// ask it. A sandbox that worked once keeps working for the process: its probe starts a program,
+/// so it is not repeated (a missing one is probed again, the person may have installed it).
+pub fn available(settings: &Settings, find: &dyn Fn(&str) -> Option<PathBuf>) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SANDBOX_FOUND: AtomicBool = AtomicBool::new(false);
+    runtime_found(settings, find)
+        && (SANDBOX_FOUND.load(Ordering::Relaxed)
+            || (host(crate::platform::Os::current(), find).is_ok() && {
+                SANDBOX_FOUND.store(true, Ordering::Relaxed);
+                true
+            }))
+}
+
 /// The default and the most a script may run, in seconds (the tool's `timeout=`).
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub const MAX_TIMEOUT_SECS: u64 = 300;
@@ -173,6 +190,54 @@ pub struct Request {
     /// Vault ` rw` lines the caller dropped because this machine gives scripts a copy-on-write
     /// vault (`grants::without_vault_lines`, ADR 2026-12-11): the run says they were ignored.
     pub ignored_vault_lines: Vec<String>,
+    /// The run's root in place of the vault (ADR 2026-12-16, a `skill_update` with `code`): these
+    /// files (relative path and bytes) are written, writable, where the vault would be, the script
+    /// starts there, and the vault itself is never laid out, cloned, mounted or looked through.
+    /// After a run that ended by itself, what the script left there comes back on
+    /// [`Report::root`]. Such a run has nothing else: no `files`, grants, secrets, dependencies or
+    /// staged skill (refused otherwise, before anything is made). `None` for every other run.
+    pub staged_root: Option<StagedRoot>,
+}
+
+/// A run's root in place of the vault ([`Request::staged_root`]).
+#[derive(Debug, Clone)]
+pub struct StagedRoot {
+    /// The files written there: relative path and bytes.
+    pub files: Vec<(String, Vec<u8>)>,
+    /// The most of what the script leaves there that is read back (the caller's own limits): past
+    /// them nothing is read and nothing comes back ([`RootChanges::over`]).
+    pub caps: writeback::Caps,
+}
+
+impl Request {
+    /// A run whose root is `files` (relative path and bytes) in place of the vault, and nothing
+    /// else: no vault files, folders, secrets, dependencies, arguments or staged skill (ADR
+    /// 2026-12-16, `skill_update`'s `code`). The caller runs it offline, with no approver.
+    pub fn on_staged_root(
+        code: String,
+        files: Vec<(String, Vec<u8>)>,
+        caps: writeback::Caps,
+        timeout: Duration,
+    ) -> Request {
+        Request {
+            code,
+            dependencies: String::new(),
+            files: Vec::new(),
+            staged_skill: Vec::new(),
+            staged_entry: None,
+            skill_view: None,
+            args: Vec::new(),
+            staged_digest: None,
+            grants: Vec::new(),
+            approved_folders: None,
+            approved_sockets: None,
+            allowed: grants::Choices::default(),
+            timeout,
+            secrets: Vec::new(),
+            ignored_vault_lines: Vec::new(),
+            staged_root: Some(StagedRoot { files, caps }),
+        }
+    }
 }
 
 /// Why a run did not happen. The text is what the agent reads, so it says what to do.

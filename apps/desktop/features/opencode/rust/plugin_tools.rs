@@ -51,17 +51,19 @@ fn tool_entry(spec: &CommandSpec, env: &crate::cli::Env) -> Value {
         "name": tool.name,
         "action": OpencodeAdapter.tool_name(&tool),
         "description": mcp::description(spec, env),
-        "input": mcp::input_schema(spec),
+        "input": mcp::input_schema(spec, env),
     })
 }
 
 /// The tools the plugin declares: the chat-bound ones in force (the same feature switches and
 /// gates the MCP server answers `tools/list` with), in registry order.
 pub fn entries(env: &crate::cli::Env) -> Vec<Value> {
-    mcp::chat_bound_tool_specs(env)
-        .into_iter()
-        .map(|spec| tool_entry(spec, env))
-        .collect()
+    crate::cli::registry::one_list(|| {
+        mcp::chat_bound_tool_specs(env)
+            .into_iter()
+            .map(|spec| tool_entry(spec, env))
+            .collect()
+    })
 }
 
 /// The text of `server.js`. `command` is the `writer` launcher and its leading `vault=<root>`
@@ -432,7 +434,7 @@ mod tests {
             assert_eq!(e["description"], mcp::description(spec, &env(data.path())));
             assert_eq!(
                 e["input"],
-                mcp::input_schema(spec),
+                mcp::input_schema(spec, &env(data.path())),
                 "one schema, two routes"
             );
             // the action is the name the MCP route gave the tool: the rules and answers match it

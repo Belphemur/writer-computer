@@ -176,6 +176,9 @@ pub struct Preview {
     /// card says so in one line (`trust::says_data_writes`).
     #[serde(default)]
     pub writes_data: bool,
+    /// An update a script made (`skill_update`'s `code`, ADR 2026-12-16): its source, which the card
+    /// offers behind a disclosure under "Made by a script". `None` for any other card.
+    pub script: Option<String>,
 }
 
 struct Pending {
@@ -638,6 +641,7 @@ mod tests {
             user_written: false,
             writes_data: false,
             run: None,
+            script: None,
         }
     }
 
