@@ -56,10 +56,6 @@ impl<R: Runtime> AppAllow<R> {
 }
 
 impl<R: Runtime> Allowances for AppAllow<R> {
-    fn allowed(&self, key: &str, hash: &str) -> bool {
-        self.store().is_ok_and(|s| s.allowed(key, hash))
-    }
-
     fn allow(&self, grant: &super::run_allow::Grant) -> Result<(), String> {
         self.store()?.allow(grant)
     }

@@ -362,22 +362,46 @@ pub fn write_text(abs: &Path, text: &str) -> Result<(), VaultOpError> {
     write_bytes(abs, text.as_bytes())
 }
 
+fn abs_str(abs: &Path) -> Result<&str, VaultOpError> {
+    abs.to_str()
+        .ok_or_else(|| VaultOpError::Invalid("path is not valid UTF-8".into()))
+}
+
+fn create_parent(abs: &Path) -> Result<(), VaultOpError> {
+    if let Some(dir) = abs.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
 /// [`write_text`] for bytes (an exported image).
 pub fn write_bytes(abs: &Path, bytes: &[u8]) -> Result<(), VaultOpError> {
-    let s = abs
-        .to_str()
-        .ok_or_else(|| VaultOpError::Invalid("path is not valid UTF-8".into()))?;
+    let s = abs_str(abs)?;
     crate::commands::fs::write_bytes_impl(s, bytes)
+        .map(|_| ())
+        .map_err(|e| VaultOpError::Io(e.to_string()))
+}
+
+/// [`write_bytes`] for a caller that confined the path and found no link on the way (the
+/// sandbox's copy-back): a link appearing at the leaf at the last moment is replaced rather than
+/// written through.
+pub fn write_bytes_no_follow(abs: &Path, bytes: &[u8]) -> Result<(), VaultOpError> {
+    let s = abs_str(abs)?;
+    crate::commands::fs::write_bytes_impl_no_follow(s, bytes)
         .map(|_| ())
         .map_err(|e| VaultOpError::Io(e.to_string()))
 }
 
 /// [`write_bytes`] into a folder that is made first when missing.
 pub fn write_bytes_creating(abs: &Path, bytes: &[u8]) -> Result<(), VaultOpError> {
-    if let Some(dir) = abs.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    create_parent(abs)?;
     write_bytes(abs, bytes)
+}
+
+/// [`write_bytes_no_follow`] into a folder that is made first when missing.
+pub fn write_bytes_creating_no_follow(abs: &Path, bytes: &[u8]) -> Result<(), VaultOpError> {
+    create_parent(abs)?;
+    write_bytes_no_follow(abs, bytes)
 }
 
 /// Sets or clears the executable bits of a file (git's `100755` / `100644`); a no-op off Unix.
@@ -604,6 +628,42 @@ mod tests {
         assert!(rel_allowed_nested("P/.agents/notes.md", &agents));
         assert!(rel_allowed_nested("P/skills/.agents", &agents));
         assert!(confine_with_nested(&r, "P/.agents/skills/x/a.md", &agents).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_bytes_no_follow_replaces_a_leaf_link_while_write_bytes_writes_through() {
+        let (_d, r) = root();
+        let outside = TempDir::new().unwrap();
+        let target = outside.path().join("target.md");
+        std::fs::write(&target, "old").unwrap();
+        let link = r.join("a/leaf.md");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        write_bytes(&link, b"through").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "through");
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        write_bytes_no_follow(&link, b"replaced").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "through");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "replaced");
+        assert!(!std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[test]
+    fn write_bytes_creating_no_follow_makes_the_folders() {
+        let (_d, r) = root();
+        let abs = r.join("new/nested/x.md");
+        assert!(!r.join("new").exists());
+        write_bytes_creating_no_follow(&abs, b"x").unwrap();
+        assert!(r.join("new/nested").is_dir());
+        assert_eq!(std::fs::read_to_string(&abs).unwrap(), "x");
     }
 
     #[test]

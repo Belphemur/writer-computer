@@ -1164,6 +1164,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                     dir: dir.as_ref().map(|(_, at)| at.clone()).unwrap_or_default(),
                     changes,
                     start: skill_real.clone(),
+                    identity: skill_identity,
                 });
                 (part, dir, read_only)
             }
@@ -1188,7 +1189,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                 let answer = if !super::skill::still_there(
                     &ctx.vault_root,
                     &part.view,
-                    skill_identity.as_ref(),
+                    part.identity.as_ref(),
                 ) {
                     super::secrets::KeepData::Discarded(super::writeback::SKILL_GONE.into())
                 } else {
@@ -1205,7 +1206,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                         if !super::skill::still_there(
                             &ctx.vault_root,
                             &part.view,
-                            skill_identity.as_ref(),
+                            part.identity.as_ref(),
                         ) =>
                     {
                         super::secrets::KeepData::Discarded(super::writeback::SKILL_GONE.into())
