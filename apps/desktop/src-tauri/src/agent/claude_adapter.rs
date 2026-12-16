@@ -71,9 +71,9 @@ fn launch_label() -> &'static str {
 /// the server in-process on the chat's own stream-json channel (ADR 2026-12-15: `sdkMcpServers` in
 /// `initialize`, its messages as `mcp_message`, `claude_stream`; added to the servers of the user's
 /// own settings, never `--strict-mcp-config`, no config file of the user is touched) and lets a
-/// tool run without a prompt through Writer's `PreToolUse` hook on its tools (an in-process
-/// server; a server process through an `--allowedTools` rule of that same name). The one place of
-/// the app that knows these formats.
+/// tool run without a prompt through Writer's `PreToolUse` hook on its tools, never an
+/// `--allowedTools` rule (it would hold for any server of that name). The one place of the app
+/// that knows these formats.
 impl ToolsAdapter for ClaudeAdapter {
     fn tool_table(&self) -> &'static ToolTable {
         table()

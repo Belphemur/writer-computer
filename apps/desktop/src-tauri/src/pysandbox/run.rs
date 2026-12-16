@@ -858,8 +858,9 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     // `files=`: validated whatever the layer; the paths a run on the fallback reads, and what an
     // approval of the files is tied to (`staged_digest`)
     // the skills a link reaches, protected by their real path too: looked for once, for every step
-    // of this run (a vault whose projects cannot be listed refuses the run)
-    let linked = super::skill::LinkedSkills::of(&ctx.vault_root).map_err(Error::BadFile)?;
+    // of this run (a vault past the project walk's bounds refuses every run, before anything runs)
+    let linked = super::skill::LinkedSkills::of(&ctx.vault_root)
+        .map_err(|e| Error::BadFile(super::skill::run_refused(&e)))?;
     let file_mounts = stage::mounts_in(&ctx.vault_root, &req.files, &linked)?;
     // what the run sees of the vault: all of it where there is a layer, else the named paths
     // (read-only mounts, ADR 2026-12-10, 3b: no file or size limit)
@@ -1186,11 +1187,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             if let Some(part) = skill_part.as_mut().filter(|p| !p.changes.apply.is_empty()) {
                 let paths: Vec<String> =
                     part.changes.apply.iter().map(|(p, _)| p.clone()).collect();
-                let answer = if !super::skill::still_there(
-                    &ctx.vault_root,
-                    &part.view,
-                    part.identity.as_ref(),
-                ) {
+                let answer = if !part.running().still_there(&ctx.vault_root) {
                     super::secrets::KeepData::Discarded(super::writeback::SKILL_GONE.into())
                 } else {
                     let changes = super::skill::data_changes(part);
@@ -1203,11 +1200,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                 // open, its data changes go nowhere
                 let answer = match answer {
                     super::secrets::KeepData::Kept
-                        if !super::skill::still_there(
-                            &ctx.vault_root,
-                            &part.view,
-                            part.identity.as_ref(),
-                        ) =>
+                        if !part.running().still_there(&ctx.vault_root) =>
                     {
                         super::secrets::KeepData::Discarded(super::writeback::SKILL_GONE.into())
                     }

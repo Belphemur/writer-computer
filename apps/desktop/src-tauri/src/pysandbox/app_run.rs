@@ -29,13 +29,12 @@ pub fn worst_case(timeout: std::time::Duration, has_dependencies: bool) -> std::
     timeout + install
 }
 
-/// Does `code` carry PEP 723 inline requirements an install would fetch (`deps::merge`)? An
-/// inline block that cannot be read counts as dependencies: the caller only reserves more time.
-pub fn may_install(code: &str) -> bool {
-    match super::deps::merge(code, "") {
-        Ok(deps) => !deps.is_empty(),
-        Err(_) => true,
-    }
+/// Would this run install anything: `dependencies` (a `run_python` call's argument, empty for a
+/// skill run) or PEP 723 inline requirements in `code`, merged as the run merges them
+/// (`deps::merge`)? The one rule for every route. What cannot be read installs nothing: the run
+/// fails on it before any install.
+pub fn may_install(code: &str, dependencies: &str) -> bool {
+    super::deps::merge(code, dependencies).is_ok_and(|deps| !deps.is_empty())
 }
 
 /// Why a run cannot have the network, or `None` when it can: not while the person has not turned

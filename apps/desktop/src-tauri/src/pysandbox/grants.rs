@@ -943,6 +943,9 @@ pub struct Resolver {
     /// The user's choices (folded): folders written, folders with sockets, beyond the table.
     writable: Vec<Vec<String>>,
     sockets: Vec<Vec<String>>,
+    /// The skills a link reaches in the vault (`skill::LinkedSkills`), looked for at most once per
+    /// resolver, by the first vault line that needs them, whatever the number of lines.
+    linked: std::cell::OnceCell<Result<super::skill::LinkedSkills, String>>,
 }
 
 impl Resolver {
@@ -973,6 +976,7 @@ impl Resolver {
             vault_path,
             writable: chosen(&choices.writable),
             sockets: chosen(&choices.sockets),
+            linked: std::cell::OnceCell::new(),
         })
     }
 
@@ -1127,7 +1131,12 @@ impl Resolver {
             crate::vault_ops::confine_with_nested(&self.vault_path, rel, &VAULT_PROTECTED)
                 .map_err(|e| format!("{rel}: {e}"))?;
         // a skill under its real path (a linked skills folder) is as protected as `.agents/skills`
-        if super::skill::LinkedSkills::of(&self.vault_path)?.hides(rel) {
+        let linked = self
+            .linked
+            .get_or_init(|| super::skill::LinkedSkills::of(&self.vault_path))
+            .as_ref()
+            .map_err(|e| super::skill::run_refused(e))?;
+        if linked.hides(rel) {
             return Err(format!(
                 "{rel} is protected, hidden or secret-named: a script never writes there"
             ));

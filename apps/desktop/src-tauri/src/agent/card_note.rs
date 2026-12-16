@@ -51,9 +51,10 @@ pub enum CardNote {
         folders: Vec<String>,
     },
     /// "Keep these changes?" of a skill run's data (`kept`: the user said yes). A call that waits
-    /// on it hears the yes as its approval; as a note (nobody waited) it reports the user's
-    /// choice, leaves whether they were applied to the run's own report, and never asks the agent
-    /// to call again.
+    /// on it hears the yes as its approval; as a note (nobody waited any more) it reports only the
+    /// user's choice: a yes recorded as the wait ended may or may not have been applied, and the
+    /// agent may never get the run's result, so it says to check the files. It never asks the
+    /// agent to call again.
     Keep { name: String, kept: bool },
     /// The call that asked for a run ended after the user approved it (its caller went away; a
     /// running sandbox cannot be stopped): the run may have gone on and its output was lost.
@@ -177,7 +178,7 @@ impl CardNote {
                 )
             }
             CardNote::Keep { name, kept: true } => format!(
-                "The user chose to keep the data changes of `{name}`; the run's report says whether they were applied. Don't run it again for that."
+                "The user chose to keep the data changes of `{name}` after its call stopped waiting; check the files (or the Changes card) before relying on them. Don't run it again for that."
             ),
             CardNote::Keep { name, kept: false } => format!(
                 "The user chose not to keep the data changes of `{name}`; don't run it again for that."
@@ -205,8 +206,9 @@ mod tests {
         .text()
     }
 
-    /// The keep card's note reports the user's choice without asking the agent to call again; a
-    /// yes to a waiting call is its approval.
+    /// The keep card's note reports the user's choice without asking the agent to call again, and
+    /// never points at a run result the agent may not get: after a yes it says to check the files.
+    /// A yes to a waiting call is its approval.
     #[test]
     fn a_keep_answer_heard_as_a_note_says_what_the_user_chose() {
         let note = |kept| CardNote::Keep {
@@ -214,7 +216,8 @@ mod tests {
             kept,
         };
         assert!(note(true).text()
-            == "The user chose to keep the data changes of `tables`; the run's report says whether they were applied. Don't run it again for that.");
+            == "The user chose to keep the data changes of `tables` after its call stopped waiting; check the files (or the Changes card) before relying on them. Don't run it again for that.");
+        assert!(!note(true).text().contains("report"));
         assert!(note(false).text()
             == "The user chose not to keep the data changes of `tables`; don't run it again for that.");
         for kept in [true, false] {
