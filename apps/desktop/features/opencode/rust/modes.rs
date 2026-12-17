@@ -63,8 +63,8 @@ pub type Disabled = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 /// - the table's `read` and `search` tools, and its `fetch` tools (web fetch and search);
 /// - the table's question tool (`Role::Question`) and its launch tool (`Role::Launch`: a
 ///   sub-agent is held to Plan as well, it inherits these rules and is given them again);
-/// - Writer's own MCP tools whose class in `writer-mcp.json` is `read` or `search` and that the
-///   registry does not mark as writing (both must say read), and the reads the app approves itself
+/// - Writer's own MCP tools whose kind in the registry (`CommandSpec::row`) is `read` or `search`
+///   and that the registry does not mark as writing (both must say read), and the reads the app approves itself
 ///   (`approves_in_app`: `run_python`, whose online calls are the app's card), spelled with the
 ///   table's MCP prefix (`is_plan_tool`).
 ///

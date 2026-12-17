@@ -3,7 +3,7 @@
 //! files (atomic write), never through the index, never into `.obsidian`.
 
 use super::args::Args;
-use super::registry::CommandSpec;
+use super::registry::{self, CommandSpec};
 use super::{CliError, Ctx, Target};
 use crate::index::frontmatter;
 use crate::index::markdown;
@@ -37,14 +37,8 @@ fn ignored_ui_flags(ctx: &Ctx, args: &Args) {
 pub fn create(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliError> {
     ignored_ui_flags(ctx, args);
     let overwrite = args.flag("overwrite");
-    let with_md = |s: &str| {
-        let l = s.to_ascii_lowercase();
-        if l.ends_with(".md") || l.ends_with(".markdown") {
-            s.to_string()
-        } else {
-            format!("{s}.md")
-        }
-    };
+    // the path the row links is this one (`ParamSpec::suffixes` of `create`'s `path`)
+    let with_md = |s: &str| registry::with_suffix(s, registry::NOTE_SUFFIXES);
     let (input, explicit) = match (args.get("path"), args.get("name")) {
         (Some(_), Some(_)) => {
             return Err(CliError::Usage(

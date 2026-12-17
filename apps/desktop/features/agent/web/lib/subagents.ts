@@ -17,14 +17,15 @@ import {
   isHandback,
   readsFile,
   toolKind,
-  toolLabel,
   toolRole,
   primaryArg,
   asRecord,
   firstLine,
+  overChars,
   truncate,
 } from "./tool-kinds";
 import type { Block, Chat, SubagentMeta, SubagentResume, ToolBlock, Turn } from "./transcript";
+import { rowLabel, writerCallOf } from "./writer-call";
 
 /** A launch call: the tool that starts a sub-agent (`Agent`, `Task`), or one that resumes an ended
  *  one (`SendMessage`, role `resume`), by the tools registry. */
@@ -125,7 +126,8 @@ export function subagentCounts(blocks: readonly Block[]): SubagentCounts {
   const read = new Set<string>();
   for (const t of tools) {
     if (!readsFile(t)) continue;
-    const rec = asRecord(t.input);
+    // a Writer read by either route names its file in its arguments
+    const rec = writerCallOf(t)?.args ?? asRecord(t.input);
     const path = rec?.file_path ?? rec?.path;
     read.add(typeof path === "string" ? path : t.id);
   }
@@ -166,25 +168,16 @@ export function subagentTask(run: SubagentSegmentData): string {
  *  (code points, `Array.from`), so a cut never splits an emoji. */
 export const MAX_SUBAGENT_SUMMARY_CHARS = 16 * 1024;
 
-/** The characters of a report past the cap, or null when it fits (a string no longer than the cap
- *  in UTF-16 units fits without counting). The one measure of [`keptReport`] and [`reportCut`]. */
-const overCap = (report: string): string[] | null => {
-  if (report.length <= MAX_SUBAGENT_SUMMARY_CHARS) return null;
-  const chars = Array.from(report);
-  return chars.length > MAX_SUBAGENT_SUMMARY_CHARS ? chars : null;
-};
-
 /** A report as a run keeps it: whole up to [`MAX_SUBAGENT_SUMMARY_CHARS`] characters; a longer
  *  one cut there and ended with "…", so a cut report is one character longer than any whole one
  *  ([`reportCut`]). */
-export function keptReport(report: string): string {
-  const chars = overCap(report);
-  return chars ? `${chars.slice(0, MAX_SUBAGENT_SUMMARY_CHARS).join("")}…` : report;
-}
+export const keptReport = (report: string): string =>
+  truncate(report, MAX_SUBAGENT_SUMMARY_CHARS, MAX_SUBAGENT_SUMMARY_CHARS);
 
-/** Whether a kept report was cut ([`keptReport`]): it is over the cap, by the same measure. */
+/** Whether a kept report was cut ([`keptReport`]): it is over the cap, by the cut's own measure
+ *  (`overChars`). */
 export const reportCut = (report: string | undefined): boolean =>
-  report !== undefined && overCap(report) !== null;
+  report !== undefined && overChars(report, MAX_SUBAGENT_SUMMARY_CHARS) !== null;
 
 /** The cut mark's words, from the cap. */
 export const REPORT_CUT_TEXT = `Report cut at ${MAX_SUBAGENT_SUMMARY_CHARS / 1024} KiB`;
@@ -210,7 +203,7 @@ export function subagentSummary(run: SubagentSegmentData): string {
 export function subagentActivity(run: SubagentSegmentData): string {
   const last = run.children[run.children.length - 1];
   if (!last) return "";
-  if (last.kind === "tool") return toolLabel(last, last.input, last.status === "running");
+  if (last.kind === "tool") return rowLabel(last, last.status === "running");
   if (last.kind === "thinking") return "Thinking…";
   if (last.kind === "text") return truncate(firstLine(last.text), 120);
   return "";

@@ -3,7 +3,7 @@
 // under the call's row, so it names no feature that provides one (docs/consolidation.md: registry
 // over per-case branches). Skills contributes the cards of `skill_create`, `skill_update` and
 // `skill_run`; the entries go away with the feature, and the row is then the generic one.
-import type { ComponentType } from "react";
+import { useSyncExternalStore, type ComponentType } from "react";
 import { OwnedRegistry } from "@/lib/owned-registry";
 
 export interface ToolCardProps {
@@ -56,11 +56,42 @@ export interface AgentToolCardContribution {
    *  Declared here, by the card that answers, because it is the one that knows which commands
    *  can carry it; a command no card names never gets a card from its output. */
   resultCommands?: readonly string[];
+  /** The marker line this feature's results end with (protocol, not content): the agent pane's
+   *  Writer row takes it out of the shown text and puts its facts in the row's footer. */
+  resultMarker?: ResultMarker;
+}
+
+/** One marker line of a tool result (ADR 2026-12-16), read by the feature that writes it. */
+export interface ResultMarker {
+  /** The index of the marker line in `lines` by the feature's own position rule (the skills
+   *  marker: the last marker line, when it reads), `-1` when there is none. Never every line that
+   *  starts like one: a script may print such a line and it stays. */
+  lineOf: (lines: readonly string[]) => number;
+  /** What the line adds to the row's footer: short facts, as label and value. */
+  facts: (line: string) => readonly MarkerFact[];
+}
+
+export interface MarkerFact {
+  label: string;
+  value: string;
 }
 
 export type OwnedAgentToolCard = AgentToolCardContribution & { owner: string };
 
 export const agentToolCardContributions = new OwnedRegistry<OwnedAgentToolCard>();
+
+// how many times the cards changed (a feature switched on or off): what a cache of something read
+// from them keys on, so a switch is never answered from before it
+let version = 0;
+agentToolCardContributions.subscribe(() => version++);
+export const agentToolCardsVersion = (): number => version;
+const subscribeCards = (listener: () => void) => agentToolCardContributions.subscribe(listener);
+
+/** `agentToolCardsVersion` for a component: it renders again when a feature's cards change,
+ *  so what it read from them (a result's marker, a row's card) is read again. */
+export function useAgentToolCardsVersion(): number {
+  return useSyncExternalStore(subscribeCards, agentToolCardsVersion);
+}
 
 const contributionFor = (command: string): OwnedAgentToolCard | undefined =>
   agentToolCardContributions.list().find((c) => c.commands.includes(command));
@@ -110,3 +141,11 @@ function resolved(command: string, c: AgentToolCardContribution): ResolvedToolCa
     waitingLabel: c.waitingLabel ?? "Waiting for you",
   };
 }
+
+/** The markers of the features that are on whose results `command` is: a card's own `commands`
+ *  only. A command a card merely names in `resultCommands` (`run_python`) runs a script, which can
+ *  print any line: its row shows its whole output and no footer, so no script can forge one. */
+export const resultMarkers = (command: string): ResultMarker[] =>
+  agentToolCardContributions
+    .list()
+    .flatMap((c) => (c.resultMarker && c.commands.includes(command) ? [c.resultMarker] : []));

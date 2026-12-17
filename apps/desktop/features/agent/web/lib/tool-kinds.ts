@@ -5,7 +5,7 @@
  * `SPECs/opencode-backend-spec.md` A11) that the Rust side reads too: this file spells no tool name.
  */
 import claudeTable from "@shared/agent-tools/claude.json";
-import writerMcp from "@shared/agent-tools/writer-mcp.json";
+import writerCommands from "@shared/agent-tools/writer-commands.json";
 import { agentBackendContributions } from "@/lib/features/agent-backends";
 import { roleLabelOf } from "./agent-roles";
 import type { PermissionPersist, PermissionSuggestion } from "./events";
@@ -107,19 +107,93 @@ function specOf(row: TableRow, fallback: TableRow): ToolSpec {
   };
 }
 
-/** The tools of a table by name, and the classes of Writer's own MCP tools. */
+// ---------------------------------------------------------------------------------------------
+// Writer's own commands: one table generated from the Rust command registry
+// (`shared/agent-tools/writer-commands.json`, `src-tauri/src/cli/writer_commands.rs`), the same for
+// every backend and route. Nothing here names a command.
+
+/** How a parameter's value reads in a Writer row (the registry's `ParamSpec::show`). */
+export type WriterShow =
+  | "text"
+  | "path"
+  | "note"
+  | "query"
+  | "code"
+  | "json"
+  | "list"
+  | "secret-name";
+
+export type WriterParam = {
+  name: string;
+  show: WriterShow;
+  /** For `code`: the extension the code view colours it as (`py`). */
+  extension?: string;
+  /** Plumbing (a session or call id): never shown. */
+  hidden?: boolean;
+  /** The file the command opens is the value with the first of these when it ends with none
+   *  (`ParamSpec::suffixes`): what a link opens (`withSuffix`). */
+  suffixes?: string[];
+};
+
+/** One command as the registry describes its call (`CommandSpec::row`). */
+export type WriterCommandSpec = {
+  /** The command's name (`property:set`). */
+  name: string;
+  /** Its tool name when it is served as a tool (`property_set`). */
+  tool?: string;
+  kind: ToolKind;
+  past: string;
+  present: string;
+  noun: [singular: string, plural: string];
+  /** The parameters whose values complete the title, in order. */
+  title: string[];
+  /** The result is a run's report (`run-report.ts`). */
+  report?: boolean;
+  readsFile?: boolean;
+  /** How the generic permission card speaks of the tool (`RowFacts::card`). */
+  card: ToolKind;
+  /** With `flag` given the call writes nothing: the title's words then (`Row::previews`). */
+  preview?: { flag: string; past: string; present: string };
+  params: WriterParam[];
+  flags: string[];
+};
+
+type WriterTable = {
+  server: string;
+  /** The keys the permission card takes a Writer tool's argument from, by its card kind. */
+  cardArgs: Partial<Record<ToolKind, string[]>>;
+  commands: Record<string, Omit<WriterCommandSpec, "name">>;
+};
+
+const WRITER = writerCommands as unknown as WriterTable;
+
+const WRITER_SPECS = new Map<string, WriterCommandSpec>(
+  Object.entries(WRITER.commands).map(([name, c]) => [name, { ...c, name }]),
+);
+const WRITER_BY_TOOL = new Map<string, WriterCommandSpec>(
+  [...WRITER_SPECS.values()].flatMap((c) => (c.tool ? [[c.tool, c] as const] : [])),
+);
+
+/** A command of Writer's registry by its name, `undefined` for a name it does not have. */
+export const writerCommandSpec = (command: string): WriterCommandSpec | undefined =>
+  WRITER_SPECS.get(command);
+
+/** A Writer command's words as a tool row's spec (label, group count, icon). */
+const specOfCommand = (c: WriterCommandSpec): ToolSpec => ({
+  kind: c.kind,
+  past: c.past,
+  present: c.present,
+  primary: c.title,
+  noun: c.noun,
+  ...(c.readsFile ? { readsFile: true } : {}),
+});
+
+/** The tools of a table by name, and the prefix it gives Writer's own tools. */
 export function buildSpecs(table: ToolTable) {
   const specs = new Map<string, ToolSpec>(
     table.tools.map((row) => [row.name ?? "", specOf(row, table.fallback)]),
   );
-  const mcp = table.mcp && {
-    prefix: mcpPrefix(table.mcp, writerMcp.server),
-    // what each command is does not depend on the backend: one shared file
-    classes: (writerMcp.classes as unknown as (TableRow & { match: string })[]).map((c) => ({
-      match: new RegExp(c.match),
-      spec: specOf(c, table.fallback),
-    })),
-  };
+  const mcp = table.mcp && { prefix: mcpPrefix(table.mcp, WRITER.server) };
   return { specs, mcp, fallback: specOf(table.fallback, table.fallback), table };
 }
 
@@ -146,57 +220,64 @@ function tables(): Specs[] {
 
 /** A tool by its name, or a call or request of it that may be marked as another server's
  *  (`foreign`, set by the app for a tool named like Writer's that Writer did not list to the
- *  chat's process, ADR 2026-12-15): such a call is never one of Writer's. */
-export type ToolRef = string | { tool: string; foreign?: boolean };
+ *  chat's process, ADR 2026-12-15): such a call is never one of Writer's. A shell call the backend
+ *  read as a Writer command carries it (`writerCommand`, `agent/shell_writer.rs`). */
+export type ToolRef =
+  | string
+  | { tool: string; foreign?: boolean; writerCommand?: { command: string } };
 
 const refOf = (ref: ToolRef): { tool: string; foreign: boolean } =>
   typeof ref === "string"
     ? { tool: ref, foreign: false }
     : { tool: ref.tool, foreign: !!ref.foreign };
 
-/** The command of Writer's own MCP server a tool call is (`skill_create` for Claude's
- *  `mcp__writer__skill_create` and OpenCode's `writer_skill_create`), from each table's
- *  `mcp.serverPrefix`; `undefined` for any other tool, and for one marked as another server's. */
-export function writerCommandOf(ref: ToolRef): string | undefined {
+/** The Writer command a tool of Writer's server is, from each table's `mcp.serverPrefix` and the
+ *  registry's tool names; `undefined` for any other tool, a name the registry does not serve, and
+ *  a call marked as another server's. */
+function writerToolSpec(ref: ToolRef): WriterCommandSpec | undefined {
   const { tool, foreign } = refOf(ref);
   if (foreign) return undefined;
   for (const t of tables()) {
     const prefix = t.mcp?.prefix;
-    if (prefix && tool.startsWith(prefix) && tool.length > prefix.length) {
-      return tool.slice(prefix.length);
+    if (prefix && tool.startsWith(prefix)) {
+      const hit = WRITER_BY_TOOL.get(tool.slice(prefix.length));
+      if (hit) return hit;
     }
   }
   return undefined;
 }
 
-/** The spec of a Writer MCP tool by its command; undefined for the others. */
-function mcpToolSpec(table: Specs, tool: string): ToolSpec | undefined {
-  const mcp = table.mcp;
-  if (!mcp?.prefix || !tool.startsWith(mcp.prefix)) return undefined;
-  const command = tool.slice(mcp.prefix.length);
-  return mcp.classes.find((c) => c.match.test(command))?.spec;
-}
+/** The command of Writer's own MCP server a tool call is (`skill_create` for Claude's
+ *  `mcp__writer__skill_create` and OpenCode's `writer_skill_create`, `property:set` for
+ *  `..._property_set`); `undefined` for any other tool. */
+export const writerCommandOf = (ref: ToolRef): string | undefined => writerToolSpec(ref)?.name;
 
-/** The kind of a command of Writer's registry, by the shared classes (`writer-mcp.json`), whatever
- *  route the call took; `other` for a command no class names. */
-export function writerCommandKind(command: string): ToolKind {
-  for (const t of tables()) {
-    const hit = t.mcp?.classes.find((c) => c.match.test(command));
-    if (hit) return hit.spec.kind;
-  }
-  return "other";
+/** The Writer command a call is by either route: its tool name, or the shell command the backend
+ *  read (`writerCommand`). */
+export function writerSpecOf(ref: ToolRef): WriterCommandSpec | undefined {
+  const viaShell = typeof ref === "string" ? undefined : ref.writerCommand?.command;
+  return viaShell !== undefined ? writerCommandSpec(viaShell) : writerToolSpec(ref);
 }
 
 export const toolSpec = (ref: ToolRef): ToolSpec => {
   const { tool, foreign } = refOf(ref);
   for (const t of tables()) {
-    const spec = t.specs.get(tool) ?? (foreign ? undefined : mcpToolSpec(t, tool));
+    const spec = t.specs.get(tool);
     if (spec) return spec;
   }
-  return TABLE.fallback;
+  const writer = foreign ? undefined : writerToolSpec(ref);
+  return writer ? specOfCommand(writer) : TABLE.fallback;
 };
-export const toolKind = (ref: ToolRef): ToolKind => toolSpec(ref).kind;
-export const readsFile = (ref: ToolRef): boolean => toolSpec(ref).readsFile === true;
+
+/** What a row reads as: the Writer command a call is by either route, else its tool. The kind
+ *  of its icon and the noun its group counts. */
+export function rowSpec(ref: ToolRef): ToolSpec {
+  const writer = writerSpecOf(ref);
+  return writer ? specOfCommand(writer) : toolSpec(ref);
+}
+/** What a call is, the same by either route (a Writer command by its tool or by the shell). */
+export const toolKind = (ref: ToolRef): ToolKind => rowSpec(ref).kind;
+export const readsFile = (ref: ToolRef): boolean => rowSpec(ref).readsFile === true;
 /** The role of a tool, when it has one (`shell`, `create`, `launch` ...). */
 export const toolRole = (ref: ToolRef): ToolRole | undefined => toolSpec(ref).role;
 /** A sub-agent's hand-back of its report (role `handback`). */
@@ -225,23 +306,39 @@ export function asRecord(input: unknown): Record<string, unknown> | null {
   return null;
 }
 
-/** The one-line argument shown next to the verb: the command, path, pattern or URL. */
-export function primaryArg(ref: ToolRef, input: unknown): string {
+/** The first of `keys` holding text in `input`, on one line. */
+function firstOf(keys: readonly string[], input: unknown): string {
   const rec = asRecord(input);
   if (!rec) return typeof input === "string" ? firstLine(input) : "";
-  for (const key of toolSpec(ref).primary) {
+  for (const key of keys) {
     const v = rec[key];
     if (typeof v === "string" && v) return firstLine(v);
   }
   return "";
 }
 
+/** The one-line argument shown next to the verb: the command, path, pattern or URL. */
+export const primaryArg = (ref: ToolRef, input: unknown): string =>
+  firstOf(toolSpec(ref).primary, input);
+
 export function firstLine(text: string): string {
   return text.split("\n", 1)[0]!.trim();
 }
 
-export function truncate(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+/** The code points of `text` when it has more than `max` of them, else `null` (a text no longer
+ *  than `max` UTF-16 units is not counted). The one measure of every cut. */
+export function overChars(text: string, max: number): string[] | null {
+  if (text.length <= max) return null;
+  const chars = Array.from(text);
+  return chars.length > max ? chars : null;
+}
+
+/** `text` whole when it has at most `max` code points, else its first `keep` and "…" (by default
+ *  `max - 1`, so the cut fits in `max`). By code points, so a cut never splits an emoji: the one
+ *  cut of a label, a note's Writer argument and a sub-agent's report. */
+export function truncate(text: string, max: number, keep = max - 1): string {
+  const chars = overChars(text, max);
+  return chars ? `${chars.slice(0, keep).join("")}…` : text;
 }
 
 /** Last path segment, for tidy labels; the full path stays in the expanded input. */
@@ -264,12 +361,25 @@ export function toolLabel(ref: ToolRef, input: unknown, running: boolean): strin
   return shown ? `${verb} ${truncate(shown, 80)}` : `${verb} ${tool}`;
 }
 
-/** "Ran 3 commands", "Read 2 notes", "Used 4 tools" for one run of consecutive tool calls. */
+/** "Ran 3 commands", "Read 2 notes", "Used 4 tools" for one run of consecutive tool calls; a run
+ *  with Writer's own calls counts each noun the registry gives ("3 skill runs, 2 searches"), since
+ *  a Writer command's words already name what it acted on ("Ran skill"). */
 export function groupTitle(tools: readonly ToolRef[], running: boolean): string {
   if (tools.length === 0) return running ? "Working" : "Thought";
-  const kinds = new Set(tools.map((t) => toolSpec(t).noun[0]));
-  const specs = tools.map(toolSpec);
+  const specs = tools.map(rowSpec);
+  const kinds = new Set(specs.map((s) => s.noun[0]));
   const first = specs[0]!;
+  if (tools.some((t) => writerSpecOf(t))) {
+    const counts = new Map<string, { n: number; noun: [string, string] }>();
+    for (const s of specs) {
+      const c = counts.get(s.noun[0]) ?? { n: 0, noun: s.noun };
+      c.n += 1;
+      counts.set(s.noun[0], c);
+    }
+    return [...counts.values()]
+      .map((c) => `${c.n} ${c.n === 1 ? c.noun[0] : c.noun[1]}`)
+      .join(", ");
+  }
   if (kinds.size === 1) {
     const [one, many] = first.noun;
     const n = tools.length;
@@ -367,12 +477,23 @@ export function alwaysChoice(
 }
 
 /** "The agent wants to run Bash: ls" for the card body (spec 6.2). */
+/** How the permission card speaks of a request: its kind (the summary's verb, the "Type:" line,
+ *  whether it previews an edit) and its argument. A Writer tool by the registry's card facts
+ *  (`card`, `cardArgs`), so it reads as before the registry described its rows (ADR 2026-12-16:
+ *  cards unchanged); any other tool by its table. The one reading of both. */
+export function permissionKind(req: PermissionView): { kind: ToolKind; arg: string } {
+  const writer = writerToolSpec(req);
+  if (!writer) return { kind: toolKind(req), arg: primaryArg(req, req.input) };
+  const keys = WRITER.cardArgs[writer.card] ?? TABLE.fallback.primary;
+  return { kind: writer.card, arg: firstOf(keys, req.input) };
+}
+
 export function permissionSummary(req: PermissionView): string {
   const name = req.displayName ?? req.tool;
-  const arg = primaryArg(req, req.input);
+  const { kind, arg } = permissionKind(req);
   // a sub-agent's request names its role ("Worker wants to edit ...")
   const who = req.by ? roleLabelOf(req.by) : "The agent";
-  switch (toolKind(req)) {
+  switch (kind) {
     case "execute":
       return `${who} wants to run ${name}${arg ? `: ${truncate(arg, 140)}` : ""}`;
     case "edit": {

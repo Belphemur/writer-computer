@@ -1,16 +1,15 @@
 // ADR 2026-12-02 (D3): a bare `writer <command> key=value` call in the agent's shell is the call of a
 // Writer tool by the fallback route. Rust reads the command text and the tool event carries it
-// (`writerCommand`); the row only renders it ("Writer (via shell)", the kind the shared table gives
-// the command, the cards the command opens under its row). There is no command parser here.
+// (`writerCommand`); the row only renders it (the Writer row of ADR 2026-12-16, the cards the
+// command opens under its row). There is no command parser here.
 // @vitest-environment jsdom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { agentToolCardContributions } from "@/lib/features/agent-tool-cards";
 import { ChatIdContext } from "@features/agent/web/lib/chat-id-context";
 import { ToolRow } from "@features/agent/web/components/tool-row";
-import { viaShellLabel } from "@features/agent/web/lib/shell-writer";
-import { writerCommandKind } from "@features/agent/web/lib/tool-kinds";
+import { rowSpec } from "@features/agent/web/lib/tool-kinds";
 import { appendUserTurn, createChat, reduceEvents } from "@features/agent/web/lib/reduce";
 import type { ToolBlock } from "@features/agent/web/lib/transcript";
 import type { AgentEvent, WriterShellCall } from "@features/agent/web/lib/events";
@@ -24,23 +23,12 @@ const call = (
 ): WriterShellCall => ({ command, input, streamed });
 
 describe("what the web side makes of a command Rust classified", () => {
-  it("labels the row with the command and its short arguments, never a script", () => {
-    expect(viaShellLabel(call("run_python", { code: "print(1)" }, ["code"]), false)).toBe(
-      "Writer (via shell): run_python",
-    );
-    expect(viaShellLabel(call("read", { file: "Plan" }), true)).toBe(
-      "Writer (via shell): read file=Plan…",
-    );
-    // a flag shows by name, a long value or a multi-line one not at all
-    expect(viaShellLabel(call("search", { query: "x", score: "true", note: "a\nb" }), false)).toBe(
-      "Writer (via shell): search query=x score",
-    );
-  });
-
-  it("takes the kind of the command from the shared table, whatever route the call took", () => {
-    expect(writerCommandKind("run_python")).toBe("execute");
-    expect(writerCommandKind("search")).toBe("search");
-    expect(writerCommandKind("skill_run")).toBe("other");
+  it("takes the kind of the command from the registry's table, whatever route the call took", () => {
+    const viaShell = (command: string) => ({ tool: "Bash", writerCommand: call(command) });
+    expect(rowSpec(viaShell("run_python")).kind).toBe("execute");
+    expect(rowSpec(viaShell("search")).kind).toBe("search");
+    expect(rowSpec(viaShell("skill_run")).kind).toBe("execute");
+    expect(rowSpec({ tool: "Bash" }).kind).toBe("execute");
   });
 
   it("the reducer keeps what the event carries and invents nothing", () => {
@@ -75,7 +63,10 @@ describe("what the web side makes of a command Rust classified", () => {
 
 describe("the row of a shell call that runs a Writer command", () => {
   const seen: { command: string; input: unknown; chatId: string | null }[] = [];
+  const roots: Root[] = [];
   afterEach(() => {
+    // a mounted row hears the cards change (`useAgentToolCardsVersion`): unmount it first
+    for (const r of roots.splice(0)) act(() => r.unmount());
     agentToolCardContributions.remove("test.card");
     seen.length = 0;
   });
@@ -111,8 +102,10 @@ describe("the row of a shell call that runs a Writer command", () => {
       },
     });
     const host = document.createElement("div");
+    const root = createRoot(host);
+    roots.push(root);
     act(() =>
-      createRoot(host).render(
+      root.render(
         <ChatIdContext.Provider value="chat-3">
           <ToolRow block={b} />
         </ChatIdContext.Provider>,
@@ -121,14 +114,14 @@ describe("the row of a shell call that runs a Writer command", () => {
     return host;
   }
 
-  it("is a Writer (via shell) row with the command's card under it", () => {
+  it("is the command's Writer row with its card under it", () => {
     const host = render(
       block(
         "writer skill_run skill=demo script=run.py",
         call("skill_run", { skill: "demo", script: "run.py" }),
       ),
     );
-    expect(host.textContent).toContain("Writer (via shell): skill_run skill=demo script=run.py");
+    expect(host.textContent).toContain("Ran skill demo · run.py");
     expect(host.querySelector("[data-test-card]")?.textContent).toBe("waiting for the user");
     // the card is told the command, its arguments as the tool takes them and the chat
     expect(seen).toEqual([
@@ -139,7 +132,7 @@ describe("the row of a shell call that runs a Writer command", () => {
   it("is the plain shell row when Rust classified no Writer command, whatever the text says", () => {
     // the compound command contains a `writer` call, but it is not one: no row, no card
     const host = render(block("writer skill_run skill=demo && rm -rf notes"));
-    expect(host.textContent).not.toContain("via shell");
+    expect(host.textContent).not.toContain("Ran skill");
     expect(host.querySelector("[data-test-card]")).toBeNull();
     expect(seen).toEqual([]);
   });

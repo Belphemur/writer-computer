@@ -1969,6 +1969,7 @@ fn segment_part(
             spans: seg.spans[p + 1..].to_vec(),
             word_live: seg.word_live[p + 1..].to_vec(),
             redirects: Vec::new(),
+            rewritten: seg.rewritten,
         };
         return match segment_part(&rest, whole, ctx, cwd, depth, feeds) {
             Part::Python { .. } | Part::Skill { .. } => Part::Deny(Unreadable::Compound.python()),

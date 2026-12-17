@@ -1,0 +1,287 @@
+{
+  "_comment": "A run's result text (src-tauri/src/pysandbox/run.rs, Report::render) and how the agent pane reads it into sections (features/agent/web/lib/run-report.ts). A case with `report` is rendered by the Rust test and must give `text`; every case's `text` is read by the web test and must give `parsed` (null: not read as a run, shown as plain output). Bodies are without their final newline; `extra` is what follows the status when the run printed nothing. The pane has no \"Vault changes\" section: a script can print the renderer's `--- vault writes ---` block line for line and no app-held fact reaches the row to tell it from the real one, so that block stays the text of the section it follows (stdout, stderr or the no-output lines). Known limit: a `--- stderr ---` header a script printed once, with no real stderr after it, is the same text the renderer writes for a real one, so it reads as that section (it relabels the script's own text, it claims nothing about the app); a header printed twice is plain output.",
+  "cases": [
+    {
+      "name": "a run that printed",
+      "report": {
+        "exit": 0,
+        "durationMs": 900,
+        "stdout": "hello\n"
+      },
+      "text": "exit 0 (0.9 s)\n--- stdout ---\nhello\n",
+      "parsed": {
+        "status": "exit 0",
+        "ok": true,
+        "time": "0.9 s",
+        "installed": null,
+        "output": "hello",
+        "errors": null,
+        "extra": null
+      }
+    },
+    {
+      "name": "a failed run with output and errors",
+      "report": {
+        "exit": 1,
+        "durationMs": 1240,
+        "stdout": "starting\n",
+        "stderr": "Traceback (most recent call last):\nValueError: bad"
+      },
+      "text": "exit 1 (1.2 s)\n--- stdout ---\nstarting\n--- stderr ---\nTraceback (most recent call last):\nValueError: bad\n",
+      "parsed": {
+        "status": "exit 1",
+        "ok": false,
+        "time": "1.2 s",
+        "installed": null,
+        "output": "starting",
+        "errors": "Traceback (most recent call last):\nValueError: bad",
+        "extra": null
+      }
+    },
+    {
+      "name": "a run that timed out",
+      "report": {
+        "timedOut": true,
+        "timeoutS": 30,
+        "durationMs": 30000,
+        "stdout": "partial\n"
+      },
+      "text": "timed out after 30 s and was stopped (30.0 s)\n--- stdout ---\npartial\n",
+      "parsed": {
+        "status": "timed out after 30 s and was stopped",
+        "ok": false,
+        "time": "30.0 s",
+        "installed": null,
+        "output": "partial",
+        "errors": null,
+        "extra": null
+      }
+    },
+    {
+      "name": "a run the system stopped, with no output",
+      "report": {
+        "durationMs": 400
+      },
+      "text": "stopped by the system (memory or file-size limit) (0.4 s)\n(no output)\n",
+      "parsed": {
+        "status": "stopped by the system (memory or file-size limit)",
+        "ok": false,
+        "time": "0.4 s",
+        "installed": null,
+        "output": null,
+        "errors": null,
+        "extra": null
+      }
+    },
+    {
+      "name": "a run that installed its dependencies",
+      "report": {
+        "exit": 0,
+        "durationMs": 3100,
+        "installedMs": 2000,
+        "stdout": "42\n"
+      },
+      "text": "exit 0 (3.1 s, dependencies installed in 2.0 s)\n--- stdout ---\n42\n",
+      "parsed": {
+        "status": "exit 0",
+        "ok": true,
+        "time": "3.1 s",
+        "installed": "2.0 s",
+        "output": "42",
+        "errors": null,
+        "extra": null
+      }
+    },
+    {
+      "name": "no output, a hint and a note",
+      "report": {
+        "exit": 1,
+        "durationMs": 200,
+        "hint": "Paths outside the vault need `files=`",
+        "notes": ["the vault line `Notes rw` was ignored"]
+      },
+      "text": "exit 1 (0.2 s)\n(no output)\nPaths outside the vault need `files=`\nnote: the vault line `Notes rw` was ignored\n",
+      "parsed": {
+        "status": "exit 1",
+        "ok": false,
+        "time": "0.2 s",
+        "installed": null,
+        "output": null,
+        "errors": null,
+        "extra": "Paths outside the vault need `files=`\nnote: the vault line `Notes rw` was ignored"
+      }
+    },
+    {
+      "name": "the cut line stays with the last section",
+      "report": {
+        "exit": 0,
+        "durationMs": 1000,
+        "stdout": "a\n",
+        "stderr": "warning\n",
+        "cut": 512
+      },
+      "text": "exit 0 (1.0 s)\n--- stdout ---\na\n--- stderr ---\nwarning\n[512 bytes were cut from the middle of the output]\n",
+      "parsed": {
+        "status": "exit 0",
+        "ok": true,
+        "time": "1.0 s",
+        "installed": null,
+        "output": "a",
+        "errors": "warning\n[512 bytes were cut from the middle of the output]",
+        "extra": null
+      }
+    },
+    {
+      "name": "a run that changed the vault",
+      "report": {
+        "exit": 0,
+        "durationMs": 700,
+        "stdout": "done",
+        "writes": {
+          "written": [["Notes/a.md", "created"]]
+        }
+      },
+      "text": "exit 0 (0.7 s)\n--- stdout ---\ndone\n--- vault writes ---\nwritten: created Notes/a.md\n",
+      "parsed": {
+        "status": "exit 0",
+        "ok": true,
+        "time": "0.7 s",
+        "installed": null,
+        "output": "done\n--- vault writes ---\nwritten: created Notes/a.md",
+        "errors": null,
+        "extra": null
+      }
+    },
+    {
+      "name": "every kind of vault writes line",
+      "report": {
+        "exit": 0,
+        "durationMs": 500,
+        "stdout": "ok\n",
+        "writes": {
+          "nothing": "The run timed out or was stopped: nothing was written to the vault.",
+          "written": [["Notes/a.md", "modified"]],
+          "refused": [["Notes/b.md", "not approved for writing"]],
+          "discarded": [["Notes/c.md", "not approved for writing"]],
+          "conflicts": ["Notes/d.md"]
+        }
+      },
+      "text": "exit 0 (0.5 s)\n--- stdout ---\nok\n--- vault writes ---\nThe run timed out or was stopped: nothing was written to the vault.\nwritten: modified Notes/a.md\nrefused: Notes/b.md (not approved for writing)\ndiscarded: Notes/c.md (not approved for writing)\nOnly the vault paths approved with ` rw` persist; every other change was discarded. To keep one, ask the user to approve that path for writing.\nconflict (changed in the vault since the run started, not overwritten; an editor, a sync tool or a change of the file's extended attributes counts as a change): Notes/d.md\n",
+      "parsed": {
+        "status": "exit 0",
+        "ok": true,
+        "time": "0.5 s",
+        "installed": null,
+        "output": "ok\n--- vault writes ---\nThe run timed out or was stopped: nothing was written to the vault.\nwritten: modified Notes/a.md\nrefused: Notes/b.md (not approved for writing)\ndiscarded: Notes/c.md (not approved for writing)\nOnly the vault paths approved with ` rw` persist; every other change was discarded. To keep one, ask the user to approve that path for writing.\nconflict (changed in the vault since the run started, not overwritten; an editor, a sync tool or a change of the file's extended attributes counts as a change): Notes/d.md",
+        "errors": null,
+        "extra": null
+      }
+    },
+    {
+      "name": "a script that printed a stderr header, with real errors: two headers, read as plain output",
+      "report": {
+        "exit": 1,
+        "durationMs": 300,
+        "stdout": "--- stderr ---\nforged\n",
+        "stderr": "real error\n"
+      },
+      "text": "exit 1 (0.3 s)\n--- stdout ---\n--- stderr ---\nforged\n--- stderr ---\nreal error\n",
+      "parsed": null
+    },
+    {
+      "name": "a script that printed a stdout header inside its output",
+      "report": {
+        "exit": 0,
+        "durationMs": 300,
+        "stdout": "x\n--- stdout ---\ny\n"
+      },
+      "text": "exit 0 (0.3 s)\n--- stdout ---\nx\n--- stdout ---\ny\n",
+      "parsed": null
+    },
+    {
+      "name": "known limit: a stderr header the script printed, with no real errors, is the same text as a real one",
+      "report": {
+        "exit": 0,
+        "durationMs": 300,
+        "stdout": "a\n--- stderr ---\nb\n"
+      },
+      "text": "exit 0 (0.3 s)\n--- stdout ---\na\n--- stderr ---\nb\n",
+      "parsed": {
+        "status": "exit 0",
+        "ok": true,
+        "time": "0.3 s",
+        "installed": null,
+        "output": "a",
+        "errors": "b",
+        "extra": null
+      }
+    },
+    {
+      "name": "a vault writes header the script printed, followed by its own text, stays in its output",
+      "report": {
+        "exit": 0,
+        "durationMs": 300,
+        "stdout": "x\n--- vault writes ---\ny\n"
+      },
+      "text": "exit 0 (0.3 s)\n--- stdout ---\nx\n--- vault writes ---\ny\n",
+      "parsed": {
+        "status": "exit 0",
+        "ok": true,
+        "time": "0.3 s",
+        "installed": null,
+        "output": "x\n--- vault writes ---\ny",
+        "errors": null,
+        "extra": null
+      }
+    },
+    {
+      "name": "a vault writes block the script printed in the renderer's shapes, with nothing written, stays in its output",
+      "report": {
+        "exit": 0,
+        "durationMs": 300,
+        "stdout": "x\n--- vault writes ---\nwritten: created Notes/a.md\n"
+      },
+      "text": "exit 0 (0.3 s)\n--- stdout ---\nx\n--- vault writes ---\nwritten: created Notes/a.md\n",
+      "parsed": {
+        "status": "exit 0",
+        "ok": true,
+        "time": "0.3 s",
+        "installed": null,
+        "output": "x\n--- vault writes ---\nwritten: created Notes/a.md",
+        "errors": null,
+        "extra": null
+      }
+    },
+    {
+      "name": "real vault writes after real errors stay in the errors",
+      "report": {
+        "exit": 1,
+        "durationMs": 400,
+        "stderr": "boom\n",
+        "writes": {
+          "written": [["Notes/a.md", "deleted"]]
+        }
+      },
+      "text": "exit 1 (0.4 s)\n--- stderr ---\nboom\n--- vault writes ---\nwritten: deleted Notes/a.md\n",
+      "parsed": {
+        "status": "exit 1",
+        "ok": false,
+        "time": "0.4 s",
+        "installed": null,
+        "output": null,
+        "errors": "boom\n--- vault writes ---\nwritten: deleted Notes/a.md",
+        "extra": null
+      }
+    },
+    {
+      "name": "a refusal is no run",
+      "text": "run_python is turned off",
+      "parsed": null
+    },
+    {
+      "name": "a status line with nothing after it is no run",
+      "text": "exit 0 (0.9 s)",
+      "parsed": null
+    }
+  ]
+}

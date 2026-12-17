@@ -4,13 +4,14 @@
 //! `features.tasks.enabled` is false.
 
 use crate::cli::cmd_tasks;
-use crate::cli::registry::{cmd, p, CommandSpec, FILE, NO_FLAGS, NO_FORMATS, PATH};
+use crate::cli::registry::{cmd, p, words, CommandSpec, FILE, NO_FLAGS, NO_FORMATS, PATH};
 
 const FEATURE: Option<&str> = Some("tasks");
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         feature: FEATURE,
+        row: words("Added task", "Adding task").titled(&["text", "path"]),
         ..cmd!(
             "task:add",
             "Tasks",
@@ -33,6 +34,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        row: words("Completed task in", "Completing task in").titled(&["ref", "file", "path"]),
         ..cmd!(
             "task:done",
             "Tasks",
@@ -47,6 +49,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
+        row: words("Edited task in", "Editing task in").titled(&["ref", "file", "path"]),
         ..cmd!(
             "task:edit",
             "Tasks",

@@ -1,0 +1,2589 @@
+{
+  "$comment": "Generated from the command registry (src-tauri/src/cli/registry.rs, CommandSpec::row and ParamSpec::show) by src-tauri/src/cli/writer_commands.rs: do not edit. WRITER_UPDATE_TOOLS=1 cargo test writer_commands rewrites it; a test fails while it is stale. Read by features/agent/web/lib/tool-kinds.ts: how a call of each Writer command reads in the agent pane, on every backend and route.",
+  "server": "writer",
+  "cardArgs": {
+    "search": [
+      "query",
+      "file",
+      "path",
+      "name",
+      "tag",
+      "format"
+    ],
+    "read": [
+      "file",
+      "path"
+    ],
+    "execute": [
+      "files",
+      "dependencies"
+    ]
+  },
+  "commands": {
+    "vault": {
+      "tool": "vault",
+      "kind": "read",
+      "past": "Read vault info",
+      "present": "Reading vault info",
+      "noun": [
+        "note",
+        "notes"
+      ],
+      "title": [],
+      "card": "read",
+      "readsFile": true,
+      "params": [
+        {
+          "name": "info",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "vaults": {
+      "tool": "vaults",
+      "kind": "read",
+      "past": "Listed vaults",
+      "present": "Listing vaults",
+      "noun": [
+        "note",
+        "notes"
+      ],
+      "title": [],
+      "card": "read",
+      "readsFile": true,
+      "params": [],
+      "flags": [
+        "total",
+        "verbose"
+      ]
+    },
+    "files": {
+      "tool": "files",
+      "kind": "search",
+      "past": "Listed files",
+      "present": "Listing files",
+      "noun": [
+        "search",
+        "searches"
+      ],
+      "title": [
+        "folder",
+        "ext"
+      ],
+      "card": "search",
+      "params": [
+        {
+          "name": "folder",
+          "show": "text"
+        },
+        {
+          "name": "ext",
+          "show": "text"
+        }
+      ],
+      "flags": [
+        "total",
+        "archived"
+      ]
+    },
+    "file": {
+      "tool": "file",
+      "kind": "read",
+      "past": "Looked up",
+      "present": "Looking up",
+      "noun": [
+        "note",
+        "notes"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "read",
+      "readsFile": true,
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        }
+      ],
+      "flags": []
+    },
+    "folders": {
+      "tool": "folders",
+      "kind": "search",
+      "past": "Listed folders",
+      "present": "Listing folders",
+      "noun": [
+        "search",
+        "searches"
+      ],
+      "title": [
+        "folder"
+      ],
+      "card": "search",
+      "params": [
+        {
+          "name": "folder",
+          "show": "text"
+        }
+      ],
+      "flags": [
+        "total",
+        "archived"
+      ]
+    },
+    "folder": {
+      "tool": "folder",
+      "kind": "read",
+      "past": "Looked up folder",
+      "present": "Looking up folder",
+      "noun": [
+        "note",
+        "notes"
+      ],
+      "title": [
+        "path"
+      ],
+      "card": "read",
+      "readsFile": true,
+      "params": [
+        {
+          "name": "path",
+          "show": "text"
+        },
+        {
+          "name": "info",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "read": {
+      "tool": "read",
+      "kind": "read",
+      "past": "Read",
+      "present": "Reading",
+      "noun": [
+        "note",
+        "notes"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "read",
+      "readsFile": true,
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        }
+      ],
+      "flags": []
+    },
+    "create": {
+      "tool": "create",
+      "kind": "edit",
+      "past": "Created",
+      "present": "Creating",
+      "noun": [
+        "note",
+        "notes"
+      ],
+      "title": [
+        "name",
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "name",
+          "show": "text"
+        },
+        {
+          "name": "path",
+          "show": "path",
+          "suffixes": [
+            ".md",
+            ".markdown"
+          ]
+        },
+        {
+          "name": "content",
+          "show": "text"
+        },
+        {
+          "name": "template",
+          "show": "text"
+        }
+      ],
+      "flags": [
+        "overwrite",
+        "open",
+        "newtab"
+      ]
+    },
+    "append": {
+      "tool": "append",
+      "kind": "edit",
+      "past": "Appended to",
+      "present": "Appending to",
+      "noun": [
+        "note",
+        "notes"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "content",
+          "show": "text"
+        },
+        {
+          "name": "heading",
+          "show": "text"
+        }
+      ],
+      "flags": [
+        "inline"
+      ]
+    },
+    "prepend": {
+      "tool": "prepend",
+      "kind": "edit",
+      "past": "Prepended to",
+      "present": "Prepending to",
+      "noun": [
+        "note",
+        "notes"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "content",
+          "show": "text"
+        },
+        {
+          "name": "heading",
+          "show": "text"
+        }
+      ],
+      "flags": [
+        "inline"
+      ]
+    },
+    "move": {
+      "tool": "move",
+      "kind": "edit",
+      "past": "Moved",
+      "present": "Moving",
+      "noun": [
+        "move",
+        "moves"
+      ],
+      "title": [
+        "file",
+        "path",
+        "to",
+        "name"
+      ],
+      "card": "other",
+      "preview": {
+        "flag": "dry-run",
+        "past": "Checked move of",
+        "present": "Checking move of"
+      },
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "to",
+          "show": "text"
+        },
+        {
+          "name": "name",
+          "show": "text"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": [
+        "dry-run",
+        "no-update-links"
+      ]
+    },
+    "title": {
+      "tool": "title",
+      "kind": "other",
+      "past": "Title of",
+      "present": "Title of",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "file",
+        "path",
+        "set"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "set",
+          "show": "text"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": [
+        "clear",
+        "dry-run",
+        "no-update-links"
+      ]
+    },
+    "delete": {
+      "tool": "delete",
+      "kind": "edit",
+      "past": "Deleted",
+      "present": "Deleting",
+      "noun": [
+        "deletion",
+        "deletions"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        }
+      ],
+      "flags": [
+        "permanent"
+      ]
+    },
+    "search": {
+      "tool": "search",
+      "kind": "search",
+      "past": "Searched",
+      "present": "Searching",
+      "noun": [
+        "search",
+        "searches"
+      ],
+      "title": [
+        "query",
+        "path"
+      ],
+      "card": "search",
+      "params": [
+        {
+          "name": "query",
+          "show": "query"
+        },
+        {
+          "name": "path",
+          "show": "text"
+        },
+        {
+          "name": "limit",
+          "show": "text"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": [
+        "total",
+        "case",
+        "score",
+        "archived"
+      ]
+    },
+    "search:context": {
+      "tool": "search_context",
+      "kind": "search",
+      "past": "Searched",
+      "present": "Searching",
+      "noun": [
+        "search",
+        "searches"
+      ],
+      "title": [
+        "query",
+        "path"
+      ],
+      "card": "search",
+      "params": [
+        {
+          "name": "query",
+          "show": "query"
+        },
+        {
+          "name": "path",
+          "show": "text"
+        },
+        {
+          "name": "limit",
+          "show": "text"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": [
+        "case",
+        "score",
+        "archived"
+      ]
+    },
+    "properties": {
+      "tool": "properties",
+      "kind": "search",
+      "past": "Listed properties",
+      "present": "Listing properties",
+      "noun": [
+        "search",
+        "searches"
+      ],
+      "title": [
+        "file",
+        "path",
+        "name"
+      ],
+      "card": "search",
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "name",
+          "show": "text"
+        },
+        {
+          "name": "sort",
+          "show": "text"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": [
+        "total",
+        "counts",
+        "types"
+      ]
+    },
+    "property:set": {
+      "tool": "property_set",
+      "kind": "edit",
+      "past": "Set",
+      "present": "Setting",
+      "noun": [
+        "property",
+        "properties"
+      ],
+      "title": [
+        "name",
+        "file",
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "name",
+          "show": "text"
+        },
+        {
+          "name": "value",
+          "show": "json"
+        },
+        {
+          "name": "type",
+          "show": "text"
+        },
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        }
+      ],
+      "flags": []
+    },
+    "property:read": {
+      "tool": "property_read",
+      "kind": "search",
+      "past": "Read property",
+      "present": "Reading property",
+      "noun": [
+        "property",
+        "properties"
+      ],
+      "title": [
+        "name",
+        "file",
+        "path"
+      ],
+      "card": "search",
+      "params": [
+        {
+          "name": "name",
+          "show": "text"
+        },
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "property:remove": {
+      "tool": "property_remove",
+      "kind": "edit",
+      "past": "Removed property",
+      "present": "Removing property",
+      "noun": [
+        "property",
+        "properties"
+      ],
+      "title": [
+        "name",
+        "file",
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "name",
+          "show": "text"
+        },
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        }
+      ],
+      "flags": []
+    },
+    "tags": {
+      "tool": "tags",
+      "kind": "search",
+      "past": "Listed tags",
+      "present": "Listing tags",
+      "noun": [
+        "search",
+        "searches"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "search",
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "sort",
+          "show": "text"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": [
+        "total",
+        "counts"
+      ]
+    },
+    "tag": {
+      "tool": "tag",
+      "kind": "search",
+      "past": "Looked up tag",
+      "present": "Looking up tag",
+      "noun": [
+        "search",
+        "searches"
+      ],
+      "title": [
+        "name"
+      ],
+      "card": "search",
+      "params": [
+        {
+          "name": "name",
+          "show": "text"
+        }
+      ],
+      "flags": [
+        "total",
+        "verbose"
+      ]
+    },
+    "tasks": {
+      "tool": "tasks",
+      "kind": "search",
+      "past": "Listed tasks",
+      "present": "Listing tasks",
+      "noun": [
+        "search",
+        "searches"
+      ],
+      "title": [
+        "file",
+        "path",
+        "filter"
+      ],
+      "card": "search",
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "status",
+          "show": "text"
+        },
+        {
+          "name": "filter",
+          "show": "text"
+        },
+        {
+          "name": "sort",
+          "show": "text"
+        },
+        {
+          "name": "limit",
+          "show": "text"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": [
+        "total",
+        "done",
+        "todo",
+        "desc",
+        "verbose"
+      ]
+    },
+    "graph:neighbors": {
+      "tool": "graph_neighbors",
+      "kind": "search",
+      "past": "Found neighbors of",
+      "present": "Finding neighbors of",
+      "noun": [
+        "search",
+        "searches"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "search",
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "depth",
+          "show": "text"
+        },
+        {
+          "name": "kind",
+          "show": "text"
+        },
+        {
+          "name": "label",
+          "show": "text"
+        },
+        {
+          "name": "direction",
+          "show": "text"
+        },
+        {
+          "name": "limit",
+          "show": "text"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "graph:path": {
+      "tool": "graph_path",
+      "kind": "search",
+      "past": "Found a path",
+      "present": "Finding a path",
+      "noun": [
+        "search",
+        "searches"
+      ],
+      "title": [
+        "from",
+        "to"
+      ],
+      "card": "search",
+      "params": [
+        {
+          "name": "from",
+          "show": "note"
+        },
+        {
+          "name": "to",
+          "show": "note"
+        },
+        {
+          "name": "maxdepth",
+          "show": "text"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "graph:relationships": {
+      "tool": "graph_relationships",
+      "kind": "search",
+      "past": "Listed relationships",
+      "present": "Listing relationships",
+      "noun": [
+        "search",
+        "searches"
+      ],
+      "title": [
+        "file",
+        "path",
+        "label"
+      ],
+      "card": "search",
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "label",
+          "show": "text"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "graph:backlinks": {
+      "tool": "graph_backlinks",
+      "kind": "search",
+      "past": "Found backlinks of",
+      "present": "Finding backlinks of",
+      "noun": [
+        "search",
+        "searches"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "search",
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "limit",
+          "show": "text"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": [
+        "context"
+      ]
+    },
+    "graph:related": {
+      "tool": "graph_related",
+      "kind": "search",
+      "past": "Found notes related to",
+      "present": "Finding notes related to",
+      "noun": [
+        "search",
+        "searches"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "search",
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "limit",
+          "show": "text"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "graph:hubs": {
+      "tool": "graph_hubs",
+      "kind": "search",
+      "past": "Listed hubs",
+      "present": "Listing hubs",
+      "noun": [
+        "search",
+        "searches"
+      ],
+      "title": [],
+      "card": "search",
+      "params": [
+        {
+          "name": "limit",
+          "show": "text"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "graph:components": {
+      "tool": "graph_components",
+      "kind": "search",
+      "past": "Listed note groups",
+      "present": "Listing note groups",
+      "noun": [
+        "search",
+        "searches"
+      ],
+      "title": [],
+      "card": "search",
+      "params": [
+        {
+          "name": "limit",
+          "show": "text"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "graph:orphans": {
+      "tool": "graph_orphans",
+      "kind": "search",
+      "past": "Listed orphans",
+      "present": "Listing orphans",
+      "noun": [
+        "search",
+        "searches"
+      ],
+      "title": [],
+      "card": "search",
+      "params": [
+        {
+          "name": "limit",
+          "show": "text"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": [
+        "incoming"
+      ]
+    },
+    "graph:deadends": {
+      "tool": "graph_deadends",
+      "kind": "search",
+      "past": "Listed dead ends",
+      "present": "Listing dead ends",
+      "noun": [
+        "search",
+        "searches"
+      ],
+      "title": [],
+      "card": "search",
+      "params": [
+        {
+          "name": "limit",
+          "show": "text"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "graph:unresolved": {
+      "tool": "graph_unresolved",
+      "kind": "search",
+      "past": "Listed unresolved links",
+      "present": "Listing unresolved links",
+      "noun": [
+        "search",
+        "searches"
+      ],
+      "title": [],
+      "card": "search",
+      "params": [
+        {
+          "name": "limit",
+          "show": "text"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "outline": {
+      "tool": "outline",
+      "kind": "read",
+      "past": "Read outline of",
+      "present": "Reading outline of",
+      "noun": [
+        "note",
+        "notes"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "read",
+      "readsFile": true,
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": [
+        "total"
+      ]
+    },
+    "wordcount": {
+      "tool": "wordcount",
+      "kind": "read",
+      "past": "Counted words in",
+      "present": "Counting words in",
+      "noun": [
+        "note",
+        "notes"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "read",
+      "readsFile": true,
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        }
+      ],
+      "flags": [
+        "words",
+        "characters"
+      ]
+    },
+    "status": {
+      "tool": "status",
+      "kind": "read",
+      "past": "Checked Writer",
+      "present": "Checking Writer",
+      "noun": [
+        "note",
+        "notes"
+      ],
+      "title": [],
+      "card": "read",
+      "readsFile": true,
+      "params": [
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "open": {
+      "tool": "open",
+      "kind": "other",
+      "past": "Opened",
+      "present": "Opening",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "line",
+          "show": "text"
+        },
+        {
+          "name": "anchor",
+          "show": "text"
+        }
+      ],
+      "flags": [
+        "newtab",
+        "launch"
+      ]
+    },
+    "reveal": {
+      "tool": "reveal",
+      "kind": "other",
+      "past": "Revealed",
+      "present": "Revealing",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        }
+      ],
+      "flags": []
+    },
+    "active": {
+      "tool": "active",
+      "kind": "read",
+      "past": "Checked the active tab",
+      "present": "Checking the active tab",
+      "noun": [
+        "note",
+        "notes"
+      ],
+      "title": [],
+      "card": "read",
+      "readsFile": true,
+      "params": [
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "skills:sync": {
+      "kind": "edit",
+      "past": "Ran skills:sync",
+      "present": "Running skills:sync",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [],
+      "card": "other",
+      "params": [],
+      "flags": [
+        "check"
+      ]
+    },
+    "skills:bundle": {
+      "kind": "other",
+      "past": "Ran skills:bundle",
+      "present": "Running skills:bundle",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [],
+      "card": "other",
+      "params": [],
+      "flags": []
+    },
+    "mcp": {
+      "kind": "other",
+      "past": "Ran mcp",
+      "present": "Running mcp",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [],
+      "card": "other",
+      "params": [],
+      "flags": []
+    },
+    "tool": {
+      "kind": "other",
+      "past": "Ran tool",
+      "present": "Running tool",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "name"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "name",
+          "show": "text"
+        },
+        {
+          "name": "session",
+          "show": "text",
+          "hidden": true
+        },
+        {
+          "name": "call",
+          "show": "text",
+          "hidden": true
+        },
+        {
+          "name": "arguments",
+          "show": "json"
+        }
+      ],
+      "flags": []
+    },
+    "shell_gate": {
+      "kind": "other",
+      "past": "Ran shell_gate",
+      "present": "Running shell_gate",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [],
+      "card": "other",
+      "params": [
+        {
+          "name": "command",
+          "show": "code"
+        },
+        {
+          "name": "cwd",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "codemode_gate": {
+      "kind": "other",
+      "past": "Ran codemode_gate",
+      "present": "Running codemode_gate",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [],
+      "card": "other",
+      "params": [
+        {
+          "name": "code",
+          "show": "code"
+        },
+        {
+          "name": "cwd",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "help": {
+      "kind": "other",
+      "past": "Ran help",
+      "present": "Running help",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [],
+      "card": "other",
+      "params": [],
+      "flags": []
+    },
+    "version": {
+      "kind": "other",
+      "past": "Ran version",
+      "present": "Running version",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [],
+      "card": "other",
+      "params": [],
+      "flags": []
+    },
+    "project:archive": {
+      "tool": "project_archive",
+      "kind": "edit",
+      "past": "Archived project",
+      "present": "Archiving project",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "path",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "project:unarchive": {
+      "tool": "project_unarchive",
+      "kind": "edit",
+      "past": "Unarchived project",
+      "present": "Unarchiving project",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "path",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "bases": {
+      "tool": "bases",
+      "kind": "search",
+      "past": "Listed bases",
+      "present": "Listing bases",
+      "noun": [
+        "search",
+        "searches"
+      ],
+      "title": [],
+      "card": "search",
+      "params": [],
+      "flags": []
+    },
+    "base:views": {
+      "tool": "base_views",
+      "kind": "search",
+      "past": "Listed views of",
+      "present": "Listing views of",
+      "noun": [
+        "search",
+        "searches"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "search",
+      "params": [
+        {
+          "name": "file",
+          "show": "note",
+          "suffixes": [
+            ".base"
+          ]
+        },
+        {
+          "name": "path",
+          "show": "path"
+        }
+      ],
+      "flags": []
+    },
+    "base:create": {
+      "tool": "base_create",
+      "kind": "edit",
+      "past": "Created a note in",
+      "present": "Creating a note in",
+      "noun": [
+        "note",
+        "notes"
+      ],
+      "title": [
+        "file",
+        "path",
+        "view",
+        "name"
+      ],
+      "card": "search",
+      "params": [
+        {
+          "name": "file",
+          "show": "note",
+          "suffixes": [
+            ".base"
+          ]
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "view",
+          "show": "text"
+        },
+        {
+          "name": "name",
+          "show": "text"
+        },
+        {
+          "name": "content",
+          "show": "text"
+        }
+      ],
+      "flags": [
+        "open",
+        "newtab"
+      ]
+    },
+    "base:query": {
+      "tool": "base_query",
+      "kind": "search",
+      "past": "Queried",
+      "present": "Querying",
+      "noun": [
+        "search",
+        "searches"
+      ],
+      "title": [
+        "file",
+        "path",
+        "view"
+      ],
+      "card": "search",
+      "params": [
+        {
+          "name": "file",
+          "show": "note",
+          "suffixes": [
+            ".base"
+          ]
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "view",
+          "show": "text"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "dql": {
+      "tool": "dql",
+      "kind": "search",
+      "past": "Queried Dataview",
+      "present": "Querying Dataview",
+      "noun": [
+        "search",
+        "searches"
+      ],
+      "title": [],
+      "card": "search",
+      "params": [
+        {
+          "name": "query",
+          "show": "text"
+        },
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "excalidraw:create": {
+      "tool": "excalidraw_create",
+      "kind": "edit",
+      "past": "Created drawing",
+      "present": "Creating drawing",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "path"
+      ],
+      "card": "other",
+      "preview": {
+        "flag": "check",
+        "past": "Checked drawing",
+        "present": "Checking drawing"
+      },
+      "params": [
+        {
+          "name": "path",
+          "show": "text"
+        },
+        {
+          "name": "spec",
+          "show": "json"
+        }
+      ],
+      "flags": [
+        "overwrite",
+        "check"
+      ]
+    },
+    "excalidraw:add": {
+      "tool": "excalidraw_add",
+      "kind": "edit",
+      "past": "Added to drawing",
+      "present": "Adding to drawing",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "other",
+      "preview": {
+        "flag": "check",
+        "past": "Checked drawing",
+        "present": "Checking drawing"
+      },
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "spec",
+          "show": "json"
+        }
+      ],
+      "flags": [
+        "check"
+      ]
+    },
+    "excalidraw:update": {
+      "tool": "excalidraw_update",
+      "kind": "edit",
+      "past": "Updated drawing",
+      "present": "Updating drawing",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "other",
+      "preview": {
+        "flag": "check",
+        "past": "Checked drawing",
+        "present": "Checking drawing"
+      },
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "spec",
+          "show": "json"
+        }
+      ],
+      "flags": [
+        "check"
+      ]
+    },
+    "excalidraw:read": {
+      "tool": "excalidraw_read",
+      "kind": "other",
+      "past": "Read drawing",
+      "present": "Reading drawing",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "excalidraw:lint": {
+      "tool": "excalidraw_lint",
+      "kind": "other",
+      "past": "Checked drawing",
+      "present": "Checking drawing",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "excalidraw:export": {
+      "tool": "excalidraw_export",
+      "kind": "edit",
+      "past": "Exported drawing",
+      "present": "Exporting drawing",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        },
+        {
+          "name": "scale",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "excalidraw:preview": {
+      "tool": "excalidraw_preview",
+      "kind": "edit",
+      "past": "Previewed drawing",
+      "present": "Previewing drawing",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        },
+        {
+          "name": "scale",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "git:status": {
+      "tool": "git_status",
+      "kind": "other",
+      "past": "Checked version history",
+      "present": "Checking version history",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [],
+      "card": "other",
+      "params": [
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "git:log": {
+      "tool": "git_log",
+      "kind": "other",
+      "past": "Listed versions of",
+      "present": "Listing versions of",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "limit",
+          "show": "text"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "git:diff": {
+      "tool": "git_diff",
+      "kind": "other",
+      "past": "Compared versions of",
+      "present": "Comparing versions of",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "rev",
+          "show": "text"
+        },
+        {
+          "name": "against",
+          "show": "text"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "git:show": {
+      "tool": "git_show",
+      "kind": "other",
+      "past": "Showed a version of",
+      "present": "Showing a version of",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "rev",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "git:restore": {
+      "tool": "git_restore",
+      "kind": "edit",
+      "past": "Restored a version of",
+      "present": "Restoring a version of",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "rev",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "git:sync": {
+      "tool": "git_sync",
+      "kind": "edit",
+      "past": "Ran version history sync",
+      "present": "Running version history sync",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [],
+      "card": "other",
+      "params": [],
+      "flags": []
+    },
+    "git:resolve": {
+      "tool": "git_resolve",
+      "kind": "edit",
+      "past": "Resolved a conflict in",
+      "present": "Resolving a conflict in",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "take",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "git:commit": {
+      "tool": "git_commit",
+      "kind": "edit",
+      "past": "Saved a version",
+      "present": "Saving a version",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [],
+      "card": "other",
+      "params": [],
+      "flags": []
+    },
+    "icon:set": {
+      "tool": "icon_set",
+      "kind": "edit",
+      "past": "Set icon of",
+      "present": "Setting icon of",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "file",
+        "path",
+        "icon"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "icon",
+          "show": "text"
+        },
+        {
+          "name": "color",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "icon:get": {
+      "tool": "icon_get",
+      "kind": "other",
+      "past": "Looked up icon of",
+      "present": "Looking up icon of",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "icon:remove": {
+      "tool": "icon_remove",
+      "kind": "edit",
+      "past": "Removed icon of",
+      "present": "Removing icon of",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        }
+      ],
+      "flags": []
+    },
+    "lint": {
+      "tool": "lint",
+      "kind": "other",
+      "past": "Checked formatting of",
+      "present": "Checking formatting of",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "rules",
+          "show": "text"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "lint:fix": {
+      "tool": "lint_fix",
+      "kind": "edit",
+      "past": "Fixed formatting of",
+      "present": "Fixing formatting of",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "scope",
+          "show": "text"
+        },
+        {
+          "name": "rules",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "run_python": {
+      "tool": "run_python",
+      "kind": "execute",
+      "past": "Ran Python",
+      "present": "Running Python",
+      "noun": [
+        "script",
+        "scripts"
+      ],
+      "title": [],
+      "card": "execute",
+      "report": true,
+      "params": [
+        {
+          "name": "code",
+          "show": "code",
+          "extension": "py"
+        },
+        {
+          "name": "dependencies",
+          "show": "list"
+        },
+        {
+          "name": "files",
+          "show": "list"
+        },
+        {
+          "name": "timeout",
+          "show": "text"
+        },
+        {
+          "name": "secrets",
+          "show": "secret-name"
+        }
+      ],
+      "flags": [
+        "online"
+      ]
+    },
+    "list_secrets": {
+      "tool": "list_secrets",
+      "kind": "other",
+      "past": "Listed secrets",
+      "present": "Listing secrets",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [],
+      "card": "other",
+      "params": [],
+      "flags": []
+    },
+    "ask_user_for_secret": {
+      "tool": "ask_user_for_secret",
+      "kind": "other",
+      "past": "Asked for secret",
+      "present": "Asking for secret",
+      "noun": [
+        "secret request",
+        "secret requests"
+      ],
+      "title": [
+        "name"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "secrets",
+          "show": "json"
+        },
+        {
+          "name": "name",
+          "show": "secret-name"
+        },
+        {
+          "name": "reason",
+          "show": "text"
+        },
+        {
+          "name": "hint",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "skill_list": {
+      "tool": "skill_list",
+      "kind": "other",
+      "past": "Listed skills",
+      "present": "Listing skills",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [],
+      "card": "other",
+      "params": [],
+      "flags": []
+    },
+    "skill_create": {
+      "tool": "skill_create",
+      "kind": "edit",
+      "past": "Created skill",
+      "present": "Creating skill",
+      "noun": [
+        "skill",
+        "skills"
+      ],
+      "title": [
+        "name"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "name",
+          "show": "text"
+        },
+        {
+          "name": "description",
+          "show": "text"
+        },
+        {
+          "name": "body",
+          "show": "code",
+          "extension": "md"
+        },
+        {
+          "name": "place",
+          "show": "text"
+        },
+        {
+          "name": "files",
+          "show": "json"
+        },
+        {
+          "name": "secrets",
+          "show": "secret-name"
+        },
+        {
+          "name": "paths",
+          "show": "list"
+        },
+        {
+          "name": "network",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "skill_update": {
+      "tool": "skill_update",
+      "kind": "edit",
+      "past": "Updated skill",
+      "present": "Updating skill",
+      "noun": [
+        "skill",
+        "skills"
+      ],
+      "title": [
+        "name"
+      ],
+      "card": "other",
+      "report": true,
+      "params": [
+        {
+          "name": "name",
+          "show": "text"
+        },
+        {
+          "name": "place",
+          "show": "text"
+        },
+        {
+          "name": "description",
+          "show": "text"
+        },
+        {
+          "name": "body",
+          "show": "code",
+          "extension": "md"
+        },
+        {
+          "name": "files",
+          "show": "json"
+        },
+        {
+          "name": "secrets",
+          "show": "secret-name"
+        },
+        {
+          "name": "paths",
+          "show": "list"
+        },
+        {
+          "name": "network",
+          "show": "text"
+        },
+        {
+          "name": "code",
+          "show": "code",
+          "extension": "py"
+        },
+        {
+          "name": "timeout",
+          "show": "text"
+        },
+        {
+          "name": "edits",
+          "show": "json"
+        }
+      ],
+      "flags": []
+    },
+    "skill_run": {
+      "tool": "skill_run",
+      "kind": "execute",
+      "past": "Ran skill",
+      "present": "Running skill",
+      "noun": [
+        "skill run",
+        "skill runs"
+      ],
+      "title": [
+        "skill",
+        "script"
+      ],
+      "card": "other",
+      "report": true,
+      "params": [
+        {
+          "name": "skill",
+          "show": "text"
+        },
+        {
+          "name": "script",
+          "show": "text"
+        },
+        {
+          "name": "args",
+          "show": "json"
+        },
+        {
+          "name": "place",
+          "show": "text"
+        },
+        {
+          "name": "files",
+          "show": "list"
+        }
+      ],
+      "flags": []
+    },
+    "check": {
+      "tool": "check",
+      "kind": "other",
+      "past": "Checked spelling of",
+      "present": "Checking spelling of",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "file",
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "lang",
+          "show": "text"
+        },
+        {
+          "name": "format",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "task:add": {
+      "tool": "task_add",
+      "kind": "edit",
+      "past": "Added task",
+      "present": "Adding task",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "text",
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "text",
+          "show": "text"
+        },
+        {
+          "name": "due",
+          "show": "text"
+        },
+        {
+          "name": "scheduled",
+          "show": "text"
+        },
+        {
+          "name": "start",
+          "show": "text"
+        },
+        {
+          "name": "priority",
+          "show": "text"
+        },
+        {
+          "name": "recurrence",
+          "show": "text"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        }
+      ],
+      "flags": []
+    },
+    "task:done": {
+      "tool": "task_done",
+      "kind": "edit",
+      "past": "Completed task in",
+      "present": "Completing task in",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "ref",
+        "file",
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "ref",
+          "show": "text"
+        },
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "line",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    },
+    "task:edit": {
+      "tool": "task_edit",
+      "kind": "edit",
+      "past": "Edited task in",
+      "present": "Editing task in",
+      "noun": [
+        "command",
+        "commands"
+      ],
+      "title": [
+        "ref",
+        "file",
+        "path"
+      ],
+      "card": "other",
+      "params": [
+        {
+          "name": "ref",
+          "show": "text"
+        },
+        {
+          "name": "file",
+          "show": "note"
+        },
+        {
+          "name": "path",
+          "show": "path"
+        },
+        {
+          "name": "line",
+          "show": "text"
+        },
+        {
+          "name": "status",
+          "show": "text"
+        },
+        {
+          "name": "due",
+          "show": "text"
+        },
+        {
+          "name": "scheduled",
+          "show": "text"
+        },
+        {
+          "name": "start",
+          "show": "text"
+        },
+        {
+          "name": "priority",
+          "show": "text"
+        },
+        {
+          "name": "recurrence",
+          "show": "text"
+        },
+        {
+          "name": "clear",
+          "show": "text"
+        }
+      ],
+      "flags": []
+    }
+  }
+}

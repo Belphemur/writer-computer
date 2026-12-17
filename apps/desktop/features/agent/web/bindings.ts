@@ -1415,6 +1415,8 @@ export type WriterShellCall = {
 	input: { [key in string]: string },
 	/**  The keys written `key=-`: a script, never shown in a label. */
 	streamed: string[],
+	/**  The `vault=` the call names (it chooses the vault the command runs in), when it names one. */
+	vault?: string | null,
 };
 
 /* Tauri Specta runtime */

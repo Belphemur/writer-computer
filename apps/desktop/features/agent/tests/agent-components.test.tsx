@@ -508,6 +508,28 @@ describe("PermissionCard", () => {
     expect(button("Deny")).toBeDefined();
   });
 
+  // ADR 2026-12-16: a Writer tool's card reads as before the registry described its rows
+  it("a Writer tool's card reads as it did: its use, its argument and its type", async () => {
+    const writer = (tool: string, input: Record<string, string>) => ({
+      ...REQ,
+      tool: `mcp__writer__${tool}`,
+      displayName: null,
+      input,
+      suggestions: [],
+    });
+    await mount(writer("delete", { path: "Plan.md" }));
+    let card = $("[data-agent-permission]")!;
+    expect(card.textContent).toContain("The agent wants to use mcp__writer__delete: Plan.md");
+    expect(card.textContent).toContain("Type: Other");
+    expect($("[data-agent-permission-shell-warning]")).toBeNull();
+    await mount(writer("base_create", { file: "Tasks.base", content: "x" }));
+    card = $("[data-agent-permission]")!;
+    expect(card.textContent).toContain(
+      "The agent wants to use mcp__writer__base_create: Tasks.base",
+    );
+    expect(card.textContent).toContain("Type: Search");
+  });
+
   it("a shell request says what approving it means; the backend adds its own sentence", async () => {
     await mount();
     const warning = () => $("[data-agent-permission-shell-warning]")?.textContent;

@@ -11,6 +11,8 @@ export default defineConfig({
       "apps/website/src/routeTree.gen.ts",
       ".wrangler/**",
       "apps/desktop/shared/agent-golden/**",
+      // Written by a Rust test from the command registry (`cli/writer_commands.rs`).
+      "apps/desktop/shared/agent-tools/writer-commands.json",
       "apps/desktop/features/opencode/goldens/**",
       "apps/desktop/features/*/web/bindings.ts",
       "apps/desktop/src-tauri/src/agent/fixtures/**",
