@@ -11,6 +11,7 @@ import { backendOrDefault } from "./backends";
 import { isQuoteRef, stripQuotes } from "./inline-quote";
 import { parse as parseYaml } from "yaml";
 import { embedLine } from "@/lib/attachments";
+import { keptReport } from "./subagents";
 import type {
   AgentEvent,
   ContextRef,
@@ -25,8 +26,6 @@ import type {
 
 export const ESCAPE = "\u200B";
 export const MAX_TOOL_INPUT_CHARS = 500;
-/** A sub-agent's final answer kept in the note, so a reopened chat shows the card's summary. */
-export const MAX_SUBAGENT_SUMMARY_CHARS = 500;
 export const DEFAULT_REPLAY_TOKENS = 8000;
 
 export type ChatNoteUsage = { inputTokens: number; outputTokens: number; costUsd: number };
@@ -150,7 +149,8 @@ export type ChatNoteSubagent = {
   /** How the run ended, as the backend reported it; absent: it never reported (a reopened chat
    *  shows it as interrupted, never done). With `resumes`, the latest run's. */
   status?: "completed" | "failed" | "stopped";
-  /** The run's final report, cut to 500 characters (the latest run's). */
+  /** The run's final report, cut at `MAX_SUBAGENT_SUMMARY_CHARS` (16 KiB; notes written before
+   *  kept 500 characters) (the latest run's). */
   summary?: string;
   /** The run was cut off (its process went away) and has not been resumed since: the note's way
    *  to know it ended, as `status` is only written for a real end. */
@@ -204,7 +204,7 @@ export function applySubagentEvent(
     changed = true;
   }
   if (ev.report && !sub.summary) {
-    sub.summary = ev.report.slice(0, MAX_SUBAGENT_SUMMARY_CHARS);
+    sub.summary = keptReport(ev.report);
     changed = true;
   }
   return changed;

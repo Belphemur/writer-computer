@@ -199,6 +199,8 @@ export const toolKind = (ref: ToolRef): ToolKind => toolSpec(ref).kind;
 export const readsFile = (ref: ToolRef): boolean => toolSpec(ref).readsFile === true;
 /** The role of a tool, when it has one (`shell`, `create`, `launch` ...). */
 export const toolRole = (ref: ToolRef): ToolRole | undefined => toolSpec(ref).role;
+/** A sub-agent's hand-back of its report (role `handback`). */
+export const isHandback = (ref: ToolRef): boolean => toolRole(ref) === "handback";
 /** The name of the first tool with `role` in the table (the one a rule is written for). */
 export const toolNameOf = (role: ToolRole): string | undefined =>
   TABLE.table.tools.find((t) => t.role === role)?.name;
