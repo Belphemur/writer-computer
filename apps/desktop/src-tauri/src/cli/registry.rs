@@ -1086,7 +1086,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     cmd!(
         "codemode_gate",
         "Meta",
-        "Decide what to do with one codemode script of the agent (allow, deny, or the script to run instead) as JSON, for a backend plugin; not a tool itself",
+        "Rewrite the literal shell calls of a codemode script (allow as written, or the script to run instead) as JSON, for a backend plugin; not a tool itself",
         &[
             reqs("code", "the codemode script, or - for standard input"),
             p(
