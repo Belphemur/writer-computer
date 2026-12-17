@@ -172,6 +172,12 @@ pub trait Sandbox: Send + Sync {
     fn overlay_usable(&self, _: &Overlay) -> bool {
         true
     }
+    /// Can it hide entries inside a bound folder (credential files, login tokens)? Landlock only
+    /// adds rules, so it cannot: a run that needs it refuses there, and the chat's saved tool
+    /// results are left out of the run (`run::fit_reach`).
+    fn can_hide(&self) -> bool {
+        true
+    }
 }
 
 /// The file descriptor number bubblewrap's `--seccomp` is given: replaced by the real one when the
@@ -543,7 +549,9 @@ fn hidden_parents(policy: &Policy) -> Vec<PathBuf> {
 /// run that mixes a folder allowed sockets with another folder that holds a socket and is not
 /// allowed is refused: the filter cannot be lifted for one folder.
 fn needs_unix_socket_filter(policy: &Policy) -> Result<bool, String> {
-    if policy.grants.is_empty() {
+    // the chat's saved tool results are no grant: a run that asks nothing is the same with or
+    // without them (a reach that held a socket at the look was left out, `run::fit_reach`)
+    if policy.grants.iter().all(|g| g.reach) {
         // an online script run shares the host network (`--share-net`), so abstract unix sockets
         // would reach the host's agents even with no folder granted: refuse them too. An install
         // (`Reads::Everything`, run by `uv` alone) needs none.
@@ -817,6 +825,10 @@ impl Sandbox for Landlock {
         ll::check()
     }
 
+    fn can_hide(&self) -> bool {
+        false
+    }
+
     fn wrap(&self, policy: &Policy, program: &Path, args: &[OsString]) -> Result<Wrapped, String> {
         script_with_network(policy)?;
         // the offline filter of the plan already refuses every socket(); a folder the user allowed
@@ -827,7 +839,7 @@ impl Sandbox for Landlock {
             );
         }
         // hiding credential files inside a folder is bubblewrap's to do (Landlock only adds)
-        if !hidden_of(policy).is_empty() {
+        if !self.can_hide() && !hidden_of(policy).is_empty() {
             return Err("hiding what a mounted or granted folder must not show (credential files, or the vault's .git, .obsidian, hidden and secret files) needs bubblewrap on this machine (install it)".into());
         }
         // a rule on one file is bubblewrap's to make
@@ -1120,6 +1132,7 @@ mod tests {
             has_socket: false,
             file: false,
             hidden: vec![],
+            reach: false,
         }
     }
 
@@ -1232,6 +1245,31 @@ mod tests {
         assert!(
             l.contains("--ro-bind /home/u/.docker /home/u/.docker") && !l.contains("--seccomp")
         );
+        // the chat's saved tool results alone, offline: no filter, as with nothing granted
+        let reach = Policy {
+            grants: vec![Grant {
+                reach: true,
+                ..granted("/home/u/.claude/projects/-h-V/S/tool-results", false)
+            }],
+            ..run_policy(false)
+        };
+        let r = strings(bwrap_args(&reach).unwrap()).join(" ");
+        assert!(
+            r.contains("--ro-bind /home/u/.claude") && !r.contains("--seccomp"),
+            "{r}"
+        );
+        // beside a grant, the grant decides as before
+        let both = Policy {
+            grants: vec![
+                granted("/home/u/.aws", false),
+                Grant {
+                    reach: true,
+                    ..granted("/home/u/.claude/projects/-h-V/S/tool-results", false)
+                },
+            ],
+            ..run_policy(false)
+        };
+        assert!(strings(bwrap_args(&both).unwrap()).contains(&"--seccomp".to_string()));
         // a path bubblewrap cannot take is refused
         let bad = Policy {
             grants: vec![granted("relative", false)],

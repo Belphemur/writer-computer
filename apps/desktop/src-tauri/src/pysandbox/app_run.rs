@@ -177,6 +177,14 @@ pub fn engine_of(host: &dyn Host) -> Result<Arc<Engine>, IpcError> {
         .map_err(|e| IpcError::new(ErrorCode::Unavailable, e.to_string()))
 }
 
+/// The home folder a run of the app is resolved in: the engine's (the one its grants are
+/// resolved against), else the system's.
+pub fn home_of(host: &dyn Host) -> Option<PathBuf> {
+    host.python_engine()
+        .map(|e| e.home.clone())
+        .unwrap_or_else(crate::plugin_env::home_dir)
+}
+
 /// Does the vault `vault` get a copy-on-write layer for scripts (ADR 2026-12-11, 6)? The engine's
 /// one decision ([`Engine::layer_for`]) for this host, taken where a vault line is read or a card is
 /// built so it agrees with the run. Blocking: it may probe the machine once per vault.

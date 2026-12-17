@@ -31,7 +31,7 @@ const DEPENDENCIES: Param = p(
     "dependencies",
     "packages, one per line, installed with uv before the run (numpy>=1.26); needs uv",
 );
-const FILES: Param = p("files", "folders of the user's home folder the script needs, one per line (the vault is not listed: the script starts at the VAULT ROOT, whatever folder your shell is in, and sees all of it as a private copy: open(\"Notes/x.csv\"), vault-relative like your own tools' paths, never ../; when Writer's agent runs it, every change it makes is applied to the vault after it ends by itself, up to 200 files or 50 MiB, with no approval, and shows in the Changes card with Undo; run from a plain terminal it sees the vault and applies nothing; hidden, secret and protected entries are invisible and never written). A line that starts with ~/ names a folder or one file of the user's home folder OUTSIDE the vault (~/.aws, ~/.aws/config); a vault file is never ~/. Ask for the narrowest path, read-only unless the tool must write (~/.aws/sso/cache rw). A vault ` rw` line is ignored, and the answer says so. Where the machine has no copy-on-write layer the answer says that instead: the script then still starts at the vault root but sees only the vault files and folders named here, read-only, and writes only paths named with ` rw` on a card. The script's temp folder (tempfile, $TMPDIR; not the literal /tmp) is private to it, never a grant. Writer shows a home folder on a card and the user approves every such run, or for this chat. Keys, tokens and passwords are secrets, not files: name them in secrets=");
+const FILES: Param = p("files", "folders of the user's home folder the script needs, one per line (the vault is not listed: the script starts at the VAULT ROOT, whatever folder your shell is in, and sees all of it as a private copy: open(\"Notes/x.csv\"), vault-relative like your own tools' paths, never ../; when Writer's agent runs it, every change it makes is applied to the vault after it ends by itself, up to 200 files or 50 MiB, with no approval, and shows in the Changes card with Undo; run from a plain terminal it sees the vault and applies nothing; hidden, secret and protected entries are invisible and never written). A line that starts with ~/ names a folder or one file of the user's home folder OUTSIDE the vault (~/.aws, ~/.aws/config); a vault file is never ~/. Ask for the narrowest path, read-only unless the tool must write (~/.aws/sso/cache rw). A tool result saved to a file for this chat is readable at the path you were given, read-only (if it is not readable, the answer says why). A vault ` rw` line is ignored, and the answer says so. Where the machine has no copy-on-write layer the answer says that instead: the script then still starts at the vault root but sees only the vault files and folders named here, read-only, and writes only paths named with ` rw` on a card. The script's temp folder (tempfile, $TMPDIR; not the literal /tmp) is private to it, never a grant. Writer shows a home folder on a card and the user approves every such run, or for this chat. Keys, tokens and passwords are secrets, not files: name them in secrets=");
 const TIMEOUT: Param = crate::cli::registry::TIMEOUT;
 /// Implies `online`: an offline script has no network to use a key on.
 const SECRETS: Param = p(
@@ -235,7 +235,7 @@ fn network_refusal(env: &Env) -> Option<String> {
 /// The sentence the tool's description ends with: whether `online` works now.
 fn network_note(env: &Env) -> String {
     match network_refusal(env) {
-        None => "The network is available: online=true asks the user every call, because a script that can read listed files and reach the network can send them out. secrets implies it".into(),
+        None => "The network is available: online=true asks the user every call, because a script that can read listed files (and this chat's saved tool results) and reach the network can send them out. secrets implies it".into(),
         Some(why) => why,
     }
 }
@@ -263,9 +263,21 @@ fn run_python(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
         }
     }
     // vault files and folders of the home folder share `files=`: the shape and the rules of the
-    // folders are checked here too, so a refused one fails before the app is asked
+    // folders are checked here too, so a refused one fails before the app is asked. A chat's call
+    // goes to the app with a refused line all the same: only the app knows the chat's saved tool
+    // results (`grants::Reading`) and answers with the same rules
+    let reading = pysandbox::grants::Reading::new(crate::plugin_env::home_dir().as_deref(), None)
+        .in_vault(&ctx.root()?.canonicalize()?);
     let (vault_files, grants) =
-        pysandbox::grants::split_files(args.get("files").unwrap_or("")).map_err(CliError::Usage)?;
+        match pysandbox::grants::split_files_with(args.get("files").unwrap_or(""), &reading) {
+            Ok(parsed) => parsed,
+            Err(why) if ctx.env.in_app() || writer_bound(ctx) => {
+                // with no app to ask, the refusal of the rules is the answer
+                return from_app(send_run(ctx, args, &names, online)?, true)?
+                    .ok_or(CliError::Usage(why));
+            }
+            Err(why) => return Err(CliError::Usage(why)),
+        };
     // inside the app (a tool Writer serves in-process, ADR 2026-12-15) every run is the app's: it
     // runs it in the feature's scope, with its own lookup and layer, a skill's script included;
     // nothing starts here
@@ -290,12 +302,14 @@ fn run_python(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
     // a call of an agent that is a skill's script is `skill_run`'s, on every route (ADR
     // 2026-12-02, addendum 2026-12-03); the app decides, here nothing is known of skills
     if agent {
-        // a Writer chat's run where the vault is copy-on-write goes to the app in one call, with no
-        // card: the app looks for a skill's script first, so a plugin call's one-use registration is
-        // spent once (ADR 2026-12-11), and what the run changes reaches the chat's Changes record and
-        // Undo. A tool server no Writer chat started (`writer mcp` on its own), no app, or a call too
-        // large for the app's socket is looked at and run here instead, and applies nothing
-        if layer != pysandbox::Layer::Mounts && writer_bound(ctx) {
+        // a Writer chat's run goes to the app in one call, with no card: the app looks for a skill's
+        // script first, so a plugin call's one-use registration is spent once (ADR 2026-12-11),
+        // what the run changes reaches the chat's Changes record and Undo, and only the app hands
+        // the run the chat's saved tool results (decided 2026-12-16), with or without a
+        // copy-on-write vault. A tool server no Writer chat started (`writer mcp` on its own), no
+        // app, or a call too large for the app's socket is looked at and run here instead, and
+        // applies nothing
+        if writer_bound(ctx) {
             if let Some(text) = from_app(send_run(ctx, args, &[], online)?, true)? {
                 return Ok(text);
             }
@@ -322,6 +336,8 @@ fn run_python(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
         timeout,
         secrets: Vec::new(),
         ignored_vault_lines,
+        agent_results: None,
+        reach_named: false,
         staged_root: None,
     };
     // the network only for a call that asked for it, and only past the refusal above

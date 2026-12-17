@@ -186,4 +186,18 @@ describe("the folder rows' picker", () => {
     // the row is no folder of the home folder
     expect(rows().map((r) => r.querySelector("code")?.textContent)).toEqual(["~/.aws"]);
   });
+
+  it("an online run that reads the chat's saved tool results shows one fixed row (2026-12-17)", async () => {
+    const copy = (await import("@shared/vault-write-copy.json")).default;
+    await act(async () =>
+      root.render(<FolderGrants folders={[row(copy.savedResultsRow), row("~/.aws")]} />),
+    );
+    expect(container.querySelector("[data-saved-results]")?.textContent).toBe(
+      copy.savedResultsText,
+    );
+    expect(rows().map((r) => r.querySelector("code")?.textContent)).toEqual(["~/.aws"]);
+    // absent when the run does not read them
+    await act(async () => root.render(<FolderGrants folders={[row("~/.aws")]} />));
+    expect(container.querySelector("[data-saved-results]")).toBeNull();
+  });
 });
