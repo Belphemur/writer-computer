@@ -146,6 +146,9 @@ impl ClaudeAdapter {
         format!("Skill({name})")
     }
 
+    /// Not used while the agent's access to the chat's temp folder asks (`Session::config_for`
+    /// hands the agent no folder; spec "The split"), kept tested for the follow-up.
+    ///
     /// The `--allowedTools` rules that let the file tools work in the chat's temp folder `dir`
     /// with no question (ADR 2026-12-17): Claude's rule of its read tools and the one of its edit
     /// tools (a `Read(..)` rule covers Read, Grep and Glob, an `Edit(..)` rule every tool that

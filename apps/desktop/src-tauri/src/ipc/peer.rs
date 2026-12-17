@@ -44,6 +44,61 @@ pub trait Processes: Send + Sync {
     fn parent(&self, pid: u32) -> Option<u32>;
     /// The executable of `pid`; `None` when it cannot be read.
     fn exe(&self, pid: u32) -> Option<PathBuf>;
+
+    // What a sweep of a run's processes needs (`process_run/sweep.rs`). The defaults say "cannot
+    // look", so a platform that does not implement them never reports a clean sweep.
+
+    /// Every process of the machine.
+    fn list(&self) -> Look<Vec<u32>> {
+        Look::Failed
+    }
+    /// What the kernel says of `pid` now.
+    fn info(&self, _pid: u32) -> Look<Info> {
+        Look::Failed
+    }
+    /// The children of `pid` the kernel lists now.
+    fn children(&self, _pid: u32) -> Look<Vec<u32>> {
+        Look::Failed
+    }
+    /// The kernel's handle of each pipe end `pid` holds.
+    fn pipe_ends(&self, _pid: u32) -> Look<Vec<u64>> {
+        Look::Failed
+    }
+    /// The kernel's handle of the other end of the pipe at this process's own descriptor `fd`.
+    fn pipe_peer(&self, _fd: i32) -> Option<u64> {
+        None
+    }
+    /// Does the environment (or arguments) of `pid` hold `needle` (`NAME=value`)? A process whose
+    /// environment the system hides says no.
+    fn has_env(&self, _pid: u32, _needle: &str) -> Look<bool> {
+        Look::Failed
+    }
+    /// Sends SIGKILL to `pid`.
+    fn kill(&self, _pid: u32) {}
+    /// The user this process runs as.
+    fn uid(&self) -> u32 {
+        u32::MAX
+    }
+}
+
+/// What one lookup in the process table found: a lookup that failed is never read as "nothing
+/// there".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Look<T> {
+    Found(T),
+    /// The process is not there (or is not this user's, so no one this app started).
+    Gone,
+    /// The system did not answer.
+    Failed,
+}
+
+/// A process as the kernel shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Info {
+    pub uid: u32,
+    pub ppid: u32,
+    /// Like [`Processes::start_time`].
+    pub start: u64,
 }
 
 /// The routes a peer may use, from where it sits in the chat's process tree.
@@ -300,6 +355,180 @@ impl Processes for SystemProcesses {
         Some(PathBuf::from(std::ffi::OsString::from_vec(buf)))
     }
 
+    #[cfg(target_os = "macos")]
+    fn list(&self) -> Look<Vec<u32>> {
+        // (the call returns a count of pids) a size query, then the read into a buffer with room
+        // for more than that
+        // SAFETY: a null buffer asks for the size only
+        let want = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+        if want <= 0 {
+            return Look::Failed;
+        }
+        let mut pids = vec![0i32; want as usize + 512];
+        // SAFETY: the buffer is `pids.len() * 4` bytes long
+        let n = unsafe {
+            libc::proc_listallpids(
+                pids.as_mut_ptr().cast(),
+                (pids.len() * std::mem::size_of::<i32>()) as libc::c_int,
+            )
+        };
+        if n <= 0 {
+            return Look::Failed;
+        }
+        // (the call returns a count of pids; a full buffer may have cut the list)
+        let n = n as usize;
+        if n >= pids.len() {
+            return Look::Failed;
+        }
+        pids.truncate(n);
+        Look::Found(
+            pids.into_iter()
+                .filter(|p| *p > 1)
+                .map(|p| p as u32)
+                .collect(),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn info(&self, pid: u32) -> Look<Info> {
+        // SAFETY: zeroed is a valid proc_bsdinfo, and the size passed is its own
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                size,
+            )
+        };
+        if got == size {
+            return Look::Found(Info {
+                uid: info.pbi_uid,
+                ppid: info.pbi_ppid,
+                start: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+            });
+        }
+        look_failed(got)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn children(&self, pid: u32) -> Look<Vec<u32>> {
+        let mut pids = vec![0i32; 1024];
+        // SAFETY: the buffer is `pids.len() * 4` bytes long
+        let n = unsafe {
+            libc::proc_listchildpids(
+                pid as libc::c_int,
+                pids.as_mut_ptr().cast(),
+                (pids.len() * std::mem::size_of::<i32>()) as libc::c_int,
+            )
+        };
+        if n < 0 {
+            return look_failed(0);
+        }
+        // (a count of pids; a full buffer may have cut the list)
+        if n as usize >= pids.len() {
+            return Look::Failed;
+        }
+        pids.truncate(n as usize);
+        Look::Found(
+            pids.into_iter()
+                .filter(|p| *p > 1)
+                .map(|p| p as u32)
+                .collect(),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn pipe_ends(&self, pid: u32) -> Look<Vec<u64>> {
+        let size = std::mem::size_of::<libc::proc_fdinfo>();
+        let mut fds = vec![0u8; size * 1024];
+        // SAFETY: the buffer is `fds.len()` bytes long
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast(),
+                fds.len() as libc::c_int,
+            )
+        };
+        if got <= 0 {
+            return look_failed(got);
+        }
+        // (a full buffer may have cut the list)
+        if got as usize >= fds.len() {
+            return Look::Failed;
+        }
+        let mut ends = Vec::new();
+        for i in 0..(got as usize) / size {
+            // SAFETY: `i < got / size` entries were written; proc_fdinfo is plain data
+            let info: libc::proc_fdinfo =
+                unsafe { std::ptr::read_unaligned(fds.as_ptr().add(i * size).cast()) };
+            if info.proc_fdtype == libc::PROX_FDTYPE_PIPE as u32 {
+                if let Some((handle, _)) = pipe_handles(pid as i32, info.proc_fd) {
+                    ends.push(handle);
+                }
+            }
+        }
+        Look::Found(ends)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn pipe_peer(&self, fd: i32) -> Option<u64> {
+        pipe_handles(std::process::id() as i32, fd).map(|(_, peer)| peer)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn has_env(&self, pid: u32, needle: &str) -> Look<bool> {
+        let mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+        let mut len: libc::size_t = 0;
+        // SAFETY: a size query, then a read into a buffer of that size
+        unsafe {
+            if libc::sysctl(
+                mib.as_ptr() as *mut _,
+                3,
+                std::ptr::null_mut(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            ) != 0
+            {
+                return errno_look();
+            }
+            if len == 0 {
+                return Look::Found(false);
+            }
+            let mut buf = vec![0u8; len];
+            if libc::sysctl(
+                mib.as_ptr() as *mut _,
+                3,
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            ) != 0
+            {
+                return errno_look();
+            }
+            buf.truncate(len);
+            Look::Found(buf.windows(needle.len()).any(|w| w == needle.as_bytes()))
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn kill(&self, pid: u32) {
+        // SAFETY: a signal to a process the caller just looked at
+        unsafe { libc::kill(pid as libc::c_int, libc::SIGKILL) };
+    }
+
+    #[cfg(target_os = "macos")]
+    fn uid(&self) -> u32 {
+        // SAFETY: getuid has no preconditions
+        unsafe { libc::getuid() }
+    }
+
     #[cfg(target_os = "linux")]
     fn parent(&self, pid: u32) -> Option<u32> {
         parent_from_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
@@ -345,6 +574,48 @@ fn parent_from_stat(stat: &str) -> Option<u32> {
 fn start_from_stat(stat: &str) -> Option<u64> {
     let after = &stat[stat.rfind(')')? + 1..];
     after.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// A failed `proc_*` call (`got`, with errno): the process is not there or not this user's (so no
+/// one this app started), or the system did not answer.
+#[cfg(target_os = "macos")]
+fn look_failed<T>(got: libc::c_int) -> Look<T> {
+    if got != 0 {
+        // a short answer is not an answer
+        return Look::Failed;
+    }
+    errno_look()
+}
+
+#[cfg(target_os = "macos")]
+fn errno_look<T>() -> Look<T> {
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::ESRCH | libc::EPERM | libc::EINVAL | libc::ENOENT | libc::EACCES) => Look::Gone,
+        _ => Look::Failed,
+    }
+}
+
+/// The kernel's handle of the pipe end `fd` of `pid` and of its other end (`PROC_PIDFDPIPEINFO`:
+/// a `proc_fileinfo` of 24 bytes, a `vinfo_stat` of 136, then the two 64-bit handles).
+#[cfg(target_os = "macos")]
+fn pipe_handles(pid: i32, fd: i32) -> Option<(u64, u64)> {
+    const PROC_PIDFDPIPEINFO: libc::c_int = 6;
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is 256 bytes long
+    let got = unsafe {
+        libc::proc_pidfdinfo(
+            pid,
+            fd,
+            PROC_PIDFDPIPEINFO,
+            buf.as_mut_ptr().cast(),
+            buf.len() as libc::c_int,
+        )
+    };
+    if got < 176 {
+        return None;
+    }
+    let word = |at: usize| u64::from_ne_bytes(buf[at..at + 8].try_into().unwrap_or_default());
+    Some((word(160), word(168)))
 }
 
 #[cfg(test)]

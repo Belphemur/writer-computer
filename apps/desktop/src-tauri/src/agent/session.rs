@@ -685,7 +685,6 @@ impl AgentSessions {
         backend: &Backend,
         p: &StartParams,
         cwd: &Path,
-        temp: Option<&crate::pysandbox::chat_tmp::TempRoot>,
     ) -> Result<(LaunchConfig, Option<SpawnError>), String> {
         let req = &p.request;
         let mut settings = req.settings.clone();
@@ -713,12 +712,11 @@ impl AgentSessions {
         }
         // The chat's backend: its adapter names the tools, takes the MCP server and renders the
         // roles.
-        // The extra folders the backend works in: the vault above a project, and the chat's temp
-        // folder (ADR 2026-12-17), each backend told them its own way.
+        // The extra folders the backend works in: the vault above a project (the chat's temp
+        // folder is not one, see `temp_dir` below), each backend told them its own way.
         let add_dirs = (cwd != p.root)
             .then_some(p.root.as_path())
             .into_iter()
-            .chain(temp.map(|t| t.path()))
             .map(|d| d.to_string_lossy().into_owned())
             .collect();
         // Writer's own MCP server (the search and vault tools), when the launcher exists and is a
@@ -842,8 +840,7 @@ impl AgentSessions {
                 .any(|c| super::shell_gate::is_gated_pattern(c)),
             guidance.shell_patterns(),
         )
-        // the chat's temp folder is the chat's own to read, like the vault (ADR 2026-12-17, 3)
-        .with_temp(temp.cloned())
+        // (the chat's temp folder is not told to the shell gate: a read of it asks, see `temp_dir`)
         // the user's saved "Always allow" rules for this chat's project (Writer's own store, both
         // backends); they are asked after the decision, never before
         .with_saved({
@@ -900,7 +897,7 @@ impl AgentSessions {
                 route,
                 route_note: route_note.as_deref(),
                 sources: &sources,
-                temp: temp.map(|t| t.path()),
+                temp: None,
             })?;
             Ok(Rendering {
                 route,
@@ -944,7 +941,12 @@ impl AgentSessions {
                 agents,
                 cli_dir: p.cli_dir.clone(),
                 memory_dir,
-                temp_dir: temp.cloned(),
+                // The agent's own access to the chat's temp folder asks as anywhere outside the
+                // vault: no `--add-dir`, no allow rule, no OpenCode answer, no shell-gate leave
+                // (ADR 2026-12-17, the split). The session keeps the folder for its runs
+                // (`Session::temp_root`). The card-free paths stay in the code, tested, for the
+                // follow-up (spec "Temp folder: the agent's access") and are all behind this one value.
+                temp_dir: None,
                 mcp,
                 skills,
                 user_skills,
@@ -1085,12 +1087,7 @@ impl AgentSessions {
                         .ok()
                 }),
         };
-        let temp = match &existing {
-            Some(s) => s.temp_root(),
-            None => made.as_ref().map(|t| t.root().clone()),
-        };
-
-        let (config, missing) = match self.config_for(&backend, &p, &cwd, temp.as_ref()) {
+        let (config, missing) = match self.config_for(&backend, &p, &cwd) {
             Ok(c) => c,
             Err(e) => {
                 log::warn!(target: "agent", "agent: could not prepare the project context");

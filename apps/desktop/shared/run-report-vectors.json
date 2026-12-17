@@ -384,6 +384,49 @@
         "extra": "note: 1 file(s) holding a secret's value (or unreadable) removed from this chat's temp folder",
         "raise": null
       }
+    },
+    {
+      "name": "a process of the run could not be stopped, no output",
+      "report": {
+        "exit": 0,
+        "durationMs": 100,
+        "notes": [
+          "a process of this run could not be stopped and may still change this chat's temp folder"
+        ]
+      },
+      "text": "exit 0 (0.1 s)\n(no output)\nnote: a process of this run could not be stopped and may still change this chat's temp folder\n",
+      "parsed": {
+        "status": "exit 0",
+        "ok": true,
+        "time": "0.1 s",
+        "installed": null,
+        "output": null,
+        "errors": null,
+        "extra": "note: a process of this run could not be stopped and may still change this chat's temp folder",
+        "raise": null
+      }
+    },
+    {
+      "name": "a process of the run could not be stopped, after the output",
+      "report": {
+        "exit": 0,
+        "durationMs": 100,
+        "stdout": "hi\n",
+        "notes": [
+          "a process of this run could not be stopped and may still change this chat's temp folder"
+        ]
+      },
+      "text": "exit 0 (0.1 s)\n--- stdout ---\nhi\nnote: a process of this run could not be stopped and may still change this chat's temp folder\n",
+      "parsed": {
+        "status": "exit 0",
+        "ok": true,
+        "time": "0.1 s",
+        "installed": null,
+        "output": "hi\nnote: a process of this run could not be stopped and may still change this chat's temp folder",
+        "errors": null,
+        "extra": null,
+        "raise": null
+      }
     }
   ]
 }

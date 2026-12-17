@@ -2097,6 +2097,19 @@ mod tests {
             None,
         );
         assert!(!p.auto_allow(&a));
+        // the folder as a whole (the ask a read or an edit raises first), with none handed to the
+        // asker: a card too, which is how a chat's agent meets it (the split of ADR 2026-12-17)
+        let r = [format!("{}/*", temp.display())];
+        let a = ask(
+            Path::new("/vault"),
+            Asker::Own,
+            manual,
+            EXTERNAL_DIRECTORY,
+            &r,
+            Path::new("/vault"),
+            None,
+        );
+        assert!(!p.auto_allow(&a));
         // a shell command that only reads in it is answered
         let shell = p.shell_action.clone().unwrap();
         let command = format!("cat '{file}'");

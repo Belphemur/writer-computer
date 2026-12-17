@@ -5,7 +5,7 @@
 //! (`agent/binary.rs`) all run here; callers only build the command (program, environment, cwd,
 //! which pipes). Nothing here names `std::process::Child` or logs anything.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 mod sweep;
 
 use crate::features::scope::{ScopedChild, Spawner};
@@ -54,6 +54,20 @@ pub struct RunOptions {
     pub kill_group_on_exit: bool,
     /// Called with the child's pid right after it is spawned (git's credential vouch records it).
     pub on_spawn: Option<SpawnHook>,
+    /// Called when a run that asked for [`Self::kill_group_on_exit`] ended and a process of it
+    /// could not be ended (macOS, `sweep`): the caller says what that costs. Never on a run whose
+    /// every process ended.
+    pub on_unswept: Option<UnsweptHook>,
+}
+
+/// A callback for [`RunOptions::on_unswept`].
+#[derive(Clone)]
+pub struct UnsweptHook(pub std::sync::Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for UnsweptHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UnsweptHook")
+    }
 }
 
 /// A callback for [`RunOptions::on_spawn`].
@@ -74,6 +88,7 @@ impl RunOptions {
             max_out: DEFAULT_MAX_OUT,
             kill_group_on_exit: false,
             on_spawn: None,
+            on_unswept: None,
         }
     }
 
@@ -95,6 +110,12 @@ impl RunOptions {
 
     pub fn kill_group_on_exit(mut self) -> Self {
         self.kill_group_on_exit = true;
+        self
+    }
+
+    /// `hook` runs when a process of the run could not be ended with it ([`Self::on_unswept`]).
+    pub fn on_unswept(mut self, hook: std::sync::Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_unswept = Some(UnsweptHook(hook));
         self
     }
 
@@ -246,7 +267,13 @@ pub fn run_to_end(
         .into_iter()
         .flatten()
         .collect();
-        sweep::Sweep::new(mark.clone(), child.id(), &outputs)
+        sweep::Sweep::new(
+            std::sync::Arc::new(crate::ipc::peer::SystemProcesses),
+            mark.clone(),
+            child.id(),
+            &outputs,
+            opts.on_unswept.as_ref().map(|h| h.0.clone()),
+        )
     });
     if let (Some(text), Some(mut si)) = (opts.stdin.clone(), child.take_stdin()) {
         // on a thread: a child that never reads must not outlive the timeout; one that exits
@@ -284,6 +311,8 @@ pub fn run_to_end(
     }
     drop(tx);
     let start = Instant::now();
+    // only where something is polled (macOS, a run that is swept) the wait is short
+    let sweeping = cfg!(target_os = "macos") && opts.kill_group_on_exit;
     let mut timed_out = false;
     #[cfg(target_os = "macos")]
     let mut last_poll = Instant::now();
@@ -314,11 +343,7 @@ pub fn run_to_end(
             break None;
         }
         // (a run swept at its end is looked at every couple of milliseconds)
-        std::thread::sleep(Duration::from_millis(if opts.kill_group_on_exit {
-            2
-        } else {
-            10
-        }));
+        std::thread::sleep(Duration::from_millis(if sweeping { 2 } else { 10 }));
     };
     #[cfg(target_os = "macos")]
     if let Some(s) = sweep.as_mut() {
@@ -499,7 +524,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn with_daemon(log: &std::path::Path, tail: &str) -> String {
         format!(
-            "perl -e 'use POSIX; if (!fork) {{ POSIX::setsid(); if (!fork) {{ while (1) {{ open(F, q{{>>}}, q{{{log}}}); print F q{{x}}; close F; select(undef, undef, undef, 0.02); }} }} exit 0 }}'\nsleep 0.3\n{tail}",
+            "perl -e 'use POSIX; if (!fork) {{ POSIX::setsid(); if (!fork) {{ while (1) {{ open(F, q{{>>}}, q{{{log}}}); print F q{{x}}; close F; select(undef, undef, undef, 0.02); }} }} exit 0 }}'\nfor i in $(seq 1 200); do [ -s {log} ] && break; sleep 0.05; done\n{tail}",
             log = log.display()
         )
     }
@@ -532,7 +557,8 @@ mod tests {
     fn a_setsid_grandchild_is_gone_when_the_run_times_out() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log");
-        let f = finished(&with_daemon(&log, "sleep 30"), 1_000, Keep::Ends, 64, true);
+        // (the script waits for the daemon's first write, then sleeps past the timeout)
+        let f = finished(&with_daemon(&log, "sleep 30"), 5_000, Keep::Ends, 64, true);
         assert!(f.timed_out);
         assert_daemon_gone(&log);
     }
@@ -544,8 +570,16 @@ mod tests {
         let log = dir.path().join("log");
         let token = crate::features::scope::CancelToken::default();
         let stopper = token.clone();
+        let watched = log.clone();
         let t = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(900));
+            // Stop once the daemon is up and writing (a loaded machine starts it late), then a
+            // moment more
+            let until = Instant::now() + Duration::from_secs(20);
+            while std::fs::metadata(&watched).map_or(0, |m| m.len()) == 0 && Instant::now() < until
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::thread::sleep(Duration::from_millis(100));
             stopper.cancel();
         });
         let mut o = opts(20_000);

@@ -655,6 +655,11 @@ attempt("chmod-root", lambda: os.chmod(t, 0))
 os.makedirs(os.path.join(home, "pack"), exist_ok=True)
 os.symlink({outside:?}, os.path.join(home, "pack", "inner"))
 attempt("folder-with-link-moved-in", lambda: os.rename(os.path.join(home, "pack"), os.path.join(t, "pack")))
+# what the moved folder's link leads to is not read by a run (the sandbox, not the folder's rule)
+attempt("read-through-moved-link", lambda: os.listdir(os.path.join(t, "pack", "inner")))
+# a hard link into the folder, of a file of a folder the run may write
+open(os.path.join(home, "hl-src"), "w").write("x")
+attempt("hard-link-in", lambda: os.link(os.path.join(home, "hl-src"), os.path.join(t, "hl")))
 print("root-still", os.path.isdir(t) and not os.path.islink(t))
 "#,
                 root = root.display().to_string(),
@@ -700,11 +705,26 @@ print("root-still", os.path.isdir(t) and not os.path.islink(t))
         assert_eq!(linked, 0, "{out}");
         assert!(!root.join("k").exists() && !root.join("moved").exists());
     }
-    // a folder holding a link moved in is the one way left on macOS (probed): the rule's walk sees
-    // it, whatever the sandbox let through
+    // a folder holding a link, moved in from a folder the run may write, is the one way left on
+    // macOS (probed: a folder's vnode is no link's, and denying a folder's creation in the folder
+    // would deny `mkdir` as well): so a path of the folder can lead outside after a run. What
+    // stops it: the sandbox, for every later run (it cannot read what the link leads to), and the
+    // rule's walk, for whoever else would follow it.
+    if sb.name() == "sandbox-exec" {
+        assert!(says("folder-with-link-moved-in", "ALLOWED"), "{out}");
+    }
     if says("folder-with-link-moved-in", "ALLOWED") {
+        assert!(says("read-through-moved-link", "DENIED"), "{out}");
         assert!(!made.holds_deep(&root), "{out}");
         assert!(made.holds(&root.join("a.txt")) && !made.holds(&root.join("pack/inner/x")));
+        assert!(!made.holds(&root.join("pack/inner")), "{out}");
+    }
+    // a hard link into the folder: denied by the macOS profile (`file-link`); elsewhere the rule's
+    // answer for the file is no (`holds`: a file with a second name), and the room look hides it
+    if sb.name() == "sandbox-exec" {
+        assert!(says("hard-link-in", "DENIED"), "{out}");
+    } else if says("hard-link-in", "ALLOWED") {
+        assert!(!made.holds(&root.join("hl")), "{out}");
     }
     if linked > 0 {
         assert!(!made.holds_deep(&root));
@@ -944,4 +964,38 @@ fn the_last_run_of_an_ended_chat_clears_the_folder_it_made_again() {
         drop(lease);
     });
     assert!(!dir.exists(), "no folder is left behind a chat that ended");
+}
+
+/// A file with a second name may be another folder's file (a run that could write elsewhere
+/// linked it in): the rule says no to it and to the folder that holds it (S4), as it does to a
+/// link. A process of a run that could not be ended taints the folder: nothing is inside until
+/// the chat ends, while the folder itself still serves the runs (S1).
+#[cfg(unix)]
+#[test]
+fn a_file_with_a_second_name_and_a_tainted_folder_are_not_inside() {
+    let dir = tempfile::tempdir().unwrap();
+    let temp = dir.path().canonicalize().unwrap().join("t");
+    fs::create_dir_all(temp.join("d")).unwrap();
+    let elsewhere = dir.path().join("elsewhere.txt");
+    fs::write(&elsewhere, "x").unwrap();
+    fs::write(temp.join("plain.txt"), "x").unwrap();
+    fs::write(temp.join("d/plain.txt"), "x").unwrap();
+    let root = crate::pysandbox::chat_tmp::TempRoot::adopt(&temp).unwrap();
+    assert!(root.holds(&temp.join("plain.txt")) && root.holds_deep(&temp));
+    fs::hard_link(&elsewhere, temp.join("d/linked.txt")).unwrap();
+    assert!(!root.holds(&temp.join("d/linked.txt")));
+    assert!(root.holds(&temp.join("d/plain.txt")));
+    assert!(
+        !root.holds_deep(&temp),
+        "a folder with a second name inside"
+    );
+    assert!(!root.holds_deep(&temp.join("d")));
+    fs::remove_file(temp.join("d/linked.txt")).unwrap();
+    assert!(root.holds_deep(&temp));
+    // tainted: no for everything, for every copy of the root, until the chat ends
+    let copy = root.clone();
+    root.taint();
+    assert!(copy.tainted());
+    assert!(!copy.holds(&temp.join("plain.txt")) && !copy.holds_deep(&temp));
+    assert!(copy.intact(), "the folder still serves the runs");
 }

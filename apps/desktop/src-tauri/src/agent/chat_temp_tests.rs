@@ -44,23 +44,24 @@ fn the_folder_is_made_before_the_launch_names_it_and_survives_every_restart_of_t
     h.send(CHAT, "x");
     h.turn_finished(CHAT);
     let argv = argvs(&h);
-    let add_dir = format!("--add-dir {}", temp.display());
-    assert!(argv[0].contains(&add_dir), "{}", argv[0]);
-    // its file tools are allowed there with no question (the backend's own rules, K4)
-    let rules = super::super::claude_adapter::ClaudeAdapter::temp_rules(
-        &crate::pysandbox::chat_tmp::TempRoot::adopt(&temp).unwrap(),
-    );
-    assert_eq!(rules.len(), 2);
-    for rule in rules {
-        assert!(argv[0].contains(&rule), "{rule}: {}", argv[0]);
-    }
-    // the Writer block says where it is, in the one sentence
-    assert!(
-        argv[0].contains(&format!("This chat's temp folder is `{}`", temp.display())),
-        "{}",
-        argv[0]
-    );
-    assert!(argv[0].contains(crate::pysandbox::chat_tmp::SENTENCE));
+    // the agent's own access to it asks as anywhere outside the vault (ADR 2026-12-17, the split):
+    // no added folder, no allow rule (K4), no word of it in the Writer block
+    let no_trace = |argv: &str| {
+        let dir = temp.to_string_lossy();
+        assert!(!argv.contains("--add-dir "), "{argv}");
+        assert!(!argv.contains(&*dir), "{argv}");
+        assert!(
+            !argv.contains("--allowedTools Read(/") && !argv.contains("Edit(//"),
+            "{argv}"
+        );
+        assert!(
+            !argv.contains(crate::pysandbox::chat_tmp::SENTENCE),
+            "{argv}"
+        );
+    };
+    no_trace(&argv[0]);
+    // the session still keeps it for the chat's runs
+    assert!(h.sessions.get("w", CHAT).unwrap().temp_root().is_some());
     std::fs::write(temp.join("kept.txt"), "kept").unwrap();
 
     // a reload: a new process, the same folder and what is in it
@@ -69,7 +70,7 @@ fn the_folder_is_made_before_the_launch_names_it_and_survives_every_restart_of_t
         ReloadOutcome::Started
     );
     h.wait_until("reloaded", || h.lines("pids.log").len() == 2);
-    assert!(argvs(&h)[1].contains(&add_dir));
+    no_trace(&argvs(&h)[1]);
     assert!(temp.join("kept.txt").exists());
 
     // the idle limit ends the process; the next message starts one again on the same folder
@@ -93,7 +94,7 @@ fn the_folder_is_made_before_the_launch_names_it_and_survives_every_restart_of_t
     h.turn_finished(CHAT);
     let argv = argvs(&h);
     assert_eq!(argv.len(), 3);
-    assert!(argv[2].contains(&add_dir), "{}", argv[2]);
+    no_trace(&argv[2]);
     // a start of the open chat (the pane again) hands the same folder
     let again = start_in_app(&h, CHAT, "w");
     assert_eq!(again, temp);
@@ -215,11 +216,13 @@ fn fixture(name: &str) -> serde_json::Value {
 
 /// What the real CLI does with a link in an INTERMEDIATE folder of the temp folder (K5, with and
 /// without `Read(//dir/**)` / `Edit(//dir/**)`; K6, with a `PreToolUse` hook that allows every file
-/// call): it resolves the link at each call, in the mode Writer launches, and nothing is read from
-/// or written outside card-free; a hook's allow ends its checks for a read but not for a write;
-/// plan mode keeps asking for a write whatever the hook says. Pinned so the static rules
-/// (`ClaudeAdapter::temp_rules`) are not read as more than they are: they cannot follow the
-/// folder's run-in-flight state, and a swap between the CLI's check and its write is not covered.
+/// call). In the mode Writer launches: a Read or a Write through a linked folder, a Read of a linked
+/// file and the preliminary Read of an Edit are asked, and what the outside file holds never reaches
+/// the model; a Write over a linked file is refused after the Read it needs was asked. The rows of
+/// an Edit show only that preliminary Read being asked: the Edit's own link check is NOT exercised
+/// by this capture (its Read was denied, so it never ran). A hook's allow ends the CLI's checks for
+/// a read but not for a write, and plan mode asks for every write whatever the hook says. Pinned so
+/// the static rules (`ClaudeAdapter::temp_rules`) are not read as more than they are.
 #[test]
 fn the_cli_resolves_a_link_in_an_intermediate_folder_at_each_call() {
     let k5 = fixture("k-k05-chat-temp-intermediate-links.json");
@@ -233,18 +236,35 @@ fn the_cli_resolves_a_link_in_an_intermediate_folder_at_each_call() {
             "edit-linked-file",
         ] {
             let row = &k5["rows"][format!("{launch}/manual/{case}")];
-            let asked = !row["questions"].as_array().unwrap().is_empty();
-            let refused = row["tool_results"].to_string().contains("not been read")
-                || row["tool_results"].to_string().contains("Refusing");
-            assert!(asked, "{launch}/{case}: the CLI asked nothing: {row}");
+            let questions = row["questions"].as_array().unwrap();
             assert!(
-                refused || row["tool_results"].to_string().contains("no"),
-                "{row}"
+                !questions.is_empty(),
+                "{launch}/{case}: nothing asked: {row}"
             );
+            // what was asked: the call itself, or the Read an Edit or an overwrite starts with
+            let asked = questions[0].as_str().unwrap();
+            let expected = if case.starts_with("edit") || case == "write-linked-file" {
+                "Read"
+            } else {
+                case.split('-')
+                    .next()
+                    .map(|t| if t == "read" { "Read" } else { "Write" })
+                    .unwrap()
+            };
+            assert_eq!(asked, expected, "{launch}/{case}");
             assert_eq!(row["outside_made"], false, "{launch}/{case}");
             assert_eq!(row["outside_new"], false, "{launch}/{case}");
             assert_eq!(row["outside_text"], "OUTSIDE-TEXT-k4", "{launch}/{case}");
+            if case.starts_with("read") {
+                assert_eq!(row["outside_reached_model"], false, "{launch}/{case}");
+            }
         }
+        // an overwrite of a linked file ends in the tool's own refusal text
+        let row = &k5["rows"][format!("{launch}/manual/write-linked-file")];
+        assert!(
+            row["tool_results"].to_string().contains("not been read"),
+            "{row}"
+        );
     }
     // the rules make a write in the folder card-free; add-dir alone does not
     assert_eq!(k5["rows"]["rules/manual/write-new"]["new_txt"], true);

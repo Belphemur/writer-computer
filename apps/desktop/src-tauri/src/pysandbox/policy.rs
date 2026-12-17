@@ -288,6 +288,21 @@ pub struct SandboxExec {
     pub tool: PathBuf,
 }
 
+/// The machine's shared temp folders, every spelling: never a run's own (its temp is under its run
+/// folder, or the chat's temp folder). The one list: the macOS profile denies them
+/// ([`machine_tmp_deny`]) and the run's report says a refused write to one names the chat's
+/// folder (`run::missed_the_machine_tmp`).
+pub(super) const MACHINE_TMP: [&str; 4] = ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"];
+
+/// The profile line that denies [`MACHINE_TMP`].
+fn machine_tmp_deny() -> String {
+    let paths: Vec<String> = MACHINE_TMP
+        .iter()
+        .map(|t| format!("(subpath \"{t}\")"))
+        .collect();
+    format!("(deny file-write* file-read* {})\n", paths.join(" "))
+}
+
 /// The SBPL profile of `policy` and its `-D` parameters. Later rules win in SBPL, so every
 /// allowance follows the denial it narrows.
 fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
@@ -353,7 +368,7 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
             p.push_str("(deny default)\n(import \"bsd.sb\")\n(allow process-fork)\n");
             // the machine's shared temp folders are never the run's: its own is `<run folder>/tmp`,
             // or the chat's temp folder (`TMPDIR`), allowed below with the writes
-            p.push_str("(deny file-write* file-read* (subpath \"/private/tmp\") (subpath \"/tmp\") (subpath \"/private/var/tmp\"))\n");
+            p.push_str(&machine_tmp_deny());
             // `bsd.sb` allows metadata everywhere; take that back, then give it to the allowed paths
             p.push_str("(deny file-read-metadata)\n");
             // metadata (stat) only of the allowed paths and the folders above them, enough for a
@@ -483,6 +498,9 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
         hiding.push_str(&format!(
             "(deny file-write-create (require-all (vnode-type SYMLINK) {below}))\n"
         ));
+        // nor a hard link in it (probed: a name in the folder for a file of a folder the run may
+        // write would be edited in both places by whoever edits the folder's copy)
+        hiding.push_str(&format!("(deny file-link {below})\n"));
     }
     p.push_str(&hiding);
     Ok((p, params))
@@ -1837,7 +1855,7 @@ mod tests {
             !p.contains("/data/python/chat-tmp"),
             "a path in the profile"
         );
-        assert!(p.contains("(deny file-write* file-read* (subpath \"/private/tmp\") (subpath \"/tmp\") (subpath \"/private/var/tmp\"))"));
+        assert!(p.contains(machine_tmp_deny().trim_end()));
         assert!(
             p.contains(&format!(
                 "(allow file-read* file-write* (subpath (param \"W0\")) (subpath (param \"{key}\")))"
@@ -1968,6 +1986,12 @@ mod tests {
             .find_map(|r| p.find(&r))
             .unwrap_or_else(|| panic!("{p}"));
         assert!(link > allowed, "{p}");
+        // and no hard link made into it or out of it
+        assert!(
+            keys.iter()
+                .any(|k| p.contains(&format!("(deny file-link (subpath (param \"{k}\")))"))),
+            "{p}"
+        );
         // never the bare form
         assert!(
             !p.contains("(deny file-write-create (vnode-type SYMLINK) "),

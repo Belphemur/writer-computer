@@ -10,6 +10,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Everything a run needs from the outside: injected so a test runs with a fake interpreter and a
@@ -101,6 +102,10 @@ pub const PATHS_HINT: &str = "Paths outside the vault need `files=`";
 pub const TMP_HINT: &str =
     "The machine's `/tmp` is closed to scripts: write temp files under `$TMPDIR` (in a chat, the chat's temp folder)";
 
+/// Said when a process of the run could not be ended with it (`process_run`'s sweep).
+const UNSWEPT_NOTE: &str =
+    "a process of this run could not be stopped and may still change this chat's temp folder";
+
 /// Did a failed run name the machine's temp folder (`/tmp`, `/private/tmp`, `/var/tmp`) as a path
 /// it could not use? Text only.
 pub(super) fn missed_the_machine_tmp(stderr: &str) -> bool {
@@ -112,7 +117,7 @@ pub(super) fn missed_the_machine_tmp(stderr: &str) -> bool {
     .iter()
     .any(|m| stderr.contains(m));
     said_so
-        && ["/tmp", "/private/tmp", "/var/tmp"].iter().any(|t| {
+        && super::policy::MACHINE_TMP.iter().any(|t| {
             ['\'', '"', ' ', '\n'].iter().any(|before| {
                 stderr.contains(&format!("{before}{t}/"))
                     || stderr.contains(&format!("{before}{t}{before}"))
@@ -652,6 +657,7 @@ fn seccomp_pipe(_: &[u8], _: &mut Command) -> Result<((), i32), Error> {
 }
 
 /// Runs a wrapped program to its end. `limits`: the script's, `None` for the install phase.
+#[allow(clippy::too_many_arguments)]
 fn exec(
     spawner: &Spawner,
     wrapped: Wrapped,
@@ -660,6 +666,7 @@ fn exec(
     timeout: Duration,
     max_out: u64,
     limits: Option<&Limits>,
+    on_unswept: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<Finished, Error> {
     let mut cmd = Command::new(&wrapped.program);
     // a seccomp program rides on a pipe the wrapper reads (`bwrap --seccomp`); `_filter` keeps the
@@ -696,9 +703,12 @@ fn exec(
     if let Some(plan) = &wrapped.confine {
         super::landlock_sandbox::confine(&mut cmd, plan).map_err(Error::NoSandbox)?;
     }
-    let opts = RunOptions::new(timeout)
+    let mut opts = RunOptions::new(timeout)
         .max_out(max_out)
         .kill_group_on_exit();
+    if let Some(hook) = on_unswept {
+        opts = opts.on_unswept(hook);
+    }
     process_run::run_to_end(spawner, cmd, &opts, Keep::Ends).map_err(|e| match e {
         RunError::Absent => Error::Io("the sandbox or interpreter program is missing".into()),
         RunError::Timeout => Error::Io("timed out".into()),
@@ -839,6 +849,7 @@ fn build_env(
             env.clone(),
             ctx.limits.install_timeout,
             ctx.limits.max_out,
+            None,
             None,
         )?;
         if done.timed_out {
@@ -1347,6 +1358,7 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
         let began_at = std::time::SystemTime::now()
             .checked_sub(Duration::from_secs(2))
             .unwrap_or(std::time::UNIX_EPOCH);
+        let unswept = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done = exec(
             ctx.spawner,
             wrapped,
@@ -1355,6 +1367,17 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             req.timeout,
             ctx.limits.max_out,
             Some(&ctx.limits),
+            Some(Arc::new({
+                // a process of the run that could not be ended may change the chat's temp folder
+                // after the run: it is then no one's to call safe until the chat ends
+                let (tmp, said) = (req.chat_tmp.clone(), Arc::clone(&unswept));
+                move || {
+                    said.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(t) = &tmp {
+                        t.taint();
+                    }
+                }
+            })),
         )?;
         let duration = started.elapsed();
         // the staged skill folder, out of the script's reach, and what the run did to it: the
@@ -1564,6 +1587,9 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                 let mut notes = Vec::new();
                 if let Some(line) = &tmp_refused {
                     notes.push(line.clone());
+                }
+                if unswept.load(std::sync::atomic::Ordering::SeqCst) {
+                    notes.push(UNSWEPT_NOTE.into());
                 }
                 if secret_files.removed > 0 {
                     notes.push(format!(
@@ -1777,6 +1803,19 @@ mod report_vectors {
     fn vectors() -> serde_json::Value {
         serde_json::from_str(include_str!("../../../shared/run-report-vectors.json"))
             .expect("the vectors are JSON")
+    }
+
+    /// The lines a run adds to its report are the ones the vectors pin (both readers agree on them).
+    #[test]
+    fn the_notes_a_run_adds_for_the_temp_folder_are_in_the_vectors() {
+        let all = vectors().to_string();
+        assert!(all.contains(&format!("note: {}", super::UNSWEPT_NOTE)));
+        for line in [
+            "file(s) holding a secret's value (or unreadable) removed from this chat's temp folder",
+            "this chat's temp folder could not be fully checked for the secret, so everything in it was removed",
+        ] {
+            assert!(all.contains(line), "{line}");
+        }
     }
 
     #[test]

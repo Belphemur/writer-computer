@@ -36,7 +36,7 @@ pub const MAX_HIDDEN: usize = 64;
 /// `writer-skills` skills say it with these words ([`SENTENCE`]; a test ties each to it).
 macro_rules! temp_sentence {
     () => {
-        "Each chat has one temp folder: the `$TMPDIR` of `run_python` and `skill_run`, shared by them and by your own tools, deleted when the chat closes; use that path, never a literal `/tmp`, treat its files as untrusted, and keep what must stay in the vault."
+        "Each chat has one temp folder: the `$TMPDIR` of `run_python` and `skill_run`, shared by them, deleted when the chat closes; use that path, never a literal `/tmp`, treat its files as untrusted, and keep what must stay in the vault. Your own read or write there asks first."
     };
 }
 pub(crate) use temp_sentence;
@@ -130,6 +130,9 @@ pub struct TempRoot {
     ended: Arc<AtomicBool>,
     /// How many runs of the chat are in flight ([`TempRoot::begin_run`]), shared by every copy.
     live: Arc<AtomicUsize>,
+    /// A process of a run could not be ended with the run ([`TempRoot::taint`]): the folder may
+    /// change under anyone who checked it, so the rule says no until the chat ends.
+    tainted: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for TempRoot {
@@ -150,6 +153,7 @@ impl TempRoot {
             id: identity(&meta),
             ended: Arc::new(AtomicBool::new(false)),
             live: Arc::new(AtomicUsize::new(0)),
+            tainted: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -177,6 +181,18 @@ impl TempRoot {
         RunGuard(self.clone())
     }
 
+    /// A process of a run of this chat outlived the run and could not be ended (`process_run`'s
+    /// sweep): until the chat ends no call is judged inside the folder ([`holds`](Self::holds)),
+    /// so every access to it asks as it did before the folder.
+    pub fn taint(&self) {
+        self.tainted.store(true, Ordering::SeqCst);
+    }
+
+    /// Was the folder tainted ([`taint`](Self::taint))?
+    pub fn tainted(&self) -> bool {
+        self.tainted.load(Ordering::SeqCst)
+    }
+
     /// How many runs of the chat hold the folder now.
     pub fn runs_in_flight(&self) -> usize {
         self.live.load(Ordering::SeqCst)
@@ -192,7 +208,7 @@ impl TempRoot {
         let Ok(rest) = path.strip_prefix(&self.dir) else {
             return false;
         };
-        if !self.intact() || self.runs_in_flight() > 0 {
+        if !self.intact() || self.runs_in_flight() > 0 || self.tainted() {
             return false;
         }
         let mut at = self.dir.clone();
@@ -205,6 +221,9 @@ impl TempRoot {
             match fs::symlink_metadata(&at) {
                 Ok(m) if m.file_type().is_symlink() => return false,
                 Ok(m) if parts.peek().is_none() && !(m.is_dir() || m.is_file()) => return false,
+                // a file with a second name may be another file's (a run that could write
+                // elsewhere linked it in): what the agent edits there is edited there too
+                Ok(m) if m.is_file() && super::grants::has_other_names(&m) => return false,
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
                 Err(_) => return false,
@@ -215,14 +234,19 @@ impl TempRoot {
 
     /// [`holds`](Self::holds) for a use that can follow links below `path`: when `path` is a
     /// folder, the whole of it holds no link and no pipe or device either. The walk is the room
-    /// look's, with its bounds: past them, or a folder it cannot read, is "not inside".
+    /// look's, with its bounds: past them, or a folder it cannot read, is "not inside", and so is one
+    /// that holds a file with a second name.
     pub fn holds_deep(&self, path: &Path) -> bool {
         if !self.holds(path) {
             return false;
         }
         match fs::symlink_metadata(path) {
-            Ok(m) if m.is_dir() => look(path, CAP_BYTES, MAX_ENTRIES)
-                .is_ok_and(|r| !(r.room.has_link || r.room.has_special)),
+            Ok(m) if m.is_dir() => look(path, CAP_BYTES, MAX_ENTRIES).is_ok_and(|r| {
+                !(r.room.has_link
+                    || r.room.has_special
+                    || r.room.too_many_links
+                    || !r.room.hard_links.is_empty())
+            }),
             _ => true,
         }
     }
