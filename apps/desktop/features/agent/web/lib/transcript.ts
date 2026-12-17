@@ -319,6 +319,9 @@ export type Chat = {
   /** The "allowed for this chat" lines (`chat-secret-allowances`): the latest event is the state.
    *  In memory in the session, so never saved to the chat note. */
   secretAllowances?: ChatAllowance[];
+  /** The runs of the chat in flight (`runs-in-flight`): a late run goes on after the turn, and
+   *  Stop stops it. Session state, never saved to the chat note. */
+  runsInFlight?: number;
   /** The cards a running call waits on (`card-waiting`), by id, with the command and call the app
    *  named: what a wait whose row had not arrived yet still needs to find its row by. */
   cardWaits?: Readonly<Record<string, CardWait>>;

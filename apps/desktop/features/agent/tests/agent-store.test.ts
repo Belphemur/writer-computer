@@ -25,6 +25,7 @@ import { AGENT_PANE_DEFAULT_WIDTH, usePaneStore } from "@features/agent/web/stor
 import { useEditorStore } from "@/stores/editor-store";
 import { useSettingsStore } from "@/stores/settings-store";
 import { useWorkspaceStore } from "@/stores/workspace-store";
+import { canStop } from "@features/agent/web/lib/reduce";
 import { goldens } from "@features/agent/tests/helpers/agent-goldens";
 
 const g = goldens as unknown as Goldens;
@@ -205,6 +206,31 @@ describe("agent store: a turn against the recorded backend", () => {
     // a second receipt (nothing waits for it any more) adds nothing
     get().ingest(id, [{ type: "message-received", messageId: chipId }], 103);
     expect(chat().turns.filter((t) => t.user?.text === "second\n\nthird")).toHaveLength(1);
+  });
+
+  describe("stop with a run in flight", () => {
+    it("an idle chat whose run goes on after its turn is stopped by Stop, and goes idle with the count", async () => {
+      get().openPane();
+      const id = get().activeChatId!;
+      expect(chat().state).toBe("idle");
+      const cancel = vi.spyOn(mock, "cancel");
+      // nothing in flight: Stop has nothing to do
+      await get().stop();
+      expect(cancel).not.toHaveBeenCalled();
+      // a late run (the call handed it to Writer) is in flight while the turn is over
+      get().ingest(id, [{ type: "runs-in-flight", count: 1 }], 1);
+      expect(chat().runsInFlight).toBe(1);
+      expect(canStop(chat())).toBe(true);
+      await get().stop();
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(cancel.mock.calls[0]![0]).toEqual({ chatId: id });
+      // no turn to mark: the chat is not "cancelling", the session's count says when it is gone
+      expect(chat().state).toBe("idle");
+      get().ingest(id, [{ type: "runs-in-flight", count: 0 }], 2);
+      expect(canStop(chat())).toBe(false);
+      await get().stop();
+      expect(cancel).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe("steer (Cmd+Enter)", () => {

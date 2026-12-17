@@ -2300,6 +2300,10 @@
         {
           "name": "network",
           "show": "text"
+        },
+        {
+          "name": "run_timeout",
+          "show": "text"
         }
       ],
       "flags": []
@@ -2350,6 +2354,10 @@
         },
         {
           "name": "network",
+          "show": "text"
+        },
+        {
+          "name": "run_timeout",
           "show": "text"
         },
         {

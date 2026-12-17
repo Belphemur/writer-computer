@@ -1451,6 +1451,13 @@ impl AgentSessions {
             .unwrap_or_default()
     }
 
+    /// The runs the chat has in flight, `0` for an unknown chat (see [`Session::runs_in_flight`]).
+    pub fn runs_in_flight(&self, label: &str, chat_id: &str) -> usize {
+        self.get(label, chat_id)
+            .map(|s| s.runs_in_flight())
+            .unwrap_or_default()
+    }
+
     /// Before a project folder is moved: close the idle chats whose working directory is inside
     /// `folder` (canonical, absolute) and return how many. `Err` (nothing closed) when any chat
     /// of it runs a turn or waits on a permission: a move must never cut a turn short.

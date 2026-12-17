@@ -635,6 +635,8 @@ pub struct SnapshotReply {
     pub allowances: Vec<crate::agent::events::ChatAllowance>,
     /// The cards a running call waits on now.
     pub card_waits: Vec<crate::agent::events::CardWaitRow>,
+    /// The runs the chat has in flight now (a late run goes on after the turn).
+    pub runs_in_flight: u32,
 }
 
 /// Events with `seq > afterSeq` still in the ring (the last 2,000), plus the current state.
@@ -651,11 +653,13 @@ pub async fn agent_snapshot<R: Runtime>(
         let (state, events) = sessions.snapshot(&label, &chat_id, after_seq);
         let allowances = sessions.allowances(&label, &chat_id);
         let card_waits = sessions.card_waits(&label, &chat_id);
+        let runs_in_flight = sessions.runs_in_flight(&label, &chat_id) as u32;
         Ok(SnapshotReply {
             state,
             events,
             allowances,
             card_waits,
+            runs_in_flight,
         })
     })
     .await

@@ -32,6 +32,7 @@ pub mod files;
 pub mod gate_source;
 #[cfg(test)]
 pub(crate) mod golden_tests;
+pub mod live_runs;
 pub mod mcp_menu;
 pub mod mcp_wiring;
 pub mod memory;

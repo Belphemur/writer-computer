@@ -267,7 +267,8 @@ fn run_python(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
     // the arguments that ask for the network (`asks_when`: `online`, `secrets`)
     let online = spec.asked_by(args);
     // validated here too, so a bad value fails before the app is asked
-    let timeout = pysandbox::parse_timeout(args.get("timeout")).map_err(CliError::Usage)?;
+    let timeout =
+        pysandbox::parse_timeout("timeout=", args.get("timeout")).map_err(CliError::Usage)?;
     // asked for while the network is not available: nothing runs and nothing is asked
     if online {
         if let Some(why) = network_refusal(ctx.env) {
@@ -351,6 +352,7 @@ fn run_python(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
         agent_results: None,
         reach_named: false,
         staged_root: None,
+        timeout_raise: None,
     };
     // the network only for a call that asked for it, and only past the refusal above
     let report = engine

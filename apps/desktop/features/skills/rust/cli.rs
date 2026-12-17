@@ -62,6 +62,19 @@ const NETWORK: ParamSpec = p(
     "online if the script needs the network, offline to take it away; left as it is when absent. Only the user's choice on the card is written; never edit SKILL.md for it. Online runs need Settings > Agent > Python > Network",
 );
 
+/// How long each run of the skill's scripts may take: `metadata.writer-timeout`, the one parser of
+/// a run's timeout and its numbers (`pysandbox::DEFAULT_TIMEOUT_SECS`, `MAX_TIMEOUT_SECS`).
+const RUN_TIMEOUT: ParamSpec = p(
+    super::write::RUN_TIMEOUT,
+    concat!(
+        "seconds each run of the skill's scripts may take, default ",
+        crate::pysandbox::default_timeout_secs!(),
+        ", at most ",
+        crate::pysandbox::max_timeout_secs!(),
+        ": set it when a script needs longer, every skill_run then gets it; left as it is when absent. The user sees it on the card"
+    ),
+);
+
 const CREATE_PARAMS: &[ParamSpec] = &[
     reqv("name", "the skill's name: lowercase letters, digits and single hyphens; it is the folder name"),
     reqv("description", "what the skill does and when to use it, at most 1024 characters: the line agents pick skills by"),
@@ -74,6 +87,7 @@ const CREATE_PARAMS: &[ParamSpec] = &[
     SECRETS,
     PATHS,
     NETWORK,
+    RUN_TIMEOUT,
 ];
 
 const RUN_PARAMS: &[ParamSpec] = &[
@@ -162,6 +176,7 @@ const UPDATE_PARAMS: &[ParamSpec] = &[
         )
     },
     NETWORK,
+    RUN_TIMEOUT,
     CODE,
     TIMEOUT,
     EDITS,

@@ -493,7 +493,8 @@ pub const NO_SKILL_VIEW: &str = "the skill's vault path is not readable in this 
 pub const SKILL_GONE: &str = "the skill's folder changed during the run; don't retry";
 
 /// Why a skill run's data changes were not kept: the run timed out or was stopped.
-pub const RUN_STOPPED: &str = "the run timed out or was stopped; don't retry";
+/// (Not "don't retry": a run that timed out says on its first line how to give it longer.)
+pub const RUN_STOPPED: &str = "the run timed out or was stopped (its first line says which)";
 
 /// Said when a skill run's changes to its own `references/` and `assets/` were not applied: which
 /// (by name) and why; each reason says what the agent does next (most: not try again on its own).

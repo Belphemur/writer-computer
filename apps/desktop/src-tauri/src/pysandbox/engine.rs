@@ -191,18 +191,21 @@ pub fn sweep_old_runs(data_dir: &std::path::Path) {
     super::stage::sweep_old_boots(&base, super::boot::id().as_deref());
 }
 
-/// `timeout=` in seconds: absent is the default; anything else is a whole number in range.
-pub fn parse_timeout(text: Option<&str>) -> Result<std::time::Duration, String> {
-    let secs = match text {
+/// A run's timeout in seconds, the one parser of it (`run_python`'s `timeout=`, `skill_update`'s
+/// script, a skill's `run_timeout` and its `metadata.writer-timeout`): absent is the default;
+/// anything else is ASCII digits only once trimmed (no sign, no unit, no fraction; leading zeros
+/// read as the number, `0600` is 600) from 1 to the most. `key` names the value in the one message
+/// of a refusal.
+pub fn parse_timeout(key: &str, text: Option<&str>) -> Result<std::time::Duration, String> {
+    let secs = match text.map(str::trim) {
         None => super::DEFAULT_TIMEOUT_SECS,
-        Some(t) => t
-            .trim()
-            .parse::<u64>()
-            .ok()
+        Some(t) => Some(t)
+            .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|t| t.parse::<u64>().ok())
             .filter(|s| (1..=super::MAX_TIMEOUT_SECS).contains(s))
             .ok_or_else(|| {
                 format!(
-                    "timeout= is a number of seconds from 1 to {}",
+                    "{key} is a whole number of seconds from 1 to {}",
                     super::MAX_TIMEOUT_SECS
                 )
             })?,

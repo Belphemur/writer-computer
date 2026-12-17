@@ -50,7 +50,7 @@ import { registerComposerHandle } from "@features/agent/web/lib/composer-handle"
 import { stripQuotes } from "@features/agent/web/lib/inline-quote";
 import { findSecrets, removeMatch, type SecretMatch } from "@features/agent/web/lib/secret-scan";
 import { chatHistoryClient } from "@features/agent/web/lib/chat-history-client";
-import { isBusy, isComposerDisabled } from "@features/agent/web/lib/reduce";
+import { canStop, isBusy, isComposerDisabled } from "@features/agent/web/lib/reduce";
 import {
   SLASH_EMPTY_TEXT,
   SOURCE_LABEL,
@@ -233,6 +233,8 @@ export function Composer({
   const showsBranchCard = useShowsBranchCard(chatId);
   const waitingForSummary = useBranchLoad(chatId)?.status === "loading";
   const busy = isBusy(chat);
+  // a run of the chat that goes on after its turn is stopped by Stop too
+  const stoppable = canStop(chat);
   const text = draft.text;
 
   /** What the pills of the draft are checked against: the attached refs (the active note's
@@ -469,6 +471,7 @@ export function Composer({
       } else if (hasQueued) {
         void removeQueuedMessage(chatId);
       } else if (busy && chat.state !== "cancelling") {
+        // a turn only: Escape also hands focus back to the editor, so it never ends a late run
         void stopAgent();
       } else {
         view.current?.contentDOM.blur();
@@ -616,6 +619,7 @@ export function Composer({
           chat={chat}
           chatId={chatId}
           busy={busy}
+          stoppable={stoppable}
           stopping={chat.state === "cancelling"}
           canSend={text.trim() !== "" && !disabled && !waitingForSummary}
           sendHint={waitingForSummary ? "Waiting for the summary" : undefined}

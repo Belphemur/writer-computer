@@ -328,6 +328,10 @@ impl crate::ipc::ChatHandle for SessionChat {
         self.0.note_late(text);
     }
 
+    fn begin_run(&self) -> Result<Option<crate::ipc::RunLease>, String> {
+        self.0.begin_run().map(Some)
+    }
+
     fn count_secret_prompt(&self) -> Result<(), String> {
         self.0.take_entry_prompt()
     }

@@ -194,6 +194,7 @@ function RunSections({ report }: { report: RunReport }) {
       >
         {ending.join(" · ")}
       </p>
+      {report.raise && <p className="text-[11px] text-text-muted">{report.raise}</p>}
       <Section title="Output" text={report.output} />
       <Section title="Errors" text={report.errors} />
       <Section title="Notes" text={report.extra} />

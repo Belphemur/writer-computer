@@ -15,6 +15,9 @@
 export type RunReport = {
   /** "exit 0", "timed out after 30 s and was stopped", "stopped by the system (...)". */
   status: string;
+  /** How a timed-out run is given longer ("a script that needs longer gets it from ..."), or that
+   *  it had the most: the renderer's words after the status, `null` for any other ending. */
+  raise: string | null;
   /** It exited 0. */
   ok: boolean;
   /** "0.9 s". */
@@ -28,7 +31,7 @@ export type RunReport = {
 };
 
 const STATUS =
-  /^(exit -?\d+|timed out after \d+ s and was stopped|stopped by the system \(memory or file-size limit\)) \((\d+\.\d) s(?:, dependencies installed in (\d+\.\d) s)?\)$/;
+  /^(exit -?\d+|timed out after \d+ s and was stopped|stopped by the system \(memory or file-size limit\))(?:: (.+?))? \((\d+\.\d) s(?:, dependencies installed in (\d+\.\d) s)?\)$/;
 const STDOUT = "--- stdout ---";
 const STDERR = "--- stderr ---";
 const NO_OUTPUT = "(no output)";
@@ -40,7 +43,8 @@ const joined = (lines: readonly string[]): string | null =>
 export function parseRunReport(text: string): RunReport | null {
   const lines = text.replace(/\n$/, "").split("\n");
   const m = STATUS.exec(lines[0] ?? "");
-  if (!m || lines.length < 2) return null;
+  // a status that carries words after it is a timed-out run's, nothing else's
+  if (!m || lines.length < 2 || (m[2] !== undefined && !m[1]!.startsWith("timed out"))) return null;
   const at = (header: string): number | null => {
     const hits = lines.flatMap((l, i) => (l === header ? [i] : []));
     return hits.length === 0 ? null : hits.length === 1 ? hits[0]! : -1;
@@ -66,8 +70,10 @@ export function parseRunReport(text: string): RunReport | null {
   return {
     status: m[1]!,
     ok: m[1] === "exit 0",
-    time: `${m[2]!} s`,
-    installed: m[3] ? `${m[3]} s` : null,
+    // the words after the status belong to a timed-out run only
+    raise: m[1]!.startsWith("timed out") ? (m[2] ?? null) : null,
+    time: `${m[3]!} s`,
+    installed: m[4] ? `${m[4]} s` : null,
     output,
     errors,
     extra,

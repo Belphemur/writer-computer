@@ -16,7 +16,8 @@
         "installed": null,
         "output": "hello",
         "errors": null,
-        "extra": null
+        "extra": null,
+        "raise": null
       }
     },
     {
@@ -35,7 +36,8 @@
         "installed": null,
         "output": "starting",
         "errors": "Traceback (most recent call last):\nValueError: bad",
-        "extra": null
+        "extra": null,
+        "raise": null
       }
     },
     {
@@ -46,7 +48,7 @@
         "durationMs": 30000,
         "stdout": "partial\n"
       },
-      "text": "timed out after 30 s and was stopped (30.0 s)\n--- stdout ---\npartial\n",
+      "text": "timed out after 30 s and was stopped: a script that needs longer gets it from timeout= (at most 1800 s) (30.0 s)\n--- stdout ---\npartial\n",
       "parsed": {
         "status": "timed out after 30 s and was stopped",
         "ok": false,
@@ -54,8 +56,54 @@
         "installed": null,
         "output": "partial",
         "errors": null,
+        "extra": null,
+        "raise": "a script that needs longer gets it from timeout= (at most 1800 s)"
+      }
+    },
+    {
+      "name": "a skill's run that timed out says where its time is raised",
+      "report": {
+        "timedOut": true,
+        "timeoutS": 600,
+        "timeoutRaise": "skill_update run_timeout=",
+        "durationMs": 600000,
+        "stdout": "partial\n"
+      },
+      "text": "timed out after 600 s and was stopped: a script that needs longer gets it from skill_update run_timeout= (at most 1800 s) (600.0 s)\n--- stdout ---\npartial\n",
+      "parsed": {
+        "status": "timed out after 600 s and was stopped",
+        "ok": false,
+        "raise": "a script that needs longer gets it from skill_update run_timeout= (at most 1800 s)",
+        "time": "600.0 s",
+        "installed": null,
+        "output": "partial",
+        "errors": null,
         "extra": null
       }
+    },
+    {
+      "name": "a run that timed out at the most",
+      "report": {
+        "timedOut": true,
+        "timeoutS": 1800,
+        "durationMs": 1800000
+      },
+      "text": "timed out after 1800 s and was stopped: 1800 s is the most a run may take (1800.0 s)\n(no output)\n",
+      "parsed": {
+        "status": "timed out after 1800 s and was stopped",
+        "ok": false,
+        "raise": "1800 s is the most a run may take",
+        "time": "1800.0 s",
+        "installed": null,
+        "output": null,
+        "errors": null,
+        "extra": null
+      }
+    },
+    {
+      "name": "words after an exit status are not a run",
+      "text": "exit 0: done (0.5 s)\n--- stdout ---\nx\n",
+      "parsed": null
     },
     {
       "name": "a run the system stopped, with no output",
@@ -70,7 +118,8 @@
         "installed": null,
         "output": null,
         "errors": null,
-        "extra": null
+        "extra": null,
+        "raise": null
       }
     },
     {
@@ -89,7 +138,8 @@
         "installed": "2.0 s",
         "output": "42",
         "errors": null,
-        "extra": null
+        "extra": null,
+        "raise": null
       }
     },
     {
@@ -108,7 +158,8 @@
         "installed": null,
         "output": null,
         "errors": null,
-        "extra": "Paths outside the vault need `files=`\nnote: the vault line `Notes rw` was ignored"
+        "extra": "Paths outside the vault need `files=`\nnote: the vault line `Notes rw` was ignored",
+        "raise": null
       }
     },
     {
@@ -128,7 +179,8 @@
         "installed": null,
         "output": "a",
         "errors": "warning\n[512 bytes were cut from the middle of the output]",
-        "extra": null
+        "extra": null,
+        "raise": null
       }
     },
     {
@@ -149,7 +201,8 @@
         "installed": null,
         "output": "done\n--- vault writes ---\nwritten: created Notes/a.md",
         "errors": null,
-        "extra": null
+        "extra": null,
+        "raise": null
       }
     },
     {
@@ -174,7 +227,8 @@
         "installed": null,
         "output": "ok\n--- vault writes ---\nThe run timed out or was stopped: nothing was written to the vault.\nwritten: modified Notes/a.md\nrefused: Notes/b.md (not approved for writing)\ndiscarded: Notes/c.md (not approved for writing)\nOnly the vault paths approved with ` rw` persist; every other change was discarded. To keep one, ask the user to approve that path for writing.\nconflict (changed in the vault since the run started, not overwritten; an editor, a sync tool or a change of the file's extended attributes counts as a change): Notes/d.md",
         "errors": null,
-        "extra": null
+        "extra": null,
+        "raise": null
       }
     },
     {
@@ -213,7 +267,8 @@
         "installed": null,
         "output": "a",
         "errors": "b",
-        "extra": null
+        "extra": null,
+        "raise": null
       }
     },
     {
@@ -231,7 +286,8 @@
         "installed": null,
         "output": "x\n--- vault writes ---\ny",
         "errors": null,
-        "extra": null
+        "extra": null,
+        "raise": null
       }
     },
     {
@@ -249,7 +305,8 @@
         "installed": null,
         "output": "x\n--- vault writes ---\nwritten: created Notes/a.md",
         "errors": null,
-        "extra": null
+        "extra": null,
+        "raise": null
       }
     },
     {
@@ -270,7 +327,8 @@
         "installed": null,
         "output": null,
         "errors": "boom\n--- vault writes ---\nwritten: deleted Notes/a.md",
-        "extra": null
+        "extra": null,
+        "raise": null
       }
     },
     {

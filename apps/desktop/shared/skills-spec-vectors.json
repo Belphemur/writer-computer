@@ -13,6 +13,7 @@
     "field-type": "error",
     "secret-name": "error",
     "folder-grant": "error",
+    "timeout": "error",
     "no-frontmatter": "error",
     "frontmatter-yaml": "error",
     "too-large": "error",
@@ -249,6 +250,90 @@
       "text": "---\nname: x\ndescription: Does a thing. Use when asked.\nmetadata:\n  writer-files: \"/etc\"\n---\n\nBody.\n",
       "scripts": true,
       "codes": ["folder-grant"]
+    },
+    {
+      "id": "timeout-ok",
+      "folder": "x",
+      "text": "---\nname: x\ndescription: Does a thing. Use when asked.\nmetadata:\n  writer-timeout: \"600\"\n---\n\nBody.\n",
+      "scripts": true,
+      "codes": []
+    },
+    {
+      "id": "timeout-zero",
+      "folder": "x",
+      "text": "---\nname: x\ndescription: Does a thing. Use when asked.\nmetadata:\n  writer-timeout: \"0\"\n---\n\nBody.\n",
+      "scripts": true,
+      "codes": ["timeout"]
+    },
+    {
+      "id": "timeout-negative",
+      "folder": "x",
+      "text": "---\nname: x\ndescription: Does a thing. Use when asked.\nmetadata:\n  writer-timeout: \"-5\"\n---\n\nBody.\n",
+      "scripts": true,
+      "codes": ["timeout"]
+    },
+    {
+      "id": "timeout-text",
+      "folder": "x",
+      "text": "---\nname: x\ndescription: Does a thing. Use when asked.\nmetadata:\n  writer-timeout: \"ten\"\n---\n\nBody.\n",
+      "scripts": true,
+      "codes": ["timeout"]
+    },
+    {
+      "id": "timeout-fraction",
+      "folder": "x",
+      "text": "---\nname: x\ndescription: Does a thing. Use when asked.\nmetadata:\n  writer-timeout: \"1.5\"\n---\n\nBody.\n",
+      "scripts": true,
+      "codes": ["timeout"]
+    },
+    {
+      "id": "timeout-far-over",
+      "folder": "x",
+      "text": "---\nname: x\ndescription: Does a thing. Use when asked.\nmetadata:\n  writer-timeout: \"99999999\"\n---\n\nBody.\n",
+      "scripts": true,
+      "codes": ["timeout"]
+    },
+    {
+      "id": "timeout-most",
+      "folder": "x",
+      "text": "---\nname: x\ndescription: Does a thing. Use when asked.\nmetadata:\n  writer-timeout: \"1800\"\n---\n\nBody.\n",
+      "scripts": true,
+      "codes": []
+    },
+    {
+      "id": "timeout-over-most",
+      "folder": "x",
+      "text": "---\nname: x\ndescription: Does a thing. Use when asked.\nmetadata:\n  writer-timeout: \"1801\"\n---\n\nBody.\n",
+      "scripts": true,
+      "codes": ["timeout"]
+    },
+    {
+      "id": "timeout-unit",
+      "folder": "x",
+      "text": "---\nname: x\ndescription: Does a thing. Use when asked.\nmetadata:\n  writer-timeout: \"10m\"\n---\n\nBody.\n",
+      "scripts": true,
+      "codes": ["timeout"]
+    },
+    {
+      "id": "timeout-over-u64",
+      "folder": "x",
+      "text": "---\nname: x\ndescription: Does a thing. Use when asked.\nmetadata:\n  writer-timeout: \"99999999999999999999999\"\n---\n\nBody.\n",
+      "scripts": true,
+      "codes": ["timeout"]
+    },
+    {
+      "id": "timeout-sign",
+      "folder": "x",
+      "text": "---\nname: x\ndescription: Does a thing. Use when asked.\nmetadata:\n  writer-timeout: \"+600\"\n---\n\nBody.\n",
+      "scripts": true,
+      "codes": ["timeout"]
+    },
+    {
+      "id": "timeout-unquoted",
+      "folder": "x",
+      "text": "---\nname: x\ndescription: Does a thing. Use when asked.\nmetadata:\n  writer-timeout: 600\n---\n\nBody.\n",
+      "scripts": true,
+      "codes": ["metadata-type"]
     },
     {
       "id": "no-frontmatter",

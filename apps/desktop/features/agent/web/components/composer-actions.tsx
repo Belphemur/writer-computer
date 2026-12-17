@@ -75,6 +75,7 @@ export function ComposerActions({
   chat,
   chatId,
   busy,
+  stoppable,
   stopping,
   canSend,
   sendHint,
@@ -83,6 +84,8 @@ export function ComposerActions({
   chat: Chat;
   chatId: ChatId;
   busy: boolean;
+  /** A turn or a run of the chat is in flight: Stop shows while the draft is empty. */
+  stoppable: boolean;
   stopping: boolean;
   canSend: boolean;
   /** Why Send is off when the text is ready (tooltip). */
@@ -99,7 +102,7 @@ export function ComposerActions({
       <span className="flex-1" />
       <IconButton label="New chat" icon={Add01Icon} onClick={() => startNewAgentChat()} />
       <IconButton label="Chat history" icon={Clock01Icon} onClick={openAgentHistory} />
-      {busy && !canSend ? (
+      {stoppable && !canSend ? (
         <button
           type="button"
           aria-label={stopping ? "Stopping" : "Stop"}

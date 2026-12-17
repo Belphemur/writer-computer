@@ -440,6 +440,10 @@ pub enum AgentEvent {
     /// Every "Allow for this chat" the chat holds now (addendum D7), in the order they were given:
     /// the whole list each time, so the latest event is the state (an empty list: none left).
     ChatSecretAllowances { allowances: Vec<ChatAllowance> },
+    /// How many runs of the chat are in flight now (a Python run, a skill's script), the whole
+    /// count each time, so the latest event is the state. A run goes on after its call and after
+    /// the turn (a late run), so the pane shows Stop while this is above zero.
+    RunsInFlight { count: u32 },
     /// A run that names `secrets` went ahead under one of those allowances, with no card: the
     /// compact row under its tool call, so no use is silent.
     SecretRunCovered {
@@ -1365,6 +1369,7 @@ mod tests {
                     folders: vec![crate::pysandbox::grants::Folder::from_key("~/.aws")],
                 }],
             },
+            AgentEvent::RunsInFlight { count: 2 },
             AgentEvent::SecretRunCovered {
                 secrets: vec!["JIRA_TOKEN".into()],
                 tool_call_id: Some("call-1".into()),
