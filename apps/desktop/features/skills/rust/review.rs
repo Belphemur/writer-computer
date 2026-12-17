@@ -155,6 +155,10 @@ pub struct Preview {
     /// A run: the folders of the home folder the skill declares (ADR 2026-12-04), resolved: the
     /// real folder, the name when it was a link, and the mode; one row each on the card.
     pub folders: Vec<crate::pysandbox::grants::Folder>,
+    /// A run: what it is also given that the card says in one row each and no approval holds
+    /// (`grants::InfoRows`: the chat's temp folder), never part of `folders`, a digest, a key or
+    /// an allowance.
+    pub info: Vec<crate::pysandbox::grants::Folder>,
     pub hints: Vec<String>,
     /// A run: the arguments and whether the skill declares the network.
     pub args: Vec<String>,
@@ -757,6 +761,7 @@ mod tests {
             reads: vec![],
             online: false,
             was_online: false,
+            info: Vec::new(),
             online_blocked: None,
             user_written: false,
             writes_data: false,

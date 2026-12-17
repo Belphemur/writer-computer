@@ -300,6 +300,17 @@ const OPEN_UP_DEPTH: usize = 64;
 
 /// Gives the owner `rwx` on `dir` and on every folder below it, by name with no link followed
 /// (`fchmodat` with `AT_SYMLINK_NOFOLLOW`: a link swapped in is refused, never followed).
+/// Removes everything inside `dir` and keeps `dir`: a folder a script locked is opened by name
+/// first ([`open_up`]), nothing is followed ([`remove_tree`]).
+pub(super) fn clear_contents(dir: &Path) {
+    open_up(dir, 0);
+    if let Ok(entries) = fs::read_dir(dir) {
+        for e in entries.flatten() {
+            remove_tree(&e.path());
+        }
+    }
+}
+
 fn open_up(dir: &Path, depth: usize) {
     if depth > OPEN_UP_DEPTH || !owner_rwx(dir) {
         return;

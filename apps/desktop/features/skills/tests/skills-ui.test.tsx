@@ -1088,6 +1088,7 @@ describe("the agent's cards", () => {
     reads: [],
     online: false,
     wasOnline: false,
+    info: [],
     onlineBlocked: null as string | null,
     userWritten: false,
     run: null,
@@ -1687,6 +1688,7 @@ describe("the agent's cards", () => {
       secrets: [],
       online: false,
       wasOnline: true,
+      info: [],
     });
     ipc.skillsReviewAnswer.mockResolvedValue({ recorded: false, told: true });
     await mount(card(review({ tool: "skill_update" })));
@@ -1705,6 +1707,17 @@ describe("the agent's cards", () => {
     ipc.skillsReviewGet.mockResolvedValue(preview);
     await mount(card(review()));
     expect(container.querySelector("[data-skill-card-network]")).toBeNull();
+  });
+
+  it("an information row shows on the card and is not a folder the user picks", async () => {
+    ipc.skillsReviewGet.mockResolvedValue({
+      ...preview,
+      info: [folderRow("This chat's temp folder", "readWrite")],
+    });
+    await mount(card(review()));
+    const info = container.querySelector("[data-skill-card-info]")!;
+    expect(info.textContent).toContain("temp folder");
+    expect(container.querySelector("[data-skill-card-folders]")).toBeNull();
   });
 
   it("a created skill that asks for folders shows the picker and the answer carries the stricter mode", async () => {

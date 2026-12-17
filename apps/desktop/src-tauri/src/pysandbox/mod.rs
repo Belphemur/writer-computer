@@ -47,6 +47,7 @@ mod seccomp;
 #[cfg(test)]
 pub(crate) mod testkit;
 mod toolchain;
+mod tree_walk;
 pub mod writeback;
 
 pub use deps::parse_list as file_list;

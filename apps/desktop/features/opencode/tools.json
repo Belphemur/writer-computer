@@ -32,7 +32,8 @@
       "noun": ["note", "notes"],
       "readsFile": true,
       "args": {
-        "primary": ["path"]
+        "primary": ["path"],
+        "paths": ["path"]
       }
     },
     {
@@ -42,7 +43,8 @@
       "present": "Listing",
       "noun": ["search", "searches"],
       "args": {
-        "primary": ["pattern"]
+        "primary": ["pattern"],
+        "paths": ["path"]
       }
     },
     {
@@ -52,7 +54,8 @@
       "present": "Searching",
       "noun": ["search", "searches"],
       "args": {
-        "primary": ["pattern"]
+        "primary": ["pattern"],
+        "paths": ["path"]
       }
     },
     {

@@ -27,7 +27,7 @@
 //! has the same limit.
 
 use super::bash_rules::{is_assignment, scan, Segment};
-use crate::pysandbox::chat_tmp::TempRoot;
+use crate::pysandbox::chat_tmp::{Judgement, TempRoot};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -83,7 +83,12 @@ pub fn is_read_only_within(command: &str, root: Option<&Path>, temp: Option<&Tem
     let Some(segments) = scan(command) else {
         return false;
     };
-    !segments.is_empty() && segments.iter().all(|g| segment_reads_within(g, root, temp))
+    // one judgement: a folder of the chat's temp folder named by more than one word is walked once
+    let judge = temp.map(TempRoot::judge);
+    !segments.is_empty()
+        && segments
+            .iter()
+            .all(|g| segment_reads_judged(g, root, judge.as_ref()))
 }
 
 /// Whether `command` reads a process's environment (`ps` with its environment flags or
@@ -422,6 +427,14 @@ pub(super) fn segment_reads_within(
     root: Option<&Path>,
     temp: Option<&TempRoot>,
 ) -> bool {
+    segment_reads_judged(segment, root, temp.map(TempRoot::judge).as_ref())
+}
+
+fn segment_reads_judged(
+    segment: &Segment,
+    root: Option<&Path>,
+    temp: Option<&Judgement<'_>>,
+) -> bool {
     let words = &segment.words;
     if !segment.live.is_empty() {
         return false;
@@ -541,7 +554,7 @@ fn flags_allowed(rule: &Rule, args: &[String]) -> bool {
 
 /// Whether a word stays where the agent works: it names no path outside the vault. Looked at
 /// whole, after the `=` of an option and after the letter of a short option (`-f/etc/hosts`).
-fn stays_inside(word: &str, root: Option<&Path>, temp: Option<&TempRoot>) -> bool {
+fn stays_inside(word: &str, root: Option<&Path>, temp: Option<&Judgement<'_>>) -> bool {
     let mut parts = vec![word];
     if let Some((_, value)) = word.split_once('=') {
         parts.push(value);
@@ -552,7 +565,7 @@ fn stays_inside(word: &str, root: Option<&Path>, temp: Option<&TempRoot>) -> boo
     parts.into_iter().all(|p| path_inside(p, root, temp))
 }
 
-fn path_inside(p: &str, root: Option<&Path>, temp: Option<&TempRoot>) -> bool {
+fn path_inside(p: &str, root: Option<&Path>, temp: Option<&Judgement<'_>>) -> bool {
     if p.split('/').any(|c| c == "..") || p.starts_with('~') {
         return false;
     }
@@ -1056,6 +1069,26 @@ mod tests {
             Some(&root),
             Some(&TempRoot::adopt(&other).unwrap())
         ));
+        // a pipe in the folder would hang a read: not inside, and a folder holding one is not
+        // inside for a command that reads all of it
+        #[cfg(unix)]
+        {
+            let fifo = std::ffi::CString::new(temp.join("pipe").to_str().unwrap()).unwrap();
+            // SAFETY: a NUL-terminated path we own
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            assert!(!yes(&format!("cat '{t}/pipe'")));
+            assert!(!yes(&format!("grep -R a '{t}'")));
+            std::fs::remove_file(temp.join("pipe")).unwrap();
+            assert!(yes(&format!("grep -R a '{t}'")));
+        }
+        // a run of the chat in flight: the folder may change under the check, so it asks; and
+        // card-free again when none is
+        {
+            let run = held.begin_run();
+            assert!(!yes(&format!("cat '{t}/pack/a.txt'")));
+            drop(run);
+            assert!(yes(&format!("cat '{t}/pack/a.txt'")));
+        }
         // a link planted in it leads anywhere: asks, also below it
         #[cfg(unix)]
         {

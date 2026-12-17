@@ -5,6 +5,9 @@
 //! (`agent/binary.rs`) all run here; callers only build the command (program, environment, cwd,
 //! which pipes). Nothing here names `std::process::Child` or logs anything.
 
+#[cfg(target_os = "macos")]
+mod sweep;
+
 use crate::features::scope::{ScopedChild, Spawner};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -215,6 +218,13 @@ pub fn run_to_end(
     if opts.stdin.is_some() {
         cmd.stdin(Stdio::piped());
     }
+    // the run's mark: every process of its tree inherits it (`sweep`)
+    #[cfg(target_os = "macos")]
+    let mark = uuid::Uuid::new_v4().simple().to_string();
+    #[cfg(target_os = "macos")]
+    if opts.kill_group_on_exit {
+        cmd.env(sweep::MARK_ENV, &mark);
+    }
     let mut child: ScopedChild = match spawner.process(&mut cmd) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(RunError::Absent),
@@ -224,6 +234,20 @@ pub fn run_to_end(
     if let Some(SpawnHook(hook)) = &opts.on_spawn {
         hook(child.id());
     }
+    // no process of the run survives its end (macOS: `sweep`; bubblewrap's PID namespace ends
+    // with the run, Landlock alone gets the group kill)
+    #[cfg(target_os = "macos")]
+    let mut sweep = opts.kill_group_on_exit.then(|| {
+        use std::os::fd::AsRawFd;
+        let outputs: Vec<i32> = [
+            child.stdout_fd().map(|f| f.as_raw_fd()),
+            child.stderr_fd().map(|f| f.as_raw_fd()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        sweep::Sweep::new(mark.clone(), child.id(), &outputs)
+    });
     if let (Some(text), Some(mut si)) = (opts.stdin.clone(), child.take_stdin()) {
         // on a thread: a child that never reads must not outlive the timeout; one that exits
         // early closes the pipe and its exit status tells the story
@@ -261,7 +285,16 @@ pub fn run_to_end(
     drop(tx);
     let start = Instant::now();
     let mut timed_out = false;
+    #[cfg(target_os = "macos")]
+    let mut last_poll = Instant::now();
     let status = loop {
+        #[cfg(target_os = "macos")]
+        if let Some(s) = sweep.as_mut() {
+            if last_poll.elapsed() >= Duration::from_millis(2) {
+                s.poll();
+                last_poll = Instant::now();
+            }
+        }
         if opts.kill_group_on_exit && exited_unreaped(child.id()) {
             // kills the group's leftovers, then reaps (the exit status is kept)
             child.kill();
@@ -280,8 +313,17 @@ pub fn run_to_end(
             timed_out = true;
             break None;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        // (a run swept at its end is looked at every couple of milliseconds)
+        std::thread::sleep(Duration::from_millis(if opts.kill_group_on_exit {
+            2
+        } else {
+            10
+        }));
     };
+    #[cfg(target_os = "macos")]
+    if let Some(s) = sweep.as_mut() {
+        s.finish();
+    }
     if !timed_out && spawner.token().is_cancelled() {
         // the scope stopped and killed the child's group under us
         return Err(RunError::Cancelled);
@@ -450,6 +492,27 @@ mod tests {
             0,
             "the background child is alive"
         );
+    }
+
+    /// A grandchild that left the group (`setsid`) and whose parent is gone (a daemon, the child of
+    /// launchd) is a process of the run all the same: gone when the run ends, whether or not it
+    /// kept its environment is the one thing a sweep cannot see.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_setsid_grandchild_that_keeps_writing_is_gone_when_the_run_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let script = format!(
+            "perl -e 'use POSIX; if (!fork) {{ POSIX::setsid(); if (!fork) {{ while (1) {{ open(F, q{{>>}}, q{{{log}}}); print F q{{x}}; close F; select(undef, undef, undef, 0.02); }} }} exit 0 }}'\nsleep 0.3\necho hi",
+            log = log.display()
+        );
+        let f = finished(&script, 20_000, Keep::Ends, 64, true);
+        assert_eq!(f.output.stdout, "hi\n");
+        let size = || std::fs::metadata(&log).map_or(0, |m| m.len());
+        let at_end = size();
+        assert!(at_end > 0, "the daemon never wrote");
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(size(), at_end, "the daemon went on writing after the run");
     }
 
     #[test]

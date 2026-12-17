@@ -9,10 +9,12 @@
 //! ([`crate::app_start::id`]) so the next start sweeps every earlier one, a crash included; the
 //! random name says nothing of the chat. Nothing here logs a path or a file name.
 
+use super::tree_walk::{walk, End, Entry};
 use super::{stage, Error};
 use std::fs;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// The folder kind under `<app data>/python` ([`stage::boot_dir`]).
@@ -99,8 +101,12 @@ impl ChatTemp {
 }
 
 impl Drop for ChatTemp {
+    /// The backstop: deletes only when no end of the chat did (one that did handed the removal
+    /// to a thread, or did it, and a second walk of up to 2 GiB is no use).
     fn drop(&mut self) {
-        self.delete();
+        if !self.root.ended() {
+            self.delete();
+        }
     }
 }
 
@@ -122,6 +128,8 @@ pub struct TempRoot {
     id: Option<(u64, u64)>,
     /// The chat ended ([`ChatTemp::delete`]): shared by every copy of this root.
     ended: Arc<AtomicBool>,
+    /// How many runs of the chat are in flight ([`TempRoot::begin_run`]), shared by every copy.
+    live: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for TempRoot {
@@ -141,6 +149,7 @@ impl TempRoot {
             dir: dir.to_path_buf(),
             id: identity(&meta),
             ended: Arc::new(AtomicBool::new(false)),
+            live: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -156,44 +165,73 @@ impl TempRoot {
                 .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink() && identity(&m) == self.id)
     }
 
-    /// Is `path` (absolute, no `..`) in the folder: it [`intact`](Self::intact) and no link on the
-    /// way from it (each part that exists is looked at, not followed; the file itself included)?
-    /// A link a script planted may lead anywhere, so a path through one is not in the folder.
+    /// A run of the chat begins to be able to write in the folder: until the guard drops, the rule
+    /// answers "not inside" for every caller ([`holds`](Self::holds)), so a call the agent makes
+    /// meanwhile gets its card as it did before the folder: what a run can do to the folder, a
+    /// link moved in or a file swapped, may happen between a check and its use. The guard also
+    /// clears the folder when it drops and the chat ended meanwhile ([`reap`](Self::reap)). The
+    /// one count a chat's other owner of "runs in flight" can read ([`runs_in_flight`](Self::runs_in_flight)).
+    pub fn begin_run(&self) -> RunGuard {
+        self.live.fetch_add(1, Ordering::SeqCst);
+        RunGuard(self.clone())
+    }
+
+    /// How many runs of the chat hold the folder now.
+    pub fn runs_in_flight(&self) -> usize {
+        self.live.load(Ordering::SeqCst)
+    }
+
+    /// Is `path` (absolute, no `..`) in the folder: it [`intact`](Self::intact), no run of the chat
+    /// is in flight, no link is on the way from it (each part that exists is looked at, not
+    /// followed; the file itself included), and what is there is a folder or a regular file (a
+    /// pipe would hang a read)? A link a script planted may lead anywhere, so a path through one
+    /// is not in the folder. What is not there yet leads nowhere (only "not found" says so: any
+    /// other error is "not inside").
     pub fn holds(&self, path: &Path) -> bool {
         let Ok(rest) = path.strip_prefix(&self.dir) else {
             return false;
         };
-        if !self.intact() {
+        if !self.intact() || self.runs_in_flight() > 0 {
             return false;
         }
         let mut at = self.dir.clone();
-        for part in rest.components() {
+        let mut parts = rest.components().peekable();
+        while let Some(part) = parts.next() {
             let std::path::Component::Normal(name) = part else {
                 return false;
             };
             at.push(name);
             match fs::symlink_metadata(&at) {
                 Ok(m) if m.file_type().is_symlink() => return false,
+                Ok(m) if parts.peek().is_none() && !(m.is_dir() || m.is_file()) => return false,
                 Ok(_) => {}
-                // what does not exist yet leads nowhere
-                Err(_) => return true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+                Err(_) => return false,
             }
         }
         true
     }
 
     /// [`holds`](Self::holds) for a use that can follow links below `path`: when `path` is a
-    /// folder, the whole of it holds no link either. The walk is [`check_room`]'s, with its bounds:
-    /// past them, or a folder it cannot read, is "not inside".
+    /// folder, the whole of it holds no link and no pipe or device either. The walk is the room
+    /// look's, with its bounds: past them, or a folder it cannot read, is "not inside".
     pub fn holds_deep(&self, path: &Path) -> bool {
         if !self.holds(path) {
             return false;
         }
         match fs::symlink_metadata(path) {
-            Ok(m) if m.is_dir() => {
-                check_room_within(path, CAP_BYTES, MAX_ENTRIES).is_ok_and(|room| !room.has_link)
-            }
+            Ok(m) if m.is_dir() => look(path, CAP_BYTES, MAX_ENTRIES)
+                .is_ok_and(|r| !(r.room.has_link || r.room.has_special)),
             _ => true,
+        }
+    }
+
+    /// One judgement of a command or a call: the same folder asked about more than once is
+    /// walked once ([`Judgement`]); nothing is kept past it.
+    pub fn judge(&self) -> Judgement<'_> {
+        Judgement {
+            root: self,
+            deep: Default::default(),
         }
     }
 
@@ -214,11 +252,13 @@ impl TempRoot {
     /// changed since `since` and holds a form of the secret (`holds`: the scrubber's own test, as
     /// `writeback` asks of a vault file). The folder is shared with the chat's other runs and the
     /// agent, so a value a script wrote there would be read by them without the card that gave it
-    /// to this run. Nothing is followed (a link is never opened), files are read in pieces that
-    /// overlap by `overlap` bytes, and the walk is bounded as the room look is; the change time is
-    /// the file system's own (a run cannot set it back). It fails closed: a changed file that
-    /// cannot be read is removed too (a script can lock its own file), and what could not be looked
-    /// at (a folder it cannot list, the walk's bound) is said ([`SecretScan::incomplete`]).
+    /// to this run. The walk is `tree_walk`'s (no link followed, nothing reached by a path that
+    /// could be swapped), files are read in pieces that overlap by `overlap` bytes, and the change
+    /// time is the file system's own (a run cannot set it back). It fails closed: a changed file
+    /// that cannot be read is removed too (a script can lock its own file), and when the walk
+    /// could not look at everything (the entry bound, a folder it cannot open, a removal that
+    /// failed) the folder's whole contents are cleared (`stage::clear_contents`, which opens locked
+    /// folders), [`SecretScan::cleared`].
     pub fn remove_files_with_secrets(
         &self,
         since: std::time::SystemTime,
@@ -238,44 +278,27 @@ impl TempRoot {
     ) -> SecretScan {
         let mut scan = SecretScan::default();
         if !self.intact() {
-            scan.incomplete = true;
+            stage::clear_contents(&self.dir);
+            scan.cleared = true;
             return scan;
         }
-        let mut entries = 0usize;
-        let mut stack = vec![self.dir.clone()];
-        while let Some(at) = stack.pop() {
-            let Ok(listing) = fs::read_dir(&at) else {
-                scan.incomplete = true;
-                continue;
-            };
-            for e in listing {
-                let Ok(e) = e else {
-                    scan.incomplete = true;
-                    continue;
-                };
-                entries += 1;
-                if entries > max_entries {
-                    scan.incomplete = true;
-                    return scan;
-                }
-                let path = e.path();
-                let Ok(meta) = fs::symlink_metadata(&path) else {
-                    scan.incomplete = true;
-                    continue;
-                };
-                if meta.is_dir() {
-                    stack.push(path);
-                } else if meta.is_file()
-                    && changed_since(&meta, since)
-                    && !matches!(file_holds(&path, overlap, holds), Holds::No)
-                {
-                    if fs::remove_file(&path).is_ok() {
-                        scan.removed += 1;
-                    } else {
-                        scan.incomplete = true;
-                    }
+        let mut failed = false;
+        let end = walk(&self.dir, max_entries, &mut |e| {
+            if e.is_file()
+                && e.changed() >= since
+                && !matches!(file_holds(e, overlap, holds), Holds::No)
+            {
+                if e.unlink() {
+                    scan.removed += 1;
+                } else {
+                    failed = true;
                 }
             }
+            ControlFlow::Continue(())
+        });
+        if !end.complete() || failed {
+            stage::clear_contents(&self.dir);
+            scan.cleared = true;
         }
         scan
     }
@@ -287,6 +310,34 @@ impl TempRoot {
             return Err(REPLACED.into());
         }
         check_room(&self.dir)
+    }
+}
+
+/// [`TempRoot::holds_deep`] for the duration of one judgement: each path is walked once however
+/// many words of the command name it. No cache across judgements (the folder changes).
+pub struct Judgement<'a> {
+    root: &'a TempRoot,
+    deep: std::cell::RefCell<std::collections::HashMap<PathBuf, bool>>,
+}
+
+impl Judgement<'_> {
+    pub fn holds_deep(&self, path: &Path) -> bool {
+        if let Some(known) = self.deep.borrow().get(path) {
+            return *known;
+        }
+        let answer = self.root.holds_deep(path);
+        self.deep.borrow_mut().insert(path.to_path_buf(), answer);
+        answer
+    }
+}
+
+/// A run of the chat in flight ([`TempRoot::begin_run`]).
+pub struct RunGuard(TempRoot);
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        self.0.live.fetch_sub(1, Ordering::SeqCst);
+        self.0.reap();
     }
 }
 
@@ -309,26 +360,8 @@ pub fn is_plain_path(p: &str) -> bool {
 pub struct SecretScan {
     /// Files removed (they held a secret's value, or could not be read to say they did not).
     pub removed: usize,
-    /// Something could not be looked at or removed: the folder is not known to be clean.
-    pub incomplete: bool,
-}
-
-/// Was the file made or changed at or after `since`: its change time where the system has one
-/// (setting the modification time back changes it), else its modification time.
-#[cfg(unix)]
-fn changed_since(meta: &fs::Metadata, since: std::time::SystemTime) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let changed = std::time::UNIX_EPOCH
-        + std::time::Duration::new(
-            meta.ctime().max(0) as u64,
-            meta.ctime_nsec().clamp(0, 999_999_999) as u32,
-        );
-    changed >= since
-}
-
-#[cfg(not(unix))]
-fn changed_since(meta: &fs::Metadata, since: std::time::SystemTime) -> bool {
-    meta.modified().map_or(true, |m| m >= since)
+    /// The folder could not be looked at whole, so its contents were all cleared.
+    pub cleared: bool,
 }
 
 /// What a look into one file found.
@@ -340,17 +373,10 @@ enum Holds {
 }
 
 /// Does the file hold what `holds` looks for, read in pieces of 1 MiB that overlap by `overlap`
-/// bytes? Opened without following a link.
-fn file_holds(path: &Path, overlap: usize, holds: &dyn Fn(&[u8]) -> bool) -> Holds {
+/// bytes? Opened by the walk's own descriptor and name, so no link is followed and no pipe waited on.
+fn file_holds(entry: &Entry<'_>, overlap: usize, holds: &dyn Fn(&[u8]) -> bool) -> Holds {
     use std::io::Read;
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let Ok(mut file) = options.open(path) else {
+    let Some(mut file) = entry.open_file() else {
         return Holds::Unreadable;
     };
     let mut buf: Vec<u8> = Vec::new();
@@ -412,6 +438,45 @@ pub struct Room {
     /// A symbolic link is in it, anywhere: what a use that follows links ([`TempRoot::holds_deep`])
     /// must not meet.
     pub has_link: bool,
+    /// A pipe or a device is in it: a read of it would wait.
+    pub has_special: bool,
+}
+
+/// What a look at a folder found and how it ended.
+struct Look {
+    room: Room,
+    bytes: u64,
+    end: End,
+}
+
+/// The one measuring walk: the folder's sockets, hard links, links and special files, and what
+/// it takes on disk, stopping at `cap` bytes or `max_entries` entries. `Err` is a folder that
+/// could not be opened at all.
+fn look(dir: &Path, cap: u64, max_entries: usize) -> Result<Look, ()> {
+    let mut room = Room::default();
+    let mut bytes: u64 = 0;
+    let end = walk(dir, max_entries, &mut |e| {
+        room.has_link |= e.is_link();
+        room.has_special |= e.is_special();
+        if e.is_dir() {
+            return ControlFlow::Continue(());
+        }
+        room.has_socket |= e.is_socket();
+        if e.has_other_names() {
+            if room.hard_links.len() < MAX_HIDDEN {
+                room.hard_links.push(e.path.clone());
+            } else {
+                room.too_many_links = true;
+            }
+        }
+        bytes = bytes.saturating_add(e.used());
+        if bytes > cap {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    Ok(Look { room, bytes, end })
 }
 
 /// [`check_room`] with its bounds given (tests use small ones).
@@ -423,57 +488,17 @@ fn check_room_within(dir: &Path, cap: u64, max_entries: usize) -> Result<Room, S
             dir.display()
         )
     };
-    let mut bytes: u64 = 0;
-    let mut entries: usize = 0;
-    let mut room = Room::default();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(at) = stack.pop() {
-        let listing = fs::read_dir(&at).map_err(|_| {
-            format!(
-                "this chat's temp folder has a folder Writer cannot read: make it readable again or delete it, in {}",
-                dir.display()
-            )
-        })?;
-        for e in listing {
-            let e = e.map_err(|_| full())?;
-            entries += 1;
-            if entries > max_entries {
-                return Err(full());
-            }
-            // not followed: a link is an entry of its own, whatever it leads to
-            let meta = fs::symlink_metadata(e.path()).map_err(|_| full())?;
-            room.has_link |= meta.file_type().is_symlink();
-            if meta.is_dir() {
-                stack.push(e.path());
-                continue;
-            }
-            room.has_socket |= super::grants::is_socket(&meta.file_type());
-            if meta.is_file() && super::grants::has_other_names(&meta) {
-                if room.hard_links.len() < MAX_HIDDEN {
-                    room.hard_links.push(e.path());
-                } else {
-                    room.too_many_links = true;
-                }
-            }
-            bytes = bytes.saturating_add(used(&meta));
-            if bytes > cap {
-                return Err(full());
-            }
-        }
+    let seen = look(dir, cap, max_entries).map_err(|()| full())?;
+    if seen.end.unreadable {
+        return Err(format!(
+            "this chat's temp folder has a folder Writer cannot read: make it readable again or delete it, in {}",
+            dir.display()
+        ));
     }
-    Ok(room)
-}
-
-/// The bytes a file takes on disk (a sparse file counts what it really uses).
-#[cfg(unix)]
-fn used(meta: &fs::Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    meta.blocks().saturating_mul(512)
-}
-
-#[cfg(not(unix))]
-fn used(meta: &fs::Metadata) -> u64 {
-    meta.len()
+    if seen.end.cut || seen.bytes > cap {
+        return Err(full());
+    }
+    Ok(seen.room)
 }
 
 #[cfg(test)]
@@ -549,9 +574,11 @@ mod tests {
         fs::write(dir.join("late"), "x").unwrap();
         root.reap();
         assert!(!dir.exists());
+        // the drop of a chat that ended does not walk the folder again (an end of it did)
         fs::create_dir(&dir).unwrap();
         drop(temp);
-        assert!(!dir.exists());
+        assert!(dir.exists());
+        fs::remove_dir(&dir).unwrap();
     }
 
     /// `reap` is for a chat that ended only: a run of a chat that goes on never clears its folder.
@@ -613,6 +640,77 @@ mod tests {
             "a link is not a folder to adopt"
         );
         assert!(TempRoot::adopt(&at("a")).is_none());
+    }
+
+    /// While a run of the chat is in flight, nothing is "inside" for any caller: what the run does
+    /// to the folder can land between a check and its use, so the call asks as it did before the
+    /// folder was the chat's; with no run in flight it is card-free again.
+    #[test]
+    fn a_run_in_flight_makes_the_rule_say_no_and_the_last_one_to_end_clears_an_ended_chat() {
+        let (_d, data) = data();
+        let temp = ChatTemp::make(&data).unwrap();
+        let root = temp.root().clone();
+        let file = root.path().join("a");
+        fs::write(&file, "a").unwrap();
+        assert!(root.holds(&file) && root.holds_deep(root.path()));
+        let one = root.begin_run();
+        let two = root.begin_run();
+        assert_eq!(root.runs_in_flight(), 2);
+        assert!(!root.holds(&file) && !root.holds_deep(root.path()));
+        // the room look is the run's own: it still works
+        assert!(root.check_room().is_ok());
+        drop(one);
+        assert!(!root.holds(&file), "one run is still in flight");
+        drop(two);
+        assert!(root.holds(&file) && root.holds_deep(root.path()));
+        // the chat ends while a run goes: the run's end clears what it made again
+        let run = root.begin_run();
+        temp.delete();
+        fs::create_dir(root.path()).unwrap();
+        fs::write(root.path().join("late"), "x").unwrap();
+        drop(run);
+        assert!(!root.path().exists());
+    }
+
+    /// Only a missing path "leads nowhere": any other error looking at a part of the path (a
+    /// folder it may not enter, a name too long) is "not inside", never "not there yet". And the
+    /// same judgement walks a folder once.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_missing_path_leads_nowhere_and_a_judgement_walks_a_folder_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, data) = data();
+        let temp = ChatTemp::make(&data).unwrap();
+        let root = temp.root();
+        fs::create_dir(root.path().join("locked")).unwrap();
+        fs::write(root.path().join("locked/f"), "x").unwrap();
+        assert!(root.holds(&root.path().join("locked/not-yet")));
+        fs::set_permissions(
+            root.path().join("locked"),
+            fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        // the folder cannot be entered: its parts are not known, so not inside
+        assert!(!root.holds(&root.path().join("locked/f")));
+        fs::set_permissions(
+            root.path().join("locked"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        // a file used as a folder (`a/b` where `a` is a file) is no "not there yet" either
+        fs::write(root.path().join("plain"), "x").unwrap();
+        assert!(!root.holds(&root.path().join("plain/b")));
+        // a judgement answers the same path from its first walk, even if the folder changes under
+        // it (a fresh one sees the change)
+        fs::create_dir(root.path().join("d")).unwrap();
+        let judged = root.judge();
+        assert!(judged.holds_deep(&root.path().join("d")));
+        std::os::unix::fs::symlink("/", root.path().join("d/l")).unwrap();
+        assert!(
+            judged.holds_deep(&root.path().join("d")),
+            "memo within one judgement"
+        );
+        assert!(!root.judge().holds_deep(&root.path().join("d")));
     }
 
     /// For a use that can follow links below a folder, the folder is inside only when nothing in

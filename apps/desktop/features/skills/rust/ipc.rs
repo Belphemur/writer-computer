@@ -177,6 +177,7 @@ fn with_env<T>(
         auto,
         layered: layer != crate::pysandbox::Layer::Mounts,
         data_writes: layer.writes_skill_data(),
+        chat_temp: handle.temp_root().is_some(),
         now: Instant::now(),
     };
     Ok(f(&env))

@@ -87,6 +87,7 @@ beforeEach(() => {
     hints: [],
     secrets: [],
     folders: [],
+    info: [],
     args: [],
     reads: [],
     online: false,

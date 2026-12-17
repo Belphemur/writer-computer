@@ -148,12 +148,15 @@ impl ModePolicy {
         let Some(temp) = ask.temp else {
             return false;
         };
-        let called = ask
-            .via
-            .zip(ask.input)
-            .and_then(|(tool, input)| self.table.primary_arg(tool, input))
-            .filter(|p| is_plain_path(p))
-            .map(Path::new);
+        // the path the call is given, from the argument the tool table declares as its path
+        // (never its `primary` one: a search's is its pattern); a tool with none declared, or
+        // one that was not given it, is not known to stay where the ask says
+        let called = ask.via.zip(ask.input).and_then(|(tool, input)| {
+            self.table
+                .path_keys(tool)
+                .iter()
+                .find_map(|k| input.get(k.as_str()).and_then(Value::as_str))
+        });
         ask.action == EXTERNAL_DIRECTORY
             && !ask.resources.is_empty()
             && ask.resources.iter().all(|r| {
@@ -161,8 +164,11 @@ impl ModePolicy {
                     let folder = Path::new(dir);
                     is_plain_path(dir)
                         && temp.holds(folder)
-                        && (called.is_some_and(|c| c.starts_with(folder) && temp.holds_deep(c))
-                            || temp.holds_deep(folder))
+                        && called.is_some_and(|c| {
+                            is_plain_path(c)
+                                && Path::new(c).starts_with(folder)
+                                && temp.holds_deep(Path::new(c))
+                        })
                 })
             })
     }
@@ -2065,6 +2071,14 @@ mod tests {
                 &format!("{}/k/hosts", temp.display())
             ));
         }
+        // a run of the chat in flight: an edit asks, as before the folder was the chat's; none in
+        // flight, it is answered again
+        {
+            let run = held.begin_run();
+            assert!(!edit(AgentPermissionMode::AcceptEdits, Asker::Own, &file));
+            drop(run);
+            assert!(edit(AgentPermissionMode::AcceptEdits, Asker::Own, &file));
+        }
         // a role that may not write is never answered
         assert!(!edit(
             manual,
@@ -2239,8 +2253,7 @@ mod tests {
         let held = crate::pysandbox::chat_tmp::TempRoot::adopt(&temp).unwrap();
         let manual = AgentPermissionMode::Manual;
         let folder = [format!("{}/*", temp.display())];
-        let reach = |path: Option<String>| {
-            let input = path.map(|p| json!({ "path": p }));
+        let reach_by = |tool: &'static str, input: Option<Value>| {
             let mut a = ask(
                 Path::new("/vault"),
                 Asker::Own,
@@ -2251,22 +2264,71 @@ mod tests {
                 None,
             );
             a.temp = Some(&held);
-            a.via = input.as_ref().map(|_| "read");
+            a.via = input.as_ref().map(|_| tool);
             a.input = input.as_ref();
             p.auto_allow(&a)
         };
+        let reach = |path: Option<String>| reach_by("read", path.map(|p| json!({ "path": p })));
         let file = |n: &str| Some(temp.join(n).display().to_string());
-        // a clean folder: answered, with or without the call's path
-        assert!(reach(None));
+        // a clean folder: answered when the call's own path is known, a card when it is not
+        assert!(
+            !reach(None),
+            "no path the call is given: not known to stay there"
+        );
         assert!(reach(file("a.txt")));
+        {
+            let run = held.begin_run();
+            assert!(!reach(file("a.txt")), "a run is in flight: a card");
+            drop(run);
+            assert!(reach(file("a.txt")));
+        }
         // a link to a file directly in the folder, and to a folder
         std::os::unix::fs::symlink(outside.join("secret.txt"), temp.join("k")).unwrap();
         std::os::unix::fs::symlink(&outside, temp.join("d")).unwrap();
-        assert!(!reach(None), "the folder holds a link: the ask is a card");
         assert!(!reach(file("k")), "the call reads the link");
         assert!(!reach(file("d/secret.txt")));
         // the call's own path is clean: that file only, however the folder is
         assert!(reach(file("a.txt")));
+        // a search's pattern is no path: a grep or glob is judged by its `path` argument, never by
+        // its pattern (a pattern that names a clean file in the folder vouches for nothing), and
+        // one with no path argument is a card
+        std::fs::create_dir_all(temp.join("D")).unwrap();
+        std::os::unix::fs::symlink(&outside, temp.join("D/k")).unwrap();
+        let dir = [format!("{}/D/*", temp.display())];
+        for tool in ["grep", "glob"] {
+            let ask_with = |input: Value| {
+                let mut a = ask(
+                    Path::new("/vault"),
+                    Asker::Own,
+                    manual,
+                    EXTERNAL_DIRECTORY,
+                    &dir,
+                    Path::new("/vault"),
+                    None,
+                );
+                a.temp = Some(&held);
+                a.via = Some(tool);
+                a.input = Some(&input);
+                p.auto_allow(&a)
+            };
+            let t = temp.display();
+            assert!(
+                !ask_with(
+                    json!({ "pattern": format!("{t}/D/nope|."), "path": format!("{t}/D/k") })
+                ),
+                "{tool}: a path that is a link"
+            );
+            assert!(
+                !ask_with(json!({ "pattern": format!("{t}/a.txt") })),
+                "{tool}: no path"
+            );
+            assert!(
+                !ask_with(json!({ "pattern": "x", "path": format!("{t}/a.txt") })),
+                "{tool}: a path outside the folder the ask names"
+            );
+        }
+        // a tool with no declared path argument is a card whatever it carries
+        assert!(!reach_by("shell", Some(json!({ "path": file("a.txt") }))));
         // a path outside the folder the ask names does not vouch for it
         assert!(!reach(Some(
             outside.join("secret.txt").display().to_string()

@@ -807,7 +807,7 @@ fn the_scan_for_a_secret_follows_no_link_and_sees_a_value_across_a_piece_and_pas
     let holds = |b: &[u8]| b.windows(12).any(|w| w == b"NEEDLE-VALUE");
     let since = SystemTime::now() - Duration::from_secs(60);
     let scan = temp.root().remove_files_with_secrets(since, 64, &holds);
-    assert_eq!((scan.removed, scan.incomplete), (2, false));
+    assert_eq!((scan.removed, scan.cleared), (2, false));
     assert!(!temp.path().join("big").exists() && !temp.path().join("early").exists());
     // the link and what it leads to stay
     assert!(temp.path().join("l").is_symlink());
@@ -822,47 +822,61 @@ fn the_scan_for_a_secret_follows_no_link_and_sees_a_value_across_a_piece_and_pas
     assert!(temp.path().join("late").exists());
 }
 
-/// The scan fails closed: a changed file a script locked is removed (it cannot be shown clean), a
-/// folder it cannot list and a walk cut short by its bound are said, never skipped silently.
+/// The scan fails closed: a changed file a script locked is removed (it cannot be shown clean),
+/// and when the walk could not look at everything (a folder it cannot open, the entry bound) the
+/// folder's whole contents are cleared and it is said, never left half-checked.
 #[cfg(unix)]
 #[test]
-fn the_scan_for_a_secret_fails_closed_and_says_what_it_could_not_look_at() {
+fn the_scan_for_a_secret_fails_closed_and_clears_the_folder_when_it_could_not_look_at_all_of_it() {
     use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, SystemTime};
     let rig = Rig::new();
     let temp = ChatTemp::make(&rig.data).unwrap();
     let holds = |b: &[u8]| b.windows(5).any(|w| w == b"TOKEN");
     let since = SystemTime::now() - Duration::from_secs(60);
-    // a leak the script locked: not readable, so not known clean: removed
+    // a leak the script locked: not readable, so not known clean: removed, the rest kept
     let locked = temp.path().join("locked.txt");
     fs::write(&locked, "TOKEN").unwrap();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
     fs::write(temp.path().join("clean.txt"), "nothing").unwrap();
     let scan = temp.root().remove_files_with_secrets(since, 16, &holds);
-    assert_eq!((scan.removed, scan.incomplete), (1, false));
+    assert_eq!(
+        scan,
+        SecretScan {
+            removed: 1,
+            cleared: false
+        }
+    );
     assert!(!locked.exists() && temp.path().join("clean.txt").exists());
-    // a folder it cannot list: said
-    let hidden = temp.path().join("hidden");
-    fs::create_dir(&hidden).unwrap();
+    // a folder the run locked: the scan cannot look in it, so the contents are all cleared (the
+    // leak in it, the clean file, the locked folder itself), and the folder stays
+    let hidden = temp.path().join("hidden/inner");
+    fs::create_dir_all(&hidden).unwrap();
     fs::write(hidden.join("leak"), "TOKEN").unwrap();
     fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(
+        temp.path().join("hidden"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
     let scan = temp.root().remove_files_with_secrets(since, 16, &holds);
-    assert!(scan.incomplete, "{scan:?}");
-    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
-    // the walk's bound: said, not silent
+    assert!(scan.cleared, "{scan:?}");
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+    // the entry bound: the same, whatever was left unlooked-at
     for i in 0..8 {
         fs::write(temp.path().join(format!("f{i}")), "x").unwrap();
     }
     let cut = temp
         .root()
         .remove_files_with_secrets_within(since, 16, &holds, 3);
-    assert!(cut.incomplete);
-    // and a folder that is not the chat's any more is never walked
+    assert!(cut.cleared);
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+    // and a folder that is not the chat's any more: cleared, never walked
     temp.delete();
     assert!(
         temp.root()
             .remove_files_with_secrets(since, 16, &holds)
-            .incomplete
+            .cleared
     );
 }
 

@@ -118,15 +118,6 @@ pub(super) fn missed_the_machine_tmp(stderr: &str) -> bool {
         })
 }
 
-/// Held by a run of a chat: when it ends, clears the chat's temp folder if the chat ended meanwhile.
-struct Reap(super::chat_tmp::TempRoot);
-
-impl Drop for Reap {
-    fn drop(&mut self) {
-        self.0.reap();
-    }
-}
-
 /// The chat's temp folder as this run can have it, by [`fit_reach`]'s rule ([`unfit`]): one that
 /// holds a hard link (hidden, `chat_tmp::Room::hard_links`) where the sandbox cannot hide, or a
 /// unix socket at the look, is not this run's (nor one with more hard links than a run hides), and the run keeps a temp of its own; the second
@@ -1063,9 +1054,6 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     }
     // the chat's temp folder has room, before anyone is asked: a full one refuses the run, in one
     // line, and nothing runs (ADR 2026-12-17, 1). Not part of the digest or of any approval
-    // (the chat may end while the run goes: whatever way this function ends, the last run of an
-    // ended chat clears the folder it may have made again, `TempRoot::reap`)
-    let _reap = req.chat_tmp.clone().map(Reap);
     if let Some(tmp) = &req.chat_tmp {
         tmp.check_room().map_err(Error::BadFile)?;
     }
@@ -1192,6 +1180,14 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
             }
             None => (None, None),
         };
+        // from here until the run's end (every way out of this block) the folder may change under
+        // anyone who checked it: the rule says "not inside" meanwhile, and the last run of an
+        // ended chat clears what it made (`TempRoot::begin_run`)
+        let _in_flight = req
+            .chat_tmp
+            .as_ref()
+            .filter(|_| chat_tmp.is_some())
+            .map(|t| t.begin_run());
         let binds_tmp = ctx.sandbox.name() == "bwrap";
         let writes = vec![work.dir.clone()];
         // the vault's write rows are staged and copied back, never bound; what it reads is mounted
@@ -1548,9 +1544,9 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                         secret_files.removed
                     ));
                 }
-                if secret_files.incomplete {
+                if secret_files.cleared {
                     notes.push(
-                        "this chat's temp folder could not be fully checked for the secret: close the chat to clear it"
+                        "this chat's temp folder could not be fully checked for the secret, so everything in it was removed"
                             .into(),
                     );
                 }
