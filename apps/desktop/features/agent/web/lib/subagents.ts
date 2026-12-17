@@ -14,6 +14,7 @@
  */
 import { roleLabelOf, roleOf } from "./agent-roles";
 import {
+  isHandback,
   readsFile,
   toolKind,
   toolRole,
@@ -96,11 +97,31 @@ export const subagentModel = (run: SubagentSegmentData): string | null =>
 export const subagentWaiting = (run: SubagentSegmentData): boolean =>
   run.children.some((b) => b.kind === "tool" && b.status === "waiting");
 
+/** A block the rows list and the counts count: every block but a hand-back call that delivered
+ *  while its own run (its part, [`listedParts`]) has a report to show in its place (`reported`:
+ *  the card at the top of the block, an earlier run's at its divider). A hand-back that failed,
+ *  was rejected or still runs delivered nothing yet, and one of a run with no report is its only
+ *  trace: both listed. The one rule of the rows (the card, the tray) and the counts. */
+export const isListed = (b: Block, reported: boolean): boolean =>
+  !(reported && b.kind === "tool" && b.status === "ok" && isHandback(b));
+
+/** The blocks of one part of a run that its rows list ([`isListed`]), given the `report` shown
+ *  in its place; less a text block equal to it (the sub-agent's closing text is its report: not
+ *  shown twice). */
+function listedBlocks(blocks: readonly Block[], report: string): Block[] {
+  const shown = report.trim();
+  // the report is kept cut at the cap: the closing text is compared as it would be kept
+  return blocks.filter(
+    (b) => isListed(b, shown !== "") && !(b.kind === "text" && keptReport(b.text).trim() === shown),
+  );
+}
+
 export type SubagentCounts = { toolCalls: number; filesRead: number; edits: number };
 
-/** Tool calls the sub-agent made, distinct files it read, edit-kind calls. */
-export function subagentCounts(children: readonly Block[]): SubagentCounts {
-  const tools = children.filter((b): b is ToolBlock => b.kind === "tool");
+/** Tool calls, distinct files read and edit-kind calls among `blocks` (a run's listed rows,
+ *  [`listedRows`], for the card and the tray). */
+export function subagentCounts(blocks: readonly Block[]): SubagentCounts {
+  const tools = blocks.filter((b): b is ToolBlock => b.kind === "tool");
   const read = new Set<string>();
   for (const t of tools) {
     if (!readsFile(t)) continue;
@@ -141,12 +162,45 @@ export function subagentTask(run: SubagentSegmentData): string {
   );
 }
 
-/** The run's final report: what the CLI's completion carried (or the foreground result), else
- *  what the chat note kept, else the sub-agent's own closing text. Never a launch's result text. */
+/** The longest report a run keeps (the latest run's and each earlier run's), in the chat note and
+ *  in the live chat alike, so a reopened chat reads like the live one. Counted in characters
+ *  (code points, `Array.from`), so a cut never splits an emoji. */
+export const MAX_SUBAGENT_SUMMARY_CHARS = 16 * 1024;
+
+/** The characters of a report past the cap, or null when it fits (a string no longer than the cap
+ *  in UTF-16 units fits without counting). The one measure of [`keptReport`] and [`reportCut`]. */
+const overCap = (report: string): string[] | null => {
+  if (report.length <= MAX_SUBAGENT_SUMMARY_CHARS) return null;
+  const chars = Array.from(report);
+  return chars.length > MAX_SUBAGENT_SUMMARY_CHARS ? chars : null;
+};
+
+/** A report as a run keeps it: whole up to [`MAX_SUBAGENT_SUMMARY_CHARS`] characters; a longer
+ *  one cut there and ended with "…", so a cut report is one character longer than any whole one
+ *  ([`reportCut`]). */
+export function keptReport(report: string): string {
+  const chars = overCap(report);
+  return chars ? `${chars.slice(0, MAX_SUBAGENT_SUMMARY_CHARS).join("")}…` : report;
+}
+
+/** Whether a kept report was cut ([`keptReport`]): it is over the cap, by the same measure. */
+export const reportCut = (report: string | undefined): boolean =>
+  report !== undefined && overCap(report) !== null;
+
+/** The cut mark's words, from the cap. */
+export const REPORT_CUT_TEXT = `Report cut at ${MAX_SUBAGENT_SUMMARY_CHARS / 1024} KiB`;
+
+/** The run's final report, the one reader of it: the `report` of its `subagent-status` (decided
+ *  in Rust: the hand-back's, else the completion signal's, else a foreground launch's result),
+ *  else what the chat note kept, else the sub-agent's own closing text. Never read from a tool
+ *  row. */
 export function subagentSummary(run: SubagentSegmentData): string {
   if (run.meta?.summary?.trim()) return run.meta.summary.trim();
-  for (let i = run.children.length - 1; i >= 0; i--) {
-    const b = run.children[i]!;
+  // the latest run's own closing text: never an earlier run's (before the last restart)
+  const parts = runParts(run);
+  const latest = parts[parts.length - 1]!.blocks;
+  for (let i = latest.length - 1; i >= 0; i--) {
+    const b = latest[i]!;
     if (b.kind === "text" && b.text.trim()) return b.text.trim();
   }
   return "";
@@ -193,6 +247,34 @@ export function runParts(run: SubagentSegmentData): RunPart[] {
   parts.push({ resume, blocks: run.children.slice(from) });
   return parts;
 }
+
+/** The report a run shows at the top of its block and its tray line: the latest run's, none while
+ *  it works again (the earlier ones are at their dividers). */
+export const shownSummary = (run: SubagentSegmentData): string =>
+  subagentState(run) === "running" ? "" : subagentSummary(run);
+
+/** A part of a run with the report shown in its place and the rows it lists. */
+export type ListedPart = RunPart & { report: string };
+
+/** The run's parts as the card and the tray show them, the one source of their rows and counts:
+ *  cut at the restarts first (`resumes[].at` counts every block), then each part listed against
+ *  its own report: an earlier part's is the next part's `resume.report` (at its divider), the
+ *  last part's the shown summary ([`shownSummary`]). */
+export function listedParts(run: SubagentSegmentData): ListedPart[] {
+  const parts = runParts(run);
+  const summary = shownSummary(run);
+  return parts.map((part, i) => {
+    const report = i + 1 < parts.length ? (parts[i + 1]!.resume?.report ?? "") : summary;
+    return { ...part, report, blocks: listedBlocks(part.blocks, report) };
+  });
+}
+
+/** Nothing to open onto: no listed row and no divider. */
+export const partsEmpty = (parts: readonly ListedPart[]): boolean =>
+  parts.every((p) => p.blocks.length === 0 && !p.resume);
+
+/** Every listed row of a run, in order ([`listedParts`] without the dividers). */
+export const listedRows = (parts: readonly ListedPart[]): Block[] => parts.flatMap((p) => p.blocks);
 
 const stringOf = (v: unknown): string => (typeof v === "string" ? v : "");
 

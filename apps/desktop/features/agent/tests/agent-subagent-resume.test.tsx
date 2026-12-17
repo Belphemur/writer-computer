@@ -232,14 +232,14 @@ describe("the card of a resumed run", () => {
     expect($("[data-agent-subagent-status]")!.textContent).toBe("Done");
     expect($("[data-agent-subagent-elapsed]")!.textContent).toBe("· 8s");
     expect($("[data-agent-subagent-model]")!.textContent).toBe("Opus 5.5");
-    expect($("[data-agent-subagent-summary]")!.textContent).toBe("report two");
+    expect($("[data-agent-subagent-summary]")!.textContent!.trim()).toBe("report two");
     expect($("[data-agent-subagent-resumed]")).toBeNull();
     act(() => $("[data-agent-subagent] button[aria-expanded]")!.click());
     const divider = $("[data-agent-subagent-resumed]")!;
     expect(divider.textContent).toContain("Resumed");
     expect($("[data-agent-subagent-earlier-report]")).toBeNull();
     act(() => divider.querySelector<HTMLButtonElement>("button")!.click());
-    expect($("[data-agent-subagent-earlier-report]")!.textContent).toBe("report one");
+    expect($("[data-agent-subagent-earlier-report]")!.textContent!.trim()).toBe("report one");
   });
 
   it("keeps the card mounted while it works again: Running, live summed time, earlier calls, divider, then the new calls", async () => {
@@ -273,12 +273,22 @@ describe("the card of a resumed run", () => {
     expect($("[data-agent-subagent]")).toBeNull();
   });
 
-  it("says No activity recorded when every part is empty", async () => {
+  it("keeps its divider and earlier report when the note kept none of its calls", async () => {
     const chat = replay();
     // a restored note that kept no calls of the run
     chat.turns[0]!.blocks = chat.turns[0]!.blocks.filter(
       (b) => !("parentToolCallId" in b && b.parentToolCallId === "a1"),
     );
+    await mount(chat);
+    act(() => $("[data-agent-subagent] button[aria-expanded]")!.click());
+    expect(container.textContent).not.toContain("No activity recorded.");
+    act(() => $("[data-agent-subagent-resumed] button")!.click());
+    expect($("[data-agent-subagent-earlier-report]")!.textContent!.trim()).toBe("report one");
+  });
+
+  it("says No activity recorded for a run with no calls, no restart and no report", async () => {
+    const chat = replay(4);
+    chat.turns[0]!.subagents!.a1!.status = "completed";
     await mount(chat);
     act(() => $("[data-agent-subagent] button[aria-expanded]")!.click());
     expect(container.textContent).toContain("No activity recorded.");
@@ -398,7 +408,9 @@ describe("a run resumed with SendMessage, from the real streams", () => {
       expect(cards.map((c) => c.dataset.agentSubagent)).toEqual(["toolu_01", "toolu_05"]);
       const resumed = cards[1]!;
       expect(resumed.querySelector("[data-agent-subagent-status]")!.textContent).toBe("Done");
-      expect(resumed.querySelector("[data-agent-subagent-summary]")!.textContent).toBe("again");
+      expect(resumed.querySelector("[data-agent-subagent-summary]")!.textContent!.trim()).toBe(
+        "again",
+      );
       expect(container.textContent).toContain(
         "Resumed general-purpose: Ask subagent to re-read a.txt and reply again",
       );

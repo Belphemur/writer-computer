@@ -74,6 +74,8 @@ pub struct Args {
     /// `writer` call (`agent::shell_writer::tag`).
     #[serde(default)]
     pub inert: Vec<String>,
+    /// A hand-back's report (the text the sub-agent delivers).
+    pub report: Option<String>,
 }
 
 /// One tool, as far as Rust reads it.
@@ -138,16 +140,21 @@ impl ToolTable {
                 return Err("tool table: mcp.serverPrefix needs one {server}".into());
             }
         }
-        // every launch tool names its arguments alike: `launch_args` is the first one's
-        let mut launches = raw.tools.iter().filter(|r| r.role == Some(Role::Launch));
-        if let Some(first) = launches.next() {
-            let keys = |r: &Row| {
-                r.args
-                    .as_ref()
-                    .map(|a| (a.agent_type.clone(), a.background.clone()))
-            };
-            if launches.any(|r| keys(r) != keys(first)) {
-                return Err("tool table: launch tools differ in their argument keys".into());
+        // every launch tool, and every hand-back tool, names its arguments alike:
+        // `launch_args` and `handback_args` are the first one's
+        for role in [Role::Launch, Role::Handback] {
+            let mut rows = raw.tools.iter().filter(|r| r.role == Some(role));
+            if let Some(first) = rows.next() {
+                let keys = |r: &Row| {
+                    r.args
+                        .as_ref()
+                        .map(|a| (a.agent_type.clone(), a.background.clone(), a.report.clone()))
+                };
+                if rows.any(|r| keys(r) != keys(first)) {
+                    return Err(format!(
+                        "tool table: {role:?} tools differ in their argument keys"
+                    ));
+                }
             }
         }
         Ok(ToolTable {
@@ -232,9 +239,21 @@ impl ToolTable {
 
     /// The argument names every launch tool shares (the first launch row's).
     pub fn launch_args(&self) -> Option<&Args> {
+        self.args_of(Role::Launch)
+    }
+
+    /// The argument names every hand-back tool shares (the first hand-back row's): `report` is
+    /// the input key of the report it delivers.
+    pub fn handback_args(&self) -> Option<&Args> {
+        self.args_of(Role::Handback)
+    }
+
+    /// The arguments of the first row with `role` (`parse` holds every row of a launch or
+    /// hand-back role to the same keys).
+    fn args_of(&self, role: Role) -> Option<&Args> {
         self.rows
             .iter()
-            .find(|r| r.role == Some(Role::Launch))
+            .find(|r| r.role == Some(role))
             .and_then(|r| r.args.as_ref())
     }
 
@@ -352,6 +371,10 @@ mod tests {
             {"name":"a","kind":"agent","role":"launch","args":{"agentType":"t"}},
             {"name":"b","kind":"agent","role":"launch","args":{"agentType":"u"}}]}"#;
         assert!(ToolTable::parse(apart).is_err());
+        let handbacks = r#"{"tools":[
+            {"name":"a","kind":"other","role":"handback","args":{"report":"m"}},
+            {"name":"b","kind":"other","role":"handback","args":{"report":"r"}}]}"#;
+        assert!(ToolTable::parse(handbacks).is_err());
     }
 
     /// Claude's table is the old hand-kept lists, in their order (they were `EDIT_TOOLS` and
@@ -383,6 +406,10 @@ mod tests {
         let launch = t.launch_args().unwrap();
         assert_eq!(launch.agent_type.as_deref(), Some("subagent_type"));
         assert_eq!(launch.background.as_deref(), Some("run_in_background"));
+        assert_eq!(
+            t.handback_args().and_then(|a| a.report.as_deref()),
+            Some("message")
+        );
         assert_eq!(t.primary_keys("Edit"), ["file_path", "path"]);
         assert_eq!(t.primary_keys("NotebookEdit"), ["notebook_path"]);
         // every edit tool captures the same keys (the old `PATH_KEYS` of `changes.rs`)

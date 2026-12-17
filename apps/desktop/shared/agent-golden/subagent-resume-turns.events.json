@@ -133,12 +133,6 @@
     "type": "subagent-status",
     "toolCallId": "toolu_01",
     "status": "completed",
-    "report": null
-  },
-  {
-    "type": "subagent-status",
-    "toolCallId": "toolu_01",
-    "status": "completed",
     "report": "one"
   },
   {
@@ -404,12 +398,6 @@
     "isError": false,
     "outcome": "ok",
     "truncated": false
-  },
-  {
-    "type": "subagent-status",
-    "toolCallId": "toolu_05",
-    "status": "completed",
-    "report": null
   },
   {
     "type": "subagent-status",
