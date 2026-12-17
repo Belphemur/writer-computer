@@ -5,7 +5,8 @@
 //! the web side only renders what the tool event carries (`ToolCallInput.writer_command`).
 //!
 //! Only a BARE call is one: a single segment (no `&&`, `;`, `|`, `&`, no expansion or redirection,
-//! no `VAR=value` before it, no backslash escape or `~` expansion outside quotes) whose program is exactly `writer`
+//! no `VAR=value` before it, no word the shell rewrites: an escape, a `~`, zsh's `^` or `==`, as
+//! the one scanner reports it) whose program is exactly `writer`
 //! or the launcher's exact path, whose words the CLI's own parser and checks accept for that
 //! command (`args::parse`, `args::validate`: no unknown parameter or flag), with one heredoc for
 //! the command's standard-input parameter (`key=-`, the form `agent::tool_route` tells the agent to
@@ -117,29 +118,6 @@ pub fn tag(
     classify(command, launcher)
 }
 
-/// Would the shell change a word before the command sees it, outside quotes? A backslash is an
-/// escape, and a `~` that starts a word, or follows a word's first `=` or a `:` in it, is a home
-/// directory (bash expands `path=~/x` in an argument as in an assignment): the row would show
-/// `~/x` while the command got another path. Such a line is not one Writer tells the agent to
-/// type, so it is no bare call; a quoted `~` stays a `~`.
-fn rewritten_outside_quotes(head: &str) -> bool {
-    let mut quote: Option<char> = None;
-    let mut prev: Option<char> = None;
-    for c in head.chars() {
-        match (quote, c) {
-            (None, '\\') => return true,
-            (None, '~') if prev.is_none_or(|p| BLANK.contains(&p) || p == '=' || p == ':') => {
-                return true
-            }
-            (None, '\'' | '"') => quote = Some(c),
-            (Some(q), c) if c == q => quote = None,
-            _ => {}
-        }
-        prev = Some(c);
-    }
-    false
-}
-
 /// The Writer command `command_text` runs, `None` when it runs none or anything besides. `launcher`
 /// is the exact path of Writer's launcher (`<app data>/bin/writer`), taken as `writer` too.
 pub fn classify(command_text: &str, launcher: Option<&Path>) -> Option<WriterShellCall> {
@@ -158,11 +136,13 @@ pub fn classify(command_text: &str, launcher: Option<&Path>) -> Option<WriterShe
     }
     let head = head.trim_matches(BLANK);
     // a terminator the scanner reads as ending a segment: the call is not alone on its line
-    if head.ends_with(['&', ';', '|']) || rewritten_outside_quotes(head) {
+    if head.ends_with(['&', ';', '|']) {
         return None;
     }
     let mut segments = bash_rules::scan(head)?;
-    if segments.len() != 1 || !segments[0].live.is_empty() {
+    // one command, nothing the shell expands, and no word it rewrites (an escape, a `~`, zsh's
+    // `^` or `==`): the words the row shows are the words that run (`Segment::rewritten`)
+    if segments.len() != 1 || !segments[0].live.is_empty() || segments[0].rewritten {
         return None;
     }
     let words = std::mem::take(&mut segments[0].words);
@@ -340,6 +320,27 @@ mod tests {
         assert!(one("writer run_python code=-").is_none());
     }
 
+    /// zsh rewrites more than bash: a `~` inside a word, an unquoted `^` (its glob) and `==` after
+    /// a key (`=cmd`, a program's path). Such a word is no bare call; quoted, it is text.
+    #[test]
+    fn a_word_zsh_rewrites_is_a_plain_shell_call() {
+        for text in [
+            "writer read path=a~b",
+            "writer search query=a^b",
+            "writer search query==ls",
+        ] {
+            assert!(one(text).is_none(), "{text}");
+        }
+        for text in [
+            "writer read path='a~b'",
+            "writer search query='a^b'",
+            "writer search query='=ls'",
+            "writer search query=a=b",
+        ] {
+            assert!(one(text).is_some(), "{text}");
+        }
+    }
+
     /// A backslash outside quotes is an escape the shell undoes: no Writer call; inside quotes it
     /// is the value's own text (the grammar's `\n`).
     #[test]
@@ -354,6 +355,10 @@ mod tests {
     /// such a call is a plain shell call. A quoted `~`, or one inside a word, stays a `~`.
     #[test]
     fn an_unquoted_tilde_the_shell_expands_is_a_plain_shell_call() {
+        // the one scanner reads the quotes: an escaped quote inside double quotes does not hide
+        // the `~` after it
+        assert!(one(r#"writer search query="a\"b" path=~/x"#).is_none());
+        assert!(one(r#"writer search query="a\"b" path=x"#).is_some());
         for text in [
             "writer read path=~/x",
             "writer read path=~",
@@ -366,7 +371,6 @@ mod tests {
         for text in [
             "writer read path='~/x'",
             "writer read path=\"~/x\"",
-            "writer read path=a~b",
             "writer read path='a:~/x'",
         ] {
             assert!(one(text).is_some(), "{text}");
@@ -450,6 +454,8 @@ mod tests {
             Some("Work")
         );
         assert_eq!(one("writer search query=x").unwrap().vault, None);
+        // an empty `vault=` is the CLI's usage error: no call, so a tagged vault is never empty
+        assert!(one("writer vault= search query=x").is_none());
     }
 
     /// A shell input beside the command that the table does not call inert changes how the line

@@ -3,7 +3,7 @@
 // under the call's row, so it names no feature that provides one (docs/consolidation.md: registry
 // over per-case branches). Skills contributes the cards of `skill_create`, `skill_update` and
 // `skill_run`; the entries go away with the feature, and the row is then the generic one.
-import type { ComponentType } from "react";
+import { useSyncExternalStore, type ComponentType } from "react";
 import { OwnedRegistry } from "@/lib/owned-registry";
 
 export interface ToolCardProps {
@@ -85,6 +85,13 @@ export const agentToolCardContributions = new OwnedRegistry<OwnedAgentToolCard>(
 let version = 0;
 agentToolCardContributions.subscribe(() => version++);
 export const agentToolCardsVersion = (): number => version;
+const subscribeCards = (listener: () => void) => agentToolCardContributions.subscribe(listener);
+
+/** `agentToolCardsVersion` for a component: it renders again when a feature's cards change,
+ *  so what it read from them (a result's marker, a row's card) is read again. */
+export function useAgentToolCardsVersion(): number {
+  return useSyncExternalStore(subscribeCards, agentToolCardsVersion);
+}
 
 const contributionFor = (command: string): OwnedAgentToolCard | undefined =>
   agentToolCardContributions.list().find((c) => c.commands.includes(command));

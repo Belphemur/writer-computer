@@ -13,7 +13,7 @@ import {
   type WriterCall,
 } from "@features/agent/web/lib/writer-call";
 import { CodeText } from "@/components/diff/code-text";
-import { agentToolCardsVersion } from "@/lib/features/agent-tool-cards";
+import { useAgentToolCardsVersion } from "@/lib/features/agent-tool-cards";
 import { CodeBlock } from "./code-block";
 import { noteLinkHandlers, vaultLinkHandlers } from "./agent-links";
 
@@ -135,10 +135,10 @@ const FIELD: Record<WriterShow, (p: FieldProps) => ReactNode> = {
 function Arguments({ call }: { call: WriterCall }) {
   const params = shownParams(call);
   const flags = givenFlags(call);
-  if (params.length === 0 && flags.length === 0 && !call.vault) return null;
+  if (params.length === 0 && flags.length === 0 && call.vault === undefined) return null;
   return (
     <dl data-writer-args className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[12px]">
-      {call.vault && (
+      {call.vault !== undefined && (
         <div data-writer-arg="vault" className="contents">
           <dt className="text-text-muted">vault</dt>
           <dd className="min-w-0 break-words text-text-secondary">{call.vault}</dd>
@@ -204,7 +204,7 @@ function Result({ block, call }: { block: ToolBlock; call: WriterCall }) {
   const isRun = !failed && call.spec.report === true;
   // the transcript re-renders on every streamed event: read a result once per text, and again
   // once a feature's marker is switched on or off
-  const cards = agentToolCardsVersion();
+  const cards = useAgentToolCardsVersion();
   const shown = useMemo(
     () => (block.output === null ? null : shownResult(block.output, command)),
     [block.output, command, cards],

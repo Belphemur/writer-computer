@@ -32,7 +32,8 @@ export function writerCallOf(block: ToolBlock): WriterCall | undefined {
       args[k] = spec.flags.includes(k) && v === "true" ? true : v;
     }
     const vault = block.writerCommand.vault;
-    return { spec, args, via: "shell", ...(vault ? { vault } : {}) };
+    // never empty: the CLI's parser refuses a bare `vault=` (`args::parse`), so no call is tagged
+    return { spec, args, via: "shell", ...(typeof vault === "string" ? { vault } : {}) };
   }
   return { spec, args: asRecord(block.input) ?? {}, via: "tool" };
 }

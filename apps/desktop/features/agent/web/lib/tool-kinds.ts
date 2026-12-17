@@ -320,8 +320,20 @@ export function firstLine(text: string): string {
   return text.split("\n", 1)[0]!.trim();
 }
 
-export function truncate(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+/** The code points of `text` when it has more than `max` of them, else `null` (a text no longer
+ *  than `max` UTF-16 units is not counted). The one measure of every cut. */
+export function overChars(text: string, max: number): string[] | null {
+  if (text.length <= max) return null;
+  const chars = Array.from(text);
+  return chars.length > max ? chars : null;
+}
+
+/** `text` whole when it has at most `max` code points, else its first `keep` and "…" (by default
+ *  `max - 1`, so the cut fits in `max`). By code points, so a cut never splits an emoji: the one
+ *  cut of a label, a note's Writer argument and a sub-agent's report. */
+export function truncate(text: string, max: number, keep = max - 1): string {
+  const chars = overChars(text, max);
+  return chars ? `${chars.slice(0, keep).join("")}…` : text;
 }
 
 /** Last path segment, for tidy labels; the full path stays in the expanded input. */

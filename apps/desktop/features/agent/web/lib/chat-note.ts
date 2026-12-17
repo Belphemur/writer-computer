@@ -9,7 +9,7 @@
  */
 import { backendOrDefault } from "./backends";
 import { isQuoteRef, stripQuotes } from "./inline-quote";
-import { writerCommandOf } from "./tool-kinds";
+import { truncate, writerCommandOf } from "./tool-kinds";
 import { parse as parseYaml } from "yaml";
 import { embedLine } from "@/lib/attachments";
 import { keptReport } from "./subagents";
@@ -408,10 +408,7 @@ export function capWriterArgs(input: unknown): unknown {
   if (!rec) return capToolInput(input);
   for (const max of WRITER_FIELD_CAPS) {
     const capped = Object.fromEntries(
-      Object.entries(rec).map(([k, v]) => [
-        k,
-        typeof v === "string" && v.length > max ? `${v.slice(0, max - 1)}…` : v,
-      ]),
+      Object.entries(rec).map(([k, v]) => [k, typeof v === "string" ? truncate(v, max) : v]),
     );
     if ((JSON.stringify(capped) ?? "").length <= MAX_TOOL_INPUT_CHARS) return capped;
   }

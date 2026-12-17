@@ -524,10 +524,10 @@ async fn run_update_script(
         // its report, capped and scrubbed as every run's: the call ends with no card. A run that
         // happened, so it ends with the app's marker like any run (`Reply::rendered`): the script
         // may have printed a marker line itself
-        let text = app_run::capped(&format!(
+        let text = format!(
             "The script failed, so the skill is as it was and there is nothing to review: {}",
             report.render()
-        ));
+        );
         let outcome = Outcome {
             status: Status::Ran,
             tool: "skill_update".into(),
@@ -541,9 +541,7 @@ async fn run_update_script(
             review_id: None,
             update: false,
         };
-        return Ok(Err(
-            json!({ "ran": { "ok": false, "text": text, "outcome": outcome } }),
-        ));
+        return Ok(Err(ran_answer(false, &text, outcome)));
     };
     // what the skill holds that the copy did not: a file the script made there is refused by name
     let dir = {
@@ -995,12 +993,23 @@ async fn execute(
         approved.folders.len(),
         approved.online
     );
-    let mut line = app_run::answer(report.succeeded(), &report.render());
-    line["outcome"] = json!(Outcome {
-        status: Status::Ran,
-        ..approved.outcome
-    });
-    Ok(json!({ "ran": line }))
+    Ok(ran_answer(
+        report.succeeded(),
+        &report.render(),
+        Outcome {
+            status: Status::Ran,
+            ..approved.outcome
+        },
+    ))
+}
+
+/// The answer of a run that happened (`Reply::Ran`): its report capped as every run's
+/// (`app_run::answer`) and the outcome its marker line holds. The one shape, for a skill's run and
+/// for an update's script that failed.
+fn ran_answer(ok: bool, text: &str, outcome: Outcome) -> Value {
+    let mut line = app_run::answer(ok, text);
+    line["outcome"] = json!(outcome);
+    json!({ "ran": line })
 }
 
 /// What a run of a skill asks for its secrets: only their values. The approval was the skill's

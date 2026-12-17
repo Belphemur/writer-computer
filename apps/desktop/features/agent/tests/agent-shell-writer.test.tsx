@@ -4,7 +4,7 @@
 // command opens under its row). There is no command parser here.
 // @vitest-environment jsdom
 import { act } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { agentToolCardContributions } from "@/lib/features/agent-tool-cards";
 import { ChatIdContext } from "@features/agent/web/lib/chat-id-context";
@@ -63,7 +63,10 @@ describe("what the web side makes of a command Rust classified", () => {
 
 describe("the row of a shell call that runs a Writer command", () => {
   const seen: { command: string; input: unknown; chatId: string | null }[] = [];
+  const roots: Root[] = [];
   afterEach(() => {
+    // a mounted row hears the cards change (`useAgentToolCardsVersion`): unmount it first
+    for (const r of roots.splice(0)) act(() => r.unmount());
     agentToolCardContributions.remove("test.card");
     seen.length = 0;
   });
@@ -99,8 +102,10 @@ describe("the row of a shell call that runs a Writer command", () => {
       },
     });
     const host = document.createElement("div");
+    const root = createRoot(host);
+    roots.push(root);
     act(() =>
-      createRoot(host).render(
+      root.render(
         <ChatIdContext.Provider value="chat-3">
           <ToolRow block={b} />
         </ChatIdContext.Provider>,

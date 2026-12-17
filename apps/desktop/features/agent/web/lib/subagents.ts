@@ -21,6 +21,7 @@ import {
   primaryArg,
   asRecord,
   firstLine,
+  overChars,
   truncate,
 } from "./tool-kinds";
 import type { Block, Chat, SubagentMeta, SubagentResume, ToolBlock, Turn } from "./transcript";
@@ -167,25 +168,16 @@ export function subagentTask(run: SubagentSegmentData): string {
  *  (code points, `Array.from`), so a cut never splits an emoji. */
 export const MAX_SUBAGENT_SUMMARY_CHARS = 16 * 1024;
 
-/** The characters of a report past the cap, or null when it fits (a string no longer than the cap
- *  in UTF-16 units fits without counting). The one measure of [`keptReport`] and [`reportCut`]. */
-const overCap = (report: string): string[] | null => {
-  if (report.length <= MAX_SUBAGENT_SUMMARY_CHARS) return null;
-  const chars = Array.from(report);
-  return chars.length > MAX_SUBAGENT_SUMMARY_CHARS ? chars : null;
-};
-
 /** A report as a run keeps it: whole up to [`MAX_SUBAGENT_SUMMARY_CHARS`] characters; a longer
  *  one cut there and ended with "…", so a cut report is one character longer than any whole one
  *  ([`reportCut`]). */
-export function keptReport(report: string): string {
-  const chars = overCap(report);
-  return chars ? `${chars.slice(0, MAX_SUBAGENT_SUMMARY_CHARS).join("")}…` : report;
-}
+export const keptReport = (report: string): string =>
+  truncate(report, MAX_SUBAGENT_SUMMARY_CHARS, MAX_SUBAGENT_SUMMARY_CHARS);
 
-/** Whether a kept report was cut ([`keptReport`]): it is over the cap, by the same measure. */
+/** Whether a kept report was cut ([`keptReport`]): it is over the cap, by the cut's own measure
+ *  (`overChars`). */
 export const reportCut = (report: string | undefined): boolean =>
-  report !== undefined && overCap(report) !== null;
+  report !== undefined && overChars(report, MAX_SUBAGENT_SUMMARY_CHARS) !== null;
 
 /** The cut mark's words, from the cap. */
 export const REPORT_CUT_TEXT = `Report cut at ${MAX_SUBAGENT_SUMMARY_CHARS / 1024} KiB`;

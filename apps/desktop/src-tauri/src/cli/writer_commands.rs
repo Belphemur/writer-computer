@@ -9,7 +9,7 @@
 //! function that makes one), so the web never derives one from the other.
 
 use super::mcp;
-use super::registry::{CommandSpec, Show};
+use super::registry::{CommandSpec, Kind, Show};
 use serde_json::{json, Map, Value};
 
 /// Where the generated table lives, from `src-tauri/`.
@@ -17,13 +17,13 @@ pub const PATH: &str = "../shared/agent-tools/writer-commands.json";
 
 /// The keys the generic permission card takes a Writer tool's argument from, by its card kind
 /// ([`super::registry::RowFacts::card`]); a kind not listed uses the backend table's fallback keys.
-pub const CARD_ARGS: &[(&str, &[&str])] = &[
+pub const CARD_ARGS: &[(Kind, &[&str])] = &[
     (
-        "search",
+        Kind::Search,
         &["query", "file", "path", "name", "tag", "format"],
     ),
-    ("read", &["file", "path"]),
-    ("execute", &["files", "dependencies"]),
+    (Kind::Read, &["file", "path"]),
+    (Kind::Execute, &["files", "dependencies"]),
 ];
 
 /// The table of `commands`, as the web reads it.
@@ -35,9 +35,20 @@ pub fn table_of<'a>(commands: impl Iterator<Item = &'a CommandSpec>) -> Value {
     json!({
         "$comment": "Generated from the command registry (src-tauri/src/cli/registry.rs, CommandSpec::row and ParamSpec::show) by src-tauri/src/cli/writer_commands.rs: do not edit. WRITER_UPDATE_TOOLS=1 cargo test writer_commands rewrites it; a test fails while it is stale. Read by features/agent/web/lib/tool-kinds.ts: how a call of each Writer command reads in the agent pane, on every backend and route.",
         "server": mcp::SERVER_NAME,
-        "cardArgs": CARD_ARGS.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<Map<_, _>>(),
+        "cardArgs": card_args(),
         "commands": out,
     })
+}
+
+/// [`CARD_ARGS`] keyed by each kind's word, as the table spells a kind.
+fn card_args() -> Map<String, Value> {
+    CARD_ARGS
+        .iter()
+        .map(|(kind, keys)| {
+            let word = json!(kind).as_str().expect("a kind is a word").to_string();
+            (word, json!(keys))
+        })
+        .collect()
 }
 
 fn entry(c: &CommandSpec) -> Value {
@@ -91,7 +102,7 @@ pub fn render(table: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::registry::{self, cmd, p, req, row, Kind, NO_FLAGS, NO_FORMATS};
+    use super::super::registry::{self, cmd, p, req, row, NO_FLAGS, NO_FORMATS};
     use super::*;
     use crate::cli::{args::Args, CliError, Ctx};
 

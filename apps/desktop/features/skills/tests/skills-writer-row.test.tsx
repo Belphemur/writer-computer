@@ -112,7 +112,7 @@ describe("the skills marker in a Writer row", () => {
     expect(cards[0]!.waiting!(failed)).toBeNull();
   });
 
-  it("an open row reads its result again once the feature is switched off", async () => {
+  it("an open row reads its result again once the feature is switched off, unprompted", async () => {
     const el = document.createElement("div");
     const root = createRoot(el);
     const show = () =>
@@ -126,8 +126,10 @@ describe("the skills marker in a Writer row", () => {
     show();
     act(() => el.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
     expect(el.querySelector("[data-writer-facts]")).not.toBeNull();
-    for (const id of host.list()) await host.unregister(id);
-    show();
+    // no render from outside: the row hears the switch itself
+    await act(async () => {
+      for (const id of host.list()) await host.unregister(id);
+    });
     expect(el.querySelector("[data-writer-facts]")).toBeNull();
     expect(el.querySelector("[data-writer-call]")!.textContent).toContain(MARKER);
   });

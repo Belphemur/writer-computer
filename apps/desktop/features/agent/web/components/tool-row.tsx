@@ -29,6 +29,7 @@ import {
 import { rowLabel, writerCallOf } from "@features/agent/web/lib/writer-call";
 import { WriterCallBody } from "./writer-row";
 import { blockCard, cardInputOf } from "@features/agent/web/lib/block-card";
+import { useAgentToolCardsVersion } from "@/lib/features/agent-tool-cards";
 import { selectCardAnswer, useCardAnswers } from "@features/agent/web/stores/card-answers-store";
 import { useChatId } from "@features/agent/web/lib/chat-id-context";
 import { CodeText } from "@/components/diff/code-text";
@@ -105,7 +106,9 @@ export function ToolRow({
   // shell (the backend read it), is the Writer row: the registry's words and fields
   const call = writerCallOf(block);
   const label = rowLabel(block, running);
-  // a feature's card for a command of Writer's own server (`agentToolCards`), if one is on
+  // a feature's card for a command of Writer's own server (`agentToolCards`), if one is on; read
+  // again when a feature switches (`blockCard` keys its cache on the same version)
+  useAgentToolCardsVersion();
   const found = blockCard(block);
   const card = found?.card;
   const answer = useCardAnswers(selectCardAnswer(chatId, found?.waitKey ?? null));

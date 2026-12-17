@@ -14,14 +14,18 @@ import {
 } from "@features/agent/web/lib/mock-client";
 import {
   KIND_LABEL,
+  overChars,
   permissionChoices,
   permissionKind,
   permissionSummary,
   primaryArg,
   toolKind,
   toolLabel,
+  truncate,
   type ToolKind,
 } from "@features/agent/web/lib/tool-kinds";
+import { capWriterArgs } from "@features/agent/web/lib/chat-note";
+import { keptReport, MAX_SUBAGENT_SUMMARY_CHARS } from "@features/agent/web/lib/subagents";
 import { agentSettingsFrom } from "@features/agent/web/lib/agent-settings";
 import { goldens } from "@features/agent/tests/helpers/agent-goldens";
 
@@ -152,6 +156,23 @@ describe("tool kinds", () => {
       }
     }
     expect(checked).toBeGreaterThan(500);
+  });
+});
+
+describe("the one cut", () => {
+  it("cuts by code point, never inside an emoji, a label, a note's Writer argument and a report alike", () => {
+    const text = "ab😀😀😀";
+    expect(truncate(text, 10)).toBe(text);
+    // 5 code points (7 UTF-16 units) over a cap of 4: 3 kept and the mark
+    expect(truncate(text, 4)).toBe("ab😀…");
+    expect(truncate("😀".repeat(30), 20)).toBe(`${"😀".repeat(19)}…`);
+    expect(Array.from(truncate("😀".repeat(30), 20)).length).toBe(20);
+    expect(overChars("😀😀", 2)).toBeNull();
+    const note = capWriterArgs({ code: "😀".repeat(5000) }) as { code: string };
+    expect(note.code.endsWith("😀…")).toBe(true);
+    expect(keptReport("😀".repeat(MAX_SUBAGENT_SUMMARY_CHARS + 1))).toBe(
+      `${"😀".repeat(MAX_SUBAGENT_SUMMARY_CHARS)}…`,
+    );
   });
 });
 
