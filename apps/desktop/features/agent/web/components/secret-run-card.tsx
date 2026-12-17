@@ -7,6 +7,7 @@ import {
   NEVER_SEES,
   SHELL_CHAT_NOTE,
   VAULT_WRITES_CARD_TITLE,
+  approvedRows,
   isVaultRow,
 } from "@/lib/secret-copy";
 import { FolderGrants, useFolderModes } from "@/components/folder-grants";
@@ -38,7 +39,8 @@ export function SecretRunCard({ run, waiting = false }: { run: SecretRunView; wa
   const modes = useFolderModes(run.folders);
 
   const withSecrets = run.secrets.length > 0;
-  const withFolders = run.folders.length > 0;
+  // the saved results row is shown, never approved: it changes no button
+  const withFolders = approvedRows(run.folders).length > 0;
   // allowed once or for this chat: what names a secret or a folder is never allowed project-wide
   const guarded = withSecrets || withFolders;
   const canAlways = !guarded && !run.viaShell;
@@ -95,7 +97,7 @@ export function SecretRunCard({ run, waiting = false }: { run: SecretRunView; wa
       <div className="mt-2" data-agent-secret-run-input>
         <CodeBlock text={inputJson(run.input, "")} label="What will run" />
       </div>
-      {withFolders && (
+      {run.folders.length > 0 && (
         <div className="mt-2" data-agent-secret-run-folders>
           <FolderGrants folders={run.folders} modes={modes} />
         </div>

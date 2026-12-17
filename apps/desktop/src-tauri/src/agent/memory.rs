@@ -263,6 +263,24 @@ pub fn claude_project_key(abs: &Path) -> String {
         .collect()
 }
 
+/// Where Claude Code keeps what it records for a working folder `cwd` (absolute, canonical as the
+/// chat's): `<home>/.claude/projects/<claude_project_key(cwd)>`, its sessions' transcripts,
+/// memory and saved tool results. The one place that spells it.
+pub fn claude_project_dir(home: &Path, cwd: &Path) -> PathBuf {
+    home.join(".claude")
+        .join("projects")
+        .join(claude_project_key(cwd))
+}
+
+/// The folder where Claude Code saves a large tool result of the session `session_id` run in
+/// `cwd` (`<project dir>/<session>/tool-results/<name>.txt`), the one thing of it a chat's script
+/// may read.
+pub fn claude_tool_results(home: &Path, cwd: &Path, session_id: &str) -> PathBuf {
+    claude_project_dir(home, cwd)
+        .join(session_id)
+        .join("tool-results")
+}
+
 /// A memory file over this size is not imported (the CLI keeps them small).
 const MAX_IMPORT_BYTES: u64 = 1024 * 1024;
 /// Files imported per folder at most.
@@ -364,20 +382,15 @@ pub fn import_claude(
     home: &Path,
     project_paths: &[String],
 ) -> Result<ImportReport, VaultOpError> {
-    let projects_dir = home.join(".claude").join("projects");
     let mut report = ImportReport::default();
     let vault_dst = memory_dir(root, None)?;
     // the vault's own folder first, then every project
-    let mut jobs: Vec<(PathBuf, PathBuf)> = vec![(
-        projects_dir.join(claude_project_key(root)).join("memory"),
-        vault_dst,
-    )];
+    let mut jobs: Vec<(PathBuf, PathBuf)> =
+        vec![(claude_project_dir(home, root).join("memory"), vault_dst)];
     for p in project_paths {
         let project = vault_ops::confine(root, p)?;
         jobs.push((
-            projects_dir
-                .join(claude_project_key(&project.abs))
-                .join("memory"),
+            claude_project_dir(home, &project.abs).join("memory"),
             memory_dir(root, Some(&project.rel))?,
         ));
     }

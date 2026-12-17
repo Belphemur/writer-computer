@@ -918,6 +918,17 @@ impl Session {
         self.inner.lock().session_id.clone()
     }
 
+    /// The folder where this chat's backend saves its large tool results for the chat's current
+    /// session ([`super::backend::BackendOps::saved_results`]), under `home`; `None` for a backend
+    /// that saves none or a session id it would not take.
+    pub fn saved_results(&self, home: &std::path::Path) -> Option<std::path::PathBuf> {
+        let id = self.session_id();
+        let ops = self.backend.ops();
+        ops.session_id_ok(&id)
+            .then(|| ops.saved_results(home, self.project_dir(), &id))
+            .flatten()
+    }
+
     /// Whether the calling thread holds a chat's state lock; `transport_tests` uses it to prove
     /// the `Session` calls `start` and `unqueue` without the lock (another thread holding it, the
     /// reaper or the inbound loop, is no business of the transport).
@@ -3658,12 +3669,14 @@ impl Session {
         now: Instant,
     ) -> Result<Approval, String> {
         self.approve_run_as(
-            route, names, folders, online, digest, input, tool_call, now, false,
+            route, names, folders, online, digest, input, tool_call, now, false, false,
         )
     }
 
     /// [`Session::approve_run_call`] for the call that owns the approval it waited for (`owner`:
     /// its second pass or its continuation): only it may spend a ticket a waiting call took.
+    /// `reads_results`: the run also reads this chat's saved tool results (decided 2026-12-17): a
+    /// card shows it as one fixed row, never part of what is approved or remembered.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn approve_run_as(
         &self,
@@ -3676,6 +3689,7 @@ impl Session {
         tool_call: Option<String>,
         now: Instant,
         owner: bool,
+        reads_results: bool,
     ) -> Result<Approval, String> {
         // a chat that is not live is refused before any approval is looked at: a remembered
         // "Always allow" never lets a dead session's call through
@@ -3764,6 +3778,11 @@ impl Session {
             via_shell: route == crate::ipc::ToolRoute::Shell,
         });
         log::info!(target: "agent", "agent: asked the user to approve a run with {} secret(s)", names.len());
+        // the saved results row is shown, never kept with the request: no answer remembers it
+        let mut shown = shown;
+        if reads_results {
+            shown.push(grants::saved_results_folder());
+        }
         self.log.push(AgentEvent::SecretRunRequest {
             request_id: request_id.clone(),
             secrets: names.to_vec(),

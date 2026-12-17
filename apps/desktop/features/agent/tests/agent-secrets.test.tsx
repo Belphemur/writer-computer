@@ -357,6 +357,25 @@ describe("Writer's own approval of an online run", () => {
     ]);
   });
 
+  /** Decided 2026-12-17: the saved results row is shown, never approved, so it changes no button. */
+  it("an online run that reads the chat's saved tool results keeps Always allow", async () => {
+    const copy = (await import("@shared/vault-write-copy.json")).default;
+    const run = {
+      ...RUN,
+      secrets: [],
+      folders: [row(copy.savedResultsRow)],
+      online: true,
+      input: { code: "print(1)", online: true },
+    };
+    await act(async () => root.render(<SecretRunCard run={run} />));
+    expect($("[data-saved-results]")?.textContent).toBe(copy.savedResultsText);
+    expect([...container.querySelectorAll("button")].map((b) => b.textContent)).toEqual([
+      "Allow once",
+      "Always allow",
+      "Deny",
+    ]);
+  });
+
   /** ADR 2026-12-04: a run that reads folders of the home folder. */
   describe("folders of the home folder", () => {
     const rows3 = [row("~/.aws"), row("~/.aws/sso/cache", "readWrite")];

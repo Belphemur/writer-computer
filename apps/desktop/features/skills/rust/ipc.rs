@@ -952,6 +952,9 @@ async fn execute(
         secrets: approved.secrets.clone(),
         // the skill's vault lines that were ignored, only to say so in the answer
         ignored_vault_lines: approved.ignored_vault_lines.clone(),
+        // a skill declares its folders; the chat's saved tool results are `run_python`'s only
+        agent_results: None,
+        reach_named: false,
         staged_root: None,
     };
     // an approver for secrets (their values) and for the vault's changes (the chat's Changes
@@ -2888,6 +2891,71 @@ pub(crate) mod tests {
                 None,
                 None,
             ))
+        }
+
+        /// A chat whose agent saved tool results (`ChatHandle::agent_results`).
+        struct ResultsChat(PathBuf);
+
+        impl crate::ipc::ChatHandle for ResultsChat {
+            fn id(&self) -> String {
+                "chat-1".into()
+            }
+            fn project(&self) -> PathBuf {
+                self.0.clone()
+            }
+            fn root(&self) -> PathBuf {
+                self.0.clone()
+            }
+            fn agent_results(&self, home: &Path) -> Option<PathBuf> {
+                Some(home.join(".claude/projects/-h-V/S/tool-results"))
+            }
+            fn approve_run(
+                &self,
+                _: &crate::ipc::RunApproval,
+            ) -> Result<crate::ipc::Approval, String> {
+                Ok(crate::ipc::Approval::Granted {
+                    read_only: vec![],
+                    sockets: vec![],
+                })
+            }
+            fn ask_secrets(
+                &self,
+                _: &[crate::ipc::SecretRow],
+            ) -> Result<crate::ipc::CardWaiter, String> {
+                Err("no card".into())
+            }
+            fn wait_card(&self, _: &str, _: &str, _: Option<String>) -> crate::ipc::CardWaiter {
+                crate::ipc::CardWaiter::new(Box::new(|| {})).1
+            }
+            fn count_secret_prompt(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        /// A skill's run is never handed the chat's saved tool results, from a chat that has them
+        /// (the engine knows no home folder here: a run handed them would say they are not
+        /// readable).
+        #[test]
+        fn a_skill_run_from_a_chat_with_saved_results_has_no_reach() {
+            let h = host(false, true);
+            let host: Arc<dyn Host> = h.clone();
+            let chat: Arc<dyn crate::ipc::ChatHandle> = Arc::new(ResultsChat(h.vault.clone()));
+            let mut a = approved("echo hello", &[], false);
+            a.staged = digest_of(&h, &[]);
+            let v = tauri::async_runtime::block_on(execute(
+                &host,
+                h.vault.clone(),
+                PathBuf::from("/vault"),
+                a,
+                Some(chat),
+                None,
+            ))
+            .unwrap();
+            let Reply::Ran { ok, text, .. } = reply_of(&v).unwrap() else {
+                panic!("a run");
+            };
+            assert!(ok && text.contains("hello"), "{text}");
+            assert!(!text.contains("saved tool results"), "{text}");
         }
 
         #[test]
